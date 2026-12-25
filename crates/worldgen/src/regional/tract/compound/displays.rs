@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ShopDisplayKind {
     ProduceIsland,
     RepairPier,
@@ -17,7 +17,7 @@ pub enum ShopDisplayKind {
     WritingCabinet,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShopDisplay {
     pub shop: Point,
     pub point: Point,
@@ -27,7 +27,7 @@ pub struct ShopDisplay {
 }
 
 /// A pane cut into a real frontage wall, facing into the sales room.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShopWindow {
     pub shop: Point,
     pub wall: Point,

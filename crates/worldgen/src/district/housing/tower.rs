@@ -8,7 +8,7 @@ use super::{
 
 const TOWER: u64 = 0xb401_be87_294d_c0a3;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Tower {
     pub(super) first_level: u8,
     pub(super) back: i32,

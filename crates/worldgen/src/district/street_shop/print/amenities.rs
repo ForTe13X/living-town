@@ -6,7 +6,9 @@ use crate::{Feature, Point, PropRole, PropSlot, RoomKind};
 
 use super::{PrintFixture, STEPS, StreetShop};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum PrintAmenityKind {
     WaitingBench,
     WritingDesk,
@@ -23,7 +25,7 @@ const ROLES: [PrintAmenityKind; 5] = [
     PrintAmenityKind::Toilet,
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PrintAmenity {
     pub kind: PrintAmenityKind,
     pub at: Point,
@@ -47,7 +49,7 @@ impl PrintAmenity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::district::street_shop) struct AmenitySlot {
     x: i16,
     y: i16,

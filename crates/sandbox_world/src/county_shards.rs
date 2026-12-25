@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use worldgen::Point;
 
 use crate::agents::{
-    AgentKinematic, AgentStore, AgentWarm, FLAG_ALIVE, FLAG_HOUSEHOLD, MAX_SIM_AGENTS,
+    AgentId, AgentKinematic, AgentStore, AgentWarm, FLAG_ALIVE, FLAG_HOUSEHOLD, MAX_SIM_AGENTS,
 };
 use crate::coupled_life_cohort::CompactLifeAgent;
 use crate::nav::CrowdStepStats;
@@ -120,7 +120,8 @@ pub struct ShardManifestEntry {
     pub shard_blake3: [u8; 32],
 }
 
-/// Verified county manifest binding all `SLSAVE01` shard blobs under one root BLAKE3 digest.
+/// Verified county manifest binding all `SLSAVE01` shard blobs under both a linear root digest
+/// and a deterministic binary BLAKE3 Merkle tree root (`merkle_root_blake3`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShardedSlsave01Manifest {
     pub magic: [u8; 8],
@@ -132,9 +133,80 @@ pub struct ShardedSlsave01Manifest {
     pub shard_count: u16,
     pub entries: Vec<ShardManifestEntry>,
     pub county_root_blake3: [u8; 32],
+    #[serde(default)]
+    pub merkle_root_blake3: [u8; 32],
+}
+
+/// Cryptographic summary returned by [`verify_sharded_merkle_integrity`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardedMerkleIntegrityReport {
+    pub shard_count: u16,
+    pub total_residents: u32,
+    pub merkle_root_blake3: [u8; 32],
+    pub county_root_blake3: [u8; 32],
+    pub verified_shards: usize,
+}
+
+/// Receipt emitted by [`CountyShardedAgentStore::migrate_resident_between_shards`] proving exact
+/// identity (`stable_id`, `AgentId`), funds (`savings_cents`), and spatial continuity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResidentMigrationReceipt {
+    pub stable_id: u64,
+    pub from_shard: CountyShardId,
+    pub to_shard: CountyShardId,
+    pub from_agent_id: AgentId,
+    pub to_agent_id: AgentId,
+    pub savings_cents: i32,
+    pub old_pos: Point,
+    pub new_pos: Point,
+}
+
+fn merkle_leaf_blake3(e: &ShardManifestEntry) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"SLSHRD01:LEAF:v1");
+    h.update(&e.shard_id.0.to_le_bytes());
+    h.update(&e.grid_coord.0.to_le_bytes());
+    h.update(&e.grid_coord.1.to_le_bytes());
+    h.update(&e.saved_tick.to_le_bytes());
+    h.update(&e.resident_count.to_le_bytes());
+    h.update(&e.byte_len.to_le_bytes());
+    h.update(&e.shard_blake3);
+    *h.finalize().as_bytes()
+}
+
+fn merkle_parent_blake3(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"SLSHRD01:NODE:v1");
+    h.update(left);
+    h.update(right);
+    *h.finalize().as_bytes()
 }
 
 impl ShardedSlsave01Manifest {
+    /// Deterministic domain-separated binary BLAKE3 Merkle root over all shard manifest entries.
+    pub fn compute_merkle_root_blake3(&self) -> [u8; 32] {
+        if self.entries.is_empty() {
+            return *blake3::hash(b"SLSHRD01:EMPTY:v1").as_bytes();
+        }
+        let mut level: Vec<[u8; 32]> = self.entries.iter().map(merkle_leaf_blake3).collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut i = 0;
+            while i < level.len() {
+                let left = &level[i];
+                let right = if i + 1 < level.len() {
+                    &level[i + 1]
+                } else {
+                    left
+                };
+                next.push(merkle_parent_blake3(left, right));
+                i += 2;
+            }
+            level = next;
+        }
+        level[0]
+    }
+
     pub fn compute_root_blake3(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&self.magic);
@@ -208,6 +280,102 @@ impl ShardedSlsave01Bundle {
     pub fn max_shard_bytes(&self) -> usize {
         self.shard_blobs.iter().map(|b| b.len()).max().unwrap_or(0)
     }
+
+    /// Verify per-shard BLAKE3 digests, `SLSAVE01` headers, and the global binary Merkle root.
+    pub fn verify_merkle_integrity(&self) -> Result<ShardedMerkleIntegrityReport, SaveError> {
+        verify_sharded_merkle_integrity(self)
+    }
+}
+
+/// Deterministic cryptographic `BLAKE3` per-shard + global binary Merkle tree verification over
+/// a complete `SLSHRD01` sharded county save bundle.
+pub fn verify_sharded_merkle_integrity(
+    bundle: &ShardedSlsave01Bundle,
+) -> Result<ShardedMerkleIntegrityReport, SaveError> {
+    let m = &bundle.manifest;
+    if m.magic != SHARDED_MANIFEST_MAGIC {
+        return Err(SaveError::Binary(
+            "invalid sharded county manifest magic".into(),
+        ));
+    }
+    if m.schema_version != SAVE_SCHEMA_VERSION {
+        return Err(SaveError::UnsupportedSchema(m.schema_version));
+    }
+    let shard_count = usize::from(m.shard_count);
+    if shard_count == 0
+        || shard_count > 64
+        || m.entries.len() != shard_count
+        || bundle.shard_blobs.len() != shard_count
+    {
+        return Err(SaveError::Binary(
+            "inconsistent county shard manifest count".into(),
+        ));
+    }
+    if m.compute_root_blake3() != m.county_root_blake3 {
+        return Err(SaveError::CorruptChecksum);
+    }
+
+    let mut total_residents = 0_u32;
+    for (idx, entry) in m.entries.iter().enumerate() {
+        if usize::from(entry.shard_id.0) != idx {
+            return Err(SaveError::Binary(
+                "non-canonical or duplicate county shard id".into(),
+            ));
+        }
+        if entry.saved_tick > m.county_tick {
+            return Err(SaveError::Binary(
+                "shard saved_tick ahead of county_tick".into(),
+            ));
+        }
+        let blob = bundle.shard_blobs[idx].as_slice();
+        if blob.len() < 80 + 32
+            || blob.len() > MAX_BINARY_SAVE_BYTES
+            || blob.len() != entry.byte_len as usize
+        {
+            return Err(SaveError::Binary(
+                "shard blob size mismatch or exceeds 64 MiB limit".into(),
+            ));
+        }
+        if &blob[..8] != BINARY_SAVE_MAGIC.as_slice() {
+            return Err(SaveError::Binary(
+                "invalid SLSAVE01 magic in county shard".into(),
+            ));
+        }
+        total_residents = total_residents.saturating_add(entry.resident_count);
+    }
+    if total_residents != m.total_residents {
+        return Err(SaveError::Binary(
+            "manifest resident sum disagrees with total_residents".into(),
+        ));
+    }
+
+    // Verify every shard blob's trailing 32-byte BLAKE3 matches both payload hash and manifest entry.
+    m.entries
+        .par_iter()
+        .zip(bundle.shard_blobs.par_iter())
+        .try_for_each(|(entry, blob)| -> Result<(), SaveError> {
+            let bytes = blob.as_slice();
+            let (payload, trailing_hash) = bytes.split_at(bytes.len() - 32);
+            if blake3::hash(payload).as_bytes() != trailing_hash
+                || trailing_hash != entry.shard_blake3
+            {
+                return Err(SaveError::CorruptChecksum);
+            }
+            Ok(())
+        })?;
+
+    let computed_merkle = m.compute_merkle_root_blake3();
+    if computed_merkle != m.merkle_root_blake3 {
+        return Err(SaveError::CorruptChecksum);
+    }
+
+    Ok(ShardedMerkleIntegrityReport {
+        shard_count: m.shard_count,
+        total_residents,
+        merkle_root_blake3: computed_merkle,
+        county_root_blake3: m.county_root_blake3,
+        verified_shards: shard_count,
+    })
 }
 
 /// Telemetry emitted by one multi-shard parallel county tick.
@@ -526,6 +694,256 @@ impl CountyShardedAgentStore {
         self.shards.iter().map(|s| s.agents.len()).sum()
     }
 
+    /// Exact conserved sum of `savings_cents` across every alive resident in all county shards.
+    pub fn total_county_savings_cents(&self) -> i64 {
+        let mut total = 0_i64;
+        for shard in &self.shards {
+            for (idx, k) in shard.agents.kinematics.iter().enumerate() {
+                if (k.flags & FLAG_ALIVE) != 0
+                    && let Some(p) = shard.profiles.get(idx)
+                {
+                    total += i64::from(p.savings_cents);
+                }
+            }
+        }
+        total
+    }
+
+    /// Locate an alive resident by globally unique `stable_id` across all county shards.
+    pub fn find_resident_by_stable_id(&self, stable_id: u64) -> Option<(CountyShardId, AgentId)> {
+        if stable_id == 0 {
+            return None;
+        }
+        for shard in &self.shards {
+            if let Some(id) = shard.agents.slot_for_stable_id(stable_id)
+                && shard.agents.is_alive(id)
+            {
+                return Some((shard.shard_id, id));
+            }
+        }
+        None
+    }
+
+    /// Deterministically resolve the owning spatial [`CountyShardId`] nearest to world `pos`.
+    pub fn shard_id_for_world_point(&self, pos: Point) -> CountyShardId {
+        self.shards
+            .iter()
+            .min_by_key(|s| {
+                let dx = i64::from(s.sector_center.x - pos.x);
+                let dy = i64::from(s.sector_center.y - pos.y);
+                (dx * dx + dy * dy, s.shard_id.0)
+            })
+            .map_or(CountyShardId(0), |s| s.shard_id)
+    }
+
+    /// Continuous cross-shard resident migration transferring one resident (`stable_id`) atomically
+    /// from `from_shard` to `to_shard` at `arrival_pos`.
+    ///
+    /// Preserves exact `stable_id`, funds (`savings_cents`), physiological needs, conditions,
+    /// cold inventories/DNA/relations, and total county population across all `102,400+` residents
+    /// with zero duplication or leakage.
+    pub fn migrate_resident_between_shards(
+        &mut self,
+        stable_id: u64,
+        from_shard: CountyShardId,
+        to_shard: CountyShardId,
+        arrival_pos: Point,
+    ) -> Result<ResidentMigrationReceipt, SaveError> {
+        if stable_id == 0 {
+            return Err(SaveError::Binary(
+                "cannot migrate resident with zero stable_id".into(),
+            ));
+        }
+        if !arrival_pos.in_bounds() {
+            return Err(SaveError::Binary(
+                "migration arrival_pos out of world bounds".into(),
+            ));
+        }
+        let from_idx = self
+            .shards
+            .iter()
+            .position(|s| s.shard_id == from_shard)
+            .ok_or_else(|| SaveError::Binary("source county shard not found".into()))?;
+        let to_idx = self
+            .shards
+            .iter()
+            .position(|s| s.shard_id == to_shard)
+            .ok_or_else(|| SaveError::Binary("destination county shard not found".into()))?;
+
+        if from_idx == to_idx {
+            let shard = &mut self.shards[from_idx];
+            let aid = shard
+                .agents
+                .slot_for_stable_id(stable_id)
+                .filter(|&id| shard.agents.is_alive(id))
+                .ok_or_else(|| {
+                    SaveError::Binary("resident stable_id not alive in source shard".into())
+                })?;
+            let slot = aid.0 as usize;
+            let old_pos = Point::new(
+                shard.agents.kinematics[slot].pos_x,
+                shard.agents.kinematics[slot].pos_y,
+            );
+            shard.agents.kinematics[slot].pos_x = arrival_pos.x;
+            shard.agents.kinematics[slot].pos_y = arrival_pos.y;
+            let savings_cents = shard.profiles.get(slot).map_or(0, |p| p.savings_cents);
+            shard.dirty = true;
+            shard.cached_slsave01 = None;
+            return Ok(ResidentMigrationReceipt {
+                stable_id,
+                from_shard,
+                to_shard,
+                from_agent_id: aid,
+                to_agent_id: aid,
+                savings_cents,
+                old_pos,
+                new_pos: arrival_pos,
+            });
+        }
+
+        let (src, dst) = if from_idx < to_idx {
+            let (left, right) = self.shards.split_at_mut(to_idx);
+            (&mut left[from_idx], &mut right[0])
+        } else {
+            let (left, right) = self.shards.split_at_mut(from_idx);
+            (&mut right[0], &mut left[to_idx])
+        };
+
+        let src_id = src
+            .agents
+            .slot_for_stable_id(stable_id)
+            .filter(|&id| src.agents.is_alive(id))
+            .ok_or_else(|| {
+                SaveError::Binary("resident stable_id not alive in source shard".into())
+            })?;
+        if dst.agents.slot_for_stable_id(stable_id).is_some() {
+            return Err(SaveError::Binary(
+                "destination shard already contains resident stable_id".into(),
+            ));
+        }
+
+        let src_slot = src_id.0 as usize;
+        let mut kinematic = src.agents.kinematics[src_slot];
+        let old_pos = Point::new(kinematic.pos_x, kinematic.pos_y);
+        kinematic.pos_x = arrival_pos.x;
+        kinematic.pos_y = arrival_pos.y;
+        kinematic.flags |= FLAG_ALIVE;
+
+        let warm = src.agents.warm[src_slot];
+        let needs = src.agents.needs_of(src_id);
+        let conditions = src.agents.conditions_of(src_id);
+        let profile = src.profiles.get(src_slot).copied().unwrap_or_default();
+
+        // Spawn on destination shard first so any capacity error leaves source intact.
+        let dst_id = dst
+            .agents
+            .spawn(kinematic, warm)
+            .map_err(|e| SaveError::Binary(e.to_string()))?;
+        dst.agents.set_needs(dst_id, needs);
+        dst.agents.set_conditions(dst_id, conditions);
+
+        let dst_slot = dst_id.0 as usize;
+        if dst.profiles.len() < dst.agents.slot_len() {
+            dst.profiles.resize(
+                dst.agents.slot_len(),
+                CompactShardResidentProfile::default(),
+            );
+        }
+        dst.profiles[dst_slot] = profile;
+
+        // Transfer all optional cold per-agent maps cleanly before despawning source slot.
+        if let Some(path) = src.agents.paths.remove(&src_id) {
+            dst.agents.paths.insert(dst_id, path);
+        }
+        if let Some(bag) = src.agents.bags.remove(&src_id) {
+            dst.agents.bags.insert(dst_id, bag);
+        }
+        if let Some(order) = src.agents.work_orders.remove(&src_id) {
+            dst.agents.work_orders.insert(dst_id, order);
+        }
+        if let Some(mem) = src.agents.memories.remove(&src_id) {
+            dst.agents.memories.insert(dst_id, mem);
+        }
+        if let Some(rel) = src.agents.relations.remove(&src_id) {
+            dst.agents.relations.insert(dst_id, rel);
+        }
+        if let Some(dna) = src.agents.dnas.remove(&src_id) {
+            dst.agents.dnas.insert(dst_id, dna);
+        }
+        if let Some(restored_dna) = src.agents.restored_stable_dnas.remove(&stable_id) {
+            dst.agents
+                .restored_stable_dnas
+                .insert(stable_id, restored_dna);
+        }
+
+        let _ = src.agents.despawn(src_id);
+        if let Some(slot_prof) = src.profiles.get_mut(src_slot) {
+            *slot_prof = CompactShardResidentProfile::default();
+        }
+        src.dirty = true;
+        src.cached_slsave01 = None;
+        dst.dirty = true;
+        dst.cached_slsave01 = None;
+
+        Ok(ResidentMigrationReceipt {
+            stable_id,
+            from_shard,
+            to_shard,
+            from_agent_id: src_id,
+            to_agent_id: dst_id,
+            savings_cents: profile.savings_cents,
+            old_pos,
+            new_pos: arrival_pos,
+        })
+    }
+
+    /// Convenience wrapper migrating a resident addressed by shard-local [`AgentId`].
+    pub fn migrate_agent_id_between_shards(
+        &mut self,
+        from_shard: CountyShardId,
+        agent_id: AgentId,
+        to_shard: CountyShardId,
+        arrival_pos: Point,
+    ) -> Result<ResidentMigrationReceipt, SaveError> {
+        let stable_id = self
+            .shard(from_shard)
+            .and_then(|s| s.agents.get_warm(agent_id))
+            .map(|w| w.stable_id)
+            .ok_or_else(|| {
+                SaveError::Binary("resident AgentId not alive in source shard".into())
+            })?;
+        self.migrate_resident_between_shards(stable_id, from_shard, to_shard, arrival_pos)
+    }
+
+    /// Deterministically hand off all alive residents whose world position has crossed into another
+    /// spatial county shard, sorted by `stable_id`.
+    pub fn migrate_border_crossing_residents(
+        &mut self,
+    ) -> Result<Vec<ResidentMigrationReceipt>, SaveError> {
+        let mut pending: Vec<(u64, CountyShardId, CountyShardId, Point)> = Vec::new();
+        for shard in &self.shards {
+            for (idx, k) in shard.agents.kinematics.iter().enumerate() {
+                if (k.flags & FLAG_ALIVE) == 0 {
+                    continue;
+                }
+                let pos = Point::new(k.pos_x, k.pos_y);
+                let target_shard = self.shard_id_for_world_point(pos);
+                if target_shard != shard.shard_id {
+                    let stable_id = shard.agents.warm[idx].stable_id;
+                    if stable_id != 0 {
+                        pending.push((stable_id, shard.shard_id, target_shard, pos));
+                    }
+                }
+            }
+        }
+        pending.sort_unstable_by_key(|&(sid, _, _, _)| sid);
+        let mut receipts = Vec::with_capacity(pending.len());
+        for (sid, from_s, to_s, pos) in pending {
+            receipts.push(self.migrate_resident_between_shards(sid, from_s, to_s, pos)?);
+        }
+        Ok(receipts)
+    }
+
     /// Total heap memory allocated across all county shards' `AgentStore`s + `CompactShardResidentProfile`s.
     pub fn resident_memory_bytes_total(&self) -> usize {
         self.shards
@@ -719,8 +1137,10 @@ impl CountyShardedAgentStore {
             shard_count,
             entries,
             county_root_blake3: [0_u8; 32],
+            merkle_root_blake3: [0_u8; 32],
         };
         manifest.county_root_blake3 = manifest.compute_root_blake3();
+        manifest.merkle_root_blake3 = manifest.compute_merkle_root_blake3();
 
         let save_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok((
@@ -780,6 +1200,11 @@ impl CountyShardedAgentStore {
             ));
         }
         if m.compute_root_blake3() != m.county_root_blake3 {
+            return Err(SaveError::CorruptChecksum);
+        }
+        if m.merkle_root_blake3 != [0_u8; 32]
+            && m.compute_merkle_root_blake3() != m.merkle_root_blake3
+        {
             return Err(SaveError::CorruptChecksum);
         }
 
@@ -943,8 +1368,10 @@ impl CountyShardedAgentStore {
             shard_count,
             entries,
             county_root_blake3: [0_u8; 32],
+            merkle_root_blake3: [0_u8; 32],
         };
         manifest.county_root_blake3 = manifest.compute_root_blake3();
+        manifest.merkle_root_blake3 = manifest.compute_merkle_root_blake3();
 
         Ok(ShardedSlsave01Bundle {
             manifest,
@@ -1908,4 +2335,197 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, SaveError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p7_merkle_sharded_102k_migration_continuity_and_slshrd01_bit_identity() {
+        let mut county =
+            CountyShardedAgentStore::new_seeded_county(42, 300, DEFAULT_SOAK_RESIDENTS)
+                .expect("seed 102,400-resident 16-shard county");
+        assert_eq!(county.shard_count(), DEFAULT_COUNTY_SHARD_COUNT);
+        assert_eq!(county.total_active_residents(), DEFAULT_SOAK_RESIDENTS);
+
+        let initial_funds = county.total_county_savings_cents();
+        assert!(initial_funds > 0);
+
+        let (pre_bundle, _, _) = county
+            .serialize_dirty_shards_slsave01()
+            .expect("initial SLSHRD01 bundle");
+        let pre_merkle =
+            verify_sharded_merkle_integrity(&pre_bundle).expect("initial Merkle integrity passes");
+        assert_eq!(pre_merkle.shard_count, DEFAULT_COUNTY_SHARD_COUNT as u16);
+        assert_eq!(pre_merkle.total_residents, DEFAULT_SOAK_RESIDENTS as u32);
+        assert_ne!(pre_merkle.merkle_root_blake3, [0_u8; 32]);
+        assert_eq!(
+            pre_merkle.merkle_root_blake3,
+            pre_bundle.manifest.merkle_root_blake3
+        );
+
+        // Immediate round-trip of resident 0 across shard 0 -> 5 -> 0 verifies exact AgentId
+        // slot recovery when the vacated slot has not been claimed by another arrival.
+        let rt_from = CountyShardId(0);
+        let rt_to = CountyShardId(5);
+        let rt_slot = AgentId(7);
+        let rt_dst_center = county.shard(rt_to).expect("shard 5 exists").sector_center;
+        let rt_out = county
+            .migrate_agent_id_between_shards(rt_from, rt_slot, rt_to, rt_dst_center)
+            .expect("round-trip outbound migration");
+        assert_eq!(rt_out.from_agent_id, rt_slot);
+        let rt_back = county
+            .migrate_resident_between_shards(rt_out.stable_id, rt_to, rt_from, rt_out.old_pos)
+            .expect("round-trip return migration");
+        assert_eq!(rt_back.stable_id, rt_out.stable_id);
+        assert_eq!(rt_back.to_agent_id, rt_slot);
+        assert_eq!(rt_back.savings_cents, rt_out.savings_cents);
+
+        // Migrate 32 residents across distinct shard pairs, preserving exact stable_id, funds,
+        // needs, and county population totals across all 102,400 residents.
+        let mut receipts = Vec::new();
+        for idx in 0..32_usize {
+            let from_shard = CountyShardId((idx % DEFAULT_COUNTY_SHARD_COUNT) as u16);
+            let to_shard = CountyShardId(((idx + 5) % DEFAULT_COUNTY_SHARD_COUNT) as u16);
+            let dst_center = county
+                .shard(to_shard)
+                .expect("destination shard exists")
+                .sector_center;
+            let src_shard = county.shard(from_shard).expect("source shard exists");
+            let resident_slot = AgentId((idx + 10) as u32);
+            let stable_id = src_shard
+                .agents
+                .get_warm(resident_slot)
+                .expect("resident warm alive")
+                .stable_id;
+            let expected_funds = src_shard.profiles[resident_slot.0 as usize].savings_cents;
+            let expected_needs = src_shard.agents.needs_of(resident_slot);
+
+            let receipt = county
+                .migrate_agent_id_between_shards(from_shard, resident_slot, to_shard, dst_center)
+                .expect("cross-shard resident migration");
+            assert_eq!(receipt.stable_id, stable_id);
+            assert_eq!(receipt.from_shard, from_shard);
+            assert_eq!(receipt.to_shard, to_shard);
+            assert_eq!(receipt.from_agent_id, resident_slot);
+            assert_eq!(receipt.savings_cents, expected_funds);
+            assert_eq!(receipt.new_pos, dst_center);
+
+            let (found_shard, found_aid) = county
+                .find_resident_by_stable_id(stable_id)
+                .expect("migrated resident discoverable");
+            assert_eq!(found_shard, to_shard);
+            assert_eq!(found_aid, receipt.to_agent_id);
+            let dst_ref = county.shard(to_shard).expect("destination shard");
+            assert_eq!(
+                dst_ref.profiles[found_aid.0 as usize].savings_cents,
+                expected_funds
+            );
+            assert_eq!(dst_ref.agents.needs_of(found_aid), expected_needs);
+            receipts.push(receipt);
+        }
+
+        // Exact conservation across all 102,400 residents.
+        assert_eq!(county.total_active_residents(), DEFAULT_SOAK_RESIDENTS);
+        assert_eq!(county.total_county_savings_cents(), initial_funds);
+
+        // SLSHRD01 round-trip bit-identity & Merkle root verification after migrations.
+        let expected_state_digest = county.state_blake3_digest();
+        let (post_bundle, _, _) = county
+            .serialize_dirty_shards_slsave01()
+            .expect("post-migration SLSHRD01 serialize");
+        let post_merkle = verify_sharded_merkle_integrity(&post_bundle)
+            .expect("post-migration Merkle integrity passes");
+        assert_ne!(
+            post_merkle.merkle_root_blake3, pre_merkle.merkle_root_blake3,
+            "migrations must deterministically advance the global Merkle root"
+        );
+
+        let restored = CountyShardedAgentStore::from_sharded_slsave01(&post_bundle)
+            .expect("reload migrated 102,400-resident county from SLSHRD01");
+        assert_eq!(restored.total_active_residents(), DEFAULT_SOAK_RESIDENTS);
+        assert_eq!(restored.total_county_savings_cents(), initial_funds);
+        assert_eq!(restored.state_blake3_digest(), expected_state_digest);
+
+        // Every migrated resident retains its exact shard, AgentId, and funds after round-trip.
+        for r in &receipts {
+            let (sh, aid) = restored
+                .find_resident_by_stable_id(r.stable_id)
+                .expect("restored resident present");
+            assert_eq!(sh, r.to_shard);
+            assert_eq!(aid, r.to_agent_id);
+            let prof = restored.shard(sh).expect("shard present").profiles[aid.0 as usize];
+            assert_eq!(prof.savings_cents, r.savings_cents);
+        }
+
+        // Re-serializing the restored county yields bit-identical Merkle root and shard blobs!
+        let re_bundle = restored
+            .to_sharded_slsave01_readonly(true)
+            .expect("re-serialize restored county");
+        assert_eq!(
+            re_bundle.manifest.merkle_root_blake3,
+            post_bundle.manifest.merkle_root_blake3
+        );
+        assert_eq!(
+            re_bundle.manifest.county_root_blake3,
+            post_bundle.manifest.county_root_blake3
+        );
+        for (a, b) in post_bundle
+            .shard_blobs
+            .iter()
+            .zip(re_bundle.shard_blobs.iter())
+        {
+            assert_eq!(a.as_slice(), b.as_slice());
+        }
+    }
+
+    #[test]
+    fn p7_merkle_verification_rejects_tampered_shard_and_manifest_roots() {
+        let mut county = CountyShardedAgentStore::new_seeded_with_shard_grid(77, 300, 64, 2, 2)
+            .expect("seed 4-shard test county");
+        let (bundle, _, _) = county
+            .serialize_dirty_shards_slsave01()
+            .expect("serialize bundle");
+        assert!(verify_sharded_merkle_integrity(&bundle).is_ok());
+
+        // 1. Flip a byte inside shard 1 blob -> rejected by Merkle verifier.
+        let mut bad_blob = bundle.clone();
+        let mut tampered = (*bad_blob.shard_blobs[1]).clone();
+        tampered[40] ^= 0xFF;
+        bad_blob.shard_blobs[1] = Arc::new(tampered);
+        assert!(matches!(
+            verify_sharded_merkle_integrity(&bad_blob),
+            Err(SaveError::CorruptChecksum)
+        ));
+
+        // 2. Flip a bit in merkle_root_blake3 -> rejected by both Merkle verifier & cold load.
+        let mut bad_merkle = bundle.clone();
+        bad_merkle.manifest.merkle_root_blake3[0] ^= 0x01;
+        assert!(matches!(
+            verify_sharded_merkle_integrity(&bad_merkle),
+            Err(SaveError::CorruptChecksum)
+        ));
+        assert!(matches!(
+            CountyShardedAgentStore::from_sharded_slsave01(&bad_merkle),
+            Err(SaveError::CorruptChecksum)
+        ));
+
+        // 3. Border-crossing auto-migration preserves exact population & funds.
+        let target_center = county
+            .shard(CountyShardId(3))
+            .expect("shard 3")
+            .sector_center;
+        let funds_before = county.total_county_savings_cents();
+        county.shards[0].agents.kinematics[0].pos_x = target_center.x;
+        county.shards[0].agents.kinematics[0].pos_y = target_center.y;
+        let moved = county
+            .migrate_border_crossing_residents()
+            .expect("auto border handoff");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].from_shard, CountyShardId(0));
+        assert_eq!(moved[0].to_shard, CountyShardId(3));
+        assert_eq!(county.total_active_residents(), 64);
+        assert_eq!(county.total_county_savings_cents(), funds_before);
+    }
 }

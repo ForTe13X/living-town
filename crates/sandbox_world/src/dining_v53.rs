@@ -340,6 +340,36 @@ impl DiningServiceLedger {
         self.diner_satiety.clone_from(&other.diner_satiety);
         self.diner_morale.clone_from(&other.diner_morale);
     }
+
+    /// Record a live single-agent or multi-course diner/cafe visit into this ledger while
+    /// maintaining exact bite-unit and integer-cent conservation invariants.
+    pub fn record_live_diner_service(
+        &mut self,
+        bites: u32,
+        portions: u32,
+        paid_cents: i64,
+        satiety_after: u8,
+        morale_after: u8,
+    ) {
+        self.kitchen_bite_units_provisioned =
+            self.kitchen_bite_units_provisioned.saturating_add(bites);
+        self.consumed_bite_units = self.consumed_bite_units.saturating_add(bites);
+        self.portions_served = self.portions_served.saturating_add(portions);
+        if paid_cents > 0 {
+            self.cents_seeded_total = self.cents_seeded_total.saturating_add(paid_cents);
+            self.host_till_cents = self.host_till_cents.saturating_add(paid_cents);
+        }
+        if let Some(slot) = self.diner_satiety.first_mut() {
+            *slot = satiety_after;
+        } else {
+            self.diner_satiety.push(satiety_after);
+        }
+        if let Some(slot) = self.diner_morale.first_mut() {
+            *slot = morale_after;
+        } else {
+            self.diner_morale.push(morale_after);
+        }
+    }
 }
 
 /// Aggregate verification of a complete `4`-course seated service.
@@ -1084,7 +1114,8 @@ impl crate::Sandbox {
             .map(|c| c.price_cents_per_portion())
             .sum();
         let bill = menu_total * i64::from(n);
-        if self.economy.accounts.balance(AccountId::Player) < bill {
+        let payer_acc = self.protagonist_account_id();
+        if self.economy.accounts.balance(payer_acc) < bill {
             return Err(EconomyError::InsufficientFunds);
         }
         let report = session.simulate_full_service(30.0);
@@ -1100,7 +1131,7 @@ impl crate::Sandbox {
         }
         self.economy
             .accounts
-            .transfer(AccountId::Player, AccountId::Business(venue_site), bill)?;
+            .transfer(payer_acc, AccountId::Business(venue_site), bill)?;
         let sat_gain = report
             .ledger
             .diner_satiety
@@ -1120,10 +1151,22 @@ impl crate::Sandbox {
             .copied()
             .unwrap_or(0)
             .saturating_sub(session.diner_inputs.first().map_or(0, |d| d.initial_morale));
-        let mut p = self.agents.needs_of(crate::agents::AgentId(0));
+        let active = self.active_protagonist_id();
+        let mut p = self.agents.needs_of(active);
         p.hunger = p.hunger.saturating_sub(sat_gain);
         p.morale = p.morale.saturating_add(mor_gain).min(100);
-        self.agents.set_needs(crate::agents::AgentId(0), p);
+        self.agents.set_needs(active, p);
+        let fx_tick = self.inhabitant_tick();
+        let fx_pos = self.agent_position(active);
+        self.push_interaction_fx(crate::interaction_fx::SkuInteractionEvent::for_item(
+            fx_tick,
+            active,
+            None,
+            fx_pos,
+            crate::interaction_fx::InteractionVerb::ConsumeEat,
+            crate::stock::ItemKind::PreparedBreakfast,
+            -crate::interaction_fx::SkuInteractionEvent::clamp_cents(bill),
+        ));
         self.gameplay_loop.seated_dinners_hosted =
             self.gameplay_loop.seated_dinners_hosted.saturating_add(1);
         self.dining_ledger.accumulate_service_report(&report.ledger);

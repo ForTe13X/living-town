@@ -483,6 +483,7 @@ pub fn render_town_z4(
                 ParcelUse::Civic => [206, 222, 244],
                 ParcelUse::PocketPark => [172, 222, 160],
                 ParcelUse::Residential => [226, 223, 217],
+                ParcelUse::Industrial => [212, 198, 222],
             };
             let cx = ((p.obb.center[0] - x0) / dx_m).round() as i32;
             let cy = ((p.obb.center[1] - y0) / dy_m).round() as i32;
@@ -504,6 +505,7 @@ pub fn render_town_z4(
                 ParcelUse::Civic => [124, 158, 212],
                 ParcelUse::PocketPark => [156, 214, 144],
                 ParcelUse::Residential => [178, 170, 158],
+                ParcelUse::Industrial => [154, 134, 168],
             };
             let shade = if b.storeys >= 7 {
                 0.56_f32

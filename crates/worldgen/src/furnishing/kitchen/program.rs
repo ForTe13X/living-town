@@ -16,7 +16,9 @@ use super::{
 const DIRECTIONS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const KITCHEN: Cell = Cell::Room(RoomKind::Kitchen);
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum KitchenLayout {
     Single,
     Straight,
@@ -25,21 +27,27 @@ pub enum KitchenLayout {
     Peninsula,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum KitchenRoomSize {
     Compact,
     Standard,
     Generous,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum KitchenFinishTier {
     Serviceable,
     Refined,
     Premium,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum KitchenZoneKind {
     Entry,
     Circulation,
@@ -48,27 +56,29 @@ pub enum KitchenZoneKind {
     Utility,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KitchenZone {
     pub kind: KitchenZoneKind,
     pub cells: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KitchenContact {
     pub module: KitchenModule,
     /// The inside threshold through to the signed working position, inclusive.
     pub route: Vec<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum KitchenAccentKind {
     UtensilRail,
     Ceramics,
     HerbLedge,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KitchenAccent {
     pub kind: KitchenAccentKind,
     pub inside: Point,
@@ -78,7 +88,7 @@ pub struct KitchenAccent {
     pub height_mm: u16,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KitchenProgram {
     pub layout: KitchenLayout,
     pub size: KitchenRoomSize,

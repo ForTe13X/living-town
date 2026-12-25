@@ -696,10 +696,31 @@ fn non_grid_buildings_sync_walkability_and_clear_suppressed_yards() {
     );
     let start = region.non_grid_start_point();
     let sample_bldg = town.buildings[0];
-    let center_pt = Point::new(
-        sample_bldg.obb.center[0].round() as i32,
-        sample_bldg.obb.center[1].round() as i32,
+    let sample_fixtures = region
+        .non_grid_interior_fixtures(sample_bldg.id)
+        .expect("non-grid interior fixtures");
+    assert_eq!(
+        region
+            .non_grid_building_at_door_or_interior(sample_bldg.door_world)
+            .map(|b| b.id),
+        Some(sample_bldg.id)
     );
+    assert_eq!(
+        region
+            .non_grid_building_at_door_or_interior(sample_fixtures.entry)
+            .map(|b| b.id),
+        Some(sample_bldg.id)
+    );
+    let cx = sample_bldg.obb.center[0].round() as i32;
+    let cy = sample_bldg.obb.center[1].round() as i32;
+    let span = sample_bldg.obb.half_extents[0]
+        .max(sample_bldg.obb.half_extents[1])
+        .ceil() as i32
+        + 2;
+    let perimeter_wall_pt = (-span..=span)
+        .flat_map(|dy| (-span..=span).map(move |dx| Point::new(cx + dx, cy + dy)))
+        .find(|&pt| region.point_blocked_by_non_grid_building(pt, None))
+        .expect("expected at least one solid perimeter wall tile on NonGridBuilding");
     let mut cleared_wall_pt = None;
     'find_wall: for plan in region.buildings_in_chunk(town.center.chunk()) {
         if !region.is_legacy_building_suppressed(plan.id, None) {
@@ -724,8 +745,19 @@ fn non_grid_buildings_sync_walkability_and_clear_suppressed_yards() {
         "non_grid_start_point must be walkable"
     );
     assert!(
-        !world.is_walkable(center_pt),
-        "authoritative NonGridBuilding center {center_pt:?} must block walkability"
+        world.is_walkable(sample_bldg.door_world) && world.is_walkable(sample_fixtures.entry),
+        "NonGridBuilding door {:?} and interior entry {:?} must be walkable",
+        sample_bldg.door_world,
+        sample_fixtures.entry
+    );
+    assert!(
+        world.is_indoor_or_building_tile(sample_bldg.door_world)
+            && world.is_indoor_or_building_tile(sample_fixtures.entry),
+        "NonGridBuilding door & interior entry must be recognized as indoor tiles"
+    );
+    assert!(
+        !world.is_walkable(perimeter_wall_pt),
+        "authoritative NonGridBuilding perimeter wall {perimeter_wall_pt:?} must block walkability"
     );
     if let Some(wall_pt) = cleared_wall_pt {
         assert_eq!(

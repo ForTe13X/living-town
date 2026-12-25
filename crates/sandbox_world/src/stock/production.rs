@@ -56,6 +56,23 @@ impl Process {
     }
 }
 
+/// Daily-life BoM recipe summary (`(primary_input, output, units_per_input)`) bridging
+/// `stock::production` with typed `economy::FacilityRole` processors.
+pub const fn daily_life_process_bom(
+    role: crate::economy::FacilityRole,
+) -> Option<(ItemKind, ItemKind, u16)> {
+    use crate::economy::FacilityRole;
+    match role {
+        FacilityRole::Bakery => Some((ItemKind::CornGrain, ItemKind::Bread, 4)),
+        FacilityRole::Diner => Some((ItemKind::SaladGreens, ItemKind::PreparedBreakfast, 2)),
+        FacilityRole::SoapPaperWorks => Some((ItemKind::Timber, ItemKind::Soap, 4)),
+        FacilityRole::Mill => Some((ItemKind::CornGrain, ItemKind::CornGrain, 2)),
+        FacilityRole::Dairy => Some((ItemKind::PelletedFeed, ItemKind::Milk, 4)),
+        FacilityRole::TextileApparelWorks => Some((ItemKind::Fiber, ItemKind::Cloth, 4)),
+        _ => None,
+    }
+}
+
 impl Stock {
     pub(crate) fn for_generator(source: &crate::WorldSource) -> Self {
         let recipe = match source {

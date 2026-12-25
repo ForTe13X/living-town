@@ -11,7 +11,7 @@ use crate::storeys::{BuildingStoreys, FloorCellKind, StairFlight, StoreyPosition
 use crate::{BuildingKind, BuildingPlan, Point, RoomKind, sample};
 use plate::Plate;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum HallHotelProgram {
     Compact32,
     Dining34,
@@ -58,7 +58,7 @@ impl HallHotelSpace {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HallHotelSite {
     pub entrance: Point,
     /// Unit cardinal pointing from the street into the building.

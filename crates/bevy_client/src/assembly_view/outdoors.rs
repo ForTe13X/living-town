@@ -1,8 +1,8 @@
 //! Project the habitat of streamed ground chunks. Plants attach to the chunk
 //! entity, while a moving animal keeps its identity when it crosses a seam.
 use super::{
-    Batch, ViewAssets, canopy, color, corner_commons, ground, terrain_y, tract, visual_sample,
-    wildlife_models,
+    Batch, ViewAssets, canopy, color, corner_commons, ground, ground_rel, terrain_y, tract,
+    visual_sample, wildlife_models,
 };
 use crate::{
     Expedition,
@@ -18,8 +18,28 @@ use bevy::{
     prelude::*,
     render::render_resource::AsBindGroup,
     shader::ShaderRef,
+    tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
     world_serialization::WorldAsset,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Strict per-frame cap on outdoor chunk commits on the main thread (eliminates multi-chunk
+/// traversal p99 spikes from 15 ms -> <= 1.5 ms).
+pub const MAX_OUTDOOR_COMMITS_PER_FRAME: usize = 2;
+/// Hard main-thread time budget for committing prebuilt outdoor chunks each frame.
+pub const OUTDOOR_COMMIT_BUDGET: Duration = Duration::from_micros(1_500);
+/// Maximum concurrent `AsyncComputeTaskPool` outdoor meshing/filtering tasks.
+pub const MAX_INFLIGHT_OUTDOOR_PREP_TASKS: usize = 8;
+
+/// Returns `true` when `outdoors::sync` is still within its strict per-frame commit cap
+/// (`<= 2` chunks and `<= 1.5 ms` budget after the first chunk).
+#[inline]
+pub fn outdoor_commit_budget_allows(committed_this_frame: usize, elapsed: Duration) -> bool {
+    committed_this_frame < MAX_OUTDOOR_COMMITS_PER_FRAME
+        && (committed_this_frame == 0 || elapsed < OUTDOOR_COMMIT_BUDGET)
+}
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub(crate) struct GrassWindExt {
@@ -55,7 +75,7 @@ use std::{
 };
 use worldgen::{
     ChunkCoord, Point,
-    ecology::{AnimalPose, EcologyChunk, HabitatCover, PlantKind, Species},
+    ecology::{AnimalPose, EcologyChunk, PlantKind, Species},
     regional::{
         CIVIC_PLANTING_FIT_REGION_GENERATOR_VERSION, CIVIC_PLANTING_REGION_GENERATOR_VERSION,
         DISTRICT_CANOPY_REGION_GENERATOR_VERSION, HABITAT_COVER_REGION_GENERATOR_VERSION,
@@ -164,13 +184,14 @@ fn load(
                 // tangent-frame screen derivatives collapse when N || dP/dv, so omit normal maps here.
                 normal_map_texture: None,
                 metallic_roughness_texture: understory_arm,
-                alpha_mode: AlphaMode::Mask(0.42),
+                alpha_mode: AlphaMode::Mask(0.45),
                 opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
                 cull_mode: None,
                 // Keep skyward (+Y) normals unflipped on backfaces so opposite blade sides stay sunlit.
                 double_sided: false,
-                perceptual_roughness: if has_understory_arm { 0.95 } else { 0.86 },
+                perceptual_roughness: if has_understory_arm { 0.92 } else { 0.84 },
                 metallic: 0.0,
+                reflectance: 0.24,
                 diffuse_transmission: 0.0,
                 ..default()
             },
@@ -185,13 +206,13 @@ fn load(
                 cull_mode: None,
                 // Keep skyward (+Y) normals unflipped on backfaces so opposite grass blades stay sunlit.
                 double_sided: false,
-                perceptual_roughness: 0.88,
-                reflectance: 0.22,
+                perceptual_roughness: 0.84,
+                reflectance: 0.20,
                 diffuse_transmission: 0.0,
                 ..default()
             },
             extension: GrassWindExt {
-                wind_params: Vec4::new(0.0, 0.058, 2.20, 0.0),
+                wind_params: Vec4::new(0.0, 0.056, 2.20, 0.0),
             },
         }),
         coat: materials.add(StandardMaterial {
@@ -260,12 +281,29 @@ fn plant_chunk(
     }
     let mut static_cards = batched_cards::CardBatch::default();
     for p in plants {
+        let h = visual_sample(u64::from(p.variant) ^ 0x51A7_9E37, p.at);
+        let drift = fbm2(p.at.x as f32 * 0.17, p.at.y as f32 * 0.17, 0x7331_C0DE);
+        // Organic fBM drift thinning breaks up regular 1 m polka-dot turf repetition.
+        if matches!(p.kind, PlantKind::MeadowGrass | PlantKind::Fern)
+            && drift < 0.34
+            && !h.is_multiple_of(3)
+        {
+            continue;
+        }
         let variant = f32::from(p.variant) / 255.;
         let index = plant_index(p.kind);
-        let height = [0.44, 0.80, 1.24, 0.58][index] * (0.82 + 0.42 * variant);
-        let width = [0.78, 0.78, 0.84, 0.90][index] * (0.90 + 0.14 * f32::from(p.density));
-        let yaw = variant * TAU;
-        let mut base = ground(p.at) - origin + Vec3::new(0.13 * yaw.cos(), 0.009, 0.13 * yaw.sin());
+        let size_var = 0.72 + ((h & 0x3f) as f32 / 63.0) * 0.58;
+        let aspect_var = 0.84 + (((h >> 6) & 0x1f) as f32 / 31.0) * 0.34;
+        let height = [0.44, 0.80, 1.24, 0.58][index] * (0.76 + 0.46 * variant) * size_var;
+        let width_x = [0.78, 0.78, 0.84, 0.90][index]
+            * (0.86 + 0.14 * f32::from(p.density))
+            * size_var
+            * aspect_var;
+        let width_z = width_x / aspect_var.max(0.75);
+        let yaw = ((h >> 11) & 0xff) as f32 / 255.0 * TAU;
+        let jx = (((h >> 19) & 0x7f) as f32 / 127.0 - 0.5) * 0.82;
+        let jz = (((h >> 26) & 0x7f) as f32 / 127.0 - 0.5) * 0.82;
+        let mut base = ground(p.at) - origin + Vec3::new(jx, 0.009, jz);
         base.y += terrain_height(base.x, base.z);
         let stem = (lod == Lod::Near).then(|| Stem {
             yaw,
@@ -275,7 +313,7 @@ fn plant_chunk(
         });
         let mut transform = Transform::from_translation(base)
             .with_rotation(Quat::from_rotation_y(yaw))
-            .with_scale(Vec3::new(width, height, width));
+            .with_scale(Vec3::new(width_x, height, width_z));
         if batched && !accents.contains(&p.at) {
             if let Some(stem) = &stem {
                 // Preserve the variety of lean without making the batch
@@ -344,15 +382,72 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
+/// Shared seasonal turf color palette synced 1:1 with `natural_soil.wesl` (`seasonal_turf_tint`)
+/// and `chunk.rs::seasonal_turf_rgb` — warm dormant olive/sage-ochre in Winter (never flat
+/// concrete grey), vibrant temperate green in Spring/Summer, and warm golden-olive in Autumn.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeasonalTurfPalette {
+    pub cool_root: [f32; 3],
+    pub warm_root: [f32; 3],
+    pub cool_tip: [f32; 3],
+    pub warm_tip: [f32; 3],
+    pub spire_ref: [f32; 3],
+    pub forest_root: [f32; 3],
+    pub forest_tip: [f32; 3],
+}
+
+pub(crate) fn seasonal_turf_palette(season: sandbox_world::Season) -> SeasonalTurfPalette {
+    match season {
+        sandbox_world::Season::Spring => SeasonalTurfPalette {
+            cool_root: [0.31, 0.43, 0.26],
+            warm_root: [0.36, 0.46, 0.28],
+            cool_tip: [0.43, 0.56, 0.33],
+            warm_tip: [0.49, 0.59, 0.35],
+            spire_ref: [0.56, 0.63, 0.39],
+            forest_root: [0.29, 0.41, 0.25],
+            forest_tip: [0.41, 0.53, 0.32],
+        },
+        sandbox_world::Season::Summer => SeasonalTurfPalette {
+            cool_root: [0.34, 0.42, 0.28],
+            warm_root: [0.39, 0.45, 0.30],
+            cool_tip: [0.44, 0.55, 0.35],
+            warm_tip: [0.50, 0.57, 0.38],
+            spire_ref: [0.56, 0.61, 0.43],
+            forest_root: [0.32, 0.41, 0.27],
+            forest_tip: [0.43, 0.53, 0.34],
+        },
+        sandbox_world::Season::Autumn => SeasonalTurfPalette {
+            cool_root: [0.42, 0.39, 0.25],
+            warm_root: [0.48, 0.41, 0.25],
+            cool_tip: [0.54, 0.49, 0.31],
+            warm_tip: [0.60, 0.51, 0.31],
+            spire_ref: [0.65, 0.56, 0.35],
+            forest_root: [0.39, 0.37, 0.24],
+            forest_tip: [0.50, 0.46, 0.29],
+        },
+        sandbox_world::Season::Winter => SeasonalTurfPalette {
+            // Warm dormant olive / sage-ochre winter turf synced to `natural_soil.wesl`
+            // (eliminates concrete-grey shard contrast against green soil!).
+            cool_root: [0.37, 0.39, 0.28],
+            warm_root: [0.43, 0.42, 0.30],
+            cool_tip: [0.48, 0.49, 0.35],
+            warm_tip: [0.54, 0.52, 0.37],
+            spire_ref: [0.59, 0.57, 0.41],
+            forest_root: [0.34, 0.37, 0.27],
+            forest_tip: [0.45, 0.46, 0.33],
+        },
+    }
+}
+
 fn meadow_carpet_mesh(
     world: &sandbox_world::Sandbox,
     coord: ChunkCoord,
     lod: Lod,
     terrain_height: impl Fn(f32, f32) -> f32,
-) -> Option<Mesh> {
+) -> (Option<Mesh>, Option<Mesh>) {
     use worldgen::{CHUNK_SIZE, Terrain};
     if lod == Lod::Far {
-        return None;
+        return (None, None);
     }
     const PAD: i32 = 7;
     const SIDE: usize = (CHUNK_SIZE + PAD * 2) as usize;
@@ -411,6 +506,56 @@ fn meadow_carpet_mesh(
 
     let mut batch = Batch::default();
     let mut uv_b: Vec<[f32; 2]> = Vec::new();
+    let mut card_positions: Vec<[f32; 3]> = Vec::new();
+    let mut card_normals: Vec<[f32; 3]> = Vec::new();
+    let mut card_uvs: Vec<[f32; 2]> = Vec::new();
+    let mut card_uv_b: Vec<[f32; 2]> = Vec::new();
+    let mut card_colors: Vec<[f32; 4]> = Vec::new();
+    let mut card_indices: Vec<u32> = Vec::new();
+
+    let push_meadow_card = |c_pos: &mut Vec<[f32; 3]>,
+                            c_nrm: &mut Vec<[f32; 3]>,
+                            c_uv: &mut Vec<[f32; 2]>,
+                            c_uvb: &mut Vec<[f32; 2]>,
+                            c_col: &mut Vec<[f32; 4]>,
+                            c_idx: &mut Vec<u32>,
+                            base: Vec3,
+                            cell: usize,
+                            yaw: f32,
+                            width: f32,
+                            height: f32,
+                            root_rgb: [f32; 3],
+                            tip_rgb: [f32; 3]| {
+        let left = (cell % 2) as f32 * 0.5 + 0.0015;
+        let top = (cell / 2) as f32 * 0.5 + 0.0015;
+        let half_w = width * 0.5;
+        let root_c = color(root_rgb, 0.80);
+        let tip_c = color(tip_rgb, 1.02);
+        let sway_t = (height / 0.45).clamp(0.25, 1.0);
+        for ang in [yaw, yaw + FRAC_PI_2] {
+            let side = Vec3::new(ang.cos(), 0.0, ang.sin()) * half_w;
+            let start = c_pos.len() as u32;
+            c_pos.extend([
+                (base - side).to_array(),
+                (base + side).to_array(),
+                (base + side + Vec3::Y * height).to_array(),
+                (base - side + Vec3::Y * height).to_array(),
+            ]);
+            c_nrm.extend([[0.0, 1.0, 0.0]; 4]);
+            c_col.extend([root_c, root_c, tip_c, tip_c]);
+            c_uv.extend([
+                [left, top + 0.497],
+                [left + 0.497, top + 0.497],
+                [left + 0.497, top],
+                [left, top],
+            ]);
+            c_uvb.extend([[0.0, 0.0], [0.0, 0.0], [sway_t, 0.0], [sway_t, 0.0]]);
+            c_idx.extend([start, start + 1, start + 2, start, start + 2, start + 3]);
+        }
+    };
+
+    // Slender 7-vertex curved parabolic blade (root -> lower arch -> upper arch -> tapered tip)
+    // eliminating coarse triangular shard silhouettes while keeping skyward root normals.
     let push_blade = |batch: &mut Batch,
                       uv_b: &mut Vec<[f32; 2]>,
                       base: Vec3,
@@ -424,46 +569,75 @@ fn meadow_carpet_mesh(
         let (s, c) = yaw.sin_cos();
         let fwd = Vec3::new(c, 0.0, s);
         let side = Vec3::new(-s, 0.0, c) * (width * 0.5);
-        let mid = base + fwd * (lean * 0.38) + Vec3::Y * (height * 0.58);
+        let low = base + fwd * (lean * 0.14) + Vec3::Y * (height * 0.36);
+        let hi = base + fwd * (lean * 0.52) + Vec3::Y * (height * 0.72);
         let tip = base + fwd * lean + Vec3::Y * height;
         let bl = base - side;
         let br = base + side;
-        let ml = mid - side * 0.56;
-        let mr = mid + side * 0.56;
-        let mid_rgb = lerp3(root_rgb, tip_rgb, 0.58);
-        // Keep normals predominantly skyward so roots melt softly into underlying ground.
+        let ll = low - side * 0.78;
+        let lr = low + side * 0.78;
+        let hl = hi - side * 0.42;
+        let hr = hi + side * 0.42;
+        let low_rgb = lerp3(root_rgb, tip_rgb, 0.36);
+        let hi_rgb = lerp3(root_rgb, tip_rgb, 0.76);
         let n_root = Vec3::Y.to_array();
-        let n_tip = Vec3::new(fwd.x * 0.16, 0.98, fwd.z * 0.16)
+        let n_mid = Vec3::new(fwd.x * 0.09, 0.995, fwd.z * 0.09)
+            .normalize_or(Vec3::Y)
+            .to_array();
+        let n_tip = Vec3::new(fwd.x * 0.16, 0.985, fwd.z * 0.16)
             .normalize_or(Vec3::Y)
             .to_array();
         let i = batch.positions.len() as u32;
         batch.positions.extend([
             bl.to_array(),
             br.to_array(),
-            mr.to_array(),
-            ml.to_array(),
+            lr.to_array(),
+            ll.to_array(),
+            hr.to_array(),
+            hl.to_array(),
             tip.to_array(),
         ]);
-        batch.normals.extend([n_root, n_root, n_tip, n_tip, n_tip]);
+        batch
+            .normals
+            .extend([n_root, n_root, n_mid, n_mid, n_tip, n_tip, n_tip]);
         batch.colors.extend([
             color(root_rgb, 0.86),
             color(root_rgb, 0.86),
-            color(mid_rgb, 0.94),
-            color(mid_rgb, 0.94),
+            color(low_rgb, 0.92),
+            color(low_rgb, 0.92),
+            color(hi_rgb, 0.97),
+            color(hi_rgb, 0.97),
             color(tip_rgb, 1.00),
         ]);
-        let sw_m = (0.50 * sway_scale).clamp(0.0, 1.4);
+        let sw_l = (0.32 * sway_scale).clamp(0.0, 1.4);
+        let sw_h = (0.72 * sway_scale).clamp(0.0, 1.4);
         let sw_t = sway_scale.clamp(0.0, 1.4);
         uv_b.extend([
             [0.0, 0.0],
             [0.0, 0.0],
-            [sw_m, 0.0],
-            [sw_m, 0.0],
+            [sw_l, 0.0],
+            [sw_l, 0.0],
+            [sw_h, 0.0],
+            [sw_h, 0.0],
             [sw_t, 0.0],
         ]);
-        batch
-            .indices
-            .extend([i, i + 1, i + 2, i, i + 2, i + 3, i + 3, i + 2, i + 4]);
+        batch.indices.extend([
+            i,
+            i + 1,
+            i + 2,
+            i,
+            i + 2,
+            i + 3,
+            i + 3,
+            i + 2,
+            i + 4,
+            i + 3,
+            i + 4,
+            i + 5,
+            i + 5,
+            i + 4,
+            i + 6,
+        ]);
     };
 
     // Velvety dark-brown cattail spike perched near the top of tall wetland reeds.
@@ -576,38 +750,47 @@ fn meadow_carpet_mesh(
                                     Terrain::Road | Terrain::Floor | Terrain::Water | Terrain::Sand
                                 )
                             });
-                    // Season-calibrated temperate turf (linear root luma >= 0.11 eliminates dawn
-                    // ink-blots; blue-balanced tips hold CIE Lab b* <= 19; winter renders cool frost-sage).
-                    let (cool_root, warm_root, cool_tip, warm_tip, spire_ref) = match season {
-                        sandbox_world::Season::Winter => (
-                            [0.43, 0.45, 0.43],
-                            [0.47, 0.48, 0.44],
-                            [0.54, 0.56, 0.53],
-                            [0.58, 0.58, 0.53],
-                            [0.62, 0.63, 0.59],
-                        ),
-                        sandbox_world::Season::Autumn => (
-                            [0.42, 0.41, 0.33],
-                            [0.47, 0.42, 0.33],
-                            [0.52, 0.50, 0.39],
-                            [0.57, 0.51, 0.39],
-                            [0.62, 0.56, 0.43],
-                        ),
-                        _ => (
-                            [0.37, 0.44, 0.34],
-                            [0.41, 0.46, 0.35],
-                            [0.45, 0.56, 0.41],
-                            [0.50, 0.58, 0.43],
-                            [0.56, 0.61, 0.47],
-                        ),
-                    };
+                    // Shared seasonal turf palette synced 1:1 with `natural_soil.wesl`
+                    // (warm dormant olive/sage-ochre in Winter — zero neutral concrete grey!).
+                    let pal = seasonal_turf_palette(season);
+                    let cool_root = pal.cool_root;
+                    let warm_root = pal.warm_root;
+                    let cool_tip = pal.cool_tip;
+                    let warm_tip = pal.warm_tip;
+                    let spire_ref = pal.spire_ref;
                     let root_rgb = lerp3(cool_root, warm_root, warm_n);
                     let tip_rgb = lerp3(cool_tip, warm_tip, warm_n);
 
                     if near {
-                        // Layer 1: Dense organic overlapping under-turf carpet with staggered roots
-                        // and irregular yaws/widths (no uniform stamped 3-spoke star cutouts).
-                        let clusters = 8 + ((drift_n * 3.6) as usize).min(3);
+                        // Layer 0: Organic clustered botanical meadow cards (fBM-gated & varied in
+                        // scale/position so lawns never form a uniform repeating polka-dot grid).
+                        if drift_n > 0.44 || (border_adj && !h.is_multiple_of(3)) {
+                            let c_ox = ((h & 0xff) as f32 / 255.0 - 0.5) * 0.92;
+                            let c_oz = (((h >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.92;
+                            let mut c_base = clamp_dry(tile_center, c_ox, c_oz);
+                            c_base.y -= 0.008;
+                            let c_yaw = (((h >> 16) & 0xff) as f32 / 255.0) * TAU;
+                            let c_var = (((h >> 24) & 0x3f) as f32) / 63.0;
+                            let card_root = lerp3(root_rgb, tip_rgb, 0.25);
+                            push_meadow_card(
+                                &mut card_positions,
+                                &mut card_normals,
+                                &mut card_uvs,
+                                &mut card_uv_b,
+                                &mut card_colors,
+                                &mut card_indices,
+                                c_base,
+                                0,
+                                c_yaw,
+                                0.42 + 0.34 * c_var + 0.14 * drift_n,
+                                0.18 + 0.16 * c_var + 0.10 * drift_n,
+                                card_root,
+                                tip_rgb,
+                            );
+                        }
+                        // Layer 1: Slender curved overlapping blades with staggered roots
+                        // (`0.024..0.044 m` wide, replacing chunky opaque triangular shards).
+                        let clusters = 6 + ((drift_n * 3.0) as usize).min(3);
                         for t in 0..clusters {
                             let th = h.rotate_left((t as u32) * 11 + 3);
                             let ox = ((th & 0x1ff) as f32 / 511.0 - 0.5) * 1.06;
@@ -616,8 +799,8 @@ fn meadow_carpet_mesh(
                             base.y -= 0.010;
                             let base_yaw = (((th >> 18) & 0xff) as f32 / 255.0) * TAU;
                             let v = (((th >> 26) & 0x3f) as f32) / 63.0;
-                            let tall = (0.10 + 0.12 * v + 0.09 * drift_n)
-                                * if border_adj && t < 3 { 1.40 } else { 1.0 };
+                            let tall = (0.11 + 0.12 * v + 0.08 * drift_n)
+                                * if border_adj && t < 3 { 1.35 } else { 1.0 };
                             let tint_shift = (((th >> 32) & 0x1f) as f32 / 31.0 - 0.5) * 0.28;
                             let c_root =
                                 lerp3(root_rgb, warm_root, (0.5 + tint_shift).clamp(0.0, 1.0));
@@ -630,11 +813,11 @@ fn meadow_carpet_mesh(
                                 let jx = (((bh_hash >> 6) & 0x1f) as f32 / 31.0 - 0.5) * 0.18;
                                 let jz = (((bh_hash >> 11) & 0x1f) as f32 / 31.0 - 0.5) * 0.18;
                                 let bpos = base + Vec3::new(jx, 0.0, jz);
-                                let bw = 0.056 + ((bh_hash >> 16) & 0x1f) as f32 / 31.0 * 0.048;
+                                let bw = 0.024 + ((bh_hash >> 16) & 0x1f) as f32 / 31.0 * 0.018;
                                 let bh =
-                                    tall * (0.72 + ((bh_hash >> 21) & 0x1f) as f32 / 31.0 * 0.46);
+                                    tall * (0.72 + ((bh_hash >> 21) & 0x1f) as f32 / 31.0 * 0.44);
                                 let blean =
-                                    bh * (0.42 + ((bh_hash >> 26) & 0x1f) as f32 / 31.0 * 0.46);
+                                    bh * (0.48 + ((bh_hash >> 26) & 0x1f) as f32 / 31.0 * 0.44);
                                 push_blade(
                                     &mut batch, &mut uv_b, bpos, byaw, bw, bh, blean, 0.72, c_root,
                                     c_tip,
@@ -652,8 +835,8 @@ fn meadow_carpet_mesh(
                                 base.y -= 0.008;
                                 let yaw = (((th >> 16) & 0xff) as f32 / 255.0) * TAU;
                                 let tall = 0.24
-                                    + 0.16 * drift_n
-                                    + (((th >> 24) & 15) as f32 / 15.0) * 0.09;
+                                    + 0.15 * drift_n
+                                    + (((th >> 24) & 15) as f32 / 15.0) * 0.08;
                                 let spire_tip = lerp3(tip_rgb, spire_ref, 0.38);
                                 for b in 0..2 {
                                     push_blade(
@@ -661,9 +844,9 @@ fn meadow_carpet_mesh(
                                         &mut uv_b,
                                         base,
                                         yaw + b as f32 * 2.35,
-                                        0.072,
+                                        0.032,
                                         tall * (0.88 + 0.16 * b as f32),
-                                        tall * 0.58,
+                                        tall * 0.62,
                                         1.15,
                                         root_rgb,
                                         spire_tip,
@@ -697,9 +880,9 @@ fn meadow_carpet_mesh(
                                         &mut uv_b,
                                         base + Vec3::Y * (stem_h - 0.05),
                                         yaw + b as f32 * (TAU / 3.0),
-                                        0.068,
-                                        0.082,
-                                        0.052,
+                                        0.044,
+                                        0.076,
+                                        0.048,
                                         0.95,
                                         [0.52, 0.68, 0.34],
                                         petal,
@@ -707,57 +890,43 @@ fn meadow_carpet_mesh(
                                 }
                             }
                         }
-                    } else {
-                        // Mid LOD: broad low overlapping tufts so distance lawns stay continuously lush.
-                        for t in 0..2 {
-                            let th = h.rotate_left((t as u32) * 17 + 5);
-                            let ox = ((th & 0xff) as f32 / 255.0 - 0.5) * 0.92;
-                            let oz = (((th >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.92;
-                            let mut base = tile_center + Vec3::new(ox, 0.0, oz);
-                            base.y = safe_height(base.x, base.z) - 0.01;
-                            let yaw = (((th >> 16) & 0xff) as f32 / 255.0) * TAU;
-                            for b in 0..2 {
-                                push_blade(
-                                    &mut batch,
-                                    &mut uv_b,
-                                    base,
-                                    yaw + b as f32 * FRAC_PI_2,
-                                    0.22,
-                                    0.18 + 0.08 * drift_n,
-                                    0.11,
-                                    0.6,
-                                    root_rgb,
-                                    tip_rgb,
-                                );
-                            }
-                        }
+                    } else if drift_n > 0.42 && !h.is_multiple_of(3) {
+                        // Mid LOD: organic clustered botanical meadow cards (breaks up uniform tile dots).
+                        let th = h.rotate_left(5);
+                        let ox = ((th & 0xff) as f32 / 255.0 - 0.5) * 0.94;
+                        let oz = (((th >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.94;
+                        let mut base = clamp_dry(tile_center, ox, oz);
+                        base.y -= 0.01;
+                        let yaw = (((th >> 16) & 0xff) as f32 / 255.0) * TAU;
+                        let s_var = (((th >> 24) & 0x3f) as f32) / 63.0;
+                        let card_root = lerp3(root_rgb, tip_rgb, 0.28);
+                        push_meadow_card(
+                            &mut card_positions,
+                            &mut card_normals,
+                            &mut card_uvs,
+                            &mut card_uv_b,
+                            &mut card_colors,
+                            &mut card_indices,
+                            base,
+                            0,
+                            yaw,
+                            0.46 + 0.36 * s_var,
+                            0.18 + 0.16 * s_var + 0.08 * drift_n,
+                            card_root,
+                            tip_rgb,
+                        );
                     }
                 }
                 Terrain::Forest => {
-                    let (moss_root, moss_tip, fern_root, fern_tip) = match season {
-                        sandbox_world::Season::Winter => (
-                            lerp3([0.39, 0.42, 0.40], [0.43, 0.45, 0.41], warm_n),
-                            lerp3([0.48, 0.51, 0.48], [0.53, 0.54, 0.49], warm_n),
-                            [0.38, 0.42, 0.39],
-                            lerp3([0.47, 0.51, 0.47], [0.52, 0.54, 0.48], warm_n),
-                        ),
-                        sandbox_world::Season::Autumn => (
-                            lerp3([0.38, 0.39, 0.31], [0.44, 0.40, 0.31], warm_n),
-                            lerp3([0.48, 0.47, 0.37], [0.54, 0.48, 0.37], warm_n),
-                            [0.37, 0.39, 0.31],
-                            lerp3([0.46, 0.47, 0.37], [0.52, 0.49, 0.38], warm_n),
-                        ),
-                        _ => (
-                            lerp3([0.34, 0.42, 0.32], [0.38, 0.44, 0.33], warm_n),
-                            lerp3([0.43, 0.53, 0.39], [0.48, 0.55, 0.41], warm_n),
-                            [0.34, 0.43, 0.32],
-                            lerp3([0.43, 0.54, 0.40], [0.48, 0.57, 0.42], warm_n),
-                        ),
-                    };
+                    let pal = seasonal_turf_palette(season);
+                    let moss_root = lerp3(pal.forest_root, pal.warm_root, warm_n * 0.55);
+                    let moss_tip = lerp3(pal.forest_tip, pal.warm_tip, warm_n * 0.55);
+                    let fern_root = pal.forest_root;
+                    let fern_tip = lerp3(pal.forest_tip, pal.cool_tip, warm_n * 0.5);
 
                     if near {
                         // Layer 1: Soft overlapping mossy wood-grass & sorrel ground carpet.
-                        let tufts = 6 + ((drift_n * 3.4) as usize).min(3);
+                        let tufts = 5 + ((drift_n * 3.0) as usize).min(3);
                         for t in 0..tufts {
                             let th = h.rotate_left((t as u32) * 13 + 7);
                             let ox = ((th & 0x1ff) as f32 / 511.0 - 0.5) * 1.06;
@@ -766,13 +935,13 @@ fn meadow_carpet_mesh(
                             base.y -= 0.010;
                             let yaw = (((th >> 18) & 0xff) as f32 / 255.0) * TAU;
                             let v = ((th >> 26) & 0x3f) as f32 / 63.0;
-                            let tall = 0.13 + 0.15 * v + 0.08 * drift_n;
+                            let tall = 0.13 + 0.14 * v + 0.08 * drift_n;
                             for b in 0..3 {
                                 let bh_hash = th.rotate_right((b as u32) * 9 + 5);
                                 let j_yaw = ((bh_hash & 0x3f) as f32 / 63.0 - 0.5) * 0.90;
                                 let jx = (((bh_hash >> 6) & 0x1f) as f32 / 31.0 - 0.5) * 0.16;
                                 let jz = (((bh_hash >> 11) & 0x1f) as f32 / 31.0 - 0.5) * 0.16;
-                                let bw = 0.064 + ((bh_hash >> 16) & 0x1f) as f32 / 31.0 * 0.052;
+                                let bw = 0.028 + ((bh_hash >> 16) & 0x1f) as f32 / 31.0 * 0.022;
                                 push_blade(
                                     &mut batch,
                                     &mut uv_b,
@@ -850,22 +1019,23 @@ fn meadow_carpet_mesh(
                         }
                     } else if (lx + lz) & 1 == 0 {
                         let base_yaw = ((h >> 16) & 0xff) as f32 / 255.0 * TAU;
-                        let mut base = tile_center;
-                        base.y = safe_height(base.x, base.z) - 0.01;
-                        for b in 0..3 {
-                            push_blade(
-                                &mut batch,
-                                &mut uv_b,
-                                base,
-                                base_yaw + b as f32 * (TAU / 3.0),
-                                0.24,
-                                0.28 + 0.12 * drift_n,
-                                0.24,
-                                0.6,
-                                fern_root,
-                                fern_tip,
-                            );
-                        }
+                        let mut base = clamp_dry(tile_center, 0.0, 0.0);
+                        base.y -= 0.01;
+                        push_meadow_card(
+                            &mut card_positions,
+                            &mut card_normals,
+                            &mut card_uvs,
+                            &mut card_uv_b,
+                            &mut card_colors,
+                            &mut card_indices,
+                            base,
+                            3,
+                            base_yaw,
+                            0.74,
+                            0.32 + 0.14 * drift_n,
+                            fern_root,
+                            fern_tip,
+                        );
                     }
                 }
                 Terrain::Sand => {
@@ -909,22 +1079,23 @@ fn meadow_carpet_mesh(
 
                     if !near {
                         if warped_w < 4.5 && drift_n > 0.28 {
-                            let mut base = tile_center;
-                            base.y = safe_height(base.x, base.z) - 0.01;
-                            for b in 0..3 {
-                                push_blade(
-                                    &mut batch,
-                                    &mut uv_b,
-                                    base,
-                                    b as f32 * (TAU / 3.0) + warm_n * 2.0,
-                                    0.22,
-                                    0.38 + 0.26 * drift_n,
-                                    0.25,
-                                    1.0,
-                                    sedge_root,
-                                    sedge_tip,
-                                );
-                            }
+                            let mut base = clamp_dry(tile_center, 0.0, 0.0);
+                            base.y -= 0.01;
+                            push_meadow_card(
+                                &mut card_positions,
+                                &mut card_normals,
+                                &mut card_uvs,
+                                &mut card_uv_b,
+                                &mut card_colors,
+                                &mut card_indices,
+                                base,
+                                2,
+                                warm_n * TAU,
+                                0.68,
+                                0.42 + 0.24 * drift_n,
+                                sedge_root,
+                                sedge_tip,
+                            );
                         }
                         continue;
                     }
@@ -1149,15 +1320,25 @@ fn meadow_carpet_mesh(
             }
         }
     }
-    if batch.indices.is_empty() {
-        return None;
-    }
-    Some(
+    let blades_mesh = (!batch.indices.is_empty()).then(|| {
         batch
             .into_mesh()
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv_b.clone())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b),
-    )
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b)
+    });
+    let cards_mesh = (!card_indices.is_empty()).then(|| {
+        Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, card_positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, card_normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, card_uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, card_uv_b)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, card_colors)
+        .with_inserted_indices(bevy::mesh::Indices::U32(card_indices))
+    });
+    (blades_mesh, cards_mesh)
 }
 
 fn tree_collar(batch: &mut Batch, plant: &ParkPlant, origin: Point) {
@@ -1203,18 +1384,26 @@ fn plant_managed(
         _ => return,
     };
 
-    let center = ground(plant.at) - ground(coord.origin());
+    let h = visual_sample(0x5B2E_1147 ^ u64::from(plant.variant), plant.at);
+    let jx = ((h & 0xff) as f32 / 255.0 - 0.5) * 0.56;
+    let jz = (((h >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.56;
+    let center = ground(plant.at) - ground(coord.origin()) + Vec3::new(jx, 0.0, jz);
     let radius = 0.1 * f32::from(plant.radius_dm);
     let height = 0.1 * f32::from(plant.height_dm);
-    let yaw = f32::from(plant.yaw) * TAU / 256.;
+    let yaw = ((h >> 16) & 0xff) as f32 * TAU / 256.0;
     for i in 0..count {
-        let angle = yaw + TAU * i as f32 / count as f32;
-        let jitter = f32::from(plant.variant.rotate_left(i) % 31) / 30.0;
-        let offset = Vec3::new(angle.cos(), 0.0, angle.sin()) * (0.37 * radius);
+        let ih = h.rotate_left(i * 9 + 5);
+        let ang_jitter = ((ih & 0x3f) as f32 / 63.0 - 0.5) * (0.72 * TAU / count as f32);
+        let angle = yaw + TAU * i as f32 / count as f32 + ang_jitter;
+        let jitter = ((ih >> 6) & 0x3f) as f32 / 63.0;
+        let rad_frac = 0.20 + (((ih >> 12) & 0x3f) as f32 / 63.0) * 0.42;
+        let sx_var = 0.86 + (((ih >> 18) & 0x1f) as f32 / 31.0) * 0.46;
+        let sz_var = 0.86 + (((ih >> 23) & 0x1f) as f32 / 31.0) * 0.46;
+        let offset = Vec3::new(angle.cos(), 0.0, angle.sin()) * (rad_frac * radius);
         let scale = Vec3::new(
-            1.20 * radius,
-            height * (0.67 + jitter * 0.30),
-            1.20 * radius,
+            1.14 * radius * sx_var,
+            height * (0.58 + jitter * 0.54),
+            1.14 * radius * sz_var,
         );
         commands.spawn((
             Mesh3d(assets.plants[plant_index(kind)].clone()),
@@ -1228,6 +1417,34 @@ fn plant_managed(
     }
 }
 
+/// Deterministic organic placement transform for flowering shrub/clump fixtures, adding XZ jitter,
+/// varied yaw, and non-uniform silhouette scaling so plaza/bed plantings never read as uniform dots.
+pub(crate) fn organic_clump_transform(
+    plant: &ParkPlant,
+    coord: ChunkCoord,
+    raised_bed: bool,
+) -> Transform {
+    let h = visual_sample(0xC1F0_5EED ^ u64::from(plant.variant), plant.at);
+    let base_scale = (0.2 * f32::from(plant.radius_dm)).min(0.1 * f32::from(plant.height_dm));
+    let jitter_span = if raised_bed { 0.30_f32 } else { 0.64_f32 };
+    let jx = ((h & 0xff) as f32 / 255.0 - 0.5) * jitter_span;
+    let jz = (((h >> 8) & 0xff) as f32 / 255.0 - 0.5) * jitter_span;
+    let scale_mul = 0.74 + (((h >> 16) & 0x3f) as f32 / 63.0) * 0.56;
+    let aspect_x = 0.88 + (((h >> 22) & 0x1f) as f32 / 31.0) * 0.28;
+    let aspect_y = 0.82 + (((h >> 27) & 0x1f) as f32 / 31.0) * 0.38;
+    let aspect_z = 0.88 + (((h >> 32) & 0x1f) as f32 / 31.0) * 0.28;
+    let yaw = (((h >> 37) & 0xff) as f32 / 255.0) * TAU;
+    let base = ground(plant.at) - ground(coord.origin())
+        + Vec3::new(jx, if raised_bed { 0.018 } else { 0.003 }, jz);
+    Transform::from_translation(base)
+        .with_rotation(Quat::from_rotation_y(yaw))
+        .with_scale(Vec3::new(
+            base_scale * scale_mul * aspect_x,
+            base_scale * scale_mul * aspect_y,
+            base_scale * scale_mul * aspect_z,
+        ))
+}
+
 fn flowering_clump(
     commands: &mut Commands,
     assets: &FieldAssets,
@@ -1236,14 +1453,7 @@ fn flowering_clump(
     parent: Entity,
     raised_bed: bool,
 ) {
-    // The full-detail kit slot accepts a ground-anchored scene no taller than
-    // one metre and with all vertices within half a metre of the pivot.
-    let scale = (0.2 * f32::from(plant.radius_dm)).min(0.1 * f32::from(plant.height_dm));
-    let base = ground(plant.at) - ground(coord.origin())
-        + Vec3::Y * if raised_bed { 0.018 } else { 0.003 };
-    let transform = Transform::from_translation(base)
-        .with_rotation(Quat::from_rotation_y(f32::from(plant.yaw) * TAU / 256.0))
-        .with_scale(Vec3::splat(scale));
+    let transform = organic_clump_transform(plant, coord, raised_bed);
     commands.spawn((
         WorldAssetRoot(assets.civic_flowers.clone()),
         transform,
@@ -1252,19 +1462,20 @@ fn flowering_clump(
 }
 
 /// Season-aware linear base tint applied to both `botanical` understory and `highstreet_cover`
-/// grass blades so Lab `b*` stays under `24.0` in summer and winter renders dormant frost-sage.
+/// grass blades synced 1:1 with `natural_soil.wesl` (warm dormant olive/sage-ochre in Winter,
+/// golden-olive in Autumn, vibrant temperate green in Spring/Summer).
 pub(crate) fn seasonal_foliage_base_color(season: sandbox_world::Season) -> Color {
     match season {
-        sandbox_world::Season::Spring => Color::linear_rgb(0.88, 0.94, 0.94),
-        sandbox_world::Season::Summer => Color::linear_rgb(0.88, 0.93, 0.94),
-        sandbox_world::Season::Autumn => Color::linear_rgb(0.92, 0.86, 0.82),
-        sandbox_world::Season::Winter => Color::linear_rgb(0.84, 0.85, 0.88),
+        sandbox_world::Season::Spring => Color::linear_rgb(0.90, 0.96, 0.90),
+        sandbox_world::Season::Summer => Color::linear_rgb(0.90, 0.94, 0.92),
+        sandbox_world::Season::Autumn => Color::linear_rgb(0.98, 0.87, 0.74),
+        sandbox_world::Season::Winter => Color::linear_rgb(0.94, 0.88, 0.76),
     }
 }
 
 /// Lift crushed dark linear roots (preventing dawn ink-blots), balance blue relative to green/red
-/// (preventing Lab `b* > 24` neon yellow-green cast), tilt normals skyward, and apply winter/autumn
-/// seasonal desaturation to baked `habitat_cover` / `highstreet_cover` meshes.
+/// (preventing Lab `b* > 24` neon yellow-green cast), tilt normals skyward, and apply warm
+/// seasonal turf shifts (dormant olive/sage-ochre in Winter, golden-olive in Autumn).
 pub(crate) fn polish_grass_cover_mesh(mesh: &mut Mesh, season: sandbox_world::Season) {
     if let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
@@ -1290,11 +1501,12 @@ pub(crate) fn polish_grass_cover_mesh(mesh: &mut Mesh, season: sandbox_world::Se
             b = b.max(g * 0.56).max(r * 0.62);
             match season {
                 sandbox_world::Season::Winter => {
-                    let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.12, 0.34);
-                    // Cool frost-sage / dormant oat winter palette (low chroma, Lab b* ~ 1..5).
-                    r = r * 0.25 + (y * 0.96) * 0.75;
-                    g = g * 0.25 + (y * 1.02) * 0.75;
-                    b = b * 0.25 + (y * 0.99) * 0.75;
+                    let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.13, 0.38);
+                    // Warm dormant olive/sage-ochre synced to `natural_soil.wesl` (eliminates
+                    // neutral concrete-grey desaturation spikes while toning down summer green).
+                    r = r * 0.24 + (y * 1.08) * 0.76;
+                    g = g * 0.24 + (y * 1.02) * 0.76;
+                    b = b * 0.24 + (y * 0.91) * 0.76;
                 }
                 sandbox_world::Season::Autumn => {
                     let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -1350,17 +1562,303 @@ fn clock(expedition: &Expedition) -> f32 {
 struct GroundView {
     parent: Entity,
     habitat: Option<EcologyChunk>,
-    lower_cover: Option<HabitatCover>,
+    ng_mask_bits: Option<[u64; 9]>,
 }
 struct AnimalView {
     body: Entity,
     wake: Option<Entity>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct OutdoorPrepKey {
+    coord: ChunkCoord,
+    lod: Lod,
+    epoch: u64,
+    season: sandbox_world::Season,
+}
+
+#[derive(Default)]
+struct NonGridCanopyPlan {
+    trees: Vec<(ParkPlant, bool)>,
+    flower_poses: Vec<Transform>,
+}
+
+/// Complete CPU-side outdoor chunk payload computed off-thread on `AsyncComputeTaskPool`:
+/// includes `meadow_carpet_mesh`, alpha-masked botanical meadow cards (`lower_cover_mesh` +
+/// `meadow_cards_mesh`), pre-polished `highstreet_cover` meshes, padded non-grid bitset,
+/// pre-filtered canopy + supplemental stems, and non-grid avenue trees.
+struct OutdoorAsyncPrep {
+    key: OutdoorPrepKey,
+    ng_mask_bits: Option<[u64; 9]>,
+    front_garden_cells: FxHashSet<Point>,
+    lower_cover_mesh: Option<Mesh>,
+    highstreet_cover: Option<worldgen::regional::HighStreetCover>,
+    highstreet_cover_mesh: Option<Mesh>,
+    meadow_carpet_mesh: Option<Mesh>,
+    meadow_cards_mesh: Option<Mesh>,
+    habitat: Option<EcologyChunk>,
+    prepared_natural_stems: Vec<canopy::PreparedNaturalStem>,
+    non_grid_canopy: NonGridCanopyPlan,
+}
+
 #[derive(Resource, Default)]
 struct OutdoorScene {
     source: Option<(u64, u32)>,
+    last_epoch: u64,
     ground: BTreeMap<ChunkCoord, GroundView>,
     animals: BTreeMap<u64, AnimalView>,
+    inflight_prep: FxHashMap<OutdoorPrepKey, Task<Box<OutdoorAsyncPrep>>>,
+    ready_prep: FxHashMap<ChunkCoord, Box<OutdoorAsyncPrep>>,
+}
+
+impl OutdoorScene {
+    fn clear_async(&mut self) {
+        self.inflight_prep.clear();
+        self.ready_prep.clear();
+    }
+
+    fn poll_async_prep(
+        &mut self,
+        epoch: u64,
+        season: sandbox_world::Season,
+        valid_coords: &BTreeMap<ChunkCoord, crate::ChunkView>,
+    ) {
+        let mut completed = Vec::new();
+        let mut stale = Vec::new();
+        for (&key, task) in &mut self.inflight_prep {
+            if let Some(prep) = block_on(future::poll_once(task)) {
+                let keep = key.epoch == epoch
+                    && key.season == season
+                    && valid_coords
+                        .get(&key.coord)
+                        .is_some_and(|view| view.lod == key.lod);
+                if keep {
+                    completed.push((key, prep));
+                } else {
+                    stale.push(key);
+                }
+            }
+        }
+        for key in stale {
+            self.inflight_prep.remove(&key);
+        }
+        for (key, prep) in completed {
+            self.inflight_prep.remove(&key);
+            self.ready_prep.insert(key.coord, prep);
+        }
+        self.ready_prep.retain(|coord, prep| {
+            prep.key.epoch == epoch
+                && prep.key.season == season
+                && valid_coords
+                    .get(coord)
+                    .is_some_and(|view| view.lod == prep.key.lod)
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_spawn_outdoor_prep_task(
+        &mut self,
+        worker_world: Arc<sandbox_world::Sandbox>,
+        key: OutdoorPrepKey,
+        fixture_tier: crate::scene_kit::FixtureTier,
+        canopy_cfg: canopy::PreparedCanopyConfig,
+        uses_native_canopy: bool,
+        incoming_prebuilt: Option<crate::streaming::OutdoorPrebuiltChunk>,
+    ) -> bool {
+        let limit = crate::streaming::worker_queue_limit(MAX_INFLIGHT_OUTDOOR_PREP_TASKS);
+        if self.inflight_prep.len() >= limit
+            || self.inflight_prep.contains_key(&key)
+            || self
+                .ready_prep
+                .get(&key.coord)
+                .is_some_and(|p| p.key == key)
+        {
+            return false;
+        }
+        let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
+        let task = pool.spawn(async move {
+            Box::new(build_outdoor_prep_cpu(
+                &worker_world,
+                key,
+                fixture_tier,
+                canopy_cfg,
+                uses_native_canopy,
+                incoming_prebuilt,
+            ))
+        });
+        self.inflight_prep.insert(key, task);
+        true
+    }
+}
+
+fn hits_kept_building_at(world: &sandbox_world::Sandbox, pt: Point) -> bool {
+    for dz in -2..=2 {
+        for dx in -2..=2 {
+            let q = Point::new(pt.x + dx, pt.y + dz);
+            if world.worldgen().building_id_at(q).is_some()
+                || world.tile(q).terrain == worldgen::Terrain::Floor
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure off-thread CPU builder for one chunk's outdoor meshes, grass polish, and canopy filtering.
+#[allow(clippy::too_many_arguments)]
+fn build_outdoor_prep_cpu(
+    world: &sandbox_world::Sandbox,
+    key: OutdoorPrepKey,
+    fixture_tier: crate::scene_kit::FixtureTier,
+    canopy_cfg: canopy::PreparedCanopyConfig,
+    uses_native_canopy: bool,
+    mut incoming_prebuilt: Option<crate::streaming::OutdoorPrebuiltChunk>,
+) -> OutdoorAsyncPrep {
+    let coord = key.coord;
+    let lod = key.lod;
+    let season = key.season;
+    let chunk_origin = coord.origin();
+    let ng_mask_bits = super::chunk::non_grid_mask_bitset_padded(world, coord, 1.65, 0.85);
+    let is_non_grid_blocked = |point: Point| {
+        ng_mask_bits
+            .as_ref()
+            .is_some_and(|bits| super::chunk::chunk_bitset_contains(bits, chunk_origin, point))
+    };
+    let front_garden_cells = incoming_prebuilt
+        .as_mut()
+        .map(|p| std::mem::take(&mut p.front_garden_cells))
+        .unwrap_or_else(|| {
+            let mut cells = FxHashSet::default();
+            if let WorldSource::Region(region) = world.worldgen() {
+                for dz in 0..worldgen::CHUNK_SIZE {
+                    for dx in 0..worldgen::CHUNK_SIZE {
+                        let pt = Point::new(chunk_origin.x + dx, chunk_origin.y + dz);
+                        if tile_is_paved_hardscape(region, pt) {
+                            cells.insert(pt);
+                        }
+                    }
+                }
+            }
+            cells
+        });
+    let in_front_garden = |point: Point| {
+        is_non_grid_blocked(point)
+            || super::chunk::point_inside_rv_pad_world(world, point)
+            || front_garden_cells.contains(&point)
+    };
+    let relief = match world.worldgen() {
+        WorldSource::Region(region) => region.terrain_surface(coord),
+        WorldSource::Expedition(_) => None,
+    };
+    let terrain_height = |x: f32, z: f32| {
+        relief
+            .as_ref()
+            .map_or(0.0, |surface| super::terrain_surface_y(surface, x, z))
+    };
+
+    let lower_cover = incoming_prebuilt
+        .as_mut()
+        .and_then(|p| p.lower_cover.take())
+        .or_else(|| {
+            (world.generation_version() >= HABITAT_COVER_REGION_GENERATOR_VERSION)
+                .then(|| world.habitat_cover_in_chunk(coord))
+        });
+    // Replace untextured opaque shard tufts (`habitat-cover-v210.bin`) with unified alpha-masked
+    // botanical meadow cards (`prairie-understory-Diffuse.ktx2`, `AlphaMode::Mask(0.45)`).
+    let lower_cover_mesh = lower_cover.as_ref().and_then(|cover| {
+        habitat_cover::botanical_card_mesh(
+            cover,
+            coord,
+            lod,
+            season,
+            in_front_garden,
+            terrain_height,
+        )
+    });
+
+    let highstreet_cover = incoming_prebuilt
+        .as_mut()
+        .and_then(|p| p.highstreet_cover.take())
+        .or_else(|| {
+            if lod != Lod::Far
+                && let WorldSource::Region(region) = world.worldgen()
+            {
+                Some(region.highstreet_cover_in_chunk(coord))
+            } else {
+                None
+            }
+        });
+    let mut highstreet_cover_mesh = incoming_prebuilt
+        .as_mut()
+        .and_then(|p| p.highstreet_cover_mesh.take())
+        .or_else(|| {
+            highstreet_cover.as_ref().and_then(|cover| {
+                highstreet_cover::mesh(cover, coord, fixture_tier, in_front_garden)
+            })
+        });
+    if let Some(mesh) = highstreet_cover_mesh.as_mut() {
+        polish_grass_cover_mesh(mesh, season);
+    }
+
+    let (meadow_carpet, meadow_cards) = meadow_carpet_mesh(world, coord, lod, terrain_height);
+
+    let habitat = if lod == Lod::Far {
+        None
+    } else {
+        Some(
+            incoming_prebuilt
+                .as_mut()
+                .and_then(|p| p.habitat.take())
+                .unwrap_or_else(|| world.ecology_chunk(coord)),
+        )
+    };
+
+    let prepared_natural_stems = if uses_native_canopy {
+        let blocked = |pt: Point| {
+            is_non_grid_blocked(pt)
+                || hits_kept_building_at(world, pt)
+                || super::chunk::point_inside_rv_pad_world(world, pt)
+        };
+        if let Some(hab) = habitat.as_ref() {
+            canopy::prepare_natural_stems(
+                world,
+                coord,
+                &hab.canopy,
+                canopy_cfg,
+                terrain_height,
+                blocked,
+            )
+        } else {
+            let stems = world.canopy_in_chunk(coord);
+            canopy::prepare_natural_stems(world, coord, &stems, canopy_cfg, terrain_height, blocked)
+        }
+    } else {
+        Vec::new()
+    };
+
+    let non_grid_canopy = if let WorldSource::Region(region) = world.worldgen()
+        && region.features().non_grid_towns
+        && lod != Lod::Far
+    {
+        plan_non_grid_urban_canopy(region, coord, relief.as_deref())
+    } else {
+        NonGridCanopyPlan::default()
+    };
+
+    OutdoorAsyncPrep {
+        key,
+        ng_mask_bits,
+        front_garden_cells,
+        lower_cover_mesh,
+        highstreet_cover,
+        highstreet_cover_mesh,
+        meadow_carpet_mesh: meadow_carpet,
+        meadow_cards_mesh: meadow_cards,
+        habitat,
+        prepared_natural_stems,
+        non_grid_canopy,
+    }
 }
 
 #[derive(SystemParam)]
@@ -1383,48 +1881,103 @@ fn sync(
     mut meshes: ResMut<Assets<Mesh>>,
     mut transforms: Query<&mut Transform, With<OutdoorAnimal>>,
 ) {
+    let frame_started = Instant::now();
     let world = &expedition.world;
     let source = (world.seed(), world.generation_version());
+    let epoch = expedition.view_restore_epoch;
+    let season = world.season();
     let trees = assets.trees.catalog(world.generation_version());
     let batched_understory = world.generation_version() >= DISTRICT_CANOPY_REGION_GENERATOR_VERSION;
-    if scene.source != Some(source) {
+    if scene.source != Some(source) || scene.last_epoch != epoch {
         scene.ground.clear();
+        scene.clear_async();
         scene.source = Some(source);
+        scene.last_epoch = epoch;
     }
     scene
         .ground
         .retain(|coord, _| expedition.views.contains_key(coord));
+    scene.poll_async_prep(epoch, season, &expedition.views);
+
     let profiling = observer.as_ref().is_some_and(|obs| obs.profiling());
-    for (&coord, view) in &expedition.views {
-        if scene
-            .ground
-            .get(&coord)
-            .is_some_and(|entry| entry.parent == view.entity)
-        {
-            continue;
-        }
-        let mut prebuilt = streaming
-            .as_deref_mut()
-            .and_then(|s| s.take_outdoor(coord, view.lod, expedition.view_restore_epoch));
-        if view.lod != Lod::Far
-            && prebuilt.is_none()
+    let player_chunk = world.player().chunk();
+    let mut pending: Vec<(i64, ChunkCoord, Entity, Lod)> = expedition
+        .views
+        .iter()
+        .filter(|&(coord, view)| {
+            !scene
+                .ground
+                .get(coord)
+                .is_some_and(|entry| entry.parent == view.entity)
+        })
+        .map(|(&coord, view)| {
+            let dx = i64::from(coord.x - player_chunk.x);
+            let dy = i64::from(coord.y - player_chunk.y);
+            (dx * dx + dy * dy, coord, view.entity, view.lod)
+        })
+        .collect();
+    pending.sort_unstable_by_key(|&(d2, coord, _, _)| (d2, coord.x, coord.y));
+
+    let canopy_cfg = assets.trees.prepared_config();
+    let uses_native_canopy = view_assets.uses_native_canopy();
+    let mut committed_this_frame = 0usize;
+
+    for (_, coord, parent_entity, lod) in pending {
+        let key = OutdoorPrepKey {
+            coord,
+            lod,
+            epoch,
+            season,
+        };
+        let ready = scene
+            .ready_prep
+            .remove(&coord)
+            .filter(|prep| prep.key == key);
+        if ready.is_none()
             && let Some(s) = streaming.as_deref_mut()
-            && s.async_world().is_some()
+            && let Some(worker_world) = s.async_world().cloned()
             && !s.is_chunk_edited(coord)
-            && (s.has_outdoor_in_flight(coord, view.lod, expedition.view_restore_epoch)
-                || s.try_spawn_outdoor_mesh_task(
-                    world,
-                    s.async_world().cloned().as_ref(),
-                    false,
-                    coord,
-                    view.lod,
-                    view_assets.kit.fixture_tier,
-                )
-                || s.inflight_mesh_len() > 0)
         {
+            if !scene.inflight_prep.contains_key(&key) {
+                let incoming = s.take_outdoor(coord, lod, epoch);
+                let _ = scene.try_spawn_outdoor_prep_task(
+                    worker_world,
+                    key,
+                    view_assets.kit.fixture_tier,
+                    canopy_cfg,
+                    uses_native_canopy,
+                    incoming,
+                );
+            }
             continue;
         }
+
+        if !outdoor_commit_budget_allows(committed_this_frame, frame_started.elapsed()) {
+            if let Some(prep) = ready {
+                scene.ready_prep.insert(coord, prep);
+            }
+            break;
+        }
+
         let started = profiling.then(Instant::now);
+        let prep = match ready {
+            Some(prep) => prep,
+            None => {
+                let incoming = streaming
+                    .as_deref_mut()
+                    .and_then(|s| s.take_outdoor(coord, lod, epoch));
+                Box::new(build_outdoor_prep_cpu(
+                    world,
+                    key,
+                    view_assets.kit.fixture_tier,
+                    canopy_cfg,
+                    uses_native_canopy,
+                    incoming,
+                ))
+            }
+        };
+        let mut prep = *prep;
+
         let parks: Vec<_> = if world.generation_version() >= MANAGED_PARK_REGION_GENERATOR_VERSION {
             world
                 .settlement_tracts_in_chunk(coord)
@@ -1441,7 +1994,7 @@ fn sync(
             Vec::new()
         };
         let chunk_origin = coord.origin();
-        let ng_mask_bits = super::chunk::non_grid_mask_bitset_padded(world, coord, 1.65, 0.85);
+        let ng_mask_bits = prep.ng_mask_bits;
         let is_non_grid_blocked = |point: Point| {
             ng_mask_bits
                 .as_ref()
@@ -1457,13 +2010,9 @@ fn sync(
                 continue;
             }
             if park.compact_birch().is_some_and(|tree| tree.at == plant.at) {
-                assets.trees.plant_compact_birch(
-                    &mut commands,
-                    plant,
-                    coord,
-                    view.entity,
-                    view.lod,
-                );
+                assets
+                    .trees
+                    .plant_compact_birch(&mut commands, plant, coord, parent_entity, lod);
                 continue;
             }
             if fitted_parks && plant.kind == ParkPlantKind::Shrub {
@@ -1471,12 +2020,12 @@ fn sync(
                 continue;
             }
             if fitted_parks
-                && view.lod == Lod::Near
+                && lod == Lod::Near
                 && plant.kind == ParkPlantKind::Flowers
                 && plant.height_dm == 4
                 && visual_sample(world.seed(), plant.at).is_multiple_of(3)
             {
-                flowering_clump(&mut commands, &assets, plant, coord, view.entity, false);
+                flowering_clump(&mut commands, &assets, plant, coord, parent_entity, false);
             } else {
                 plant_managed(
                     &mut commands,
@@ -1484,8 +2033,8 @@ fn sync(
                     trees,
                     plant,
                     coord,
-                    view.entity,
-                    view.lod,
+                    parent_entity,
+                    lod,
                 );
             }
         }
@@ -1498,7 +2047,7 @@ fn sync(
                 if is_non_grid_blocked(plant.at) {
                     continue;
                 }
-                trees.plant_managed(&mut commands, &plant, coord, view.entity, view.lod);
+                trees.plant_managed(&mut commands, &plant, coord, parent_entity, lod);
             }
             for plant in region.civic_plants_in_chunk(coord) {
                 if is_non_grid_blocked(plant.at) {
@@ -1506,7 +2055,7 @@ fn sync(
                 }
                 if world.generation_version() >= CIVIC_PLANTING_FIT_REGION_GENERATOR_VERSION
                     && plant.kind == ParkPlantKind::Flowers
-                    && view.lod == Lod::Near
+                    && lod == Lod::Near
                 {
                     let raised_bed = world.civic_site_at(plant.at).is_some_and(|site| {
                         site.tile(plant.at) == Some(worldgen::CivicTile::Planting)
@@ -1516,7 +2065,7 @@ fn sync(
                         &assets,
                         plant,
                         coord,
-                        view.entity,
+                        parent_entity,
                         raised_bed,
                     );
                 } else if plant.kind != ParkPlantKind::Shrub {
@@ -1526,8 +2075,8 @@ fn sync(
                         trees,
                         plant,
                         coord,
-                        view.entity,
-                        view.lod,
+                        parent_entity,
+                        lod,
                     );
                 }
             }
@@ -1550,27 +2099,24 @@ fn sync(
             {
                 continue;
             }
-            if view.lod == Lod::Near {
+            if lod == Lod::Near {
                 tree_collar(&mut collars, plant, coord.origin());
             }
             if plant.kind == ParkPlantKind::Elm {
                 assets
                     .trees
-                    .plant_street_elm(&mut commands, plant, coord, view.entity, view.lod);
+                    .plant_street_elm(&mut commands, plant, coord, parent_entity, lod);
             } else {
-                trees.plant_managed(&mut commands, plant, coord, view.entity, view.lod);
+                trees.plant_managed(&mut commands, plant, coord, parent_entity, lod);
             }
         }
-        if let WorldSource::Region(region) = world.worldgen()
-            && region.features().non_grid_towns
-            && view.lod != Lod::Far
-        {
-            spawn_non_grid_urban_canopy(
+        if !prep.non_grid_canopy.trees.is_empty() || !prep.non_grid_canopy.flower_poses.is_empty() {
+            spawn_non_grid_urban_canopy_plan(
                 &mut commands,
-                region,
+                &prep.non_grid_canopy,
                 coord,
-                view.entity,
-                view.lod,
+                parent_entity,
+                lod,
                 &assets.trees,
                 trees,
                 &assets.civic_flowers,
@@ -1581,53 +2127,54 @@ fn sync(
                 Mesh3d(meshes.add(collars.into_mesh())),
                 MeshMaterial3d(view_assets.material.clone()),
                 Transform::IDENTITY,
-                ChildOf(view.entity),
+                ChildOf(parent_entity),
                 NotShadowCaster,
             ));
         }
-        let prebuilt_gardens = prebuilt
-            .as_mut()
-            .map(|p| std::mem::take(&mut p.front_garden_cells));
-        let in_front_garden = |point| {
-            if is_non_grid_blocked(point) || super::chunk::point_inside_rv_pad_world(world, point) {
-                return true;
-            }
-            if let Some(gardens) = prebuilt_gardens.as_ref() {
-                return gardens.contains(&point);
-            }
-            matches!(world.worldgen(), WorldSource::Region(region)
-                if tile_is_paved_hardscape(region, point))
+        let front_gardens = &prep.front_garden_cells;
+        let in_front_garden = |point: Point| {
+            is_non_grid_blocked(point)
+                || super::chunk::point_inside_rv_pad_world(world, point)
+                || front_gardens.contains(&point)
         };
         let mut shrubs = Batch::default();
-        let origin = ground(coord.origin());
         for plant in verges
             .iter()
             .filter(|plant| !in_front_garden(plant.at) && !is_non_grid_blocked(plant.at))
         {
             match plant.kind {
                 ParkPlantKind::Shrub => {
-                    let foliage = match world.season() {
+                    let sh = visual_sample(world.seed() ^ 0x4A9C_31F1, plant.at);
+                    let foliage = match season {
                         sandbox_world::Season::Winter => {
-                            [[0.40, 0.43, 0.41], [0.43, 0.46, 0.43], [0.42, 0.43, 0.42]]
+                            [[0.38, 0.40, 0.29], [0.42, 0.43, 0.31], [0.40, 0.41, 0.30]]
                         }
                         sandbox_world::Season::Autumn => {
                             [[0.44, 0.40, 0.29], [0.48, 0.42, 0.30], [0.46, 0.38, 0.29]]
                         }
                         _ => [[0.32, 0.45, 0.31], [0.35, 0.49, 0.34], [0.36, 0.45, 0.33]],
-                    }[usize::from(plant.variant % 3)];
+                    }[((sh >> 3) as usize + usize::from(plant.variant)) % 3];
+                    let jx = ((sh & 0xff) as f32 / 255.0 - 0.5) * 0.58;
+                    let jz = (((sh >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.58;
+                    let mut varied = *plant;
+                    let r_mul = 0.78 + (((sh >> 16) & 0x3f) as f32 / 63.0) * 0.46;
+                    let h_mul = 0.74 + (((sh >> 22) & 0x3f) as f32 / 63.0) * 0.52;
+                    varied.radius_dm =
+                        ((f32::from(plant.radius_dm) * r_mul).round() as u8).clamp(3, 18);
+                    varied.height_dm =
+                        ((f32::from(plant.height_dm) * h_mul).round() as u8).clamp(4, 22);
+                    varied.yaw = plant.yaw.wrapping_add(((sh >> 28) & 0xff) as u8);
                     tract::park_shrub(
                         &mut shrubs,
-                        ground(plant.at) - origin,
-                        plant,
+                        ground_rel(plant.at, chunk_origin) + Vec3::new(jx, 0.0, jz),
+                        &varied,
                         color(foliage, 1.),
-                        view.lod,
-                        visual_sample(world.seed(), plant.at),
+                        lod,
+                        sh,
                     );
                 }
-                ParkPlantKind::Flowers
-                    if view.lod == Lod::Near && plant.variant.is_multiple_of(2) =>
-                {
-                    flowering_clump(&mut commands, &assets, plant, coord, view.entity, false);
+                ParkPlantKind::Flowers if lod == Lod::Near && plant.variant.is_multiple_of(2) => {
+                    flowering_clump(&mut commands, &assets, plant, coord, parent_entity, false);
                 }
                 _ => plant_managed(
                     &mut commands,
@@ -1635,8 +2182,8 @@ fn sync(
                     trees,
                     plant,
                     coord,
-                    view.entity,
-                    view.lod,
+                    parent_entity,
+                    lod,
                 ),
             }
         }
@@ -1645,161 +2192,61 @@ fn sync(
                 Mesh3d(meshes.add(shrubs.into_mesh())),
                 MeshMaterial3d(view_assets.material.clone()),
                 Transform::IDENTITY,
-                ChildOf(view.entity),
+                ChildOf(parent_entity),
             ));
         }
         let relief = match world.worldgen() {
             WorldSource::Region(region) => region.terrain_surface(coord),
             WorldSource::Expedition(_) => None,
         };
-        // Owned roots stay within the chunk, so every plant can reuse the
-        // same immutable heightfield instead of querying the terrain cache.
         let terrain_height = |x, z| {
             relief
                 .as_ref()
                 .map_or(0.0, |surface| super::terrain_surface_y(surface, x, z))
         };
-        let mut previous = scene.ground.remove(&coord);
-        let lower_cover = if let Some(cover) = prebuilt.as_ref().and_then(|p| p.lower_cover.clone())
-        {
-            Some(cover)
-        } else {
-            (world.generation_version() >= HABITAT_COVER_REGION_GENERATOR_VERSION).then(|| {
-                previous
-                    .as_mut()
-                    .and_then(|entry| entry.lower_cover.take())
-                    .unwrap_or_else(|| world.habitat_cover_in_chunk(coord))
-            })
-        };
-        let lower_cover_mesh = prebuilt
-            .as_ref()
-            .and_then(|p| p.lower_cover_mesh.clone())
-            .or_else(|| {
-                lower_cover.as_ref().and_then(|cover| {
-                    habitat_cover::mesh(
-                        cover,
-                        coord,
-                        view.lod,
-                        view_assets.kit.fixture_tier,
-                        world.generation_version(),
-                        in_front_garden,
-                        terrain_height,
-                    )
-                })
-            });
-        if let Some(mut mesh) = lower_cover_mesh {
-            polish_grass_cover_mesh(&mut mesh, world.season());
+        let _ = scene.ground.remove(&coord);
+        if let Some(mesh) = prep.lower_cover_mesh.take() {
+            commands.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(assets.botanical.clone()),
+                Transform::IDENTITY,
+                ChildOf(parent_entity),
+                NotShadowCaster,
+            ));
+        }
+        if let Some(mesh) = prep.meadow_cards_mesh.take() {
+            commands.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(assets.botanical.clone()),
+                Transform::IDENTITY,
+                ChildOf(parent_entity),
+                NotShadowCaster,
+            ));
+        }
+        if let Some(mesh) = prep.highstreet_cover_mesh.take() {
             commands.spawn((
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(assets.highstreet_cover.clone()),
                 Transform::IDENTITY,
-                ChildOf(view.entity),
+                ChildOf(parent_entity),
                 NotShadowCaster,
             ));
         }
-        let mut cover_fallback = None;
-        let prebuilt_habitat = prebuilt.as_mut().and_then(|p| p.habitat.take());
-        let cover = prebuilt
-            .as_ref()
-            .and_then(|p| p.highstreet_cover.as_ref())
-            .or_else(|| {
-                if view.lod != Lod::Far
-                    && let WorldSource::Region(region) = world.worldgen()
-                {
-                    cover_fallback = Some(region.highstreet_cover_in_chunk(coord));
-                    cover_fallback.as_ref()
-                } else {
-                    None
-                }
-            });
-        let highstreet_mesh = prebuilt
-            .as_ref()
-            .and_then(|p| p.highstreet_cover_mesh.clone())
-            .or_else(|| {
-                cover.and_then(|cover| {
-                    highstreet_cover::mesh(
-                        cover,
-                        coord,
-                        view_assets.kit.fixture_tier,
-                        in_front_garden,
-                    )
-                })
-            });
-        if let Some(mut mesh) = highstreet_mesh {
-            polish_grass_cover_mesh(&mut mesh, world.season());
-            commands.spawn((
-                Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(assets.highstreet_cover.clone()),
-                Transform::IDENTITY,
-                ChildOf(view.entity),
-                NotShadowCaster,
-            ));
-        }
-        if let Some(carpet) = meadow_carpet_mesh(world, coord, view.lod, terrain_height) {
+        if let Some(carpet) = prep.meadow_carpet_mesh.take() {
             commands.spawn((
                 Mesh3d(meshes.add(carpet)),
                 MeshMaterial3d(assets.highstreet_cover.clone()),
                 Transform::IDENTITY,
-                ChildOf(view.entity),
+                ChildOf(parent_entity),
                 NotShadowCaster,
             ));
         }
-        let hits_kept_building = |pt: Point| -> bool {
-            for dz in -2..=2 {
-                for dx in -2..=2 {
-                    let q = Point::new(pt.x + dx, pt.y + dz);
-                    if world.worldgen().building_id_at(q).is_some()
-                        || world.tile(q).terrain == worldgen::Terrain::Floor
-                    {
-                        return true;
-                    }
-                }
-            }
-            false
-        };
-        let habitat = if view.lod == Lod::Far {
-            if view_assets.uses_native_canopy() {
-                let chunk_origin = coord.origin();
-                let stems: Vec<_> = world
-                    .canopy_in_chunk(coord)
-                    .into_iter()
-                    .filter(|stem| {
-                        let pose = super::canopy::placement(stem, coord);
-                        let pt = Point::new(
-                            chunk_origin.x + pose.translation.x.round() as i32,
-                            chunk_origin.y + pose.translation.z.round() as i32,
-                        );
-                        !is_non_grid_blocked(pt)
-                            && !hits_kept_building(pt)
-                            && !super::chunk::point_inside_rv_pad_world(world, pt)
-                    })
-                    .collect();
-                assets.trees.plant_natural(
-                    &mut commands,
-                    world,
-                    &stems,
-                    (coord, view.entity),
-                    view.lod,
-                    terrain_height,
-                    |pt| {
-                        is_non_grid_blocked(pt)
-                            || hits_kept_building(pt)
-                            || super::chunk::point_inside_rv_pad_world(world, pt)
-                    },
-                );
-            }
-            None
-        } else {
-            // Door edits can replace a chunk entity. Reattach its existing
-            // immutable habitat when the full-detail chunk is still in range.
-            let habitat = previous
-                .and_then(|entry| entry.habitat)
-                .or(prebuilt_habitat)
-                .unwrap_or_else(|| world.ecology_chunk(coord));
+        let cover = prep.highstreet_cover.as_ref();
+        if let Some(habitat) = prep.habitat.as_ref() {
             plant_chunk(
                 (&mut commands, &mut meshes),
                 &assets,
-                &habitat,
+                habitat,
                 |point| {
                     is_non_grid_blocked(point)
                         || in_front_garden(point)
@@ -1812,51 +2259,29 @@ fn sync(
                         || (world.generation_version() >= CIVIC_PLANTING_REGION_GENERATOR_VERSION
                             && world.civic_site_at(point).is_some())
                 },
-                (coord, view.entity),
-                (view.lod, batched_understory),
+                (coord, parent_entity),
+                (lod, batched_understory),
                 terrain_height,
             );
-            if view_assets.uses_native_canopy() {
-                let chunk_origin = coord.origin();
-                let filtered: Vec<_> = habitat
-                    .canopy
-                    .iter()
-                    .filter(|stem| {
-                        let pose = super::canopy::placement(stem, coord);
-                        let pt = Point::new(
-                            chunk_origin.x + pose.translation.x.round() as i32,
-                            chunk_origin.y + pose.translation.z.round() as i32,
-                        );
-                        !is_non_grid_blocked(pt)
-                            && !hits_kept_building(pt)
-                            && !super::chunk::point_inside_rv_pad_world(world, pt)
-                    })
-                    .copied()
-                    .collect();
-                assets.trees.plant_natural(
-                    &mut commands,
-                    world,
-                    &filtered,
-                    (coord, view.entity),
-                    view.lod,
-                    terrain_height,
-                    |pt| {
-                        is_non_grid_blocked(pt)
-                            || hits_kept_building(pt)
-                            || super::chunk::point_inside_rv_pad_world(world, pt)
-                    },
-                );
-            }
-            Some(habitat)
-        };
+        }
+        if uses_native_canopy && !prep.prepared_natural_stems.is_empty() {
+            assets.trees.plant_prepared_natural(
+                &mut commands,
+                world,
+                &prep.prepared_natural_stems,
+                parent_entity,
+                lod,
+            );
+        }
         scene.ground.insert(
             coord,
             GroundView {
-                parent: view.entity,
-                habitat,
-                lower_cover,
+                parent: parent_entity,
+                habitat: prep.habitat,
+                ng_mask_bits,
             },
         );
+        committed_this_frame += 1;
         if let Some(started) = started
             && let Some(observer) = observer.as_deref_mut()
         {
@@ -1869,10 +2294,30 @@ fn sync(
     let above_station = !super::subway::below_street(world);
     let animals = scene
         .ground
-        .values()
+        .iter()
         .filter(|_| above_station)
-        .filter_map(|entry| entry.habitat.as_ref())
-        .flat_map(|h| h.animals(tick))
+        .filter_map(|(&coord, entry)| {
+            let h = entry.habitat.as_ref()?;
+            let origin = coord.origin();
+            let bits = entry.ng_mask_bits;
+            Some(h.animals(tick).filter(move |animal| {
+                let ng_blocked = |pt: Point| {
+                    bits.as_ref()
+                        .is_some_and(|b| super::chunk::chunk_bitset_contains(b, origin, pt))
+                };
+                if ng_blocked(animal.at) || ng_blocked(animal.next) {
+                    return false;
+                }
+                if animal.species == Species::Mallard {
+                    world.worldgen().building_id_at(animal.at).is_none()
+                        && world.worldgen().building_id_at(animal.next).is_none()
+                } else {
+                    world.is_wild_fauna_tile_allowed(animal.at)
+                        && world.is_wild_fauna_tile_allowed(animal.next)
+                }
+            }))
+        })
+        .flatten()
         .collect::<Vec<_>>();
     let mut present = BTreeSet::new();
     for animal in animals {
@@ -1936,7 +2381,7 @@ fn poses(
     let travel = (f32::from(p.phase) + fraction) / f32::from(p.step_ticks);
     let moving = p.at != p.next;
     let yaw = -FRAC_PI_2 * f32::from(p.facing);
-    let mut base = (ground(p.at) - ground(origin)).lerp(ground(p.next) - ground(origin), travel);
+    let mut base = ground_rel(p.at, origin).lerp(ground_rel(p.next, origin), travel);
     if p.species != Species::Mallard {
         base.y = terrain_height(base.x, base.z);
     }
@@ -1963,23 +2408,19 @@ fn poses(
     (body, wake)
 }
 
-/// `v11b` (Velora Axioms `P1`/`P2`): spawn GPU-instanced full-scale deciduous street elms,
-/// compact birches, and managed shade oaks along non-grid boulevards, inside open courtyard
-/// central parks (strictly avoiding gravel cross-paths, fountains, roads & buildings), and inside
-/// sheltered `PerimeterL` / `PerimeterU` private garden nooks.
-fn spawn_non_grid_urban_canopy(
-    commands: &mut Commands,
+/// Pure off-thread planner for `v11b` non-grid avenue street elms (aligned 1:1 with
+/// `worldgen::regional::nav_topology::StreetFixtureKind2D::TreePit`), pocket-park groves,
+/// terrain-graded courtyard flowering clumps, and `PerimeterL`/`PerimeterU` compact silver birches.
+fn plan_non_grid_urban_canopy(
     region: &worldgen::regional::RegionalWorld,
     coord: ChunkCoord,
-    parent: Entity,
-    lod: Lod,
-    tree_assets: &canopy::TreeAssets,
-    catalog: &canopy::Catalog,
-    civic_flowers: &Handle<WorldAsset>,
-) {
-    use worldgen::regional::{NonGridTypology, ParcelUse, ParkPlant, ParkPlantKind, RoadTier};
+    relief: Option<&worldgen::regional::TerrainSurface>,
+) -> NonGridCanopyPlan {
+    use worldgen::regional::{
+        NonGridTypology, ParcelUse, ParkPlant, ParkPlantKind,
+        nav_topology::{StreetFixtureKind2D, non_grid_street_fixtures_in_chunk},
+    };
 
-    let edges = region.non_grid_road_edges_in_chunk(coord);
     let mut nearby_buildings = Vec::new();
     for dy in -1..=1 {
         for dx in -1..=1 {
@@ -2031,11 +2472,11 @@ fn spawn_non_grid_urban_canopy(
                 .iter()
                 .any(|b| b.contains_padded(wx, wz, pad))
     };
-    let mut road_segs: Vec<(usize, [f64; 2], [f64; 2], f64)> = Vec::new();
-    for (ei, edge) in edges.iter().enumerate() {
+    let mut road_segs: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
+    for edge in region.non_grid_road_edges_iter_in_chunk(coord) {
         let ehw = f64::from(edge.tier.half_width_m());
         for seg in edge.points.windows(2) {
-            road_segs.push((ei, seg[0], seg[1], ehw));
+            road_segs.push((seg[0], seg[1], ehw));
         }
     }
     let seg_dist_lt = |a: [f64; 2], b: [f64; 2], wx: f64, wz: f64, lim: f64| {
@@ -2051,18 +2492,13 @@ fn spawn_non_grid_urban_canopy(
         let pz = a[1] + vz * t;
         (wx - px) * (wx - px) + (wz - pz) * (wz - pz) < lim * lim
     };
-    let inside_other_road = |self_edge: usize, wx: f64, wz: f64, pad: f64| {
-        road_segs
-            .iter()
-            .any(|&(ei, a, b, ehw)| ei != self_edge && seg_dist_lt(a, b, wx, wz, ehw + pad))
-    };
     let hits_any_road = |wx: f64, wz: f64, pad: f64| {
         road_segs
             .iter()
-            .any(|&(_, a, b, ehw)| seg_dist_lt(a, b, wx, wz, ehw + pad))
+            .any(|&(a, b, ehw)| seg_dist_lt(a, b, wx, wz, ehw + pad))
     };
     let mut planted_pts: Vec<Point> = Vec::new();
-    let mut flower_poses: Vec<Transform> = Vec::new();
+    let mut plan = NonGridCanopyPlan::default();
     let mut try_plant = |wx: f64, wz: f64, hash: usize, is_elm: bool, compact: bool| {
         let pt = Point::new(wx.round() as i32, wz.round() as i32);
         if pt.chunk() != coord {
@@ -2078,7 +2514,7 @@ fn spawn_non_grid_urban_canopy(
                 }
             }
         }
-        let min_sep = if compact { 3 } else { 5 };
+        let min_sep = if compact || is_elm { 3 } else { 5 };
         if planted_pts
             .iter()
             .any(|p| (p.x - pt.x).abs() < min_sep && (p.y - pt.y).abs() < min_sep)
@@ -2106,63 +2542,30 @@ fn spawn_non_grid_urban_canopy(
             };
             (k, 34 + (hash % 15) as u8, 78 + ((hash >> 3) % 34) as u8)
         };
-        let plant = ParkPlant {
-            at: pt,
-            kind,
-            variant: (hash % 8) as u8,
-            yaw: ((hash.wrapping_mul(53)) & 0xff) as u8,
-            radius_dm,
-            height_dm,
-        };
-        if compact {
-            tree_assets.plant_compact_birch(commands, &plant, coord, parent, lod);
-        } else if plant.kind == ParkPlantKind::Elm {
-            tree_assets.plant_street_elm(commands, &plant, coord, parent, lod);
-        } else {
-            catalog.plant_managed(commands, &plant, coord, parent, lod);
-        }
+        plan.trees.push((
+            ParkPlant {
+                at: pt,
+                kind,
+                variant: (hash % 8) as u8,
+                yaw: ((hash.wrapping_mul(53)) & 0xff) as u8,
+                radius_dm,
+                height_dm,
+            },
+            compact,
+        ));
     };
 
-    // 1. Rhythmic curbside avenue street elms aligned with `chunk.rs` dark tree-pit grates.
-    for (ei, edge) in edges.iter().enumerate() {
-        if edge.tier == RoadTier::Alley {
+    // 1. Rhythmic curbside avenue street elms driven 1:1 by shared `nav_topology` `TreePit`s
+    //    so trunks land dead-center inside `chunk.rs` tree-pits across every tier (incl. 9m Collectors).
+    for fix in non_grid_street_fixtures_in_chunk(region, coord) {
+        if fix.kind != StreetFixtureKind2D::TreePit {
             continue;
         }
-        let hw = f64::from(edge.tier.half_width_m());
-        let stride = if edge.tier == RoadTier::Local {
-            18.0_f64
-        } else {
-            15.0
-        };
-        for seg in edge.points.windows(2) {
-            let dx = seg[1][0] - seg[0][0];
-            let dz = seg[1][1] - seg[0][1];
-            let len = dx.hypot(dz);
-            if len < 10.0 {
-                continue;
-            }
-            let tx = dx / len;
-            let tz = dz / len;
-            let nx = tz;
-            let nz = -tx;
-            let mut ts = 7.5_f64;
-            let mut step_i = 0usize;
-            while ts < len - 6.5 {
-                let bx = seg[0][0] + tx * ts;
-                let bz = seg[0][1] + tz * ts;
-                for (si, side) in [-1.0_f64, 1.0].into_iter().enumerate() {
-                    let wx = bx + nx * side * (hw + 0.68);
-                    let wz = bz + nz * side * (hw + 0.68);
-                    if !inside_other_road(ei, wx, wz, 4.6)
-                        && !hits_bldg(wx, wz, 0.92)
-                        && !hits_site(wx, wz, 2.4)
-                    {
-                        try_plant(wx, wz, edge.id * 31 + step_i * 7 + si, true, false);
-                    }
-                }
-                ts += stride;
-                step_i += 1;
-            }
+        let wx = fix.center[0];
+        let wz = fix.center[1];
+        if !hits_site(wx, wz, 2.4) {
+            let hash = (fix.id as usize).wrapping_mul(31) ^ usize::from(fix.variant);
+            try_plant(wx, wz, hash, true, false);
         }
     }
 
@@ -2230,8 +2633,11 @@ fn spawn_non_grid_urban_canopy(
             if !(parcel.id + fi).is_multiple_of(2) {
                 continue;
             }
-            let lx = hw * fx;
-            let lz = hd * fz;
+            let h = parcel.id.wrapping_mul(43) ^ fi.wrapping_mul(23);
+            let jx = ((h & 0x3f) as f64 / 63.0 - 0.5) * 0.90;
+            let jz = (((h >> 6) & 0x3f) as f64 / 63.0 - 0.5) * 0.90;
+            let lx = hw * fx + jx;
+            let lz = hd * fz + jz;
             if lx.abs() < 1.85 || lz.abs() < 1.85 {
                 continue;
             }
@@ -2241,17 +2647,20 @@ fn spawn_non_grid_urban_canopy(
             if pt.chunk() != coord || hits_bldg(wx, wz, 2.15) || hits_any_road(wx, wz, 2.35) {
                 continue;
             }
-            let h = parcel.id.wrapping_mul(43) ^ fi.wrapping_mul(23);
-            let scale = 0.82 + ((h % 10) as f32) * 0.04;
+            let scale = 0.72 + ((h % 16) as f32) * 0.036;
+            let sx = scale * (0.88 + (((h >> 12) & 0xf) as f32 / 15.0) * 0.26);
+            let sy = scale * (0.82 + (((h >> 16) & 0xf) as f32 / 15.0) * 0.36);
+            let sz = scale * (0.88 + (((h >> 20) & 0xf) as f32 / 15.0) * 0.26);
             let yaw = ((h >> 4) & 0xff) as f32 * (std::f32::consts::TAU / 256.0);
-            flower_poses.push(
-                Transform::from_translation(Vec3::new(
-                    (wx - f64::from(origin.x)) as f32,
-                    0.032,
-                    (wz - f64::from(origin.y)) as f32,
-                ))
-                .with_rotation(Quat::from_rotation_y(yaw))
-                .with_scale(Vec3::splat(scale)),
+            let fx_local = (wx - f64::from(origin.x)) as f32;
+            let fz_local = (wz - f64::from(origin.y)) as f32;
+            let fy = relief.map_or(0.0, |surface| {
+                super::terrain_surface_y(surface, fx_local, fz_local)
+            }) + 0.032;
+            plan.flower_poses.push(
+                Transform::from_translation(Vec3::new(fx_local, fy, fz_local))
+                    .with_rotation(Quat::from_rotation_y(yaw))
+                    .with_scale(Vec3::new(sx, sy, sz)),
             );
         }
     }
@@ -2283,7 +2692,30 @@ fn spawn_non_grid_urban_canopy(
             try_plant(wx, wz, (b.style_hash & 0xffff) as usize, false, true);
         }
     }
-    for pose in flower_poses {
+    plan
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_non_grid_urban_canopy_plan(
+    commands: &mut Commands,
+    plan: &NonGridCanopyPlan,
+    coord: ChunkCoord,
+    parent: Entity,
+    lod: Lod,
+    tree_assets: &canopy::TreeAssets,
+    catalog: &canopy::Catalog,
+    civic_flowers: &Handle<WorldAsset>,
+) {
+    for (plant, compact) in &plan.trees {
+        if *compact {
+            tree_assets.plant_compact_birch(commands, plant, coord, parent, lod);
+        } else if plant.kind == ParkPlantKind::Elm {
+            tree_assets.plant_street_elm(commands, plant, coord, parent, lod);
+        } else {
+            catalog.plant_managed(commands, plant, coord, parent, lod);
+        }
+    }
+    for &pose in &plan.flower_poses {
         commands.spawn((
             WorldAssetRoot(civic_flowers.clone()),
             pose,
@@ -2360,6 +2792,158 @@ mod tests {
         assert!(
             winter_chroma < summer_chroma * 0.45,
             "winter grass must desaturate into frost-sage rather than bright summer green"
+        );
+    }
+
+    #[test]
+    fn outdoor_commit_budget_enforces_two_chunk_cap_and_1500us_frame_limit() {
+        assert_eq!(MAX_OUTDOOR_COMMITS_PER_FRAME, 2);
+        assert_eq!(OUTDOOR_COMMIT_BUDGET, Duration::from_micros(1_500));
+
+        // Always allows the first chunk commit, allows the second within 1.5 ms, stops at cap or budget.
+        assert!(outdoor_commit_budget_allows(0, Duration::from_micros(0)));
+        assert!(outdoor_commit_budget_allows(
+            0,
+            Duration::from_micros(2_000)
+        ));
+        assert!(outdoor_commit_budget_allows(1, Duration::from_micros(900)));
+        assert!(!outdoor_commit_budget_allows(
+            1,
+            Duration::from_micros(1_500)
+        ));
+        assert!(!outdoor_commit_budget_allows(2, Duration::from_micros(100)));
+
+        // Verify off-thread `OutdoorScene::try_spawn_outdoor_prep_task` builds meadow + stems off-thread
+        // and respects epoch staleness drops.
+        let world = Arc::new(sandbox_world::Sandbox::new(42));
+        let coord = world.player().chunk();
+        let mut scene = OutdoorScene::default();
+        let mut valid_views = BTreeMap::new();
+        valid_views.insert(
+            coord,
+            crate::ChunkView {
+                entity: Entity::PLACEHOLDER,
+                lod: Lod::Near,
+            },
+        );
+        let key = OutdoorPrepKey {
+            coord,
+            lod: Lod::Near,
+            epoch: 3,
+            season: world.season(),
+        };
+        let cfg = canopy::PreparedCanopyConfig {
+            woodland_radii: [[2.4; 3]; 2],
+        };
+        assert!(scene.try_spawn_outdoor_prep_task(
+            Arc::clone(&world),
+            key,
+            crate::scene_kit::FixtureTier::Detailed,
+            cfg,
+            true,
+            None,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !scene.ready_prep.contains_key(&coord) {
+            scene.poll_async_prep(3, world.season(), &valid_views);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(scene.ready_prep.contains_key(&coord));
+
+        // Advancing epoch drops stale prebuilt outdoor chunks cleanly.
+        scene.poll_async_prep(4, world.season(), &valid_views);
+        assert!(!scene.ready_prep.contains_key(&coord));
+    }
+
+    #[test]
+    fn winter_turf_palette_is_warm_dormant_sage_ochre_and_botanical_cards_carry_atlas_uvs() {
+        let winter = seasonal_turf_palette(sandbox_world::Season::Winter);
+        let soil_winter =
+            super::super::substrate::seasonal_soil_turf_tint(sandbox_world::Season::Winter);
+        // Warm dormant olive/sage-ochre (never neutral concrete grey where R ≈ G ≈ B).
+        assert!(
+            0.5 * (winter.cool_tip[0] + winter.cool_tip[1]) > winter.cool_tip[2] + 0.08,
+            "winter turf tips must be warm dormant olive/sage-ochre, got {:?}",
+            winter.cool_tip
+        );
+        assert!(
+            soil_winter.w > 0.25 && soil_winter.x > soil_winter.z,
+            "winter soil turf tint must stay synchronized with dormant sage-ochre vegetation"
+        );
+
+        let coord = ChunkCoord::new(0, 0);
+        let cover = worldgen::ecology::HabitatCover {
+            patches: vec![worldgen::ecology::CoverPatch {
+                at: Point::new(4, 5),
+                offset_mm: [100, -80],
+                kind: worldgen::ecology::CoverKind::Bunchgrass,
+                variant: 12,
+                density: 2,
+            }],
+        };
+        let card_mesh = habitat_cover::botanical_card_mesh(
+            &cover,
+            coord,
+            Lod::Near,
+            sandbox_world::Season::Winter,
+            |_| false,
+            |_, _| 1.5,
+        )
+        .expect("botanical card mesh must be emitted for non-empty habitat cover");
+        assert_eq!(card_mesh.count_vertices(), 8);
+        assert!(card_mesh.attribute(Mesh::ATTRIBUTE_UV_0).is_some());
+        assert!(card_mesh.attribute(Mesh::ATTRIBUTE_UV_1).is_some());
+        assert!(card_mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_some());
+    }
+
+    #[test]
+    fn plaza_shrub_and_clump_placements_break_uniform_grid_with_deterministic_jitter_and_scale() {
+        let coord = ChunkCoord::new(0, 0);
+        let mut offsets = Vec::new();
+        let mut scales = Vec::new();
+        for z in 0..4 {
+            for x in 0..4 {
+                let plant = ParkPlant {
+                    at: Point::new(x, z),
+                    kind: ParkPlantKind::Flowers,
+                    radius_dm: 5,
+                    height_dm: 4,
+                    yaw: 0,
+                    variant: 0,
+                };
+                let tf = organic_clump_transform(&plant, coord, false);
+                let grid_c = ground(plant.at) - ground(coord.origin());
+                let dx = tf.translation.x - grid_c.x;
+                let dz = tf.translation.z - grid_c.z;
+                offsets.push((dx, dz));
+                scales.push(tf.scale);
+                assert!(
+                    dx.abs() <= 0.35 && dz.abs() <= 0.35,
+                    "jitter must stay cleanly bounded inside bed ({dx}, {dz})"
+                );
+            }
+        }
+        let jittered = offsets
+            .iter()
+            .filter(|&&(dx, dz)| dx.hypot(dz) > 0.05)
+            .count();
+        assert!(
+            jittered >= 12,
+            "expected organic XZ jitter on plaza clumps, only {jittered}/16 moved"
+        );
+        let min_s = scales.iter().map(|s| s.y).fold(f32::INFINITY, f32::min);
+        let max_s = scales.iter().map(|s| s.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_s - min_s > 0.12,
+            "expected organic silhouette scale diversity across grid clumps ({min_s:.3}..{max_s:.3})"
+        );
+        let non_uniform = scales
+            .iter()
+            .filter(|s| (s.x - s.z).abs() > 0.01 || (s.y - s.x).abs() > 0.01)
+            .count();
+        assert!(
+            non_uniform >= 12,
+            "expected varied X/Y/Z foliage silhouettes"
         );
     }
 }

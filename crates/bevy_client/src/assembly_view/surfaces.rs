@@ -2,10 +2,17 @@
 use super::*;
 use bevy::{
     image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
-    pbr::{ExtendedMaterial, MaterialExtension},
-    render::render_resource::{AsBindGroup, ShaderType},
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
+    render::{
+        render_resource::{
+            AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+        },
+        storage::ShaderBuffer,
+    },
     shader::ShaderRef,
 };
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION;
 
 #[derive(ShaderType, Clone, Debug)]
@@ -106,6 +113,44 @@ impl MaterialExtension for PatchyWetnessExt {
 }
 
 pub(crate) type PatchyWetnessMaterial = ExtendedMaterial<StandardMaterial, PatchyWetnessExt>;
+
+/// Live world-surface bimodal patchy rain-puddle material extension bound directly to
+/// `Ring1ContinuumState::cells_buffer` (`RING1_CONTINUUM_PUDDLES` in `patchy_wetness.wesl`)
+/// so rain puddles, sky Fresnel mirror reflections, and live pedestrian/vehicle wake ripples
+/// update in-place with zero chunk rebuilds.
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub(crate) struct ContinuumPatchyWetnessExt {
+    #[uniform(100)]
+    pub wet: PatchyWetnessParams,
+    #[texture(101)]
+    #[sampler(102)]
+    pub depth_tex: Handle<Image>,
+    #[storage(103, read_only)]
+    pub continuum_cells: Handle<ShaderBuffer>,
+    #[uniform(104)]
+    pub continuum_meta: super::continuum_field::ContinuumWaterMeta,
+}
+
+impl MaterialExtension for ContinuumPatchyWetnessExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/patchy_wetness.wesl".into()
+    }
+
+    fn specialize(
+        _pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(fragment) = descriptor.fragment.as_mut() {
+            fragment.shader_defs.push("RING1_CONTINUUM_PUDDLES".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) type ContinuumPatchyWetnessMaterial =
+    ExtendedMaterial<StandardMaterial, ContinuumPatchyWetnessExt>;
 
 /// `v34` World-Space Anti-Immaculate Facade Weathering & Patina Uniforms (`facade_weathering.wesl`).
 #[derive(ShaderType, Clone, Debug)]
@@ -345,6 +390,134 @@ impl Surface {
             Terrain::Bridge | Terrain::Floor => None,
         }
     }
+
+    /// Core outdoor terrain, road, urban paving, and architectural wall/roof surfaces eagerly
+    /// queued at startup (~21×3 = 63 KTX2s) so zero streets, plazas, or `v400` buildings render
+    /// as untextured flat plastic while async lazy loading catches up.
+    pub(super) const fn is_startup_core(self) -> bool {
+        matches!(
+            self,
+            Asphalt
+                | Concrete
+                | Grass
+                | CutTurf
+                | LeafLitter
+                | Soil
+                | FieldLoam
+                | GroundedLoam
+                | Gravel
+                | ShoulderGravel
+                | YardGradedStone
+                | FrontageBroomConcrete
+                | ParkSetts
+                | CornerClaySetts
+                | ResidentialLimestone
+                | TowerDressedStone
+                | StripBrick
+                | MillBrick
+                | Siding
+                | Slate
+                | RoofTile
+        )
+    }
+
+    /// Outdoor paved ground surfaces wrapped in live [`ContinuumPatchyWetnessMaterial`]
+    /// (`patchy_wetness.wesl` + `Ring1ContinuumState::cells_buffer`).
+    pub(super) const OUTDOOR_PAVED_WET: [Self; 6] = [
+        Asphalt,
+        Concrete,
+        FrontageBroomConcrete,
+        ParkSetts,
+        CornerClaySetts,
+        Terrazzo,
+    ];
+
+    /// Exterior architectural wall surfaces wrapped in [`FacadeWeatheringMaterial`]
+    /// (`facade_weathering.wesl`) for sidewalk splashback dirt skirts, rain streaks, and patina.
+    pub(super) const WEATHERED_EXTERIOR_WALLS: [Self; 9] = [
+        ResidentialLimestone,
+        TowerDressedStone,
+        StripBrick,
+        MillBrick,
+        Brick,
+        Siding,
+        PaintedClapboard,
+        UpperLimewash,
+        AuditoriumPlaster,
+    ];
+
+    /// Roof and snow-drift surfaces blanketed by crisp winter PBR snowpack during cold snaps.
+    pub(super) const WINTER_SNOW_ROOFS: [Self; 5] =
+        [RoofTile, Slate, CompositionShingles, Felt, Sheet];
+
+    /// Unpaved ground, turf, and soil surfaces blanketed by crisp winter PBR snowpack.
+    pub(super) const WINTER_SNOW_GROUND: [Self; 12] = [
+        Grass,
+        CutTurf,
+        LeafLitter,
+        Soil,
+        FieldLoam,
+        GroundedLoam,
+        GardenMulch,
+        GroundedBark,
+        Gravel,
+        ShoulderGravel,
+        YardGradedStone,
+        YardGravelShoulder,
+    ];
+
+    #[inline]
+    pub(super) fn uses_extended_material(self) -> bool {
+        Self::OUTDOOR_PAVED_WET.contains(&self) || Self::WEATHERED_EXTERIOR_WALLS.contains(&self)
+    }
+
+    #[inline]
+    pub(super) fn receives_winter_snow(self) -> bool {
+        Self::WINTER_SNOW_ROOFS.contains(&self) || Self::WINTER_SNOW_GROUND.contains(&self)
+    }
+}
+
+/// Marker attached only when a chunk surface mesh had to fall back to `StandardMaterial`
+/// before `live.surfaces.extended` was ready, allowing `continuum_field` to upgrade it
+/// in-place with zero chunk rebuilds or allocations.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingExtendedSurfaceUpgrade(pub(super) Surface);
+
+pub(super) struct ExtendedSurfaceMaterials {
+    pub(super) paved_wet: [(Surface, Handle<ContinuumPatchyWetnessMaterial>); 6],
+    pub(super) facade_weathered: [(Surface, Handle<FacadeWeatheringMaterial>); 9],
+    /// Dedicated 2K Parisian flagstone wet-puddle material for ArchViz Civic Plaza & Cafe patios.
+    pub(super) flagstone_2k_wet: Handle<ContinuumPatchyWetnessMaterial>,
+    /// Dedicated 2K Parisian cobblestone wet-puddle material for ArchViz Tavern terraces.
+    pub(super) cobble_2k_wet: Handle<ContinuumPatchyWetnessMaterial>,
+}
+
+impl ExtendedSurfaceMaterials {
+    #[inline]
+    pub(super) fn paved_wet_handle(
+        &self,
+        surface: Surface,
+    ) -> Option<&Handle<ContinuumPatchyWetnessMaterial>> {
+        self.paved_wet
+            .iter()
+            .find_map(|(s, h)| (*s == surface).then_some(h))
+    }
+
+    #[inline]
+    pub(super) fn weathered_wall_handle(
+        &self,
+        surface: Surface,
+    ) -> Option<&Handle<FacadeWeatheringMaterial>> {
+        self.facade_weathered
+            .iter()
+            .find_map(|(s, h)| (*s == surface).then_some(h))
+    }
+}
+
+struct SnowSurfaceTextures {
+    diffuse: Handle<Image>,
+    normal: Handle<Image>,
+    arm: Handle<Image>,
 }
 
 pub(super) struct Materials {
@@ -352,6 +525,14 @@ pub(super) struct Materials {
     pub(super) water: Handle<WaterMaterial>,
     pub(super) pool_water: Handle<WaterMaterial>,
     pub(super) facade_glass: Handle<FacadeGlassMaterial>,
+    pub(super) extended: Arc<std::sync::OnceLock<ExtendedSurfaceMaterials>>,
+    /// Bitmask tracking which `Surface` variants have had their KTX2 textures queued.
+    ktx2_loaded_mask: Arc<AtomicU64>,
+    snow_textures: Arc<std::sync::OnceLock<SnowSurfaceTextures>>,
+    snow_active_materials: Arc<AtomicBool>,
+    /// Active winter snowpack depth in millimetres (`0` when melted/non-winter).
+    winter_snow_depth_mm: Arc<AtomicU32>,
+    washable_ward_walls: bool,
 }
 
 impl Default for Materials {
@@ -361,11 +542,179 @@ impl Default for Materials {
             water: Handle::default(),
             pool_water: Handle::default(),
             facade_glass: Handle::default(),
+            extended: Arc::new(std::sync::OnceLock::new()),
+            ktx2_loaded_mask: Arc::new(AtomicU64::new(u64::MAX)),
+            snow_textures: Arc::new(std::sync::OnceLock::new()),
+            snow_active_materials: Arc::new(AtomicBool::new(false)),
+            winter_snow_depth_mm: Arc::new(AtomicU32::new(0)),
+            washable_ward_walls: false,
         }
     }
 }
 
+fn load_surface_channel(server: &AssetServer, surface: Surface, channel: &str) -> Handle<Image> {
+    let (name, _) = surface.scan();
+    let is_srgb = channel == "Diffuse";
+    let ktx2_path = format!("kits/surfaces/{name}-{channel}.ktx2");
+    let asset_path = if matches!(surface, LivingParquet | KitchenQuarry | FarmConcrete) {
+        weathering::prefer_ktx2(&ktx2_path, &format!("kits/surfaces/{name}-{channel}.png"))
+    } else if matches!(
+        surface,
+        ClinicalSheet
+            | ClinicalPlaster
+            | WashableWardPaint
+            | CinemaCloth
+            | AuditoriumPlaster
+            | MillBrick
+            | WorksBlock
+            | BankCarpet
+            | UpperLimewash
+            | UpperWallpaper
+            | UpperFlowerStripe
+            | UpperBoards
+            | ParkSetts
+    ) {
+        weathering::prefer_ktx2(&ktx2_path, &format!("kits/surfaces/{name}.png"))
+    } else {
+        ktx2_path
+    };
+    server
+        .load_builder()
+        .with_settings(move |s: &mut ImageLoaderSettings| {
+            s.is_srgb = is_srgb;
+            s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                anisotropy_clamp: 8,
+                ..ImageSamplerDescriptor::linear()
+            });
+        })
+        .load(asset_path)
+}
+
+fn apply_surface_textures(mat: &mut StandardMaterial, server: &AssetServer, surface: Surface) {
+    let (name, _) = surface.scan();
+    let single_png_fallback = matches!(
+        surface,
+        ClinicalSheet
+            | ClinicalPlaster
+            | WashableWardPaint
+            | CinemaCloth
+            | AuditoriumPlaster
+            | MillBrick
+            | WorksBlock
+            | BankCarpet
+            | UpperLimewash
+            | UpperWallpaper
+            | UpperFlowerStripe
+            | UpperBoards
+            | ParkSetts
+    ) && !weathering::asset_file_exists(
+        std::path::Path::new("assets"),
+        &format!("kits/surfaces/{name}-arm.ktx2"),
+    );
+    if single_png_fallback {
+        mat.base_color_texture = Some(load_surface_channel(server, surface, "Diffuse"));
+        mat.perceptual_roughness = if surface == WashableWardPaint {
+            0.69
+        } else {
+            0.79
+        };
+        mat.reflectance = 0.25;
+        return;
+    }
+    let arm = load_surface_channel(server, surface, "arm");
+    let matte_plaster = matches!(surface, ClinicalPlaster | WashableWardPaint);
+    mat.base_color_texture = Some(load_surface_channel(server, surface, "Diffuse"));
+    mat.normal_map_texture = Some(load_surface_channel(server, surface, "nor_gl"));
+    mat.metallic_roughness_texture = Some(arm.clone());
+    mat.occlusion_texture = Some(arm);
+    mat.metallic = if matte_plaster { 0.0 } else { 1.0 };
+    if mat.base_color == Color::WHITE && mat.perceptual_roughness >= 0.89 {
+        mat.perceptual_roughness = if matte_plaster { 0.90 } else { 1.0 };
+    }
+    mat.reflectance = if matte_plaster { 0.24 } else { 0.5 };
+    if matches!(surface, ShoulderGravel | YardGravelShoulder) {
+        mat.alpha_mode = AlphaMode::Mask(0.35);
+    }
+}
+
 impl Materials {
+    #[cfg(test)]
+    pub(super) fn is_surface_loaded(&self, surface: Surface) -> bool {
+        let bit = 1u64 << (surface as usize);
+        (self.ktx2_loaded_mask.load(Ordering::Acquire) & bit) != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded_ktx2_surface_count(&self) -> usize {
+        Surface::ALL
+            .iter()
+            .filter(|&&s| {
+                !matches!(s, Glass | DisplayGlass | Water | PoolWater | FacadeGlass)
+                    && (s != WashableWardPaint || self.washable_ward_walls)
+                    && self.is_surface_loaded(s)
+            })
+            .count()
+    }
+
+    /// Synchronously attach a lazy surface's KTX2 textures into its pre-allocated material slot.
+    #[cfg(test)]
+    pub(super) fn ensure_surface_loaded_now(
+        &self,
+        surface: Surface,
+        server: &AssetServer,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> bool {
+        let bit = 1u64 << (surface as usize);
+        if (self.ktx2_loaded_mask.fetch_or(bit, Ordering::AcqRel) & bit) != 0 {
+            return false;
+        }
+        if matches!(
+            surface,
+            Glass | DisplayGlass | Water | PoolWater | FacadeGlass
+        ) || (surface == WashableWardPaint && !self.washable_ward_walls)
+        {
+            return false;
+        }
+        if let Some(mut mat) = materials.get_mut(&self.standard[surface as usize]) {
+            apply_surface_textures(&mut mat, server, surface);
+            return true;
+        }
+        false
+    }
+
+    /// Lazy-load a surface's KTX2 textures on first encounter without adding new material assets
+    /// after startup (`0` steady-state `Assets<StandardMaterial>` growth).
+    pub(super) fn request_surface(&self, surface: Surface, commands: &mut Commands) {
+        let bit = 1u64 << (surface as usize);
+        if (self.ktx2_loaded_mask.load(Ordering::Acquire) & bit) != 0 {
+            return;
+        }
+        if (self.ktx2_loaded_mask.fetch_or(bit, Ordering::AcqRel) & bit) != 0 {
+            return;
+        }
+        if matches!(
+            surface,
+            Glass | DisplayGlass | Water | PoolWater | FacadeGlass
+        ) || (surface == WashableWardPaint && !self.washable_ward_walls)
+        {
+            return;
+        }
+        let handle = self.standard[surface as usize].clone();
+        commands.queue(move |world: &mut World| {
+            let Some(server) = world.get_resource::<AssetServer>().cloned() else {
+                return;
+            };
+            let Some(mut materials) = world.get_resource_mut::<Assets<StandardMaterial>>() else {
+                return;
+            };
+            if let Some(mut mat) = materials.get_mut(&handle) {
+                apply_surface_textures(&mut mat, &server, surface);
+            }
+        });
+    }
+
     pub(super) fn new(
         server: &AssetServer,
         materials: &mut Assets<StandardMaterial>,
@@ -405,16 +754,17 @@ impl Materials {
                 water_normal_map: water_normal.clone(),
             },
         });
-        // Dedicated sunlit coastal turquoise water preset for resort pools & civic fountains (`v10b`),
-        // keeping rivers and lakes on the natural kit-derived `water` material untouched.
+        // Dedicated architectural fountain & reflecting pool water (`water.wesl` Snell Beer-Lambert
+        // absorption, dual counter-scrolling capillary ripples, caustics, and mirror sky Fresnel
+        // reflection — strictly zero artificial neon emissive!).
         let pool_water = water_materials.add(ExtendedMaterial {
             base: StandardMaterial {
-                base_color: Color::srgba(0.08, 0.84, 0.92, 0.96),
-                emissive: LinearRgba::rgb(0.01, 0.16, 0.22),
+                base_color: Color::srgba(0.16, 0.38, 0.44, 0.88),
+                emissive: LinearRgba::BLACK,
                 alpha_mode: AlphaMode::Blend,
                 normal_map_texture: None,
-                perceptual_roughness: 0.07,
-                reflectance: 0.24,
+                perceptual_roughness: 0.04,
+                reflectance: 0.58,
                 ior: 1.333,
                 ..default()
             },
@@ -422,10 +772,10 @@ impl Materials {
                 water: WaterParams {
                     // `deep_color.a` = Beer-Lambert absorption scale; `shallow_color.a` in
                     // `(0.005, 0.05)` activates architectural pool caustics without river foam.
-                    deep_color: Vec4::new(0.012, 0.44, 0.66, 6.8),
-                    shallow_color: Vec4::new(0.045, 0.74, 0.84, 0.015),
-                    flow_params: Vec4::new(0.45, 0.28, 0.18, 0.55),
-                    wave_params: Vec4::new(0.32, 0.02, 0.02, 0.05),
+                    deep_color: Vec4::new(0.025, 0.13, 0.17, 3.4),
+                    shallow_color: Vec4::new(0.09, 0.30, 0.34, 0.018),
+                    flow_params: Vec4::new(0.55, 0.35, 0.26, 0.92),
+                    wave_params: Vec4::new(0.58, 0.042, 0.02, 0.05),
                 },
                 water_normal_map: water_normal,
             },
@@ -452,54 +802,16 @@ impl Materials {
             },
         });
 
+        let washable_ward_walls = kit.washable_ward_walls();
+        let mut loaded_mask = 0u64;
         let standard = Surface::ALL.map(|surface| {
-            if surface == WashableWardPaint && !kit.washable_ward_walls() {
+            let bit = 1u64 << (surface as usize);
+            if surface == WashableWardPaint && !washable_ward_walls {
+                loaded_mask |= bit;
                 return Handle::default();
             }
-            let (name, _) = surface.scan();
-            let load = |channel: &str| {
-                let is_srgb = channel == "Diffuse";
-                let ktx2_path = format!("kits/surfaces/{name}-{channel}.ktx2");
-                let asset_path = if matches!(surface, LivingParquet | KitchenQuarry | FarmConcrete)
-                {
-                    weathering::prefer_ktx2(
-                        &ktx2_path,
-                        &format!("kits/surfaces/{name}-{channel}.png"),
-                    )
-                } else if matches!(
-                    surface,
-                    ClinicalSheet
-                        | ClinicalPlaster
-                        | WashableWardPaint
-                        | CinemaCloth
-                        | AuditoriumPlaster
-                        | MillBrick
-                        | WorksBlock
-                        | BankCarpet
-                        | UpperLimewash
-                        | UpperWallpaper
-                        | UpperFlowerStripe
-                        | UpperBoards
-                        | ParkSetts
-                ) {
-                    weathering::prefer_ktx2(&ktx2_path, &format!("kits/surfaces/{name}.png"))
-                } else {
-                    ktx2_path
-                };
-                server
-                    .load_builder()
-                    .with_settings(move |s: &mut ImageLoaderSettings| {
-                        s.is_srgb = is_srgb;
-                        s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                            address_mode_u: ImageAddressMode::Repeat,
-                            address_mode_v: ImageAddressMode::Repeat,
-                            anisotropy_clamp: 8,
-                            ..ImageSamplerDescriptor::linear()
-                        });
-                    })
-                    .load(asset_path)
-            };
             if matches!(surface, Glass | DisplayGlass) {
+                loaded_mask |= bit;
                 return materials.add(StandardMaterial {
                     base_color: if surface == DisplayGlass {
                         Color::srgba(0.72, 0.82, 0.85, 0.12)
@@ -515,64 +827,445 @@ impl Materials {
                 });
             }
             if matches!(surface, Water | PoolWater | FacadeGlass) {
+                loaded_mask |= bit;
                 return Handle::default();
             }
-            let single_png_fallback = matches!(
-                surface,
-                ClinicalSheet
-                    | ClinicalPlaster
-                    | WashableWardPaint
-                    | CinemaCloth
-                    | AuditoriumPlaster
-                    | MillBrick
-                    | WorksBlock
-                    | BankCarpet
-                    | UpperLimewash
-                    | UpperWallpaper
-                    | UpperFlowerStripe
-                    | UpperBoards
-                    | ParkSetts
-            ) && !weathering::asset_file_exists(
-                std::path::Path::new("assets"),
-                &format!("kits/surfaces/{name}-arm.ktx2"),
-            );
-            if single_png_fallback {
-                return materials.add(StandardMaterial {
-                    base_color_texture: Some(load("Diffuse")),
-                    perceptual_roughness: if surface == WashableWardPaint {
-                        0.69
-                    } else {
-                        0.79
-                    },
-                    reflectance: 0.25,
-                    ..default()
-                });
-            }
-            let arm = load("arm");
-            // v17: Preserve normal and ARM maps across all surfaces (including plaster & ward paint)
-            // so eye-level ArchViz ceilings & walls carry genuine micro-grain instead of flat plastic.
-            let matte_plaster = matches!(surface, ClinicalPlaster | WashableWardPaint);
-            materials.add(StandardMaterial {
-                base_color_texture: Some(load("Diffuse")),
-                normal_map_texture: Some(load("nor_gl")),
-                metallic_roughness_texture: Some(arm.clone()),
-                occlusion_texture: Some(arm),
-                metallic: if matte_plaster { 0.0 } else { 1.0 },
-                perceptual_roughness: if matte_plaster { 0.90 } else { 1.0 },
-                reflectance: if matte_plaster { 0.24 } else { 0.5 },
+            let mut mat = StandardMaterial {
+                base_color_texture: None,
+                metallic: 0.0,
+                perceptual_roughness: 0.90,
+                reflectance: 0.32,
                 alpha_mode: if matches!(surface, ShoulderGravel | YardGravelShoulder) {
                     AlphaMode::Mask(0.35)
                 } else {
                     AlphaMode::Opaque
                 },
                 ..default()
-            })
+            };
+            if surface.is_startup_core() {
+                apply_surface_textures(&mut mat, server, surface);
+                loaded_mask |= bit;
+            }
+            materials.add(mat)
         });
         Self {
             standard,
             water,
             pool_water,
             facade_glass,
+            extended: Arc::new(std::sync::OnceLock::new()),
+            ktx2_loaded_mask: Arc::new(AtomicU64::new(loaded_mask)),
+            snow_textures: Arc::new(std::sync::OnceLock::new()),
+            snow_active_materials: Arc::new(AtomicBool::new(false)),
+            winter_snow_depth_mm: Arc::new(AtomicU32::new(0)),
+            washable_ward_walls,
+        }
+    }
+}
+
+fn load_named_surface_channel(server: &AssetServer, prefix: &str, channel: &str) -> Handle<Image> {
+    let is_srgb = channel == "Diffuse";
+    let asset_path = format!("kits/surfaces/{prefix}-{channel}.ktx2");
+    server
+        .load_builder()
+        .with_settings(move |s: &mut ImageLoaderSettings| {
+            s.is_srgb = is_srgb;
+            s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                anisotropy_clamp: 8,
+                ..ImageSamplerDescriptor::linear()
+            });
+        })
+        .load(asset_path)
+}
+
+fn load_depth_map_path(server: &AssetServer, path: &'static str) -> Handle<Image> {
+    server
+        .load_builder()
+        .with_settings(|s: &mut ImageLoaderSettings| {
+            s.is_srgb = false;
+            s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                anisotropy_clamp: 8,
+                ..ImageSamplerDescriptor::linear()
+            });
+        })
+        .load(path)
+}
+
+fn load_puddle_depth_map(server: &AssetServer, surface: Surface) -> Handle<Image> {
+    let path = match surface {
+        ParkSetts | CornerClaySetts => "kits/surfaces/cinema-parisian-cobblestone-depth.ktx2",
+        FrontageBroomConcrete | Terrazzo => "kits/surfaces/cinema-parisian-flagstone-depth.ktx2",
+        _ => "kits/surfaces/cinema-nuclear-concrete-depth.ktx2",
+    };
+    load_depth_map_path(server, path)
+}
+
+fn default_facade_weathering_params(surface: Surface) -> FacadeWeatheringParams {
+    match surface {
+        ResidentialLimestone | TowerDressedStone => FacadeWeatheringParams {
+            skirt_and_streaks: Vec4::new(0.0, 1.30, 0.56, 0.52),
+            patina_params: Vec4::new(0.46, 0.16, 1.85, 0.14),
+            grime_tint: Vec4::new(0.44, 0.43, 0.41, 0.0),
+            mineral_tint: Vec4::new(0.92, 0.87, 0.78, 0.28),
+        },
+        StripBrick | MillBrick | Brick => FacadeWeatheringParams {
+            skirt_and_streaks: Vec4::new(0.0, 1.38, 0.62, 0.56),
+            patina_params: Vec4::new(0.44, 0.17, 1.95, 0.15),
+            grime_tint: Vec4::new(0.38, 0.36, 0.34, 0.0),
+            mineral_tint: Vec4::new(0.94, 0.86, 0.76, 0.24),
+        },
+        Siding | PaintedClapboard => FacadeWeatheringParams {
+            skirt_and_streaks: Vec4::new(0.0, 0.96, 0.44, 0.38),
+            patina_params: Vec4::new(0.36, 0.19, 1.65, 0.11),
+            grime_tint: Vec4::new(0.46, 0.44, 0.40, 0.0),
+            mineral_tint: Vec4::new(0.94, 0.90, 0.82, 0.20),
+        },
+        _ => FacadeWeatheringParams {
+            skirt_and_streaks: Vec4::new(0.0, 1.18, 0.50, 0.46),
+            patina_params: Vec4::new(0.42, 0.16, 1.80, 0.13),
+            grime_tint: Vec4::new(0.45, 0.44, 0.42, 0.0),
+            mineral_tint: Vec4::new(0.94, 0.91, 0.84, 0.24),
+        },
+    }
+}
+
+fn build_extended_surface_base(
+    server: &AssetServer,
+    surface: Surface,
+    reflectance: f32,
+) -> StandardMaterial {
+    let arm = load_surface_channel(server, surface, "arm");
+    StandardMaterial {
+        base_color: Color::WHITE,
+        base_color_texture: Some(load_surface_channel(server, surface, "Diffuse")),
+        normal_map_texture: Some(load_surface_channel(server, surface, "nor_gl")),
+        metallic_roughness_texture: Some(arm.clone()),
+        occlusion_texture: Some(arm),
+        metallic: 1.0,
+        perceptual_roughness: 1.0,
+        reflectance,
+        opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
+        ..default()
+    }
+}
+
+/// Lazily allocate the persistent world-surface [`ContinuumPatchyWetnessMaterial`] (6 outdoor paved
+/// surfaces) and [`FacadeWeatheringMaterial`] (9 exterior architectural wall surfaces) once before
+/// the first chunk commits (`0` steady-state material allocations).
+pub(crate) fn ensure_extended_materials(
+    assets: &ViewAssets,
+    server: &AssetServer,
+    continuum: Option<&super::continuum_field::Ring1ContinuumState>,
+    wet_mats: Option<&mut Assets<ContinuumPatchyWetnessMaterial>>,
+    weath_mats: Option<&mut Assets<FacadeWeatheringMaterial>>,
+) {
+    let Some(live) = &assets.live else {
+        return;
+    };
+    if live.surfaces.extended.get().is_some() {
+        return;
+    }
+    let (Some(continuum), Some(wet_mats), Some(weath_mats)) = (continuum, wet_mats, weath_mats)
+    else {
+        return;
+    };
+    let origin = continuum.field.origin_cell_xz();
+    let grid_n = continuum.field.grid_n() as i32;
+    let pitch = continuum.field.cell_pitch_m();
+    let cells_buf = continuum.cells_buffer.clone();
+    let paved_wet = Surface::OUTDOOR_PAVED_WET.map(|surface| {
+        let base = build_extended_surface_base(server, surface, 0.5);
+        let thresh = match surface {
+            Asphalt => 0.50,
+            ParkSetts | CornerClaySetts => 0.52,
+            _ => 0.55,
+        };
+        let noise_freq = match surface {
+            Asphalt => 0.28,
+            ParkSetts | CornerClaySetts => 0.36,
+            _ => 0.32,
+        };
+        let handle = wet_mats.add(ExtendedMaterial {
+            base,
+            extension: ContinuumPatchyWetnessExt {
+                wet: PatchyWetnessParams {
+                    wet_params: Vec4::new(0.0, thresh, noise_freq, 0.38),
+                    specular_params: Vec4::new(0.022, 0.28, 0.42, 0.018),
+                    reflect_tint: Vec4::new(0.48, 0.56, 0.68, 0.44),
+                },
+                depth_tex: load_puddle_depth_map(server, surface),
+                continuum_cells: cells_buf.clone(),
+                continuum_meta: super::continuum_field::ContinuumWaterMeta {
+                    origin_and_grid: IVec4::new(origin[0], origin[1], grid_n, 1),
+                    scale_params: Vec4::new(pitch, 2.4, 0.85, 1.0),
+                },
+            },
+        });
+        (surface, handle)
+    });
+    let facade_weathered = Surface::WEATHERED_EXTERIOR_WALLS.map(|surface| {
+        let base = build_extended_surface_base(server, surface, 0.5);
+        let handle = weath_mats.add(ExtendedMaterial {
+            base,
+            extension: FacadeWeatheringExt {
+                weath: default_facade_weathering_params(surface),
+            },
+        });
+        (surface, handle)
+    });
+    let mut build_named_wet = |prefix: &str, depth_path: &'static str, tint: Color, freq: f32| {
+        let arm = load_named_surface_channel(server, prefix, "arm");
+        let base = StandardMaterial {
+            base_color: tint,
+            base_color_texture: Some(load_named_surface_channel(server, prefix, "Diffuse")),
+            normal_map_texture: Some(load_named_surface_channel(server, prefix, "nor_gl")),
+            metallic_roughness_texture: Some(arm.clone()),
+            occlusion_texture: Some(arm),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
+            reflectance: 0.5,
+            opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
+            ..default()
+        };
+        wet_mats.add(ExtendedMaterial {
+            base,
+            extension: ContinuumPatchyWetnessExt {
+                wet: PatchyWetnessParams {
+                    wet_params: Vec4::new(0.0, 0.50, freq, 0.36),
+                    specular_params: Vec4::new(0.020, 0.26, 0.44, 0.018),
+                    reflect_tint: Vec4::new(0.48, 0.56, 0.68, 0.46),
+                },
+                depth_tex: load_depth_map_path(server, depth_path),
+                continuum_cells: cells_buf.clone(),
+                continuum_meta: super::continuum_field::ContinuumWaterMeta {
+                    origin_and_grid: IVec4::new(origin[0], origin[1], grid_n, 1),
+                    scale_params: Vec4::new(pitch, 2.4, 0.85, 1.0),
+                },
+            },
+        })
+    };
+    let flagstone_2k_wet = build_named_wet(
+        "cinema-parisian-flagstone",
+        "kits/surfaces/cinema-parisian-flagstone-depth.ktx2",
+        Color::srgb(0.86, 0.82, 0.76),
+        0.34,
+    );
+    let cobble_2k_wet = build_named_wet(
+        "cinema-parisian-cobblestone",
+        "kits/surfaces/cinema-parisian-cobblestone-depth.ktx2",
+        Color::srgb(0.84, 0.80, 0.74),
+        0.38,
+    );
+    let _ = live.surfaces.extended.set(ExtendedSurfaceMaterials {
+        paved_wet,
+        facade_weathered,
+        flagstone_2k_wet,
+        cobble_2k_wet,
+    });
+}
+
+/// Update live rain puddles, sky Fresnel reflection tints, Ring-1 continuum cell metadata, and
+/// rain-driven facade runoff streaks in-place (`0` material allocations, `0` chunk rebuilds).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_extended_weather_materials(
+    assets: &ViewAssets,
+    wet_mats: Option<&mut Assets<ContinuumPatchyWetnessMaterial>>,
+    weath_mats: Option<&mut Assets<FacadeWeatheringMaterial>>,
+    wetness_01: f32,
+    precip_01: f32,
+    puddle_coverage_01: f32,
+    daylight_01: f32,
+    local_ground_y: f32,
+    curr_origin: [i32; 2],
+    grid_n: i32,
+    pitch_m: f32,
+) {
+    let Some(live) = &assets.live else {
+        return;
+    };
+    let Some(ext) = live.surfaces.extended.get() else {
+        return;
+    };
+    let wet = wetness_01.clamp(0.0, 1.0);
+    let cov = puddle_coverage_01.clamp(0.0, 1.0);
+    let precip = precip_01.clamp(0.0, 1.0);
+    let day = daylight_01.clamp(0.0, 1.0);
+    // Overcast steel-blue sky reflection by day blending smoothly to warm streetlamp amber at night.
+    let reflect_rgb = Vec3::new(0.76, 0.58, 0.36).lerp(Vec3::new(0.46, 0.55, 0.68), day);
+    let fresnel_boost = 0.34 + 0.32 * wet + 0.10 * cov;
+    let ripple_amp = if precip > 0.05 {
+        0.012 + 0.020 * precip
+    } else {
+        0.0
+    };
+    let next_meta = super::continuum_field::ContinuumWaterMeta {
+        origin_and_grid: IVec4::new(curr_origin[0], curr_origin[1], grid_n, 1),
+        scale_params: Vec4::new(pitch_m, 2.4, 0.85, 1.0),
+    };
+
+    if let Some(wet_mats) = wet_mats {
+        for (surface, handle) in &ext.paved_wet {
+            if let Some(mut mat) = wet_mats.get_mut(handle) {
+                let base_thresh = match *surface {
+                    Asphalt => 0.48,
+                    ParkSetts | CornerClaySetts => 0.49,
+                    _ => 0.50,
+                };
+                // Heavy rain/puddle coverage lowers threshold so organic puddles pool across ~28-46%.
+                let thresh = (base_thresh - 0.10 * cov).clamp(0.38, 0.56);
+                let freq = mat.extension.wet.wet_params.z;
+                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.36);
+                mat.extension.wet.specular_params =
+                    Vec4::new(0.020, 0.26, fresnel_boost, ripple_amp);
+                mat.extension.wet.reflect_tint =
+                    Vec4::new(reflect_rgb.x, reflect_rgb.y, reflect_rgb.z, 0.46);
+                mat.extension.continuum_meta = next_meta;
+            }
+        }
+        for (handle, base_thresh) in [
+            (&ext.flagstone_2k_wet, 0.49_f32),
+            (&ext.cobble_2k_wet, 0.48_f32),
+        ] {
+            if let Some(mut mat) = wet_mats.get_mut(handle) {
+                let thresh = (base_thresh - 0.10 * cov).clamp(0.38, 0.56);
+                let freq = mat.extension.wet.wet_params.z;
+                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.36);
+                mat.extension.wet.specular_params =
+                    Vec4::new(0.020, 0.26, fresnel_boost, ripple_amp);
+                mat.extension.wet.reflect_tint =
+                    Vec4::new(reflect_rgb.x, reflect_rgb.y, reflect_rgb.z, 0.46);
+                mat.extension.continuum_meta = next_meta;
+            }
+        }
+    }
+
+    if let Some(weath_mats) = weath_mats {
+        for (surface, handle) in &ext.facade_weathered {
+            if let Some(mut mat) = weath_mats.get_mut(handle) {
+                let base_p = default_facade_weathering_params(*surface);
+                mat.extension.weath.skirt_and_streaks.x = local_ground_y;
+                mat.extension.weath.skirt_and_streaks.w =
+                    (base_p.skirt_and_streaks.w + 0.24 * wet).min(0.92);
+                mat.extension.weath.patina_params.w =
+                    (base_p.patina_params.w + 0.14 * wet).min(0.36);
+            }
+        }
+    }
+}
+
+/// Bind or restore crisp PBR winter snowpack (`alpine-neve-snow`) in-place across roof,
+/// windward snow-drift (`Felt`), and unpaved ground/turf materials (`0` material allocations).
+pub(crate) fn sync_winter_snow_materials(
+    assets: &ViewAssets,
+    server: &AssetServer,
+    materials: &mut Assets<StandardMaterial>,
+    snow: worldgen::WinterSnowDriftProfile,
+) {
+    let Some(live) = &assets.live else {
+        return;
+    };
+    let depth_mm = if snow.active {
+        (snow.ground_snow_depth_m.clamp(0.05, 0.50) * 1000.0).round() as u32
+    } else {
+        0
+    };
+    live.surfaces
+        .winter_snow_depth_mm
+        .store(depth_mm, Ordering::Release);
+
+    let was_active = live
+        .surfaces
+        .snow_active_materials
+        .swap(snow.active, Ordering::AcqRel);
+    if snow.active == was_active {
+        return;
+    }
+
+    if snow.active {
+        let snow_tex = live
+            .surfaces
+            .snow_textures
+            .get_or_init(|| SnowSurfaceTextures {
+                diffuse: load_named_surface_channel(server, "alpine-neve-snow", "Diffuse"),
+                normal: load_named_surface_channel(server, "alpine-neve-snow", "nor_gl"),
+                arm: load_named_surface_channel(server, "alpine-neve-snow", "arm"),
+            });
+        for surface in Surface::WINTER_SNOW_ROOFS
+            .into_iter()
+            .chain(Surface::WINTER_SNOW_GROUND)
+        {
+            let bit = 1u64 << (surface as usize);
+            live.surfaces
+                .ktx2_loaded_mask
+                .fetch_or(bit, Ordering::AcqRel);
+            if let Some(mut mat) = materials.get_mut(&live.surfaces.standard[surface as usize]) {
+                mat.base_color_texture = Some(snow_tex.diffuse.clone());
+                mat.normal_map_texture = Some(snow_tex.normal.clone());
+                mat.metallic_roughness_texture = Some(snow_tex.arm.clone());
+                mat.occlusion_texture = Some(snow_tex.arm.clone());
+                mat.metallic = 0.0;
+                mat.perceptual_roughness = 0.58;
+                mat.reflectance = 0.44;
+                mat.base_color = Color::srgb(0.95, 0.97, 0.99);
+            }
+        }
+    } else {
+        for surface in Surface::WINTER_SNOW_ROOFS
+            .into_iter()
+            .chain(Surface::WINTER_SNOW_GROUND)
+        {
+            if let Some(mut mat) = materials.get_mut(&live.surfaces.standard[surface as usize]) {
+                mat.base_color = Color::WHITE;
+                mat.perceptual_roughness = 1.0;
+                apply_surface_textures(&mut mat, server, surface);
+            }
+        }
+    }
+}
+
+/// Apply neutral crisp winter snowpack vertex shading (`<= 0.82` linear PBR albedo, neutral
+/// CIE Lab `b*`) strictly onto upward-facing roof slopes, snow-drift prisms, and unpaved
+/// ground/turf meshes when winter snowpack is active (`0` effect in non-winter seasons).
+pub(super) fn apply_winter_snow_vertex_shading(
+    mesh: &mut Mesh,
+    surface: Surface,
+    snow_depth_mm: u32,
+) {
+    if snow_depth_mm == 0 || !surface.receives_winter_snow() {
+        return;
+    }
+    let snow_strength = (snow_depth_mm as f32 / 180.0).clamp(0.75, 1.0);
+    let normals: Vec<[f32; 3]> = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+        Some(bevy::mesh::VertexAttributeValues::Float32x3(n)) => n.clone(),
+        _ => return,
+    };
+    let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+    else {
+        return;
+    };
+    // Crisp neutral-cool snowpack target in linear RGB (sRGB ~[0.885, 0.896, 0.911], CIE Lab b* ~ -1.4).
+    const SNOW_LIN: [f32; 3] = [0.76, 0.78, 0.81];
+    for (n, c) in normals.iter().zip(colors.iter_mut()) {
+        // Explicit snow-drift / snow-cap prisms emitted on `Surface::Felt` carry bright vertex tint
+        // on all faces (including vertical drift sides); regular roofs/turf catch snow only on
+        // upward-facing surfaces (`n.y >= 0.42`).
+        let is_drift_prism = surface == Felt && c[0] >= 0.65 && c[2] >= 0.65;
+        let mix_w = if is_drift_prism {
+            1.0
+        } else if n[1] >= 0.42 {
+            ((n[1] - 0.42) / 0.32).clamp(0.0, 1.0) * snow_strength
+        } else {
+            0.0
+        };
+        if mix_w > 0.0 {
+            for ch in 0..3 {
+                c[ch] = c[ch] * (1.0 - mix_w) + SNOW_LIN[ch] * mix_w;
+            }
         }
     }
 }
@@ -616,6 +1309,16 @@ pub(crate) fn apply_weather_wetness(
             0.86,
             Color::srgb(0.96, 0.96, 0.97),
         ),
+        sandbox_world::WeatherKind::ColdSnap => (
+            0.78,
+            Color::srgb(0.92, 0.94, 0.97),
+            0.76,
+            Color::srgb(0.94, 0.96, 0.99),
+            0.58,
+            Color::srgb(0.95, 0.97, 0.99),
+            0.88,
+            Color::srgb(0.94, 0.95, 0.97),
+        ),
         _ => (
             1.0,
             Color::WHITE,
@@ -627,6 +1330,7 @@ pub(crate) fn apply_weather_wetness(
             Color::WHITE,
         ),
     };
+    let snow_active = live.surfaces.snow_active_materials.load(Ordering::Acquire);
     for (surface, rough, tint) in [
         (Surface::Asphalt, asphalt_r, asphalt_c),
         (Surface::Concrete, walk_r, walk_c),
@@ -639,6 +1343,9 @@ pub(crate) fn apply_weather_wetness(
         (Surface::CompositionShingles, roof_r, roof_c),
         (Surface::Brick, brick_r, brick_c),
     ] {
+        if snow_active && surface.receives_winter_snow() {
+            continue;
+        }
         if let Some(mut mat) = materials.get_mut(&live.surfaces.standard[surface as usize]) {
             mat.perceptual_roughness = rough;
             mat.base_color = tint;
@@ -843,12 +1550,15 @@ impl SurfaceBatches {
             );
         }
         let Some(live) = &assets.live else { return };
+        let snow_depth_mm = live.surfaces.winter_snow_depth_mm.load(Ordering::Acquire);
         for (surface, batch) in self.0 {
             if batch.indices.is_empty() {
                 continue;
             }
             let bounds = Aabb::enclosing(batch.positions.iter().copied().map(Vec3::from_array));
-            let mesh = meshes.add(material_mesh(batch, surface, origin));
+            let mut built_mesh = material_mesh(batch, surface, origin);
+            apply_winter_snow_vertex_shading(&mut built_mesh, surface, snow_depth_mm);
+            let mesh = meshes.add(built_mesh);
             let entity = if matches!(surface, Water | PoolWater) {
                 let mat = if surface == PoolWater {
                     live.surfaces.pool_water.clone()
@@ -866,14 +1576,43 @@ impl SurfaceBatches {
                         ChildOf(parent),
                     ))
                     .id()
-            } else {
+            } else if let Some(wet_mat) = live
+                .surfaces
+                .extended
+                .get()
+                .and_then(|ext| ext.paved_wet_handle(surface))
+            {
                 commands
                     .spawn((
                         Mesh3d(mesh),
-                        MeshMaterial3d(live.surfaces.standard[surface as usize].clone()),
+                        MeshMaterial3d(wet_mat.clone()),
                         ChildOf(parent),
                     ))
                     .id()
+            } else if let Some(weath_mat) = live
+                .surfaces
+                .extended
+                .get()
+                .and_then(|ext| ext.weathered_wall_handle(surface))
+            {
+                commands
+                    .spawn((
+                        Mesh3d(mesh),
+                        MeshMaterial3d(weath_mat.clone()),
+                        ChildOf(parent),
+                    ))
+                    .id()
+            } else {
+                live.surfaces.request_surface(surface, commands);
+                let mut ec = commands.spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(live.surfaces.standard[surface as usize].clone()),
+                    ChildOf(parent),
+                ));
+                if surface.uses_extended_material() {
+                    ec.insert(PendingExtendedSurfaceUpgrade(surface));
+                }
+                ec.id()
             };
             attach(commands, entity, bounds);
         }
@@ -888,7 +1627,13 @@ pub(super) fn spawn_prebuilt_meshes(
     parent: Entity,
     mut attach: impl FnMut(&mut Commands, Entity, Option<Aabb>),
 ) {
-    for (surface, mesh, bounds) in prebuilt {
+    let snow_depth_mm = assets.live.as_ref().map_or(0, |live| {
+        live.surfaces.winter_snow_depth_mm.load(Ordering::Acquire)
+    });
+    for (surface, mut mesh, bounds) in prebuilt {
+        if let Some(surface) = surface {
+            apply_winter_snow_vertex_shading(&mut mesh, surface, snow_depth_mm);
+        }
         let mesh = meshes.add(mesh);
         let entity = match (surface, &assets.live) {
             (Some(Water), Some(live)) => commands
@@ -912,13 +1657,46 @@ pub(super) fn spawn_prebuilt_meshes(
                     ChildOf(parent),
                 ))
                 .id(),
-            (Some(surface), Some(live)) => commands
-                .spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(live.surfaces.standard[surface as usize].clone()),
-                    ChildOf(parent),
-                ))
-                .id(),
+            (Some(surface), Some(live)) => {
+                if let Some(wet_mat) = live
+                    .surfaces
+                    .extended
+                    .get()
+                    .and_then(|ext| ext.paved_wet_handle(surface))
+                {
+                    commands
+                        .spawn((
+                            Mesh3d(mesh),
+                            MeshMaterial3d(wet_mat.clone()),
+                            ChildOf(parent),
+                        ))
+                        .id()
+                } else if let Some(weath_mat) = live
+                    .surfaces
+                    .extended
+                    .get()
+                    .and_then(|ext| ext.weathered_wall_handle(surface))
+                {
+                    commands
+                        .spawn((
+                            Mesh3d(mesh),
+                            MeshMaterial3d(weath_mat.clone()),
+                            ChildOf(parent),
+                        ))
+                        .id()
+                } else {
+                    live.surfaces.request_surface(surface, commands);
+                    let mut ec = commands.spawn((
+                        Mesh3d(mesh),
+                        MeshMaterial3d(live.surfaces.standard[surface as usize].clone()),
+                        ChildOf(parent),
+                    ));
+                    if surface.uses_extended_material() {
+                        ec.insert(PendingExtendedSurfaceUpgrade(surface));
+                    }
+                    ec.id()
+                }
+            }
             _ => commands
                 .spawn((
                     Mesh3d(mesh),
@@ -1352,5 +2130,185 @@ mod tests {
             assert_eq!(colors[2][3], 0.0);
             assert!(colors.iter().all(|c| c[0] <= 0.82 && c[3].is_finite()));
         }
+    }
+
+    #[test]
+    fn lazy_surface_ktx2_loading_queues_only_core_terrain_defaults_at_startup() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Image>();
+        app.init_asset::<StandardMaterial>();
+        app.init_asset::<WaterMaterial>();
+        app.init_asset::<FacadeGlassMaterial>();
+
+        let server = app.world().resource::<AssetServer>().clone();
+        let kit = Kit::default();
+        let mats = {
+            let world = app.world_mut();
+            let mut std_mats = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
+            let mut water_mats = world.remove_resource::<Assets<WaterMaterial>>().unwrap();
+            let mut glass_mats = world
+                .remove_resource::<Assets<FacadeGlassMaterial>>()
+                .unwrap();
+            let built = Materials::new(
+                &server,
+                &mut std_mats,
+                &mut water_mats,
+                &mut glass_mats,
+                &kit,
+            );
+            world.insert_resource(std_mats);
+            world.insert_resource(water_mats);
+            world.insert_resource(glass_mats);
+            built
+        };
+
+        // The 21 core terrain, road, urban paving, and architectural wall/roof surfaces are loaded
+        // eagerly at startup so streets & `v400` buildings never flash untextured flat plastic;
+        // specialty and interior KTX2s remain lazy-loaded.
+        assert_eq!(mats.loaded_ktx2_surface_count(), 21);
+        for core in [
+            Asphalt,
+            Concrete,
+            Grass,
+            FrontageBroomConcrete,
+            ParkSetts,
+            CornerClaySetts,
+            ResidentialLimestone,
+            TowerDressedStone,
+            StripBrick,
+            MillBrick,
+            Siding,
+            Slate,
+            RoofTile,
+        ] {
+            assert!(
+                mats.is_surface_loaded(core),
+                "{core:?} must be loaded in startup core"
+            );
+        }
+        assert!(!mats.is_surface_loaded(Brick));
+        assert!(!mats.is_surface_loaded(LivingParquet));
+        assert!(!mats.is_surface_loaded(CinemaCloth));
+
+        let mat_count_before = app.world().resource::<Assets<StandardMaterial>>().len();
+        {
+            let mut std_mats = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+            assert!(
+                std_mats
+                    .get(&mats.standard[Brick as usize])
+                    .unwrap()
+                    .base_color_texture
+                    .is_none()
+            );
+            assert!(mats.ensure_surface_loaded_now(Brick, &server, &mut std_mats));
+            assert!(!mats.ensure_surface_loaded_now(Brick, &server, &mut std_mats));
+            let brick = std_mats.get(&mats.standard[Brick as usize]).unwrap();
+            assert!(brick.base_color_texture.is_some());
+            assert!(brick.normal_map_texture.is_some());
+            assert!(brick.metallic_roughness_texture.is_some());
+        }
+        assert!(mats.is_surface_loaded(Brick));
+        assert_eq!(mats.loaded_ktx2_surface_count(), 22);
+        // Lazy KTX2 population updates pre-allocated handles in-place (0 steady-state material allocs).
+        assert_eq!(
+            app.world().resource::<Assets<StandardMaterial>>().len(),
+            mat_count_before
+        );
+    }
+
+    #[test]
+    fn winter_snow_vertex_shading_and_pool_water_are_physically_calibrated() {
+        // 1. Upward roof/turf faces brighten cleanly to neutral snowpack while vertical soffits stay dark.
+        let mut batch = Batch::default();
+        // Upward pitched roof slope
+        batch.face(
+            [
+                Vec3::new(0., 1., 0.),
+                Vec3::new(0., 0., 1.),
+                Vec3::new(1., 0., 1.),
+                Vec3::new(1., 1., 0.),
+            ],
+            color([0.33, 0.27, 0.24], 1.0),
+        );
+        // Vertical wall/fascia face (+Z normal, n.y == 0)
+        batch.face(
+            [
+                Vec3::new(0., 0., 1.),
+                Vec3::new(1., 0., 1.),
+                Vec3::new(1., 1., 1.),
+                Vec3::new(0., 1., 1.),
+            ],
+            color([0.33, 0.27, 0.24], 1.0),
+        );
+        let mut mesh = material_mesh(batch, RoofTile, Point::new(0, 0));
+        let before = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(bevy::mesh::VertexAttributeValues::Float32x4(c)) => c.clone(),
+            _ => panic!("missing vertex colors"),
+        };
+
+        // Zero snow depth (non-winter) must leave vertex colors byte-identical.
+        apply_winter_snow_vertex_shading(&mut mesh, RoofTile, 0);
+        let non_winter = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(bevy::mesh::VertexAttributeValues::Float32x4(c)) => c.clone(),
+            _ => panic!("missing vertex colors"),
+        };
+        assert_eq!(before, non_winter);
+
+        // Active winter snowpack (220 mm) lifts upward roof slope to neutral snow <= 0.82 while
+        // leaving vertical fascia vertices untouched.
+        apply_winter_snow_vertex_shading(&mut mesh, RoofTile, 220);
+        let winter = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(bevy::mesh::VertexAttributeValues::Float32x4(c)) => c.clone(),
+            _ => panic!("missing vertex colors"),
+        };
+        for c in &winter[0..4] {
+            assert!(
+                c[0] > 0.60 && c[1] > 0.62 && c[2] > 0.65 && c[2] <= 0.82,
+                "upward winter roof slope must be neutral bright snow <= 0.82, got {c:?}"
+            );
+        }
+        assert_eq!(
+            winter[4..8],
+            before[4..8],
+            "vertical fascia faces must not turn white under winter snow"
+        );
+
+        // 2. Architectural PoolWater preset has zero artificial neon emissive and crisp mirror specular.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Image>();
+        app.init_asset::<StandardMaterial>();
+        app.init_asset::<WaterMaterial>();
+        app.init_asset::<FacadeGlassMaterial>();
+        let server = app.world().resource::<AssetServer>().clone();
+        let kit = Kit::default();
+        let mats = {
+            let world = app.world_mut();
+            let mut std_mats = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
+            let mut water_mats = world.remove_resource::<Assets<WaterMaterial>>().unwrap();
+            let mut glass_mats = world
+                .remove_resource::<Assets<FacadeGlassMaterial>>()
+                .unwrap();
+            let built = Materials::new(
+                &server,
+                &mut std_mats,
+                &mut water_mats,
+                &mut glass_mats,
+                &kit,
+            );
+            world.insert_resource(std_mats);
+            world.insert_resource(water_mats);
+            world.insert_resource(glass_mats);
+            built
+        };
+        let pool = app
+            .world()
+            .resource::<Assets<WaterMaterial>>()
+            .get(&mats.pool_water)
+            .expect("pool_water material");
+        assert_eq!(pool.base.emissive, LinearRgba::BLACK);
+        assert!(pool.base.perceptual_roughness <= 0.05);
+        assert!(pool.extension.water.wave_params.x >= 0.50);
     }
 }

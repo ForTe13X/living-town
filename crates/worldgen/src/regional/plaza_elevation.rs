@@ -145,11 +145,24 @@ pub fn sample_civic_plaza_local_surface(
     let cx = w * 0.5;
     let cz = d * 0.5;
 
-    // 1. Central tiered octagonal fountain basin (`r <= 2.86 m` around plaza center): non-walkable obstacle.
+    // 1. Central tiered octagonal fountain basin: exact 8-sided outer bounds (`r_vertex = 3.19 m`,
+    //    `r_apothem = 3.19 * cos(pi/8) = 2.9472 m`) plus a `3.09 m` circular coping-lip buffer
+    //    (`+0.22 m` beyond the `2.87 m` flat stone coping faces in `third_places::build_civic_plaza`)
+    //    so neither players nor NPCs step onto the outer stone fountain rim while preserving the
+    //    walkable pale-limestone octagonal apron ring outside `r >= 3.20 m`.
     let dx_c = lx - cx;
     let dz_c = lz - cz;
-    let r_sq = dx_c * dx_c + dz_c * dz_c;
-    if r_sq <= 2.86 * 2.86 {
+    let adx_c = dx_c.abs();
+    let adz_c = dz_c.abs();
+    const OCT_COS_22_5: f32 = 0.923_879_5;
+    const OCT_SIN_22_5: f32 = 0.382_683_4;
+    const FOUNTAIN_VERTEX_RADIUS_M: f32 = 3.19;
+    const FOUNTAIN_APOTHEM_M: f32 = FOUNTAIN_VERTEX_RADIUS_M * OCT_COS_22_5;
+    const FOUNTAIN_COPING_LIP_RADIUS_M: f32 = 3.09;
+    let oct_proj = adx_c.max(adz_c) * OCT_COS_22_5 + adx_c.min(adz_c) * OCT_SIN_22_5;
+    if oct_proj <= FOUNTAIN_APOTHEM_M
+        || dx_c * dx_c + dz_c * dz_c <= FOUNTAIN_COPING_LIP_RADIUS_M * FOUNTAIN_COPING_LIP_RADIUS_M
+    {
         return PlazaSurfaceSample {
             kind: PlazaSurfaceKind::FountainOrParapetObstacle,
             surface_y: CIVIC_PLAZA_FOUNTAIN_COPING_Y,
@@ -177,6 +190,69 @@ pub fn sample_civic_plaza_local_surface(
                 walkable: false,
             };
         }
+    }
+
+    // 2b. Plaza cedar-and-steel pergola benches, pergola arbor steel posts, 4 cast-iron globe
+    //     lamp pedestals, and the dressed-limestone Civic Wayfinding Clock Stele (`walkable = false`).
+    for &(bx, bz) in &[(cx - 3.90, 1.45_f32), (cx + 3.90, d - 1.45)] {
+        if (lx - bx).abs() <= 1.30 && (lz - bz).abs() <= 0.38 {
+            let bench_y = PLAZA_FLOOR_BASE_M + 0.51;
+            return PlazaSurfaceSample {
+                kind: PlazaSurfaceKind::FountainOrParapetObstacle,
+                surface_y: bench_y,
+                slab_raise_m: bench_y,
+                base_y: 0.0,
+                walkable: false,
+            };
+        }
+    }
+    for &(px, pz) in &[
+        (5.63_f32, 0.93_f32),
+        (10.37, 0.93),
+        (5.63, 2.53),
+        (10.37, 2.53),
+    ] {
+        if (lx - px).abs() <= 0.14 && (lz - pz).abs() <= 0.14 {
+            let post_y = PLAZA_FLOOR_BASE_M + 2.95;
+            return PlazaSurfaceSample {
+                kind: PlazaSurfaceKind::FountainOrParapetObstacle,
+                surface_y: post_y,
+                slab_raise_m: post_y,
+                base_y: 0.0,
+                walkable: false,
+            };
+        }
+    }
+    for &(lamp_x, lamp_z) in &[
+        (4.85_f32, 4.85_f32),
+        (w - 4.85, 4.85),
+        (4.85, d - 4.85),
+        (w - 4.85, d - 4.85),
+    ] {
+        let ldx = lx - lamp_x;
+        let ldz = lz - lamp_z;
+        if ldx * ldx + ldz * ldz <= 0.24 * 0.24 {
+            let lamp_y = PLAZA_FLOOR_BASE_M + 0.70;
+            return PlazaSurfaceSample {
+                kind: PlazaSurfaceKind::FountainOrParapetObstacle,
+                surface_y: lamp_y,
+                slab_raise_m: lamp_y,
+                base_y: 0.0,
+                walkable: false,
+            };
+        }
+    }
+    let stele_x = w - 2.35;
+    let stele_z = cz - 2.35;
+    if (lx - stele_x).abs() <= 0.74 && (lz - stele_z).abs() <= 0.46 {
+        let stele_y = PLAZA_FLOOR_BASE_M + 2.96;
+        return PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::FountainOrParapetObstacle,
+            surface_y: stele_y,
+            slab_raise_m: stele_y,
+            base_y: 0.0,
+            walkable: false,
+        };
     }
 
     // 3. Low perimeter granite border parapet segments (`0.465 m` top).
@@ -950,6 +1026,50 @@ mod tests {
         let fountain = sample_civic_plaza_local_surface([8.0, 8.0], w, d);
         assert_eq!(fountain.kind, PlazaSurfaceKind::FountainOrParapetObstacle);
         assert!(!fountain.walkable);
+
+        // Octagonal fountain outer corners (`r = 3.18 m <= 3.19 m` vertex radius) along 0° and 45°
+        // and the stone coping-lip margin (`r = 3.05 m <= 3.09 m` at 22.5° flat faces) are masked
+        // non-walkable so walkers never clip or stand on the fountain rim.
+        let corner_0 = sample_civic_plaza_local_surface([8.0 + 3.18, 8.0], w, d);
+        assert_eq!(corner_0.kind, PlazaSurfaceKind::FountainOrParapetObstacle);
+        assert!(!corner_0.walkable);
+        let diag_318 = 3.18 * std::f32::consts::FRAC_1_SQRT_2;
+        let corner_45 = sample_civic_plaza_local_surface([8.0 + diag_318, 8.0 + diag_318], w, d);
+        assert_eq!(corner_45.kind, PlazaSurfaceKind::FountainOrParapetObstacle);
+        assert!(!corner_45.walkable);
+
+        let ang_22_5 = 22.5_f32.to_radians();
+        let coping_lip = sample_civic_plaza_local_surface(
+            [8.0 + 3.05 * ang_22_5.cos(), 8.0 + 3.05 * ang_22_5.sin()],
+            w,
+            d,
+        );
+        assert_eq!(coping_lip.kind, PlazaSurfaceKind::FountainOrParapetObstacle);
+        assert!(!coping_lip.walkable);
+
+        // Clear of the coping-lip buffer (`r = 3.20 m` at 22.5°) remains walkable octagonal apron.
+        let face_clear = sample_civic_plaza_local_surface(
+            [8.0 + 3.20 * ang_22_5.cos(), 8.0 + 3.20 * ang_22_5.sin()],
+            w,
+            d,
+        );
+        assert_eq!(face_clear.kind, PlazaSurfaceKind::PlazaOctagonApron);
+        assert!(face_clear.walkable);
+
+        // Plaza benches, lamp pedestals, and the clock stele are masked non-walkable.
+        for fixture_pt in [
+            [4.10, 1.45],
+            [11.90, 14.55],
+            [4.85, 4.85],
+            [11.15, 11.15],
+            [13.65, 5.65],
+        ] {
+            let fix = sample_civic_plaza_local_surface(fixture_pt, w, d);
+            assert!(
+                !fix.walkable,
+                "expected plaza fixture at {fixture_pt:?} to be non-walkable, got {fix:?}"
+            );
+        }
     }
 
     #[test]

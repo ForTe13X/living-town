@@ -4,14 +4,16 @@ mod plan;
 use super::RegionalWorld;
 use crate::{Point, PropSlot};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum PotteryProgram {
     Production,
     UpperWet,
     Compact,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommercialStreet {
     pub start: Point,
     pub end: Point,
@@ -19,7 +21,7 @@ pub struct CommercialStreet {
     pub joined_existing_road: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PotteryShop {
     pub building: Point,
     pub entrance: Point,

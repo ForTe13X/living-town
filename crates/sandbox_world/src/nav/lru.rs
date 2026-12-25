@@ -149,6 +149,59 @@ impl<K: Copy + Eq + Hash, V> BoundedLru<K, V> {
         Some((old_key, old_val))
     }
 
+    /// Insert `value` at `key` (evicting LRU if full) and return a shared reference to the stored entry.
+    pub fn insert_and_get(&mut self, key: K, value: V) -> &V {
+        if let Some(&idx) = self.map.get(&key) {
+            self.slots[idx].value = value;
+            self.touch(idx);
+            return &self.slots[idx].value;
+        }
+        if self.slots.len() < self.cap {
+            let idx = self.slots.len();
+            self.slots.push(Slot {
+                key,
+                value,
+                prev: NONE,
+                next: self.head,
+            });
+            if self.head != NONE {
+                self.slots[self.head].prev = idx;
+            }
+            self.head = idx;
+            if self.tail == NONE {
+                self.tail = idx;
+            }
+            self.map.insert(key, idx);
+            return &self.slots[idx].value;
+        }
+        let idx = self.tail;
+        debug_assert!(idx != NONE);
+        let old_key = self.slots[idx].key;
+        self.map.remove(&old_key);
+        self.slots[idx].value = value;
+        self.slots[idx].key = key;
+        self.map.insert(key, idx);
+        self.touch(idx);
+        &self.slots[idx].value
+    }
+
+    /// Return a valid cached entry or lazily construct/replace it in-place with zero `.unwrap()`.
+    pub fn get_or_replace_with(
+        &mut self,
+        key: K,
+        is_valid: impl FnOnce(&V) -> bool,
+        make: impl FnOnce() -> V,
+    ) -> &V {
+        if let Some(&idx) = self.map.get(&key) {
+            if !is_valid(&self.slots[idx].value) {
+                self.slots[idx].value = make();
+            }
+            self.touch(idx);
+            return &self.slots[idx].value;
+        }
+        self.insert_and_get(key, make())
+    }
+
     fn touch(&mut self, idx: usize) {
         if self.head == idx {
             return;

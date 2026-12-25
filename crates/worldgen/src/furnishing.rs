@@ -44,7 +44,7 @@ pub const fn stock_surface(room: RoomKind, role: PropRole) -> Option<StockSurfac
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SupplyFamily {
     Groceries,
     Hardware,

@@ -32,14 +32,14 @@ pub struct GroceryVanPose {
     pub heading: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GroceryDeliveryKind {
     ServiceLane,
     SideReceiving,
     ServiceCourt,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CompoundGroceryDelivery {
     pub kind: GroceryDeliveryKind,
     /// Reverse from the road to the bay, then drive forward along the certified same sweep.

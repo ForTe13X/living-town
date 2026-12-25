@@ -9,7 +9,7 @@ const ARM_PROBE: u32 = 12;
 const MAX_LENGTH: u32 = 210;
 
 /// Inclusive east-west extent on one signed side of a secondary street.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommercialStreetRun {
     pub junction: Point,
     pub west: Point,
@@ -18,6 +18,7 @@ pub struct CommercialStreetRun {
     pub sidewalk_offset: i32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CommercialStreetRuns(FxHashMap<Point, [Option<CommercialStreetRun>; 2]>);
 
 impl CommercialStreetRuns {

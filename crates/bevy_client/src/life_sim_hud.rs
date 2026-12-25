@@ -25,7 +25,8 @@ use std::collections::BTreeMap;
 
 use bevy::{prelude::*, window::PrimaryWindow};
 use sandbox_world::{
-    agents::AgentId,
+    InspectedAgentLiveSnapshot,
+    agents::{AgentId, FLAG_ALIVE, WARM_FLAG_INPUT_CONTROLLER},
     ai::social_acting::{
         DialogueWorldContext, DualGpuSlmDirector, MultiTurnDialogueSession,
         Radeon8060sModelProfile, SightingEventKind, SightingProvenanceLedger, SlmDirectorSession,
@@ -56,7 +57,7 @@ use worldgen::citadel::castle_hotel_holiday_stages;
 
 use crate::{
     ACCENT, Expedition, INK, MUTED, PANEL, PANEL_BORDER, PANEL_SHADOW, SimSet,
-    character_cast::{CharacterCastPostSet, SimCastActor},
+    character_cast::{CharacterCastPostSet, PickableResidentId, SimCastActor},
     cinema_scope::{CinemaScopePostSet, CinemaScopeState},
     footfall_audio::LiveAcoustics3dState,
 };
@@ -78,6 +79,7 @@ pub struct ResidentFollowCamState {
     pub active: bool,
     pub initialized: bool,
     pub locked_actor_key: Option<String>,
+    pub locked_stable_id: Option<u64>,
     pub smoothed_eye: Vec3,
     pub smoothed_target: Vec3,
     pub(crate) frame: Option<crate::camera_lens::FollowFrame>,
@@ -131,6 +133,9 @@ pub struct LiveResidentAnatomy {
     pub vor_gaze_deg: f32,
     pub v9c_trace: LiveV9cClauseTrace,
     pub desiring: DesiringHudSnapshot,
+    /// Real live simulation snapshot from `Sandbox::inspected_agent_live_snapshot*` when
+    /// inspecting an autonomous town resident (replaces static calibrated priors).
+    pub live_snapshot: Option<InspectedAgentLiveSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -270,8 +275,11 @@ impl Default for GameplayHudSnapshot {
 #[derive(Resource, Debug)]
 pub struct LifeSimHudState {
     pub visible: bool,
+    pub initialized: bool,
     pub active_tab: usize,
     pub inspected_index: usize,
+    pub inspected_agent_id: Option<AgentId>,
+    pub inspected_stable_id: Option<u64>,
     pub dirty: bool,
     pub desiring: DesiringHudSnapshot,
     pub v9c_trace: LiveV9cClauseTrace,
@@ -613,6 +621,142 @@ pub fn compute_live_resident_anatomy(
         vor_gaze_deg: 0.0,
         v9c_trace,
         desiring,
+        live_snapshot: None,
+    }
+}
+
+fn desire_assemblage_kind(desire_tag: u8) -> AssemblageKind {
+    use sandbox_world::needs::DesireTag;
+    match DesireTag::from_u8(desire_tag) {
+        DesireTag::Work
+        | DesireTag::CleanRestroom
+        | DesireTag::RepairUtility
+        | DesireTag::RestockShelf
+        | DesireTag::TreatPatient
+        | DesireTag::DispatchFreight => AssemblageKind::MatterShapingCraft,
+        DesireTag::AttendSchool | DesireTag::VisitLibrary | DesireTag::CivicErrand => {
+            AssemblageKind::AmorFatiSelfOvercoming
+        }
+        DesireTag::DineOut | DesireTag::Socialize => AssemblageKind::MutualRecognitionFeast,
+        DesireTag::Entertainment => AssemblageKind::SensoryCampImmersion,
+        DesireTag::Rest
+        | DesireTag::Eat
+        | DesireTag::Drink
+        | DesireTag::Restroom
+        | DesireTag::Wash
+        | DesireTag::ShopFood
+        | DesireTag::ShopToiletry
+        | DesireTag::Commute
+        | DesireTag::SeekMedical
+        | DesireTag::SeekWarmth
+        | DesireTag::RelieveStress
+        | DesireTag::DoLaundry
+        | DesireTag::BuyApparel => AssemblageKind::CareOfTheSelfRest,
+    }
+}
+
+/// Format live NPC occupation, labor sector, hourly wage, conditions, stress, apparel wear, and
+/// weather-gear status for the `[F7]` Live Resident Inspector.
+pub fn format_live_npc_labor_and_health(snap: &InspectedAgentLiveSnapshot) -> (String, String) {
+    let occupation = if snap.occupation_label.is_empty() {
+        snap.role_label.as_str()
+    } else {
+        snap.occupation_label.as_str()
+    };
+    let sector = if snap.sector_label.is_empty() {
+        "General"
+    } else {
+        snap.sector_label.as_str()
+    };
+    let wage = if snap.wage_cents_per_hour > 0 {
+        format!("${:.2}/h", snap.wage_cents_per_hour as f64 / 100.0)
+    } else {
+        "Unpaid".to_string()
+    };
+    let badges = crate::hud::interact::active_condition_badge_labels(snap.conditions, snap.stress);
+    let cond_str = if badges.is_empty() {
+        "Healthy".to_string()
+    } else {
+        badges.join("/")
+    };
+    let wear_pct = (snap.apparel_wear_01.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let gear = match (snap.has_winter_coat, snap.has_rain_gear) {
+        (true, true) => "Coat+Rain",
+        (true, false) => "Winter Coat",
+        (false, true) => "Rain Gear",
+        (false, false) => "Everyday",
+    };
+    (
+        format!("Job: {occupation} [{sector}] | Wage: {wage}"),
+        format!(
+            "Cond: {cond_str} | Stress: {} | Wear: {wear_pct}% | Gear: {gear}",
+            snap.stress
+        ),
+    )
+}
+
+/// Build a true live `LiveResidentAnatomy` directly from `Sandbox::inspected_agent_live_snapshot`
+/// (zero static fake priors or hardcoded `DesiringCandidate`s).
+#[allow(clippy::too_many_arguments)]
+pub fn live_resident_anatomy_from_snapshot(
+    snap: InspectedAgentLiveSnapshot,
+    actor_key: String,
+    actor_index: usize,
+    actor_count: usize,
+    dna: ResidentDNA,
+    posture: ActorPosture,
+    held_prop: ActorHeldProp,
+    move_speed_mps: f32,
+    height_scale: f32,
+    world_pos: Vec3,
+) -> LiveResidentAnatomy {
+    let footwear = dna.footwear_spec();
+    let v9c_trace = evaluate_live_v9c_clause_trace(&actor_key, posture, held_prop, footwear);
+    let base_h = dna.height_meters();
+    let desiring = DesiringHudSnapshot {
+        resident_name: snap.display_name.clone(),
+        chosen_id: snap.current_atomic_label,
+        chosen_kind: desire_assemblage_kind(snap.current_desire),
+        dominant_driver: snap.current_desire_label,
+        conatus_01: (f32::from(snap.needs.morale) / 100.0).clamp(0.0, 1.0),
+        surplus_joy: (f32::from(snap.drives.fun) - 50.0) / 50.0,
+        openness_01: f32::from(snap.drives.social) / 100.0,
+        conscientiousness_01: f32::from(snap.needs.hygiene) / 100.0,
+        memory_slices: snap.trajectory_24h.len().min(u8::MAX as usize) as u8,
+        savings_usd: snap.wallet_cents as f32 / 100.0,
+    };
+    let display_name = snap.display_name.clone();
+    let stable_id = snap.stable_id;
+    let stage_label = snap.stage_label;
+    let wallet_usd = snap.wallet_cents as f32 / 100.0;
+    LiveResidentAnatomy {
+        actor_key,
+        display_name,
+        actor_index,
+        actor_count: actor_count.max(1),
+        dna,
+        posture,
+        held_prop,
+        move_speed_mps,
+        height_m: base_h * height_scale,
+        world_pos,
+        resident_seed: stable_id.max(1),
+        atus: AtusDayBudget {
+            sleep: 8.0,
+            paid_work_and_commute: 8.0,
+            food_prep_and_eating: 1.5,
+            household_chores_care: 1.5,
+            leisure_and_social: 3.5,
+            personal_care_other: 1.5,
+        },
+        employment_label: stage_label,
+        annual_income_usd: wallet_usd,
+        food_away_pct: 0.0,
+        footwear,
+        vor_gaze_deg: 0.0,
+        v9c_trace,
+        desiring,
+        live_snapshot: Some(snap),
     }
 }
 
@@ -673,29 +817,92 @@ pub fn follow_cam_target_pose(
 }
 
 impl LifeSimHudState {
+    fn uninitialized_desiring() -> DesiringHudSnapshot {
+        DesiringHudSnapshot {
+            resident_name: String::new(),
+            chosen_id: "pending",
+            chosen_kind: AssemblageKind::MatterShapingCraft,
+            dominant_driver: "pending",
+            conatus_01: 0.0,
+            surplus_joy: 0.0,
+            openness_01: 0.0,
+            conscientiousness_01: 0.0,
+            memory_slices: 0,
+            savings_usd: 0.0,
+        }
+    }
+
+    fn uninitialized_v9c_trace() -> LiveV9cClauseTrace {
+        LiveV9cClauseTrace {
+            hard_axioms: 0,
+            soft_clauses: 0,
+            pack_hash_short: String::new(),
+            violated_count: 0,
+            soft_energy_ml: 0,
+            top_clause_id: String::new(),
+            top_clause_ml: 0,
+        }
+    }
+
+    fn uninitialized_receiving() -> MorningReceivingReport {
+        MorningReceivingReport {
+            lots: Vec::new(),
+            accepted_count: 0,
+            rejected_count: 0,
+            mean_freshness_01: 0.0,
+            kitchen_ready_for_service: false,
+        }
+    }
+
+    fn uninitialized_biopic() -> CulinaryBiopicReport {
+        CulinaryBiopicReport {
+            protagonist_name: "",
+            acts: Vec::new(),
+            final_age: 0,
+            final_conatus_01: 0.0,
+            hubris_fall_conatus_trough: 0.0,
+            divine_intuition_01: 0.0,
+            capital_usd: 0,
+            disciples_count: 0,
+            married_partner: "",
+            skills: BTreeMap::new(),
+            acquired_ingredients: Vec::new(),
+            acquired_relics: Vec::new(),
+            memory_cone: Vec::new(),
+            power_web: Vec::new(),
+            magnum_opus_dish: worldgen::biopic_legend::CreativeEvolutionDish {
+                poetic_title: String::new(),
+                ingredient_id: "",
+                relic_id: "",
+                contracted_memories: 0,
+                dominant_memory_motif: "",
+                flavor: worldgen::gastronomy::FlavorVector::new(0, 0, 0, 0, 0, 0, 0),
+                sublime_score: 0,
+                spinoza_joy_delta: 0.0,
+            },
+        }
+    }
+
     pub fn new(open_on_start: bool, initial_tab: usize) -> Self {
-        let default_fw = FootwearSpecV12::for_resident_seed(42);
         let slm_director = DualGpuSlmDirector::new(Radeon8060sModelProfile::Uma32B, 250.0, 42);
         let gameplay_snap = GameplayHudSnapshot {
             slm_director_status: slm_director.hud_status_line(),
             ..Default::default()
         };
-        Self {
+        let mut state = Self {
             visible: open_on_start,
+            initialized: false,
             active_tab: initial_tab % TAB_COUNT,
             inspected_index: 0,
+            inspected_agent_id: None,
+            inspected_stable_id: None,
             dirty: true,
-            desiring: compute_live_desiring_snapshot(42),
-            v9c_trace: evaluate_live_v9c_clause_trace(
-                "castle_arriving_guest",
-                ActorPosture::WalkNatural,
-                ActorHeldProp::Briefcase,
-                default_fw,
-            ),
+            desiring: Self::uninitialized_desiring(),
+            v9c_trace: Self::uninitialized_v9c_trace(),
             inspected: None,
-            receiving: simulate_morning_purveyor_delivery(42, 180, true),
-            biopic: simulate_culinary_master_biopic(),
-            castle_stages: castle_hotel_holiday_stages().len(),
+            receiving: Self::uninitialized_receiving(),
+            biopic: Self::uninitialized_biopic(),
+            castle_stages: 0,
             gameplay_snap,
             active_dialogue: None,
             slm_director,
@@ -703,7 +910,30 @@ impl LifeSimHudState {
             slm_sessions: BTreeMap::new(),
             f12_cycle_count: 0,
             last_actor_sig: 0,
+        };
+        if open_on_start {
+            state.ensure_initialized();
         }
+        state
+    }
+
+    pub fn ensure_initialized(&mut self) {
+        if self.initialized {
+            return;
+        }
+        let default_fw = FootwearSpecV12::for_resident_seed(42);
+        self.desiring = compute_live_desiring_snapshot(42);
+        self.v9c_trace = evaluate_live_v9c_clause_trace(
+            "castle_arriving_guest",
+            ActorPosture::WalkNatural,
+            ActorHeldProp::Briefcase,
+            default_fw,
+        );
+        self.receiving = simulate_morning_purveyor_delivery(42, 180, true);
+        self.biopic = simulate_culinary_master_biopic();
+        self.castle_stages = castle_hotel_holiday_stages().len();
+        self.initialized = true;
+        self.dirty = true;
     }
 
     pub const fn tab_title(tab: usize) -> &'static str {
@@ -734,6 +964,10 @@ enum LifeHudText {
 #[derive(Component)]
 struct LifeGaugeCell(usize);
 
+/// Clickable `[Possess]` action button inside the `[F7]` Life-Sim Inspector panel (`#558` Track 5).
+#[derive(Component)]
+pub struct PossessNpcButton;
+
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LifeSimInputSet;
 
@@ -750,7 +984,8 @@ impl Plugin for LifeSimHudPlugin {
             .add_systems(Startup, setup_life_sim_hud)
             .add_systems(
                 Update,
-                sync_gameplay_snapshot
+                (sync_gameplay_snapshot, handle_possess_npc_input)
+                    .chain()
                     .in_set(LifeSimInputSet)
                     .in_set(SimSet::Input)
                     .after(crate::input)
@@ -800,6 +1035,7 @@ fn setup_life_sim_hud(
             state.visible = true;
             state.active_tab = cfg.initial_tab % TAB_COUNT;
             state.inspected_index = cfg.initial_resident_idx;
+            state.ensure_initialized();
             state.dirty = true;
         }
         if cfg.follow_on_start {
@@ -854,7 +1090,7 @@ fn setup_life_sim_hud(
         ))
         .with_children(|root| {
             root.spawn(hud_text(
-                "Residents [F7]   Pick [LMB]   Follow [F8]   Cycle [; / ']   Tabs [Shift + brackets]",
+                "Residents [F7]   Pick [LMB]   Follow [F8]   Possess [P]   Cycle [; / ']",
                 11.1,
                 Color::srgb(0.98, 0.80, 0.40),
             ));
@@ -898,7 +1134,107 @@ fn setup_life_sim_hud(
             root.spawn((hud_text("Detail B", 10.1, INK), LifeHudText::DetailLineB));
             root.spawn((hud_text("", 9.9, ACCENT), LifeHudText::DetailLineC));
             root.spawn((hud_text("Footer", 9.6, MUTED), LifeHudText::FooterBadge));
+            root.spawn((
+                PossessNpcButton,
+                Node {
+                    display: Display::None,
+                    align_self: AlignSelf::FlexStart,
+                    margin: UiRect::top(px(4)),
+                    padding: UiRect::axes(px(12), px(5)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.16, 0.44, 0.38, 0.92)),
+                BorderColor::all(ACCENT),
+            ))
+            .with_children(|btn| {
+                btn.spawn(hud_text("Possess NPC [P]", 10.2, INK));
+            });
         });
+}
+
+/// Handle `[P]` / `[Shift+F7]` or Inspector `[Possess]` button press to live-possess the
+/// currently inspected NPC (`#558` Track 5). Runs in `SimSet::Input` so same-frame streaming,
+/// crowd exclusion, unified rig rebind, and HUD views immediately reflect the new protagonist.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn handle_possess_npc_input(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    possess_btn_q: Query<(&ComputedNode, &UiGlobalTransform, &Node), With<PossessNpcButton>>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    mut expedition: Option<ResMut<Expedition>>,
+    mut state: ResMut<LifeSimHudState>,
+    mut follow: ResMut<ResidentFollowCamState>,
+    mut horizon_nav: Option<ResMut<crate::HorizonNavState>>,
+    mut locomotion: Option<ResMut<crate::ExplorerLocomotion>>,
+    mut inventory: Option<ResMut<crate::gameplay::InventoryPanel>>,
+    mut gameplay_panel: Option<ResMut<crate::gameplay_panel::GameplayPanelState>>,
+    mut sound_cues: Option<MessageWriter<crate::SoundCueMessage>>,
+    mut explorer_players: Query<(
+        &mut crate::explorer_figure::ExplorerCc0Player,
+        Option<&mut crate::unified_motion::ActorSimLink>,
+    )>,
+) {
+    if crate::region_map_ui::is_open(map.as_deref()) {
+        return;
+    }
+    let Some(expedition) = expedition.as_deref_mut() else {
+        return;
+    };
+    if expedition.desk_draft.is_some() {
+        return;
+    }
+    let target_id = state.inspected_agent_id.filter(|&id| {
+        id != expedition.world.active_protagonist_id()
+            && expedition.world.agent_store().is_alive(id)
+    });
+    let btn_pressed = state.visible
+        && mouse
+            .as_deref()
+            .is_some_and(|m| m.just_pressed(MouseButton::Left))
+        && windows
+            .single()
+            .ok()
+            .and_then(|w| w.cursor_position().map(|pos| pos * w.scale_factor()))
+            .is_some_and(|pt| {
+                possess_btn_q.iter().any(|(cnode, tf, node)| {
+                    node.display != Display::None
+                        && cnode.size().min_element() > 1.0
+                        && cnode.contains_point(*tf, pt)
+                })
+            });
+    let key_pressed = crate::session_keys::possess_requested(&keys, target_id.is_some());
+    if !btn_pressed && !key_pressed {
+        return;
+    }
+    let Some(target) = target_id else {
+        return;
+    };
+    if crate::possess_npc_in_client(
+        &mut commands,
+        expedition,
+        target,
+        horizon_nav.as_deref_mut(),
+        locomotion.as_deref_mut(),
+        Some(&mut follow),
+        inventory.as_deref_mut(),
+        gameplay_panel.as_deref_mut(),
+        Some(&mut explorer_players),
+    )
+    .is_ok()
+    {
+        state.inspected_agent_id = None;
+        state.inspected_stable_id = None;
+        state.dirty = true;
+        if let Some(writer) = sound_cues.as_mut() {
+            writer.write(crate::SoundCueMessage(
+                crate::footfall_audio::Cue::UiConfirm,
+            ));
+        }
+    }
 }
 
 fn housing_tenure_label(t: HousingTenure) -> &'static str {
@@ -955,6 +1291,7 @@ pub fn cycle_q004_quest_career_dialogue(
     world: &mut sandbox_world::Sandbox,
     state: &mut LifeSimHudState,
 ) {
+    state.ensure_initialized();
     let shop = world.ensure_playable_town_loop_seeded();
     world.seed_expanded_market_stock(shop);
     if world.gameplay_loop().quests.is_empty() {
@@ -1495,6 +1832,9 @@ fn handle_life_sim_hud_keys(
     }
     if crate::shortcut(&keys) == Some(crate::Shortcut::Life) {
         state.visible = !state.visible;
+        if state.visible {
+            state.ensure_initialized();
+        }
         state.dirty = true;
     }
     if crate::shortcut(&keys) == Some(crate::Shortcut::Follow) {
@@ -1520,24 +1860,73 @@ fn handle_life_sim_hud_keys(
         state.dirty = true;
     } else if crate::shortcut(&keys) == Some(crate::Shortcut::ResidentNext) {
         state.inspected_index = state.inspected_index.wrapping_add(1);
+        state.inspected_stable_id = None;
+        state.inspected_agent_id = None;
         follow.locked_actor_key = None;
+        follow.locked_stable_id = None;
         follow.initialized = false;
         state.dirty = true;
     } else if crate::shortcut(&keys) == Some(crate::Shortcut::ResidentPrevious) {
         state.inspected_index = state.inspected_index.saturating_sub(1);
+        state.inspected_stable_id = None;
+        state.inspected_agent_id = None;
         follow.locked_actor_key = None;
+        follow.locked_stable_id = None;
         follow.initialized = false;
         state.dirty = true;
     }
 }
 
-/// Interactive `LMB` 3D click-to-inspect ray picking onto any live rigged `SimCastActor` (`v45`).
+/// Extract a live `AgentStore` `stable_id` from either `PickableResidentId` (ignoring showcase
+/// bit-63 IDs) or a `SimCastActor` key (`"resident_<id>"` / `"crowd_<id>"`).
+fn extract_live_stable_id(
+    pickable: Option<PickableResidentId>,
+    actor: Option<&SimCastActor>,
+) -> Option<u64> {
+    if let Some(PickableResidentId(id)) = pickable
+        && id != 0
+        && (id & 0x8000_0000_0000_0000) == 0
+    {
+        return Some(id);
+    }
+    if let Some(a) = actor
+        && let Some(rest) = a
+            .actor_key
+            .strip_prefix("resident_")
+            .or_else(|| a.actor_key.strip_prefix("crowd_"))
+        && let Ok(id) = rest.parse::<u64>()
+        && id != 0
+    {
+        return Some(id);
+    }
+    None
+}
+
+struct PickableCandidate<'a> {
+    sort_key: (u8, u64, &'a str),
+    stable_id: Option<u64>,
+    actor_key: String,
+    actor: Option<&'a SimCastActor>,
+    pos: Vec3,
+    height_scale: f32,
+}
+
+/// Interactive `LMB` 3D click-to-inspect ray picking onto any live `PickableResidentId` or
+/// `SimCastActor` in BOTH ISO (`Orthographic`) and ArchViz (`Perspective`) camera modes.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_life_sim_hud_click(
     mouse: Option<Res<ButtonInput<MouseButton>>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    actors: Query<(&SimCastActor, &GlobalTransform, Option<&Visibility>)>,
+    actors: Query<
+        (
+            Option<&PickableResidentId>,
+            Option<&SimCastActor>,
+            &GlobalTransform,
+            Option<&Visibility>,
+        ),
+        Or<(With<PickableResidentId>, With<SimCastActor>)>,
+    >,
     map: Option<Res<crate::region_map_ui::RegionMapState>>,
     expedition: Option<Res<Expedition>>,
     mut state: ResMut<LifeSimHudState>,
@@ -1548,7 +1937,9 @@ fn handle_life_sim_hud_click(
     };
     if !mouse.just_pressed(MouseButton::Left)
         || crate::region_map_ui::is_open(map.as_deref())
-        || expedition.is_some_and(|exp| exp.desk_draft.is_some())
+        || expedition
+            .as_deref()
+            .is_some_and(|exp| exp.desk_draft.is_some())
     {
         return;
     }
@@ -1565,25 +1956,63 @@ fn handle_life_sim_hud_click(
         return;
     };
 
-    let mut roster: Vec<(&SimCastActor, Vec3)> = actors
+    let mut roster: Vec<PickableCandidate<'_>> = actors
         .iter()
-        .filter(|(_, _, v)| *v != Some(&Visibility::Hidden))
-        .map(|(a, gtf, _)| (a, gtf.translation()))
+        .filter(|(_, _, _, v)| *v != Some(&Visibility::Hidden))
+        .map(|(pick, actor, gtf, _)| {
+            let stable_id = extract_live_stable_id(pick.copied(), actor);
+            let actor_key = actor.map_or_else(
+                || {
+                    stable_id.map_or_else(
+                        || {
+                            pick.map_or_else(
+                                || "resident_0".to_string(),
+                                |p| format!("pick_{}", p.0),
+                            )
+                        },
+                        |id| format!("resident_{id}"),
+                    )
+                },
+                |a| a.actor_key.clone(),
+            );
+            let sort_key = (
+                u8::from(stable_id.is_none()),
+                stable_id.unwrap_or_else(|| pick.map_or(0, |p| p.0)),
+                actor.map_or("", |a| a.actor_key.as_str()),
+            );
+            PickableCandidate {
+                sort_key,
+                stable_id,
+                actor_key,
+                actor,
+                pos: gtf.translation(),
+                height_scale: actor.map_or(1.0, |a| a.height_scale),
+            }
+        })
         .collect();
     if roster.is_empty() {
         return;
     }
-    roster.sort_by(|a, b| a.0.actor_key.cmp(&b.0.actor_key));
+    roster.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     let targets: Vec<(usize, Vec3, f32)> = roster
         .iter()
         .enumerate()
-        .map(|(idx, (a, pos))| (idx, *pos, 1.75 * a.height_scale))
+        .map(|(idx, c)| (idx, c.pos, 1.75 * c.height_scale))
         .collect();
     if let Some(hit_idx) = pick_closest_actor_on_ray(ray.origin, *ray.direction, &targets) {
+        let hit = &roster[hit_idx];
         state.inspected_index = hit_idx;
+        state.inspected_stable_id = hit.stable_id;
+        state.inspected_agent_id = hit.stable_id.and_then(|sid| {
+            expedition
+                .as_deref()
+                .and_then(|exp| exp.world.agent_store().slot_for_stable_id(sid))
+        });
         state.visible = true;
         state.active_tab = 3;
-        follow.locked_actor_key = Some(roster[hit_idx].0.actor_key.clone());
+        state.ensure_initialized();
+        follow.locked_stable_id = hit.stable_id;
+        follow.locked_actor_key = Some(hit.actor_key.clone());
         follow.initialized = false;
         state.dirty = true;
     }
@@ -1597,7 +2026,15 @@ fn plan_resident_follow_cam(
     cinema_scope: Option<Res<CinemaScopeState>>,
     state: Res<LifeSimHudState>,
     mut follow: ResMut<ResidentFollowCamState>,
-    actors: Query<(Entity, &SimCastActor, Option<&Visibility>), Without<Camera3d>>,
+    actors: Query<
+        (
+            Entity,
+            &SimCastActor,
+            Option<&PickableResidentId>,
+            Option<&Visibility>,
+        ),
+        Without<Camera3d>,
+    >,
     joints: Query<(&ChildOf, &crate::character_cast::ActorHeadGazeBound)>,
     transforms: bevy::transform::helper::TransformHelper,
 ) {
@@ -1619,6 +2056,7 @@ fn plan_resident_follow_cam(
         follow.last_epoch = exp.view_restore_epoch;
         follow.initialized = false;
         follow.locked_actor_key = None;
+        follow.locked_stable_id = None;
     }
     let indoor = expedition
         .as_deref()
@@ -1626,30 +2064,44 @@ fn plan_resident_follow_cam(
 
     // A locked subject must not be replaced with an unrelated passerby when
     // streaming removes a rig. Only sort the roster when the selection changes.
-    let visible =
-        |(_, _, v): &(Entity, &SimCastActor, Option<&Visibility>)| *v != Some(&Visibility::Hidden);
-    let (actor_entity, actor, _) = if let Some(key) = follow.locked_actor_key.as_deref() {
-        let Some(found) = actors
-            .iter()
-            .filter(visible)
-            .find(|(_, a, _)| a.actor_key == key)
-        else {
+    let visible = |(_, _, _, v): &(
+        Entity,
+        &SimCastActor,
+        Option<&PickableResidentId>,
+        Option<&Visibility>,
+    )| *v != Some(&Visibility::Hidden);
+    let (actor_entity, actor, _, _) =
+        if let Some(sid) = follow.locked_stable_id {
+            let Some(found) = actors.iter().filter(visible).find(|(_, a, pick, _)| {
+                extract_live_stable_id(pick.copied(), Some(a)) == Some(sid)
+            }) else {
+                follow.initialized = false;
+                return;
+            };
+            found
+        } else if let Some(key) = follow.locked_actor_key.as_deref() {
+            let Some(found) = actors
+                .iter()
+                .filter(visible)
+                .find(|(_, a, _, _)| a.actor_key == key)
+            else {
+                follow.initialized = false;
+                return;
+            };
+            found
+        } else {
+            let mut roster: Vec<_> = actors.iter().filter(visible).collect();
+            if roster.is_empty() {
+                follow.initialized = false;
+                return;
+            }
+            roster.sort_unstable_by(|a, b| a.1.actor_key.cmp(&b.1.actor_key));
+            let chosen = roster[state.inspected_index % roster.len()];
+            follow.locked_actor_key = Some(chosen.1.actor_key.clone());
+            follow.locked_stable_id = extract_live_stable_id(chosen.2.copied(), Some(chosen.1));
             follow.initialized = false;
-            return;
+            chosen
         };
-        found
-    } else {
-        let mut roster: Vec<_> = actors.iter().filter(visible).collect();
-        if roster.is_empty() {
-            follow.initialized = false;
-            return;
-        }
-        roster.sort_unstable_by(|a, b| a.1.actor_key.cmp(&b.1.actor_key));
-        let chosen = roster[state.inspected_index % roster.len()];
-        follow.locked_actor_key = Some(chosen.1.actor_key.clone());
-        follow.initialized = false;
-        chosen
-    };
     let Ok(root) = transforms.compute_global_transform(actor_entity) else {
         return;
     };
@@ -1711,31 +2163,216 @@ fn plan_resident_follow_cam(
     });
 }
 
-/// Bind the Editorial HUD dynamically to ANY live `SimCastActor` currently active in the scene
-/// (living-town `CivicPlaza` pedestrians, `PeakCastle` staff/guests, or sanctuary casts!).
+fn hash_live_snapshot_sig(
+    snap: &InspectedAgentLiveSnapshot,
+    idx: usize,
+    count: usize,
+    posture: ActorPosture,
+    held_prop: ActorHeldProp,
+) -> u64 {
+    let mut h = snap.stable_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= (idx as u64).rotate_left(7) ^ (count as u64).rotate_left(19);
+    h ^= (u64::from(snap.needs.hunger))
+        | (u64::from(snap.needs.thirst) << 8)
+        | (u64::from(snap.needs.fatigue) << 16)
+        | (u64::from(snap.needs.hygiene) << 24)
+        | (u64::from(snap.needs.morale) << 32)
+        | (u64::from(snap.needs.health) << 40)
+        | (u64::from(snap.drives.bladder) << 48)
+        | (u64::from(snap.drives.fun) << 56);
+    h = h.rotate_left(13)
+        ^ ((u64::from(snap.drives.social))
+            | (u64::from(snap.current_atomic) << 8)
+            | (u64::from(snap.current_desire) << 16)
+            | (u64::from(snap.sleeping) << 24)
+            | (u64::from(snap.in_transit) << 25)
+            | ((posture as u64) << 28)
+            | ((held_prop as u64) << 36)
+            | ((snap.trajectory_24h.len() as u64) << 44));
+    h ^= (snap.wallet_cents as u64)
+        ^ (snap.household_cents as u64).rotate_left(11)
+        ^ (snap.wage_cents_per_hour as u64).rotate_left(15)
+        ^ (u64::from(snap.conditions.0) << 23)
+        ^ (u64::from(snap.stress) << 39)
+        ^ (u64::from((snap.apparel_wear_01.clamp(0.0, 1.0) * 100.0).round() as u8) << 47)
+        ^ (u64::from(snap.has_winter_coat) << 55)
+        ^ (u64::from(snap.has_rain_gear) << 56)
+        ^ (u64::from(snap.work_role_code) << 57)
+        ^ (u64::from(snap.pantry_food_units) << 3)
+        ^ (u64::from(snap.bath_toiletry_units) << 17)
+        ^ (u64::from(snap.work_shifts_completed) << 29)
+        ^ ((snap.position.point.x as u64) << 5)
+        ^ ((snap.position.point.y as u64) << 21)
+        ^ ((snap.goal_point.x as u64) << 9)
+        ^ ((snap.goal_point.y as u64) << 37);
+    h
+}
+
+/// Bind the Editorial HUD dynamically to ANY live town resident (`PickableResidentId` in ISO or
+/// ArchViz, `SimCastActor`, or `AgentStore` fallback) using REAL `Sandbox::inspected_agent_live_snapshot`
+/// data instead of static calibrated priors.
+#[allow(clippy::type_complexity)]
 fn sync_inspected_live_resident(
+    expedition: Option<Res<Expedition>>,
     mut state: ResMut<LifeSimHudState>,
     follow: Res<ResidentFollowCamState>,
-    actors: Query<(&SimCastActor, Option<&GlobalTransform>, Option<&Visibility>)>,
+    actors: Query<
+        (
+            Option<&PickableResidentId>,
+            Option<&SimCastActor>,
+            Option<&GlobalTransform>,
+            Option<&Visibility>,
+        ),
+        Or<(With<PickableResidentId>, With<SimCastActor>)>,
+    >,
 ) {
-    if !state.visible {
+    if !state.visible && !follow.active {
         return;
     }
-    let mut roster: Vec<(&SimCastActor, Vec3)> = actors
+    let mut roster: Vec<PickableCandidate<'_>> = actors
         .iter()
-        .filter(|(_, _, v)| *v != Some(&Visibility::Hidden))
-        .map(|(a, gtf, _)| (a, gtf.map_or(a.prev_pos, GlobalTransform::translation)))
+        .filter(|(_, _, _, v)| *v != Some(&Visibility::Hidden))
+        .map(|(pick, actor, gtf, _)| {
+            let stable_id = extract_live_stable_id(pick.copied(), actor);
+            let actor_key = actor.map_or_else(
+                || {
+                    stable_id.map_or_else(
+                        || {
+                            pick.map_or_else(
+                                || "resident_0".to_string(),
+                                |p| format!("pick_{}", p.0),
+                            )
+                        },
+                        |id| format!("resident_{id}"),
+                    )
+                },
+                |a| a.actor_key.clone(),
+            );
+            let sort_key = (
+                u8::from(stable_id.is_none()),
+                stable_id.unwrap_or_else(|| pick.map_or(0, |p| p.0)),
+                actor.map_or("", |a| a.actor_key.as_str()),
+            );
+            let pos = gtf.map_or_else(
+                || actor.map_or(Vec3::ZERO, |a| a.prev_pos),
+                GlobalTransform::translation,
+            );
+            PickableCandidate {
+                sort_key,
+                stable_id,
+                actor_key,
+                actor,
+                pos,
+                height_scale: actor.map_or(1.0, |a| a.height_scale),
+            }
+        })
         .collect();
+
+    // If no 3D actor entities are currently spawned, inspect directly from live `AgentStore`.
+    if roster.is_empty()
+        && let Some(exp) = expedition.as_deref()
+    {
+        let store = exp.world.agent_store();
+        let mut live_ids: Vec<(u64, AgentId, Vec3)> = store
+            .kinematics()
+            .iter()
+            .zip(store.warm())
+            .enumerate()
+            .filter_map(|(slot, (kin, warm))| {
+                if slot == 0
+                    || (kin.flags & FLAG_ALIVE) == 0
+                    || (warm.flags & WARM_FLAG_INPUT_CONTROLLER) != 0
+                    || warm.stable_id == 0
+                {
+                    return None;
+                }
+                Some((
+                    warm.stable_id,
+                    AgentId(slot as u32),
+                    Vec3::new(
+                        kin.pos_x as f32,
+                        f32::from(kin.level) * 3.0,
+                        kin.pos_y as f32,
+                    ),
+                ))
+            })
+            .collect();
+        live_ids.sort_unstable_by_key(|(sid, _, _)| *sid);
+        if live_ids.is_empty() {
+            state.inspected_agent_id = None;
+            state.inspected_stable_id = None;
+            if state.inspected.take().is_some() {
+                state.dirty = true;
+            }
+            return;
+        }
+        let count = live_ids.len();
+        let idx = follow
+            .locked_stable_id
+            .or(state.inspected_stable_id)
+            .and_then(|sid| live_ids.iter().position(|(id, _, _)| *id == sid))
+            .unwrap_or(state.inspected_index % count);
+        state.inspected_index = idx;
+        let (sid, aid, pos) = live_ids[idx];
+        if let Some(snap) = exp.world.inspected_agent_live_snapshot(aid) {
+            state.inspected_agent_id = Some(snap.agent_id);
+            state.inspected_stable_id = Some(snap.stable_id);
+            let posture = ActorPosture::from_atomic_code(snap.current_atomic);
+            let held_prop = if snap.carrying.is_some() {
+                ActorHeldProp::WovenMarketTote
+            } else {
+                ActorHeldProp::None
+            };
+            let sig = hash_live_snapshot_sig(&snap, idx, count, posture, held_prop);
+            if sig != state.last_actor_sig || state.inspected.is_none() {
+                state.last_actor_sig = sig;
+                let dna = store.dna_or_derive(aid).unwrap_or_default();
+                let anatomy = live_resident_anatomy_from_snapshot(
+                    snap,
+                    format!("resident_{sid}"),
+                    idx,
+                    count,
+                    dna,
+                    posture,
+                    held_prop,
+                    0.0,
+                    1.0,
+                    pos,
+                );
+                state.desiring = anatomy.desiring.clone();
+                state.v9c_trace = anatomy.v9c_trace.clone();
+                state.inspected = Some(anatomy);
+                state.dirty = true;
+            }
+        }
+        return;
+    }
+
     if roster.is_empty() {
+        state.inspected_agent_id = None;
+        state.inspected_stable_id = None;
         if state.inspected.take().is_some() {
             state.dirty = true;
         }
         return;
     }
-    roster.sort_by(|a, b| a.0.actor_key.cmp(&b.0.actor_key));
+
+    roster.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     let count = roster.len();
-    let idx = if let Some(key) = follow.locked_actor_key.as_deref() {
-        let Some(index) = roster.iter().position(|(actor, _)| actor.actor_key == key) else {
+    let idx = if let Some(sid) = follow.locked_stable_id.or(state.inspected_stable_id) {
+        if let Some(index) = roster.iter().position(|c| c.stable_id == Some(sid)) {
+            state.inspected_index = index;
+            index
+        } else if follow.locked_stable_id.is_some() {
+            if state.inspected.take().is_some() {
+                state.dirty = true;
+            }
+            return;
+        } else {
+            state.inspected_index % count
+        }
+    } else if let Some(key) = follow.locked_actor_key.as_deref() {
+        let Some(index) = roster.iter().position(|c| c.actor_key == key) else {
             if state.inspected.take().is_some() {
                 state.dirty = true;
             }
@@ -1746,8 +2383,68 @@ fn sync_inspected_live_resident(
     } else {
         state.inspected_index % count
     };
-    let (actor, pos) = roster[idx];
+    let chosen = &roster[idx];
 
+    // Prefer real live `Sandbox::inspected_agent_live_snapshot_by_stable_id` over showcase priors!
+    if let Some(sid) = chosen.stable_id
+        && let Some(exp) = expedition.as_deref()
+        && let Some(snap) = exp.world.inspected_agent_live_snapshot_by_stable_id(sid)
+    {
+        state.inspected_agent_id = Some(snap.agent_id);
+        state.inspected_stable_id = Some(snap.stable_id);
+        let posture = chosen.actor.map_or_else(
+            || ActorPosture::from_atomic_code(snap.current_atomic),
+            |a| a.desired_posture,
+        );
+        let held_prop = chosen.actor.map_or_else(
+            || {
+                if snap.carrying.is_some() {
+                    ActorHeldProp::WovenMarketTote
+                } else {
+                    ActorHeldProp::None
+                }
+            },
+            |a| a.desired_held_prop,
+        );
+        let move_speed = chosen.actor.map_or(0.0, |a| a.move_speed_mps);
+        let sig = hash_live_snapshot_sig(&snap, idx, count, posture, held_prop)
+            ^ (((move_speed * 10.0).round() as u64) << 52);
+        if sig != state.last_actor_sig || state.inspected.is_none() {
+            state.last_actor_sig = sig;
+            let dna = chosen
+                .actor
+                .map(|a| a.dna)
+                .or_else(|| exp.world.agent_store().dna_or_derive(snap.agent_id))
+                .unwrap_or_default();
+            let mut anatomy = live_resident_anatomy_from_snapshot(
+                snap,
+                chosen.actor_key.clone(),
+                idx,
+                count,
+                dna,
+                posture,
+                held_prop,
+                move_speed,
+                chosen.height_scale,
+                chosen.pos,
+            );
+            anatomy.vor_gaze_deg = chosen
+                .actor
+                .map_or(0.0, |a| a.vor_head_yaw_rad.to_degrees());
+            state.desiring = anatomy.desiring.clone();
+            state.v9c_trace = anatomy.v9c_trace.clone();
+            state.inspected = Some(anatomy);
+            state.dirty = true;
+        }
+        return;
+    }
+
+    // Showcase / non-AgentStore cast fallback (e.g. PeakCastle / sanctuary cast actors).
+    state.inspected_agent_id = None;
+    state.inspected_stable_id = chosen.stable_id;
+    let Some(actor) = chosen.actor else {
+        return;
+    };
     let sig = actor_key_seed(&actor.actor_key)
         ^ ((idx as u64) << 12)
         ^ ((count as u64) << 24)
@@ -1766,7 +2463,7 @@ fn sync_inspected_live_resident(
             actor.desired_held_prop,
             actor.move_speed_mps,
             actor.height_scale,
-            pos,
+            chosen.pos,
         );
         anatomy.vor_gaze_deg = actor.vor_head_yaw_rad.to_degrees();
         state.desiring = anatomy.desiring.clone();
@@ -1786,7 +2483,18 @@ fn refresh_life_sim_hud(
     hud_layout: Option<Res<crate::hud::HudLayout>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut root_q: Query<(&mut Visibility, &mut Node), With<LifeSimHudRoot>>,
-    mut text_q: Query<(&LifeHudText, &mut Text, &mut Node), Without<LifeSimHudRoot>>,
+    mut text_q: Query<
+        (&LifeHudText, &mut Text, &mut Node),
+        (Without<LifeSimHudRoot>, Without<PossessNpcButton>),
+    >,
+    mut possess_btn_q: Query<
+        &mut Node,
+        (
+            With<PossessNpcButton>,
+            Without<LifeSimHudRoot>,
+            Without<LifeHudText>,
+        ),
+    >,
     mut cell_q: Query<(&LifeGaugeCell, &mut BackgroundColor)>,
 ) {
     let clean = hud.is_some_and(|s| s.0 == Visibility::Hidden)
@@ -1826,6 +2534,25 @@ fn refresh_life_sim_hud(
             node.width = desired_width;
         }
     }
+    if target_vis == Visibility::Hidden {
+        return;
+    }
+    let can_possess = state.inspected_agent_id.is_some_and(|id| {
+        expedition.as_deref().is_none_or(|exp| {
+            id != exp.world.active_protagonist_id() && exp.world.agent_store().is_alive(id)
+        })
+    });
+    let btn_display = if can_possess {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut possess_btn_q {
+        if node.display != btn_display {
+            node.display = btn_display;
+        }
+    }
+    state.ensure_initialized();
 
     if let Some(ac) = acoustics.as_deref() {
         let st = ac.latest_state;
@@ -1860,50 +2587,130 @@ fn refresh_life_sim_hud(
         % TAB_COUNT
     {
         0 => {
-            let d = &state.desiring;
-            let roster_tag = state.inspected.as_ref().map_or_else(
-                || "Calibrated #42".to_string(),
-                |ins| format!("Live {}/{}", ins.actor_index + 1, ins.actor_count),
-            );
-            (
-                LifeSimHudState::tab_title(0).to_string(),
-                format!(
-                    "{} [{}]  |  Choice: {} ({:?})",
-                    d.resident_name, roster_tag, d.chosen_id, d.chosen_kind
-                ),
-                format!(
-                    "Spinoza Conatus Vitality: {:.0}%  |  Dominant Drive: {}  |  Surplus Joy: {:+.2}",
-                    d.conatus_01 * 100.0,
-                    d.dominant_driver,
-                    d.surplus_joy
-                ),
-                d.conatus_01,
-                Color::srgb(0.32, 0.84, 0.72),
-                format!(
-                    "OCEAN: Open {:.2} / Consc {:.2}  |  Bergson MemoryCone: {} active slices",
-                    d.openness_01, d.conscientiousness_01, d.memory_slices
-                ),
-                format!(
-                    "v9c Guard: {} ({} viol, {:+}ml)  |  Hit: {} ({:+}ml)",
-                    if state.v9c_trace.violated_count == 0 {
-                        "PASS"
-                    } else {
-                        "REPAIR"
-                    },
-                    state.v9c_trace.violated_count,
-                    state.v9c_trace.soft_energy_ml,
-                    state.v9c_trace.top_clause_id,
-                    state.v9c_trace.top_clause_ml
-                ),
-                String::new(),
-                format!(
-                    "Runtime Pack: {}H/{}S modular_variants_v9c [blake3:{}]  |  Savings ${:.0}",
-                    state.v9c_trace.hard_axioms,
-                    state.v9c_trace.soft_clauses,
-                    state.v9c_trace.pack_hash_short,
-                    d.savings_usd
-                ),
-            )
+            if let Some(ins) = state.inspected.as_ref()
+                && let Some(snap) = ins.live_snapshot.as_ref()
+            {
+                let wallet_usd = snap.wallet_cents as f64 / 100.0;
+                let hh_usd = snap.household_cents as f64 / 100.0;
+                let morale_01 = f32::from(snap.needs.morale) / 100.0;
+                let gauge_col = if snap.needs.morale >= 60 {
+                    Color::srgb(0.32, 0.84, 0.72)
+                } else if snap.needs.morale >= 35 {
+                    Color::srgb(0.96, 0.72, 0.28)
+                } else {
+                    Color::srgb(0.94, 0.36, 0.36)
+                };
+                let home_str = snap
+                    .home_point
+                    .map_or_else(|| "None".to_string(), |p| format!("({},{})", p.x, p.y));
+                let work_str = snap.workplace_point.map_or_else(
+                    || "Unassigned".to_string(),
+                    |p| format!("({},{})", p.x, p.y),
+                );
+                let (job_line, health_gear_line) = format_live_npc_labor_and_health(snap);
+                (
+                    LifeSimHudState::tab_title(0).to_string(),
+                    format!(
+                        "{} [Live {}/{}] | {} | Desire: {} -> {}",
+                        snap.display_name,
+                        ins.actor_index + 1,
+                        ins.actor_count,
+                        if snap.occupation_label.is_empty() {
+                            snap.role_label.as_str()
+                        } else {
+                            snap.occupation_label.as_str()
+                        },
+                        snap.current_desire_label,
+                        snap.current_atomic_label,
+                    ),
+                    format!(
+                        "Live Needs: HP {} Hun {} Thi {} Bld {} Hyg {} Fat {} Fun {} Soc {} Mor {} Str {}",
+                        snap.needs.health,
+                        snap.needs.hunger,
+                        snap.needs.thirst,
+                        snap.drives.bladder,
+                        snap.needs.hygiene,
+                        snap.needs.fatigue,
+                        snap.drives.fun,
+                        snap.drives.social,
+                        snap.needs.morale,
+                        snap.stress,
+                    ),
+                    morale_01,
+                    gauge_col,
+                    format!(
+                        "{job_line} | Wallet ${:.2} (HH ${:.2}) | Shifts {}",
+                        wallet_usd, hh_usd, snap.work_shifts_completed,
+                    ),
+                    format!(
+                        "{health_gear_line} | Home {} (Pantry {}f/{}t)",
+                        home_str, snap.pantry_food_units, snap.bath_toiletry_units,
+                    ),
+                    format!(
+                        "Work: {} | Stage: {} | Goal: ({},{}) | 24h Traj: {} pts",
+                        work_str,
+                        snap.stage_label,
+                        snap.goal_point.x,
+                        snap.goal_point.y,
+                        snap.trajectory_24h.len(),
+                    ),
+                    format!(
+                        "v9c Guard: {} ({} viol) | Carry: {} | [LMB] Pick  [;/'] Cycle",
+                        if state.v9c_trace.violated_count == 0 {
+                            "PASS"
+                        } else {
+                            "REPAIR"
+                        },
+                        state.v9c_trace.violated_count,
+                        snap.carrying.map_or("None", |c| c.label()),
+                    ),
+                )
+            } else {
+                let d = &state.desiring;
+                let roster_tag = state.inspected.as_ref().map_or_else(
+                    || "Calibrated #42".to_string(),
+                    |ins| format!("Live {}/{}", ins.actor_index + 1, ins.actor_count),
+                );
+                (
+                    LifeSimHudState::tab_title(0).to_string(),
+                    format!(
+                        "{} [{}]  |  Choice: {} ({:?})",
+                        d.resident_name, roster_tag, d.chosen_id, d.chosen_kind
+                    ),
+                    format!(
+                        "Spinoza Conatus Vitality: {:.0}%  |  Dominant Drive: {}  |  Surplus Joy: {:+.2}",
+                        d.conatus_01 * 100.0,
+                        d.dominant_driver,
+                        d.surplus_joy
+                    ),
+                    d.conatus_01,
+                    Color::srgb(0.32, 0.84, 0.72),
+                    format!(
+                        "OCEAN: Open {:.2} / Consc {:.2}  |  Bergson MemoryCone: {} active slices",
+                        d.openness_01, d.conscientiousness_01, d.memory_slices
+                    ),
+                    format!(
+                        "v9c Guard: {} ({} viol, {:+}ml)  |  Hit: {} ({:+}ml)",
+                        if state.v9c_trace.violated_count == 0 {
+                            "PASS"
+                        } else {
+                            "REPAIR"
+                        },
+                        state.v9c_trace.violated_count,
+                        state.v9c_trace.soft_energy_ml,
+                        state.v9c_trace.top_clause_id,
+                        state.v9c_trace.top_clause_ml
+                    ),
+                    String::new(),
+                    format!(
+                        "Runtime Pack: {}H/{}S modular_variants_v9c [blake3:{}]  |  Savings ${:.0}",
+                        state.v9c_trace.hard_axioms,
+                        state.v9c_trace.soft_clauses,
+                        state.v9c_trace.pack_hash_short,
+                        d.savings_usd
+                    ),
+                )
+            }
         }
         1 => {
             let r = &state.receiving;
@@ -1984,64 +2791,152 @@ fn refresh_life_sim_hud(
             )
         }
         3 => {
-            let fallback = compute_live_resident_anatomy(
-                "resident_42",
-                0,
-                1,
-                ResidentDNA::default(),
-                ActorPosture::WalkNatural,
-                ActorHeldProp::WovenMarketTote,
-                1.12,
-                1.0,
-                Vec3::ZERO,
-            );
-            let ins = state.inspected.as_ref().unwrap_or(&fallback);
-            let a = ins.atus;
-            let total_h = a.total_hours();
-            (
-                LifeSimHudState::tab_title(3).to_string(),
-                format!(
-                    "Actor {}/{}: {} ({:.2}m)  |  {:?}  |  Prop: {:?}  |  {:.2} m/s",
-                    ins.actor_index + 1,
-                    ins.actor_count,
-                    ins.display_name,
-                    ins.height_m,
-                    ins.posture,
-                    ins.held_prop,
-                    ins.move_speed_mps
-                ),
-                format!(
-                    "ATUS 24h ({:.2}h): Sleep {:.1}h | Work {:.1}h | Food {:.1}h | Chores {:.1}h | Leisure {:.1}h | Care {:.1}h",
-                    total_h,
-                    a.sleep,
-                    a.paid_work_and_commute,
-                    a.food_prep_and_eating,
-                    a.household_chores_care,
-                    a.leisure_and_social,
-                    a.personal_care_other
-                ),
-                ins.desiring.conatus_01,
-                Color::srgb(0.28, 0.78, 0.96),
-                format!(
-                    "Desiring: {} ({:.0}% Conatus)  |  Income: ${:.0}/yr  |  Dining Out: {:.0}%",
-                    ins.desiring.chosen_id,
-                    ins.desiring.conatus_01 * 100.0,
-                    ins.annual_income_usd,
-                    ins.food_away_pct * 100.0
-                ),
-                format!(
-                    "Footwear: {} ({:.0}mm)  |  Role: {}  |  Follow [F8]: {}",
-                    ins.footwear.label,
-                    ins.footwear.heel_height_mm,
-                    ins.employment_label,
-                    if follow.active { "ACTIVE" } else { "OFF" }
-                ),
-                String::new(),
-                format!(
-                    "World ({:.1}, {:.1}, {:.1})  |  VOR Gaze {:+.1} deg  |  v13 Bollo + c_foot_bank",
-                    ins.world_pos.x, ins.world_pos.y, ins.world_pos.z, ins.vor_gaze_deg
-                ),
-            )
+            if let Some(ins) = state.inspected.as_ref()
+                && let Some(snap) = ins.live_snapshot.as_ref()
+            {
+                let wallet_usd = snap.wallet_cents as f64 / 100.0;
+                let hh_usd = snap.household_cents as f64 / 100.0;
+                let morale_01 = f32::from(snap.needs.morale) / 100.0;
+                let gauge_col = if snap.needs.morale >= 60 {
+                    Color::srgb(0.28, 0.78, 0.96)
+                } else if snap.needs.morale >= 35 {
+                    Color::srgb(0.96, 0.72, 0.28)
+                } else {
+                    Color::srgb(0.94, 0.36, 0.36)
+                };
+                let home_str = snap
+                    .home_point
+                    .map_or_else(|| "None".to_string(), |p| format!("({},{})", p.x, p.y));
+                let work_str = snap.workplace_point.map_or_else(
+                    || "Unassigned".to_string(),
+                    |p| format!("({},{})", p.x, p.y),
+                );
+                let third_str = snap
+                    .third_place_point
+                    .map_or_else(|| "None".to_string(), |p| format!("({},{})", p.x, p.y));
+                let state_tag = if snap.sleeping {
+                    "Sleeping"
+                } else if snap.in_transit {
+                    "In Transit"
+                } else {
+                    "Active"
+                };
+                let (job_line, health_gear_line) = format_live_npc_labor_and_health(snap);
+                (
+                    LifeSimHudState::tab_title(3).to_string(),
+                    format!(
+                        "NPC {}/{}: {} | {} | Wallet ${:.2} (HH ${:.2}) | Shifts {}",
+                        ins.actor_index + 1,
+                        ins.actor_count,
+                        snap.display_name,
+                        job_line,
+                        wallet_usd,
+                        hh_usd,
+                        snap.work_shifts_completed,
+                    ),
+                    format!(
+                        "Needs: HP {} Hun {} Thi {} Bld {} Hyg {} Fat {} Fun {} Soc {} Mor {} Str {}",
+                        snap.needs.health,
+                        snap.needs.hunger,
+                        snap.needs.thirst,
+                        snap.drives.bladder,
+                        snap.needs.hygiene,
+                        snap.needs.fatigue,
+                        snap.drives.fun,
+                        snap.drives.social,
+                        snap.needs.morale,
+                        snap.stress,
+                    ),
+                    morale_01,
+                    gauge_col,
+                    format!(
+                        "{health_gear_line} | Desire: {} -> {} [{}]",
+                        snap.current_desire_label, snap.current_atomic_label, snap.stage_label,
+                    ),
+                    format!(
+                        "Home {} (Pantry {}f/{}t) | Work {} | 3rd {} | Carry: {}",
+                        home_str,
+                        snap.pantry_food_units,
+                        snap.bath_toiletry_units,
+                        work_str,
+                        third_str,
+                        snap.carrying.map_or("None", |c| c.label()),
+                    ),
+                    format!(
+                        "Pos ({},{},L{}) -> Goal ({},{}) | 24h Traj: {} pts | Follow [F8]: {}",
+                        snap.position.point.x,
+                        snap.position.point.y,
+                        snap.position.level,
+                        snap.goal_point.x,
+                        snap.goal_point.y,
+                        snap.trajectory_24h.len(),
+                        if follow.active { "ACTIVE" } else { "OFF" },
+                    ),
+                    format!(
+                        "State: {} | Posture: {:?} ({:.2} m/s) | [LMB] Pick  [;/'] Cycle  [F8] Follow  [P] Possess",
+                        state_tag, ins.posture, ins.move_speed_mps
+                    ),
+                )
+            } else {
+                let fallback = compute_live_resident_anatomy(
+                    "resident_42",
+                    0,
+                    1,
+                    ResidentDNA::default(),
+                    ActorPosture::WalkNatural,
+                    ActorHeldProp::WovenMarketTote,
+                    1.12,
+                    1.0,
+                    Vec3::ZERO,
+                );
+                let ins = state.inspected.as_ref().unwrap_or(&fallback);
+                let a = ins.atus;
+                let total_h = a.total_hours();
+                (
+                    LifeSimHudState::tab_title(3).to_string(),
+                    format!(
+                        "Actor {}/{}: {} ({:.2}m)  |  {:?}  |  Prop: {:?}  |  {:.2} m/s",
+                        ins.actor_index + 1,
+                        ins.actor_count,
+                        ins.display_name,
+                        ins.height_m,
+                        ins.posture,
+                        ins.held_prop,
+                        ins.move_speed_mps
+                    ),
+                    format!(
+                        "ATUS 24h ({:.2}h): Sleep {:.1}h | Work {:.1}h | Food {:.1}h | Chores {:.1}h | Leisure {:.1}h | Care {:.1}h",
+                        total_h,
+                        a.sleep,
+                        a.paid_work_and_commute,
+                        a.food_prep_and_eating,
+                        a.household_chores_care,
+                        a.leisure_and_social,
+                        a.personal_care_other
+                    ),
+                    ins.desiring.conatus_01,
+                    Color::srgb(0.28, 0.78, 0.96),
+                    format!(
+                        "Desiring: {} ({:.0}% Conatus)  |  Income: ${:.0}/yr  |  Dining Out: {:.0}%",
+                        ins.desiring.chosen_id,
+                        ins.desiring.conatus_01 * 100.0,
+                        ins.annual_income_usd,
+                        ins.food_away_pct * 100.0
+                    ),
+                    format!(
+                        "Footwear: {} ({:.0}mm)  |  Role: {}  |  Follow [F8]: {}",
+                        ins.footwear.label,
+                        ins.footwear.heel_height_mm,
+                        ins.employment_label,
+                        if follow.active { "ACTIVE" } else { "OFF" }
+                    ),
+                    String::new(),
+                    format!(
+                        "World ({:.1}, {:.1}, {:.1})  |  VOR Gaze {:+.1} deg  |  v13 Bollo + c_foot_bank",
+                        ins.world_pos.x, ins.world_pos.y, ins.world_pos.z, ins.vor_gaze_deg
+                    ),
+                )
+            }
         }
         _ => {
             let gs = &state.gameplay_snap;
@@ -2365,5 +3260,172 @@ mod tests {
         assert_eq!(vis, Visibility::Inherited);
         assert_eq!(z, crate::hud::layers::Z_LIFE_SIM_HUD);
         assert_eq!(right, px(440.0 + 16.0));
+    }
+
+    #[test]
+    fn life_sim_hud_lazy_inits_simulations_only_on_first_open() {
+        let mut st = LifeSimHudState::new(false, 0);
+        assert!(!st.visible);
+        assert!(!st.initialized);
+        assert!(st.receiving.lots.is_empty());
+        assert!(st.biopic.acts.is_empty());
+        assert_eq!(st.castle_stages, 0);
+
+        st.visible = true;
+        st.ensure_initialized();
+        assert!(st.initialized);
+        assert_eq!(st.receiving.accepted_count, 8);
+        assert_eq!(st.biopic.acts.len(), 12);
+        assert_eq!(st.castle_stages, 14);
+    }
+
+    #[test]
+    fn wave5_sync_inspected_live_resident_reads_real_sandbox_snapshot_not_fake_priors() {
+        let mut world = sandbox_world::Sandbox::new_region_v2(42).expect("v300 regional sandbox");
+        world.populate_regional_living_world(24);
+        world.step_living_world_budgeted(12);
+
+        let (agent_id, stable_id) = world
+            .agent_store()
+            .kinematics()
+            .iter()
+            .zip(world.agent_store().warm())
+            .enumerate()
+            .find_map(|(slot, (kin, warm))| {
+                if slot > 0 && (kin.flags & FLAG_ALIVE) != 0 && warm.stable_id != 0 {
+                    Some((AgentId(slot as u32), warm.stable_id))
+                } else {
+                    None
+                }
+            })
+            .expect("populated town has at least one live autonomous resident");
+        let expected_snap = world
+            .inspected_agent_live_snapshot(agent_id)
+            .expect("live snapshot exists for populated resident");
+
+        let mut app = App::new();
+        app.insert_resource(LifeSimHudState::new(true, 3))
+            .init_resource::<ResidentFollowCamState>()
+            .insert_resource(crate::HudVisibility(Visibility::Inherited))
+            .insert_resource(crate::hud::HudLayout::default())
+            .insert_resource(Expedition::test_instance(world))
+            .add_systems(Startup, setup_life_sim_hud)
+            .add_systems(
+                Update,
+                (sync_inspected_live_resident, refresh_life_sim_hud).chain(),
+            );
+        // Spawn ONLY `PickableResidentId` (no `SimCastActor`), mirroring ISO `figure::Person`.
+        app.world_mut().spawn((
+            PickableResidentId(stable_id),
+            GlobalTransform::from_translation(Vec3::new(3.0, 0.0, 4.0)),
+            Visibility::Inherited,
+        ));
+        app.update();
+
+        let state = app.world().resource::<LifeSimHudState>();
+        assert_eq!(state.inspected_agent_id, Some(agent_id));
+        assert_eq!(state.inspected_stable_id, Some(stable_id));
+        let inspected = state
+            .inspected
+            .as_ref()
+            .expect("inspected anatomy populated");
+        let live = inspected
+            .live_snapshot
+            .as_ref()
+            .expect("live snapshot must be bound instead of static fake priors");
+        assert_eq!(live.stable_id, expected_snap.stable_id);
+        assert_eq!(live.display_name, expected_snap.display_name);
+        assert_eq!(live.wallet_cents, expected_snap.wallet_cents);
+        assert_eq!(live.drives.bladder, expected_snap.drives.bladder);
+
+        let rendered: Vec<String> = {
+            let w = app.world_mut();
+            let mut q = w.query_filtered::<&Text, With<LifeHudText>>();
+            q.iter(w).map(|t| t.0.clone()).collect()
+        };
+        let joined = rendered.join("\n");
+        assert!(joined.contains(&expected_snap.display_name), "{joined}");
+        assert!(joined.contains("Wallet $"), "{joined}");
+        assert!(joined.contains("Bld "), "{joined}");
+        assert!(joined.contains("Hyg "), "{joined}");
+        assert!(joined.contains("Fun "), "{joined}");
+        assert!(joined.contains("Soc "), "{joined}");
+        assert!(joined.contains("Pantry "), "{joined}");
+        assert!(joined.contains("Goal ("), "{joined}");
+        assert!(
+            !joined.contains("midnight_artisan_braise") && !joined.contains("Claire Moreau"),
+            "live resident inspector must never emit static fake priors: {joined}"
+        );
+    }
+
+    #[test]
+    fn wave6_live_npc_inspector_displays_occupation_sector_wage_conditions_and_gear() {
+        use sandbox_world::needs::ConditionFlags;
+        let mut cond = ConditionFlags::NONE;
+        cond.set(ConditionFlags::WET, true);
+        cond.set(ConditionFlags::FEVER, true);
+
+        let snap = InspectedAgentLiveSnapshot {
+            agent_id: AgentId(4),
+            stable_id: 404,
+            display_name: "Nadia Kowalski".into(),
+            role_label: "Clinic Nurse".into(),
+            position: worldgen::storeys::StoreyPosition {
+                point: worldgen::Point::new(10, 20),
+                level: 0,
+            },
+            goal_point: worldgen::Point::new(15, 25),
+            home_point: Some(worldgen::Point::new(2, 4)),
+            workplace_point: Some(worldgen::Point::new(15, 25)),
+            third_place_point: None,
+            needs: sandbox_world::needs::NeedsPacked::default(),
+            drives: sandbox_world::needs::CharacterDrivesPacked::default(),
+            current_atomic: sandbox_world::agents::atomic_code::TREAT_PATIENT,
+            current_atomic_label: "TreatPatient",
+            current_desire: sandbox_world::needs::DesireTag::TreatPatient as u8,
+            current_desire_label: "TreatPatient",
+            stage_label: "Workday",
+            sleeping: false,
+            in_transit: false,
+            carrying: None,
+            wallet_cents: 8_400,
+            household_cents: 24_000,
+            pantry_food_units: 12,
+            bath_toiletry_units: 6,
+            work_shifts_completed: 3,
+            trajectory_24h: Vec::new(),
+            occupation_label: "Clinician".into(),
+            sector_label: "Healthcare & Pharmacy".into(),
+            wage_cents_per_hour: 2_850,
+            conditions: cond,
+            stress: 74,
+            apparel_wear_01: 0.36,
+            has_winter_coat: true,
+            has_rain_gear: true,
+            work_role_code: 6,
+        };
+
+        let (job_line, health_line) = format_live_npc_labor_and_health(&snap);
+        assert!(job_line.contains("Clinician"), "{job_line}");
+        assert!(job_line.contains("Healthcare & Pharmacy"), "{job_line}");
+        assert!(job_line.contains("$28.50/h"), "{job_line}");
+        assert!(health_line.contains("WET"), "{health_line}");
+        assert!(health_line.contains("FEVER"), "{health_line}");
+        assert!(health_line.contains("STRESS"), "{health_line}");
+        assert!(health_line.contains("Stress: 74"), "{health_line}");
+        assert!(health_line.contains("Wear: 36%"), "{health_line}");
+        assert!(health_line.contains("Coat+Rain"), "{health_line}");
+        assert_eq!(
+            desire_assemblage_kind(sandbox_world::needs::DesireTag::TreatPatient as u8),
+            AssemblageKind::MatterShapingCraft
+        );
+        assert_eq!(
+            desire_assemblage_kind(sandbox_world::needs::DesireTag::AttendSchool as u8),
+            AssemblageKind::AmorFatiSelfOvercoming
+        );
+        assert_eq!(
+            desire_assemblage_kind(sandbox_world::needs::DesireTag::SeekMedical as u8),
+            AssemblageKind::CareOfTheSelfRest
+        );
     }
 }

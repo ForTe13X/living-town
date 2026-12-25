@@ -417,7 +417,7 @@ impl CompiledIndirectFrame {
                 }
                 let setback_tier = b.storeys.saturating_sub(1) % 6;
                 let bay_rhythm = ((b.width_m / 3.2).round() as u32).clamp(1, 8) as u8 - 1;
-                let mullion_kit = ((b.style_hash >> 5) as u8 + b.genre_idx) & 7;
+                let mullion_kit = ((b.style_hash >> 5) as u8).wrapping_add(b.genre_idx) & 7;
                 let variant = ParametricFacadeVariant::from_axes(
                     b.genre_idx,
                     setback_tier,
@@ -997,7 +997,9 @@ mod tests {
     #[test]
     fn parametric_facade_variants_span_3840_bijective_states_and_compile_regional_horizon() {
         assert_eq!(TOTAL_PARAMETRIC_FACADE_VARIANTS, 3_840);
-        assert!(TOTAL_PARAMETRIC_FACADE_VARIANTS >= 3_670);
+        const {
+            assert!(TOTAL_PARAMETRIC_FACADE_VARIANTS >= 3_670);
+        }
         let mut seen = std::collections::HashSet::with_capacity(TOTAL_PARAMETRIC_FACADE_VARIANTS);
         for idx in 0..(TOTAL_PARAMETRIC_FACADE_VARIANTS as u32) {
             let v = ParametricFacadeVariant::from_linear_index(idx);

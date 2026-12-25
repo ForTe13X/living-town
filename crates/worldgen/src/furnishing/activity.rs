@@ -12,7 +12,9 @@ pub enum ActivityKind {
     Music,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum ActivityRole {
     ComputerDesk,
     LampDesk,
@@ -25,7 +27,7 @@ pub enum ActivityRole {
     Bookcase,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ActivityFixture {
     pub role: ActivityRole,
     pub point: Point,
@@ -35,7 +37,7 @@ pub struct ActivityFixture {
     pub approach: Point,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ActivityDetailKind {
     Computer,
     DeskLamp,
@@ -43,7 +45,7 @@ pub enum ActivityDetailKind {
     Picture,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ActivityDetail {
     pub kind: ActivityDetailKind,
     pub point: Point,
@@ -51,7 +53,7 @@ pub struct ActivityDetail {
     pub facing: u8,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ActivityGroup {
     pub kind: ActivityKind,
     pub entrance: StoreyPosition,
@@ -63,7 +65,7 @@ pub struct ActivityGroup {
 }
 
 /// A dedicated food cupboard in the private kitchen serving this dining household.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KitchenCupboard {
     pub entrance: StoreyPosition,
     pub point: Point,

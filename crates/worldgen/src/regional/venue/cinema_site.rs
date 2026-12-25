@@ -10,7 +10,7 @@ use crate::{
     sample,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TwinCinemaAccess {
     pub entrance: Point,
     pub inward: [i32; 2],

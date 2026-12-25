@@ -754,7 +754,9 @@ pub(super) fn display_with_contact(
                 ItemKind::SteelBlank | ItemKind::TurnedSleeve | ItemKind::BearingSleeve => {
                     (0.57, 0.57, 0.49)
                 }
-                ItemKind::Pencil | ItemKind::Timber | ItemKind::Toothbrush => (0.99, 0.28, 0.46),
+                ItemKind::Pencil | ItemKind::Timber | ItemKind::Toothbrush | ItemKind::Umbrella => {
+                    (0.99, 0.28, 0.46)
+                }
                 ItemKind::Board | ItemKind::RoughBoard
                     if matches!(fitted_tray, Some(FittedTop::IndustrialRack(_))) =>
                 {
@@ -766,7 +768,11 @@ pub(super) fn display_with_contact(
                 | ItemKind::Cloth
                 | ItemKind::Nails
                 | ItemKind::PreparedBreakfast
-                | ItemKind::GamingHandheld => (0.95, 0.72, 0.35),
+                | ItemKind::GamingHandheld
+                | ItemKind::PastryBox
+                | ItemKind::WinterCoat
+                | ItemKind::BedLinens
+                | ItemKind::CastIronPan => (0.95, 0.72, 0.35),
                 _ => (0.97, 0.80, 0.30),
             };
             let footprint = (pitch.x * 0.95 / width)
@@ -2133,6 +2139,335 @@ pub(in crate::assembly_view) fn item(
                 [96, 74, 48],
             );
         }
+        FishFillet => {
+            // Chilled fishmonger tray with salmon fillet, silver skin edge & lemon wedge.
+            block(mesh, [0., 0.028, 0.], [0.74, 0.056, 0.46], [216, 228, 236]);
+            block(
+                mesh,
+                [-0.04, 0.088, 0.],
+                [0.58, 0.072, 0.28],
+                [224, 126, 98],
+            );
+            block(
+                mesh,
+                [-0.04, 0.058, 0.135],
+                [0.58, 0.028, 0.022],
+                [164, 174, 182],
+            );
+            for x in [-0.18, -0.04, 0.10] {
+                block(mesh, [x, 0.126, 0.], [0.026, 0.010, 0.26], [242, 222, 212]);
+            }
+            block(
+                mesh,
+                [0.27, 0.084, -0.08],
+                [0.11, 0.06, 0.12],
+                [238, 206, 66],
+            );
+        }
+        PastaPack => {
+            // Upright Italian dry pasta carton with clear cellophane spaghetti window.
+            let box_col = [[46, 76, 126], [166, 54, 48], [58, 108, 72]][ordinal % 3];
+            block(mesh, [0., 0.33, 0.], [0.52, 0.66, 0.24], box_col);
+            block(
+                mesh,
+                [0., 0.30, -0.123],
+                [0.34, 0.34, 0.014],
+                [230, 194, 96],
+            );
+            block(mesh, [0., 0.56, -0.124], [0.40, 0.11, 0.014], PAPER);
+            for x in [-0.10, -0.03, 0.04, 0.11] {
+                block(
+                    mesh,
+                    [x, 0.30, -0.132],
+                    [0.014, 0.31, 0.008],
+                    [202, 162, 68],
+                );
+            }
+        }
+        CraftSoda => {
+            // Slender fluted craft soda glass bottle with crown cap & waist label.
+            let glass = [[194, 118, 42], [176, 56, 72], [78, 146, 86]][ordinal % 3];
+            shape(
+                mesh,
+                [0.; 3],
+                &[
+                    [0., 0.18, 0.18],
+                    [0.08, 0.20, 0.20],
+                    [0.50, 0.20, 0.20],
+                    [0.66, 0.10, 0.10],
+                    [0.82, 0.10, 0.10],
+                ],
+                glass,
+            );
+            shape(
+                mesh,
+                [0., 0.22, 0.],
+                &[[0., 0.206, 0.206], [0.22, 0.206, 0.206]],
+                PAPER,
+            );
+            shape(
+                mesh,
+                [0., 0.82, 0.],
+                &[[0., 0.115, 0.115], [0.055, 0.115, 0.115]],
+                [198, 200, 194],
+            );
+        }
+        PastryBox => {
+            // Patisserie gift carton tied with baker's ribbon & golden croissant window.
+            block(mesh, [0., 0.13, 0.], [0.74, 0.26, 0.56], [242, 234, 222]);
+            block(mesh, [0., 0.265, 0.], [0.42, 0.014, 0.30], [216, 152, 74]);
+            block(mesh, [0., 0.135, 0.], [0.065, 0.28, 0.58], red);
+            block(mesh, [0., 0.135, 0.], [0.76, 0.28, 0.065], red);
+            block(mesh, [0., 0.295, 0.], [0.14, 0.055, 0.14], red);
+        }
+        OliveOil => {
+            // Tall dark-emerald Mediterranean olive oil bottle with gold foil neck.
+            shape(
+                mesh,
+                [0.; 3],
+                &[
+                    [0., 0.19, 0.19],
+                    [0.54, 0.19, 0.19],
+                    [0.70, 0.09, 0.09],
+                    [0.88, 0.09, 0.09],
+                ],
+                [54, 92, 52],
+            );
+            shape(
+                mesh,
+                [0., 0.72, 0.],
+                &[[0., 0.098, 0.098], [0.18, 0.098, 0.098]],
+                [202, 168, 72],
+            );
+            block(mesh, [0., 0.30, -0.196], [0.22, 0.26, 0.012], PAPER);
+            block(mesh, [0., 0.30, -0.204], [0.16, 0.045, 0.008], sage);
+        }
+        ColdMedicine => {
+            // White/crimson OTC cold & fever pharmacy carton + amber dosage phial.
+            block(mesh, [-0.08, 0.17, 0.], [0.48, 0.34, 0.24], [236, 238, 240]);
+            block(
+                mesh,
+                [-0.08, 0.24, -0.124],
+                [0.46, 0.09, 0.012],
+                [198, 52, 56],
+            );
+            block(
+                mesh,
+                [-0.08, 0.12, -0.124],
+                [0.12, 0.036, 0.012],
+                [198, 52, 56],
+            );
+            block(
+                mesh,
+                [-0.08, 0.12, -0.124],
+                [0.036, 0.12, 0.012],
+                [198, 52, 56],
+            );
+            shape(
+                mesh,
+                [0.26, 0., 0.],
+                &[
+                    [0., 0.10, 0.10],
+                    [0.24, 0.10, 0.10],
+                    [0.31, 0.06, 0.06],
+                    [0.37, 0.06, 0.06],
+                ],
+                [158, 94, 42],
+            );
+            shape(
+                mesh,
+                [0.26, 0.36, 0.],
+                &[[0., 0.072, 0.072], [0.06, 0.072, 0.072]],
+                [238, 236, 228],
+            );
+        }
+        Shampoo => {
+            // Contoured oval bath shampoo bottle with flip-top cap.
+            let body = [[66, 152, 166], [134, 114, 174], [82, 152, 108]][ordinal % 3];
+            shape(
+                mesh,
+                [0.; 3],
+                &[
+                    [0., 0.22, 0.14],
+                    [0.14, 0.26, 0.16],
+                    [0.60, 0.24, 0.15],
+                    [0.72, 0.12, 0.10],
+                ],
+                body,
+            );
+            shape(
+                mesh,
+                [0., 0.72, 0.],
+                &[[0., 0.12, 0.10], [0.10, 0.12, 0.10]],
+                [236, 236, 232],
+            );
+            block(mesh, [0., 0.38, -0.158], [0.24, 0.26, 0.012], PAPER);
+        }
+        Detergent => {
+            // Heavy-duty laundry detergent jug with side handle & dosing cap.
+            let jug = [[48, 116, 186], [224, 128, 42], [58, 148, 126]][ordinal % 3];
+            block(mesh, [-0.05, 0.30, 0.], [0.46, 0.60, 0.34], jug);
+            block(mesh, [0.24, 0.34, 0.], [0.10, 0.38, 0.12], jug);
+            block(mesh, [0.18, 0.54, 0.], [0.16, 0.08, 0.12], jug);
+            block(mesh, [0.18, 0.14, 0.], [0.16, 0.08, 0.12], jug);
+            shape(
+                mesh,
+                [-0.08, 0.60, 0.],
+                &[[0., 0.11, 0.11], [0.14, 0.10, 0.10]],
+                [238, 154, 44],
+            );
+            block(mesh, [-0.05, 0.31, -0.175], [0.34, 0.28, 0.012], PAPER);
+        }
+        WinterCoat => {
+            // Thick quilted folded winter coat with fleece collar & brass toggles.
+            let wool = [[54, 66, 86], [62, 78, 66], [88, 56, 54]][ordinal % 3];
+            block(mesh, [0., 0.13, 0.], [0.80, 0.26, 0.56], wool);
+            block(mesh, [0., 0.28, -0.16], [0.56, 0.11, 0.18], [218, 210, 194]);
+            block(mesh, [0., 0.268, 0.06], [0.06, 0.022, 0.32], [38, 42, 48]);
+            for z in [-0.04, 0.08, 0.20] {
+                block(mesh, [0., 0.282, z], [0.11, 0.022, 0.032], [198, 166, 88]);
+            }
+        }
+        RainBoots => {
+            // Pair of glossy weather Wellington boots with lugged rubber soles.
+            let rubber = [[224, 178, 46], [58, 102, 74], [176, 52, 54]][ordinal % 3];
+            for sx in [-0.18_f32, 0.18] {
+                block(mesh, [sx, 0.03, -0.05], [0.22, 0.06, 0.42], [44, 46, 48]);
+                block(mesh, [sx, 0.11, -0.07], [0.20, 0.12, 0.36], rubber);
+                shape(
+                    mesh,
+                    [sx, 0.06, 0.05],
+                    &[[0., 0.11, 0.11], [0.44, 0.12, 0.12], [0.54, 0.135, 0.135]],
+                    rubber,
+                );
+            }
+        }
+        Umbrella => {
+            // Slender rolled rain umbrella with brass cinch band & wooden J-hook handle.
+            let cloth = [[142, 44, 52], [44, 68, 108], [48, 92, 68]][ordinal % 3];
+            block(mesh, [0.06, 0.08, 0.], [0.64, 0.14, 0.14], cloth);
+            block(
+                mesh,
+                [0.04, 0.08, 0.],
+                [0.055, 0.155, 0.155],
+                [202, 174, 96],
+            );
+            block(
+                mesh,
+                [0.42, 0.08, 0.],
+                [0.10, 0.045, 0.045],
+                [186, 192, 190],
+            );
+            block(mesh, [-0.33, 0.08, 0.], [0.16, 0.055, 0.055], WOOD);
+            block(mesh, [-0.41, 0.08, 0.075], [0.055, 0.055, 0.16], WOOD);
+            block(mesh, [-0.36, 0.08, 0.13], [0.11, 0.055, 0.055], WOOD);
+        }
+        BedLinens => {
+            // Crisp tri-folded cotton sheet & quilted duvet stack with linen band.
+            block(mesh, [0., 0.06, 0.], [0.84, 0.12, 0.58], [238, 236, 228]);
+            block(mesh, [0., 0.18, 0.], [0.82, 0.11, 0.56], [192, 212, 224]);
+            block(mesh, [0., 0.29, 0.], [0.80, 0.11, 0.54], [244, 242, 234]);
+            block(mesh, [0., 0.18, 0.], [0.12, 0.36, 0.60], [166, 140, 106]);
+        }
+        LightBulb => {
+            // Frosted glass LED/filament bulb resting on a small corrugated bulb carton.
+            block(mesh, [0., 0.11, 0.], [0.36, 0.22, 0.36], [224, 196, 116]);
+            shape(
+                mesh,
+                [0., 0.22, 0.],
+                &[[0., 0.095, 0.095], [0.12, 0.095, 0.095]],
+                [196, 166, 76],
+            );
+            shape(
+                mesh,
+                [0., 0.34, 0.],
+                &[
+                    [0., 0.09, 0.09],
+                    [0.10, 0.17, 0.17],
+                    [0.24, 0.19, 0.19],
+                    [0.34, 0.12, 0.12],
+                    [0.38, 0.03, 0.03],
+                ],
+                [246, 240, 210],
+            );
+        }
+        BatteryPack => {
+            // Blister backing card holding 4 copper-top cylindrical AA dry cells.
+            block(mesh, [0., 0.026, 0.], [0.68, 0.052, 0.44], [46, 62, 84]);
+            block(
+                mesh,
+                [0., 0.054, -0.15],
+                [0.60, 0.012, 0.10],
+                [224, 174, 54],
+            );
+            for i in 0..4 {
+                let x = -0.21 + i as f32 * 0.14;
+                shape(
+                    mesh,
+                    [x, 0.052, 0.05],
+                    &[[0., 0.052, 0.052], [0.22, 0.052, 0.052]],
+                    [42, 44, 48],
+                );
+                shape(
+                    mesh,
+                    [x, 0.272, 0.05],
+                    &[[0., 0.052, 0.052], [0.095, 0.052, 0.052]],
+                    [196, 122, 54],
+                );
+                shape(
+                    mesh,
+                    [x, 0.367, 0.05],
+                    &[[0., 0.024, 0.024], [0.025, 0.024, 0.024]],
+                    [192, 196, 194],
+                );
+            }
+        }
+        CastIronPan => {
+            // Heavy matte seasoned cast-iron skillet with long handle & helper tab.
+            let iron = [46, 48, 52];
+            shape(
+                mesh,
+                [-0.08, 0., 0.],
+                &[
+                    [0., 0.29, 0.29],
+                    [0.03, 0.32, 0.32],
+                    [0.14, 0.34, 0.34],
+                    [0.14, 0.29, 0.29],
+                    [0.035, 0.27, 0.27],
+                ],
+                iron,
+            );
+            block(mesh, [0.30, 0.125, 0.], [0.30, 0.036, 0.078], iron);
+            block(mesh, [-0.41, 0.125, 0.], [0.08, 0.036, 0.11], iron);
+        }
+        CutFlowers => {
+            // Kraft-paper bouquet cone filled with greenery & vibrant seasonal blooms.
+            shape(
+                mesh,
+                [0.; 3],
+                &[[0., 0.11, 0.11], [0.16, 0.16, 0.16], [0.44, 0.25, 0.25]],
+                [192, 162, 118],
+            );
+            shape(
+                mesh,
+                [0., 0.40, 0.],
+                &[[0., 0.22, 0.22], [0.14, 0.28, 0.28], [0.22, 0.18, 0.18]],
+                [68, 126, 62],
+            );
+            for (x, y, z, petal) in [
+                (-0.11, 0.56, -0.06, [218, 62, 82]),
+                (0.11, 0.58, -0.05, [242, 196, 54]),
+                (0.0, 0.62, 0.09, [238, 228, 222]),
+                (0.0, 0.54, -0.13, [178, 92, 186]),
+            ] {
+                shape(
+                    mesh,
+                    [x, y, z],
+                    &[[0., 0.065, 0.065], [0.08, 0.085, 0.085], [0.12, 0.03, 0.03]],
+                    petal,
+                );
+            }
+        }
     }
     // Construct at a comfortable modelling scale; translation and uniform scale
     // leave face normals unchanged.
@@ -2582,6 +2917,22 @@ mod tests {
             Milk,
             Meat,
             Manure,
+            FishFillet,
+            PastaPack,
+            CraftSoda,
+            PastryBox,
+            OliveOil,
+            ColdMedicine,
+            Shampoo,
+            Detergent,
+            WinterCoat,
+            RainBoots,
+            Umbrella,
+            BedLinens,
+            LightBulb,
+            BatteryPack,
+            CastIronPan,
+            CutFlowers,
         ] {
             let mut previous = empty.positions.len();
             for quantity in 1..=24 {

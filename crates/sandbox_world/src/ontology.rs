@@ -237,7 +237,9 @@ impl IsicSection {
             | AffordanceKind::Radio
             | AffordanceKind::DeskChair
             | AffordanceKind::Piano => Self::T,
-            AffordanceKind::Bookcase => Self::J,
+            AffordanceKind::Bookcase
+            | AffordanceKind::BookshopShelf
+            | AffordanceKind::LibraryDesk => Self::J,
             AffordanceKind::Workstation | AffordanceKind::Kiln | AffordanceKind::PotteryWheel => {
                 Self::C
             }
@@ -249,17 +251,32 @@ impl IsicSection {
             | AffordanceKind::AirportCoachStop
             | AffordanceKind::AirportTerminal
             | AffordanceKind::ParkingBay
-            | AffordanceKind::SubwayLift => Self::H,
+            | AffordanceKind::SubwayLift
+            | AffordanceKind::LoadingDock => Self::H,
             AffordanceKind::LibraryPress => Self::J,
-            AffordanceKind::HospitalLift => Self::Q,
-            AffordanceKind::HotelEscalator | AffordanceKind::RestaurantTable => Self::I,
+            AffordanceKind::HospitalLift | AffordanceKind::ClinicBed => Self::Q,
+            AffordanceKind::HotelEscalator
+            | AffordanceKind::RestaurantTable
+            | AffordanceKind::BarCounter
+            | AffordanceKind::CafeTable => Self::I,
             AffordanceKind::GymEquipment
             | AffordanceKind::SportsCourt
             | AffordanceKind::KaraokeStage
             | AffordanceKind::PartyFloor
             | AffordanceKind::ArcadeCabinet
-            | AffordanceKind::CinemaSeat => Self::R,
-            AffordanceKind::RetailShelf => Self::G,
+            | AffordanceKind::CinemaSeat
+            | AffordanceKind::EntertainmentSeat
+            | AffordanceKind::ParkBench
+            | AffordanceKind::StageSeat
+            | AffordanceKind::QuietLounge => Self::R,
+            AffordanceKind::RetailShelf
+            | AffordanceKind::ToiletryShelf
+            | AffordanceKind::ApparelRack
+            | AffordanceKind::StockroomPallet => Self::G,
+            AffordanceKind::HeatSource | AffordanceKind::UtilityPanel => Self::D,
+            AffordanceKind::SanitationStation => Self::E,
+            AffordanceKind::BankCounter => Self::K,
+            AffordanceKind::SchoolDesk => Self::P,
         })
     }
 }
@@ -499,5 +516,58 @@ impl Sandbox {
 
     pub fn assemblage_log(&self) -> &VecDeque<ActorObjectAssemblage> {
         &self.ontology.assemblage_events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave6_affordances_map_to_expected_isic_sections() {
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::ClinicBed),
+            Some(IsicSection::Q)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::HeatSource),
+            Some(IsicSection::D)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::UtilityPanel),
+            Some(IsicSection::D)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::SanitationStation),
+            Some(IsicSection::E)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::ApparelRack),
+            Some(IsicSection::G)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::StockroomPallet),
+            Some(IsicSection::G)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::LoadingDock),
+            Some(IsicSection::H)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::LibraryDesk),
+            Some(IsicSection::J)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::BankCounter),
+            Some(IsicSection::K)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::SchoolDesk),
+            Some(IsicSection::P)
+        );
+        assert_eq!(
+            IsicSection::from_affordance(AffordanceKind::QuietLounge),
+            Some(IsicSection::R)
+        );
     }
 }

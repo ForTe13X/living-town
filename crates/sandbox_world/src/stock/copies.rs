@@ -17,6 +17,27 @@ pub struct StockCopy {
 pub(super) enum Custody {
     Fixture { building: Point, at: StoreyPosition },
     Pocket,
+    Agent(crate::agents::AgentId),
+}
+
+impl Custody {
+    #[inline]
+    pub(super) fn for_actor(actor: crate::agents::AgentId) -> Self {
+        if actor == crate::agents::AgentId(0) {
+            Self::Pocket
+        } else {
+            Self::Agent(actor)
+        }
+    }
+
+    #[inline]
+    fn matches_actor(self, actor: crate::agents::AgentId) -> bool {
+        match self {
+            Self::Pocket => actor == crate::agents::AgentId(0),
+            Self::Agent(id) => id == actor,
+            Self::Fixture { .. } => false,
+        }
+    }
 }
 
 impl StockCopy {
@@ -64,11 +85,26 @@ impl Sandbox {
     }
 
     pub fn carried_item_copies(&self, item: ItemKind) -> Vec<StockCopy> {
+        let active = self.active_protagonist_id();
         self.stock
             .copies
             .iter()
             .filter_map(|(&id, &location)| {
-                (location == Custody::Pocket && id.item == item).then_some(id)
+                (location.matches_actor(active) && id.item == item).then_some(id)
+            })
+            .collect()
+    }
+
+    pub fn actor_item_copies(
+        &self,
+        actor: crate::agents::AgentId,
+        item: ItemKind,
+    ) -> Vec<StockCopy> {
+        self.stock
+            .copies
+            .iter()
+            .filter_map(|(&id, &location)| {
+                (location.matches_actor(actor) && id.item == item).then_some(id)
             })
             .collect()
     }
@@ -112,7 +148,11 @@ impl Sandbox {
                 return Err(SaveError::InvalidStock);
             }
             *balance.entry((id.origin(), id.item)).or_default() -= 1;
-            *balance.entry((owner, id.item)).or_default() += 1;
+            let norm_owner = match owner {
+                Custody::Agent(_) => Custody::Pocket,
+                other => other,
+            };
+            *balance.entry((norm_owner, id.item)).or_default() += 1;
         }
         for (&(building, at), edits) in &stock.changes {
             for (&item, &delta) in edits.iter().filter(|(item, _)| item.individually_tracked()) {

@@ -29,6 +29,8 @@ pub enum FurnKind {
     Bed,
     Piano,
     TransitSeat,
+    Armchair,
+    Sofa,
 }
 
 /// Analytic signed-distance obstacle primitive in world-aligned metre space.
@@ -536,6 +538,110 @@ impl FurnAffordanceSDF {
                     gaze_focus: xform([0.0, 1.15, 1.50]),
                 }
             }
+            FurnKind::Armchair => {
+                let seat_y = 0.430_f32;
+                let c_pad = xform([0.0, seat_y, 0.02]);
+                let obs = vec![
+                    FurnPrimitive::Cylinder {
+                        center_xz: [c_pad[0], c_pad[2]],
+                        y_min: origin[1] + 0.14,
+                        y_max: origin[1] + seat_y,
+                        radius: 0.295,
+                    },
+                    // Left & right ±0.44 m upholstered side-armrest rolls + lower side panels
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.44, 0.58, -0.28]),
+                        b: xform([-0.44, 0.58, 0.28]),
+                        radius: 0.095,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([0.44, 0.58, -0.28]),
+                        b: xform([0.44, 0.58, 0.28]),
+                        radius: 0.095,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.44, 0.24, -0.26]),
+                        b: xform([-0.44, 0.24, 0.26]),
+                        radius: 0.090,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([0.44, 0.24, -0.26]),
+                        b: xform([0.44, 0.24, 0.26]),
+                        radius: 0.090,
+                    },
+                    // Upholstered lower + upper backrest capsules
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.38, 0.56, -0.28]),
+                        b: xform([0.38, 0.56, -0.28]),
+                        radius: 0.105,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.40, 0.82, -0.32]),
+                        b: xform([0.40, 0.82, -0.32]),
+                        radius: 0.100,
+                    },
+                ];
+                Self {
+                    kind,
+                    seat_surface_y: seat_y,
+                    obstacles: obs,
+                    slide_rail: None,
+                    hand_grips: [xform([-0.42, 0.62, 0.10]), xform([0.42, 0.62, 0.10])],
+                    gaze_focus: xform([0.0, 0.98, 1.25]),
+                }
+            }
+            FurnKind::Sofa => {
+                let seat_y = 0.430_f32;
+                let c_pad = xform([0.0, seat_y, 0.03]);
+                let obs = vec![
+                    FurnPrimitive::Cylinder {
+                        center_xz: [c_pad[0], c_pad[2]],
+                        y_min: origin[1] + 0.12,
+                        y_max: origin[1] + seat_y,
+                        radius: 0.320,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.44, 0.26, 0.18]),
+                        b: xform([0.44, 0.26, 0.18]),
+                        radius: 0.135,
+                    },
+                    // Left & right ±0.44 m upholstered sofa armrests
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.44, 0.56, -0.28]),
+                        b: xform([-0.44, 0.56, 0.28]),
+                        radius: 0.105,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([0.44, 0.56, -0.28]),
+                        b: xform([0.44, 0.56, 0.28]),
+                        radius: 0.105,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.44, 0.22, -0.22]),
+                        b: xform([0.44, 0.22, -0.22]),
+                        radius: 0.120,
+                    },
+                    // Upholstered lower + upper backrest capsules
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.44, 0.58, -0.28]),
+                        b: xform([0.44, 0.58, -0.28]),
+                        radius: 0.110,
+                    },
+                    FurnPrimitive::Capsule {
+                        a: xform([-0.44, 0.81, -0.31]),
+                        b: xform([0.44, 0.81, -0.31]),
+                        radius: 0.105,
+                    },
+                ];
+                Self {
+                    kind,
+                    seat_surface_y: seat_y,
+                    obstacles: obs,
+                    slide_rail: None,
+                    hand_grips: [xform([-0.42, 0.60, 0.12]), xform([0.42, 0.60, 0.12])],
+                    gaze_focus: xform([0.0, 0.98, 1.45]),
+                }
+            }
         };
 
         debug_assert!(sdf.obstacles.len() <= MAX_FURN_OBSTACLES);
@@ -717,6 +823,22 @@ pub fn affordance_for_transit_seat(point: Point, facing: u8) -> FurnAffordanceSD
     FurnAffordanceSDF::for_kind(FurnKind::TransitSeat, origin, facing)
 }
 
+/// Construct a wide-armrest lounge [`FurnKind::Armchair`] or [`FurnKind::Sofa`] affordance
+/// for a living/parlor [`crate::furnishing::seating::SeatForm`] at `(point, facing)`.
+pub fn affordance_for_seating_form(
+    form: crate::furnishing::seating::SeatForm,
+    point: Point,
+    facing: u8,
+) -> FurnAffordanceSDF {
+    let kind = match form {
+        crate::furnishing::seating::SeatForm::Sofa => FurnKind::Sofa,
+        crate::furnishing::seating::SeatForm::Armchair
+        | crate::furnishing::seating::SeatForm::PairedChairs => FurnKind::Armchair,
+    };
+    let origin = [point.x as f32, 0.0, point.y as f32];
+    FurnAffordanceSDF::for_kind(kind, origin, facing)
+}
+
 #[inline]
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -739,7 +861,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_ten_furn_kinds_are_valid_and_bounded_by_eight_primitives() {
+    fn all_twelve_furn_kinds_are_valid_and_bounded_by_eight_primitives() {
         let all_kinds = [
             FurnKind::Chair,
             FurnKind::DiningChair,
@@ -751,6 +873,8 @@ mod tests {
             FurnKind::Bed,
             FurnKind::Piano,
             FurnKind::TransitSeat,
+            FurnKind::Armchair,
+            FurnKind::Sofa,
         ];
         for kind in all_kinds {
             for facing in 0..4 {
@@ -763,6 +887,56 @@ mod tests {
                 );
                 assert!(sdf.is_valid(), "{kind:?} facing {facing} invalid: {sdf:?}");
             }
+        }
+    }
+
+    #[test]
+    fn armchair_and_sofa_cover_wide_side_armrests_and_backrest() {
+        use crate::furnishing::seating::SeatForm;
+
+        for (form, expected_kind) in [
+            (SeatForm::Armchair, FurnKind::Armchair),
+            (SeatForm::PairedChairs, FurnKind::Armchair),
+            (SeatForm::Sofa, FurnKind::Sofa),
+        ] {
+            // facing = 2 keeps local (+X right, +Z forward) aligned with world (+X, +Z)
+            let sdf = affordance_for_seating_form(form, Point::new(0, 0), 2);
+            assert_eq!(sdf.kind, expected_kind);
+            assert!(sdf.is_valid());
+            assert!((sdf.seat_surface_y - 0.430).abs() < 1e-4);
+
+            let mut has_left_arm = false;
+            let mut has_right_arm = false;
+            let mut has_tall_backrest = false;
+            let mut has_seat_cylinder = false;
+            for prim in &sdf.obstacles {
+                match *prim {
+                    FurnPrimitive::Cylinder { y_max, .. } => {
+                        has_seat_cylinder = (y_max - sdf.seat_surface_y).abs() < 1e-4;
+                    }
+                    FurnPrimitive::Capsule { a, b, radius } => {
+                        if a[0] <= -0.43 && b[0] <= -0.43 && (b[2] - a[2]).abs() >= 0.48 {
+                            has_left_arm = true;
+                        }
+                        if a[0] >= 0.43 && b[0] >= 0.43 && (b[2] - a[2]).abs() >= 0.48 {
+                            has_right_arm = true;
+                        }
+                        if a[2] <= -0.25 && b[2] <= -0.25 && a[1] + radius >= 0.90 {
+                            has_tall_backrest = true;
+                        }
+                    }
+                    FurnPrimitive::TorusRing { .. } => {}
+                }
+            }
+            assert!(has_seat_cylinder, "{expected_kind:?} missing seat cylinder");
+            assert!(
+                has_left_arm && has_right_arm,
+                "{expected_kind:?} missing ±0.44m side armrests: {sdf:?}"
+            );
+            assert!(
+                has_tall_backrest,
+                "{expected_kind:?} missing upper backrest capsule: {sdf:?}"
+            );
         }
     }
 

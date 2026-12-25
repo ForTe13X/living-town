@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, OnceLock};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HotelBuilding {
     pub site: HotelSite,
     pub settlement: u32,
@@ -35,10 +35,12 @@ pub struct HotelBuilding {
     /// One square of pedestrian access around all facades, plus the walk out to the existing sidewalk.
     skirt: Rect,
     walk: Rect,
+    #[serde(skip)]
     plan: Arc<OnceLock<ResolvedHotel>>,
+    #[serde(skip)]
     service_landing: Arc<OnceLock<Option<ServiceLanding>>>,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HotelRoadFrontage {
     pub link: [u32; 2],
     pub class: RoadClass,
@@ -156,7 +158,7 @@ fn last(r: Rect) -> Point {
     Point::new(r.max.x - 1, r.max.y - 1)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct HotelSitingStats {
     pub road_faces: usize,
     pub unsuitable_curbs: usize,
@@ -169,11 +171,13 @@ pub struct HotelSitingStats {
     pub blocked_by_neighbors: usize,
     pub sites: usize,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Precinct {
     settlement: Settlement,
     blocks: Rect,
     bounds: Rect,
     corridor: Option<corridors::Corridor>,
+    #[serde(with = "super::bin_codec::once_lock_serde")]
     result: OnceLock<(Option<HotelBuilding>, HotelSitingStats)>,
 }
 impl Precinct {
@@ -186,10 +190,17 @@ impl Precinct {
 }
 const MAX_HOTEL_PLAN_CACHE: usize = 512;
 
+fn default_hotel_resolved_cache() -> Mutex<LruCache<Point, Arc<ResolvedHotel>>> {
+    Mutex::new(LruCache::new(MAX_HOTEL_PLAN_CACHE))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct HotelAtlas {
     precincts: Vec<Precinct>,
     bins: FxHashMap<Point, Vec<usize>>,
+    #[serde(skip)]
     catalogue: OnceLock<Vec<HotelBuilding>>,
+    #[serde(skip, default = "default_hotel_resolved_cache")]
     resolved_cache: Mutex<LruCache<Point, Arc<ResolvedHotel>>>,
 }
 

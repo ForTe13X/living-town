@@ -24,7 +24,7 @@ pub struct UrbanCurveSample {
     pub tangent: [f32; 2],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanApproachCurve {
     pub tap: usize,
     /// Two fixed gates and two interior reference points. Archived approaches

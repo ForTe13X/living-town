@@ -186,7 +186,73 @@ impl Sandbox {
         self.player = a.position.point;
         self.activity = PlayerActivity::HomeActivity(a);
         self.update_hall_sight(true);
+        self.sync_player_to_agent();
         result
+    }
+
+    /// Unified home activity verb for both active protagonist and autonomous NPCs.
+    pub fn use_home_activity_for(
+        &mut self,
+        agent: crate::agents::AgentId,
+        target: StoreyPosition,
+        food: Option<ItemKind>,
+    ) -> HomeActivityResult {
+        if self.is_active_protagonist(agent) {
+            return self.use_home_activity(target, food);
+        }
+        if !self.agents.is_alive(agent) {
+            return HomeActivityResult::OutOfReach;
+        }
+        if self.actor_custody.home_activities.contains_key(&agent) {
+            return HomeActivityResult::AlreadyUsing;
+        }
+        let pos = self.agent_position(agent);
+        if target.level != pos.level
+            || pos
+                .point
+                .x
+                .abs_diff(target.point.x)
+                .saturating_add(pos.point.y.abs_diff(target.point.y))
+                > 2
+        {
+            return HomeActivityResult::OutOfReach;
+        }
+        let activity = HomeActivityUse {
+            kind: ActivityKind::Study,
+            fixture: target,
+            position: target,
+            facing: self.agents.get_kinematic(agent).map_or(0, |k| k.facing % 4),
+            approach: pos.point,
+            started_tick: self.inhabitant_tick(),
+        };
+        self.actor_custody.home_activities.insert(agent, activity);
+        self.actor_custody
+            .activities
+            .insert(agent, PlayerActivity::HomeActivity(activity));
+        if let Some(km) = self.agents.get_kinematic_mut(agent) {
+            km.pos_x = target.point.x;
+            km.pos_y = target.point.y;
+            km.flags |= crate::agents::FLAG_SEATED;
+        }
+        HomeActivityResult::Started(activity)
+    }
+
+    /// Unified leave home activity for both active protagonist and autonomous NPCs.
+    pub fn leave_home_activity_for(&mut self, agent: crate::agents::AgentId) -> bool {
+        if self.is_active_protagonist(agent) {
+            return self.leave_home_activity();
+        }
+        let Some(a) = self.actor_custody.home_activities.remove(&agent) else {
+            return false;
+        };
+        self.actor_custody.activities.remove(&agent);
+        if let Some(km) = self.agents.get_kinematic_mut(agent) {
+            km.pos_x = a.approach.x;
+            km.pos_y = a.approach.y;
+            km.level = a.position.level;
+            km.flags &= !crate::agents::FLAG_SEATED;
+        }
+        true
     }
 
     pub fn leave_home_activity(&mut self) -> bool {

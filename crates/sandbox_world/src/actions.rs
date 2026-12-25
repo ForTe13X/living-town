@@ -12,13 +12,16 @@ use crate::ai::affordances::AffordanceKind;
 use crate::airport::{AirportAction, AirportTrip};
 use crate::biomech_v12::{PhysicalImplementKind, PhysicalImplementSpec, ToolSwingStepReport};
 use crate::ferry::{FerryAction, FerryRide};
+use crate::home_activity::HomeActivityUse;
 use crate::hospital_lift::LiftAction;
 use crate::hotel_escalator::EscalatorRide;
+use crate::interaction_fx::{InteractionVerb, SkuInteractionEvent};
 use crate::laundry::{LaundryAction, LaundryLoad};
 use crate::library_print::LibraryPrintAction;
 use crate::nav::{ParkedVehicle, VehicleKind};
 use crate::needs::ConditionFlags;
 use crate::ontology::{ActorObjectAssemblage, AssemblageObject, IcatusDivision, IsicSection};
+use crate::player_bed::BedRest;
 use crate::postal::{PostalAction, PostalParcel};
 use crate::radio::RadioControl;
 use crate::rail::{TrainAction, TrainRide};
@@ -38,7 +41,7 @@ use crate::{
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use worldgen::{ChunkCoord, Point, Terrain, storeys::StoreyPosition};
+use worldgen::{Point, Terrain, storeys::StoreyPosition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -460,6 +463,23 @@ pub enum ActionVerb {
     },
 }
 
+/// Extended unified actor action accepted by [`Sandbox::execute_actor_action`].
+/// Wraps every [`ActionVerb`] while adding per-door, stair, and vehicle-step parity verbs
+/// without breaking external exhaustive `match` sites on `ActionVerb`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ActorAction {
+    Verb(ActionVerb),
+    OperateDoor { at: Point, unlock_if_owner: bool },
+    UseStairs { ascending: bool },
+    DriveVehicleStep { dx: i32, dy: i32 },
+}
+
+impl From<ActionVerb> for ActorAction {
+    fn from(verb: ActionVerb) -> Self {
+        Self::Verb(verb)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionRejectReason {
     InvalidAgent,
@@ -587,13 +607,252 @@ pub struct NpcSubsystemCustody {
     pub player_vehicle: Option<u32>,
 }
 
+/// Unified per-actor activity & domestic custody map paired with [`NpcSubsystemCustody`]
+/// so any actor (protagonist or NPC) can hold identical [`PlayerActivity`] states and
+/// transfer custody cleanly across [`Sandbox::set_active_protagonist`].
+#[derive(Clone, Debug, Default)]
+pub struct ActorCustody {
+    pub activities: BTreeMap<AgentId, PlayerActivity>,
+    pub beds: BTreeMap<AgentId, BedRest>,
+    pub home_activities: BTreeMap<AgentId, HomeActivityUse>,
+}
+
+fn is_beverage_item(item: ItemKind) -> bool {
+    matches!(
+        item,
+        ItemKind::Tea
+            | ItemKind::BrewedCoffee
+            | ItemKind::WaterMeasure
+            | ItemKind::OrangeJuice
+            | ItemKind::Milk
+            | ItemKind::CraftSoda
+    )
+}
+
 impl Sandbox {
-    /// Ensure `AgentId(0)` is materialized inside `self.agents` as the unified player
-    /// (`InputController`) and synchronized with `self.player` / `self.player_level`.
+    /// Query the unified [`PlayerActivity`] custody of any actor (protagonist or NPC).
+    pub fn actor_activity_of(&self, agent: AgentId) -> PlayerActivity {
+        if self.is_active_protagonist(agent) {
+            return self.activity();
+        }
+        if let Some(&vid) = self.npc_custody.boarded_vehicles.get(&agent)
+            && self.parking.vehicles.contains_key(&vid)
+        {
+            return PlayerActivity::DrivingVehicle(vid);
+        }
+        if let Some(&ride) = self.npc_custody.buses.get(&agent) {
+            return PlayerActivity::Bus(ride);
+        }
+        if let Some(&ride) = self.npc_custody.trains.get(&agent) {
+            return PlayerActivity::Train(ride);
+        }
+        if let Some(&ride) = self.npc_custody.surface_rails.get(&agent) {
+            return PlayerActivity::SurfaceRail(ride);
+        }
+        if let Some(&ride) = self.npc_custody.ferries.get(&agent) {
+            return PlayerActivity::Ferry(ride);
+        }
+        if let Some(&ride) = self.npc_custody.airport_links.get(&agent) {
+            return PlayerActivity::AirportLink(ride);
+        }
+        if let Some(&ride) = self.npc_custody.airport_coaches.get(&agent) {
+            return PlayerActivity::AirportCoach(ride);
+        }
+        if let Some(&h) = self.npc_custody.hospital_lifts.get(&agent) {
+            return PlayerActivity::HospitalLift(h);
+        }
+        if let Some(&s) = self.npc_custody.subway_lifts.get(&agent) {
+            return PlayerActivity::SubwayLift(s);
+        }
+        if let Some(&esc) = self.npc_custody.escalators.get(&agent) {
+            return PlayerActivity::Escalator(esc);
+        }
+        if let Some(&st) = self.npc_custody.stretchers.get(&agent) {
+            return PlayerActivity::CarryingStretcher(st);
+        }
+        if self
+            .npc_custody
+            .airport_trips
+            .get(&agent)
+            .is_some_and(|t| matches!(t.phase, crate::AirportTripPhase::Flying { .. }))
+        {
+            return PlayerActivity::Flying;
+        }
+        if let Some(&bed) = self.actor_custody.beds.get(&agent) {
+            return PlayerActivity::BedRest(bed);
+        }
+        if let Some(&ha) = self.actor_custody.home_activities.get(&agent) {
+            return PlayerActivity::HomeActivity(ha);
+        }
+        self.actor_custody
+            .activities
+            .get(&agent)
+            .copied()
+            .unwrap_or(PlayerActivity::Free)
+    }
+
+    /// Flush the outgoing protagonist's active subsystem custody into unified per-actor maps.
+    pub(crate) fn store_protagonist_activity_into_custody(&mut self, old_id: AgentId) {
+        let act = self.activity;
+        self.activity = PlayerActivity::Free;
+        if let Some(vid) = self.npc_custody.player_vehicle.take() {
+            self.npc_custody.boarded_vehicles.insert(old_id, vid);
+        }
+        if let Some(trip) = self.airport_trip.take() {
+            self.npc_custody.airport_trips.insert(old_id, trip);
+        }
+        if let Some(load) = self.laundry.carried.take() {
+            self.npc_custody.laundry_carried.insert(old_id, load);
+        }
+        if let Some(parcel) = self.postal.carried.take() {
+            self.npc_custody.postal_carried.insert(old_id, parcel);
+        }
+        match act {
+            PlayerActivity::Free => {
+                self.actor_custody.activities.remove(&old_id);
+            }
+            PlayerActivity::DrivingVehicle(vid) => {
+                self.npc_custody.boarded_vehicles.insert(old_id, vid);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::Bus(ride) => {
+                self.npc_custody.buses.insert(old_id, ride);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::Train(ride) => {
+                self.npc_custody.trains.insert(old_id, ride);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::SurfaceRail(ride) => {
+                self.npc_custody.surface_rails.insert(old_id, ride);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::Ferry(ride) => {
+                self.npc_custody.ferries.insert(old_id, ride);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::AirportLink(ride) => {
+                self.npc_custody.airport_links.insert(old_id, ride);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::AirportCoach(ride) => {
+                self.npc_custody.airport_coaches.insert(old_id, ride);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::HospitalLift(h) => {
+                self.npc_custody.hospital_lifts.insert(old_id, h);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::SubwayLift(s) => {
+                self.npc_custody.subway_lifts.insert(old_id, s);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::Escalator(esc) => {
+                self.npc_custody.escalators.insert(old_id, esc);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::CarryingStretcher(st) => {
+                self.npc_custody.stretchers.insert(old_id, st);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::BedRest(bed) => {
+                self.actor_custody.beds.insert(old_id, bed);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::HomeActivity(ha) => {
+                self.actor_custody.home_activities.insert(old_id, ha);
+                self.actor_custody.activities.insert(old_id, act);
+            }
+            PlayerActivity::Flying => {
+                self.actor_custody.activities.insert(old_id, act);
+            }
+        }
+    }
+
+    /// Promote `new_id`'s unified per-actor custody onto the live protagonist projection.
+    pub(crate) fn load_protagonist_activity_from_custody(&mut self, new_id: AgentId) {
+        self.airport_trip = self.npc_custody.airport_trips.remove(&new_id);
+        self.laundry.carried = self.npc_custody.laundry_carried.remove(&new_id);
+        self.postal.carried = self.npc_custody.postal_carried.remove(&new_id);
+        let stored_act = self.actor_custody.activities.remove(&new_id);
+        if let Some(vid) = self.npc_custody.boarded_vehicles.remove(&new_id)
+            && self.parking.vehicles.contains_key(&vid)
+        {
+            self.npc_custody.player_vehicle = Some(vid);
+            self.activity = PlayerActivity::DrivingVehicle(vid);
+            return;
+        }
+        if let Some(ride) = self.npc_custody.buses.remove(&new_id) {
+            self.activity = PlayerActivity::Bus(ride);
+            return;
+        }
+        if let Some(ride) = self.npc_custody.trains.remove(&new_id) {
+            self.activity = PlayerActivity::Train(ride);
+            return;
+        }
+        if let Some(ride) = self.npc_custody.surface_rails.remove(&new_id) {
+            self.activity = PlayerActivity::SurfaceRail(ride);
+            return;
+        }
+        if let Some(ride) = self.npc_custody.ferries.remove(&new_id) {
+            self.activity = PlayerActivity::Ferry(ride);
+            return;
+        }
+        if let Some(ride) = self.npc_custody.airport_links.remove(&new_id) {
+            self.activity = PlayerActivity::AirportLink(ride);
+            return;
+        }
+        if let Some(ride) = self.npc_custody.airport_coaches.remove(&new_id) {
+            self.activity = PlayerActivity::AirportCoach(ride);
+            return;
+        }
+        if let Some(h) = self.npc_custody.hospital_lifts.remove(&new_id) {
+            self.activity = PlayerActivity::HospitalLift(h);
+            return;
+        }
+        if let Some(s) = self.npc_custody.subway_lifts.remove(&new_id) {
+            self.activity = PlayerActivity::SubwayLift(s);
+            return;
+        }
+        if let Some(esc) = self.npc_custody.escalators.remove(&new_id) {
+            self.activity = PlayerActivity::Escalator(esc);
+            return;
+        }
+        if let Some(st) = self.npc_custody.stretchers.remove(&new_id) {
+            self.activity = PlayerActivity::CarryingStretcher(st);
+            return;
+        }
+        if self
+            .airport_trip
+            .is_some_and(|t| matches!(t.phase, crate::AirportTripPhase::Flying { .. }))
+        {
+            self.activity = PlayerActivity::Flying;
+            return;
+        }
+        if let Some(bed) = self.actor_custody.beds.remove(&new_id) {
+            self.activity = PlayerActivity::BedRest(bed);
+            return;
+        }
+        if let Some(ha) = self.actor_custody.home_activities.remove(&new_id) {
+            self.activity = PlayerActivity::HomeActivity(ha);
+            return;
+        }
+        self.activity = stored_act.unwrap_or(PlayerActivity::Free);
+    }
+
+    /// Ensure the active protagonist is materialized inside `self.agents` as the unified
+    /// `InputController` and synchronized with `self.player` / `self.player_level`.
     pub fn ensure_player_agent(&mut self) -> AgentId {
+        let active = self.active_protagonist_id;
+        if active != AgentId(0) && self.agents.is_alive(active) {
+            let _ = self.agents.set_input_controller(active);
+            self.sync_player_to_agent();
+            return active;
+        }
         let id =
             self.agents
                 .ensure_player_slot_zero(self.player.x, self.player.y, self.player_level);
+        self.active_protagonist_id = id;
         self.sync_player_to_agent();
         id
     }
@@ -608,11 +867,12 @@ impl Sandbox {
         if self.agents.is_empty() {
             return;
         }
+        let active = self.active_protagonist_id;
         let driving_vehicle = self
             .driving_vehicle()
             .and_then(|vid| self.parking.vehicles.get(&vid).copied());
         let active_activity = self.activity();
-        let Some(k) = self.agents.get_kinematic_mut(AgentId(0)) else {
+        let Some(k) = self.agents.get_kinematic_mut(active) else {
             return;
         };
         k.pos_x = self.player.x;
@@ -657,13 +917,12 @@ impl Sandbox {
             k.flags &= !FLAG_IN_TRANSIT;
         }
         let first_item = self
-            .stock
-            .pocket
-            .keys()
-            .next()
-            .copied()
-            .or_else(|| self.agents.bag_of(AgentId(0)).first().map(|s| s.item));
-        if let Some(w) = self.agents.get_warm_mut(AgentId(0)) {
+            .agents
+            .bag_of(active)
+            .first()
+            .map(|s| s.item)
+            .or_else(|| self.stock.pocket.keys().next().copied());
+        if let Some(w) = self.agents.get_warm_mut(active) {
             w.set_carrying(first_item);
             w.meals = w.meals.max(self.stock.meals);
             w.flags &= !(WARM_FLAG_VEHICLE_BICYCLE
@@ -682,7 +941,7 @@ impl Sandbox {
     }
 
     pub fn agent_position(&self, agent: AgentId) -> StoreyPosition {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             StoreyPosition {
                 point: self.player,
                 level: self.player_level,
@@ -709,7 +968,7 @@ impl Sandbox {
     }
 
     pub fn equip_wearable_for(&mut self, agent: AgentId, kind: WearableKind) -> bool {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             self.ensure_player_agent();
         } else if !self.agents.is_alive(agent) {
             return false;
@@ -727,7 +986,7 @@ impl Sandbox {
         item: ItemKind,
         qty: u16,
     ) -> bool {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             self.ensure_player_agent();
         } else if !self.agents.is_alive(agent) {
             return false;
@@ -789,64 +1048,18 @@ impl Sandbox {
             .copied()
     }
 
+    pub(crate) fn point_on_non_grid_road_surface(&self, point: Point) -> bool {
+        self.point_on_non_grid_road(point)
+    }
+
     fn point_on_non_grid_road(&self, point: Point) -> bool {
         let WorldSource::Region(region) = self.worldgen() else {
             return false;
         };
-        let px = f64::from(point.x);
-        let pz = f64::from(point.y);
-        if region.features().non_grid_towns {
-            let c = point.chunk();
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    for edge in
-                        region.non_grid_road_edges_in_chunk(ChunkCoord::new(c.x + dx, c.y + dy))
-                    {
-                        let lim = f64::from(edge.tier.half_width_m()) + 0.75;
-                        let lim_sq = lim * lim;
-                        for seg in edge.points.windows(2) {
-                            let vx = seg[1][0] - seg[0][0];
-                            let vz = seg[1][1] - seg[0][1];
-                            let l2 = vx * vx + vz * vz;
-                            let t = if l2 > 1.0e-6 {
-                                (((px - seg[0][0]) * vx + (pz - seg[0][1]) * vz) / l2)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let ddx = px - (seg[0][0] + vx * t);
-                            let ddz = pz - (seg[0][1] + vz * t);
-                            if ddx * ddx + ddz * ddz <= lim_sq {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
+        if region.point_inside_non_grid_vehicle_lane(point) {
+            return true;
         }
-        if region.features().pcg_v2 {
-            for ribbon in region.outer_rural_lanes_in_chunk(point.chunk()) {
-                for w in ribbon.samples.windows(2) {
-                    let a = w[0].pos;
-                    let b = w[1].pos;
-                    let vx = b[0] - a[0];
-                    let vz = b[2] - a[2];
-                    let l2 = vx * vx + vz * vz;
-                    let t = if l2 > 1.0e-6 {
-                        (((px - a[0]) * vx + (pz - a[2]) * vz) / l2).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let ddx = px - (a[0] + vx * t);
-                    let ddz = pz - (a[2] + vz * t);
-                    let lim = f64::from(w[0].half_width_m.max(w[1].half_width_m)) + 0.75;
-                    if ddx * ddx + ddz * ddz <= lim * lim {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        self.is_citadel_graded_surface(point)
     }
 
     fn is_parking_or_driveway_surface(&self, point: Point, kind: VehicleKind) -> bool {
@@ -880,6 +1093,14 @@ impl Sandbox {
             })
     }
 
+    pub(crate) fn is_motor_drivable_surface_for_route(
+        &self,
+        point: Point,
+        kind: VehicleKind,
+    ) -> bool {
+        self.is_motor_drivable_surface(point, kind)
+    }
+
     fn is_motor_drivable_surface(&self, point: Point, kind: VehicleKind) -> bool {
         let tile = self.base_tile(point);
         if matches!(tile.terrain, Terrain::Road | Terrain::Bridge) || self.is_bridge_tile(point) {
@@ -888,7 +1109,7 @@ impl Sandbox {
         if self.point_on_non_grid_road(point) || self.is_parking_or_driveway_surface(point, kind) {
             return true;
         }
-        // Allow curb pull-in / pull-out on pavement directly bordering a road or bridge.
+        // Allow curb pull-in / pull-out on pavement directly bordering a road, non-grid street, or bridge.
         if tile.terrain == Terrain::Pavement {
             return [(0, -1), (1, 0), (0, 1), (-1, 0)]
                 .into_iter()
@@ -896,7 +1117,8 @@ impl Sandbox {
                     let nb = Point::new(point.x + dx, point.y + dy);
                     nb.in_bounds()
                         && (matches!(self.base_tile(nb).terrain, Terrain::Road | Terrain::Bridge)
-                            || self.is_bridge_tile(nb))
+                            || self.is_bridge_tile(nb)
+                            || self.point_on_non_grid_road(nb))
                 });
         }
         false
@@ -908,11 +1130,20 @@ impl Sandbox {
         to: Point,
         kind: VehicleKind,
     ) -> Result<(), DriveStepResult> {
-        if !kind.is_player_drivable() {
-            return Err(DriveStepResult::NotDriving);
-        }
         if self.player_level != 0 {
             return Err(DriveStepResult::BlockedSurface);
+        }
+        self.can_drive_vehicle_between_kind_at_ground(from, to, kind)
+    }
+
+    pub(crate) fn can_drive_vehicle_between_kind_at_ground(
+        &self,
+        from: Point,
+        to: Point,
+        kind: VehicleKind,
+    ) -> Result<(), DriveStepResult> {
+        if !kind.is_player_drivable() {
+            return Err(DriveStepResult::NotDriving);
         }
         if !crate::cardinal_neighbors(from, to) {
             return Err(DriveStepResult::InvalidDirection);
@@ -934,7 +1165,11 @@ impl Sandbox {
                 if !self.is_motor_drivable_surface(to, kind)
                     && !matches!(
                         to_tile.terrain,
-                        Terrain::Pavement | Terrain::Grass | Terrain::Sand
+                        Terrain::Pavement
+                            | Terrain::Grass
+                            | Terrain::Sand
+                            | Terrain::Field
+                            | Terrain::Forest
                     )
                 {
                     return Err(DriveStepResult::BlockedSurface);
@@ -980,6 +1215,17 @@ impl Sandbox {
         Ok(())
     }
 
+    /// True if a drivable vehicle of `kind` (`Car`, `Rv`, or `Bicycle`) can drive 1 cardinal step
+    /// from `from` to `to` (usable both while driving and when pre-flighting curb routes).
+    pub fn can_drive_vehicle_kind_between(
+        &self,
+        from: Point,
+        to: Point,
+        kind: VehicleKind,
+    ) -> bool {
+        self.can_drive_vehicle_between_kind(from, to, kind).is_ok()
+    }
+
     /// True if the player's currently driven vehicle can drive 1 cardinal step from `from` to `to`.
     pub fn can_drive_vehicle_between(&self, from: Point, to: Point) -> bool {
         let Some(vid) = self.driving_vehicle() else {
@@ -992,38 +1238,89 @@ impl Sandbox {
             .is_ok()
     }
 
-    /// Drive the player's active personal vehicle 1 cardinal tile in `(dx, dy)`, updating
-    /// `ParkedVehicle.parked_at` and `facing` continuously while blocking indoor/stairs/off-road entry.
-    pub fn drive_vehicle_step(&mut self, dx: i32, dy: i32) -> DriveStepResult {
+    /// Active personal vehicle ID driven by `agent` (protagonist or NPC).
+    pub fn driving_vehicle_for(&self, agent: AgentId) -> Option<VehicleId> {
+        if self.is_active_protagonist(agent) {
+            return self.driving_vehicle();
+        }
+        let vid = *self.npc_custody.boarded_vehicles.get(&agent)?;
+        self.parking.vehicles.contains_key(&vid).then_some(vid)
+    }
+
+    /// Drive an actor's active personal vehicle 1 cardinal tile in `(dx, dy)`, updating
+    /// `ParkedVehicle.parked_at` and `facing` continuously, yielding to pedestrians on
+    /// roadways/crosswalks, and blocking indoor/stairs/off-road entry. Identical for
+    /// both protagonist and autonomous NPCs.
+    pub fn drive_vehicle_step_for(&mut self, agent: AgentId, dx: i32, dy: i32) -> DriveStepResult {
         let Some(facing) = step_to_facing(dx, dy) else {
             return DriveStepResult::InvalidDirection;
         };
-        let Some(vid) = self.driving_vehicle() else {
+        let is_protag = self.is_active_protagonist(agent);
+        let Some(vid) = self.driving_vehicle_for(agent) else {
             return DriveStepResult::NotDriving;
         };
         let Some(v) = self.parking.vehicles.get(&vid).copied() else {
             return DriveStepResult::NotDriving;
         };
-        if self.activity.is_free() {
+        if is_protag && self.activity.is_free() {
             self.activity = PlayerActivity::DrivingVehicle(vid);
         }
-        let from = self.player;
+        let pos = self.agent_position(agent);
+        if pos.level != 0 {
+            return DriveStepResult::BlockedSurface;
+        }
+        let from = pos.point;
         let to = Point::new(from.x + dx, from.y + dy);
-        if let Err(reason) = self.can_drive_vehicle_between_kind(from, to, v.kind) {
+        if let Err(reason) = self.can_drive_vehicle_between_kind_at_ground(from, to, v.kind) {
             return reason;
         }
-        self.end_conversation();
-        self.player = to;
-        self.player_level = 0;
-        self.interior = None;
+        // Yield to any ground-level unseated pedestrian ahead on `to` (protagonist OR NPC).
+        let ped_on_target = (!is_protag
+            && self.player_level == 0
+            && self.activity().can_step()
+            && self.player == to)
+            || self.agents.kinematics().iter().enumerate().any(|(idx, k)| {
+                idx != agent.0 as usize
+                    && (k.flags & FLAG_ALIVE) != 0
+                    && (k.flags & (FLAG_SEATED | crate::agents::FLAG_SLEEPING)) == 0
+                    && k.level == 0
+                    && k.pos_x == to.x
+                    && k.pos_y == to.y
+            });
+        if ped_on_target {
+            return DriveStepResult::BlockedObstacle;
+        }
         let _ = self.parking.update_vehicle_pose(vid, to, facing);
-        self.update_hall_sight(true);
-        self.sync_player_to_agent();
+        if let Some(km) = self.agents.get_kinematic_mut(agent) {
+            km.pos_x = to.x;
+            km.pos_y = to.y;
+            km.level = 0;
+            km.facing = facing;
+            km.sub_x = 0;
+            km.sub_y = 0;
+            km.vel_x = (dx as i16).saturating_mul(i16::from(v.kind.speed_tiles_per_tick()) * 100);
+            km.vel_y = (dy as i16).saturating_mul(i16::from(v.kind.speed_tiles_per_tick()) * 100);
+            km.blocked_ticks = 0;
+        }
+        if is_protag {
+            self.end_conversation();
+            self.player = to;
+            self.player_level = 0;
+            self.interior = None;
+            self.active_non_grid = None;
+            self.update_hall_sight(true);
+            self.sync_player_to_agent();
+        }
         DriveStepResult::Moved {
             to,
             facing,
             steps_taken: 1,
         }
+    }
+
+    /// Drive the active protagonist's personal vehicle 1 cardinal tile in `(dx, dy)`.
+    pub fn drive_vehicle_step(&mut self, dx: i32, dy: i32) -> DriveStepResult {
+        self.drive_vehicle_step_for(self.active_protagonist_id, dx, dy)
     }
 
     /// Advance the player's driven vehicle up to `max_steps` (clamped to `VehicleKind::speed_tiles_per_tick()`)
@@ -1113,7 +1410,8 @@ impl Sandbox {
         let Some(v) = self.nearby_drivable_vehicle(max_manhattan) else {
             return VehicleBoardAction::NoVehicleNearby;
         };
-        if self.board_vehicle_for_within(AgentId(0), v.id, max_manhattan) {
+        let active = self.active_protagonist_id;
+        if self.board_vehicle_for_within(active, v.id, max_manhattan) {
             VehicleBoardAction::Boarded {
                 vehicle_id: v.id,
                 kind: v.kind,
@@ -1162,10 +1460,11 @@ impl Sandbox {
         self.player = exit_tile;
         self.player_level = 0;
         self.refresh_ground_interior();
-        if let Some(k) = self.agents.get_kinematic_mut(AgentId(0)) {
+        let active = self.active_protagonist_id;
+        if let Some(k) = self.agents.get_kinematic_mut(active) {
             k.flags &= !(FLAG_IN_TRANSIT | FLAG_SEATED);
         }
-        if let Some(w) = self.agents.get_warm_mut(AgentId(0)) {
+        if let Some(w) = self.agents.get_warm_mut(active) {
             w.flags &= !(WARM_FLAG_VEHICLE_BICYCLE
                 | WARM_FLAG_VEHICLE_CAR
                 | WARM_FLAG_VEHICLE_RV
@@ -1186,7 +1485,7 @@ impl Sandbox {
         }
     }
 
-    /// Board a `ParkedVehicle` (`Bicycle`, `Car`, or `Rv`) for either player (`AgentId(0)`) or an NPC.
+    /// Board a `ParkedVehicle` (`Bicycle`, `Car`, or `Rv`) for either active protagonist or an NPC.
     pub fn board_vehicle_for(&mut self, agent: AgentId, vehicle_id: u32) -> bool {
         self.board_vehicle_for_within(agent, vehicle_id, 2)
     }
@@ -1197,7 +1496,8 @@ impl Sandbox {
         vehicle_id: u32,
         max_manhattan: u32,
     ) -> bool {
-        let pos = if agent == AgentId(0) {
+        let is_protag = self.is_active_protagonist(agent);
+        let pos = if is_protag {
             self.ensure_player_agent();
             if !self.activity().is_free() || self.driving_vehicle().is_some() {
                 return false;
@@ -1236,20 +1536,26 @@ impl Sandbox {
         if !self.parking.board_vehicle(vehicle_id, agent) {
             return false;
         }
-        if agent == AgentId(0) {
+        if is_protag {
             self.npc_custody.player_vehicle = Some(vehicle_id);
             self.activity = PlayerActivity::DrivingVehicle(vehicle_id);
             self.inspect_vehicle_cutaway = None;
             self.interior = None;
+            self.active_non_grid = None;
             self.player_level = 0;
             self.player = v.parked_at;
         } else {
             self.npc_custody.boarded_vehicles.insert(agent, vehicle_id);
+            self.actor_custody
+                .activities
+                .insert(agent, PlayerActivity::DrivingVehicle(vehicle_id));
         }
         if let Some(k) = self.agents.get_kinematic_mut(agent) {
             k.pos_x = v.parked_at.x;
             k.pos_y = v.parked_at.y;
             k.facing = v.facing % 4;
+            k.sub_x = 0;
+            k.sub_y = 0;
             k.flags |= FLAG_IN_TRANSIT | FLAG_SEATED;
         }
         if let Some(w) = self.agents.get_warm_mut(agent) {
@@ -1260,7 +1566,7 @@ impl Sandbox {
                 VehicleKind::Ferry => WARM_FLAG_VEHICLE_FERRY,
             };
         }
-        if agent == AgentId(0) {
+        if is_protag {
             self.update_hall_sight(true);
             self.sync_player_to_agent();
         }
@@ -1285,9 +1591,10 @@ impl Sandbox {
     }
 
     /// Alight from a `Bicycle`, `Car`, `Rv`, or `Ferry`, parking it cleanly at `bay_id` (or current tile)
-    /// and moving the player onto a safe adjacent walkable curb tile when available.
+    /// and stepping BOTH protagonist AND NPCs onto a safe adjacent walkable curb tile when available.
     pub fn alight_vehicle_for(&mut self, agent: AgentId, bay_id: Option<u32>) -> bool {
-        let (vehicle_id, at) = if agent == AgentId(0) {
+        let is_protag = self.is_active_protagonist(agent);
+        let (vehicle_id, at) = if is_protag {
             let Some(vid) = self.driving_vehicle() else {
                 return false;
             };
@@ -1302,19 +1609,15 @@ impl Sandbox {
             (vid, Point::new(k.pos_x, k.pos_y))
         };
         let prev_vehicle = self.parking.vehicles.get(&vehicle_id).copied();
-        let exit_tile = if agent == AgentId(0) {
-            let park_at = bay_id
-                .and_then(|bid| self.parking.bays.get(&bid).map(|b| b.at))
-                .unwrap_or(at);
-            let facing = prev_vehicle.map_or(0, |v| v.facing);
-            self.find_safe_alight_tile(park_at, facing)
-        } else {
-            None
-        };
+        let park_at = bay_id
+            .and_then(|bid| self.parking.bays.get(&bid).map(|b| b.at))
+            .unwrap_or(at);
+        let facing = prev_vehicle.map_or(0, |v| v.facing);
+        let exit_tile = self.find_safe_alight_tile(park_at, facing);
         if !self.parking.alight_vehicle(vehicle_id, at, bay_id) {
             return false;
         }
-        if agent == AgentId(0) {
+        if is_protag {
             self.npc_custody.player_vehicle = None;
             if matches!(self.activity, PlayerActivity::DrivingVehicle(_)) {
                 self.activity = PlayerActivity::Free;
@@ -1331,8 +1634,16 @@ impl Sandbox {
             }
         } else {
             self.npc_custody.boarded_vehicles.remove(&agent);
+            self.actor_custody.activities.remove(&agent);
         }
         if let Some(k) = self.agents.get_kinematic_mut(agent) {
+            if !is_protag && let Some(tile) = exit_tile {
+                k.pos_x = tile.x;
+                k.pos_y = tile.y;
+                k.level = 0;
+                k.sub_x = 0;
+                k.sub_y = 0;
+            }
             k.flags &= !(FLAG_IN_TRANSIT | FLAG_SEATED);
         }
         if let Some(w) = self.agents.get_warm_mut(agent) {
@@ -1341,7 +1652,7 @@ impl Sandbox {
                 | WARM_FLAG_VEHICLE_RV
                 | WARM_FLAG_VEHICLE_FERRY);
         }
-        if agent == AgentId(0) {
+        if is_protag {
             self.update_hall_sight(true);
             self.sync_player_to_agent();
         }
@@ -1349,7 +1660,7 @@ impl Sandbox {
     }
 
     pub fn agent_vehicle_mode(&self, agent: AgentId) -> VehicleMode {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             if let Some(vid) = self.driving_vehicle()
                 && let Some(v) = self.parking.vehicles.get(&vid)
             {
@@ -1406,26 +1717,72 @@ impl Sandbox {
         }
     }
 
-    /// Unified `ActionVerb` executor shared by `AgentId(0)` (player) and all autonomous NPCs.
-    pub fn execute_action(&mut self, agent: AgentId, verb: ActionVerb) -> ActionOutcome {
-        if agent == AgentId(0) {
+    /// Unified `ActionVerb` / `ActorAction` executor shared identically by the active
+    /// protagonist and all autonomous NPCs.
+    pub fn execute_actor_action(
+        &mut self,
+        agent: AgentId,
+        action: impl Into<ActorAction>,
+    ) -> ActionOutcome {
+        let is_protag = self.is_active_protagonist(agent);
+        if is_protag {
             self.ensure_player_agent();
         } else if !self.agents.is_alive(agent) {
             return ActionOutcome::Rejected(ActionRejectReason::InvalidAgent);
         }
 
+        let verb = match action.into() {
+            ActorAction::Verb(v) => v,
+            ActorAction::OperateDoor {
+                at,
+                unlock_if_owner,
+            } => {
+                return match self.operate_door_for(agent, at, unlock_if_owner) {
+                    crate::ActionResult::DoorOpened | crate::ActionResult::DoorClosed => {
+                        ActionOutcome::StateChanged
+                    }
+                    crate::ActionResult::DoorLocked => {
+                        ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
+                    }
+                    crate::ActionResult::DoorOccupied => {
+                        ActionOutcome::Rejected(ActionRejectReason::Occupied)
+                    }
+                    _ => ActionOutcome::Rejected(ActionRejectReason::OutOfReach),
+                };
+            }
+            ActorAction::UseStairs { ascending } => {
+                return if self.use_stairs_for(agent, ascending) {
+                    ActionOutcome::StateChanged
+                } else {
+                    ActionOutcome::Rejected(ActionRejectReason::Unavailable)
+                };
+            }
+            ActorAction::DriveVehicleStep { dx, dy } => {
+                return match self.drive_vehicle_step_for(agent, dx, dy) {
+                    DriveStepResult::Moved { to, .. } => ActionOutcome::Moved(to),
+                    DriveStepResult::InvalidDirection => {
+                        ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
+                    }
+                    DriveStepResult::NotDriving => {
+                        ActionOutcome::Rejected(ActionRejectReason::Unavailable)
+                    }
+                    _ => ActionOutcome::Rejected(ActionRejectReason::Occupied),
+                };
+            }
+        };
+
         match verb {
             ActionVerb::MoveStep { dx, dy } => {
-                if agent == AgentId(0) {
-                    if self.driving_vehicle().is_some() {
-                        match self.drive_vehicle_step(dx, dy) {
-                            DriveStepResult::Moved { to, .. } => ActionOutcome::Moved(to),
-                            DriveStepResult::InvalidDirection => {
-                                ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
-                            }
-                            _ => ActionOutcome::Rejected(ActionRejectReason::Occupied),
+                if self.driving_vehicle_for(agent).is_some() {
+                    match self.drive_vehicle_step_for(agent, dx, dy) {
+                        DriveStepResult::Moved { to, .. } => ActionOutcome::Moved(to),
+                        DriveStepResult::InvalidDirection => {
+                            ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
                         }
-                    } else if self.step(dx, dy) {
+                        _ => ActionOutcome::Rejected(ActionRejectReason::Occupied),
+                    }
+                } else if is_protag {
+                    if self.step(dx, dy) {
                         self.sync_player_to_agent();
                         ActionOutcome::Moved(self.player)
                     } else {
@@ -1460,52 +1817,40 @@ impl Sandbox {
                 }
             }
             ActionVerb::ToggleDoor { target } => {
-                if agent == AgentId(0) {
-                    match self.interact(target) {
-                        crate::ActionResult::DoorOpened | crate::ActionResult::DoorClosed => {
-                            ActionOutcome::StateChanged
-                        }
-                        crate::ActionResult::DoorOccupied => {
-                            ActionOutcome::Rejected(ActionRejectReason::Occupied)
-                        }
-                        crate::ActionResult::DoorLocked => {
-                            ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
-                        }
-                        _ => ActionOutcome::Rejected(ActionRejectReason::OutOfReach),
+                match self.operate_door_for(agent, target, false) {
+                    crate::ActionResult::DoorOpened | crate::ActionResult::DoorClosed => {
+                        ActionOutcome::StateChanged
                     }
-                } else {
-                    let pos = self.agent_position(agent);
-                    if pos.point.x.abs_diff(target.x) + pos.point.y.abs_diff(target.y) > 1 {
-                        return ActionOutcome::Rejected(ActionRejectReason::OutOfReach);
+                    crate::ActionResult::DoorOccupied => {
+                        ActionOutcome::Rejected(ActionRejectReason::Occupied)
                     }
-                    match self.toggle_door_at(
-                        StoreyPosition {
-                            point: target,
-                            level: pos.level,
-                        },
-                        false,
-                    ) {
-                        crate::ActionResult::DoorOpened | crate::ActionResult::DoorClosed => {
-                            ActionOutcome::StateChanged
-                        }
-                        crate::ActionResult::DoorLocked => {
-                            ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
-                        }
-                        _ => ActionOutcome::Rejected(ActionRejectReason::Occupied),
+                    crate::ActionResult::DoorLocked => {
+                        ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
                     }
+                    _ => ActionOutcome::Rejected(ActionRejectReason::OutOfReach),
                 }
             }
             ActionVerb::ToggleDoorLock { target } => {
-                if agent == AgentId(0) && self.toggle_door_lock(target).is_some() {
+                if self.toggle_door_lock_for(agent, target).is_some() {
                     ActionOutcome::StateChanged
                 } else {
                     ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
                 }
             }
             ActionVerb::TakeItem { at, item } => {
-                if agent == AgentId(0) {
+                if is_protag {
                     if self.take_item(at, item) {
                         self.sync_player_to_agent();
+                        self.push_interaction_fx(SkuInteractionEvent {
+                            tick: self.inhabitant_tick(),
+                            actor: agent,
+                            target_actor: None,
+                            pos: at,
+                            verb: InteractionVerb::Pickup,
+                            item: Some(item),
+                            hs_family: None,
+                            cents_delta: 0,
+                        });
                         ActionOutcome::Ok
                     } else {
                         ActionOutcome::Rejected(ActionRejectReason::Unavailable)
@@ -1531,7 +1876,17 @@ impl Sandbox {
                         self.agent_take_encumbrance_item(agent, item, 1);
                         return ActionOutcome::Rejected(ActionRejectReason::Unavailable);
                     }
-                    self.agents.add_bag_item(agent, item, 1);
+                    let _ = self.add_agent_bag_item(agent, item, 1);
+                    self.push_interaction_fx(SkuInteractionEvent {
+                        tick: self.inhabitant_tick(),
+                        actor: agent,
+                        target_actor: None,
+                        pos: at,
+                        verb: InteractionVerb::Pickup,
+                        item: Some(item),
+                        hs_family: None,
+                        cents_delta: 0,
+                    });
                     self.record_assemblage_event(ActorObjectAssemblage {
                         tick: self.inhabitant_tick(),
                         actor: agent,
@@ -1547,16 +1902,26 @@ impl Sandbox {
                 }
             }
             ActionVerb::PutItem { at, item } => {
-                if agent == AgentId(0) {
+                if is_protag {
                     if self.put_item(at, item) {
                         self.sync_player_to_agent();
+                        self.push_interaction_fx(SkuInteractionEvent {
+                            tick: self.inhabitant_tick(),
+                            actor: agent,
+                            target_actor: None,
+                            pos: at,
+                            verb: InteractionVerb::Pickup,
+                            item: Some(item),
+                            hs_family: None,
+                            cents_delta: 0,
+                        });
                         ActionOutcome::Ok
                     } else {
                         ActionOutcome::Rejected(ActionRejectReason::Unavailable)
                     }
                 } else {
                     let pos = self.agent_position(agent);
-                    if self.agents.remove_bag_item(agent, item, 1) == 0 {
+                    if self.remove_agent_bag_item(agent, item, 1) == 0 {
                         return ActionOutcome::Rejected(ActionRejectReason::Unavailable);
                     }
                     let Some(building) = self
@@ -1564,28 +1929,57 @@ impl Sandbox {
                         .map(|c| c.owner())
                         .or_else(|| self.worldgen().building_id_at(at.point))
                     else {
-                        self.agents.add_bag_item(agent, item, 1);
+                        let _ = self.add_agent_bag_item(agent, item, 1);
                         return ActionOutcome::Rejected(ActionRejectReason::Unavailable);
                     };
                     if !self.deposit_stock(building, at, pos, item) {
-                        self.agents.add_bag_item(agent, item, 1);
+                        let _ = self.add_agent_bag_item(agent, item, 1);
                         return ActionOutcome::Rejected(ActionRejectReason::Unavailable);
                     }
                     self.agent_take_encumbrance_item(agent, item, 1);
+                    self.push_interaction_fx(SkuInteractionEvent {
+                        tick: self.inhabitant_tick(),
+                        actor: agent,
+                        target_actor: None,
+                        pos: at,
+                        verb: InteractionVerb::Pickup,
+                        item: Some(item),
+                        hs_family: None,
+                        cents_delta: 0,
+                    });
                     ActionOutcome::Ok
                 }
             }
             ActionVerb::EatItem { item } => {
-                if agent == AgentId(0) {
+                let fx_verb = if is_beverage_item(item) {
+                    InteractionVerb::ConsumeDrink
+                } else {
+                    InteractionVerb::ConsumeEat
+                };
+                if is_protag {
                     if self.eat_item(item) {
-                        let mut n = self.agents.needs_of(AgentId(0));
+                        let mut n = self.agents.needs_of(agent);
                         n.hunger = n.hunger.saturating_sub(35);
+                        if is_beverage_item(item) {
+                            n.thirst = n.thirst.saturating_sub(28);
+                        }
                         n.morale = n.morale.saturating_add(5).min(100);
-                        self.agents.set_needs(AgentId(0), n);
+                        self.agents.set_needs(agent, n);
                         self.sync_player_to_agent();
+                        let pos = self.agent_position(agent);
+                        self.push_interaction_fx(SkuInteractionEvent {
+                            tick: self.inhabitant_tick(),
+                            actor: agent,
+                            target_actor: None,
+                            pos,
+                            verb: fx_verb,
+                            item: Some(item),
+                            hs_family: None,
+                            cents_delta: 0,
+                        });
                         self.record_assemblage_event(ActorObjectAssemblage {
                             tick: self.inhabitant_tick(),
-                            actor: AgentId(0),
+                            actor: agent,
                             object: AssemblageObject::Item(item),
                             icatus: IcatusDivision::SelfCareMaintenance,
                             isic: Some(IsicSection::T),
@@ -1598,15 +1992,29 @@ impl Sandbox {
                     } else {
                         ActionOutcome::Rejected(ActionRejectReason::Unavailable)
                     }
-                } else if item.is_food() && self.agents.remove_bag_item(agent, item, 1) == 1 {
+                } else if item.is_food() && self.remove_agent_bag_item(agent, item, 1) == 1 {
                     self.agent_take_encumbrance_item(agent, item, 1);
                     let mut n = self.agents.needs_of(agent);
                     n.hunger = n.hunger.saturating_sub(35);
+                    if is_beverage_item(item) {
+                        n.thirst = n.thirst.saturating_sub(28);
+                    }
                     n.morale = n.morale.saturating_add(5).min(100);
                     self.agents.set_needs(agent, n);
                     if let Some(w) = self.agents.get_warm_mut(agent) {
                         w.meals = w.meals.saturating_add(1);
                     }
+                    let pos = self.agent_position(agent);
+                    self.push_interaction_fx(SkuInteractionEvent {
+                        tick: self.inhabitant_tick(),
+                        actor: agent,
+                        target_actor: None,
+                        pos,
+                        verb: fx_verb,
+                        item: Some(item),
+                        hs_family: None,
+                        cents_delta: 0,
+                    });
                     self.record_assemblage_event(ActorObjectAssemblage {
                         tick: self.inhabitant_tick(),
                         actor: agent,
@@ -1624,33 +2032,17 @@ impl Sandbox {
                 }
             }
             ActionVerb::RestOnBed { head } => {
-                if agent == AgentId(0) {
-                    if self.rest_on_bed(head) {
-                        ActionOutcome::StateChanged
-                    } else {
-                        ActionOutcome::Rejected(ActionRejectReason::Unavailable)
-                    }
-                } else {
-                    if let Some(k) = self.agents.get_kinematic_mut(agent) {
-                        k.pos_x = head.x;
-                        k.pos_y = head.y;
-                        k.flags |= FLAG_SEATED | crate::agents::FLAG_SLEEPING;
-                    }
+                if self.rest_on_bed_for(agent, head) {
                     ActionOutcome::StateChanged
+                } else {
+                    ActionOutcome::Rejected(ActionRejectReason::Unavailable)
                 }
             }
             ActionVerb::LeaveBed => {
-                if agent == AgentId(0) {
-                    if self.leave_bed() {
-                        ActionOutcome::StateChanged
-                    } else {
-                        ActionOutcome::Rejected(ActionRejectReason::Unavailable)
-                    }
-                } else {
-                    if let Some(k) = self.agents.get_kinematic_mut(agent) {
-                        k.flags &= !(FLAG_SEATED | crate::agents::FLAG_SLEEPING);
-                    }
+                if self.leave_bed_for(agent) {
                     ActionOutcome::StateChanged
+                } else {
+                    ActionOutcome::Rejected(ActionRejectReason::Unavailable)
                 }
             }
             ActionVerb::ToggleCurtain { wall } => {
@@ -1668,7 +2060,7 @@ impl Sandbox {
                 }
             }
             ActionVerb::ControlRadio { at, control } => {
-                if agent == AgentId(0) && !self.activity.is_free() {
+                if is_protag && !self.activity.is_free() {
                     return ActionOutcome::Rejected(ActionRejectReason::Occupied);
                 }
                 if self.control_radio_at(agent, at, control).is_some() {
@@ -1944,6 +2336,17 @@ impl Sandbox {
             }
             ActionVerb::EquipWearable(kind) => {
                 if self.equip_wearable_for(agent, kind) {
+                    let pos = self.agent_position(agent);
+                    self.push_interaction_fx(SkuInteractionEvent {
+                        tick: self.inhabitant_tick(),
+                        actor: agent,
+                        target_actor: None,
+                        pos,
+                        verb: InteractionVerb::EquipUse,
+                        item: None,
+                        hs_family: None,
+                        cents_delta: 0,
+                    });
                     ActionOutcome::StateChanged
                 } else {
                     ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
@@ -1952,12 +2355,28 @@ impl Sandbox {
             ActionVerb::EquipHand { item, two_handed } => {
                 let profile = self.npc_custody.inventories.entry(agent).or_default();
                 if profile.carry.equip(item, two_handed) {
+                    let pos = self.agent_position(agent);
+                    self.push_interaction_fx(SkuInteractionEvent {
+                        tick: self.inhabitant_tick(),
+                        actor: agent,
+                        target_actor: None,
+                        pos,
+                        verb: InteractionVerb::EquipUse,
+                        item: Some(item),
+                        hs_family: None,
+                        cents_delta: 0,
+                    });
                     ActionOutcome::StateChanged
                 } else {
                     ActionOutcome::Rejected(ActionRejectReason::OverEncumbered)
                 }
             }
         }
+    }
+
+    /// Compatibility wrapper delegating directly to [`Self::execute_actor_action`].
+    pub fn execute_action(&mut self, agent: AgentId, verb: ActionVerb) -> ActionOutcome {
+        self.execute_actor_action(agent, verb)
     }
 
     /// Upsert one non-`Person` actor model into `AgentStore` by `stable_id`, keeping
@@ -2324,7 +2743,7 @@ impl Sandbox {
     }
 
     fn validate_tier0_swing_actor(&mut self, actor: AgentId) -> Result<(), ActionRejectReason> {
-        if actor == AgentId(0) {
+        if self.is_active_protagonist(actor) {
             self.ensure_player_agent();
             if !self.activity().can_interact_with_world() || self.driving_vehicle().is_some() {
                 return Err(ActionRejectReason::Occupied);

@@ -4,15 +4,17 @@
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapterInfo, RenderInstance};
 use bevy::render::settings::{Backends, Dx12Compiler, WgpuFeatures, WgpuSettings};
+use rustc_hash::FxHashMap;
 use sandbox_world::{
-    PsoDriverCacheKey, PsoDriverManifest, PsoInvalidationOutcome,
-    pso_soak_v53::{PSO_BACKEND_DX12, PSO_BACKEND_METAL, PSO_BACKEND_VULKAN},
+    PsoDriverCacheKey, PsoDriverManifest, PsoInvalidationOutcome, PsoManifestValidation,
+    pso_soak_v53::{PSO_BACKEND_DX12, PSO_BACKEND_METAL, PSO_BACKEND_VULKAN, PSO_MANIFEST_VERSION},
     validate_or_invalidate_driver_pso_manifest,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 /// Schema version for cross-driver DX12/Vulkan BLAKE3 shader & pipeline warm-cache manifests.
 pub const PSO_WARM_CACHE_SCHEMA_VERSION: u32 = 1;
@@ -85,53 +87,238 @@ fn sanitize_driver_slug(raw: &str) -> String {
     }
 }
 
-/// Collect and BLAKE3-hash the canonical Bevy 0.20 `.wesl` pipeline shaders (`crowd_vat.wesl`,
-/// `ogc_cloth_xpbd.wesl`, `ogc_garment.wesl`, `cinema_sight.wesl`) under `<repo_root>`.
-pub fn collect_canonical_pso_shader_entries(repo_root: &Path) -> Vec<PsoWarmCacheEntry> {
-    const SHADERS: &[(&str, &str)] = &[
-        ("crowd_vat_instanced_pbr", "assets/shaders/crowd_vat.wesl"),
-        (
-            "ogc_xpbd_cloth_compute",
-            "assets/shaders/ogc_cloth_xpbd.wesl",
-        ),
-        (
-            "ogc_garment_skinned_pbr",
-            "crates/bevy_client/src/assembly_view/inhabited/ogc_garment.wesl",
-        ),
-        ("cinema_sight_post_pbr", "assets/shaders/cinema_sight.wesl"),
-    ];
-    let mut entries = Vec::with_capacity(SHADERS.len() + 2);
-    for &(pipeline_key, rel) in SHADERS {
+const CANONICAL_PSO_SHADERS: &[(&str, &str)] = &[
+    ("crowd_vat_instanced_pbr", "assets/shaders/crowd_vat.wesl"),
+    (
+        "ogc_xpbd_cloth_compute",
+        "assets/shaders/ogc_cloth_xpbd.wesl",
+    ),
+    (
+        "ogc_garment_skinned_pbr",
+        "crates/bevy_client/src/assembly_view/inhabited/ogc_garment.wesl",
+    ),
+    ("cinema_sight_post_pbr", "assets/shaders/cinema_sight.wesl"),
+];
+
+const BUILTIN_PSO_SIGNATURES: &[(&str, &str)] = &[
+    (
+        "q013_sku_atlas_1draw_pbr",
+        "bevy_0.20_standard_pbr_bc7_bc5_ktx2_v52",
+    ),
+    (
+        "cc0_v32_skinned_72j_morph42",
+        "bevy_0.20_skinned_72j_morph42_facs24_v52",
+    ),
+];
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PsoWarmSyncMetrics {
+    shader_files_hashed: u64,
+    manifest_files_written: u64,
+    used_in_process_memo: bool,
+    used_disk_short_circuit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileMetaStamp {
+    bytes: u64,
+    modified_unix_ns: u128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedShaderFileStamp {
+    pipeline_key: String,
+    shader_rel_path: String,
+    stamp: FileMetaStamp,
+    blake3_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedWarmStampSidecar {
+    schema_version: u32,
+    driver_signature: String,
+    compiler_signature: String,
+    driver_build_hash: u64,
+    shader_tree_blake3: [u8; 32],
+    shader_files: Vec<PersistedShaderFileStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct MemoizedShaderDigest {
+    stamp: FileMetaStamp,
+    blake3_hex: String,
+}
+
+#[derive(Clone, Debug)]
+struct WarmManifestMemoEntry {
+    adapter_name: String,
+    vendor_id: u32,
+    device_id: u32,
+    driver_signature: String,
+    backend: String,
+    compiler_signature: String,
+    manifest_stamp: FileMetaStamp,
+    driver_manifest_stamp: FileMetaStamp,
+    shader_stamps: Vec<(PathBuf, Option<FileMetaStamp>)>,
+    manifest: PsoWarmCacheManifest,
+    driver_manifest: PsoDriverManifest,
+}
+
+fn file_meta_stamp(path: &Path) -> Option<FileMetaStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified_unix_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(FileMetaStamp {
+        bytes: meta.len(),
+        modified_unix_ns,
+    })
+}
+
+fn shader_digest_memo() -> &'static parking_lot::Mutex<FxHashMap<PathBuf, MemoizedShaderDigest>> {
+    static MEMO: OnceLock<parking_lot::Mutex<FxHashMap<PathBuf, MemoizedShaderDigest>>> =
+        OnceLock::new();
+    MEMO.get_or_init(|| parking_lot::Mutex::new(FxHashMap::default()))
+}
+
+fn warm_manifest_memo() -> &'static parking_lot::Mutex<FxHashMap<PathBuf, WarmManifestMemoEntry>> {
+    static MEMO: OnceLock<parking_lot::Mutex<FxHashMap<PathBuf, WarmManifestMemoEntry>>> =
+        OnceLock::new();
+    MEMO.get_or_init(|| parking_lot::Mutex::new(FxHashMap::default()))
+}
+
+fn builtin_pso_entries() -> &'static [PsoWarmCacheEntry] {
+    static BUILTINS: OnceLock<Vec<PsoWarmCacheEntry>> = OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        BUILTIN_PSO_SIGNATURES
+            .iter()
+            .map(|&(key, tag)| PsoWarmCacheEntry {
+                pipeline_key: key.to_string(),
+                shader_rel_path: format!("builtin://{key}"),
+                source_bytes: tag.len() as u64,
+                blake3_hex: blake3::hash(tag.as_bytes()).to_hex().to_string(),
+            })
+            .collect()
+    })
+}
+
+fn current_repo_shader_stamps(repo_root: &Path) -> Vec<(PathBuf, Option<FileMetaStamp>)> {
+    CANONICAL_PSO_SHADERS
+        .iter()
+        .map(|&(_, rel)| {
+            let full = repo_root.join(rel);
+            let stamp = file_meta_stamp(&full);
+            (full, stamp)
+        })
+        .collect()
+}
+
+fn collect_pso_shader_entries_with_stamps(
+    repo_root: &Path,
+    persisted: Option<&PersistedWarmStampSidecar>,
+) -> (
+    Vec<PsoWarmCacheEntry>,
+    Vec<PersistedShaderFileStamp>,
+    Vec<(PathBuf, Option<FileMetaStamp>)>,
+    u64,
+) {
+    let mut entries =
+        Vec::with_capacity(CANONICAL_PSO_SHADERS.len() + BUILTIN_PSO_SIGNATURES.len());
+    let mut file_stamps = Vec::with_capacity(CANONICAL_PSO_SHADERS.len());
+    let mut raw_stamps = Vec::with_capacity(CANONICAL_PSO_SHADERS.len());
+    let mut hashed_files = 0_u64;
+
+    for &(pipeline_key, rel) in CANONICAL_PSO_SHADERS {
         let full = repo_root.join(rel);
+        let live_stamp = file_meta_stamp(&full);
+        raw_stamps.push((full.clone(), live_stamp));
+
+        if let Some(stamp) = live_stamp {
+            let cached_hex = {
+                let memo = shader_digest_memo().lock();
+                memo.get(&full)
+                    .filter(|m| m.stamp == stamp)
+                    .map(|m| m.blake3_hex.clone())
+            }
+            .or_else(|| {
+                let hit = persisted.and_then(|sidecar| {
+                    sidecar.shader_files.iter().find(|s| {
+                        s.pipeline_key == pipeline_key
+                            && s.shader_rel_path == rel
+                            && s.stamp == stamp
+                    })
+                })?;
+                shader_digest_memo().lock().insert(
+                    full.clone(),
+                    MemoizedShaderDigest {
+                        stamp,
+                        blake3_hex: hit.blake3_hex.clone(),
+                    },
+                );
+                Some(hit.blake3_hex.clone())
+            });
+
+            if let Some(digest) = cached_hex {
+                file_stamps.push(PersistedShaderFileStamp {
+                    pipeline_key: pipeline_key.to_string(),
+                    shader_rel_path: rel.to_string(),
+                    stamp,
+                    blake3_hex: digest.clone(),
+                });
+                entries.push(PsoWarmCacheEntry {
+                    pipeline_key: pipeline_key.to_string(),
+                    shader_rel_path: rel.to_string(),
+                    source_bytes: stamp.bytes,
+                    blake3_hex: digest,
+                });
+                continue;
+            }
+        }
+
         if let Ok(bytes) = std::fs::read(&full) {
+            hashed_files += 1;
             let digest = blake3::hash(&bytes).to_hex().to_string();
+            let source_bytes = bytes.len() as u64;
+            if let Some(stamp) = live_stamp {
+                shader_digest_memo().lock().insert(
+                    full,
+                    MemoizedShaderDigest {
+                        stamp,
+                        blake3_hex: digest.clone(),
+                    },
+                );
+                file_stamps.push(PersistedShaderFileStamp {
+                    pipeline_key: pipeline_key.to_string(),
+                    shader_rel_path: rel.to_string(),
+                    stamp,
+                    blake3_hex: digest.clone(),
+                });
+            }
             entries.push(PsoWarmCacheEntry {
                 pipeline_key: pipeline_key.to_string(),
                 shader_rel_path: rel.to_string(),
-                source_bytes: bytes.len() as u64,
+                source_bytes,
                 blake3_hex: digest,
             });
         }
     }
-    // Also include standard PBR + SKU KTX2 atlas & character skinning pipeline signatures.
-    for &(key, tag) in &[
-        (
-            "q013_sku_atlas_1draw_pbr",
-            "bevy_0.20_standard_pbr_bc7_bc5_ktx2_v52",
-        ),
-        (
-            "cc0_v32_skinned_72j_morph42",
-            "bevy_0.20_skinned_72j_morph42_facs24_v52",
-        ),
-    ] {
-        entries.push(PsoWarmCacheEntry {
-            pipeline_key: key.to_string(),
-            shader_rel_path: format!("builtin://{key}"),
-            source_bytes: tag.len() as u64,
-            blake3_hex: blake3::hash(tag.as_bytes()).to_hex().to_string(),
-        });
-    }
-    entries
+
+    entries.extend_from_slice(builtin_pso_entries());
+    (entries, file_stamps, raw_stamps, hashed_files)
+}
+
+/// Collect and BLAKE3-hash the canonical Bevy 0.20 `.wesl` pipeline shaders (`crowd_vat.wesl`,
+/// `ogc_cloth_xpbd.wesl`, `ogc_garment.wesl`, `cinema_sight.wesl`) under `<repo_root>`, reusing
+/// metadata-verified `(bytes, modified_unix_ns)` digests when shader files are unchanged.
+pub fn collect_canonical_pso_shader_entries(repo_root: &Path) -> Vec<PsoWarmCacheEntry> {
+    collect_pso_shader_entries_with_stamps(repo_root, None).0
 }
 
 fn derive_driver_build_hash(driver_signature: &str, compiler_signature: &str) -> u64 {
@@ -215,6 +402,30 @@ pub fn sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
     backend: &str,
     compiler_signature: &str,
 ) -> std::io::Result<PsoWarmCacheState> {
+    sync_or_persist_pso_warm_cache_with_metrics(
+        cache_dir,
+        repo_root,
+        adapter_name,
+        vendor_id,
+        device_id,
+        driver_signature,
+        backend,
+        compiler_signature,
+    )
+    .map(|(state, _)| state)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_or_persist_pso_warm_cache_with_metrics(
+    cache_dir: &Path,
+    repo_root: &Path,
+    adapter_name: &str,
+    vendor_id: u32,
+    device_id: u32,
+    driver_signature: &str,
+    backend: &str,
+    compiler_signature: &str,
+) -> std::io::Result<(PsoWarmCacheState, PsoWarmSyncMetrics)> {
     // Guardrail: refuse to write inside any `crates/*/local` path (`CRATE_LOCAL_DIRS = 0`).
     let norm = cache_dir.to_string_lossy().replace('\\', "/");
     if norm.contains("/crates/") && norm.contains("/local") {
@@ -226,8 +437,166 @@ pub fn sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
             ),
         ));
     }
-    std::fs::create_dir_all(cache_dir)?;
-    let entries = collect_canonical_pso_shader_entries(repo_root);
+    let slug_back = sanitize_driver_slug(backend);
+    let slug_adap = sanitize_driver_slug(adapter_name);
+    let driver_manifest_path =
+        cache_dir.join(format!("pso_driver_manifest_{slug_back}_{slug_adap}.json"));
+    let manifest_path = cache_dir.join(format!("pso_warm_{slug_back}_{slug_adap}.json"));
+    let stamp_sidecar_path = cache_dir.join(format!("pso_warm_stamp_{slug_back}_{slug_adap}.json"));
+
+    // Fast Path 1 (In-Process Memo): if manifests and `.wesl` shader metadata stamps are
+    // unchanged and hardware/driver/compiler keys match, short-circuit with zero file reads,
+    // zero JSON parses, zero BLAKE3 hashing, and zero disk writes.
+    if let (Some(m_stamp), Some(d_stamp)) = (
+        file_meta_stamp(&manifest_path),
+        file_meta_stamp(&driver_manifest_path),
+    ) {
+        let live_shader_stamps = current_repo_shader_stamps(repo_root);
+        let mut memo_guard = warm_manifest_memo().lock();
+        if let Some(memo) = memo_guard.get_mut(&manifest_path)
+            && memo.manifest_stamp == m_stamp
+            && memo.driver_manifest_stamp == d_stamp
+            && memo.adapter_name == adapter_name
+            && memo.vendor_id == vendor_id
+            && memo.device_id == device_id
+            && memo.driver_signature == driver_signature
+            && memo.backend == backend
+            && memo.compiler_signature == compiler_signature
+            && memo.shader_stamps == live_shader_stamps
+        {
+            memo.manifest.warm_reload_hits = memo.manifest.warm_reload_hits.saturating_add(1);
+            let reused_blobs = memo.driver_manifest.entries.len();
+            let rebuild_counter = memo.driver_manifest.rebuild_counter;
+            let manifest = memo.manifest.clone();
+            let driver_manifest = memo.driver_manifest.clone();
+            let state = PsoWarmCacheState {
+                cache_dir: cache_dir.to_path_buf(),
+                manifest_path,
+                driver_manifest_path,
+                warm_cache_hit: true,
+                manifest,
+                driver_invalidation: PsoInvalidationOutcome {
+                    validation: PsoManifestValidation::WarmHitReused,
+                    reused_blobs,
+                    stale_blobs_discarded: 0,
+                    rebuilt_blobs: 0,
+                    stale_blob_reuse: 0,
+                    rebuild_counter,
+                    manifest: driver_manifest,
+                },
+            };
+            let metrics = PsoWarmSyncMetrics {
+                shader_files_hashed: 0,
+                manifest_files_written: 0,
+                used_in_process_memo: true,
+                used_disk_short_circuit: false,
+            };
+            return Ok((state, metrics));
+        }
+    }
+
+    if !cache_dir.is_dir() {
+        std::fs::create_dir_all(cache_dir)?;
+    }
+
+    let persisted_sidecar: Option<PersistedWarmStampSidecar> =
+        std::fs::read_to_string(&stamp_sidecar_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedWarmStampSidecar>(&raw).ok())
+            .filter(|s| s.schema_version == PSO_WARM_CACHE_SCHEMA_VERSION);
+    let existing: Option<PsoWarmCacheManifest> = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PsoWarmCacheManifest>(&raw).ok());
+    let stored_driver_manifest: Option<PsoDriverManifest> =
+        match std::fs::read_to_string(&driver_manifest_path) {
+            Ok(raw) => Some(serde_json::from_str::<PsoDriverManifest>(&raw).unwrap_or(
+                PsoDriverManifest {
+                    manifest_version: 0,
+                    key: PsoDriverCacheKey::default(),
+                    key_digest: [0_u8; 32],
+                    entries: Vec::new(),
+                    rebuild_counter: 0,
+                },
+            )),
+            Err(_) => None,
+        };
+
+    let (entries, shader_file_stamps, raw_shader_stamps, shader_files_hashed) =
+        collect_pso_shader_entries_with_stamps(repo_root, persisted_sidecar.as_ref());
+    let pipeline_labels: Vec<&str> = entries.iter().map(|e| e.pipeline_key.as_str()).collect();
+    let backend_tag = backend_tag_from_name(backend);
+
+    // Fast Path 2 (Cross-Process Warm Startup Short-Circuit): when the persisted manifest,
+    // driver manifest, and metadata-verified shader stamps already match on disk, skip
+    // `combined_blake3_hex` / `shader_tree_blake3` re-hashing and skip rewriting any JSON files.
+    if let (Some(prev), Some(stored_drv), Some(sidecar)) = (
+        existing.as_ref(),
+        stored_driver_manifest.as_ref(),
+        persisted_sidecar.as_ref(),
+    ) && prev.schema_version == PSO_WARM_CACHE_SCHEMA_VERSION
+        && prev.adapter_name == adapter_name
+        && prev.backend == backend
+        && prev.compiler_signature == compiler_signature
+        && prev.entries == entries
+        && sidecar.driver_signature == driver_signature
+        && sidecar.compiler_signature == compiler_signature
+        && sidecar.shader_files == shader_file_stamps
+        && stored_drv.manifest_version == PSO_MANIFEST_VERSION
+        && stored_drv.key.vendor_id == vendor_id
+        && stored_drv.key.device_id == device_id
+        && stored_drv.key.backend_tag == backend_tag
+        && stored_drv.key.driver_build_hash == sidecar.driver_build_hash
+        && stored_drv.key.shader_tree_blake3 == sidecar.shader_tree_blake3
+    {
+        let driver_invalidation = validate_or_invalidate_driver_pso_manifest(
+            Some(stored_drv),
+            &stored_drv.key,
+            &pipeline_labels,
+        );
+        if driver_invalidation.validation == PsoManifestValidation::WarmHitReused
+            && driver_invalidation.rebuilt_blobs == 0
+        {
+            let mut manifest = prev.clone();
+            manifest.warm_reload_hits = prev.warm_reload_hits.saturating_add(1);
+            if let (Some(m_stamp), Some(d_stamp)) = (
+                file_meta_stamp(&manifest_path),
+                file_meta_stamp(&driver_manifest_path),
+            ) {
+                warm_manifest_memo().lock().insert(
+                    manifest_path.clone(),
+                    WarmManifestMemoEntry {
+                        adapter_name: adapter_name.to_string(),
+                        vendor_id,
+                        device_id,
+                        driver_signature: driver_signature.to_string(),
+                        backend: backend.to_string(),
+                        compiler_signature: compiler_signature.to_string(),
+                        manifest_stamp: m_stamp,
+                        driver_manifest_stamp: d_stamp,
+                        shader_stamps: raw_shader_stamps,
+                        manifest: manifest.clone(),
+                        driver_manifest: driver_invalidation.manifest.clone(),
+                    },
+                );
+            }
+            let state = PsoWarmCacheState {
+                cache_dir: cache_dir.to_path_buf(),
+                manifest_path,
+                driver_manifest_path,
+                warm_cache_hit: true,
+                manifest,
+                driver_invalidation,
+            };
+            let metrics = PsoWarmSyncMetrics {
+                shader_files_hashed,
+                manifest_files_written: 0,
+                used_in_process_memo: false,
+                used_disk_short_circuit: true,
+            };
+            return Ok((state, metrics));
+        }
+    }
+
     let mut combined_hasher = blake3::Hasher::new();
     combined_hasher.update(b"sl_pso_warm_v1:");
     combined_hasher.update(adapter_name.as_bytes());
@@ -247,49 +616,31 @@ pub fn sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
         .iter()
         .map(|e| (e.shader_rel_path.as_str(), e.blake3_hex.as_str()))
         .collect();
+    let driver_build_hash = derive_driver_build_hash(driver_signature, compiler_signature);
+    let shader_tree_blake3 = PsoDriverCacheKey::hash_shader_tree(&shader_pairs);
     let live_driver_key = PsoDriverCacheKey {
         vendor_id,
         device_id,
-        driver_build_hash: derive_driver_build_hash(driver_signature, compiler_signature),
-        backend_tag: backend_tag_from_name(backend),
-        shader_tree_blake3: PsoDriverCacheKey::hash_shader_tree(&shader_pairs),
+        driver_build_hash,
+        backend_tag,
+        shader_tree_blake3,
     };
-    let pipeline_labels: Vec<&str> = entries.iter().map(|e| e.pipeline_key.as_str()).collect();
 
-    let slug_back = sanitize_driver_slug(backend);
-    let slug_adap = sanitize_driver_slug(adapter_name);
-    let driver_manifest_path =
-        cache_dir.join(format!("pso_driver_manifest_{slug_back}_{slug_adap}.json"));
-    let stored_driver_manifest: Option<PsoDriverManifest> =
-        match std::fs::read_to_string(&driver_manifest_path) {
-            Ok(raw) => Some(serde_json::from_str::<PsoDriverManifest>(&raw).unwrap_or(
-                PsoDriverManifest {
-                    manifest_version: 0,
-                    key: PsoDriverCacheKey::default(),
-                    key_digest: [0_u8; 32],
-                    entries: Vec::new(),
-                    rebuild_counter: 0,
-                },
-            )),
-            Err(_) => None,
-        };
+    let mut manifest_files_written = 0_u64;
     let driver_invalidation = validate_or_invalidate_driver_pso_manifest(
         stored_driver_manifest.as_ref(),
         &live_driver_key,
         &pipeline_labels,
     );
-    let serialized_drv = serde_json::to_string_pretty(&driver_invalidation.manifest)
-        .map_err(std::io::Error::other)?;
-    let drv_tmp = driver_manifest_path.with_extension("json.tmp");
-    std::fs::write(&drv_tmp, serialized_drv.as_bytes())?;
-    std::fs::rename(&drv_tmp, &driver_manifest_path)?;
+    if stored_driver_manifest.as_ref() != Some(&driver_invalidation.manifest) {
+        let serialized_drv = serde_json::to_string_pretty(&driver_invalidation.manifest)
+            .map_err(std::io::Error::other)?;
+        let drv_tmp = driver_manifest_path.with_extension("json.tmp");
+        std::fs::write(&drv_tmp, serialized_drv.as_bytes())?;
+        std::fs::rename(&drv_tmp, &driver_manifest_path)?;
+        manifest_files_written += 1;
+    }
 
-    let file_name = format!("pso_warm_{slug_back}_{slug_adap}.json");
-    let manifest_path = cache_dir.join(file_name);
-
-    let existing = std::fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PsoWarmCacheManifest>(&raw).ok());
     let (warm_cache_hit, warm_reload_hits) = match existing {
         Some(prev)
             if prev.schema_version == PSO_WARM_CACHE_SCHEMA_VERSION
@@ -314,15 +665,60 @@ pub fn sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
     let tmp_path = manifest_path.with_extension("json.tmp");
     std::fs::write(&tmp_path, serialized.as_bytes())?;
     std::fs::rename(&tmp_path, &manifest_path)?;
+    manifest_files_written += 1;
 
-    Ok(PsoWarmCacheState {
+    let sidecar = PersistedWarmStampSidecar {
+        schema_version: PSO_WARM_CACHE_SCHEMA_VERSION,
+        driver_signature: driver_signature.to_string(),
+        compiler_signature: compiler_signature.to_string(),
+        driver_build_hash,
+        shader_tree_blake3,
+        shader_files: shader_file_stamps,
+    };
+    if let Ok(serialized_sidecar) = serde_json::to_string(&sidecar) {
+        let sidecar_tmp = stamp_sidecar_path.with_extension("json.tmp");
+        if std::fs::write(&sidecar_tmp, serialized_sidecar.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&sidecar_tmp, &stamp_sidecar_path);
+        }
+    }
+
+    if let (Some(m_stamp), Some(d_stamp)) = (
+        file_meta_stamp(&manifest_path),
+        file_meta_stamp(&driver_manifest_path),
+    ) {
+        warm_manifest_memo().lock().insert(
+            manifest_path.clone(),
+            WarmManifestMemoEntry {
+                adapter_name: adapter_name.to_string(),
+                vendor_id,
+                device_id,
+                driver_signature: driver_signature.to_string(),
+                backend: backend.to_string(),
+                compiler_signature: compiler_signature.to_string(),
+                manifest_stamp: m_stamp,
+                driver_manifest_stamp: d_stamp,
+                shader_stamps: raw_shader_stamps,
+                manifest: manifest.clone(),
+                driver_manifest: driver_invalidation.manifest.clone(),
+            },
+        );
+    }
+
+    let state = PsoWarmCacheState {
         cache_dir: cache_dir.to_path_buf(),
         manifest_path,
         driver_manifest_path,
         warm_cache_hit,
         manifest,
         driver_invalidation,
-    })
+    };
+    let metrics = PsoWarmSyncMetrics {
+        shader_files_hashed,
+        manifest_files_written,
+        used_in_process_memo: false,
+        used_disk_short_circuit: false,
+    };
+    Ok((state, metrics))
 }
 
 /// Returns `true` when `name` refers to an AMD Radeon / Radeon 8060S GPU adapter.
@@ -652,13 +1048,16 @@ fn verify_startup_adapter(
     mut commands: Commands,
     config: Res<AdapterCheckConfig>,
     requested: Res<RequestedAdapterName>,
+    existing_warm_cache: Option<Res<PsoWarmCacheState>>,
     instance: Option<Res<RenderInstance>>,
     catalog: Option<Res<AdapterCatalog>>,
     active: Option<Res<RenderAdapterInfo>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let active_info = active.as_deref();
-    if let Some(info) = active_info {
+    if existing_warm_cache.is_none()
+        && let Some(info) = active_info
+    {
         let backend_str = format!("{:?}", info.backend);
         let compiler_sig = if backend_str.eq_ignore_ascii_case("Dx12") {
             if active_dx12_compiler_is_fxc() {
@@ -959,5 +1358,163 @@ mod tests {
         assert_eq!(warm_vk.manifest.warm_reload_hits, 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn warm_pso_manifest_short_circuits_redundant_hashing_and_disk_writes_until_invalidated() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "sl_pso_shortcircuit_{}_{stamp}",
+            std::process::id()
+        ));
+        let fake_repo = root.join("repo");
+        let cache_dir = root.join("cache");
+        for &(_, rel) in CANONICAL_PSO_SHADERS {
+            let full = fake_repo.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create fake shader dir");
+            }
+            std::fs::write(&full, format!("// synthetic shader {rel} v1\n"))
+                .expect("write fake shader");
+        }
+
+        let (cold, cold_metrics) = sync_or_persist_pso_warm_cache_with_metrics(
+            &cache_dir,
+            &fake_repo,
+            "NVIDIA GeForce RTX 4090",
+            0x10DE,
+            0x2684,
+            "566.36",
+            "Vulkan",
+            "vulkan_spirv_1_3",
+        )
+        .expect("cold PSO manifest build");
+        assert!(!cold.warm_cache_hit);
+        assert_eq!(
+            cold.driver_invalidation.validation,
+            PsoManifestValidation::ColdBuildNoManifest
+        );
+        assert_eq!(
+            cold_metrics.shader_files_hashed,
+            CANONICAL_PSO_SHADERS.len() as u64
+        );
+        assert_eq!(cold_metrics.manifest_files_written, 2);
+        assert!(!cold_metrics.used_in_process_memo);
+        assert!(!cold_metrics.used_disk_short_circuit);
+
+        let manifest_stamp_before = file_meta_stamp(&cold.manifest_path);
+        let driver_stamp_before = file_meta_stamp(&cold.driver_manifest_path);
+
+        // 1. In-process warm hit: zero shader hashes and zero manifest disk writes.
+        let (warm_in_proc, warm1_metrics) = sync_or_persist_pso_warm_cache_with_metrics(
+            &cache_dir,
+            &fake_repo,
+            "NVIDIA GeForce RTX 4090",
+            0x10DE,
+            0x2684,
+            "566.36",
+            "Vulkan",
+            "vulkan_spirv_1_3",
+        )
+        .expect("in-process warm PSO hit");
+        assert!(warm_in_proc.warm_cache_hit);
+        assert_eq!(warm_in_proc.manifest.warm_reload_hits, 1);
+        assert_eq!(
+            warm_in_proc.driver_invalidation.validation,
+            PsoManifestValidation::WarmHitReused
+        );
+        assert_eq!(warm1_metrics.shader_files_hashed, 0);
+        assert_eq!(warm1_metrics.manifest_files_written, 0);
+        assert!(warm1_metrics.used_in_process_memo);
+        assert_eq!(file_meta_stamp(&cold.manifest_path), manifest_stamp_before);
+        assert_eq!(
+            file_meta_stamp(&cold.driver_manifest_path),
+            driver_stamp_before
+        );
+
+        // 2. Simulate a fresh OS process launch by evicting both in-memory memos while keeping
+        //    the warm `cache_dir` on disk: still zero `.wesl` shader hashes and zero disk writes!
+        warm_manifest_memo().lock().remove(&cold.manifest_path);
+        for &(_, rel) in CANONICAL_PSO_SHADERS {
+            shader_digest_memo().lock().remove(&fake_repo.join(rel));
+        }
+        let (warm_fresh_proc, warm2_metrics) = sync_or_persist_pso_warm_cache_with_metrics(
+            &cache_dir,
+            &fake_repo,
+            "NVIDIA GeForce RTX 4090",
+            0x10DE,
+            0x2684,
+            "566.36",
+            "Vulkan",
+            "vulkan_spirv_1_3",
+        )
+        .expect("cross-process warm PSO hit");
+        assert!(warm_fresh_proc.warm_cache_hit);
+        assert_eq!(warm_fresh_proc.manifest.warm_reload_hits, 1);
+        assert_eq!(
+            warm_fresh_proc.driver_invalidation.validation,
+            PsoManifestValidation::WarmHitReused
+        );
+        assert_eq!(warm2_metrics.shader_files_hashed, 0);
+        assert_eq!(warm2_metrics.manifest_files_written, 0);
+        assert!(warm2_metrics.used_disk_short_circuit);
+        assert_eq!(file_meta_stamp(&cold.manifest_path), manifest_stamp_before);
+        assert_eq!(
+            file_meta_stamp(&cold.driver_manifest_path),
+            driver_stamp_before
+        );
+
+        // 3. Editing one `.wesl` shader file immediately invalidates with `InvalidatedShaderTreeChange`
+        //    and re-hashes only the edited shader.
+        let edited_shader = fake_repo.join(CANONICAL_PSO_SHADERS[0].1);
+        std::fs::write(
+            &edited_shader,
+            "// synthetic shader edited v2 with extra lighting uniform\n",
+        )
+        .expect("edit fake shader");
+        let (shader_invalidated, inv_metrics) = sync_or_persist_pso_warm_cache_with_metrics(
+            &cache_dir,
+            &fake_repo,
+            "NVIDIA GeForce RTX 4090",
+            0x10DE,
+            0x2684,
+            "566.36",
+            "Vulkan",
+            "vulkan_spirv_1_3",
+        )
+        .expect("shader-invalidated PSO rebuild");
+        assert!(!shader_invalidated.warm_cache_hit);
+        assert_eq!(
+            shader_invalidated.driver_invalidation.validation,
+            PsoManifestValidation::InvalidatedShaderTreeChange
+        );
+        assert_eq!(shader_invalidated.driver_invalidation.stale_blob_reuse, 0);
+        assert_eq!(inv_metrics.shader_files_hashed, 1);
+        assert_eq!(inv_metrics.manifest_files_written, 2);
+
+        // 4. Driver update invalidates cleanly without re-hashing unchanged `.wesl` shaders.
+        let (driver_invalidated, drv_metrics) = sync_or_persist_pso_warm_cache_with_metrics(
+            &cache_dir,
+            &fake_repo,
+            "NVIDIA GeForce RTX 4090",
+            0x10DE,
+            0x2684,
+            "572.16",
+            "Vulkan",
+            "vulkan_spirv_1_3",
+        )
+        .expect("driver-invalidated PSO rebuild");
+        assert!(!driver_invalidated.warm_cache_hit);
+        assert_eq!(
+            driver_invalidated.driver_invalidation.validation,
+            PsoManifestValidation::InvalidatedDriverUpdate
+        );
+        assert_eq!(driver_invalidated.driver_invalidation.stale_blob_reuse, 0);
+        assert_eq!(drv_metrics.shader_files_hashed, 0);
+        assert_eq!(drv_metrics.manifest_files_written, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

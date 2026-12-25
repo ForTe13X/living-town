@@ -20,7 +20,9 @@ const REAR_APPROACH: u64 = 0xc645_3f0a_2a7e_b7d3;
 const STAIR_ACCESS: u64 = 0x7c21_8fe5_e4d9_170f;
 
 /// The trade specialty shared by a shop's floor plan, inventory and presentation.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum ShopGoods {
     Books,
     Groceries,
@@ -75,7 +77,9 @@ impl ShopGoods {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum ShopAccessKind {
     FrontLobby,
     SidePassage,
@@ -223,7 +227,7 @@ fn frontage_wall(x: i32, depth: i32) -> bool {
     (x <= 1 && depth == 3) || ((2..=6).contains(&x) && depth == 2) || (x == 6 && depth < 2)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct MixedUseLayout {
     front_left: Point,
     width: i32,
@@ -245,7 +249,7 @@ pub(super) struct MixedUseLayout {
     goods: Option<ShopGoods>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct RearCourt {
     foot_x: i32,
     front_setback: i32,

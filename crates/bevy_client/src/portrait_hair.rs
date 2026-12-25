@@ -1,5 +1,5 @@
-//! HM08 hair. Comb each lock once in bind space. The head then drives
-//! two small angular offsets per actor, evaluated on its existing mesh.
+//! Secondary hair spring follow & bind-space hair lock grooming utilities.
+//! Live CC0 v3 `LOD0` actors use `modular_wardrobe_v3_sculpt.glb` hairstyles + WGPU OGC cloth.
 use super::{
     Expedition, Fit, MeshMorphWeights, MorphAttributes, VertexAttributeValues, falloff, smooth,
     window,
@@ -814,7 +814,7 @@ mod tests {
     }
     #[test]
     fn scalp_seams_stay_quieter_than_the_fibres() {
-        let fit = super::super::fit("char_elena_alpine_HairCards").unwrap();
+        let fit = super::super::fit("cc0_portrait_elena_HairCards").unwrap();
         let part = Vec3::new(0., 1.703, -0.041);
         let tip = Vec3::new(0.042, 1.652, 0.039);
         for start in (0..8400).step_by(10) {
@@ -830,7 +830,7 @@ mod tests {
     #[test]
     fn crop_clears_the_eye_and_falls_behind_the_ear() {
         let fit =
-            super::super::fit("char_julien_parisian_").expect("test hairstyle has an HM08 fit");
+            super::super::fit("cc0_portrait_julien").expect("test hairstyle has a portrait fit");
         let origin = Vec3::new(0., fit.eye.y, fit.eye.z) * 0.001;
         let root = origin + Vec3::new(0.054, 0.062, -0.020);
         for j in [0, 7, 21, 35, 49, 3430] {
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn cropped_side_locks_follow_the_ear_and_taper_at_the_neck() {
-        let fit = super::super::fit("char_julien_parisian_").unwrap();
+        let fit = super::super::fit("cc0_portrait_julien").unwrap();
         let center = Vec3::new(0., fit.eye.y, fit.eye.z);
         let rows = std::array::from_fn::<_, 7, _>(|i| i as f32 / 6.);
         for (root, edge) in [
@@ -892,8 +892,8 @@ mod tests {
 
     #[test]
     fn cropped_strands_start_on_the_hairline_and_stay_out_of_the_neck() {
-        for name in ["char_julien_parisian_", "char_marcus_engineer_"] {
-            let fit = super::super::fit(name).expect("test hairstyle has an HM08 fit");
+        for name in ["cc0_portrait_julien", "cc0_portrait_marcus"] {
+            let fit = super::super::fit(name).expect("test hairstyle has a portrait fit");
             let center = Vec3::new(0., fit.eye.y, fit.eye.z) * 0.001;
             for side in [-1., 1.] {
                 for (root, end, is_side) in [
@@ -932,8 +932,8 @@ mod tests {
 
     #[test]
     fn long_side_locks_clear_both_eyes_and_keep_the_crown_attached() {
-        for name in ["char_elena_alpine_", "char_claire_parisian_"] {
-            let fit = super::super::fit(name).expect("test hairstyle has an HM08 fit");
+        for name in ["cc0_portrait_elena", "cc0_portrait_claire"] {
+            let fit = super::super::fit(name).expect("test hairstyle has a portrait fit");
             let o = Vec3::new(0., fit.eye.y, fit.eye.z) * 0.001;
             for sign in [-1., 1.] {
                 let root = o + Vec3::new(sign * 0.068, 0.027, -0.011);
@@ -954,7 +954,7 @@ mod tests {
 
     #[test]
     fn loose_fibres_stay_outside_the_brow_and_thin_towards_their_ends() {
-        let fit = super::super::fit("char_elena_alpine_").unwrap();
+        let fit = super::super::fit("cc0_portrait_elena").unwrap();
         let origin = Vec3::new(0., fit.eye.y, fit.eye.z) * 0.001;
         let rows = [0., 0.2, 0.4, 0.6, 0.8, 1.];
         for sign in [-1., 1.] {
@@ -1022,8 +1022,8 @@ mod tests {
             [-52., -287., -200.],
             [-58., -317., -206.],
         ];
-        for (name, part) in [("char_elena_alpine_", 1.), ("char_claire_parisian_", -1.)] {
-            let fit = super::super::fit(name).expect("test hairstyle has an HM08 fit");
+        for (name, part) in [("cc0_portrait_elena", 1.), ("cc0_portrait_claire", -1.)] {
+            let fit = super::super::fit(name).expect("test hairstyle has a portrait fit");
             let mut cut = [Section::default(); MAX_ROWS];
             let rows: [f32; 10] = std::array::from_fn(|i| i as f32 / 9.);
             for (j, [x, y, z]) in source.into_iter().enumerate() {
@@ -1050,8 +1050,8 @@ mod tests {
 
     #[test]
     fn opposing_parts_keep_the_brow_clear_and_roots_fixed() {
-        for name in ["char_elena_alpine_", "char_claire_parisian_"] {
-            let fit = super::super::fit(name).expect("test hairstyle has an HM08 fit");
+        for name in ["cc0_portrait_elena", "cc0_portrait_claire"] {
+            let fit = super::super::fit(name).expect("test hairstyle has a portrait fit");
             let origin = Vec3::new(0., fit.eye.y, fit.eye.z) * 0.001;
             let root = origin + Vec3::new(0., 0.052, 0.021);
             let tip = origin + Vec3::new(0., -0.009, 0.025);

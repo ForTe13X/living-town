@@ -321,7 +321,7 @@ impl Sandbox {
         agent: crate::agents::AgentId,
         terminal: Point,
     ) -> AirportAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.airport_check_in();
         }
         let Some(k) = self.agents.get_kinematic(agent) else {
@@ -367,7 +367,7 @@ impl Sandbox {
         agent: crate::agents::AgentId,
         terminal: Point,
     ) -> AirportAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.board_airport_flight();
         }
         let Some(mut trip) = self
@@ -405,7 +405,7 @@ impl Sandbox {
     }
 
     pub fn arrive_airport_flight_for(&mut self, agent: crate::agents::AgentId) -> AirportAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.arrive_airport_flight();
         }
         let Some(mut trip) = self.npc_custody.airport_trips.get(&agent).copied() else {
@@ -446,7 +446,7 @@ impl Sandbox {
         agent: crate::agents::AgentId,
         terminal: Point,
     ) -> AirportAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.claim_airport_bag();
         }
         let Some(mut trip) = self.npc_custody.airport_trips.get(&agent).copied() else {

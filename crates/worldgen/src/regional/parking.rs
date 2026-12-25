@@ -9,7 +9,7 @@ use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 pub(in crate::regional) use yard::YardParking;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ParkingUse {
     Retail,
     Medical,
@@ -20,7 +20,7 @@ pub enum ParkingUse {
     Residential,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ParkedBody {
     Sedan,
     CargoVan,
@@ -28,7 +28,7 @@ pub enum ParkedBody {
     Wagon,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParkedVehicle {
     pub body: ParkedBody,
     pub paint: u8,
@@ -36,7 +36,7 @@ pub struct ParkedVehicle {
     pub offset_cm: i8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParkingBay {
     pub center: Point,
     /// Unit cardinal along the five-metre side of the bay.
@@ -141,9 +141,10 @@ impl ParkingBay {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ParkingAtlas {
     by_chunk: BTreeMap<ChunkCoord, Vec<ParkingBay>>,
+    #[serde(skip)]
     driveways: super::block_cache::BlockCache<std::sync::Arc<Vec<DistrictDriveway>>>,
     paved: FxHashSet<Point>,
     blocked: FxHashSet<Point>,

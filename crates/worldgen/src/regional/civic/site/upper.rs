@@ -12,7 +12,7 @@ use super::CivicSite;
 const DIRECTIONS: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 const STAIR_RANK: u64 = 0xb819_bf0f_b56e_368e;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Plate {
     left: i32,
     right: i32,
@@ -27,7 +27,7 @@ impl Plate {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct UpperReading {
     plate: Plate,
     pub(super) flight: StairFlight,

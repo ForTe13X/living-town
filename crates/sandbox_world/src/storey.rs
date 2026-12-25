@@ -86,6 +86,60 @@ impl Sandbox {
         self.interior.as_ref().map(|interior| &interior.building)
     }
 
+    /// Cached `v400 --non-grid-towns` building currently occupied by the player (ground or upper floor).
+    pub fn active_non_grid_building(&self) -> Option<worldgen::regional::NonGridBuilding> {
+        self.active_non_grid.as_ref().map(|(b, _)| *b)
+    }
+
+    /// Cached walkable interior fixtures for the currently occupied `v400` non-grid building.
+    pub fn active_non_grid_fixtures(&self) -> Option<&worldgen::regional::NonGridInteriorFixtures> {
+        self.active_non_grid.as_ref().map(|(_, fx)| fx)
+    }
+
+    /// True when the player currently occupies any indoor building (legacy grid `BuildingPlan`
+    /// or `v400 --non-grid-towns` `NonGridBuilding`).
+    pub fn is_indoors(&self) -> bool {
+        self.active_building_plan().is_some() || self.active_non_grid_building().is_some()
+    }
+
+    pub(crate) fn non_grid_level_walkable(
+        b: &worldgen::regional::NonGridBuilding,
+        fx: &worldgen::regional::NonGridInteriorFixtures,
+        pos: StoreyPosition,
+    ) -> bool {
+        let storeys = i8::try_from(b.storeys.max(fx.storey_count).max(1)).unwrap_or(1);
+        if pos.level < 0 || pos.level >= storeys {
+            return false;
+        }
+        if pos.point == fx.stair_tile || fx.interior_tiles.contains(&pos.point) {
+            return true;
+        }
+        if pos.level == 0 && (pos.point == fx.door || pos.point == fx.entry) {
+            return true;
+        }
+        fx.anchors
+            .iter()
+            .any(|a| a.level == pos.level && a.point == pos.point)
+    }
+
+    pub(super) fn resolve_non_grid_at(
+        &self,
+        point: Point,
+    ) -> Option<(
+        worldgen::regional::NonGridBuilding,
+        worldgen::regional::NonGridInteriorFixtures,
+    )> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        if !region.features().non_grid_towns {
+            return None;
+        }
+        let b = region.non_grid_building_at_door_or_interior(point)?;
+        let fx = region.non_grid_interior_fixtures(b.id)?;
+        Some((b, fx))
+    }
+
     /// The private dwelling at the player's signed storey and square.
     /// Shared stairs and halls have no dwelling owner.
     pub fn occupied_dwelling(&self) -> Option<&worldgen::storeys::DwellingPlan> {
@@ -141,18 +195,101 @@ impl Sandbox {
         if !self.activity.can_interact_with_world() {
             return None;
         }
-        let plan = self.active_storeys()?;
-        let destination = plan.stair_at(
+        self.stair_destination_at(
             StoreyPosition {
                 point: self.player,
                 level: self.player_level,
             },
             ascending,
-        )?;
+        )
+    }
+
+    /// Resolve a staircase landing for any actor (`agent`) using either the active interior,
+    /// `interior_lru` / on-demand `interior_at`, or `v400` `NonGridBuilding` stair tiles.
+    pub fn stair_destination_for(
+        &self,
+        agent: crate::agents::AgentId,
+        ascending: bool,
+    ) -> Option<StoreyPosition> {
+        if self.is_active_protagonist(agent) {
+            return self.stair_destination(ascending);
+        }
+        if !self.actor_activity_of(agent).can_interact_with_world() {
+            return None;
+        }
+        let pos = self.agent_position(agent);
+        self.stair_destination_at(pos, ascending)
+    }
+
+    fn stair_destination_at(&self, pos: StoreyPosition, ascending: bool) -> Option<StoreyPosition> {
+        if let Some(plan) = self.active_storeys()
+            && let Some(destination) = plan.stair_at(pos, ascending)
+        {
+            let walkable = if destination.level == 0 {
+                self.ground_is_walkable(destination.point)
+            } else {
+                self.storey_is_walkable(plan, destination)
+            };
+            return (walkable && !self.resident_at(destination)).then_some(destination);
+        }
+        if let Some(bid) = self.effective_building_id_at(pos.point) {
+            let cached_plan = self
+                .interior_lru
+                .peek(&bid)
+                .map(Interior::storeys)
+                .filter(|s| !s.stairs.is_empty());
+            if let Some(plan) = cached_plan {
+                if let Some(destination) = plan.stair_at(pos, ascending) {
+                    let walkable = if destination.level == 0 {
+                        self.ground_is_walkable(destination.point)
+                    } else {
+                        self.storey_is_walkable(plan, destination)
+                    };
+                    return (walkable && !self.resident_at(destination)).then_some(destination);
+                }
+            } else if let Some(temp_interior) = self.interior_at(pos) {
+                let plan = temp_interior.storeys();
+                if !plan.stairs.is_empty()
+                    && let Some(destination) = plan.stair_at(pos, ascending)
+                {
+                    let walkable = if destination.level == 0 {
+                        self.ground_is_walkable(destination.point)
+                    } else {
+                        self.storey_is_walkable(plan, destination)
+                    };
+                    return (walkable && !self.resident_at(destination)).then_some(destination);
+                }
+            }
+        }
+        let ng_owned;
+        let (b, fx) = if let Some((b, fx)) = self.active_non_grid.as_ref()
+            && pos.point == fx.stair_tile
+        {
+            (b, fx)
+        } else {
+            ng_owned = self.resolve_non_grid_at(pos.point)?;
+            (&ng_owned.0, &ng_owned.1)
+        };
+        if pos.point != fx.stair_tile {
+            return None;
+        }
+        let storeys = i8::try_from(b.storeys.max(fx.storey_count).max(1)).unwrap_or(1);
+        let next_level = if ascending {
+            pos.level.checked_add(1)?
+        } else {
+            pos.level.checked_sub(1)?
+        };
+        if next_level < 0 || next_level >= storeys {
+            return None;
+        }
+        let destination = StoreyPosition {
+            point: fx.stair_tile,
+            level: next_level,
+        };
         let walkable = if destination.level == 0 {
             self.ground_is_walkable(destination.point)
         } else {
-            self.storey_is_walkable(plan, destination)
+            Self::non_grid_level_walkable(b, fx, destination)
         };
         (walkable && !self.resident_at(destination)).then_some(destination)
     }
@@ -167,7 +304,30 @@ impl Sandbox {
         self.player = destination.point;
         self.player_level = destination.level;
         self.update_hall_sight(true);
+        self.sync_player_to_agent();
         true
+    }
+
+    /// Unified staircase traversal for both active protagonist and autonomous NPCs
+    /// (works across `active_interior`, `interior_lru`, and `v400` `NonGridBuilding` stairs).
+    pub fn use_stairs_for(&mut self, agent: crate::agents::AgentId, ascending: bool) -> bool {
+        if self.is_active_protagonist(agent) {
+            return self.use_stairs(ascending);
+        }
+        let Some(destination) = self.stair_destination_for(agent, ascending) else {
+            return false;
+        };
+        let _ = self.release_stretcher_for(agent);
+        if let Some(km) = self.agents.get_kinematic_mut(agent) {
+            km.pos_x = destination.point.x;
+            km.pos_y = destination.point.y;
+            km.level = destination.level;
+            km.sub_x = 0;
+            km.sub_y = 0;
+            km.blocked_ticks = 0;
+            return true;
+        }
+        false
     }
 
     /// Relocate the observer/player directly onto a valid indoor or outdoor storey position.
@@ -216,10 +376,27 @@ impl Sandbox {
             return true;
         }
 
-        let Some(interior) = self.take_or_build_interior(position) else {
+        if let Some(interior) = self.take_or_build_interior(position) {
+            if !self.storey_is_walkable(interior.storeys(), position) {
+                return false;
+            }
+            if matches!(
+                self.activity,
+                PlayerActivity::BedRest(_) | PlayerActivity::HomeActivity(_)
+            ) {
+                self.activity = PlayerActivity::Free;
+            }
+            self.player = position.point;
+            self.player_level = position.level;
+            self.set_active_interior(Some(interior));
+            self.active_non_grid = None;
+            return true;
+        }
+
+        let Some((b, fx)) = self.resolve_non_grid_at(position.point) else {
             return false;
         };
-        if !self.storey_is_walkable(interior.storeys(), position) {
+        if !Self::non_grid_level_walkable(&b, &fx, position) {
             return false;
         }
         if matches!(
@@ -230,13 +407,17 @@ impl Sandbox {
         }
         self.player = position.point;
         self.player_level = position.level;
-        self.set_active_interior(Some(interior));
+        self.set_active_interior(None);
+        self.active_non_grid = Some((b, fx));
         true
     }
 
     pub(super) fn set_active_interior(&mut self, next: Option<Interior>) {
         if let Some(prev) = self.interior.take() {
             self.interior_lru.insert(prev.building.id, prev);
+        }
+        if next.is_some() {
+            self.active_non_grid = None;
         }
         self.interior = next;
     }
@@ -273,6 +454,7 @@ impl Sandbox {
                 .floor(0)
                 .is_some_and(|floor| floor.cell(self.player).is_some())
         }) {
+            self.active_non_grid = None;
             return;
         }
         let next = self.take_or_build_interior(StoreyPosition {
@@ -280,6 +462,23 @@ impl Sandbox {
             level: 0,
         });
         self.set_active_interior(next);
+        if self.interior.is_some() {
+            self.active_non_grid = None;
+            return;
+        }
+        let still_inside_cached = self.active_non_grid.as_ref().is_some_and(|(b, fx)| {
+            Self::non_grid_level_walkable(
+                b,
+                fx,
+                StoreyPosition {
+                    point: self.player,
+                    level: 0,
+                },
+            )
+        });
+        if !still_inside_cached {
+            self.active_non_grid = self.resolve_non_grid_at(self.player);
+        }
     }
 
     pub(super) fn interior_at(&self, position: StoreyPosition) -> Option<Interior> {

@@ -175,8 +175,147 @@ impl HtnPlanner {
                 steps.push(HtnPrimitive::RunAtomic(AtomicKind::WarmUp));
             }
             AiGoal::SeekMedical => {
-                steps.push(HtnPrimitive::MoveTo(AffordanceKind::Bed));
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::ClinicBed));
                 steps.push(HtnPrimitive::RunAtomic(AtomicKind::TreatInjury));
+            }
+            AiGoal::RelieveStress => {
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::QuietLounge));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::RecreationBreak));
+            }
+            AiGoal::DoLaundry => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::LaundryMachine));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::ChangeClothes));
+            }
+            AiGoal::BuyApparel => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::ApparelRack));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    LeisureActivity::Shopping,
+                )));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::ChangeClothes));
+            }
+            AiGoal::AttendSchool => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::SchoolDesk));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    LeisureActivity::Reading,
+                )));
+            }
+            AiGoal::VisitLibrary => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::LibraryDesk));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    LeisureActivity::Reading,
+                )));
+            }
+            AiGoal::CivicErrand => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::BankCounter));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::RecreationBreak));
+            }
+            AiGoal::CleanRestroom => {
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::SanitationStation));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::WorkShift));
+            }
+            AiGoal::RepairUtility => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::UtilityPanel));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::WorkShift));
+            }
+            AiGoal::RestockShelf => {
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::StockroomPallet));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::WorkShift));
+            }
+            AiGoal::TreatPatient => {
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::ClinicBed));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::WorkShift));
+            }
+            AiGoal::DispatchFreight => {
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::LoadingDock));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::WorkShift));
+            }
+            AiGoal::UseRestroom => {
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::Toilet));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::UseToilet));
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::Vanity));
+            }
+            AiGoal::WashUp => {
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::Shower));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::TakeShower));
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::Vanity));
+            }
+            AiGoal::SeekEntertainment(venue) => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(venue.to_affordance()));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    venue.to_leisure_activity(),
+                )));
+            }
+            AiGoal::Socialize => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::CafeTable));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    LeisureActivity::Partying,
+                )));
+            }
+            AiGoal::ShopGroceries => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::RetailShelf));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    LeisureActivity::Shopping,
+                )));
+            }
+            AiGoal::ShopToiletries => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::ToiletryShelf));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    LeisureActivity::Shopping,
+                )));
+            }
+            AiGoal::DineOut => {
+                if needs_commute {
+                    steps.push(HtnPrimitive::BoardTransitOrVehicle);
+                    steps.push(HtnPrimitive::AlightTransitOrVehicle);
+                }
+                steps.push(HtnPrimitive::MoveTo(AffordanceKind::RestaurantTable));
+                steps.push(HtnPrimitive::RunAtomic(AtomicKind::LeisureActivity(
+                    LeisureActivity::Restaurants,
+                )));
             }
         }
         HtnPlan {

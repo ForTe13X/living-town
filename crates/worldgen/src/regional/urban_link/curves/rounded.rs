@@ -10,7 +10,7 @@ const ARC_SCALE: i64 = 256;
 /// A symmetric quartic with axial tangents where it meets the two straight
 /// gates. The fixed-point quarter-metre chords describe the reserved sweep.
 /// The smooth projection of the same polynomial puts paint between tile centres.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct RoundedBend {
     start: Point,
     forward: [i32; 2],

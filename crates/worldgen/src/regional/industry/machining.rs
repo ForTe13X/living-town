@@ -3,7 +3,7 @@ use super::{IndustryAtlas, Point, RegionalWorld};
 use crate::IndustryKind;
 use crate::regional::FactorySector;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MachineShopFreight {
     pub shop: Point,
     pub warehouse: Point,

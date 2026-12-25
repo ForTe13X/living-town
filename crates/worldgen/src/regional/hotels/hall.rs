@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 pub use turns::HallHotelTurn;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HallHotelBuilding {
     pub site: HallHotelSite,
     pub settlement: u32,
@@ -23,6 +23,7 @@ pub struct HallHotelBuilding {
     skirt: Rect,
     walk: Rect,
     parking: Parking,
+    #[serde(skip)]
     plan: Arc<OnceLock<FittedHallHotel>>,
 }
 
@@ -32,7 +33,7 @@ struct FittedHallHotel {
     laundry: Option<LaundryPlan>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Parking {
     origin: Point,
     across: Point,
@@ -132,11 +133,13 @@ impl HallHotelBuilding {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Market {
     settlement: Settlement,
     program: HallHotelProgram,
     bounds: Rect,
     corridor: Corridor,
+    #[serde(with = "crate::regional::bin_codec::once_lock_serde")]
     result: OnceLock<(Option<HallHotelBuilding>, HotelSitingStats)>,
 }
 impl Market {
@@ -146,10 +149,17 @@ impl Market {
 }
 const MAX_HALL_HOTEL_CACHE: usize = 512;
 
+fn default_hall_hotel_cache() -> Mutex<LruCache<Point, Arc<FittedHallHotel>>> {
+    Mutex::new(LruCache::new(MAX_HALL_HOTEL_CACHE))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(in crate::regional) struct HallHotelAtlas {
     markets: Vec<Market>,
     bins: FxHashMap<Point, Vec<usize>>,
+    #[serde(skip)]
     catalog: OnceLock<Vec<HallHotelBuilding>>,
+    #[serde(skip, default = "default_hall_hotel_cache")]
     fitted_cache: Mutex<LruCache<Point, Arc<FittedHallHotel>>>,
 }
 

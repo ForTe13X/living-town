@@ -391,6 +391,53 @@ impl DeepCharacterState {
             );
         }
     }
+
+    /// Encode longitudinal `sleep_debt_hours` (`0..=22h`) into packed `0..=100` `CharacterDrivesPacked::sleep_debt`.
+    pub fn sleep_debt_u8(&self) -> u8 {
+        ((self.sleep_debt_hours / 16.0).clamp(0.0, 1.0) * 100.0).round() as u8
+    }
+
+    /// Synchronize packed `CharacterDrivesPacked` (`sleep_debt`, `comfort`, `fun`, `social`)
+    /// from this deep 4-layer longitudinal character snapshot.
+    pub fn sync_drives_from_deep_state(&self, drives: &mut crate::needs::CharacterDrivesPacked) {
+        drives.sleep_debt = self.sleep_debt_u8();
+        let comfort = ((0.85 - self.burnout_01 * 0.45 - self.financial_stress_01 * 0.25)
+            .clamp(0.10, 1.0)
+            * 100.0)
+            .round() as u8;
+        drives.comfort = comfort;
+        let fun = ((0.55 + self.mood_valence * 0.35 - self.burnout_01 * 0.25).clamp(0.05, 1.0)
+            * 100.0)
+            .round() as u8;
+        drives.fun = fun;
+        if let Some(bond) = self.relationships.first() {
+            drives.social = ((bond.warmth_01 * 0.75 + (1.0 - bond.friction_01) * 0.25)
+                .clamp(0.05, 1.0)
+                * 100.0)
+                .round() as u8;
+        }
+    }
+
+    /// Feed live `NeedsPacked` + `CharacterDrivesPacked` back into longitudinal deep state
+    /// so everyday lived routine actions shape mood, sleep debt, and allostatic burnout.
+    pub fn apply_live_drives_feedback(
+        &mut self,
+        needs: crate::needs::NeedsPacked,
+        drives: crate::needs::CharacterDrivesPacked,
+    ) {
+        let live_debt_h = (f32::from(drives.sleep_debt) / 100.0) * 16.0;
+        self.sleep_debt_hours = (self.sleep_debt_hours * 0.7 + live_debt_h * 0.3).clamp(0.0, 22.0);
+        let live_mood =
+            ((f32::from(needs.morale) + f32::from(drives.fun) + f32::from(drives.social)) / 150.0
+                - 1.0)
+                .clamp(-1.0, 1.0);
+        self.mood_valence = (self.mood_valence * 0.75 + live_mood * 0.25).clamp(-1.0, 1.0);
+        if needs.stress >= 70 && drives.fun <= 30 {
+            self.burnout_01 = (self.burnout_01 + 0.02).min(1.0);
+        } else if drives.fun >= 75 && drives.comfort >= 75 {
+            self.burnout_01 = (self.burnout_01 - 0.02).max(0.0);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

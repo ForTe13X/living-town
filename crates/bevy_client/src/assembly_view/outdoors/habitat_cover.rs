@@ -49,7 +49,11 @@ impl Catalog {
             for v in vertices.chunks_exact(STRIDE) {
                 let position = |i| f32::from(i16::from_le_bytes([v[i], v[i + 1]])) * 0.001;
                 let normal = |i: usize| f32::from(v[i] as i8) / 127.0;
-                let color = |i: usize| f32::from(v[i]) / 255.0;
+                let color = |i: usize| {
+                    let s = f32::from(v[i]) / 255.0;
+                    // Convert baked 8-bit sRGB cover vertex colors to linear light space.
+                    s * s
+                };
                 let mut p = Vec3::new(position(0), position(2), position(4));
                 let mut n = Vec3::new(normal(6), normal(7), normal(8));
                 if broad {
@@ -236,6 +240,101 @@ fn append_patch(
         batch.normals.push(normal.to_array());
         batch.colors.push(tint);
     }
+}
+
+/// Build crossed alpha-masked botanical meadow cards mapped to `prairie-understory-Diffuse.ktx2`
+/// (`AlphaMode::Mask(0.45)`) instead of untextured opaque triangular shard meshes.
+pub(crate) fn botanical_card_mesh(
+    cover: &HabitatCover,
+    coord: ChunkCoord,
+    lod: Lod,
+    season: sandbox_world::Season,
+    managed: impl Fn(Point) -> bool,
+    terrain_height: impl Fn(f32, f32) -> f32,
+) -> Option<Mesh> {
+    if cover.patches.is_empty() || lod == Lod::Far {
+        return None;
+    }
+    let pal = super::seasonal_turf_palette(season);
+    let origin = ground(coord.origin());
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut uv_b: Vec<[f32; 2]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    for patch in cover.patches.iter().filter(|p| !managed(p.at)) {
+        if lod == Lod::Mid && !patch.variant.is_multiple_of(2) {
+            continue;
+        }
+        let offset_scale = if matches!(patch.kind, CoverKind::Moss | CoverKind::LeafLitter) {
+            DENSE_LITTER_OFFSET
+        } else {
+            BROAD_OFFSET
+        };
+        let [ox, oz] = patch
+            .offset_mm
+            .map(|mm| f32::from(mm) * 0.001 * offset_scale);
+        let mut base = ground(patch.at) - origin + Vec3::new(ox, 0.0, oz);
+        base.y = terrain_height(base.x, base.z) - 0.008;
+
+        let (cell, width, height, root_rgb, tip_rgb) = match patch.kind {
+            CoverKind::Bunchgrass => (0usize, 0.56, 0.34, pal.cool_root, pal.cool_tip),
+            CoverKind::Straw => (0, 0.52, 0.30, pal.warm_root, pal.warm_tip),
+            CoverKind::Sedge => (0, 0.60, 0.38, pal.cool_root, pal.warm_tip),
+            CoverKind::Rush => (2, 0.58, 0.46, pal.cool_root, pal.cool_tip),
+            CoverKind::Fern => (3, 0.64, 0.36, pal.forest_root, pal.forest_tip),
+            CoverKind::Moss => (3, 0.44, 0.16, pal.forest_root, pal.cool_root),
+            CoverKind::LeafLitter => (3, 0.42, 0.14, [0.36, 0.29, 0.20], [0.46, 0.38, 0.26]),
+        };
+        let dens = 0.86 + 0.10 * f32::from(patch.density);
+        let half_w = width * dens * 0.5;
+        let h = height * dens;
+        let left = (cell % 2) as f32 * 0.5 + 0.0015;
+        let top = (cell / 2) as f32 * 0.5 + 0.0015;
+        let yaw = f32::from(patch.variant) * TAU / 256.0;
+        let root_c = super::super::color(root_rgb, 0.78);
+        let tip_c = super::super::color(tip_rgb, 1.02);
+
+        for angle in [yaw, yaw + std::f32::consts::FRAC_PI_2] {
+            let side = Vec3::new(angle.cos(), 0.0, angle.sin()) * half_w;
+            let start = positions.len() as u32;
+            positions.extend([
+                (base - side).to_array(),
+                (base + side).to_array(),
+                (base + side + Vec3::Y * h).to_array(),
+                (base - side + Vec3::Y * h).to_array(),
+            ]);
+            normals.extend([[0.0, 1.0, 0.0]; 4]);
+            colors.extend([root_c, root_c, tip_c, tip_c]);
+            uvs.extend([
+                [left, top + 0.497],
+                [left + 0.497, top + 0.497],
+                [left + 0.497, top],
+                [left, top],
+            ]);
+            let sway_top = (h / 0.45).clamp(0.25, 1.0);
+            uv_b.extend([[0.0, 0.0], [0.0, 0.0], [sway_top, 0.0], [sway_top, 0.0]]);
+            indices.extend([start, start + 1, start + 2, start, start + 2, start + 3]);
+        }
+    }
+
+    if indices.is_empty() {
+        return None;
+    }
+    Some(
+        Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(bevy::mesh::Indices::U32(indices)),
+    )
 }
 
 fn finish(mut batch: Batch) -> Option<Mesh> {

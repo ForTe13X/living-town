@@ -38,6 +38,9 @@ impl Plate {
         if (27..37).contains(&x) && (26..34).contains(&y) {
             return Lounge;
         }
+        if (23..27).contains(&x) && (26..30).contains(&y) {
+            return Bath { index: 0 };
+        }
         Hall
     }
     pub(super) fn commercial_connection(
@@ -89,6 +92,7 @@ impl Plate {
             (p(14, 7), p(15, 7)),
             (p(57, 30), p(57, 29)),
             (p(32, 26), p(32, 25)),
+            (p(25, 26), p(25, 25)),
             (p(0, 30), p(-1, 30)),
             REAR_SERVICE_THRESHOLD,
         ];
@@ -181,5 +185,8 @@ impl Plate {
             place(p(x, y), p(x, y - 1), Table);
             place(p(x, y - 1), p(x, y), Chair);
         }
+        // Public lobby restroom off the ground concourse (`Bath { index: 0 }`).
+        place(p(23, 28), p(24, 28), Counter);
+        place(p(23, 29), p(24, 29), Shelf);
     }
 }

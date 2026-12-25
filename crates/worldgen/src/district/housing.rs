@@ -33,7 +33,7 @@ const MIN_FLAT_DEPTH: i32 = 5;
 const MIN_INFILL_WIDTH: i32 = 10;
 const MIN_INFILL_AREA: i32 = 30;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct HousingLayout {
     frame: Frame,
     entrance: Point,
@@ -41,13 +41,13 @@ pub(super) struct HousingLayout {
     program: Program,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Program {
     Row(RowHouse),
     Stack(Stack),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Frame {
     /// Interior x starts at the side of the stairwell in an apartment.
     corner: Point,
@@ -103,7 +103,7 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct RowHouse {
     rear_wall: i32,
     wet_wall: i32,
@@ -133,7 +133,7 @@ impl RowHouse {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Stack {
     levels: u8,
     lobby_back: i32,

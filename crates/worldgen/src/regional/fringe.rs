@@ -28,7 +28,7 @@ const MIN_PARCEL_SPACING: usize = 48;
 const MIN_CLUSTER_CLEARANCE: i64 = 200;
 const MAX_PARCEL_GRADE: u16 = 5;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FringeAtlas {
     sites: Vec<FringeSite>,
     chunks: FxHashMap<ChunkCoord, Vec<ChunkSite>>,
@@ -38,7 +38,7 @@ pub(super) struct FringeAtlas {
     furnished: FxHashMap<Point, BuildingPlan>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct ChunkSite {
     index: usize,
     building: bool,

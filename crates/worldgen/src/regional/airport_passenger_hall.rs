@@ -10,14 +10,14 @@ use super::{AirportContact, AirportTerminal, AirportTier, RegionalWorld};
 
 const CARDINAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AirportHallFixtureKind {
     Information,
     LoungeSeat,
     CartBay,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportHallFixture {
     pub anchor: Point,
     /// World-space direction toward the public side.
@@ -27,13 +27,13 @@ pub struct AirportHallFixture {
     pub kind: AirportHallFixtureKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AirportHallZone {
     GroundTransfers,
     CheckInQueue,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportPassengerHall {
     pub terminal: Point,
     pub fixtures: Vec<AirportHallFixture>,
@@ -49,7 +49,7 @@ impl AirportPassengerHall {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct AirportPassengerHallAtlas {
     halls: BTreeMap<Point, AirportPassengerHall>,
     blocked: BTreeSet<Point>,

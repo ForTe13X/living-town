@@ -58,7 +58,9 @@ impl SiteSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum UrbanRejection {
     RoadMouth,
     Settlement,
@@ -87,7 +89,7 @@ impl UrbanRejection {
     ];
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanFitStats {
     pub tier: SettlementKind,
     pub eligible_settlements: usize,
@@ -108,7 +110,7 @@ impl UrbanFitStats {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct UrbanAtlas {
     sites: Vec<UrbanDistrict>,
     stats: Vec<UrbanFitStats>,

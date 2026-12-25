@@ -3,6 +3,7 @@ use super::{Expedition, native_movie::MovieCapture};
 use bevy::audio::{AudioSink, AudioSinkPlayback};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future};
 use sandbox_world::WeatherKind;
 use sandbox_world::acoustics_3d::{
     self, AcousticMaterial, AcousticObvh, AcousticSourceInput, AdaptiveMusicStemMix,
@@ -29,6 +30,16 @@ use worldgen::{
 
 #[derive(Message)]
 pub(crate) struct ResidentFootfall(pub Cue);
+
+/// Explicit world-space spatialized per-SKU interaction cue (`#660` Track C).
+/// `world_pos` is render-local 3D position (matching `GlobalTransform::translation()`),
+/// routed directly into HRTF pinna-elevation & coupled-aperture reverb without `estimate_cue_world_pos`.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct SpatialInteractionCue {
+    pub cue: Cue,
+    pub world_pos: Vec3,
+    pub enclosure: Option<f32>,
+}
 
 /// Retain the simulation's last custody observation independently of camera cutaways.
 #[derive(Default)]
@@ -284,7 +295,7 @@ pub(crate) fn spatial_pan_gains(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Cue {
+pub enum Cue {
     Wood(bool),
     Paved(bool),
     Earth(bool),
@@ -374,6 +385,15 @@ pub(crate) enum Cue {
         venue_idx: u8,
         mood_idx: u8,
     },
+    // Wave 7 (#660 Track C): 8 lazy procedural 48 kHz spatial per-SKU interaction foley cues.
+    BottleFizzPour,
+    PaperUnwrapCrunch,
+    SoapLatherBubbles,
+    MedicineReliefChime,
+    UmbrellaOpenSnap,
+    MetalToolClink,
+    SwitchClickHum,
+    FoliagePetalRustle,
 }
 
 impl Cue {
@@ -406,7 +426,7 @@ impl Cue {
     }
 }
 
-const ALL: [Cue; 68] = [
+const ALL: [Cue; 76] = [
     Cue::Wood(false),
     Cue::Wood(true),
     Cue::Paved(false),
@@ -475,6 +495,14 @@ const ALL: [Cue; 68] = [
     Cue::ClothRustle,
     Cue::PageTurn,
     Cue::HandheldBlip,
+    Cue::BottleFizzPour,
+    Cue::PaperUnwrapCrunch,
+    Cue::SoapLatherBubbles,
+    Cue::MedicineReliefChime,
+    Cue::UmbrellaOpenSnap,
+    Cue::MetalToolClink,
+    Cue::SwitchClickHum,
+    Cue::FoliagePetalRustle,
 ];
 
 const DRY_ONLY_EXTRAS: [Cue; 9] = [
@@ -582,6 +610,41 @@ impl SampleBank {
             other => other,
         }
     }
+    fn is_cached(&self, cue: Cue, enclosure: u8) -> bool {
+        let key = Self::normalize_cue_key(cue);
+        let Some(slot) = self.0.get(&key) else {
+            return true;
+        };
+        if slot.dry.get().is_none() {
+            return false;
+        }
+        if !(1..=4).contains(&enclosure) || is_dry_only(key) {
+            return true;
+        }
+        slot.rooms
+            .get(usize::from(enclosure - 1))
+            .is_none_or(|room| room.get().is_some())
+    }
+    fn insert_precomputed(
+        &self,
+        cue: Cue,
+        enclosure: u8,
+        dry_pcm: Vec<i16>,
+        room_pcm: Option<Vec<i16>>,
+    ) {
+        let key = Self::normalize_cue_key(cue);
+        let Some(slot) = self.0.get(&key) else {
+            return;
+        };
+        let _ = slot.dry.set(dry_pcm);
+        if let Some(room) = room_pcm
+            && (1..=4).contains(&enclosure)
+            && !is_dry_only(key)
+            && let Some(cell) = slot.rooms.get(usize::from(enclosure - 1))
+        {
+            let _ = cell.set(room);
+        }
+    }
     fn pcm(&self, cue: Cue, enclosure: u8) -> &[i16] {
         let key = Self::normalize_cue_key(cue);
         let Some(slot) = self.0.get(&key) else {
@@ -597,6 +660,17 @@ impl SampleBank {
         }
     }
 }
+
+/// Heavy `48 kHz` cues (`AdaptiveMusicBed`, `AmbientRain`) that are ALWAYS synthesized
+/// asynchronously on `AsyncComputeTaskPool` so main-thread `dispatch` never stalls `140–225 ms`.
+#[inline]
+pub(crate) const fn is_heavy_async_cue(cue: Cue) -> bool {
+    matches!(cue, Cue::AdaptiveMusicBed { .. } | Cue::AmbientRain { .. })
+}
+
+/// Cap on synchronous cold `OnceLock` synthesis of non-heavy short cues per frame in `dispatch`.
+pub(crate) const MAX_COLD_SHORT_CUES_PER_FRAME: usize = 1;
+const MAX_PENDING_ASYNC_AUDIO_TASKS: usize = 8;
 
 fn pcm_bank() -> &'static SampleBank {
     static BANK: OnceLock<SampleBank> = OnceLock::new();
@@ -767,6 +841,9 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                     | Cue::Curtain { .. }
                     | Cue::AlarmChime
                     | Cue::TradeChime
+                    | Cue::BottleFizzPour
+                    | Cue::SoapLatherBubbles
+                    | Cue::MedicineReliefChime
             ) {
                 11_200
             } else if matches!(
@@ -776,6 +853,11 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                     | Cue::MetalStairs
                     | Cue::ClothRustle
                     | Cue::DialogueMurmur
+                    | Cue::PaperUnwrapCrunch
+                    | Cue::UmbrellaOpenSnap
+                    | Cue::MetalToolClink
+                    | Cue::SwitchClickHum
+                    | Cue::FoliagePetalRustle
             ) {
                 9500
             } else {
@@ -1322,6 +1404,197 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                     let tone = (t * 4_120.0 * std::f32::consts::TAU).sin();
                     out[start + j] += (tone * pulse * env * 440.0) as i32;
                 }
+            }
+        }
+        Cue::BottleFizzPour => {
+            // Cap pop transient + carbonation fizz hiss + rising resonant bottle-glug sweep.
+            let len = out.len();
+            let mut rng = 0x51F1_2201_u32;
+            let mut hp_prev = 0.0_f32;
+            let mut glug_ph = 0.0_f32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let u = i as f32 / len.max(1) as f32;
+                let t = i as f32 / RATE as f32;
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
+                let hp = white - 0.86 * hp_prev;
+                hp_prev = white;
+                let win = (u * std::f32::consts::PI).sin().powf(0.6);
+                let pop = if t < 0.025 {
+                    let pu = t / 0.025;
+                    (t * 720.0 * std::f32::consts::TAU).sin() * (1.0 - pu).powi(2) * 5_200.0
+                } else {
+                    0.0
+                };
+                let fizz = hp * (1.0 - 0.55 * u) * win * 2_600.0;
+                let glug_hz = 410.0 + 360.0 * u;
+                glug_ph += std::f32::consts::TAU * glug_hz / RATE as f32;
+                let glug_mod = (t * 11.5 * std::f32::consts::TAU).sin().max(0.0);
+                let glug = glug_ph.sin() * glug_mod * win * 1_900.0;
+                *s = (pop + fizz + glug) as i32;
+            }
+        }
+        Cue::PaperUnwrapCrunch => {
+            // Crisp kraft paper crinkle bursts + subtle bite transient.
+            let len = out.len();
+            let mut rng = 0x7A42_C903_u32;
+            let mut prev = 0.0_f32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let u = i as f32 / len.max(1) as f32;
+                let t = i as f32 / RATE as f32;
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
+                let crisp = white - 0.72 * prev;
+                prev = white;
+                let win = (u * std::f32::consts::PI).sin();
+                let burst = ((t * 19.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5).powi(2);
+                let crunch = crisp * (0.35 + 0.65 * burst) * win * 4_600.0;
+                *s = crunch as i32;
+            }
+        }
+        Cue::SoapLatherBubbles => {
+            // Soft wet hand scrub + tiny rising bubble pops (950..2200 Hz).
+            let len = out.len();
+            let mut rng = 0x229B_1845_u32;
+            let mut lp = 0.0_f32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let u = i as f32 / len.max(1) as f32;
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
+                lp = lp * 0.78 + white * 0.22;
+                let win = (u * std::f32::consts::PI).sin();
+                *s = (lp * win * 2_100.0) as i32;
+            }
+            for k in 0..7usize {
+                let start = ((k * 3_100 + 800) * RATE_SCALE).min(len.saturating_sub(1));
+                let dur = (780 * RATE_SCALE).min(len.saturating_sub(start));
+                let f0 = 960.0 + (k as f32) * 165.0;
+                let mut ph = 0.0_f32;
+                for j in 0..dur {
+                    let bu = j as f32 / dur.max(1) as f32;
+                    let hz = f0 * (1.0 + 0.55 * bu);
+                    ph += std::f32::consts::TAU * hz / RATE as f32;
+                    let env = (bu * std::f32::consts::PI).sin();
+                    out[start + j] += (ph.sin() * env * 2_400.0) as i32;
+                }
+            }
+        }
+        Cue::MedicineReliefChime => {
+            // Foil blister snap followed by a soft warm major-6th relief dyad.
+            let len = out.len();
+            let mut rng = 0x91C0_4431_u32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let u = i as f32 / len.max(1) as f32;
+                let t = i as f32 / RATE as f32;
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
+                let snap = if t < 0.018 {
+                    let su = t / 0.018;
+                    white * (su * std::f32::consts::PI).sin() * 4_200.0
+                } else {
+                    0.0
+                };
+                let attack = ((t - 0.014).max(0.0) / 0.025).clamp(0.0, 1.0);
+                let decay = (-t * 5.2).exp() * (1.0 - u).clamp(0.0, 1.0);
+                let dyad = (t * 523.25 * std::f32::consts::TAU).sin() * 0.55
+                    + (t * 659.25 * std::f32::consts::TAU).sin() * 0.30
+                    + (t * 880.0 * std::f32::consts::TAU).sin() * 0.15;
+                *s = (snap + dyad * attack * decay * 4_400.0) as i32;
+            }
+        }
+        Cue::UmbrellaOpenSnap => {
+            // Crisp metallic latch click + taut canopy fabric whoosh.
+            let len = out.len();
+            let mut rng = 0x6F0D_8821_u32;
+            let mut lp = 0.0_f32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let t = i as f32 / RATE as f32;
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
+                lp = lp * 0.65 + white * 0.35;
+                let latch = if t < 0.020 {
+                    let lu = t / 0.020;
+                    ((t * 1_850.0 * std::f32::consts::TAU).sin()
+                        + 0.6 * (t * 3_400.0 * std::f32::consts::TAU).sin())
+                        * (1.0 - lu).powi(2)
+                        * 4_500.0
+                } else {
+                    0.0
+                };
+                let whoosh_env = if t >= 0.015 {
+                    let wu = ((t - 0.015) / (len as f32 / RATE as f32 - 0.015).max(0.05))
+                        .clamp(0.0, 1.0);
+                    (wu * std::f32::consts::PI).sin().powf(1.3)
+                } else {
+                    0.0
+                };
+                *s = (latch + lp * whoosh_env * 5_800.0) as i32;
+            }
+        }
+        Cue::MetalToolClink => {
+            // Inharmonic modal steel clink (1.42 / 2.89 / 4.68 kHz) + crisp ratchet tail.
+            let len = out.len();
+            for (i, s) in out.iter_mut().enumerate() {
+                let u = i as f32 / len.max(1) as f32;
+                let t = i as f32 / RATE as f32;
+                let attack = (t / 0.0025).clamp(0.0, 1.0);
+                let env1 = (-t * 18.0).exp() * attack * (1.0 - u);
+                let m1 = (t * 1_420.0 * std::f32::consts::TAU).sin() * 0.50
+                    + (t * 2_890.0 * std::f32::consts::TAU).sin() * 0.32
+                    + (t * 4_680.0 * std::f32::consts::TAU).sin() * 0.18;
+                let t2 = (t - 0.085).max(0.0);
+                let env2 = if t >= 0.085 {
+                    (t2 / 0.002).clamp(0.0, 1.0) * (-t2 * 28.0).exp() * (1.0 - u)
+                } else {
+                    0.0
+                };
+                let m2 = (t2 * 2_150.0 * std::f32::consts::TAU).sin() * 0.65
+                    + (t2 * 4_120.0 * std::f32::consts::TAU).sin() * 0.35;
+                *s = ((m1 * env1 * 6_200.0) + (m2 * env2 * 3_600.0)) as i32;
+            }
+        }
+        Cue::SwitchClickHum => {
+            // Mechanical switch toggle snap + brief warm electrical filament harmonic hum.
+            let len = out.len();
+            let mut rng = 0x114E_7789_u32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let u = i as f32 / len.max(1) as f32;
+                let t = i as f32 / RATE as f32;
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
+                let click = if t < 0.012 {
+                    let cu = t / 0.012;
+                    (white * 0.6 + (t * 2_600.0 * std::f32::consts::TAU).sin() * 0.4)
+                        * (cu * std::f32::consts::PI).sin()
+                        * 6_000.0
+                } else {
+                    0.0
+                };
+                let hum_env =
+                    ((t - 0.008).max(0.0) / 0.025).clamp(0.0, 1.0) * (-t * 6.5).exp() * (1.0 - u);
+                let hum = (t * 120.0 * std::f32::consts::TAU).sin() * 0.60
+                    + (t * 240.0 * std::f32::consts::TAU).sin() * 0.28
+                    + (t * 360.0 * std::f32::consts::TAU).sin() * 0.12;
+                *s = (click + hum * hum_env * 2_800.0) as i32;
+            }
+        }
+        Cue::FoliagePetalRustle => {
+            // Soft stem/leaf brush sweep with gentle airy shimmer.
+            let len = out.len();
+            let mut rng = 0x44C8_9023_u32;
+            let mut lp = 0.0_f32;
+            let mut prev = 0.0_f32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let u = i as f32 / len.max(1) as f32;
+                let t = i as f32 / RATE as f32;
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
+                lp = lp * 0.72 + white * 0.28;
+                let bp = lp - 0.58 * prev;
+                prev = lp;
+                let win = (u * std::f32::consts::PI).sin().powf(1.2);
+                let sway = 0.65 + 0.35 * (t * 8.5 * std::f32::consts::TAU).sin();
+                *s = (bp * win * sway * 4_200.0) as i32;
             }
         }
     }
@@ -2659,6 +2932,7 @@ pub(crate) fn setup(mut commands: Commands) {
 #[derive(Default)]
 pub(crate) struct LivingSoundscape {
     last_atomic: Option<sandbox_world::routines::atomic::AtomicKind>,
+    last_atomic_code: u8,
     last_media: Option<sandbox_world::routines::atomic::MediaChannel>,
     last_foley_tick: Option<u64>,
     last_ambience_tick: Option<u64>,
@@ -2668,43 +2942,47 @@ pub(crate) struct LivingSoundscape {
 impl LivingSoundscape {
     fn observe(&mut self, expedition: &mut Expedition) {
         use sandbox_world::{
-            WeatherKind,
-            agents::AgentId,
-            routines::atomic::{AtomicKind, MediaChannel},
+            WeatherKind, agents::atomic_code as ac, routines::atomic::MediaChannel,
         };
         let tick = expedition.world.inhabitant_tick();
-        let (atomic, media) =
+        let protagonist_id = expedition.world.active_protagonist_id();
+        let (routine_atomic, media) =
             expedition
                 .world
-                .agent_routine(AgentId(0))
+                .agent_routine(protagonist_id)
                 .map_or((None, None), |r| {
                     (
                         r.active_atomic.as_ref().map(|a| a.kind),
                         Some(r.media.channel),
                     )
                 });
+        let store_code = expedition
+            .world
+            .agent_store()
+            .current_atomic_of(protagonist_id);
+        let fixture_kind = expedition.world.player_active_fixture_action();
+        let effective_code = if store_code != ac::NONE {
+            store_code
+        } else if let Some(kind) = fixture_kind {
+            kind.atomic_code()
+        } else if let Some(kind) = routine_atomic {
+            ac::from_atomic_kind(kind)
+        } else {
+            ac::NONE
+        };
+        let atomic = routine_atomic
+            .or_else(|| super::home_activity::atomic_code_to_kind(store_code))
+            .or_else(|| fixture_kind.map(super::home_activity::player_fixture_kind_to_atomic));
 
-        let atomic_changed = atomic != self.last_atomic;
+        let atomic_changed = atomic != self.last_atomic || effective_code != self.last_atomic_code;
         let foley_due = self
             .last_foley_tick
             .is_none_or(|prev| tick.saturating_sub(prev) >= 2);
-        if (atomic_changed || foley_due)
-            && let Some(kind) = atomic
-        {
-            let cue = match kind {
-                AtomicKind::WakeUp if atomic_changed => Some(Cue::AlarmChime),
-                AtomicKind::UseToilet if atomic_changed => Some(Cue::ToiletFlush),
-                AtomicKind::TakeShower => Some(Cue::ShowerSpray),
-                AtomicKind::BrushTeeth => Some(Cue::BrushTeeth),
-                AtomicKind::MakeCoffeeElectric => Some(Cue::CoffeeBrew),
-                AtomicKind::MakeCoffeeMokaPot => Some(Cue::MokaPour),
-                AtomicKind::PrepareBreakfast | AtomicKind::PrepareBreakfastVariant(_) => {
-                    Some(Cue::PanSizzle)
-                }
-                AtomicKind::EatMeal | AtomicKind::LunchBreak => Some(Cue::CutleryClink),
-                AtomicKind::DrinkTea | AtomicKind::DrinkWater => Some(Cue::MugSip),
-                AtomicKind::ChangeClothes if atomic_changed => Some(Cue::ClothRustle),
-                _ => None,
+        if (atomic_changed || foley_due) && (effective_code != ac::NONE || atomic.is_some()) {
+            let cue = if effective_code != ac::NONE {
+                super::home_activity::atomic_code_to_cue(effective_code, atomic_changed)
+            } else {
+                atomic.and_then(|k| super::home_activity::atomic_to_cue(k, atomic_changed))
             };
             if let Some(cue) = cue {
                 super::sound(expedition, cue);
@@ -2712,6 +2990,7 @@ impl LivingSoundscape {
             }
         }
         self.last_atomic = atomic;
+        self.last_atomic_code = effective_code;
 
         let media_changed = media != self.last_media;
         if (media_changed || foley_due)
@@ -2868,7 +3147,15 @@ fn estimate_cue_world_pos(
         | Cue::WoodShelf
         | Cue::BagRustle
         | Cue::ClayBoard
-        | Cue::WetWheel => {
+        | Cue::WetWheel
+        | Cue::BottleFizzPour
+        | Cue::PaperUnwrapCrunch
+        | Cue::SoapLatherBubbles
+        | Cue::MedicineReliefChime
+        | Cue::UmbrellaOpenSnap
+        | Cue::MetalToolClink
+        | Cue::SwitchClickHum
+        | Cue::FoliagePetalRustle => {
             let phase = ((tick.wrapping_mul(2654435761) & 255) as f32 / 255.0 - 0.5) * 0.9;
             (
                 listener_pos + listener_right * phase + Vec3::new(0.0, -0.55, -0.50),
@@ -3398,6 +3685,73 @@ pub(crate) struct DispatchSceneQueries<'w, 's> {
     live_vehicles: Option<Res<'w, crate::assembly_view::LiveMovingVehicles>>,
 }
 
+fn synthesize_cocktail_party_offthread(
+    speakers: Vec<(ResidentDNA, String, Vec3, bool, f32)>,
+    venue: VenueAcousticClass,
+    listener_pos: Vec3,
+    listener_fwd: Vec3,
+    crowd_vol: f32,
+) -> PendingCocktailResult {
+    let obvh = venue.build_obvh();
+    let base_listener = match venue {
+        VenueAcousticClass::CivicPlaza => AcVec3::new(-4.5, 1.55, 0.0),
+        VenueAcousticClass::AlpineGlacier => AcVec3::new(0.0, 1.60, 0.0),
+        _ => AcVec3::new(0.0, 1.55, 0.6),
+    };
+    let inputs: Vec<CocktailSpeakerInput> = speakers
+        .into_iter()
+        .take(6)
+        .map(|(dna, utt, pos, is_focus, offset_s)| {
+            let rel = pos - listener_pos;
+            let sx = if venue == VenueAcousticClass::CivicPlaza {
+                (base_listener.x + rel.x.clamp(-4.5, 3.85)).min(-0.65)
+            } else {
+                base_listener.x + rel.x.clamp(-6.5, 6.5)
+            };
+            CocktailSpeakerInput {
+                dna,
+                utterance: utt,
+                speaker_pos: AcVec3::new(
+                    sx,
+                    (base_listener.y + rel.y.clamp(-1.2, 2.2)).max(0.2),
+                    base_listener.z + rel.z.clamp(-6.5, 6.5),
+                ),
+                is_focus_speaker: is_focus,
+                start_offset_s: offset_s,
+            }
+        })
+        .collect();
+    let fwd_ac = AcVec3::new(listener_fwd.x, listener_fwd.y, listener_fwd.z);
+    let pose = ListenerPose::looking_along(base_listener, fwd_ac);
+    let mixer = CocktailPartyVoiceMixer::new();
+    let clip = mixer.mix_voices_48k(&inputs, &obvh, pose);
+    let wav = if clip.samples_left.is_empty() {
+        AudioSource {
+            bytes: Vec::new().into(),
+        }
+    } else {
+        wave_stereo_lr(&clip.samples_left, &clip.samples_right)
+    };
+    PendingCocktailResult {
+        clip,
+        wav,
+        crowd_vol,
+    }
+}
+
+struct PendingAsyncCueResult {
+    sound: Sound,
+    dry_pcm: Vec<i16>,
+    room_pcm: Option<Vec<i16>>,
+    wav: AudioSource,
+}
+
+struct PendingCocktailResult {
+    clip: CocktailPartyMixClip,
+    wav: AudioSource,
+    crowd_vol: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct DispatchLocals {
     fallback_pool: ActiveVoicePool,
@@ -3406,6 +3760,10 @@ pub(crate) struct DispatchLocals {
     pottery: super::pottery::Contacts,
     piano: super::home_activity::PianoListener,
     soundscape: LivingSoundscape,
+    fixture_cursor: bevy::ecs::message::MessageCursor<crate::home_activity::PlayerFixtureAnimEvent>,
+    interaction_cursor: bevy::ecs::message::MessageCursor<SpatialInteractionCue>,
+    pending_cues: BTreeMap<Sound, Task<PendingAsyncCueResult>>,
+    pending_cocktail: Option<Task<PendingCocktailResult>>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -3414,6 +3772,8 @@ pub(crate) fn dispatch(
     mut expedition: ResMut<Expedition>,
     mut residents: MessageReader<ResidentFootfall>,
     mut queued_cues: MessageReader<crate::SoundCueMessage>,
+    fixture_events: Option<Res<Messages<crate::home_activity::PlayerFixtureAnimEvent>>>,
+    interaction_cues: Option<Res<Messages<SpatialInteractionCue>>>,
     mut bank: Option<ResMut<Sounds>>,
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut acoustics: Option<ResMut<LiveAcoustics3dState>>,
@@ -3439,11 +3799,95 @@ pub(crate) fn dispatch(
         pottery,
         piano,
         soundscape,
+        fixture_cursor,
+        interaction_cursor,
+        pending_cues,
+        pending_cocktail,
     } = &mut *locals;
+
+    // Poll off-thread `AsyncComputeTaskPool` audio synthesis tasks (`AdaptiveMusicBed`,
+    // `AmbientRain`, and deferred cold cues) and cache finished `AudioSource`s into `bank`.
+    if !pending_cues.is_empty() {
+        let mut done_keys = Vec::new();
+        let mut completed = Vec::new();
+        for (&sound_key, task) in pending_cues.iter_mut() {
+            if let Some(res) = block_on(future::poll_once(task)) {
+                done_keys.push(sound_key);
+                completed.push(res);
+            }
+        }
+        for k in done_keys {
+            pending_cues.remove(&k);
+        }
+        for res in completed {
+            pcm_bank().insert_precomputed(
+                res.sound.cue,
+                res.sound.enclosure,
+                res.dry_pcm,
+                res.room_pcm,
+            );
+            if let (Some(bank_res), Some(assets)) =
+                (bank.as_deref_mut(), audio_assets.as_deref_mut())
+            {
+                let _ = bank_res
+                    .0
+                    .entry(res.sound)
+                    .or_insert_with(|| assets.add(res.wav));
+            }
+        }
+    }
+
+    // Poll off-thread `CocktailPartyVoiceMixer` synthesis and spawn live `AudioPlayer` once ready.
+    if let Some(task) = pending_cocktail.as_mut()
+        && let Some(res) = block_on(future::poll_once(task))
+    {
+        *pending_cocktail = None;
+        if let Some(ac) = acoustics.as_deref_mut() {
+            let duration_s = res.clip.samples_left.len() as f64 / f64::from(RATE);
+            let has_samples = !res.clip.samples_left.is_empty();
+            ac.cocktail_mixes_synthesized = ac.cocktail_mixes_synthesized.saturating_add(1);
+            ac.latest_cocktail_clip = Some(res.clip);
+            if has_samples
+                && bank.is_some()
+                && let Some(assets) = audio_assets.as_deref_mut()
+            {
+                let handle = assets.add(res.wav);
+                if ac
+                    .voice_pool
+                    .spawn_voice(
+                        &mut commands,
+                        VoicePriority::Cocktail,
+                        now_s,
+                        duration_s,
+                        (
+                            CocktailPartyVoice,
+                            AudioPlayer(handle),
+                            PlaybackSettings::DESPAWN
+                                .with_volume(bevy::audio::Volume::Linear(res.crowd_vol)),
+                        ),
+                    )
+                    .is_some()
+                {
+                    ac.cocktail_players_spawned = ac.cocktail_players_spawned.saturating_add(1);
+                }
+            }
+        }
+    }
     pottery.observe(&mut expedition);
     piano.listen(&mut expedition);
     super::television::broadcast(&mut expedition, broadcast_tick);
     soundscape.observe(&mut expedition);
+    if let Some(events) = fixture_events.as_deref() {
+        for ev in fixture_cursor.read(events) {
+            super::home_activity::play_fixture_sfx(&mut expedition, ev.atomic);
+        }
+    }
+    let mut explicit_spatial: Vec<SpatialInteractionCue> = Vec::new();
+    if let Some(events) = interaction_cues.as_deref() {
+        for ev in interaction_cursor.read(events) {
+            explicit_spatial.push(*ev);
+        }
+    }
     for contact in residents.read() {
         super::sound(&mut expedition, contact.0);
     }
@@ -3497,8 +3941,10 @@ pub(crate) fn dispatch(
             now_s,
             time.elapsed(),
         );
-        // Live ambient multi-speaker cocktail-party crowd chatter when >= 2 residents are nearby.
-        if queries.active_journal.is_empty()
+        // Live ambient multi-speaker cocktail-party crowd chatter when >= 2 residents are nearby,
+        // offloaded onto `AsyncComputeTaskPool` so formant+HRTF+FDN mixing never stalls main thread.
+        if pending_cocktail.is_none()
+            && queries.active_journal.is_empty()
             && (ac.cocktail_players_spawned == 0 || now_s >= ac.next_cocktail_live_s)
         {
             let mut crowd_chatter: Vec<(ResidentDNA, String, Vec3, bool, f32)> = Vec::new();
@@ -3535,49 +3981,28 @@ pub(crate) fn dispatch(
             }
             if crowd_chatter.len() >= 2 {
                 ac.next_cocktail_live_s = now_s + COCKTAIL_CROWD_COOLDOWN_S;
-                let cocktail = ac
-                    .synthesize_live_cocktail_party_mix(&crowd_chatter, venue, player, listener_fwd)
-                    .clone();
                 let (_, att, _, _) = spatial_pan_gains(closest_pos, player, listener_right);
                 let crowd_vol = (0.48 * att).clamp(0.18, 0.55);
-                if bank.is_some()
-                    && let Some(assets) = audio_assets.as_deref_mut()
-                    && !cocktail.samples_left.is_empty()
-                {
-                    let handle = assets.add(wave_stereo_lr(
-                        &cocktail.samples_left,
-                        &cocktail.samples_right,
-                    ));
-                    let duration_s = cocktail.samples_left.len() as f64 / f64::from(RATE);
-                    if ac
-                        .voice_pool
-                        .spawn_voice(
-                            &mut commands,
-                            VoicePriority::Cocktail,
-                            now_s,
-                            duration_s,
-                            (
-                                CocktailPartyVoice,
-                                AudioPlayer(handle),
-                                PlaybackSettings::DESPAWN
-                                    .with_volume(bevy::audio::Volume::Linear(crowd_vol)),
-                            ),
-                        )
-                        .is_some()
-                    {
-                        ac.cocktail_players_spawned = ac.cocktail_players_spawned.saturating_add(1);
-                    }
-                }
+                let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
+                *pending_cocktail = Some(pool.spawn(async move {
+                    synthesize_cocktail_party_offthread(
+                        crowd_chatter,
+                        venue,
+                        player,
+                        listener_fwd,
+                        crowd_vol,
+                    )
+                }));
             }
         }
     }
-    if expedition.sounds.is_empty() && *previous_room == room {
+    if expedition.sounds.is_empty() && explicit_spatial.is_empty() && *previous_room == room {
         return;
     }
     *previous_room = room;
     let floor_query = active_venue_floor_query(&expedition.world);
     let player_level = expedition.world.player_level();
-    if expedition.sounds.is_empty() {
+    if expedition.sounds.is_empty() && explicit_spatial.is_empty() {
         if let Some(ac) = acoustics.as_deref_mut() {
             let level_dy = (-f32::from(player_level) * 2.6).clamp(-2.6, 3.2);
             let probe_src =
@@ -3613,12 +4038,28 @@ pub(crate) fn dispatch(
     }
     let tick = expedition.world.inhabitant_tick();
     let mut tick_dsp_frames: usize = 0;
-    // The source estimate for other activities uses only the listener and
-    // the current tick. Drain in place so the queue keeps its allocation.
-    for cue in expedition.sounds.drain(..) {
-        let located = counter.source(cue.cue);
+    let mut cold_short_synth_count: usize = 0;
+    // Merge queued sounds with explicit world-space `SpatialInteractionCue`s so NPC & protagonist
+    // item/SKU foley passes directly through HRTF + coupled-aperture reverb using real `world_pos`.
+    let sound_batch: Vec<(Sound, Option<Vec3>)> = expedition
+        .sounds
+        .drain(..)
+        .map(|s| (s, None))
+        .chain(explicit_spatial.into_iter().map(|ev| {
+            (
+                Sound::new(ev.cue, ev.enclosure),
+                ev.world_pos.is_finite().then_some(ev.world_pos),
+            )
+        }))
+        .collect();
+    for (cue, explicit_pos) in sound_batch {
+        let located = explicit_pos.or_else(|| counter.source(cue.cue));
         let (source_pos, centered, listener_pos) = if let Some(source) = located {
-            let ear = camera.map_or(player, GlobalTransform::translation);
+            let ear = if explicit_pos.is_some() {
+                player
+            } else {
+                camera.map_or(player, GlobalTransform::translation)
+            };
             (source, false, ear)
         } else {
             let (position, center) = estimate_cue_world_pos(cue.cue, player, listener_right, tick);
@@ -3665,6 +4106,51 @@ pub(crate) fn dispatch(
             } else {
                 (cue, 1., base_gl, base_gr, base_att, 0.0, true)
             };
+
+        // Never synthesize heavy 48 kHz cues (`AdaptiveMusicBed`, `AmbientRain`) synchronously on
+        // the main thread, and cap any cold short `OnceLock` synthesis to `<= 1` short cue/frame,
+        // offloading overflow onto `AsyncComputeTaskPool` and skipping silently until ready.
+        if !pcm_bank().is_cached(eff_cue.cue, eff_cue.enclosure) {
+            if is_heavy_async_cue(eff_cue.cue)
+                || cold_short_synth_count >= MAX_COLD_SHORT_CUES_PER_FRAME
+            {
+                let norm_sound = Sound {
+                    cue: SampleBank::normalize_cue_key(eff_cue.cue),
+                    enclosure: if is_dry_only(eff_cue.cue) {
+                        0
+                    } else {
+                        eff_cue.enclosure.min(4)
+                    },
+                };
+                if !pending_cues.contains_key(&norm_sound)
+                    && pending_cues.len() < MAX_PENDING_ASYNC_AUDIO_TASKS
+                {
+                    let pool =
+                        AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
+                    let task = pool.spawn(async move {
+                        let dry_pcm = synthesize(norm_sound.cue);
+                        let room_pcm = if (1..=4).contains(&norm_sound.enclosure)
+                            && !is_dry_only(norm_sound.cue)
+                        {
+                            Some(early_reflections(&dry_pcm, norm_sound.enclosure))
+                        } else {
+                            None
+                        };
+                        let play_slice = room_pcm.as_deref().unwrap_or(&dry_pcm);
+                        let wav = wave_stereo(play_slice, [1.; 2]);
+                        PendingAsyncCueResult {
+                            sound: norm_sound,
+                            dry_pcm,
+                            room_pcm,
+                            wav,
+                        }
+                    });
+                    pending_cues.insert(norm_sound, task);
+                }
+                continue;
+            }
+            cold_short_synth_count += 1;
+        }
         let spatial = SpatialSound {
             sound: eff_cue,
             world_pos: (source_pos + origin).to_array(),
@@ -4320,6 +4806,14 @@ mod tests {
             "dry UI cue must not run spatial HRTF/coupled DSP"
         );
 
+        // Pre-warm test cues across enclosure bins so steady-state HRTF/coupled DSP runs on 1 tick
+        // without hitting the cold `OnceLock` rate-limit (`MAX_COLD_SHORT_CUES_PER_FRAME = 1`).
+        let _ = Sound::new(Cue::UiTick, None).samples();
+        for enc in 0..=4 {
+            let _ = pcm_bank().pcm(Cue::Wood(false), enc);
+            let _ = pcm_bank().pcm(Cue::LoadingShutter { opening: true }, enc);
+        }
+
         // Queue a floor footstep (negative elevation) and an overhead shutter (positive elevation).
         {
             let mut exp = app.world_mut().resource_mut::<Expedition>();
@@ -4542,6 +5036,15 @@ mod tests {
             .insert_resource(Expedition::test_instance(Sandbox::new(42)))
             .add_systems(Update, dispatch);
 
+        // Pre-warm the 4 short test cues across enclosure bins so voice-stealing is tested
+        // independently of the cold `OnceLock` rate-limit (`MAX_COLD_SHORT_CUES_PER_FRAME = 1`).
+        let _ = Sound::new(Cue::AmbientWind, None).samples();
+        let _ = Sound::new(Cue::UiTick, None).samples();
+        for enc in 0..=4 {
+            let _ = pcm_bank().pcm(Cue::Wood(false), enc);
+            let _ = pcm_bank().pcm(Cue::Wood(true), enc);
+        }
+
         // Queue a 48-cue crowd burst (> 2x MAX_ACTIVE_VOICES) across priorities in one tick.
         {
             let mut exp = app.world_mut().resource_mut::<Expedition>();
@@ -4628,6 +5131,7 @@ mod tests {
                 is_lod0: true,
                 desired_posture: sandbox_world::site_cast_sim::ActorPosture::ConverseNatural,
                 active_posture: Some(sandbox_world::site_cast_sim::ActorPosture::ConverseNatural),
+                pose_hint: crate::character_cast::Cc0PoseHint::None,
                 desired_held_prop: sandbox_world::site_cast_sim::ActorHeldProp::None,
                 working: false,
                 phase_offset_s: 0.0,
@@ -4645,6 +5149,7 @@ mod tests {
                 seat_affordance: None,
                 nearby_furn_sdfs: Vec::new(),
                 sit_elapsed_s: 0.0,
+                wardrobe_override: None,
             };
             app.world_mut().spawn((
                 crate::character_cast::LivingResidentActorRoot(id),
@@ -4654,7 +5159,19 @@ mod tests {
             ));
         }
 
-        app.update();
+        // Pump until the off-thread `AsyncComputeTaskPool` cocktail synthesis finishes cleanly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.update();
+            let cs = app
+                .world()
+                .resource::<LiveAcoustics3dState>()
+                .cocktail_players_spawned;
+            if cs >= 1 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
 
         let (cocktail_spawned, doppler_spawned, cocktail_entities, doppler_entities, total_players) = {
             let ac = app.world().resource::<LiveAcoustics3dState>();
@@ -4761,5 +5278,203 @@ mod tests {
             0,
             "freight contract alone without a real moving vehicle must never emit phantom Doppler"
         );
+    }
+
+    #[test]
+    fn wave7_eight_sku_interaction_cues_are_bounded_non_silent_and_click_free() {
+        let cues = [
+            Cue::BottleFizzPour,
+            Cue::PaperUnwrapCrunch,
+            Cue::SoapLatherBubbles,
+            Cue::MedicineReliefChime,
+            Cue::UmbrellaOpenSnap,
+            Cue::MetalToolClink,
+            Cue::SwitchClickHum,
+            Cue::FoliagePetalRustle,
+        ];
+        for cue in cues {
+            let pcm = cue.samples();
+            assert!(
+                pcm.len() >= 10_000,
+                "cue {cue:?} must synthesize >= 0.2s at 48kHz (got {})",
+                pcm.len()
+            );
+            let peak = pcm.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                (800..=32_767).contains(&peak),
+                "cue {cue:?} peak {peak} out of bounded audible range"
+            );
+            // Click-free start & end tails.
+            let tail_max = pcm
+                .iter()
+                .rev()
+                .take(32)
+                .map(|&s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                tail_max <= 400,
+                "cue {cue:?} tail click detected (tail_max={tail_max})"
+            );
+        }
+    }
+
+    #[test]
+    fn spatial_interaction_cue_pans_by_real_world_pos_within_voice_cap() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<LiveAcoustics3dState>()
+            .init_resource::<Sounds>()
+            .init_resource::<Assets<AudioSource>>()
+            .add_message::<ResidentFootfall>()
+            .add_message::<crate::SoundCueMessage>()
+            .add_message::<SpatialSound>()
+            .add_message::<SpatialInteractionCue>()
+            .add_systems(Update, dispatch);
+
+        let world = Sandbox::new(42);
+        let exp = Expedition::test_instance(world);
+        let origin = crate::ground(exp.render_origin);
+        let player_rel = crate::ground(exp.world.player()) - origin + Vec3::Y * 1.55;
+        app.insert_resource(exp);
+
+        // Pre-warm both short spatial interaction cues across enclosure bins so panning test
+        // runs deterministically in 1 tick independently of the cold `OnceLock` rate-limit.
+        for enc in 0..=4 {
+            let _ = pcm_bank().pcm(Cue::BottleFizzPour, enc);
+            let _ = pcm_bank().pcm(Cue::MetalToolClink, enc);
+        }
+
+        // Emit one source on the left (-X) and one on the right (+X) relative to default Vec3::X right axis.
+        app.world_mut()
+            .resource_mut::<Messages<SpatialInteractionCue>>()
+            .write(SpatialInteractionCue {
+                cue: Cue::BottleFizzPour,
+                world_pos: player_rel + Vec3::new(-4.0, 0.0, 0.0),
+                enclosure: Some(0.5),
+            });
+        app.world_mut()
+            .resource_mut::<Messages<SpatialInteractionCue>>()
+            .write(SpatialInteractionCue {
+                cue: Cue::MetalToolClink,
+                world_pos: player_rel + Vec3::new(4.0, 0.0, 0.0),
+                enclosure: Some(0.0),
+            });
+        app.update();
+
+        let emitted: Vec<SpatialSound> = {
+            let msgs = app.world().resource::<Messages<SpatialSound>>();
+            let mut cur = msgs.get_cursor();
+            cur.read(msgs).copied().collect()
+        };
+        let left = emitted
+            .iter()
+            .find(|s| s.sound.cue == Cue::BottleFizzPour)
+            .expect("left SpatialInteractionCue emitted");
+        let right = emitted
+            .iter()
+            .find(|s| s.sound.cue == Cue::MetalToolClink)
+            .expect("right SpatialInteractionCue emitted");
+        assert!(
+            left.pan_hint < -0.25 && left.gain_l > left.gain_r,
+            "left cue must pan left (pan={}, gl={}, gr={})",
+            left.pan_hint,
+            left.gain_l,
+            left.gain_r
+        );
+        assert!(
+            right.pan_hint > 0.25 && right.gain_r > right.gain_l,
+            "right cue must pan right (pan={}, gl={}, gr={})",
+            right.pan_hint,
+            right.gain_l,
+            right.gain_r
+        );
+        let total_players = app
+            .world_mut()
+            .query::<&AudioPlayer<AudioSource>>()
+            .iter(app.world())
+            .count();
+        assert!(total_players <= MAX_ACTIVE_VOICES);
+    }
+
+    #[test]
+    fn wave9_heavy_48k_cues_offload_to_async_compute_and_never_stall_main_thread() {
+        assert!(is_heavy_async_cue(Cue::AmbientRain { indoor: false }));
+        assert!(is_heavy_async_cue(Cue::AmbientRain { indoor: true }));
+        assert!(is_heavy_async_cue(Cue::AdaptiveMusicBed {
+            venue_idx: 4,
+            mood_idx: 2,
+        }));
+        assert!(!is_heavy_async_cue(Cue::Wood(false)));
+        assert_eq!(MAX_COLD_SHORT_CUES_PER_FRAME, 1);
+
+        // Verify isolated SampleBank starts uncached and marks cached after precomputed insertion.
+        let local_bank = SampleBank::empty();
+        let probe_cue = Cue::AdaptiveMusicBed {
+            venue_idx: 2,
+            mood_idx: 1,
+        };
+        assert!(!local_bank.is_cached(probe_cue, 0));
+        local_bank.insert_precomputed(probe_cue, 0, vec![0i16; 64], None);
+        assert!(local_bank.is_cached(probe_cue, 0));
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<LiveAcoustics3dState>()
+            .init_resource::<Sounds>()
+            .init_resource::<Assets<AudioSource>>()
+            .add_message::<ResidentFootfall>()
+            .add_message::<crate::SoundCueMessage>()
+            .add_message::<SpatialSound>()
+            .add_systems(Update, dispatch);
+
+        // Choose an uncommon `(venue_idx, mood_idx)` pair likely cold on startup and queue it
+        // alongside `AmbientRain { indoor: true }` in one frame.
+        let rain_sound = Sound::new(Cue::AmbientRain { indoor: true }, None);
+        let music_sound = Sound::new(
+            Cue::AdaptiveMusicBed {
+                venue_idx: 7,
+                mood_idx: 3,
+            },
+            None,
+        );
+        let mut exp = Expedition::test_instance(Sandbox::new(42));
+        exp.sounds.push(rain_sound);
+        exp.sounds.push(music_sound);
+        app.insert_resource(exp);
+
+        // First frame must offload cold heavy cues onto `AsyncComputeTaskPool` without blocking.
+        app.update();
+
+        // Poll until both offloaded cues complete and insert their `AudioSource`s into `Sounds`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let both_cached =
+                pcm_bank().is_cached(rain_sound.cue, 0) && pcm_bank().is_cached(music_sound.cue, 0);
+            if both_cached || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.update();
+        }
+        assert!(
+            pcm_bank().is_cached(rain_sound.cue, 0),
+            "AmbientRain must finish async synthesis into SampleBank"
+        );
+        assert!(
+            pcm_bank().is_cached(music_sound.cue, 0),
+            "AdaptiveMusicBed must finish async synthesis into SampleBank"
+        );
+
+        // Once warm, re-queueing both heavy cues spawns AudioPlayers immediately with 0 cold stall.
+        {
+            let mut exp_mut = app.world_mut().resource_mut::<Expedition>();
+            exp_mut.sounds.push(rain_sound);
+            exp_mut.sounds.push(music_sound);
+        }
+        app.update();
+        let sounds_bank = app.world().resource::<Sounds>();
+        assert!(sounds_bank.0.contains_key(&rain_sound));
+        assert!(sounds_bank.0.contains_key(&music_sound));
     }
 }

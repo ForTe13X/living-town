@@ -11,7 +11,9 @@ use super::{BankBranch, RegionalWorld};
 
 const CARDINAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BankHallZone {
     Entry,
     Queue,
@@ -20,7 +22,7 @@ pub enum BankHallZone {
     SelfService,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BankHall {
     pub building: Point,
     pub inward: [i32; 2],

@@ -19,14 +19,14 @@ const SHAPE: u64 = 0xc224_2ba3_85a9_69c3;
 const NEIGHBOR_PROGRAM: u64 = 0x852d_4e99_cb16_780b;
 const FITTINGS: u64 = 0xd138_3aeb_4d0c_19b7;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TractParcelKind {
     Home,
     Service,
     Commons,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TractTile {
     Street,
     Sidewalk,
@@ -41,14 +41,14 @@ pub enum TractTile {
     Room(RoomKind),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TractBlock {
     pub index: usize,
     pub min: Point,
     pub max: Point,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TractParcel {
     pub id: Point,
     pub kind: TractParcelKind,
@@ -109,7 +109,7 @@ impl TractParcel {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettlementTract {
     pub id: Point,
     pub settlement: u32,
@@ -135,7 +135,7 @@ pub struct SettlementTract {
     pub(super) infill_paths: std::collections::BTreeSet<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Frame {
     pub center: Point,
     pub forward: [i32; 2],

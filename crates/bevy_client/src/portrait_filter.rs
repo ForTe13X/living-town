@@ -1,6 +1,5 @@
-//! Alpha-weighted minification for HM08 hair and eyes. Both maps cover
-//! a few dozen pixels at most in the close shot. Filter a bounded set of
-//! samples per source, once, without cloning the original full image.
+//! Alpha-weighted minification for canonical CC0 v3 hair and eye textures. Filter a bounded set
+//! of samples per source once without mutating the original GPU texture.
 use super::{PortraitCache, smooth};
 use bevy::{
     image::{ImageSampler, ImageSamplerDescriptor},
@@ -112,11 +111,14 @@ fn feather(bytes: &mut [u8]) {
 
 fn minify(src: &Image, hair: bool) -> Option<Image> {
     let desc = &src.texture_descriptor;
-    let size = if hair { 512 } else { 1024 };
+    let size = desc.size.width as usize;
+    if !matches!(size, 512 | 1024) {
+        return None;
+    }
     let format = TextureFormat::Rgba8UnormSrgb;
     let original = super::source::pixels(src, size, format)?;
     let step = size / SIDE;
-    let taps = if hair {
+    let taps = if size == 512 {
         [0, 1, size, size + 1]
     } else {
         [1, size + 3, 2 * size, 3 * size + 2]

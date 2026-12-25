@@ -16,13 +16,13 @@ use super::{
 const SITE_ORDER: u64 = 0x6a05_bd7a_8cee_47d6;
 const TARGET_FARMS: usize = 8;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum LivestockTier {
     Compact,
     County,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LivestockVolume {
     /// Inclusive world tile bounds of the barn.
     pub min: Point,
@@ -31,7 +31,7 @@ pub struct LivestockVolume {
     pub height: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LivestockFence {
     pub point: Point,
     /// The rail has a segment along the east–west axis.
@@ -40,7 +40,7 @@ pub struct LivestockFence {
     pub y_axis: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LivestockPen {
     /// Stable pen key at the gate on the central staff aisle.
     pub id: Point,
@@ -60,7 +60,7 @@ pub struct LivestockPen {
     pub herd_size: u8,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LivestockHandling {
     pub gate: Point,
     pub door: Point,
@@ -70,7 +70,7 @@ pub struct LivestockHandling {
     pub route: Vec<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum LivestockTile {
     Ground,
     Vehicle,
@@ -96,7 +96,7 @@ impl LivestockTile {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LivestockFarm {
     /// Staff entrance and ordinary building key.
     pub id: Point,
@@ -123,13 +123,13 @@ pub struct LivestockFarm {
     pub tier: LivestockTier,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct LivestockChunk {
     tiles: BTreeMap<Point, (usize, LivestockTile)>,
     sites: BTreeSet<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct LivestockAtlas {
     sites: Vec<LivestockFarm>,
     chunks: FxHashMap<ChunkCoord, LivestockChunk>,

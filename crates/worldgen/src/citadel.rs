@@ -11,9 +11,15 @@
 //!   and **Counterweight Lift** shortcut looping cleanly from the Undercroft Cistern back to the
 //!   Outer Barbican, plus a **Drop-Down Ledge** from the East Curtain Rampart to the Bailey!
 
+use rustc_hash::FxHashMap;
+
 use crate::{
     ChunkCoord, Point,
-    region::geology::{GeologyShowcaseKind, find_showcase_site, sample_geology},
+    region::{
+        REGION_HEIGHT, REGION_MIN_X, REGION_MIN_Y, REGION_WIDTH, RegionAtlas, RoadClass,
+        geology::{GeologyShowcaseKind, find_showcase_site, sample_geology},
+    },
+    regional::RoadCorridorGrade,
     storeys::{SpatialEdge, SpatialEdgeKind, SpatialGraph, SpatialZone},
 };
 
@@ -690,6 +696,357 @@ pub fn peak_castle_for_seed(seed: u64) -> CitadelPlan {
     plan
 }
 
+/// Graded alpine switchback mountain-pass road linking [`CitadelPlan::motor_court_center`]
+/// (and [`CitadelPlan::approach_bridge_start`]) to the nearest regional highway.
+#[derive(Clone, Debug)]
+pub struct CitadelApproachRoad {
+    pub highway_join: Point,
+    pub waypoints: Vec<Point>,
+    pub centerline_tiles: Vec<Point>,
+    pub grades: Vec<RoadCorridorGrade>,
+    pub total_length_m: f32,
+    pub max_grade_permille: u16,
+    chunk_grades: FxHashMap<ChunkCoord, Vec<usize>>,
+}
+
+impl PartialEq for CitadelApproachRoad {
+    fn eq(&self, other: &Self) -> bool {
+        self.highway_join == other.highway_join
+            && self.waypoints == other.waypoints
+            && self.centerline_tiles == other.centerline_tiles
+            && self.grades == other.grades
+            && self.total_length_m == other.total_length_m
+            && self.max_grade_permille == other.max_grade_permille
+    }
+}
+
+impl CitadelApproachRoad {
+    pub const HALF_WIDTH_M: u8 = 4;
+
+    /// Graded road corridors intersecting `coord` in O(1).
+    pub fn grades_in_chunk(&self, coord: ChunkCoord) -> Vec<RoadCorridorGrade> {
+        self.chunk_grades
+            .get(&coord)
+            .map(|ids| ids.iter().map(|&i| self.grades[i]).collect())
+            .unwrap_or_default()
+    }
+
+    /// O(1) continuous elevation sample (`cm`) along the alpine switchback road + 3 m embankments,
+    /// choosing the closest leg so hairpin turns have zero shoulder-over-carriageway cliff bleed.
+    pub fn sample_graded_cm(&self, point: Point, natural_cm: i32) -> Option<i32> {
+        let ids = self.chunk_grades.get(&point.chunk())?;
+        let mut best: Option<(f64, i32, u8)> = None;
+        for &idx in ids {
+            let g = self.grades[idx];
+            let hw = g.half_width_m;
+            let shoulder = f64::from(hw) + 3.0;
+            let dx = f64::from(g.to.x - g.from.x);
+            let dy = f64::from(g.to.y - g.from.y);
+            let len_sq = dx * dx + dy * dy;
+            let (t, dist) = if len_sq < 1.0 {
+                let d = f64::from(point.x - g.from.x).hypot(f64::from(point.y - g.from.y));
+                (0.0, d)
+            } else {
+                let px = f64::from(point.x - g.from.x);
+                let py = f64::from(point.y - g.from.y);
+                let t = ((px * dx + py * dy) / len_sq).clamp(0.0, 1.0);
+                let cx = f64::from(g.from.x) + dx * t;
+                let cy = f64::from(g.from.y) + dy * t;
+                let d = (f64::from(point.x) - cx).hypot(f64::from(point.y) - cy);
+                (t, d)
+            };
+            if dist > shoulder {
+                continue;
+            }
+            let road_cm =
+                (f64::from(g.start_cm) + f64::from(g.end_cm - g.start_cm) * t).round() as i32;
+            if best.is_none_or(|(bd, _, _)| dist < bd) {
+                best = Some((dist, road_cm, hw));
+            }
+        }
+        let (dist, road_cm, hw) = best?;
+        let hw_f = f64::from(hw);
+        if dist <= hw_f {
+            Some(road_cm)
+        } else {
+            let blend = ((dist - hw_f) / 3.0).clamp(0.0, 1.0);
+            let smooth = blend * blend * (3.0 - 2.0 * blend);
+            Some((f64::from(road_cm) + f64::from(natural_cm - road_cm) * smooth).round() as i32)
+        }
+    }
+
+    /// Directed legs `(from, to, half_width_m)` ready for `StitchedRoads`.
+    pub fn road_legs(&self) -> impl Iterator<Item = (Point, Point, i32)> + '_ {
+        self.grades
+            .iter()
+            .map(|g| (g.from, g.to, i32::from(g.half_width_m)))
+    }
+}
+
+/// Deterministically grade a connected alpine hairpin switchback road from
+/// [`CitadelPlan::motor_court_center`] down to the nearest regional trunk highway.
+pub fn plan_citadel_approach_road(plan: &CitadelPlan, atlas: &RegionAtlas) -> CitadelApproachRoad {
+    let motor = plan.motor_court_center;
+    let highway_join = find_nearest_regional_highway_join(atlas, motor);
+
+    let courtyard_y = plan.base_elevation_m + 2.0;
+    let top_cm = (courtyard_y * 100.0).round() as i32;
+    let bot_cm = atlas.base_height_cm(highway_join);
+    let drop_m = (f64::from((top_cm - bot_cm).abs()) * 0.01).max(0.0);
+
+    let dx = f64::from(highway_join.x - motor.x);
+    let dy = f64::from(highway_join.y - motor.y);
+    let direct_m = dx.hypot(dy);
+
+    let mut descend_pts: Vec<Point> = Vec::new();
+    descend_pts.push(motor);
+
+    if direct_m >= 24.0 {
+        let ux = dx / direct_m;
+        let uy = dy / direct_m;
+        let px = -uy;
+        let py = ux;
+
+        // Target <= 9.2% (92 permille = 9.2 cm/m << 45 cm/m walkable threshold) continuous grade.
+        const TARGET_GRADE: f64 = 0.092;
+        let needed_m = (drop_m / TARGET_GRADE).max(direct_m);
+        if needed_m <= direct_m * 1.06 {
+            let mid_cm = (top_cm + bot_cm) / 2;
+            let mid = clamp_dry_waypoint(
+                atlas,
+                motor.x as f64 + dx * 0.5,
+                motor.y as f64 + dy * 0.5,
+                px,
+                py,
+                0.0,
+                mid_cm,
+            );
+            if mid != motor && mid != highway_join {
+                descend_pts.push(mid);
+            }
+        } else {
+            let mut swing_m = (direct_m * 0.18).clamp(200.0, 560.0);
+            let n_legs = ((needed_m / (2.0 * swing_m * 0.88)).ceil() as usize).clamp(4, 44);
+            let step_u = direct_m / n_legs as f64;
+            // Guarantee geometric polyline span meets `needed_m` even when `n_legs` hits cap.
+            let min_leg = needed_m / n_legs as f64;
+            if min_leg > step_u {
+                let req_lat = (min_leg * min_leg - step_u * step_u).max(0.0).sqrt();
+                // Average lateral delta across legs (including 0.55 end tapers & dry-contour shifts).
+                swing_m = swing_m.max((req_lat / 1.45).min(1_800.0));
+            }
+            for k in 1..n_legs {
+                let frac = k as f64 / n_legs as f64;
+                let u = step_u * k as f64;
+                let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+                let taper = if k == 1 || k + 1 == n_legs { 0.55 } else { 1.0 };
+                let bx = f64::from(motor.x) + ux * u;
+                let by = f64::from(motor.y) + uy * u;
+                let target_cm =
+                    (f64::from(top_cm) + f64::from(bot_cm - top_cm) * frac).round() as i32;
+                let wp =
+                    clamp_dry_waypoint(atlas, bx, by, px, py, sign * swing_m * taper, target_cm);
+                if descend_pts.last().copied() != Some(wp) && wp != highway_join {
+                    descend_pts.push(wp);
+                }
+            }
+        }
+    }
+    if descend_pts.last().copied() != Some(highway_join) {
+        descend_pts.push(highway_join);
+    }
+
+    let mut leg_lengths: Vec<f64> = Vec::with_capacity(descend_pts.len().saturating_sub(1));
+    let mut descend_total_m = 0.0_f64;
+    for pair in descend_pts.windows(2) {
+        let l = f64::from(pair[1].x - pair[0].x).hypot(f64::from(pair[1].y - pair[0].y));
+        leg_lengths.push(l);
+        descend_total_m += l;
+    }
+
+    let mut waypoints = Vec::with_capacity(descend_pts.len() + 1);
+    let mut grades = Vec::with_capacity(descend_pts.len());
+    let mut max_grade_permille = 0u16;
+    let mut total_length_m = descend_total_m;
+
+    if plan.approach_bridge_start != motor {
+        waypoints.push(plan.approach_bridge_start);
+        let viaduct_len = f64::from(motor.x - plan.approach_bridge_start.x)
+            .hypot(f64::from(motor.y - plan.approach_bridge_start.y));
+        total_length_m += viaduct_len;
+        grades.push(RoadCorridorGrade {
+            from: plan.approach_bridge_start,
+            to: motor,
+            half_width_m: 5,
+            start_cm: top_cm,
+            end_cm: top_cm,
+            max_grade_permille: 20,
+        });
+    }
+    waypoints.extend_from_slice(&descend_pts);
+
+    let mut cum_m = 0.0_f64;
+    let mut prev_cm = top_cm;
+    for (i, pair) in descend_pts.windows(2).enumerate() {
+        let seg_len = leg_lengths[i].max(1.0);
+        cum_m += leg_lengths[i];
+        let next_cm = if i + 1 == leg_lengths.len() || descend_total_m <= 1e-3 {
+            bot_cm
+        } else {
+            let t = (cum_m / descend_total_m).clamp(0.0, 1.0);
+            (f64::from(top_cm) + f64::from(bot_cm - top_cm) * t).round() as i32
+        };
+        let permille = (((next_cm - prev_cm).abs() as f64 * 10.0) / seg_len)
+            .round()
+            .clamp(0.0, 1000.0) as u16;
+        max_grade_permille = max_grade_permille.max(permille);
+        grades.push(RoadCorridorGrade {
+            from: pair[0],
+            to: pair[1],
+            half_width_m: CitadelApproachRoad::HALF_WIDTH_M,
+            start_cm: prev_cm,
+            end_cm: next_cm,
+            max_grade_permille: permille.max(95),
+        });
+        prev_cm = next_cm;
+    }
+
+    let mut chunk_grades: FxHashMap<ChunkCoord, Vec<usize>> = FxHashMap::default();
+    for (idx, g) in grades.iter().enumerate() {
+        let margin = i32::from(g.half_width_m) + 5;
+        let c0 = Point::new(g.from.x.min(g.to.x) - margin, g.from.y.min(g.to.y) - margin).chunk();
+        let c1 = Point::new(g.from.x.max(g.to.x) + margin, g.from.y.max(g.to.y) + margin).chunk();
+        for cy in c0.y..=c1.y {
+            for cx in c0.x..=c1.x {
+                chunk_grades
+                    .entry(ChunkCoord::new(cx, cy))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+
+    let mut centerline_tiles = Vec::new();
+    crate::regional::append_cardinal_polyline(
+        waypoints.windows(2).map(|w| (w[0], w[1])),
+        &mut centerline_tiles,
+        64_000,
+    );
+
+    CitadelApproachRoad {
+        highway_join,
+        waypoints,
+        centerline_tiles,
+        grades,
+        total_length_m: total_length_m as f32,
+        max_grade_permille,
+        chunk_grades,
+    }
+}
+
+fn find_nearest_regional_highway_join(atlas: &RegionAtlas, from: Point) -> Point {
+    let fx = f64::from(from.x);
+    let fy = f64::from(from.y);
+    let mut best_trunk: Option<(i64, Point)> = None;
+    let mut best_any: Option<(i64, Point)> = None;
+
+    for link in atlas.roads() {
+        let is_trunk = matches!(link.class, RoadClass::Highway | RoadClass::Collector);
+        for seg in link.points.windows(2) {
+            let ax = f64::from(seg[0].x);
+            let ay = f64::from(seg[0].y);
+            let vx = f64::from(seg[1].x - seg[0].x);
+            let vy = f64::from(seg[1].y - seg[0].y);
+            let l2 = vx * vx + vy * vy;
+            let t = if l2 > 1.0 {
+                (((fx - ax) * vx + (fy - ay) * vy) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cand = Point::new((ax + vx * t).round() as i32, (ay + vy * t).round() as i32);
+            if !RegionAtlas::contains(cand) || atlas.is_lake(cand) || atlas.is_inland_water(cand) {
+                continue;
+            }
+            let d2 = i64::from(cand.x - from.x).pow(2) + i64::from(cand.y - from.y).pow(2);
+            let key = (d2, cand);
+            if best_any.is_none_or(|b| (key.0, key.1.x, key.1.y) < (b.0, b.1.x, b.1.y)) {
+                best_any = Some(key);
+            }
+            if is_trunk
+                && best_trunk.is_none_or(|b| (key.0, key.1.x, key.1.y) < (b.0, b.1.x, b.1.y))
+            {
+                best_trunk = Some(key);
+            }
+        }
+    }
+
+    if let Some((d2, trunk_pt)) = best_trunk
+        && best_any.is_none_or(|(any_d2, _)| d2 <= any_d2.saturating_mul(2))
+    {
+        return trunk_pt;
+    }
+    if let Some((_, pt)) = best_any {
+        return pt;
+    }
+    atlas
+        .settlements()
+        .iter()
+        .min_by_key(|s| {
+            (
+                i64::from(s.center.x - from.x).pow(2) + i64::from(s.center.y - from.y).pow(2),
+                s.id,
+            )
+        })
+        .map_or(Point::new(from.x, from.y + 600), |s| s.center)
+}
+
+fn clamp_dry_waypoint(
+    atlas: &RegionAtlas,
+    bx: f64,
+    by: f64,
+    px: f64,
+    py: f64,
+    signed_offset: f64,
+    target_cm: i32,
+) -> Point {
+    let min_x = f64::from(REGION_MIN_X + 96);
+    let max_x = f64::from(REGION_MIN_X + REGION_WIDTH - 96);
+    let min_y = f64::from(REGION_MIN_Y + 96);
+    let max_y = f64::from(REGION_MIN_Y + REGION_HEIGHT - 96);
+
+    // Search contour-hugging lateral scales on the requested switchback side first so natural
+    // terrain elevation at hairpin turns stays close to the target monotonic descent profile.
+    let mut best: Option<(i32, Point)> = None;
+    for mult in [0.85_f64, 1.0, 1.18, 0.65, 1.35] {
+        let off = signed_offset * mult;
+        let cx = (bx + px * off).clamp(min_x, max_x).round() as i32;
+        let cy = (by + py * off).clamp(min_y, max_y).round() as i32;
+        let pt = Point::new(cx, cy);
+        if RegionAtlas::contains(pt) && !atlas.is_lake(pt) && !atlas.is_inland_water(pt) {
+            let err = (atlas.base_height_cm(pt) - target_cm).abs();
+            if best.is_none_or(|(be, bp)| (err, pt.x, pt.y) < (be, bp.x, bp.y)) {
+                best = Some((err, pt));
+            }
+        }
+    }
+    if let Some((_, pt)) = best {
+        return pt;
+    }
+    for mult in [-1.0_f64, -0.55, 0.25, 0.0] {
+        let off = signed_offset * mult;
+        let cx = (bx + px * off).clamp(min_x, max_x).round() as i32;
+        let cy = (by + py * off).clamp(min_y, max_y).round() as i32;
+        let pt = Point::new(cx, cy);
+        if RegionAtlas::contains(pt) && !atlas.is_lake(pt) && !atlas.is_inland_water(pt) {
+            return pt;
+        }
+    }
+    Point::new(
+        bx.clamp(min_x, max_x).round() as i32,
+        by.clamp(min_y, max_y).round() as i32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,5 +1099,33 @@ mod tests {
         assert!(plan.oracle.alpine_roof_truss.factor_of_safety >= 2.0);
         assert!(plan.oracle.great_hall_vault.factor_of_safety >= 1.45);
         assert!(plan.oracle.slope_scree.audit.max_ground_clip_mm < 2.0);
+    }
+
+    #[test]
+    fn citadel_switchback_approach_connects_motor_court_to_highway_with_walkable_grade() {
+        let atlas = RegionAtlas::new_geology_v3(42);
+        let plan = peak_castle_for_seed(42);
+        let road = plan_citadel_approach_road(&plan, &atlas);
+        assert_eq!(
+            road.waypoints.first().copied(),
+            Some(plan.approach_bridge_start)
+        );
+        assert!(road.waypoints.contains(&plan.motor_court_center));
+        assert_eq!(road.waypoints.last().copied(), Some(road.highway_join));
+        assert!(road.total_length_m > 400.0);
+        assert!(
+            road.max_grade_permille <= 130,
+            "expected alpine switchback grade <= 130 permille, got {}",
+            road.max_grade_permille
+        );
+        assert!(road.centerline_tiles.len() >= 100);
+        for pair in road.centerline_tiles.windows(2) {
+            let manhattan = pair[0].x.abs_diff(pair[1].x) + pair[0].y.abs_diff(pair[1].y);
+            assert_eq!(manhattan, 1, "centerline must be 4-connected");
+        }
+        assert!(
+            road.sample_graded_cm(plan.motor_court_center, 0).is_some(),
+            "motor court must sit on graded approach road"
+        );
     }
 }

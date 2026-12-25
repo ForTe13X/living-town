@@ -33,6 +33,7 @@ pub struct AlpineHudLaunch {
 #[derive(Resource, Debug)]
 pub struct AlpineHudState {
     pub visible: bool,
+    pub initialized: bool,
     pub stage_idx: usize,
     pub weather_idx: usize,
     pub dirty: bool,
@@ -40,19 +41,48 @@ pub struct AlpineHudState {
 }
 
 impl AlpineHudState {
+    const fn uninitialized_report() -> AlpinePilgrimageReport {
+        AlpinePilgrimageReport {
+            completed: false,
+            rejected_reason: None,
+            playable_session_minutes: 0.0,
+            total_vertical_gain_m: 0.0,
+            total_kcal_burned: 0.0,
+            peak_ams_score: 0.0,
+            min_spo2_pct: 99.0,
+            min_core_temp_c: 37.0,
+            final_sublimity_awe_01: 0.0,
+            final_conatus_01: 0.0,
+            refuge_sia261_ok: true,
+            lake_limnology_ok: true,
+            stages: Vec::new(),
+        }
+    }
+
     pub fn new(open_on_start: bool, initial_stage: usize) -> Self {
         let weather_idx = 0;
-        let report = simulate_alpine_pilgrimage(
-            MountaineeringKit::alpine_pilgrim_standard(),
-            Self::weather_for_idx(weather_idx),
-            true,
-        );
+        let report = if open_on_start {
+            simulate_alpine_pilgrimage(
+                MountaineeringKit::alpine_pilgrim_standard(),
+                Self::weather_for_idx(weather_idx),
+                true,
+            )
+        } else {
+            Self::uninitialized_report()
+        };
         Self {
             visible: open_on_start,
+            initialized: open_on_start,
             stage_idx: initial_stage.min(STAGE_SEGMENTS - 1),
             weather_idx,
             dirty: true,
             report,
+        }
+    }
+
+    pub fn ensure_initialized(&mut self) {
+        if !self.initialized {
+            self.recompute();
         }
     }
 
@@ -88,6 +118,7 @@ impl AlpineHudState {
             Self::weather_for_idx(self.weather_idx),
             true,
         );
+        self.initialized = true;
         self.dirty = true;
     }
 }
@@ -147,6 +178,7 @@ fn setup_alpine_hud(
     {
         state.visible = true;
         state.stage_idx = cfg.initial_stage.min(STAGE_SEGMENTS - 1);
+        state.ensure_initialized();
         state.dirty = true;
     }
     let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
@@ -295,6 +327,9 @@ fn handle_alpine_hud_keys(
     };
     if crate::shortcut(&keys) == Some(crate::Shortcut::Alpine) {
         state.visible = !state.visible;
+        if state.visible {
+            state.ensure_initialized();
+        }
         state.dirty = true;
     }
     if !state.visible {
@@ -347,7 +382,11 @@ fn refresh_alpine_hud(
             }
         }
     }
-    if desired_vis == Visibility::Hidden || !state.dirty {
+    if desired_vis == Visibility::Hidden {
+        return;
+    }
+    state.ensure_initialized();
+    if !state.dirty {
         return;
     }
     state.dirty = false;
@@ -509,5 +548,21 @@ mod tests {
             *q.single(world).expect("AlpineHudRoot")
         };
         assert_eq!(restored_vis, Visibility::Inherited);
+    }
+
+    #[test]
+    fn alpine_hud_lazy_inits_only_when_toggled_visible() {
+        let mut st = AlpineHudState::new(false, 4);
+        assert!(!st.visible);
+        assert!(!st.initialized);
+        assert!(
+            st.report.stages.is_empty(),
+            "hidden boot state must skip mountaineering simulation"
+        );
+
+        st.visible = true;
+        st.ensure_initialized();
+        assert!(st.initialized);
+        assert_eq!(st.report.stages.len(), 5);
     }
 }

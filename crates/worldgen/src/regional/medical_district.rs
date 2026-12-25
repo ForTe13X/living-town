@@ -41,7 +41,7 @@ const FRONT: i32 = -2;
 const BACK: i32 = 101;
 const CURB_REACH: i32 = 80;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalApproach {
     pub door: Point,
     /// Cardinal walking order from a classified road tile to the exterior door, inclusive.
@@ -49,6 +49,7 @@ pub struct MedicalApproach {
     pub receiving: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MedicalCampus {
     pub entrance: Point,
     pub inward: [i32; 2],
@@ -61,6 +62,7 @@ pub struct MedicalCampus {
     pub(super) lift: Option<hospital::HospitalLift>,
     exams: Vec<MedicalExamWorkgroup>,
     admissions: Vec<HospitalAdmission>,
+    #[serde(skip)]
     service_landing: OnceLock<Option<ServiceLanding>>,
     plan: BuildingPlan,
     /// Inclusive grounds reserved with the building; the approaches can extend to a distant curb.

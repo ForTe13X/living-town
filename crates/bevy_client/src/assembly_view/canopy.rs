@@ -1,6 +1,6 @@
 //! Meter-scale deciduous trees for ordinary streamed habitat. Branches and
 //! generated leaf sprays share the same attachment points at each level of detail.
-use super::{Batch, Lod, color, ground, terrain_y, weathering};
+use super::{Batch, Lod, color, ground_rel, terrain_y, weathering};
 use crate::Expedition;
 use bevy::{
     asset::RenderAssetUsages,
@@ -409,15 +409,27 @@ fn plant_signed(
     let radius = f32::from(plant.radius_dm) * 0.1;
     let height = f32::from(plant.height_dm) * 0.1;
     let width_scale = radius / bound.x;
-    let pose = Transform::from_translation(ground(plant.at) - ground(coord.origin()))
+    let pose = Transform::from_translation(ground_rel(plant.at, coord.origin()))
         .with_rotation(Quat::from_rotation_y(f32::from(plant.yaw) * TAU / 256.))
         .with_scale(Vec3::new(width_scale, height / bound.y, width_scale));
-    commands.spawn((
+    let mut trunk = commands.spawn((
         Mesh3d(mesh.trunk.clone()),
         MeshMaterial3d(surface.bark.clone()),
         pose,
         ChildOf(parent),
     ));
+    if lod != Lod::Far {
+        trunk.insert(SightlineTrunk {
+            source: TrunkSource::World {
+                at: plant.at,
+                offset: Vec2::ZERO,
+            },
+            radius: (radius * 0.42).clamp(0.45, 1.15),
+            bottom: -0.20,
+            top: height,
+            solid: surface.bark.clone(),
+        });
+    }
     let mut crown = commands.spawn((
         Mesh3d(mesh.crown.clone()),
         MeshMaterial3d(surface.foliage.clone()),
@@ -506,95 +518,179 @@ impl Catalog {
     }
 }
 
+/// Pre-filtered natural canopy stem ready to spawn on the main thread with zero tile or
+/// building-collision lookups (`prepare_natural_stems` runs off-thread on `AsyncComputeTaskPool`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedNaturalStem {
+    pub(super) stem: CanopyStem,
+    pub(super) pose: Transform,
+    pub(super) corner_xz: Vec2,
+    pub(super) mature: bool,
+    pub(super) woodland_radius: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedCanopyConfig {
+    pub(super) woodland_radii: [[f32; FORMS]; 2],
+}
+
+/// Filter existing canopy stems, generate supplemental woodland/grove stems, exclude Civic Plaza
+/// footprints, sample `terrain_height`, and evaluate `forest_supports_crown` off the main thread.
+pub(super) fn prepare_natural_stems(
+    world: &Sandbox,
+    coord: ChunkCoord,
+    stems: &[CanopyStem],
+    cfg: PreparedCanopyConfig,
+    terrain_height: impl Fn(f32, f32) -> f32,
+    blocked: impl Fn(Point) -> bool,
+) -> Vec<PreparedNaturalStem> {
+    let origin = coord.origin();
+    let use_mature_canopy =
+        world.generation_version() >= DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION;
+    let mut forest = [[None; CROWN_TILE_SIDE]; CROWN_TILE_SIDE];
+    let filtered_base: Vec<CanopyStem> = stems
+        .iter()
+        .copied()
+        .filter(|stem| {
+            let pose = placement(stem, coord);
+            let pt = Point::new(
+                origin.x + pose.translation.x.round() as i32,
+                origin.y + pose.translation.z.round() as i32,
+            );
+            !blocked(pt)
+        })
+        .collect();
+    let extra = supplemental_canopy_stems(world, coord, &filtered_base, &blocked);
+    let plaza_rects: Vec<(Point, Point)> = match world.worldgen() {
+        sandbox_world::WorldSource::Region(r) if r.features().urban_planning_v1 => r
+            .third_places()
+            .iter()
+            .filter(|s| s.kind == worldgen::regional::ThirdPlaceKind::CivicPlaza)
+            .map(|s| {
+                let (w, d) = s.kind.footprint_m();
+                (
+                    Point::new(s.min.x - 1, s.min.y - 1),
+                    Point::new(s.min.x + w + 1, s.min.y + d + 1),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::with_capacity(filtered_base.len() + extra.len());
+    for stem in filtered_base.into_iter().chain(extra) {
+        if plaza_rects.iter().any(|(mn, mx)| {
+            stem.at.x >= mn.x && stem.at.x <= mx.x && stem.at.y >= mn.y && stem.at.y <= mx.y
+        }) {
+            continue;
+        }
+        let v = usize::from(stem.variant);
+        let form = usize::from(stem.kind == CanopyKind::Birch);
+        let variant = v % FORMS;
+        let mut pose = placement(&stem, coord);
+        pose.translation.y = terrain_height(pose.translation.x, pose.translation.z);
+        let scale = pose.scale.x;
+        let corner = pose.translation - ground_rel(stem.at, origin);
+        let woodland_radius = cfg.woodland_radii[form][variant] * scale;
+        let mature = use_mature_canopy
+            && forest_supports_crown(stem.at, corner.xz(), woodland_radius, |point| {
+                let x = (point.x - origin.x + CROWN_HALO) as usize;
+                let y = (point.y - origin.y + CROWN_HALO) as usize;
+                *forest[y][x].get_or_insert_with(|| {
+                    let tile = world.tile(point);
+                    tile.terrain == Terrain::Forest && tile.feature.is_none()
+                })
+            });
+        out.push(PreparedNaturalStem {
+            stem,
+            pose,
+            corner_xz: corner.xz(),
+            mature,
+            woodland_radius,
+        });
+    }
+    out
+}
+
 impl TreeAssets {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn plant_natural(
+    pub(super) fn prepared_config(&self) -> PreparedCanopyConfig {
+        PreparedCanopyConfig {
+            woodland_radii: [
+                std::array::from_fn(|v| self.woodland.extents[0][v].x),
+                std::array::from_fn(|v| self.woodland.extents[1][v].x),
+            ],
+        }
+    }
+
+    pub(super) fn plant_prepared_natural(
         &self,
         commands: &mut Commands,
         world: &Sandbox,
-        stems: &[CanopyStem],
-        (coord, parent): (ChunkCoord, Entity),
+        prepared: &[PreparedNaturalStem],
+        parent: Entity,
         lod: Lod,
-        terrain_height: impl Fn(f32, f32) -> f32,
-        blocked: impl Fn(Point) -> bool,
     ) {
         let normal = self.catalog(world.generation_version());
-        let use_mature_canopy =
-            world.generation_version() >= DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION;
-        let mut forest = [[None; CROWN_TILE_SIDE]; CROWN_TILE_SIDE];
-        let origin = coord.origin();
         let geology_v3 = matches!(
             world.worldgen(),
             sandbox_world::WorldSource::Region(r) if r.features().geology_v3
         );
-        let extra = supplemental_canopy_stems(world, coord, stems, &blocked);
-        let plaza_rects: Vec<(Point, Point)> = match world.worldgen() {
-            sandbox_world::WorldSource::Region(r) if r.features().urban_planning_v1 => r
-                .third_places()
-                .iter()
-                .filter(|s| s.kind == worldgen::regional::ThirdPlaceKind::CivicPlaza)
-                .map(|s| {
-                    let (w, d) = s.kind.footprint_m();
-                    (
-                        Point::new(s.min.x - 1, s.min.y - 1),
-                        Point::new(s.min.x + w + 1, s.min.y + d + 1),
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        for stem in stems.iter().chain(extra.iter()) {
-            if plaza_rects.iter().any(|(mn, mx)| {
-                stem.at.x >= mn.x && stem.at.x <= mx.x && stem.at.y >= mn.y && stem.at.y <= mx.y
-            }) {
-                continue;
-            }
+        for item in prepared {
+            let stem = &item.stem;
             let v = usize::from(stem.variant);
             let form = usize::from(stem.kind == CanopyKind::Birch);
             let variant = v % FORMS;
-            let mut pose = placement(stem, coord);
-            pose.translation.y = terrain_height(pose.translation.x, pose.translation.z);
+            let pose = item.pose;
             let scale = pose.scale.x;
             let yaw = f32::from(stem.variant) * TAU / 256.;
-            let corner = pose.translation - (ground(stem.at) - ground(origin));
+            let corner_xz = item.corner_xz;
 
             if geology_v3 {
                 use worldgen::region::geology::{WhittakerBiome, sample_geology};
                 let g = sample_geology(world.seed(), stem.at);
-                // Strictly respect physical alpine timberline (~1,520 m): no deciduous/conifer trees on glaciated summits.
                 if g.elevation_m > 1_540.0 || g.biome == WhittakerBiome::AlpineGlacier {
                     continue;
                 }
                 let specialty: Option<(usize, &TreeSurface, &[Handle<StandardMaterial>; 3], f32)> =
                     match g.biome {
                         WhittakerBiome::SubalpineConifer => {
-                            let idx = if v.is_multiple_of(3) { 2 } else { 1 }; // AlpineFir + Spruce
+                            let idx = if v.is_multiple_of(3) { 2 } else { 1 };
                             Some((idx, &self.conifer_surface, &self.conifer_fade, 1.15))
                         }
                         WhittakerBiome::MontanePine => {
-                            let idx = if v.is_multiple_of(3) { 1 } else { 0 }; // Spruce + MontanePine
+                            let idx = if v.is_multiple_of(3) { 1 } else { 0 };
                             Some((idx, &self.conifer_surface, &self.conifer_fade, 1.22))
                         }
                         WhittakerBiome::RiparianBottomland if v.is_multiple_of(2) => {
-                            Some((4, &self.elm_surface, &self.elm_fade, 1.0)) // Weeping Willow
+                            Some((4, &self.elm_surface, &self.elm_fade, 1.0))
                         }
                         WhittakerBiome::SandDesert
                         | WhittakerBiome::RedrockBadlands
                         | WhittakerBiome::AridSteppe => {
                             if !v.is_multiple_of(4) {
-                                continue; // Sparse authentic arid spacing
+                                continue;
                             }
-                            Some((3, &self.elm_surface, &self.elm_fade, 0.90)) // Gnarled Juniper scrub
+                            Some((3, &self.elm_surface, &self.elm_fade, 0.90))
                         }
                         WhittakerBiome::TemperateBroadleaf if v.is_multiple_of(5) => {
-                            // Autumn Maple accents mixed into broadleaf woodlands
                             let mesh = self.woodland.model(0, variant, lod);
-                            commands.spawn((
+                            let mut trunk = commands.spawn((
                                 Mesh3d(mesh.trunk.clone()),
                                 MeshMaterial3d(self.maple_surface.bark.clone()),
                                 pose,
                                 ChildOf(parent),
                             ));
+                            if lod != Lod::Far {
+                                trunk.insert(SightlineTrunk {
+                                    source: TrunkSource::World {
+                                        at: stem.at,
+                                        offset: corner_xz,
+                                    },
+                                    radius: (0.72 * scale).clamp(0.45, 1.15),
+                                    bottom: -0.20,
+                                    top: 5.1 * scale,
+                                    solid: self.maple_surface.bark.clone(),
+                                });
+                            }
                             let mut crown = commands.spawn((
                                 Mesh3d(mesh.crown.clone()),
                                 MeshMaterial3d(self.maple_surface.foliage.clone()),
@@ -604,7 +700,7 @@ impl TreeAssets {
                             if lod != Lod::Far {
                                 crown.insert(Crown {
                                     at: stem.at,
-                                    offset: corner.xz(),
+                                    offset: corner_xz,
                                     sway: (lod == Lod::Near).then_some(yaw),
                                     radius: 2.05 * scale,
                                     bottom: 1.72 * scale,
@@ -624,12 +720,24 @@ impl TreeAssets {
                     let ext = self.biome_extents[species_idx][variant];
                     let mut bpose = pose;
                     bpose.scale = Vec3::new(scale, scale * height_mul, scale);
-                    commands.spawn((
+                    let mut trunk = commands.spawn((
                         Mesh3d(mesh.trunk.clone()),
                         MeshMaterial3d(surface.bark.clone()),
                         bpose,
                         ChildOf(parent),
                     ));
+                    if lod != Lod::Far {
+                        trunk.insert(SightlineTrunk {
+                            source: TrunkSource::World {
+                                at: stem.at,
+                                offset: corner_xz,
+                            },
+                            radius: (ext.x * scale * 0.40).clamp(0.45, 1.15),
+                            bottom: -0.20,
+                            top: ext.y * scale * height_mul,
+                            solid: surface.bark.clone(),
+                        });
+                    }
                     let mut crown = commands.spawn((
                         Mesh3d(mesh.crown.clone()),
                         MeshMaterial3d(surface.foliage.clone()),
@@ -639,7 +747,7 @@ impl TreeAssets {
                     if lod != Lod::Far {
                         crown.insert(Crown {
                             at: stem.at,
-                            offset: corner.xz(),
+                            offset: corner_xz,
                             sway: (lod == Lod::Near).then_some(yaw),
                             radius: ext.x * scale,
                             bottom: ext.y * scale * height_mul * 0.22,
@@ -653,25 +761,28 @@ impl TreeAssets {
                     continue;
                 }
             }
-            let woodland_radius = self.woodland.extents[form][variant].x * scale;
-            let mature = use_mature_canopy
-                && forest_supports_crown(stem.at, corner.xz(), woodland_radius, |point| {
-                    let x = (point.x - origin.x + CROWN_HALO) as usize;
-                    let y = (point.y - origin.y + CROWN_HALO) as usize;
-                    *forest[y][x].get_or_insert_with(|| {
-                        let tile = world.tile(point);
-                        tile.terrain == Terrain::Forest && tile.feature.is_none()
-                    })
-                });
-            let catalog = if mature { &self.woodland } else { normal };
+
+            let catalog = if item.mature { &self.woodland } else { normal };
             let mesh = catalog.model(form, variant, lod);
             let surface = &catalog.surfaces[form];
-            commands.spawn((
+            let mut trunk = commands.spawn((
                 Mesh3d(mesh.trunk.clone()),
                 MeshMaterial3d(surface.bark.clone()),
                 pose,
                 ChildOf(parent),
             ));
+            if lod != Lod::Far {
+                trunk.insert(SightlineTrunk {
+                    source: TrunkSource::World {
+                        at: stem.at,
+                        offset: corner_xz,
+                    },
+                    radius: (0.72 * scale).clamp(0.45, 1.15),
+                    bottom: -0.20,
+                    top: if form == 0 { 5.1 * scale } else { 6.0 * scale },
+                    solid: surface.bark.clone(),
+                });
+            }
             let mut crown = commands.spawn((
                 Mesh3d(mesh.crown.clone()),
                 MeshMaterial3d(surface.foliage.clone()),
@@ -681,10 +792,10 @@ impl TreeAssets {
             if lod != Lod::Far {
                 crown.insert(Crown {
                     at: stem.at,
-                    offset: corner.xz(),
+                    offset: corner_xz,
                     sway: (lod == Lod::Near).then_some(yaw),
-                    radius: if mature {
-                        woodland_radius
+                    radius: if item.mature {
+                        item.woodland_radius
                     } else if form == 0 {
                         2.05 * scale
                     } else {
@@ -699,6 +810,28 @@ impl TreeAssets {
                 });
             }
         }
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn plant_natural(
+        &self,
+        commands: &mut Commands,
+        world: &Sandbox,
+        stems: &[CanopyStem],
+        (coord, parent): (ChunkCoord, Entity),
+        lod: Lod,
+        terrain_height: impl Fn(f32, f32) -> f32,
+        blocked: impl Fn(Point) -> bool,
+    ) {
+        let prepared = prepare_natural_stems(
+            world,
+            coord,
+            stems,
+            self.prepared_config(),
+            terrain_height,
+            blocked,
+        );
+        self.plant_prepared_natural(commands, world, &prepared, parent, lod);
     }
 }
 
@@ -835,7 +968,7 @@ pub(super) fn placement(stem: &CanopyStem, coord: ChunkCoord) -> Transform {
         0.,
         if v & 2 == 0 { 0.29 } else { -0.29 },
     );
-    Transform::from_translation(ground(stem.at) - ground(coord.origin()) + corner)
+    Transform::from_translation(ground_rel(stem.at, coord.origin()) + corner)
         .with_rotation(Quat::from_rotation_y(f32::from(v) * TAU / 256.))
         .with_scale(Vec3::splat(0.84 + 0.56 * f32::from(stem.maturity) / 255.))
 }
@@ -849,6 +982,95 @@ struct Crown {
     bottom: f32,
     top: f32,
     fade: Option<CrownFade>,
+}
+
+/// Marks an imported `.glb` tree scene root (e.g. `urban_plaza_linden_tree.glb`) whose descendant
+/// trunk and canopy meshes should participate in ArchViz/camera sightline Bayer dithering.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct SightlineTreeRoot {
+    pub(crate) radius: f32,
+    pub(crate) bottom: f32,
+    pub(crate) top: f32,
+}
+
+#[derive(Component)]
+struct SightlineTreeBound;
+
+#[derive(Clone, Copy, Debug)]
+enum TrunkSource {
+    World { at: Point, offset: Vec2 },
+    ImportedRoot(Entity),
+}
+
+#[derive(Component, Clone)]
+struct SightlineTrunk {
+    source: TrunkSource,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+    solid: Handle<StandardMaterial>,
+}
+
+/// Evaluate `(radial_t, step_idx)` for a tree crown or trunk occluder against the active camera-to-player
+/// sightline (`step_idx`: `0 = 84% dither`, `1 = 60%`, `2 = 32%`, `3 = 0% solid`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_sightline_fade_step(
+    delta_xz: Vec2,
+    heading_xz: Vec2,
+    ray_len_xz: f32,
+    ray_y: f32,
+    eye_y: f32,
+    base_y: f32,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+    is_trunk: bool,
+    archviz: bool,
+) -> (f32, usize) {
+    let along = delta_xz.dot(heading_xz);
+    let altitude = eye_y + along * ray_y / ray_len_xz - base_y;
+    let perp = delta_xz.perp_dot(heading_xz).abs();
+    let (clear_r, feather_band, in_span, in_alt) = if is_trunk {
+        if archviz {
+            let cone = (along.max(0.0) * 0.06).min(0.65);
+            (
+                radius.max(0.75) + 0.55 + cone,
+                0.95_f32,
+                along > 0.20 && along < ray_len_xz + 0.45,
+                altitude > bottom - 0.65 && altitude < top + 0.85,
+            )
+        } else {
+            (
+                radius.max(0.45) + 0.40,
+                0.65_f32,
+                along > 0.35 && along < ray_len_xz,
+                altitude > bottom - 0.55 && altitude < top + 0.65,
+            )
+        }
+    } else {
+        let cone_expand = (along.max(0.0) * 0.045).min(1.25);
+        (
+            radius + 1.35 + cone_expand,
+            2.6_f32,
+            along > -1.35 && along < ray_len_xz,
+            altitude > bottom - 1.15 && altitude < top + 1.10,
+        )
+    };
+    let radial_t = if in_span && in_alt && perp < clear_r + feather_band {
+        ((perp - (clear_r * 0.55)) / (clear_r * 0.45 + feather_band)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let step_idx = if radial_t < 0.34 {
+        0
+    } else if radial_t < 0.66 {
+        1
+    } else if radial_t < 0.96 {
+        2
+    } else {
+        3
+    };
+    (radial_t, step_idx)
 }
 
 /// Uniform payload for `assets/shaders/canopy_dither.wesl` screen-door 4x4 Bayer cutout.
@@ -947,11 +1169,55 @@ pub(super) fn install(app: &mut App) {
         .allow_ambiguous_resource::<Assets<CanopyDitherMaterial>>()
         .add_systems(
             PostUpdate,
-            clear_sight
+            (bind_imported_sightline_trees, clear_sight)
+                .chain()
                 .before(bevy::transform::TransformSystems::Propagate)
                 .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
                 .run_if(resource_exists::<Expedition>),
         );
+}
+
+#[allow(clippy::type_complexity)]
+fn bind_imported_sightline_trees(
+    mut commands: Commands,
+    roots: Query<
+        (
+            Entity,
+            &SightlineTreeRoot,
+            Has<super::mesh_lod::ImportLodPath>,
+            Has<super::mesh_lod::ImportLodDone>,
+        ),
+        Without<SightlineTreeBound>,
+    >,
+    children_q: Query<&Children>,
+    meshes_q: Query<
+        &MeshMaterial3d<StandardMaterial>,
+        (With<Mesh3d>, Without<SightlineTrunk>, Without<Crown>),
+    >,
+) {
+    for (root, spec, has_lod_path, lod_done) in &roots {
+        // Wait for `mesh_lod::attach_import_lods` when present so LOD0/LOD1/LOD2 siblings bind together.
+        if has_lod_path && !lod_done {
+            continue;
+        }
+        let mut bound_any = false;
+        for desc in children_q.iter_descendants(root) {
+            let Ok(mat) = meshes_q.get(desc) else {
+                continue;
+            };
+            commands.entity(desc).insert(SightlineTrunk {
+                source: TrunkSource::ImportedRoot(root),
+                radius: spec.radius,
+                bottom: spec.bottom,
+                top: spec.top,
+                solid: mat.0.clone(),
+            });
+            bound_any = true;
+        }
+        if bound_any {
+            commands.entity(root).insert(SightlineTreeBound);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -959,7 +1225,15 @@ fn clear_sight(
     mut commands: Commands,
     expedition: Res<Expedition>,
     camera: Query<(&GlobalTransform, &Projection), With<Camera3d>>,
-    explorer: Query<&Transform, (With<crate::ExplorerView>, Without<Crown>)>,
+    explorer: Query<
+        &Transform,
+        (
+            With<crate::ExplorerView>,
+            Without<Crown>,
+            Without<SightlineTrunk>,
+        ),
+    >,
+    tree_roots: Query<&GlobalTransform, With<SightlineTreeRoot>>,
     std_materials: Option<Res<Assets<StandardMaterial>>>,
     mut dither_materials: Option<ResMut<Assets<CanopyDitherMaterial>>>,
     mut dither_cache: Option<ResMut<CanopyDitherCache>>,
@@ -971,28 +1245,55 @@ fn clear_sight(
             &mut Transform,
             &mut MeshMaterial3d<StandardMaterial>,
         ),
-        Without<MeshMaterial3d<CanopyDitherMaterial>>,
+        (
+            Without<MeshMaterial3d<CanopyDitherMaterial>>,
+            Without<SightlineTrunk>,
+        ),
     >,
     mut dither_crowns: Query<
         (
+            Entity,
             &Crown,
             &mut Visibility,
             &mut Transform,
             &mut MeshMaterial3d<CanopyDitherMaterial>,
         ),
-        Without<MeshMaterial3d<StandardMaterial>>,
+        (
+            Without<MeshMaterial3d<StandardMaterial>>,
+            Without<SightlineTrunk>,
+        ),
+    >,
+    mut std_trunks: Query<
+        (Entity, &SightlineTrunk, &Transform, &mut Visibility),
+        (
+            With<MeshMaterial3d<StandardMaterial>>,
+            Without<MeshMaterial3d<CanopyDitherMaterial>>,
+            Without<Crown>,
+        ),
+    >,
+    mut dither_trunks: Query<
+        (
+            Entity,
+            &SightlineTrunk,
+            &Transform,
+            &mut Visibility,
+            &mut MeshMaterial3d<CanopyDitherMaterial>,
+        ),
+        (Without<MeshMaterial3d<StandardMaterial>>, Without<Crown>),
     >,
 ) {
     let Ok((camera, projection)) = camera.single() else {
         return;
     };
     let world = &expedition.world;
-    let origin_w = ground(expedition.render_origin);
+    let render_origin = expedition.render_origin;
     let player = world.player();
+    let archviz = !matches!(projection, Projection::Orthographic(_));
     let eye = if let Ok(tf) = explorer.single() {
         tf.translation + Vec3::Y * 1.15
     } else {
-        let mut p = ground(player) - origin_w + Vec3::Y * (1.35 + crate::explorer_elevation(world));
+        let mut p =
+            ground_rel(player, render_origin) + Vec3::Y * (1.35 + crate::explorer_elevation(world));
         p.y += terrain_y(world, player, 0.0, 0.0);
         p
     };
@@ -1004,61 +1305,71 @@ fn clear_sight(
     };
     let length = ray.xz().length().max(0.01);
     let heading = ray.xz() / length;
-    let eye_world_xz = Vec2::new(eye.x + origin_w.x, eye.z + origin_w.z);
     let time =
         (expedition.world.inhabitant_tick() % 4096) as f32 + expedition.world.tick_fraction();
 
-    let eval_step = |c: &Crown, pose_y: f32| -> (f32, usize) {
-        let crown_xz = ground(c.at).xz() + c.offset;
-        let delta = crown_xz - eye_world_xz;
-        let along = delta.dot(heading);
-        let altitude = eye.y + along * ray.y / length - pose_y;
-        let cone_expand = (along.max(0.0) * 0.045).min(1.25);
-        let clear_r = c.radius + 1.35 + cone_expand;
-        let feather_band = 2.6_f32;
-        let perp = delta.perp_dot(heading).abs();
-        let in_span = along > -1.35 && along < length;
-        let in_alt = altitude > c.bottom - 1.15 && altitude < c.top + 1.10;
-        let radial_t = if in_span && in_alt && perp < clear_r + feather_band {
-            ((perp - (clear_r * 0.55)) / (clear_r * 0.45 + feather_band)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let step_idx = if radial_t < 0.34 {
-            0
-        } else if radial_t < 0.66 {
-            1
-        } else if radial_t < 0.96 {
-            2
-        } else {
-            3
-        };
-        (radial_t, step_idx)
+    let eval_crown = |c: &Crown, pose_y: f32| -> (f32, usize) {
+        let crown_local_xz = ground_rel(c.at, render_origin).xz() + c.offset;
+        eval_sightline_fade_step(
+            crown_local_xz - eye.xz(),
+            heading,
+            length,
+            ray.y,
+            eye.y,
+            pose_y,
+            c.radius,
+            c.bottom,
+            c.top,
+            false,
+            archviz,
+        )
     };
 
-    for (ent, c, mut visible, mut pose, mut material) in &mut std_crowns {
-        let (radial_t, step_idx) = eval_step(c, pose.translation.y);
-        let target = if let Some(fade) = &c.fade {
-            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
-                std_materials.as_deref(),
-                dither_materials.as_deref_mut(),
-                dither_cache.as_deref_mut(),
-            ) && let Some(set) =
-                get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
-            {
-                commands
-                    .entity(ent)
-                    .remove::<MeshMaterial3d<StandardMaterial>>()
-                    .insert(MeshMaterial3d(set[step_idx].clone()));
-            } else {
-                let wanted = if step_idx < 3 {
-                    &fade.steps[step_idx]
-                } else {
-                    &fade.solid
+    let eval_trunk = |t: &SightlineTrunk, pose_y: f32| -> (f32, usize) {
+        let (delta_xz, base_y) = match t.source {
+            TrunkSource::World { at, offset } => {
+                let local_xz = ground_rel(at, render_origin).xz() + offset;
+                (local_xz - eye.xz(), pose_y)
+            }
+            TrunkSource::ImportedRoot(root) => {
+                let Ok(gtf) = tree_roots.get(root) else {
+                    return (1.0, 3);
                 };
-                if material.0 != *wanted {
-                    material.0 = wanted.clone();
+                let pos = gtf.translation();
+                (pos.xz() - eye.xz(), pos.y)
+            }
+        };
+        eval_sightline_fade_step(
+            delta_xz, heading, length, ray.y, eye.y, base_y, t.radius, t.bottom, t.top, true,
+            archviz,
+        )
+    };
+
+    // Keep non-blocking tree crowns on fast Deferred `StandardMaterial`; only swap into Forward
+    // `CanopyDitherMaterial` while actually intercepting the camera-to-player sightline.
+    for (ent, c, mut visible, mut pose, mut material) in &mut std_crowns {
+        let (radial_t, step_idx) = eval_crown(c, pose.translation.y);
+        let target = if let Some(fade) = &c.fade {
+            if step_idx < 3 {
+                if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
+                    std_materials.as_deref(),
+                    dither_materials.as_deref_mut(),
+                    dither_cache.as_deref_mut(),
+                ) && let Some(set) =
+                    get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
+                {
+                    commands
+                        .entity(ent)
+                        .remove::<MeshMaterial3d<StandardMaterial>>()
+                        .insert(MeshMaterial3d(set[step_idx].clone()));
+                } else {
+                    let wanted = &fade.steps[step_idx];
+                    if material.0 != *wanted {
+                        material.0 = wanted.clone();
+                    }
                 }
+            } else if material.0 != fade.solid {
+                material.0 = fade.solid.clone();
             }
             Visibility::Inherited
         } else if radial_t < 0.5 {
@@ -1075,20 +1386,27 @@ fn clear_sight(
         }
     }
 
-    for (c, mut visible, mut pose, mut material) in &mut dither_crowns {
-        let (radial_t, step_idx) = eval_step(c, pose.translation.y);
+    for (ent, c, mut visible, mut pose, mut material) in &mut dither_crowns {
+        let (radial_t, step_idx) = eval_crown(c, pose.translation.y);
         let target = if let Some(fade) = &c.fade {
-            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
-                std_materials.as_deref(),
-                dither_materials.as_deref_mut(),
-                dither_cache.as_deref_mut(),
-            ) && let Some(set) =
-                get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
-            {
-                let wanted = &set[step_idx];
-                if material.0 != *wanted {
-                    material.0 = wanted.clone();
+            if step_idx < 3 {
+                if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
+                    std_materials.as_deref(),
+                    dither_materials.as_deref_mut(),
+                    dither_cache.as_deref_mut(),
+                ) && let Some(set) =
+                    get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
+                {
+                    let wanted = &set[step_idx];
+                    if material.0 != *wanted {
+                        material.0 = wanted.clone();
+                    }
                 }
+            } else {
+                commands
+                    .entity(ent)
+                    .remove::<MeshMaterial3d<CanopyDitherMaterial>>()
+                    .insert(MeshMaterial3d(fade.solid.clone()));
             }
             Visibility::Inherited
         } else if radial_t < 0.5 {
@@ -1102,6 +1420,60 @@ fn clear_sight(
         if let Some(yaw) = c.sway {
             let wind = 0.005 * (time * 0.72 + yaw).sin() + 0.002 * (time * 1.19 + yaw * 0.64).sin();
             pose.rotation = Quat::from_rotation_z(wind) * Quat::from_rotation_y(yaw);
+        }
+    }
+
+    // ArchViz & camera-ray foreground tree-trunk Bayer dither (covers both procedural bark trunks
+    // and imported `urban_plaza_linden_tree.glb` meshes; keeps non-blocking trunks on StandardMaterial).
+    for (ent, trunk, pose, mut visible) in &mut std_trunks {
+        let (radial_t, step_idx) = eval_trunk(trunk, pose.translation.y);
+        if step_idx < 3 {
+            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
+                std_materials.as_deref(),
+                dither_materials.as_deref_mut(),
+                dither_cache.as_deref_mut(),
+            ) && let Some(set) =
+                get_or_build_dither_set(cache, trunk.solid.id(), std_mats, dither_mats)
+            {
+                commands
+                    .entity(ent)
+                    .remove::<MeshMaterial3d<StandardMaterial>>()
+                    .insert(MeshMaterial3d(set[step_idx].clone()));
+                visible.set_if_neq(Visibility::Inherited);
+            } else {
+                visible.set_if_neq(if radial_t < 0.5 {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                });
+            }
+        } else {
+            visible.set_if_neq(Visibility::Inherited);
+        }
+    }
+
+    for (ent, trunk, pose, mut visible, mut material) in &mut dither_trunks {
+        let (_, step_idx) = eval_trunk(trunk, pose.translation.y);
+        if step_idx < 3 {
+            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
+                std_materials.as_deref(),
+                dither_materials.as_deref_mut(),
+                dither_cache.as_deref_mut(),
+            ) && let Some(set) =
+                get_or_build_dither_set(cache, trunk.solid.id(), std_mats, dither_mats)
+            {
+                let wanted = &set[step_idx];
+                if material.0 != *wanted {
+                    material.0 = wanted.clone();
+                }
+            }
+            visible.set_if_neq(Visibility::Inherited);
+        } else {
+            commands
+                .entity(ent)
+                .remove::<MeshMaterial3d<CanopyDitherMaterial>>()
+                .insert(MeshMaterial3d(trunk.solid.clone()));
+            visible.set_if_neq(Visibility::Inherited);
         }
     }
 }
@@ -1344,6 +1716,151 @@ mod tests {
             })
             .collect();
         assert!(fades[0] > fades[1] && fades[1] > fades[2] && fades[3] == 0.0);
+    }
+
+    #[test]
+    fn archviz_foreground_tree_trunk_and_plaza_linden_bayer_dither_on_sightline() {
+        let mut app = App::new();
+        app.init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<CanopyDitherMaterial>>()
+            .init_resource::<CanopyDitherCache>()
+            .insert_resource(Expedition::test_instance(Sandbox::new(42)))
+            .add_systems(
+                PostUpdate,
+                (bind_imported_sightline_trees, clear_sight).chain(),
+            );
+
+        let player = app.world().resource::<Expedition>().world.player();
+        let origin = app.world().resource::<Expedition>().render_origin;
+        let player_local = ground_rel(player, origin);
+        let bark_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+
+        // Perspective ArchViz camera 4 m south (+Z) looking north toward the player.
+        let cam_pos = player_local + Vec3::new(0.0, 2.0, 4.0);
+        let camera = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Projection::Perspective(PerspectiveProjection::default()),
+                GlobalTransform::from_translation(cam_pos),
+            ))
+            .id();
+        app.world_mut().spawn((
+            crate::ExplorerView,
+            Transform::from_translation(player_local),
+        ));
+
+        // Procedural bark trunk directly between camera and player (+2 m Z).
+        let blocking_pt = Point::new(player.x, player.y + 2);
+        let blocking_trunk = app
+            .world_mut()
+            .spawn((
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(bark_mat.clone()),
+                Transform::from_translation(ground_rel(blocking_pt, origin)),
+                Visibility::Inherited,
+                SightlineTrunk {
+                    source: TrunkSource::World {
+                        at: blocking_pt,
+                        offset: Vec2::ZERO,
+                    },
+                    radius: 0.72,
+                    bottom: -0.2,
+                    top: 5.5,
+                    solid: bark_mat.clone(),
+                },
+            ))
+            .id();
+
+        // Imported `urban_plaza_linden_tree.glb` scene hierarchy directly in sightline (+1.8 m Z).
+        let linden_root = app
+            .world_mut()
+            .spawn((
+                SightlineTreeRoot {
+                    radius: 1.45,
+                    bottom: -0.25,
+                    top: 6.4,
+                },
+                GlobalTransform::from_translation(player_local + Vec3::new(0.0, 0.625, 1.8)),
+                Visibility::Inherited,
+            ))
+            .id();
+        let linden_mesh = app
+            .world_mut()
+            .spawn((
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(bark_mat.clone()),
+                Transform::IDENTITY,
+                Visibility::Inherited,
+                ChildOf(linden_root),
+            ))
+            .id();
+
+        // Off-axis tree 6 m to the side stays completely solid on StandardMaterial.
+        let side_pt = Point::new(player.x + 6, player.y + 2);
+        let side_trunk = app
+            .world_mut()
+            .spawn((
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(bark_mat.clone()),
+                Transform::from_translation(ground_rel(side_pt, origin)),
+                Visibility::Inherited,
+                SightlineTrunk {
+                    source: TrunkSource::World {
+                        at: side_pt,
+                        offset: Vec2::ZERO,
+                    },
+                    radius: 0.72,
+                    bottom: -0.2,
+                    top: 5.5,
+                    solid: bark_mat.clone(),
+                },
+            ))
+            .id();
+
+        // Tick twice: tick 1 binds `linden_mesh` and applies Bayer dither to blocking trunk;
+        // tick 2 applies Bayer dither to `linden_mesh` as well.
+        app.update();
+        app.update();
+
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<CanopyDitherMaterial>>(blocking_trunk)
+                .is_some(),
+            "blocking procedural bark trunk must swap to CanopyDitherMaterial"
+        );
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<CanopyDitherMaterial>>(linden_mesh)
+                .is_some(),
+            "blocking urban_plaza_linden_tree.glb mesh must swap to CanopyDitherMaterial"
+        );
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(side_trunk)
+                .is_some(),
+            "off-axis trunk must stay on solid Deferred StandardMaterial"
+        );
+
+        // Move camera to the north (-Z) so the south trunks no longer block the sightline -> both restore!
+        *app.world_mut().get_mut::<GlobalTransform>(camera).unwrap() =
+            GlobalTransform::from_translation(player_local + Vec3::new(0.0, 2.0, -4.0));
+        app.update();
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(blocking_trunk)
+                .is_some(),
+            "cleared procedural bark trunk must restore solid StandardMaterial"
+        );
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(linden_mesh)
+                .is_some(),
+            "cleared plaza linden mesh must restore solid StandardMaterial"
+        );
     }
 }
 

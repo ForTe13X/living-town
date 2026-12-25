@@ -17,9 +17,11 @@ pub(super) struct StitchedRoads {
     links: BTreeMap<(u32, u32), Vec<Leg>>,
     bins: FxHashMap<Point, Vec<Leg>>,
     bridges: BridgeIndex,
+    extra_legs: Vec<Leg>,
+    extra_bridges: Option<BridgeIndex>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct Leg {
     pub(super) from: Point,
     pub(super) to: Point,
@@ -63,6 +65,122 @@ impl StitchedRoads {
             links,
             bins,
             bridges,
+            extra_legs: Vec::new(),
+            extra_bridges: None,
+        }
+    }
+
+    pub(super) fn from_decoded_links(
+        rivers: &[crate::region::RiverSegment],
+        links: BTreeMap<(u32, u32), Vec<Leg>>,
+    ) -> Self {
+        let mut bins: FxHashMap<Point, Vec<Leg>> = FxHashMap::default();
+        for legs in links.values() {
+            for &leg in legs {
+                for bin in leg.bins() {
+                    bins.entry(bin).or_default().push(leg);
+                }
+            }
+        }
+        let mut seen = FxHashSet::default();
+        let bridges = BridgeIndex::new(
+            rivers,
+            links.values().flatten().copied().filter(|leg| {
+                seen.insert((leg.from.min(leg.to), leg.from.max(leg.to), leg.half_width))
+            }),
+        );
+        Self {
+            links,
+            bins,
+            bridges,
+            extra_legs: Vec::new(),
+            extra_bridges: None,
+        }
+    }
+
+    pub(super) fn encode_links(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.links.len() as u32).to_le_bytes());
+        for (&(from_id, to_id), legs) in &self.links {
+            out.extend_from_slice(&from_id.to_le_bytes());
+            out.extend_from_slice(&to_id.to_le_bytes());
+            out.extend_from_slice(&(legs.len() as u32).to_le_bytes());
+            for leg in legs {
+                out.extend_from_slice(&leg.from.x.to_le_bytes());
+                out.extend_from_slice(&leg.from.y.to_le_bytes());
+                out.extend_from_slice(&leg.to.x.to_le_bytes());
+                out.extend_from_slice(&leg.to.y.to_le_bytes());
+                out.extend_from_slice(&leg.half_width.to_le_bytes());
+            }
+        }
+    }
+
+    pub(super) fn decode_links(cur: &mut &[u8]) -> Result<BTreeMap<(u32, u32), Vec<Leg>>, String> {
+        let read_u32 = |c: &mut &[u8]| -> Result<u32, String> {
+            let (b, rest) = c
+                .split_first_chunk::<4>()
+                .ok_or_else(|| "EOF decoding StitchedRoads u32".to_string())?;
+            *c = rest;
+            Ok(u32::from_le_bytes(*b))
+        };
+        let read_i32 = |c: &mut &[u8]| -> Result<i32, String> {
+            let (b, rest) = c
+                .split_first_chunk::<4>()
+                .ok_or_else(|| "EOF decoding StitchedRoads i32".to_string())?;
+            *c = rest;
+            Ok(i32::from_le_bytes(*b))
+        };
+        let count = read_u32(cur)? as usize;
+        if count > 200_000 {
+            return Err("StitchedRoads link count exceeds cap".into());
+        }
+        let mut links = BTreeMap::new();
+        for _ in 0..count {
+            let a = read_u32(cur)?;
+            let b = read_u32(cur)?;
+            let leg_count = read_u32(cur)? as usize;
+            if leg_count > 100_000 {
+                return Err("StitchedRoads leg count exceeds cap".into());
+            }
+            let mut legs = Vec::with_capacity(leg_count);
+            for _ in 0..leg_count {
+                let fx = read_i32(cur)?;
+                let fy = read_i32(cur)?;
+                let tx = read_i32(cur)?;
+                let ty = read_i32(cur)?;
+                let hw = read_i32(cur)?;
+                legs.push(Leg {
+                    from: Point::new(fx, fy),
+                    to: Point::new(tx, ty),
+                    half_width: hw,
+                });
+            }
+            links.insert((a, b), legs);
+        }
+        Ok(links)
+    }
+
+    pub(super) fn extend_extra_legs(
+        &mut self,
+        rivers: &[crate::region::RiverSegment],
+        extra: impl IntoIterator<Item = (Point, Point, i32)>,
+    ) {
+        let prev_len = self.extra_legs.len();
+        for (from, to, half_width) in extra {
+            if from == to {
+                continue;
+            }
+            let leg = Leg {
+                from,
+                to,
+                half_width: half_width.max(1),
+            };
+            for bin in leg.bins() {
+                self.bins.entry(bin).or_default().push(leg);
+            }
+            self.extra_legs.push(leg);
+        }
+        if self.extra_legs.len() > prev_len {
+            self.extra_bridges = Some(BridgeIndex::new(rivers, self.extra_legs.iter().copied()));
         }
     }
 
@@ -100,7 +218,15 @@ impl StitchedRoads {
     }
 
     pub(super) fn bridge_spans_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeSpan> {
-        self.bridges.in_chunk(coord)
+        let mut spans = self.bridges.in_chunk(coord);
+        if let Some(extra) = &self.extra_bridges {
+            for span in extra.in_chunk(coord) {
+                if !spans.contains(&span) {
+                    spans.push(span);
+                }
+            }
+        }
+        spans
     }
 
     pub(super) fn road_spans_in_chunk(

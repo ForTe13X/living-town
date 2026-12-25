@@ -165,6 +165,11 @@ impl UtilitiesPass {
         if blocks_door {
             return None;
         }
+        // In organic non-grid towns (`v400`), suppress legacy grid upright utilities that fall
+        // inside non-grid roadway capsules or building OBBs (`#597` Phase A2).
+        if world.features.non_grid_towns && inside_non_grid_road_or_building(world, point) {
+            return None;
+        }
 
         let facing = road_dir as u8;
         let pole_step = sp.power_pole_m.max(8);
@@ -203,4 +208,45 @@ impl UtilitiesPass {
         }
         None
     }
+}
+
+fn inside_non_grid_road_or_building(world: &RegionalWorld, point: Point) -> bool {
+    if world.point_blocked_by_non_grid_building(point, None)
+        || world.non_grid_building_at_door_or_interior(point).is_some()
+    {
+        return true;
+    }
+    let px = f64::from(point.x) + 0.5;
+    let pz = f64::from(point.y) + 0.5;
+    let coord = point.chunk();
+    for edge in world.non_grid_road_edges_iter_in_chunk(coord) {
+        let lim = f64::from(edge.tier.half_width_m()) + 0.9;
+        let lim2 = lim * lim;
+        for seg in edge.points.windows(2) {
+            let abx = seg[1][0] - seg[0][0];
+            let abz = seg[1][1] - seg[0][1];
+            let denom = abx * abx + abz * abz;
+            let t = if denom <= 1e-9 {
+                0.0
+            } else {
+                (((px - seg[0][0]) * abx + (pz - seg[0][1]) * abz) / denom).clamp(0.0, 1.0)
+            };
+            let dx = px - (seg[0][0] + abx * t);
+            let dz = pz - (seg[0][1] + abz * t);
+            if dx * dx + dz * dz < lim2 {
+                return true;
+            }
+        }
+    }
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            for b in world.non_grid_buildings_in_chunk(ChunkCoord::new(coord.x + dx, coord.y + dy))
+            {
+                if b.use_kind != super::ParcelUse::PocketPark && b.contains_padded(px, pz, 0.85) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

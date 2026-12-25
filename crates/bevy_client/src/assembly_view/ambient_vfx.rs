@@ -87,6 +87,67 @@ impl AmbientVfxPool {
     pub fn recycled_count(&self) -> u64 {
         self.recycled_count
     }
+
+    /// Return the single cached unit ico-sphere VFX mesh handle, creating it once on first use.
+    /// Shared across `AmbientVfxPool` and `SkuVfxPool` (`<= 1` sphere mesh total, `0 B` new VRAM).
+    pub fn ensure_shared_unit_mesh(&mut self, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        if let Some(handle) = self.shared_unit_mesh.clone() {
+            return handle;
+        }
+        let handle = meshes.add(
+            Sphere::new(1.0)
+                .mesh()
+                .ico(1)
+                .unwrap_or_else(|_| Mesh::from(Cuboid::from_length(1.4))),
+        );
+        self.shared_unit_mesh = Some(handle.clone());
+        handle
+    }
+}
+
+/// Build a zero-new-VRAM `StandardMaterial` for pooled atmospheric or SKU interaction VFX,
+/// reusing the existing `kits/surfaces/kettle-vapour-Diffuse.ktx2` or
+/// `kits/surfaces/alpine-neve-snow-{Diffuse,arm}.ktx2` textures.
+pub fn build_shared_vfx_material(
+    materials: &mut Assets<StandardMaterial>,
+    server: Option<&AssetServer>,
+    use_vapor_texture: bool,
+    base_color: Color,
+    emissive: LinearRgba,
+    roughness: f32,
+    unlit: bool,
+) -> Handle<StandardMaterial> {
+    let (diffuse_tex, arm_tex) = if let Some(server) = server {
+        if use_vapor_texture {
+            (
+                Some(server.load("kits/surfaces/kettle-vapour-Diffuse.ktx2")),
+                None,
+            )
+        } else {
+            (
+                Some(server.load("kits/surfaces/alpine-neve-snow-Diffuse.ktx2")),
+                Some(server.load("kits/surfaces/alpine-neve-snow-arm.ktx2")),
+            )
+        }
+    } else {
+        (Some(Handle::default()), Some(Handle::default()))
+    };
+    materials.add(StandardMaterial {
+        base_color,
+        base_color_texture: diffuse_tex,
+        metallic_roughness_texture: arm_tex,
+        emissive,
+        perceptual_roughness: roughness,
+        alpha_mode: AlphaMode::Blend,
+        unlit,
+        double_sided: use_vapor_texture,
+        cull_mode: if use_vapor_texture {
+            None
+        } else {
+            Some(bevy::render::render_resource::Face::Back)
+        },
+        ..default()
+    })
 }
 
 #[derive(Resource, Default)]

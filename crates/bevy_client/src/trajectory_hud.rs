@@ -16,8 +16,12 @@ use std::collections::VecDeque;
 
 use bevy::diagnostic::{DiagnosticsStore, FrameCount, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
-use sandbox_world::trajectory_observatory::{
-    TrajectoryObservatoryReport, run_trajectory_observatory,
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future};
+use sandbox_world::{
+    Sandbox,
+    agents::{AgentId, FLAG_ALIVE, WARM_FLAG_INPUT_CONTROLLER},
+    economy::LaborSector,
+    trajectory_observatory::{TrajectoryObservatoryReport, run_trajectory_observatory},
 };
 use worldgen::building_genome::{BUILDING_PROGRAMS, GridGeneratorUnit, verify_regional_grid_n1};
 
@@ -268,12 +272,21 @@ fn budget_bar_color(peak_ms: Option<f32>) -> Color {
     }
 }
 
+struct ObservatoryTask(Task<TrajectoryObservatoryReport>);
+
+impl std::fmt::Debug for ObservatoryTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ObservatoryTask(..)")
+    }
+}
+
 #[derive(Resource, Debug)]
 pub struct TrajectoryHudState {
     pub visible: bool,
     pub selected_idx: usize,
     pub dirty: bool,
     pub report: Option<TrajectoryObservatoryReport>,
+    report_task: Option<ObservatoryTask>,
     pub nerc_margin_mw: f32,
     pub program_count: usize,
 }
@@ -308,17 +321,240 @@ impl TrajectoryHudState {
             selected_idx: initial_spotlight % 12,
             dirty: true,
             report: None,
+            report_task: None,
             nerc_margin_mw: grid.post_n1_margin_mw,
             program_count: BUILDING_PROGRAMS.len(),
         }
     }
 
+    pub fn is_computing_async(&self) -> bool {
+        self.report.is_none() && self.report_task.is_some()
+    }
+
+    /// Spawn or poll the `730,000` resident-day observatory simulation on `AsyncComputeTaskPool`
+    /// without stalling Bevy's main thread when `[F1]` opens.
+    pub fn poll_or_spawn_async_report(&mut self) -> Option<&TrajectoryObservatoryReport> {
+        if self.report.is_none() {
+            if self.report_task.is_none() {
+                let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
+                let task =
+                    pool.spawn(async move { run_trajectory_observatory(2_000, 365, 29_042) });
+                self.report_task = Some(ObservatoryTask(task));
+                self.dirty = true;
+            }
+            if let Some(task) = self.report_task.as_mut()
+                && let Some(report) = block_on(future::poll_once(&mut task.0))
+            {
+                self.report = Some(report);
+                self.report_task = None;
+                self.dirty = true;
+            }
+        }
+        self.report.as_ref()
+    }
+
     pub fn ensure_report(&mut self) -> &TrajectoryObservatoryReport {
-        let dirty = &mut self.dirty;
-        self.report.get_or_insert_with(|| {
-            *dirty = true;
-            run_trajectory_observatory(2_000, 365, 29_042)
-        })
+        if self.report.is_none() {
+            let computed = if let Some(task) = self.report_task.take() {
+                block_on(task.0)
+            } else {
+                run_trajectory_observatory(2_000, 365, 29_042)
+            };
+            self.dirty = true;
+            return self.report.insert(computed);
+        }
+        self.report
+            .get_or_insert_with(|| run_trajectory_observatory(2_000, 365, 29_042))
+    }
+}
+
+/// Live populated-town economy, supply-chain, and average physiological needs telemetry displayed
+/// alongside the `[F1]` Trajectory Observatory without breaking lazy hidden-HUD initialization.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveTownTelemetrySnapshot {
+    pub alive_npcs: u32,
+    pub active_workers: u32,
+    pub open_vacancies: u32,
+    pub unemployed_adults: u32,
+    pub youth_in_school: u32,
+    pub retirees_on_pension: u32,
+    pub mean_wage_index_pct: f32,
+    pub dirty_restrooms_count: u32,
+    pub restrooms_cleaned_total: u64,
+    pub sanitation_workers: u32,
+    pub sick_agents_count: u32,
+    pub clinic_patients_treated_total: u64,
+    pub healthcare_workers: u32,
+    pub utility_outages_count: u32,
+    pub utility_repairs_total: u64,
+    pub total_hires: u64,
+    pub total_job_transfers: u64,
+    pub total_household_relocations: u64,
+    pub top_shortage_sector: &'static str,
+    pub top_shortage_vacancies: u32,
+    pub open_venues: u32,
+    pub total_venues: u32,
+    pub stocked_venues: u32,
+    pub low_stock_venues: u32,
+    pub active_freight_orders: u32,
+    pub mean_price_index_pct: f32,
+    pub avg_bladder: f32,
+    pub avg_hunger: f32,
+    pub avg_fun: f32,
+    pub avg_morale: f32,
+}
+
+impl LiveTownTelemetrySnapshot {
+    pub fn format_summary(self) -> String {
+        if self.alive_npcs == 0 && self.total_venues == 0 && self.active_workers == 0 {
+            return "Live Town: awaiting populated settlement".to_string();
+        }
+        let shortage = if self.top_shortage_vacancies > 0 && !self.top_shortage_sector.is_empty() {
+            format!(
+                " | Need: {} ({})",
+                self.top_shortage_sector, self.top_shortage_vacancies
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "Live Town ({} NPCs, {} workers, {} open): Venues {}/{} open ({} stocked, {} low) | Freight {} | Price {:.0}%\nLabor: Wage {:.0}% | Hires {} / Xfer {} / Reloc {} | School {} / Pension {}{shortage}\nServices: WC {} dirty ({} clean, {} san) | Clinic {} sick ({} cured, {} doc) | Grid {} out ({} fixed)\nTown Means: Bladder {:.0} | Hunger {:.0} | Fun {:.0} | Morale {:.0}",
+            self.alive_npcs,
+            self.active_workers,
+            self.open_vacancies,
+            self.open_venues,
+            self.total_venues,
+            self.stocked_venues,
+            self.low_stock_venues,
+            self.active_freight_orders,
+            self.mean_price_index_pct,
+            if self.mean_wage_index_pct > 0.0 {
+                self.mean_wage_index_pct
+            } else {
+                100.0
+            },
+            self.total_hires,
+            self.total_job_transfers,
+            self.total_household_relocations,
+            self.youth_in_school,
+            self.retirees_on_pension,
+            self.dirty_restrooms_count,
+            self.restrooms_cleaned_total,
+            self.sanitation_workers,
+            self.sick_agents_count,
+            self.clinic_patients_treated_total,
+            self.healthcare_workers,
+            self.utility_outages_count,
+            self.utility_repairs_total,
+            self.avg_bladder,
+            self.avg_hunger,
+            self.avg_fun,
+            self.avg_morale,
+        )
+    }
+}
+
+/// Compute live populated-town economy, labor market, supply-chain, and average needs/drives
+/// metrics directly from `Sandbox` (called only when `[F1]` is visible).
+pub fn compute_live_town_telemetry(world: &Sandbox) -> LiveTownTelemetrySnapshot {
+    let supply = world.world_supply_snapshot();
+    let labor = &supply.labor;
+    let store = world.agent_store();
+    let mut alive_npcs = 0u32;
+    let mut sum_bladder = 0u64;
+    let mut sum_hunger = 0u64;
+    let mut sum_fun = 0u64;
+    let mut sum_morale = 0u64;
+    for (slot, (kin, warm)) in store.kinematics().iter().zip(store.warm()).enumerate() {
+        if slot == 0
+            || (kin.flags & FLAG_ALIVE) == 0
+            || (warm.flags & WARM_FLAG_INPUT_CONTROLLER) != 0
+        {
+            continue;
+        }
+        let id = AgentId(slot as u32);
+        let n = store.needs_of(id);
+        let d = store.drives_of(id);
+        alive_npcs = alive_npcs.saturating_add(1);
+        sum_bladder += u64::from(d.bladder);
+        sum_hunger += u64::from(n.hunger);
+        sum_fun += u64::from(d.fun);
+        sum_morale += u64::from(n.morale);
+    }
+    let (avg_bladder, avg_hunger, avg_fun, avg_morale) = if alive_npcs > 0 {
+        let d = alive_npcs as f32;
+        (
+            sum_bladder as f32 / d,
+            sum_hunger as f32 / d,
+            sum_fun as f32 / d,
+            sum_morale as f32 / d,
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
+    let stocked_venues = supply
+        .venues
+        .iter()
+        .filter(|v| v.stock_ratio_01 >= 0.25)
+        .count() as u32;
+    let price_pct = if supply.mean_price_index_bps > 0 {
+        f32::from(supply.mean_price_index_bps) / 100.0
+    } else {
+        100.0
+    };
+    let wage_pct = if labor.mean_wage_index_bps > 0 {
+        f32::from(labor.mean_wage_index_bps) / 100.0
+    } else {
+        100.0
+    };
+    let sanitation_workers = labor
+        .sectors
+        .iter()
+        .find(|s| s.sector == LaborSector::SanitationUtilities)
+        .map_or(0, |s| s.employed);
+    let healthcare_workers = labor
+        .sectors
+        .iter()
+        .find(|s| s.sector == LaborSector::HealthcarePharmacy)
+        .map_or(0, |s| s.employed);
+    let (top_shortage_sector, top_shortage_vacancies) = labor
+        .sectors
+        .iter()
+        .max_by_key(|s| s.open_vacancies)
+        .filter(|s| s.open_vacancies > 0)
+        .map_or(("", 0), |s| (s.sector.label(), s.open_vacancies));
+    let active_workers = labor.total_employed.max(supply.total_employed_agents);
+    LiveTownTelemetrySnapshot {
+        alive_npcs,
+        active_workers,
+        open_vacancies: labor.total_vacancies,
+        unemployed_adults: labor.total_unemployed_adults,
+        youth_in_school: labor.youth_in_school,
+        retirees_on_pension: labor.retirees_on_pension,
+        mean_wage_index_pct: wage_pct,
+        dirty_restrooms_count: labor.dirty_restrooms_count,
+        restrooms_cleaned_total: labor.restrooms_cleaned_total,
+        sanitation_workers,
+        sick_agents_count: labor.sick_agents_count,
+        clinic_patients_treated_total: labor.clinic_patients_treated_total,
+        healthcare_workers,
+        utility_outages_count: labor.utility_outages_count,
+        utility_repairs_total: labor.utility_repairs_total,
+        total_hires: labor.total_hires,
+        total_job_transfers: labor.total_job_transfers,
+        total_household_relocations: labor.total_household_relocations,
+        top_shortage_sector,
+        top_shortage_vacancies,
+        open_venues: supply.open_venues_count,
+        total_venues: supply.venues.len() as u32,
+        stocked_venues,
+        low_stock_venues: supply.low_stock_venues_count,
+        active_freight_orders: supply.active_deliveries.len() as u32,
+        mean_price_index_pct: price_pct,
+        avg_bladder,
+        avg_hunger,
+        avg_fun,
+        avg_morale,
     }
 }
 
@@ -331,6 +567,7 @@ enum TrajectoryHudText {
     ResidentHeader,
     ResidentTelemetry,
     PearsonAndGates,
+    TownEconomy,
     Vs1Telemetry,
     FrameBudget,
 }
@@ -512,6 +749,14 @@ fn setup_trajectory_hud(
                 TrajectoryHudText::PearsonAndGates,
             ));
             root.spawn((
+                hud_text(
+                    "Live Town: awaiting populated settlement",
+                    9.7,
+                    Color::srgb(0.98, 0.84, 0.46),
+                ),
+                TrajectoryHudText::TownEconomy,
+            ));
+            root.spawn((
                 hud_text("", 9.8, Color::srgb(0.76, 0.86, 0.98)),
                 TrajectoryHudText::Vs1Telemetry,
             ));
@@ -631,6 +876,7 @@ fn refresh_trajectory_hud(
     hud: Option<Res<crate::HudVisibility>>,
     expedition: Option<Res<crate::Expedition>>,
     hud_layout: Option<Res<crate::hud::HudLayout>>,
+    mut last_town_key: Local<Option<(u64, u64, usize)>>,
     mut root_q: Query<
         (
             &mut Visibility,
@@ -700,9 +946,36 @@ fn refresh_trajectory_hud(
         || FrameBudgetHistory::default().format_summary(),
         FrameBudgetHistory::format_summary,
     );
+    let town_line = if let Some(exp) = expedition.as_deref() {
+        let key = (
+            exp.world.inhabitant_tick() / 4,
+            exp.world.stock_revision(),
+            exp.world.agent_store().len(),
+        );
+        if *last_town_key != Some(key) || state.dirty {
+            *last_town_key = Some(key);
+            Some(compute_live_town_telemetry(&exp.world).format_summary())
+        } else {
+            None
+        }
+    } else if state.dirty {
+        Some(LiveTownTelemetrySnapshot::default().format_summary())
+    } else {
+        None
+    };
     for (kind, mut txt) in &mut texts {
-        if matches!(kind, TrajectoryHudText::FrameBudget) && txt.0 != budget_line {
-            txt.0 = budget_line.clone();
+        match kind {
+            TrajectoryHudText::FrameBudget if txt.0 != budget_line => {
+                txt.0 = budget_line.clone();
+            }
+            TrajectoryHudText::TownEconomy => {
+                if let Some(ref line) = town_line
+                    && txt.0 != *line
+                {
+                    txt.0 = line.clone();
+                }
+            }
+            _ => {}
         }
     }
     if let Some(history) = budget.as_deref() {
@@ -713,6 +986,7 @@ fn refresh_trajectory_hud(
     }
 
     let vs1_changed = vs1.as_ref().is_some_and(|m| m.is_changed());
+    let _ = state.poll_or_spawn_async_report();
     if !state.dirty && !vs1_changed && state.report.is_some() {
         return;
     }
@@ -720,7 +994,47 @@ fn refresh_trajectory_hud(
     let selected = state.selected_idx;
     let nerc_margin = state.nerc_margin_mw;
     let prog_count = state.program_count;
-    let report = state.ensure_report();
+    let vs1_line = if let Some(m) = vs1.as_deref() {
+        let port_tag = if m.port_shock_active {
+            "BLOCKADE [`]"
+        } else {
+            "CALM [`]"
+        };
+        format!(
+            "VS1 GPU: {} draws, {} inst ({:.2} MB) | L3 {}/{}\nKonbini {}/120 ({:.0}% | Dom {:.0}% Imp {:.0}%) | Port: {}\nNERC N-1: {:+.1} MW | {} Civil Programs",
+            m.draw_call_count,
+            m.instance_count,
+            m.ssbo_bytes as f32 / (1024.0 * 1024.0),
+            m.active_l3_interiors,
+            m.max_l3_interiors,
+            m.konbini_stocked_slots,
+            m.konbini_fill_ratio_01 * 100.0,
+            m.konbini_domestic_fill_01 * 100.0,
+            m.konbini_imported_fill_01 * 100.0,
+            port_tag,
+            nerc_margin,
+            prog_count,
+        )
+    } else {
+        format!(
+            "VS1 GPU: awaiting live metrics | NERC N-1: {:+.1} MW | {} Civil Programs",
+            nerc_margin, prog_count
+        )
+    };
+
+    let Some(report) = state.report.as_ref() else {
+        for (kind, mut txt) in &mut texts {
+            match kind {
+                TrajectoryHudText::CohortSummary => {
+                    txt.0 = "Computing 2,000 x 365d cohort on AsyncCompute...".into();
+                }
+                TrajectoryHudText::Vs1Telemetry => txt.0 = vs1_line.clone(),
+                _ => {}
+            }
+        }
+        state.dirty = false;
+        return;
+    };
     let passed = report.rationality_gates.iter().filter(|g| g.passed).count();
     let total_gates = report.rationality_gates.len();
     let sp = &report.spotlights[selected % report.spotlights.len().max(1)];
@@ -757,34 +1071,6 @@ fn refresh_trajectory_hud(
         report.macro_cohort_report.shannon_entropy_bits,
     );
 
-    let vs1_line = if let Some(m) = vs1.as_deref() {
-        let port_tag = if m.port_shock_active {
-            "BLOCKADE [`]"
-        } else {
-            "CALM [`]"
-        };
-        format!(
-            "VS1 GPU: {} draws, {} inst ({:.2} MB) | L3 {}/{}\nKonbini {}/120 ({:.0}% | Dom {:.0}% Imp {:.0}%) | Port: {}\nNERC N-1: {:+.1} MW | {} Civil Programs",
-            m.draw_call_count,
-            m.instance_count,
-            m.ssbo_bytes as f32 / (1024.0 * 1024.0),
-            m.active_l3_interiors,
-            m.max_l3_interiors,
-            m.konbini_stocked_slots,
-            m.konbini_fill_ratio_01 * 100.0,
-            m.konbini_domestic_fill_01 * 100.0,
-            m.konbini_imported_fill_01 * 100.0,
-            port_tag,
-            nerc_margin,
-            prog_count,
-        )
-    } else {
-        format!(
-            "VS1 GPU: awaiting live metrics | NERC N-1: {:+.1} MW | {} Civil Programs",
-            nerc_margin, prog_count
-        )
-    };
-
     for (kind, mut txt) in &mut texts {
         match kind {
             TrajectoryHudText::CohortSummary => txt.0 = cohort_line.clone(),
@@ -792,7 +1078,7 @@ fn refresh_trajectory_hud(
             TrajectoryHudText::ResidentTelemetry => txt.0 = telemetry_line.clone(),
             TrajectoryHudText::PearsonAndGates => txt.0 = gates_line.clone(),
             TrajectoryHudText::Vs1Telemetry => txt.0 = vs1_line.clone(),
-            TrajectoryHudText::FrameBudget => {}
+            TrajectoryHudText::TownEconomy | TrajectoryHudText::FrameBudget => {}
         }
     }
 
@@ -945,5 +1231,97 @@ mod tests {
             rendered.iter().any(|l| l.contains("120f Budget (16.7ms")),
             "expected live 120f frame-budget line in [F1] HUD: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn trajectory_observatory_runs_off_main_thread_on_async_compute_pool() {
+        let mut st = TrajectoryHudState::new(false, 0);
+        assert!(st.report.is_none());
+        assert!(!st.is_computing_async());
+
+        let _ = st.poll_or_spawn_async_report();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while st.poll_or_spawn_async_report().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rep = st
+            .report
+            .as_ref()
+            .expect("AsyncCompute observatory report completed");
+        assert_eq!(rep.resident_count, 2_000);
+        assert_eq!(rep.days_simulated, 365);
+    }
+
+    #[test]
+    fn live_town_telemetry_reports_populated_town_economy_and_means() {
+        let mut world = Sandbox::new_region_v2(42).expect("v300 regional sandbox");
+        world.populate_regional_living_world(24);
+        world.step_living_world_budgeted(12);
+
+        let snap = compute_live_town_telemetry(&world);
+        assert!(snap.alive_npcs > 0, "expected populated town NPCs");
+        assert!((0.0..=100.0).contains(&snap.avg_bladder));
+        assert!((0.0..=100.0).contains(&snap.avg_hunger));
+        assert!((0.0..=100.0).contains(&snap.avg_fun));
+        assert!((0.0..=100.0).contains(&snap.avg_morale));
+
+        let text = snap.format_summary();
+        assert!(text.contains("Live Town ("), "{text}");
+        assert!(text.contains("workers"), "{text}");
+        assert!(text.contains("Venues"), "{text}");
+        assert!(text.contains("Labor: Wage"), "{text}");
+        assert!(text.contains("Services: WC"), "{text}");
+        assert!(text.contains("Freight"), "{text}");
+        assert!(text.contains("Bladder"), "{text}");
+        assert!(text.contains("Morale"), "{text}");
+    }
+
+    #[test]
+    fn wave6_labor_market_telemetry_formats_vacancies_wages_sanitation_clinic_grid_and_moves() {
+        let snap = LiveTownTelemetrySnapshot {
+            alive_npcs: 48,
+            active_workers: 31,
+            open_vacancies: 6,
+            unemployed_adults: 4,
+            youth_in_school: 9,
+            retirees_on_pension: 4,
+            mean_wage_index_pct: 124.0,
+            dirty_restrooms_count: 2,
+            restrooms_cleaned_total: 7,
+            sanitation_workers: 3,
+            sick_agents_count: 1,
+            clinic_patients_treated_total: 5,
+            healthcare_workers: 2,
+            utility_outages_count: 1,
+            utility_repairs_total: 3,
+            total_hires: 8,
+            total_job_transfers: 2,
+            total_household_relocations: 1,
+            top_shortage_sector: "Sanitation & Utilities",
+            top_shortage_vacancies: 3,
+            open_venues: 12,
+            total_venues: 14,
+            stocked_venues: 10,
+            low_stock_venues: 2,
+            active_freight_orders: 4,
+            mean_price_index_pct: 108.0,
+            avg_bladder: 34.0,
+            avg_hunger: 28.0,
+            avg_fun: 66.0,
+            avg_morale: 74.0,
+        };
+        let summary = snap.format_summary();
+        for token in [
+            "48 NPCs, 31 workers, 6 open",
+            "Wage 124%",
+            "Hires 8 / Xfer 2 / Reloc 1",
+            "School 9 / Pension 4",
+            "Sanitation & Utilities (3)",
+            "WC 2 dirty (7 clean, 3 san)",
+            "Clinic 1 sick (5 cured, 2 doc)",
+            "Grid 1 out (3 fixed)",
+        ] {
+            assert!(summary.contains(token), "missing '{token}' in:\n{summary}");
+        }
     }
 }

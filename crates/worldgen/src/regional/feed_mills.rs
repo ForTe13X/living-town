@@ -16,20 +16,20 @@ use super::{
 const SITE_ORDER: u64 = 0x1b41_a66f_9cab_4563;
 const TARGET_MILLS: usize = 8;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FeedTier {
     Compact,
     County,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FeedZone {
     Receiving,
     Process,
     Dispatch,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FeedVolume {
     /// Inclusive world tile bounds.
     pub min: Point,
@@ -39,7 +39,7 @@ pub struct FeedVolume {
     pub zone: FeedZone,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FeedEquipmentKind {
     CornWeigher,
     SoyWeigher,
@@ -51,14 +51,14 @@ pub enum FeedEquipmentKind {
     FinishedStack,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FeedEquipment {
     pub point: Point,
     pub facing: u8,
     pub kind: FeedEquipmentKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FeedTile {
     Ground,
     Vehicle,
@@ -82,7 +82,7 @@ impl FeedTile {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FeedMill {
     /// Staff entrance and normal BuildingPlan key.
     pub id: Point,
@@ -114,13 +114,13 @@ pub struct FeedMill {
     pub tier: FeedTier,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct FeedChunk {
     tiles: BTreeMap<Point, (usize, FeedTile)>,
     sites: BTreeSet<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FeedAtlas {
     sites: Vec<FeedMill>,
     chunks: FxHashMap<ChunkCoord, FeedChunk>,

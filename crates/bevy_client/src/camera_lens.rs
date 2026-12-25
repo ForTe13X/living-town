@@ -29,9 +29,11 @@ pub fn archviz_smooth_factor(dt: f32) -> f32 {
     exp_smooth_factor(ARCHVIZ_SMOOTH_SHARPNESS, dt)
 }
 
+pub const HORIZON_ORTHO_FAR_M: f32 = 16_000.0;
+
 /// Compute orthographic `(near, far)` clip planes preserving tight depth-buffer precision
 /// (`near = 0.10` for `geo_ortho` whenever camera clearance allows) while remaining safe
-/// across isometric zoom extents.
+/// across isometric zoom extents and multi-kilometer (`16 km`) horizon rings.
 pub fn ortho_near_far(geo_ortho: bool, camera_distance: f32, ortho_scale: f32) -> (f32, f32) {
     let dist = if camera_distance.is_finite() && camera_distance > 0.0 {
         camera_distance
@@ -50,10 +52,10 @@ pub fn ortho_near_far(geo_ortho: bool, camera_distance: f32, ortho_scale: f32) -
         } else {
             (dist - fg_reach).clamp(-250.0, 0.10)
         };
-        (near, 12_000.0)
+        (near, HORIZON_ORTHO_FAR_M)
     } else {
         let near = (dist - fg_reach - 60.0).clamp(-400.0, 0.10);
-        (near, 2400.0)
+        (near, HORIZON_ORTHO_FAR_M)
     }
 }
 
@@ -603,7 +605,7 @@ mod tests {
         // Outdoor geology_v3 (310 m camera distance) preserves near = 0.10 even at wide overview zoom.
         let (near_std, far_std) = ortho_near_far(true, 310.0, 1.15);
         assert_eq!(near_std, 0.10);
-        assert_eq!(far_std, 12_000.0);
+        assert_eq!(far_std, 16_000.0);
         let (near_wide, _) = ortho_near_far(true, 310.0, 6.8);
         assert_eq!(near_wide, 0.10);
 
@@ -615,10 +617,10 @@ mod tests {
         let (near_close_wide, _) = ortho_near_far(true, 68.88, 6.8);
         assert!((-250.0..0.0).contains(&near_close_wide));
 
-        // Standard ISO tightens near dramatically relative to legacy -1000.0 while remaining safe.
+        // Standard ISO tightens near dramatically relative to legacy -1000.0 while extending far to 16 km.
         let (iso_near, iso_far) = ortho_near_far(false, 68.88, 1.15);
         assert!((-100.0..=0.10).contains(&iso_near));
-        assert_eq!(iso_far, 2400.0);
+        assert_eq!(iso_far, 16_000.0);
     }
 
     #[test]

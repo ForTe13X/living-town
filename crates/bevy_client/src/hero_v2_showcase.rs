@@ -1,17 +1,29 @@
-//! Report 29 / `v22` Opt-In CC0 27-Joint / 10-FACS Vivid Human Character Showcase (`--hero-v2`).
+//! Opt-In Canonical CC0 v3 `LOD0` (`72`-joint / `42`-morph) Hero Character Showcase (`--hero-v2`).
 //!
-//! Loads `assets/kits/models/hero_vivid_27j_10facs.glb` (authored by the Report 29 CC0 MakeHuman
-//! HM08 + tailored wardrobe + 10-FACS pipeline: `27` joints, `10` facial morph targets, `8` NLA
-//! clips, `0` NaN bounds) via Bevy's native glTF `WorldAssetRoot` + `AnimationGraph` /
-//! `AnimationPlayer` so the upgraded full-body character can be rendered and filmed live in-world
-//! on RTX 4090 alongside our existing `explorer-skinned-v141.glb` without disturbing legacy tests.
+//! Routes the historical `--hero-v2` CLI showcase flag directly onto the canonical sculpted CC0 v3
+//! `LOD0` rig (`kits/characters/cc0_human_v3_sculpt_lod0.glb` + modular wardrobe + 42 PCA/FACS
+//! morphs + VOR gaze + WGPU OGC cloth) via [`crate::character_registry::CharacterAssetRegistry`],
+//! completely retiring the legacy HM08/vivid GLB without breaking CLI parsers or existing tests.
 #![warn(clippy::unwrap_used)]
 
-use bevy::{gltf::GltfAssetLabel, prelude::*};
+use bevy::prelude::*;
+use sandbox_world::{
+    inhabitants::Temperament,
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
+};
 
-use crate::{Expedition, explorer_position, ground};
+use crate::{
+    Expedition,
+    character_cast::SimCastActor,
+    character_registry::{
+        Cc0ActorSpawnSpec, Cc0BodyLod, CharacterAssetRegistry, CharacterCastPostSet,
+        spawn_canonical_cc0_actor, update_canonical_cc0_actor,
+    },
+    explorer_position, ground,
+};
 
-pub const HERO_V2_MODEL: &str = "kits/models/hero_vivid_27j_10facs.glb";
+pub const HERO_V2_MODEL: &str = "kits/characters/cc0_human_v3_sculpt_lod0.glb";
 
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct HeroV2ShowcaseConfig {
@@ -21,9 +33,6 @@ pub struct HeroV2ShowcaseConfig {
 #[derive(Resource, Default)]
 struct HeroV2State {
     root: Option<Entity>,
-    graph: Option<Handle<AnimationGraph>>,
-    node: Option<AnimationNodeIndex>,
-    started: bool,
 }
 
 #[derive(Component)]
@@ -35,26 +44,41 @@ impl Plugin for HeroV2ShowcasePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HeroV2State>().add_systems(
             PostUpdate,
-            (spawn_hero_v2, drive_hero_v2_animation)
-                .chain()
+            sync_hero_v2_canonical_cc0
+                .before(CharacterCastPostSet)
                 .run_if(resource_exists::<HeroV2ShowcaseConfig>)
                 .run_if(resource_exists::<Expedition>),
         );
     }
 }
 
-fn spawn_hero_v2(
+/// Map legacy `--hero-v2 <clip_index>` (`0..=7`) cleanly onto canonical CC0 v3 `ActorPosture`s.
+pub const fn hero_v2_posture_for_clip(clip_index: usize) -> ActorPosture {
+    match clip_index {
+        0 => ActorPosture::IdleRelaxed,
+        1 => ActorPosture::WalkNatural,
+        2 => ActorPosture::StrutBrisk,
+        3 => ActorPosture::SitTable,
+        4 => ActorPosture::WorkTending,
+        5 => ActorPosture::ConverseNatural,
+        6 => ActorPosture::WarmWave,
+        _ => ActorPosture::CarryBag,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_hero_v2_canonical_cc0(
     mut commands: Commands,
+    time: Res<Time>,
     cfg: Res<HeroV2ShowcaseConfig>,
     expedition: Res<Expedition>,
-    server: Res<AssetServer>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
+    registry: Option<Res<CharacterAssetRegistry>>,
     mut state: ResMut<HeroV2State>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
-    mut roots: Query<&mut Transform, With<HeroV2Root>>,
+    mut roots: Query<(&mut SimCastActor, &mut Transform), With<HeroV2Root>>,
 ) {
     let base = explorer_position(&expedition.world) - ground(expedition.render_origin);
-    let (desired_pos, desired_rot) = if expedition.is_archviz()
+    let (desired_pos, desired_yaw) = if expedition.is_archviz()
         && let Ok(cam_gt) = cameras.single()
     {
         let cam_pos = cam_gt.translation();
@@ -68,57 +92,68 @@ fn spawn_hero_v2(
         // Face cleanly toward the ArchViz lens (+Z forward in glTF character space).
         let to_cam = Vec3::new(cam_pos.x - pos.x, 0.0, cam_pos.z - pos.z);
         let yaw = to_cam.x.atan2(to_cam.z);
-        (pos, Quat::from_rotation_y(yaw))
+        (pos, yaw)
     } else {
-        (
-            base + Vec3::new(1.05, 0.0, 0.85),
-            Quat::from_rotation_y(-0.55),
-        )
+        (base + Vec3::new(1.05, 0.0, 0.85), -0.55)
     };
 
+    let posture = hero_v2_posture_for_clip(cfg.clip_index);
+    let speed_mps = if posture.is_locomotion() { 1.15 } else { 0.0 };
+
     if let Some(root) = state.root {
-        if let Ok(mut tf) = roots.get_mut(root) {
-            tf.translation = desired_pos;
-            tf.rotation = desired_rot;
+        if let Ok((mut actor, mut tf)) = roots.get_mut(root) {
+            update_canonical_cc0_actor(
+                &mut actor,
+                &mut tf,
+                desired_pos,
+                desired_yaw,
+                posture,
+                speed_mps,
+                ActorHeldProp::None,
+                time.delta_secs(),
+                time.elapsed_secs(),
+            );
+            return;
         }
-        return;
+        state.root = None;
     }
 
-    let clip: Handle<AnimationClip> =
-        server.load(GltfAssetLabel::Animation(cfg.clip_index.min(7)).from_asset(HERO_V2_MODEL));
-    let (graph, node) = AnimationGraph::from_clip(clip);
-    state.graph = Some(graphs.add(graph));
-    state.node = Some(node);
-
-    let scene = server.load(GltfAssetLabel::Scene(0).from_asset(HERO_V2_MODEL));
-    let entity = commands
-        .spawn((
-            Name::new("HeroV2Vivid27J10FACS"),
-            HeroV2Root,
-            WorldAssetRoot(scene),
-            Transform::from_translation(desired_pos).with_rotation(desired_rot),
-            Visibility::Visible,
-        ))
-        .id();
+    let Some(reg) = registry.as_deref() else {
+        return;
+    };
+    let dna = ResidentDNA::from_stable_id(
+        expedition.world.seed() ^ 0x4845_524F_5633_0001,
+        32,
+        Temperament::Steady,
+    );
+    let spec = Cc0ActorSpawnSpec::new(
+        "hero_v2_showcase",
+        dna,
+        Cc0BodyLod::Lod0,
+        desired_pos,
+        desired_yaw,
+    )
+    .with_name("HeroV3CanonicalCC0LOD0")
+    .with_posture(posture)
+    .with_move_speed_mps(speed_mps);
+    let entity = spawn_canonical_cc0_actor(&mut commands, reg, spec);
+    commands.entity(entity).insert(HeroV2Root);
     state.root = Some(entity);
 }
 
-fn drive_hero_v2_animation(
-    mut commands: Commands,
-    mut state: ResMut<HeroV2State>,
-    mut players: Query<(Entity, &mut AnimationPlayer)>,
-) {
-    if state.started {
-        return;
-    }
-    let (Some(graph), Some(node)) = (state.graph.clone(), state.node) else {
-        return;
-    };
-    for (entity, mut player) in &mut players {
-        commands
-            .entity(entity)
-            .insert(AnimationGraphHandle(graph.clone()));
-        player.play(node).repeat();
-        state.started = true;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hero_v2_showcase_routes_strictly_to_canonical_cc0_v3_lod0() {
+        assert_eq!(
+            HERO_V2_MODEL,
+            "kits/characters/cc0_human_v3_sculpt_lod0.glb"
+        );
+        assert!(!HERO_V2_MODEL.contains("hero_vivid"));
+        assert_eq!(hero_v2_posture_for_clip(0), ActorPosture::IdleRelaxed);
+        assert_eq!(hero_v2_posture_for_clip(1), ActorPosture::WalkNatural);
+        assert_eq!(hero_v2_posture_for_clip(7), ActorPosture::CarryBag);
     }
 }

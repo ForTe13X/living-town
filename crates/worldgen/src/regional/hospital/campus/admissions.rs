@@ -3,13 +3,15 @@ use super::{FloorCellKind, Point, PropSlot, Rect, Site};
 use crate::PropRole;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum HospitalAdmissionTier {
     Compact,
     Standard,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HospitalAdmissionDirectory {
     pub wall: Point,
     /// Cardinal direction from the opaque support toward the reader.
@@ -17,7 +19,7 @@ pub struct HospitalAdmissionDirectory {
     pub read: Point,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HospitalAdmission {
     pub door: Point,
     /// The first floor cell inside the door.

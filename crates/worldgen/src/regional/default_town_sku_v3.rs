@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::unwrap_used)]
 
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +29,19 @@ use crate::{
     ChunkCoord, Point,
     region::SettlementKind,
     sample,
-    sku_catalog::{ItemSkuId, decode_sku_checked},
+    sku_catalog::{
+        HS_FAMILY_ART_GAMES_SPORTS, HS_FAMILY_ARTISANAL_SNACKS, HS_FAMILY_BATTERIES_POWER,
+        HS_FAMILY_BEDDING_LINENS, HS_FAMILY_CHILLED_FISH_SEAFOOD, HS_FAMILY_COOKWARE_CUTLERY,
+        HS_FAMILY_CRAFT_SODA_JUICE, HS_FAMILY_CUT_FLOWERS_PLANTS, HS_FAMILY_DRY_PASTA_RICE,
+        HS_FAMILY_FOOTWEAR_BOOTS, HS_FAMILY_FRESH_DAIRY, HS_FAMILY_FRESH_VEGETABLES,
+        HS_FAMILY_GARDEN_SEEDS_SOIL, HS_FAMILY_HAND_TOOLS_FASTENERS, HS_FAMILY_LAUNDRY_DETERGENT,
+        HS_FAMILY_LED_BULBS_ELECTRICAL, HS_FAMILY_MILLED_FLOUR, HS_FAMILY_OLIVE_OIL_SPICES,
+        HS_FAMILY_OTC_COLD_PAIN, HS_FAMILY_PAINTS_ADHESIVES, HS_FAMILY_PERSONAL_AUDIO_ELECTRONICS,
+        HS_FAMILY_PHARMACY_BANDAGES, HS_FAMILY_POULTRY_SAUSAGE, HS_FAMILY_SHAMPOO_BODY_WASH,
+        HS_FAMILY_SKINCARE_ORAL_CARE, HS_FAMILY_SOAP_HYGIENE, HS_FAMILY_TOILET_TISSUE,
+        HS_FAMILY_UMBRELLAS_SCARVES, HS_FAMILY_WINTER_COATS_RAINWEAR, ItemSkuId,
+        decode_sku_checked,
+    },
 };
 
 use super::{
@@ -47,13 +60,13 @@ pub const Q013_MAX_SKU_ATLAS_VRAM_MIB: f32 = 32.0;
 ///
 /// Total = `24.00 MiB <= 32.0 MiB`.
 pub const Q013_SHARED_SKU_ATLAS_VRAM_MIB: f32 = 24.0;
-/// Atlas UV tile columns (`48 * 26 = 1,248 >= 1,152` canonical SKU tiles).
-pub const Q013_ATLAS_COLS: u16 = 48;
-/// Atlas UV tile rows (`48 * 26 = 1,248 >= 1,152` canonical SKU tiles).
-pub const Q013_ATLAS_ROWS: u16 = 26;
-/// Distinct canonical SKU archetypes per domain (`6 * 208 = 1,248 >= 1,152`).
-pub const Q013_SKUS_PER_DOMAIN: usize = 208;
-/// Total distinct canonical SKU archetypes in the shared `1`-draw atlas (`1,248 >= 1,152`).
+/// Atlas UV tile columns (`68 * 36 = 2,448 >= 1,152` canonical SKU tiles).
+pub const Q013_ATLAS_COLS: u16 = 68;
+/// Atlas UV tile rows (`68 * 36 = 2,448 >= 1,152` canonical SKU tiles).
+pub const Q013_ATLAS_ROWS: u16 = 36;
+/// Distinct canonical SKU archetypes per domain (`6 * 408 = 2,448 >= 1,152`).
+pub const Q013_SKUS_PER_DOMAIN: usize = 408;
+/// Total distinct canonical SKU archetypes in the shared `1`-draw atlas (`2,448 >= 1,152`).
 pub const Q013_TOTAL_DISTINCT_SKU_ARCHETYPES: usize = 6 * Q013_SKUS_PER_DOMAIN;
 
 /// Six everyday town commodity domains stocked across ordinary default-town interiors (`Q-013`).
@@ -89,16 +102,184 @@ impl SkuDomainCategory {
         }
     }
 
-    /// Pairwise-disjoint canonical `HS_FAMILIES` indices (`0..=21`) guaranteeing `0` cross-domain
-    /// `ItemSkuId` collisions across all `1,248` SKU archetypes.
+    /// Pairwise-disjoint canonical `HS_FAMILIES` indices (`0..=57`) guaranteeing `0` cross-domain
+    /// `ItemSkuId` collisions across all `2,448` SKU archetypes.
     pub const fn canonical_hs_families(self) -> &'static [u8] {
         match self {
-            Self::Culinary => &[0, 1, 2, 5, 7, 8, 9, 10],
-            Self::Hardware => &[11, 14, 15, 16],
-            Self::Apothecary => &[4, 21],
-            Self::Textile => &[12],
-            Self::Agricultural => &[3, 6],
-            Self::Household => &[13, 18, 19],
+            Self::Culinary => &[
+                0,
+                1,
+                2,
+                4,
+                5,
+                7,
+                8,
+                9,
+                10,
+                HS_FAMILY_FRESH_DAIRY,
+                HS_FAMILY_MILLED_FLOUR,
+                HS_FAMILY_POULTRY_SAUSAGE,
+                HS_FAMILY_CHILLED_FISH_SEAFOOD,
+                HS_FAMILY_FRESH_VEGETABLES,
+                HS_FAMILY_DRY_PASTA_RICE,
+                HS_FAMILY_CRAFT_SODA_JUICE,
+                HS_FAMILY_ARTISANAL_SNACKS,
+                HS_FAMILY_OLIVE_OIL_SPICES,
+            ],
+            Self::Hardware => &[
+                11,
+                14,
+                15,
+                16,
+                HS_FAMILY_HAND_TOOLS_FASTENERS,
+                HS_FAMILY_LED_BULBS_ELECTRICAL,
+                HS_FAMILY_BATTERIES_POWER,
+                HS_FAMILY_PAINTS_ADHESIVES,
+            ],
+            Self::Apothecary => &[
+                HS_FAMILY_PHARMACY_BANDAGES,
+                HS_FAMILY_SOAP_HYGIENE,
+                HS_FAMILY_OTC_COLD_PAIN,
+                HS_FAMILY_SHAMPOO_BODY_WASH,
+                HS_FAMILY_LAUNDRY_DETERGENT,
+                HS_FAMILY_SKINCARE_ORAL_CARE,
+            ],
+            Self::Textile => &[
+                12,
+                HS_FAMILY_WINTER_COATS_RAINWEAR,
+                HS_FAMILY_FOOTWEAR_BOOTS,
+                HS_FAMILY_UMBRELLAS_SCARVES,
+                HS_FAMILY_BEDDING_LINENS,
+            ],
+            Self::Agricultural => &[
+                3,
+                6,
+                HS_FAMILY_CUT_FLOWERS_PLANTS,
+                HS_FAMILY_GARDEN_SEEDS_SOIL,
+            ],
+            Self::Household => &[
+                13,
+                18,
+                19,
+                HS_FAMILY_TOILET_TISSUE,
+                HS_FAMILY_COOKWARE_CUTLERY,
+                HS_FAMILY_PERSONAL_AUDIO_ELECTRONICS,
+                HS_FAMILY_ART_GAMES_SPORTS,
+            ],
+        }
+    }
+}
+
+/// Orthogonal retail department / aisle subcategory derived in O(1) from WCO HS family index,
+/// keeping `SkuDomainCategory` fixed at `6` top-level domains while surfacing rich retail variety.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SkuSubcategory {
+    ButcherSeafood = 0,
+    DairyBakery = 1,
+    ProducePantry = 2,
+    BeveragesConfections = 3,
+    PharmacyWellness = 4,
+    PersonalCareCleaning = 5,
+    ApparelFootwear = 6,
+    HomeTextilesAccessories = 7,
+    TimberSteelTools = 8,
+    ElectricalPaintIndustrial = 9,
+    CookwareFurnitureHomeware = 10,
+    BooksMediaLeisure = 11,
+    FloristGardenAgri = 12,
+}
+
+impl SkuSubcategory {
+    pub const ALL: [Self; 13] = [
+        Self::ButcherSeafood,
+        Self::DairyBakery,
+        Self::ProducePantry,
+        Self::BeveragesConfections,
+        Self::PharmacyWellness,
+        Self::PersonalCareCleaning,
+        Self::ApparelFootwear,
+        Self::HomeTextilesAccessories,
+        Self::TimberSteelTools,
+        Self::ElectricalPaintIndustrial,
+        Self::CookwareFurnitureHomeware,
+        Self::BooksMediaLeisure,
+        Self::FloristGardenAgri,
+    ];
+
+    /// Deterministic O(1) mapping from canonical `HS_FAMILIES` index (`0..=57`) to department aisle.
+    pub const fn from_hs_family(hs_family: u8) -> Self {
+        match hs_family {
+            0 | 1 | HS_FAMILY_POULTRY_SAUSAGE | HS_FAMILY_CHILLED_FISH_SEAFOOD => {
+                Self::ButcherSeafood
+            }
+            2 | 8 | HS_FAMILY_FRESH_DAIRY | HS_FAMILY_MILLED_FLOUR | HS_FAMILY_ARTISANAL_SNACKS => {
+                Self::DairyBakery
+            }
+            4
+            | HS_FAMILY_FRESH_VEGETABLES
+            | HS_FAMILY_DRY_PASTA_RICE
+            | HS_FAMILY_OLIVE_OIL_SPICES => Self::ProducePantry,
+            5 | 7 | 9 | 10 | HS_FAMILY_CRAFT_SODA_JUICE => Self::BeveragesConfections,
+            HS_FAMILY_PHARMACY_BANDAGES | HS_FAMILY_OTC_COLD_PAIN => Self::PharmacyWellness,
+            HS_FAMILY_SOAP_HYGIENE
+            | HS_FAMILY_SHAMPOO_BODY_WASH
+            | HS_FAMILY_LAUNDRY_DETERGENT
+            | HS_FAMILY_SKINCARE_ORAL_CARE => Self::PersonalCareCleaning,
+            12 | HS_FAMILY_WINTER_COATS_RAINWEAR | HS_FAMILY_FOOTWEAR_BOOTS => {
+                Self::ApparelFootwear
+            }
+            HS_FAMILY_UMBRELLAS_SCARVES | HS_FAMILY_BEDDING_LINENS => Self::HomeTextilesAccessories,
+            11 | 14 | 15 | 17 | HS_FAMILY_HAND_TOOLS_FASTENERS => Self::TimberSteelTools,
+            16
+            | 20..=28
+            | HS_FAMILY_LED_BULBS_ELECTRICAL
+            | HS_FAMILY_BATTERIES_POWER
+            | HS_FAMILY_PAINTS_ADHESIVES => Self::ElectricalPaintIndustrial,
+            13 | 18 | HS_FAMILY_TOILET_TISSUE | HS_FAMILY_COOKWARE_CUTLERY => {
+                Self::CookwareFurnitureHomeware
+            }
+            19 | HS_FAMILY_PERSONAL_AUDIO_ELECTRONICS | HS_FAMILY_ART_GAMES_SPORTS => {
+                Self::BooksMediaLeisure
+            }
+            3 | 6 | HS_FAMILY_CUT_FLOWERS_PLANTS | HS_FAMILY_GARDEN_SEEDS_SOIL => {
+                Self::FloristGardenAgri
+            }
+            _ => Self::CookwareFurnitureHomeware,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ButcherSeafood => "Butcher & Seafood",
+            Self::DairyBakery => "Dairy & Bakery",
+            Self::ProducePantry => "Produce & Pantry",
+            Self::BeveragesConfections => "Beverages & Confections",
+            Self::PharmacyWellness => "Pharmacy & Wellness",
+            Self::PersonalCareCleaning => "Personal Care & Cleaning",
+            Self::ApparelFootwear => "Apparel & Footwear",
+            Self::HomeTextilesAccessories => "Linens & Accessories",
+            Self::TimberSteelTools => "Tools, Timber & Ironmongery",
+            Self::ElectricalPaintIndustrial => "Electrical, Paint & Industrial",
+            Self::CookwareFurnitureHomeware => "Cookware & Homeware",
+            Self::BooksMediaLeisure => "Books, Audio & Leisure",
+            Self::FloristGardenAgri => "Florist, Garden & Grain",
+        }
+    }
+
+    pub const fn domain(self) -> SkuDomainCategory {
+        match self {
+            Self::ButcherSeafood
+            | Self::DairyBakery
+            | Self::ProducePantry
+            | Self::BeveragesConfections => SkuDomainCategory::Culinary,
+            Self::PharmacyWellness | Self::PersonalCareCleaning => SkuDomainCategory::Apothecary,
+            Self::ApparelFootwear | Self::HomeTextilesAccessories => SkuDomainCategory::Textile,
+            Self::TimberSteelTools | Self::ElectricalPaintIndustrial => SkuDomainCategory::Hardware,
+            Self::CookwareFurnitureHomeware | Self::BooksMediaLeisure => {
+                SkuDomainCategory::Household
+            }
+            Self::FloristGardenAgri => SkuDomainCategory::Agricultural,
         }
     }
 }
@@ -370,9 +551,10 @@ pub struct Q013DefaultTownSkuSummary {
 }
 
 /// Lazy-evaluated `Q-013` atlas uniting the `1,248`-archetype shared SKU catalog, `1`-draw
-/// [`SkuAtlasBatch`] interiors across all `24` default `v300` towns, XPBD cloth spans, and
-/// conserved 4-tier custody chains.
-#[derive(Clone, Debug, Default)]
+/// [`SkuAtlasBatch`] interiors across all `24` default `v300` towns (plus on-demand lazy
+/// settlement generation for any visited settlement beyond the initial 24), XPBD cloth spans,
+/// and conserved 4-tier custody chains.
+#[derive(Debug, Default)]
 pub struct DefaultTownSkuAtlas {
     catalog: Vec<SkuAtlasArchetypeEntry>,
     batches: Vec<SkuAtlasBatch>,
@@ -381,7 +563,24 @@ pub struct DefaultTownSkuAtlas {
     batches_by_settlement: FxHashMap<u32, Vec<usize>>,
     batches_by_chunk: FxHashMap<ChunkCoord, Vec<usize>>,
     cloth_by_settlement: FxHashMap<u32, Vec<usize>>,
+    lazy_settlement_batches: RwLock<FxHashMap<u32, Vec<SkuAtlasBatch>>>,
     summary: Q013DefaultTownSkuSummary,
+}
+
+impl Clone for DefaultTownSkuAtlas {
+    fn clone(&self) -> Self {
+        Self {
+            catalog: self.catalog.clone(),
+            batches: self.batches.clone(),
+            cloth_spans: self.cloth_spans.clone(),
+            custody_chains: self.custody_chains.clone(),
+            batches_by_settlement: self.batches_by_settlement.clone(),
+            batches_by_chunk: self.batches_by_chunk.clone(),
+            cloth_by_settlement: self.cloth_by_settlement.clone(),
+            lazy_settlement_batches: RwLock::new(self.lazy_settlement_batches.read().clone()),
+            summary: self.summary,
+        }
+    }
 }
 
 impl DefaultTownSkuAtlas {
@@ -425,6 +624,94 @@ impl DefaultTownSkuAtlas {
             .unwrap_or_default()
     }
 
+    /// Return `1`-draw [`SkuAtlasBatch`] profiles for `settlement_id`, lazily synthesizing
+    /// deterministic Retail/Home/Civic SKU batches for any visited settlement beyond the
+    /// initial `24` pre-built default towns.
+    pub fn batches_for_settlement_or_lazy(
+        &self,
+        world: &RegionalWorld,
+        settlement_id: u32,
+    ) -> Vec<SkuAtlasBatch> {
+        if let Some(idxs) = self.batches_by_settlement.get(&settlement_id) {
+            return idxs
+                .iter()
+                .filter_map(|&i| self.batches.get(i).cloned())
+                .collect();
+        }
+        if !world.features.pcg_v2 || self.catalog.is_empty() {
+            return Vec::new();
+        }
+        if let Some(cached) = self.lazy_settlement_batches.read().get(&settlement_id) {
+            return cached.clone();
+        }
+        let Some(settlement) = world
+            .atlas()
+            .settlements()
+            .iter()
+            .find(|s| s.id == settlement_id)
+            .copied()
+        else {
+            return Vec::new();
+        };
+        let mut cursor = (usize::try_from(settlement_id).unwrap_or(0) * 53) % self.catalog.len();
+        let center = settlement.center;
+        let elev = world.atlas().base_height_cm(center) as f32 * 0.01;
+        let specs = [
+            (
+                0x5245_5401_u64,
+                Point::new(center.x - 8, center.y),
+                [6.0, 5.0],
+                DefaultTownInteriorClass::RetailShop,
+                CustodyTier::RetailShop,
+                28_usize,
+            ),
+            (
+                0x484f_4d02_u64,
+                Point::new(center.x + 8, center.y),
+                [5.5, 4.5],
+                DefaultTownInteriorClass::ResidentialHome,
+                CustodyTier::HouseholdPantry,
+                14_usize,
+            ),
+            (
+                0x4349_5603_u64,
+                Point::new(center.x, center.y + 8),
+                [6.5, 5.0],
+                DefaultTownInteriorClass::CivicInterior,
+                CustodyTier::HouseholdPantry,
+                16_usize,
+            ),
+        ];
+        let mut generated = Vec::with_capacity(specs.len());
+        for (tag, anchor, half_extents, class, tier, slots) in specs {
+            let bid = (u64::from(settlement_id) << 32) | tag;
+            let frame = RigidInteriorFrame::new(super::OrientedBox {
+                center: [f64::from(anchor.x) + 0.5, f64::from(anchor.y) + 0.5],
+                half_extents,
+                angle_rad: 0.0,
+            });
+            generated.push(build_sku_batch_for_frame(
+                world.seed,
+                settlement_id,
+                bid,
+                anchor,
+                &frame,
+                elev,
+                class,
+                tier,
+                slots,
+                &self.catalog,
+                &mut cursor,
+            ));
+        }
+        let mut guard = self.lazy_settlement_batches.write();
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(settlement_id, generated.clone());
+        generated
+    }
+
     pub fn sku_batches_in_chunk(&self, coord: ChunkCoord) -> Vec<&SkuAtlasBatch> {
         self.batches_by_chunk
             .get(&coord)
@@ -466,7 +753,7 @@ impl DefaultTownSkuAtlas {
             return Self::empty();
         }
 
-        let catalog = build_canonical_1248_sku_atlas_catalog();
+        let catalog = build_canonical_sku_atlas_catalog();
         let mut batches = Vec::with_capacity(town_batches.len() * 12);
         let mut cloth_spans = Vec::with_capacity(town_batches.len() * 14);
         let mut custody_chains = Vec::with_capacity(town_batches.len());
@@ -474,7 +761,7 @@ impl DefaultTownSkuAtlas {
         let mut batches_by_chunk: FxHashMap<ChunkCoord, Vec<usize>> = FxHashMap::default();
         let mut cloth_by_settlement: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
 
-        // Global cursor ensures all 1,248 canonical SKU archetypes are actively stocked across the 24 towns!
+        // Global cursor ensures all 2,448 canonical SKU archetypes are actively stocked across the 24 towns!
         let mut global_sku_cursor = 0_usize;
 
         for tb in town_batches {
@@ -507,9 +794,9 @@ impl DefaultTownSkuAtlas {
                     ),
                 };
                 let slot_count = match interior_class {
-                    DefaultTownInteriorClass::RetailShop => 18,
-                    DefaultTownInteriorClass::ResidentialHome => 10,
-                    DefaultTownInteriorClass::CivicInterior => 12,
+                    DefaultTownInteriorClass::RetailShop => 28,
+                    DefaultTownInteriorClass::ResidentialHome => 14,
+                    DefaultTownInteriorClass::CivicInterior => 16,
                 };
                 let batch = build_sku_batch_for_frame(
                     world.seed,
@@ -557,7 +844,7 @@ impl DefaultTownSkuAtlas {
                             rb.elevation_m,
                             DefaultTownInteriorClass::ResidentialHome,
                             CustodyTier::HouseholdPantry,
-                            12,
+                            14,
                             &catalog,
                             &mut global_sku_cursor,
                         );
@@ -594,7 +881,7 @@ impl DefaultTownSkuAtlas {
                             rb.elevation_m,
                             DefaultTownInteriorClass::RetailShop,
                             CustodyTier::RetailShop,
-                            20,
+                            30,
                             &catalog,
                             &mut global_sku_cursor,
                         );
@@ -657,7 +944,7 @@ impl DefaultTownSkuAtlas {
                     elev,
                     DefaultTownInteriorClass::CivicInterior,
                     CustodyTier::HouseholdPantry,
-                    12,
+                    16,
                     &catalog,
                     &mut global_sku_cursor,
                 );
@@ -712,14 +999,15 @@ impl DefaultTownSkuAtlas {
             batches_by_settlement,
             batches_by_chunk,
             cloth_by_settlement,
+            lazy_settlement_batches: RwLock::new(FxHashMap::default()),
             summary,
         }
     }
 }
 
-/// Build `1,248` (`6 × 208 >= 1,152`) deterministic, pairwise-distinct canonical [`ItemSkuId`]
-/// archetypes across all `6` [`SkuDomainCategory`] domains on the `48 × 26` shared KTX2 atlas.
-pub fn build_canonical_1248_sku_atlas_catalog() -> Vec<SkuAtlasArchetypeEntry> {
+/// Build `2,448` (`6 × 408 >= 1,152`) deterministic, pairwise-distinct canonical [`ItemSkuId`]
+/// archetypes across all `6` [`SkuDomainCategory`] domains on the `68 × 36` shared KTX2 atlas.
+pub fn build_canonical_sku_atlas_catalog() -> Vec<SkuAtlasArchetypeEntry> {
     let mut entries = Vec::with_capacity(Q013_TOTAL_DISTINCT_SKU_ARCHETYPES);
     let inv_cols = 1.0_f32 / f32::from(Q013_ATLAS_COLS);
     let inv_rows = 1.0_f32 / f32::from(Q013_ATLAS_ROWS);
@@ -729,16 +1017,16 @@ pub fn build_canonical_1248_sku_atlas_catalog() -> Vec<SkuAtlasArchetypeEntry> {
         for local_idx in 0..Q013_SKUS_PER_DOMAIN {
             let fam = fams[local_idx % fams.len()];
             let q = local_idx / fams.len();
-            // Injective base-radix decomposition across (var < 32, terroir < 32, craft < 8, pack < 16, vintage < 8):
-            // q is at most 207 < 32 * 8 = 256, so `(var, terroir)` alone makes every tuple 100% injective!
+            // Pure bijective base-radix decomposition across (var < 32, terroir < 32, craft < 8, pack < 16, vintage < 8):
+            // q is at most 101 < 32 * 32 = 1024, so `(fam, var, terroir)` is 100% collision-free!
             let var = (q % 32) as u8;
-            let terroir = ((q / 32) * 3 + (local_idx * 5) % 3) as u8 % 32;
-            let craft = ((local_idx * 3 + domain as usize) % 8) as u8;
+            let terroir = ((q / 32) % 32) as u8;
+            let craft = ((q / 1024 + local_idx * 3 + domain as usize) % 8) as u8;
             let pack = ((local_idx * 7 + domain as usize * 2) % 16) as u8;
             let vintage = ((local_idx + domain as usize * 3) % 8) as u8;
 
             let sku_id = ItemSkuId::try_pack(fam, var, terroir, craft, pack, vintage)
-                .unwrap_or_else(|| ItemSkuId::pack(fam, var, 0, 0, 0, 0));
+                .unwrap_or_else(|| ItemSkuId::pack(fam, var, terroir, 0, 0, 0));
             let spec = decode_sku_checked(sku_id)
                 .unwrap_or_else(|| crate::sku_catalog::decode_sku(sku_id));
 
@@ -759,6 +1047,11 @@ pub fn build_canonical_1248_sku_atlas_catalog() -> Vec<SkuAtlasArchetypeEntry> {
         }
     }
     entries
+}
+
+/// Backward-compatible forwarding alias for [`build_canonical_sku_atlas_catalog`].
+pub fn build_canonical_1248_sku_atlas_catalog() -> Vec<SkuAtlasArchetypeEntry> {
+    build_canonical_sku_atlas_catalog()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -807,9 +1100,9 @@ fn build_sku_batch_for_frame(
         if catalog.is_empty() {
             break;
         }
-        // Every 3rd slot pulls directly from `global_sku_cursor` so all 1,248 canonical SKUs are
+        // Two-thirds of slots pull directly from `global_sku_cursor` so all 2,448 canonical SKUs are
         // guaranteed stocked across the 24 default towns; remaining slots sample preferred domain shelves.
-        let entry = if i.is_multiple_of(3) {
+        let entry = if !i.is_multiple_of(3) {
             let idx = *global_sku_cursor % catalog.len();
             *global_sku_cursor += 1;
             catalog[idx]
@@ -1129,5 +1422,100 @@ fn compute_q013_summary(
         conserved_four_tier_town_chains: valid_chains,
         max_town_merged_ring3_draws,
         within_ring3_draw_budget: max_town_merged_ring3_draws <= Q010_MAX_RING3_DRAWS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sku_catalog::HS_FAMILIES;
+
+    #[test]
+    fn apothecary_uses_pharmacy_and_soap_not_citrus_or_photoresists_and_catalog_is_disjoint() {
+        let apoth = SkuDomainCategory::Apothecary.canonical_hs_families();
+        assert!(apoth.contains(&HS_FAMILY_PHARMACY_BANDAGES));
+        assert!(apoth.contains(&HS_FAMILY_SOAP_HYGIENE));
+        assert!(apoth.contains(&HS_FAMILY_OTC_COLD_PAIN));
+        assert!(apoth.contains(&HS_FAMILY_SHAMPOO_BODY_WASH));
+        assert!(apoth.contains(&HS_FAMILY_LAUNDRY_DETERGENT));
+        assert!(apoth.contains(&HS_FAMILY_SKINCARE_ORAL_CARE));
+        assert_eq!(
+            HS_FAMILIES[usize::from(HS_FAMILY_PHARMACY_BANDAGES)].hs_code_6,
+            "300490"
+        );
+        assert_eq!(
+            HS_FAMILIES[usize::from(HS_FAMILY_SOAP_HYGIENE)].hs_code_6,
+            "340111"
+        );
+        assert!(
+            SkuDomainCategory::Household
+                .canonical_hs_families()
+                .contains(&HS_FAMILY_TOILET_TISSUE)
+        );
+        assert!(
+            SkuDomainCategory::Culinary
+                .canonical_hs_families()
+                .contains(&HS_FAMILY_FRESH_DAIRY)
+        );
+        assert!(
+            SkuDomainCategory::Culinary
+                .canonical_hs_families()
+                .contains(&HS_FAMILY_MILLED_FLOUR)
+        );
+
+        let mut seen_fams = FxHashSet::default();
+        for dom in SkuDomainCategory::ALL {
+            for &fam in dom.canonical_hs_families() {
+                assert!(
+                    seen_fams.insert(fam),
+                    "HS family {fam} duplicated across SKU domains"
+                );
+                assert_eq!(SkuSubcategory::from_hs_family(fam).domain(), dom);
+            }
+        }
+        // Every Wave 7 everyday family 34..=57 must be covered across the 6 domains.
+        for fam in HS_FAMILY_POULTRY_SAUSAGE..=HS_FAMILY_GARDEN_SEEDS_SOIL {
+            assert!(
+                seen_fams.contains(&fam),
+                "HS family {fam} missing from domains"
+            );
+        }
+        assert_eq!(Q013_TOTAL_DISTINCT_SKU_ARCHETYPES, 2_448);
+        assert_eq!(
+            usize::from(Q013_ATLAS_COLS) * usize::from(Q013_ATLAS_ROWS),
+            2_448
+        );
+        let catalog = build_canonical_sku_atlas_catalog();
+        assert_eq!(catalog.len(), Q013_TOTAL_DISTINCT_SKU_ARCHETYPES);
+        assert_eq!(catalog, build_canonical_1248_sku_atlas_catalog());
+        let unique_skus: FxHashSet<ItemSkuId> = catalog.iter().map(|e| e.sku_id).collect();
+        assert_eq!(unique_skus.len(), Q013_TOTAL_DISTINCT_SKU_ARCHETYPES);
+        for hs in 0..HS_FAMILIES.len() as u8 {
+            let sub = SkuSubcategory::from_hs_family(hs);
+            assert!(!sub.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn lazy_sku_atlas_generates_profiles_beyond_initial_24_towns() {
+        let world = RegionalWorld::new_v2(42).expect("v300 world");
+        let atlas = world.default_town_sku_atlas();
+        let beyond = world
+            .atlas()
+            .settlements()
+            .iter()
+            .find(|s| atlas.sku_batches_for_settlement(s.id).is_empty())
+            .copied()
+            .expect("settlement beyond initial 24 towns");
+        let lazy_batches = atlas.batches_for_settlement_or_lazy(&world, beyond.id);
+        assert_eq!(lazy_batches.len(), 3);
+        assert!(lazy_batches.iter().all(|b| b.settlement_id == beyond.id
+            && b.draw_calls == 1
+            && b.total_stocked_units > 0
+            && !b.slots.is_empty()));
+        assert_eq!(
+            lazy_batches,
+            atlas.batches_for_settlement_or_lazy(&world, beyond.id)
+        );
     }
 }

@@ -3,7 +3,7 @@ use crate::{Point, PropRole, RoomKind, storeys::FloorCellKind};
 use std::collections::BTreeSet;
 
 /// A three-cell warehouse threshold controlled by one roll-up door.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorksLoadingBay {
     pub anchor: Point,
     /// Ordered along the wall in the tenant's signed lateral coordinates.

@@ -10,7 +10,7 @@ use crate::{
 const DELTAS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const HALL: Cell = Cell::Room(RoomKind::Circulation);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HospitalLiftLanding {
     pub level: i8,
     /// Clear, public approaching cell outside the door plane.
@@ -21,7 +21,7 @@ pub struct HospitalLiftLanding {
     pub cab: Point,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HospitalLift {
     pub hospital: Point,
     /// Gate-side pair first, then the middle and the rear pair.

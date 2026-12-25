@@ -16,9 +16,9 @@ use bevy_client::{
     assembly_view::{
         CharacterAssetPool, Lod, MAX_CHARACTER_ARCHETYPES,
         crowd::{
-            CrowdAgentInput, CrowdBatch, CrowdClip, CrowdFeed, CrowdInstance, CrowdState,
-            MAX_LOD0_HERO_ENTITIES, MAX_LOD1_MID_ENTITIES, MAX_VISIBLE_CROWD_INSTANCES,
-            VatManifest,
+            CrowdAgentInput, CrowdBatch, CrowdClip, CrowdFeed, CrowdImpostorMaterial,
+            CrowdInstance, CrowdState, CrowdVatMaterial, MAX_LOD0_HERO_ENTITIES,
+            MAX_LOD1_MID_ENTITIES, MAX_VISIBLE_CROWD_INSTANCES, VatManifest,
         },
         distant_lod::{
             DistantLodState, LodRing, RING2_OUTER_RADIUS_M, RING3_OUTER_RADIUS_M, cell_world_bounds,
@@ -492,7 +492,7 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
     let manifest = VatManifest::from_json_str(&raw_manifest)
         .expect("vat_manifest.json must parse and match CrowdClip 0..15");
-    assert_eq!(manifest.vertex_count, 334);
+    assert_eq!(manifest.vertex_count, 379);
     assert_eq!(manifest.total_frames, 488);
     assert_eq!(manifest.clips.len(), CrowdClip::ALL.len());
 
@@ -523,6 +523,7 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
             height_scale: 1.0,
             palette_packed: [0xffe0_c4a8, 0xff3b_7675, 0xff36_444b, 0xff41_332a],
             flags: 0,
+            ..Default::default()
         });
     }
     let focus = bevy_client::assembly_view::crowd::focus_for(app.world().resource::<Expedition>());
@@ -536,12 +537,31 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
     let (telemetry, batch_total_instances, buffer_bytes) = {
         let world = app.world_mut();
         let telemetry = world.resource::<CrowdState>().telemetry.clone();
-        let mut q = world.query::<&CrowdBatch>();
-        let batch_total_instances: u32 = q.iter(world).map(|b| b.instance_count).sum();
+        let mut q = world.query::<(
+            &CrowdBatch,
+            Option<&MeshMaterial3d<CrowdVatMaterial>>,
+            Option<&MeshMaterial3d<CrowdImpostorMaterial>>,
+        )>();
+        let mut batch_total_instances = 0u32;
+        let mut crowd_buffer_ids = std::collections::HashSet::new();
+        {
+            let vat_mats = world.resource::<Assets<CrowdVatMaterial>>();
+            let imp_mats = world.resource::<Assets<CrowdImpostorMaterial>>();
+            for (batch, vat_mat, imp_mat) in q.iter(world) {
+                batch_total_instances += batch.instance_count;
+                if let Some(m) = vat_mat.and_then(|h| vat_mats.get(&h.0)) {
+                    crowd_buffer_ids.insert(m.instances.id());
+                }
+                if let Some(m) = imp_mat.and_then(|h| imp_mats.get(&h.0)) {
+                    crowd_buffer_ids.insert(m.instances.id());
+                }
+            }
+        }
         let buffers = world.resource::<Assets<bevy::render::storage::ShaderBuffer>>();
-        let total_bytes: usize = buffers
-            .iter()
-            .filter_map(|(_, b)| match &b.data {
+        let total_bytes: usize = crowd_buffer_ids
+            .into_iter()
+            .filter_map(|id| buffers.get(id))
+            .filter_map(|b| match &b.data {
                 bevy::render::storage::ShaderBufferData::Initialized { data, .. } => {
                     Some(data.len())
                 }
@@ -594,6 +614,7 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
             height_scale: 1.0,
             palette_packed: [0xffe0_c4a8, 0xff3b_7675, 0xff36_444b, 0xff41_332a],
             flags: 0,
+            ..Default::default()
         });
     }
     app.world_mut().resource_mut::<CrowdFeed>().agents = feed_9000;

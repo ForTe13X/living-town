@@ -1,15 +1,57 @@
-//! Shared Dijkstra Flow Fields for high-fan-in hotspots (markets, stations, doorways).
+//! Shared bucketed Dial's weighted Dijkstra Flow Fields for high-fan-in hotspots
+//! (markets, stations, doorways), respecting `SIDEWALK_BASE_STEP_COST = 2`,
+//! `ROADWAY_PENALTY_STEP_COST = 5`, and `CrosswalkZone2D` step cost `2`.
 
 #![warn(clippy::unwrap_used)]
 
-use super::grid::DIRS;
+use super::grid::{DIRS, SIDEWALK_BASE_STEP_COST};
 use super::lru::BoundedLru;
-use std::collections::VecDeque;
+use std::cell::RefCell;
 use worldgen::{Point, storeys::StoreyPosition};
 
 pub const FLOW_FIELD_CACHE_CAP: usize = 64;
 pub const FLOW_GOAL: u8 = 254;
 pub const FLOW_UNREACHABLE: u8 = 255;
+
+/// Maximum per-edge step cost supported directly by Dial's circular buckets.
+pub const MAX_DIAL_STEP_COST: u32 = 16;
+const DIAL_BUCKET_COUNT: usize = 32;
+const DIAL_BUCKET_MASK: usize = DIAL_BUCKET_COUNT - 1;
+
+#[derive(Debug)]
+struct DialScratch {
+    buckets: [Vec<usize>; DIAL_BUCKET_COUNT],
+}
+
+impl Default for DialScratch {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+impl DialScratch {
+    fn clear(&mut self) {
+        for b in &mut self.buckets {
+            b.clear();
+        }
+    }
+}
+
+thread_local! {
+    static DIAL_SCRATCH: RefCell<DialScratch> = RefCell::new(DialScratch::default());
+}
+
+/// Apply crosswalk override (`SIDEWALK_BASE_STEP_COST = 2`) over roadway penalties.
+#[inline]
+pub const fn step_cost_with_crosswalk(base_cost: u32, is_crosswalk: bool) -> u32 {
+    if is_crosswalk {
+        SIDEWALK_BASE_STEP_COST
+    } else {
+        base_cost
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct FlowField {
@@ -23,12 +65,14 @@ pub struct FlowField {
 }
 
 impl FlowField {
-    /// Build a shared Dijkstra/BFS flow field centered around `goal` spanning `radius` tiles.
-    pub fn build(
+    /// Build a weighted flow field centered around `goal` spanning `radius` tiles using
+    /// bucketed Dial's Dijkstra (`O(V + E)` without heap overhead), respecting sidewalk (`2`),
+    /// crosswalk (`2`), and roadway penalty (`5`) traversal costs.
+    pub fn build_weighted(
         goal: StoreyPosition,
         radius: i32,
         nav_epoch: u64,
-        mut can_enter: impl FnMut(Point, Point) -> bool,
+        mut step_cost: impl FnMut(Point, Point) -> Option<u32>,
     ) -> Self {
         let r = radius.clamp(4, 128);
         let min = Point::new(goal.point.x - r, goal.point.y - r);
@@ -37,36 +81,73 @@ impl FlowField {
         let mut distances = vec![u16::MAX; area];
         let mut dirs = vec![FLOW_UNREACHABLE; area];
 
-        let idx = |p: Point| -> Option<usize> {
-            let dx = usize::try_from(p.x - min.x).ok()?;
-            let dy = usize::try_from(p.y - min.y).ok()?;
-            (dx < side && dy < side).then_some(dy * side + dx)
-        };
+        let run_dial =
+            |scratch: &mut DialScratch,
+             distances: &mut [u16],
+             dirs: &mut [u8],
+             step_cost: &mut dyn FnMut(Point, Point) -> Option<u32>| {
+                scratch.clear();
+                let idx_of = |p: Point| -> Option<usize> {
+                    let dx = usize::try_from(p.x.checked_sub(min.x)?).ok()?;
+                    let dy = usize::try_from(p.y.checked_sub(min.y)?).ok()?;
+                    (dx < side && dy < side).then_some(dy * side + dx)
+                };
+                let Some(goal_idx) = idx_of(goal.point) else {
+                    return;
+                };
+                distances[goal_idx] = 0;
+                dirs[goal_idx] = FLOW_GOAL;
+                scratch.buckets[0].push(goal_idx);
+                let mut remaining = 1usize;
+                let mut cur_dist = 0usize;
 
-        if let Some(goal_idx) = idx(goal.point) {
-            distances[goal_idx] = 0;
-            dirs[goal_idx] = FLOW_GOAL;
-            let mut queue = VecDeque::with_capacity(side * 4);
-            queue.push_back(goal.point);
-            while let Some(cur) = queue.pop_front() {
-                let Some(cur_idx) = idx(cur) else { continue };
-                let next_dist = distances[cur_idx].saturating_add(1);
-                for (dir_idx, (dx, dy, _)) in DIRS.into_iter().enumerate() {
-                    let nb = Point::new(cur.x + dx, cur.y + dy);
-                    let Some(nb_idx) = idx(nb) else { continue };
-                    if distances[nb_idx] != u16::MAX {
+                while remaining > 0 {
+                    while scratch.buckets[cur_dist & DIAL_BUCKET_MASK].is_empty() {
+                        cur_dist += 1;
+                    }
+                    let Some(cur_idx) = scratch.buckets[cur_dist & DIAL_BUCKET_MASK].pop() else {
+                        continue;
+                    };
+                    remaining -= 1;
+                    if cur_dist > usize::from(u16::MAX) || (cur_dist as u16) > distances[cur_idx] {
                         continue;
                     }
-                    // Neighbor steps INTO `cur` via the opposite cardinal direction.
-                    if !nb.in_bounds() || !can_enter(nb, cur) {
-                        continue;
+                    let cur_x = min.x + (cur_idx % side) as i32;
+                    let cur_y = min.y + (cur_idx / side) as i32;
+                    let cur = Point::new(cur_x, cur_y);
+
+                    for (dir_idx, (dx, dy, _)) in DIRS.into_iter().enumerate() {
+                        let nb = Point::new(cur.x + dx, cur.y + dy);
+                        let Some(nb_idx) = idx_of(nb) else { continue };
+                        if !nb.in_bounds() {
+                            continue;
+                        }
+                        // Neighbor steps INTO `cur` via the opposite cardinal direction.
+                        let Some(raw_cost) = step_cost(nb, cur) else {
+                            continue;
+                        };
+                        let weight = raw_cost.clamp(1, MAX_DIAL_STEP_COST) as u16;
+                        let Some(cand_dist) = (cur_dist as u16).checked_add(weight) else {
+                            continue;
+                        };
+                        if cand_dist < distances[nb_idx] {
+                            distances[nb_idx] = cand_dist;
+                            dirs[nb_idx] = ((dir_idx + 2) & 3) as u8;
+                            scratch.buckets[usize::from(cand_dist) & DIAL_BUCKET_MASK].push(nb_idx);
+                            remaining += 1;
+                        }
                     }
-                    distances[nb_idx] = next_dist;
-                    dirs[nb_idx] = ((dir_idx + 2) & 3) as u8;
-                    queue.push_back(nb);
                 }
+            };
+
+        DIAL_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                run_dial(&mut scratch, &mut distances, &mut dirs, &mut step_cost);
+            } else {
+                let mut fallback = DialScratch::default();
+                run_dial(&mut fallback, &mut distances, &mut dirs, &mut step_cost);
             }
-        }
+        });
 
         Self {
             goal,
@@ -77,6 +158,18 @@ impl FlowField {
             distances,
             dirs,
         }
+    }
+
+    /// Build a uniform-cost flow field centered around `goal` spanning `radius` tiles.
+    pub fn build(
+        goal: StoreyPosition,
+        radius: i32,
+        nav_epoch: u64,
+        mut can_enter: impl FnMut(Point, Point) -> bool,
+    ) -> Self {
+        Self::build_weighted(goal, radius, nav_epoch, |from, to| {
+            can_enter(from, to).then_some(SIDEWALK_BASE_STEP_COST)
+        })
     }
 
     #[inline]
@@ -104,7 +197,7 @@ impl FlowField {
     }
 }
 
-/// Bounded O(1) LRU cache of shared Dijkstra Flow Fields.
+/// Bounded O(1) LRU cache of shared weighted Dijkstra Flow Fields.
 #[derive(Clone, Debug)]
 pub struct FlowFieldCache {
     fields: BoundedLru<StoreyPosition, FlowField>,
@@ -156,24 +249,80 @@ impl FlowFieldCache {
         self.fields.get(&goal)
     }
 
+    /// Fetch or build a weighted Dial's Dijkstra flow field respecting sidewalk/crosswalk/road costs.
+    pub fn get_or_build_weighted(
+        &mut self,
+        goal: StoreyPosition,
+        radius: i32,
+        nav_epoch: u64,
+        step_cost: impl FnMut(Point, Point) -> Option<u32>,
+    ) -> &FlowField {
+        self.fields.get_or_replace_with(
+            goal,
+            |f| f.nav_epoch == nav_epoch,
+            || FlowField::build_weighted(goal, radius, nav_epoch, step_cost),
+        )
+    }
+
     pub fn get_or_build(
         &mut self,
         goal: StoreyPosition,
         radius: i32,
         nav_epoch: u64,
-        can_enter: impl FnMut(Point, Point) -> bool,
+        mut can_enter: impl FnMut(Point, Point) -> bool,
     ) -> &FlowField {
-        let stale = self
-            .fields
-            .peek(&goal)
-            .is_none_or(|f| f.nav_epoch != nav_epoch);
-        if stale {
-            let field = FlowField::build(goal, radius, nav_epoch, can_enter);
-            self.fields.insert(goal, field);
+        self.get_or_build_weighted(goal, radius, nav_epoch, |from, to| {
+            can_enter(from, to).then_some(SIDEWALK_BASE_STEP_COST)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nav::grid::ROADWAY_PENALTY_STEP_COST;
+
+    #[test]
+    fn dial_weighted_flow_field_prefers_sidewalk_and_crosswalk_over_jaywalking_roadway() {
+        // Horizontal roadway strip along y = 1..=2 (`ROADWAY_PENALTY_STEP_COST = 5`),
+        // except a zebra crosswalk column at x = 6 (`SIDEWALK_BASE_STEP_COST = 2`),
+        // with sidewalks along y = 0 and y = 3 (`SIDEWALK_BASE_STEP_COST = 2`).
+        let goal = StoreyPosition {
+            point: Point::new(8, 3),
+            level: 0,
+        };
+        let field = FlowField::build_weighted(goal, 12, 1, |_from, to| {
+            let is_road = to.y == 1 || to.y == 2;
+            let is_crosswalk = is_road && to.x == 6;
+            let base = if is_road {
+                ROADWAY_PENALTY_STEP_COST
+            } else {
+                SIDEWALK_BASE_STEP_COST
+            };
+            Some(step_cost_with_crosswalk(base, is_crosswalk))
+        });
+
+        // Walk from (5, 0) to (8, 3): optimal path walks east along sidewalk to crosswalk x=6,
+        // crosses at x=6 (cost 2/step instead of 5/step), then continues east to (8, 3).
+        let mut cur = Point::new(5, 0);
+        let mut crossed_at_x = None;
+        for _ in 0..20 {
+            if cur == goal.point {
+                break;
+            }
+            let Some(next) = field.next_step(cur) else {
+                break;
+            };
+            if next.y == 1 || next.y == 2 {
+                crossed_at_x = Some(next.x);
+            }
+            cur = next;
         }
-        // Key was just inserted or already present.
-        self.fields
-            .get(&goal)
-            .expect("flow field inserted immediately above")
+        assert_eq!(cur, goal.point);
+        assert_eq!(
+            crossed_at_x,
+            Some(6),
+            "Dial's weighted flow field must route pedestrians through crosswalk x=6 instead of jaywalking"
+        );
     }
 }

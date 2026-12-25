@@ -22,13 +22,17 @@ const ACTIVE_PER_BAND: usize = 24;
 const CROP_PERCENT: usize = 15;
 const MAX_GRADE: u16 = 5;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum EstateRoadSource {
     CountyJunction,
     StitchedJunction,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum EstateBand {
     Near,
     Middle,
@@ -47,7 +51,9 @@ impl EstateBand {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum EstateRejection {
     PublicAccess,
     OutsideRegion,
@@ -75,7 +81,7 @@ impl EstateRejection {
 }
 
 /// An exact inventory of nominal junctions before the bounded parcel-fit audit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EstateCandidateScreen {
     pub source: EstateRoadSource,
     pub junctions: usize,
@@ -86,7 +92,7 @@ pub struct EstateCandidateScreen {
 
 /// The regional fit audit reports observed capacity in a bounded seeded sample.
 /// Every evaluated candidate either has a fit or one rejection reason.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EstateFitStats {
     pub source: EstateRoadSource,
     pub band: EstateBand,
@@ -104,7 +110,7 @@ impl EstateFitStats {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct EstateAtlas {
     sites: Vec<EmploymentEstate>,
     chunks: FxHashMap<ChunkCoord, Vec<usize>>,

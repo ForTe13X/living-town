@@ -6,7 +6,7 @@ const SITING: u64 = 0x70bc_78a1;
 const WING_WALL: i32 = 3;
 const LOBBY_WALL: i32 = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RecreationTier {
     Compact,
     Deep,

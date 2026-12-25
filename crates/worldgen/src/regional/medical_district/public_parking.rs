@@ -12,6 +12,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MedicalParking {
     /// Each row is twelve metres long, with four three-by-five-metre perpendicular bays.
     pub bays: [ParkingBay; 4],

@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MERCHANT_DEMAND: u64 = 0x742a_55cb_02e6_ab36;
 const SITE_ORDER: u64 = 0x8641_437d_f137_157b;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(in crate::regional) struct HighStreetAtlas {
     sites: Vec<HighStreetSite>,
     chunks: BTreeMap<ChunkCoord, Vec<usize>>,
@@ -43,6 +43,7 @@ pub(in crate::regional) struct HighStreetAtlas {
     by_settlement: BTreeMap<u32, Vec<usize>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct HighStreetSite {
     compound: TractCompound,
     settlement: u32,

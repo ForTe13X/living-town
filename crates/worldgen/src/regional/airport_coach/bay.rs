@@ -15,7 +15,7 @@ const BAY_OFFSET_MM: i32 = 7_300;
 const BOARDING_ROW: i32 = 9;
 const WALK_LIMIT: usize = 115;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CoachBaySurface {
     Drive,
     Crossing,
@@ -25,7 +25,7 @@ pub enum CoachBaySurface {
     Marker,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CoachBayShelter {
     pub center_mm: [i32; 2],
     pub anchor: Point,
@@ -34,7 +34,7 @@ pub struct CoachBayShelter {
     pub width: i32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CoachBay {
     pub bus: Point,
     pub stop: usize,

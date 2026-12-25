@@ -156,7 +156,7 @@ impl Sandbox {
                 .iter()
                 .map(|(&id, &location)| (id, location))
                 .collect(),
-            pocket: self.inventory(),
+            pocket: self.conserved_fixture_pocket_totals(),
             meals: self.stock.meals,
             consumed: self.stock.consumed.clone(),
             production: self.stock.production.clone(),

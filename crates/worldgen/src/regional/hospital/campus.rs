@@ -51,7 +51,7 @@ impl Site {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Rect {
     x0: i32,
     x1: i32,

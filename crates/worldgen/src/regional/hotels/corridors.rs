@@ -17,11 +17,12 @@ const GATEWAY: u64 = 0x82fd_54be_206b_ade7;
 const SEARCH_IN: i32 = 620;
 const SEARCH_OUT: i32 = 225;
 const SAMPLE_SPACING: usize = 13;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct CrossSection {
     pub(super) axis: Point,
     pub(super) normal: Point,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Corridor {
     pub(super) link: [u32; 2],
     pub(super) class: RoadClass,

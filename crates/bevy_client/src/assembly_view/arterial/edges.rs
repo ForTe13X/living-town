@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use bevy::math::DVec2;
-use bevy::prelude::{Vec2, Vec3};
 use worldgen::{CHUNK_SIZE, ChunkCoord, Point, Terrain, regional::RoadSpan};
 
 use super::{Alignment, DASH_HALF_WIDTH, to_vec};
@@ -13,9 +12,9 @@ use crate::assembly_view::{
 
 const CORNER_REACH: f64 = std::f64::consts::FRAC_1_SQRT_2;
 const SHOULDER: f64 = 0.24;
-const ASPHALT_Y: f32 = 0.008;
-const GRAVEL_Y: f32 = 0.004;
-const PAINT_Y: f64 = 0.014;
+const ASPHALT_Y: f32 = worldgen::regional::nav_topology::NON_GRID_ROAD_SURFACE_OFFSET_M;
+const GRAVEL_Y: f32 = 0.012;
+const PAINT_Y: f64 = 0.025;
 
 pub(in crate::assembly_view) struct StitchedEdges {
     origin: Point,
@@ -59,11 +58,22 @@ impl StitchedEdges {
         self.backing.get(&point).copied()
     }
 
+    #[allow(dead_code)]
     pub(in crate::assembly_view) fn draw_tile(
         &self,
         geom: &mut ChunkGeometry,
         point: Point,
         lod: Lod,
+    ) -> bool {
+        self.draw_tile_with_paint(geom, point, lod, true)
+    }
+
+    pub(in crate::assembly_view) fn draw_tile_with_paint(
+        &self,
+        geom: &mut ChunkGeometry,
+        point: Point,
+        lod: Lod,
+        allow_paint: bool,
     ) -> bool {
         if !self.backing.contains_key(&point) {
             return false;
@@ -72,28 +82,33 @@ impl StitchedEdges {
         let origin = to_vec(self.origin);
         let distance = |point| edge_distance(&self.axes, point);
         let center_distance = distance(center);
+        let graded = geom.relief.is_some();
         if center_distance + CORNER_REACH <= 0. {
-            let at = center - origin;
-            county_edges::batch(geom, Surface::Asphalt).horizontal(
-                Vec3::new(at.x as f32, ASPHALT_Y, at.y as f32),
-                Vec2::ONE,
+            county_edges::fill_tile(
+                county_edges::batch(geom, Surface::Asphalt),
+                center - origin,
+                ASPHALT_Y,
                 self.asphalt,
+                graded,
             );
         } else {
             let field = county_edges::TileField::from_distance(center, distance);
             if !field.reaches(SHOULDER) {
                 return false;
             }
-            field.draw_gravel(geom, origin, SHOULDER, GRAVEL_Y, self.gravel);
-            field.draw(
+            field.draw_gravel_surface(geom, origin, SHOULDER, GRAVEL_Y, self.gravel, graded);
+            field.draw_surface(
                 county_edges::batch(geom, Surface::Asphalt),
                 origin,
                 0.,
                 ASPHALT_Y,
                 self.asphalt,
+                graded,
             );
         }
-        if lod != Lod::Far {
+        // Only paint centerline dashes on actual asphalt tiles (`center_distance <= 0.0`) and
+        // never inside `non_grid_towns` cores or civic plazas (`allow_paint == false`).
+        if lod != Lod::Far && allow_paint && center_distance <= 0.0 {
             let tile = center - origin;
             if let Some((axis, projected)) = self
                 .paint_axes
@@ -178,6 +193,7 @@ fn edge_distance(axes: &[Axis], point: DVec2) -> f64 {
 mod tests {
     use super::*;
     use crate::assembly_view::Batch;
+    use bevy::prelude::Vec2;
 
     fn joined(origin: Point) -> Vec<Axis> {
         [
@@ -313,5 +329,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn graded_stitched_interior_tile_matches_nine_vertex_ground_patch() {
+        let center = DVec2::new(4.0, 6.0);
+        let mut ungraded = Batch::default();
+        county_edges::fill_tile(&mut ungraded, center, ASPHALT_Y, [1.0; 4], false);
+        assert_eq!(ungraded.positions.len(), 4);
+        assert_eq!(ungraded.indices.len(), 6);
+
+        let mut graded = Batch::default();
+        county_edges::fill_tile(&mut graded, center, ASPHALT_Y, [1.0; 4], true);
+        assert_eq!(graded.positions.len(), 9);
+        assert_eq!(graded.indices.len(), 24);
+        assert!(
+            graded
+                .positions
+                .iter()
+                .all(|p| (p[1] - ASPHALT_Y).abs() < 1e-6)
+        );
     }
 }

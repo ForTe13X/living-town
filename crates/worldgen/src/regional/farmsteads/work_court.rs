@@ -4,7 +4,9 @@ use crate::{Point, district::Rect, sample};
 
 const PROGRAM: u64 = 0xa10e_7c94_b520_4e87;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum FarmWorkCourtKind {
     Packing,
     Utility,
@@ -17,7 +19,7 @@ pub enum FarmWorkCourtZone {
     Bench,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FarmWorkCourt {
     pub farm: Point,
     pub kind: FarmWorkCourtKind,

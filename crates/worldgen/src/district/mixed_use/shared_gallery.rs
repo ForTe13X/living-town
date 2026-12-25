@@ -7,7 +7,7 @@ use three::ThirdFlat;
 
 const GALLERY: u64 = 0x5ec8_750f_c081_31a9;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct SharedGallery {
     party: i32,
     second_entry: i32,

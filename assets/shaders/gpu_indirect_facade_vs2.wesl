@@ -39,6 +39,8 @@ struct VertexOut {
     @location(3) interior_rgba: vec4<f32>,
     // `.x` = fade_01, `.y` = room_sig, `.z` = mullion_kit (0..7), `.w` = bay_rhythm (1..8)
     @location(4) fade_and_sig: vec4<f32>,
+    // `.x` = storey_rows, `.y` = dist_to_cam_m, `.z` = active_01, `.w` = reserved
+    @location(5) inst_metrics: vec4<f32>,
 };
 
 fn bayer4x4(pixel: vec2<u32>) -> f32 {
@@ -55,26 +57,61 @@ fn bayer4x4(pixel: vec2<u32>) -> f32 {
 @vertex
 fn vertex(vertex_no_morph: Vertex) -> VertexOut {
     let vertex = decompress_vertex(vertex_no_morph, vertex_no_morph.instance_index);
-    let inst_count = max(arrayLength(&instances), 1u);
+    let inst_count = arrayLength(&instances);
 @if(VERTEX_UVS_B)
     let raw_slot = u32(max(vertex.uv_b.x, 0.0)) + vertex_no_morph.instance_index;
 @else
     let raw_slot = vertex_no_morph.instance_index;
-    let inst = instances[raw_slot % inst_count];
 
+    let has_slot = inst_count > 0u && raw_slot < inst_count;
+    let safe_idx = select(0u, raw_slot, has_slot);
+    let inst = instances[safe_idx];
+
+    let inst_scale = max(inst.pos_scale.w, 0.25);
+    let inst_yaw = inst.yaw_height_width_fade.x;
+    let inst_height = inst.yaw_height_width_fade.y * inst_scale;
+    let inst_width = max(inst.yaw_height_width_fade.z, 1.0) * inst_scale;
+    let inst_fade = clamp(inst.yaw_height_width_fade.w, 0.0, 1.0);
+    // Keep foreground Ring-1 hero streets clear (< 105 m) and skip tiny sub-1.5 m SKU prop records.
+    let dist_xz = length(inst.pos_scale.xz - view.world_position.xz);
+    let is_active = has_slot && inst_height >= 1.5 && inst_fade > 0.001 && dist_xz >= 105.0;
+
+    let c_yaw = cos(inst_yaw);
+    let s_yaw = sin(inst_yaw);
+    let local_scaled = vec3<f32>(
+        vertex.position.x * inst_width,
+        vertex.position.y * max(inst_height, 1.0),
+        vertex.position.z * inst_width,
+    );
+    let rotated_offset = vec3<f32>(
+        local_scaled.x * c_yaw + local_scaled.z * s_yaw,
+        local_scaled.y,
+        -local_scaled.x * s_yaw + local_scaled.z * c_yaw,
+    );
+    let inst_local_pos = inst.pos_scale.xyz + rotated_offset;
     let world_from_local = mesh_functions::get_world_from_local(vertex_no_morph.instance_index);
-    let world_pos = mesh_functions::mesh_position_local_to_world(
-        world_from_local,
-        vec4<f32>(vertex.position, 1.0),
-    ).xyz;
+    let world_pos = select(
+        vec3<f32>(0.0),
+        mesh_functions::mesh_position_local_to_world(
+            world_from_local,
+            vec4<f32>(inst_local_pos, 1.0),
+        ).xyz,
+        is_active,
+    );
 
 @if(VERTEX_NORMALS)
+    let raw_n = vertex.normal;
+@else
+    let raw_n = vec3<f32>(0.0, 0.0, 1.0);
+    let rotated_n = vec3<f32>(
+        raw_n.x * c_yaw + raw_n.z * s_yaw,
+        raw_n.y,
+        -raw_n.x * s_yaw + raw_n.z * c_yaw,
+    );
     let world_n = normalize(mesh_functions::mesh_normal_local_to_world(
-        vertex.normal,
+        rotated_n,
         vertex_no_morph.instance_index,
     ));
-@else
-    let world_n = vec3<f32>(0.0, 0.0, 1.0);
 
 @if(VERTEX_UVS_A)
     let uv = vertex.uv;
@@ -84,28 +121,41 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOut {
     let variant_bits = inst.packed_meta.y >> 16u;
     let mullion_kit = f32(variant_bits & 7u);
     let bay_rhythm = f32(((variant_bits >> 3u) & 7u) + 1u);
+    let storey_rows = clamp(round(max(inst_height, 3.1) / 3.1), 1.0, 24.0);
+    let dist_to_cam = length(world_pos - view.world_position.xyz);
 
     var out: VertexOut;
-    out.clip_position = position_world_to_clip(world_pos);
+    out.clip_position = select(
+        vec4<f32>(0.0, 0.0, 2.0, 1.0),
+        position_world_to_clip(world_pos),
+        is_active,
+    );
     out.world_position = world_pos;
     out.world_normal = world_n;
     out.uv = uv;
     out.interior_rgba = inst.interior_rgba;
     out.fade_and_sig = vec4<f32>(
-        clamp(inst.yaw_height_width_fade.w, 0.0, 1.0),
+        inst_fade,
         f32(inst.packed_meta.z & 255u),
         mullion_kit,
         bay_rhythm,
     );
+    out.inst_metrics = vec4<f32>(storey_rows, dist_to_cam, select(0.0, 1.0, is_active), 0.0);
     return out;
 }
 
 @fragment
 fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
-    let fade_out = clamp(1.0 - in.fade_and_sig.x + u_frame.sky_tint.a, 0.0, 1.0);
-    if fade_out > 0.001 {
+    if in.inst_metrics.z < 0.5 || u_frame.sky_tint.a >= 0.995 {
+        discard;
+    }
+
+    // Genuine per-instance LOD cross-fade uses 4x4 Bayer dithering; weather/night uses smooth
+    // distance atmospheric haze instead of discarding the entire horizon silhouette.
+    let lod_fade_out = clamp(1.0 - in.fade_and_sig.x, 0.0, 1.0);
+    if lod_fade_out > 0.001 {
         let thresh = bayer4x4(vec2<u32>(in.clip_position.xy));
-        if fade_out >= thresh {
+        if lod_fade_out >= thresh {
             discard;
         }
     }
@@ -118,7 +168,8 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let up = normalize(cross(n, right));
 
     let bay_cols = clamp(round(in.fade_and_sig.w), 1.0, 8.0);
-    let uv = fract(vec2<f32>(in.uv.x * max(bay_cols * 0.25, 1.0), in.uv.y));
+    let storey_rows = clamp(round(in.inst_metrics.x), 1.0, 24.0);
+    let uv = fract(vec2<f32>(in.uv.x * max(bay_cols * 0.5, 1.0), in.uv.y * storey_rows));
     let kit = u32(round(clamp(in.fade_and_sig.z, 0.0, 7.0)));
     // 8 code-driven architectural mullion/shoji/curtain-wall/factory-sash kits (0 texture taps!)
     var is_mullion = false;
@@ -151,9 +202,15 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
         // Default Haussmann wrought-iron double casement matching L3 window geometry
         is_mullion = abs(uv.x - 0.5) < 0.025 || abs(uv.y - 0.35) < 0.020 || abs(uv.y - 0.68) < 0.020;
     }
+
+    let dist_m = max(in.inst_metrics.y, 1.0);
+    let dist_haze = 1.0 - exp(-pow(dist_m * (0.00055 + u_frame.sky_tint.a * 0.0028), 2.0));
+    let atmo_blend = clamp(max(u_frame.sky_tint.a * 0.65, dist_haze), 0.0, 0.92);
+
     if is_mullion {
         let frame_tone = select(vec3<f32>(0.05, 0.055, 0.065), vec3<f32>(0.16, 0.12, 0.08), kit == 1u || kit == 7u);
-        return vec4<f32>(frame_tone, 1.0);
+        let fogged_frame = mix(frame_tone, u_frame.sky_tint.rgb, atmo_blend);
+        return vec4<f32>(fogged_frame, 1.0);
     }
 
     let p2 = uv * 2.0 - vec2<f32>(1.0, 1.0);
@@ -171,7 +228,7 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let hit = vec3<f32>(p2.x + rdx * t_hit, p2.y + rdy * t_hit, rdz * t_hit);
 
     let base = in.interior_rgba.rgb;
-    let occ = clamp(in.interior_rgba.a * max(u_frame.frame_params.x, 0.35), 0.15, 1.6);
+    let occ = clamp(in.interior_rgba.a * max(u_frame.frame_params.x, 0.12), 0.08, 1.6);
     var room_rgb = base * 0.72;
     if !(tz <= tx && tz <= ty) && ty <= tx && rdy < 0.0 {
         let d_lamp = length(hit.xz - vec2<f32>(0.0, depth * 0.5));
@@ -186,6 +243,7 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let ndotv = clamp(dot(n, view_to_cam), 0.0, 1.0);
     let f0 = u_frame.frame_params.z;
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
-    let final_rgb = mix(room_rgb * atten * occ, u_frame.sky_tint.rgb, clamp(fresnel * 0.78, 0.0, 0.82));
+    let lit_rgb = mix(room_rgb * atten * occ, u_frame.sky_tint.rgb, clamp(fresnel * 0.78, 0.0, 0.82));
+    let final_rgb = mix(lit_rgb, u_frame.sky_tint.rgb, atmo_blend);
     return vec4<f32>(final_rgb, 1.0);
 }

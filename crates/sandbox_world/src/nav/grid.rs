@@ -3,8 +3,8 @@
 #![warn(clippy::unwrap_used)]
 
 use super::lru::BoundedLru;
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use worldgen::{CHUNK_SIZE, ChunkCoord, Point, storeys::StoreyPosition};
@@ -12,6 +12,8 @@ use worldgen::{CHUNK_SIZE, ChunkCoord, Point, storeys::StoreyPosition};
 pub const NAV_CHUNK_LRU_CAP: usize = 512;
 pub const MAX_ASTAR_PER_TICK: usize = 64;
 pub const CHUNK_TILES: usize = (CHUNK_SIZE as usize) * (CHUNK_SIZE as usize); // 24 * 24 = 576
+pub const SIDEWALK_BASE_STEP_COST: u32 = 2;
+pub const ROADWAY_PENALTY_STEP_COST: u32 = 5;
 
 pub const EDGE_NORTH: u8 = 1 << 0;
 pub const EDGE_EAST: u8 = 1 << 1;
@@ -283,15 +285,238 @@ impl AStarBudget {
     }
 }
 
-/// Bounded local A* pathfinder (with reusable scratch or lightweight FxHashMap).
-pub fn local_astar(
+#[inline]
+fn within_corridor_bounds(pt: Point, bounds: Option<[i32; 4]>) -> bool {
+    match bounds {
+        Some([min_x, max_x, min_y, max_y]) => {
+            pt.x >= min_x && pt.x <= max_x && pt.y >= min_y && pt.y <= max_y
+        }
+        None => true,
+    }
+}
+
+#[inline(always)]
+fn pack_astar_pt_key(pt: Point) -> u64 {
+    let kx = ((i64::from(pt.x) + (1_i64 << 24)) as u64) & 0x01FF_FFFF;
+    let ky = ((i64::from(pt.y) + (1_i64 << 24)) as u64) & 0x01FF_FFFF;
+    (1_u64 << 63) | kx | (ky << 25)
+}
+
+#[inline(always)]
+fn astar_fib_slot(key: u64, shift: u32) -> usize {
+    let mixed = key ^ (key >> 25);
+    (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct OpenNode {
+    f: u32,
+    g: u32,
+    pt: Point,
+}
+
+impl Ord for OpenNode {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.f
+            .cmp(&other.f)
+            .then_with(|| self.g.cmp(&other.g))
+            .then_with(|| self.pt.x.cmp(&other.pt.x))
+            .then_with(|| self.pt.y.cmp(&other.pt.y))
+    }
+}
+
+impl PartialOrd for OpenNode {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct AStarSlot {
+    key: u64,
+    generation: u32,
+    g: u32,
+    parent_x: i32,
+    parent_y: i32,
+}
+
+/// Zero-allocation generation-stamped flat open-addressed scratch buffer for weighted local A*.
+#[derive(Clone, Debug)]
+pub struct WeightedAStarScratch {
+    slots: Vec<AStarSlot>,
+    generation: u32,
+    used: usize,
+    open: BinaryHeap<Reverse<OpenNode>>,
+}
+
+impl Default for WeightedAStarScratch {
+    fn default() -> Self {
+        Self::with_capacity(4_096)
+    }
+}
+
+impl WeightedAStarScratch {
+    pub fn with_capacity(slot_cap: usize) -> Self {
+        let cap = slot_cap.max(256).next_power_of_two();
+        Self {
+            slots: vec![AStarSlot::default(); cap],
+            generation: 0,
+            used: 0,
+            open: BinaryHeap::with_capacity(512),
+        }
+    }
+
+    #[inline]
+    pub fn prepare(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots.fill(AStarSlot::default());
+            self.generation = 1;
+        }
+        self.used = 0;
+        self.open.clear();
+    }
+
+    /// Total heap capacity in bytes held by this scratch (zero growth after warmup).
+    pub fn heap_capacity_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<AStarSlot>()
+            + self.open.capacity() * std::mem::size_of::<Reverse<OpenNode>>()
+    }
+
+    fn grow_rehash(&mut self) {
+        let new_len = (self.slots.len() * 2).max(512);
+        let mut new_slots = vec![AStarSlot::default(); new_len];
+        let mask = new_len - 1;
+        let shift = 64 - new_len.trailing_zeros();
+        let cur_gen = self.generation;
+        for entry in &self.slots {
+            if entry.generation != cur_gen {
+                continue;
+            }
+            let mut idx = astar_fib_slot(entry.key, shift) & mask;
+            while new_slots[idx].generation == cur_gen {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = *entry;
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline(always)]
+    fn get_g(&self, pt: Point) -> u32 {
+        let key = pack_astar_pt_key(pt);
+        let len = self.slots.len();
+        let mask = len - 1;
+        let shift = 64 - len.trailing_zeros();
+        let cur_gen = self.generation;
+        let mut idx = astar_fib_slot(key, shift) & mask;
+        loop {
+            let entry = self.slots[idx];
+            if entry.generation != cur_gen {
+                return u32::MAX;
+            }
+            if entry.key == key {
+                return entry.g;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get_parent(&self, pt: Point) -> Option<Point> {
+        let key = pack_astar_pt_key(pt);
+        let len = self.slots.len();
+        let mask = len - 1;
+        let shift = 64 - len.trailing_zeros();
+        let cur_gen = self.generation;
+        let mut idx = astar_fib_slot(key, shift) & mask;
+        loop {
+            let entry = self.slots[idx];
+            if entry.generation != cur_gen {
+                return None;
+            }
+            if entry.key == key {
+                return Some(Point::new(entry.parent_x, entry.parent_y));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn upsert(&mut self, pt: Point, g: u32, parent: Point) {
+        if self.used.saturating_mul(2) >= self.slots.len() {
+            self.grow_rehash();
+        }
+        let key = pack_astar_pt_key(pt);
+        let len = self.slots.len();
+        let mask = len - 1;
+        let shift = 64 - len.trailing_zeros();
+        let cur_gen = self.generation;
+        let mut idx = astar_fib_slot(key, shift) & mask;
+        loop {
+            let entry = self.slots[idx];
+            if entry.generation != cur_gen {
+                self.slots[idx] = AStarSlot {
+                    key,
+                    generation: cur_gen,
+                    g,
+                    parent_x: parent.x,
+                    parent_y: parent.y,
+                };
+                self.used += 1;
+                return;
+            }
+            if entry.key == key {
+                self.slots[idx].g = g;
+                self.slots[idx].parent_x = parent.x;
+                self.slots[idx].parent_y = parent.y;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn reconstruct(&self, start: Point, target: Point) -> Option<SmallVec<[Point; 16]>> {
+        let mut path = SmallVec::<[Point; 16]>::new();
+        let mut cur = target;
+        let mut guard = 0usize;
+        while cur != start {
+            path.push(cur);
+            cur = self.get_parent(cur)?;
+            guard += 1;
+            if guard > self.slots.len() {
+                return None;
+            }
+        }
+        path.reverse();
+        Some(path)
+    }
+}
+
+thread_local! {
+    static DEFAULT_ASTAR_SCRATCH: RefCell<WeightedAStarScratch> =
+        RefCell::new(WeightedAStarScratch::default());
+}
+
+/// Zero-allocation generation-stamped weighted local A* with explicit heuristic weight `w = w_num / w_den`.
+#[allow(clippy::too_many_arguments)]
+pub fn local_astar_weighted_with_scratch(
     start: Point,
     goal: Point,
+    adjacent: bool,
+    corridor_bounds: Option<[i32; 4]>,
     max_expansions: usize,
+    min_step_cost: u32,
+    w_num: u32,
+    w_den: u32,
     budget: Option<&mut AStarBudget>,
-    mut passable: impl FnMut(Point, Point) -> bool,
+    scratch: &mut WeightedAStarScratch,
+    mut step_cost: impl FnMut(Point, Point) -> Option<u32>,
 ) -> Option<SmallVec<[Point; 16]>> {
-    if start == goal {
+    let manhattan =
+        |a: Point, b: Point| -> u32 { a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) };
+    if start == goal || (adjacent && manhattan(start, goal) == 1) {
         return Some(SmallVec::new());
     }
     if let Some(b) = budget
@@ -300,54 +525,29 @@ pub fn local_astar(
         return None;
     }
 
-    #[derive(Copy, Clone, Eq, PartialEq)]
-    struct OpenNode {
-        f: u32,
-        g: u32,
-        pt: Point,
-    }
-    impl Ord for OpenNode {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            self.f
-                .cmp(&other.f)
-                .then_with(|| self.g.cmp(&other.g))
-                .then_with(|| self.pt.x.cmp(&other.pt.x))
-                .then_with(|| self.pt.y.cmp(&other.pt.y))
-        }
-    }
-    impl PartialOrd for OpenNode {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
+    let h_scale = min_step_cost.max(1);
+    let wn = w_num.max(1);
+    let wd = w_den.max(1);
+    let heuristic = |a: Point, b: Point| -> u32 {
+        let rem = manhattan(a, b);
+        let eff = if adjacent { rem.saturating_sub(1) } else { rem };
+        eff.saturating_mul(h_scale).saturating_mul(wn) / wd
+    };
 
-    let manhattan =
-        |a: Point, b: Point| -> u32 { a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) };
-
-    let mut open = BinaryHeap::new();
-    let mut came_from: FxHashMap<Point, Point> = FxHashMap::default();
-    let mut g_score: FxHashMap<Point, u32> = FxHashMap::default();
-
-    g_score.insert(start, 0);
-    open.push(Reverse(OpenNode {
-        f: manhattan(start, goal),
+    scratch.prepare();
+    scratch.upsert(start, 0, start);
+    scratch.open.push(Reverse(OpenNode {
+        f: heuristic(start, goal),
         g: 0,
         pt: start,
     }));
 
     let mut expansions = 0usize;
-    while let Some(Reverse(OpenNode { g, pt, .. })) = open.pop() {
-        if pt == goal {
-            let mut path = SmallVec::<[Point; 16]>::new();
-            let mut cur = goal;
-            while cur != start {
-                path.push(cur);
-                cur = *came_from.get(&cur)?;
-            }
-            path.reverse();
-            return Some(path);
+    while let Some(Reverse(OpenNode { g, pt, .. })) = scratch.open.pop() {
+        if pt == goal || (adjacent && manhattan(pt, goal) == 1) {
+            return scratch.reconstruct(start, pt);
         }
-        if g > g_score.get(&pt).copied().unwrap_or(u32::MAX) {
+        if g > scratch.get_g(pt) {
             continue;
         }
         expansions += 1;
@@ -356,15 +556,17 @@ pub fn local_astar(
         }
         for (dx, dy, _) in DIRS {
             let next = Point::new(pt.x + dx, pt.y + dy);
-            if !next.in_bounds() || !passable(pt, next) {
+            if !next.in_bounds() || !within_corridor_bounds(next, corridor_bounds) {
                 continue;
             }
-            let tent_g = g.saturating_add(1);
-            if tent_g < g_score.get(&next).copied().unwrap_or(u32::MAX) {
-                g_score.insert(next, tent_g);
-                came_from.insert(next, pt);
-                open.push(Reverse(OpenNode {
-                    f: tent_g.saturating_add(manhattan(next, goal)),
+            let Some(cost) = step_cost(pt, next) else {
+                continue;
+            };
+            let tent_g = g.saturating_add(cost.max(h_scale));
+            if tent_g < scratch.get_g(next) {
+                scratch.upsert(next, tent_g, pt);
+                scratch.open.push(Reverse(OpenNode {
+                    f: tent_g.saturating_add(heuristic(next, goal)),
                     g: tent_g,
                     pt: next,
                 }));
@@ -374,17 +576,25 @@ pub fn local_astar(
     None
 }
 
-/// Bounded local A* pathfinder that falls back to the best frontier waypoint making progress
-/// toward `goal` when `max_expansions` is reached (for long-distance goals behind local walls),
-/// while still returning `None` when the search space is completely enclosed / unreachable.
-pub fn local_astar_toward(
+/// Zero-allocation generation-stamped weighted local A* that falls back to the best frontier
+/// waypoint making progress toward `goal` when `max_expansions` is reached.
+#[allow(clippy::too_many_arguments)]
+pub fn local_astar_toward_weighted_with_scratch(
     start: Point,
     goal: Point,
+    adjacent: bool,
+    corridor_bounds: Option<[i32; 4]>,
     max_expansions: usize,
+    min_step_cost: u32,
+    w_num: u32,
+    w_den: u32,
     budget: Option<&mut AStarBudget>,
-    mut passable: impl FnMut(Point, Point) -> bool,
+    scratch: &mut WeightedAStarScratch,
+    mut step_cost: impl FnMut(Point, Point) -> Option<u32>,
 ) -> Option<SmallVec<[Point; 16]>> {
-    if start == goal {
+    let manhattan =
+        |a: Point, b: Point| -> u32 { a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) };
+    if start == goal || (adjacent && manhattan(start, goal) == 1) {
         return Some(SmallVec::new());
     }
     if let Some(b) = budget
@@ -393,38 +603,20 @@ pub fn local_astar_toward(
         return None;
     }
 
-    #[derive(Copy, Clone, Eq, PartialEq)]
-    struct OpenNode {
-        f: u32,
-        g: u32,
-        pt: Point,
-    }
-    impl Ord for OpenNode {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            self.f
-                .cmp(&other.f)
-                .then_with(|| self.g.cmp(&other.g))
-                .then_with(|| self.pt.x.cmp(&other.pt.x))
-                .then_with(|| self.pt.y.cmp(&other.pt.y))
-        }
-    }
-    impl PartialOrd for OpenNode {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
-    let manhattan =
-        |a: Point, b: Point| -> u32 { a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) };
+    let h_scale = min_step_cost.max(1);
+    let wn = w_num.max(1);
+    let wd = w_den.max(1);
+    let heuristic = |a: Point, b: Point| -> u32 {
+        let rem = manhattan(a, b);
+        let eff = if adjacent { rem.saturating_sub(1) } else { rem };
+        eff.saturating_mul(h_scale).saturating_mul(wn) / wd
+    };
 
     let start_h = manhattan(start, goal);
-    let mut open = BinaryHeap::new();
-    let mut came_from: FxHashMap<Point, Point> = FxHashMap::default();
-    let mut g_score: FxHashMap<Point, u32> = FxHashMap::default();
-
-    g_score.insert(start, 0);
-    open.push(Reverse(OpenNode {
-        f: start_h,
+    scratch.prepare();
+    scratch.upsert(start, 0, start);
+    scratch.open.push(Reverse(OpenNode {
+        f: heuristic(start, goal),
         g: 0,
         pt: start,
     }));
@@ -434,23 +626,11 @@ pub fn local_astar_toward(
     let mut best_g = 0u32;
     let mut expansions = 0usize;
 
-    let reconstruct =
-        |target: Point, came_from: &FxHashMap<Point, Point>| -> Option<SmallVec<[Point; 16]>> {
-            let mut path = SmallVec::<[Point; 16]>::new();
-            let mut cur = target;
-            while cur != start {
-                path.push(cur);
-                cur = *came_from.get(&cur)?;
-            }
-            path.reverse();
-            Some(path)
-        };
-
-    while let Some(Reverse(OpenNode { g, pt, .. })) = open.pop() {
-        if pt == goal {
-            return reconstruct(goal, &came_from);
+    while let Some(Reverse(OpenNode { g, pt, .. })) = scratch.open.pop() {
+        if pt == goal || (adjacent && manhattan(pt, goal) == 1) {
+            return scratch.reconstruct(start, pt);
         }
-        if g > g_score.get(&pt).copied().unwrap_or(u32::MAX) {
+        if g > scratch.get_g(pt) {
             continue;
         }
         if pt != start {
@@ -464,25 +644,164 @@ pub fn local_astar_toward(
         expansions += 1;
         if expansions > max_expansions {
             return (best_node != start && best_h < start_h)
-                .then(|| reconstruct(best_node, &came_from))
+                .then(|| scratch.reconstruct(start, best_node))
                 .flatten();
         }
         for (dx, dy, _) in DIRS {
             let next = Point::new(pt.x + dx, pt.y + dy);
-            if !next.in_bounds() || !passable(pt, next) {
+            if !next.in_bounds() || !within_corridor_bounds(next, corridor_bounds) {
                 continue;
             }
-            let tent_g = g.saturating_add(1);
-            if tent_g < g_score.get(&next).copied().unwrap_or(u32::MAX) {
-                g_score.insert(next, tent_g);
-                came_from.insert(next, pt);
-                open.push(Reverse(OpenNode {
-                    f: tent_g.saturating_add(manhattan(next, goal)),
+            let Some(cost) = step_cost(pt, next) else {
+                continue;
+            };
+            let tent_g = g.saturating_add(cost.max(h_scale));
+            if tent_g < scratch.get_g(next) {
+                scratch.upsert(next, tent_g, pt);
+                scratch.open.push(Reverse(OpenNode {
+                    f: tent_g.saturating_add(heuristic(next, goal)),
                     g: tent_g,
                     pt: next,
                 }));
             }
         }
     }
-    None
+    (best_node != start && best_h < start_h)
+        .then(|| scratch.reconstruct(start, best_node))
+        .flatten()
+}
+
+/// Weighted, optionally corridor-bounded local A* pathfinder (reuses thread-local generation-stamped scratch).
+#[allow(clippy::too_many_arguments)]
+pub fn local_astar_weighted(
+    start: Point,
+    goal: Point,
+    adjacent: bool,
+    corridor_bounds: Option<[i32; 4]>,
+    max_expansions: usize,
+    min_step_cost: u32,
+    budget: Option<&mut AStarBudget>,
+    step_cost: impl FnMut(Point, Point) -> Option<u32>,
+) -> Option<SmallVec<[Point; 16]>> {
+    DEFAULT_ASTAR_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            local_astar_weighted_with_scratch(
+                start,
+                goal,
+                adjacent,
+                corridor_bounds,
+                max_expansions,
+                min_step_cost,
+                1,
+                1,
+                budget,
+                &mut scratch,
+                step_cost,
+            )
+        } else {
+            let mut fallback = WeightedAStarScratch::default();
+            local_astar_weighted_with_scratch(
+                start,
+                goal,
+                adjacent,
+                corridor_bounds,
+                max_expansions,
+                min_step_cost,
+                1,
+                1,
+                budget,
+                &mut fallback,
+                step_cost,
+            )
+        }
+    })
+}
+
+/// Bounded local A* pathfinder (reuses thread-local generation-stamped scratch).
+pub fn local_astar(
+    start: Point,
+    goal: Point,
+    max_expansions: usize,
+    budget: Option<&mut AStarBudget>,
+    mut passable: impl FnMut(Point, Point) -> bool,
+) -> Option<SmallVec<[Point; 16]>> {
+    local_astar_weighted(
+        start,
+        goal,
+        false,
+        None,
+        max_expansions,
+        1,
+        budget,
+        |from, to| passable(from, to).then_some(1),
+    )
+}
+
+/// Weighted, optionally corridor-bounded local A* pathfinder that falls back to the best
+/// frontier waypoint making progress toward `goal` when `max_expansions` is reached.
+#[allow(clippy::too_many_arguments)]
+pub fn local_astar_toward_weighted(
+    start: Point,
+    goal: Point,
+    adjacent: bool,
+    corridor_bounds: Option<[i32; 4]>,
+    max_expansions: usize,
+    min_step_cost: u32,
+    budget: Option<&mut AStarBudget>,
+    step_cost: impl FnMut(Point, Point) -> Option<u32>,
+) -> Option<SmallVec<[Point; 16]>> {
+    DEFAULT_ASTAR_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            local_astar_toward_weighted_with_scratch(
+                start,
+                goal,
+                adjacent,
+                corridor_bounds,
+                max_expansions,
+                min_step_cost,
+                1,
+                1,
+                budget,
+                &mut scratch,
+                step_cost,
+            )
+        } else {
+            let mut fallback = WeightedAStarScratch::default();
+            local_astar_toward_weighted_with_scratch(
+                start,
+                goal,
+                adjacent,
+                corridor_bounds,
+                max_expansions,
+                min_step_cost,
+                1,
+                1,
+                budget,
+                &mut fallback,
+                step_cost,
+            )
+        }
+    })
+}
+
+/// Bounded local A* pathfinder that falls back to the best frontier waypoint making progress
+/// toward `goal` when `max_expansions` is reached (for long-distance goals behind local walls),
+/// while still returning `None` when the search space is completely enclosed / unreachable.
+pub fn local_astar_toward(
+    start: Point,
+    goal: Point,
+    max_expansions: usize,
+    budget: Option<&mut AStarBudget>,
+    mut passable: impl FnMut(Point, Point) -> bool,
+) -> Option<SmallVec<[Point; 16]>> {
+    local_astar_toward_weighted(
+        start,
+        goal,
+        false,
+        None,
+        max_expansions,
+        1,
+        budget,
+        |from, to| passable(from, to).then_some(1),
+    )
 }

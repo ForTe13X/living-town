@@ -5,6 +5,8 @@ use bevy::prelude::*;
 
 use crate::{assembly_view, footfall_audio, native_movie};
 
+pub use footfall_audio::SpatialInteractionCue;
+
 #[derive(Message, Clone, Copy, Debug)]
 pub struct SoundCueMessage(pub(crate) footfall_audio::Cue);
 
@@ -25,6 +27,7 @@ impl Plugin for AudioPlugin {
         app.init_resource::<footfall_audio::LiveAcoustics3dState>()
             .add_message::<footfall_audio::ResidentFootfall>()
             .add_message::<footfall_audio::SpatialSound>()
+            .add_message::<footfall_audio::SpatialInteractionCue>()
             .add_message::<SoundCueMessage>();
         if self.enable_sound_bank {
             app.add_systems(Startup, footfall_audio::setup);

@@ -28,6 +28,7 @@ pub struct WorksRoadConnection {
     pub road_route: Vec<Point>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct WorksRoads(BTreeMap<u32, TownRoads>);
 
 impl WorksRoads {
@@ -66,6 +67,7 @@ impl WorksRoads {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct TownRoads {
     reached: FxHashMap<Point, Reach>,
     routes: Vec<GatewayRoute>,
@@ -124,6 +126,7 @@ impl TownRoads {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct GatewayRoute {
     points: Vec<Point>,
     first_contact: usize,

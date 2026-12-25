@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use worldgen::furnishing::dressing::{DressingKind, RoomDressing};
 
 /// Identity of a visible patient rig, used by the native observation camera.
-#[derive(Component)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PatientFigure(pub(crate) u64);
 
 #[path = "inhabited/bedside.rs"]
@@ -14,9 +14,7 @@ mod bedside;
 #[path = "inhabited/figure.rs"]
 mod figure;
 pub use figure::{CharacterAssetPool, MAX_CHARACTER_ARCHETYPES};
-pub(crate) use figure::{
-    CharacterPaletteMaterial, PorterParts, install_palette_material, outfit_palette, skin,
-};
+pub(crate) use figure::{CharacterPaletteMaterial, install_palette_material, outfit_palette, skin};
 #[path = "inhabited/machine_motion.rs"]
 mod machine_motion;
 #[path = "inhabited/metalworking.rs"]
@@ -100,7 +98,7 @@ pub(crate) fn enable(
         substrate: None,
         resident_fabrics: (expedition.world.generation_version()
             >= worldgen::regional::TAILORED_RESIDENT_REGION_GENERATOR_VERSION)
-            .then(|| figure::Fabrics::load(&server, &mut materials)),
+            .then(|| figure::Fabrics::procedural(&mut materials)),
         linen: materials.add(StandardMaterial {
             base_color: Color::linear_rgb(1.55, 1.75, 2.05),
             base_color_texture: Some(linen),
@@ -339,8 +337,8 @@ pub(crate) struct Scene {
     lounge_trays: BTreeMap<StoreyPosition, stock::FittedTop>,
     people: BTreeMap<u64, figure::Person>,
     person_pool: Vec<figure::Person>,
-    upgraded_v35: std::collections::BTreeSet<u64>,
-    was_archviz_v35: bool,
+    resident_positions: BTreeMap<u64, Point>,
+    was_cc0_cast: bool,
     resident_binds: Option<Handle<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     machinery: Vec<machine_motion::Motion>,
 }
@@ -482,6 +480,7 @@ pub(crate) fn sync(
                 &mut visibilities,
             );
         }
+        scene.resident_positions.clear();
         for machine in scene.machinery.drain(..) {
             commands.entity(machine.root).try_despawn();
         }
@@ -528,16 +527,21 @@ pub(crate) fn sync(
         grocery_view,
     );
     let Some(section) = section else {
-        scene.upgraded_v35.clear();
+        scene.resident_positions.clear();
         if let Some(ref mut bridge) = living_cast {
             bridge.active = false;
             bridge.residents.clear();
         }
         return;
     };
-    let kind = world
-        .active_building_kind()
-        .expect("active section has a building");
+    let Some(kind) = world.active_building_kind() else {
+        scene.resident_positions.clear();
+        if let Some(ref mut bridge) = living_cast {
+            bridge.active = false;
+            bridge.residents.clear();
+        }
+        return;
+    };
     let revision = world.stock_revision();
     // Restoring a save rebuilds the chunk entities even when the new world has
     // the same seed, fixture revision, player square and resident clock.
@@ -659,14 +663,16 @@ pub(crate) fn sync(
                 continue;
             }
 
-            if let Some(stock::FittedTop::Pottery(surface)) = scene.lounge_trays.get(&at) {
+            if let Some(stock::FittedTop::Pottery(surface)) = scene.lounge_trays.get(&at)
+                && let Some(catalog) = pottery_catalog
+            {
                 let transform = Transform::from_translation(section.base(at, kind)).with_rotation(
                     Quat::from_rotation_y(-FRAC_PI_2 * f32::from(container.facing)),
                 );
                 let parent = commands.spawn((transform, visibility(at.point))).id();
                 pottery::goods(
                     &mut commands,
-                    pottery_catalog.expect("signed pottery surface"),
+                    catalog,
                     &container,
                     *surface,
                     parent,
@@ -836,12 +842,24 @@ pub(crate) fn sync(
         scene.stock_revision = Some(revision);
     }
     let tick = world.inhabitant_tick();
-    let use_v35_cast = expedition.is_archviz() && expedition.proc_interior.is_none();
-    if scene.tick != Some(tick) || refresh_goods || scene.was_archviz_v35 != use_v35_cast {
+    // Route ALL indoor residents (ISO, ArchViz, `proc_interior`, hospital patients, and bed-rest
+    // sleepers) through canonical CC0 v3 whenever `LivingResidentCastBridge` is installed.
+    let use_cc0_cast = living_cast.is_some();
+    if scene.tick != Some(tick) || refresh_goods || scene.was_cc0_cast != use_cc0_cast {
         let mut previous = std::mem::take(&mut scene.people);
+        let previous_positions = std::mem::take(&mut scene.resident_positions);
+        if use_cc0_cast {
+            for (_, person) in std::mem::take(&mut previous) {
+                commands.entity(person.root).try_despawn();
+            }
+            for person in scene.person_pool.drain(..) {
+                commands.entity(person.root).try_despawn();
+            }
+        }
         let mut residents = world.inhabitants();
-        let resident_binds = (world.generation_version()
-            >= worldgen::regional::SKINNED_RESIDENT_REGION_GENERATOR_VERSION)
+        let resident_binds = (!use_cc0_cast
+            && world.generation_version()
+                >= worldgen::regional::SKINNED_RESIDENT_REGION_GENERATOR_VERSION)
             .then(|| {
                 scene
                     .resident_binds
@@ -863,16 +881,25 @@ pub(crate) fn sync(
             contacts.write(crate::footfall_audio::ResidentFootfall(cue));
         }
         let player_point = world.player();
+        let active_protagonist_id = world.active_protagonist_id();
+        let active_protagonist_stable = world
+            .agent_store()
+            .get_warm(active_protagonist_id)
+            .map(|w| w.stable_id)
+            .filter(|&sid| sid != 0);
         let mut observed: Vec<_> = residents
             .into_iter()
-            .filter(|npc| section.observes(world, npc.at))
+            .filter(|npc| {
+                section.observes(world, npc.at)
+                    && active_protagonist_stable != Some(npc.id)
+                    && world.agent_store().slot_for_stable_id(npc.id) != Some(active_protagonist_id)
+            })
             .collect();
         observed.sort_by_key(|npc| {
             let dx = i64::from(npc.at.point.x) - i64::from(player_point.x);
             let dy = i64::from(npc.at.point.y) - i64::from(player_point.y);
             (dx * dx + dy * dy, npc.id)
         });
-        scene.upgraded_v35.clear();
         let mut bridged_residents = Vec::new();
         // Collect `FurnAffordanceSDF`s for the active building floor (plus domestic/activity/transit
         // categories) so `zeroclip_v14` & WGPU OGC cloth/hair collide cleanly against every seat,
@@ -883,9 +910,9 @@ pub(crate) fn sync(
             .take(super::crowd::MAX_LOD0_HERO_ENTITIES)
         {
             if next_tick
-                && let Some(old) = previous.get(&resident.id)
+                && let Some(&old_at) = previous_positions.get(&resident.id)
                 && let Some(cue) =
-                    crate::footfall_audio::household_step(world, &resident, old.at, || {
+                    crate::footfall_audio::household_step(world, &resident, old_at, || {
                         world
                             .active_building_plan()
                             .and_then(|p| super::dressing::Binding::new(&assets, world, p))
@@ -897,6 +924,9 @@ pub(crate) fn sync(
             {
                 contacts.write(crate::footfall_audio::ResidentFootfall(cue));
             }
+            scene
+                .resident_positions
+                .insert(resident.id, resident.at.point);
             let mut pos = section.base(resident.seated_at.unwrap_or(resident.at), kind);
             if resident.seated_at.is_some()
                 && world
@@ -912,74 +942,19 @@ pub(crate) fn sync(
                 >= worldgen::regional::OPEN_WARD_REGION_GENERATOR_VERSION
                 && kind == BuildingKind::Hospital
                 && resident.patient_bed.is_some();
-            if use_v35_cast && !patient && resident.resting_at.is_none() {
-                use sandbox_world::{
-                    inhabitants::Activity,
-                    resident_dna::{DNA_REFERENCE_YEAR, ResidentDNA},
-                    site_cast_sim::ActorPosture,
-                };
-                if kind == BuildingKind::Shop
-                    && resident.at.level == 0
-                    && resident.seated_at.is_none()
-                {
-                    pos.y += super::room_floors::FINISH_HEIGHT;
-                }
-                scene.upgraded_v35.insert(resident.id);
-                let yaw_rad = std::f32::consts::PI - FRAC_PI_2 * f32::from(resident.facing);
-                let dna = resident.dna.unwrap_or_else(|| {
-                    ResidentDNA::from_resident(
-                        resident.id,
-                        DNA_REFERENCE_YEAR.saturating_sub(u16::from(resident.age_years)),
-                        (resident.id % 12) as u8,
-                        resident.occupation,
-                        resident.interior_use,
-                        resident.temperament,
-                        resident.appearance,
-                    )
-                });
-                let seat_pt = resident
-                    .seated_at
-                    .or(resident.assigned_seat)
-                    .or(resident.home_activity_fixture);
-                let seat_affordance = seat_pt.and_then(|sp| {
-                    floor_furn_sdfs
-                        .iter()
-                        .find(|(pt, _)| *pt == sp.point)
-                        .map(|(_, sdf)| sdf.clone())
-                });
-                let nearby_furn_sdfs = build_nearby_furn_sdfs(&floor_furn_sdfs, resident.at.point);
-                bridged_residents.push(crate::character_cast::ObservedLivingResident {
-                    resident_id: resident.id,
-                    dna,
-                    // A station assignment alone cannot tell the animation
-                    // which object to lift. An empty-handed clerk watches
-                    // the counter between jobs. Keep the laden, seated and
-                    // actual transaction poses on their respective paths.
-                    posture: if kind == BuildingKind::Shop
-                        && resident.seated_at.is_none()
-                        && resident.carrying.is_none()
-                        && matches!(
-                            resident.activity,
-                            Activity::Eating | Activity::Waiting | Activity::Working
-                        ) {
-                        ActorPosture::IdleRelaxed
-                    } else {
-                        ActorPosture::from_resident_context(
-                            resident.activity,
-                            resident.seated_at.is_some(),
-                            resident.carrying.is_some(),
-                            resident.interior_use,
-                            resident.id,
-                        )
-                    },
-                    world_pos: pos,
-                    yaw_rad,
-                    phase_offset_s: (resident.appearance & 31) as f32 * 0.11,
-                    visible: visibility(resident.at.point) != Visibility::Hidden,
-                    working: resident.activity == Activity::Working,
-                    seat_affordance,
-                    nearby_furn_sdfs,
-                });
+            let mattress = bedside::Mattress::occupied(world, &section, &resident, kind);
+            if use_cc0_cast {
+                bridged_residents.push(build_observed_living_resident(
+                    world,
+                    kind,
+                    &resident,
+                    pos,
+                    patient,
+                    mattress,
+                    &floor_furn_sdfs,
+                    visibility(resident.at.point) != Visibility::Hidden,
+                ));
+                continue;
             }
             let mut person = if let Some(existing) = previous.remove(&resident.id) {
                 existing
@@ -1031,9 +1006,7 @@ pub(crate) fn sync(
                 &standard_materials,
                 &mut palette_materials,
             );
-            person.rest_on(bedside::Mattress::occupied(
-                world, &section, &resident, kind,
-            ));
+            person.rest_on(mattress);
             scene.people.insert(resident.id, person);
         }
         for (_, person) in previous {
@@ -1045,11 +1018,11 @@ pub(crate) fn sync(
             );
         }
         if let Some(ref mut bridge) = living_cast {
-            bridge.active = use_v35_cast;
+            bridge.active = true;
             bridge.residents = bridged_residents;
         }
         scene.tick = Some(tick);
-        scene.was_archviz_v35 = use_v35_cast;
+        scene.was_cc0_cast = use_cc0_cast;
     }
     for machine in &mut scene.machinery {
         machine.animate(time.delta_secs(), &mut transforms, &mut visibilities);
@@ -1059,22 +1032,233 @@ pub(crate) fn sync(
             current.set_if_neq(visibility(at.point));
         }
     }
-    let Scene {
-        people,
-        upgraded_v35,
-        ..
-    } = &mut *scene;
-    for (&id, person) in people.iter_mut() {
-        if upgraded_v35.contains(&id) {
-            if let Ok(mut current) = visibilities.get_mut(person.root) {
-                current.set_if_neq(Visibility::Hidden);
+    if let Some(ref mut bridge) = living_cast {
+        for obs in &mut bridge.residents {
+            if let Some(&pt) = scene.resident_positions.get(&obs.resident_id) {
+                obs.visible = visibility(pt) != Visibility::Hidden;
             }
-        } else {
+        }
+    } else {
+        for person in scene.people.values_mut() {
             if let Ok(mut current) = visibilities.get_mut(person.root) {
                 current.set_if_neq(visibility(person.at));
             }
             person.animate(time.delta_secs(), &mut transforms);
         }
+    }
+}
+
+/// Project one observed indoor [`sandbox_world::inhabitants::Resident`] (including hospital
+/// patients and bed-resting sleepers) onto the canonical CC0 v3 [`LivingResidentCastBridge`].
+#[allow(clippy::too_many_arguments)]
+fn build_observed_living_resident(
+    world: &Sandbox,
+    kind: BuildingKind,
+    resident: &sandbox_world::inhabitants::Resident,
+    base_pos: Vec3,
+    patient: bool,
+    mattress: Option<bedside::Mattress>,
+    floor_furn_sdfs: &[(
+        worldgen::Point,
+        worldgen::furnishing::affordance::FurnAffordanceSDF,
+    )],
+    visible: bool,
+) -> crate::character_cast::ObservedLivingResident {
+    use sandbox_world::{
+        inhabitants::Activity,
+        resident_dna::{DNA_REFERENCE_YEAR, ResidentDNA},
+        site_cast_sim::ActorPosture,
+    };
+
+    let mut pos = base_pos;
+    let mut yaw_rad = std::f32::consts::PI - FRAC_PI_2 * f32::from(resident.facing);
+    let dna = resident.dna.unwrap_or_else(|| {
+        ResidentDNA::from_resident(
+            resident.id,
+            DNA_REFERENCE_YEAR.saturating_sub(u16::from(resident.age_years)),
+            (resident.id % 12) as u8,
+            if patient {
+                "Patient"
+            } else {
+                resident.occupation
+            },
+            resident.interior_use,
+            resident.temperament,
+            resident.appearance,
+        )
+    });
+    let h_scale = crate::character_cast::living_height_scale(dna.seed);
+
+    let agent_slot = world.agent_store().slot_for_stable_id(resident.id);
+    let current_atomic = agent_slot.map_or(0, |id| world.agent_store().current_atomic_of(id));
+    let work_role_code = agent_slot
+        .map(|id| world.agent_work_role_code(id))
+        .filter(|&code| code != 0)
+        .unwrap_or_else(|| {
+            crate::character_cast::LaborWorkwearProfile::from_occupation_and_use(
+                resident.occupation,
+                resident.interior_use,
+            )
+            .to_work_role_code()
+        });
+    let warm_carrying = agent_slot.and_then(|id| {
+        world
+            .agent_store()
+            .warm()
+            .get(id.0 as usize)
+            .and_then(|w| w.carrying_item())
+    });
+    let carrying_item = resident.carrying.or(warm_carrying);
+    let sleeping = mattress.is_some()
+        || resident.resting_at.is_some()
+        || current_atomic == sandbox_world::agents::atomic_code::SLEEP
+        || agent_slot.is_some_and(|id| {
+            world
+                .agent_store()
+                .kinematics()
+                .get(id.0 as usize)
+                .is_some_and(|k| (k.flags & sandbox_world::agents::FLAG_SLEEPING) != 0)
+        });
+
+    if let Some(bed) = mattress {
+        let (bed_pos, bed_yaw) = bed.supine_cc0_pose(h_scale);
+        pos = bed_pos;
+        yaw_rad = bed_yaw;
+    } else if sleeping {
+        let bed_pt = resident.resting_at.unwrap_or(resident.at).point;
+        if let Some((_, bed_sdf)) = floor_furn_sdfs.iter().find(|(pt, sdf)| {
+            *pt == bed_pt && sdf.kind == worldgen::furnishing::affordance::FurnKind::Bed
+        }) {
+            pos.y =
+                bedside::cc0_supine_root_y(base_pos.y + bed_sdf.seat_surface_y + 0.105, h_scale);
+        }
+    } else if kind == BuildingKind::Shop && resident.at.level == 0 && resident.seated_at.is_none() {
+        pos.y += super::room_floors::FINISH_HEIGHT;
+    }
+
+    let seat_affordance = (!sleeping)
+        .then(|| {
+            resident
+                .seated_at
+                .or(resident.assigned_seat)
+                .or(resident.home_activity_fixture)
+                .and_then(|sp| {
+                    floor_furn_sdfs
+                        .iter()
+                        .find(|(pt, _)| *pt == sp.point)
+                        .map(|(_, sdf)| sdf.clone())
+                })
+        })
+        .flatten();
+    let nearby_furn_sdfs = build_nearby_furn_sdfs(floor_furn_sdfs, resident.at.point);
+
+    let posture = if sleeping {
+        ActorPosture::SupineBed
+    } else if current_atomic != sandbox_world::agents::atomic_code::NONE {
+        use sandbox_world::agents::atomic_code as ac;
+        match current_atomic {
+            ac::USE_TOILET => ActorPosture::UseToilet,
+            ac::TAKE_SHOWER => ActorPosture::TakeShower,
+            ac::WASH_HANDS | ac::BRUSH_TEETH => ActorPosture::WashHands,
+            ac::SLEEP => ActorPosture::SupineBed,
+            ac::EAT_MEAL | ac::LUNCH_BREAK | ac::DINE_OUT | ac::LEISURE_RESTAURANT => {
+                ActorPosture::SitTable
+            }
+            ac::LEISURE_READING | ac::ATTEND_SCHOOL | ac::VISIT_LIBRARY => ActorPosture::SitReading,
+            ac::OPERATE_MACHINE => ActorPosture::OperateMachine,
+            ac::CLEAN_RESTROOM => ActorPosture::CleanSweep,
+            ac::TREAT_PATIENT => ActorPosture::TreatPatient,
+            ac::COOK_STOVE | ac::PREPARE_MEAL => ActorPosture::CookStove,
+            ac::REPAIR_UTILITY => ActorPosture::RepairUtility,
+            ac::WORK_SHIFT
+            | ac::CLOCK_IN
+            | ac::CLOCK_OUT
+            | ac::MAKE_COFFEE
+            | ac::RESTOCK_SHELF
+            | ac::DISPATCH_FREIGHT
+            | ac::DO_LAUNDRY => ActorPosture::WorkTending,
+            ac::SHOP_GROCERIES | ac::SHOP_TOILETRIES | ac::LEISURE_SHOPPING | ac::BUY_APPAREL => {
+                if carrying_item.is_some() && resident.activity == Activity::Walking {
+                    ActorPosture::CarryBag
+                } else {
+                    ActorPosture::ShopBrowse
+                }
+            }
+            ac::ENTERTAINMENT
+            | ac::LEISURE_PARTYING
+            | ac::LEISURE_KARAOKE
+            | ac::LEISURE_GAMING
+            | ac::LEISURE_SPORTS
+            | ac::LEISURE_GYM => ActorPosture::EntertainCheer,
+            ac::SOCIALIZE | ac::CIVIC_ERRAND => ActorPosture::ConverseNatural,
+            ac::SEEK_MEDICAL => ActorPosture::SitTable,
+            ac::SEEK_WARMTH => ActorPosture::RestStretch,
+            ac::RELIEVE_STRESS => ActorPosture::IdleRelaxed,
+            ac::COMMUTE => {
+                if carrying_item.is_some() {
+                    ActorPosture::CarryBag
+                } else {
+                    ActorPosture::WalkNatural
+                }
+            }
+            code => ActorPosture::from_atomic_code(code),
+        }
+    } else if kind == BuildingKind::Shop
+        && resident.seated_at.is_none()
+        && carrying_item.is_none()
+        && matches!(
+            resident.activity,
+            Activity::Eating | Activity::Waiting | Activity::Working
+        )
+    {
+        ActorPosture::IdleRelaxed
+    } else {
+        ActorPosture::from_resident_context(
+            resident.activity,
+            resident.seated_at.is_some(),
+            carrying_item.is_some(),
+            resident.interior_use,
+            resident.id,
+        )
+    };
+    let held_prop = if sleeping {
+        sandbox_world::site_cast_sim::ActorHeldProp::None
+    } else {
+        crate::character_cast::held_prop_for_carried_item(carrying_item, posture)
+    };
+    let working = !sleeping
+        && !patient
+        && (resident.activity == Activity::Working
+            || matches!(
+                posture,
+                ActorPosture::WorkTending
+                    | ActorPosture::OperateMachine
+                    | ActorPosture::CleanSweep
+                    | ActorPosture::TreatPatient
+                    | ActorPosture::CookStove
+                    | ActorPosture::RepairUtility
+            ));
+    let wardrobe_override =
+        patient.then(|| crate::character_cast::clinical_patient_wardrobe_spec(dna));
+
+    crate::character_cast::ObservedLivingResident {
+        resident_id: resident.id,
+        dna,
+        posture,
+        held_prop,
+        carrying_item,
+        sleeping,
+        current_atomic,
+        work_role_code,
+        world_pos: pos,
+        yaw_rad,
+        phase_offset_s: (resident.appearance & 31) as f32 * 0.11,
+        visible,
+        working,
+        seat_affordance,
+        nearby_furn_sdfs,
+        is_patient: patient,
+        wardrobe_override,
     }
 }
 
@@ -1143,60 +1327,125 @@ fn collect_floor_furn_sdfs(
     worldgen::Point,
     worldgen::furnishing::affordance::FurnAffordanceSDF,
 )> {
+    use std::collections::BTreeSet;
     use worldgen::furnishing::affordance::{
-        affordance_for_activity_role, affordance_for_domestic_role, affordance_for_prop_slot,
-        affordance_for_transit_seat,
+        FurnAffordanceSDF, FurnKind, affordance_for_activity_role, affordance_for_domestic_role,
+        affordance_for_prop_slot, affordance_for_seating_form, affordance_for_transit_seat,
     };
 
     let mut out = Vec::new();
+    let mut covered_pts = BTreeSet::new();
     let origin_pt = section.origin;
 
+    let push_sdf = |out: &mut Vec<(worldgen::Point, FurnAffordanceSDF)>,
+                    covered_pts: &mut BTreeSet<worldgen::Point>,
+                    pt: worldgen::Point,
+                    sdf: FurnAffordanceSDF,
+                    mark_covered: bool| {
+        let floor_y = section
+            .base(
+                StoreyPosition {
+                    point: pt,
+                    level: section.level,
+                },
+                kind,
+            )
+            .y;
+        out.push((
+            pt,
+            sdf.translated([-(origin_pt.x as f32), floor_y, -(origin_pt.y as f32)]),
+        ));
+        if mark_covered {
+            covered_pts.insert(pt);
+        }
+    };
+
     if let Some(plan) = world.active_building_plan() {
-        let props = plan
-            .resolved_storeys
-            .as_ref()
-            .and_then(|s| s.floor(section.level))
-            .map(|f| f.props.as_slice())
-            .unwrap_or(plan.props.as_slice());
-        for &slot in props {
-            let room = plan
-                .room_tiles
-                .iter()
-                .find(|&&(p, _)| p == slot.point)
-                .map_or(worldgen::RoomKind::Circulation, |&(_, r)| r);
-            if let Some(sdf) = affordance_for_prop_slot(slot, room) {
-                let floor_y = section
-                    .base(
-                        StoreyPosition {
-                            point: slot.point,
-                            level: section.level,
-                        },
-                        kind,
-                    )
-                    .y;
-                out.push((
-                    slot.point,
-                    sdf.translated([-(origin_pt.x as f32), floor_y, -(origin_pt.y as f32)]),
-                ));
+        let fallback_storeys;
+        let storeys = if let Some(resolved) = plan.resolved_storeys.as_deref() {
+            resolved
+        } else {
+            fallback_storeys = worldgen::storeys::plan_building(plan);
+            &fallback_storeys
+        };
+
+        // 1. Register `seating_groups` first so wide upholstered `FurnKind::Armchair` / `FurnKind::Sofa`
+        //    affordances (full ±0.44 m side armrests + backrest capsules) ALWAYS take precedence over
+        //    generic `PropRole::Chair` (`0.22 m` bistro chair) on the same tile!
+        let register_seating_group =
+            |out: &mut Vec<(worldgen::Point, FurnAffordanceSDF)>,
+             covered_pts: &mut BTreeSet<worldgen::Point>,
+             group: &worldgen::furnishing::seating::SeatingGroup| {
+                for &seat_pt in &group.seats {
+                    let sdf = affordance_for_seating_form(group.form, seat_pt, group.facing);
+                    push_sdf(out, covered_pts, seat_pt, sdf, true);
+                }
+                if let Some(side_pt) = group.side_table {
+                    let sdf = FurnAffordanceSDF::for_kind(
+                        FurnKind::CafeTable,
+                        [side_pt.x as f32, 0.0, side_pt.y as f32],
+                        group.facing,
+                    );
+                    push_sdf(out, covered_pts, side_pt, sdf, true);
+                }
+                if let Some(coffee) = group.coffee_table {
+                    let sdf = FurnAffordanceSDF::for_kind(
+                        FurnKind::CafeTable,
+                        [coffee.point.x as f32, 0.0, coffee.point.y as f32],
+                        coffee.facing,
+                    );
+                    push_sdf(out, covered_pts, coffee.point, sdf, true);
+                }
+            };
+
+        if let Some(floor) = storeys.floor(section.level) {
+            for group in worldgen::furnishing::seating::seating_groups(
+                world.seed(),
+                world.generation_version(),
+                plan,
+                floor,
+            ) {
+                register_seating_group(&mut out, &mut covered_pts, &group);
             }
         }
 
+        // 2. Register regional bank waiting sofas & clinical waiting lounge armchairs/sofas.
+        if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+            && let Some(branch) = region.bank_branch(plan.id)
+            && branch.level == section.level
+            && let Some(sofa) = branch.waiting_sofa.as_ref()
+        {
+            register_seating_group(&mut out, &mut covered_pts, sofa);
+        }
+        for alcove in super::clinical::alcoves(world, plan) {
+            if alcove.level != section.level {
+                continue;
+            }
+            if let Some(waiting) = alcove.waiting.as_ref() {
+                for slot in waiting.sofa {
+                    let sdf = FurnAffordanceSDF::for_kind(
+                        FurnKind::Sofa,
+                        [slot.point.x as f32, 0.0, slot.point.y as f32],
+                        slot.facing,
+                    );
+                    push_sdf(&mut out, &mut covered_pts, slot.point, sdf, true);
+                }
+                for slot in waiting.facing_seats.into_iter().flatten() {
+                    let sdf = FurnAffordanceSDF::for_kind(
+                        FurnKind::Armchair,
+                        [slot.point.x as f32, 0.0, slot.point.y as f32],
+                        slot.facing,
+                    );
+                    push_sdf(&mut out, &mut covered_pts, slot.point, sdf, true);
+                }
+            }
+        }
+
+        // 3. Register domestic & activity group fixtures.
         for room in plan.domestic_rooms(section.level) {
             for fix in &room.fixtures {
                 if let Some(sdf) = affordance_for_domestic_role(fix.role, fix.point, fix.facing) {
-                    let floor_y = section
-                        .base(
-                            StoreyPosition {
-                                point: fix.point,
-                                level: section.level,
-                            },
-                            kind,
-                        )
-                        .y;
-                    out.push((
-                        fix.point,
-                        sdf.translated([-(origin_pt.x as f32), floor_y, -(origin_pt.y as f32)]),
-                    ));
+                    push_sdf(&mut out, &mut covered_pts, fix.point, sdf, true);
                 }
             }
         }
@@ -1204,20 +1453,55 @@ fn collect_floor_furn_sdfs(
         for group in worldgen::furnishing::activity::activity_groups(plan, section.level) {
             for fix in &group.fixtures {
                 if let Some(sdf) = affordance_for_activity_role(fix.role, fix.point, fix.facing) {
-                    let floor_y = section
-                        .base(
-                            StoreyPosition {
-                                point: fix.point,
-                                level: section.level,
-                            },
-                            kind,
-                        )
-                        .y;
-                    out.push((
-                        fix.point,
-                        sdf.translated([-(origin_pt.x as f32), floor_y, -(origin_pt.y as f32)]),
-                    ));
+                    push_sdf(&mut out, &mut covered_pts, fix.point, sdf, true);
                 }
+            }
+        }
+
+        // 4. Register remaining floor props, upgrading `dressing` lounge chairs (`living-armchair.glb`,
+        //    `parlor-chenille-chair.glb`, hotel/motel lobby lounge chairs) to `FurnKind::Armchair`.
+        let replaces_living_chairs = world.generation_version()
+            >= worldgen::regional::FOCAL_FURNITURE_REGION_GENERATOR_VERSION
+            && (matches!(
+                plan.kind,
+                BuildingKind::House
+                    | BuildingKind::Apartment
+                    | BuildingKind::Hotel
+                    | BuildingKind::Motel
+            ) || (section.level > 0
+                && plan.kind == BuildingKind::Shop
+                && !plan.dwellings.is_empty()));
+        let props = plan
+            .resolved_storeys
+            .as_ref()
+            .and_then(|s| s.floor(section.level))
+            .map(|f| f.props.as_slice())
+            .unwrap_or(plan.props.as_slice());
+        for &slot in props {
+            if covered_pts.contains(&slot.point) {
+                continue;
+            }
+            let room = plan
+                .room_tiles
+                .iter()
+                .find(|&&(p, _)| p == slot.point)
+                .map_or(worldgen::RoomKind::Circulation, |&(_, r)| r);
+            let sdf = if slot.role == PropRole::Chair
+                && replaces_living_chairs
+                && matches!(
+                    room,
+                    worldgen::RoomKind::Living | worldgen::RoomKind::Reception
+                ) {
+                Some(FurnAffordanceSDF::for_kind(
+                    FurnKind::Armchair,
+                    [slot.point.x as f32, 0.0, slot.point.y as f32],
+                    slot.facing,
+                ))
+            } else {
+                affordance_for_prop_slot(slot, room)
+            };
+            if let Some(sdf) = sdf {
+                push_sdf(&mut out, &mut covered_pts, slot.point, sdf, false);
             }
         }
     }
@@ -1304,5 +1588,341 @@ mod tests {
                 FLOOR + storey_elevation(plan.kind, bin.at.level)
             );
         }
+    }
+
+    #[test]
+    fn floor_furn_sdfs_register_armchair_and_sofa_for_seating_groups_and_waiting_lounges() {
+        use worldgen::furnishing::affordance::FurnKind;
+
+        let seed = 191;
+        let version = worldgen::regional::BANK_BRANCH_REGION_GENERATOR_VERSION;
+        let region = RegionalWorld::with_version(seed, version).unwrap();
+        let (bank_level, plan_id, plan_kind, spawn_pt, seat_pt) = {
+            let bank = region
+                .bank_branches()
+                .find(|b| {
+                    b.level == 0
+                        && b.waiting_sofa.is_some()
+                        && region.tile(b.customer).terrain == Terrain::Floor
+                })
+                .expect("grade bank with waiting sofa");
+            let plan = region
+                .buildings_in_chunk(bank.building.chunk())
+                .into_iter()
+                .find(|p| p.id == bank.building)
+                .expect("bank building plan");
+            let sofa = bank.waiting_sofa.as_ref().unwrap();
+            (bank.level, plan.id, plan.kind, bank.customer, sofa.seats[0])
+        };
+
+        let world = Sandbox::from_region_at(region, spawn_pt).unwrap();
+        let mut section = Section::active(&world, plan_id, None, None).unwrap();
+        section.level = bank_level;
+        let sdfs = collect_floor_furn_sdfs(&world, section, plan_kind);
+        let first_match = sdfs
+            .iter()
+            .find(|(pt, _)| *pt == seat_pt)
+            .map(|(_, sdf)| sdf)
+            .expect("seating_groups waiting sofa seat must have a registered SDF");
+        assert!(
+            matches!(first_match.kind, FurnKind::Sofa | FurnKind::Armchair),
+            "expected Sofa/Armchair SDF on lounge seat, got {:?}",
+            first_match.kind
+        );
+        assert!(
+            !first_match.obstacles.is_empty()
+                && first_match.obstacles.len()
+                    <= worldgen::furnishing::affordance::MAX_FURN_OBSTACLES
+        );
+    }
+
+    #[test]
+    fn patient_and_bed_rest_residents_route_through_cc0_living_bridge() {
+        use sandbox_world::{
+            inhabitants::{Activity, Resident, Temperament},
+            site_cast_sim::{ActorHeldProp, ActorPosture},
+        };
+        use worldgen::furnishing::{
+            InteriorUse,
+            affordance::{FurnAffordanceSDF, FurnKind},
+        };
+
+        let world = Sandbox::new(42);
+        let head_pt = Point::new(10, 12);
+        let head_pos = Vec3::new(10.0, FLOOR, 12.0);
+        let foot_pos = Vec3::new(11.0, FLOOR, 12.0);
+        let clinical_bed = bedside::Mattress::between(head_pos, foot_pos);
+        let inn_bed = clinical_bed.with_inn_drop();
+
+        let mk_resident = |id: u64,
+                           occupation: &'static str,
+                           interior_use: InteriorUse,
+                           activity: Activity,
+                           patient_bed: Option<StoreyPosition>,
+                           guest_bed: Option<StoreyPosition>,
+                           resting_at: Option<StoreyPosition>| Resident {
+            id,
+            name: String::new(),
+            occupation,
+            interior_use,
+            temperament: Temperament::Steady,
+            appearance: id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            age_years: 36,
+            dna: None,
+            social: None,
+            at: StoreyPosition {
+                point: head_pt,
+                level: 0,
+            },
+            seated_at: None,
+            home_activity: None,
+            home_activity_fixture: None,
+            watching: None,
+            assigned_seat: None,
+            assigned_projector: None,
+            patient_bed,
+            guest_bed,
+            resting_at,
+            linen_for: None,
+            linen_bed: None,
+            clinical_counter: None,
+            clinical_source: None,
+            bank_counter: None,
+            warehouse_work: None,
+            facing: 1,
+            activity,
+            hunger: 0,
+            meals: 0,
+            jobs: 0,
+            deliveries: 0,
+            carrying: None,
+        };
+
+        let bed_slot = StoreyPosition {
+            point: head_pt,
+            level: 0,
+        };
+
+        // 1. Hospital patient resting on a clinical ward bed -> clinical gown + SupineBed + mattress pose.
+        let resting_patient = mk_resident(
+            701,
+            "Patient",
+            InteriorUse::Clinical,
+            Activity::Resting,
+            Some(bed_slot),
+            None,
+            None,
+        );
+        let obs_patient_bed = build_observed_living_resident(
+            &world,
+            BuildingKind::Hospital,
+            &resting_patient,
+            head_pos,
+            true,
+            Some(clinical_bed),
+            &[],
+            true,
+        );
+        let h_patient = crate::character_cast::living_height_scale(obs_patient_bed.dna.seed);
+        let (expected_pos, expected_yaw) = clinical_bed.supine_cc0_pose(h_patient);
+        assert!(obs_patient_bed.is_patient);
+        assert!(obs_patient_bed.wardrobe_override.is_some());
+        assert!(obs_patient_bed.sleeping);
+        assert!(!obs_patient_bed.working);
+        assert_eq!(obs_patient_bed.posture, ActorPosture::SupineBed);
+        assert_eq!(obs_patient_bed.held_prop, ActorHeldProp::None);
+        assert!(obs_patient_bed.seat_affordance.is_none());
+        assert!(obs_patient_bed.world_pos.abs_diff_eq(expected_pos, 1e-5));
+        assert!((obs_patient_bed.yaw_rad - expected_yaw).abs() < 1e-5);
+
+        // 2. Hospital patient upright/ambulatory -> clinical gown + PatientFigure eligibility preserved.
+        let standing_patient = mk_resident(
+            702,
+            "Patient",
+            InteriorUse::Clinical,
+            Activity::Waiting,
+            Some(bed_slot),
+            None,
+            None,
+        );
+        let obs_patient_up = build_observed_living_resident(
+            &world,
+            BuildingKind::Hospital,
+            &standing_patient,
+            head_pos,
+            true,
+            None,
+            &[],
+            true,
+        );
+        assert!(obs_patient_up.is_patient);
+        assert!(obs_patient_up.wardrobe_override.is_some());
+        assert!(!obs_patient_up.sleeping);
+        assert!(!obs_patient_up.working);
+        assert_ne!(obs_patient_up.posture, ActorPosture::SupineBed);
+
+        // 3. Hotel guest with `resting_at.is_some()` on lower inn mattress -> SupineBed, non-patient.
+        let resting_guest = mk_resident(
+            703,
+            "Guest",
+            InteriorUse::Domestic,
+            Activity::Resting,
+            None,
+            Some(bed_slot),
+            Some(bed_slot),
+        );
+        let obs_guest = build_observed_living_resident(
+            &world,
+            BuildingKind::Hotel,
+            &resting_guest,
+            head_pos,
+            false,
+            Some(inn_bed),
+            &[],
+            true,
+        );
+        let h_guest = crate::character_cast::living_height_scale(obs_guest.dna.seed);
+        let (expected_inn_pos, expected_inn_yaw) = inn_bed.supine_cc0_pose(h_guest);
+        assert!(!obs_guest.is_patient);
+        assert!(obs_guest.wardrobe_override.is_none());
+        assert!(obs_guest.sleeping);
+        assert_eq!(obs_guest.posture, ActorPosture::SupineBed);
+        assert_eq!(obs_guest.held_prop, ActorHeldProp::None);
+        assert!(obs_guest.world_pos.abs_diff_eq(expected_inn_pos, 1e-5));
+        assert!((obs_guest.yaw_rad - expected_inn_yaw).abs() < 1e-5);
+
+        // 4. Domestic sleeper (`resting_at.is_some()`, no 2-tile bedside::Mattress) elevates to Bed SDF.
+        let domestic_bed_sdf = FurnAffordanceSDF::for_kind(
+            FurnKind::Bed,
+            [head_pt.x as f32, 0.0, head_pt.y as f32],
+            0,
+        );
+        let upper_base = Vec3::new(0.0, FLOOR + 3.2, 0.0);
+        let obs_domestic_sleep = build_observed_living_resident(
+            &world,
+            BuildingKind::House,
+            &resting_guest,
+            upper_base,
+            false,
+            None,
+            &[(head_pt, domestic_bed_sdf.clone())],
+            true,
+        );
+        let expected_dom_y = bedside::cc0_supine_root_y(
+            upper_base.y + domestic_bed_sdf.seat_surface_y + 0.105,
+            h_guest,
+        );
+        assert!(obs_domestic_sleep.sleeping);
+        assert_eq!(obs_domestic_sleep.posture, ActorPosture::SupineBed);
+        assert!((obs_domestic_sleep.world_pos.y - expected_dom_y).abs() < 1e-5);
+    }
+
+    #[test]
+    fn inhabited_sync_routes_iso_archviz_and_proc_interior_with_zero_legacy_persons() {
+        use crate::CameraMode;
+        use crate::assembly_view::proc_interior::{ProcInteriorPreset, ProcInteriorShowcaseConfig};
+        use crate::character_cast::{LivingResidentCastBridge, PickableResidentId};
+
+        let seed = 191;
+        let version = worldgen::regional::BANK_BRANCH_REGION_GENERATOR_VERSION;
+        let region = RegionalWorld::with_version(seed, version).unwrap();
+        let spawn_pt = region
+            .bank_branches()
+            .find(|b| {
+                b.level == 0
+                    && b.waiting_sofa.is_some()
+                    && region.tile(b.customer).terrain == Terrain::Floor
+            })
+            .expect("grade bank with waiting sofa")
+            .customer;
+        let mut world = Sandbox::from_region_at(region, spawn_pt).unwrap();
+        world.advance_inhabitants();
+        assert!(
+            !world.inhabitants().is_empty(),
+            "populated grade bank should have active residents"
+        );
+
+        let mut app = App::new();
+        app.add_plugins(bevy::MinimalPlugins.set(bevy::app::ScheduleRunnerPlugin::run_once()));
+        crate::ensure_headless_primitives(&mut app);
+        app.init_asset::<surfaces::FacadeGlassMaterial>();
+        app.init_resource::<ActiveStoreyView>();
+        app.init_resource::<CharacterAssetPool>();
+        app.init_resource::<LivingResidentCastBridge>();
+        app.add_message::<crate::footfall_audio::ResidentFootfall>();
+        app.insert_resource(Expedition::test_instance(world));
+        app.add_systems(Startup, enable);
+        app.add_systems(Update, sync);
+
+        let modes = [
+            ("ISO", CameraMode::Orthographic, None),
+            ("ArchViz", CameraMode::ArchVizPerspective, None),
+            (
+                "ProcInterior",
+                CameraMode::ArchVizPerspective,
+                Some(ProcInteriorShowcaseConfig {
+                    preset: ProcInteriorPreset::AtelierEmporium,
+                    anchor: spawn_pt,
+                    base_y: 0.0,
+                }),
+            ),
+        ];
+        for (label, mode, proc_interior) in modes {
+            {
+                let mut exp = app.world_mut().resource_mut::<Expedition>();
+                exp.camera_mode = mode;
+                exp.proc_interior = proc_interior;
+                exp.view_restore_epoch = exp.view_restore_epoch.wrapping_add(1);
+            }
+            app.update();
+
+            let bridge = app.world().resource::<LivingResidentCastBridge>();
+            assert!(
+                bridge.active,
+                "{label}: LivingResidentCastBridge must be active"
+            );
+            assert!(
+                !bridge.residents.is_empty(),
+                "{label}: observed indoor residents must bridge to CC0 v3"
+            );
+
+            let mut pickable_q = app
+                .world_mut()
+                .query_filtered::<Entity, With<PickableResidentId>>();
+            let legacy_pickables = pickable_q.iter(app.world()).count();
+            assert_eq!(
+                legacy_pickables, 0,
+                "{label}: inhabited::sync must spawn 0 hidden parallel figure::Person entities"
+            );
+            let mut patient_q = app
+                .world_mut()
+                .query_filtered::<Entity, With<PatientFigure>>();
+            let legacy_patients = patient_q.iter(app.world()).count();
+            assert_eq!(
+                legacy_patients, 0,
+                "{label}: inhabited::sync must spawn 0 parallel legacy PatientFigure entities"
+            );
+            let pool = app.world().resource::<CharacterAssetPool>();
+            assert_eq!(
+                pool.archetype_mesh_count(),
+                0,
+                "{label}: zero legacy archetype meshes built when CC0 bridge owns residents"
+            );
+            assert_eq!(
+                pool.palette_material_count(),
+                0,
+                "{label}: zero legacy palette materials built when CC0 bridge owns residents"
+            );
+        }
+
+        let src = include_str!("inhabited.rs");
+        assert!(
+            !src.contains(concat!("Fabrics::", "load")),
+            "inhabited.rs must not eagerly load legacy resident fabric KTX2 textures"
+        );
+        assert!(
+            !src.contains(concat!("kits/surfaces/", "person-")),
+            "inhabited.rs must not reference retired resident surface KTX2 textures"
+        );
     }
 }

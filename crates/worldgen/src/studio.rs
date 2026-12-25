@@ -25,7 +25,7 @@ fn pair(a: Point, b: Point) -> (Point, Point) {
     (a.min(b), a.max(b))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StudioSite {
     pub entrance: Point,
     /// Unit cardinal vector from the street into the lobby.

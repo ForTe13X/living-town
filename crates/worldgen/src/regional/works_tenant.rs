@@ -5,7 +5,9 @@ use crate::{
     storeys::{BuildingStoreys, FloorCell, FloorCellKind, FloorPlan},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum WorksTenantKind {
     Office,
     Warehouse,
@@ -44,7 +46,7 @@ pub enum OfficeStation {
     BreakSeat,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorksTenant {
     pub kind: WorksTenantKind,
     pub door: Point,

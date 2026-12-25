@@ -123,6 +123,7 @@ pub(super) fn walk_to(
             } else {
                 world.opened_storey_doors.insert(key.at(d));
             }
+            world.bump_scenery_revision();
             world.update_hall_sight(true);
             p.activity = Activity::Working;
         } else {

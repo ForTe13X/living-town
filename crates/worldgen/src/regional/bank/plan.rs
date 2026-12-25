@@ -45,8 +45,8 @@ pub(super) fn build(
     street_to_door: Vec<Point>,
 ) -> (BuildingPlan, BankBranch) {
     use FloorCellKind::{Door, Room, Wall};
-    use PropRole::{Chair, Counter, DepositBox, PottedFicus, Table};
-    use RoomKind::{Circulation, Service, Staff, Storage};
+    use PropRole::{Chair, Counter, DepositBox, PottedFicus, Shelf, Table};
+    use RoomKind::{Bath, Circulation, Service, Staff, Storage};
     let (width, depth) = program.dimensions();
     let roll = sample(seed, 0xb86e_2a3c, frame.door.x, frame.door.y);
     let at = |x, y| frame.at(x - width / 2, y);
@@ -86,6 +86,13 @@ pub(super) fn build(
     } else {
         11
     };
+    let (bath_x0, bath_x1, bath_y0, bath_y1, bath_dx) = if compact {
+        (1, 2, 6, 7, 1)
+    } else if office_program {
+        (9, 10, 12, 13, -1)
+    } else {
+        (1, 2, 13, 14, 1)
+    };
     let mut cells = Vec::new();
     for x in 0..width {
         for y in 0..depth {
@@ -116,6 +123,8 @@ pub(super) fn build(
                 Wall
             } else if x > office_width {
                 Room(Storage)
+            } else if (bath_x0..=bath_x1).contains(&x) && (bath_y0..=bath_y1).contains(&y) {
+                Room(Bath)
             } else if office_program && y == 14 {
                 if x == office_door { Door } else { Wall }
             } else if office_program && y < 14 {
@@ -176,6 +185,9 @@ pub(super) fn build(
         props.push(slot(2, depth - 2, Table, 0, -1));
         props.push(slot(4, depth - 2, Chair, 0, -1));
     }
+    let bath_prop_x = if bath_dx > 0 { bath_x0 } else { bath_x1 };
+    props.push(slot(bath_prop_x, bath_y0, Counter, bath_dx, 0));
+    props.push(slot(bath_prop_x, bath_y1, Shelf, bath_dx, 0));
     let box_y = if office_program { 14 } else { depth - 2 };
     for x in (office_width + 2)..(width - 2) {
         props.push(slot(x, box_y, DepositBox, 0, -1));

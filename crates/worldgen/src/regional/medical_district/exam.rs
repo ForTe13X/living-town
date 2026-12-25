@@ -15,7 +15,7 @@ use std::{
 const DIRECTIONS: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 const EXAM: FloorCellKind = FloorCellKind::Room(RoomKind::Examination);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MedicalExamFixtureKind {
     Wash,
     SterilePrep,
@@ -23,7 +23,7 @@ pub enum MedicalExamFixtureKind {
     Records,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalExamFixture {
     pub at: StoreyPosition,
     pub working: StoreyPosition,
@@ -34,13 +34,13 @@ pub struct MedicalExamFixture {
     pub kind: MedicalExamFixtureKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MedicalExamWallFixtureKind {
     Cabinet,
     Chart,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalExamWallFixture {
     pub wall: StoreyPosition,
     /// Room square on the signed mounting face, immediately in front of the wall.
@@ -51,7 +51,7 @@ pub struct MedicalExamWallFixture {
     pub kind: MedicalExamWallFixtureKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalExamWorkgroup {
     pub room: StoreyPosition,
     pub room_door: StoreyPosition,

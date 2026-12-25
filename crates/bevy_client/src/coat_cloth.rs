@@ -308,7 +308,9 @@ impl Cut {
             0.
         };
         let y = y + rise - 0.022 * drop - chin;
-        let shade = 0.83 + fold * 28. - 0.13 * smooth(t, 0.75, 1.);
+        // Soften hem & top-edge shading rolloff so cloth collar transitions read smoothly without dark seam bands.
+        let hem_soft = smooth(t, 0.0, 0.08);
+        let shade = 0.85 + fold * 26. - 0.11 * smooth(t, 0.78, 1.) - 0.04 * (1. - hem_soft);
         (Vec3::new(s * radius, y, center_z + c * radius), shade)
     }
 
@@ -332,7 +334,9 @@ impl Cut {
             },
         };
         if matches!(row, 0 | 24) {
-            yarn * 0.48
+            yarn * 0.62
+        } else if matches!(row, 1 | 23) {
+            yarn * 0.88
         } else {
             yarn
         }

@@ -14,13 +14,13 @@ mod equipment;
 
 const PARTITIONS: u64 = 0xeccf_90bf_4a0d_6181;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum StockAccess {
     WorkBay,
     ServicePassage,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct WorkshopLayout {
     /// Local x increases east. Local y increases away from the street.
     front_left: Point,

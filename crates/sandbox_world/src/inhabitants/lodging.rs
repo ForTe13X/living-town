@@ -397,6 +397,7 @@ impl HotelFloor {
             } else {
                 world.opened_storey_doors.insert(key.at(anchor));
             }
+            world.bump_scenery_revision();
             world.update_hall_sight(true);
             p.facing = facing;
             p.activity = Activity::Working;

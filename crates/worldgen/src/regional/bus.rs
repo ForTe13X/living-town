@@ -25,14 +25,14 @@ pub struct BusPose {
     pub forward: [f32; 2],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BusStopKind {
     Homes,
     Fieldhouse,
     CommunityServices,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BusShelter {
     /// Centre of the front pad row. Set the model 0.5 m back from this cell.
     pub center: Point,
@@ -42,7 +42,7 @@ pub struct BusShelter {
     pub pad: [Point; 6],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BusStop {
     pub boarding: Point,
     pub destination: Point,
@@ -55,7 +55,7 @@ pub struct BusStop {
     pub walk: Vec<Point>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BusLoop {
     pub id: Point,
     pub stops: [BusStop; 2],
@@ -81,7 +81,7 @@ impl BusLoop {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct BusAtlas {
     loops: BTreeMap<Point, BusLoop>,
     pub(super) pads: BTreeSet<Point>,

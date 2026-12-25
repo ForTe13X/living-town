@@ -34,6 +34,54 @@ struct PatchyWetnessParams {
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var depth_tex: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var depth_sampler: sampler;
 
+struct ContinuumPuddleMeta {
+    // x = origin_cell_x, y = origin_cell_z, z = grid_n, w = enabled_flag
+    origin_and_grid: vec4<i32>,
+    // x = cell_pitch_m, y = wake_normal_scale, z = ripple_shimmer_scale, w = pore_wet_darkening
+    scale_params: vec4<f32>,
+};
+
+@if(RING1_CONTINUUM_PUDDLES)
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> continuum_cells: array<vec4<f32>>;
+@if(RING1_CONTINUUM_PUDDLES)
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var<uniform> continuum_meta: ContinuumPuddleMeta;
+
+@if(RING1_CONTINUUM_PUDDLES)
+fn puddle_continuum_read_cell(gx: i32, gz: i32) -> vec4<f32> {
+    let n_i = continuum_meta.origin_and_grid.z;
+    if (n_i <= 0 || continuum_meta.origin_and_grid.w == 0) {
+        return vec4<f32>(0.0);
+    }
+    let ox = continuum_meta.origin_and_grid.x;
+    let oz = continuum_meta.origin_and_grid.y;
+    if (gx < ox || gx >= ox + n_i || gz < oz || gz >= oz + n_i) {
+        return vec4<f32>(0.0);
+    }
+    let tx = u32(((gx % n_i) + n_i) % n_i);
+    let tz = u32(((gz % n_i) + n_i) % n_i);
+    let idx = tz * u32(n_i) + tx;
+    if (idx >= arrayLength(&continuum_cells)) {
+        return vec4<f32>(0.0);
+    }
+    return continuum_cells[idx];
+}
+
+@if(RING1_CONTINUUM_PUDDLES)
+fn puddle_continuum_sample_bilinear(world_xz: vec2<f32>) -> vec4<f32> {
+    let pitch = max(continuum_meta.scale_params.x, 0.05);
+    let fx = world_xz.x / pitch - 0.5;
+    let fz = world_xz.y / pitch - 0.5;
+    let gx0 = i32(floor(fx));
+    let gz0 = i32(floor(fz));
+    let ux = fx - f32(gx0);
+    let uz = fz - f32(gz0);
+    let c00 = puddle_continuum_read_cell(gx0, gz0);
+    let c10 = puddle_continuum_read_cell(gx0 + 1, gz0);
+    let c01 = puddle_continuum_read_cell(gx0, gz0 + 1);
+    let c11 = puddle_continuum_read_cell(gx0 + 1, gz0 + 1);
+    return mix(mix(c00, c10, ux), mix(c01, c11, ux), uz);
+}
+
 // Report 59 cross-vendor bit-exact u32 PCG hash (99.98% NVIDIA 4090 / AMD 8060S parity!).
 fn pcg_u32(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
@@ -80,53 +128,84 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     let wetness = clamp(u_wet.wet_params.x, 0.0, 1.0);
     var puddle_mask = 0.0;
+    var continuum_ripple_energy = 0.0;
     if wetness > 0.01 {
         let world_xz = in.world_position.xz;
+        let up_n = normalize(pbr.world_normal);
+        // Gate puddle accumulation to upward-facing pavement/roads/plazas so shared concrete walls
+        // receive authentic rain-damp darkening & sheen without horizontal puddle rings.
+        let upward = smoothstep(0.55, 0.85, up_n.y);
         let macro_n = fbm_puddle(world_xz * max(u_wet.wet_params.z, 0.05));
         // `.r` holds inverted depth (0.0 = raised granite crown, 1.0 = deep mortar valley)
         let crevice_depth = textureSample(depth_tex, depth_sampler, in.uv).r;
         let crevice_w = select(0.42, u_wet.reflect_tint.a, u_wet.reflect_tint.a > 0.01);
 
+        var continuum_wake_grad = vec2<f32>(0.0);
+        var continuum_pore_wet = 0.0;
+        @if(RING1_CONTINUUM_PUDDLES) {
+            if continuum_meta.origin_and_grid.w != 0 && continuum_meta.origin_and_grid.z > 0 {
+                let pitch = max(continuum_meta.scale_params.x, 0.05);
+                let center_c = puddle_continuum_sample_bilinear(world_xz);
+                let h_px = puddle_continuum_sample_bilinear(world_xz + vec2<f32>(pitch, 0.0)).z;
+                let h_nx = puddle_continuum_sample_bilinear(world_xz - vec2<f32>(pitch, 0.0)).z;
+                let h_pz = puddle_continuum_sample_bilinear(world_xz + vec2<f32>(0.0, pitch)).z;
+                let h_nz = puddle_continuum_sample_bilinear(world_xz - vec2<f32>(0.0, pitch)).z;
+                continuum_wake_grad = vec2<f32>(h_px - h_nx, h_pz - h_nz)
+                    * (continuum_meta.scale_params.y / (2.0 * pitch));
+                continuum_pore_wet = clamp(center_c.y * continuum_meta.scale_params.w, 0.0, 1.0);
+                continuum_ripple_energy = clamp(
+                    (length(continuum_wake_grad) * 1.4 + abs(center_c.w) * 0.55)
+                        * continuum_meta.scale_params.z,
+                    0.0,
+                    1.0,
+                );
+            }
+        }
+
         let puddle_field = macro_n * 0.64 + crevice_depth * crevice_w;
         let thresh = u_wet.wet_params.y;
-        puddle_mask = smoothstep(thresh, thresh + 0.14, puddle_field) * wetness;
-        let damp_mask = clamp(wetness * (0.42 + 0.58 * macro_n), 0.0, 1.0);
+        puddle_mask = smoothstep(thresh, thresh + 0.14, puddle_field) * wetness * upward;
+        let damp_mask = clamp(max(wetness * (0.46 + 0.54 * macro_n), continuum_pore_wet * 0.85), 0.0, 1.0);
 
         // 1. Porous dark water absorption (deepens stone/concrete rich contrast without crushing blacks)
         let puddle_dark = clamp(u_wet.wet_params.w, 0.25, 0.85);
-        let dark_mult = mix(1.0, mix(0.74, puddle_dark, puddle_mask), damp_mask);
+        let dark_mult = mix(1.0, mix(0.72, puddle_dark, puddle_mask), damp_mask);
         pbr.material.base_color = vec4(pbr.material.base_color.rgb * dark_mult, pbr.material.base_color.a);
 
         // 2. Bimodal roughness: damp porous stone outside vs mirror meniscus inside puddles
-        let damp_rough = max(pbr.material.perceptual_roughness * mix(1.0, 0.68, damp_mask), u_wet.specular_params.y);
+        let damp_rough = max(pbr.material.perceptual_roughness * mix(1.0, 0.62, damp_mask), u_wet.specular_params.y);
         pbr.material.perceptual_roughness = mix(damp_rough, u_wet.specular_params.x, puddle_mask);
-        pbr.material.reflectance = mix(pbr.material.reflectance, vec3(0.68), puddle_mask);
+        pbr.material.reflectance = mix(pbr.material.reflectance, vec3(0.84), puddle_mask);
 
-        // 3. Flattened water meniscus normal + subtle animated raindrop ripples in puddles
-        let up_n = normalize(pbr.world_normal);
+        // 3. Flattened water meniscus normal + animated raindrop concentric ripples + live Ring-1 footfall wakes!
         let ripple_amp = u_wet.specular_params.w * puddle_mask;
         var meniscus_n = up_n;
-        if ripple_amp > 0.0005 {
-            let t = (globals.time % 3600.0) * 2.4;
-            let cell = floor(world_xz * 1.45);
-            let local = fract(world_xz * 1.45) - vec2(0.5, 0.5);
-            let phase = fract(t * 0.35 + hash21(cell) * 7.1);
-            let r = length(local);
-            let ring = sin((r - phase * 0.65) * 34.0) * exp(-r * 6.5) * (1.0 - phase);
-            let dir = local / max(r, 0.02);
-            meniscus_n = normalize(up_n + vec3(dir.x * ring * ripple_amp, 0.0, dir.y * ring * ripple_amp));
+        if ripple_amp > 0.0005 || length(continuum_wake_grad) > 0.0005 {
+            var delta_xz = -continuum_wake_grad * puddle_mask;
+            if ripple_amp > 0.0005 {
+                let t = (globals.time % 3600.0) * 2.4;
+                let cell = floor(world_xz * 1.45);
+                let local = fract(world_xz * 1.45) - vec2(0.5, 0.5);
+                let phase = fract(t * 0.35 + hash21(cell) * 7.1);
+                let r = length(local);
+                let ring = sin((r - phase * 0.65) * 34.0) * exp(-r * 6.5) * (1.0 - phase);
+                let dir = local / max(r, 0.02);
+                delta_xz += dir * (ring * ripple_amp);
+            }
+            meniscus_n = normalize(up_n + vec3(delta_xz.x, 0.0, delta_xz.y));
         }
-        pbr.N = normalize(mix(pbr.N, meniscus_n, puddle_mask * 0.94));
+        pbr.N = normalize(mix(pbr.N, meniscus_n, puddle_mask * 0.96));
     }
 
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
 
-    // Subtle grazing Schlick Fresnel reflection glint from nocturnal lamps / golden dawn sky
+    // Crisp Schlick Fresnel sky & streetlamp mirror reflection inside rain puddles (+ active ripple gleam).
     if puddle_mask > 0.005 {
         let ndotv = max(dot(pbr.N, pbr.V), 0.001);
-        let fresnel = 0.03 + 0.97 * pow(1.0 - ndotv, 4.2);
-        let glint = u_wet.reflect_tint.rgb * (fresnel * puddle_mask * u_wet.specular_params.z);
+        let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
+        let mirror_weight = (0.20 + 0.80 * fresnel) * (1.0 + continuum_ripple_energy * 0.45);
+        let glint = u_wet.reflect_tint.rgb * (mirror_weight * puddle_mask * u_wet.specular_params.z);
         out.color = vec4(out.color.rgb + glint, out.color.a);
     }
 

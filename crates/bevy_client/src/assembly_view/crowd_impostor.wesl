@@ -65,8 +65,9 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     let col = f32(sector % 4u);
     let row = f32(sector / 4u);
 
+    // Unify stature & XZ scaling 1:1 with `CrowdCC0` (`Vec3::splat(h_scale)`) and `LOD2Vat`.
     let h_scale = select(1.0, inst.height_scale, inst.height_scale > 0.1);
-    let xz_scale = mix(1.0, h_scale, 0.45);
+    let xz_scale = h_scale;
     let local_x = vertex.position.x * xz_scale;
     let local_y = vertex.position.y * h_scale;
     let world_pos = inst.world_pos + vec3<f32>(right.x * local_x, local_y, right.y * local_x);
@@ -78,9 +79,14 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @if(VERTEX_UVS_A)
     out.uv = vec2<f32>((col + vertex.uv.x) * 0.25, (row + vertex.uv.y) * 0.5);
 
+@if(VERTEX_UVS_B)
+    // Pass instance index (`<= 4096`, exact in f32) and normalized vertical body height `[0, 1]`
+    // so the fragment shader resolves all 4 `ResidentDNA` live weather/night outfit bands.
+    out.uv_b = vec2<f32>(f32(inst_idx), clamp(vertex.uv_b.y, 0.0, 1.0));
+
 @if(VERTEX_COLORS) {
     let shirt = unpack_palette_rgba(inst.palette_packed.y).rgb;
-    out.color = vec4<f32>(mix(vec3<f32>(1.0), shirt * 1.4, 0.35), 1.0);
+    out.color = vec4<f32>(mix(vec3<f32>(1.0), shirt * 1.25, 0.55), 1.0);
 }
 
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
@@ -109,14 +115,58 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     pbr.N = pbr.world_normal;
     pbr.material.flags |= STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
 
-@if(VERTEX_COLORS)
-    pbr.material.base_color = vec4<f32>(texel.rgb * in.color.rgb, 1.0);
-@else
-    pbr.material.base_color = vec4<f32>(texel.rgb, 1.0);
+    var skin_w = 0.0;
+    var resolved_rgb = texel.rgb;
+@if(VERTEX_UVS_B) {
+    let inst_count = max(arrayLength(&instances), 1u);
+    let inst_idx = min(u32(max(in.uv_b.x, 0.0) + 0.5), inst_count - 1u);
+    let inst = instances[inst_idx];
+    let h_norm = clamp(in.uv_b.y, 0.0, 1.0);
 
-    pbr.material.perceptual_roughness = 0.88;
+    let c_skin = unpack_palette_rgba(inst.palette_packed.x).rgb;
+    let c_top = unpack_palette_rgba(inst.palette_packed.y).rgb;
+    let c_bottom = unpack_palette_rgba(inst.palette_packed.z).rgb;
+    let c_foot = unpack_palette_rgba(inst.palette_packed.w).rgb;
+
+    // Anatomical vertical bands matching v3 sculpt silhouette (`1.72 m` inside billboard cell):
+    // footwear (0..11%), trousers/skirt (11..49%), primary top/coat (49..79%), face & hair (79..100%).
+    let foot_w = 1.0 - smoothstep(0.06, 0.12, h_norm);
+    let bottom_w = smoothstep(0.06, 0.12, h_norm) * (1.0 - smoothstep(0.45, 0.52, h_norm));
+    let top_w = smoothstep(0.45, 0.52, h_norm) * (1.0 - smoothstep(0.76, 0.82, h_norm));
+    let head_w = smoothstep(0.76, 0.82, h_norm);
+    skin_w = head_w * (1.0 - smoothstep(0.89, 0.94, h_norm));
+    let hair_w = head_w - skin_w;
+    let hair_col = mix(c_bottom, c_foot, 0.35);
+    let dna_rgb = c_skin * skin_w
+        + c_top * top_w
+        + c_bottom * bottom_w
+        + c_foot * foot_w
+        + hair_col * hair_w;
+
+    // Preserve directional silhouette shading from sRGB-calibrated `billboard_impostor.ktx2` while
+    // matching `LOD2Vat` (`crowd_vat.wesl`) linear albedo, sheen & roughness seamlessly at `250 m`.
+    let texel_luma = dot(texel.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let baked_shade = clamp(texel_luma * 1.45, 0.48, 1.08);
+    resolved_rgb = mix(texel.rgb, dna_rgb * baked_shade, 0.78);
+}
+@elif(VERTEX_COLORS) {
+    resolved_rgb = texel.rgb * in.color.rgb;
+}
+
+    let luma = dot(resolved_rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let ndotv = clamp(dot(pbr.N, pbr.V), 0.0, 1.0);
+    let cloth_sheen = pow(1.0 - ndotv, 3.2) * mix(0.088, 0.018, skin_w);
+    let height_ao = clamp(0.89 + 0.14 * clamp(pbr.N.y * 0.5 + 0.5, 0.0, 1.0), 0.86, 1.04);
+    let rgb_floored = max(resolved_rgb, vec3<f32>(0.048));
+    pbr.material.base_color = vec4<f32>(
+        clamp(rgb_floored * height_ao + vec3<f32>(cloth_sheen), vec3<f32>(0.0), vec3<f32>(1.0)),
+        1.0
+    );
+    let cloth_rough = mix(0.70, 0.86, clamp(luma * 1.12, 0.0, 1.0));
+    pbr.material.perceptual_roughness = mix(cloth_rough, 0.54, skin_w);
     pbr.material.metallic = 0.0;
-    pbr.material.reflectance = vec3<f32>(0.16);
+    let cloth_refl = mix(0.28, 0.22, clamp(luma, 0.0, 1.0));
+    pbr.material.reflectance = vec3<f32>(mix(cloth_refl, 0.36, skin_w));
 
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, apply_pbr_lighting(pbr));

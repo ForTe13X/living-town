@@ -7,7 +7,7 @@ use crate::{
     storeys::{FloorCellKind, FloorEdgeKind},
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HardwareFit {
     /// The signed 2 × 2 staging rectangle, with an exclusive maximum.
     pub loading_min: Point,

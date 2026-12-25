@@ -1,17 +1,136 @@
-//! Native grocery handling poses in the signed worker root, facing local -Z.
-use super::{Commands, Entity, Mesh, Transform, ViewAssets, inhabited};
-use bevy::prelude::{Assets, ChildOf, Component, Quat, Query, Vec3, Visibility};
-use std::f32::consts::{PI, TAU};
+//! Canonical CC0 v3 transit/clerk/porter helpers and produce-crate handling kinematics.
+use crate::character_cast::{
+    Cc0ActorSpawnSpec, Cc0BodyLod, Cc0PoseHint, CharacterAssetRegistry, SimCastActor,
+    spawn_canonical_cc0_actor, update_canonical_cc0_actor,
+};
+use bevy::prelude::{Commands, Component, Entity, Quat, Transform, Vec3, Visibility};
+use sandbox_world::{
+    inhabitants::Temperament,
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
+};
+use std::f32::consts::{FRAC_PI_2, TAU};
+use worldgen::furnishing::InteriorUse;
 
-const HANDLE_X: f32 = 0.209;
-const HANDLE_Y: f32 = 0.115;
-const PALM: Vec3 = Vec3::new(0., -0.247, 0.013);
 const CYCLE_METRES: f32 = 0.60;
-const UPPER_ARM: f32 = 0.244;
-const UPPER_LEG: f32 = 0.346;
-const LOWER_LEG: f32 = 0.374;
-const HIP: Vec3 = Vec3::new(0., 0.72, 0.);
-const LEAN: f32 = 0.46;
+
+/// Default body LOD (`38`-joint `LOD1`) for transit cabin occupants, drivers, clerks, and porters
+/// so cabin & worker casts stay well within the `<= 12` `LOD0` hero budget.
+pub(in crate::assembly_view) const DEFAULT_TRANSIT_CC0_LOD: Cc0BodyLod = Cc0BodyLod::Lod1;
+
+/// Canonical CC0 v3 forward yaw (`(sin(yaw), cos(yaw))` matches local `+Z` forward in
+/// `character_cast.rs` and `crowd.rs`), mapping a world XZ forward direction `[fx, fz]`
+/// cleanly to `fx.atan2(fz)`.
+#[inline]
+pub(in crate::assembly_view) fn forward_yaw_rad(forward: [f32; 2]) -> f32 {
+    let [fx, fz] = forward;
+    if fx * fx + fz * fz > 1e-8 {
+        fx.atan2(fz)
+    } else {
+        0.0
+    }
+}
+
+/// Canonical CC0 v3 forward yaw for a world-space `Vec3` forward direction.
+#[inline]
+pub(in crate::assembly_view) fn forward_vec_yaw_rad(forward: Vec3) -> f32 {
+    forward_yaw_rad([forward.x, forward.z])
+}
+
+/// Canonical CC0 v3 forward yaw from a `-Z`-forward vehicle or cart transform
+/// (ferry, railcar, bus, shuttle, coach, RV, aircraft, or handcart whose nose points along `-Z`).
+#[inline]
+pub(in crate::assembly_view) fn neg_z_vehicle_forward_yaw_rad(vehicle_pose: Transform) -> f32 {
+    forward_vec_yaw_rad(vehicle_pose.rotation * Vec3::NEG_Z)
+}
+
+/// Canonical CC0 v3 forward yaw from a grid cardinal facing (`0 = -Z, 1 = +X, 2 = +Z, 3 = -X`),
+/// matching `Quat::from_rotation_y(-FRAC_PI_2 * facing) * Vec3::NEG_Z` and `crowd.rs`.
+#[inline]
+pub(in crate::assembly_view) fn cardinal_facing_yaw_rad(facing: u8) -> f32 {
+    let fwd = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(facing)) * Vec3::NEG_Z;
+    forward_vec_yaw_rad(fwd)
+}
+
+/// Deterministic role-tagged `ResidentDNA` for transit crew, clerks, delivery workers, and porters.
+pub(in crate::assembly_view) fn role_dna(
+    actor_id: u64,
+    occupation: &str,
+    interior_use: InteriorUse,
+) -> ResidentDNA {
+    let birth_year = 1998_u16.saturating_sub((actor_id % 36) as u16);
+    let culture = (actor_id % 12) as u8;
+    ResidentDNA::from_resident(
+        actor_id,
+        birth_year,
+        culture,
+        occupation,
+        interior_use,
+        Temperament::Steady,
+        actor_id,
+    )
+}
+
+/// Spawn a canonical CC0 v3 actor through `CharacterAssetRegistry` using `DEFAULT_TRANSIT_CC0_LOD`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::assembly_view) fn spawn_transit_cc0_actor(
+    commands: &mut Commands,
+    registry: &CharacterAssetRegistry,
+    name: impl Into<String>,
+    actor_key: impl Into<String>,
+    actor_id: u64,
+    dna: ResidentDNA,
+    world_pos: Vec3,
+    yaw_rad: f32,
+    posture: ActorPosture,
+    pose_hint: Cc0PoseHint,
+    held_prop: ActorHeldProp,
+    working: bool,
+    phase_offset_s: f32,
+    move_speed_mps: f32,
+    visibility: Visibility,
+) -> Entity {
+    let spec = Cc0ActorSpawnSpec::new(actor_key, dna, DEFAULT_TRANSIT_CC0_LOD, world_pos, yaw_rad)
+        .with_name(name)
+        .with_pickable_id(actor_id)
+        .with_posture(posture)
+        .with_pose_hint(pose_hint)
+        .with_held_prop(held_prop)
+        .with_working(working)
+        .with_phase_offset_s(phase_offset_s)
+        .with_move_speed_mps(move_speed_mps)
+        .with_visibility(visibility);
+    spawn_canonical_cc0_actor(commands, registry, spec)
+}
+
+/// Update an existing canonical CC0 v3 transit/clerk/porter actor with live `dt`, `elapsed_s`,
+/// grounded `posture`, `pose_hint`, and `held_prop`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::assembly_view) fn update_transit_cc0_actor(
+    actor: &mut SimCastActor,
+    tf: &mut Transform,
+    world_pos: Vec3,
+    yaw_rad: f32,
+    posture: ActorPosture,
+    pose_hint: Cc0PoseHint,
+    move_speed_mps: f32,
+    held_prop: ActorHeldProp,
+    dt: f32,
+    elapsed_s: f32,
+) {
+    actor.pose_hint = pose_hint;
+    update_canonical_cc0_actor(
+        actor,
+        tf,
+        world_pos,
+        yaw_rad,
+        posture,
+        move_speed_mps,
+        held_prop,
+        dt,
+        elapsed_s,
+    );
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::assembly_view) enum ClerkLoad {
@@ -30,9 +149,7 @@ pub(in crate::assembly_view) struct ClerkMotion {
 
 #[derive(Clone, Copy)]
 struct Pose {
-    body: Transform,
     lug: Option<Transform>,
-    grip: f32,
 }
 
 impl ClerkMotion {
@@ -40,24 +157,58 @@ impl ClerkMotion {
         self.sample().lug
     }
 
+    /// Resolve grounded canonical CC0 v3 `(posture, held_prop, move_speed_mps)` for a clerk or
+    /// delivery worker. When `delivery_tote_when_empty` is true, empty-handed delivery walks carry
+    /// a `WovenMarketTote` in `CarryBag`; physical crate transfers use `CarryBag` / `WorkTending`
+    /// with `ActorHeldProp::None` so the prop does not clip the carried produce lug or carton.
+    pub(in crate::assembly_view) fn cc0_pose(
+        self,
+        moving: bool,
+        delivery_tote_when_empty: bool,
+    ) -> (ActorPosture, ActorHeldProp, f32) {
+        let speed = if moving { 1.12 } else { 0.0 };
+        match self.load {
+            ClerkLoad::Carry => (ActorPosture::CarryBag, ActorHeldProp::None, speed),
+            ClerkLoad::Pickup { .. } | ClerkLoad::Handoff { .. } => {
+                (ActorPosture::WorkTending, ActorHeldProp::None, 0.0)
+            }
+            ClerkLoad::Empty => {
+                if moving {
+                    if delivery_tote_when_empty {
+                        (
+                            ActorPosture::CarryBag,
+                            ActorHeldProp::WovenMarketTote,
+                            speed,
+                        )
+                    } else {
+                        (ActorPosture::WalkNatural, ActorHeldProp::None, speed)
+                    }
+                } else {
+                    (ActorPosture::WorkTending, ActorHeldProp::None, 0.0)
+                }
+            }
+        }
+    }
+
     fn sample(self) -> Pose {
         let glide = (TAU * self.walk_metres / CYCLE_METRES).sin().abs();
         let bob = 0.007 * glide * self.stride.clamp(0., 1.);
-        let hips = Vec3::new(0., 0.642 + bob, 0.031);
         let carry = Vec3::new(0., 0.819 + bob, -0.277);
         match self.load {
-            ClerkLoad::Empty => pose(hips, 0., None, 0.),
-            ClerkLoad::Carry => pose(hips, 0., Some(carry), 1.),
+            ClerkLoad::Empty => Pose { lug: None },
+            ClerkLoad::Carry => Pose {
+                lug: Some(Transform::from_translation(carry)),
+            },
             ClerkLoad::Pickup {
                 deck,
                 reach,
                 portion,
-            } => contact(hips, carry, deck, reach, portion),
+            } => contact(carry, deck, reach, portion),
             ClerkLoad::Handoff {
                 deck,
                 reach,
                 portion,
-            } => contact(hips, carry, deck, reach, 1. - portion),
+            } => contact(carry, deck, reach, 1. - portion),
         }
     }
 }
@@ -67,16 +218,7 @@ fn eased(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-fn pose(hips: Vec3, lean: f32, cargo: Option<Vec3>, grip: f32) -> Pose {
-    let rotation = Quat::from_rotation_y(PI) * Quat::from_rotation_x(lean);
-    Pose {
-        body: Transform::from_translation(hips - rotation * HIP).with_rotation(rotation),
-        lug: cargo.map(Transform::from_translation),
-        grip,
-    }
-}
-
-fn contact(hips: Vec3, carry: Vec3, deck: f32, reach: f32, portion: f32) -> Pose {
+fn contact(carry: Vec3, deck: f32, reach: f32, portion: f32) -> Pose {
     // Leave the box on the support while the clerk gets a grip. Where the
     // crate crosses the front of the shelf, lift before withdrawing it.
     const GRASP: f32 = 0.30;
@@ -85,392 +227,126 @@ fn contact(hips: Vec3, carry: Vec3, deck: f32, reach: f32, portion: f32) -> Pose
     let slide = 1. - eased((portion - GRASP) / (1. - GRASP));
     let travel = eased(slide / LIFT_POINT);
     let settle = eased((slide - LIFT_POINT) / (1. - LIFT_POINT));
-    let grip = eased(portion / GRASP);
-    let lean = grip * travel;
     let lift = eased(travel / 0.52);
     let lug = Vec3::new(
         0.,
         carry.y + (deck + RIM_CLEARANCE - carry.y) * lift - RIM_CLEARANCE * settle,
         carry.z + (-reach - carry.z) * travel,
     );
-
-    // Lean about the waist so the shoulders can reach past the bay's edge.
-    // The standing feet retain their signed tile and stay planted through the exchange.
-    let shoulder_height = 1.19 - HIP.y;
-    // At a low sill, keep the knee above the boot while the arms extend downward.
-    const MIN_STATION_HIP_HEIGHT: f32 = 0.46;
-    let station_hips = Vec3::new(
-        0.,
-        (lug.y + HANDLE_Y + 0.125 - shoulder_height * LEAN.cos())
-            .clamp(MIN_STATION_HIP_HEIGHT, 0.640),
-        -(reach - 0.397 - shoulder_height * LEAN.sin()),
-    );
-    pose(hips.lerp(station_hips, lean), LEAN * lean, Some(lug), grip)
+    Pose {
+        lug: Some(Transform::from_translation(lug)),
+    }
 }
 
-/// Marker placed on every legacy procedural `Clerk` torso root (`grocery_clerk::Clerk`) so
-/// `CharacterCastPlugin` can hide it in `ArchVizPerspective` and seamlessly project a `v39`
-/// Cycles-baked tailored-wardrobe rigged character at the exact live world transform.
+/// Retired legacy clerk marker retained solely for crate-level API compatibility
+/// (`assembly_view::LegacyClerkBody`). Zero active code paths spawn `LegacyClerkBody`;
+/// all transit riders, clerks, delivery workers, and porters spawn directly via
+/// `CharacterAssetRegistry` + `spawn_canonical_cc0_actor`.
 #[derive(Component, Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub struct LegacyClerkBody {
     pub appearance: u64,
-    pub interior_use: worldgen::furnishing::InteriorUse,
-}
-
-pub(in crate::assembly_view) struct Clerk {
-    body: Entity,
-    arms: [[Entity; 2]; 2],
-    legs: [[Entity; 2]; 2],
-}
-
-impl Clerk {
-    pub(in crate::assembly_view) fn attach_pooled(
-        commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        assets: &ViewAssets,
-        pool: &mut inhabited::CharacterAssetPool,
-        parent: Entity,
-        appearance: u64,
-    ) -> Self {
-        Self::attach_for_pooled(
-            commands,
-            meshes,
-            assets,
-            pool,
-            parent,
-            appearance,
-            worldgen::furnishing::InteriorUse::Woodworking,
-        )
-    }
-
-    pub(in crate::assembly_view) fn attach_for_pooled(
-        commands: &mut Commands,
-        _meshes: &mut Assets<Mesh>,
-        _assets: &ViewAssets,
-        _pool: &mut inhabited::CharacterAssetPool,
-        parent: Entity,
-        appearance: u64,
-        use_: worldgen::furnishing::InteriorUse,
-    ) -> Self {
-        // `CharGen-ECS v2.0` (`v48+`): never spawn procedural `LegacyClerkBody` capsule meshes!
-        // Spawn transform-only joint/root anchors tagged with `LegacyClerkBody` so external
-        // transit/grocery/market motion systems keep working and `CharacterCastPlugin` upgrades
-        // every nearby figure onto CC0 `ResidentDNA` modular rigs (`0` capsule meshes rendered).
-        let clerk = Self::attach_anchors(commands, parent);
-        commands.entity(clerk.body).insert(LegacyClerkBody {
-            appearance,
-            interior_use: use_,
-        });
-        clerk
-    }
-
-    fn attach_anchors(commands: &mut Commands, parent: Entity) -> Self {
-        let mut anchor = |root| {
-            commands
-                .spawn((ChildOf(root), Transform::IDENTITY, Visibility::Hidden))
-                .id()
-        };
-        let body = anchor(parent);
-        let arms = std::array::from_fn(|_| [anchor(body), anchor(body)]);
-        let legs = std::array::from_fn(|_| [anchor(body), anchor(body)]);
-        Self { body, arms, legs }
-    }
-
-    pub(in crate::assembly_view) fn apply_poses(
-        &self,
-        motion: ClerkMotion,
-        commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
-    ) {
-        for (part, pose) in self.poses(motion) {
-            if let Ok(mut transform) = transforms.get_mut(part) {
-                *transform = pose;
-            } else {
-                commands.entity(part).insert(pose);
-            }
-        }
-    }
-
-    pub(in crate::assembly_view) fn apply_traveler_poses(
-        &self,
-        motion: ClerkMotion,
-        rolling_grip: Vec3,
-        seated: bool,
-        commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
-    ) {
-        for (part, pose) in self.traveler_poses(motion, rolling_grip, seated) {
-            if let Ok(mut transform) = transforms.get_mut(part) {
-                *transform = pose;
-            } else {
-                commands.entity(part).insert(pose);
-            }
-        }
-    }
-
-    pub(in crate::assembly_view) fn poses(&self, motion: ClerkMotion) -> [(Entity, Transform); 9] {
-        let pose = motion.sample();
-        self.rig(
-            pose,
-            [arm(pose, -1.), arm(pose, 1.)],
-            [
-                leg(pose.body, motion, -1., 0.),
-                leg(pose.body, motion, 1., 0.5),
-            ],
-        )
-    }
-
-    pub(in crate::assembly_view) fn traveler_poses(
-        &self,
-        motion: ClerkMotion,
-        rolling_grip: Vec3,
-        seated: bool,
-    ) -> [(Entity, Transform); 9] {
-        if seated {
-            let pose = pose(Vec3::new(0., 0.56, 0.031), 0., None, 0.);
-            let mut arms = [arm(pose, -1.), arm(pose, 1.)];
-            for (side, lever) in [-1., 1.].into_iter().zip(&mut arms) {
-                *lever = reach_arm(side, local(pose.body, Vec3::new(-0.17 * side, 0.62, -0.27)));
-            }
-            return self.rig(
-                pose,
-                arms,
-                [
-                    foot_pose(pose.body, -1., 0., -0.40),
-                    foot_pose(pose.body, 1., 0., -0.40),
-                ],
-            );
-        }
-        let pose = motion.sample();
-        self.rig(
-            pose,
-            [
-                reach_arm(-1., local(pose.body, rolling_grip)),
-                arm(pose, 1.),
-            ],
-            [
-                leg(pose.body, motion, -1., 0.),
-                leg(pose.body, motion, 1., 0.5),
-            ],
-        )
-    }
-
-    fn rig(
-        &self,
-        pose: Pose,
-        [[ls, le], [rs, re]]: [[Transform; 2]; 2],
-        [[lh, lk], [rh, rk]]: [[Transform; 2]; 2],
-    ) -> [(Entity, Transform); 9] {
-        let [left_arm, right_arm] = self.arms;
-        let [left_leg, right_leg] = self.legs;
-        [
-            (self.body, pose.body),
-            (left_arm[0], ls),
-            (left_arm[1], le),
-            (right_arm[0], rs),
-            (right_arm[1], re),
-            (left_leg[0], lh),
-            (left_leg[1], lk),
-            (right_leg[0], rh),
-            (right_leg[1], rk),
-        ]
-    }
-}
-
-fn joint(origin: Vec3, endpoint: Vec3, upper: f32, lower: f32, bend: Vec3) -> (Vec3, Vec3) {
-    let delta = endpoint - origin;
-    let direction = delta.normalize();
-    let distance = delta
-        .length()
-        .clamp((upper - lower).abs() + 0.0001, upper + lower - 0.0001);
-    let normal = (bend - direction * bend.dot(direction)).normalize();
-    let along = (distance.powi(2) + upper.powi(2) - lower.powi(2)) / (2. * distance);
-    let across = (upper.powi(2) - along.powi(2)).max(0.).sqrt();
-    (
-        origin + direction * along + normal * across,
-        origin + direction * distance,
-    )
-}
-
-fn local(root: Transform, point: Vec3) -> Vec3 {
-    root.rotation.inverse() * (point - root.translation)
-}
-
-fn limb_pose(origin: Vec3, endpoint: Vec3) -> Transform {
-    Transform::from_translation(origin).with_rotation(Quat::from_rotation_arc(
-        Vec3::NEG_Y,
-        (endpoint - origin).normalize(),
-    ))
-}
-
-fn arm(pose: Pose, side: f32) -> [Transform; 2] {
-    let neutral = Vec3::new(side * 0.241, 0.727, 0.026);
-    let target = pose.lug.map_or(neutral, |lug| {
-        let grip = lug.transform_point(Vec3::new(-side * HANDLE_X, HANDLE_Y, 0.));
-        neutral.lerp(local(pose.body, grip), pose.grip)
-    });
-    reach_arm(side, target)
-}
-
-fn reach_arm(side: f32, target: Vec3) -> [Transform; 2] {
-    let shoulder = Vec3::new(side * 0.211, 1.19, 0.);
-    let (elbow, wrist) = joint(
-        shoulder,
-        target,
-        UPPER_ARM,
-        PALM.length(),
-        Vec3::new(side * 0.56, -1., -0.10),
-    );
-    [
-        limb_pose(shoulder, elbow),
-        Transform::from_translation(elbow).with_rotation(Quat::from_rotation_arc(
-            PALM.normalize(),
-            (wrist - elbow).normalize(),
-        )),
-    ]
-}
-
-fn foot(motion: ClerkMotion, offset: f32) -> (f32, f32) {
-    let phase = (motion.walk_metres / CYCLE_METRES + offset).rem_euclid(1.);
-    let stride = motion.stride.clamp(0., 1.);
-    let reach = CYCLE_METRES * 0.25;
-    if phase < 0.5 {
-        ((reach - phase * CYCLE_METRES) * stride, 0.)
-    } else {
-        let swing = (phase - 0.5) * TAU;
-        (-reach * swing.cos() * stride, 0.065 * swing.sin() * stride)
-    }
-}
-
-fn leg(body: Transform, motion: ClerkMotion, side: f32, offset: f32) -> [Transform; 2] {
-    let (advance, lift) = foot(motion, offset);
-    foot_pose(body, side, lift, -0.050 - advance)
-}
-
-fn foot_pose(body: Transform, side: f32, lift: f32, z: f32) -> [Transform; 2] {
-    let hip = Vec3::new(side * 0.094, HIP.y, 0.);
-    let mut goal = Vec3::new(-hip.x, lift, z);
-    let bend = body.rotation.inverse() * Vec3::NEG_Z;
-    for _ in 0..8 {
-        let (knee, ankle) = joint(hip, local(body, goal), UPPER_LEG, LOWER_LEG, bend);
-        let shin = limb_pose(knee, ankle);
-        goal.y += lift - sole(body, shin);
-    }
-    let (knee, ankle) = joint(hip, local(body, goal), UPPER_LEG, LOWER_LEG, bend);
-    [limb_pose(hip, knee), limb_pose(knee, ankle)]
-}
-
-fn sole(body: Transform, shin: Transform) -> f32 {
-    const FOOT_RIMS: [(f32, f32, f32); 5] = [
-        (-0.371, 0.028, 0.133),
-        (-0.330, 0.028, 0.135),
-        (-0.277, 0.028, 0.104),
-        (-0.374, 0.037, 0.134),
-        (-0.353, 0.037, 0.135),
-    ];
-    let knee = body.transform_point(shin.translation).y;
-    let rotation = body.rotation * shin.rotation;
-    let yy = (rotation * Vec3::Y).y;
-    let yz = (rotation * Vec3::Z).y;
-    FOOT_RIMS
-        .into_iter()
-        .map(|(y, z, radius)| knee + y * yy + z * yz - radius * yz.abs())
-        .fold(f32::INFINITY, f32::min)
+    pub interior_use: InteriorUse,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::mesh::VertexAttributeValues;
-
-    fn vertices(mesh: &Mesh) -> impl Iterator<Item = Vec3> + '_ {
-        let Some(VertexAttributeValues::Float32x3(positions)) =
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        else {
-            panic!("missing grocery clerk mesh positions");
-        };
-        positions.iter().copied().map(Vec3::from_array)
-    }
-
-    fn matches_grade(shin: &Mesh, body: Transform, pose: Transform, lift: f32) {
-        let lowest = vertices(shin)
-            .map(|point| body.transform_point(pose.transform_point(point)).y)
-            .fold(f32::INFINITY, f32::min);
-        assert!(
-            (lowest - lift).abs() < 0.001,
-            "boot lowest at {lowest}, target {lift}"
-        );
-    }
-
-    fn matches_grip(pose: Pose, forearm: Transform, side: f32) {
-        let palm = pose.body.transform_point(forearm.transform_point(PALM));
-        let socket = pose
-            .lug
-            .unwrap()
-            .transform_point(Vec3::new(-side * HANDLE_X, HANDLE_Y, 0.));
-        assert!(
-            palm.distance(socket) < 0.00015,
-            "palm {palm:?}, handle {socket:?}"
-        );
-    }
 
     #[test]
-    fn carrying_and_neutral_stances_fit_a_one_metre_turn() {
-        let parts = inhabited::PorterParts::fitted(7);
-        for stride in [0., 0.25, 0.50, 0.75, 1.] {
-            for sample in 0..32 {
-                for load in [ClerkLoad::Empty, ClerkLoad::Carry] {
-                    let motion = ClerkMotion {
-                        walk_metres: CYCLE_METRES * sample as f32 / 32.,
-                        stride,
-                        load,
-                    };
-                    let pose = motion.sample();
-                    let within = |point: Vec3| {
-                        // Fits any yaw about the signed center, even during a turn.
-                        assert!(
-                            point.x.hypot(point.z) <= 0.5,
-                            "{point:?} exceeds the signed hull"
-                        );
-                    };
-                    for mesh in [&parts.torso, &parts.trim, &parts.head] {
-                        vertices(mesh)
-                            .map(|p| pose.body.transform_point(p))
-                            .for_each(within);
-                    }
-                    if let Some(lug) = pose.lug {
-                        for x in [-0.222, 0.222] {
-                            for z in [-0.134, 0.134] {
-                                within(lug.transform_point(Vec3::new(x, 0.174, z)));
-                            }
-                        }
-                    }
-                    for (side, offset) in [(-1., 0.), (1., 0.5)] {
-                        let [sleeve, forearm] = arm(pose, side);
-                        let [thigh, shin] = leg(pose.body, motion, side, offset);
-                        if pose.lug.is_some() {
-                            matches_grip(pose, forearm, side);
-                        }
-                        matches_grade(&parts.shin, pose.body, shin, foot(motion, offset).1);
-                        for (mesh, transform) in [
-                            (&parts.sleeve, sleeve),
-                            (&parts.forearm, forearm),
-                            (&parts.thigh, thigh),
-                            (&parts.shin, shin),
-                        ] {
-                            vertices(mesh)
-                                .map(|p| pose.body.transform_point(transform.transform_point(p)))
-                                .for_each(within);
-                        }
-                    }
-                }
-            }
+    fn canonical_forward_yaw_matches_cc0_sin_cos_convention() {
+        let cases: [([f32; 2], f32, f32); 5] = [
+            ([0.0, 1.0], 0.0, 1.0),
+            ([1.0, 0.0], 1.0, 0.0),
+            ([0.0, -1.0], 0.0, -1.0),
+            ([-1.0, 0.0], -1.0, 0.0),
+            ([0.6, 0.8], 0.6, 0.8),
+        ];
+        for (fwd, ex, ez) in cases {
+            let yaw = forward_yaw_rad(fwd);
+            let rotated = Quat::from_rotation_y(yaw) * Vec3::Z;
+            assert!(
+                (rotated.x - ex).abs() < 1e-5 && (rotated.z - ez).abs() < 1e-5,
+                "forward {fwd:?} -> yaw {yaw} rotated +Z to {rotated:?}, expected ({ex}, 0, {ez})"
+            );
+            assert!((yaw.sin() - ex).abs() < 1e-5);
+            assert!((yaw.cos() - ez).abs() < 1e-5);
+        }
+
+        // Cardinal facings 0..=3 match `Quat::from_rotation_y(-FRAC_PI_2 * side) * Vec3::NEG_Z`.
+        for side in 0..4_u8 {
+            let yaw = cardinal_facing_yaw_rad(side);
+            let expected = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(side)) * Vec3::NEG_Z;
+            let got = Quat::from_rotation_y(yaw) * Vec3::Z;
+            assert!(
+                (got.x - expected.x).abs() < 1e-5 && (got.z - expected.z).abs() < 1e-5,
+                "cardinal {side}: expected {expected:?}, got {got:?}"
+            );
+        }
+
+        // `-Z`-forward vehicle transforms agree with `forward_yaw_rad`.
+        for fwd in [
+            [0.0_f32, -1.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+            [0.6, -0.8],
+        ] {
+            let vehicle_tf =
+                Transform::from_rotation(Quat::from_rotation_y((-fwd[0]).atan2(-fwd[1])));
+            let yaw_from_tf = neg_z_vehicle_forward_yaw_rad(vehicle_tf);
+            let yaw_from_fwd = forward_yaw_rad(fwd);
+            let a = Quat::from_rotation_y(yaw_from_tf) * Vec3::Z;
+            let b = Quat::from_rotation_y(yaw_from_fwd) * Vec3::Z;
+            assert!(a.distance(b) < 1e-5, "{a:?} vs {b:?} for {fwd:?}");
         }
     }
 
     #[test]
-    fn handles_and_sole_contacts_follow_fixture_decks_and_van_sill() {
-        let parts = inhabited::PorterParts::fitted(7);
+    fn default_transit_lod_protects_lod0_budget_and_maps_clerk_poses() {
+        assert_eq!(DEFAULT_TRANSIT_CC0_LOD, Cc0BodyLod::Lod1);
+
+        let carrying = ClerkMotion {
+            walk_metres: 1.0,
+            stride: 0.8,
+            load: ClerkLoad::Carry,
+        };
+        assert_eq!(
+            carrying.cc0_pose(true, true),
+            (ActorPosture::CarryBag, ActorHeldProp::None, 1.12)
+        );
+
+        let empty_delivery_walk = ClerkMotion {
+            walk_metres: 2.0,
+            stride: 0.7,
+            load: ClerkLoad::Empty,
+        };
+        assert_eq!(
+            empty_delivery_walk.cc0_pose(true, true),
+            (ActorPosture::CarryBag, ActorHeldProp::WovenMarketTote, 1.12)
+        );
+        assert_eq!(
+            empty_delivery_walk.cc0_pose(false, true),
+            (ActorPosture::WorkTending, ActorHeldProp::None, 0.0)
+        );
+
+        let pickup = ClerkMotion {
+            walk_metres: 0.0,
+            stride: 0.0,
+            load: ClerkLoad::Pickup {
+                deck: 0.85,
+                reach: 0.86,
+                portion: 0.5,
+            },
+        };
+        assert_eq!(
+            pickup.cc0_pose(false, false),
+            (ActorPosture::WorkTending, ActorHeldProp::None, 0.0)
+        );
+    }
+
+    #[test]
+    fn crate_lug_clears_fixture_decks_and_van_sill() {
         let carry = ClerkMotion {
             walk_metres: 0.,
             stride: 0.,
@@ -501,7 +377,6 @@ mod tests {
                     },
                     ..carry
                 };
-                let pose = pickup.sample();
                 let lug = pickup.crate_pose().unwrap().translation;
                 assert!(lug.distance(reverse.crate_pose().unwrap().translation) < 0.0001);
                 if sample == 0 {
@@ -519,22 +394,58 @@ mod tests {
                 {
                     assert!(lug.y >= deck + height, "lug clips shelf lip at {lug:?}");
                 }
-                for (side, offset) in [(-1., 0.), (1., 0.5)] {
-                    let [_, forearm] = arm(pose, side);
-                    if pose.grip == 1. {
-                        matches_grip(pose, forearm, side);
-                    }
-                    let [_, shin] = leg(pose.body, pickup, side, offset);
-                    matches_grade(&parts.shin, pose.body, shin, 0.);
-                    for point in vertices(&parts.shin) {
-                        let p = pose.body.transform_point(shin.transform_point(point));
-                        assert!(p.x.abs() <= 0.5 && p.z.abs() <= 0.5, "boot at {p:?}");
-                    }
-                }
             }
             assert!(
                 cleared_rim,
                 "lug leaves before lifting clear of deck {deck}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_legacy_clerk_body_or_porter_parts_spawns_in_active_transit_modules() {
+        let active_sources: [(&str, &str); 14] = [
+            ("ferry.rs", include_str!("ferry.rs")),
+            ("airport.rs", include_str!("airport.rs")),
+            ("airport_traveler.rs", include_str!("airport_traveler.rs")),
+            ("parking.rs", include_str!("parking.rs")),
+            ("transit.rs", include_str!("transit.rs")),
+            ("surface_rail.rs", include_str!("surface_rail.rs")),
+            ("airport_link.rs", include_str!("airport_link.rs")),
+            ("compound_grocery.rs", include_str!("compound_grocery.rs")),
+            ("grocery_delivery.rs", include_str!("grocery_delivery.rs")),
+            ("grocery_clerk.rs", include_str!("grocery_clerk.rs")),
+            ("preserves_market.rs", include_str!("preserves_market.rs")),
+            ("market_receiving.rs", include_str!("market_receiving.rs")),
+            ("market_porter.rs", include_str!("market_porter.rs")),
+            ("work_block/cart.rs", include_str!("work_block/cart.rs")),
+        ];
+        for (name, src) in active_sources {
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            assert!(
+                !prod.contains("Clerk::attach"),
+                "{name} still calls Clerk::attach* in production code"
+            );
+            assert_eq!(
+                prod.matches("LegacyClerkBody {").count(),
+                prod.matches("pub struct LegacyClerkBody {").count(),
+                "{name} still constructs/spawns LegacyClerkBody in production code"
+            );
+            assert!(
+                !prod.contains("PorterParts::fitted"),
+                "{name} still constructs raw PorterParts in production code"
+            );
+            assert!(
+                !prod.contains("get_or_build_porter_parts"),
+                "{name} still uses raw get_or_build_porter_parts in production code"
+            );
+            assert!(
+                !prod.contains("spawn_crowd_cc0_actor"),
+                "{name} still calls deprecated spawn_crowd_cc0_actor instead of spawn_canonical_cc0_actor"
+            );
+            assert!(
+                !prod.contains("update_crowd_cc0_actor"),
+                "{name} still calls deprecated update_crowd_cc0_actor (hardcoded 1/60 dt)"
             );
         }
     }

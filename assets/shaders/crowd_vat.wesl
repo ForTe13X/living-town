@@ -65,19 +65,24 @@ fn unpack_palette_rgba(packed: u32) -> vec4<f32> {
 }
 
 fn resolve_instance_tint(inst: CrowdInstance, region_weights: vec4<f32>) -> vec4<f32> {
-    let c0 = unpack_palette_rgba(inst.palette_packed.x); // skin
-    let c1 = unpack_palette_rgba(inst.palette_packed.y); // primary outfit (shirt)
-    let c2 = unpack_palette_rgba(inst.palette_packed.z); // secondary outfit (trousers / hair)
-    let c3 = unpack_palette_rgba(inst.palette_packed.w); // accent / footwear
+    let c0 = unpack_palette_rgba(inst.palette_packed.x); // skin (ResidentDNA pigment)
+    let c1 = unpack_palette_rgba(inst.palette_packed.y); // primary outfit (outer/inner top)
+    let c2 = unpack_palette_rgba(inst.palette_packed.z); // secondary outfit (bottoms)
+    let c3 = unpack_palette_rgba(inst.palette_packed.w); // accent / footwear / hair
     let w_sum = max(dot(region_weights, vec4<f32>(1.0)), 1e-5);
     let w = region_weights / w_sum;
     let rgb = c0.rgb * w.x + c1.rgb * w.y + c2.rgb * w.z + c3.rgb * w.w;
-    return vec4<f32>(rgb, 1.0);
+    // Pack skin mask (`w.x`) into vertex-color alpha so fragment shading matches CC0 skin vs fabric PBR.
+    return vec4<f32>(rgb, clamp(w.x, 0.0, 1.0));
 }
 
 fn sample_vat_pos(u: f32, frame: f32) -> vec3<f32> {
     let inv_h = vat_params.tex_info.w;
-    let v = clamp((frame + 0.5) * inv_h, 0.5 * inv_h, 1.0 - 0.5 * inv_h);
+    let max_row = max(vat_params.tex_info.y - 1.0, 0.0);
+    // Snap strictly to integer texel row centers so linear-filtered VAT atlases never bleed
+    // across adjacent clip row boundaries during crossfades; temporal blend uses mix(pos_a, pos_b).
+    let row = clamp(floor(frame + 0.5), 0.0, max_row);
+    let v = clamp((row + 0.5) * inv_h, 0.5 * inv_h, 1.0 - 0.5 * inv_h);
     let raw = textureSampleLevel(vat_pos_tex, vat_sampler, vec2<f32>(u, v), 0.0).xyz;
     let encoded = clamp(raw, vec3<f32>(0.0), vec3<f32>(1.0));
     return mix(vat_params.bbox_min.xyz, vat_params.bbox_max.xyz, encoded);
@@ -85,7 +90,9 @@ fn sample_vat_pos(u: f32, frame: f32) -> vec3<f32> {
 
 fn sample_vat_normal(u: f32, frame: f32) -> vec3<f32> {
     let inv_h = vat_params.tex_info.w;
-    let v = clamp((frame + 0.5) * inv_h, 0.5 * inv_h, 1.0 - 0.5 * inv_h);
+    let max_row = max(vat_params.tex_info.y - 1.0, 0.0);
+    let row = clamp(floor(frame + 0.5), 0.0, max_row);
+    let v = clamp((row + 0.5) * inv_h, 0.5 * inv_h, 1.0 - 0.5 * inv_h);
     let encoded = textureSampleLevel(vat_nrm_tex, vat_sampler, vec2<f32>(u, v), 0.0).xy;
     return decode_octa_normal(encoded);
 }
@@ -126,8 +133,10 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     let pos_b = sample_vat_pos(vat_u, inst.clip_frame_b);
     let local_pos = mix(pos_a, pos_b, blend);
 
+    // Unify stature & XZ proportion scaling 1:1 with `CrowdCC0` (`Vec3::splat(h_scale)`) and
+    // `LOD3Impostor` so crossing `55 m / 65 m / 250 m` preserves silhouette height & breadth.
     let h_scale = select(1.0, inst.height_scale, inst.height_scale > 0.1);
-    let xz_scale = mix(1.0, h_scale, 0.45);
+    let xz_scale = h_scale;
     let scaled_pos = vec3<f32>(local_pos.x * xz_scale, local_pos.y * h_scale, local_pos.z * xz_scale);
     let world_pos = rotate_y(scaled_pos, inst.yaw) + inst.world_pos;
 
@@ -147,17 +156,25 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 }
 @if(MOTION_VECTOR_PREPASS) {
     // Reconstruct genuine previous-frame world vertex position from per-instance XZ locomotion
-    // delta packed into `flags_lod.w` (2x16 snorm in [-4, 4] m/frame) plus dt-invariant VAT
+    // delta packed into `flags_lod.w` (2x16 snorm in [-4, 4] m/frame), dt-invariant VAT
     // clip-phase step ([0, 2] frames) and shortest-arc yaw turn delta ([-PI, PI] rad) packed
-    // into `flags_lod.y >> 16u` (`bits 16..23` = i8 yaw/PI, `bits 24..31` = u8 step/2.0).
+    // into `flags_lod.y >> 16u` (`bits 16..23` = i8 yaw/PI, `bits 24..31` = u8 step/2.0), plus
+    // high-precision i16 yaw delta in `flags_lod.x[16..32]` and crossfade sign bit `flags_lod.x & 1u`:
+    // - Normal playback (`flags_lod.x & 1 == 0`): `pos_a` is older frame, `pos_b` is newer frame.
+    // - Crossfade (`flags_lod.x & 1 != 0`): `pos_a` is new clip, `pos_b` is old clip (blend 1->0).
     let world_delta_xz = unpack2x16snorm(inst.flags_lod.w) * 4.0;
     let prev_inst_pos = inst.world_pos - vec3<f32>(world_delta_xz.x, 0.0, world_delta_xz.y);
     let kin_packed = inst.flags_lod.y >> 16u;
     let raw_yaw_u = kin_packed & 0xffu;
     let raw_yaw_i = select(i32(raw_yaw_u), i32(raw_yaw_u) - 256, raw_yaw_u >= 128u);
-    let yaw_delta = clamp(f32(raw_yaw_i) / 127.0, -1.0, 1.0) * 3.14159265;
+    let yaw_delta_kin = clamp(f32(raw_yaw_i) / 127.0, -1.0, 1.0) * 3.14159265;
+    let raw_yaw_i16 = bitcast<i32>(inst.flags_lod.x) >> 16;
+    let yaw_delta_hi = (f32(raw_yaw_i16) / 32767.0) * 3.14159265;
+    let yaw_delta = select(yaw_delta_kin, yaw_delta_hi, raw_yaw_i16 != 0);
     let frame_step = (f32((kin_packed >> 8u) & 0xffu) / 255.0) * 2.0;
-    let prev_local_pos = local_pos - (pos_b - pos_a) * frame_step;
+    let is_crossfade = (inst.flags_lod.x & 1u) != 0u;
+    let frame_dir_sign = select(1.0, -1.0, is_crossfade);
+    let prev_local_pos = local_pos - (pos_b - pos_a) * (frame_step * frame_dir_sign);
     let prev_scaled_pos = vec3<f32>(
         prev_local_pos.x * xz_scale,
         prev_local_pos.y * h_scale,
@@ -205,16 +222,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 @else
     let raw_col = vec4<f32>(0.55, 0.58, 0.62, 1.0);
 
-    // Per-instance deterministic PCG micro-contrast + soft fabric grazing sheen so LOD2 VAT crowd
-    // blends seamlessly with LOD0/LOD1 CC0 residents across midday, golden hour, and night.
+    // Per-region calibrated skin vs woven-fabric PBR shading so LOD2 VAT crowd matches
+    // LOD0/LOD1 CC0 ResidentDNA albedo, roughness, reflectance & grazing sheen seamlessly at 65 m.
+    let skin_w = clamp(raw_col.a, 0.0, 1.0);
     let luma = dot(raw_col.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let ndotv = clamp(dot(pbr.N, pbr.V), 0.0, 1.0);
-    let cloth_sheen = pow(1.0 - ndotv, 3.2) * 0.095;
-    let height_ao = clamp(0.88 + 0.16 * clamp(pbr.N.y * 0.5 + 0.5, 0.0, 1.0), 0.85, 1.05);
-    pbr.material.base_color = vec4<f32>(clamp(raw_col.rgb * height_ao + vec3<f32>(cloth_sheen), vec3<f32>(0.0), vec3<f32>(1.0)), raw_col.a);
-    pbr.material.perceptual_roughness = mix(0.68, 0.84, clamp(luma * 1.15, 0.0, 1.0));
+    let cloth_sheen = pow(1.0 - ndotv, 3.2) * mix(0.088, 0.018, skin_w);
+    let height_ao = clamp(0.89 + 0.14 * clamp(pbr.N.y * 0.5 + 0.5, 0.0, 1.0), 0.86, 1.04);
+    let rgb_floored = max(raw_col.rgb, vec3<f32>(0.048));
+    pbr.material.base_color = vec4<f32>(
+        clamp(rgb_floored * height_ao + vec3<f32>(cloth_sheen), vec3<f32>(0.0), vec3<f32>(1.0)),
+        1.0
+    );
+    let cloth_rough = mix(0.70, 0.86, clamp(luma * 1.12, 0.0, 1.0));
+    pbr.material.perceptual_roughness = mix(cloth_rough, 0.54, skin_w);
     pbr.material.metallic = 0.0;
-    pbr.material.reflectance = vec3<f32>(mix(0.32, 0.24, clamp(luma, 0.0, 1.0)));
+    let cloth_refl = mix(0.28, 0.22, clamp(luma, 0.0, 1.0));
+    pbr.material.reflectance = vec3<f32>(mix(cloth_refl, 0.36, skin_w));
 
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, apply_pbr_lighting(pbr));

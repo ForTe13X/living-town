@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, VecDeque};
 const SIDES: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 const LEVEL: i8 = 2;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HighStreetStudy {
     /// The existing lobby address owns the room on its second upper floor.
     pub building: Point,

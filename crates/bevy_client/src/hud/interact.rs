@@ -7,7 +7,7 @@
 use super::print;
 use bevy::prelude::*;
 use sandbox_world::{
-    Sandbox,
+    PlayerUsableFixture, Sandbox,
     agents::AgentId,
     clock::TimeScale,
     dialogue::{DialogueAction, DialogueOffer, InteractionMenu},
@@ -29,16 +29,106 @@ use crate::{
 };
 
 pub(crate) const INTERACT_RADIUS_M: i32 = 4;
-const MAX_VISIBLE_ACTIONS: usize = 4;
+const MAX_VISIBLE_ACTIONS: usize = 6;
+pub const HIGH_STRESS_BADGE_THRESHOLD: u8 = 68;
 
 const OK_COLOR: Color = Color::srgb(0.32, 0.87, 0.62);
 const WARN_COLOR: Color = Color::srgb(0.96, 0.72, 0.28);
 const CRIT_COLOR: Color = Color::srgb(0.95, 0.36, 0.36);
+const COOL_BADGE_COLOR: Color = Color::srgb(0.42, 0.78, 0.96);
 const TRACK_BG: Color = Color::srgba(0.03, 0.055, 0.068, 0.92);
 const ROW_IDLE_BG: Color = Color::srgba(0.065, 0.105, 0.118, 0.72);
 const ROW_ACTIVE_BG: Color = Color::srgba(0.21, 0.29, 0.26, 0.95);
 const CHIP_BG: Color = Color::srgba(0.10, 0.16, 0.18, 0.94);
 const CHIP_MEDIA_ON: Color = Color::srgba(0.11, 0.28, 0.31, 0.96);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionBadgeSlot {
+    Wet,
+    Cold,
+    Fever,
+    Cut,
+    Sprain,
+    Stress,
+}
+
+impl ConditionBadgeSlot {
+    const ALL: [Self; 6] = [
+        Self::Wet,
+        Self::Cold,
+        Self::Fever,
+        Self::Cut,
+        Self::Sprain,
+        Self::Stress,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Wet => "WET",
+            Self::Cold => "COLD",
+            Self::Fever => "FEVER",
+            Self::Cut => "CUT",
+            Self::Sprain => "SPRAIN",
+            Self::Stress => "STRESS",
+        }
+    }
+
+    const fn is_active(self, cond: ConditionFlags, stress: u8) -> bool {
+        match self {
+            Self::Wet => cond.has(ConditionFlags::WET),
+            Self::Cold => cond.has(ConditionFlags::COLD),
+            Self::Fever => cond.has(ConditionFlags::FEVER),
+            Self::Cut => cond.has(ConditionFlags::CUT),
+            Self::Sprain => cond.has(ConditionFlags::SPRAIN),
+            Self::Stress => stress >= HIGH_STRESS_BADGE_THRESHOLD,
+        }
+    }
+
+    const fn palette(self, stress: u8) -> (Color, Color, Color) {
+        match self {
+            Self::Wet => (
+                Color::srgba(0.09, 0.21, 0.31, 0.94),
+                COOL_BADGE_COLOR,
+                COOL_BADGE_COLOR,
+            ),
+            Self::Cold => (
+                Color::srgba(0.10, 0.24, 0.34, 0.94),
+                Color::srgb(0.62, 0.88, 0.99),
+                Color::srgb(0.76, 0.94, 1.0),
+            ),
+            Self::Fever | Self::Cut => (
+                Color::srgba(0.36, 0.10, 0.12, 0.94),
+                CRIT_COLOR,
+                Color::srgb(1.0, 0.84, 0.84),
+            ),
+            Self::Sprain => (
+                Color::srgba(0.34, 0.22, 0.08, 0.94),
+                WARN_COLOR,
+                Color::srgb(1.0, 0.90, 0.72),
+            ),
+            Self::Stress if stress >= 85 => (
+                Color::srgba(0.36, 0.10, 0.12, 0.94),
+                CRIT_COLOR,
+                Color::srgb(1.0, 0.84, 0.84),
+            ),
+            Self::Stress => (
+                Color::srgba(0.34, 0.21, 0.08, 0.94),
+                WARN_COLOR,
+                Color::srgb(1.0, 0.90, 0.72),
+            ),
+        }
+    }
+}
+
+/// Active compact condition & high-stress pill labels (`WET`, `COLD`, `FEVER`, `CUT`, `SPRAIN`,
+/// and `STRESS` when `stress >= HIGH_STRESS_BADGE_THRESHOLD`).
+pub fn active_condition_badge_labels(cond: ConditionFlags, stress: u8) -> Vec<&'static str> {
+    ConditionBadgeSlot::ALL
+        .into_iter()
+        .filter(|slot| slot.is_active(cond, stress))
+        .map(ConditionBadgeSlot::label)
+        .collect()
+}
 
 #[derive(Component)]
 pub struct InteractHudPanel;
@@ -53,19 +143,23 @@ enum NeedSlot {
     Health,
     Hunger,
     Thirst,
+    Bladder,
+    Hygiene,
     Fatigue,
-    Warmth,
-    Morale,
+    Fun,
+    Social,
 }
 
 impl NeedSlot {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Health,
         Self::Hunger,
         Self::Thirst,
+        Self::Bladder,
+        Self::Hygiene,
         Self::Fatigue,
-        Self::Warmth,
-        Self::Morale,
+        Self::Fun,
+        Self::Social,
     ];
 
     const fn title(self) -> &'static str {
@@ -73,9 +167,11 @@ impl NeedSlot {
             Self::Health => "HP",
             Self::Hunger => "HUNGER",
             Self::Thirst => "THIRST",
+            Self::Bladder => "BLADDER",
+            Self::Hygiene => "HYGIENE",
             Self::Fatigue => "FATIGUE",
-            Self::Warmth => "WARMTH",
-            Self::Morale => "MORALE",
+            Self::Fun => "FUN",
+            Self::Social => "SOCIAL",
         }
     }
 
@@ -84,19 +180,22 @@ impl NeedSlot {
             Self::Health => Color::srgb(0.33, 0.88, 0.62),
             Self::Hunger => Color::srgb(0.95, 0.73, 0.32),
             Self::Thirst => Color::srgb(0.38, 0.78, 0.96),
+            Self::Bladder => Color::srgb(0.46, 0.84, 0.82),
+            Self::Hygiene => Color::srgb(0.36, 0.88, 0.78),
             Self::Fatigue => Color::srgb(0.70, 0.56, 0.96),
-            Self::Warmth => Color::srgb(0.96, 0.56, 0.36),
-            Self::Morale => Color::srgb(0.97, 0.85, 0.42),
+            Self::Fun => Color::srgb(0.97, 0.68, 0.38),
+            Self::Social => Color::srgb(0.94, 0.58, 0.76),
         }
     }
 
-    /// Returns `(bar_percent 0..=100, numeric_value, color)` where stress-like needs
-    /// (`Hunger`, `Thirst`, `Fatigue`) shift amber/crimson when high, while `Health`,
-    /// `Warmth`, and `Morale` shift amber/crimson when low.
+    /// Returns `(bar_percent 0..=100, numeric_value, color)` where pressure-like needs
+    /// (`Hunger`, `Thirst`, `Bladder`, `Fatigue`) shift amber/crimson when high, while
+    /// vitality/satisfaction meters (`Health`, `Hygiene`, `Fun`, `Social`) shift amber/crimson
+    /// when low.
     fn eval(self, raw: u8) -> (f32, u8, Color) {
         let clamped = raw.min(100);
         let color = match self {
-            Self::Health | Self::Morale => {
+            Self::Health | Self::Hygiene | Self::Fun | Self::Social => {
                 if clamped <= 25 {
                     CRIT_COLOR
                 } else if clamped <= 45 {
@@ -105,10 +204,11 @@ impl NeedSlot {
                     self.base_color()
                 }
             }
-            Self::Warmth => {
-                if clamped <= 20 {
-                    Color::srgb(0.45, 0.72, 0.98)
-                } else if clamped <= 35 {
+            Self::Bladder => {
+                // Aligned with CharacterDrivesPacked::BLADDER_{CRITICAL=85, HIGH=65}_THRESHOLD.
+                if clamped >= 85 {
+                    CRIT_COLOR
+                } else if clamped >= 65 {
                     WARN_COLOR
                 } else {
                     self.base_color()
@@ -138,12 +238,14 @@ enum VisualText {
     CashChip,
     ZoneChip,
     NeedVal(NeedSlot),
-    Conditions,
+    WarmthMoraleLine,
+    ConditionBadgeText(ConditionBadgeSlot),
     RoutineStage,
     ClothingChip,
     RoutineStep,
     CommonsenseTrace,
     MediaChip,
+    FixturePrompt,
     NpcHeader,
     NpcStats,
     NpcHint,
@@ -162,9 +264,11 @@ enum VisualStyle {
     WaterPill,
     NeedFill(NeedSlot),
     ConditionsWrap,
+    ConditionPill(ConditionBadgeSlot),
     RoutineFill,
     StageSeg(usize),
     MediaPill,
+    FixturePromptWrap,
     NpcCard,
     NpcAvatarDot,
     NpcRelFill,
@@ -252,6 +356,33 @@ fn format_cents(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     let abs = cents.abs();
     format!("{sign}${}.{:02}", abs / 100, abs % 100)
+}
+
+fn mood_label(morale: u8) -> &'static str {
+    if morale >= 75 {
+        "Upbeat"
+    } else if morale >= 50 {
+        "Steady"
+    } else if morale >= 30 {
+        "Low"
+    } else {
+        "Stressed"
+    }
+}
+
+/// Format contextual `[E]` prompt for a player-usable world fixture (e.g. `"E Use Restroom"`,
+/// `"E Take Shower"`, `"E Wash Up"`, `"E Order Meal ($12.00)"`, `"E Enjoy Venue"`,
+/// `"E Clock In Shift"`, `"E Buy Goods"`).
+pub fn format_player_fixture_prompt(fixture: PlayerUsableFixture) -> String {
+    if fixture.cost_cents > 0 {
+        format!(
+            "E {} ({})",
+            fixture.kind.prompt_label(),
+            format_cents(fixture.cost_cents)
+        )
+    } else {
+        format!("E {}", fixture.kind.prompt_label())
+    }
 }
 
 fn time_scale_label(scale: TimeScale) -> &'static str {
@@ -497,32 +628,66 @@ pub fn format_clock_and_utilities(world: &Sandbox) -> String {
     )
 }
 
+fn format_npc_weather_gear(has_winter_coat: bool, has_rain_gear: bool) -> &'static str {
+    match (has_winter_coat, has_rain_gear) {
+        (true, true) => "Coat+Rain",
+        (true, false) => "Coat",
+        (false, true) => "Rain",
+        (false, false) => "Light",
+    }
+}
+
+fn format_npc_live_inspector_line(
+    snap: &sandbox_world::InspectedAgentLiveSnapshot,
+    rel_score: i16,
+) -> String {
+    let occupation = if snap.occupation_label.is_empty() {
+        snap.role_label.as_str()
+    } else {
+        snap.occupation_label.as_str()
+    };
+    let job_tag = if snap.sector_label.is_empty() {
+        occupation.to_owned()
+    } else {
+        format!("{occupation} ({})", snap.sector_label)
+    };
+    let wage_tag = if snap.wage_cents_per_hour > 0 {
+        format!("  ·  {}/h", format_cents(snap.wage_cents_per_hour))
+    } else {
+        String::new()
+    };
+    let badges = active_condition_badge_labels(snap.conditions, snap.stress);
+    let cond_tag = if badges.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  [{}]", badges.join("/"))
+    };
+    let wear_pct = (snap.apparel_wear_01.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let gear = format_npc_weather_gear(snap.has_winter_coat, snap.has_rain_gear);
+    format!(
+        "{job_tag}{wage_tag}  ·  {}  ·  {} ({})  ·  Mood {}  ·  Stress {}  ·  Wear {wear_pct}% ({gear}){cond_tag}  ·  Rel {:+}",
+        format_cents(snap.wallet_cents),
+        snap.current_desire_label,
+        snap.current_atomic_label,
+        mood_label(snap.needs.morale),
+        snap.stress,
+        rel_score,
+    )
+}
+
 pub fn format_needs_and_routine(world: &Sandbox) -> String {
+    let protagonist_id = world.active_protagonist_id();
     let n = world.player_needs();
+    let d = world.agent_store().drives_of(protagonist_id);
     let cond = world.player_conditions();
-    let mut flags = Vec::new();
-    if cond.has(ConditionFlags::COLD) {
-        flags.push("COLD");
-    }
-    if cond.has(ConditionFlags::SPRAIN) {
-        flags.push("SPRAIN");
-    }
-    if cond.has(ConditionFlags::CUT) {
-        flags.push("CUT");
-    }
-    if cond.has(ConditionFlags::FEVER) {
-        flags.push("FEVER");
-    }
-    if cond.has(ConditionFlags::WET) {
-        flags.push("WET");
-    }
+    let flags = active_condition_badge_labels(cond, n.stress);
     let cond_text = if flags.is_empty() {
         String::new()
     } else {
         format!(" [{}]", flags.join("/"))
     };
 
-    let (proc_text, atomic_text, media_text) = match world.agent_routine(AgentId(0)) {
+    let (proc_text, atomic_text, media_text) = match world.agent_routine(protagonist_id) {
         Some(state) => {
             let proc_name = state
                 .active_procedure
@@ -545,11 +710,15 @@ pub fn format_needs_and_routine(world: &Sandbox) -> String {
     };
 
     format!(
-        "Hunger {} / Thirst {} / Fatigue {} / Health {} / Warmth {} / Morale {}{}\nRoutine: {} / Step: {} / Media: {}",
+        "HP {} / Hunger {} / Thirst {} / Bladder {} / Hygiene {} / Fatigue {} / Fun {} / Social {} / Warmth {} / Morale {}{}\nRoutine: {} / Step: {} / Media: {}",
+        n.health,
         n.hunger,
         n.thirst,
+        d.bladder,
+        n.hygiene,
         n.fatigue,
-        n.health,
+        d.fun,
+        d.social,
         n.warmth,
         n.morale,
         cond_text,
@@ -564,7 +733,7 @@ pub fn collect_interact_entries(menu: &InteractionMenu) -> Vec<InteractEntry> {
     for offer in &menu.offers {
         match offer {
             DialogueOffer::BuySell(quotes) => {
-                for q in quotes.iter().take(3) {
+                for q in quotes {
                     entries.push(InteractEntry {
                         label: format!(
                             "Buy {} ({}, {} left)",
@@ -684,15 +853,59 @@ pub fn format_interaction_panel(world: &Sandbox, state: &InteractPanelState) -> 
         format_needs_and_routine(world),
     ];
 
+    if let Some(fixture) = world.player_usable_fixture_at(world.player()) {
+        lines.push(format!(
+            "Fixture: {}",
+            format_player_fixture_prompt(fixture)
+        ));
+    }
+
     let nearby = world.nearby_interactable_npcs(INTERACT_RADIUS_M);
     if let Some((menu, entries)) = active_npc_menu(world, state) {
-        lines.push(format!(
-            "NPC ({} nearby): {} / {} / {}",
-            nearby.len(),
-            menu.npc_name,
-            menu.role,
-            format_cents(menu.npc_cents)
-        ));
+        if let Some(snap) = world.inspected_agent_live_snapshot(menu.npc) {
+            let occupation = if snap.occupation_label.is_empty() {
+                snap.role_label.as_str()
+            } else {
+                snap.occupation_label.as_str()
+            };
+            let sector_str = if snap.sector_label.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", snap.sector_label)
+            };
+            let wage_str = if snap.wage_cents_per_hour > 0 {
+                format!(" {}/h", format_cents(snap.wage_cents_per_hour))
+            } else {
+                String::new()
+            };
+            let badges = active_condition_badge_labels(snap.conditions, snap.stress);
+            let cond_str = if badges.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", badges.join("/"))
+            };
+            let wear_pct = (snap.apparel_wear_01.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let gear = format_npc_weather_gear(snap.has_winter_coat, snap.has_rain_gear);
+            lines.push(format!(
+                "NPC ({} nearby): {} / {occupation}{sector_str}{wage_str} / {} / Desire: {} ({}) / Mood: {} ({}) / Stress {} / Wear {wear_pct}% ({gear}){cond_str}",
+                nearby.len(),
+                menu.npc_name,
+                format_cents(snap.wallet_cents),
+                snap.current_desire_label,
+                snap.current_atomic_label,
+                mood_label(snap.needs.morale),
+                snap.needs.morale,
+                snap.stress,
+            ));
+        } else {
+            lines.push(format!(
+                "NPC ({} nearby): {} / {} / {}",
+                nearby.len(),
+                menu.npc_name,
+                menu.role,
+                format_cents(menu.npc_cents)
+            ));
+        }
         let idx = if entries.is_empty() {
             0
         } else {
@@ -860,11 +1073,22 @@ pub fn interact_controls(
             }
         }
         expedition.status = outcome.summary.clone();
-        state.push_banner(
-            format!("{} | {}", menu.npc_name, menu.role),
-            outcome.summary.clone(),
-            5.5,
-        );
+        let speaker = expedition
+            .world
+            .inspected_agent_live_snapshot(menu.npc)
+            .map_or_else(
+                || format!("{} | {}", menu.npc_name, menu.role),
+                |snap| {
+                    format!(
+                        "{} | {} | {} ({})",
+                        menu.npc_name,
+                        snap.role_label,
+                        snap.current_desire_label,
+                        mood_label(snap.needs.morale),
+                    )
+                },
+            );
+        state.push_banner(speaker, outcome.summary.clone(), 5.5);
         state.push_outcome(outcome.summary, 9.5);
     }
 }
@@ -1072,7 +1296,7 @@ fn setup_interact_hud(
                     });
                 });
 
-            // 2-column x 3-row visual need progress bars
+            // 2-column x 4-row compact visual need progress bars (8 live bars)
             for pair in NeedSlot::ALL.chunks_exact(2) {
                 panel
                     .spawn(Node {
@@ -1087,7 +1311,7 @@ fn setup_interact_hud(
                                 flex_grow: 1.0,
                                 flex_basis: percent(50),
                                 flex_direction: FlexDirection::Column,
-                                row_gap: px(3),
+                                row_gap: px(2),
                                 ..default()
                             })
                             .with_children(|col| {
@@ -1097,13 +1321,13 @@ fn setup_interact_hud(
                                     ..default()
                                 })
                                 .with_children(|hdr| {
-                                    hdr.spawn(label(slot.title(), 10.0, MUTED));
-                                    hdr.spawn((label("50", 10.0, INK), VisualText::NeedVal(slot)));
+                                    hdr.spawn(label(slot.title(), 9.5, MUTED));
+                                    hdr.spawn((label("50", 9.5, INK), VisualText::NeedVal(slot)));
                                 });
                                 col.spawn((
                                     Node {
                                         width: percent(100),
-                                        height: px(7),
+                                        height: px(6),
                                         border_radius: BorderRadius::all(px(999)),
                                         overflow: Overflow::clip(),
                                         ..default()
@@ -1127,27 +1351,55 @@ fn setup_interact_hud(
                     });
             }
 
-            // Optional condition flags strip (hidden when healthy)
+            // Compact WARMTH / MORALE line completing the 10-need daily life readout
+            panel.spawn((
+                label("WARMTH 50  ·  MORALE 75", 9.8, MUTED),
+                VisualText::WarmthMoraleLine,
+            ));
+
+            // Compact condition & high-stress pill badges (hidden when healthy & calm)
             panel
                 .spawn((
                     Node {
                         display: Display::None,
-                        padding: UiRect {
-                            left: px(8),
-                            right: px(8),
-                            top: px(3),
-                            bottom: px(3),
-                        },
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(5)),
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(4),
+                        row_gap: px(4),
                         ..default()
                     },
-                    BackgroundColor(Color::srgba(0.35, 0.10, 0.12, 0.85)),
-                    BorderColor::all(CRIT_COLOR.with_alpha(0.6)),
+                    BackgroundColor(Color::NONE),
                     VisualStyle::ConditionsWrap,
                 ))
-                .with_children(|c| {
-                    c.spawn((label("", 10.0, INK), VisualText::Conditions));
+                .with_children(|row| {
+                    for slot in ConditionBadgeSlot::ALL {
+                        let (bg, border, text_col) = slot.palette(HIGH_STRESS_BADGE_THRESHOLD);
+                        row.spawn((
+                            Node {
+                                display: Display::None,
+                                padding: UiRect {
+                                    left: px(6),
+                                    right: px(6),
+                                    top: px(2),
+                                    bottom: px(2),
+                                },
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(5)),
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            BackgroundColor(bg),
+                            BorderColor::all(border.with_alpha(0.70)),
+                            VisualStyle::ConditionPill(slot),
+                        ))
+                        .with_children(|pill| {
+                            pill.spawn((
+                                label(slot.label(), 9.5, text_col),
+                                VisualText::ConditionBadgeText(slot),
+                            ));
+                        });
+                    }
                 });
 
             // Elevated Daily Routine inner card
@@ -1249,6 +1501,40 @@ fn setup_interact_hud(
                     });
                     // Compact commonsense verification badge (clean "CS: OK", warns only on violation)
                     rc.spawn((label("CS: OK", 9.5, OK_COLOR), VisualText::CommonsenseTrace));
+                });
+
+            // Contextual [E] player-usable world fixture prompt pill (shown only when in reach)
+            panel
+                .spawn((
+                    Node {
+                        display: Display::None,
+                        width: percent(100),
+                        padding: UiRect {
+                            left: px(9),
+                            right: px(9),
+                            top: px(5),
+                            bottom: px(5),
+                        },
+                        border: UiRect {
+                            left: px(2),
+                            right: px(1),
+                            top: px(1),
+                            bottom: px(1),
+                        },
+                        border_radius: BorderRadius::all(px(6)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.11, 0.22, 0.20, 0.92)),
+                    BorderColor {
+                        left: print::SUN,
+                        top: PANEL_DIVIDER,
+                        right: PANEL_DIVIDER,
+                        bottom: PANEL_DIVIDER,
+                    },
+                    VisualStyle::FixturePromptWrap,
+                ))
+                .with_children(|fp| {
+                    fp.spawn((label("", 11.5, print::SUN), VisualText::FixturePrompt));
                 });
 
             // Idle NPC hint (hidden by default so card remains airy & uncluttered when solo)
@@ -1496,6 +1782,7 @@ struct InteractHudKey {
     seed: u64,
     version: u32,
     restore_epoch: u64,
+    protagonist_id: u32,
     tick: u64,
     minute: u16,
     scale: u16,
@@ -1514,8 +1801,11 @@ struct InteractHudKey {
     driven_kind: Option<u8>,
     power_on: bool,
     water_on: bool,
-    needs: [u8; 6],
+    needs: [u8; 8],
+    drives: [u8; 5],
     cond_bits: u16,
+    fixture_prompt: Option<(u8, i64)>,
+    npc_live_sig: Option<(u8, u8, u8, u8, u16, i64)>,
     routine_sig: (u8, Option<u16>, u16, u8, u8),
 }
 
@@ -1542,10 +1832,27 @@ fn sync_interact_hud(
         point: world.player(),
         level: world.player_level(),
     };
+    let protagonist_id = world.active_protagonist_id();
     let util = world.district_utilities_at(pos.point);
     let n = world.player_needs();
+    let d = world.agent_store().drives_of(protagonist_id);
     let cond = world.player_conditions();
-    let routine = world.agent_routine(AgentId(0));
+    let usable_fixture = world.player_usable_fixture_at(pos.point);
+    let npc_live_sig = state.selected_npc.and_then(|id| {
+        if !world.agent_store().is_alive(id) {
+            return None;
+        }
+        let nn = world.agent_needs(id);
+        let nd = world.agent_store().drives_of(id);
+        let nc = world.agent_conditions(id);
+        let na = world.agent_store().current_atomic_of(id);
+        let w = world
+            .agent_store()
+            .get_warm(id)
+            .map_or(0, |warm| world.agent_wallet_cents(warm.stable_id));
+        Some((nd.desire_tag, na, nn.morale, nn.stress, nc.0, w))
+    });
+    let routine = world.agent_routine(protagonist_id);
     let routine_sig = match routine {
         Some(r) => (
             r.clothing as u8,
@@ -1573,6 +1880,7 @@ fn sync_interact_hud(
         seed: world.seed(),
         version: world.generation_version(),
         restore_epoch: expedition.view_restore_epoch,
+        protagonist_id: protagonist_id.0,
         tick: world.inhabitant_tick(),
         minute: clock.minute_of_day,
         scale: clock.time_scale.multiplier(),
@@ -1591,8 +1899,13 @@ fn sync_interact_hud(
         driven_kind: driven_vehicle.as_ref().map(|d| d.kind as u8),
         power_on: util.power_on,
         water_on: util.water_on,
-        needs: [n.health, n.hunger, n.thirst, n.fatigue, n.warmth, n.morale],
+        needs: [
+            n.health, n.hunger, n.thirst, n.hygiene, n.fatigue, n.warmth, n.morale, n.stress,
+        ],
+        drives: [d.bladder, d.fun, d.social, d.comfort, d.desire_tag],
         cond_bits: cond.0,
+        fixture_prompt: usable_fixture.map(|f| (f.kind as u8, f.cost_cents)),
+        npc_live_sig,
         routine_sig,
     };
     if cached_key.as_ref() == Some(&key) {
@@ -1633,28 +1946,28 @@ fn sync_interact_hud(
         NeedSlot::Health => n.health,
         NeedSlot::Hunger => n.hunger,
         NeedSlot::Thirst => n.thirst,
+        NeedSlot::Bladder => d.bladder,
+        NeedSlot::Hygiene => n.hygiene,
         NeedSlot::Fatigue => n.fatigue,
-        NeedSlot::Warmth => n.warmth,
-        NeedSlot::Morale => n.morale,
+        NeedSlot::Fun => d.fun,
+        NeedSlot::Social => d.social,
     };
+    let warmth_morale_str = format!(
+        "WARMTH {}  ·  MORALE {}  ·  STRESS {}",
+        n.warmth, n.morale, n.stress
+    );
+    let warmth_morale_col = if n.warmth <= 20 || n.morale <= 25 || n.stress >= 85 {
+        CRIT_COLOR
+    } else if n.warmth <= 35 || n.morale <= 45 || n.stress >= HIGH_STRESS_BADGE_THRESHOLD {
+        WARN_COLOR
+    } else {
+        MUTED
+    };
+    let fixture_prompt_str = usable_fixture.map(format_player_fixture_prompt);
 
-    let mut cond_flags = Vec::new();
-    if cond.has(ConditionFlags::COLD) {
-        cond_flags.push("COLD");
-    }
-    if cond.has(ConditionFlags::WET) {
-        cond_flags.push("WET");
-    }
-    if cond.has(ConditionFlags::SPRAIN) {
-        cond_flags.push("SPRAIN");
-    }
-    if cond.has(ConditionFlags::CUT) {
-        cond_flags.push("CUT");
-    }
-    if cond.has(ConditionFlags::FEVER) {
-        cond_flags.push("FEVER");
-    }
-    let cond_str = cond_flags.join(" | ");
+    let any_condition_badge = ConditionBadgeSlot::ALL
+        .into_iter()
+        .any(|slot| slot.is_active(cond, n.stress));
 
     let (clothing_str, stage_opt, stage_text, step_text, step_pct, media_ch, completed_mask) =
         match routine {
@@ -1747,6 +2060,9 @@ fn sync_interact_hud(
 
     let nearby = world.nearby_interactable_npcs(INTERACT_RADIUS_M);
     let active_npc = active_npc_menu(world, &state);
+    let active_npc_live = active_npc
+        .as_ref()
+        .and_then(|(menu, _)| world.inspected_agent_live_snapshot(menu.npc));
     let (rel_score, fam_score) = active_npc
         .as_ref()
         .and_then(|(menu, _)| {
@@ -1765,6 +2081,13 @@ fn sync_interact_hud(
             0
         } else {
             state.selected_action % entries.len()
+        }
+    });
+    let action_window_start = active_npc.as_ref().map_or(0, |(_, entries)| {
+        if entries.len() <= MAX_VISIBLE_ACTIONS || selected_idx < MAX_VISIBLE_ACTIONS {
+            0
+        } else {
+            (selected_idx + 1 - MAX_VISIBLE_ACTIONS).min(entries.len() - MAX_VISIBLE_ACTIONS)
         }
     });
     let quote_str = match (&state.last_outcome, state.rumor_feed.last()) {
@@ -1819,7 +2142,21 @@ fn sync_interact_hud(
                 **text = format!("{val}");
                 color.0 = col;
             }
-            VisualText::Conditions => **text = format!("STATUS: {cond_str}"),
+            VisualText::WarmthMoraleLine => {
+                **text = warmth_morale_str.clone();
+                color.0 = warmth_morale_col;
+            }
+            VisualText::ConditionBadgeText(slot) => {
+                let (_, _, text_col) = slot.palette(n.stress);
+                **text = if slot == ConditionBadgeSlot::Stress
+                    && n.stress >= HIGH_STRESS_BADGE_THRESHOLD
+                {
+                    format!("STRESS {}", n.stress)
+                } else {
+                    slot.label().into()
+                };
+                color.0 = text_col;
+            }
             VisualText::RoutineStage => **text = stage_text.clone(),
             VisualText::ClothingChip => **text = clothing_str.into(),
             VisualText::RoutineStep => **text = step_text.clone(),
@@ -1835,6 +2172,13 @@ fn sync_interact_hud(
                 **text = media_str.clone();
                 color.0 = if media_on { ACCENT } else { MUTED };
             }
+            VisualText::FixturePrompt => {
+                if let Some(prompt) = &fixture_prompt_str {
+                    **text = prompt.clone();
+                } else {
+                    text.0.clear();
+                }
+            }
             VisualText::NpcHeader => {
                 if let Some((menu, _)) = &active_npc {
                     **text = if nearby.len() > 1 {
@@ -1846,13 +2190,17 @@ fn sync_interact_hud(
             }
             VisualText::NpcStats => {
                 if let Some((menu, _)) = &active_npc {
-                    **text = format!(
-                        "{}  ·  {}  ·  Rel {:+}  ·  Fam {}",
-                        menu.role,
-                        format_cents(menu.npc_cents),
-                        rel_score,
-                        fam_score
-                    );
+                    if let Some(snap) = &active_npc_live {
+                        **text = format_npc_live_inspector_line(snap, rel_score);
+                    } else {
+                        **text = format!(
+                            "{}  ·  {}  ·  Rel {:+}  ·  Fam {}",
+                            menu.role,
+                            format_cents(menu.npc_cents),
+                            rel_score,
+                            fam_score
+                        );
+                    }
                 }
             }
             VisualText::NpcHint => {}
@@ -1863,11 +2211,12 @@ fn sync_interact_hud(
                     "N   Person       O   Action       K   Confirm".into()
                 };
             }
-            VisualText::ActionLabel(idx) => {
+            VisualText::ActionLabel(slot_idx) => {
+                let abs_idx = action_window_start + slot_idx;
                 if let Some((_, entries)) = &active_npc
-                    && let Some(entry) = entries.get(idx)
+                    && let Some(entry) = entries.get(abs_idx)
                 {
-                    let marker = if idx == selected_idx {
+                    let marker = if abs_idx == selected_idx {
                         "◆   "
                     } else {
                         "     "
@@ -1876,7 +2225,7 @@ fn sync_interact_hud(
                     **text = format!("{marker}{}{suffix}", entry.label);
                     color.0 = if !entry.enabled {
                         MUTED
-                    } else if idx == selected_idx {
+                    } else if abs_idx == selected_idx {
                         print::SUN
                     } else {
                         INK
@@ -1947,11 +2296,20 @@ fn sync_interact_hud(
                 bg.0 = col;
             }
             VisualStyle::ConditionsWrap => {
-                node.display = if cond_flags.is_empty() {
-                    Display::None
-                } else {
+                node.display = if any_condition_badge {
                     Display::Flex
+                } else {
+                    Display::None
                 };
+            }
+            VisualStyle::ConditionPill(slot) => {
+                let active = slot.is_active(cond, n.stress);
+                node.display = if active { Display::Flex } else { Display::None };
+                let (pill_bg, pill_border, _) = slot.palette(n.stress);
+                bg.0 = pill_bg;
+                if let Some(mut b) = border {
+                    b.set_all(pill_border.with_alpha(0.70));
+                }
             }
             VisualStyle::RoutineFill => {
                 node.width = percent(step_pct);
@@ -1982,6 +2340,13 @@ fn sync_interact_hud(
                     });
                 }
             }
+            VisualStyle::FixturePromptWrap => {
+                node.display = if fixture_prompt_str.is_some() {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+            }
             VisualStyle::NpcIdleHint => {
                 node.display = Display::None;
             }
@@ -2001,11 +2366,12 @@ fn sync_interact_hud(
                 let pct = (f32::from(fam_score) * 5.0).clamp(4.0, 100.0);
                 node.width = percent(pct);
             }
-            VisualStyle::ActionRow(idx) => {
+            VisualStyle::ActionRow(slot_idx) => {
+                let abs_idx = action_window_start + slot_idx;
                 let count = active_npc.as_ref().map_or(0, |(_, e)| e.len());
-                if idx < count {
+                if abs_idx < count {
                     node.display = Display::Flex;
-                    let active = idx == selected_idx;
+                    let active = abs_idx == selected_idx;
                     bg.0 = if active { ROW_ACTIVE_BG } else { ROW_IDLE_BG };
                     if let Some(mut b) = border {
                         b.left = if active { print::SUN } else { PANEL_DIVIDER };
@@ -2164,6 +2530,249 @@ mod tests {
         assert_eq!(
             app.world().resource::<Expedition>().world.time_scale(),
             TimeScale::X4
+        );
+    }
+
+    #[test]
+    fn eight_bar_player_needs_hud_covers_bladder_hygiene_fun_social_and_all_quotes() {
+        use sandbox_world::PlayerFixtureActionKind;
+        assert_eq!(NeedSlot::ALL.len(), 8);
+        assert_eq!(NeedSlot::Bladder.eval(90).2, CRIT_COLOR);
+        assert_eq!(NeedSlot::Bladder.eval(70).2, WARN_COLOR);
+        assert_eq!(NeedSlot::Bladder.eval(20).2, NeedSlot::Bladder.base_color());
+        assert_eq!(NeedSlot::Hygiene.eval(20).2, CRIT_COLOR);
+        assert_eq!(NeedSlot::Fun.eval(15).2, CRIT_COLOR);
+        assert_eq!(NeedSlot::Social.eval(35).2, WARN_COLOR);
+
+        // Live 10-need text readout includes bladder, hygiene, fun, social, warmth, and morale.
+        let world = Sandbox::new(88);
+        let readout = format_needs_and_routine(&world);
+        for token in [
+            "HP", "Hunger", "Thirst", "Bladder", "Hygiene", "Fatigue", "Fun", "Social", "Warmth",
+            "Morale",
+        ] {
+            assert!(readout.contains(token), "missing {token} in {readout}");
+        }
+
+        // Uncapped retail quote menu exposes all stocked categories (> 3 quotes).
+        let quotes = vec![
+            TradeQuote {
+                item: ItemKind::Bread,
+                label: "Bread roll",
+                buy_price_cents: 250,
+                sell_price_cents: 150,
+                stock_qty: 5,
+            },
+            TradeQuote {
+                item: ItemKind::Milk,
+                label: "Bottle of fresh milk",
+                buy_price_cents: 320,
+                sell_price_cents: 200,
+                stock_qty: 4,
+            },
+            TradeQuote {
+                item: ItemKind::Soap,
+                label: "Soap bar",
+                buy_price_cents: 280,
+                sell_price_cents: 180,
+                stock_qty: 6,
+            },
+            TradeQuote {
+                item: ItemKind::BlankPaper,
+                label: "Toilet tissue",
+                buy_price_cents: 220,
+                sell_price_cents: 120,
+                stock_qty: 8,
+            },
+            TradeQuote {
+                item: ItemKind::Bandage,
+                label: "Rolled bandage",
+                buy_price_cents: 450,
+                sell_price_cents: 300,
+                stock_qty: 3,
+            },
+        ];
+        let menu = InteractionMenu {
+            npc: AgentId(2),
+            npc_name: "Marta".into(),
+            npc_stable_id: 22,
+            role: "Shopkeeper",
+            position: StoreyPosition {
+                point: worldgen::Point::new(0, 0),
+                level: 0,
+            },
+            ownership: OwnershipZone::Public,
+            offers: vec![DialogueOffer::BuySell(quotes)],
+            player_cents: 5_000,
+            npc_cents: 5_000,
+        };
+        let entries = collect_interact_entries(&menu);
+        assert_eq!(entries.len(), 10, "all 5 buy+sell pairs must be exposed");
+        assert!(entries.iter().any(|e| matches!(
+            e.action,
+            DialogueAction::BuyItem {
+                item: ItemKind::Bandage,
+                qty: 1
+            }
+        )));
+
+        // Contextual fixture prompt formats all player-usable fixture kinds cleanly.
+        for kind in [
+            PlayerFixtureActionKind::Toilet,
+            PlayerFixtureActionKind::Shower,
+            PlayerFixtureActionKind::Vanity,
+            PlayerFixtureActionKind::Bed,
+            PlayerFixtureActionKind::Stove,
+            PlayerFixtureActionKind::DinerSeat,
+            PlayerFixtureActionKind::EntertainmentSeat,
+            PlayerFixtureActionKind::ShopShelf,
+            PlayerFixtureActionKind::Workstation,
+        ] {
+            let prompt = format_player_fixture_prompt(PlayerUsableFixture {
+                kind,
+                at: StoreyPosition {
+                    point: worldgen::Point::new(0, 0),
+                    level: 0,
+                },
+                building: worldgen::Point::new(0, 0),
+                label: kind.prompt_label(),
+                cost_cents: if kind == PlayerFixtureActionKind::DinerSeat {
+                    1_200
+                } else {
+                    0
+                },
+            });
+            assert!(prompt.starts_with("E "), "{prompt}");
+            if kind == PlayerFixtureActionKind::DinerSeat {
+                assert!(prompt.contains("$12.00"), "{prompt}");
+            }
+        }
+
+        // UI setup spawns all 8 NeedFill bars + WarmthMoraleLine + FixturePrompt.
+        let mut app = App::new();
+        app.init_resource::<HudVisibility>()
+            .init_resource::<InteractPanelState>()
+            .init_resource::<super::print::Print>()
+            .insert_resource(Expedition::test_instance(Sandbox::new(42)))
+            .add_systems(Update, (setup_interact_hud, sync_interact_hud).chain());
+        app.update();
+        let world_ref = app.world_mut();
+        let bar_count = world_ref
+            .query::<&VisualStyle>()
+            .iter(world_ref)
+            .filter(|s| matches!(s, VisualStyle::NeedFill(_)))
+            .count();
+        assert_eq!(bar_count, 8, "InteractHudPanel must spawn 8 live need bars");
+        let has_warmth_morale = world_ref
+            .query::<(&VisualText, &Text)>()
+            .iter(world_ref)
+            .any(|(t, txt)| {
+                matches!(t, VisualText::WarmthMoraleLine)
+                    && txt.0.contains("WARMTH")
+                    && txt.0.contains("MORALE")
+            });
+        assert!(has_warmth_morale);
+    }
+
+    #[test]
+    fn wave6_fixture_prompts_and_condition_stress_pill_badges_render_cleanly() {
+        use sandbox_world::PlayerFixtureActionKind as F;
+        for (kind, expected) in [
+            (F::ClinicTreatment, "E Visit Clinic"),
+            (F::LaundryWash, "E Wash Laundry"),
+            (F::BankPostal, "E Bank / Post"),
+            (F::LibraryStudy, "E Study"),
+            (F::WardrobeChange, "E Change Clothes"),
+            (F::CleanRestroom, "E Clean Restroom"),
+            (F::RepairUtility, "E Repair Utility"),
+        ] {
+            let prompt = format_player_fixture_prompt(PlayerUsableFixture {
+                kind,
+                at: StoreyPosition {
+                    point: worldgen::Point::new(0, 0),
+                    level: 0,
+                },
+                building: worldgen::Point::new(0, 0),
+                label: kind.prompt_label(),
+                cost_cents: 0,
+            });
+            assert_eq!(prompt, expected);
+        }
+
+        // Condition & stress badges: empty when healthy/calm; accurate pills when active.
+        assert!(active_condition_badge_labels(ConditionFlags::NONE, 40).is_empty());
+        let mut cond = ConditionFlags::NONE;
+        cond.set(ConditionFlags::WET, true);
+        cond.set(ConditionFlags::COLD, true);
+        cond.set(ConditionFlags::FEVER, true);
+        cond.set(ConditionFlags::CUT, true);
+        cond.set(ConditionFlags::SPRAIN, true);
+        assert_eq!(
+            active_condition_badge_labels(cond, 78),
+            vec!["WET", "COLD", "FEVER", "CUT", "SPRAIN", "STRESS"]
+        );
+
+        // Live UI spawns all 6 ConditionPill slots (hidden when calm) and displays STRESS pill when stress >= 68.
+        let mut world = Sandbox::new(99);
+        let mut calm_needs = world.player_needs();
+        calm_needs.stress = 12;
+        world.set_player_needs(calm_needs);
+
+        let mut app = App::new();
+        app.init_resource::<HudVisibility>()
+            .init_resource::<InteractPanelState>()
+            .init_resource::<super::print::Print>()
+            .insert_resource(Expedition::test_instance(world))
+            .add_systems(Update, (setup_interact_hud, sync_interact_hud).chain());
+        app.update();
+
+        let (total_pills, active_calm) = {
+            let w = app.world_mut();
+            let total = w
+                .query::<&VisualStyle>()
+                .iter(w)
+                .filter(|s| matches!(s, VisualStyle::ConditionPill(_)))
+                .count();
+            let active = w
+                .query::<(&VisualStyle, &Node)>()
+                .iter(w)
+                .filter(|(s, n)| {
+                    matches!(s, VisualStyle::ConditionPill(_)) && n.display == Display::Flex
+                })
+                .count();
+            (total, active)
+        };
+        assert_eq!(
+            total_pills, 6,
+            "all 6 condition + stress pills must be spawned"
+        );
+        assert_eq!(
+            active_calm, 0,
+            "no condition pills should show when healthy and calm"
+        );
+
+        // Raise player stress above threshold and confirm InteractHudKey dirty guard refreshes the STRESS pill.
+        {
+            let mut exp = app.world_mut().resource_mut::<Expedition>();
+            let mut high_stress = exp.world.player_needs();
+            high_stress.stress = 82;
+            exp.world.set_player_needs(high_stress);
+        }
+        app.update();
+
+        let active_stressed = {
+            let w = app.world_mut();
+            w.query::<(&VisualStyle, &Node)>()
+                .iter(w)
+                .filter(|(s, n)| {
+                    matches!(s, VisualStyle::ConditionPill(ConditionBadgeSlot::Stress))
+                        && n.display == Display::Flex
+                })
+                .count()
+        };
+        assert_eq!(
+            active_stressed, 1,
+            "STRESS pill must display when stress >= 68"
         );
     }
 }

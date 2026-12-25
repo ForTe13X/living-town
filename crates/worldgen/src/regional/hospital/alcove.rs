@@ -8,7 +8,7 @@ pub use waiting::ClinicalWaiting;
 
 /// One work counter and its dedicated medical store on a signed hospital floor.
 /// Fixture coordinates and faces are the slots registered on that floor.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClinicalAlcove {
     pub level: i8,
     pub public_door: Point,

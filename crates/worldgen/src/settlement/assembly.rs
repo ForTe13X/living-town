@@ -6,7 +6,7 @@ use crate::{
 
 const FURNISHING: u64 = 0x0fc5_da95_60f2_579e;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RoomKind {
     Circulation,
     Storage,
@@ -26,7 +26,7 @@ pub enum RoomKind {
     Ward,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PropRole {
     Cot,
     Table,
@@ -50,7 +50,7 @@ pub enum PropRole {
     MetalMachine,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PropSlot {
     pub point: Point,
     pub role: PropRole,
@@ -58,7 +58,7 @@ pub struct PropSlot {
     pub facing: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StorefrontPlan {
     pub entrance: Point,
     pub stockroom_door: Point,
@@ -67,7 +67,7 @@ pub struct StorefrontPlan {
     pub frontage_max_x: i32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BuildingPlan {
     /// The entrance coordinate is the shared roof and building key.
     pub id: Point,
@@ -132,7 +132,7 @@ impl BuildingPlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BuildingKind {
     Outpost(OutpostKind),
     House,

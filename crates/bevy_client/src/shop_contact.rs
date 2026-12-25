@@ -95,8 +95,8 @@ fn impression(foot: GlobalTransform, root: GlobalTransform) -> Option<(Transform
     }
     let floor = root.translation().y;
     let ankle = foot.translation();
-    // HM08's local +Y runs down the foot to the toe joint. Keep the
-    // contact flat even during a heel lift, bank or change in heading.
+    // Canonical CC0 v3 `L_Foot`/`R_Foot` local +Y runs down-forward toward `ToeBase`.
+    // Keep the contact flat even during a heel lift, bank or change in heading.
     let axis = foot.rotation() * Vec3::Y;
     let forward = axis.with_y(0.).try_normalize()?;
     let heel = ((ankle.y - floor) / size - 0.088).max(0.);
@@ -243,5 +243,28 @@ mod tests {
             let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(p[tri[i]]));
             assert!((b - a).cross(c - a).y > 0.);
         }
+    }
+
+    #[test]
+    fn cc0_v3_foot_bind_pose_produces_grounded_sole_contact_and_fades_on_lift() {
+        let root = GlobalTransform::from_translation(Vec3::new(3.0, 0.0, -2.0));
+        // Exact CC0 v3 `L_Foot` world bind orientation (+Y = (+0.037, -0.457, +0.889), y = 0.071 m).
+        let cc0_foot_rot =
+            Quat::from_rotation_arc(Vec3::Y, Vec3::new(0.037, -0.457, 0.889).normalize());
+        let grounded = GlobalTransform::from(
+            Transform::from_xyz(3.132, 0.071, -1.990).with_rotation(cc0_foot_rot),
+        );
+        let lifted = GlobalTransform::from(
+            Transform::from_xyz(3.132, 0.165, -1.990).with_rotation(cc0_foot_rot),
+        );
+        let high = GlobalTransform::from(
+            Transform::from_xyz(3.132, 0.320, -1.990).with_rotation(cc0_foot_rot),
+        );
+        let (local, dense_ground) = impression(grounded, root).expect("grounded CC0 v3 foot");
+        let contact_world = grounded.mul_transform(local);
+        assert!((contact_world.translation().y - 0.004).abs() < 1e-4);
+        let (_, dense_lifted) = impression(lifted, root).expect("partially lifted CC0 v3 foot");
+        assert!(dense_ground > dense_lifted);
+        assert!(impression(high, root).is_none());
     }
 }

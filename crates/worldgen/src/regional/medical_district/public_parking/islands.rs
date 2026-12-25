@@ -5,13 +5,13 @@ use crate::{
 };
 use std::{cmp::Reverse, collections::BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MedicalParkingIslandKind {
     End,
     Outer,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalParkingIsland {
     /// Center of the first square, and the signed streaming address.
     pub origin: Point,

@@ -12,14 +12,16 @@ use crate::{
 
 const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum WardObservationLayout {
     Private,
     Shared,
     Open,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum WardObservationZone {
     Entry,
     Circulation,
@@ -28,7 +30,7 @@ pub enum WardObservationZone {
     Observation,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WardHeadwall {
     pub bay: Point,
     pub wall: Point,
@@ -37,7 +39,7 @@ pub struct WardHeadwall {
     pub height_mm: u16,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WardObservedBed {
     pub head: PropSlot,
     pub foot: Point,
@@ -46,14 +48,14 @@ pub struct WardObservedBed {
     pub headwall: Option<WardHeadwall>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WardSupply {
     pub slot: PropSlot,
     pub stand: Point,
     pub route: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WardObservationStation {
     pub slot: PropSlot,
     pub stand: Point,
@@ -61,7 +63,7 @@ pub struct WardObservationStation {
     pub route: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WardObservation {
     pub doorway: StoreyPosition,
     pub inside: Point,

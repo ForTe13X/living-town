@@ -968,6 +968,93 @@ impl Sandbox {
             actor_colocated,
         )
     }
+
+    /// Synchronize a live retail purchase or wholesale restock into [`FourTierSkuCustodyLedger`]
+    /// when initialized (`None` remains lazy so unseeded snapshots stay zero-cost). Preserves
+    /// exact unit & cent conservation (`0` leaks) and bumps `stock.revision` when a matching SKU
+    /// transitions.
+    pub fn sync_economy_trade_to_sku_custody(
+        &mut self,
+        building_pt: worldgen::Point,
+        item: crate::stock::ItemKind,
+        qty: u16,
+        is_restock: bool,
+    ) -> bool {
+        if qty == 0 || self.sku_custody.is_none() {
+            return false;
+        }
+        let target_hs = crate::economy::SupplySkuFamily::from_item_kind(item).hs_family_id();
+        let day = self.sku_custody_day();
+        let Some(ledger) = self.sku_custody.as_mut() else {
+            return false;
+        };
+        let building_hash =
+            ((u64::from(building_pt.x as u32)) << 32) | u64::from(building_pt.y as u32);
+        let chain_keys: Vec<u32> = ledger.chains.keys().copied().collect();
+        if chain_keys.is_empty() {
+            return false;
+        }
+        let sid = chain_keys[(building_hash as usize) % chain_keys.len()];
+        let Some(chain) = ledger.chains.get(&sid).cloned() else {
+            return false;
+        };
+        let Some(&shop_id) = chain
+            .retail_shop_building_ids
+            .get((building_hash as usize) % chain.retail_shop_building_ids.len().max(1))
+        else {
+            return false;
+        };
+        let Some(&home_id) = chain
+            .household_pantry_building_ids
+            .get((building_hash as usize) % chain.household_pantry_building_ids.len().max(1))
+        else {
+            return false;
+        };
+        let units = u32::from(qty);
+        let source_node = if is_restock {
+            CustodyNodeKey {
+                settlement_id: sid,
+                tier: CustodyTier::GranaryWarehouse,
+                building_id: chain.granary_warehouse_node_id,
+            }
+        } else {
+            CustodyNodeKey {
+                settlement_id: sid,
+                tier: CustodyTier::RetailShop,
+                building_id: shop_id,
+            }
+        };
+        let matched_sku = ledger
+            .stocks
+            .iter()
+            .find_map(|(&(node, sku), &avail)| {
+                (node == source_node && avail >= units && sku.hs_family() == target_hs)
+                    .then_some(sku)
+            })
+            .or_else(|| {
+                ledger.stocks.iter().find_map(|(&(node, sku), &avail)| {
+                    (node == source_node && avail >= units).then_some(sku)
+                })
+            });
+        let Some(sku) = matched_sku else {
+            return false;
+        };
+        let ok = if is_restock {
+            ledger
+                .restock_warehouse_to_retail(sid, shop_id, sku, units, day)
+                .is_ok()
+        } else {
+            ledger
+                .purchase_retail_to_household_pantry(
+                    sid, shop_id, home_id, sku, units, day, true, true,
+                )
+                .is_ok()
+        };
+        if ok {
+            self.stock.revision = self.stock.revision.wrapping_add(1);
+        }
+        ok
+    }
 }
 
 fn parse_wco_hs_chapter(hs_code_6: &str) -> u8 {
@@ -994,7 +1081,10 @@ mod tests {
             "expected >= 1,152 SKU archetypes, got {}",
             summary.distinct_canonical_sku_archetypes
         );
-        assert_eq!(summary.distinct_canonical_sku_archetypes, 1_248);
+        assert_eq!(
+            summary.distinct_canonical_sku_archetypes,
+            worldgen::Q013_TOTAL_DISTINCT_SKU_ARCHETYPES
+        );
         assert!(
             summary.distinct_stocked_skus_across_towns >= 1_152,
             "expected >= 1,152 distinct SKUs stocked across 24 towns, got {}",
@@ -1016,7 +1106,10 @@ mod tests {
         let domain_counts = FourTierSkuCustodyLedger::catalog_domain_counts(&world);
         assert_eq!(domain_counts.len(), 6);
         for dom in SkuDomainCategory::ALL {
-            assert_eq!(domain_counts.get(&dom).copied(), Some(208));
+            assert_eq!(
+                domain_counts.get(&dom).copied(),
+                Some(worldgen::Q013_SKUS_PER_DOMAIN)
+            );
         }
 
         // Verify conserved 4-tier custody across 14 simulated days + strict A01-A08 rejection!

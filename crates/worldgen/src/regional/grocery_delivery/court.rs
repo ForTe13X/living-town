@@ -6,7 +6,7 @@ use super::{
 use crate::{Point, Terrain};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GroceryCourtSurface {
     /// Private hardstand at the signed cargo contact and path to the rear door.
     Apron,
@@ -16,7 +16,7 @@ pub enum GroceryCourtSurface {
     Crossing,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GroceryServiceCourt {
     pub shop: Point,
     pub delivery: CompoundGroceryDelivery,
@@ -26,7 +26,7 @@ pub struct GroceryServiceCourt {
     pub surfaces: Vec<(Point, GroceryCourtSurface)>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(in crate::regional) struct GroceryCourtAtlas {
     sites: BTreeMap<Point, GroceryServiceCourt>,
     surfaces: BTreeMap<Point, (Point, GroceryCourtSurface)>,

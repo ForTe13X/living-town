@@ -10,7 +10,7 @@ const RETAIL: u64 = 0x7a1f_a6c1_07b2_b51e;
 const MIN_SALES_DEPTH: i32 = 2;
 const MIN_STOCK_DEPTH: i32 = 2;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Retail {
     pub(super) entrance: Point,
     lobby_wall: i32,

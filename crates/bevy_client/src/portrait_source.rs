@@ -1,4 +1,4 @@
-//! Small working copies for the four fitted HM08 meshes. Bevy has already
+//! Small working copies for canonical CC0 v3 character textures. Bevy has already
 //! unpacked the KTX2 container. Its CPU bytes may still be BC7 blocks, with
 //! the smaller mips immediately after the top level. Keep the GPU originals
 //! (including all their mip levels) intact for the rest of the cast.
@@ -98,8 +98,8 @@ mod tests {
         assert!(check(&map));
     }
 
-    // Follow the actual appearance asset so a packing change cannot
-    // quietly bypass the detail pass while the RGBA fixtures still pass.
+    // Follow the shipping canonical CC0 v3 character textures so a packing change cannot
+    // quietly bypass the detail pass while synthetic RGBA fixtures still pass.
     #[test]
     fn shipping_skin_hair_eyes_and_roughness_reach_the_fitted_material() {
         use super::super::PortraitCache;
@@ -107,34 +107,25 @@ mod tests {
         use bevy::mesh::UvChannel;
         use std::{fs, path::Path};
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/kits");
-        let glb = fs::read(root.join("models/char_elena_alpine.glb")).unwrap();
+        let char_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/kits/characters");
+        let glb = fs::read(char_root.join("cc0_human_v3_sculpt_lod0.glb")).unwrap();
         let size = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + size]).unwrap();
-        let load = |suffix: &str, channel: &str| {
-            let mat = json["materials"]
+        assert_eq!(json["skins"][0]["joints"].as_array().unwrap().len(), 72);
+        assert_eq!(
+            json["meshes"][0]["primitives"][0]["targets"]
                 .as_array()
                 .unwrap()
-                .iter()
-                .find(|m| m["name"].as_str().is_some_and(|n| n.ends_with(suffix)))
-                .unwrap();
-            let id = mat["pbrMetallicRoughness"][channel]["index"]
-                .as_u64()
-                .unwrap();
-            let texture = &json["textures"][id as usize];
-            let image = texture["source"]
-                .as_u64()
-                .or_else(|| texture["extensions"]["KHR_texture_basisu"]["source"].as_u64())
-                .unwrap();
-            let uri = json["images"][image as usize]["uri"].as_str().unwrap();
-            let name = uri.strip_prefix("../shared_pbr/").unwrap();
-            assert_eq!(Path::new(name).file_name().unwrap(), name);
-            let packed = fs::read(root.join("shared_pbr").join(name)).unwrap();
+                .len(),
+            42
+        );
+        let load_ktx2 = |rel: &str, is_srgb: bool| {
+            let packed = fs::read(char_root.join("textures").join(rel)).unwrap();
             Image::from_buffer(
                 &packed,
                 ImageType::Extension("ktx2"),
                 CompressedImageFormats::BC,
-                channel == "baseColorTexture",
+                is_srgb,
                 default(),
                 default(),
             )
@@ -142,15 +133,15 @@ mod tests {
         };
         let mut images = Assets::<Image>::default();
         let mut cache = PortraitCache::default();
-        let skin = images.add(load("_SkinBaked", "baseColorTexture"));
-        let arm = images.add(load("_SkinBaked", "metallicRoughnessTexture"));
+        let skin = images.add(load_ktx2("char_skin-Diffuse.ktx2", true));
+        let arm = images.add(load_ktx2("char_skin-arm.ktx2", false));
         let mut actor = StandardMaterial {
             base_color_texture: Some(skin.clone()),
             metallic_roughness_texture: Some(arm.clone()),
             occlusion_texture: Some(arm.clone()),
             ..default()
         };
-        cache.complexion(&mut actor, &mut images, "char_elena_alpine_Body");
+        cache.complexion(&mut actor, &mut images, "cc0_portrait_elena_Body");
         assert_eq!(actor.base_color_channel, UvChannel::Uv1);
         assert_ne!(actor.base_color_texture.as_ref(), Some(&skin));
         assert_ne!(actor.metallic_roughness_texture.as_ref(), Some(&arm));
@@ -163,8 +154,11 @@ mod tests {
             images.get(&arm).unwrap().texture_descriptor.format,
             TextureFormat::Bc7RgbaUnorm
         );
-        for (suffix, hair) in [("_HairCardsMat", true), ("_EyeMat", false)] {
-            let src = images.add(load(suffix, "baseColorTexture"));
+        for (file, hair) in [
+            ("hair_strands-Diffuse.ktx2", true),
+            ("char_eye-Diffuse.ktx2", false),
+        ] {
+            let src = images.add(load_ktx2(file, true));
             let mut material = StandardMaterial {
                 base_color_texture: Some(src),
                 double_sided: true,

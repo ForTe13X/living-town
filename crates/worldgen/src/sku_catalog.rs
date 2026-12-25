@@ -45,8 +45,8 @@ pub enum SourcingMode {
     ImportAirCargo,
 }
 
-/// Canonical WCO Harmonized System (HS) commodity family specification (`64` slots total, `24` curated
-/// core families mapped cleanly across the 64-slot space).
+/// Canonical WCO HS commodity family specification (`64` slots total, `58` curated
+/// core & everyday families mapped cleanly across the 64-slot space).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct HsCommodityFamily {
     pub family_idx: u8,
@@ -156,6 +156,40 @@ impl ItemSkuId {
         ((self.0 >> 23) & 0x07) as u8
     }
 }
+
+/// Canonical WCO HS family index constants for Wave 5 daily-life food, toiletry & pharmacy chains.
+pub const HS_FAMILY_SOAP_HYGIENE: u8 = 29;
+pub const HS_FAMILY_TOILET_TISSUE: u8 = 30;
+pub const HS_FAMILY_PHARMACY_BANDAGES: u8 = 31;
+pub const HS_FAMILY_FRESH_DAIRY: u8 = 32;
+pub const HS_FAMILY_MILLED_FLOUR: u8 = 33;
+
+/// Canonical WCO HS family index constants for Wave 7 everyday retail expansion (`34..=57`).
+/// Never exceed `58` total families (`0..=57`) so `HS_FAMILIES.len() + 5 <= 63` stays free of 6-bit wraparound.
+pub const HS_FAMILY_POULTRY_SAUSAGE: u8 = 34;
+pub const HS_FAMILY_CHILLED_FISH_SEAFOOD: u8 = 35;
+pub const HS_FAMILY_FRESH_VEGETABLES: u8 = 36;
+pub const HS_FAMILY_DRY_PASTA_RICE: u8 = 37;
+pub const HS_FAMILY_CRAFT_SODA_JUICE: u8 = 38;
+pub const HS_FAMILY_ARTISANAL_SNACKS: u8 = 39;
+pub const HS_FAMILY_OLIVE_OIL_SPICES: u8 = 40;
+pub const HS_FAMILY_OTC_COLD_PAIN: u8 = 41;
+pub const HS_FAMILY_SHAMPOO_BODY_WASH: u8 = 42;
+pub const HS_FAMILY_LAUNDRY_DETERGENT: u8 = 43;
+pub const HS_FAMILY_SKINCARE_ORAL_CARE: u8 = 44;
+pub const HS_FAMILY_WINTER_COATS_RAINWEAR: u8 = 45;
+pub const HS_FAMILY_FOOTWEAR_BOOTS: u8 = 46;
+pub const HS_FAMILY_UMBRELLAS_SCARVES: u8 = 47;
+pub const HS_FAMILY_BEDDING_LINENS: u8 = 48;
+pub const HS_FAMILY_HAND_TOOLS_FASTENERS: u8 = 49;
+pub const HS_FAMILY_LED_BULBS_ELECTRICAL: u8 = 50;
+pub const HS_FAMILY_BATTERIES_POWER: u8 = 51;
+pub const HS_FAMILY_PAINTS_ADHESIVES: u8 = 52;
+pub const HS_FAMILY_COOKWARE_CUTLERY: u8 = 53;
+pub const HS_FAMILY_PERSONAL_AUDIO_ELECTRONICS: u8 = 54;
+pub const HS_FAMILY_ART_GAMES_SPORTS: u8 = 55;
+pub const HS_FAMILY_CUT_FLOWERS_PLANTS: u8 = 56;
+pub const HS_FAMILY_GARDEN_SEEDS_SOIL: u8 = 57;
 
 /// Core WCO HS commodity taxonomy across Agriculture, Gastronomy, Timber, Manufacturing, Energy & Hi-Tech.
 pub const HS_FAMILIES: &[HsCommodityFamily] = &[
@@ -537,9 +571,388 @@ pub const HS_FAMILIES: &[HsCommodityFamily] = &[
         import_tariff_bps: 100,
         export_competitiveness: 60,
     },
+    // --- Wave 5 Daily-Life Toiletry, Pharmacy, Fresh Dairy & Milled Flour Families (29..=33) ---
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_SOAP_HYGIENE,
+        hs_code_6: "340111",
+        label: "Botanical Bar Soap & Daily Hygiene Cleansers",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 300,
+        base_shelf_life_hours: 43800,
+        requires_cold_chain: false,
+        base_wholesale_cents: 380,
+        import_tariff_bps: 350,
+        export_competitiveness: 74,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_TOILET_TISSUE,
+        hs_code_6: "481810",
+        label: "Sanitary Toilet Tissue & Soft Paper Rolls",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 900,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 440,
+        import_tariff_bps: 300,
+        export_competitiveness: 82,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_PHARMACY_BANDAGES,
+        hs_code_6: "300490",
+        label: "OTC Pharmacy Remedies, Antiseptics & Gauze Bandages",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 250,
+        base_shelf_life_hours: 26280,
+        requires_cold_chain: false,
+        base_wholesale_cents: 890,
+        import_tariff_bps: 150,
+        export_competitiveness: 68,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_FRESH_DAIRY,
+        hs_code_6: "040120",
+        label: "Fresh Whole Milk, Cream & Pasture Dairy",
+        isic: IsicSection::A_AgricultureForestryFishing,
+        default_sourcing: SourcingMode::DomesticPrimary,
+        base_mass_grams: 1050,
+        base_shelf_life_hours: 168,
+        requires_cold_chain: true,
+        base_wholesale_cents: 320,
+        import_tariff_bps: 500,
+        export_competitiveness: 72,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_MILLED_FLOUR,
+        hs_code_6: "110100",
+        label: "Stone-Milled Baker's Wheat Flour",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 2000,
+        base_shelf_life_hours: 4320,
+        requires_cold_chain: false,
+        base_wholesale_cents: 290,
+        import_tariff_bps: 300,
+        export_competitiveness: 91,
+    },
+    // --- Wave 7 Everyday Retail, Pantry, Personal Care, Apparel, Hardware, Home & Florist Families (34..=57) ---
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_POULTRY_SAUSAGE,
+        hs_code_6: "020714",
+        label: "Pasture Poultry & Butcher Sausages",
+        isic: IsicSection::A_AgricultureForestryFishing,
+        default_sourcing: SourcingMode::DomesticPrimary,
+        base_mass_grams: 1000,
+        base_shelf_life_hours: 120,
+        requires_cold_chain: true,
+        base_wholesale_cents: 780,
+        import_tariff_bps: 400,
+        export_competitiveness: 86,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_CHILLED_FISH_SEAFOOD,
+        hs_code_6: "030489",
+        label: "Chilled Fish Fillets & Canned Seafood",
+        isic: IsicSection::A_AgricultureForestryFishing,
+        default_sourcing: SourcingMode::ImportAirCargo,
+        base_mass_grams: 650,
+        base_shelf_life_hours: 72,
+        requires_cold_chain: true,
+        base_wholesale_cents: 1280,
+        import_tariff_bps: 350,
+        export_competitiveness: 32,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_FRESH_VEGETABLES,
+        hs_code_6: "070999",
+        label: "Fresh Vegetables & Leafy Greens",
+        isic: IsicSection::A_AgricultureForestryFishing,
+        default_sourcing: SourcingMode::DomesticPrimary,
+        base_mass_grams: 800,
+        base_shelf_life_hours: 144,
+        requires_cold_chain: true,
+        base_wholesale_cents: 360,
+        import_tariff_bps: 250,
+        export_competitiveness: 88,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_DRY_PASTA_RICE,
+        hs_code_6: "190219",
+        label: "Dry Pasta, Rice & Pantry Noodles",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 500,
+        base_shelf_life_hours: 17520,
+        requires_cold_chain: false,
+        base_wholesale_cents: 280,
+        import_tariff_bps: 300,
+        export_competitiveness: 79,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_CRAFT_SODA_JUICE,
+        hs_code_6: "220210",
+        label: "Craft Sodas, Fruit Juices & Bottled Tea",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 750,
+        base_shelf_life_hours: 4320,
+        requires_cold_chain: false,
+        base_wholesale_cents: 310,
+        import_tariff_bps: 400,
+        export_competitiveness: 76,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_ARTISANAL_SNACKS,
+        hs_code_6: "190531",
+        label: "Artisanal Snacks, Crisps & Pastries",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 350,
+        base_shelf_life_hours: 720,
+        requires_cold_chain: false,
+        base_wholesale_cents: 420,
+        import_tariff_bps: 500,
+        export_competitiveness: 72,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_OLIVE_OIL_SPICES,
+        hs_code_6: "150910",
+        label: "Olive Oil, Spices & Condiments",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::ImportMaritimePort,
+        base_mass_grams: 650,
+        base_shelf_life_hours: 17520,
+        requires_cold_chain: false,
+        base_wholesale_cents: 940,
+        import_tariff_bps: 450,
+        export_competitiveness: 24,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_OTC_COLD_PAIN,
+        hs_code_6: "300420",
+        label: "Cold, Fever & Pain OTC Tablets",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 180,
+        base_shelf_life_hours: 26280,
+        requires_cold_chain: false,
+        base_wholesale_cents: 740,
+        import_tariff_bps: 150,
+        export_competitiveness: 65,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_SHAMPOO_BODY_WASH,
+        hs_code_6: "330510",
+        label: "Shampoo, Conditioner & Body Wash",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 480,
+        base_shelf_life_hours: 26280,
+        requires_cold_chain: false,
+        base_wholesale_cents: 520,
+        import_tariff_bps: 400,
+        export_competitiveness: 75,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_LAUNDRY_DETERGENT,
+        hs_code_6: "340220",
+        label: "Laundry & Dish Detergents",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 1600,
+        base_shelf_life_hours: 43800,
+        requires_cold_chain: false,
+        base_wholesale_cents: 680,
+        import_tariff_bps: 350,
+        export_competitiveness: 81,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_SKINCARE_ORAL_CARE,
+        hs_code_6: "330499",
+        label: "Skincare, Cosmetics & Oral Care",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 260,
+        base_shelf_life_hours: 17520,
+        requires_cold_chain: false,
+        base_wholesale_cents: 860,
+        import_tariff_bps: 500,
+        export_competitiveness: 64,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_WINTER_COATS_RAINWEAR,
+        hs_code_6: "620193",
+        label: "Insulated Winter Coats & Rainwear",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 1350,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 8400,
+        import_tariff_bps: 950,
+        export_competitiveness: 58,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_FOOTWEAR_BOOTS,
+        hs_code_6: "640391",
+        label: "Everyday Footwear & Weather Boots",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 1150,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 6200,
+        import_tariff_bps: 850,
+        export_competitiveness: 54,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_UMBRELLAS_SCARVES,
+        hs_code_6: "660199",
+        label: "Umbrellas, Scarves & Rain Accessories",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 460,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 1850,
+        import_tariff_bps: 600,
+        export_competitiveness: 62,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_BEDDING_LINENS,
+        hs_code_6: "630221",
+        label: "Quilted Bedding, Towels & Table Linens",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 1800,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 3200,
+        import_tariff_bps: 700,
+        export_competitiveness: 71,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_HAND_TOOLS_FASTENERS,
+        hs_code_6: "820559",
+        label: "Hand Tools, Wrenches & Fastener Kits",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 1450,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 2450,
+        import_tariff_bps: 550,
+        export_competitiveness: 77,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_LED_BULBS_ELECTRICAL,
+        hs_code_6: "853952",
+        label: "LED Bulbs, Extension Cords & Switches",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 320,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 980,
+        import_tariff_bps: 450,
+        export_competitiveness: 66,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_BATTERIES_POWER,
+        hs_code_6: "850650",
+        label: "Dry-Cell Batteries & Power Packs",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::ImportMaritimePort,
+        base_mass_grams: 280,
+        base_shelf_life_hours: 43800,
+        requires_cold_chain: false,
+        base_wholesale_cents: 760,
+        import_tariff_bps: 400,
+        export_competitiveness: 35,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_PAINTS_ADHESIVES,
+        hs_code_6: "320910",
+        label: "Architectural Paints, Brushes & Adhesives",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 3800,
+        base_shelf_life_hours: 17520,
+        requires_cold_chain: false,
+        base_wholesale_cents: 2900,
+        import_tariff_bps: 500,
+        export_competitiveness: 73,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_COOKWARE_CUTLERY,
+        hs_code_6: "732393",
+        label: "Cast-Iron Cookware, Kettles & Cutlery",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 3200,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 3800,
+        import_tariff_bps: 600,
+        export_competitiveness: 74,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_PERSONAL_AUDIO_ELECTRONICS,
+        hs_code_6: "851981",
+        label: "Personal Audio, Radios & Handheld Electronics",
+        isic: IsicSection::C_Manufacturing,
+        default_sourcing: SourcingMode::ImportAirCargo,
+        base_mass_grams: 480,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 6800,
+        import_tariff_bps: 500,
+        export_competitiveness: 20,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_ART_GAMES_SPORTS,
+        hs_code_6: "950490",
+        label: "Art Supplies, Instruments, Board Games & Sports Gear",
+        isic: IsicSection::R_ArtsCultureGoods,
+        default_sourcing: SourcingMode::DomesticManufactured,
+        base_mass_grams: 1250,
+        base_shelf_life_hours: 87600,
+        requires_cold_chain: false,
+        base_wholesale_cents: 2650,
+        import_tariff_bps: 450,
+        export_competitiveness: 68,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_CUT_FLOWERS_PLANTS,
+        hs_code_6: "060319",
+        label: "Cut Flowers, Potted Houseplants & Bouquets",
+        isic: IsicSection::A_AgricultureForestryFishing,
+        default_sourcing: SourcingMode::DomesticPrimary,
+        base_mass_grams: 450,
+        base_shelf_life_hours: 120,
+        requires_cold_chain: true,
+        base_wholesale_cents: 920,
+        import_tariff_bps: 300,
+        export_competitiveness: 85,
+    },
+    HsCommodityFamily {
+        family_idx: HS_FAMILY_GARDEN_SEEDS_SOIL,
+        hs_code_6: "120991",
+        label: "Garden Seeds, Potting Soil & Planter Tools",
+        isic: IsicSection::A_AgricultureForestryFishing,
+        default_sourcing: SourcingMode::DomesticPrimary,
+        base_mass_grams: 2500,
+        base_shelf_life_hours: 17520,
+        requires_cold_chain: false,
+        base_wholesale_cents: 640,
+        import_tariff_bps: 250,
+        export_competitiveness: 89,
+    },
 ];
 
-const VARIETAL_LABELS: [&str; 16] = [
+const VARIETAL_LABELS: [&str; 32] = [
     "Heritage",
     "Reserve",
     "Organic",
@@ -556,9 +969,25 @@ const VARIETAL_LABELS: [&str; 16] = [
     "Small-Batch",
     "Prime",
     "Estate",
+    "Stone-Ground",
+    "Botanical",
+    "Raw-Unfiltered",
+    "Weatherproof",
+    "Heavy-Gauge",
+    "Quilted",
+    "Slow-Roasted",
+    "Extra-Virgin",
+    "Hypoallergenic",
+    "Low-Sodium",
+    "Full-Spectrum",
+    "Double-Knit",
+    "Enamel-Glazed",
+    "High-Output",
+    "Seasonal-Harvest",
+    "Master-Blend",
 ];
 
-const TERROIR_LABELS: [&str; 16] = [
+const TERROIR_LABELS: [&str; 32] = [
     "Illinois Heartland",
     "Cordillera Alpine",
     "Lakefront Valley",
@@ -575,6 +1004,22 @@ const TERROIR_LABELS: [&str; 16] = [
     "Brittany Coast",
     "Black Forest",
     "Pacific Northwest",
+    "Willamette Basin",
+    "Finger Lakes",
+    "Hudson Highlands",
+    "Shenandoah Ridge",
+    "Tuscany Val d'Orcia",
+    "Provence Luberon",
+    "Andalusia Olive Grove",
+    "Galicia Rias",
+    "Loire Chalk",
+    "Jura Foothills",
+    "Lofoten Fjord",
+    "Skane Meadow",
+    "Mendoza Andes",
+    "Marlborough Sound",
+    "Nagano Highlands",
+    "Taichung Craft Belt",
 ];
 
 const CRAFT_LABELS: [&str; 8] = [
@@ -588,7 +1033,7 @@ const CRAFT_LABELS: [&str; 8] = [
     "Bespoke Masterwork",
 ];
 
-const PACK_LABELS: [&str; 8] = [
+const PACK_LABELS: [&str; 16] = [
     "Single Unit",
     "250g Tin",
     "750ml Bottle",
@@ -597,6 +1042,14 @@ const PACK_LABELS: [&str; 8] = [
     "Kitchen 6th-Pan Case",
     "Wholesale Crate",
     "Cold-Chain Pallet",
+    "500g Pouch",
+    "1L Glass Jar",
+    "Twin Refill Pack",
+    "Gift Box",
+    "Multi-Pack Tray",
+    "Workshop Kit",
+    "Retail Display Case",
+    "Bulk Drum",
 ];
 
 /// Procedural O(1) decoded specification for any of the 67,108,864 unique `ItemSkuId`s.
@@ -663,7 +1116,15 @@ pub fn decode_sku(sku: ItemSkuId) -> ResolvedSkuSpec {
         4 => 3.5,
         5 => 6.0,
         6 => 14.0,
-        _ => 48.0,
+        7 => 48.0,
+        8 => 0.85,
+        9 => 1.25,
+        10 => 1.8,
+        11 => 2.2,
+        12 => 4.0,
+        13 => 4.5,
+        14 => 10.0,
+        _ => 24.0,
     };
     let wholesale_price_cents =
         ((fam.base_wholesale_cents as f32) * craft_mult * pack_mult).round() as u32;
@@ -737,6 +1198,154 @@ pub const REGIONAL_BOM_RECIPES: &[BomRecipe] = &[
         inputs: &[(26, 40), (27, 12), (25, 2), (16, 120)], // Carbon Composites + Titanium + 2x Turbofans + Avionics ICs
         labor_hours_per_batch: 4200.0,
     },
+    BomRecipe {
+        output_family: HS_FAMILY_MILLED_FLOUR,
+        output_name: "Stone-Milled Baker's Wheat Flour",
+        inputs: &[(6, 2)], // Heritage Milling Wheat -> Milled Flour
+        labor_hours_per_batch: 1.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_FRESH_DAIRY,
+        output_name: "Pasteurized Whole Milk & Cream Bottling",
+        inputs: &[(0, 1)], // Pasture Dairy Herd -> Fresh Milk
+        labor_hours_per_batch: 2.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_SOAP_HYGIENE,
+        output_name: "Cold-Process Botanical Bar Soap & Hygiene Cleansers",
+        inputs: &[(0, 1), (3, 1)], // Tallow/Lipids + Orchard Botanicals -> Soap
+        labor_hours_per_batch: 3.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_TOILET_TISSUE,
+        output_name: "Softwood Sanitary Toilet Tissue & Paper Rolls",
+        inputs: &[(11, 2)], // Timber Pulp -> Sanitary Tissue
+        labor_hours_per_batch: 2.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_PHARMACY_BANDAGES,
+        output_name: "OTC Antiseptic Remedies & Sterile Gauze Bandages",
+        inputs: &[(12, 1), (3, 1)], // Woven Textile Gauze + Botanical Extracts -> Pharmacy/Bandages
+        labor_hours_per_batch: 4.0,
+    },
+    // --- Wave 7 Everyday Retail & Household Bill-of-Materials Chains (19 recipes -> 30 total) ---
+    BomRecipe {
+        output_family: HS_FAMILY_POULTRY_SAUSAGE,
+        output_name: "Pasture Poultry Dressing & Smoked Butcher Sausages",
+        inputs: &[(6, 2)], // Heritage Grain Feed -> Poultry & Sausages
+        labor_hours_per_batch: 2.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_DRY_PASTA_RICE,
+        output_name: "Bronze-Die Dry Pasta, Rice & Pantry Noodles",
+        inputs: &[(HS_FAMILY_MILLED_FLOUR, 2)], // Stone-Milled Flour -> Dry Pasta
+        labor_hours_per_batch: 2.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_CRAFT_SODA_JUICE,
+        output_name: "Cold-Pressed Craft Sodas, Juices & Bottled Tea",
+        inputs: &[(3, 2), (4, 1)], // Orchard Fruit + Citrus -> Bottled Beverages
+        labor_hours_per_batch: 2.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_ARTISANAL_SNACKS,
+        output_name: "Artisanal Bakery Pastries, Crisps & Confection Boxes",
+        inputs: &[(HS_FAMILY_MILLED_FLOUR, 2), (2, 1), (7, 1)], // Flour + Butter + Couverture
+        labor_hours_per_batch: 3.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_OLIVE_OIL_SPICES,
+        output_name: "Cold-Pressed Culinary Oils, Herbs & Spice Blends",
+        inputs: &[(HS_FAMILY_FRESH_VEGETABLES, 2), (3, 1)], // Fresh Herbs/Veg + Orchard Press
+        labor_hours_per_batch: 2.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_OTC_COLD_PAIN,
+        output_name: "Compounded OTC Cold, Fever & Analgesic Tablets",
+        inputs: &[
+            (HS_FAMILY_FRESH_VEGETABLES, 1),
+            (HS_FAMILY_PHARMACY_BANDAGES, 1),
+        ],
+        labor_hours_per_batch: 4.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_SHAMPOO_BODY_WASH,
+        output_name: "Botanical Shampoo, Conditioner & Body Wash Bottling",
+        inputs: &[(HS_FAMILY_SOAP_HYGIENE, 1), (3, 1)], // Soap Base + Botanicals
+        labor_hours_per_batch: 3.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_LAUNDRY_DETERGENT,
+        output_name: "Concentrated Laundry & Dishwashing Detergents",
+        inputs: &[(HS_FAMILY_SOAP_HYGIENE, 2)], // Surfactant Soap Base
+        labor_hours_per_batch: 2.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_SKINCARE_ORAL_CARE,
+        output_name: "Daily Skincare Balms & Botanical Oral Care",
+        inputs: &[(HS_FAMILY_SOAP_HYGIENE, 1), (HS_FAMILY_OLIVE_OIL_SPICES, 1)],
+        labor_hours_per_batch: 3.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_WINTER_COATS_RAINWEAR,
+        output_name: "Tailored Insulated Winter Coats & Waxed Rainwear",
+        inputs: &[(12, 2)], // Tailored Wool Textiles
+        labor_hours_per_batch: 8.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_FOOTWEAR_BOOTS,
+        output_name: "Goodyear-Welted Footwear & Rubber Weather Boots",
+        inputs: &[(0, 1), (12, 1)], // Hide/Leather + Textile Lining
+        labor_hours_per_batch: 6.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_UMBRELLAS_SCARVES,
+        output_name: "Ribbed Rain Umbrellas, Woven Scarves & Accessories",
+        inputs: &[(12, 1), (14, 1)], // Canopy Textile + Steel Ribs
+        labor_hours_per_batch: 3.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_BEDDING_LINENS,
+        output_name: "Quilted Bedding, Bath Towels & Dining Linens",
+        inputs: &[(12, 2)], // Woven Textiles
+        labor_hours_per_batch: 5.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_HAND_TOOLS_FASTENERS,
+        output_name: "Drop-Forged Hand Tools, Wrenches & Fastener Kits",
+        inputs: &[(14, 2), (11, 1)], // Carbon Steel + Hardwood Handles
+        labor_hours_per_batch: 6.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_LED_BULBS_ELECTRICAL,
+        output_name: "Warm-White LED Bulbs, Switches & Cord Assemblies",
+        inputs: &[(16, 1), (13, 1)], // Driver ICs + Ceramic/Glass Enclosures
+        labor_hours_per_batch: 4.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_PAINTS_ADHESIVES,
+        output_name: "Architectural Interior Paints, Brushes & Adhesives",
+        inputs: &[(HS_FAMILY_OLIVE_OIL_SPICES, 1), (11, 1)], // Oil Binder + Timber Handles
+        labor_hours_per_batch: 3.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_COOKWARE_CUTLERY,
+        output_name: "Seasoned Cast-Iron Skillets, Kettles & Cutlery",
+        inputs: &[(14, 2)], // Cast-Iron / Carbon Steel Plate
+        labor_hours_per_batch: 7.0,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_ART_GAMES_SPORTS,
+        output_name: "Studio Art Kits, Wooden Board Games & Sports Gear",
+        inputs: &[(11, 2), (19, 1)], // Hardwood + Printed Board/Paper
+        labor_hours_per_batch: 5.5,
+    },
+    BomRecipe {
+        output_family: HS_FAMILY_GARDEN_SEEDS_SOIL,
+        output_name: "Heirloom Garden Seed Packets & Blended Potting Soil",
+        inputs: &[(6, 1), (HS_FAMILY_FRESH_VEGETABLES, 1)],
+        labor_hours_per_batch: 2.0,
+    },
 ];
 
 #[cfg(test)]
@@ -809,5 +1418,68 @@ mod tests {
         let aliased = ItemSkuId::pack(first_invalid + 5, 0, 0, 0, 0, 0);
         assert!(!aliased.is_canonical_family());
         assert!(decode_sku_checked(aliased).is_none());
+    }
+
+    #[test]
+    fn toiletry_pharmacy_dairy_flour_hs_families_and_bom_recipes() {
+        assert_eq!(HS_FAMILIES.len(), 58);
+        assert_eq!(REGIONAL_BOM_RECIPES.len(), 30);
+        assert_eq!(VARIETAL_LABELS.len(), 32);
+        assert_eq!(TERROIR_LABELS.len(), 32);
+        assert_eq!(PACK_LABELS.len(), 16);
+        for (i, fam) in HS_FAMILIES.iter().enumerate() {
+            assert_eq!(usize::from(fam.family_idx), i);
+        }
+        let expected = [
+            (HS_FAMILY_SOAP_HYGIENE, "340111", false),
+            (HS_FAMILY_TOILET_TISSUE, "481810", false),
+            (HS_FAMILY_PHARMACY_BANDAGES, "300490", false),
+            (HS_FAMILY_FRESH_DAIRY, "040120", true),
+            (HS_FAMILY_MILLED_FLOUR, "110100", false),
+            (HS_FAMILY_POULTRY_SAUSAGE, "020714", true),
+            (HS_FAMILY_CHILLED_FISH_SEAFOOD, "030489", true),
+            (HS_FAMILY_FRESH_VEGETABLES, "070999", true),
+            (HS_FAMILY_DRY_PASTA_RICE, "190219", false),
+            (HS_FAMILY_CRAFT_SODA_JUICE, "220210", false),
+            (HS_FAMILY_ARTISANAL_SNACKS, "190531", false),
+            (HS_FAMILY_OLIVE_OIL_SPICES, "150910", false),
+            (HS_FAMILY_OTC_COLD_PAIN, "300420", false),
+            (HS_FAMILY_SHAMPOO_BODY_WASH, "330510", false),
+            (HS_FAMILY_LAUNDRY_DETERGENT, "340220", false),
+            (HS_FAMILY_SKINCARE_ORAL_CARE, "330499", false),
+            (HS_FAMILY_WINTER_COATS_RAINWEAR, "620193", false),
+            (HS_FAMILY_FOOTWEAR_BOOTS, "640391", false),
+            (HS_FAMILY_UMBRELLAS_SCARVES, "660199", false),
+            (HS_FAMILY_BEDDING_LINENS, "630221", false),
+            (HS_FAMILY_HAND_TOOLS_FASTENERS, "820559", false),
+            (HS_FAMILY_LED_BULBS_ELECTRICAL, "853952", false),
+            (HS_FAMILY_BATTERIES_POWER, "850650", false),
+            (HS_FAMILY_PAINTS_ADHESIVES, "320910", false),
+            (HS_FAMILY_COOKWARE_CUTLERY, "732393", false),
+            (HS_FAMILY_PERSONAL_AUDIO_ELECTRONICS, "851981", false),
+            (HS_FAMILY_ART_GAMES_SPORTS, "950490", false),
+            (HS_FAMILY_CUT_FLOWERS_PLANTS, "060319", true),
+            (HS_FAMILY_GARDEN_SEEDS_SOIL, "120991", false),
+        ];
+        for (idx, code, cold) in expected {
+            let fam = &HS_FAMILIES[usize::from(idx)];
+            assert_eq!(fam.family_idx, idx);
+            assert_eq!(fam.hs_code_6, code);
+            assert_eq!(fam.requires_cold_chain, cold);
+            let sku = ItemSkuId::try_pack(idx, 20, 0, 2, 12, 0).expect("canonical family");
+            let spec = decode_sku_checked(sku).expect("decode checked");
+            assert_eq!(spec.hs_code_6, code);
+            if matches!(
+                fam.default_sourcing,
+                SourcingMode::DomesticPrimary | SourcingMode::DomesticManufactured
+            ) {
+                assert!(spec.is_domestic_origin);
+            }
+        }
+        // Verify full 5-bit varietal / terroir and 4-bit pack label decoding has zero 2x aliasing.
+        let low = decode_sku(ItemSkuId::pack(HS_FAMILY_DRY_PASTA_RICE, 0, 4, 1, 0, 0));
+        let high = decode_sku(ItemSkuId::pack(HS_FAMILY_DRY_PASTA_RICE, 16, 20, 1, 8, 0));
+        assert_ne!(low.display_name, high.display_name);
+        assert!(low.display_name.contains("Islay Coast"));
     }
 }

@@ -204,13 +204,20 @@ pub(super) fn attach_imports(
                 return;
             };
             let model = server.load(GltfAssetLabel::Scene(0).from_asset(placement.path));
-            world.spawn((
+            let mut ent = world.spawn((
                 WorldAssetRoot(model),
                 super::mesh_lod::ImportLodPath(placement.path),
                 placement.pose,
                 Visibility::Inherited,
                 ChildOf(parent),
             ));
+            if placement.path == super::third_places::PLAZA_LINDEN_TREE_PATH {
+                ent.insert(super::canopy::SightlineTreeRoot {
+                    radius: 1.45,
+                    bottom: -0.25,
+                    top: 6.4,
+                });
+            }
         }
     });
 }

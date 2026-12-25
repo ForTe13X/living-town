@@ -17,7 +17,7 @@ const FORM: u64 = 0x7462_ff2a_a651_b232;
 const ROTATION: u64 = 0x06ce_5ebb_76ff_85ab;
 const POCKET_CROWN: u64 = 0xef3c_b26a_7655_0d92;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ParkPlantKind {
     Oak,
     Birch,
@@ -33,7 +33,7 @@ impl ParkPlantKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParkPlant {
     pub at: Point,
     pub kind: ParkPlantKind,

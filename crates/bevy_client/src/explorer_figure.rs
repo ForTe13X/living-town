@@ -8,10 +8,103 @@ use worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION;
 mod skin;
 pub(super) use skin::sync as sync_skin;
 pub use skin::{
-    ROUTINE_PROP_EASE_DURATION_S, ROUTINE_PROP_MIN_SCALE, routine_prop_cubic_smoothstep_scale,
+    CC0_PLAYER_HEIGHT_SCALE, EXPLORER_DAYPACK_DIMS, EXPLORER_DAYPACK_Z_OFFSET, ExplorerCc0Player,
+    MIN_DARK_GARMENT_ALBEDO_LINEAR, PlayerCc0Pose, ROUTINE_PROP_EASE_DURATION_S,
+    ROUTINE_PROP_MIN_SCALE, build_chamfered_daypack_mesh, lift_dark_garment_albedo,
+    player_height_m_for_view, player_is_outdoors, player_resident_dna,
+    player_wardrobe_spec_for_clothing, routine_prop_cubic_smoothstep_scale,
+    should_wear_explorer_daypack, solve_cc0_arm_deltas,
 };
 #[path = "explorer_walk.rs"]
 mod walk;
+pub use walk::CC0_PLAYER_HEIGHT_M;
+
+/// Duration (`0.22 s`) of the embodied right/left hand door-handle reach transition.
+pub const DOOR_REACH_DURATION_S: f32 = 0.22;
+
+/// Non-blocking `0.22 s` procedural hand-to-door-handle reach triggered on door open/close/lock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoorReachMotion {
+    pub handle_world: Vec3,
+    pub elapsed_s: f32,
+    pub duration_s: f32,
+}
+
+impl DoorReachMotion {
+    pub const fn new(handle_world: Vec3) -> Self {
+        Self {
+            handle_world,
+            elapsed_s: 0.0,
+            duration_s: DOOR_REACH_DURATION_S,
+        }
+    }
+
+    pub fn advance(&mut self, dt: f32) -> bool {
+        if dt.is_finite() && dt > 0.0 {
+            self.elapsed_s += dt.min(0.25);
+        }
+        self.elapsed_s >= self.duration_s
+    }
+
+    pub fn blend(&self) -> f32 {
+        if !self.duration_s.is_finite() || self.duration_s <= 0.0 {
+            return 0.0;
+        }
+        let t = (self.elapsed_s / self.duration_s).clamp(0.0, 1.0);
+        (t * std::f32::consts::PI).sin().powi(2)
+    }
+}
+
+/// Compute physically grounded forward acceleration/sprint pitch lean and inward turn-banking roll
+/// (radians) for the explorer's torso.
+#[inline]
+pub fn compute_torso_lean(
+    accel_forward_mps2: f32,
+    turn_rate_rad_s: f32,
+    speed_mps: f32,
+    sprint_01: f32,
+) -> (f32, f32) {
+    let accel_term = if accel_forward_mps2.is_finite() {
+        (accel_forward_mps2 * 0.022).clamp(-0.14, 0.16)
+    } else {
+        0.0
+    };
+    let sprint_term = sprint_01.clamp(0.0, 1.0) * 0.13;
+    let pitch_lean = (accel_term + sprint_term).clamp(-0.16, 0.26);
+    let bank = if turn_rate_rad_s.is_finite() && speed_mps.is_finite() {
+        (-turn_rate_rad_s * speed_mps.clamp(0.0, 12.0) * 0.024).clamp(-0.18, 0.18)
+    } else {
+        0.0
+    };
+    (pitch_lean, bank)
+}
+
+/// Solve 2-bone `(shoulder_rot, elbow_rot)` IK for both hands gripping a car/RV steering wheel
+/// (`10-and-2` rim rotated by `steer_rad`) or bicycle handlebars.
+pub fn solve_driver_steering_arms(steer_rad: f32, is_bicycle: bool) -> [(Quat, Quat); 2] {
+    let steer = if steer_rad.is_finite() {
+        steer_rad.clamp(-0.85, 0.85)
+    } else {
+        0.0
+    };
+    [-1.0_f32, 1.0].map(|side| {
+        let wrist_torso = if is_bicycle {
+            let bar_steer = steer.clamp(-0.55, 0.55);
+            let stem = Vec3::new(0.0, 0.98, 0.36);
+            let grip_off = Quat::from_rotation_y(-bar_steer) * Vec3::new(side * 0.22, 0.0, 0.02);
+            stem + grip_off
+        } else {
+            // Inclined steering wheel centered in front of the seated driver torso.
+            let wheel_center = Vec3::new(0.0, 0.95, 0.33);
+            let wheel_tilt = Quat::from_rotation_x(-0.42);
+            let rim_angle = side * 1.10 + steer;
+            let rim_local = Vec3::new(rim_angle.sin() * 0.155, rim_angle.cos() * 0.155, 0.0);
+            wheel_center + wheel_tilt * rim_local
+        };
+        let shoulder_anchor = Vec3::new(side * 0.204, 1.201, 0.0);
+        shelf_reach::arm_on_side(wrist_torso - shoulder_anchor, side)
+    })
+}
 
 type Rgb = [u8; 3];
 const PARKA: Rgb = [190, 108, 52];
@@ -105,13 +198,14 @@ fn body() -> Surface {
         0.,
         &[
             [0.78, 0.185, 0.14, 0.],
-            [0.84, 0.193, 0.146, 0.],
-            [0.99, 0.172, 0.124, 0.],
+            [0.84, 0.190, 0.144, 0.],
+            [0.915, 0.182, 0.135, 0.],
+            [0.99, 0.175, 0.127, 0.],
             [1.16, 0.196, 0.143, 0.012],
             [1.245, 0.207, 0.115, 0.],
             [1.28, 0.112, 0.086, 0.],
         ],
-        0.79,
+        0.78,
         PARKA,
     );
     // Storm flap, the bellows pockets and the wool collar have distinct profiles.
@@ -328,23 +422,23 @@ fn forearm() -> Surface {
         0.,
         0.,
         &[
-            [-0.206, 0.05, 0.051, 0.],
-            [-0.185, 0.059, 0.057, 0.],
+            [-0.214, 0.049, 0.050, 0.],
+            [-0.185, 0.057, 0.056, 0.],
             [-0.02, 0.062, 0.067, 0.],
             [0.018, 0.059, 0.064, 0.],
         ],
-        0.76,
+        0.75,
         PARKA,
     );
     s.form(
         0.,
         0.,
         &[
-            [-0.23, 0.047, 0.045, 0.],
-            [-0.202, 0.054, 0.053, 0.],
-            [-0.184, 0.052, 0.053, 0.],
+            [-0.228, 0.046, 0.046, 0.],
+            [-0.208, 0.050, 0.050, 0.],
+            [-0.188, 0.053, 0.053, 0.],
         ],
-        0.77,
+        0.74,
         SEAM,
     );
     s.form(
@@ -457,6 +551,205 @@ pub(super) enum RoutinePropKind {
     ShowerMist,
 }
 
+/// Target canonical CC0 v3 `LOD0` (`72j`) bone joint for each `RoutinePropKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Cc0PropSocketJoint {
+    LHand,
+    RHand,
+    Head,
+    Spine1,
+}
+
+/// Marker attached once a `RoutineProp` entity has been re-parented onto its canonical CC0 bone.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub(crate) struct Cc0PropResocketed;
+
+/// Canonical CC0 bone socket metadata for non-hand `RoutineProp`s (`Headphones`, `ShowerMist`).
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct Cc0RoutinePropSocket {
+    pub(crate) joint: Cc0PropSocketJoint,
+    pub(crate) cc0_translation: Vec3,
+    pub(crate) cc0_rotation: Quat,
+}
+
+/// Anatomical palm center offsets in CC0 `L_Hand` and `R_Hand` local coordinates
+/// (`+Y` runs `0.105 m` from wrist to middle knuckle, `±X` runs inward into the palm).
+const CC0_PALM_L: Vec3 = Vec3::new(0.018, 0.068, 0.006);
+const CC0_PALM_R: Vec3 = Vec3::new(-0.018, 0.068, 0.006);
+
+/// Resolve canonical CC0 `(socket_joint, local_palm_or_socket_pos, body_yaw_leveled_offset, local_rot)`
+/// for every `RoutinePropKind` on the unified CC0 v3 `LOD0` (`72j`) player skeleton.
+pub(crate) fn routine_prop_cc0_socket(
+    kind: RoutinePropKind,
+) -> (Cc0PropSocketJoint, Vec3, Vec3, Quat) {
+    match kind {
+        RoutinePropKind::CoffeeMug => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        ),
+        RoutinePropKind::CoffeeMugLeft => (
+            Cc0PropSocketJoint::LHand,
+            CC0_PALM_L,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        ),
+        RoutinePropKind::MokaPot => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::new(0.0, 0.0, 0.10),
+            Quat::from_rotation_y(std::f32::consts::PI),
+        ),
+        RoutinePropKind::Skillet
+        | RoutinePropKind::PrepHam
+        | RoutinePropKind::PrepBacon
+        | RoutinePropKind::PrepGrilledToast
+        | RoutinePropKind::PrepOrangeJuice
+        | RoutinePropKind::PrepSimpleSalad
+        | RoutinePropKind::PrepFriedMushrooms
+        | RoutinePropKind::PrepSandwich => (
+            Cc0PropSocketJoint::LHand,
+            CC0_PALM_L,
+            Vec3::new(-0.20, 0.0, 0.0),
+            Quat::IDENTITY,
+        ),
+        RoutinePropKind::Spatula => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::ZERO,
+            Quat::from_rotation_y(0.45) * Quat::from_rotation_x(0.32),
+        ),
+        RoutinePropKind::BreakfastPlate
+        | RoutinePropKind::PlateHam
+        | RoutinePropKind::PlateBacon
+        | RoutinePropKind::PlateGrilledToast
+        | RoutinePropKind::PlateOrangeJuice
+        | RoutinePropKind::PlateSimpleSalad
+        | RoutinePropKind::PlateFriedMushrooms
+        | RoutinePropKind::PlateSandwich => (
+            Cc0PropSocketJoint::LHand,
+            CC0_PALM_L,
+            Vec3::new(-0.18, 0.0, 0.0),
+            Quat::IDENTITY,
+        ),
+        RoutinePropKind::Fork => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::ZERO,
+            Quat::from_rotation_y(0.55) * Quat::from_rotation_x(0.12),
+        ),
+        RoutinePropKind::OpenBook => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::new(0.22, 0.0, 0.0),
+            Quat::from_rotation_x(-0.52),
+        ),
+        RoutinePropKind::Handheld => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::new(0.21, 0.0, 0.0),
+            Quat::from_rotation_x(-0.62),
+        ),
+        RoutinePropKind::Toothbrush => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::ZERO,
+            Quat::from_rotation_y(1.15),
+        ),
+        RoutinePropKind::Clipboard => (
+            Cc0PropSocketJoint::LHand,
+            CC0_PALM_L,
+            Vec3::new(-0.14, 0.0, 0.0),
+            Quat::from_rotation_x(-0.48) * Quat::from_rotation_y(-0.24),
+        ),
+        RoutinePropKind::Pen => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::new(0.04, 0.0, 0.0),
+            Quat::from_rotation_x(0.85) * Quat::from_rotation_z(-0.55),
+        ),
+        RoutinePropKind::GroceryBag => (
+            Cc0PropSocketJoint::LHand,
+            CC0_PALM_L,
+            Vec3::new(0.08, 0.0, 0.0),
+            Quat::IDENTITY,
+        ),
+        RoutinePropKind::Microphone => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::ZERO,
+            Quat::from_rotation_x(-0.55) * Quat::from_rotation_z(-0.28),
+        ),
+        RoutinePropKind::Dumbbell => (
+            Cc0PropSocketJoint::RHand,
+            CC0_PALM_R,
+            Vec3::ZERO,
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        ),
+        RoutinePropKind::LeftDumbbell => (
+            Cc0PropSocketJoint::LHand,
+            CC0_PALM_L,
+            Vec3::ZERO,
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        ),
+        RoutinePropKind::Headphones => (
+            Cc0PropSocketJoint::Head,
+            Vec3::new(0.0, 0.018, -0.012),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        ),
+        RoutinePropKind::ShowerMist => (
+            Cc0PropSocketJoint::Spine1,
+            Vec3::new(0.0, 0.05, 0.0),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        ),
+    }
+}
+
+/// Resolve articulated `(finger_curl, thumb_grip)` for a hand holding `prop` (`None` keeps relaxed
+/// curled bare fingers so hands never flatten into starfish poses).
+pub(crate) fn finger_grip_for_prop(prop: Option<RoutinePropKind>) -> (f32, f32) {
+    match prop {
+        None | Some(RoutinePropKind::Headphones | RoutinePropKind::ShowerMist) => (0.32, 0.45),
+        Some(
+            RoutinePropKind::CoffeeMug
+            | RoutinePropKind::CoffeeMugLeft
+            | RoutinePropKind::MokaPot
+            | RoutinePropKind::Skillet
+            | RoutinePropKind::PrepHam
+            | RoutinePropKind::PrepBacon
+            | RoutinePropKind::PrepGrilledToast
+            | RoutinePropKind::PrepFriedMushrooms
+            | RoutinePropKind::Spatula
+            | RoutinePropKind::GroceryBag
+            | RoutinePropKind::Microphone
+            | RoutinePropKind::Dumbbell
+            | RoutinePropKind::LeftDumbbell,
+        ) => (0.84, 0.68),
+        Some(RoutinePropKind::Fork | RoutinePropKind::Toothbrush | RoutinePropKind::Pen) => {
+            (0.76, 0.64)
+        }
+        Some(
+            RoutinePropKind::BreakfastPlate
+            | RoutinePropKind::PlateHam
+            | RoutinePropKind::PlateBacon
+            | RoutinePropKind::PlateGrilledToast
+            | RoutinePropKind::PlateOrangeJuice
+            | RoutinePropKind::PlateSimpleSalad
+            | RoutinePropKind::PlateFriedMushrooms
+            | RoutinePropKind::PlateSandwich
+            | RoutinePropKind::PrepOrangeJuice
+            | RoutinePropKind::PrepSimpleSalad
+            | RoutinePropKind::PrepSandwich
+            | RoutinePropKind::OpenBook
+            | RoutinePropKind::Handheld
+            | RoutinePropKind::Clipboard,
+        ) => (0.58, 0.55),
+    }
+}
+
 #[derive(Component, Clone, Copy)]
 pub(crate) struct RoutineProp(pub(super) RoutinePropKind);
 
@@ -468,16 +761,24 @@ pub struct RoutinePropEase {
 }
 
 #[derive(Component, Clone, Copy)]
-pub(super) struct PropAnchor {
+pub(crate) struct PropAnchor {
     /// `-1.0` for left elbow, `1.0` for right elbow.
-    side: f32,
+    pub(crate) side: f32,
     /// When `true`, cancels shoulder + elbow rotation so plates/mugs/pans stay gravity-level.
-    level_world_up: bool,
+    pub(crate) level_world_up: bool,
     /// Local tilt applied after leveling (or directly when `level_world_up == false`).
-    extra: Quat,
-    /// Local offset along forearm toward palm.
-    palm: Vec3,
-    kind: RoutinePropKind,
+    pub(crate) extra: Quat,
+    /// Local offset along forearm toward palm (headless/legacy fallback).
+    pub(crate) palm: Vec3,
+    /// Canonical CC0 target joint (`LHand` or `RHand`).
+    pub(crate) cc0_joint: Cc0PropSocketJoint,
+    /// Anatomical palm center offset in CC0 `L_Hand`/`R_Hand` local space.
+    pub(crate) cc0_palm: Vec3,
+    /// World-leveled offset in `body_yaw` frame centering asymmetric props in front of torso.
+    pub(crate) cc0_leveled_offset: Vec3,
+    /// Local tilt on the CC0 socket.
+    pub(crate) cc0_extra: Quat,
+    pub(crate) kind: RoutinePropKind,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -520,28 +821,191 @@ pub(super) fn plate_prop_for_breakfast_variant(
     }
 }
 
+/// Wave 6 player fixture action animations (`ClinicTreatment`, `LaundryWash`, `BankPostal`,
+/// `LibraryStudy`, `WardrobeChange`, `CleanRestroom`, `RepairUtility`) mapped directly from
+/// `PlayerFixtureActionKind` & `agents::atomic_code` (`36..=49`) without adding `AtomicKind` variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Wave6PlayerFixturePose {
+    ClinicTreatment,
+    LaundryWash,
+    BankPostal,
+    LibraryStudy,
+    WardrobeChange,
+    CleanRestroom,
+    RepairUtility,
+}
+
+/// Resolve an active Wave 6 player fixture animation pose from `AgentStore::current_atomic_of`
+/// or `Sandbox::player_active_fixture_action()` using `world.active_protagonist_id()`.
+pub(crate) fn resolve_player_wave6_fixture_pose(
+    world: &sandbox_world::Sandbox,
+) -> Option<Wave6PlayerFixturePose> {
+    use sandbox_world::{PlayerFixtureActionKind, agents::atomic_code as ac};
+    let protagonist_id = world.active_protagonist_id();
+    let store_code = world.agent_store().current_atomic_of(protagonist_id);
+    let from_code = match store_code {
+        ac::SEEK_MEDICAL | ac::TREAT_PATIENT => Some(Wave6PlayerFixturePose::ClinicTreatment),
+        ac::DO_LAUNDRY => Some(Wave6PlayerFixturePose::LaundryWash),
+        ac::CIVIC_ERRAND => Some(Wave6PlayerFixturePose::BankPostal),
+        ac::VISIT_LIBRARY | ac::ATTEND_SCHOOL => Some(Wave6PlayerFixturePose::LibraryStudy),
+        ac::CLEAN_RESTROOM => Some(Wave6PlayerFixturePose::CleanRestroom),
+        ac::REPAIR_UTILITY => Some(Wave6PlayerFixturePose::RepairUtility),
+        _ => None,
+    };
+    if from_code.is_some() {
+        return from_code;
+    }
+    match world.player_active_fixture_action()? {
+        PlayerFixtureActionKind::ClinicTreatment => Some(Wave6PlayerFixturePose::ClinicTreatment),
+        PlayerFixtureActionKind::LaundryWash => Some(Wave6PlayerFixturePose::LaundryWash),
+        PlayerFixtureActionKind::BankPostal => Some(Wave6PlayerFixturePose::BankPostal),
+        PlayerFixtureActionKind::LibraryStudy => Some(Wave6PlayerFixturePose::LibraryStudy),
+        PlayerFixtureActionKind::WardrobeChange => Some(Wave6PlayerFixturePose::WardrobeChange),
+        PlayerFixtureActionKind::CleanRestroom => Some(Wave6PlayerFixturePose::CleanRestroom),
+        PlayerFixtureActionKind::RepairUtility => Some(Wave6PlayerFixturePose::RepairUtility),
+        _ => None,
+    }
+}
+
+/// Pure, unit-testable summary `(ActorPosture, [left_prop, right_prop], hips_dy, torso_pitch)`
+/// for each Wave 6 player fixture animation pose.
+pub(crate) fn evaluate_wave6_player_fixture_pose(
+    pose: Wave6PlayerFixturePose,
+    phase_s: f32,
+) -> (
+    sandbox_world::site_cast_sim::ActorPosture,
+    [Option<RoutinePropKind>; 2],
+    f32,
+    f32,
+) {
+    use sandbox_world::site_cast_sim::ActorPosture;
+    match pose {
+        Wave6PlayerFixturePose::ClinicTreatment => (
+            ActorPosture::TreatPatient,
+            [Some(RoutinePropKind::Clipboard), None],
+            0.0,
+            0.06,
+        ),
+        Wave6PlayerFixturePose::LaundryWash => (
+            ActorPosture::WorkTending,
+            [None, None],
+            -0.02 + (phase_s * 4.4).sin() * 0.008,
+            0.14,
+        ),
+        Wave6PlayerFixturePose::BankPostal => (
+            ActorPosture::WorkTending,
+            [Some(RoutinePropKind::Clipboard), Some(RoutinePropKind::Pen)],
+            0.0,
+            0.05,
+        ),
+        Wave6PlayerFixturePose::LibraryStudy => (
+            ActorPosture::SitReading,
+            [None, Some(RoutinePropKind::OpenBook)],
+            0.0,
+            0.08,
+        ),
+        Wave6PlayerFixturePose::WardrobeChange => {
+            (ActorPosture::RestStretch, [None, None], 0.0, 0.03)
+        }
+        Wave6PlayerFixturePose::CleanRestroom => {
+            (ActorPosture::CleanSweep, [None, None], -0.02, 0.15)
+        }
+        Wave6PlayerFixturePose::RepairUtility => {
+            (ActorPosture::RepairUtility, [None, None], -0.22, 0.16)
+        }
+    }
+}
+
+/// Resolve the live player's active `(AtomicKind, is_wash_hands)` across `AgentStore::current_atomic`,
+/// `agent_routine(active_protagonist_id)`, and `player_active_fixture_action()` so ordinary interactive
+/// fixture play drives the exact same poses, `ShowerMist` VFX, and props as scripted showcases.
+pub(crate) fn resolve_player_live_atomic_and_wash(
+    world: &sandbox_world::Sandbox,
+) -> (Option<sandbox_world::routines::atomic::AtomicKind>, bool) {
+    use sandbox_world::{
+        PlayerFixtureActionKind, agents::atomic_code as ac, ai::utility::LeisureActivity,
+        routines::atomic::AtomicKind,
+    };
+    let protagonist_id = world.active_protagonist_id();
+    let store_code = world.agent_store().current_atomic_of(protagonist_id);
+    if store_code != ac::NONE {
+        let is_wash = store_code == ac::WASH_HANDS;
+        let w6_kind = match store_code {
+            ac::SEEK_MEDICAL | ac::TREAT_PATIENT => Some(AtomicKind::TreatInjury),
+            ac::SEEK_WARMTH => Some(AtomicKind::WarmUp),
+            ac::RELIEVE_STRESS => Some(AtomicKind::RecreationBreak),
+            ac::DO_LAUNDRY
+            | ac::CIVIC_ERRAND
+            | ac::CLEAN_RESTROOM
+            | ac::REPAIR_UTILITY
+            | ac::RESTOCK_SHELF
+            | ac::DISPATCH_FREIGHT => Some(AtomicKind::WorkShift),
+            ac::BUY_APPAREL => Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping)),
+            ac::ATTEND_SCHOOL | ac::VISIT_LIBRARY => {
+                Some(AtomicKind::LeisureActivity(LeisureActivity::Reading))
+            }
+            ac::COOK_STOVE => Some(AtomicKind::PrepareBreakfast),
+            _ => None,
+        };
+        return (
+            w6_kind.or_else(|| crate::home_activity::atomic_code_to_kind(store_code)),
+            is_wash,
+        );
+    }
+    if let Some(kind) = world
+        .agent_routine(protagonist_id)
+        .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind))
+    {
+        return (Some(kind), false);
+    }
+    if let Some(fixture_kind) = world.player_active_fixture_action() {
+        let kind = match fixture_kind {
+            PlayerFixtureActionKind::ClinicTreatment => AtomicKind::TreatInjury,
+            PlayerFixtureActionKind::LaundryWash
+            | PlayerFixtureActionKind::BankPostal
+            | PlayerFixtureActionKind::CleanRestroom
+            | PlayerFixtureActionKind::RepairUtility => AtomicKind::WorkShift,
+            PlayerFixtureActionKind::LibraryStudy => {
+                AtomicKind::LeisureActivity(LeisureActivity::Reading)
+            }
+            PlayerFixtureActionKind::WardrobeChange => AtomicKind::ChangeClothes,
+            other => crate::home_activity::player_fixture_kind_to_atomic(other),
+        };
+        return (Some(kind), fixture_kind == PlayerFixtureActionKind::Vanity);
+    }
+    (None, false)
+}
+
 pub(super) fn active_routine_props_with_variant(
     world: &sandbox_world::Sandbox,
     last_breakfast: Option<sandbox_world::routines::atomic::BreakfastVariant>,
 ) -> [Option<RoutinePropKind>; 4] {
     use sandbox_world::{
-        agents::AgentId,
         ai::utility::LeisureActivity,
         routines::atomic::{AtomicKind, BreakfastVariant, MediaChannel},
     };
+    let protagonist_id = world.active_protagonist_id();
     let mut left = None;
     let mut right = None;
     let mut head = None;
     let mut fx = None;
-    if let Some(r) = world.agent_routine(AgentId(0)) {
+    if let Some(r) = world.agent_routine(protagonist_id) {
         match r.media.channel {
             MediaChannel::Reading(_) => right = Some(RoutinePropKind::OpenBook),
             MediaChannel::HandheldGame(_) => right = Some(RoutinePropKind::Handheld),
             MediaChannel::Headphones(_) => head = Some(RoutinePropKind::Headphones),
             MediaChannel::None | MediaChannel::Television(_) | MediaChannel::Radio(_) => {}
         }
-        if let Some(active) = &r.active_atomic {
-            match active.kind {
+    }
+    let wave6_pose = resolve_player_wave6_fixture_pose(world);
+    if let Some(w6) = wave6_pose {
+        let (_, [wl, wr], _, _) = evaluate_wave6_player_fixture_pose(w6, 0.0);
+        left = wl;
+        right = wr;
+    } else {
+        let (live_atomic, is_wash_hands) = resolve_player_live_atomic_and_wash(world);
+        if let Some(active_kind) = live_atomic {
+            match active_kind {
                 AtomicKind::MakeCoffeeElectric
                 | AtomicKind::DrinkTea
                 | AtomicKind::DrinkWater
@@ -575,7 +1039,7 @@ pub(super) fn active_routine_props_with_variant(
                     ));
                     right = Some(RoutinePropKind::Fork);
                 }
-                AtomicKind::BrushTeeth => {
+                AtomicKind::BrushTeeth if !is_wash_hands => {
                     right = Some(RoutinePropKind::Toothbrush);
                 }
                 AtomicKind::TakeShower => {
@@ -609,9 +1073,17 @@ pub(super) fn active_routine_props_with_variant(
         }
     }
     // Physically hold a kraft grocery bag only after purchasing/picking up inventory items,
-    // never during personal-care actions, while in sleepwear, or once back indoors at home.
-    let routine = world.agent_routine(AgentId(0));
-    let hide_bag = routine.is_some_and(|r| {
+    // never during personal-care/labor actions, while in sleepwear, or once back indoors at home.
+    let routine = world.agent_routine(protagonist_id);
+    let hide_bag = matches!(
+        wave6_pose,
+        Some(
+            Wave6PlayerFixturePose::LaundryWash
+                | Wave6PlayerFixturePose::WardrobeChange
+                | Wave6PlayerFixturePose::CleanRestroom
+                | Wave6PlayerFixturePose::RepairUtility
+        )
+    ) || routine.is_some_and(|r| {
         r.clothing == sandbox_world::routines::atomic::ClothingState::Sleepwear
             || r.active_atomic.as_ref().is_some_and(|a| {
                 matches!(
@@ -634,6 +1106,12 @@ pub(super) fn active_routine_props_with_variant(
         matches!(
             b.kind,
             worldgen::BuildingKind::House | worldgen::BuildingKind::Apartment
+        )
+    }) || world.active_non_grid_building().is_some_and(|b| {
+        matches!(
+            b.role(),
+            worldgen::regional::NonGridBuildingRole::ResidentialHouse
+                | worldgen::regional::NonGridBuildingRole::ApartmentBlock
         )
     });
     if left.is_none() && !hide_bag && !world.inventory().is_empty() {
@@ -799,6 +1277,8 @@ fn spawn_routine_props(
          level_world_up: bool,
          extra: Quat,
          build: &mut dyn FnMut(&mut ChildSpawnerCommands)| {
+            let (cc0_joint, cc0_palm, cc0_leveled_offset, cc0_extra) =
+                routine_prop_cc0_socket(kind);
             commands
                 .spawn((
                     RoutineProp(kind),
@@ -808,6 +1288,10 @@ fn spawn_routine_props(
                         level_world_up,
                         extra,
                         palm,
+                        cc0_joint,
+                        cc0_palm,
+                        cc0_leveled_offset,
+                        cc0_extra,
                         kind,
                     },
                     Transform::from_translation(palm)
@@ -1803,10 +2287,16 @@ fn spawn_routine_props(
     let band_arm = meshes.add(Cuboid::new(0.020, 0.135, 0.028));
     let cup_m = meshes.add(Cylinder::new(0.052, 0.032));
     let pad_m = meshes.add(Cylinder::new(0.056, 0.016));
+    let (hp_joint, hp_pos, _, hp_rot) = routine_prop_cc0_socket(RoutinePropKind::Headphones);
     commands
         .spawn((
             RoutineProp(RoutinePropKind::Headphones),
             RoutinePropEase::default(),
+            Cc0RoutinePropSocket {
+                joint: hp_joint,
+                cc0_translation: hp_pos,
+                cc0_rotation: hp_rot,
+            },
             Transform::from_xyz(0.0, 0.148, 0.0).with_scale(Vec3::splat(ROUTINE_PROP_MIN_SCALE)),
             Visibility::Hidden,
             ChildOf(head),
@@ -1844,10 +2334,16 @@ fn spawn_routine_props(
         });
 
     // Warm translucent shower steam / water mist rising around torso during TakeShower
+    let (sm_joint, sm_pos, _, sm_rot) = routine_prop_cc0_socket(RoutinePropKind::ShowerMist);
     commands
         .spawn((
             RoutineProp(RoutinePropKind::ShowerMist),
             RoutinePropEase::default(),
+            Cc0RoutinePropSocket {
+                joint: sm_joint,
+                cc0_translation: sm_pos,
+                cc0_rotation: sm_rot,
+            },
             Transform::from_xyz(0.0, 1.05, 0.0).with_scale(Vec3::splat(ROUTINE_PROP_MIN_SCALE)),
             Visibility::Hidden,
             ChildOf(trunk),
@@ -1928,8 +2424,6 @@ pub(super) fn spawn(
             ChildOf(trunk),
         ))
         .id();
-    let mut joints = [trunk; skin::JOINT_COUNT];
-    joints[1] = head;
     let (sleeve, forearm, thigh, shin) = (
         mesh(sleeve()),
         mesh(forearm()),
@@ -1980,19 +2474,16 @@ pub(super) fn spawn(
             ))
             .id();
         if let Some(boot) = &boot {
-            let ankle = commands
-                .spawn((
-                    boot.clone(),
-                    Joint::Ankle(side),
-                    Transform::from_xyz(0., -0.255, 0.),
-                    ChildOf(knee),
-                ))
-                .id();
-            let base = 2 + side_index * 5;
-            joints[base..base + 5].copy_from_slice(&[shoulder, elbow, hip, knee, ankle]);
+            commands.spawn((
+                boot.clone(),
+                Joint::Ankle(side),
+                Transform::from_xyz(0., -0.255, 0.),
+                ChildOf(knee),
+            ));
         }
     }
     if !industry {
+        commands.entity(root).insert(PlayerCc0Pose::default());
         let shadow_mesh = meshes
             .add(crate::assembly_view::inhabited::skin::build_contact_shadow_disc(0.38, 0.32));
         let shadow_mat = materials.add(StandardMaterial {
@@ -2020,9 +2511,6 @@ pub(super) fn spawn(
             elbows[1],
         );
     }
-    if let Some(server) = skin_assets.filter(|_| articulated_boots && !industry) {
-        skin::spawn(commands, server, root, paint, joints);
-    }
 }
 
 #[derive(Default)]
@@ -2033,6 +2521,14 @@ pub(super) struct Gait {
     heading: f32,
     visual_heading: f32,
     visual_heading_init: bool,
+    speed_mps: f32,
+    accel_forward_mps2: f32,
+    turn_rate_rad_s: f32,
+    pitch_lean: f32,
+    roll_bank: f32,
+    sprint_01: f32,
+    driver_steer_rad: f32,
+    prev_vehicle_heading: Option<f32>,
     seat_heading: f32,
     seated: f32,
     sleep_blend: f32,
@@ -2040,8 +2536,12 @@ pub(super) struct Gait {
     activity_blend: f32,
     activity_phase: f32,
     last_activity_tag: Option<u8>,
+    last_wave6_pose: Option<Wave6PlayerFixturePose>,
     media_blend: f32,
     last_media: Option<sandbox_world::routines::atomic::MediaChannel>,
+    fixture_event_atomic: Option<sandbox_world::routines::atomic::AtomicKind>,
+    fixture_event_remaining_s: f32,
+    fixture_event_facing: Option<f32>,
     walk: walk::WalkCycle,
 }
 
@@ -2088,8 +2588,22 @@ impl Gait {
         let distance = horizontal.length();
         if distance > 2.6 || travel.y.abs() > 1.8 {
             self.strength = 0.;
+            self.speed_mps = 0.;
+            self.accel_forward_mps2 = 0.;
+            self.turn_rate_rad_s = 0.;
+            self.pitch_lean = 0.;
+            self.roll_bank = 0.;
             return;
         }
+        let safe_dt = dt.max(1.0 / 240.0);
+        let raw_speed = (distance / safe_dt).min(14.0);
+        let prev_speed = self.speed_mps;
+        let speed_alpha = 1.0 - (-dt * 12.0).exp();
+        self.speed_mps += (raw_speed - self.speed_mps) * speed_alpha;
+        let raw_accel = ((self.speed_mps - prev_speed) / safe_dt).clamp(-12.0, 12.0);
+        self.accel_forward_mps2 += (raw_accel - self.accel_forward_mps2) * speed_alpha;
+
+        let prev_heading = self.heading;
         if distance > 0.004 {
             let target_heading = horizontal.x.atan2(horizontal.y);
             self.heading = if self.strength < 0.01 || distance >= 0.08 {
@@ -2101,11 +2615,35 @@ impl Gait {
                     (distance * 14.0).clamp(0.18, 1.0),
                 )
             };
-            self.phase = (self.phase + distance * 4.1) % std::f32::consts::TAU;
+            let pi = std::f32::consts::PI;
+            let tau = std::f32::consts::TAU;
+            let d_yaw = (self.heading - prev_heading + pi).rem_euclid(tau) - pi;
+            let raw_turn_rate = (d_yaw / safe_dt).clamp(-8.0, 8.0);
+            self.turn_rate_rad_s += (raw_turn_rate - self.turn_rate_rad_s) * speed_alpha;
+            // M3 unified stride lock: exact `TAU / effective_stride` with athletic run cadence cap!
+            let stride = 1.30 + (1.96 - 1.30) * self.sprint_01.clamp(0.0, 1.0);
+            let raw_dphase = (distance / stride) * std::f32::consts::TAU;
+            let max_dphase = 1.625 * std::f32::consts::TAU * safe_dt;
+            let dphase = if raw_speed > 3.6 {
+                raw_dphase.min(max_dphase)
+            } else {
+                raw_dphase
+            };
+            self.phase = (self.phase + dphase) % std::f32::consts::TAU;
             self.strength = (self.strength + distance * 2.1).min(1.);
         } else {
             self.strength = (self.strength - 6. * dt).max(0.);
+            self.turn_rate_rad_s *= (-dt * 10.0).exp();
         }
+        let (target_pitch, target_bank) = compute_torso_lean(
+            self.accel_forward_mps2,
+            self.turn_rate_rad_s,
+            self.speed_mps,
+            self.sprint_01 * self.strength,
+        );
+        let lean_alpha = 1.0 - (-dt * 10.5).exp();
+        self.pitch_lean += (target_pitch - self.pitch_lean) * lean_alpha;
+        self.roll_bank += (target_bank - self.roll_bank) * lean_alpha;
     }
 }
 
@@ -2113,15 +2651,313 @@ impl Gait {
 mod shelf_reach;
 pub(crate) use shelf_reach::ShelfReach;
 
+/// Solve CC0 torso-space `(arm_idx, upper_arm_dir, forearm_dir)` for a world-relative door handle
+/// `local` (`+X` = character left, `+Y` = up, `+Z` = forward).
+fn solve_cc0_door_reach_arm(local: Vec3) -> (usize, Vec3, Vec3) {
+    let is_left = local.x > 0.08;
+    let arm_idx = usize::from(!is_left);
+    let side_sign = if is_left { 1.0_f32 } else { -1.0_f32 };
+    let shoulder = Vec3::new(side_sign * 0.1756, 1.3679, 0.0062);
+    let goal = Vec3::new(
+        local.x.clamp(-0.42, 0.42),
+        local.y.clamp(0.82, 1.56),
+        local.z.clamp(0.24, 0.56),
+    );
+    let span = goal - shoulder;
+    let (upper, lower) = (0.2497_f32, 0.2425_f32);
+    let axis = span.normalize_or(Vec3::Z);
+    let dist = span
+        .length()
+        .clamp((upper - lower).abs() + 0.005, upper + lower - 0.004);
+    let along = (upper * upper - lower * lower + dist * dist) / (2.0 * dist);
+    let pole = Vec3::new(side_sign * 0.34, -1.0, -0.12);
+    let normal = (pole - axis * pole.dot(axis)).normalize_or(Vec3::NEG_Y);
+    let elbow = along * axis + (upper * upper - along * along).max(0.0).sqrt() * normal;
+    let u_dir = elbow.normalize_or(Vec3::NEG_Y);
+    let f_dir = (axis * dist - elbow).normalize_or(u_dir);
+    (arm_idx, u_dir, f_dir)
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct CoatSeamFixer<'w, 's> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    garments: Query<
+        'w,
+        's,
+        (&'static Name, &'static Mesh3d),
+        With<crate::character_cast::WardrobeAttachedGarment>,
+    >,
+    smoothed: Local<'s, std::collections::HashSet<bevy::asset::AssetId<Mesh>>>,
+}
+
+/// Closest point on the CC0 bind-pose upper-arm/forearm centerline (`|x| >= 0.22`) for `p`.
+#[inline]
+fn cc0_arm_axis_closest(p: Vec3) -> Vec3 {
+    let side = if p.x >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let a = Vec3::new(side * 0.18, 1.38, -0.02);
+    let b = Vec3::new(side * 0.49, 1.07, 0.01);
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.15);
+    a + ab * t
+}
+
+/// Smooth inverted-normal torso/sleeve shells, detached protruding wrist cuff bars, and sharp
+/// horizontal waist skirt steps on CC0 outer coat meshes (`WardrobeOuterLayer` / `_Ogc`) in-place.
+/// Preserves vertex count, indices, UVs, and skinning attributes for full OGC cloth compatibility
+/// with `0` heap mesh/material allocations (`G5`/`G6`).
+pub(crate) fn smooth_cc0_outer_coat_mesh(mesh: &mut Mesh) -> usize {
+    use bevy::mesh::VertexAttributeValues;
+
+    let Some(VertexAttributeValues::Float32x3(pos_ref)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return 0;
+    };
+    let Some(VertexAttributeValues::Float32x3(nrm_ref)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+    else {
+        return 0;
+    };
+    let n_verts = pos_ref.len();
+    if n_verts < 32 || nrm_ref.len() != n_verts {
+        return 0;
+    }
+
+    let mut pos: Vec<[f32; 3]> = pos_ref.clone();
+    let mut nrm: Vec<[f32; 3]> = nrm_ref.clone();
+    const TORSO_CENTER_Z: f32 = 0.015;
+    const OUTER_INFLATE_UNDO: f32 = 0.024; // Reverses -12 mm inward shrink -> +12 mm outward shell.
+
+    let outward_dir = |p: Vec3| -> Vec3 {
+        if p.x.abs() < 0.235 {
+            Vec3::new(p.x, 0.0, p.z - TORSO_CENTER_Z).normalize_or(Vec3::Z)
+        } else {
+            let axis = cc0_arm_axis_closest(p);
+            (p - axis).normalize_or(Vec3::Y)
+        }
+    };
+
+    // Detect inverted upper-torso/sleeve normal orientation (e.g. `garment_30_rain_slicker`
+    // and `garment_31_alpine_parka` where `prepare_clean_wardrobe_mesh_ext` shrank inverted
+    // upper shells inward while expanding outward-facing skirts & wrist cuff panels).
+    let mut hi_total = 0usize;
+    let mut hi_inverted = 0usize;
+    for (&p_arr, &n_arr) in pos.iter().zip(nrm.iter()) {
+        if p_arr[1] > 1.015 && p_arr[0].abs() < 0.22 {
+            hi_total += 1;
+            let radial = Vec2::new(p_arr[0], p_arr[2] - TORSO_CENTER_Z);
+            if radial.x * n_arr[0] + radial.y * n_arr[2] < 0.0 {
+                hi_inverted += 1;
+            }
+        }
+    }
+
+    let mut touched = 0usize;
+    if hi_total >= 12 && hi_inverted * 2 > hi_total {
+        let (y_bot, y_top, fade_band) = (0.38_f32, 1.52_f32, 0.08_f32);
+        for (p_arr, n_arr) in pos.iter_mut().zip(nrm.iter_mut()) {
+            let p = Vec3::from_array(*p_arr);
+            let n = Vec3::from_array(*n_arr);
+            let out = outward_dir(p);
+            if n.dot(out) < -0.12 {
+                let fixed_n = (-n).normalize_or(out);
+                *n_arr = fixed_n.to_array();
+                let y = p.y;
+                if (y_bot..=y_top).contains(&y) {
+                    let fade_top = ((y_top - y) / fade_band).clamp(0.0, 1.0);
+                    let fade_bot = ((y - y_bot) / fade_band).clamp(0.0, 1.0);
+                    let fade = fade_top.min(fade_bot);
+                    if p.x.abs() >= 0.235 {
+                        // Sleeves: re-inflate radially around the arm axis so top/bottom/sides
+                        // all restore full clearance cleanly to meet the wrist cuff.
+                        let d = out * (OUTER_INFLATE_UNDO * 0.92 * fade);
+                        p_arr[0] += d.x;
+                        p_arr[1] += d.y;
+                        p_arr[2] += d.z;
+                    } else if y >= 1.34 {
+                        let d = fixed_n * (OUTER_INFLATE_UNDO * fade);
+                        p_arr[0] += d.x;
+                        p_arr[1] += d.y;
+                        p_arr[2] += d.z;
+                    } else if fixed_n.y.abs() < 0.78 {
+                        let h = Vec2::new(fixed_n.x, fixed_n.z).normalize_or_zero();
+                        let d = h * (OUTER_INFLATE_UNDO * fade);
+                        p_arr[0] += d.x;
+                        p_arr[2] += d.y;
+                    }
+                }
+                touched += 1;
+            }
+        }
+    }
+
+    // Smooth protruding rectangular wrist cuff bars (`|x| >= 0.415, y ∈ [1.00, 1.22]`) so cuffs
+    // taper organically onto the forearm sleeve instead of jutting out as detached blocks.
+    let mut sleeve_r_sum = [0.0_f32; 2];
+    let mut sleeve_r_cnt = [0_u32; 2];
+    for &p_arr in &pos {
+        let ax = p_arr[0].abs();
+        if (0.36..0.425).contains(&ax) && (1.03..=1.26).contains(&p_arr[1]) {
+            let side = usize::from(p_arr[0] >= 0.0);
+            let p = Vec3::from_array(p_arr);
+            let r = (p - cc0_arm_axis_closest(p)).length();
+            sleeve_r_sum[side] += r;
+            sleeve_r_cnt[side] += 1;
+        }
+    }
+    for side in 0..2 {
+        if sleeve_r_cnt[side] == 0 {
+            continue;
+        }
+        let target_max_r = (sleeve_r_sum[side] / sleeve_r_cnt[side] as f32) + 0.0045;
+        let sign_ok = |x: f32| if side == 1 { x > 0.0 } else { x < 0.0 };
+        for (p_arr, n_arr) in pos.iter_mut().zip(nrm.iter_mut()) {
+            let ax = p_arr[0].abs();
+            if sign_ok(p_arr[0]) && ax >= 0.415 && (1.00..=1.22).contains(&p_arr[1]) {
+                let p = Vec3::from_array(*p_arr);
+                let axis = cc0_arm_axis_closest(p);
+                let radial = p - axis;
+                let r = radial.length();
+                if r > target_max_r && r > 1e-4 {
+                    let dir = radial / r;
+                    let blend = ((ax - 0.415) / 0.025).clamp(0.35, 1.0);
+                    let new_r = r + (target_max_r - r) * (0.85 * blend);
+                    let np = axis + dir * new_r;
+                    *p_arr = np.to_array();
+                    let cur_n = Vec3::from_array(*n_arr);
+                    let smooth_n = (cur_n * 0.45 + dir * 0.55).normalize_or(dir);
+                    *n_arr = smooth_n.to_array();
+                    touched += 1;
+                }
+            }
+        }
+    }
+
+    // Eliminate sharp horizontal waist skirt step (`y ∈ [0.93, 1.06], |x| < 0.24`) by matching
+    // upper torso and lower skirt radial profiles across 16 azimuth bins and blending seam normals.
+    const BINS: usize = 16;
+    let mut hi_r_sum = [0.0_f32; BINS];
+    let mut hi_r_cnt = [0_u32; BINS];
+    let mut lo_r_sum = [0.0_f32; BINS];
+    let mut lo_r_cnt = [0_u32; BINS];
+    let bin_of = |x: f32, z: f32| -> usize {
+        let a = (z - TORSO_CENTER_Z)
+            .atan2(x)
+            .rem_euclid(std::f32::consts::TAU);
+        ((a / std::f32::consts::TAU) * BINS as f32).floor() as usize % BINS
+    };
+    for &p_arr in &pos {
+        if p_arr[0].abs() >= 0.235 {
+            continue;
+        }
+        let r = p_arr[0].hypot(p_arr[2] - TORSO_CENTER_Z);
+        let b = bin_of(p_arr[0], p_arr[2]);
+        if (1.012..=1.060).contains(&p_arr[1]) {
+            hi_r_sum[b] += r;
+            hi_r_cnt[b] += 1;
+        } else if (0.955..=1.009).contains(&p_arr[1]) {
+            lo_r_sum[b] += r;
+            lo_r_cnt[b] += 1;
+        }
+    }
+    let mut target_waist_r = [0.0_f32; BINS];
+    let mut has_waist_seam = false;
+    for b in 0..BINS {
+        let hi_r = if hi_r_cnt[b] > 0 {
+            Some(hi_r_sum[b] / hi_r_cnt[b] as f32)
+        } else {
+            None
+        };
+        let lo_r = if lo_r_cnt[b] > 0 {
+            Some(lo_r_sum[b] / lo_r_cnt[b] as f32)
+        } else {
+            None
+        };
+        if let (Some(hr), Some(lr)) = (hi_r, lo_r) {
+            target_waist_r[b] = hr.max(lr * 0.96) * 0.55 + lr * 0.45;
+            if (lr - hr).abs() > 0.005 {
+                has_waist_seam = true;
+            }
+        }
+    }
+    if has_waist_seam {
+        for (p_arr, n_arr) in pos.iter_mut().zip(nrm.iter_mut()) {
+            if p_arr[0].abs() >= 0.235 {
+                continue;
+            }
+            let y = p_arr[1];
+            if !(0.925..=1.065).contains(&y) {
+                continue;
+            }
+            let b = bin_of(p_arr[0], p_arr[2]);
+            let tr = target_waist_r[b];
+            if tr <= 0.05 {
+                continue;
+            }
+            let rx = p_arr[0];
+            let rz = p_arr[2] - TORSO_CENTER_Z;
+            let r = rx.hypot(rz);
+            if r < 1e-4 {
+                continue;
+            }
+            let dist_y = (y - 1.006).abs();
+            let weight = (1.0 - (dist_y / 0.065)).clamp(0.0, 1.0);
+            let s = weight * weight * (3.0 - 2.0 * weight);
+            let new_r = r + (tr - r) * (0.78 * s);
+            let scale = new_r / r;
+            p_arr[0] = rx * scale;
+            p_arr[2] = TORSO_CENTER_Z + rz * scale;
+            // Blend horizontal normal smoothly outward across the waist join.
+            let radial_n = Vec3::new(rx / r, 0.0, rz / r);
+            let cur_n = Vec3::from_array(*n_arr);
+            let merged_n =
+                (cur_n * (1.0 - 0.45 * s) + radial_n * (0.45 * s)).normalize_or(radial_n);
+            *n_arr = merged_n.to_array();
+            touched += 1;
+        }
+    }
+
+    if touched > 0 {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nrm);
+        if mesh.attribute(Mesh::ATTRIBUTE_TANGENT).is_some() {
+            let _ = mesh.generate_tangents();
+        }
+    }
+    touched
+}
+
+fn smooth_loaded_cc0_outer_coats(fixer: &mut CoatSeamFixer) {
+    for (name, mesh3d) in fixer.garments.iter() {
+        let label = name.as_str();
+        if !label.starts_with("WardrobeOuterLayer") {
+            continue;
+        }
+        let id = mesh3d.0.id();
+        if fixer.smoothed.contains(&id) {
+            continue;
+        }
+        if let Some(mut mesh) = fixer.meshes.get_mut(&mesh3d.0) {
+            smooth_cc0_outer_coat_mesh(&mut mesh);
+            fixer.smoothed.insert(id);
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(super) fn animate(
     expedition: Res<Expedition>,
     time: Res<Time>,
     assets: Res<super::ViewAssets>,
     motion_override: Option<Res<super::ExplorerMotionOverride>>,
+    loco_res: Option<Res<super::ExplorerLocomotion>>,
+    horizon_nav: Option<Res<super::HorizonNavState>>,
+    fixture_events: Option<Res<Messages<crate::home_activity::PlayerFixtureAnimEvent>>>,
+    mut fixture_cursor: Local<
+        bevy::ecs::message::MessageCursor<crate::home_activity::PlayerFixtureAnimEvent>,
+    >,
     mut gait: Local<Gait>,
-    root: Query<
-        &Transform,
+    mut coat_fixer: CoatSeamFixer,
+    mut root: Query<
+        (&Transform, Option<&mut PlayerCc0Pose>),
         (
             With<ExplorerView>,
             Without<Joint>,
@@ -2130,9 +2966,17 @@ pub(super) fn animate(
         ),
     >,
     mut joints: Query<(&Joint, &mut Transform), (Without<PropAnchor>, Without<SteamWisp>)>,
-    mut prop_anchors: Query<(&PropAnchor, &mut Transform), (Without<Joint>, Without<SteamWisp>)>,
+    mut prop_anchors: Query<
+        (&PropAnchor, &mut Transform),
+        (
+            Without<Joint>,
+            Without<SteamWisp>,
+            Without<Cc0PropResocketed>,
+        ),
+    >,
     mut wisps: Query<(&SteamWisp, &mut Transform), (Without<Joint>, Without<PropAnchor>)>,
 ) {
+    smooth_loaded_cc0_outer_coats(&mut coat_fixer);
     if joints.is_empty() {
         return;
     }
@@ -2143,7 +2987,7 @@ pub(super) fn animate(
     } else if motion_override
         .as_deref()
         .is_some_and(|m| m.smooth_walk_mps.is_some())
-        && let Ok(root_tf) = root.single()
+        && let Ok((root_tf, _)) = root.single()
     {
         root_tf.translation + crate::ground(expedition.render_origin)
     } else {
@@ -2151,6 +2995,12 @@ pub(super) fn animate(
     };
     let first_frame = gait.last.is_none();
     let elapsed = time.delta_secs().clamp(0.0, 0.1);
+    let target_sprint = loco_res
+        .as_deref()
+        .map_or(0.0, |l| l.sprint_blend)
+        .max(((gait.speed_mps - 11.5) / 5.5).clamp(0.0, 1.0));
+    let sprint_alpha = 1.0 - (-elapsed * 10.0).exp();
+    gait.sprint_01 += (target_sprint - gait.sprint_01) * sprint_alpha;
     gait.update(position, elapsed);
     let settled_vehicle = (expedition.world.riding_train().is_some()
         || crate::vehicle_rider_position(&expedition.world, worldgen::Point::new(0, 0)).is_some())
@@ -2166,6 +3016,25 @@ pub(super) fn animate(
     }
     use worldgen::furnishing::activity::ActivityKind;
     let working = expedition.world.player_home_activity();
+    let veh_heading = crate::vehicle_seat_heading(&expedition.world);
+    if let Some(vh) = veh_heading {
+        let prev_vh = gait.prev_vehicle_heading.replace(vh).unwrap_or(vh);
+        let pi = std::f32::consts::PI;
+        let tau = std::f32::consts::TAU;
+        let dyaw = (vh - prev_vh + pi).rem_euclid(tau) - pi;
+        let turn_steer = (dyaw / elapsed.max(1.0 / 120.0) * 0.28).clamp(-0.78, 0.78);
+        let input_steer = loco_res.as_deref().map_or(0.0, |l| l.vehicle_steer_rad);
+        let desired_steer = if input_steer.abs() > turn_steer.abs() {
+            input_steer
+        } else {
+            turn_steer
+        };
+        gait.driver_steer_rad +=
+            (desired_steer - gait.driver_steer_rad) * (1.0 - (-elapsed * 12.0).exp());
+    } else {
+        gait.prev_vehicle_heading = None;
+        gait.driver_steer_rad *= (-elapsed * 10.0).exp();
+    }
     let seat_heading = expedition
         .world
         .player_bed_rest()
@@ -2183,17 +3052,17 @@ pub(super) fn animate(
                 .as_deref()
                 .and_then(|m| m.seated_pose.map(|(yaw, _)| yaw))
         })
-        .or_else(|| crate::vehicle_seat_heading(&expedition.world));
+        .or(veh_heading);
     if let Some(heading) = seat_heading {
         gait.seat_heading = heading;
         gait.strength = 0.;
         gait.seated = if first_frame {
             1.
         } else {
-            (gait.seated + elapsed / 0.68).min(1.)
+            (gait.seated + elapsed / 0.38).min(1.)
         };
     } else {
-        gait.seated = (gait.seated - elapsed / 0.45).max(0.);
+        gait.seated = (gait.seated - elapsed / 0.34).max(0.);
     }
     let throwing = super::pottery::throwing_pose(&expedition.world);
     let reach = expedition
@@ -2210,28 +3079,76 @@ pub(super) fn animate(
     let pushing = (expedition.step_cooldown <= 0.04)
         .then(|| StretcherPush::for_world(&expedition.world, position.y))
         .flatten();
-    let locomotion = root
+    let (locomotion, cc0_locomotion) = match root
         .single()
         .ok()
         .filter(|_| {
             expedition.world.generation_version() >= GROUNDED_NATURE_REGION_GENERATOR_VERSION
         })
-        .and_then(|root| {
+        .and_then(|(root_tf, _)| {
+            let on_stairs = expedition.stair_motion.is_some();
             let walking = plant.is_none()
                 && pushing.is_none()
                 && reach.is_none()
                 && throwing.is_none()
                 && working.is_none()
                 && gait.seated == 0.
-                && expedition.stair_motion.is_none()
                 && escalator.is_none()
                 && !settled_vehicle
                 && expedition.world.held_stretcher().is_none()
-                && root.rotation.dot(Quat::IDENTITY).abs() > 0.9999;
+                && root_tf.rotation.dot(Quat::IDENTITY).abs() > 0.9999;
+            let foot_ground_dy = if !walking {
+                [0.0, 0.0]
+            } else if let Some(stair) = &expedition.stair_motion {
+                let climb_sign = (stair.end.y - stair.start.y).signum();
+                let fwd_offs = gait.walk.foot_forward_offsets();
+                let riser_scale = 0.24 * climb_sign;
+                [
+                    (fwd_offs[0] * riser_scale).clamp(-0.22, 0.26),
+                    (fwd_offs[1] * riser_scale).clamp(-0.22, 0.26),
+                ]
+            } else if expedition.world.player_level() == 0
+                && !expedition.world.is_indoors()
+                && crate::terrain_active(
+                    &expedition.world,
+                    crate::render_cell(expedition.render_origin, root_tf.translation),
+                )
+            {
+                let h = gait.visual_heading;
+                let fwd = Vec2::new(h.sin(), h.cos());
+                // M5 fix: In right-handed Bevy Y-up, `up × fwd = (cos h, -sin h)` is LEFT (+X),
+                // so `idx = 0` (Left foot) samples `+left * 0.095` and `idx = 1` (Right foot) `-left * 0.095`!
+                let left = Vec2::new(h.cos(), -h.sin());
+                let fwd_offs = gait.walk.foot_forward_offsets();
+                [1.0_f32, -1.0].map(|left_sign| {
+                    let idx = usize::from(left_sign < 0.0);
+                    let foot_xz =
+                        root_tf.translation.xz() + left * (left_sign * 0.095) + fwd * fwd_offs[idx];
+                    let ty = crate::rendered_walkable_surface_y(
+                        &expedition.world,
+                        expedition.render_origin,
+                        foot_xz.x,
+                        foot_xz.y,
+                    );
+                    (ty - root_tf.translation.y).clamp(-0.24, 0.28)
+                })
+            } else {
+                [0.0, 0.0]
+            };
+            let sprint_01 = gait.sprint_01;
             gait.walk
-                .advance(expedition.render_origin, root.translation, elapsed, walking);
-            walking.then(|| gait.walk.pose(gait.heading))
-        });
+                .set_gait_and_terrain(sprint_01, foot_ground_dy, on_stairs);
+            gait.walk.advance(
+                expedition.render_origin,
+                root_tf.translation,
+                elapsed,
+                walking,
+            );
+            walking.then(|| (gait.walk.pose(gait.heading), gait.walk.pose_cc0()))
+        }) {
+        Some((leg_pose, cc0_pose)) => (Some(leg_pose), Some(cc0_pose)),
+        None => (None, None),
+    };
     let swing = gait.phase.sin() * gait.strength;
     let beat = time.elapsed_secs();
     let target_heading = if gait.seated > 0.05 && seat_heading.is_some() {
@@ -2251,16 +3168,31 @@ pub(super) fn animate(
         gait.visual_heading = lerp_angle(gait.visual_heading, target_heading, turn_t);
     }
 
-    let active_atomic_kind = expedition
-        .world
-        .agent_routine(sandbox_world::agents::AgentId(0))
-        .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind));
+    if let Some(events) = fixture_events.as_deref() {
+        for ev in fixture_cursor.read(events) {
+            gait.fixture_event_atomic = Some(ev.atomic);
+            gait.fixture_event_remaining_s = ev.duration_secs.clamp(0.4, 12.0);
+            gait.fixture_event_facing = ev.facing_yaw;
+        }
+    }
+    if gait.fixture_event_remaining_s > 0.0 {
+        gait.fixture_event_remaining_s = (gait.fixture_event_remaining_s - elapsed).max(0.0);
+        if gait.fixture_event_remaining_s == 0.0 || gait.strength >= 0.08 {
+            gait.fixture_event_atomic = None;
+            gait.fixture_event_facing = None;
+        }
+    }
+
+    let (sim_atomic_kind, is_wash_hands) = resolve_player_live_atomic_and_wash(&expedition.world);
+    let live_wave6_pose = resolve_player_wave6_fixture_pose(&expedition.world);
+    let active_atomic_kind = sim_atomic_kind.or(gait.fixture_event_atomic);
     let is_sleeping = gait.strength < 0.08
         && working.is_none()
-        && matches!(
-            active_atomic_kind,
-            Some(sandbox_world::routines::atomic::AtomicKind::Sleep)
-        );
+        && (expedition.world.player_bed_rest().is_some()
+            || matches!(
+                active_atomic_kind,
+                Some(sandbox_world::routines::atomic::AtomicKind::Sleep)
+            ));
     let is_toilet = gait.strength < 0.08
         && working.is_none()
         && matches!(
@@ -2278,55 +3210,89 @@ pub(super) fn animate(
         gait.toilet_blend = (gait.toilet_blend - elapsed / 0.35).max(0.0);
     }
     let toilet_yaw = if is_toilet || gait.toilet_blend > 0.0 {
-        let p = expedition.world.player();
-        let lvl = expedition.world.player_level();
-        expedition
-            .world
-            .active_interior()
-            .and_then(|s| {
-                s.domestic_rooms(lvl)
-                    .iter()
-                    .flat_map(|r| r.fixtures.iter())
-                    .filter(|f| f.role == worldgen::furnishing::domestic::DomesticRole::Toilet)
-                    .min_by_key(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y))
-                    .filter(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y) <= 1)
-                    .map(|f| furniture_heading(f.facing))
-            })
-            .unwrap_or(gait.visual_heading)
+        if let Some(ev_yaw) = gait.fixture_event_facing {
+            ev_yaw
+        } else {
+            let p = expedition.world.player();
+            let lvl = expedition.world.player_level();
+            expedition
+                .world
+                .active_interior()
+                .and_then(|s| {
+                    s.domestic_rooms(lvl)
+                        .iter()
+                        .flat_map(|r| r.fixtures.iter())
+                        .filter(|f| f.role == worldgen::furnishing::domestic::DomesticRole::Toilet)
+                        .min_by_key(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y))
+                        .filter(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y) <= 1)
+                        .map(|f| furniture_heading(f.facing % 4))
+                })
+                .or_else(|| {
+                    let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+                    else {
+                        return None;
+                    };
+                    let bldg = region.non_grid_building_at_door_or_interior(p)?;
+                    let fixtures = region.non_grid_interior_fixtures(bldg.id)?;
+                    fixtures
+                        .toilets
+                        .iter()
+                        .min_by_key(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y))
+                        .filter(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y) <= 2)
+                        .map(|f| furniture_heading(f.facing % 4))
+                })
+                .unwrap_or(gait.visual_heading)
+        }
     } else {
         gait.visual_heading
     };
 
     let carries_carton = expedition.world.carried_corrugated_case().is_some()
         || expedition.world.carried_preserves_market().is_some();
-    let carries_bag = !expedition.world.inventory().is_empty();
-    let routine_opt = expedition
-        .world
-        .agent_routine(sandbox_world::agents::AgentId(0));
+    let live_props = active_routine_props_with_variant(&expedition.world, None);
+    // M6/M10 fix: only brace left arm when a visible bag/tote prop is actually held in hand
+    // (never freezing left arm whenever pockets hold coins/tickets!).
+    let carries_bag = live_props[0] == Some(RoutinePropKind::GroceryBag);
+    let protagonist_id = expedition.world.active_protagonist_id();
+    let routine_opt = expedition.world.agent_routine(protagonist_id);
     let active_act_tag = if gait.strength < 0.08 && working.is_none() && !carries_carton {
         use sandbox_world::{ai::utility::LeisureActivity, routines::atomic::AtomicKind};
-        active_atomic_kind.and_then(|k| match k {
-            AtomicKind::WakeUp => Some(1),
-            AtomicKind::ChangeClothes => Some(2),
-            AtomicKind::BrushTeeth => Some(3),
-            AtomicKind::MakeCoffeeMokaPot => Some(4),
-            AtomicKind::PrepareBreakfast | AtomicKind::PrepareBreakfastVariant(_) => Some(5),
-            AtomicKind::EatMeal
-            | AtomicKind::LunchBreak
-            | AtomicKind::LeisureActivity(LeisureActivity::Restaurants) => Some(6),
-            AtomicKind::MakeCoffeeElectric
-            | AtomicKind::DrinkTea
-            | AtomicKind::DrinkWater
-            | AtomicKind::RecreationBreak => Some(7),
-            AtomicKind::WorkShift | AtomicKind::ClockIn | AtomicKind::ClockOut => Some(8),
-            AtomicKind::LeisureActivity(LeisureActivity::Karaoke) => Some(9),
-            AtomicKind::LeisureActivity(LeisureActivity::Gyms | LeisureActivity::Sports) => {
-                Some(10)
+        if let Some(w6) = live_wave6_pose {
+            match w6 {
+                Wave6PlayerFixturePose::WardrobeChange => Some(2),
+                Wave6PlayerFixturePose::ClinicTreatment => Some(15),
+                Wave6PlayerFixturePose::LaundryWash => Some(16),
+                Wave6PlayerFixturePose::BankPostal => Some(17),
+                Wave6PlayerFixturePose::LibraryStudy => Some(18),
+                Wave6PlayerFixturePose::CleanRestroom => Some(19),
+                Wave6PlayerFixturePose::RepairUtility => Some(20),
             }
-            AtomicKind::LeisureActivity(LeisureActivity::Partying) => Some(11),
-            AtomicKind::TakeShower => Some(12),
-            _ => None,
-        })
+        } else {
+            active_atomic_kind.and_then(|k| match k {
+                AtomicKind::WakeUp => Some(1),
+                AtomicKind::ChangeClothes => Some(2),
+                AtomicKind::BrushTeeth if is_wash_hands => Some(13),
+                AtomicKind::BrushTeeth => Some(3),
+                AtomicKind::MakeCoffeeMokaPot => Some(4),
+                AtomicKind::PrepareBreakfast | AtomicKind::PrepareBreakfastVariant(_) => Some(5),
+                AtomicKind::EatMeal
+                | AtomicKind::LunchBreak
+                | AtomicKind::LeisureActivity(LeisureActivity::Restaurants) => Some(6),
+                AtomicKind::MakeCoffeeElectric
+                | AtomicKind::DrinkTea
+                | AtomicKind::DrinkWater
+                | AtomicKind::RecreationBreak => Some(7),
+                AtomicKind::WorkShift | AtomicKind::ClockIn | AtomicKind::ClockOut => Some(8),
+                AtomicKind::LeisureActivity(LeisureActivity::Karaoke) => Some(9),
+                AtomicKind::LeisureActivity(LeisureActivity::Gyms | LeisureActivity::Sports) => {
+                    Some(10)
+                }
+                AtomicKind::LeisureActivity(LeisureActivity::Partying) => Some(11),
+                AtomicKind::TakeShower => Some(12),
+                AtomicKind::LeisureActivity(LeisureActivity::Shopping) => Some(14),
+                _ => None,
+            })
+        }
     } else {
         None
     };
@@ -2339,12 +3305,14 @@ pub(super) fn animate(
             }
             gait.last_activity_tag = Some(tag);
         }
+        gait.last_wave6_pose = live_wave6_pose;
         gait.activity_phase += elapsed;
         gait.activity_blend = (gait.activity_blend + elapsed / 0.32).min(1.0);
     } else {
         gait.activity_blend = (gait.activity_blend - elapsed / 0.24).max(0.0);
         if gait.activity_blend == 0.0 {
             gait.last_activity_tag = None;
+            gait.last_wave6_pose = None;
         }
     }
 
@@ -2426,12 +3394,41 @@ pub(super) fn animate(
         gait.visual_heading
     };
 
+    let door_reach_pose = horizon_nav
+        .as_deref()
+        .and_then(|nav| nav.door_reach)
+        .and_then(|dr| {
+            let blend = dr.blend();
+            (blend > 0.005).then(|| {
+                let root_world = root.single().ok().map_or(position, |(rt, _)| {
+                    rt.translation + crate::ground(expedition.render_origin)
+                });
+                let rel_world = dr.handle_world - root_world;
+                let local = Quat::from_rotation_y(-gait.visual_heading) * rel_world;
+                let side = if local.x < -0.08 { -1.0_f32 } else { 1.0_f32 };
+                let wrist_goal = Vec3::new(
+                    local.x.clamp(-0.34, 0.34),
+                    (local.y - 1.201).clamp(-0.32, 0.24),
+                    local.z.clamp(0.22, 0.45),
+                ) - Vec3::new(side * 0.204, 0.0, 0.0);
+                let (sh, el) = shelf_reach::arm_on_side(wrist_goal, side);
+                let yaw_nudge = local.x.atan2(local.z.max(0.15)).clamp(-0.35, 0.35);
+                (blend, side, sh, el, yaw_nudge, local)
+            })
+        });
+    let driver_arms = expedition.world.driven_vehicle().map(|dv| {
+        let is_bike = dv.kind == sandbox_world::nav::VehicleKind::Bicycle;
+        solve_driver_steering_arms(gait.driver_steer_rad, is_bike)
+    });
+
     for (joint, mut t) in &mut joints {
         match *joint {
             Joint::Body => {
                 t.rotation = Quat::from_rotation_y(gait.visual_heading + swing * 0.045)
-                    * Quat::from_rotation_x(gait.strength * 0.055 + idle_breath * 0.008)
-                    * Quat::from_rotation_z(swing * 0.030);
+                    * Quat::from_rotation_x(
+                        gait.strength * 0.055 + gait.pitch_lean + idle_breath * 0.008,
+                    )
+                    * Quat::from_rotation_z(swing * 0.030 + gait.roll_bank);
                 t.translation = Vec3::Y
                     * (gait.strength * (1. - (gait.phase * 2.).cos()) * 0.014
                         + idle_breath * 0.005);
@@ -2441,17 +3438,21 @@ pub(super) fn animate(
                 let gaze =
                     near_npc_yaw.unwrap_or((beat * 0.65).sin() * 0.08 * (1.0 - gait.strength));
                 t.rotation = Quat::from_rotation_y(gaze - swing * 0.035)
-                    * Quat::from_rotation_x(idle_breath * 0.015)
-                    * Quat::from_rotation_z(-0.018 * swing);
+                    * Quat::from_rotation_x(idle_breath * 0.015 - gait.pitch_lean * 0.35)
+                    * Quat::from_rotation_z(-0.018 * swing - gait.roll_bank * 0.55);
             }
             Joint::Shoulder(sign) => {
                 t.translation.y = 1.201 + idle_breath * 0.004;
+                let sprint_pump = 0.42 + 0.34 * gait.sprint_01;
                 t.rotation = Quat::from_rotation_z(sign * (0.095 + idle_breath * 0.012))
-                    * Quat::from_rotation_x(-0.10 - sign * swing * 0.42);
+                    * Quat::from_rotation_x(-0.10 - sign * swing * sprint_pump);
             }
             Joint::Elbow(sign) => {
+                let sprint_bend = gait.sprint_01 * gait.strength * 0.72;
                 t.rotation = Quat::from_rotation_x(
-                    -0.22 - (0.45 + sign * swing * 0.55).max(0.0) * gait.strength * 0.32,
+                    -0.22
+                        - sprint_bend
+                        - (0.45 + sign * swing * 0.55).max(0.0) * gait.strength * 0.32,
                 );
             }
             Joint::Hip(sign) => t.rotation = Quat::from_rotation_x(sign * swing * 0.50),
@@ -2462,33 +3463,55 @@ pub(super) fn animate(
         if let Some(pose) = &locomotion {
             let sw = pose.arm_swing;
             let spd = sw.abs().min(1.0);
+            let sp01 = pose.sprint_01;
             t.rotation = match *joint {
                 Joint::Body => {
                     t.translation.x = 0.0;
                     t.translation.z = 0.0;
                     t.translation.y = pose.chest_height + idle_breath * 0.004;
-                    Quat::from_rotation_y(gait.visual_heading + sw * 0.048)
-                        * Quat::from_rotation_x(spd * 0.052 + idle_breath * 0.008)
-                        * Quat::from_rotation_z(sw * 0.028)
+                    Quat::from_rotation_y(gait.visual_heading + sw * (0.048 + 0.022 * sp01))
+                        * Quat::from_rotation_x(spd * 0.052 + gait.pitch_lean + idle_breath * 0.008)
+                        * Quat::from_rotation_z(sw * 0.028 + gait.roll_bank)
                 }
                 Joint::Head => {
                     let gaze = near_npc_yaw.unwrap_or(0.0) * (1.0 - spd);
                     Quat::from_rotation_y(gaze - sw * 0.036)
-                        * Quat::from_rotation_x(idle_breath * 0.012)
-                        * Quat::from_rotation_z(-0.020 * sw)
+                        * Quat::from_rotation_x(idle_breath * 0.012 - gait.pitch_lean * 0.38)
+                        * Quat::from_rotation_z(-0.020 * sw - gait.roll_bank * 0.55)
                 }
                 Joint::Shoulder(side) => {
-                    Quat::from_rotation_z(side * (0.098 + idle_breath * 0.010))
-                        * Quat::from_rotation_x(-0.10 - side * sw * 0.48)
+                    Quat::from_rotation_z(side * (0.098 + 0.03 * sp01 + idle_breath * 0.010))
+                        * Quat::from_rotation_x(
+                            -0.10 - 0.14 * sp01 - side * sw * (0.48 + 0.24 * sp01),
+                        )
                 }
-                Joint::Elbow(side) => Quat::from_rotation_x(-0.22 - 0.34 * (side * sw).max(0.0)),
+                Joint::Elbow(side) => Quat::from_rotation_x(
+                    -0.22 - 0.78 * sp01 - (0.34 + 0.22 * sp01) * (side * sw).max(0.0),
+                ),
                 Joint::Hip(side) => Quat::from_rotation_x(pose.legs[usize::from(side > 0.)][0]),
                 Joint::Knee(side) => Quat::from_rotation_x(pose.legs[usize::from(side > 0.)][1]),
                 Joint::Ankle(side) => Quat::from_rotation_x(pose.legs[usize::from(side > 0.)][2]),
             };
         }
+        if let Some((dr_blend, dr_side, dr_sh, dr_el, yaw_nudge, _)) = door_reach_pose {
+            match *joint {
+                Joint::Body => {
+                    let reach_torso =
+                        Quat::from_rotation_y(yaw_nudge * 0.45) * Quat::from_rotation_x(0.08);
+                    t.rotation = t.rotation.slerp(t.rotation * reach_torso, dr_blend);
+                }
+                Joint::Shoulder(side) if (side - dr_side).abs() < 0.1 => {
+                    t.rotation = t.rotation.slerp(dr_sh, dr_blend);
+                }
+                Joint::Elbow(side) if (side - dr_side).abs() < 0.1 => {
+                    t.rotation = t.rotation.slerp(dr_el, dr_blend);
+                }
+                _ => {}
+            }
+        }
         if carries_bag && !carries_carton {
-            let bag_sway = gait.strength * (gait.phase * std::f32::consts::TAU).sin() * 0.08;
+            // M10 fix: `gait.phase` is already in radians (removing `* TAU` stops the 6.28× tremor!).
+            let bag_sway = gait.strength * gait.phase.sin() * 0.08;
             match *joint {
                 Joint::Shoulder(side) if side < 0.0 => {
                     let tgt =
@@ -2535,20 +3558,41 @@ pub(super) fn animate(
         }
         if gait.seated > 0. {
             let blend = gait.seated * gait.seated * (3. - 2. * gait.seated);
+            // Mid-transition sit/stand weight transfer leans torso forward over knees (`sin(PI*u)`).
+            let sit_stand_lean = (gait.seated * std::f32::consts::PI).sin() * 0.24;
             let sitting = match *joint {
                 Joint::Body => {
                     // Lower the pelvis to the fitted cover as both knees bend.
                     t.translation.y = t.translation.y * (1. - blend) - 0.12 * blend;
-                    Quat::from_rotation_y(gait.seat_heading)
+                    t.translation.z += sit_stand_lean * 0.12;
+                    Quat::from_rotation_y(gait.seat_heading) * Quat::from_rotation_x(sit_stand_lean)
                 }
-                Joint::Ankle(_) => Quat::IDENTITY,
-                Joint::Head => Quat::from_rotation_x(0.06),
+                Joint::Ankle(_) => Quat::from_rotation_x(-sit_stand_lean * 0.35),
+                Joint::Head => {
+                    let steer_gaze = if driver_arms.is_some() {
+                        gait.driver_steer_rad * 0.22
+                    } else {
+                        0.0
+                    };
+                    Quat::from_rotation_y(steer_gaze)
+                        * Quat::from_rotation_x(0.06 - sit_stand_lean * 0.5)
+                }
                 Joint::Shoulder(sign) => {
-                    Quat::from_rotation_z(sign * 0.12) * Quat::from_rotation_x(-0.51)
+                    if let Some(arms) = driver_arms {
+                        arms[usize::from(sign > 0.0)].0
+                    } else {
+                        Quat::from_rotation_z(sign * 0.12) * Quat::from_rotation_x(-0.51)
+                    }
                 }
-                Joint::Elbow(_) => Quat::from_rotation_x(-0.76),
-                Joint::Hip(_) => Quat::from_rotation_x(-1.32),
-                Joint::Knee(_) => Quat::from_rotation_x(1.43),
+                Joint::Elbow(sign) => {
+                    if let Some(arms) = driver_arms {
+                        arms[usize::from(sign > 0.0)].1
+                    } else {
+                        Quat::from_rotation_x(-0.76)
+                    }
+                }
+                Joint::Hip(_) => Quat::from_rotation_x(-1.32 - sit_stand_lean * 0.25),
+                Joint::Knee(_) => Quat::from_rotation_x(1.43 + sit_stand_lean * 0.20),
             };
             t.rotation = t.rotation.slerp(sitting, blend);
         }
@@ -2609,9 +3653,231 @@ pub(super) fn animate(
                 Some(10) => Some(AtomicKind::LeisureActivity(LeisureActivity::Gyms)),
                 Some(11) => Some(AtomicKind::LeisureActivity(LeisureActivity::Partying)),
                 Some(12) => Some(AtomicKind::TakeShower),
+                Some(13) => Some(AtomicKind::BrushTeeth),
+                Some(14) => Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping)),
                 _ => None,
             });
+            let washing_hands_pose = is_wash_hands || gait.last_activity_tag == Some(13);
+            let active_w6_pose = live_wave6_pose.or(gait.last_wave6_pose);
             if ab > 0.0
+                && let Some(w6_pose) = active_w6_pose
+                && w6_pose != Wave6PlayerFixturePose::WardrobeChange
+            {
+                let mut act_rot: Option<Quat> = None;
+                let mut act_dy: Option<f32> = None;
+                match w6_pose {
+                    Wave6PlayerFixturePose::ClinicTreatment => {
+                        let check = (act_beat * 1.9).sin() * 0.5 + 0.5;
+                        match *joint {
+                            Joint::Body => {
+                                act_rot = Some(
+                                    Quat::from_rotation_y(gait.visual_heading)
+                                        * Quat::from_rotation_x(0.06),
+                                );
+                            }
+                            Joint::Shoulder(side) if side < 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(0.18) * Quat::from_rotation_x(-0.56),
+                                );
+                            }
+                            Joint::Elbow(side) if side < 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-1.12));
+                            }
+                            Joint::Shoulder(side) if side > 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-0.20)
+                                        * Quat::from_rotation_x(-0.46 - 0.24 * check),
+                                );
+                            }
+                            Joint::Elbow(side) if side > 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-0.88 + 0.14 * check));
+                            }
+                            Joint::Head => {
+                                act_rot = Some(
+                                    Quat::from_rotation_x(0.20)
+                                        * Quat::from_rotation_y((act_beat * 1.1).sin() * 0.08),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Wave6PlayerFixturePose::LaundryWash => {
+                        let agitate = (act_beat * 4.4).sin();
+                        match *joint {
+                            Joint::Body => {
+                                act_dy = Some(-0.02 + agitate * 0.008);
+                                act_rot = Some(
+                                    Quat::from_rotation_y(gait.visual_heading + agitate * 0.05)
+                                        * Quat::from_rotation_x(0.14),
+                                );
+                            }
+                            Joint::Shoulder(side) => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-side * 0.16)
+                                        * Quat::from_rotation_x(-0.62 - side * agitate * 0.18),
+                                );
+                            }
+                            Joint::Elbow(side) => {
+                                act_rot =
+                                    Some(Quat::from_rotation_x(-0.98 + side * agitate * 0.20));
+                            }
+                            Joint::Head => {
+                                act_rot = Some(
+                                    Quat::from_rotation_x(0.24)
+                                        * Quat::from_rotation_y(agitate * 0.05),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Wave6PlayerFixturePose::BankPostal => {
+                        let sign = (act_beat * 5.0).sin();
+                        match *joint {
+                            Joint::Body => {
+                                act_rot = Some(
+                                    Quat::from_rotation_y(gait.visual_heading)
+                                        * Quat::from_rotation_x(0.05),
+                                );
+                            }
+                            Joint::Shoulder(side) if side < 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(0.18) * Quat::from_rotation_x(-0.58),
+                                );
+                            }
+                            Joint::Elbow(side) if side < 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-1.08));
+                            }
+                            Joint::Shoulder(side) if side > 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-0.22 + 0.07 * sign)
+                                        * Quat::from_rotation_x(-0.64 - 0.08 * sign),
+                                );
+                            }
+                            Joint::Elbow(side) if side > 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-1.12 + 0.10 * sign));
+                            }
+                            Joint::Head => {
+                                act_rot = Some(
+                                    Quat::from_rotation_x(0.18)
+                                        * Quat::from_rotation_y((act_beat * 1.4).sin() * 0.10),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Wave6PlayerFixturePose::LibraryStudy => {
+                        let page = if (act_beat * 0.35).fract() > 0.85 {
+                            1.0_f32
+                        } else {
+                            0.0
+                        };
+                        match *joint {
+                            Joint::Body => {
+                                act_rot = Some(
+                                    Quat::from_rotation_y(gait.visual_heading)
+                                        * Quat::from_rotation_x(0.08),
+                                );
+                            }
+                            Joint::Shoulder(side) => {
+                                let turn = if side > 0.0 { page * 0.16 } else { 0.0 };
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-side * 0.22)
+                                        * Quat::from_rotation_x(-0.62 - turn),
+                                );
+                            }
+                            Joint::Elbow(side) => {
+                                let turn = if side > 0.0 { page * 0.20 } else { 0.0 };
+                                act_rot = Some(Quat::from_rotation_x(-1.06 - turn));
+                            }
+                            Joint::Head => {
+                                act_rot = Some(
+                                    Quat::from_rotation_x(0.26)
+                                        * Quat::from_rotation_y((act_beat * 1.2).sin() * 0.09),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Wave6PlayerFixturePose::CleanRestroom => {
+                        let sweep = (act_beat * 3.4).sin();
+                        match *joint {
+                            Joint::Body => {
+                                act_dy = Some(-0.02);
+                                act_rot = Some(
+                                    Quat::from_rotation_y(gait.visual_heading + sweep * 0.22)
+                                        * Quat::from_rotation_x(0.15)
+                                        * Quat::from_rotation_z(-sweep * 0.04),
+                                );
+                            }
+                            Joint::Shoulder(side) if side < 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(0.16 + sweep * 0.12)
+                                        * Quat::from_rotation_x(-0.68 - sweep * 0.14),
+                                );
+                            }
+                            Joint::Elbow(side) if side < 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-1.02 + sweep * 0.10));
+                            }
+                            Joint::Shoulder(side) if side > 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-0.20 + sweep * 0.14)
+                                        * Quat::from_rotation_x(-0.42 + sweep * 0.16),
+                                );
+                            }
+                            Joint::Elbow(side) if side > 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-0.86 - sweep * 0.10));
+                            }
+                            Joint::Head => {
+                                act_rot = Some(
+                                    Quat::from_rotation_x(0.26)
+                                        * Quat::from_rotation_y(sweep * 0.10),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Wave6PlayerFixturePose::RepairUtility => {
+                        let ratchet = (act_beat * 6.5).sin();
+                        match *joint {
+                            Joint::Body => {
+                                act_dy = Some(-0.22);
+                                act_rot = Some(
+                                    Quat::from_rotation_y(gait.visual_heading + ratchet * 0.03)
+                                        * Quat::from_rotation_x(0.16),
+                                );
+                            }
+                            Joint::Hip(_) => act_rot = Some(Quat::from_rotation_x(-0.52)),
+                            Joint::Knee(_) => act_rot = Some(Quat::from_rotation_x(0.95)),
+                            Joint::Shoulder(side) if side < 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(0.18) * Quat::from_rotation_x(-0.64),
+                                );
+                            }
+                            Joint::Elbow(side) if side < 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-0.92));
+                            }
+                            Joint::Shoulder(side) if side > 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-0.18)
+                                        * Quat::from_rotation_x(-0.68 - ratchet * 0.10),
+                                );
+                            }
+                            Joint::Elbow(side) if side > 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-0.98 - ratchet * 0.18));
+                            }
+                            Joint::Head => act_rot = Some(Quat::from_rotation_x(0.18)),
+                            _ => {}
+                        }
+                    }
+                    Wave6PlayerFixturePose::WardrobeChange => {}
+                }
+                if let Some(dy) = act_dy {
+                    t.translation.y = t.translation.y * (1.0 - ab) + dy * ab;
+                }
+                if let Some(rot) = act_rot {
+                    t.rotation = t.rotation.slerp(rot, ab);
+                }
+            } else if ab > 0.0
                 && let Some(kind) = active_for_pose
             {
                 let mut act_rot: Option<Quat> = None;
@@ -2662,6 +3928,37 @@ pub(super) fn animate(
                             }
                             Joint::Elbow(_) => act_rot = Some(Quat::from_rotation_x(-0.92)),
                             Joint::Head => act_rot = Some(Quat::from_rotation_x(0.16)),
+                            _ => {}
+                        }
+                    }
+                    AtomicKind::BrushTeeth if washing_hands_pose => {
+                        let lather = (act_beat * 7.4).sin();
+                        let rinse = (act_beat * 7.4).cos();
+                        match *joint {
+                            Joint::Body => {
+                                act_rot = Some(
+                                    Quat::from_rotation_y(gait.visual_heading)
+                                        * Quat::from_rotation_x(0.11),
+                                );
+                            }
+                            Joint::Shoulder(side) => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-side * 0.24)
+                                        * Quat::from_rotation_x(-0.62 + side * lather * 0.08),
+                                );
+                            }
+                            Joint::Elbow(side) => {
+                                act_rot = Some(
+                                    Quat::from_rotation_x(-1.14 + side * rinse * 0.14)
+                                        * Quat::from_rotation_z(-side * 0.28),
+                                );
+                            }
+                            Joint::Head => {
+                                act_rot = Some(
+                                    Quat::from_rotation_x(0.24)
+                                        * Quat::from_rotation_y(lather * 0.06),
+                                );
+                            }
                             _ => {}
                         }
                     }
@@ -2984,6 +4281,34 @@ pub(super) fn animate(
                             _ => {}
                         }
                     }
+                    AtomicKind::LeisureActivity(LeisureActivity::Shopping) => {
+                        let reach = (((act_beat * 0.85).sin() - 0.10).max(0.0) / 0.90).powf(1.2);
+                        match *joint {
+                            Joint::Body => {
+                                act_rot = Some(
+                                    Quat::from_rotation_y(
+                                        gait.visual_heading + (act_beat * 0.7).sin() * 0.12,
+                                    ) * Quat::from_rotation_x(0.04 * reach),
+                                );
+                            }
+                            Joint::Shoulder(side) if side > 0.0 => {
+                                act_rot = Some(
+                                    Quat::from_rotation_z(-0.18)
+                                        * Quat::from_rotation_x(-0.24 - 0.72 * reach),
+                                );
+                            }
+                            Joint::Elbow(side) if side > 0.0 => {
+                                act_rot = Some(Quat::from_rotation_x(-0.34 - 0.68 * reach));
+                            }
+                            Joint::Head => {
+                                act_rot = Some(
+                                    Quat::from_rotation_y((act_beat * 0.9).sin() * 0.26)
+                                        * Quat::from_rotation_x(0.08 - 0.14 * reach),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     AtomicKind::TakeShower => match *joint {
                         Joint::Body => {
                             act_rot = Some(
@@ -3165,22 +4490,46 @@ pub(super) fn animate(
             };
             t.rotation = t.rotation.slerp(target, b);
         }
+    }
 
+    // Sample all 12 final logical joint transforms (capturing early-continue poses such as
+    // `plant`, `pushing`, `reach`, `throwing`, and `working`) for legacy prop leveling & CC0 72j mapping.
+    let mut body_trans = Vec3::ZERO;
+    let mut head_rot = Quat::IDENTITY;
+    let mut shoulder_trans_y = [1.201_f32; 2];
+    let mut hip_rot = [Quat::IDENTITY; 2];
+    let mut knee_rot = [Quat::IDENTITY; 2];
+    let mut ankle_rot = [Quat::IDENTITY; 2];
+    for (joint, t) in &joints {
         match *joint {
-            Joint::Body => body_rot = t.rotation,
-            Joint::Shoulder(side) => shoulder_rot[usize::from(side > 0.0)] = t.rotation,
+            Joint::Body => {
+                body_trans = t.translation;
+                body_rot = t.rotation;
+            }
+            Joint::Head => head_rot = t.rotation,
+            Joint::Shoulder(side) => {
+                let idx = usize::from(side > 0.0);
+                shoulder_rot[idx] = t.rotation;
+                shoulder_trans_y[idx] = t.translation.y;
+            }
             Joint::Elbow(side) => elbow_rot[usize::from(side > 0.0)] = t.rotation,
-            _ => {}
+            Joint::Hip(side) => hip_rot[usize::from(side > 0.0)] = t.rotation,
+            Joint::Knee(side) => knee_rot[usize::from(side > 0.0)] = t.rotation,
+            Joint::Ankle(side) => ankle_rot[usize::from(side > 0.0)] = t.rotation,
         }
     }
 
-    // Counter-rotate gravity-leveled hand props (including torso lean/pitch/roll) so plates, skillets, mugs & moka pots stay upright!
-    let pour_tilt = if matches!(
+    // Counter-rotate gravity-leveled hand props (headless/legacy fallback before CC0 re-socketing).
+    let moka_pour_01 = if matches!(
         active_atomic_kind,
         Some(sandbox_world::routines::atomic::AtomicKind::MakeCoffeeMokaPot)
     ) {
-        let p = ((gait.activity_phase * 1.45).sin() * 0.5 + 0.5).powf(1.2);
-        Quat::from_rotation_z(0.58 * p)
+        ((gait.activity_phase * 1.45).sin() * 0.5 + 0.5).powf(1.2)
+    } else {
+        0.0
+    };
+    let pour_tilt = if moka_pour_01 > 0.0 {
+        Quat::from_rotation_z(0.58 * moka_pour_01)
     } else {
         Quat::IDENTITY
     };
@@ -3204,6 +4553,394 @@ pub(super) fn animate(
         } else {
             pt.rotation = anchor.extra;
         }
+    }
+
+    // Publish complete 72-joint CC0 v3 `LOD0` anatomical pose onto `ExplorerView` for `explorer_skin::sync`.
+    if let Ok((_, Some(mut cc0_pose))) = root.single_mut() {
+        use sandbox_world::{
+            ai::utility::LeisureActivity,
+            routines::atomic::{AtomicKind, MediaChannel},
+            site_cast_sim::ActorPosture,
+        };
+        let (body_yaw_e, body_pitch_e, body_roll_e) = body_rot.to_euler(EulerRot::YXZ);
+        let (head_yaw, head_pitch, head_roll) = head_rot.to_euler(EulerRot::YXZ);
+
+        let (
+            root_yaw,
+            root_offset,
+            hips_delta_pos,
+            hips_delta_rot,
+            torso_pitch,
+            torso_yaw,
+            torso_roll,
+            chest_breath,
+            legs,
+            world_ankle_dorsi,
+        ) = if gait.sleep_blend > 0.0 {
+            let b = gait.sleep_blend * gait.sleep_blend * (3.0 - 2.0 * gait.sleep_blend);
+            let sleep_breath = (beat * 1.25).sin();
+            (
+                lerp_angle(gait.visual_heading, sleep_yaw, b),
+                Vec3::ZERO,
+                Vec3::new(
+                    0.0,
+                    (if on_bed { -0.48 } else { -0.72 } + sleep_breath * 0.006) * b,
+                    (if on_bed { 0.16 } else { 0.22 }) * b,
+                ),
+                Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2 * b),
+                0.02 * b,
+                0.0,
+                0.0,
+                sleep_breath * 0.032,
+                [
+                    [0.16 * b, 0.28 * b, -0.16 * b, 0.0, 0.04 * b],
+                    [0.24 * b, 0.42 * b, -0.16 * b, 0.0, 0.04 * b],
+                ],
+                [-0.16 * b, -0.16 * b],
+            )
+        } else if let Some(cc0_walk) = cc0_locomotion
+            && plant.is_none()
+            && pushing.is_none()
+            && reach.is_none()
+            && throwing.is_none()
+            && gait.seated == 0.0
+            && gait.toilet_blend == 0.0
+        {
+            // M4 contrapposto idle blends seamlessly when `walk.blend() < 1.0`.
+            let w_idle = (1.0 - gait.walk.blend()).clamp(0.0, 1.0);
+            let contrapposto_side = (beat * 0.35).sin().clamp(-1.0, 1.0);
+            let idle_sway_x = contrapposto_side * 0.018 * w_idle;
+            let idle_hip_roll = contrapposto_side * 0.048 * w_idle;
+            let idle_spine_roll = -contrapposto_side * 0.040 * w_idle;
+            let left_unloaded = (-contrapposto_side).max(0.0);
+            let right_unloaded = contrapposto_side.max(0.0);
+            let splay_l = (-0.055 + 0.028 * left_unloaded) * w_idle;
+            let splay_r = (-0.055 + 0.028 * right_unloaded) * w_idle;
+            let knee_idle_l = (0.042 + 0.125 * left_unloaded) * w_idle;
+            let knee_idle_r = (0.042 + 0.125 * right_unloaded) * w_idle;
+            (
+                gait.visual_heading,
+                Vec3::ZERO,
+                Vec3::new(
+                    cc0_walk.pelvis_sway_x + idle_sway_x,
+                    cc0_walk.pelvis_dy + cc0_walk.pelvis_vault_dy * 0.45 + idle_breath * 0.004,
+                    0.0,
+                ),
+                (Quat::from_rotation_y(cc0_walk.pelvis_yaw) * Quat::from_rotation_z(idle_hip_roll))
+                    .normalize(),
+                body_pitch_e,
+                // M6 correct-sign counter-twist: `-pelvis_yaw` = `+cos(tau)`, matching arm swing!
+                -cc0_walk.pelvis_yaw * 1.18,
+                body_roll_e + idle_spine_roll,
+                idle_breath * 0.026,
+                [
+                    [
+                        cc0_walk.legs[0][0] + knee_idle_l * 0.48,
+                        cc0_walk.legs[0][1].max(knee_idle_l),
+                        cc0_walk.legs[0][2],
+                        cc0_walk.legs[0][3],
+                        splay_l,
+                    ],
+                    [
+                        cc0_walk.legs[1][0] + knee_idle_r * 0.48,
+                        cc0_walk.legs[1][1].max(knee_idle_r),
+                        cc0_walk.legs[1][2],
+                        cc0_walk.legs[1][3],
+                        splay_r,
+                    ],
+                ],
+                cc0_walk.world_ankle_rocker,
+            )
+        } else if gait.seated > 0.0 || gait.toilet_blend > 0.0 {
+            let seat_b = gait.seated * gait.seated * (3.0 - 2.0 * gait.seated);
+            let toilet_b = gait.toilet_blend * gait.toilet_blend * (3.0 - 2.0 * gait.toilet_blend);
+            let sit_w = seat_b.max(toilet_b);
+            let sit_stand_lean = (gait.seated * std::f32::consts::PI).sin() * 0.24;
+            let ry = if toilet_b > 0.01 {
+                lerp_angle(body_yaw_e, toilet_yaw, toilet_b)
+            } else {
+                body_yaw_e
+            };
+            // M5 floor-contact seated IK: sit ON cushion (`seat_y + 0.095`) and plant feet flush (`0 mm` toe clip!).
+            let drop = if toilet_b > seat_b {
+                -0.38 * toilet_b
+            } else {
+                -0.34 * seat_b
+            };
+            let hips_y_seated = (walk::CC0_HIPS_REST_Y + drop).max(0.46);
+            let (ik_hip, ik_knee, ik_ankle_w) =
+                crate::unified_motion::solve_seated_floor_contact_leg_ik(
+                    hips_y_seated,
+                    0.0,
+                    walk::CC0_ANKLE_Y,
+                    walk::CC0_THIGH_LEN,
+                    walk::CC0_SHIN_LEN,
+                    0.33,
+                );
+            let sit_legs = [
+                [
+                    ik_hip * sit_w,
+                    ik_knee * sit_w,
+                    0.0,
+                    0.0,
+                    0.08 * sit_w, // Outward-positive M5 thigh splay!
+                ],
+                [ik_hip * sit_w, ik_knee * sit_w, 0.0, 0.0, 0.08 * sit_w],
+            ];
+            (
+                ry,
+                Vec3::ZERO,
+                Vec3::new(0.0, drop, 0.03 * sit_w + sit_stand_lean * 0.10),
+                Quat::IDENTITY,
+                body_pitch_e,
+                0.0,
+                body_roll_e,
+                idle_breath * 0.024,
+                sit_legs,
+                [ik_ankle_w, ik_ankle_w],
+            )
+        } else {
+            let legacy_pelvis = body_trans + body_rot * Vec3::new(0.0, 0.735, 0.0);
+            let local_pelvis = Quat::from_rotation_y(-body_yaw_e) * legacy_pelvis;
+            let cc0_pelvis_y = (local_pelvis.y * (walk::CC0_HIP_Y / 0.735)).clamp(0.28, 1.08);
+            let hip_compensates_lean = plant.is_some() || pushing.is_some() || reach.is_some();
+            let pose_legs = std::array::from_fn(|i| {
+                let hx = hip_rot[i].to_euler(EulerRot::YXZ).1;
+                let kx = knee_rot[i].to_euler(EulerRot::YXZ).1;
+                let ax = ankle_rot[i].to_euler(EulerRot::YXZ).1;
+                let thigh_fwd = if hip_compensates_lean {
+                    -(body_pitch_e + hx)
+                } else {
+                    -hx
+                };
+                [thigh_fwd, kx.max(0.0), -ax, 0.0, 0.0]
+            });
+            (
+                body_yaw_e,
+                Quat::from_rotation_y(body_yaw_e)
+                    * Vec3::new(local_pelvis.x, 0.0, local_pelvis.z * 1.05),
+                Vec3::new(0.0, cc0_pelvis_y - walk::CC0_HIPS_REST_Y, 0.0),
+                Quat::IDENTITY,
+                body_pitch_e,
+                0.0,
+                body_roll_e,
+                idle_breath * 0.026,
+                pose_legs,
+                [0.0, 0.0],
+            )
+        };
+
+        let mut upper_arm_dir = [Vec3::NEG_Y; 2];
+        let mut forearm_dir = [Vec3::NEG_Y; 2];
+        let mut clavicle_lift = [0.0_f32; 2];
+        let standing_idle_relaxed = gait.strength < 0.08
+            && gait.seated < 0.05
+            && gait.sleep_blend < 0.05
+            && gait.toilet_blend < 0.05
+            && working.is_none()
+            && plant.is_none()
+            && pushing.is_none()
+            && reach.is_none()
+            && throwing.is_none()
+            && active_act_tag.is_none()
+            && driver_arms.is_none()
+            && !carries_carton
+            && !carries_bag;
+        let breath_clav = (0.016 + idle_breath * 0.026).max(0.0);
+        for i in 0..2 {
+            let u_leg = shoulder_rot[i] * Vec3::NEG_Y;
+            let f_leg = (shoulder_rot[i] * elbow_rot[i]) * Vec3::NEG_Y;
+            let mut u_c = Vec3::new(-u_leg.x, u_leg.y, u_leg.z).normalize_or(Vec3::NEG_Y);
+            let mut f_c = Vec3::new(-f_leg.x, f_leg.y, f_leg.z).normalize_or(u_c);
+            if standing_idle_relaxed {
+                // M4 relaxed natural hang clearing A-pose flare (`~5.7°` from vertical, gentle asymmetry).
+                let out_s = if i == 0 { 1.0_f32 } else { -1.0_f32 };
+                let asym_z = if i == 0 { 0.035 } else { 0.055 };
+                let asym_f = if i == 0 { 0.255 } else { 0.295 };
+                u_c = Vec3::new(out_s * 0.098, -0.993, asym_z).normalize();
+                f_c = Vec3::new(out_s * 0.068, -0.955, asym_f).normalize();
+            } else if let Some(cc0_walk) = cc0_locomotion {
+                // M6 lagged forearm pendulum during walking (`35°` phase lag!).
+                let lag = cc0_walk.forearm_lag_flex[i];
+                if lag > 0.01 {
+                    f_c = (Quat::from_rotation_x(-lag) * f_c).normalize_or(f_c);
+                }
+            }
+            upper_arm_dir[i] = u_c;
+            forearm_dir[i] = f_c;
+            let arm_elev = (upper_arm_dir[i].y + 0.30).max(0.0);
+            let shrug = (shoulder_trans_y[i] - 1.201).max(0.0) * 1.8;
+            clavicle_lift[i] = (arm_elev * 0.22 + shrug + breath_clav).clamp(0.0, 0.24);
+        }
+        if let Some((dr_blend, _, _, _, _, dr_local)) = door_reach_pose {
+            let (arm_idx, dr_u, dr_f) = solve_cc0_door_reach_arm(dr_local);
+            upper_arm_dir[arm_idx] = upper_arm_dir[arm_idx]
+                .lerp(dr_u, dr_blend)
+                .normalize_or(dr_u);
+            forearm_dir[arm_idx] = forearm_dir[arm_idx].lerp(dr_f, dr_blend).normalize_or(dr_f);
+        }
+
+        // Articulated hand posture: relaxed finger curl when bare, firm anatomical wrap when holding
+        // a `RoutinePropKind`, steering wheel, stretcher, door handle, shelf item, or carried cargo.
+        let (mut curl_l, mut thumb_l) = finger_grip_for_prop(live_props[0]);
+        let (mut curl_r, mut thumb_r) = finger_grip_for_prop(live_props[1]);
+        if driver_arms.is_some() {
+            curl_l = curl_l.max(0.82);
+            curl_r = curl_r.max(0.82);
+            thumb_l = thumb_l.max(0.66);
+            thumb_r = thumb_r.max(0.66);
+        } else if pushing.is_some() {
+            curl_l = curl_l.max(0.84);
+            curl_r = curl_r.max(0.84);
+            thumb_l = thumb_l.max(0.68);
+            thumb_r = thumb_r.max(0.68);
+        } else if plant.is_some()
+            || carries_carton
+            || expedition.world.carried_laundry_load().is_some()
+            || expedition.world.carried_postal_parcel().is_some()
+        {
+            curl_l = curl_l.max(0.68);
+            curl_r = curl_r.max(0.68);
+            thumb_l = thumb_l.max(0.60);
+            thumb_r = thumb_r.max(0.60);
+        }
+        if reach.is_some() {
+            curl_r = curl_r.max(0.72);
+            thumb_r = thumb_r.max(0.62);
+        }
+        if let Some((dr_blend, _, _, _, _, dr_local)) = door_reach_pose {
+            let (arm_idx, _, _) = solve_cc0_door_reach_arm(dr_local);
+            let grip = 0.32 + 0.44 * dr_blend;
+            let tg = 0.45 + 0.19 * dr_blend;
+            if arm_idx == 0 {
+                curl_l = curl_l.max(grip);
+                thumb_l = thumb_l.max(tg);
+            } else {
+                curl_r = curl_r.max(grip);
+                thumb_r = thumb_r.max(tg);
+            }
+        }
+        if matches!(active_atomic_kind, Some(AtomicKind::TakeShower)) || is_wash_hands {
+            curl_l = curl_l.max(0.42);
+            curl_r = curl_r.max(0.42);
+        }
+
+        let is_working = matches!(
+            live_wave6_pose,
+            Some(
+                Wave6PlayerFixturePose::ClinicTreatment
+                    | Wave6PlayerFixturePose::LaundryWash
+                    | Wave6PlayerFixturePose::BankPostal
+                    | Wave6PlayerFixturePose::CleanRestroom
+                    | Wave6PlayerFixturePose::RepairUtility
+            )
+        ) || matches!(
+            active_atomic_kind,
+            Some(AtomicKind::WorkShift | AtomicKind::ClockIn | AtomicKind::ClockOut)
+        );
+        let sim_posture = if gait.sleep_blend > 0.35 {
+            ActorPosture::SupineBed
+        } else if gait.toilet_blend > 0.35 {
+            ActorPosture::UseToilet
+        } else if let Some(w6) = live_wave6_pose
+            && gait.activity_blend > 0.2
+        {
+            evaluate_wave6_player_fixture_pose(w6, gait.activity_phase).0
+        } else if matches!(active_atomic_kind, Some(AtomicKind::TakeShower))
+            && gait.activity_blend > 0.2
+        {
+            ActorPosture::TakeShower
+        } else if is_wash_hands && gait.activity_blend > 0.2 {
+            ActorPosture::WashHands
+        } else if gait.seated > 0.35 {
+            if matches!(active_media, Some(MediaChannel::Reading(_))) {
+                ActorPosture::SitReading
+            } else {
+                ActorPosture::SitTable
+            }
+        } else if expedition.stair_motion.is_some() {
+            ActorPosture::ClimbStairs
+        } else if gait.strength > 0.15
+            || cc0_locomotion
+                .as_ref()
+                .is_some_and(|p| p.arm_swing.abs() > 0.08)
+        {
+            if gait.sprint_01 > 0.45 {
+                ActorPosture::StrutBrisk
+            } else if carries_bag {
+                ActorPosture::CarryBag
+            } else {
+                ActorPosture::WalkNatural
+            }
+        } else if is_working {
+            ActorPosture::OperateMachine
+        } else if matches!(
+            active_atomic_kind,
+            Some(AtomicKind::LeisureActivity(
+                LeisureActivity::Partying
+                    | LeisureActivity::Karaoke
+                    | LeisureActivity::Gyms
+                    | LeisureActivity::Sports
+            ))
+        ) {
+            ActorPosture::EntertainCheer
+        } else if matches!(
+            active_atomic_kind,
+            Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping))
+        ) {
+            ActorPosture::ShopBrowse
+        } else {
+            ActorPosture::IdleRelaxed
+        };
+
+        let w6_wrist_roll = match live_wave6_pose {
+            Some(Wave6PlayerFixturePose::RepairUtility) if gait.activity_blend > 0.2 => {
+                [0.0, (gait.activity_phase * 6.5).sin() * 0.55]
+            }
+            Some(Wave6PlayerFixturePose::CleanRestroom) if gait.activity_blend > 0.2 => {
+                let sw = (gait.activity_phase * 3.4).sin();
+                [sw * 0.16, sw * 0.22]
+            }
+            // M4 subtle natural `+10°` forearm pronation on relaxed idle/walk hands!
+            _ => [0.16, -0.16],
+        };
+        let idle_wrist_flex = if standing_idle_relaxed {
+            [0.05, 0.05]
+        } else {
+            [0.0; 2]
+        };
+
+        *cc0_pose = PlayerCc0Pose {
+            root_yaw,
+            root_offset,
+            hips_delta_pos,
+            hips_delta_rot,
+            torso_pitch,
+            torso_yaw,
+            torso_roll,
+            chest_breath,
+            head_yaw,
+            head_pitch,
+            head_roll,
+            legs,
+            world_ankle_dorsi,
+            upper_arm_dir,
+            forearm_dir,
+            clavicle_lift,
+            wrist_flex: idle_wrist_flex,
+            wrist_roll: w6_wrist_roll,
+            finger_curl: [curl_l, curl_r],
+            finger_splay: [1.0, 1.0],
+            thumb_grip: [thumb_l, thumb_r],
+            move_speed_mps: gait.speed_mps,
+            yaw_vel_rad_s: gait.turn_rate_rad_s,
+            moka_pour_01,
+            is_seated: gait.seated > 0.35 || gait.toilet_blend > 0.35,
+            is_driving: driver_arms.is_some(),
+            is_supine: gait.sleep_blend > 0.35,
+            is_working,
+            sim_posture,
+        };
     }
 
     // Gently lift and fade/scale warm steam wisps above mugs, moka pots, skillets & shower.
@@ -3512,5 +5249,356 @@ mod tests {
         let prop_local = (body_rot * shoulder * elbow).inverse() * body_yaw;
         let world_up = (body_rot * shoulder * elbow * prop_local) * Vec3::Y;
         assert!(world_up.distance(Vec3::Y) < 1e-4, "world_up={world_up:?}");
+    }
+
+    #[test]
+    fn torso_lean_door_reach_and_driver_steering_ik_behave_physically() {
+        let (sprint_pitch, right_turn_bank) = compute_torso_lean(3.5, 1.8, 6.0, 1.0);
+        assert!(
+            sprint_pitch > 0.15,
+            "accelerating sprint must pitch torso forward"
+        );
+        assert!(
+            right_turn_bank < -0.10,
+            "turning right must bank torso inward"
+        );
+        let (brake_pitch, _) = compute_torso_lean(-4.5, 0.0, 3.0, 0.0);
+        assert!(
+            brake_pitch < -0.05,
+            "hard braking must pitch torso backward"
+        );
+
+        let mut dr = DoorReachMotion::new(Vec3::new(0.1, 1.02, 0.6));
+        assert!((dr.duration_s - 0.22).abs() < 1e-6);
+        assert_eq!(dr.blend(), 0.0);
+        assert!(!dr.advance(0.11));
+        assert!((dr.blend() - 1.0).abs() < 1e-4);
+        assert!(dr.advance(0.11));
+        assert!(dr.blend() < 1e-4);
+
+        // Steering wheel IK moves left & right wrists oppositely in Y as wheel rotates.
+        let neutral = solve_driver_steering_arms(0.0, false);
+        let right_turn = solve_driver_steering_arms(0.45, false);
+        let wrist_pos = |(sh, el): (Quat, Quat), side: f32| {
+            Vec3::new(side * 0.204, 1.201, 0.0)
+                + sh * (Vec3::NEG_Y * 0.247)
+                + (sh * el) * (Vec3::NEG_Y * 0.223)
+        };
+        let l0 = wrist_pos(neutral[0], -1.0);
+        let r0 = wrist_pos(neutral[1], 1.0);
+        let l1 = wrist_pos(right_turn[0], -1.0);
+        let r1 = wrist_pos(right_turn[1], 1.0);
+        assert!((l0.y - r0.y).abs() < 0.01);
+        assert!(
+            l1.y > l0.y + 0.03 && r1.y < r0.y - 0.03,
+            "turning wheel clockwise must raise left hand ({:.3}->{:.3}) and lower right hand ({:.3}->{:.3})",
+            l0.y,
+            l1.y,
+            r0.y,
+            r1.y
+        );
+    }
+
+    #[test]
+    fn wave5_player_live_atomic_code_activates_shower_mist_wash_hands_and_dining_props() {
+        use sandbox_world::{
+            agents::{AgentId, atomic_code as ac},
+            routines::atomic::AtomicKind,
+        };
+
+        let mut world = sandbox_world::Sandbox::new(42);
+        let player_id = world.ensure_player_agent();
+        assert_eq!(player_id, AgentId(0));
+        // Shower atomic activates ShowerMist VFX during ordinary interactive play.
+        world.agents.set_current_atomic(player_id, ac::TAKE_SHOWER);
+        let (kind, wash) = resolve_player_live_atomic_and_wash(&world);
+        assert_eq!(kind, Some(AtomicKind::TakeShower));
+        assert!(!wash);
+        let props = active_routine_props_with_variant(&world, None);
+        assert_eq!(props[3], Some(RoutinePropKind::ShowerMist));
+
+        // WashHands resolves to wash pose WITHOUT a toothbrush in hand.
+        world.agents.set_current_atomic(AgentId(0), ac::WASH_HANDS);
+        let (kind, wash) = resolve_player_live_atomic_and_wash(&world);
+        assert_eq!(kind, Some(AtomicKind::BrushTeeth));
+        assert!(wash);
+        let wash_props = active_routine_props_with_variant(&world, None);
+        assert_eq!(wash_props[1], None);
+
+        // BrushTeeth equips Toothbrush.
+        world.agents.set_current_atomic(AgentId(0), ac::BRUSH_TEETH);
+        let (_, wash) = resolve_player_live_atomic_and_wash(&world);
+        assert!(!wash);
+        assert_eq!(
+            active_routine_props_with_variant(&world, None)[1],
+            Some(RoutinePropKind::Toothbrush)
+        );
+
+        // EatMeal / WorkShift equip dining plate+fork and clipboard+pen.
+        world.agents.set_current_atomic(AgentId(0), ac::EAT_MEAL);
+        let eat_props = active_routine_props_with_variant(&world, None);
+        assert_eq!(eat_props[1], Some(RoutinePropKind::Fork));
+
+        world.agents.set_current_atomic(AgentId(0), ac::WORK_SHIFT);
+        let work_props = active_routine_props_with_variant(&world, None);
+        assert_eq!(work_props[0], Some(RoutinePropKind::Clipboard));
+        assert_eq!(work_props[1], Some(RoutinePropKind::Pen));
+    }
+
+    #[test]
+    fn all_32_routine_props_attach_to_canonical_cc0_sockets_with_anatomical_grip_curl() {
+        const ALL_PROPS: [RoutinePropKind; 32] = [
+            RoutinePropKind::CoffeeMug,
+            RoutinePropKind::CoffeeMugLeft,
+            RoutinePropKind::MokaPot,
+            RoutinePropKind::Skillet,
+            RoutinePropKind::PrepHam,
+            RoutinePropKind::PrepBacon,
+            RoutinePropKind::PrepGrilledToast,
+            RoutinePropKind::PrepOrangeJuice,
+            RoutinePropKind::PrepSimpleSalad,
+            RoutinePropKind::PrepFriedMushrooms,
+            RoutinePropKind::PrepSandwich,
+            RoutinePropKind::Spatula,
+            RoutinePropKind::BreakfastPlate,
+            RoutinePropKind::PlateHam,
+            RoutinePropKind::PlateBacon,
+            RoutinePropKind::PlateGrilledToast,
+            RoutinePropKind::PlateOrangeJuice,
+            RoutinePropKind::PlateSimpleSalad,
+            RoutinePropKind::PlateFriedMushrooms,
+            RoutinePropKind::PlateSandwich,
+            RoutinePropKind::Fork,
+            RoutinePropKind::OpenBook,
+            RoutinePropKind::Handheld,
+            RoutinePropKind::Toothbrush,
+            RoutinePropKind::Clipboard,
+            RoutinePropKind::Pen,
+            RoutinePropKind::GroceryBag,
+            RoutinePropKind::Microphone,
+            RoutinePropKind::Dumbbell,
+            RoutinePropKind::LeftDumbbell,
+            RoutinePropKind::Headphones,
+            RoutinePropKind::ShowerMist,
+        ];
+        assert_eq!(ALL_PROPS.len(), 32);
+        let (bare_curl, bare_thumb) = finger_grip_for_prop(None);
+        assert!(
+            (0.28..=0.40).contains(&bare_curl),
+            "bare hand must hold relaxed curl (zero starfish), got {bare_curl}"
+        );
+        let mut used_joints = std::collections::HashSet::new();
+        for kind in ALL_PROPS {
+            let (joint, local_pos, leveled_off, rot) = routine_prop_cc0_socket(kind);
+            used_joints.insert(joint);
+            assert!(local_pos.is_finite(), "{kind:?} local_pos not finite");
+            assert!(leveled_off.is_finite(), "{kind:?} leveled_off not finite");
+            assert!(rot.is_normalized(), "{kind:?} rot not normalized");
+            let (curl, thumb) = finger_grip_for_prop(Some(kind));
+            match joint {
+                Cc0PropSocketJoint::LHand | Cc0PropSocketJoint::RHand => {
+                    assert!(
+                        (0.04..0.09).contains(&local_pos.y),
+                        "{kind:?} palm Y offset must lie inside CC0 palm, got {:?}",
+                        local_pos
+                    );
+                    assert!(
+                        curl > bare_curl + 0.20 && thumb > bare_thumb,
+                        "{kind:?} must tighten gripping finger wrap ({curl},{thumb}) over bare ({bare_curl},{bare_thumb})"
+                    );
+                }
+                Cc0PropSocketJoint::Head => {
+                    assert_eq!(kind, RoutinePropKind::Headphones);
+                    assert_eq!((curl, thumb), (bare_curl, bare_thumb));
+                }
+                Cc0PropSocketJoint::Spine1 => {
+                    assert_eq!(kind, RoutinePropKind::ShowerMist);
+                    assert_eq!((curl, thumb), (bare_curl, bare_thumb));
+                }
+            }
+        }
+        assert_eq!(
+            used_joints.len(),
+            4,
+            "all 4 canonical CC0 socket joints (L_Hand, R_Hand, Head, Spine1) must be covered"
+        );
+    }
+
+    #[test]
+    fn cc0_door_reach_selects_anatomical_left_or_right_hand_in_world_space() {
+        // In CC0 character space (+X = left, -X = right, +Z = forward):
+        let (left_idx, lu, lf) = solve_cc0_door_reach_arm(Vec3::new(0.24, 1.05, 0.42));
+        let (right_idx, ru, rf) = solve_cc0_door_reach_arm(Vec3::new(-0.24, 1.05, 0.42));
+        assert_eq!(left_idx, 0, "+X door handle must reach with CC0 Left arm");
+        assert_eq!(right_idx, 1, "-X door handle must reach with CC0 Right arm");
+        assert!(lu.is_normalized() && lf.is_normalized() && lf.z > 0.4);
+        assert!(ru.is_normalized() && rf.is_normalized() && rf.z > 0.4);
+    }
+
+    #[test]
+    fn wave6_player_fixture_animations_map_all_new_service_and_labor_actions() {
+        use sandbox_world::{
+            agents::{AgentId, atomic_code as ac},
+            site_cast_sim::ActorPosture,
+        };
+
+        let mut world = sandbox_world::Sandbox::new(42);
+        let player_id = world.ensure_player_agent();
+        assert_eq!(player_id, AgentId(0));
+
+        let cases = [
+            (
+                ac::SEEK_MEDICAL,
+                Wave6PlayerFixturePose::ClinicTreatment,
+                ActorPosture::TreatPatient,
+                [Some(RoutinePropKind::Clipboard), None],
+            ),
+            (
+                ac::DO_LAUNDRY,
+                Wave6PlayerFixturePose::LaundryWash,
+                ActorPosture::WorkTending,
+                [None, None],
+            ),
+            (
+                ac::CIVIC_ERRAND,
+                Wave6PlayerFixturePose::BankPostal,
+                ActorPosture::WorkTending,
+                [Some(RoutinePropKind::Clipboard), Some(RoutinePropKind::Pen)],
+            ),
+            (
+                ac::VISIT_LIBRARY,
+                Wave6PlayerFixturePose::LibraryStudy,
+                ActorPosture::SitReading,
+                [None, Some(RoutinePropKind::OpenBook)],
+            ),
+            (
+                ac::CLEAN_RESTROOM,
+                Wave6PlayerFixturePose::CleanRestroom,
+                ActorPosture::CleanSweep,
+                [None, None],
+            ),
+            (
+                ac::REPAIR_UTILITY,
+                Wave6PlayerFixturePose::RepairUtility,
+                ActorPosture::RepairUtility,
+                [None, None],
+            ),
+        ];
+
+        for (code, expected_pose, expected_posture, expected_hands) in cases {
+            world.agents.set_current_atomic(player_id, code);
+            let resolved = resolve_player_wave6_fixture_pose(&world);
+            assert_eq!(resolved, Some(expected_pose), "atomic code {code}");
+            let (posture, hands, hips_dy, pitch) =
+                evaluate_wave6_player_fixture_pose(expected_pose, 0.5);
+            assert_eq!(posture, expected_posture);
+            assert_eq!(hands, expected_hands);
+            assert!(pitch > 0.0);
+            if expected_pose == Wave6PlayerFixturePose::RepairUtility {
+                assert!(hips_dy <= -0.20, "utility repair must crouch");
+            }
+            let props = active_routine_props_with_variant(&world, None);
+            assert_eq!([props[0], props[1]], expected_hands);
+        }
+    }
+
+    #[test]
+    fn smooth_cc0_outer_coat_mesh_fixes_inverted_torso_waist_step_and_cuff_bars() {
+        use bevy::mesh::VertexAttributeValues;
+
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        // Inverted-normal shrunk upper torso rings (`y = 1.02..1.30`, `r = 0.140`).
+        for yi in 0..4 {
+            let y = 1.02 + yi as f32 * 0.08;
+            for ai in 0..16 {
+                let a = ai as f32 * std::f32::consts::TAU / 16.0;
+                let (s, c) = a.sin_cos();
+                pos.push([c * 0.140, y, 0.015 + s * 0.140]);
+                nrm.push([-c, 0.0, -s]);
+            }
+        }
+        // Outward-normal wider skirt rings (`y = 0.96..1.00`, `r = 0.168`).
+        for yi in 0..2 {
+            let y = 0.96 + yi as f32 * 0.04;
+            for ai in 0..16 {
+                let a = ai as f32 * std::f32::consts::TAU / 16.0;
+                let (s, c) = a.sin_cos();
+                pos.push([c * 0.168, y, 0.015 + s * 0.168]);
+                nrm.push([c, 0.0, s]);
+            }
+        }
+        // Proximal sleeve (`x = 0.39`, `r = 0.052`, inverted normals) + protruding cuff bar (`x = 0.45`, `r = 0.080`).
+        let s_axis = cc0_arm_axis_closest(Vec3::new(0.39, 1.17, 0.0));
+        let c_axis = cc0_arm_axis_closest(Vec3::new(0.45, 1.11, 0.0));
+        for ai in 0..8 {
+            let a = ai as f32 * std::f32::consts::TAU / 8.0;
+            let dir = Vec3::new(0.0, a.cos(), a.sin());
+            pos.push((s_axis + dir * 0.052).to_array());
+            nrm.push((-dir).to_array());
+            pos.push((c_axis + dir * 0.080).to_array());
+            nrm.push(dir.to_array());
+        }
+        let vert_count = pos.len();
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nrm);
+
+        let touched = smooth_cc0_outer_coat_mesh(&mut mesh);
+        assert!(
+            touched > 40,
+            "expected inverted torso/cuff/waist vertices smoothed, got {touched}"
+        );
+        assert_eq!(
+            mesh.count_vertices(),
+            vert_count,
+            "OGC vertex count must be preserved"
+        );
+
+        let Some(VertexAttributeValues::Float32x3(out_pos)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing positions");
+        };
+        let Some(VertexAttributeValues::Float32x3(out_nrm)) =
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("missing normals");
+        };
+        // Every upper-torso normal now faces strictly outward.
+        let mut hi_r_sum = 0.0_f32;
+        let mut lo_r_sum = 0.0_f32;
+        for i in 0..16 {
+            let p = out_pos[i];
+            let n = out_nrm[i];
+            assert!(
+                p[0] * n[0] + (p[2] - 0.015) * n[2] > 0.05,
+                "torso vertex {i} normal must face outward after smoothing: p={p:?} n={n:?}"
+            );
+            hi_r_sum += p[0].hypot(p[2] - 0.015);
+        }
+        for &p in out_pos.iter().take(96).skip(80) {
+            lo_r_sum += p[0].hypot(p[2] - 0.015);
+        }
+        let waist_step = ((lo_r_sum - hi_r_sum) / 16.0).abs();
+        assert!(
+            waist_step < 0.008,
+            "waist step must be smoothed < 8 mm, got {:.4} m",
+            waist_step
+        );
+        // Protruding wrist cuff bar retracted cleanly onto the sleeve.
+        for i in 0..8 {
+            let s_p = Vec3::from_array(out_pos[96 + i * 2]);
+            let c_p = Vec3::from_array(out_pos[96 + i * 2 + 1]);
+            let s_r = (s_p - cc0_arm_axis_closest(s_p)).length();
+            let c_r = (c_p - cc0_arm_axis_closest(c_p)).length();
+            assert!(
+                c_r <= s_r + 0.009,
+                "cuff radius ({c_r:.4}) must integrate cleanly with sleeve ({s_r:.4})"
+            );
+        }
     }
 }

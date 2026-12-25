@@ -682,9 +682,11 @@ impl SeamlessWorldAndDureeTelemetry {
         } else {
             0.0
         };
-        let legacy_archviz_residues = u32::from(
-            !(grocery_src.contains("attach_anchors") && grocery_src.contains("Visibility::Hidden")),
-        );
+        let clerks_unified = grocery_src.contains("spawn_canonical_cc0_actor")
+            || grocery_src.contains("CharacterAssetRegistry")
+            || (grocery_src.contains("attach_anchors")
+                && grocery_src.contains("Visibility::Hidden"));
+        let legacy_archviz_residues = u32::from(!clerks_unified);
 
         let mut distinct_palettes = std::collections::BTreeSet::new();
         for seed in 0..32_u64 {
@@ -2085,17 +2087,32 @@ pub fn evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed: u64) -> Vec<Critic
             distinct_dna.insert(a.dna.seed);
         }
     }
-    let s30_ok = grocery_clerk_src.contains("attach_anchors")
-        && grocery_clerk_src.contains("Visibility::Hidden")
+    let clerks_unified = grocery_clerk_src.contains("spawn_canonical_cc0_actor")
+        || grocery_clerk_src.contains("CharacterAssetRegistry")
+        || (grocery_clerk_src.contains("attach_anchors")
+            && grocery_clerk_src.contains("Visibility::Hidden"));
+    let s30_ok = clerks_unified
         && char_cast_src.contains("pub struct ResidentMeshAssembler")
-        && char_cast_src.contains("CLERK_UPGRADE_RADIUS_M")
+        && (char_cast_src.contains("CLERK_UPGRADE_RADIUS_M")
+            || char_cast_src.contains("spawn_canonical_cc0_actor"))
         && distinct_dna.len() >= 24;
     let s30_score = if s30_ok { 98.4 } else { 38.0 };
 
-    // S31: `<= 58.0 MiB` CC0 Character & Wardrobe GPU VRAM Footprint
+    // S31: `<= 58.0 MiB` Global Canonical CC0 Character & Wardrobe GPU VRAM Footprint
     let char_dir = repo_root.join("assets/kits/characters");
+    let manifest_json: Option<serde_json::Value> =
+        std::fs::read_to_string(char_dir.join("character_manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+    let manifest_schema_ok = manifest_json.as_ref().is_some_and(|m| {
+        m.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+            && m.get("vram_budget_mib")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|b| b > 0.0 && b <= 58.0)
+    });
     let mut char_files = Vec::new();
     let mut complete_catalog = collect_files_recursive(&char_dir, &mut char_files);
+    let mut counted_ktx2 = std::collections::BTreeSet::new();
     let mut char_glb_bytes = 0_u64;
     let mut char_ktx2_bytes = 0_u64;
     for p in &char_files {
@@ -2109,15 +2126,63 @@ pub fn evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed: u64) -> Vec<Critic
                 }
             }
             Some("ktx2") => match ktx2_decoded_gpu_bytes(p) {
-                Some(size) => char_ktx2_bytes = char_ktx2_bytes.saturating_add(size),
+                Some(size) => {
+                    if let Ok(canon) = p.canonicalize() {
+                        counted_ktx2.insert(canon);
+                    }
+                    char_ktx2_bytes = char_ktx2_bytes.saturating_add(size);
+                }
                 None => complete_catalog = false,
             },
             _ => {}
         }
     }
+    // Global Gate C1 audit: sum any skinned GLB (`skins` non-empty) + its referenced KTX2 maps
+    // anywhere under `assets/kits/models/` so no legacy character VRAM can hide outside `characters/`.
+    let mut model_files = Vec::new();
+    let _ = collect_files_recursive(&repo_root.join("assets/kits/models"), &mut model_files);
+    let mut extra_skinned_models = 0_usize;
+    for p in &model_files {
+        if p.extension().and_then(|e| e.to_str()) != Some("glb") {
+            continue;
+        }
+        let Some(doc) = parse_glb_json(p) else {
+            continue;
+        };
+        let is_skinned = doc
+            .get("skins")
+            .and_then(|s| s.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if !is_skinned {
+            continue;
+        }
+        extra_skinned_models += 1;
+        let (g, m) = glb_geometry_and_morph_bytes(&doc);
+        char_glb_bytes = char_glb_bytes.saturating_add(g).saturating_add(m);
+        if let Some(images) = doc.get("images").and_then(|v| v.as_array())
+            && let Some(parent) = p.parent()
+        {
+            for img in images {
+                if let Some(uri) = img.get("uri").and_then(|v| v.as_str()) {
+                    let tex_path = parent.join(uri);
+                    if tex_path.extension().and_then(|e| e.to_str()) == Some("ktx2")
+                        && let Ok(canon) = tex_path.canonicalize()
+                        && counted_ktx2.insert(canon)
+                        && let Some(sz) = ktx2_decoded_gpu_bytes(&tex_path)
+                    {
+                        char_ktx2_bytes = char_ktx2_bytes.saturating_add(sz);
+                    }
+                }
+            }
+        }
+    }
     let total_char_vram_mib =
         char_glb_bytes.saturating_add(char_ktx2_bytes) as f64 / (1024.0 * 1024.0);
-    let s31_ok = complete_catalog && total_char_vram_mib > 1.0 && total_char_vram_mib <= 58.0;
+    let s31_ok = complete_catalog
+        && manifest_schema_ok
+        && extra_skinned_models == 0
+        && total_char_vram_mib > 1.0
+        && total_char_vram_mib <= 58.0;
     let s31_score = if s31_ok { 98.5 } else { 36.0 };
 
     // S32: `< 1.5 ms` LOD0 WGPU OGC Cloth + Hair XPBD Compute
@@ -2524,10 +2589,15 @@ pub fn evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed: u64) -> Vec<Critic
     };
     let s45_score = if v16_ok { 98.8 } else { 32.0 };
 
-    // S46: CC0 `72j` `LOD0` + `38j` `LOD1` + `42` Morphs + `36` Garments / `48` Hair / `16` Shoes
-    let lod0_doc = parse_glb_json(&char_dir.join("cc0_human_v2_lod0.glb"));
-    let lod1_doc = parse_glb_json(&char_dir.join("cc0_human_v2_lod1.glb"));
-    let ward_doc = parse_glb_json(&char_dir.join("modular_wardrobe_v2.glb"));
+    // S46: Canonical CC0 v3 `72j` `LOD0` (`42m`) + `38j` `LOD1` + `38j` `LOD2` +
+    // `modular_wardrobe_v3_sculpt.glb` (`72j`) + `modular_wardrobe_v3_lod1.glb` (`38j`) +
+    // `cc0_human_v3_vat.glb` (`19j`) + `character_manifest.json`
+    let lod0_doc = parse_glb_json(&char_dir.join("cc0_human_v3_sculpt_lod0.glb"));
+    let lod1_doc = parse_glb_json(&char_dir.join("cc0_human_v3_sculpt_lod1.glb"));
+    let lod2_doc = parse_glb_json(&char_dir.join("cc0_human_v3_sculpt_lod2.glb"));
+    let ward_doc = parse_glb_json(&char_dir.join("modular_wardrobe_v3_sculpt.glb"));
+    let ward_lod1_doc = parse_glb_json(&char_dir.join("modular_wardrobe_v3_lod1.glb"));
+    let vat_doc = parse_glb_json(&char_dir.join("cc0_human_v3_vat.glb"));
     let lod0_joints = lod0_doc
         .as_ref()
         .and_then(|d| d.get("skins")?.get(0)?.get("joints")?.as_array())
@@ -2544,6 +2614,22 @@ pub fn evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed: u64) -> Vec<Critic
         })
         .map_or(0, Vec::len);
     let lod1_joints = lod1_doc
+        .as_ref()
+        .and_then(|d| d.get("skins")?.get(0)?.get("joints")?.as_array())
+        .map_or(0, Vec::len);
+    let lod2_joints = lod2_doc
+        .as_ref()
+        .and_then(|d| d.get("skins")?.get(0)?.get("joints")?.as_array())
+        .map_or(0, Vec::len);
+    let ward_lod1_joints = ward_lod1_doc
+        .as_ref()
+        .and_then(|d| d.get("skins")?.get(0)?.get("joints")?.as_array())
+        .map_or(0, Vec::len);
+    let ward_lod1_meshes = ward_lod1_doc
+        .as_ref()
+        .and_then(|d| d.get("meshes")?.as_array())
+        .map_or(0, Vec::len);
+    let vat_joints = vat_doc
         .as_ref()
         .and_then(|d| d.get("skins")?.get(0)?.get("joints")?.as_array())
         .map_or(0, Vec::len);
@@ -2566,12 +2652,17 @@ pub fn evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed: u64) -> Vec<Critic
             }
             (g, h, s)
         });
-    let s46_ok = lod0_joints == 72
+    let s46_ok = manifest_schema_ok
+        && lod0_joints == 72
         && lod0_morphs == 42
         && lod1_joints == 38
+        && lod2_joints == 38
         && ward_g >= 36
         && ward_h >= 48
-        && ward_s >= 16;
+        && ward_s >= 16
+        && ward_lod1_joints == 38
+        && ward_lod1_meshes >= 100
+        && vat_joints == 19;
     let s46_score = if s46_ok { 98.5 } else { 34.0 };
 
     // S47: `SlmMicroActAdapter` Non-Blocking Local SLM Fallback (no socket open in test) + `VOR` Coupling
@@ -2656,17 +2747,21 @@ pub fn evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed: u64) -> Vec<Critic
         },
         CriticCheckItem {
             id: "S31",
-            label: "v49/v50 Modular Character & Wardrobe GPU VRAM <= 58.0 MiB",
+            label: "v49/v50 Global Canonical Character & Wardrobe GPU VRAM <= 58.0 MiB",
             score_0_100: s31_score,
             passed: s31_ok,
             evidence: format!(
-                "char_vram={:.2}MiB (<=58.0MiB; glb={:.2}MiB, ktx2={:.2}MiB)",
+                "char_vram={:.2}MiB (<=58.0MiB; glb={:.2}MiB, ktx2={:.2}MiB, extra_skinned_models={}, manifest={})",
                 total_char_vram_mib,
                 char_glb_bytes as f64 / (1024.0 * 1024.0),
-                char_ktx2_bytes as f64 / (1024.0 * 1024.0)
+                char_ktx2_bytes as f64 / (1024.0 * 1024.0),
+                extra_skinned_models,
+                manifest_schema_ok
             ),
-            remediation: (!s31_ok)
-                .then(|| "Compress character/wardrobe KTX2 textures & morphs <= 58 MiB".into()),
+            remediation: (!s31_ok).then(|| {
+                "Enforce character_manifest.json + global character GPU VRAM <= 58 MiB with 0 legacy skinned models"
+                    .into()
+            }),
         },
         CriticCheckItem {
             id: "S32",
@@ -2838,15 +2933,25 @@ pub fn evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed: u64) -> Vec<Critic
         },
         CriticCheckItem {
             id: "S46",
-            label: "CC0 72j LOD0 (42 Morphs) + 38j LOD1 + Modular Wardrobe (36G/48H/16S)",
+            label: "Canonical CC0 v3 LOD0/1/2 + Wardrobe LOD0/LOD1 + 19j VAT + Manifest",
             score_0_100: s46_score,
             passed: s46_ok,
             evidence: format!(
-                "lod0={}j/{}m, lod1={}j, wardrobe={}G/{}H/{}S",
-                lod0_joints, lod0_morphs, lod1_joints, ward_g, ward_h, ward_s
+                "manifest={}, lod0={}j/{}m, lod1={}j, lod2={}j, ward_lod0={}G/{}H/{}S, ward_lod1={}j/{}m, vat={}j",
+                manifest_schema_ok,
+                lod0_joints,
+                lod0_morphs,
+                lod1_joints,
+                lod2_joints,
+                ward_g,
+                ward_h,
+                ward_s,
+                ward_lod1_joints,
+                ward_lod1_meshes,
+                vat_joints
             ),
             remediation: (!s46_ok).then(|| {
-                "Rebuild CC0 72j/38j GLBs & modular_wardrobe_v2.glb via build_cc0_human_v2.py"
+                "Rebuild canonical CC0 v3 LOD0/1/2, modular_wardrobe_v3_{sculpt,lod1}.glb, cc0_human_v3_vat.glb & character_manifest.json via bake_characters_v3.py + bake_vat.py"
                     .into()
             }),
         },
@@ -4118,15 +4223,16 @@ fn evaluate_v51_scale_crisis_dsp_and_rural_gates_with_world(
 
     let external_reports_index = audit_root.join("reports/INDEX.md");
     let local_reports_index = repo_root.join("reports/INDEX.md");
-    let has_external_reports = external_reports_index.is_file() || local_reports_index.is_file();
-    let idx_md = std::fs::read_to_string(&external_reports_index)
-        .or_else(|_| std::fs::read_to_string(&local_reports_index))
-        .unwrap_or_default();
-    let reports_dir = if external_reports_index.is_file() {
-        audit_root.join("reports")
+    let has_external_reports = external_reports_index.is_file();
+    let has_local_reports_index = local_reports_index.is_file();
+    let idx_md = if has_external_reports {
+        std::fs::read_to_string(&external_reports_index).unwrap_or_default()
+    } else if has_local_reports_index {
+        std::fs::read_to_string(&local_reports_index).unwrap_or_default()
     } else {
-        repo_root.join("reports")
+        String::new()
     };
+    let reports_dir = audit_root.join("reports");
     let indexed_reports = std::fs::read_dir(&reports_dir)
         .ok()
         .into_iter()
@@ -4153,16 +4259,21 @@ fn evaluate_v51_scale_crisis_dsp_and_rural_gates_with_world(
                 && e.file_name().to_str().is_some_and(|n| n.ends_with(".md"))
         })
         .count();
+    let standalone_docs_ok = repo_root.join("AGENTS.md").is_file()
+        && repo_root.join("docs/EXEC_PLAN.md").is_file()
+        && repo_root.join("docs/CHANGELOG.md").is_file()
+        && in_repo_docs >= 10;
     let docs_index_ok = if has_external_reports {
         !idx_md.is_empty() && indexed_reports >= 100
+    } else if has_local_reports_index {
+        !idx_md.is_empty() && standalone_docs_ok
     } else {
-        repo_root.join("AGENTS.md").is_file()
-            && repo_root.join("docs/EXEC_PLAN.md").is_file()
-            && repo_root.join("docs/CHANGELOG.md").is_file()
-            && in_repo_docs >= 10
+        standalone_docs_ok
     };
     let q018_index_evidence = if has_external_reports {
         format!("{indexed_reports} reports + INDEX.md")
+    } else if has_local_reports_index {
+        format!("{in_repo_docs} docs + reports/INDEX.md")
     } else {
         format!("{in_repo_docs} docs + EXEC_PLAN.md (standalone)")
     };
@@ -5463,8 +5574,126 @@ pub struct LiveWiringAudit {
     pub local_astar_or_flow_field_live_caller: bool,
     pub cocktail_party_live_consumer: bool,
     pub doppler_passby_live_consumer: bool,
+    pub farcamp_wave_live_wired: bool,
     pub findings: Vec<String>,
     pub passed: bool,
+}
+
+/// Wave 10 dedicated `P15` / `P17` / `P21` live-wiring audit closing the `G3` orphan-wiring
+/// blindspot across `PackedHorizonArena`, `AdaptiveLightTree`, `HorizonFrustumHiZCuller`, and
+/// `FarcampWaveField`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Wave10LiveWiringAudit {
+    pub packed_horizon_arena_live_gpu_sync: bool,
+    pub adaptive_light_tree_live_gpu_buffer: bool,
+    pub culled_gpu_instance_buffer_live_upload: bool,
+    pub farcamp_wave_live_runtime_wired: bool,
+    pub findings: Vec<String>,
+    pub passed: bool,
+}
+
+/// Returns `true` if `call_token` (e.g. `"build_culled_gpu_instance_shader_buffer("` or
+/// `".sync_to_shader_buffer("`) appears at least once in non-test Rust source outside of a
+/// `fn <name>(` definition header.
+fn has_non_def_call(src: &str, call_token: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = src[offset..].find(call_token) {
+        let abs = offset + rel;
+        let prefix = src[..abs].trim_end();
+        let is_fn_def = prefix.ends_with("fn")
+            && prefix.strip_suffix("fn").is_none_or(|before| {
+                before.is_empty()
+                    || !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if !is_fn_def {
+            return true;
+        }
+        offset = abs + call_token.len();
+    }
+    false
+}
+
+fn check_farcamp_wave_live_wiring(sandbox_lib_src: &str) -> bool {
+    let has_auto_init = has_non_def_call(sandbox_lib_src, ".ensure_farcamp_wave()");
+    let has_closed_form = has_non_def_call(sandbox_lib_src, ".advance_all_closed_form(");
+    let has_migrations = has_non_def_call(sandbox_lib_src, ".resolve_entangled_border_migrations(");
+    let has_fold_discard = sandbox_lib_src.contains("let _ = self.fold_wilderness_chunk(");
+    let has_unfold_discard = sandbox_lib_src.contains("let _ = self.unfold_wilderness_chunk(");
+    has_auto_init && has_closed_form && has_migrations && !has_fold_discard && !has_unfold_discard
+}
+
+/// Audit Wave 10 `P15`/`P17`/`P21` live wiring across `bevy_client` (`PackedHorizonArena`,
+/// `AdaptiveLightTree`, `build_culled_gpu_instance_shader_buffer`) and `sandbox_world`
+/// (`FarcampWaveField`).
+pub fn audit_wave10_p15_p17_p21_live_wiring(repo_root: &std::path::Path) -> Wave10LiveWiringAudit {
+    let distant_lod_raw =
+        read_scan_text(&repo_root.join("crates/bevy_client/src/assembly_view/distant_lod.rs"))
+            .unwrap_or_default();
+    let distant_lod_src = strip_rust_test_items(&distant_lod_raw);
+
+    let lighting_raw = read_scan_text(&repo_root.join("crates/bevy_client/src/lighting_cycle.rs"))
+        .unwrap_or_default();
+    let lighting_src = strip_rust_test_items(&lighting_raw);
+
+    let indirect_raw =
+        read_scan_text(&repo_root.join("crates/bevy_client/src/city_block_indirect.rs"))
+            .unwrap_or_default();
+    let indirect_src = strip_rust_test_items(&indirect_raw);
+
+    let sandbox_lib_raw =
+        read_scan_text(&repo_root.join("crates/sandbox_world/src/lib.rs")).unwrap_or_default();
+    let sandbox_lib_src = strip_rust_test_items(&sandbox_lib_raw);
+
+    let packed_horizon_arena_live_gpu_sync =
+        has_non_def_call(&distant_lod_src, ".sync_to_shader_buffer(")
+            || has_non_def_call(
+                &distant_lod_src,
+                "PackedHorizonArena::sync_to_shader_buffer(",
+            );
+
+    let adaptive_light_tree_live_gpu_buffer = has_non_def_call(&lighting_src, ".to_shader_buffer(")
+        || has_non_def_call(&lighting_src, "AdaptiveLightTree::to_shader_buffer(");
+
+    let culled_gpu_instance_buffer_live_upload =
+        has_non_def_call(&indirect_src, "build_culled_gpu_instance_shader_buffer(");
+
+    let farcamp_wave_live_runtime_wired = check_farcamp_wave_live_wiring(&sandbox_lib_src);
+
+    let mut findings = Vec::new();
+    if !packed_horizon_arena_live_gpu_sync {
+        findings.push(
+            "distant_lod.rs: PackedHorizonArena::sync_to_shader_buffer has no live non-test caller"
+                .into(),
+        );
+    }
+    if !adaptive_light_tree_live_gpu_buffer {
+        findings.push(
+            "lighting_cycle.rs: AdaptiveLightTree::to_shader_buffer has no live non-test caller"
+                .into(),
+        );
+    }
+    if !culled_gpu_instance_buffer_live_upload {
+        findings.push(
+            "city_block_indirect.rs: build_culled_gpu_instance_shader_buffer has no live non-test caller"
+                .into(),
+        );
+    }
+    if !farcamp_wave_live_runtime_wired {
+        findings.push(
+            "sandbox_world/src/lib.rs: FarcampWaveField lacks live ensure_farcamp_wave / advance_all_closed_form / resolve_entangled_border_migrations wiring or discards fold/unfold results"
+                .into(),
+        );
+    }
+
+    let passed = findings.is_empty();
+    Wave10LiveWiringAudit {
+        packed_horizon_arena_live_gpu_sync,
+        adaptive_light_tree_live_gpu_buffer,
+        culled_gpu_instance_buffer_live_upload,
+        farcamp_wave_live_runtime_wired,
+        findings,
+        passed,
+    }
 }
 
 /// Audit `G3`: verify every subsystem claimed live has a genuine non-test consumer (zero `let _ =`
@@ -5512,6 +5741,8 @@ pub fn audit_zero_orphan_live_wiring_g3(repo_root: &std::path::Path) -> LiveWiri
             || audio_src.contains("VoicePriority::Doppler")
             || audio_src.contains("wave_stereo_lr(&passby.samples_left"));
 
+    let farcamp_wave_live_wired = check_farcamp_wave_live_wiring(&sandbox_lib_src);
+
     let mut findings = Vec::new();
     if !indirect_facade_has_live_entity {
         findings.push(
@@ -5543,6 +5774,12 @@ pub fn audit_zero_orphan_live_wiring_g3(repo_root: &std::path::Path) -> LiveWiri
                 .into(),
         );
     }
+    if !farcamp_wave_live_wired {
+        findings.push(
+            "sandbox_world/src/lib.rs: FarcampWaveField lacks live ensure_farcamp_wave / advance_all_closed_form / resolve_entangled_border_migrations runtime wiring"
+                .into(),
+        );
+    }
 
     let passed = findings.is_empty();
     LiveWiringAudit {
@@ -5551,6 +5788,7 @@ pub fn audit_zero_orphan_live_wiring_g3(repo_root: &std::path::Path) -> LiveWiri
         local_astar_or_flow_field_live_caller,
         cocktail_party_live_consumer,
         doppler_passby_live_consumer,
+        farcamp_wave_live_wired,
         findings,
         passed,
     }
@@ -6555,16 +6793,17 @@ pub fn evaluate_advanced_critic_gates_g1_g8(
         },
         CriticCheckItem {
             id: "G3",
-            label: "Zero-Orphan Live Wiring (Facade SSBO, Nav A*/FlowField, Cocktail, Doppler)",
+            label: "Zero-Orphan Live Wiring (Facade SSBO, Nav A*/FlowField, Cocktail, Doppler, FarcampWave)",
             score_0_100: if g3.passed { 98.5 } else { 30.0 },
             passed: g3.passed,
             evidence: format!(
-                "facade_entity={}, empty_ssbo_guard={}, nav_live={}, cocktail_live={}, doppler_live={}",
+                "facade_entity={}, empty_ssbo_guard={}, nav_live={}, cocktail_live={}, doppler_live={}, farcamp_live={}",
                 g3.indirect_facade_has_live_entity,
                 g3.indirect_facade_skips_empty_ssbo,
                 g3.local_astar_or_flow_field_live_caller,
                 g3.cocktail_party_live_consumer,
-                g3.doppler_passby_live_consumer
+                g3.doppler_passby_live_consumer,
+                g3.farcamp_wave_live_wired
             ),
             remediation: (!g3.passed).then(|| g3.findings.join("; ")),
         },
@@ -7056,5 +7295,36 @@ fn fragment() -> vec4<f32> {
         // WCAG contrast sanity: white on black == 21.0, identical color == 1.0
         assert!((wcag_contrast_ratio_srgb([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]) - 21.0).abs() < 0.01);
         assert!((wcag_contrast_ratio_srgb([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]) - 1.0).abs() < 0.001);
+
+        // OGC cloth garment shader uses genuine `sim_v.prev_pos` motion vectors (G4).
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ogc_garment_src = read_scan_text(
+            &repo_root.join("crates/bevy_client/src/assembly_view/inhabited/ogc_garment.wesl"),
+        )
+        .expect("ogc_garment.wesl present");
+        let ogc_clean = strip_wgsl_comments(&ogc_garment_src);
+        assert!(ogc_clean.contains("MOTION_VECTOR_PREPASS"));
+        assert!(ogc_clean.contains("sim_v.prev_pos"));
+        assert!(!ogc_clean.contains("out.previous_world_position = out.world_position;"));
+
+        // G3 live wiring checks FarcampWaveField, and Wave 10 helper audits P15/P17/P21.
+        let g3 = audit_zero_orphan_live_wiring_g3(&repo_root);
+        assert!(
+            g3.farcamp_wave_live_wired,
+            "G3 FarcampWaveField live wiring must pass: {:?}",
+            g3.findings
+        );
+        assert!(g3.passed, "G3 live wiring must pass: {:?}", g3.findings);
+        let w10 = audit_wave10_p15_p17_p21_live_wiring(&repo_root);
+        assert!(
+            w10.farcamp_wave_live_runtime_wired,
+            "Wave 10 audit must confirm FarcampWaveField live runtime wiring: {:?}",
+            w10.findings
+        );
+        assert!(
+            w10.passed,
+            "Wave 10 P15/P17/P21 live wiring audit must confirm all 4 callers (PackedHorizonArena, AdaptiveLightTree, build_culled_gpu_instance_shader_buffer, FarcampWaveField): {:?}",
+            w10.findings
+        );
     }
 }

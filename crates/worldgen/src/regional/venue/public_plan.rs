@@ -11,7 +11,7 @@ use super::{CivicVenue, RegionalWorld, auditoriums};
 
 const CARDINAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CinemaPublicZone {
     Entry,
     Foyer,
@@ -21,7 +21,7 @@ pub enum CinemaPublicZone {
     RowAccess,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CinemaConcession {
     pub fixture: PropSlot,
     pub stand: Point,
@@ -29,14 +29,14 @@ pub struct CinemaConcession {
     pub route: Vec<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CinemaProgramWall {
     pub wall: Point,
     /// Normal pointing into the foyer from the opaque grade partition.
     pub facing: [i32; 2],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CinemaRowAccess {
     /// Rows are numbered from the screen toward the back.
     pub number: u8,
@@ -44,7 +44,7 @@ pub struct CinemaRowAccess {
     pub landings: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CinemaScreenApproach {
     pub number: u8,
     pub door: Point,
@@ -58,7 +58,7 @@ pub struct CinemaScreenApproach {
     pub rows: Vec<CinemaRowAccess>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CinemaPublicPlan {
     pub building: Point,
     pub inward: [i32; 2],

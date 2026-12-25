@@ -53,11 +53,51 @@ use sandbox_world::{
 use worldgen::{Point, Terrain};
 
 use super::alpine_sanctuary::LakeBobbingProp;
-use super::surfaces::WaterMaterial;
+use super::surfaces::{
+    ContinuumPatchyWetnessMaterial, FacadeWeatheringMaterial, PendingExtendedSurfaceUpgrade,
+    WaterMaterial, ensure_extended_materials, sync_extended_weather_materials,
+    sync_winter_snow_materials,
+};
 use super::{LiveMovingVehicles, MovingVehicleKind, ViewAssets};
 
 pub const RING1_WORKGROUP_SIDE: u32 = 8;
 pub const MAX_CONTINUUM_GPU_STAMPS: usize = 32;
+
+/// P16 (*DOOM: The Dark Ages*) Variable-Rate Compute Shader (VRCS) `8 x 8` tile execution tier
+/// matching `VRCS_RATE_*` constants in `assets/shaders/ring1_continuum.wesl`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VrcsTileRate {
+    /// Completely dormant tile (`0u`): entire `8 x 8` wave retires immediately via `return`.
+    #[default]
+    Dormant0x0 = 0,
+    /// Granular healing / pore relaxation only (`1u`): `2 x 2` quad leader evaluates & broadcasts.
+    Healing2x2 = 1,
+    /// Active shallow-water waves or approaching 1-cell halo wave (`2u`): full-rate `1 x 1` 9-pt stencil.
+    Active1x1 = 2,
+}
+
+/// Pure CPU parity mirror of `continuum_classify_vrcs_tiles` shared reduction over an `8 x 8` tile.
+pub fn classify_vrcs_tile_rate(
+    tile_cells: &[ContinuumCellGpu],
+    halo_wave_peak: f32,
+    ambient_wetness_01: f32,
+) -> VrcsTileRate {
+    let ambient = ambient_wetness_01.clamp(0.0, 1.0);
+    if halo_wave_peak.abs() > 1e-6 {
+        return VrcsTileRate::Active1x1;
+    }
+    let mut rate = VrcsTileRate::Dormant0x0;
+    for c in tile_cells {
+        if c.wave_h.abs() > 1e-6 || c.wave_vel.abs() > 1e-6 {
+            return VrcsTileRate::Active1x1;
+        }
+        if c.granular_h.abs() > 1e-6 || (c.pore_wetness - ambient).abs() > 1e-4 {
+            rate = rate.max(VrcsTileRate::Healing2x2);
+        }
+    }
+    rate
+}
 
 /// Exact 16-byte GPU continuum cell pod matching `ContinuumCellGpu` in `ring1_continuum.wesl`.
 #[repr(C)]
@@ -233,6 +273,7 @@ pub struct Ring1ContinuumTelemetry {
     pub origin_cell_xz: [i32; 2],
     pub active_macro_tiles: u32,
     pub footfall_stamps_total: u64,
+    pub crowd_footfall_stamps_total: u64,
     pub vehicle_tire_stamps_total: u64,
     pub wake_impulses_total: u64,
     pub net_granular_height_sum_m: f32,
@@ -247,6 +288,7 @@ pub struct Ring1ContinuumState {
     pub cells_buffer: Handle<ShaderBuffer>,
     pub wave_prev_buffer: Handle<ShaderBuffer>,
     pub stamps_buffer: Handle<ShaderBuffer>,
+    pub tile_rates_buffer: Handle<ShaderBuffer>,
     pub prev_origin_cell_xz: [i32; 2],
     pub pending_gpu_stamps: Vec<ContinuumStampGpu>,
     pub telemetry: Ring1ContinuumTelemetry,
@@ -254,6 +296,10 @@ pub struct Ring1ContinuumState {
     foot_chirality_right: bool,
     vehicle_last_stamp_xz: [([u64; 1], [f32; 2]); 8],
     vehicle_slot_cursor: usize,
+    crowd_last_stamp_xz: [(u64, [f32; 2], bool); 32],
+    crowd_slot_cursor: usize,
+    smoothed_wetness_01: f32,
+    last_weather_sig: Option<(u64, WeatherKind, PrecipitationState)>,
 }
 
 impl FromWorld for Ring1ContinuumState {
@@ -289,11 +335,20 @@ impl FromWorld for Ring1ContinuumState {
         stamps_sb.label = "ring1_continuum_stamps".into();
         let stamps_buffer = buffers.add(stamps_sb);
 
+        let tiles_side = (n as u32).div_ceil(RING1_WORKGROUP_SIDE) as usize;
+        let mut tile_rates_sb = ShaderBuffer::new(
+            vec![0u8; tiles_side * tiles_side * size_of::<u32>()],
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        tile_rates_sb.label = "ring1_continuum_tile_rates".into();
+        let tile_rates_buffer = buffers.add(tile_rates_sb);
+
         Self {
             field,
             cells_buffer,
             wave_prev_buffer,
             stamps_buffer,
+            tile_rates_buffer,
             prev_origin_cell_xz: origin,
             pending_gpu_stamps: Vec::with_capacity(MAX_CONTINUUM_GPU_STAMPS),
             telemetry: Ring1ContinuumTelemetry {
@@ -304,6 +359,10 @@ impl FromWorld for Ring1ContinuumState {
             foot_chirality_right: false,
             vehicle_last_stamp_xz: [([0], [f32::INFINITY; 2]); 8],
             vehicle_slot_cursor: 0,
+            crowd_last_stamp_xz: [(0, [f32::INFINITY; 2], false); 32],
+            crowd_slot_cursor: 0,
+            smoothed_wetness_01: 0.0,
+            last_weather_sig: None,
         }
     }
 }
@@ -431,15 +490,210 @@ pub fn pack_ring1_dynamic_uniform_slots(
     (bytes, stride as u32)
 }
 
+fn compute_weather_wetness_and_daylight(
+    world: &sandbox_world::Sandbox,
+    weather: WeatherState,
+    wet_profile: worldgen::WetWeatherPuddleProfile,
+    precip: f32,
+) -> (f32, f32, f32) {
+    let target_wetness = match weather.precipitation_state {
+        PrecipitationState::HeavyStorm => 0.98,
+        PrecipitationState::Rain => (0.82 + 0.14 * precip).clamp(0.80, 0.96),
+        PrecipitationState::LightRain => (0.64 + 0.24 * precip).clamp(0.62, 0.84),
+        PrecipitationState::Snow => 0.0,
+        PrecipitationState::None => match weather.kind {
+            WeatherKind::Storm => 0.96,
+            WeatherKind::Rain => 0.86,
+            WeatherKind::Fog => 0.32,
+            WeatherKind::ColdSnap => 0.0,
+            _ => (wet_profile.coverage_01 * 0.90).clamp(0.0, 1.0),
+        },
+    };
+    let effective_precip = if matches!(
+        weather.precipitation_state,
+        PrecipitationState::LightRain | PrecipitationState::Rain | PrecipitationState::HeavyStorm
+    ) || matches!(weather.kind, WeatherKind::Rain | WeatherKind::Storm)
+    {
+        precip.max(0.45)
+    } else {
+        0.0
+    };
+    let minute = f32::from(world.world_clock().minute_of_day % 1_440);
+    let hour = minute / 60.0;
+    let daylight_01 = if (7.0..=17.5).contains(&hour) {
+        1.0
+    } else if (5.5..7.0).contains(&hour) {
+        (hour - 5.5) / 1.5
+    } else if (17.5..19.5).contains(&hour) {
+        1.0 - (hour - 17.5) / 2.0
+    } else {
+        0.0
+    };
+    (target_wetness, effective_precip, daylight_01)
+}
+
+fn upgrade_pending_and_plaza_wet_surfaces(
+    commands: &mut Commands,
+    view: &ViewAssets,
+    pending_surfaces: &Query<
+        (Entity, &PendingExtendedSurfaceUpgrade),
+        With<MeshMaterial3d<StandardMaterial>>,
+    >,
+    plaza_2k_surfaces: &Query<(Entity, &Name), With<MeshMaterial3d<StandardMaterial>>>,
+) {
+    let Some(ext) = view
+        .live
+        .as_ref()
+        .and_then(|live| live.surfaces.extended.get())
+    else {
+        return;
+    };
+    for (entity, pending) in pending_surfaces {
+        if let Some(wet_mat) = ext.paved_wet_handle(pending.0) {
+            commands
+                .entity(entity)
+                .remove::<(
+                    MeshMaterial3d<StandardMaterial>,
+                    PendingExtendedSurfaceUpgrade,
+                )>()
+                .insert(MeshMaterial3d(wet_mat.clone()));
+        } else if let Some(weath_mat) = ext.weathered_wall_handle(pending.0) {
+            commands
+                .entity(entity)
+                .remove::<(
+                    MeshMaterial3d<StandardMaterial>,
+                    PendingExtendedSurfaceUpgrade,
+                )>()
+                .insert(MeshMaterial3d(weath_mat.clone()));
+        }
+    }
+    for (entity, name) in plaza_2k_surfaces {
+        let replacement = match name.as_str() {
+            "CivicPlazaFlagstones2K" | "CafePatioFlagstones2K" => Some(&ext.flagstone_2k_wet),
+            "TavernTerraceCobble2K" => Some(&ext.cobble_2k_wet),
+            _ => None,
+        };
+        if let Some(wet_mat) = replacement {
+            commands
+                .entity(entity)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert(MeshMaterial3d(wet_mat.clone()));
+        }
+    }
+}
+
+/// Ensure extended wet-puddle, facade-weathering, and winter snowpack materials are populated
+/// BEFORE `SimSet::Stream` spawns any initial Frame-1 chunks (eliminating the Frame-1 dry-plaza
+/// fallback race) and upgrade any pending or 2K plaza overlay entities in-place.
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_extended_surface_materials(
+    mut commands: Commands,
+    expedition: Option<Res<crate::Expedition>>,
+    view_assets: Option<Res<ViewAssets>>,
+    server: Option<Res<AssetServer>>,
+    mut state: ResMut<Ring1ContinuumState>,
+    mut std_materials: Option<ResMut<Assets<StandardMaterial>>>,
+    mut wet_puddle_materials: Option<ResMut<Assets<ContinuumPatchyWetnessMaterial>>>,
+    mut facade_weath_materials: Option<ResMut<Assets<FacadeWeatheringMaterial>>>,
+    pending_surfaces: Query<
+        (Entity, &PendingExtendedSurfaceUpgrade),
+        With<MeshMaterial3d<StandardMaterial>>,
+    >,
+    plaza_2k_surfaces: Query<(Entity, &Name), With<MeshMaterial3d<StandardMaterial>>>,
+) {
+    let Some(view) = view_assets.as_deref() else {
+        return;
+    };
+    if let Some(srv) = server.as_deref() {
+        ensure_extended_materials(
+            view,
+            srv,
+            Some(&state),
+            wet_puddle_materials.as_deref_mut(),
+            facade_weath_materials.as_deref_mut(),
+        );
+    }
+    if let Some(exp) = expedition.as_deref() {
+        let world = &exp.world;
+        let render_origin = exp.render_origin;
+        let player_pt = world.player();
+        let weather = world.weather();
+        let tile = world.tile(player_pt);
+        let (_, precip, _, _) = select_medium_and_weather(tile.terrain, weather);
+        let wet_profile = super::non_grid::evaluate_active_wet_puddles(world);
+        let (target_wetness, effective_precip, daylight_01) =
+            compute_weather_wetness_and_daylight(world, weather, wet_profile, precip);
+        let weather_sig = (world.seed(), weather.kind, weather.precipitation_state);
+        if state.last_weather_sig != Some(weather_sig) {
+            state.last_weather_sig = Some(weather_sig);
+            state.smoothed_wetness_01 = target_wetness;
+        }
+        let local_ground_y = super::terrain_y(
+            world,
+            render_origin,
+            (player_pt.x - render_origin.x) as f32,
+            (player_pt.y - render_origin.y) as f32,
+        );
+        let curr_origin = state.field.origin_cell_xz();
+        let grid_n_i = state.field.grid_n() as i32;
+        let pitch = state.field.cell_pitch_m();
+        sync_extended_weather_materials(
+            view,
+            wet_puddle_materials.as_deref_mut(),
+            facade_weath_materials.as_deref_mut(),
+            state.smoothed_wetness_01,
+            effective_precip,
+            wet_profile.coverage_01,
+            daylight_01,
+            local_ground_y,
+            curr_origin,
+            grid_n_i,
+            pitch,
+        );
+        if let (Some(srv), Some(std_mats)) = (server.as_deref(), std_materials.as_deref_mut()) {
+            let snow = super::non_grid::evaluate_active_winter_snow(world, 28.0, 0);
+            sync_winter_snow_materials(view, srv, std_mats, snow);
+        }
+    }
+    upgrade_pending_and_plaza_wet_surfaces(
+        &mut commands,
+        view,
+        &pending_surfaces,
+        &plaza_2k_surfaces,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync_ring1_continuum_field(
+    mut commands: Commands,
     expedition: Res<crate::Expedition>,
     time: Res<Time>,
+    server: Option<Res<AssetServer>>,
     moving_vehicles: Option<Res<LiveMovingVehicles>>,
     view_assets: Option<Res<ViewAssets>>,
+    mut std_materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut water_materials: Option<ResMut<Assets<WaterMaterial>>>,
     mut continuum_water_materials: Option<ResMut<Assets<ContinuumWaterMaterial>>>,
-    mut boats: Query<(&mut LakeBobbingProp, &mut Transform)>,
+    mut wet_puddle_materials: Option<ResMut<Assets<ContinuumPatchyWetnessMaterial>>>,
+    mut facade_weath_materials: Option<ResMut<Assets<FacadeWeatheringMaterial>>>,
+    mut boats: Query<
+        (&mut LakeBobbingProp, &mut Transform),
+        Without<crate::unified_motion::ActorLocomotionState>,
+    >,
+    crowd_actors: Query<
+        (
+            Entity,
+            &Transform,
+            &crate::unified_motion::ActorLocomotionState,
+            Option<&crate::unified_motion::Cc0UnifiedActorRig>,
+        ),
+        Without<LakeBobbingProp>,
+    >,
+    pending_surfaces: Query<
+        (Entity, &PendingExtendedSurfaceUpgrade),
+        With<MeshMaterial3d<StandardMaterial>>,
+    >,
+    plaza_2k_surfaces: Query<(Entity, &Name), With<MeshMaterial3d<StandardMaterial>>>,
     mut state: ResMut<Ring1ContinuumState>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.05);
@@ -450,16 +704,22 @@ pub(crate) fn sync_ring1_continuum_field(
     state.pending_gpu_stamps.clear();
 
     let world = &expedition.world;
+    let render_origin = expedition.render_origin;
     let player_pt = world.player();
     let player_xz = [player_pt.x as f32, player_pt.y as f32];
     let _ = state.field.shift_window_center(player_xz);
 
     let tile = world.tile(player_pt);
     let weather = world.weather();
+    let wet_profile = super::non_grid::evaluate_active_wet_puddles(world);
     let (medium, precip, wind, player_on_deformable) =
         select_medium_and_weather(tile.terrain, weather);
     state.field.set_weather_and_medium(medium, precip, wind);
     let pitch = state.field.cell_pitch_m();
+    let puddles_active = precip >= 0.20 || wet_profile.coverage_01 > 0.08;
+    let snow_active = weather.precipitation_state == PrecipitationState::Snow
+        || weather.kind == WeatherKind::ColdSnap
+        || weather.ambient_temp_c() <= 0.5;
 
     // 1. Player FootwearSpecV12 footfalls & wet shoreline / rain puddle wake splashes.
     if state.last_player_tile != Some(player_pt) {
@@ -502,16 +762,114 @@ pub(crate) fn sync_ring1_continuum_field(
                     }
                 }
 
-                if tile.terrain == Terrain::Water || precip >= 0.55 {
+                if tile.terrain == Terrain::Water || puddles_active {
                     let imp = if tile.terrain == Terrain::Water {
                         -0.42
                     } else {
-                        -0.16
+                        -0.22
                     };
                     state.field.inject_wake_impulse(foot_xz, 0.55, imp);
                     state.telemetry.wake_impulses_total += 1;
                     state.push_gpu_stamp(ContinuumStampGpu::from_wake_impulse(foot_xz, 0.55, imp));
                 }
+            }
+        }
+    }
+
+    // 1b. Nearby moving crowd pedestrian footfalls during rain/puddles/snow/mud so real puddles
+    //     ripple and wet mud/snow retains live pedestrian tracks (`<= 8` crowd stamps/frame).
+    if puddles_active || snow_active || precip >= 0.15 {
+        const MAX_CROWD_STAMPS_PER_FRAME: usize = 8;
+        const CROWD_STRIDE_DIST_SQ: f32 = 0.65 * 0.65;
+        const CROWD_RANGE_SQ: f32 = 48.0 * 48.0;
+        let mut crowd_stamped = 0usize;
+        for (entity, tf, loco, rig) in &crowd_actors {
+            if crowd_stamped >= MAX_CROWD_STAMPS_PER_FRAME {
+                break;
+            }
+            if rig.is_some_and(|r| r.is_protagonist) || loco.speed_mps < 0.35 {
+                continue;
+            }
+            let actor_xz = [
+                tf.translation.x + render_origin.x as f32,
+                tf.translation.z + render_origin.y as f32,
+            ];
+            let dx_p = actor_xz[0] - player_xz[0];
+            let dz_p = actor_xz[1] - player_xz[1];
+            if dx_p * dx_p + dz_p * dz_p > CROWD_RANGE_SQ {
+                continue;
+            }
+            let actor_key = entity.to_bits();
+            let mut slot_hit = None;
+            for (idx, &(k, last_xz, right_foot)) in state.crowd_last_stamp_xz.iter().enumerate() {
+                if k == actor_key {
+                    let d2 =
+                        (actor_xz[0] - last_xz[0]).powi(2) + (actor_xz[1] - last_xz[1]).powi(2);
+                    slot_hit = Some((idx, d2 >= CROWD_STRIDE_DIST_SQ, right_foot));
+                    break;
+                }
+            }
+            let (should_stamp, right_foot) = match slot_hit {
+                Some((_, false, _)) => (false, false),
+                Some((idx, true, prev_right)) => {
+                    state.crowd_last_stamp_xz[idx] = (actor_key, actor_xz, !prev_right);
+                    (true, prev_right)
+                }
+                None => {
+                    let idx = state.crowd_slot_cursor & 31;
+                    state.crowd_slot_cursor = state.crowd_slot_cursor.wrapping_add(1);
+                    state.crowd_last_stamp_xz[idx] = (actor_key, actor_xz, true);
+                    (true, false)
+                }
+            };
+            if !should_stamp {
+                continue;
+            }
+            let yaw = loco.heading_rad;
+            let (sy, cy) = yaw.sin_cos();
+            let side_sign = if right_foot { 1.0 } else { -1.0 };
+            let foot_xz = [
+                actor_xz[0] + side_sign * 0.10 * cy,
+                actor_xz[1] - side_sign * 0.10 * sy,
+            ];
+            let a_pt = Point::new(foot_xz[0].round() as i32, foot_xz[1].round() as i32);
+            let a_terrain = world.tile(a_pt).terrain;
+            let a_deformable = snow_active
+                || matches!(
+                    a_terrain,
+                    Terrain::Sand | Terrain::Field | Terrain::Grass | Terrain::Forest
+                );
+            let mut did_emit = false;
+            if a_deformable {
+                let shoe = &FootwearSpecV12::CATALOG_16[2];
+                let stamp = GranularContactStamp::from_footwear(shoe, foot_xz, yaw, 68.0, 1.35);
+                let rep = state.field.stamp_granular_contact(&stamp);
+                if rep.cells_depressed > 0 {
+                    state.telemetry.crowd_footfall_stamps_total += 1;
+                    let gpu_stamp = ContinuumStampGpu::from_granular_stamp(
+                        &stamp,
+                        medium,
+                        pitch,
+                        rep.max_depression_m,
+                        rep.max_rim_m,
+                    );
+                    state.push_gpu_stamp(gpu_stamp);
+                    did_emit = true;
+                }
+            }
+            if puddles_active || a_terrain == Terrain::Water {
+                let imp = if a_terrain == Terrain::Water {
+                    -0.30
+                } else {
+                    -0.18
+                };
+                state.field.inject_wake_impulse(foot_xz, 0.48, imp);
+                state.telemetry.wake_impulses_total += 1;
+                state.push_gpu_stamp(ContinuumStampGpu::from_wake_impulse(foot_xz, 0.48, imp));
+                did_emit = true;
+            }
+            if did_emit {
+                crowd_stamped += 1;
             }
         }
     }
@@ -590,7 +948,6 @@ pub(crate) fn sync_ring1_continuum_field(
     }
 
     // 3. Two-way ArchimedeanBoatBody (`LakeBobbingProp`) <-> Shallow-Water Wake Coupling.
-    let render_origin = expedition.render_origin;
     let mut active_boat_present = false;
     if dt > 1e-5 {
         for (mut bob, mut tf) in &mut boats {
@@ -678,17 +1035,89 @@ pub(crate) fn sync_ring1_continuum_field(
         {
             w_mat.extension.water.wave_params.w = desired_water_w;
         }
+        let rain_ripple_boost =
+            if matches!(
+                weather.precipitation_state,
+                PrecipitationState::LightRain
+                    | PrecipitationState::Rain
+                    | PrecipitationState::HeavyStorm
+            ) || matches!(weather.kind, WeatherKind::Rain | WeatherKind::Storm)
+            {
+                (0.14 + 0.16 * precip).clamp(0.12, 0.30)
+            } else {
+                0.0
+            };
         let pool_wake_01 = if active_boat_present {
             (wake_01 + 0.08 * (elapsed_s * 0.5).sin().abs()).clamp(0.0, 1.0)
         } else {
             wake_01
         };
-        let desired_pool_w = 0.05 + pool_wake_01 * 0.25;
+        let desired_pool_w = 0.05 + pool_wake_01 * 0.25 + rain_ripple_boost;
         if let Some(mut p_mat) = w_mats.get_mut(&live.surfaces.pool_water)
             && (p_mat.extension.water.wave_params.w - desired_pool_w).abs() > 1e-3
         {
             p_mat.extension.water.wave_params.w = desired_pool_w;
         }
+    }
+
+    // 6. Drive live bimodal rain puddles, sky Fresnel mirror reflections, Ring-1 continuum cell
+    //    metadata, winter snowpack materials, and rain-streak facade weathering in-place
+    //    (`0` allocations, `0` chunk rebuilds!).
+    let (target_wetness, effective_precip, daylight_01) =
+        compute_weather_wetness_and_daylight(world, weather, wet_profile, precip);
+    let weather_sig = (world.seed(), weather.kind, weather.precipitation_state);
+    if state.last_weather_sig != Some(weather_sig) {
+        state.last_weather_sig = Some(weather_sig);
+        state.smoothed_wetness_01 = target_wetness;
+    } else if dt > 0.0 {
+        let rate = if target_wetness > state.smoothed_wetness_01 {
+            0.22
+        } else {
+            0.04
+        };
+        let alpha = 1.0 - (-rate * dt).exp();
+        state.smoothed_wetness_01 += (target_wetness - state.smoothed_wetness_01) * alpha;
+    }
+    if let Some(view) = view_assets.as_deref() {
+        if let Some(srv) = server.as_deref() {
+            ensure_extended_materials(
+                view,
+                srv,
+                Some(&state),
+                wet_puddle_materials.as_deref_mut(),
+                facade_weath_materials.as_deref_mut(),
+            );
+            if let Some(std_mats) = std_materials.as_deref_mut() {
+                let snow = super::non_grid::evaluate_active_winter_snow(world, 28.0, 0);
+                sync_winter_snow_materials(view, srv, std_mats, snow);
+            }
+        }
+        let local_ground_y = super::terrain_y(
+            world,
+            render_origin,
+            (player_pt.x - render_origin.x) as f32,
+            (player_pt.y - render_origin.y) as f32,
+        );
+        let grid_n_i = state.field.grid_n() as i32;
+        sync_extended_weather_materials(
+            view,
+            wet_puddle_materials.as_deref_mut(),
+            facade_weath_materials.as_deref_mut(),
+            state.smoothed_wetness_01,
+            effective_precip,
+            wet_profile.coverage_01,
+            daylight_01,
+            local_ground_y,
+            curr_origin,
+            grid_n_i,
+            pitch,
+        );
+        upgrade_pending_and_plaza_wet_surfaces(
+            &mut commands,
+            view,
+            &pending_surfaces,
+            &plaza_2k_surfaces,
+        );
     }
 }
 
@@ -702,6 +1131,7 @@ struct ExtractedRing1ContinuumFrame {
     cells_id: Option<AssetId<ShaderBuffer>>,
     wave_prev_id: Option<AssetId<ShaderBuffer>>,
     stamps_id: Option<AssetId<ShaderBuffer>>,
+    tile_rates_id: Option<AssetId<ShaderBuffer>>,
     curr_origin: [i32; 2],
     prev_origin: [i32; 2],
     grid_n: u32,
@@ -720,6 +1150,7 @@ struct ExtractedRing1ContinuumFrame {
 struct Ring1ContinuumPipelines {
     layout: BindGroupLayoutDescriptor,
     prepare_and_stamp: CachedComputePipelineId,
+    classify_vrcs_tiles: CachedComputePipelineId,
     step_grid: CachedComputePipelineId,
 }
 
@@ -740,6 +1171,7 @@ impl FromWorld for Ring1ContinuumPipelines {
                         3,
                         binding_types::storage_buffer_read_only::<ContinuumStampGpu>(false),
                     ),
+                    (4, binding_types::storage_buffer::<u32>(false)),
                 ),
             ),
         );
@@ -754,6 +1186,13 @@ impl FromWorld for Ring1ContinuumPipelines {
             entry_point: Some("continuum_prepare_and_stamp".into()),
             ..default()
         });
+        let classify_vrcs_tiles = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("ring1_continuum_classify_vrcs_tiles".into()),
+            layout: vec![layout.clone()],
+            shader: shader.clone(),
+            entry_point: Some("continuum_classify_vrcs_tiles".into()),
+            ..default()
+        });
         let step_grid = cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("ring1_continuum_step_grid".into()),
             layout: vec![layout.clone()],
@@ -764,6 +1203,7 @@ impl FromWorld for Ring1ContinuumPipelines {
         Self {
             layout,
             prepare_and_stamp,
+            classify_vrcs_tiles,
             step_grid,
         }
     }
@@ -806,6 +1246,7 @@ fn extract_ring1_continuum(
     extracted.cells_id = Some(state.cells_buffer.id());
     extracted.wave_prev_id = Some(state.wave_prev_buffer.id());
     extracted.stamps_id = Some(state.stamps_buffer.id());
+    extracted.tile_rates_id = Some(state.tile_rates_buffer.id());
     extracted.curr_origin = state.field.origin_cell_xz();
     extracted.prev_origin = state.prev_origin_cell_xz;
     extracted.grid_n = state.field.grid_n() as u32;
@@ -841,17 +1282,19 @@ fn prepare_ring1_continuum_buffers(
     if !extracted.active || extracted.grid_n == 0 {
         return;
     }
-    let (Some(c_id), Some(w_id), Some(s_id)) = (
+    let (Some(c_id), Some(w_id), Some(s_id), Some(t_id)) = (
         extracted.cells_id,
         extracted.wave_prev_id,
         extracted.stamps_id,
+        extracted.tile_rates_id,
     ) else {
         return;
     };
-    let (Some(c_gpu), Some(w_gpu), Some(s_gpu)) = (
+    let (Some(c_gpu), Some(w_gpu), Some(s_gpu), Some(t_gpu)) = (
         shader_buffers.get(c_id),
         shader_buffers.get(w_id),
         shader_buffers.get(s_id),
+        shader_buffers.get(t_id),
     ) else {
         return;
     };
@@ -909,6 +1352,7 @@ fn prepare_ring1_continuum_buffers(
             c_gpu.buffer.as_entire_binding(),
             w_gpu.buffer.as_entire_binding(),
             s_gpu.buffer.as_entire_binding(),
+            t_gpu.buffer.as_entire_binding(),
         )),
     );
 
@@ -928,8 +1372,9 @@ fn dispatch_ring1_continuum_compute(
     if prepared.dispatched_this_frame || prepared.bind_group.is_none() {
         return;
     }
-    let (Some(p_prep), Some(p_step)) = (
+    let (Some(p_prep), Some(p_classify), Some(p_step)) = (
         pipeline_cache.get_compute_pipeline(pipelines.prepare_and_stamp),
+        pipeline_cache.get_compute_pipeline(pipelines.classify_vrcs_tiles),
         pipeline_cache.get_compute_pipeline(pipelines.step_grid),
     ) else {
         return;
@@ -955,6 +1400,15 @@ fn dispatch_ring1_continuum_compute(
                 timestamp_writes: None,
             });
             pass.set_pipeline(p_prep);
+            pass.set_bind_group(0, bind_group, &[dyn_off]);
+            pass.dispatch_workgroups(groups, groups, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("ring1_continuum_classify_vrcs_tiles"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(p_classify);
             pass.set_bind_group(0, bind_group, &[dyn_off]);
             pass.dispatch_workgroups(groups, groups, 1);
         }
@@ -987,11 +1441,38 @@ impl Plugin for Ring1ContinuumPlugin {
         if !app.is_plugin_added::<MaterialPlugin<ContinuumWaterMaterial>>() {
             app.add_plugins(MaterialPlugin::<ContinuumWaterMaterial>::default());
         }
+        if !app.is_plugin_added::<MaterialPlugin<ContinuumPatchyWetnessMaterial>>() {
+            app.add_plugins(MaterialPlugin::<ContinuumPatchyWetnessMaterial>::default());
+        }
         app.init_resource::<Ring1ContinuumState>()
             .allow_ambiguous_resource::<Assets<ContinuumWaterMaterial>>()
+            .allow_ambiguous_resource::<Assets<ContinuumPatchyWetnessMaterial>>()
+            .allow_ambiguous_resource::<Assets<FacadeWeatheringMaterial>>()
+            .allow_ambiguous_resource::<Assets<super::substrate::NaturalSoil>>()
             .allow_ambiguous_resource::<Assets<WaterMaterial>>()
+            .allow_ambiguous_resource::<Assets<ShaderBuffer>>()
             .allow_ambiguous_resource::<LiveMovingVehicles>()
             .allow_ambiguous_component::<LakeBobbingProp>()
+            .allow_ambiguous_component::<MeshMaterial3d<ContinuumPatchyWetnessMaterial>>()
+            .allow_ambiguous_component::<MeshMaterial3d<FacadeWeatheringMaterial>>()
+            .allow_ambiguous_component::<PendingExtendedSurfaceUpgrade>()
+            .add_systems(
+                PostStartup,
+                prepare_extended_surface_materials
+                    .after(super::inhabited::enable)
+                    .run_if(resource_exists::<ViewAssets>),
+            )
+            .add_systems(
+                PreUpdate,
+                prepare_extended_surface_materials.run_if(resource_exists::<ViewAssets>),
+            )
+            .add_systems(
+                Update,
+                prepare_extended_surface_materials
+                    .in_set(crate::SimSet::Stream)
+                    .before(crate::streaming::stream_view)
+                    .run_if(resource_exists::<ViewAssets>),
+            )
             .add_systems(
                 PostUpdate,
                 sync_ring1_continuum_field
@@ -1065,7 +1546,10 @@ mod tests {
             .get(0, compute_id, &[])
             .expect("ring1_continuum.wesl must compile cleanly");
         assert!(compute_wgsl.contains("continuum_prepare_and_stamp"));
+        assert!(compute_wgsl.contains("continuum_classify_vrcs_tiles"));
         assert!(compute_wgsl.contains("continuum_step_grid"));
+        assert!(compute_wgsl.contains("tile_rates"));
+        assert!(compute_wgsl.contains("var<workgroup>"));
 
         let (compute_taps, compute_time_viols) =
             sandbox_world::frontier_critic_engine::audit_shader_source_g4(
@@ -1078,8 +1562,8 @@ mod tests {
         let (water_taps, water_time_viols) =
             sandbox_world::frontier_critic_engine::audit_shader_source_g4("water.wesl", &water_src);
         assert!(
-            water_taps <= 20,
-            "water.wesl exceeded 20-tap budget: {water_taps}"
+            water_taps <= 3,
+            "water.wesl must stay at <= 3 taps (<= 20 budget), got {water_taps}"
         );
         assert!(water_time_viols.is_empty());
 
@@ -1122,12 +1606,49 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
             .get(0, water_id, &[])
             .expect("water.wesl default WaterMaterial variant must compile");
         assert!(!base_wgsl.contains("continuum_cells"));
+        assert!(base_wgsl.contains("dual_lobe_water_inscatter"));
+        assert!(base_wgsl.contains("0.065"));
 
         let continuum_defs = [ShaderDefVal::Bool("RING1_CONTINUUM_WATER".into(), true)];
         let continuum_wgsl = cache
             .get(0, water_id, &continuum_defs)
             .expect("water.wesl RING1_CONTINUUM_WATER variant must compile");
         assert!(continuum_wgsl.contains("continuum_cells"));
+        assert!(continuum_wgsl.contains("dual_lobe_water_inscatter"));
+    }
+
+    #[test]
+    fn vrcs_tile_rate_classification_retires_dormant_and_promotes_healing_and_halo_waves() {
+        let dormant_tile = [ContinuumCellGpu {
+            granular_h: 0.0,
+            pore_wetness: 0.25,
+            wave_h: 0.0,
+            wave_vel: 0.0,
+        }; 64];
+        assert_eq!(
+            classify_vrcs_tile_rate(&dormant_tile, 0.0, 0.25),
+            VrcsTileRate::Dormant0x0
+        );
+
+        let mut healing_tile = dormant_tile;
+        healing_tile[17].granular_h = -0.025;
+        assert_eq!(
+            classify_vrcs_tile_rate(&healing_tile, 0.0, 0.25),
+            VrcsTileRate::Healing2x2
+        );
+
+        // Approaching halo wave wakes a dormant/healing tile to Active1x1 cleanly.
+        assert_eq!(
+            classify_vrcs_tile_rate(&healing_tile, 0.004, 0.25),
+            VrcsTileRate::Active1x1
+        );
+
+        let mut active_tile = dormant_tile;
+        active_tile[42].wave_vel = -0.18;
+        assert_eq!(
+            classify_vrcs_tile_rate(&active_tile, 0.0, 0.25),
+            VrcsTileRate::Active1x1
+        );
     }
 
     #[test]
@@ -1143,7 +1664,10 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
         let meshes_0 = app.world().resource::<Assets<Mesh>>().len();
         let mats_0 = app.world().resource::<Assets<StandardMaterial>>().len();
         let bufs_0 = app.world().resource::<Assets<ShaderBuffer>>().len();
-        assert_eq!(bufs_0, 3, "expected 3 persistent continuum ShaderBuffers");
+        assert_eq!(
+            bufs_0, 4,
+            "expected 4 persistent continuum ShaderBuffers (cells, wave_prev, stamps, tile_rates)"
+        );
 
         for _ in 0..16 {
             app.update();
@@ -1155,5 +1679,244 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
             mats_0
         );
         assert_eq!(app.world().resource::<Assets<ShaderBuffer>>().len(), bufs_0);
+    }
+
+    #[test]
+    fn patchy_wetness_and_natural_soil_wesl_pass_g4_and_continuum_binding_checks() {
+        let root = repo_root();
+        let wet_src = fs::read_to_string(root.join("assets/shaders/patchy_wetness.wesl"))
+            .expect("read patchy_wetness.wesl");
+        let soil_src = fs::read_to_string(root.join("assets/shaders/natural_soil.wesl"))
+            .expect("read natural_soil.wesl");
+
+        assert!(!wet_src.contains("fract(sin("));
+        assert!(!soil_src.contains("fract(sin("));
+        assert!(wet_src.contains("RING1_CONTINUUM_PUDDLES"));
+        assert!(wet_src.contains("continuum_cells"));
+        assert!(soil_src.contains("continuum_cells"));
+        assert!(soil_src.contains("seasonal_turf_tint"));
+        assert!(soil_src.contains("soil_weather_season"));
+
+        let (wet_taps, wet_time_viols) =
+            sandbox_world::frontier_critic_engine::audit_shader_source_g4(
+                "patchy_wetness.wesl",
+                &wet_src,
+            );
+        assert!(
+            wet_taps <= 4,
+            "patchy_wetness.wesl must stay <= 4 taps, got {wet_taps}"
+        );
+        assert!(wet_time_viols.is_empty());
+
+        let (_, soil_time_viols) = sandbox_world::frontier_critic_engine::audit_shader_source_g4(
+            "natural_soil.wesl",
+            &soil_src,
+        );
+        assert!(soil_time_viols.is_empty());
+
+        // Compile `patchy_wetness.wesl` in BOTH default and `RING1_CONTINUUM_PUDDLES` modes.
+        let mut cache: ShaderCache<String, ()> =
+            ShaderCache::new((), |_, source, _| match source {
+                ShaderCacheSource::Wgsl(wgsl) => Ok(wgsl),
+                _ => Err(ShaderCacheError::CreateShaderModule(
+                    "expected wgsl output".into(),
+                )),
+            });
+        let pbr_stub = r#"
+struct VertexOutput { position: vec4<f32>, world_position: vec4<f32>, uv: vec2<f32> };
+struct FragmentOutput { @location(0) color: vec4<f32> };
+struct StdMat { base_color: vec4<f32>, perceptual_roughness: f32, reflectance: vec3<f32> };
+struct PbrInput { material: StdMat, world_normal: vec3<f32>, N: vec3<f32>, V: vec3<f32> };
+struct GlobalsStub { time: f32 };
+var<private> globals: GlobalsStub;
+fn pbr_input_from_standard_material(_in: VertexOutput, _front: bool) -> PbrInput {
+    var p: PbrInput;
+    return p;
+}
+fn apply_pbr_lighting(p: PbrInput) -> vec4<f32> { return p.material.base_color; }
+fn main_pass_post_lighting_processing(_p: PbrInput, c: vec4<f32>) -> vec4<f32> { return c; }
+"#;
+        let body_idx = wet_src
+            .find("struct PatchyWetnessParams")
+            .expect("PatchyWetnessParams in patchy_wetness.wesl");
+        let standalone_wet = format!(
+            "{pbr_stub}\n{}",
+            wet_src[body_idx..].replace("constants::MATERIAL_BIND_GROUP", "3u")
+        );
+        let wet_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x905a_0009),
+        };
+        cache.set_shader(
+            wet_id,
+            Shader::from_wesl(standalone_wet, "shaders/patchy_wetness.wesl"),
+        );
+        let default_wgsl = cache
+            .get(0, wet_id, &[])
+            .expect("patchy_wetness.wesl default mode must compile");
+        assert!(!default_wgsl.contains("continuum_cells"));
+
+        let cont_defs = [ShaderDefVal::Bool("RING1_CONTINUUM_PUDDLES".into(), true)];
+        let cont_wgsl = cache
+            .get(0, wet_id, &cont_defs)
+            .expect("patchy_wetness.wesl RING1_CONTINUUM_PUDDLES mode must compile");
+        assert!(cont_wgsl.contains("continuum_cells"));
+        assert!(cont_wgsl.contains("continuum_wake_grad"));
+    }
+
+    #[test]
+    fn crowd_pedestrian_footfalls_stamp_rain_puddle_wakes_into_ring1_continuum() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        crate::ensure_headless_primitives(&mut app);
+        let mut world = sandbox_world::Sandbox::new(42);
+        world.set_season_day(196);
+        world.set_weather_override(Some(WeatherKind::Rain));
+        let player = world.player();
+        let exp = crate::Expedition::test_instance(world);
+        let origin = exp.render_origin;
+        app.insert_resource(exp);
+        app.add_plugins(Ring1ContinuumPlugin);
+
+        let mut loco = crate::unified_motion::ActorLocomotionState::default();
+        loco.speed_mps = 1.45;
+        loco.heading_rad = 0.5;
+        let walker = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(
+                    (player.x - origin.x) as f32 + 2.0,
+                    0.0,
+                    (player.y - origin.y) as f32 + 1.5,
+                ),
+                loco,
+            ))
+            .id();
+
+        app.update();
+        let wakes_after_step_1 = app
+            .world()
+            .resource::<Ring1ContinuumState>()
+            .telemetry
+            .wake_impulses_total;
+        assert!(
+            wakes_after_step_1 >= 1,
+            "moving pedestrian in Rain must inject at least one puddle wake impulse"
+        );
+
+        // Advance pedestrian by one stride (`0.85 m`) -> second wake impulse fires.
+        app.world_mut()
+            .get_mut::<Transform>(walker)
+            .expect("walker transform")
+            .translation
+            .x += 0.85;
+        app.update();
+        let wakes_after_step_2 = app
+            .world()
+            .resource::<Ring1ContinuumState>()
+            .telemetry
+            .wake_impulses_total;
+        assert!(
+            wakes_after_step_2 > wakes_after_step_1,
+            "advancing pedestrian by one stride must inject a fresh puddle ripple"
+        );
+    }
+
+    #[test]
+    fn frame1_extended_wet_materials_initialize_before_stream_and_upgrade_plaza_overlays() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        crate::ensure_headless_primitives(&mut app);
+        crate::configure_sim_sets(&mut app);
+
+        let mut world = sandbox_world::Sandbox::new(42);
+        world.set_season_day(196);
+        world.set_weather_override(Some(WeatherKind::Rain));
+        let exp = crate::Expedition::test_instance(world);
+        let kit = crate::scene_kit::Kit::default();
+        app.insert_resource(exp)
+            .init_asset::<WaterMaterial>()
+            .init_asset::<super::super::surfaces::FacadeGlassMaterial>()
+            .init_asset::<FacadeWeatheringMaterial>()
+            .add_plugins(Ring1ContinuumPlugin)
+            .add_systems(PostStartup, super::super::inhabited::enable);
+
+        let view_assets = {
+            let w = app.world_mut();
+            let server = w.resource::<AssetServer>().clone();
+            let mut mats = w
+                .remove_resource::<Assets<StandardMaterial>>()
+                .expect("StandardMaterial asset store");
+            let va = ViewAssets::new(&kit, &mut mats, &server);
+            w.insert_resource(mats);
+            va
+        };
+        app.insert_resource(view_assets);
+
+        // Spawn a pending fallback surface AND an ArchViz `CivicPlazaFlagstones2K` dry overlay
+        // before the first `Update` tick so both upgrade paths are verified on Frame 1.
+        let dummy_std = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let pending_ent = app
+            .world_mut()
+            .spawn((
+                MeshMaterial3d(dummy_std.clone()),
+                PendingExtendedSurfaceUpgrade(super::super::surfaces::Surface::ParkSetts),
+            ))
+            .id();
+        let plaza_ent = app
+            .world_mut()
+            .spawn((
+                Name::new("CivicPlazaFlagstones2K"),
+                MeshMaterial3d(dummy_std),
+            ))
+            .id();
+
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        // Extended materials must be populated immediately on Frame 1 with live rain wetness > 0.75.
+        let view = app.world().resource::<ViewAssets>();
+        let live = view
+            .live
+            .as_ref()
+            .expect("LiveAssets enabled at PostStartup");
+        let ext = live
+            .surfaces
+            .extended
+            .get()
+            .expect("extended wet materials must be populated before Frame-1 SimSet::Stream");
+        let wet_mats = app
+            .world()
+            .resource::<Assets<ContinuumPatchyWetnessMaterial>>();
+        let flagstone_mat = wet_mats
+            .get(&ext.flagstone_2k_wet)
+            .expect("flagstone_2k_wet material");
+        assert!(
+            flagstone_mat.extension.wet.wet_params.x >= 0.75,
+            "Frame-1 Rain wetness must be >= 0.75, got {}",
+            flagstone_mat.extension.wet.wet_params.x
+        );
+
+        // Both the fallback surface and `CivicPlazaFlagstones2K` must have been upgraded in-place.
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<ContinuumPatchyWetnessMaterial>>(pending_ent)
+                .is_some(),
+            "PendingExtendedSurfaceUpgrade entity must upgrade to ContinuumPatchyWetnessMaterial"
+        );
+        assert!(
+            app.world()
+                .get::<PendingExtendedSurfaceUpgrade>(pending_ent)
+                .is_none()
+        );
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<ContinuumPatchyWetnessMaterial>>(plaza_ent)
+                .is_some(),
+            "CivicPlazaFlagstones2K must upgrade to ContinuumPatchyWetnessMaterial"
+        );
     }
 }

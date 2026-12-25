@@ -6,7 +6,7 @@ use crate::{ChunkCoord, Point, Terrain};
 
 use super::{IndustrialSite, IndustryTile, RegionalWorld};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FactoryYardRole {
     Loading,
     Staff,
@@ -14,7 +14,7 @@ pub enum FactoryYardRole {
     Crossing,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FactoryYard {
     pub site: IndustrialSite,
     /// Clear three-by-five-metre throat directly outside the loading door.
@@ -26,7 +26,7 @@ pub struct FactoryYard {
     pub crossings: Vec<Point>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FactoryYardAtlas {
     plans: BTreeMap<Point, FactoryYard>,
     chunks: BTreeMap<ChunkCoord, BTreeMap<Point, (Point, FactoryYardRole)>>,

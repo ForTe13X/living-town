@@ -315,9 +315,8 @@ fn cut(points: &mut Vec<Vertex>, faces: &[usize], base: f32) -> Option<Vec<u16>>
     Some(out)
 }
 
-// Close each sleeve over the existing lining. The HM08 sleeve ends several
-// centimetres up the forearm. Keep the rolled edge on that bone while the
-// wrist turns to cradle or refuse the bread. Distances in millimetres.
+// Close each sleeve over the existing lining. Live CC0 v3 actors use modular_wardrobe_v3_sculpt.glb.
+// Keep the rolled edge on the forearm bone while the wrist turns. Distances in millimetres.
 fn cuff(
     points: &mut Vec<Vertex>,
     tint: &mut Vec<[f32; 4]>,
@@ -616,10 +615,10 @@ mod tests {
     #[test]
     fn hip_ease_follows_the_panel_and_keeps_the_placket_and_weave() {
         for (name, mm) in [
-            ("char_julien_parisian_", 35.),
-            ("char_marcus_engineer_", 27.),
-            ("char_elena_alpine_", -5.),
-            ("char_claire_parisian_", -5.),
+            ("cc0_portrait_julien", 35.),
+            ("cc0_portrait_marcus", 27.),
+            ("cc0_portrait_elena", -5.),
+            ("cc0_portrait_claire", -5.),
         ] {
             let fit = super::super::fit(name).unwrap();
             let at = |p| {

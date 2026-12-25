@@ -648,7 +648,10 @@ impl WinterSnowDriftProfile {
             30.0
         };
         let winter = is_winter_calendar_day(day);
-        let active = (winter && temp <= 2.0) || (cold_snap && temp <= 0.0);
+        // Active throughout winter below 2.5 °C and during cold snaps up to 2.5 °C so marginal
+        // daytime +1 °C winter cold snaps keep snowpack, roof snow-caps, and windward eave drifts
+        // without activating on warm non-winter days.
+        let active = (winter && temp <= 2.5) || (cold_snap && temp <= 2.5);
         if !active {
             return Self {
                 season_day: day,
@@ -1069,6 +1072,24 @@ mod tests {
         }
         let steep = WinterSnowDriftProfile::evaluate(20, -6.0, 0.7, 62.0, false, 42);
         assert!(steep.roof_snow_cap_thickness_m < jan.roof_snow_cap_thickness_m);
+
+        // Marginal daytime +1 °C winter/shoulder cold snap preserves snowpack & roof caps while
+        // warm spring/summer days with cold_snap=false still melt cleanly to 0.0 m.
+        let marginal_winter_cold_snap =
+            WinterSnowDriftProfile::evaluate(25, 1.0, 0.6, 28.0, true, 42);
+        assert!(marginal_winter_cold_snap.active);
+        assert!(marginal_winter_cold_snap.ground_snow_depth_m >= 0.12);
+        assert!(marginal_winter_cold_snap.roof_snow_cap_thickness_m > 0.05);
+        assert!(
+            marginal_winter_cold_snap.windward_eave_drift_height_m
+                > marginal_winter_cold_snap.ground_snow_depth_m
+        );
+        let marginal_shoulder_cold_snap =
+            WinterSnowDriftProfile::evaluate(70, 1.0, 0.5, 28.0, true, 42);
+        assert!(marginal_shoulder_cold_snap.active);
+        let warm_non_winter = WinterSnowDriftProfile::evaluate(196, 22.0, 0.5, 28.0, false, 42);
+        assert!(!warm_non_winter.active);
+        assert_eq!(warm_non_winter.ground_snow_depth_m, 0.0);
 
         let rain = WetWeatherPuddleProfile::evaluate(0.8, 0.0, 11.0, 0.2);
         assert!(rain.coverage_01 > 0.6);

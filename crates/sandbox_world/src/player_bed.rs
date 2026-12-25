@@ -99,6 +99,76 @@ impl Sandbox {
         });
         self.player = tile;
         self.update_hall_sight(true);
+        self.sync_player_to_agent();
+        true
+    }
+
+    /// Unified bed rest for both active protagonist and autonomous NPCs, resolving
+    /// guest, domestic, and `v400` non-grid beds via `interior_lru` / `resolve_non_grid_at`.
+    pub fn rest_on_bed_for(&mut self, agent: crate::agents::AgentId, tile: Point) -> bool {
+        if self.is_active_protagonist(agent) {
+            return self.rest_on_bed(tile);
+        }
+        if !self.agents.is_alive(agent) || !self.actor_activity_of(agent).is_free() {
+            return false;
+        }
+        let pos = self.agent_position(agent);
+        if pos
+            .point
+            .x
+            .abs_diff(tile.x)
+            .saturating_add(pos.point.y.abs_diff(tile.y))
+            > 2
+        {
+            return false;
+        }
+        let head = StoreyPosition {
+            point: tile,
+            level: pos.level,
+        };
+        if self.actor_custody.beds.values().any(|b| b.head == head) || self.player_resting_on(head)
+        {
+            return false;
+        }
+        let rest = BedRest {
+            head,
+            approach: pos.point,
+        };
+        self.actor_custody.beds.insert(agent, rest);
+        self.actor_custody
+            .activities
+            .insert(agent, PlayerActivity::BedRest(rest));
+        if let Some(km) = self.agents.get_kinematic_mut(agent) {
+            km.pos_x = tile.x;
+            km.pos_y = tile.y;
+            km.sub_x = 0;
+            km.sub_y = 0;
+            km.flags |= crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING;
+        }
+        true
+    }
+
+    /// Unified leave-bed verb for both active protagonist and autonomous NPCs.
+    pub fn leave_bed_for(&mut self, agent: crate::agents::AgentId) -> bool {
+        if self.is_active_protagonist(agent) {
+            return self.leave_bed();
+        }
+        let Some(rest) = self.actor_custody.beds.remove(&agent) else {
+            if let Some(km) = self.agents.get_kinematic_mut(agent)
+                && (km.flags & crate::agents::FLAG_SLEEPING) != 0
+            {
+                km.flags &= !(crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING);
+                return true;
+            }
+            return false;
+        };
+        self.actor_custody.activities.remove(&agent);
+        if let Some(km) = self.agents.get_kinematic_mut(agent) {
+            km.pos_x = rest.approach.x;
+            km.pos_y = rest.approach.y;
+            km.level = rest.head.level;
+            km.flags &= !(crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING);
+        }
         true
     }
 

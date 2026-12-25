@@ -1,11 +1,28 @@
-//! Restrained two-stage attention for the neck and weighted eyes of a standing rig.
+//! Restrained two-stage VOR attention for the neck/head and eyes of canonical CC0 v3 rigs.
 //! Angles are local to the actor (+Z forward, +Y up), in radians.
 use bevy::prelude::{Quat, Vec2, Vec3};
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Attention {
     pub head: Vec2,
     pub eyes: Vec2,
+}
+
+/// Canonical skeletal joint role for two-stage head + eyeball VOR gaze on CC0 v3 rigs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GazeJointKind {
+    Head,
+    Eye,
+}
+
+/// Classify a canonical CC0 v3 (`Head` under `Neck`/`Neck1`, `L_Eye`/`R_Eye` under `Head`)
+/// joint pair for VOR eye & head gaze tracking (zero legacy HM08 `Eye.L`/`Eye.R` reliance).
+pub(crate) fn classify_gaze_joint(name: &str, parent_name: &str) -> Option<GazeJointKind> {
+    match (name, parent_name) {
+        ("L_Eye" | "R_Eye", "Head") => Some(GazeJointKind::Eye),
+        ("Head", "Neck" | "Neck1") => Some(GazeJointKind::Head),
+        _ => None,
+    }
 }
 
 pub(crate) fn sight_angles(local: Vec3) -> Option<Vec2> {
@@ -42,33 +59,19 @@ pub(crate) fn settle(current: Vec2, goal: Vec2, dt: f32, eye: bool) -> Vec2 {
     current.lerp(goal, 1.0 - (-rate * dt.clamp(0.0, 0.1)).exp())
 }
 
-/// Use parent axes, since the exported left and right eyeballs have their own bind rotations.
+/// Use parent axes, since exported left and right CC0 eyeballs carry their own bind rotations.
 pub(crate) fn overlay(base: Quat, angles: Vec2) -> Quat {
     (Quat::from_rotation_y(angles.x) * Quat::from_rotation_x(-angles.y) * base).normalize()
 }
 
-/// Eye centres in the local joint coordinates of the four HM08 skins. Each row pairs
-/// the absolute left/right anchor in Head space with a least-squares sphere centre,
-/// in millimetres. The latter is transformed through the inverse bind matrix.
-/// An unfamiliar rig must retain its authored pivot. Check the anchor once at bind time.
-pub(crate) fn eye_center_local(anchor: Vec3) -> Vec3 {
-    const CALIBRATIONS: [([f32; 3], [f32; 3]); 4] = [
-        ([30.064, 27.624, 83.251], [0.012, -9.286, 0.339]), // Claire
-        ([30.683, 30.230, 84.596], [-0.008, -9.553, 0.376]), // Elena
-        ([31.518, 39.814, 95.332], [1.165, -9.131, 1.066]), // Julien
-        ([31.463, 39.915, 94.865], [1.100, -9.139, 1.096]), // Marcus
-    ];
-    let measured = Vec3::new(anchor.x.abs(), anchor.y, anchor.z) * 1000.0;
-    for (expected, offset) in CALIBRATIONS {
-        if measured.distance_squared(Vec3::from_array(expected)) < 0.1 * 0.1 {
-            return Vec3::new(anchor.x.signum() * offset[0], offset[1], offset[2]) * 0.001;
-        }
-    }
+/// Canonical CC0 v3 `L_Eye`/`R_Eye` joints are authored directly at the eyeball sphere center,
+/// requiring zero per-skin inverse-bind pivot offset correction.
+pub(crate) fn eye_center_local(_anchor: Vec3) -> Vec3 {
     Vec3::ZERO
 }
 
-/// Hold the fitted globe centre in place while rotating the iris. Recompute from the
-/// sampled clip transform each frame. Applying the correction cumulatively causes drift.
+/// Preserve the eyeball globe center in place while rotating the iris (`center == Vec3::ZERO`
+/// on canonical CC0 v3 rigs yields `base` directly with zero translational drift).
 pub(crate) fn pivot_translation(
     base: Vec3,
     rotation: Quat,
@@ -116,30 +119,40 @@ mod tests {
     }
 
     #[test]
-    fn both_globes_of_each_calibrated_skin_revolve_in_place() {
-        for (x, y, z) in [
-            (30.064, 27.624, 83.251),
-            (30.683, 30.230, 84.596),
-            (31.518, 39.813, 95.332),
-            (31.463, 39.915, 94.866),
-        ] {
-            for sign in [-1.0, 1.0] {
-                let anchor = Vec3::new(x * sign, y, z) * 0.001;
-                let center = eye_center_local(anchor);
-                assert!((0.009..0.010).contains(&center.length()));
-                let rest = Quat::from_xyzw(0.0, 0.696625, 0.717436, 0.0).normalize();
-                let scale = Vec3::new(1.0, 0.9999997, 1.0);
-                let fixed = anchor + rest * (scale * center);
-                for step in -26..=26 {
-                    let next = overlay(rest, Vec2::new(step as f32 * 0.01, 0.14));
-                    let translation = pivot_translation(anchor, rest, next, scale, center);
-                    assert!(fixed.distance(translation + next * (scale * center)) < 1e-7);
-                    if step == 26 {
-                        assert!(fixed.distance(anchor + next * (scale * center)) > 0.002);
-                    }
-                }
-                assert_eq!(pivot_translation(anchor, rest, rest, scale, center), anchor);
-                assert_eq!(eye_center_local(anchor + Vec3::Y * 0.001), Vec3::ZERO);
+    fn cc0_eye_and_head_joints_classify_and_revolve_in_place_without_hm08_offsets() {
+        // CC0 LOD0 (`72j`: Neck1 -> Head -> L_Eye/R_Eye) and LOD1/2 (`38j`: Neck -> Head).
+        assert_eq!(
+            classify_gaze_joint("Head", "Neck1"),
+            Some(GazeJointKind::Head)
+        );
+        assert_eq!(
+            classify_gaze_joint("Head", "Neck"),
+            Some(GazeJointKind::Head)
+        );
+        assert_eq!(
+            classify_gaze_joint("L_Eye", "Head"),
+            Some(GazeJointKind::Eye)
+        );
+        assert_eq!(
+            classify_gaze_joint("R_Eye", "Head"),
+            Some(GazeJointKind::Eye)
+        );
+        // Legacy HM08 `Eye.L`/`Eye.R` and unrelated bones are not matched.
+        assert_eq!(classify_gaze_joint("Eye.L", "Head"), None);
+        assert_eq!(classify_gaze_joint("Eye.R", "Head"), None);
+        assert_eq!(classify_gaze_joint("Jaw", "Head"), None);
+        assert_eq!(classify_gaze_joint("Head", "Chest"), None);
+
+        // Authored CC0 v3 `L_Eye`/`R_Eye` anchors in Head space pivot directly at globe center.
+        for sign in [-1.0_f32, 1.0_f32] {
+            let anchor = Vec3::new(0.030445 * sign, 0.033045, 0.087581);
+            let center = eye_center_local(anchor);
+            assert_eq!(center, Vec3::ZERO);
+            let rest = Quat::from_xyzw(0.0, 0.6995554, 0.7145784, 0.0).normalize();
+            for step in -26..=26 {
+                let next = overlay(rest, Vec2::new(step as f32 * 0.01, 0.14));
+                let translation = pivot_translation(anchor, rest, next, Vec3::ONE, center);
+                assert_eq!(translation, anchor);
             }
         }
         assert_eq!(eye_center_local(Vec3::NAN), Vec3::ZERO);
@@ -148,7 +161,7 @@ mod tests {
 
     #[test]
     fn eye_bind_rotation_is_preserved_at_rest_and_turns_towards_partner() {
-        let rest = Quat::from_xyzw(0.0, 0.696625, 0.717436, 0.0).normalize();
+        let rest = Quat::from_xyzw(0.0, 0.6995554, 0.7145784, 0.0).normalize();
         assert!(overlay(rest, Vec2::ZERO).dot(rest).abs() > 0.99999);
         let turned = overlay(rest, Vec2::new(0.18, 0.07));
         let relative = turned * rest.inverse();

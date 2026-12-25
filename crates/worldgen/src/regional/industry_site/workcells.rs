@@ -31,7 +31,7 @@ pub struct FactoryWorkcell {
 }
 
 /// Fittings use the hall's small local coordinates. Remain cheap to copy with the site.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct SupportCell {
     x: i8,
     row: i8,

@@ -207,6 +207,7 @@ impl GallerySupply {
                         } else {
                             world.opened_storey_doors.insert(door);
                         }
+                        world.bump_scenery_revision();
                         world.update_hall_sight(true);
                         p.activity = Activity::Working;
                     } else {

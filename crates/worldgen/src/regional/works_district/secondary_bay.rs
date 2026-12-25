@@ -13,7 +13,7 @@ pub struct WorksReceivingRoute<'a> {
     pub bay: Option<&'a WorksLoadingBay>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct SecondaryReceiving {
     rack: PropSlot,
     bay: WorksLoadingBay,

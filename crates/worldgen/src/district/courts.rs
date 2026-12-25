@@ -7,7 +7,7 @@ use super::{Block, District, Rect};
 const COURT_SITE: u64 = 0xc612_1f9e_9149_15a7;
 const COURT_FABRIC: u64 = 0x9d17_e90b_5c24_c34f;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CourtKind {
     Garden,
     Market,
@@ -30,7 +30,7 @@ impl CourtTile {
 
 /// One independently accessible public space. The bounds are half-open
 /// and enclose the approach paths as well as the widened courtyard.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PublicCourt {
     /// Stable site ID at the center of the widened area.
     pub id: Point,

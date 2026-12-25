@@ -19,7 +19,7 @@ const SITE: u64 = 0xaf28_7303_b847_cae1;
 const LOAD_X: i32 = -5;
 const MEZZANINE_LEFT: i32 = 2;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum IndustryKind {
     Warehouse,
     Fabrication,
@@ -37,7 +37,7 @@ pub enum IndustryTile {
 
 /// A shore- and road-agnostic site proposal. The grade mask starts one
 /// tile inside the lot from the connecting road and ends at the rear wall.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IndustrialSite {
     /// Personnel entry and stable building ID.
     pub id: Point,
@@ -330,6 +330,8 @@ impl IndustrialSite {
                     Room(RoomKind::Circulation)
                 } else if y == front || x == left {
                     Wall
+                } else if x - left >= 5 && y - front >= 3 {
+                    Room(RoomKind::Bath)
                 } else {
                     Room(RoomKind::Rest)
                 };
@@ -379,6 +381,8 @@ impl IndustrialSite {
                 return match (x - left, y - front) {
                     (1, 2) => Some(Table),
                     (2, 2) => Some(Chair),
+                    (5, 4) => Some(Counter),
+                    (6, 4) => Some(Shelf),
                     (7, 4) => Some(Lamp),
                     _ => None,
                 };

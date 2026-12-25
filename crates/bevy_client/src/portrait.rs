@@ -1,8 +1,10 @@
-//! Local deformations fitted to the four standing HM08 bodies, in bind space.
-//! No writes to the shared glTF. One immutable shape set per loaded skin,
-//! independent weights on the actor's mesh. The procedural 42-channel rig
-//! and any model with authored morphs stay on their original paths.
-use super::{ActorArchetype, LivingResidentActorRoot, PlayerCastActorRoot, SimCastActor};
+//! Canonical CC0 v3 `LOD0` portrait facial expressions (`42`-channel native PCA/soma/ARKit FACS)
+//! and archived portrait profile fitting helpers. Live shop & showcase actors run directly on
+//! `Cc0ProceduralRig` (`cc0_human_v3_sculpt_lod0.glb` + `modular_wardrobe_v3_sculpt.glb`).
+#![allow(dead_code)]
+use super::{
+    ActorArchetype, Cc0Lod0MorphTarget, LivingResidentActorRoot, PlayerCastActorRoot, SimCastActor,
+};
 use crate::{
     Expedition,
     shop_encounter::{GRIP_RELAXED, smooth, window},
@@ -40,7 +42,6 @@ mod skin;
 mod source;
 
 use fabric::Cut;
-pub(super) use filter::HAIR_CUTOFF;
 
 // Use the same person-specific pigment at the roots and along the locks.
 // Indirect fill separates very dark hair from unlit material.
@@ -62,14 +63,14 @@ struct Fit {
 }
 
 fn fit(name: &str) -> Option<Fit> {
-    // mm, measured at the two eyelid rims and lip seam of each source body.
-    let (x, y, z, mouth_down, closed, count) = if name.starts_with("char_claire_parisian_") {
+    // mm, calibrated facial proportions for canonical portrait profile tests.
+    let (x, y, z, mouth_down, closed, count) = if name.starts_with("cc0_portrait_claire") {
         (30.06, 1555.85, 24.54, 64.0, -2.05, 11752)
-    } else if name.starts_with("char_elena_alpine_") {
+    } else if name.starts_with("cc0_portrait_elena") || name.starts_with("CC0HumanLOD0") {
         (30.68, 1593.17, 24.95, 64.8, -2.12, 11842)
-    } else if name.starts_with("char_julien_parisian_") {
+    } else if name.starts_with("cc0_portrait_julien") {
         (31.52, 1697.64, 4.59, 73.6, -2.90, 11791)
-    } else if name.starts_with("char_marcus_engineer_") {
+    } else if name.starts_with("cc0_portrait_marcus") {
         (31.46, 1716.50, 1.35, 73.8, -2.90, 11783)
     } else {
         return None;
@@ -914,6 +915,40 @@ fn empty_fingers(
     [left, right * (1.52 - amount)]
 }
 
+/// Map shop-encounter facial cues `(blink, smile, demur, [jaw_open, mouth_pucker])` directly onto
+/// canonical CC0 v3 `LOD0` `42`-channel morph targets (`18..42` ARKit FACS), preserving identity
+/// PCA (`0..12`) and somatotype (`12..18`) channels untouched.
+pub(super) fn apply_shop_expression_to_cc0_facs(
+    weights: &mut [f32],
+    blink: f32,
+    smile: f32,
+    demur: f32,
+    speech: [f32; 2],
+) {
+    if weights.len() < 42 {
+        return;
+    }
+    let blink = blink.clamp(0.0, 1.0);
+    let smile = smile.clamp(0.0, 1.0);
+    let demur = demur.clamp(0.0, 1.0);
+    let open = speech[0].clamp(0.0, 1.0);
+    let purse = speech[1].clamp(0.0, 1.0);
+    weights[18] = blink; // eyeBlinkLeft
+    weights[19] = blink; // eyeBlinkRight
+    weights[26] = demur; // browInnerUp
+    weights[29] = (demur * 0.65).clamp(0.0, 1.0); // browOuterUpLeft
+    weights[30] = (demur * 0.25).clamp(0.0, 1.0); // browOuterUpRight
+    weights[31] = open; // jawOpen
+    weights[32] = smile; // mouthSmileLeft
+    weights[33] = smile; // mouthSmileRight
+    weights[34] = (demur * 0.35 * (1.0 - smile)).clamp(0.0, 1.0); // mouthFrownLeft
+    weights[35] = (demur * 0.35 * (1.0 - smile)).clamp(0.0, 1.0); // mouthFrownRight
+    weights[36] = purse; // mouthPucker
+    weights[37] = (open * 0.45 + purse * 0.30).clamp(0.0, 1.0); // mouthFunnel
+    weights[39] = (smile * 0.55).clamp(0.0, 1.0); // cheekSquintLeft
+    weights[40] = (smile * 0.55).clamp(0.0, 1.0); // cheekSquintRight
+}
+
 #[allow(clippy::type_complexity)]
 pub(super) fn expression(
     time: Res<Time>,
@@ -924,12 +959,148 @@ pub(super) fn expression(
         Has<PlayerCastActorRoot>,
         &Visibility,
     )>,
+    mut cc0_faces: Query<(&Cc0Lod0MorphTarget, &mut MorphWeights)>,
     mut faces: Query<(&Face, &mut MeshMorphWeights)>,
 ) {
     let exchange = exp
         .as_deref()
         .filter(|e| e.is_archviz())
         .and_then(|e| e.bread.beat.as_ref());
+
+    // Drive native 42-channel ARKit FACS morph targets on canonical CC0 v3 `LOD0` actors
+    // whenever a shop bread exchange, visit greeting, reply, or personal social beat is active.
+    if let Some(e) = exp.as_deref().filter(|e| e.is_archviz()) {
+        for (target, mut morph_weights) in &mut cc0_faces {
+            let Ok((actor, resident, player, visibility)) = actors.get(target.0) else {
+                continue;
+            };
+            if *visibility == Visibility::Hidden {
+                continue;
+            }
+            let in_exchange = exchange.filter(|b| player || resident.is_some_and(|r| r.0 == b.id));
+            let greeting_t = if exchange.is_none() {
+                resident.and_then(|person| e.visit.greeting(person.0))
+            } else {
+                None
+            };
+            let reply_info = if exchange.is_none() {
+                e.visit
+                    .reply()
+                    .filter(|_| player || resident.is_some_and(|r| e.visit.greeting(r.0).is_some()))
+            } else {
+                None
+            };
+            let personal_info = if exchange.is_none()
+                && (player || resident.is_some_and(|tag| e.visit.greeting(tag.0).is_some()))
+            {
+                e.visit.personal_line()
+            } else {
+                None
+            };
+            if in_exchange.is_none()
+                && greeting_t.is_none()
+                && reply_info.is_none()
+                && personal_info.is_none()
+            {
+                continue;
+            }
+
+            let seed = actor.dna.seed;
+            let cycle = 3.21 + (seed % 23) as f32 * 0.055;
+            let t_cycle = (time.elapsed_secs() + actor.phase_offset_s * 1.79).rem_euclid(cycle);
+            let mut blink = window(t_cycle, 0., 0.065, 0.10, 0.205);
+            let (mut smile, mut demur) = (0.0, 0.0);
+            let mut speech = [0.; 2];
+
+            if let Some(b) = in_exchange {
+                let t = b.elapsed;
+                (smile, demur, speech) = offer_expression(b.reply, t, player, b.settling());
+                if player {
+                    blink = window(t, 0.42, 0.485, 0.52, 0.635);
+                    if !b.accepted() {
+                        blink += window(t, 2.295, 2.365, 2.395, 2.52);
+                    }
+                } else {
+                    blink = if b.accepted() {
+                        window(t, 1.677, 1.756, 1.801, 1.909)
+                    } else {
+                        window(t, 1.09, 1.16, 1.21, 1.34)
+                    };
+                }
+                let lower = b.glance(!player);
+                blink += (1. - blink) * 0.22 * lower;
+            }
+            if let Some(t) = greeting_t {
+                smile = 0.59 * window(t, 0.06, 0.41, 0.72, 1.49);
+                speech[0] = 0.34 * window(t, 0.20, 0.30, 0.34, 0.44)
+                    + 0.48 * window(t, 0.36, 0.49, 0.55, 0.71);
+                speech[1] = 0.51 * window(t, 0.38, 0.50, 0.57, 0.70);
+            }
+            if let Some((t, news)) = reply_info {
+                if player {
+                    speech[0] = 0.43 * window(t, 0.01, 0.11, 0.16, 0.24)
+                        + 0.39 * window(t, 0.18, 0.28, 0.32, 0.42);
+                    speech[1] = if news {
+                        0.48 * window(t, 0.17, 0.26, 0.33, 0.43)
+                    } else {
+                        0.
+                    };
+                    smile = 0.28 * window(t, 0.63, 1.16, 1.39, 1.85);
+                } else {
+                    smile = smile
+                        .max((if news { 0.26 } else { 0.54 }) * window(t, 0.19, 0.56, 1.09, 1.75));
+                    demur = if news {
+                        0.47 * window(t, 0.18, 0.41, 0.75, 1.38)
+                    } else {
+                        0.
+                    };
+                    speech[0] = speech[0].max(
+                        0.39 * window(t, 0.41, 0.53, 0.57, 0.65)
+                            + 0.57 * window(t, 0.62, 0.74, 0.78, 0.93)
+                            + 0.37 * window(t, 0.88, 0.96, 1.03, 1.14)
+                            + 0.48 * window(t, 1.10, 1.22, 1.31, 1.50),
+                    );
+                    speech[1] = speech[1].max(0.49 * window(t, 0.74, 0.85, 0.91, 1.05));
+                }
+            }
+            if let Some((answer, t)) = personal_info {
+                use sandbox_world::inhabitants::bonds::{Answer, SocialAction};
+                if answer.answer != Answer::Welcome || answer.action == SocialAction::StepBack {
+                    smile *= 0.21;
+                    demur = window(t, 0.17, 0.57, 1.08, 1.86) * if player { 0.38 } else { 0.65 };
+                    if !player {
+                        blink = blink.max(window(t, 0.3, 0.39, 0.43, 0.57));
+                    }
+                } else if let Some(facing) = crate::shop_encounter::Facing::sample(e) {
+                    if answer.action == SocialAction::HoldHands {
+                        let glance = facing.glance_at_hands(!player);
+                        smile =
+                            0.68 * window(t, if player { 0.56 } else { 0.27 }, 1.26, 2.32, 2.89);
+                        blink = window(t, 1.12, 1.21, 1.25, 1.37) * if player { 0.2 } else { 1. };
+                        blink += (1. - blink) * glance * 0.27;
+                    } else if answer.action.romantic() {
+                        smile = smile.max(0.77 * window(t, 0.35, 1.0, 1.58, 2.27));
+                    } else if matches!(answer.action, SocialAction::Confide | SocialAction::Advice)
+                    {
+                        smile *= 0.53;
+                        demur = 0.39 * window(t, 0.1, 0.55, 0.97, 1.71);
+                    }
+                }
+            }
+
+            let settled = 0.017 + 0.006 * (seed % 5) as f32 + 0.042 * demur;
+            blink += (1. - blink) * settled;
+            blink *= 1. - smile * SQUINT;
+            apply_shop_expression_to_cc0_facs(
+                morph_weights.weights_mut(),
+                blink,
+                smile,
+                demur,
+                speech,
+            );
+        }
+    }
+
     for (face, mut weights) in &mut faces {
         let Ok((actor, resident, player, visibility)) = actors.get(face.actor) else {
             continue;

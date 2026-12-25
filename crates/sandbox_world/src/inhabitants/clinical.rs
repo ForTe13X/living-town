@@ -156,6 +156,7 @@ pub(super) fn advance(
             && !world.door_open_at(key.at(door))
         {
             world.opened_storey_doors.insert(key.at(door));
+            world.bump_scenery_revision();
             world.update_hall_sight(true);
             p.activity = Activity::Working;
         } else {

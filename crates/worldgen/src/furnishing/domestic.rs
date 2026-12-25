@@ -42,7 +42,7 @@ const DIRECTIONS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const ROOM: u64 = 0xad9b_278a_9575_638d;
 const STYLE: u64 = 0x8157_2871_cddd_a745;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DomesticRoomVariant {
     BathWash,
     BathShower,
@@ -51,7 +51,7 @@ pub enum DomesticRoomVariant {
     BedroomFurnished,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DomesticRole {
     Vanity,
     Toilet,
@@ -67,7 +67,7 @@ pub enum DomesticRole {
     BedroomMirror,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DomesticFixture {
     pub role: DomesticRole,
     pub point: Point,
@@ -84,7 +84,7 @@ pub struct DomesticFixture {
     pub screen_edge: Option<[Point; 2]>,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DomesticRoom {
     pub anchor: Point,
     pub variant: DomesticRoomVariant,

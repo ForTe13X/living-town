@@ -12,7 +12,7 @@ pub use print::{
     LibraryPrintLayout, PrintAmenity, PrintAmenityKind, PrintFixture, PrintFixtureKind,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct StreetShop {
     origin: Point,
     facing: i32,

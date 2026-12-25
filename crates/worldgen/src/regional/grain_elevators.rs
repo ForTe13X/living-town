@@ -15,13 +15,13 @@ use super::{
 const SITE_ORDER: u64 = 0x4582_1c7d_faff_3d0b;
 const TARGET_SITES: usize = 12;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GrainTier {
     Compact,
     County,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GrainTile {
     Ground,
     Vehicle,
@@ -43,7 +43,7 @@ impl GrainTile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GrainSilo {
     pub center: Point,
     pub radius: u8,
@@ -51,7 +51,7 @@ pub struct GrainSilo {
     pub height: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GrainStation {
     pub point: Point,
     pub stand: Point,
@@ -60,7 +60,7 @@ pub struct GrainStation {
     pub capacity: u16,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GrainElevator {
     pub id: Point,
     pub farm: FarmsteadSite,
@@ -86,13 +86,13 @@ pub struct GrainElevator {
     pub tier: GrainTier,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct GrainChunk {
     tiles: BTreeMap<Point, (usize, GrainTile)>,
     sites: BTreeSet<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct GrainAtlas {
     sites: Vec<GrainElevator>,
     chunks: FxHashMap<ChunkCoord, GrainChunk>,

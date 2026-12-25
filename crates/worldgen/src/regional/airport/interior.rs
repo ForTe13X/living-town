@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    BuildingKind, BuildingPlan, Point, RoomKind,
+    BuildingKind, BuildingPlan, Point, PropRole, PropSlot, RoomKind,
     storeys::{BuildingStoreys, FloorCell, FloorCellKind, FloorPlan},
 };
 
@@ -119,6 +119,20 @@ pub(super) fn fit(frame: Frame, tier: AirportTier, real_buildings: bool) -> Inte
         facing: frame.facing(OUTWARD),
     };
     let door = frame.at(0, 0);
+    // Furnish the existing walled terminal washroom (`x <= 5 - half, z >= concourse - 6`)
+    // with accessible Vanity (`Counter`) and Toilet (`Shelf`) fixtures without obstructing travel.
+    let bath_props = vec![
+        PropSlot {
+            point: frame.at(1 - half, concourse - 4),
+            role: PropRole::Counter,
+            facing: frame.facing([1, 0]),
+        },
+        PropSlot {
+            point: frame.at(1 - half, concourse - 2),
+            role: PropRole::Shelf,
+            facing: frame.facing([1, 0]),
+        },
+    ];
     let building = BuildingPlan {
         id: door,
         kind: BuildingKind::Civic,
@@ -127,7 +141,7 @@ pub(super) fn fit(frame: Frame, tier: AirportTier, real_buildings: bool) -> Inte
         supply: door,
         tiles,
         room_tiles: rooms,
-        props: Vec::new(),
+        props: bath_props.clone(),
         resolved_storeys: Some(Box::new(BuildingStoreys {
             upper_home: BTreeMap::new(),
             lodging: BTreeMap::new(),
@@ -139,7 +153,7 @@ pub(super) fn fit(frame: Frame, tier: AirportTier, real_buildings: bool) -> Inte
                 edges: Vec::new(),
                 level: 0,
                 cells,
-                props: Vec::new(),
+                props: bath_props,
             }],
             stairs: Vec::new(),
         })),

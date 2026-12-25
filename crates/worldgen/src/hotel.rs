@@ -14,7 +14,7 @@ use plate::{DEPTH, Plate, WIDTH};
 const SHAPE: u64 = 0xcd4a_87e3_236f_1250;
 const LOCK: u64 = 0x5a1d_128c_f42b_295a;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HotelSite {
     /// Regional generator version that owns this building and its saved addresses.
     pub version: u32,

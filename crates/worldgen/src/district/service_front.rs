@@ -2,7 +2,7 @@
 use super::{BuildingKind, BuildingLot, LotProgram, Point, Rect, StreetShop};
 use crate::OutpostKind;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CommercialUse {
     ReceivingDepot,
     ServiceOffice,

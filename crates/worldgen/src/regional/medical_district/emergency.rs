@@ -17,7 +17,7 @@ const BAY_EDGE: i32 = LOW_SIDE + AISLE_WIDTH as i32;
 const CANOPY_EDGE: i32 = BAY_EDGE + BAY_DEPTH as i32;
 const MAX_WALK: usize = 32;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MedicalEmergencySurface {
     RoadMouth,
     Drive,
@@ -30,7 +30,7 @@ pub enum MedicalEmergencySurface {
     CanopyPost,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalEmergencyRect {
     pub origin: Point,
     pub along: [i32; 2],
@@ -61,7 +61,7 @@ impl MedicalEmergencyRect {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalEmergencyBay {
     pub id: u8,
     pub center: Point,
@@ -80,7 +80,7 @@ impl MedicalEmergencyBay {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalEmergencyCourt {
     pub door: Point,
     pub outside: Point,

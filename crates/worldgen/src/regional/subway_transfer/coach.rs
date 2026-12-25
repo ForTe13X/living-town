@@ -14,7 +14,7 @@ use crate::{
 const PREFERRED_WALK_METRES: usize = 100;
 const BUS_CHANGE_WALK_EQUIVALENT: usize = 100;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CoachSubwayAccess {
     /// Includes the coach door contact and the public station threshold.
     Walk { route: Vec<Point> },
@@ -40,7 +40,7 @@ impl CoachSubwayAccess {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CoachSubwayInterchange {
     pub airport: Point,
     pub bus: Point,

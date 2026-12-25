@@ -1495,8 +1495,18 @@ fn build_outer_rural_interior_plan(
             let passable =
                 (!is_outer || is_front_door) && !is_horiz_partition && !is_vert_wing_partition;
 
+            let is_bath_corner = matches!(
+                archetype,
+                OuterRuralArchetype::FarmlandHomestead | OuterRuralArchetype::RuralGeneralStore
+            ) && lz >= grid_rows - 3
+                && lz < grid_rows - 1
+                && lx >= grid_cols - 3
+                && lx < grid_cols - 1;
+
             let room = if is_front_door || lx == door_col - 1 || lx == door_col {
                 RoomKind::Circulation
+            } else if is_bath_corner {
+                RoomKind::Bath
             } else if lz < divider_row {
                 front_room
             } else if lx < wing_wall_col {
@@ -1542,6 +1552,13 @@ fn build_outer_rural_interior_plan(
                 "homestead_bedstead",
                 [hx * 0.56, hz * 0.52],
                 std::f64::consts::PI,
+            );
+            add_fixture("bath_toilet", [hx * 0.70, hz * 0.74], std::f64::consts::PI);
+            add_fixture("bath_vanity", [hx * 0.44, hz * 0.74], std::f64::consts::PI);
+            add_fixture(
+                "bath_shower",
+                [hx * 0.72, hz * 0.34],
+                -std::f64::consts::FRAC_PI_2,
             );
             add_fixture("root_cellar_hatch", [hx * 0.48, -hz * 0.30], 0.0);
             if let Some(p) = porch_obb {
@@ -1601,6 +1618,16 @@ fn build_outer_rural_interior_plan(
                 [hx * 0.52, hz * 0.46],
                 std::f64::consts::PI,
             );
+            add_fixture(
+                "restroom_toilet",
+                [hx * 0.72, hz * 0.74],
+                std::f64::consts::PI,
+            );
+            add_fixture(
+                "restroom_vanity",
+                [hx * 0.46, hz * 0.74],
+                std::f64::consts::PI,
+            );
             if let Some(p) = porch_obb {
                 let pf = RigidInteriorFrame::new(p);
                 fixtures.push(RotatedFixtureAnchor {
@@ -1627,7 +1654,8 @@ fn build_outer_rural_interior_plan(
                 RoomKind::Service => 1 << 6,
                 RoomKind::Retail => 1 << 7,
                 RoomKind::Staff => 1 << 8,
-                _ => 1 << 9,
+                RoomKind::Bath => 1 << 9,
+                _ => 1 << 10,
             };
             room_mask |= bit;
         }

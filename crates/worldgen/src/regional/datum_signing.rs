@@ -206,29 +206,12 @@ impl DatumGradeAudit {
 }
 
 /// Stage-1 pre-parcel road/DEM datum elevation (`cm`) before any downstream building `ParcelPad`s.
+///
+/// Uses the exact Stage-1 3x3 C1-blended road corridor + DEM law from `surface_height` while
+/// deliberately excluding Stage-2 building `ParcelPad`s and `OrientedParcelPad`s so any post-stage
+/// building pad encroachment or height mutation on a signed contact trips the BLAKE3 receipt.
 fn stage1_pre_parcel_height_cm(world: &RegionalWorld, point: Point) -> i32 {
-    if !RegionAtlas::contains(point) {
-        return 0;
-    }
-    if !world.features.pcg_v2 {
-        return world.height_cm(point);
-    }
-    let max_cm = world.atlas.dem_max_cm();
-    let natural_cm = world.atlas.base_height_cm(point);
-    if world.atlas.county_road(point)
-        || world
-            .stitched
-            .as_ref()
-            .is_some_and(|s| s.near_axis(point, 12))
-    {
-        let coord = point.chunk();
-        for g in world.road_corridor_grades_in_chunk(coord) {
-            if let Some(road_cm) = g.sample_cm(point, natural_cm) {
-                return road_cm.clamp(0, max_cm);
-            }
-        }
-    }
-    natural_cm.clamp(0, max_cm)
+    world.stage1_road_dem_height_cm(point)
 }
 
 fn find_natural_inland_bank_contact(
@@ -245,6 +228,7 @@ fn find_natural_inland_bank_contact(
         (-1, -1),
         (1, -1),
     ];
+    let max_cm = world.atlas.dem_max_cm();
     let start_r = (body.radius_m * 3 / 4).max(8);
     let end_r = body.radius_m + body.radius_m / 3 + 48;
     for (dx, dy) in DIRS {
@@ -253,8 +237,10 @@ fn find_natural_inland_bank_contact(
             if !RegionAtlas::contains(p) || !body.bank_at(p) {
                 continue;
             }
+            let natural_cm = world.atlas.base_height_cm(p).clamp(0, max_cm);
             let near_road = world.atlas.county_road(p)
-                || world.stitched.as_ref().is_some_and(|s| s.near_axis(p, 16));
+                || world.stitched.as_ref().is_some_and(|s| s.near_axis(p, 28))
+                || world.stage1_road_dem_height_cm(p) != natural_cm;
             let in_settlement = world
                 .atlas
                 .sample(p)
@@ -363,12 +349,11 @@ pub(super) fn audit_world_datum_grade_receipts_with(
     }
 
     if world.features.pcg_v2 {
-        let max_cm = world.atlas.dem_max_cm();
         for body in world.atlas.inland_water_bodies() {
             if let Some(bank_pt) = find_natural_inland_bank_contact(world, body) {
                 let contact_id = 0x5742_1000_0000_0000_u64 | u64::from(body.id);
-                let signed_bank_cm = world.atlas.base_height_cm(bank_pt).clamp(0, max_cm);
-                let signed_pool_cm = world.atlas.base_height_cm(body.center).clamp(0, max_cm);
+                let signed_bank_cm = stage1_pre_parcel_height_cm(world, bank_pt);
+                let signed_pool_cm = stage1_pre_parcel_height_cm(world, body.center);
                 let obs_bank_cm = height_cm_at(bank_pt);
                 let obs_pool_cm = height_cm_at(body.center);
                 receipts.push(DatumGradeReceipt::sign_and_observe(

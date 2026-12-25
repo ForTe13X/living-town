@@ -5,13 +5,13 @@ use crate::{IndustryKind, Point, Terrain};
 use super::IndustryAtlas;
 use crate::regional::{FactorySector, GrainStation, IndustrialSite, IndustryTile, RegionalWorld};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CorrugatedTier {
     Compact,
     Extended,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CorrugatedLink {
     pub converter: Point,
     pub factory: Point,

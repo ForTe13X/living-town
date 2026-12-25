@@ -359,19 +359,88 @@ impl Sandbox {
         SurfaceRailAction::Alighted
     }
 
+    /// Find the nearest surface rail `(line, stop_index)` within `reach` tiles of an arbitrary
+    /// ground point (shared identically by protagonist and NPCs).
+    pub(crate) fn nearby_surface_rail_at(&self, at: Point, reach: u32) -> Option<(Point, usize)> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        let reach_i = reach as i32;
+        region
+            .surface_rail_stops()
+            .iter()
+            .filter_map(|station| {
+                let min_x = station.platform_min.x.saturating_sub(reach_i);
+                let max_x = station.platform_max.x.saturating_add(reach_i);
+                let min_y = station.platform_min.y.saturating_sub(reach_i);
+                let max_y = station.platform_max.y.saturating_add(reach_i);
+                if at.x >= min_x && at.x < max_x && at.y >= min_y && at.y < max_y {
+                    let cx = at.x.clamp(
+                        station.platform_min.x,
+                        station
+                            .platform_max
+                            .x
+                            .saturating_sub(1)
+                            .max(station.platform_min.x),
+                    );
+                    let cy = at.y.clamp(
+                        station.platform_min.y,
+                        station
+                            .platform_max
+                            .y
+                            .saturating_sub(1)
+                            .max(station.platform_min.y),
+                    );
+                    let dist = at.x.abs_diff(cx).saturating_add(at.y.abs_diff(cy));
+                    let endpoints = surface_rail_endpoints(self.worldgen(), station.id);
+                    let stop = usize::from(endpoints[1] == station.id);
+                    Some((dist, endpoints[0], stop))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|&(dist, line, stop)| (dist, line, stop))
+            .map(|(_, line, stop)| (line, stop))
+    }
+
     pub fn board_surface_rail_for(&mut self, agent: AgentId, line: Point) -> SurfaceRailAction {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.board_surface_rail(line);
         }
         if self.npc_custody.surface_rails.contains_key(&agent) {
             return SurfaceRailAction::AlreadyRiding;
         }
+        let Some(k) = self.agents.get_kinematic(agent) else {
+            return SurfaceRailAction::NotAtStop;
+        };
+        if k.level != 0 {
+            return SurfaceRailAction::NotAtStop;
+        }
+        let agent_pt = Point::new(k.pos_x, k.pos_y);
+        let stops = surface_rail_endpoints(self.worldgen(), line);
+        // Symmetric platform proximity check (matches protagonist's `nearby_surface_rail_within(2)`).
+        let stop_opt = self
+            .nearby_surface_rail_at(agent_pt, 2)
+            .filter(|&(l, _)| l == line)
+            .map(|(_, s)| s)
+            .or_else(|| {
+                stops.iter().enumerate().find_map(|(idx, &sp)| {
+                    (sp.x
+                        .abs_diff(agent_pt.x)
+                        .saturating_add(sp.y.abs_diff(agent_pt.y))
+                        <= 2)
+                        .then_some(idx)
+                })
+            });
+        let Some(stop) = stop_opt else {
+            return SurfaceRailAction::NotAtStop;
+        };
         let Some(pose) = self.surface_rail_pose(line) else {
             return SurfaceRailAction::NotAtStop;
         };
-        let Some(stop) = pose.berth else {
+        if pose.berth != Some(stop) {
             return SurfaceRailAction::DoorsClosed;
-        };
+        }
         if pose.passengers >= pose.capacity {
             return SurfaceRailAction::Full;
         }
@@ -387,13 +456,15 @@ impl Sandbox {
             km.pos_x = pose.anchor.x;
             km.pos_y = pose.anchor.y;
             km.level = 0;
+            km.sub_x = 0;
+            km.sub_y = 0;
             km.flags |= FLAG_SEATED | FLAG_IN_TRANSIT;
         }
         SurfaceRailAction::Boarded
     }
 
     pub fn alight_surface_rail_for(&mut self, agent: AgentId) -> SurfaceRailAction {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.alight_surface_rail();
         }
         let Some(ride) = self.npc_custody.surface_rails.remove(&agent) else {
@@ -403,12 +474,30 @@ impl Sandbox {
         let trip = SurfaceTrip::new(stops);
         let stop = trip
             .berth(self.inhabitant_tick())
-            .unwrap_or(ride.boarded_at);
-        let landing = stops[stop];
+            .unwrap_or(ride.boarded_at)
+            .min(1);
+        let raw_landing = stops[stop];
+        let landing = if self.ground_is_walkable(raw_landing) {
+            raw_landing
+        } else {
+            (1..=4i32)
+                .flat_map(|r| {
+                    (-r..=r).flat_map(move |dy| {
+                        (-r..=r).filter_map(move |dx| {
+                            (dx.abs().max(dy.abs()) == r)
+                                .then_some(Point::new(raw_landing.x + dx, raw_landing.y + dy))
+                        })
+                    })
+                })
+                .find(|&p| p.in_bounds() && self.ground_is_walkable(p))
+                .unwrap_or(raw_landing)
+        };
         if let Some(km) = self.agents.get_kinematic_mut(agent) {
             km.pos_x = landing.x;
             km.pos_y = landing.y;
             km.level = 0;
+            km.sub_x = 0;
+            km.sub_y = 0;
             km.flags &= !(FLAG_SEATED | FLAG_IN_TRANSIT);
         }
         SurfaceRailAction::Alighted

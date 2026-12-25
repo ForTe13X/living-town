@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "overlay_id": "everyday-skus-v54",
+  "extends_pack": "illinois-baseline-v1",
+  "description": "Wave 7 everyday SKU ObjectTraits overlay covering ItemKind 71..=86 (fish_fillet..cut_flowers). Leaves frozen assets/rules/commonsense_v1.json (G3=ebd7013af9c61d36) untouched.",
+  "items": {
+    "fish_fillet": ["MOISTURE_SENSITIVE"],
+    "pasta_pack": ["MOISTURE_SENSITIVE"],
+    "craft_soda": ["COLD_BEVERAGE", "CONCEALABLE_POCKET"],
+    "pastry_box": ["HANDHELD_EDIBLE", "MOISTURE_SENSITIVE"],
+    "olive_oil": ["CONCEALABLE_POCKET"],
+    "cold_medicine": ["PERSONAL_HYGIENE", "CONCEALABLE_POCKET", "MOISTURE_SENSITIVE"],
+    "shampoo": ["PERSONAL_HYGIENE", "CONCEALABLE_POCKET"],
+    "detergent": ["PERSONAL_HYGIENE"],
+    "winter_coat": ["CARRY_BAG"],
+    "rain_boots": ["CARRY_BAG"],
+    "umbrella": ["RAIN_SHIELD", "CONCEALABLE_POCKET"],
+    "bed_linens": ["MOISTURE_SENSITIVE", "REQUIRES_TWO_HANDS"],
+    "light_bulb": ["LIGHT_SOURCE", "CONCEALABLE_POCKET"],
+    "battery_pack": ["CONCEALABLE_POCKET", "MOISTURE_SENSITIVE"],
+    "cast_iron_pan": ["HEAT_HAZARD", "WORK_TOOL"],
+    "cut_flowers": ["MOISTURE_SENSITIVE"]
+  },
+  "hard_axioms": [],
+  "soft_clauses": []
+}

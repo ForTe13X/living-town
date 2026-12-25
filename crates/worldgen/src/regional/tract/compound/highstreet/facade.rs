@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const SIDES: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum HighStreetFacadeSide {
     Public,
     Side,
@@ -22,7 +22,7 @@ pub enum HighStreetFacadeSide {
     Party,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum HighStreetFacadeOpening {
     Blank,
     PublicEntry { anchor: Point },
@@ -45,7 +45,7 @@ pub struct HighStreetDoorFrame {
     pub leaf_width_mm: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HighStreetFacadeBay {
     /// The emitting tile and its storey. An explicit edge is emitted from its inside cell.
     pub wall: StoreyPosition,
@@ -92,7 +92,7 @@ impl HighStreetFacadeBay {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HighStreetFacade {
     pub building: Point,
     /// Ordered by signed wall position and normal, including both faces of a corner.

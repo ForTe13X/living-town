@@ -1,5 +1,7 @@
 //! Conserved linen custody through a fitted hotel service room.
 
+use crate::agents::{AgentId, ApparelWearState};
+use crate::needs::{CharacterDrivesPacked, ConditionFlags, NeedsPacked};
 use crate::{Sandbox, WorldSource, stock::ItemKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -44,6 +46,48 @@ pub struct LaundryStatus {
     pub dryer: Option<LaundryMachineStatus>,
     pub folded: u8,
     pub carried: Option<LaundryLoad>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentLaundryOutcome {
+    Washed {
+        hygiene_gain: u8,
+        morale_gain: u8,
+        water_used: bool,
+    },
+    NoWater,
+    NotSoiled,
+    UnknownAgent,
+}
+
+/// Wash a resident's soiled or wet garments at a home washer or neighborhood laundromat.
+/// Restores garment cleanliness, clears `ConditionFlags::WET`, and boosts hygiene/morale.
+pub fn wash_resident_garment(
+    apparel: &mut ApparelWearState,
+    needs: &mut NeedsPacked,
+    flags: &mut ConditionFlags,
+    tick: u64,
+    has_water: bool,
+) -> ResidentLaundryOutcome {
+    if !has_water {
+        return ResidentLaundryOutcome::NoWater;
+    }
+    if apparel.soil_01 < 0.05 && !flags.has(ConditionFlags::WET) {
+        return ResidentLaundryOutcome::NotSoiled;
+    }
+    let hygiene_gain = ((apparel.soil_01 * 24.0).round() as u8).clamp(4, 24);
+    let morale_gain = ((apparel.soil_01 * 12.0).round() as u8).clamp(2, 12);
+    apparel.wash_clean(tick);
+    needs.hygiene = needs.hygiene.saturating_add(hygiene_gain).min(100);
+    needs.morale = needs.morale.saturating_add(morale_gain).min(100);
+    needs.stress = needs.stress.saturating_sub(4);
+    flags.set(ConditionFlags::WET, false);
+    ResidentLaundryOutcome::Washed {
+        hygiene_gain,
+        morale_gain,
+        water_used: true,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -144,7 +188,7 @@ struct SiteEdits {
 #[derive(Default)]
 pub(super) struct LaundryState {
     sites: BTreeMap<Point, SiteEdits>,
-    carried: Option<LaundryLoad>,
+    pub(crate) carried: Option<LaundryLoad>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -418,14 +462,14 @@ impl Sandbox {
         }
     }
 
-    /// Unified laundry operation for both player (`AgentId(0)`) and autonomous NPCs.
+    /// Unified laundry operation for both active protagonist and autonomous NPCs.
     pub fn operate_laundry_for(
         &mut self,
         agent: crate::agents::AgentId,
         site: Point,
         fixture: Point,
     ) -> LaundryAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.operate_laundry(
                 site,
                 StoreyPosition {
@@ -501,6 +545,37 @@ impl Sandbox {
         };
         self.laundry = laundry;
         true
+    }
+
+    /// Unified resident garment wash for player (`AgentId(0)`) and autonomous NPCs at home
+    /// washers or laundromats (respecting live district water utility availability).
+    pub fn wash_resident_garment(&mut self, agent: AgentId, site: Point) -> ResidentLaundryOutcome {
+        if !self.agents.is_alive(agent) {
+            return ResidentLaundryOutcome::UnknownAgent;
+        }
+        let has_water = self.building_has_water(site);
+        let tick = self.inhabitant_tick();
+        let mut apparel = self.agents.apparel_of(agent);
+        let mut needs = self.agents.needs_of(agent);
+        let mut flags = self.agents.conditions_of(agent);
+        let outcome = wash_resident_garment(&mut apparel, &mut needs, &mut flags, tick, has_water);
+        if matches!(outcome, ResidentLaundryOutcome::Washed { .. }) {
+            self.agents.set_apparel(agent, apparel);
+            self.agents.set_needs(agent, needs);
+            self.agents.set_conditions(agent, flags);
+            if let Some(drives) = self.agents.drives_mut_of(agent) {
+                drives.set_flag(
+                    CharacterDrivesPacked::DRIVE_FLAG_LAUNDRY_NEEDED,
+                    apparel.needs_laundry(),
+                );
+                drives.set_flag(
+                    CharacterDrivesPacked::DRIVE_FLAG_APPAREL_NEEDED,
+                    apparel.needs_replacement(),
+                );
+                drives.comfort = drives.comfort.saturating_add(8).min(100);
+            }
+        }
+        outcome
     }
 }
 
@@ -828,6 +903,83 @@ mod tests {
                 .unwrap()
                 .snapshot()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn resident_laundry_wash_cleans_soiled_garments_respects_water_outage_and_clears_wet() {
+        let mut apparel = ApparelWearState {
+            wear_01: 0.20,
+            soil_01: 0.80,
+            has_winter_coat: true,
+            has_rain_gear: false,
+            last_wash_tick: 0,
+        };
+        let mut needs = NeedsPacked {
+            hygiene: 55,
+            morale: 60,
+            stress: 30,
+            ..NeedsPacked::default()
+        };
+        let mut flags = ConditionFlags(ConditionFlags::WET);
+
+        // Water outage blocks wash cleanly without resetting soil.
+        assert_eq!(
+            wash_resident_garment(&mut apparel, &mut needs, &mut flags, 300, false),
+            ResidentLaundryOutcome::NoWater
+        );
+        assert!(apparel.soil_01 >= 0.79);
+        assert!(flags.has(ConditionFlags::WET));
+
+        // With water online, garments wash clean, WET clears, hygiene & morale rise.
+        let res = wash_resident_garment(&mut apparel, &mut needs, &mut flags, 300, true);
+        assert!(matches!(
+            res,
+            ResidentLaundryOutcome::Washed {
+                hygiene_gain,
+                morale_gain,
+                water_used: true
+            } if hygiene_gain >= 16 && morale_gain >= 8
+        ));
+        assert_eq!(apparel.soil_01, 0.0);
+        assert_eq!(apparel.last_wash_tick, 300);
+        assert!(!flags.has(ConditionFlags::WET));
+        assert!(needs.hygiene > 55);
+        assert!(needs.morale > 60);
+
+        // Already clean dry clothes skip washing.
+        assert_eq!(
+            wash_resident_garment(&mut apparel, &mut needs, &mut flags, 301, true),
+            ResidentLaundryOutcome::NotSoiled
+        );
+
+        // Sandbox integration for player AgentId(0) respects district water utility!
+        let mut world = Sandbox::new(42);
+        let site = world.player();
+        let player = world.agents.ensure_player_slot_zero(site.x, site.y, 0);
+        world.agents.set_apparel(
+            player,
+            ApparelWearState {
+                soil_01: 0.75,
+                ..ApparelWearState::default()
+            },
+        );
+        world.set_district_water(Some(site), false);
+        assert_eq!(
+            world.wash_resident_garment(player, site),
+            ResidentLaundryOutcome::NoWater
+        );
+        world.set_district_water(Some(site), true);
+        assert!(matches!(
+            world.wash_resident_garment(player, site),
+            ResidentLaundryOutcome::Washed { .. }
+        ));
+        assert_eq!(world.agents.apparel_of(player).soil_01, 0.0);
+        assert!(
+            !world
+                .agents
+                .drives_of(player)
+                .has_flag(CharacterDrivesPacked::DRIVE_FLAG_LAUNDRY_NEEDED)
         );
     }
 }

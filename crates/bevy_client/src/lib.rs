@@ -15,12 +15,14 @@ pub mod bc7_codec;
 pub mod camera_lens;
 pub mod character_cast;
 mod character_gaze;
+pub mod character_registry;
 pub mod cinema_scope;
 pub mod city_block_indirect;
 pub mod clouds;
 pub mod construction;
 pub mod corrugated;
 pub mod demos;
+pub mod expedition_tour;
 pub mod explorer_figure;
 pub mod footfall_audio;
 pub mod gameplay;
@@ -58,10 +60,12 @@ pub mod save;
 pub mod scene_kit;
 pub mod shop_lighting;
 pub mod site_observation;
+pub mod sku_interaction_fx;
 pub mod streaming;
 pub mod stretcher;
 pub mod television;
 pub mod trajectory_hud;
+pub mod unified_motion;
 
 #[cfg(feature = "demos")]
 pub mod cellar_demo;
@@ -110,7 +114,7 @@ pub use assembly_view::quality::QualityTier;
 pub use assembly_view::{
     ActiveStoreyView, AssemblyViewPlugin, Cutaway, ImportedProp, Lod, OcclusionCue,
     OcclusionViewer, PartyWall, RegionalOccluder, StoreySceneKey, VehicleCutawayLight,
-    VehicleCutawayRoof, ViewAssets, draw_chunk, ground, terrain_active, terrain_y,
+    VehicleCutawayRoof, ViewAssets, draw_chunk, ground, ground_rel, terrain_active, terrain_y,
 };
 #[cfg_attr(not(feature = "demos"), allow(unused_imports))]
 pub(crate) use assembly_view::{
@@ -118,7 +122,7 @@ pub(crate) use assembly_view::{
     laundry, library_print, on_open_shop_stair, parking, postal, rail, subway, subway_transfer,
     surface_rail, transit,
 };
-pub use audio::{AudioPlugin, SoundCueMessage};
+pub use audio::{AudioPlugin, SoundCueMessage, SpatialInteractionCue};
 pub use camera_lens::{
     ARCHVIZ_CAMERA_CLEARANCE_RADIUS, ARCHVIZ_CAMERA_MIN_ARM, ARCHVIZ_SMOOTH_SHARPNESS,
     CameraTrauma, IsoCameraFeelState, archviz_smooth_factor, exp_smooth_factor, ortho_near_far,
@@ -136,6 +140,7 @@ pub use save::{
     MAX_SAVE_BYTES, SavePlugin, load_world, read_save, restore, restore_with_streaming,
     save_expedition, save_world,
 };
+pub use sku_interaction_fx::SkuInteractionFxPlugin;
 pub use streaming::{
     ChunkTaskKey, MAIN_COMMIT_BUDGET, MAX_INFLIGHT_CHUNK_TASKS, MAX_INFLIGHT_MESH_TASKS,
     MAX_MAIN_COMMITS_PER_FRAME, MAX_VISITED_CHUNKS, StreamTelemetry, StreamingPlugin,
@@ -178,7 +183,23 @@ pub const DEFAULT_SEED: u64 = 573_114;
 /// Thread stack size (`8 MiB`) for Bevy `IO`, `AsyncCompute`, and `Compute` task pools on
 /// Windows so deep `bevy_gltf` / KTX2 / `worldgen` async futures never trigger `0xC00000FD`.
 pub const TASK_POOL_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
-pub const STEP_SECONDS: f32 = 0.09;
+pub const STEP_SECONDS: f32 = 0.165;
+pub const SPRINT_STEP_SECONDS: f32 = 0.11;
+/// Distance threshold (`m`) below which `[P]` live protagonist possess glides smoothly and at or
+/// above which it rebases `render_origin` and snaps cleanly (`#558` Track 5).
+pub const POSSESS_CAMERA_SNAP_DISTANCE_M: f32 = 48.0;
+
+/// Natural cadence curve (`#596` M3): responsive outdoor cruise (`STEP_SECONDS`), measured indoor
+/// walk (`0.24 s`), and brisk athletic sprint (`SPRINT_STEP_SECONDS`).
+pub const fn explorer_step_seconds(sprinting: bool, indoors: bool) -> f32 {
+    if sprinting {
+        SPRINT_STEP_SECONDS
+    } else if indoors {
+        0.24
+    } else {
+        STEP_SECONDS
+    }
+}
 pub const STAIR_SECONDS: f32 = 0.46;
 pub const LOAD_BUDGET: usize = 3;
 pub const REBASE_DISTANCE: u32 = (CHUNK_SIZE * 4) as u32;
@@ -438,8 +459,10 @@ impl Plugin for ClientPlugins {
         configure_sim_sets(app);
         app.init_resource::<ActiveKit>()
             .init_resource::<LaunchVisuals>()
+            .init_resource::<HorizonNavState>()
             .add_plugins((
                 StreamingPlugin,
+                expedition_tour::ExpeditionTourPlugin,
                 GameplayPlugin {
                     open_inventory: self.open_inventory,
                 },
@@ -463,7 +486,9 @@ impl Plugin for ClientPlugins {
                 life_sim_hud::LifeSimHudPlugin,
                 gameplay_panel::GameplayPanelPlugin,
                 cinema_scope::CinemaScopePlugin,
+                character_registry::CharacterRegistryPlugin,
                 character_cast::CharacterCastPlugin,
+                sku_interaction_fx::SkuInteractionFxPlugin,
                 region_map_ui::RegionMapPlugin,
                 AudioPlugin {
                     enable_sound_bank: self.enable_sound_bank,
@@ -472,11 +497,18 @@ impl Plugin for ClientPlugins {
             ))
             .add_systems(
                 Update,
-                gate_occlusion_cue
-                    .in_set(SimSet::Cutaway)
-                    .after(assembly_view::update_occlusion_cue)
-                    .run_if(resource_exists::<Expedition>)
-                    .run_if(native_movie::fixed::gameplay_step),
+                (
+                    gate_occlusion_cue
+                        .in_set(SimSet::Cutaway)
+                        .after(assembly_view::update_occlusion_cue)
+                        .run_if(resource_exists::<Expedition>)
+                        .run_if(native_movie::fixed::gameplay_step),
+                    draw_inspected_npc_trajectory_gizmos
+                        .in_set(SimSet::Hud)
+                        .after(life_sim_hud::LifeSimHudSet)
+                        .run_if(resource_exists::<Expedition>)
+                        .run_if(native_movie::fixed::gameplay_step),
+                ),
             );
     }
 }
@@ -516,6 +548,55 @@ pub enum CastleVisitFocus {
     GreatHall,
     Spa,
     Suite,
+}
+
+/// Player-pinned regional landmark or custom waypoint driving the Horizon Bearing Strip,
+/// `[M]` Atlas highlight, live route polyline, and diegetic 3D Horizon Beacon.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinnedLandmark {
+    pub id: Option<worldgen::LandmarkId>,
+    pub kind: Option<worldgen::LandmarkKind>,
+    pub title: String,
+    pub anchor: Point,
+    pub arrival_portal: Point,
+    pub elevation_m: f32,
+    pub silhouette_height_m: f32,
+}
+
+impl PinnedLandmark {
+    pub fn from_regional(lm: &worldgen::RegionalLandmark) -> Self {
+        Self {
+            id: Some(lm.id),
+            kind: Some(lm.kind),
+            title: lm.title.clone(),
+            anchor: lm.anchor,
+            arrival_portal: lm.arrival_portal,
+            elevation_m: lm.elevation_m,
+            silhouette_height_m: lm.silhouette_height_m,
+        }
+    }
+}
+
+/// Long-horizon corridor routing, pinned regional landmark, and non-blocking `0.22 s`
+/// door-handle reach state. Stored in a dedicated ECS resource so `Expedition`'s field layout
+/// stays backwards-compatible for existing save/restore fixtures and tests.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct HorizonNavState {
+    pub long_route: Option<sandbox_world::nav::LongHorizonRoute>,
+    pub pinned_landmark: Option<PinnedLandmark>,
+    pub door_reach: Option<explorer_figure::DoorReachMotion>,
+    pub restore_epoch: u64,
+}
+
+impl HorizonNavState {
+    /// Drop transient path/reach state whenever an F9/cold world restore advances `epoch`.
+    pub fn sync_restore_epoch(&mut self, epoch: u64) {
+        if self.restore_epoch != epoch {
+            self.restore_epoch = epoch;
+            self.long_route = None;
+            self.door_reach = None;
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -908,7 +989,7 @@ impl Expedition {
         }
         if self.room_camera_turn == 0 {
             if self.studio_camera_offset.is_none()
-                && self.world.active_building_plan().is_none()
+                && !self.world.is_indoors()
                 && matches!(
                     self.world.worldgen(),
                     sandbox_world::WorldSource::Region(r) if r.features().geology_v3
@@ -992,7 +1073,7 @@ impl Expedition {
             return self.studio_camera_offset;
         }
         if self.world.player_level() == 0
-            && self.world.active_building_plan().is_none()
+            && !self.world.is_indoors()
             && !room_probes::near_highstreet_receiving(&self.world)
             && let Some(window) = room_probes::highstreet_window(&self.world, self.world.player())
         {
@@ -1105,6 +1186,14 @@ pub fn perspective_shadow_cascade_config() -> CascadeShadowConfig {
 /// diagonally from the deepest clear corner of the player's room toward its center; outdoors,
 /// frames at pedestrian eye height (`1.55 m`) along the street/facade.
 pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transform {
+    archviz_camera_pose_with_vehicle_heading(expedition, cam_anchor, None)
+}
+
+pub(crate) fn archviz_camera_pose_with_vehicle_heading(
+    expedition: &Expedition,
+    cam_anchor: Vec3,
+    smooth_vehicle_heading: Option<f32>,
+) -> Transform {
     if let Some(proc_cfg) = expedition.proc_interior {
         return assembly_view::proc_interior::proc_interior_archviz_pose(proc_cfg, expedition);
     }
@@ -1283,6 +1372,130 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
             std::f32::consts::FRAC_PI_4
         };
         (eye_pos, base_yaw + orbit_rad)
+    } else if !expedition.force_exterior
+        && let Some(ng) = expedition.world.active_non_grid_building()
+    {
+        // `v400` non-grid building interior ArchViz framing: place camera strictly inside `ng.obb`
+        // inset >= 0.75 m from exterior walls (clear of 0.18 m perimeter walls) aimed across the
+        // player and primary floor fixtures so the lens NEVER clips outside exterior walls!
+        let level = expedition.world.player_level();
+        let storey_h = assembly_view::non_grid_storey_height(&ng);
+        let floor_y = assembly_view::non_grid_floor_y(&expedition.world, &ng, level) + 0.04;
+        let clamped_eye_h = eye_h.min((storey_h - 0.40).max(1.15));
+        let c = ng.obb.angle_rad.cos();
+        let s = ng.obb.angle_rad.sin();
+        let world_to_local = |wx: f64, wz: f64| -> [f64; 2] {
+            let dx = wx - ng.obb.center[0];
+            let dz = wz - ng.obb.center[1];
+            [dx * c + dz * s, -dx * s + dz * c]
+        };
+        let local_to_world = |lx: f64, lz: f64| -> [f64; 2] {
+            [
+                ng.obb.center[0] + lx * c - lz * s,
+                ng.obb.center[1] + lx * s + lz * c,
+            ]
+        };
+        let inset = 0.75_f64;
+        let safe_hx = (ng.obb.half_extents[0] - inset).max(0.35);
+        let safe_hz = (ng.obb.half_extents[1] - inset).max(0.35);
+
+        let player_pt = expedition.world.player();
+        let player_loc = world_to_local(f64::from(player_pt.x), f64::from(player_pt.y));
+        let fixture_loc = expedition.world.active_non_grid_fixtures().and_then(|fix| {
+            let mut sum_x = 0.0_f64;
+            let mut sum_z = 0.0_f64;
+            let mut count = 0_usize;
+            for a in fix.anchors.iter().filter(|a| a.level == level) {
+                let loc = world_to_local(f64::from(a.point.x), f64::from(a.point.y));
+                sum_x += loc[0];
+                sum_z += loc[1];
+                count += 1;
+            }
+            (count > 0).then(|| [sum_x / count as f64, sum_z / count as f64])
+        });
+        let focus_loc = match fixture_loc {
+            Some(fl) => [
+                (player_loc[0] * 0.55 + fl[0] * 0.45).clamp(-safe_hx * 0.70, safe_hx * 0.70),
+                (player_loc[1] * 0.55 + fl[1] * 0.45).clamp(-safe_hz * 0.70, safe_hz * 0.70),
+            ],
+            None => [
+                player_loc[0].clamp(-safe_hx * 0.70, safe_hx * 0.70),
+                player_loc[1].clamp(-safe_hz * 0.70, safe_hz * 0.70),
+            ],
+        };
+        let eye_loc = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
+            let yaw_rad = f64::from(yaw_deg.to_radians());
+            // Forward vector in Bevy XZ is `(-sin(yaw), -cos(yaw))`, so camera sits behind focus.
+            let fwd_wx = -yaw_rad.sin();
+            let fwd_wz = -yaw_rad.cos();
+            let fwd_lx = fwd_wx * c + fwd_wz * s;
+            let fwd_lz = -fwd_wx * s + fwd_wz * c;
+            let arm = safe_hx.hypot(safe_hz).clamp(1.2, 3.2);
+            [
+                (focus_loc[0] - fwd_lx * arm).clamp(-safe_hx, safe_hx),
+                (focus_loc[1] - fwd_lz * arm).clamp(-safe_hz, safe_hz),
+            ]
+        } else {
+            let corners = [
+                [-safe_hx, -safe_hz],
+                [safe_hx, -safe_hz],
+                [-safe_hx, safe_hz],
+                [safe_hx, safe_hz],
+            ];
+            corners
+                .into_iter()
+                .max_by(|a, b| {
+                    let da = (a[0] - focus_loc[0]).hypot(a[1] - focus_loc[1]);
+                    let db = (b[0] - focus_loc[0]).hypot(b[1] - focus_loc[1]);
+                    da.total_cmp(&db)
+                })
+                .unwrap_or([-safe_hx, -safe_hz])
+        };
+        let eye_w = local_to_world(eye_loc[0], eye_loc[1]);
+        let focus_w = local_to_world(focus_loc[0], focus_loc[1]);
+        let eye_pos = Vec3::new(
+            eye_w[0] as f32 - render_offset.x,
+            floor_y + clamped_eye_h,
+            eye_w[1] as f32 - render_offset.z,
+        );
+        let to_focus = Vec2::new(
+            (focus_w[0] - eye_w[0]) as f32,
+            (focus_w[1] - eye_w[1]) as f32,
+        );
+        let base_yaw = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
+            yaw_deg.to_radians()
+        } else if to_focus.length_squared() > 0.04 {
+            (-to_focus.x).atan2(-to_focus.y)
+        } else {
+            std::f32::consts::FRAC_PI_4
+        };
+        (eye_pos, base_yaw + orbit_rad)
+    } else if expedition.force_exterior
+        && let Some(ng) = expedition.world.active_non_grid_building()
+        && expedition.world.active_interior().is_none()
+    {
+        let b_cx = ng.obb.center[0] as f32;
+        let b_cz = ng.obb.center[1] as f32;
+        let out_dx = (f64::from(ng.approach_world.x) - ng.obb.center[0]) as f32;
+        let out_dz = (f64::from(ng.approach_world.y) - ng.obb.center[1]) as f32;
+        let out_dir = Vec2::new(out_dx, out_dz).normalize_or_zero();
+        let dir = if out_dir.length_squared() > 0.01 {
+            out_dir
+        } else {
+            Vec2::new(0.0, 1.0)
+        };
+        let radius =
+            ((ng.obb.half_extents[0].hypot(ng.obb.half_extents[1])) as f32 + 9.0).clamp(11.0, 24.0);
+        let eye_world_x = b_cx + dir.x * radius;
+        let eye_world_z = b_cz + dir.y * radius;
+        let eye_pos = Vec3::new(
+            eye_world_x - render_offset.x,
+            cam_anchor.y + eye_h,
+            eye_world_z - render_offset.z,
+        );
+        let to_bldg = Vec2::new(b_cx - eye_world_x, b_cz - eye_world_z);
+        let yaw = (-to_bldg.x).atan2(-to_bldg.y) + orbit_rad;
+        (eye_pos, yaw)
     } else if expedition.force_exterior
         && let Some(storeys) = expedition.world.active_interior()
         && let Some(floor) = storeys.floor(0)
@@ -1612,11 +1825,84 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
                 return Transform::from_translation(eye).with_rotation(rot);
             }
         }
-        let vehicle_yaw = archviz_vehicle_aligned_yaw(&expedition.world);
+        let vehicle_yaw = smooth_vehicle_heading
+            .map(|heading| heading + std::f32::consts::PI)
+            .or_else(|| archviz_vehicle_aligned_yaw(&expedition.world));
+        // Tier-L0 `CableStayedCrossing` open pedestrian promenade ArchViz framing: stand cleanly
+        // on the open approach deck walkway clear of pylon/abutment AABBs and aim along the span
+        // toward the A-frame towers, stay-cable fans, and river.
+        if vehicle_yaw.is_none()
+            && !expedition.world.is_indoors()
+            && expedition.world.player_level() == 0
+            && let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && region.features().megaprojects
+        {
+            let p0 = expedition.world.player();
+            for plan in region.megaprojects_in_chunk(p0.chunk()) {
+                if plan.kind == worldgen::regional::MegaKind::CableStayedCrossing
+                    && let Some(view) =
+                        assembly_view::megaprojects::cable_stayed_crossing_open_viewpoint(plan)
+                {
+                    let p_dist = (f64::from(p0.x) - view.stand_world[0])
+                        .hypot(f64::from(p0.y) - view.stand_world[2]);
+                    if p_dist <= 12.0 {
+                        let yaw = expedition
+                            .archviz_yaw_deg
+                            .map_or(view.camera_yaw_rad, |d| d.to_radians())
+                            + orbit_rad;
+                        let eff_pitch = if expedition.archviz_pitch_deg.abs() > 0.01 {
+                            pitch
+                        } else {
+                            view.camera_pitch_rad
+                        };
+                        let eye = Vec3::new(
+                            (view.camera_eye_world[0] - f64::from(expedition.render_origin.x))
+                                as f32,
+                            view.camera_eye_world[1] as f32 + (eye_h - 1.55),
+                            (view.camera_eye_world[2] - f64::from(expedition.render_origin.y))
+                                as f32,
+                        );
+                        let rot = Quat::from_euler(EulerRot::YXZ, yaw, eff_pitch, 0.0);
+                        return Transform::from_translation(eye).with_rotation(rot);
+                    }
+                }
+            }
+        }
+        let winter_homestead_yaw = if vehicle_yaw.is_none()
+            && expedition.archviz_yaw_deg.is_none()
+            && !expedition.world.is_indoors()
+            && expedition.world.player_level() == 0
+            && let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && region.features().pcg_v2
+            && assembly_view::non_grid::evaluate_active_winter_snow(
+                &expedition.world,
+                30.0,
+                expedition.world.seed(),
+            )
+            .active
+        {
+            let p0 = expedition.world.player();
+            region
+                .outer_rural_village_atlas()
+                .rural_interiors()
+                .iter()
+                .filter_map(|p| {
+                    let dx = (p.frame.obb.center[0] - f64::from(p0.x)) as f32;
+                    let dz = (p.frame.obb.center[1] - f64::from(p0.y)) as f32;
+                    let d = dx.hypot(dz);
+                    (2.5..=26.0).contains(&d).then_some((d, dx, dz))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, dx, dz)| (-dx).atan2(-dz))
+        } else {
+            None
+        };
         let base_yaw = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
             yaw_deg.to_radians() + orbit_rad
         } else if let Some(veh_yaw) = vehicle_yaw {
             veh_yaw + orbit_rad
+        } else if let Some(h_yaw) = winter_homestead_yaw {
+            h_yaw + orbit_rad
         } else if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
             && region.features().geology_v3
         {
@@ -1660,22 +1946,70 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
             -32.0_f32.to_radians() + orbit_rad
         };
         let forward = Vec3::new(-base_yaw.sin(), 0.0, -base_yaw.cos());
-        let chase_dist = if vehicle_yaw.is_some() { 3.6 } else { 2.8 };
+        let chase_dist = if vehicle_yaw.is_some() { 5.4 } else { 2.8 };
         let chase_eye_h = if vehicle_yaw.is_some() {
-            eye_h.max(1.85)
+            eye_h.max(2.15)
         } else {
             eye_h
         };
-        let mut eye_pos = cam_anchor + Vec3::Y * chase_eye_h - forward * chase_dist;
-        if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
-            && region.features().geology_v3
+        // Center the driven-car chase camera horizontally on the vehicle centerline (`+0.42 m`
+        // right of the left-hand driver seat) so the closed sedan frames symmetrically.
+        let chase_anchor = if vehicle_yaw.is_some()
+            && expedition
+                .world
+                .driven_vehicle()
+                .is_some_and(|d| d.kind == sandbox_world::nav::VehicleKind::Car)
         {
-            let eye_pt = Point::new(
-                (eye_pos.x + render_offset.x).round() as i32,
-                (eye_pos.z + render_offset.z).round() as i32,
-            );
-            let eye_ground_y = region.height_cm(eye_pt) as f32 * 0.01;
-            eye_pos.y = eye_pos.y.max(eye_ground_y + eye_h);
+            let right = forward.cross(Vec3::Y).normalize_or_zero();
+            cam_anchor + right * 0.42
+        } else {
+            cam_anchor
+        };
+        let mut eye_pos = chase_anchor + Vec3::Y * chase_eye_h - forward * chase_dist;
+        if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && (region.features().pcg_v2 || region.features().geology_v3)
+        {
+            if vehicle_yaw.is_some() {
+                // Sample across the chase arm behind the driven car so uphill/downhill slopes
+                // never clip the rear chase camera into embankments or hillsides.
+                let mut max_arm_ground = f32::NEG_INFINITY;
+                for t in [0.40_f32, 0.72, 1.0] {
+                    let probe = chase_anchor - forward * (chase_dist * t);
+                    let gy = rendered_walkable_surface_y(
+                        &expedition.world,
+                        expedition.render_origin,
+                        probe.x,
+                        probe.z,
+                    );
+                    max_arm_ground = max_arm_ground.max(gy);
+                }
+                if max_arm_ground.is_finite() {
+                    eye_pos.y = eye_pos.y.max(max_arm_ground + 1.35);
+                }
+            } else {
+                let eye_ground_y = rendered_walkable_surface_y(
+                    &expedition.world,
+                    expedition.render_origin,
+                    eye_pos.x,
+                    eye_pos.z,
+                );
+                let min_clearance = if region.features().geology_v3 {
+                    eye_h
+                } else {
+                    eye_h.min(1.15)
+                };
+                eye_pos.y = eye_pos.y.max(eye_ground_y + min_clearance);
+            }
+        }
+        if vehicle_yaw.is_some() && expedition.archviz_pitch_deg.abs() <= 0.01 {
+            // Aim slightly down toward the driven sedan roof/cabin so the entire vehicle (tires,
+            // bumper, intact rear glass with seated driver) and road ahead stay framed cleanly.
+            let target_y = chase_anchor.y + 1.15;
+            let chase_pitch = ((target_y - eye_pos.y) / chase_dist.max(1.0))
+                .atan()
+                .clamp(-18.0_f32.to_radians(), -5.0_f32.to_radians());
+            let rot = Quat::from_euler(EulerRot::YXZ, base_yaw, chase_pitch, 0.0);
+            return Transform::from_translation(eye_pos).with_rotation(rot);
         }
         (eye_pos, base_yaw)
     };
@@ -1757,6 +2091,9 @@ pub struct ExplorerView;
 pub struct ObjectiveBeacon;
 
 #[derive(Component)]
+pub struct PinnedHorizonBeacon3d;
+
+#[derive(Component)]
 pub enum IndustryActor {
     Worker,
     Vehicle,
@@ -1766,16 +2103,19 @@ pub type ExplorerOnly = (
     With<ExplorerView>,
     Without<Camera3d>,
     Without<ObjectiveBeacon>,
+    Without<PinnedHorizonBeacon3d>,
     Without<IndustryActor>,
 );
 pub type CameraOnly = (
     With<Camera3d>,
     Without<ObjectiveBeacon>,
+    Without<PinnedHorizonBeacon3d>,
     Without<ExplorerView>,
     Without<IndustryActor>,
 );
 pub type IndustryParts = (
     Without<ObjectiveBeacon>,
+    Without<PinnedHorizonBeacon3d>,
     Without<ExplorerView>,
     Without<Camera3d>,
 );
@@ -2135,7 +2475,11 @@ impl StartSite {
         venues_v2: bool,
         non_grid_towns: bool,
     ) -> Option<Sandbox> {
-        let trip = VisitRegion::new(seed, pcg_v2, venues_v2, non_grid_towns);
+        self.start_with_visit_region(VisitRegion::new(seed, pcg_v2, venues_v2, non_grid_towns))
+    }
+
+    pub(crate) fn start_with_visit_region(self, trip: VisitRegion) -> Option<Sandbox> {
+        let seed = trip.seed();
         match self {
             Self::R2Venue(_) | Self::CivicVenue(_) => {
                 let target_cat = match self {
@@ -2232,38 +2576,56 @@ impl StartSite {
             Self::CableBridge => trip.enter(VisitMap::Megaprojects, |region| {
                 let plan = region
                     .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)?;
-                let anchor = plan.anchor;
-                let mut chosen = plan.portals[0].point;
-                let mut best_d = i32::MAX;
-                for r in (0_i32..=96).step_by(2) {
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            if dx.abs() != r && dy.abs() != r {
-                                continue;
-                            }
-                            let p = Point::new(anchor.x + dx, anchor.y + dy);
-                            if region.atlas().sample(p).is_none() {
-                                continue;
-                            }
-                            let t = region.tile(p);
-                            if t.feature.is_none()
-                                && !matches!(
-                                    t.terrain,
-                                    worldgen::Terrain::Water | worldgen::Terrain::Rock
-                                )
-                            {
+                let chosen = if let Some(view) =
+                    assembly_view::megaprojects::cable_stayed_crossing_open_viewpoint(plan)
+                    && region.tile(view.spawn_tile).walkable()
+                {
+                    view.spawn_tile
+                } else {
+                    // Fallback: pick nearest walkable covered deck tile clear of pylon AABBs.
+                    let anchor = plan.anchor;
+                    let mut best = plan.portals[0].point;
+                    let mut best_d = i32::MAX;
+                    for r in 0_i32..=64 {
+                        for dy in -r..=r {
+                            for dx in -r..=r {
+                                if dx.abs().max(dy.abs()) != r {
+                                    continue;
+                                }
+                                let p = Point::new(anchor.x + dx, anchor.y + dy);
+                                if !plan.covers_bridge_deck(p) || !region.tile(p).walkable() {
+                                    continue;
+                                }
+                                let deck_y =
+                                    assembly_view::megaprojects::cable_stayed_crossing_surface_y(
+                                        plan,
+                                        f64::from(p.x),
+                                        f64::from(p.y),
+                                        plan.water_level_m,
+                                    )
+                                    .unwrap_or(plan.water_level_m + plan.deck_clearance_m);
+                                if assembly_view::megaprojects::cable_stayed_crossing_point_hits_solid(
+                                    plan,
+                                    f64::from(p.x),
+                                    deck_y + 1.55,
+                                    f64::from(p.y),
+                                    0.55,
+                                ) {
+                                    continue;
+                                }
                                 let d = dx.abs() + dy.abs();
                                 if d < best_d {
                                     best_d = d;
-                                    chosen = p;
+                                    best = p;
                                 }
                             }
                         }
+                        if best_d < i32::MAX {
+                            break;
+                        }
                     }
-                    if best_d < i32::MAX {
-                        break;
-                    }
-                }
+                    best
+                };
                 Sandbox::from_region_at(region, chosen)
             }),
             Self::MegaWonder(kind) => trip.enter(VisitMap::Megaprojects, |region| {
@@ -2275,6 +2637,7 @@ impl StartSite {
 
                 trip.enter(VisitMap::Ordinary, |region| {
                     let spawn = region.spawn();
+                    let mut car_road_spot: Option<(Point, u8)> = None;
                     let start_pt = match kind {
                         VehicleCutawayKind::Bus => {
                             region.bus_loops().next().map(|b| b.stops[0].boarding)
@@ -2292,7 +2655,99 @@ impl StartSite {
                         VehicleCutawayKind::Ferry => {
                             region.ferry_routes().first().map(|r| r.pier_a)
                         }
-                        VehicleCutawayKind::Car => None,
+                        VehicleCutawayKind::Car => {
+                            if region.features().non_grid_towns {
+                                // Site driven v400 sedan cleanly on a flat, unobstructed non-grid
+                                // arterial/collector carriageway instead of a legacy hillside bay.
+                                let ng_start = region.non_grid_start_point();
+                                let cc = ng_start.chunk();
+                                let mut best: Option<(i32, u32, Point, u8)> = None;
+                                for dz in -2..=2 {
+                                    for dx in -2..=2 {
+                                        let nc = ChunkCoord::new(cc.x + dx, cc.y + dz);
+                                        for edge in region.non_grid_road_edges_iter_in_chunk(nc) {
+                                            if edge.tier == worldgen::regional::RoadTier::Alley {
+                                                continue;
+                                            }
+                                            for seg in edge.points.windows(2) {
+                                                let vx = seg[1][0] - seg[0][0];
+                                                let vz = seg[1][1] - seg[0][1];
+                                                let len = vx.hypot(vz);
+                                                if len < 8.0 {
+                                                    continue;
+                                                }
+                                                let ux = vx / len;
+                                                let uz = vz / len;
+                                                let mx = 0.5 * (seg[0][0] + seg[1][0]);
+                                                let mz = 0.5 * (seg[0][1] + seg[1][1]);
+                                                let pt = Point::new(
+                                                    mx.round() as i32,
+                                                    mz.round() as i32,
+                                                );
+                                                if !region.tile(pt).walkable()
+                                                    || region
+                                                        .point_blocked_by_non_grid_building(
+                                                            pt, None,
+                                                        )
+                                                {
+                                                    continue;
+                                                }
+                                                // Avoid bridge overpasses and steep grade transitions.
+                                                let mut min_h = i32::MAX;
+                                                let mut max_h = i32::MIN;
+                                                let mut blocked = false;
+                                                for s in [-5.0_f64, -2.5, 0.0, 2.5, 5.0] {
+                                                    let sp = Point::new(
+                                                        (mx + ux * s).round() as i32,
+                                                        (mz + uz * s).round() as i32,
+                                                    );
+                                                    let t = region.tile(sp);
+                                                    if !t.walkable()
+                                                        || t.terrain == worldgen::Terrain::Bridge
+                                                        || region
+                                                            .point_blocked_by_non_grid_building(
+                                                                sp, None,
+                                                            )
+                                                    {
+                                                        blocked = true;
+                                                        break;
+                                                    }
+                                                    let h = region.height_cm(sp);
+                                                    min_h = min_h.min(h);
+                                                    max_h = max_h.max(h);
+                                                }
+                                                if blocked {
+                                                    continue;
+                                                }
+                                                let grade_cm = (max_h - min_h).max(0);
+                                                let dist = manhattan(pt, ng_start);
+                                                let facing = if ux.abs() >= uz.abs() {
+                                                    if ux >= 0.0 { 1 } else { 3 }
+                                                } else if uz >= 0.0 {
+                                                    2
+                                                } else {
+                                                    0
+                                                };
+                                                let cand = (grade_cm / 25, dist, pt, facing);
+                                                if best.is_none_or(|b| {
+                                                    (cand.0, cand.1) < (b.0, b.1)
+                                                }) {
+                                                    best = Some(cand);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((_, _, pt, facing)) = best {
+                                    car_road_spot = Some((pt, facing));
+                                    Some(pt)
+                                } else {
+                                    Some(ng_start)
+                                }
+                            } else {
+                                None
+                            }
+                        }
                     }
                     .unwrap_or(spawn);
                     let mut world = Sandbox::from_region_at(region, start_pt).or_else(|| {
@@ -2300,6 +2755,11 @@ impl StartSite {
                         let fallback = r.spawn();
                         Sandbox::from_region_at(r, fallback)
                     })?;
+                    if let Some((pt, facing)) = car_road_spot {
+                        world
+                            .parking
+                            .ensure_curb_vehicle(pt, facing, sandbox_world::nav::VehicleKind::Car);
+                    }
                     world.ensure_showcase_vehicle(kind);
                     world.board_showcase_vehicle(kind);
                     Some(world)
@@ -2714,13 +3174,9 @@ impl StartSite {
                     })
                     .map(|site| site.entrance)
             }),
-            Self::OuterRuralCompound(archetype) => VisitRegion::new(
-                seed,
-                true,
-                venues_v2,
-                non_grid_towns,
-            )
-            .enter(VisitMap::Ordinary, |region| {
+            Self::OuterRuralCompound(archetype) => trip
+                .with_required_layers(true, false)
+                .enter(VisitMap::Ordinary, |region| {
                 let start = region.spawn();
                 let target = region
                     .outer_rural_village_atlas()
@@ -2792,7 +3248,7 @@ impl StartSite {
                     })?;
                 Sandbox::from_region_near_outdoor(region, target, 14)
             }),
-            Self::OuterRuralCrops => VisitRegion::new(seed, true, venues_v2, non_grid_towns).enter(
+            Self::OuterRuralCrops => trip.with_required_layers(true, false).enter(
                 VisitMap::Ordinary,
                 |region| {
                     let start = region.spawn();
@@ -2834,7 +3290,8 @@ impl StartSite {
                 },
             ),
             Self::DefaultTownSkuInterior(interior_class) => {
-                VisitRegion::new(seed, true, venues_v2, true).enter(VisitMap::Ordinary, |region| {
+                trip.with_required_layers(true, true)
+                    .enter(VisitMap::Ordinary, |region| {
                     let start = region.spawn();
                     let target = region
                         .default_town_sku_atlas()
@@ -2908,7 +3365,8 @@ impl StartSite {
                 Sandbox::from_region_at(region, spawn_pt)
             }),
             Self::SeatedDining => {
-                VisitRegion::new(seed, true, venues_v2, true).enter(VisitMap::Ordinary, |region| {
+                trip.with_required_layers(true, true)
+                    .enter(VisitMap::Ordinary, |region| {
                     let start = region.spawn();
                     let target = region
                         .urban_ribbon_atlas()
@@ -2967,7 +3425,7 @@ impl StartSite {
                     Sandbox::from_region_near_outdoor(region, target, 8)
                 })
             }
-            Self::RootCellar => VisitRegion::new(seed, true, venues_v2, non_grid_towns).enter(
+            Self::RootCellar => trip.with_required_layers(true, false).enter(
                 VisitMap::Ordinary,
                 |region| {
                     let start = region.spawn();
@@ -3015,33 +3473,134 @@ impl StartSite {
                 },
             ),
             Self::WinterSnow => {
-                // Frame exterior pitched roofs with snow-caps, windward eave snow-drifts & cleared `1.20 m` stone footpath trench.
-                let mut world = VisitRegion::new(seed, true, venues_v2, true).enter(
+                // Site at an actual rural winter homestead (or coldest inland winter street) at a
+                // genuinely sub-freezing morning ColdSnap (`<= -2.0°C`, `08:30`, mid-January) so
+                // pitched snow-capped roofs, eave drifts, and cleared footpaths frame authentically
+                // instead of `+1°C` bare coastal urban concrete.
+                const WINTER_SNOW_DAY: u16 = 18;
+                const COLD_SNAP_DELTA_TENTHS: i32 = -85;
+                let mut world = trip.with_required_layers(true, true).enter(
                     VisitMap::Ordinary,
                     |region| {
                         let start = region.spawn();
-                        let target = region
+                        let cold_snap_temp_tenths = |pt: Point| -> i32 {
+                            let base = region
+                                .climate_at(pt, WINTER_SNOW_DAY)
+                                .map(|c| i32::from(c.ambient_temp_c_tenths))
+                                .unwrap_or_else(|| {
+                                    let base_temp = region
+                                        .atlas()
+                                        .climate_at(pt)
+                                        .map_or(500, |c| c.temperature);
+                                    let annual_mean_c = (i32::from(base_temp) - 500) / 25 + 12;
+                                    annual_mean_c * 10 - 140
+                                });
+                            base + COLD_SNAP_DELTA_TENTHS
+                        };
+                        let rural_best = region
                             .outer_rural_village_atlas()
                             .rural_interiors()
                             .iter()
-                            .filter(|p| {
-                                p.archetype == worldgen::OuterRuralArchetype::FarmlandHomestead
-                            })
                             .min_by_key(|p| {
                                 let cx_i = p.frame.obb.center[0].round() as i32;
                                 let cz_i = p.frame.obb.center[1].round() as i32;
-                                (cx_i.abs_diff(start.x) + cz_i.abs_diff(start.y), p.id)
+                                let center_pt = Point::new(cx_i, cz_i);
+                                let cold_temp = cold_snap_temp_tenths(center_pt);
+                                // Strongly prioritize genuinely sub-freezing sites (`<= -2.0°C`).
+                                let warm_penalty = if cold_temp <= -20 { 0_usize } else { 1_usize };
+                                let not_homestead = usize::from(
+                                    p.archetype
+                                        != worldgen::OuterRuralArchetype::FarmlandHomestead,
+                                );
+                                let pc = center_pt.chunk();
+                                let mut nearby_urban = 0_usize;
+                                for dz in -1..=1 {
+                                    for dx in -1..=1 {
+                                        nearby_urban += region
+                                            .non_grid_buildings_in_chunk(ChunkCoord::new(
+                                                pc.x + dx,
+                                                pc.y + dz,
+                                            ))
+                                            .len();
+                                    }
+                                }
+                                for sz in (-20..=20).step_by(4) {
+                                    for sx in (-20..=20).step_by(4) {
+                                        if region
+                                            .building_id_at(Point::new(cx_i + sx, cz_i + sz))
+                                            .is_some()
+                                        {
+                                            nearby_urban += 1;
+                                        }
+                                    }
+                                }
+                                let mut min_h_cm = i32::MAX;
+                                let mut max_h_cm = i32::MIN;
+                                for c in p.frame.corners_world() {
+                                    let h = region.height_cm(Point::new(
+                                        c[0].round() as i32,
+                                        c[1].round() as i32,
+                                    ));
+                                    min_h_cm = min_h_cm.min(h);
+                                    max_h_cm = max_h_cm.max(h);
+                                }
+                                let slope_bucket = ((max_h_cm - min_h_cm).max(0) / 90) as usize;
+                                // If all homesteads are warm, prefer the coldest; among sub-freezing
+                                // rural homesteads, prefer zero urban overlap, flat ground, and nearest.
+                                let temp_rank = if warm_penalty > 0 {
+                                    cold_temp.clamp(-500, 500) + 500
+                                } else {
+                                    0
+                                };
+                                (
+                                    warm_penalty,
+                                    nearby_urban > 0,
+                                    not_homestead,
+                                    temp_rank,
+                                    slope_bucket,
+                                    nearby_urban,
+                                    cx_i.abs_diff(start.x) + cz_i.abs_diff(start.y),
+                                    p.id,
+                                )
                             })
                             .map(|p| {
                                 let approach = p
                                     .frame
                                     .local_to_world([0.0, -(p.frame.obb.half_extents[1] + 5.0)]);
-                                Point::new(approach[0].round() as i32, approach[1].round() as i32)
-                            })?;
-                        Sandbox::from_region_near_outdoor(region, target, 8)
+                                let pt =
+                                    Point::new(approach[0].round() as i32, approach[1].round() as i32);
+                                (cold_snap_temp_tenths(pt), pt)
+                            });
+                        // If no rural homestead hits <= -2.0°C (e.g. coastal-heavy seeds), fall
+                        // back to the coldest sub-freezing inland settlement street in the atlas.
+                        let target = if let Some((temp, pt)) = rural_best
+                            && temp <= -20
+                        {
+                            pt
+                        } else if let Some(s) = region
+                            .atlas()
+                            .settlements()
+                            .iter()
+                            .min_by_key(|s| {
+                                (
+                                    cold_snap_temp_tenths(s.center),
+                                    s.center.x.abs_diff(start.x) + s.center.y.abs_diff(start.y),
+                                )
+                            })
+                            .filter(|s| {
+                                rural_best
+                                    .is_none_or(|(rt, _)| cold_snap_temp_tenths(s.center) < rt)
+                            })
+                        {
+                            s.center
+                        } else {
+                            rural_best.map(|(_, pt)| pt)?
+                        };
+                        Sandbox::from_region_near_outdoor(region, target, 16)
                     },
                 )?;
-                world.set_season_day(25);
+                world.set_season_day(WINTER_SNOW_DAY);
+                world.set_clock_minute_of_day(8 * 60 + 30);
                 world.set_weather_override(Some(sandbox_world::WeatherKind::ColdSnap));
                 Some(world)
             }
@@ -3054,6 +3613,16 @@ impl StartSite {
                 })?;
                 world.set_season_day(196);
                 world.set_weather_override(Some(sandbox_world::WeatherKind::Rain));
+                world.populate_regional_living_world(24);
+                let pid = world.active_protagonist_id();
+                if world.agents.is_alive(pid)
+                    && world.agent_bag_item_count(pid, sandbox_world::stock::ItemKind::Umbrella)
+                        == 0
+                {
+                    world
+                        .agents
+                        .add_bag_item(pid, sandbox_world::stock::ItemKind::Umbrella, 1);
+                }
                 Some(world)
             }
         }
@@ -3095,6 +3664,8 @@ pub struct Options {
     pub market: Option<MarketMode>,
     pub visit: Option<StartSite>,
     pub observe: bool,
+    pub expedition_tour: Option<f32>,
+    pub odyssey: Option<f32>,
     pub walkthrough: Option<u32>,
     pub routine_act: Option<site_observation::daily_showcase::RoutineAct>,
     pub lifetime_track: Option<usize>,
@@ -3112,11 +3683,13 @@ pub struct Options {
     pub macro_atlas_v2: bool,
     pub geology_v3: bool,
     pub classic_atlas: bool,
+    pub world_version: Option<u32>,
     pub region_map: bool,
     pub map_zoom: u8,
     pub extension_dirs: Vec<PathBuf>,
     pub start_hour: Option<f32>,
     pub start_day_of_year: Option<u16>,
+    pub weather_override: Option<sandbox_world::WeatherKind>,
     pub camera_turn: Option<u8>,
     pub camera_zoom: Option<f32>,
     pub camera_orbit: f32,
@@ -3199,7 +3772,7 @@ pub struct Options {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
 
-pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
 
 impl Options {
     pub fn parse() -> Result<Self, String> {
@@ -3247,6 +3820,8 @@ impl Options {
             market: None,
             visit: None,
             observe: false,
+            expedition_tour: None,
+            odyssey: None,
             walkthrough: None,
             routine_act: None,
             lifetime_track: None,
@@ -3264,11 +3839,13 @@ impl Options {
             macro_atlas_v2: false,
             geology_v3: false,
             classic_atlas: false,
+            world_version: None,
             region_map: false,
             map_zoom: 0,
             extension_dirs: Vec::new(),
             start_hour: None,
             start_day_of_year: None,
+            weather_override: None,
             camera_turn: None,
             camera_zoom: None,
             camera_orbit: 0.0,
@@ -3605,6 +4182,56 @@ impl Options {
                     }
                 }
                 "--observe" => options.observe = true,
+                "--expedition-tour" => {
+                    let secs = if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                    {
+                        let raw = iter.next().ok_or("--expedition-tour expects seconds")?;
+                        let parsed: f32 = raw.parse().map_err(|_| {
+                            format!("Invalid --expedition-tour duration {raw}; expected 12..=600")
+                        })?;
+                        if !parsed.is_finite()
+                            || !(expedition_tour::MIN_EXPEDITION_TOUR_SECS
+                                ..=expedition_tour::MAX_EXPEDITION_TOUR_SECS)
+                                .contains(&parsed)
+                        {
+                            return Err(format!(
+                                "--expedition-tour duration {parsed} must be between {} and {} seconds",
+                                expedition_tour::MIN_EXPEDITION_TOUR_SECS,
+                                expedition_tour::MAX_EXPEDITION_TOUR_SECS,
+                            ));
+                        }
+                        parsed
+                    } else {
+                        expedition_tour::DEFAULT_EXPEDITION_TOUR_SECS
+                    };
+                    options.expedition_tour = Some(secs);
+                }
+                "--odyssey" => {
+                    let secs = if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                    {
+                        let raw = iter.next().ok_or("--odyssey expects seconds")?;
+                        let parsed: f32 = raw.parse().map_err(|_| {
+                            format!("Invalid --odyssey duration {raw}; expected 20..=600")
+                        })?;
+                        if !parsed.is_finite()
+                            || !(expedition_tour::MIN_ODYSSEY_SECS
+                                ..=expedition_tour::MAX_ODYSSEY_SECS)
+                                .contains(&parsed)
+                        {
+                            return Err(format!(
+                                "--odyssey duration {parsed} must be between {} and {} seconds",
+                                expedition_tour::MIN_ODYSSEY_SECS,
+                                expedition_tour::MAX_ODYSSEY_SECS,
+                            ));
+                        }
+                        parsed
+                    } else {
+                        expedition_tour::DEFAULT_ODYSSEY_SECS
+                    };
+                    options.odyssey = Some(secs);
+                }
                 "--lifetime-track" => {
                     let count = if let Some(next) = iter.peek()
                         && !next.starts_with('-')
@@ -3670,6 +4297,49 @@ impl Options {
                     options.pcg_v2 = true;
                 }
                 "--classic-atlas" => options.classic_atlas = true,
+                "--world-version" => {
+                    let raw = iter.next().ok_or(
+                        "--world-version requires a generator version (e.g. 215, 300, 400)",
+                    )?;
+                    let trimmed = raw
+                        .strip_prefix('v')
+                        .or_else(|| raw.strip_prefix('V'))
+                        .unwrap_or(&raw);
+                    let ver: u32 = trimmed
+                        .parse()
+                        .map_err(|_| format!("Invalid --world-version {raw}"))?;
+                    if !(worldgen::regional::LEGACY_REGION_GENERATOR_VERSION
+                        ..=worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
+                        .contains(&ver)
+                    {
+                        return Err(format!(
+                            "Invalid --world-version {ver}; expected {}..={}",
+                            worldgen::regional::LEGACY_REGION_GENERATOR_VERSION,
+                            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION
+                        ));
+                    }
+                    options.world_version = Some(ver);
+                }
+                "--weather" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--weather expects clear|overcast|rain|storm|fog|cold-snap|snow")?;
+                    options.weather_override = Some(match raw.to_ascii_lowercase().as_str() {
+                        "clear" | "sunny" => sandbox_world::WeatherKind::Clear,
+                        "overcast" | "cloudy" => sandbox_world::WeatherKind::Overcast,
+                        "rain" | "rainy" | "wet" => sandbox_world::WeatherKind::Rain,
+                        "storm" | "stormy" => sandbox_world::WeatherKind::Storm,
+                        "fog" | "foggy" => sandbox_world::WeatherKind::Fog,
+                        "cold-snap" | "cold_snap" | "coldsnap" | "snow" | "winter" => {
+                            sandbox_world::WeatherKind::ColdSnap
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Invalid --weather {raw}; expected clear, overcast, rain, storm, fog, or cold-snap"
+                            ));
+                        }
+                    });
+                }
                 "--region-map" => options.region_map = true,
                 "--map-zoom" => {
                     let raw = iter.next().ok_or("--map-zoom requires 1, 2, 3, or 4")?;
@@ -3955,6 +4625,27 @@ impl Options {
         if options.walkthrough.is_some() && options.observe_route.is_some() {
             return Err("Choose one walkthrough or observation itinerary".into());
         }
+        if options.expedition_tour.is_some() && options.odyssey.is_some() {
+            return Err("--odyssey cannot be combined with --expedition-tour".into());
+        }
+        if options.expedition_tour.is_some() || options.odyssey.is_some() {
+            let flag = if options.odyssey.is_some() {
+                "--odyssey"
+            } else {
+                "--expedition-tour"
+            };
+            if selected_region == Some(false) {
+                return Err(format!("{flag} requires a regional world"));
+            }
+            if options.observe || options.market.is_some() || options.historical_capture() {
+                return Err(format!(
+                    "{flag} cannot be combined with --observe, --market, or demo flags"
+                ));
+            }
+            if options.profile_route {
+                return Err(format!("--profile-route cannot be combined with {flag}"));
+            }
+        }
         if options.profile_route {
             if options.observe_route.is_none() {
                 return Err("--profile-route requires --observe-route".into());
@@ -3993,27 +4684,56 @@ impl Options {
                 k != StartSite::Building(SiteKind::Outpost)
             })
         });
-        // `v47` (`EPIC-Z1-ATLAS`): promote fast unified v300 atlas (`pcg_v2 + venues_v2 +
-        // megaprojects`, with lazy on-demand Z3/Z4 `NonGridTownPlan` in `region_map_ui`) as default
-        // regional launch unless `--classic-atlas` (legacy frozen v215 baseline) is requested.
-        if options.region
+        if options.expedition_tour.is_some() || options.odyssey.is_some() {
+            options.region = true;
+            if !options.classic_atlas {
+                options.pcg_v2 = true;
+                options.venues_v2 = true;
+                options.megaprojects = true;
+                options.non_grid_towns = true;
+            }
+        }
+        // Promote unified modern `v400` atlas (`pcg_v2 + venues_v2 + megaprojects + non_grid_towns`)
+        // across BOTH ordinary regional launches AND `--visit` presets unless the caller explicitly
+        // pinned `--classic-atlas` or `--world-version`, or requested a historical v217 real-scale
+        // fixture or non-regional preview.
+        let is_historical_real_scale_visit = matches!(
+            starting_site,
+            Some(
+                StartSite::AirportApron(_, true)
+                    | StartSite::FactoryDockV217
+                    | StartSite::FactoryInsideV217
+                    | StartSite::SubwayCutawayV217
+            )
+        );
+        let is_non_regional_visit = matches!(
+            starting_site,
+            Some(StartSite::Building(SiteKind::Outpost) | StartSite::ProcInterior(_))
+        );
+        if let Some(ver) = options.world_version {
+            if ver >= worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION {
+                options.pcg_v2 = true;
+                options.non_grid_towns = true;
+            } else if ver >= worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION {
+                options.pcg_v2 = true;
+            }
+        } else if options.region
             && !options.classic_atlas
-            && starting_site.is_none()
+            && !is_historical_real_scale_visit
+            && !is_non_regional_visit
             && options.market.is_none()
             && !options.resume
             && !options.historical_capture()
-            && !options.pcg_v2
-            && !options.venues_v2
-            && !options.non_grid_towns
-            && !options.megaprojects
-            && !options.urban_planning
-            && !options.modular_variants
-            && !options.macro_atlas_v2
-            && !options.geology_v3
         {
             options.pcg_v2 = true;
             options.venues_v2 = true;
             options.megaprojects = true;
+            options.non_grid_towns = true;
+        }
+        // Rainy Civic Commons Plaza showcase (`--visit wet-puddles`) spawns active plaza
+        // pedestrians with rain umbrellas & raincoats unless the caller specified `--crowd`.
+        if options.crowd.is_none() && starting_site == Some(StartSite::WetPuddles) {
+            options.crowd = Some(64);
         }
         if options.market.is_some() && !supplied_seed {
             options.seed = 42;
@@ -4080,12 +4800,14 @@ impl Options {
                     && options.shop_flat.is_none()
                     && options.market != Some(MarketMode::Observe)
                     && !approach
-                    && !options.observe)
+                    && !options.observe
+                    && options.expedition_tour.is_none()
+                    && options.odyssey.is_none())
                     || options.record.is_none()
                     || (options.resume && !options.observe && !approach))
             {
                 return Err(
-                    "--capture-fixed requires a recorded hall hotel, shop-flat, market or approach tour, or --observe"
+                    "--capture-fixed requires a recorded hall hotel, shop-flat, market, approach, --expedition-tour, --odyssey, or --observe"
                         .into(),
                 );
             }
@@ -4114,8 +4836,16 @@ impl Options {
             if options.market.is_some() && options.resume {
                 // Allowed only for MarketMode::Explore.
             }
-            if options.capture_fixed && (!options.observe || options.record.is_none()) {
-                return Err("--capture-fixed requires --observe --record".into());
+            if options.capture_fixed
+                && ((!options.observe
+                    && options.expedition_tour.is_none()
+                    && options.odyssey.is_none())
+                    || options.record.is_none())
+            {
+                return Err(
+                    "--capture-fixed requires --observe --record, --expedition-tour --record, or --odyssey --record"
+                        .into(),
+                );
             }
         }
 
@@ -4271,6 +5001,8 @@ impl Options {
     pub fn offscreen_capture(&self) -> bool {
         !self.profile_route
             && (self.observe
+                || self.expedition_tour.is_some()
+                || self.odyssey.is_some()
                 || self.market == Some(MarketMode::Observe)
                 || self.historical_capture())
     }
@@ -4373,17 +5105,12 @@ fn preferred_visit_camera_turn(world: &Sandbox, visit: Option<StartSite>) -> Opt
     })
 }
 
-fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
+pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
     let mut world = if let Some(kind) = options.starting_site()
         && !options.resume
     {
-        kind.start_with_options(
-            options.seed,
-            options.pcg_v2,
-            options.venues_v2,
-            options.non_grid_towns,
-        )
-        .ok_or_else(|| format!("No accessible {kind:?} was found for seed {}", options.seed))?
+        kind.start_with_visit_region(VisitRegion::from_options(options))
+            .ok_or_else(|| format!("No accessible {kind:?} was found for seed {}", options.seed))?
     } else if options.resume {
         load_world(&options.save)
             .map_err(|error| format!("Cannot resume {}: {error}", options.save.display()))?
@@ -4412,6 +5139,9 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
     }
     if let Some(day) = options.start_day_of_year {
         world.set_season_day(day);
+    }
+    if let Some(weather) = options.weather_override {
+        world.set_weather_override(Some(weather));
     }
     let status = ordinary_status(options);
     let zoom = options.camera_zoom.unwrap_or_else(|| {
@@ -4702,7 +5432,9 @@ pub fn run_sandbox(options: Options) -> AppExit {
     let mut action_clock = options
         .record
         .as_ref()
-        .filter(|_| options.observe)
+        .filter(|_| {
+            options.observe || options.expedition_tour.is_some() || options.odyssey.is_some()
+        })
         .map(|_| options.capture.join("observe-audio-clock.json"));
     #[cfg(feature = "demos")]
     if action_clock.is_none() {
@@ -4729,7 +5461,25 @@ pub fn run_sandbox(options: Options) -> AppExit {
     app.insert_resource(CommonsenseTracePath(options.dump_commonsense_trace.clone()));
     #[cfg_attr(not(feature = "demos"), allow(unused_assignments))]
     let mut open_inventory = false;
-    if use_async_loading {
+    if let Some(odyssey_secs) = options.odyssey {
+        let (expedition, tour_state, horizon_nav) =
+            expedition_tour::build_odyssey_tour(&options, odyssey_secs).unwrap_or_else(|e| {
+                eprintln!("Cannot start --odyssey: {e}");
+                std::process::exit(2);
+            });
+        app.insert_resource(expedition)
+            .insert_resource(tour_state)
+            .insert_resource(horizon_nav);
+    } else if let Some(tour_secs) = options.expedition_tour {
+        let (expedition, tour_state, horizon_nav) =
+            expedition_tour::build_expedition_tour(&options, tour_secs).unwrap_or_else(|e| {
+                eprintln!("Cannot start --expedition-tour: {e}");
+                std::process::exit(2);
+            });
+        app.insert_resource(expedition)
+            .insert_resource(tour_state)
+            .insert_resource(horizon_nav);
+    } else if use_async_loading {
         // Loading in a task changes scheduling only. Capture and play must resolve the same site.
         let opts_clone = options.clone();
         open_inventory = options.starting_site().is_some() || options.observe;
@@ -5528,6 +6278,7 @@ pub fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: Option<ResMut<Assets<Image>>>,
     mut scattering_mediums: ResMut<Assets<bevy::light::atmosphere::ScatteringMedium>>,
     asset_server: Res<AssetServer>,
     kit: Res<ActiveKit>,
@@ -5646,57 +6397,19 @@ pub fn setup(
             Visibility::Inherited,
         ))
         .id();
-    if expedition.world.atlas().is_none()
-        || expedition.world.generation_version()
-            >= worldgen::regional::THREE_FLAT_SHOP_REGION_GENERATOR_VERSION
-    {
-        explorer_figure::spawn(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            explorer,
-            visuals.is_industry,
-            expedition.world.generation_version()
-                >= worldgen::regional::HOUSEPLANT_REGION_GENERATOR_VERSION,
-            (expedition.world.atlas().is_some()
-                && expedition.world.generation_version()
-                    >= worldgen::regional::SKINNED_EXPLORER_REGION_GENERATOR_VERSION)
-                .then_some(&*asset_server),
-        );
-    } else {
-        let canvas = materials.add(Color::srgb(0.82, 0.40, 0.15));
-        let boots = materials.add(Color::srgb(0.24, 0.29, 0.31));
-        let cap = materials.add(Color::srgb(0.94, 0.84, 0.58));
-        commands.entity(explorer).with_children(|body| {
-            for (size, position, material) in [
-                (
-                    Vec3::new(0.39, 0.48, 0.28),
-                    Vec3::new(0.0, 0.57, 0.0),
-                    canvas,
-                ),
-                (Vec3::new(0.29, 0.18, 0.29), Vec3::new(0.0, 0.88, 0.0), cap),
-                (
-                    Vec3::new(0.14, 0.38, 0.2),
-                    Vec3::new(-0.10, 0.21, 0.0),
-                    boots.clone(),
-                ),
-                (
-                    Vec3::new(0.14, 0.38, 0.2),
-                    Vec3::new(0.10, 0.21, 0.0),
-                    boots,
-                ),
-            ] {
-                let mut limb = body.spawn((
-                    Mesh3d(meshes.add(Cuboid::from_size(size))),
-                    MeshMaterial3d(material),
-                    Transform::from_translation(position),
-                ));
-                if visuals.is_industry {
-                    limb.insert(IndustryActor::Worker);
-                }
-            }
-        });
-    }
+    explorer_figure::spawn(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        explorer,
+        visuals.is_industry,
+        expedition.world.generation_version()
+            >= worldgen::regional::HOUSEPLANT_REGION_GENERATOR_VERSION,
+        (expedition.world.atlas().is_some()
+            && expedition.world.generation_version()
+                >= worldgen::regional::SKINNED_EXPLORER_REGION_GENERATOR_VERSION)
+            .then_some(&*asset_server),
+    );
     #[cfg(feature = "demos")]
     if visuals.is_industry {
         let vehicle = demos::enabled::spawn_industry_vehicle(&mut commands, &asset_server);
@@ -5714,11 +6427,111 @@ pub fn setup(
             ..default()
         })),
         Transform::from_translation(
-            ground(target(&expedition.world)) - render_offset + Vec3::Y * 1.2,
+            ground_rel(target(&expedition.world), expedition.render_origin) + Vec3::Y * 1.2,
         )
         .with_rotation(Quat::from_euler(EulerRot::XYZ, 0.35, 0.4, 0.6)),
         ObjectiveBeacon,
     ));
+
+    // Diegetic 3D Horizon Beacon for pinned distant landmarks (textured diamond crown +
+    // vertical fade-out luminous shaft so G6 textured-material discipline stays 100% green).
+    let (beacon_crown_tex, beacon_shaft_tex) = if let Some(images) = images.as_deref_mut() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::render::render_resource::{Extent3d, TextureDimension};
+
+        let mut crown_rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16_usize {
+            let fy = (y as f32 + 0.5) / 8.0 - 1.0;
+            for x in 0..16_usize {
+                let fx = (x as f32 + 0.5) / 8.0 - 1.0;
+                let glow = (1.0 - (fx.abs() + fy.abs()) * 0.45).clamp(0.42, 1.0);
+                crown_rgba.extend_from_slice(&[
+                    255,
+                    (226.0 * glow).round() as u8,
+                    (124.0 * glow).round() as u8,
+                    (238.0 * glow).round() as u8,
+                ]);
+            }
+        }
+        let crown_handle = images.add(Image::new(
+            Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            crown_rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        ));
+
+        let mut shaft_rgba = Vec::with_capacity(4 * 64 * 4);
+        for y in 0..64_usize {
+            let v = y as f32 / 63.0;
+            let fade = (1.0 - v).powf(1.6).clamp(0.0, 1.0);
+            let a = (fade * 170.0).round() as u8;
+            for _ in 0..4_usize {
+                shaft_rgba.extend_from_slice(&[118, 226, 255, a]);
+            }
+        }
+        let shaft_handle = images.add(Image::new(
+            Extent3d {
+                width: 4,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            shaft_rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        ));
+        (Some(crown_handle), Some(shaft_handle))
+    } else {
+        (None, None)
+    };
+    let beacon_gold = materials.add(StandardMaterial {
+        base_color: Color::srgba(1.0, 0.88, 0.44, 0.94),
+        base_color_texture: beacon_crown_tex.clone(),
+        emissive: LinearRgba::new(2.2, 1.45, 0.35, 1.0),
+        emissive_texture: beacon_crown_tex,
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        ..default()
+    });
+    let beacon_shaft = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.46, 0.90, 1.0, 0.45),
+        base_color_texture: beacon_shaft_tex.clone(),
+        emissive: LinearRgba::new(0.45, 1.25, 1.65, 1.0),
+        emissive_texture: beacon_shaft_tex,
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        ..default()
+    });
+    commands
+        .spawn((
+            PinnedHorizonBeacon3d,
+            Transform::IDENTITY,
+            Visibility::Hidden,
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Mesh3d(meshes.add(Cuboid::from_size(Vec3::splat(1.0)))),
+                MeshMaterial3d(beacon_gold),
+                Transform::from_xyz(0.0, 1.4, 0.0).with_rotation(Quat::from_euler(
+                    EulerRot::XYZ,
+                    0.785,
+                    0.785,
+                    0.0,
+                )),
+                bevy::light::NotShadowCaster,
+            ));
+            b.spawn((
+                Mesh3d(meshes.add(Cylinder::new(0.14, 14.0))),
+                MeshMaterial3d(beacon_shaft),
+                Transform::from_xyz(0.0, -5.6, 0.0),
+                bevy::light::NotShadowCaster,
+            ));
+        });
 }
 
 pub fn target(world: &Sandbox) -> Point {
@@ -5990,6 +6803,12 @@ pub struct ExplorerLocomotion {
     pub accel_sharpness: f32,
     pub decel_sharpness: f32,
     pub moving: bool,
+    /// True when the player is holding `Shift` to sprint on foot.
+    pub sprint_active: bool,
+    /// Smoothly blended `[0.0, 1.0]` walk/jog -> sprint gait factor consumed by `explorer_figure`.
+    pub sprint_blend: f32,
+    /// Smoothly blended steering wheel / handlebar angle (radians) while driving a vehicle.
+    pub vehicle_steer_rad: f32,
 }
 
 impl Default for ExplorerLocomotion {
@@ -6002,6 +6821,9 @@ impl Default for ExplorerLocomotion {
             accel_sharpness: 18.0,
             decel_sharpness: 22.0,
             moving: false,
+            sprint_active: false,
+            sprint_blend: 0.0,
+            vehicle_steer_rad: 0.0,
         }
     }
 }
@@ -6011,6 +6833,9 @@ impl ExplorerLocomotion {
         self.velocity = Vec2::ZERO;
         self.distance_accum = 0.0;
         self.moving = false;
+        self.sprint_active = false;
+        self.sprint_blend = 0.0;
+        self.vehicle_steer_rad = 0.0;
     }
 
     /// Advance exponential directional acceleration/deceleration and trapezoidal tile-step
@@ -6115,8 +6940,99 @@ pub fn resolve_diagonal_step(
     }
 }
 
+/// Tuned per-tile driving cadence in seconds for personal vehicles (`Car` normal cruise
+/// `~17.2 m/s`, `Shift` highway boost `~23.8 m/s`; `Rv` `~13.9 / 18.5 m/s`; `Bicycle`
+/// `~7.4 / 10.2 m/s`).
+pub fn drive_step_seconds(
+    kind: Option<sandbox_world::nav::VehicleKind>,
+    speed_tiles: u8,
+    boost: bool,
+) -> f32 {
+    use sandbox_world::nav::VehicleKind;
+    match kind {
+        Some(VehicleKind::Car) => {
+            if boost {
+                0.042
+            } else {
+                0.058
+            }
+        }
+        Some(VehicleKind::Rv) => {
+            if boost {
+                0.054
+            } else {
+                0.072
+            }
+        }
+        Some(VehicleKind::Bicycle) => {
+            if boost {
+                0.098
+            } else {
+                0.135
+            }
+        }
+        Some(VehicleKind::Ferry) | None => {
+            let base =
+                (STEP_SECONDS * 1.45 / f32::from(speed_tiles.max(1))).clamp(0.032, STEP_SECONDS);
+            if boost {
+                (base * 0.72).max(0.032)
+            } else {
+                base
+            }
+        }
+    }
+}
+
+fn resolve_archviz_arm_with_lateral_slide(
+    subject: Vec3,
+    desired_eye: Vec3,
+    render_origin: Point,
+    is_tile_open: impl Fn(Point) -> bool,
+    can_step_cells: impl Fn(Point, Point) -> bool,
+) -> Vec3 {
+    let straight = resolve_archviz_arm_clearance(
+        subject,
+        desired_eye,
+        ARCHVIZ_CAMERA_CLEARANCE_RADIUS,
+        ARCHVIZ_CAMERA_MIN_ARM,
+        render_origin,
+        &is_tile_open,
+        &can_step_cells,
+    );
+    let arm = desired_eye - subject;
+    let desired_dist = arm.length();
+    let straight_dist = (straight - subject).length();
+    if desired_dist <= ARCHVIZ_CAMERA_MIN_ARM + 0.25 || straight_dist >= desired_dist * 0.88 {
+        return straight;
+    }
+    let mut best = straight;
+    let mut best_dist = straight_dist;
+    for yaw_deg in [-6.0_f32, 6.0, -12.0, 12.0] {
+        let rotated_eye = subject + Quat::from_rotation_y(yaw_deg.to_radians()) * arm;
+        let cleared = resolve_archviz_arm_clearance(
+            subject,
+            rotated_eye,
+            ARCHVIZ_CAMERA_CLEARANCE_RADIUS,
+            ARCHVIZ_CAMERA_MIN_ARM,
+            render_origin,
+            &is_tile_open,
+            &can_step_cells,
+        );
+        let dist = (cleared - subject).length();
+        if dist > best_dist + 0.12 {
+            best = cleared;
+            best_dist = dist;
+            if best_dist >= desired_dist * 0.96 {
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// Sweeps a horizontal clearance sphere along the ArchViz camera arm from the player's eye
-/// toward `desired_eye`, pulling the lens forward before it can clip behind walls or partitions.
+/// toward `desired_eye`, avoiding walls, partitions, planters, street fixtures, and public
+/// street trees with a `±12°` lateral yaw slide before pulling the lens forward.
 pub(crate) fn archviz_camera_occlusion_clear(
     expedition: &Expedition,
     cam_anchor: Vec3,
@@ -6129,11 +7045,9 @@ pub(crate) fn archviz_camera_occlusion_clear(
         && let Some(floor) = storeys.floor(level)
     {
         use worldgen::storeys::{FloorCellKind, FloorEdgeKind, StoreyPosition};
-        return resolve_archviz_arm_clearance(
+        return resolve_archviz_arm_with_lateral_slide(
             subject,
             desired_eye,
-            ARCHVIZ_CAMERA_CLEARANCE_RADIUS,
-            ARCHVIZ_CAMERA_MIN_ARM,
             expedition.render_origin,
             |pt| match floor.cell(pt) {
                 Some(FloorCellKind::Room(_) | FloorCellKind::Opening) => true,
@@ -6157,33 +7071,89 @@ pub(crate) fn archviz_camera_occlusion_clear(
             },
         );
     }
+    if !expedition.force_exterior
+        && let Some(ng) = expedition.world.active_non_grid_building()
+    {
+        // Keep the ArchViz camera arm strictly inside `ng.obb` inset by 0.45 m from exterior walls
+        // (clear of 0.18 m perimeter walls) so indoor cameras NEVER clip outside exterior walls.
+        let ro = ground(expedition.render_origin);
+        let c = ng.obb.angle_rad.cos();
+        let s = ng.obb.angle_rad.sin();
+        let max_lx = (ng.obb.half_extents[0] - 0.45).max(0.25);
+        let max_lz = (ng.obb.half_extents[1] - 0.45).max(0.25);
+        let wx = f64::from(desired_eye.x + ro.x);
+        let wz = f64::from(desired_eye.z + ro.z);
+        let dx = wx - ng.obb.center[0];
+        let dz = wz - ng.obb.center[1];
+        let lx = (dx * c + dz * s).clamp(-max_lx, max_lx);
+        let lz = (-dx * s + dz * c).clamp(-max_lz, max_lz);
+        let clamped_wx = ng.obb.center[0] + lx * c - lz * s;
+        let clamped_wz = ng.obb.center[1] + lx * s + lz * c;
+        let storey_h = assembly_view::non_grid_storey_height(&ng);
+        let floor_y = assembly_view::non_grid_floor_y(&expedition.world, &ng, level) + 0.04;
+        let clamped_y = desired_eye
+            .y
+            .clamp(floor_y + 0.85, floor_y + (storey_h - 0.35).max(1.15));
+        return Vec3::new(
+            clamped_wx as f32 - ro.x,
+            clamped_y,
+            clamped_wz as f32 - ro.z,
+        );
+    }
+    // Zero-heap 64-slot direct-mapped tile memo cuts up to ~7,200 repeated sphere-probe tile
+    // evaluations across the 5 lateral-slide rays down to <= 20 unique world lookups per frame.
+    let tile_cache = std::cell::RefCell::new([None::<(Point, bool)>; 64]);
+    let player_pt = expedition.world.player();
+    let pinned_legacy = expedition.world.pinned_legacy_building();
     let is_outdoor_open = |pt: Point| -> bool {
-        if pt == expedition.world.player() {
+        if pt == player_pt {
             return true;
         }
+        let slot = ((pt.x.wrapping_mul(73_856_093) ^ pt.y.wrapping_mul(19_349_663)) as usize) & 63;
+        let cached = tile_cache.borrow()[slot];
+        if let Some((cached_pt, open)) = cached
+            && cached_pt == pt
+        {
+            return open;
+        }
         let tile = expedition.world.tile(pt);
-        if tile.feature == Some(Feature::Wall)
+        let open = if tile.feature == Some(Feature::Wall)
             || tile.terrain == worldgen::Terrain::Rock
             || (tile.feature == Some(Feature::Door) && !expedition.world.door_open(pt))
+            || expedition.world.effective_building_id_at(pt).is_some()
+            || expedition
+                .world
+                .is_raised_plaza_obstacle([pt.x as f32, pt.y as f32])
+            || expedition.world.outdoor_fixture_blocks(pt)
         {
-            return false;
-        }
-        if expedition.world.effective_building_id_at(pt).is_some() {
-            return false;
-        }
-        if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
-            && region
-                .point_blocked_by_non_grid_building(pt, expedition.world.pinned_legacy_building())
-        {
-            return false;
-        }
-        true
+            false
+        } else if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen() {
+            let blocked_bridge_pylon = region.features().megaprojects
+                && region
+                    .megaprojects_in_chunk(pt.chunk())
+                    .into_iter()
+                    .any(|plan| {
+                        plan.kind == worldgen::regional::MegaKind::CableStayedCrossing
+                            && assembly_view::megaprojects::cable_stayed_crossing_point_hits_solid(
+                                plan,
+                                f64::from(pt.x),
+                                desired_eye.y,
+                                f64::from(pt.y),
+                                0.45,
+                            )
+                    });
+            !(blocked_bridge_pylon
+                || region.point_blocked_by_non_grid_building(pt, pinned_legacy)
+                || region.public_tree_at(pt).is_some())
+        } else {
+            true
+        };
+        tile_cache.borrow_mut()[slot] = Some((pt, open));
+        open
     };
-    resolve_archviz_arm_clearance(
+    resolve_archviz_arm_with_lateral_slide(
         subject,
         desired_eye,
-        ARCHVIZ_CAMERA_CLEARANCE_RADIUS,
-        ARCHVIZ_CAMERA_MIN_ARM,
         expedition.render_origin,
         is_outdoor_open,
         |a, b| is_outdoor_open(a) && is_outdoor_open(b),
@@ -6193,8 +7163,11 @@ pub(crate) fn archviz_camera_occlusion_clear(
 #[derive(SystemParam)]
 pub struct CameraFeelParams<'w> {
     accessibility: Option<Res<'w, crate::hud::AccessibilitySettings>>,
+    hud_vis: Option<Res<'w, HudVisibility>>,
+    horizon_nav: Option<ResMut<'w, HorizonNavState>>,
     trauma: Option<ResMut<'w, CameraTrauma>>,
     iso_feel: Option<ResMut<'w, IsoCameraFeelState>>,
+    active_vehicle: Option<ResMut<'w, assembly_view::parking::ActiveVehicleSmoothPose>>,
 }
 
 #[derive(SystemParam)]
@@ -6280,10 +7253,10 @@ pub(crate) fn should_allow_occlusion_cue(expedition: &Expedition) -> bool {
     if expedition.world.vehicle_cutaway_target().is_some() {
         return false;
     }
-    if expedition.force_exterior && expedition.world.active_building_plan().is_some() {
+    if expedition.force_exterior && expedition.world.is_indoors() {
         return false;
     }
-    if streaming::active_building(&expedition.world).is_some() {
+    if streaming::active_building(&expedition.world).is_some() || expedition.world.is_indoors() {
         return false;
     }
     true
@@ -6414,7 +7387,23 @@ pub(crate) fn gate_occlusion_cue(
     }
 }
 
-fn try_board_personal_vehicle(expedition: &mut Expedition) -> bool {
+pub(crate) fn trigger_door_reach(
+    expedition: &Expedition,
+    nav: Option<&mut HorizonNavState>,
+    door_pt: Point,
+) {
+    if let Some(nav) = nav {
+        let base_y = explorer_position(&expedition.world).y;
+        nav.door_reach = Some(explorer_figure::DoorReachMotion::new(
+            ground(door_pt) + Vec3::Y * (base_y + 1.02),
+        ));
+    }
+}
+
+pub(crate) fn try_board_personal_vehicle(
+    expedition: &mut Expedition,
+    nav: Option<&mut HorizonNavState>,
+) -> bool {
     if expedition.stair_motion.is_some()
         || expedition.door_transfer.is_some()
         || expedition.world.player_level() != 0
@@ -6429,8 +7418,13 @@ fn try_board_personal_vehicle(expedition: &mut Expedition) -> bool {
         sandbox_world::VehicleBoardAction::Boarded { kind, .. } => {
             expedition.path.clear();
             expedition.camera_focus = None;
+            if let Some(nav) = nav
+                && let Some(goal) = nav.long_route.as_ref().map(|r| r.goal)
+            {
+                nav.long_route = expedition.world.plan_long_horizon_to(goal, false);
+            }
             expedition.status = format!(
-                "Seated in {}. WASD to drive, E to park and exit.",
+                "Seated in {}. WASD to drive (Shift boost), Right-Click or [M]/[T] to route, E to park.",
                 kind.label()
             );
             sound(expedition, footfall_audio::Cue::Open);
@@ -6445,13 +7439,17 @@ fn try_board_personal_vehicle(expedition: &mut Expedition) -> bool {
     }
 }
 
-fn alight_personal_vehicle(
+pub(crate) fn alight_personal_vehicle(
     expedition: &mut Expedition,
+    nav: Option<&mut HorizonNavState>,
     camera_trauma: Option<&mut CameraTrauma>,
 ) -> bool {
     match expedition.world.alight_current_vehicle() {
         sandbox_world::VehicleBoardAction::Alighted { kind, .. } => {
             expedition.path.clear();
+            if let Some(nav) = nav {
+                nav.long_route = None;
+            }
             expedition.camera_focus = None;
             expedition.status = format!("Parked the {} and stepped onto the curb.", kind.label());
             sound(expedition, footfall_audio::Cue::Close);
@@ -6473,9 +7471,159 @@ fn alight_personal_vehicle(
     }
 }
 
-fn try_world_interact(
+fn fixture_kind_to_atomic(
+    kind: sandbox_world::PlayerFixtureActionKind,
+) -> sandbox_world::routines::atomic::AtomicKind {
+    use sandbox_world::PlayerFixtureActionKind as F;
+    use sandbox_world::ai::utility::LeisureActivity;
+    use sandbox_world::routines::atomic::AtomicKind as A;
+    match kind {
+        F::Toilet => A::UseToilet,
+        F::Shower => A::TakeShower,
+        F::Vanity => A::BrushTeeth,
+        F::Bed => A::Sleep,
+        F::Stove => A::PrepareBreakfast,
+        F::DinerSeat => A::EatMeal,
+        F::EntertainmentSeat => A::LeisureActivity(LeisureActivity::Gaming),
+        F::ShopShelf => A::LeisureActivity(LeisureActivity::Shopping),
+        F::Workstation => A::WorkShift,
+        F::ClinicTreatment => A::TreatInjury,
+        F::LaundryWash => A::TakeShower,
+        F::BankPostal => A::WorkShift,
+        F::LibraryStudy => A::LeisureActivity(LeisureActivity::Reading),
+        F::WardrobeChange => A::ChangeClothes,
+        F::CleanRestroom => A::BrushTeeth,
+        F::RepairUtility => A::WorkShift,
+    }
+}
+
+fn try_player_fixture_interact(
     expedition: &mut Expedition,
     camera_trauma: Option<&mut CameraTrauma>,
+) -> bool {
+    let player_pt = expedition.world.player();
+    let Some(fixture) = expedition.world.player_usable_fixture_at(player_pt) else {
+        return false;
+    };
+    let outcome = expedition.world.start_player_fixture_action(fixture);
+    expedition.status = outcome.summary;
+    if outcome.accepted {
+        expedition.path.clear();
+        home_activity::play_fixture_sfx(expedition, fixture_kind_to_atomic(fixture.kind));
+        if let Some(trauma) = camera_trauma {
+            trauma.add_interaction_recoil(Vec3::new(0.0, -0.012, 0.0), 0.12);
+        }
+    }
+    true
+}
+
+fn trajectory_venue_gizmo_color(tag: u8) -> Color {
+    let [r, g, b] = map_observations::trajectory_venue_rgb(tag);
+    Color::srgb(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    )
+}
+
+/// Zero-allocation 3D `Gizmos` trajectory ribbon (`<= 64` segments, `< 0.02 ms`) rendered when
+/// inspecting a live NPC via `[F7]` or `[F8]`, tracing their live 24h `TrajectoryRing24h` path
+/// across home, workplace, shop, diner, restroom, and entertainment venues.
+fn draw_inspected_npc_trajectory_gizmos(
+    expedition: Res<Expedition>,
+    life_hud: Option<Res<life_sim_hud::LifeSimHudState>>,
+    follow: Option<Res<life_sim_hud::ResidentFollowCamState>>,
+    map: Option<Res<region_map_ui::RegionMapState>>,
+    hud_vis: Option<Res<HudVisibility>>,
+    gizmos: Option<Gizmos>,
+) {
+    let Some(mut gizmos) = gizmos else {
+        return;
+    };
+    if hud_vis
+        .as_deref()
+        .is_some_and(|v| v.0 == Visibility::Hidden)
+        || region_map_ui::is_open(map.as_deref())
+    {
+        return;
+    }
+    let inspecting = life_hud.as_deref().is_some_and(|s| s.visible)
+        || follow.as_deref().is_some_and(|f| f.active);
+    if !inspecting {
+        return;
+    }
+    let agent_id = life_hud
+        .as_deref()
+        .and_then(|s| s.inspected_agent_id)
+        .or_else(|| {
+            follow
+                .as_deref()
+                .and_then(|f| f.locked_stable_id)
+                .or_else(|| life_hud.as_deref().and_then(|s| s.inspected_stable_id))
+                .and_then(|sid| expedition.world.agent_store().slot_for_stable_id(sid))
+        });
+    let Some(agent_id) = agent_id else {
+        return;
+    };
+    let Some(ring) = expedition.world.agent_store().trajectory_of(agent_id) else {
+        return;
+    };
+    if ring.is_empty() {
+        return;
+    }
+    let sample_pos = |x: i32, y: i32, level: i8| -> Vec3 {
+        let pt = Point::new(x, y);
+        let mut p = assembly_view::ground_rel(pt, expedition.render_origin);
+        let base_y = rendered_walkable_surface_y(&expedition.world, pt, 0.0, 0.0);
+        let storey_y = if level == 0 {
+            0.0
+        } else {
+            assembly_view::storey_elevation(worldgen::BuildingKind::Apartment, level)
+        };
+        p.y = base_y + storey_y + 0.38;
+        p
+    };
+
+    let mut prev: Option<(Vec3, Color, u8)> = None;
+    for sample in ring
+        .iter_chronological()
+        .take(sandbox_world::agents::TRAJECTORY_RING_CAPACITY)
+    {
+        let cur_pos = sample_pos(sample.x, sample.y, sample.level);
+        let cur_col = trajectory_venue_gizmo_color(sample.venue_tag);
+        if let Some((prev_pos, prev_col, prev_tag)) = prev {
+            if prev_pos.distance_squared(cur_pos) > 1e-4 {
+                gizmos.line_gradient(prev_pos, cur_pos, prev_col, cur_col);
+            }
+            if sample.venue_tag != prev_tag
+                && sample.venue_tag != sandbox_world::agents::venue_tag::OUTDOOR
+            {
+                gizmos.line(cur_pos, cur_pos + Vec3::Y * 0.55, cur_col);
+            }
+        } else {
+            gizmos.line(cur_pos, cur_pos + Vec3::Y * 0.55, cur_col);
+        }
+        prev = Some((cur_pos, cur_col, sample.venue_tag));
+    }
+    if let Some((last_pos, last_col, _)) = prev {
+        gizmos.line(last_pos, last_pos + Vec3::Y * 0.72, Color::WHITE);
+        if let Some(kin) = expedition.world.agent_store().get_kinematic(agent_id) {
+            let goal_dx = (kin.goal_x - kin.pos_x).abs();
+            let goal_dy = (kin.goal_y - kin.pos_y).abs();
+            if (goal_dx + goal_dy) > 1 && goal_dx.max(goal_dy) <= 500 {
+                let goal_pos = sample_pos(kin.goal_x, kin.goal_y, kin.level);
+                let dest_col = Color::srgb(0.98, 0.90, 0.48);
+                gizmos.line_gradient(last_pos, goal_pos, last_col, dest_col);
+                gizmos.line(goal_pos, goal_pos + Vec3::Y * 0.65, dest_col);
+            }
+        }
+    }
+}
+
+fn try_world_interact(
+    expedition: &mut Expedition,
+    nav: Option<&mut HorizonNavState>,
+    mut camera_trauma: Option<&mut CameraTrauma>,
 ) -> bool {
     if airport_link::interact(expedition).is_some()
         || airport::interact(expedition).is_some()
@@ -6503,8 +7651,16 @@ fn try_world_interact(
         return true;
     }
     let player = expedition.world.player();
+    let level = expedition.world.player_level();
     let objective = target(&expedition.world);
-    let target_pt = if expedition.world.player_level() == 0 && manhattan(player, objective) <= 1 {
+    let neighbors = [
+        player,
+        offset(player, 1, 0),
+        offset(player, -1, 0),
+        offset(player, 0, 1),
+        offset(player, 0, -1),
+    ];
+    let priority_target_pt = if level == 0 && manhattan(player, objective) <= 1 {
         Some(objective)
     } else {
         expedition
@@ -6512,24 +7668,49 @@ fn try_world_interact(
             .works_loading_control_in_reach()
             .or_else(|| hotel_reception::locked_suite(&expedition.world).map(|at| at.point))
             .or_else(|| {
-                [
-                    player,
-                    offset(player, 1, 0),
-                    offset(player, -1, 0),
-                    offset(player, 0, 1),
-                    offset(player, 0, -1),
-                ]
-                .into_iter()
-                .find(|point| {
-                    matches!(
-                        expedition.world.interaction_feature(*point),
-                        Some(Feature::Door | Feature::Supply | Feature::Relay)
-                    )
+                neighbors.into_iter().find(|point| {
+                    match expedition.world.interaction_feature(*point) {
+                        Some(Feature::Supply | Feature::Relay) => true,
+                        Some(Feature::Door) => {
+                            !expedition
+                                .world
+                                .door_open_at(worldgen::storeys::StoreyPosition {
+                                    point: *point,
+                                    level,
+                                })
+                        }
+                        _ => false,
+                    }
                 })
             })
     };
+    let open_door_pt = if priority_target_pt.is_none() {
+        neighbors
+            .into_iter()
+            .find(|point| expedition.world.interaction_feature(*point) == Some(Feature::Door))
+    } else {
+        None
+    };
+
+    let target_pt = if let Some(point) = priority_target_pt {
+        Some(point)
+    } else if try_player_fixture_interact(expedition, camera_trauma.as_deref_mut()) {
+        return true;
+    } else {
+        open_door_pt
+    };
+
     if let Some(point) = target_pt {
+        let loading = expedition.world.is_works_loading_action(point);
         let result = interact(expedition, point);
+        if !loading
+            && matches!(
+                result,
+                ActionResult::DoorOpened | ActionResult::DoorClosed | ActionResult::DoorLocked
+            )
+        {
+            trigger_door_reach(expedition, nav, point);
+        }
         if let Some(trauma) = camera_trauma {
             match result {
                 ActionResult::DoorOpened | ActionResult::DoorClosed => {
@@ -6545,7 +7726,7 @@ fn try_world_interact(
             }
         }
         true
-    } else if try_board_personal_vehicle(expedition) {
+    } else if try_board_personal_vehicle(expedition, nav) {
         if let Some(trauma) = camera_trauma {
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.014, 0.0), 0.12);
         }
@@ -6557,6 +7738,7 @@ fn try_world_interact(
 
 fn try_flush_buffered_world_actions(
     expedition: &mut Expedition,
+    nav: Option<&mut HorizonNavState>,
     input_buffer: Option<&mut InputBuffer>,
     mut camera_trauma: Option<&mut CameraTrauma>,
     now_secs: f64,
@@ -6583,7 +7765,7 @@ fn try_flush_buffered_world_actions(
         }
     }
     if buffer.has_pending(BufferedAction::Interact, now_secs)
-        && try_world_interact(expedition, camera_trauma)
+        && try_world_interact(expedition, nav, camera_trauma)
     {
         buffer.consume(BufferedAction::Interact, now_secs);
     }
@@ -6595,8 +7777,10 @@ pub(crate) fn input(
     time: Option<Res<Time>>,
     visuals: Option<Res<LaunchVisuals>>,
     observer: Option<Res<site_observation::Observation>>,
+    life_hud: Option<Res<life_sim_hud::LifeSimHudState>>,
     mut streaming: Option<ResMut<StreamingState>>,
     mut region_map: Option<ResMut<region_map_ui::RegionMapState>>,
+    mut horizon_nav: Option<ResMut<HorizonNavState>>,
     mut input_buffer: Option<ResMut<InputBuffer>>,
     mut camera_trauma: Option<ResMut<CameraTrauma>>,
     mut expedition: ResMut<Expedition>,
@@ -6802,7 +7986,43 @@ pub(crate) fn input(
         }
         ClientControlState::DrivingVehicle => {
             if keys.just_pressed(KeyCode::KeyE) {
-                alight_personal_vehicle(&mut expedition, camera_trauma.as_deref_mut());
+                alight_personal_vehicle(
+                    &mut expedition,
+                    horizon_nav.as_deref_mut(),
+                    camera_trauma.as_deref_mut(),
+                );
+                return;
+            }
+            if keys.just_pressed(KeyCode::KeyT)
+                && !keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight])
+                && let Some(nav) = horizon_nav.as_deref_mut()
+            {
+                if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+                    clear_pinned_landmark(&mut expedition, nav);
+                } else {
+                    let fwd = context
+                        .camera
+                        .single()
+                        .ok()
+                        .map(|(_, tf)| tf.forward().xz())
+                        .filter(|v| v.length_squared() > 1e-4)
+                        .or_else(|| {
+                            vehicle_seat_heading(&expedition.world)
+                                .map(|h| Vec2::new(h.sin(), h.cos()))
+                        })
+                        .unwrap_or(Vec2::new(0.0, -1.0));
+                    let _ = sight_horizon_landmark(&mut expedition, nav, fwd);
+                }
+                return;
+            }
+            if context.buttons.just_pressed(MouseButton::Right)
+                && let (Ok(window), Ok((camera, transform))) =
+                    (context.window.single(), context.camera.single())
+                && let Some(cursor) = window.cursor_position()
+                && let Ok(ray) = camera.viewport_to_world(transform, cursor)
+                && let Some(point) = cursor_ground(&expedition, ray)
+            {
+                set_long_or_local_route(&mut expedition, horizon_nav.as_deref_mut(), point, false);
             }
             return;
         }
@@ -6811,6 +8031,7 @@ pub(crate) fn input(
 
     try_flush_buffered_world_actions(
         &mut expedition,
+        horizon_nav.as_deref_mut(),
         input_buffer.as_deref_mut(),
         camera_trauma.as_deref_mut(),
         now_secs,
@@ -6840,14 +8061,40 @@ pub(crate) fn input(
             expedition.status = "Stand on a stair landing to change floors.".into();
         }
     }
+    if keys.just_pressed(KeyCode::KeyT)
+        && !keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight])
+        && let Some(nav) = horizon_nav.as_deref_mut()
+    {
+        if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+            clear_pinned_landmark(&mut expedition, nav);
+        } else {
+            let fwd = context
+                .camera
+                .single()
+                .ok()
+                .map(|(_, tf)| tf.forward().xz())
+                .filter(|v| v.length_squared() > 1e-4)
+                .unwrap_or(Vec2::new(0.0, -1.0));
+            let _ = sight_horizon_landmark(&mut expedition, nav, fwd);
+        }
+    }
     if keys.just_pressed(KeyCode::KeyL) {
         let p = expedition.world.player();
         let result = [(1, 0), (-1, 0), (0, 1), (0, -1)]
             .into_iter()
-            .find_map(|(dx, dy)| expedition.world.toggle_door_lock(offset(p, dx, dy)));
+            .find_map(|(dx, dy)| {
+                let door_pt = offset(p, dx, dy);
+                expedition
+                    .world
+                    .toggle_door_lock(door_pt)
+                    .map(|locked| (door_pt, locked))
+            });
+        if let Some((door_pt, _)) = result {
+            trigger_door_reach(&expedition, horizon_nav.as_deref_mut(), door_pt);
+        }
         expedition.status = match result {
-            Some(true) => "Locked the door.",
-            Some(false) => "Unlocked the door.",
+            Some((_, true)) => "Locked the door.",
+            Some((_, false)) => "Unlocked the door.",
             None => "Stand on the private side of a closed guest or bathroom door.",
         }
         .into();
@@ -6859,7 +8106,19 @@ pub(crate) fn input(
         operate_curtain(&mut expedition, None);
     }
     television::keyboard(keys, &mut expedition);
-    if keys.just_pressed(KeyCode::KeyP) {
+    // When inspecting an NPC in `[F7]` Life-Sim HUD, `[P]` triggers live NPC possession in
+    // `LifeSimInputSet` rather than houseplant interaction (and `Alt+P` stays diplomacy).
+    if keys.just_pressed(KeyCode::KeyP)
+        && !keys.any_pressed([
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+        ])
+        && life_hud
+            .as_deref()
+            .is_none_or(|lh| lh.inspected_agent_id.is_none())
+    {
         houseplants::interact(&mut expedition, None);
     }
     if keys.just_pressed(KeyCode::KeyX) && is_actively_forming_pottery(&expedition.world) {
@@ -6888,14 +8147,18 @@ pub(crate) fn input(
         stretcher::toggle_grip(&mut expedition);
     }
     if keys.just_pressed(KeyCode::KeyE)
-        && !try_world_interact(&mut expedition, camera_trauma.as_deref_mut())
+        && !try_world_interact(
+            &mut expedition,
+            horizon_nav.as_deref_mut(),
+            camera_trauma.as_deref_mut(),
+        )
     {
         if (expedition.step_cooldown > 0.0 || !expedition.path.is_empty())
             && let Some(buf) = input_buffer.as_deref_mut()
         {
             buf.push(BufferedAction::Interact, now_secs);
         } else {
-            expedition.status = "Move beside a door, cache, or relay to interact.".into();
+            expedition.status = "Move beside a door, fixture, cache, or relay to interact.".into();
         }
     }
     if context.buttons.just_pressed(MouseButton::Right)
@@ -6946,7 +8209,7 @@ pub(crate) fn input(
                         level: expedition.world.player_level(),
                     })
             };
-        set_route(&mut expedition, point, approach);
+        set_long_or_local_route(&mut expedition, horizon_nav.as_deref_mut(), point, approach);
     }
 }
 
@@ -7196,11 +8459,19 @@ pub fn board_hotel_escalator(expedition: &mut Expedition) -> bool {
 }
 
 pub fn vehicle_rider_position(world: &Sandbox, origin: Point) -> Option<Vec3> {
+    vehicle_rider_position_with_smooth(None, world, origin)
+}
+
+pub(crate) fn vehicle_rider_position_with_smooth(
+    smooth: Option<&assembly_view::parking::ActiveVehicleSmoothPose>,
+    world: &Sandbox,
+    origin: Point,
+) -> Option<Vec3> {
     airport_link::rider_position(world, origin)
         .or_else(|| transit::rider_position(world, origin))
         .or_else(|| rail::rider_position(world, origin))
         .or_else(|| surface_rail::rider_position(world, origin))
-        .or_else(|| parking::car_or_rv_rider_position(world, origin))
+        .or_else(|| parking::car_or_rv_rider_position_from_smooth(smooth, world, origin))
         .or_else(|| airport::airplane_rider_position(world, origin))
         .or_else(|| ferry::rider_position(world, origin))
         .or_else(|| assembly_view::hotel_escalator::rider_position(world, origin))
@@ -7222,25 +8493,175 @@ pub fn vehicle_seat_heading(world: &Sandbox) -> Option<f32> {
     Some(fwd[0].atan2(fwd[1]))
 }
 
+/// Unified non-grid carriageway surface offset above `TerrainSurface` (`+0.02 m`, 1:1 with
+/// `CrowdGroundingScratch` and `chunk.rs`).
+pub const NON_GRID_ROAD_SURFACE_OFFSET_M: f32 = 0.02;
+/// Unified non-grid sidewalk/plaza surface offset above `TerrainSurface` (`+0.10 m`, 1:1 with
+/// `CrowdGroundingScratch` and `chunk.rs`).
+pub const NON_GRID_SIDEWALK_SURFACE_OFFSET_M: f32 = 0.10;
+
+/// Resolve the upper walkable rendered surface elevation (`m`) at render-local `(local_x, local_z)`
+/// relative to `origin`, accounting for DEM `terrain_y`, `BridgeCrossing` decks/ramps,
+/// `MegaKind::CableStayedCrossing` cambered decks/abutments/approach ramps, continuous
+/// `NonGridRoadEdge` `TerrainSurface` road (`+0.02 m`) & sidewalk (`+0.10 m`) datums, and
+/// `ParcelPad` slabs so on-foot explorers, vehicles, and ArchViz cameras never clip beneath
+/// rendered decks or curbs.
+pub(crate) fn rendered_walkable_surface_y(
+    world: &Sandbox,
+    origin: Point,
+    local_x: f32,
+    local_z: f32,
+) -> f32 {
+    let base_y = terrain_y(world, origin, local_x, local_z);
+    let sandbox_world::WorldSource::Region(region) = world.worldgen() else {
+        return base_y;
+    };
+    if !region.features().pcg_v2 {
+        return base_y;
+    }
+    let ox = f64::from(origin.x);
+    let oz = f64::from(origin.y);
+    let wx = ox + f64::from(local_x);
+    let wz = oz + f64::from(local_z);
+    let pt = Point::new(wx.round() as i32, wz.round() as i32);
+    let coord = pt.chunk();
+    let mut best_y = base_y;
+
+    // 1. Analytic bridge decks & approach ramps (`bridges.rs` renders at `crossing.deck_cm * 0.01`).
+    let ramp = worldgen::regional::BridgeSpan::RAMP_LENGTH.max(1.5);
+    for crossing in region.bridge_crossings_in_chunk(coord) {
+        let span = crossing.span;
+        let ax = span.end[0] - span.start[0];
+        let az = span.end[1] - span.start[1];
+        let len = ax.hypot(az);
+        if len < 0.25 {
+            continue;
+        }
+        let ux = ax / len;
+        let uz = az / len;
+        let rx = wx - span.start[0];
+        let rz = wz - span.start[1];
+        let along = rx * ux + rz * uz;
+        let lateral = (rx * uz - rz * ux).abs();
+        if lateral > span.half_width + 0.35 || !(-ramp..=len + ramp).contains(&along) {
+            continue;
+        }
+        let deck_y = f64::from(crossing.deck_cm) * 0.01;
+        let surface_y = if (0.0..=len).contains(&along) {
+            deck_y
+        } else if along < 0.0 {
+            let start_pt = Point::new(span.start[0].round() as i32, span.start[1].round() as i32);
+            let start_y = (f64::from(region.height_cm(start_pt)) * 0.01).min(deck_y);
+            let t = ((along + ramp) / ramp).clamp(0.0, 1.0);
+            start_y + (deck_y - start_y) * t
+        } else {
+            let end_pt = Point::new(span.end[0].round() as i32, span.end[1].round() as i32);
+            let end_y = (f64::from(region.height_cm(end_pt)) * 0.01).min(deck_y);
+            let t = ((along - len) / ramp).clamp(0.0, 1.0);
+            deck_y + (end_y - deck_y) * t
+        };
+        best_y = best_y.max(surface_y as f32 + 0.04);
+    }
+
+    // 1b. Tier-L0 `CableStayedCrossing` cambered bridge decks, walkways, abutments & ramps.
+    if region.features().megaprojects {
+        for plan in region.megaprojects_in_chunk(coord) {
+            if let Some(deck_y) =
+                assembly_view::megaprojects::cable_stayed_crossing_surface_y(plan, wx, wz, base_y)
+            {
+                best_y = best_y.max(deck_y);
+            }
+        }
+    }
+
+    // 2. Non-grid carriageway & sidewalk continuous `TerrainSurface` datum (`road +0.02 m`,
+    //    `sidewalk +0.10 m`), replacing endpoint-only linear chord interpolation.
+    if region.features().non_grid_towns {
+        let mut on_carriageway = false;
+        let mut on_sidewalk = false;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
+                for edge in region.non_grid_road_edges_iter_in_chunk(nc) {
+                    let hw = f64::from(edge.tier.half_width_m());
+                    let walk_w = worldgen::regional::road_tier_walk_width_m(edge.tier);
+                    let outer_hw = hw + walk_w;
+                    let hw_sq = hw * hw;
+                    let outer_sq = outer_hw * outer_hw;
+                    for seg in edge.points.windows(2) {
+                        let vx = seg[1][0] - seg[0][0];
+                        let vz = seg[1][1] - seg[0][1];
+                        let l2 = vx * vx + vz * vz;
+                        if l2 < 1e-4 {
+                            continue;
+                        }
+                        let t =
+                            (((wx - seg[0][0]) * vx + (wz - seg[0][1]) * vz) / l2).clamp(0.0, 1.0);
+                        let px = seg[0][0] + vx * t;
+                        let pz = seg[0][1] + vz * t;
+                        let d2 = (wx - px) * (wx - px) + (wz - pz) * (wz - pz);
+                        if d2 <= hw_sq {
+                            on_carriageway = true;
+                        } else if d2 <= outer_sq {
+                            on_sidewalk = true;
+                        }
+                    }
+                }
+            }
+        }
+        if on_carriageway {
+            best_y = best_y.max(base_y + NON_GRID_ROAD_SURFACE_OFFSET_M);
+        } else if on_sidewalk {
+            best_y = best_y.max(base_y + NON_GRID_SIDEWALK_SURFACE_OFFSET_M);
+        }
+    }
+
+    // 3. Flat graded parcel pads.
+    if let Some(pad) = region.parcel_pad_at(pt)
+        && pad.contains_pad(pt)
+    {
+        let pad_y = pad.pad_cm as f32 * 0.01;
+        if (0.02..=6.0).contains(&(pad_y - base_y)) {
+            best_y = best_y.max(pad_y);
+        }
+    }
+
+    best_y
+}
+
 pub fn explorer_position(world: &Sandbox) -> Vec3 {
     if let Some(position) = vehicle_rider_position(world, Point::new(0, 0)) {
         return position;
     }
     let mut at = ground(world.player()) + Vec3::Y * explorer_elevation(world);
-    if let Some(plan) = world.active_building_plan()
+    if world.active_building_plan().is_none()
+        && let Some(ng) = world.active_non_grid_building()
+    {
+        at.y = assembly_view::non_grid_floor_y(world, &ng, world.player_level()) + 0.04;
+    } else if let Some(plan) = world.active_building_plan()
         && let sandbox_world::WorldSource::Region(region) = world.worldgen()
         && region.features().pcg_v2
     {
         if let Some(pad) = region.parcel_pad_at(plan.id) {
             at.y += pad.pad_cm as f32 * 0.01;
         } else if world.player_level() == 0 {
-            at.y += terrain_y(world, world.player(), 0., 0.);
+            let raw_ty = terrain_y(world, world.player(), 0., 0.);
+            let surf_y = rendered_walkable_surface_y(world, world.player(), 0., 0.);
+            if surf_y > raw_ty + 1e-4 && assembly_view::subway::elevation(world).is_none() {
+                at.y = (at.y + raw_ty).max(surf_y);
+            } else {
+                at.y += raw_ty;
+            }
         }
     } else if world.player_level() == 0 {
-        at.y += terrain_y(world, world.player(), 0., 0.);
-        if world.active_building_plan().is_none()
-            && assembly_view::subway::elevation(world).is_none()
-        {
+        let raw_ty = terrain_y(world, world.player(), 0., 0.);
+        let surf_y = rendered_walkable_surface_y(world, world.player(), 0., 0.);
+        if surf_y > raw_ty + 1e-4 && assembly_view::subway::elevation(world).is_none() {
+            at.y = (at.y + raw_ty).max(surf_y);
+        } else {
+            at.y += raw_ty;
+        }
+        if !world.is_indoors() && assembly_view::subway::elevation(world).is_none() {
             let (grounded_y, walkable) =
                 sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
                     world,
@@ -7805,13 +9226,322 @@ pub fn route_in_rectangle(
     )
 }
 
+/// Convert a funnel-smoothed `sandbox_world::nav::router::SmoothPath2D` into a legal 4-connected
+/// step queue for the protagonist (`#659` protagonist <-> NPC nav parity).
+fn smooth_path_to_step_queue(
+    world: &Sandbox,
+    start: Point,
+    smooth: &sandbox_world::nav::router::SmoothPath2D,
+) -> Option<VecDeque<Point>> {
+    let tiles = smooth.to_tile_points();
+    if tiles.is_empty() {
+        return None;
+    }
+    let mut out = VecDeque::new();
+    let mut cur = start;
+    for target in tiles {
+        if target == cur {
+            continue;
+        }
+        if manhattan(cur, target) == 1 && world.can_step_between(cur, target) {
+            out.push_back(target);
+            cur = target;
+            continue;
+        }
+        // Bridge smoothed diagonal / multi-tile funnel segments along valid cardinal steps.
+        let pad = 6;
+        let bounds = [
+            cur.x.min(target.x) - pad,
+            cur.x.max(target.x) + pad,
+            cur.y.min(target.y) - pad,
+            cur.y.max(target.y) + pad,
+        ];
+        let seg = astar_grid_route(cur, target, false, true, Some(bounds), 512, |a, b| {
+            world.can_step_between(a, b)
+        })?;
+        for step in seg {
+            out.push_back(step);
+            cur = step;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Execute live `[P]` / Inspector `[Possess]` protagonist transfer onto `target_id` (`#558` Track 5):
+/// - Calls `world.set_active_protagonist(target_id)` (former protagonist resumes autonomous routines).
+/// - Clears transient `Expedition` buffers, bumps `view_restore_epoch`, disables follow cam.
+/// - Glides camera smoothly when `< 48 m`, or rebases `render_origin` + `camera_snap = true` when `>= 48 m`.
+/// - Rebinds `ExplorerCc0Player.agent_id` & `ActorSimLink` directly onto `target_id`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn possess_npc_in_client(
+    commands: &mut Commands,
+    expedition: &mut Expedition,
+    target_id: sandbox_world::agents::AgentId,
+    horizon_nav: Option<&mut HorizonNavState>,
+    locomotion: Option<&mut ExplorerLocomotion>,
+    follow: Option<&mut life_sim_hud::ResidentFollowCamState>,
+    inventory: Option<&mut gameplay::InventoryPanel>,
+    gameplay_panel: Option<&mut gameplay_panel::GameplayPanelState>,
+    explorer_players: Option<
+        &mut Query<(
+            &mut explorer_figure::ExplorerCc0Player,
+            Option<&mut unified_motion::ActorSimLink>,
+        )>,
+    >,
+) -> Result<f32, sandbox_world::ProtagonistSwitchError> {
+    let old_pt = expedition.world.player();
+    let target_pt = expedition.world.agent_position(target_id).point;
+    let dist_m = ((target_pt.x - old_pt.x) as f32).hypot((target_pt.y - old_pt.y) as f32);
+    let target_name = expedition
+        .world
+        .inspected_agent_live_snapshot(target_id)
+        .map(|snap| snap.display_name)
+        .unwrap_or_else(|| format!("Resident #{}", target_id.0));
+
+    expedition.world.set_active_protagonist(target_id)?;
+
+    // Clear all transient protagonist action/motion buffers and advance restore epoch.
+    expedition.path.clear();
+    expedition.stair_motion = None;
+    expedition.door_transfer = None;
+    expedition.shelf_reach = None;
+    expedition.plant_motion = None;
+    expedition.wall_transfer = None;
+    expedition.desk_draft = None;
+    expedition.bread.beat = None;
+    expedition.step_cooldown = 0.0;
+    expedition.camera_focus = None;
+    expedition.view_restore_epoch = expedition.view_restore_epoch.wrapping_add(1);
+
+    if let Some(nav) = horizon_nav {
+        nav.long_route = None;
+        nav.door_reach = None;
+        nav.restore_epoch = expedition.view_restore_epoch;
+    }
+    if let Some(loco) = locomotion {
+        loco.reset();
+    }
+    if let Some(follow) = follow {
+        follow.active = false;
+        follow.initialized = false;
+        follow.frame = None;
+    }
+
+    if dist_m >= POSSESS_CAMERA_SNAP_DISTANCE_M {
+        let new_origin = expedition.world.player().chunk().origin();
+        if expedition.render_origin != new_origin {
+            expedition.render_origin = new_origin;
+            expedition.origin_shifts = expedition.origin_shifts.saturating_add(1);
+            for (&coord, view) in &expedition.views {
+                commands
+                    .entity(view.entity)
+                    .insert(Transform::from_translation(ground_rel(
+                        coord.origin(),
+                        new_origin,
+                    )));
+            }
+        }
+        expedition.camera_snap = true;
+    } else {
+        expedition.camera_snap = false;
+    }
+
+    if let Some(players) = explorer_players {
+        for (mut player_rig, sim_link) in players.iter_mut() {
+            player_rig.agent_id = target_id;
+            if let Some(mut link) = sim_link {
+                link.0 = target_id;
+            }
+        }
+    }
+    if let Some(inv) = inventory {
+        inv.invalidate_view();
+    }
+    if let Some(gp) = gameplay_panel {
+        gp.active_dialogue = None;
+        gp.dirty = true;
+    }
+
+    expedition.status =
+        format!("Now controlling {target_name} (former protagonist is autonomous).");
+    Ok(dist_m)
+}
+
 pub fn set_route(expedition: &mut Expedition, to: Point, adjacent: bool) -> bool {
+    set_long_or_local_route(expedition, None, to, adjacent)
+}
+
+/// Plot a local A* path OR a continuous `2–20+ km` `Sandbox::plan_long_horizon_to` corridor
+/// route (on foot OR while driving `Car`/`Rv`/`Bicycle`) with no 16k-tile cap.
+pub fn set_long_or_local_route(
+    expedition: &mut Expedition,
+    mut nav: Option<&mut HorizonNavState>,
+    to: Point,
+    adjacent: bool,
+) -> bool {
+    let player = expedition.world.player();
+    let dist = manhattan(player, to);
+    if expedition.world.driving_vehicle().is_some() {
+        if dist <= 96
+            && !adjacent
+            && let Some(local) = astar_grid_route(
+                player,
+                to,
+                false,
+                false,
+                None,
+                MAX_ASTAR_EXPANSIONS,
+                |a, b| expedition.world.can_drive_vehicle_between(a, b),
+            )
+        {
+            if let Some(nav) = nav {
+                nav.long_route = None;
+            }
+            expedition.path = local;
+            expedition.status = "Driving to selected destination.".into();
+            return true;
+        }
+        if let Some(nav) = nav
+            && let Some(long_route) = expedition.world.plan_long_horizon_to(to, adjacent)
+        {
+            let rem_m = long_route.remaining_distance_m(player);
+            expedition.path.clear();
+            nav.long_route = Some(long_route);
+            expedition.status = format!(
+                "Long-horizon driving route plotted ({}).",
+                region_map_ui::format_horizon_distance(f64::from(rem_m))
+            );
+            return true;
+        }
+        expedition.status = "No drivable road route to that location.".into();
+        return false;
+    }
+    if dist <= 140 && !adjacent && expedition.world.player_level() == 0 {
+        let protagonist_id = expedition.world.active_protagonist_id();
+        let smooth = expedition.world.route_actor_smooth_2d(protagonist_id, to);
+        if let Some(path) = smooth_path_to_step_queue(&expedition.world, player, &smooth) {
+            if let Some(nav) = nav {
+                nav.long_route = None;
+            }
+            expedition.path = path;
+            expedition.status = "Moving to selected point.".into();
+            return true;
+        }
+    }
+    if dist <= 140
+        && let Some(path) = route(&expedition.world, to, adjacent)
+    {
+        if let Some(nav) = nav {
+            nav.long_route = None;
+        }
+        expedition.path = path;
+        expedition.status = "Moving to selected point.".into();
+        return true;
+    }
+    if let Some(nav) = nav.as_deref_mut()
+        && expedition.world.player_level() == 0
+        && matches!(
+            expedition.world.worldgen(),
+            sandbox_world::WorldSource::Region(_)
+        )
+        && let Some(long_route) = expedition.world.plan_long_horizon_to(to, adjacent)
+    {
+        let rem_m = long_route.remaining_distance_m(player);
+        expedition.path.clear();
+        nav.long_route = Some(long_route);
+        expedition.status = format!(
+            "Long-horizon route plotted ({}).",
+            region_map_ui::format_horizon_distance(f64::from(rem_m))
+        );
+        return true;
+    }
     let Some(path) = route(&expedition.world, to, adjacent) else {
         expedition.status = "No clear path to that location.".into();
         return false;
     };
+    if let Some(nav) = nav {
+        nav.long_route = None;
+    }
     expedition.path = path;
     expedition.status = "Moving to selected point.".into();
+    true
+}
+
+/// Pin a distant regional landmark (or custom waypoint) onto the Horizon Bearing Strip, `[M]`
+/// Atlas overlay, and 3D Horizon Beacon, optionally plotting a continuous long-horizon route.
+pub fn pin_landmark_and_route(
+    expedition: &mut Expedition,
+    nav: &mut HorizonNavState,
+    pin: PinnedLandmark,
+    plan_route: bool,
+) -> bool {
+    let dest = pin.arrival_portal;
+    let title = pin.title.clone();
+    nav.pinned_landmark = Some(pin);
+    if !plan_route {
+        expedition.status = format!("Pinned {title} on horizon.");
+        return true;
+    }
+    let routed = set_long_or_local_route(expedition, Some(nav), dest, false);
+    let player = expedition.world.player();
+    let dist_m = nav.long_route.as_ref().map_or_else(
+        || {
+            if !expedition.path.is_empty() {
+                expedition.path.len() as f64
+            } else {
+                f64::from(dest.x - player.x).hypot(f64::from(dest.y - player.y))
+            }
+        },
+        |lr| f64::from(lr.remaining_distance_m(player)),
+    );
+    if routed {
+        expedition.status = format!(
+            "Pinned & routed to {title} ({}).",
+            region_map_ui::format_horizon_distance(dist_m)
+        );
+    } else {
+        expedition.status = format!(
+            "Pinned {title} on horizon ({}; no direct route from here).",
+            region_map_ui::format_horizon_distance(dist_m)
+        );
+    }
+    routed
+}
+
+/// Clear any active pinned landmark and long-horizon corridor route.
+pub fn clear_pinned_landmark(expedition: &mut Expedition, nav: &mut HorizonNavState) {
+    nav.pinned_landmark = None;
+    nav.long_route = None;
+    expedition.status = "Cleared pinned horizon landmark.".into();
+}
+
+/// Sight along the camera's forward XZ direction (`[T]` Horizon Reticle Sighting) to lock onto,
+/// pin, and route toward a distant regional landmark visible on the horizon.
+pub fn sight_horizon_landmark(
+    expedition: &mut Expedition,
+    nav: &mut HorizonNavState,
+    view_fwd_xz: Vec2,
+) -> bool {
+    let dir = view_fwd_xz.normalize_or_zero();
+    if dir.length_squared() < 1e-4 {
+        return false;
+    }
+    let origin = streaming::live_stream_point(&expedition.world, expedition.render_origin);
+    let pin = {
+        let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen() else {
+            return false;
+        };
+        let catalog = region.landmarks();
+        catalog
+            .sight_along_ray(origin, [dir.x, dir.y], 35_000.0, 0.82)
+            .or_else(|| catalog.sight_along_ray(origin, [dir.x, dir.y], 35_000.0, 0.55))
+            .map(PinnedLandmark::from_regional)
+    };
+    let Some(pin) = pin else {
+        expedition.status = "No distant landmark in view along horizon reticle.".into();
+        return false;
+    };
+    let _ = pin_landmark_and_route(expedition, nav, pin, true);
     true
 }
 
@@ -7934,6 +9664,8 @@ pub(crate) fn move_explorer(
     keys: Res<ButtonInput<KeyCode>>,
     visuals: Option<Res<LaunchVisuals>>,
     region_map: Option<Res<region_map_ui::RegionMapState>>,
+    mut telemetry: Option<ResMut<StreamTelemetry>>,
+    mut horizon_nav: Option<ResMut<HorizonNavState>>,
     mut locomotion: Option<ResMut<ExplorerLocomotion>>,
     mut input_buffer: Option<ResMut<InputBuffer>>,
     mut camera_trauma: Option<ResMut<CameraTrauma>>,
@@ -7941,7 +9673,12 @@ pub(crate) fn move_explorer(
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
     let now_secs = time.elapsed_secs_f64();
+    if let Some(nav) = horizon_nav.as_deref_mut() {
+        nav.sync_restore_epoch(expedition.view_restore_epoch);
+    }
     let demo_active = visuals.is_some_and(|v| v.demo_active);
+    let tour_active = telemetry.as_deref().is_some_and(|t| t.tour_active);
+    let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let map_open = region_map_ui::is_open(region_map.as_deref());
     let control_state = ClientControlState::evaluate(&expedition, demo_active, map_open);
     if !control_state.allows_path_movement()
@@ -7952,6 +9689,9 @@ pub(crate) fn move_explorer(
     {
         if let Some(loco) = locomotion.as_deref_mut() {
             loco.reset();
+        }
+        if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+            t.travel_speed_mps = 0.0;
         }
         return;
     }
@@ -7964,20 +9704,111 @@ pub(crate) fn move_explorer(
             keys.pressed(KeyCode::KeyA),
             keys.pressed(KeyCode::KeyD),
         );
-        let speed_tiles = expedition.world.drive_speed_tiles_per_tick().unwrap_or(2);
-        let drive_step_secs =
-            (STEP_SECONDS * 1.45 / f32::from(speed_tiles.max(1))).clamp(0.032, STEP_SECONDS);
+        let driven = expedition.world.driven_vehicle();
+        let drive_step_secs = drive_step_seconds(
+            driven.map(|d| d.kind),
+            driven.map_or(2, |d| d.speed_tiles_per_tick),
+            shift_held,
+        );
         let (was_moving, prev_speed) = locomotion
             .as_deref()
             .map_or((false, 0.0), |l| (l.moving, l.velocity.length()));
         if let Some(loco) = locomotion.as_deref_mut() {
             loco.advance(intent, dt, drive_step_secs);
+            loco.sprint_active = false;
+            loco.sprint_blend = 0.0;
+            let steer_target = (f32::from(keys.pressed(KeyCode::KeyD))
+                - f32::from(keys.pressed(KeyCode::KeyA)))
+                * 0.65;
+            let steer_alpha = 1.0 - (-dt * 12.0).exp();
+            loco.vehicle_steer_rad += (steer_target - loco.vehicle_steer_rad) * steer_alpha;
         }
+        let has_long_route = horizon_nav
+            .as_deref()
+            .is_some_and(|n| n.long_route.is_some());
         if intent == IVec2::ZERO {
-            expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+            if !tour_active && (!expedition.path.is_empty() || has_long_route) {
+                if let Some(t) = telemetry.as_deref_mut() {
+                    t.travel_speed_mps = 1.0 / drive_step_secs;
+                }
+                if expedition.step_cooldown <= 0.0 {
+                    let player = expedition.world.player();
+                    let (next_step, used_long_route) =
+                        if let Some(next) = expedition.path.pop_front() {
+                            (Some(next), None)
+                        } else if let Some(mut lr) =
+                            horizon_nav.as_deref_mut().and_then(|n| n.long_route.take())
+                        {
+                            let mut next = None;
+                            while let Some(cand) = expedition.world.next_corridor_step(&mut lr) {
+                                if cand != player {
+                                    next = Some(cand);
+                                    break;
+                                }
+                            }
+                            if next.is_none() || lr.is_finished(player) {
+                                expedition.status = "Arrived at driving destination.".into();
+                                (None, None)
+                            } else {
+                                (next, Some(lr))
+                            }
+                        } else {
+                            (None, None)
+                        };
+                    if let Some(next) = next_step {
+                        let dx = (next.x - player.x).clamp(-1, 1);
+                        let dy = (next.y - player.y).clamp(-1, 1);
+                        let remainder = expedition.step_cooldown.max(-drive_step_secs * 0.5);
+                        expedition.step_cooldown = (remainder + drive_step_secs).max(0.0);
+                        match expedition.world.drive_vehicle_step(dx, dy) {
+                            sandbox_world::DriveStepResult::Moved { to, .. } => {
+                                expedition.visited.insert(to.chunk());
+                                expedition.camera_focus = None;
+                                if let Some(lr) = used_long_route {
+                                    if lr.is_finished(to) {
+                                        expedition.status =
+                                            "Arrived at driving destination.".into();
+                                    } else if let Some(nav) = horizon_nav.as_deref_mut() {
+                                        nav.long_route = Some(lr);
+                                    }
+                                }
+                            }
+                            sandbox_world::DriveStepResult::BlockedSurface
+                            | sandbox_world::DriveStepResult::BlockedObstacle => {
+                                if let Some(mut lr) = used_long_route {
+                                    let cur = expedition.world.player();
+                                    if expedition.world.refill_corridor_window(&mut lr, cur) {
+                                        if let Some(nav) = horizon_nav.as_deref_mut() {
+                                            nav.long_route = Some(lr);
+                                        }
+                                    } else {
+                                        expedition.status = "Driving route blocked ahead.".into();
+                                    }
+                                } else {
+                                    expedition.path.clear();
+                                    expedition.status = "Driving route blocked ahead.".into();
+                                }
+                            }
+                            sandbox_world::DriveStepResult::NotDriving
+                            | sandbox_world::DriveStepResult::InvalidDirection => {}
+                        }
+                    } else {
+                        expedition.step_cooldown = 0.0;
+                    }
+                }
+            } else {
+                expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+                if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+                    let decay = 1.0 - (-dt * 8.0).exp();
+                    t.travel_speed_mps += (0.0 - t.travel_speed_mps) * decay;
+                }
+            }
             return;
         }
         expedition.path.clear();
+        if let Some(nav) = horizon_nav.as_deref_mut() {
+            nav.long_route = None;
+        }
         let player = expedition.world.player();
         let prefer_x = locomotion.as_deref().is_none_or(|l| l.diagonal_prefer_x);
         let resolved = resolve_diagonal_step(player, intent, prefer_x, |a, b| {
@@ -7988,8 +9819,17 @@ pub(crate) fn move_explorer(
                 loco.distance_accum = loco.distance_accum.min(0.95);
             }
             expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+            if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+                t.travel_speed_mps = 0.0;
+            }
             return;
         };
+        if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+            let speed_frac = locomotion
+                .as_deref()
+                .map_or(1.0, |l| l.velocity.length().clamp(0.25, 1.0));
+            t.travel_speed_mps = speed_frac / drive_step_secs;
+        }
         let step_cost = if is_diag {
             std::f32::consts::FRAC_1_SQRT_2
         } else {
@@ -8040,6 +9880,9 @@ pub(crate) fn move_explorer(
         if let Some(loco) = locomotion.as_deref_mut() {
             loco.reset();
         }
+        if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+            t.travel_speed_mps = 0.0;
+        }
         if expedition.step_cooldown > 0.0 {
             return;
         }
@@ -8063,15 +9906,58 @@ pub(crate) fn move_explorer(
         IVec2::ZERO
     };
 
-    let (was_moving, prev_speed) = locomotion
+    let has_long_route = horizon_nav
         .as_deref()
-        .map_or((false, 0.0), |l| (l.moving, l.velocity.length()));
+        .is_some_and(|n| n.long_route.is_some());
+    let auto_walking = intent == IVec2::ZERO && (!expedition.path.is_empty() || has_long_route);
+    let can_sprint = shift_held
+        && (intent != IVec2::ZERO || auto_walking)
+        && expedition.world.player_bed_rest().is_none()
+        && expedition.world.player_home_activity().is_none();
+    let base_step_secs = explorer_step_seconds(can_sprint, expedition.world.is_indoors());
+    let step_secs = if tour_active && auto_walking {
+        base_step_secs.max(1.0 / expedition_tour::FOOT_MAX_SPEED_MPS)
+    } else {
+        base_step_secs
+    };
+
     if let Some(loco) = locomotion.as_deref_mut() {
-        loco.advance(intent, dt, STEP_SECONDS);
+        loco.advance(intent, dt, step_secs);
+        loco.sprint_active = can_sprint;
+        let sprint_target = if can_sprint { 1.0 } else { 0.0 };
+        let sprint_alpha = 1.0 - (-dt * 10.0).exp();
+        loco.sprint_blend += (sprint_target - loco.sprint_blend) * sprint_alpha;
+        loco.vehicle_steer_rad *= 1.0 - (-dt * 12.0).exp();
+    }
+
+    // Publish protagonist continuous velocity onto `AgentKinematic::{vel_x, vel_y}` so Tier-0
+    // ORCA crowd avoidance (`#659`) perceives live protagonist motion and yields smoothly.
+    let protagonist_id = expedition.world.active_protagonist_id();
+    let live_vel_mps = if intent != IVec2::ZERO {
+        let dir = Vec2::new(intent.x as f32, intent.y as f32).normalize_or_zero();
+        let spd = locomotion
+            .as_deref()
+            .map_or(1.0, |l| l.velocity.length().clamp(0.0, 1.0))
+            / step_secs.max(0.05);
+        [dir.x * spd.min(5.5), dir.y * spd.min(5.5)]
+    } else if auto_walking {
+        let next_pt = expedition.path.front().copied();
+        next_pt.map_or([0.0, 0.0], |np| {
+            let p = expedition.world.player();
+            let d = Vec2::new((np.x - p.x) as f32, (np.y - p.y) as f32).normalize_or_zero();
+            let spd = (1.0 / step_secs.max(0.05)).min(4.5);
+            [d.x * spd, d.y * spd]
+        })
+    } else {
+        [0.0, 0.0]
+    };
+    if let Some(k) = expedition.world.agents.get_kinematic_mut(protagonist_id) {
+        let pos_2d = sandbox_world::nav::orca::kinematic_world_pos_2d(k);
+        sandbox_world::nav::orca::write_kinematic_world_pos_vel(k, pos_2d, live_vel_mps);
     }
 
     // Honor longer external cooldowns (stretcher push, demo pause).
-    if expedition.step_cooldown > STEP_SECONDS + 0.01 {
+    if expedition.step_cooldown > step_secs + 0.02 {
         if let Some(loco) = locomotion.as_deref_mut() {
             loco.distance_accum = loco.distance_accum.min(0.95);
         }
@@ -8081,38 +9967,49 @@ pub(crate) fn move_explorer(
     let player = expedition.world.player();
     if intent != IVec2::ZERO {
         expedition.path.clear();
+        if let Some(nav) = horizon_nav.as_deref_mut() {
+            nav.long_route = None;
+        }
         let prefer_x = locomotion.as_deref().is_none_or(|l| l.diagonal_prefer_x);
+        let outdoor_ground = expedition.world.player_level() == 0 && !expedition.world.is_indoors();
         let resolved = resolve_diagonal_step(player, intent, prefer_x, |a, b| {
             expedition.world.can_step_between(a, b)
+                && (!outdoor_ground
+                    || expedition
+                        .world
+                        .actor_step_cost(protagonist_id, a, b, b)
+                        .is_some())
         });
         let Some(((dx, dy), is_diag, next_prefer_x)) = resolved else {
             if let Some(loco) = locomotion.as_deref_mut() {
                 loco.distance_accum = loco.distance_accum.min(0.95);
             }
             expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+            if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+                t.travel_speed_mps = 0.0;
+            }
             return;
         };
+        if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+            t.travel_speed_mps = 1.0 / step_secs;
+        }
         let step_cost = if is_diag {
             std::f32::consts::FRAC_1_SQRT_2
         } else {
             1.0
         };
         let should_step = if let Some(loco) = locomotion.as_deref_mut() {
-            if !was_moving && prev_speed < 0.05 && expedition.step_cooldown <= 0.0 {
-                loco.distance_accum += step_cost;
-            }
             if loco.consume_step(step_cost) {
                 loco.diagonal_prefer_x = next_prefer_x;
-                expedition.step_cooldown = ((step_cost - loco.distance_accum).max(0.0)
-                    * STEP_SECONDS)
-                    .clamp(0.001, STEP_SECONDS);
+                expedition.step_cooldown = ((step_cost - loco.distance_accum).max(0.0) * step_secs)
+                    .clamp(0.001, step_secs);
                 true
             } else {
                 expedition.step_cooldown = expedition.step_cooldown.max(0.0);
                 false
             }
         } else if expedition.step_cooldown <= 0.0 {
-            let step_dur = STEP_SECONDS * step_cost;
+            let step_dur = step_secs * step_cost;
             let remainder = expedition.step_cooldown.max(-step_dur * 0.5);
             expedition.step_cooldown = (remainder + step_dur).max(0.0);
             true
@@ -8125,6 +10022,7 @@ pub(crate) fn move_explorer(
         {
             try_flush_buffered_world_actions(
                 &mut expedition,
+                horizon_nav.as_deref_mut(),
                 input_buffer.as_deref_mut(),
                 camera_trauma.as_deref_mut(),
                 now_secs,
@@ -8136,26 +10034,68 @@ pub(crate) fn move_explorer(
     if expedition.step_cooldown > 0.0 {
         return;
     }
-    let movement = if let Some(step) = expedition.visit.step.take() {
+    let (movement, used_long_route) = if let Some(step) = expedition.visit.step.take() {
         expedition.path.clear();
-        Some(step)
+        if let Some(nav) = horizon_nav.as_deref_mut() {
+            nav.long_route = None;
+        }
+        (Some(step), None)
+    } else if let Some(next) = expedition.path.pop_front() {
+        (Some((next.x - player.x, next.y - player.y)), None)
+    } else if let Some(mut lr) = horizon_nav.as_deref_mut().and_then(|n| n.long_route.take()) {
+        let mut next = None;
+        while let Some(cand) = expedition.world.next_corridor_step(&mut lr) {
+            if cand != player {
+                next = Some(cand);
+                break;
+            }
+        }
+        if let Some(step_pt) = next {
+            (
+                Some((
+                    (step_pt.x - player.x).clamp(-1, 1),
+                    (step_pt.y - player.y).clamp(-1, 1),
+                )),
+                Some(lr),
+            )
+        } else {
+            expedition.status = "Arrived at destination.".into();
+            (None, None)
+        }
     } else {
-        expedition
-            .path
-            .pop_front()
-            .map(|next| (next.x - player.x, next.y - player.y))
+        (None, None)
     };
     if let Some((dx, dy)) = movement {
-        let remainder = expedition.step_cooldown.max(-STEP_SECONDS * 0.5);
-        expedition.step_cooldown = (remainder + STEP_SECONDS).max(0.0);
+        if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+            t.travel_speed_mps = 1.0 / step_secs;
+        }
+        let remainder = expedition.step_cooldown.max(-step_secs * 0.5);
+        expedition.step_cooldown = (remainder + step_secs).max(0.0);
         if perform_explorer_step(&mut expedition, dx, dy, demo_active) {
+            if let Some(lr) = used_long_route {
+                if lr.is_finished(expedition.world.player()) {
+                    expedition.status = "Arrived at destination.".into();
+                } else if let Some(nav) = horizon_nav.as_deref_mut() {
+                    nav.long_route = Some(lr);
+                }
+            }
             if control_state.allows_world_interact() {
                 try_flush_buffered_world_actions(
                     &mut expedition,
+                    horizon_nav.as_deref_mut(),
                     input_buffer.as_deref_mut(),
                     camera_trauma.as_deref_mut(),
                     now_secs,
                 );
+            }
+        } else if let Some(mut lr) = used_long_route {
+            let cur = expedition.world.player();
+            if expedition.world.refill_corridor_window(&mut lr, cur) {
+                if let Some(nav) = horizon_nav.as_deref_mut() {
+                    nav.long_route = Some(lr);
+                }
+            } else {
+                expedition.status = "The long-horizon route is blocked.".into();
             }
         } else if !expedition.path.is_empty() {
             expedition.path.clear();
@@ -8163,6 +10103,9 @@ pub(crate) fn move_explorer(
         }
     } else {
         expedition.step_cooldown = 0.0;
+        if !tour_active && let Some(t) = telemetry.as_deref_mut() {
+            t.travel_speed_mps = 0.0;
+        }
     }
 }
 
@@ -8203,6 +10146,17 @@ pub fn follow_explorer(
         (&mut Transform, &mut Visibility),
         (
             With<ObjectiveBeacon>,
+            Without<PinnedHorizonBeacon3d>,
+            Without<ExplorerView>,
+            Without<Camera3d>,
+            Without<IndustryActor>,
+        ),
+    >,
+    mut horizon_beacon: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<PinnedHorizonBeacon3d>,
+            Without<ObjectiveBeacon>,
             Without<ExplorerView>,
             Without<Camera3d>,
             Without<IndustryActor>,
@@ -8218,9 +10172,33 @@ pub fn follow_explorer(
     let origin_shift = prev_origin
         .replace(expedition.render_origin)
         .filter(|&prev| prev != expedition.render_origin)
-        .map_or(Vec3::ZERO, |prev| ground(prev) - offset);
+        .map_or(Vec3::ZERO, |prev| {
+            ground_rel(prev, expedition.render_origin)
+        });
     let origin_rebased = origin_shift != Vec3::ZERO;
-    let ride = vehicle_rider_position(&expedition.world, expedition.render_origin);
+    if let Some(nav) = feel.horizon_nav.as_deref_mut() {
+        nav.sync_restore_epoch(expedition.view_restore_epoch);
+        if let Some(dr) = nav.door_reach.as_mut()
+            && dr.advance(time.delta_secs())
+        {
+            nav.door_reach = None;
+        }
+    }
+    let smooth_vehicle = if let Some(av) = feel.active_vehicle.as_deref_mut() {
+        av.step_for_frame(
+            &expedition,
+            feel.horizon_nav.as_deref(),
+            time.delta_secs(),
+            time.elapsed_secs_f64(),
+        )
+    } else {
+        None
+    };
+    let ride = vehicle_rider_position_with_smooth(
+        feel.active_vehicle.as_deref(),
+        &expedition.world,
+        expedition.render_origin,
+    );
     let door = expedition.door_transfer.as_mut().map(|transfer| {
         let done = transfer.advance(time.delta_secs());
         (transfer.position() - offset, done)
@@ -8354,19 +10332,24 @@ pub fn follow_explorer(
         transform.translation = moved;
         if walking
             && expedition.world.player_level() == 0
-            && expedition.world.active_building_plan().is_none()
+            && !expedition.world.is_indoors()
             && [previous, transform.translation].into_iter().any(|at| {
                 terrain_active(&expedition.world, render_cell(expedition.render_origin, at))
             })
             && subway::elevation(&expedition.world).is_none()
         {
             let at = transform.translation;
-            let ty = terrain_y(&expedition.world, expedition.render_origin, at.x, at.z);
+            let ty = rendered_walkable_surface_y(
+                &expedition.world,
+                expedition.render_origin,
+                at.x,
+                at.z,
+            );
             let (grounded_y, walkable) =
                 sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
                     &expedition.world,
                     [offset.x + at.x, offset.z + at.z],
-                    0.0,
+                    assembly_view::PAVEMENT_HEIGHT,
                     ty,
                 );
             transform.translation.y = if walkable {
@@ -8390,6 +10373,7 @@ pub fn follow_explorer(
             }
         }
     }
+    let mut cam_pos_world = desired;
     if let Ok((mut transform, mut projection)) = camera.single_mut() {
         // Always anchor the orthographic camera onto the smoothly interpolated explorer
         // translation while walking (not only under `smooth_walk_mps`), eliminating the
@@ -8436,16 +10420,48 @@ pub fn follow_explorer(
             } else {
                 None
             };
-            let mut pose = aisle.unwrap_or_else(|| archviz_camera_pose(&expedition, cam_anchor));
-            // Pull ArchViz lens forward along camera arm before clipping behind walls/partitions.
+            let mut pose = aisle.unwrap_or_else(|| {
+                archviz_camera_pose_with_vehicle_heading(
+                    &expedition,
+                    cam_anchor,
+                    smooth_vehicle.map(|v| v.heading_rad),
+                )
+            });
+            // Pull ArchViz lens forward or slide laterally (±12°) around walls, trees & planters.
             if !fixed_photo
                 && aisle.is_none()
                 && !expedition.force_exterior
                 && expedition.proc_interior.is_none()
                 && expedition.castle_focus.is_none()
             {
-                pose.translation =
+                let cleared_eye =
                     archviz_camera_occlusion_clear(&expedition, cam_anchor, pose.translation);
+                let old_arm_xz = (pose.translation - cam_anchor).xz();
+                let new_arm_xz = (cleared_eye - cam_anchor).xz();
+                if old_arm_xz.length_squared() > 0.04 && new_arm_xz.length_squared() > 0.04 {
+                    let old_yaw = old_arm_xz.x.atan2(old_arm_xz.y);
+                    let new_yaw = new_arm_xz.x.atan2(new_arm_xz.y);
+                    let delta_yaw = (new_yaw - old_yaw + std::f32::consts::PI)
+                        .rem_euclid(std::f32::consts::TAU)
+                        - std::f32::consts::PI;
+                    if delta_yaw.abs() > 0.01 {
+                        pose.rotation = Quat::from_rotation_y(delta_yaw) * pose.rotation;
+                    }
+                }
+                pose.translation = cleared_eye;
+                if !expedition.world.is_indoors()
+                    && expedition.world.player_level() == 0
+                    && let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+                    && (region.features().pcg_v2 || region.features().geology_v3)
+                {
+                    let eye_ground_y = rendered_walkable_surface_y(
+                        &expedition.world,
+                        expedition.render_origin,
+                        pose.translation.x,
+                        pose.translation.z,
+                    );
+                    pose.translation.y = pose.translation.y.max(eye_ground_y + 1.05);
+                }
             }
             let archviz_smooth = if reduce_motion {
                 1.0
@@ -8624,6 +10640,7 @@ pub fn follow_explorer(
                 }
             }
         }
+        cam_pos_world = transform.translation;
     }
     if let Ok((mut transform, mut visibility)) = beacon.single_mut() {
         let objective = target(&expedition.world);
@@ -8637,9 +10654,43 @@ pub fn follow_explorer(
         };
         let pulse = (time.elapsed_secs() * 3.0).sin();
         let elevation = terrain_y(&expedition.world, objective, 0., 0.);
-        transform.translation =
-            ground(objective) - offset + Vec3::Y * (1.9 + pulse * 0.13 + elevation);
+        transform.translation = ground_rel(objective, expedition.render_origin)
+            + Vec3::Y * (1.9 + pulse * 0.13 + elevation);
         transform.scale = Vec3::splat(1.0 + pulse * 0.13);
+    }
+    if let Ok((mut transform, mut visibility)) = horizon_beacon.single_mut() {
+        let hud_visible = feel
+            .hud_vis
+            .as_deref()
+            .is_none_or(|h| h.0 != Visibility::Hidden);
+        if hud_visible
+            && expedition.world.player_level() == 0
+            && let Some(pin) = feel
+                .horizon_nav
+                .as_deref()
+                .and_then(|n| n.pinned_landmark.as_ref())
+        {
+            let rel_xz = ground_rel(pin.anchor, expedition.render_origin);
+            let crown_y = pin.elevation_m + pin.silhouette_height_m.max(12.0) + 12.0;
+            let raw_pos = Vec3::new(rel_xz.x, crown_y, rel_xz.z);
+            let delta = raw_pos - cam_pos_world;
+            let dist = delta.length().max(1.0);
+            let max_beacon_dist = 13_500.0_f32;
+            let pos = if dist > max_beacon_dist {
+                cam_pos_world + delta * (max_beacon_dist / dist)
+            } else {
+                raw_pos
+            };
+            let placed_dist = (pos - cam_pos_world).length().max(20.0);
+            let scale = (placed_dist * 0.0085).clamp(1.2, 48.0);
+            let pulse = (time.elapsed_secs() * 2.2).sin();
+            transform.translation = pos + Vec3::Y * (pulse * scale * 0.18);
+            transform.rotation = Quat::from_rotation_y(time.elapsed_secs() * 0.9);
+            transform.scale = Vec3::splat(scale);
+            visibility.set_if_neq(Visibility::Inherited);
+        } else {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
     }
     if door.is_some_and(|(_, done)| done) {
         expedition.door_transfer = None;
@@ -9511,9 +11562,714 @@ mod tests {
                     "geo_ortho near plane must stay 0.10, got {}",
                     ortho.near
                 );
-                assert_eq!(ortho.far, 12_000.0);
+                assert!(
+                    ortho.far >= 12_000.0,
+                    "geo_ortho far plane must cover >= 12 km horizon, got {}",
+                    ortho.far
+                );
             }
             other => panic!("expected Orthographic projection, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn drive_step_seconds_matches_smooth_car_cruise_and_boost_cadence() {
+        use sandbox_world::nav::VehicleKind;
+        let car_cruise_mps = 1.0 / drive_step_seconds(Some(VehicleKind::Car), 2, false);
+        let car_boost_mps = 1.0 / drive_step_seconds(Some(VehicleKind::Car), 2, true);
+        assert!(
+            (16.0..=18.0).contains(&car_cruise_mps),
+            "Car normal cruise must sit in 16..=18 m/s, got {car_cruise_mps:.2} m/s"
+        );
+        assert!(
+            (22.5..=25.5).contains(&car_boost_mps),
+            "Car Shift boost must sit around ~24 m/s, got {car_boost_mps:.2} m/s"
+        );
+        assert!(
+            drive_step_seconds(Some(VehicleKind::Car), 2, false)
+                < drive_step_seconds(Some(VehicleKind::Rv), 2, false)
+        );
+        assert!(
+            drive_step_seconds(Some(VehicleKind::Rv), 2, false)
+                < drive_step_seconds(Some(VehicleKind::Bicycle), 1, false)
+        );
+    }
+
+    #[test]
+    fn pin_landmark_sight_horizon_and_long_horizon_set_route_work_on_foot_and_in_car() {
+        let world = Sandbox::new_region_v2(DEFAULT_SEED).expect("v300 regional sandbox");
+        let mut exp = Expedition::test_instance(world);
+        let mut nav = HorizonNavState::default();
+        let target_lm = {
+            let sandbox_world::WorldSource::Region(region) = exp.world.worldgen() else {
+                panic!("expected regional world");
+            };
+            region
+                .landmarks()
+                .horizon_majors()
+                .max_by(|a, b| a.silhouette_height_m.total_cmp(&b.silhouette_height_m))
+                .expect("at least one major regional landmark")
+                .clone()
+        };
+        let p = exp.world.player();
+        let dir = Vec2::new(
+            (target_lm.anchor.x - p.x) as f32,
+            (target_lm.anchor.y - p.y) as f32,
+        )
+        .normalize_or_zero();
+        assert!(
+            sight_horizon_landmark(&mut exp, &mut nav, dir),
+            "[T] horizon reticle sighting must lock onto distant landmark in view"
+        );
+        assert!(nav.pinned_landmark.is_some());
+
+        // Direct pin & long-horizon route on foot (> 140 m bypasses 16k tile cap).
+        let pin = PinnedLandmark::from_regional(&target_lm);
+        let _ = pin_landmark_and_route(&mut exp, &mut nav, pin, true);
+        assert!(nav.pinned_landmark.is_some());
+        if manhattan(exp.world.player(), target_lm.arrival_portal) > 140 {
+            assert!(
+                nav.long_route.is_some() || !exp.path.is_empty(),
+                "long-horizon pin should populate continuous route or local path"
+            );
+        }
+
+        // Clear pin resets both pinned landmark and active long-horizon route.
+        clear_pinned_landmark(&mut exp, &mut nav);
+        assert!(nav.pinned_landmark.is_none());
+        assert!(nav.long_route.is_none());
+    }
+
+    #[test]
+    fn archviz_camera_occlusion_clear_slides_laterally_around_narrow_obstacle() {
+        let origin = Point::new(0, 0);
+        let subject = Vec3::new(0.25, 1.6, 0.0);
+        let desired_eye = Vec3::new(0.25, 1.6, 4.8);
+        // Single narrow tree/planter tile blocking the straight camera arm at (0, 4).
+        let pillar = Point::new(0, 4);
+        let open = |pt: Point| pt != pillar;
+        let straight = resolve_archviz_arm_clearance(
+            subject,
+            desired_eye,
+            ARCHVIZ_CAMERA_CLEARANCE_RADIUS,
+            ARCHVIZ_CAMERA_MIN_ARM,
+            origin,
+            open,
+            |a, b| open(a) && open(b),
+        );
+        let slid =
+            resolve_archviz_arm_with_lateral_slide(subject, desired_eye, origin, open, |a, b| {
+                open(a) && open(b)
+            });
+        assert!(
+            (slid - subject).length() > (straight - subject).length() + 0.5,
+            "±12° lateral slide ({:.2} m) should preserve significantly more arm clearance than straight pullback ({:.2} m)",
+            (slid - subject).length(),
+            (straight - subject).length()
+        );
+        assert!(
+            (slid.x - subject.x).abs() > 0.25,
+            "lateral yaw slide should offset X around obstacle, got {slid:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_walkable_surface_y_stays_at_or_above_dem_and_matches_bridge_decks() {
+        let world = Sandbox::new_region_v2(42).expect("v300 regional sandbox");
+        let p = world.player();
+        let raw_y = terrain_y(&world, p, 0.0, 0.0);
+        let surf_y = rendered_walkable_surface_y(&world, p, 0.0, 0.0);
+        assert!(
+            surf_y.is_finite() && surf_y >= raw_y - 1e-4,
+            "rendered_walkable_surface_y ({surf_y}) must never sink below DEM terrain_y ({raw_y})"
+        );
+    }
+
+    #[test]
+    fn wave5_fixture_atomic_mapping_and_headless_trajectory_gizmos_are_safe() {
+        use sandbox_world::{PlayerFixtureActionKind as F, routines::atomic::AtomicKind as A};
+        assert_eq!(fixture_kind_to_atomic(F::Toilet), A::UseToilet);
+        assert_eq!(fixture_kind_to_atomic(F::Shower), A::TakeShower);
+        assert_eq!(fixture_kind_to_atomic(F::Vanity), A::BrushTeeth);
+        assert_eq!(fixture_kind_to_atomic(F::Bed), A::Sleep);
+        assert_eq!(fixture_kind_to_atomic(F::Stove), A::PrepareBreakfast);
+        assert_eq!(fixture_kind_to_atomic(F::DinerSeat), A::EatMeal);
+        assert_eq!(fixture_kind_to_atomic(F::Workstation), A::WorkShift);
+        assert_eq!(fixture_kind_to_atomic(F::ClinicTreatment), A::TreatInjury);
+        assert_eq!(fixture_kind_to_atomic(F::LaundryWash), A::TakeShower);
+        assert_eq!(fixture_kind_to_atomic(F::BankPostal), A::WorkShift);
+        assert_eq!(
+            fixture_kind_to_atomic(F::LibraryStudy),
+            A::LeisureActivity(sandbox_world::ai::utility::LeisureActivity::Reading)
+        );
+        assert_eq!(fixture_kind_to_atomic(F::WardrobeChange), A::ChangeClothes);
+        assert_eq!(fixture_kind_to_atomic(F::CleanRestroom), A::BrushTeeth);
+        assert_eq!(fixture_kind_to_atomic(F::RepairUtility), A::WorkShift);
+
+        // Distinct color tags across home, workplace, shop, restroom, and entertainment venues.
+        assert_ne!(
+            trajectory_venue_gizmo_color(sandbox_world::agents::venue_tag::HOME),
+            trajectory_venue_gizmo_color(sandbox_world::agents::venue_tag::WORKPLACE)
+        );
+        assert_ne!(
+            trajectory_venue_gizmo_color(sandbox_world::agents::venue_tag::SHOP),
+            trajectory_venue_gizmo_color(sandbox_world::agents::venue_tag::RESTROOM)
+        );
+
+        // Running the 3D Gizmos trajectory system under MinimalPlugins (no GizmoPlugin) must never panic.
+        let mut app = App::new();
+        app.insert_resource(Expedition::test_instance(Sandbox::new(42)))
+            .insert_resource(life_sim_hud::LifeSimHudState::new(true, 3))
+            .init_resource::<life_sim_hud::ResidentFollowCamState>()
+            .add_systems(Update, draw_inspected_npc_trajectory_gizmos);
+        app.update();
+    }
+
+    #[test]
+    fn wave6_v400_non_grid_archviz_camera_stays_strictly_inside_building_obb() {
+        let mut world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            worldgen::regional::WorldFeatures::for_version(
+                worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            ),
+        )
+        .expect("v400 regional sandbox");
+        let target = match world.worldgen() {
+            sandbox_world::WorldSource::Region(region) => region
+                .non_grid_towns()
+                .iter()
+                .flat_map(|t| t.buildings.iter().copied())
+                .find_map(|b| {
+                    let fix = region.non_grid_interior_fixtures(b.id)?;
+                    Some((b, fix.entry))
+                }),
+            _ => None,
+        };
+        let (ng, entry_pt) = target.expect("v400 non-grid building");
+        assert!(world.teleport_to_storey(worldgen::storeys::StoreyPosition {
+            point: entry_pt,
+            level: 0,
+        }));
+        assert!(world.active_non_grid_building().is_some());
+        assert!(world.is_indoors());
+
+        let mut exp = Expedition::test_instance(world);
+        exp.camera_mode = CameraMode::ArchVizPerspective;
+        exp.force_exterior = false;
+        assert!(
+            !should_allow_occlusion_cue(&exp),
+            "occlusion cue must stay hidden inside open v400 non-grid interior"
+        );
+
+        let ro = ground(exp.render_origin);
+        let cam_anchor = explorer_position(&exp.world) - ro;
+        let pose = archviz_camera_pose(&exp, cam_anchor);
+        let c = ng.obb.angle_rad.cos();
+        let s = ng.obb.angle_rad.sin();
+        let check_inside = |eye: Vec3, margin: f64| {
+            let wx = f64::from(eye.x + ro.x);
+            let wz = f64::from(eye.z + ro.z);
+            let dx = wx - ng.obb.center[0];
+            let dz = wz - ng.obb.center[1];
+            let lx = (dx * c + dz * s).abs();
+            let lz = (-dx * s + dz * c).abs();
+            assert!(
+                lx <= ng.obb.half_extents[0] - margin + 1e-3
+                    && lz <= ng.obb.half_extents[1] - margin + 1e-3,
+                "ArchViz indoor eye local ({lx:.2}, {lz:.2}) must stay inside OBB half_extents ({:.2}, {:.2}) - {margin:.2}",
+                ng.obb.half_extents[0],
+                ng.obb.half_extents[1]
+            );
+        };
+        check_inside(pose.translation, 0.30);
+
+        // Even an extreme exterior desired eye must be clamped strictly back inside `ng.obb`.
+        let far_outside = pose.translation + Vec3::new(25.0, 4.0, -25.0);
+        let cleared = archviz_camera_occlusion_clear(&exp, cam_anchor, far_outside);
+        check_inside(cleared, 0.25);
+    }
+
+    #[test]
+    fn wave7_possess_npc_clears_buffers_glides_near_and_rebases_far() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            worldgen::regional::WorldFeatures::for_version(
+                worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            ),
+        )
+        .expect("v400 regional sandbox");
+        world.populate_regional_living_world(32);
+        let start_pt = world.player();
+        let near_id = (1..world.agents.len())
+            .map(|i| sandbox_world::agents::AgentId(i as u32))
+            .find(|&id| world.agents.is_alive(id))
+            .expect("live NPC for near possess");
+        let far_id = (1..world.agents.len())
+            .map(|i| sandbox_world::agents::AgentId(i as u32))
+            .find(|&id| id != near_id && world.agents.is_alive(id))
+            .expect("second live NPC for far possess");
+        // Place near_id within 12 m (< 48 m glide) and far_id at +96 m (>= 48 m rebase).
+        if let Some(k) = world.agents.get_kinematic_mut(near_id) {
+            k.pos_x = start_pt.x + 10;
+            k.pos_y = start_pt.y + 4;
+            k.level = 0;
+        }
+        if let Some(k) = world.agents.get_kinematic_mut(far_id) {
+            k.pos_x = start_pt.x + 96;
+            k.pos_y = start_pt.y + 12;
+            k.level = 0;
+        }
+
+        let mut app = App::new();
+        let mut exp = Expedition::test_instance(world);
+        exp.path.push_back(Point::new(start_pt.x + 1, start_pt.y));
+        exp.camera_focus = Some(Vec3::new(1.0, 0.0, 1.0));
+        exp.step_cooldown = 0.12;
+        let epoch0 = exp.view_restore_epoch;
+        app.insert_resource(exp);
+        app.init_resource::<HorizonNavState>();
+        app.init_resource::<ExplorerLocomotion>();
+        app.init_resource::<life_sim_hud::ResidentFollowCamState>();
+        app.init_resource::<gameplay::InventoryPanel>();
+        app.insert_resource(gameplay_panel::GameplayPanelState::new(false, 0));
+        let player_ent = app
+            .world_mut()
+            .spawn((
+                explorer_figure::ExplorerCc0Player {
+                    agent_id: sandbox_world::agents::AgentId(0),
+                    world_seed: 42,
+                    clothing_state: sandbox_world::routines::atomic::ClothingState::Everyday,
+                    outdoors: true,
+                    precip: sandbox_world::PrecipitationState::None,
+                    l_hand_ent: None,
+                    r_hand_ent: None,
+                    head_ent: None,
+                    spine1_ent: None,
+                    daypack_spawned: false,
+                },
+                unified_motion::ActorSimLink::new(sandbox_world::agents::AgentId(0)),
+            ))
+            .id();
+
+        // 1. Near possess (< 48 m): smooth glide (camera_snap == false), buffers cleared, rig rebound.
+        let near_dist = app
+            .world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut exp: ResMut<Expedition>,
+                      mut nav: ResMut<HorizonNavState>,
+                      mut loco: ResMut<ExplorerLocomotion>,
+                      mut follow: ResMut<life_sim_hud::ResidentFollowCamState>,
+                      mut inv: ResMut<gameplay::InventoryPanel>,
+                      mut gp: ResMut<gameplay_panel::GameplayPanelState>,
+                      mut pq: Query<(
+                    &mut explorer_figure::ExplorerCc0Player,
+                    Option<&mut unified_motion::ActorSimLink>,
+                )>| {
+                    possess_npc_in_client(
+                        &mut commands,
+                        &mut exp,
+                        near_id,
+                        Some(&mut nav),
+                        Some(&mut loco),
+                        Some(&mut follow),
+                        Some(&mut inv),
+                        Some(&mut gp),
+                        Some(&mut pq),
+                    )
+                },
+            )
+            .expect("near possess system")
+            .expect("near possess ok");
+        assert!(near_dist < POSSESS_CAMERA_SNAP_DISTANCE_M);
+        {
+            let exp = app.world().resource::<Expedition>();
+            assert_eq!(exp.world.active_protagonist_id(), near_id);
+            assert!(exp.path.is_empty());
+            assert!(exp.camera_focus.is_none());
+            assert_eq!(exp.view_restore_epoch, epoch0 + 1);
+            assert!(
+                !exp.camera_snap,
+                "near possess (< 48 m) must smoothly glide camera"
+            );
+        }
+        assert_eq!(
+            app.world()
+                .get::<explorer_figure::ExplorerCc0Player>(player_ent)
+                .expect("player rig")
+                .agent_id,
+            near_id
+        );
+        assert_eq!(
+            app.world()
+                .get::<unified_motion::ActorSimLink>(player_ent)
+                .expect("ActorSimLink")
+                .agent_id(),
+            near_id
+        );
+
+        // 2. Far possess (>= 48 m): render_origin rebased + camera_snap == true.
+        let far_dist = app
+            .world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut exp: ResMut<Expedition>,
+                      mut nav: ResMut<HorizonNavState>,
+                      mut loco: ResMut<ExplorerLocomotion>,
+                      mut follow: ResMut<life_sim_hud::ResidentFollowCamState>,
+                      mut inv: ResMut<gameplay::InventoryPanel>,
+                      mut gp: ResMut<gameplay_panel::GameplayPanelState>,
+                      mut pq: Query<(
+                    &mut explorer_figure::ExplorerCc0Player,
+                    Option<&mut unified_motion::ActorSimLink>,
+                )>| {
+                    possess_npc_in_client(
+                        &mut commands,
+                        &mut exp,
+                        far_id,
+                        Some(&mut nav),
+                        Some(&mut loco),
+                        Some(&mut follow),
+                        Some(&mut inv),
+                        Some(&mut gp),
+                        Some(&mut pq),
+                    )
+                },
+            )
+            .expect("far possess system")
+            .expect("far possess ok");
+        assert!(far_dist >= POSSESS_CAMERA_SNAP_DISTANCE_M);
+        let exp = app.world().resource::<Expedition>();
+        assert_eq!(exp.world.active_protagonist_id(), far_id);
+        assert!(
+            exp.camera_snap,
+            "far possess (>= 48 m) must snap & rebase origin"
+        );
+        assert_eq!(exp.render_origin, exp.world.player().chunk().origin());
+        assert!(exp.origin_shifts >= 1);
+    }
+
+    #[test]
+    fn wave7_natural_cadence_curve_and_pavement_grounding_match_specs() {
+        assert!((assembly_view::PAVEMENT_HEIGHT - 0.065).abs() < 1e-6);
+        assert!(explorer_step_seconds(true, false) < explorer_step_seconds(false, false));
+        assert!(explorer_step_seconds(false, false) < explorer_step_seconds(false, true));
+    }
+
+    #[test]
+    fn rendered_walkable_surface_y_grounds_cable_stayed_crossing_deck_and_non_grid_datum() {
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        );
+        features.megaprojects = true;
+        let world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("v400 regional sandbox with megaprojects");
+        let sandbox_world::WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+
+        // 1. CableStayedCrossing deck & portal grounding: protagonist stands flush on the deck,
+        //    never thigh-deep on raw riverbed/bank terrain underneath.
+        let crossing = region
+            .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)
+            .expect("v400 region must contain a CableStayedCrossing");
+        let anchor_origin = crossing.anchor.chunk().origin();
+        let anchor_local = ground_rel(crossing.anchor, anchor_origin);
+        let anchor_surface =
+            rendered_walkable_surface_y(&world, anchor_origin, anchor_local.x, anchor_local.z);
+        let expected_mid = crossing.water_level_m + crossing.deck_clearance_m + 0.03;
+        assert!(
+            anchor_surface >= expected_mid - 0.10,
+            "CableStayedCrossing mid-span rendered_walkable_surface_y ({anchor_surface}) must ground onto deck ({expected_mid})"
+        );
+
+        let portal = crossing.portals[0].point;
+        let portal_origin = portal.chunk().origin();
+        let portal_local = ground_rel(portal, portal_origin);
+        let portal_surface =
+            rendered_walkable_surface_y(&world, portal_origin, portal_local.x, portal_local.z);
+        let expected_portal_min = crossing.water_level_m + 0.55;
+        assert!(
+            portal_surface >= expected_portal_min - 0.05,
+            "CableStayedCrossing portal surface ({portal_surface}) must sit flush on portal deck (>= {expected_portal_min})"
+        );
+
+        // 2. Non-grid road & sidewalk datum: aligned to continuous `TerrainSurface` (+0.02 / +0.10 m)
+        //    without phantom endpoint-only linear chord cliffs.
+        if let Some(edge) = region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|t| t.edges.iter())
+            .find(|e| {
+                e.points.len() >= 2 && worldgen::regional::road_tier_walk_width_m(e.tier) > 0.0
+            })
+        {
+            let a = edge.points[0];
+            let b = edge.points[1];
+            let mx = 0.5 * (a[0] + b[0]);
+            let mz = 0.5 * (a[1] + b[1]);
+            let vx = b[0] - a[0];
+            let vz = b[1] - a[1];
+            let len = vx.hypot(vz).max(1e-4);
+            let nx = -vz / len;
+            let nz = vx / len;
+            let hw = f64::from(edge.tier.half_width_m());
+            let walk_w = worldgen::regional::road_tier_walk_width_m(edge.tier);
+
+            let origin = Point::new(mx.round() as i32, mz.round() as i32)
+                .chunk()
+                .origin();
+            let road_lx = (mx - f64::from(origin.x)) as f32;
+            let road_lz = (mz - f64::from(origin.y)) as f32;
+            let road_base = terrain_y(&world, origin, road_lx, road_lz);
+            let road_surf = rendered_walkable_surface_y(&world, origin, road_lx, road_lz);
+            assert!(
+                road_surf >= road_base + NON_GRID_ROAD_SURFACE_OFFSET_M - 1e-4,
+                "non-grid road surface ({road_surf}) must sit at least +0.02 m above TerrainSurface ({road_base})"
+            );
+
+            let sw_off = hw + walk_w * 0.5;
+            let sw_lx = (mx + nx * sw_off - f64::from(origin.x)) as f32;
+            let sw_lz = (mz + nz * sw_off - f64::from(origin.y)) as f32;
+            let sw_base = terrain_y(&world, origin, sw_lx, sw_lz);
+            let sw_surf = rendered_walkable_surface_y(&world, origin, sw_lx, sw_lz);
+            assert!(
+                sw_surf >= sw_base + NON_GRID_ROAD_SURFACE_OFFSET_M - 1e-4,
+                "non-grid sidewalk surface ({sw_surf}) must align to TerrainSurface datum ({sw_base})"
+            );
+        }
+    }
+
+    #[test]
+    fn cable_bridge_visit_spawn_and_archviz_camera_clear_all_pylon_aabbs() {
+        for seed in [42_u64, DEFAULT_SEED] {
+            let opts = Options::parse_args(
+                [
+                    "--seed",
+                    &seed.to_string(),
+                    "--visit",
+                    "cable-bridge",
+                    "--camera-mode",
+                    "archviz",
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+            .expect("parse cable-bridge archviz options");
+            let exp = build_ordinary_expedition(&opts).expect("build cable-bridge expedition");
+            assert_eq!(
+                exp.world.generation_version(),
+                worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+                "seed {seed}: --visit cable-bridge must promote to modern v400"
+            );
+            let sandbox_world::WorldSource::Region(region) = exp.world.worldgen() else {
+                panic!("expected regional world");
+            };
+            let plan = region
+                .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)
+                .expect("CableStayedCrossing plan");
+            let ro = exp.render_origin;
+            let cam_anchor = explorer_position(&exp.world) - ground(ro);
+            let pose = archviz_camera_pose(&exp, cam_anchor);
+            let cleared = archviz_camera_occlusion_clear(&exp, cam_anchor, pose.translation);
+
+            let player_pt = exp.world.player();
+            let player_y = rendered_walkable_surface_y(&exp.world, ro, cam_anchor.x, cam_anchor.z);
+            assert!(
+                plan.covers_bridge_deck(player_pt),
+                "seed {seed}: bridge spawn {player_pt:?} must lie on walkable bridge deck"
+            );
+            assert!(
+                !assembly_view::megaprojects::cable_stayed_crossing_point_hits_solid(
+                    plan,
+                    f64::from(player_pt.x),
+                    player_y + 1.55,
+                    f64::from(player_pt.y),
+                    0.45,
+                ),
+                "seed {seed}: bridge spawn point must not intersect any pylon/abutment AABB"
+            );
+            for (label, eye) in [("archviz_pose", pose.translation), ("cleared_eye", cleared)] {
+                let wx = f64::from(ro.x) + f64::from(eye.x);
+                let wz = f64::from(ro.y) + f64::from(eye.z);
+                assert!(
+                    !assembly_view::megaprojects::cable_stayed_crossing_point_hits_solid(
+                        plan, wx, eye.y, wz, 0.40,
+                    ),
+                    "seed {seed}: {label} ({wx:.1}, {:.1}, {wz:.1}) must not intersect any bridge pylon AABB",
+                    eye.y
+                );
+            }
+            // Camera must look along the cable-stayed span toward mid-span & towers.
+            let cam_fwd = (pose.rotation * Vec3::NEG_Z).xz().normalize_or_zero();
+            let eye_wx = f64::from(ro.x) + f64::from(pose.translation.x);
+            let eye_wz = f64::from(ro.y) + f64::from(pose.translation.z);
+            let to_anchor = Vec2::new(
+                (f64::from(plan.anchor.x) - eye_wx) as f32,
+                (f64::from(plan.anchor.y) - eye_wz) as f32,
+            )
+            .normalize_or_zero();
+            assert!(
+                cam_fwd.dot(to_anchor) > 0.85,
+                "seed {seed}: bridge ArchViz camera must aim down the span toward towers/river (dot={:.3})",
+                cam_fwd.dot(to_anchor)
+            );
+        }
+    }
+
+    #[test]
+    fn driven_sedan_archviz_visit_and_chase_camera_clear_road_and_terrain() {
+        let opts = Options::parse_args(
+            [
+                "--seed",
+                "42",
+                "--visit",
+                "car-cutaway",
+                "--camera-mode",
+                "archviz",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("parse car-cutaway archviz options");
+        let exp = build_ordinary_expedition(&opts).expect("build car-cutaway expedition");
+        assert_eq!(
+            exp.world.generation_version(),
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION
+        );
+        let driven = exp
+            .world
+            .driven_vehicle()
+            .expect("car-cutaway must board driven sedan");
+        assert_eq!(driven.kind, sandbox_world::nav::VehicleKind::Car);
+        let ro = exp.render_origin;
+        let heading = vehicle_seat_heading(&exp.world).expect("sedan seat heading");
+        let rel = ground_rel(driven.position, ro);
+        let veh_pose = assembly_view::parking::vehicle_grounded_pose_for_world(
+            &exp.world,
+            ro,
+            assembly_view::parking::DrivenVisualKind::Car,
+            rel.x,
+            rel.z,
+            heading,
+            true,
+        );
+        // Every wheel contact point must sit above the local walkable surface.
+        for (lx, lz) in [
+            (0.80_f32, 1.44_f32),
+            (-0.80, 1.44),
+            (0.80, -1.44),
+            (-0.80, -1.44),
+        ] {
+            let wp = veh_pose.transform_point(Vec3::new(lx, 0.0, lz));
+            let surf = rendered_walkable_surface_y(&exp.world, ro, wp.x, wp.z);
+            assert!(
+                wp.y >= surf - 0.01,
+                "driven sedan wheel ({lx}, {lz}) y={:.3} sank below surface {surf:.3}",
+                wp.y
+            );
+        }
+        // Chase camera behind driven sedan must clear terrain along the arm.
+        let rider = vehicle_rider_position(&exp.world, ro).expect("sedan driver seat");
+        let cam_pose = archviz_camera_pose_with_vehicle_heading(&exp, rider, Some(heading));
+        let cam_ground = rendered_walkable_surface_y(
+            &exp.world,
+            ro,
+            cam_pose.translation.x,
+            cam_pose.translation.z,
+        );
+        assert!(
+            cam_pose.translation.y >= cam_ground + 1.30,
+            "ArchViz chase camera y={:.2} must clear terrain behind car ({cam_ground:.2})",
+            cam_pose.translation.y
+        );
+    }
+
+    #[test]
+    fn visit_presets_promote_to_v400_respect_cli_flags_and_satisfy_rain_and_winter_criteria() {
+        let parse = |args: &str| {
+            Options::parse_args(args.split_whitespace().map(String::from))
+                .unwrap_or_else(|e| panic!("failed to parse `{args}`: {e}"))
+        };
+
+        // 1. WetPuddles: modern v400, active plaza rain crowd default, raining, protagonist umbrella.
+        let rain_opts = parse("--seed 42 --visit wet-puddles --camera-mode archviz");
+        assert_eq!(rain_opts.crowd, Some(64));
+        let rain_exp = build_ordinary_expedition(&rain_opts).expect("wet-puddles expedition");
+        assert_eq!(
+            rain_exp.world.generation_version(),
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            "wet-puddles must resolve to modern v400 instead of stale v215"
+        );
+        assert!(
+            rain_exp.world.weather().is_raining(),
+            "wet-puddles must produce active liquid rain"
+        );
+        assert!(
+            rain_exp
+                .world
+                .protagonist_item_count(sandbox_world::stock::ItemKind::Umbrella)
+                >= 1,
+            "wet-puddles protagonist should carry an umbrella"
+        );
+
+        // 2. WinterSnow: rural winter homestead/street, sub-freezing <= -2.0°C at 08:30 ColdSnap.
+        let snow_opts = parse("--seed 42 --visit winter-snow --camera-mode archviz");
+        let snow_exp = build_ordinary_expedition(&snow_opts).expect("winter-snow expedition");
+        assert_eq!(
+            snow_exp.world.generation_version(),
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION
+        );
+        let snow_weather = snow_exp.world.weather();
+        assert_eq!(snow_weather.kind, sandbox_world::WeatherKind::ColdSnap);
+        assert_eq!(snow_exp.world.world_clock().minute_of_day, 8 * 60 + 30);
+        assert!(
+            snow_weather.ambient_temp_c() <= -2.0,
+            "winter-snow must site at a genuinely sub-freezing location (<= -2.0°C), got {:.1}°C",
+            snow_weather.ambient_temp_c()
+        );
+        let snow_profile = assembly_view::non_grid::evaluate_active_winter_snow(
+            &snow_exp.world,
+            30.0,
+            snow_exp.world.seed(),
+        );
+        assert!(
+            snow_profile.active && snow_profile.ground_snow_depth_m >= 0.10,
+            "winter-snow must activate roof/ground snowpack, got {snow_profile:?}"
+        );
+
+        // 3. Explicit CLI flags (--world-version, --hour, --weather, --crowd, --camera-mode)
+        //    must ALWAYS override preset defaults.
+        let custom_opts = parse(
+            "--seed 42 --visit winter-snow --world-version 300 --camera-mode iso --hour 19.5 --weather clear --crowd 12",
+        );
+        assert_eq!(custom_opts.world_version, Some(300));
+        assert_eq!(custom_opts.camera_mode, CameraMode::Orthographic);
+        assert_eq!(custom_opts.crowd, Some(12));
+        let custom_exp = build_ordinary_expedition(&custom_opts).expect("custom override build");
+        assert_eq!(
+            custom_exp.world.generation_version(),
+            worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION
+        );
+        assert_eq!(custom_exp.world.world_clock().minute_of_day, 19 * 60 + 30);
+        assert_eq!(
+            custom_exp.world.weather().kind,
+            sandbox_world::WeatherKind::Clear
+        );
+
+        let legacy_opts = parse("--seed 42 --visit wet-puddles --world-version 215");
+        let legacy_exp = build_ordinary_expedition(&legacy_opts).expect("explicit v215 build");
+        assert_eq!(
+            legacy_exp.world.generation_version(),
+            worldgen::regional::REGION_GENERATOR_VERSION
+        );
     }
 }

@@ -18,15 +18,16 @@ const ROOT_CLEARANCE_DM: i32 = 13;
 
 const MACRO_BIN_METRES: i32 = 24_000;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct CanopyMacroBin {
     parks: Vec<usize>,
     urban: Vec<usize>,
     tracts: Vec<usize>,
+    #[serde(skip)]
     chunks: OnceLock<FxHashMap<ChunkCoord, Vec<ParkPlant>>>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct DistrictCanopy {
     bins: FxHashMap<(i32, i32), CanopyMacroBin>,
     chunk_owner: FxHashMap<ChunkCoord, (i32, i32)>,

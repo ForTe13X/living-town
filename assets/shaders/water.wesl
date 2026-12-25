@@ -104,6 +104,22 @@ fn foam_noise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+// P18 Subnautica 2: Analytical Henyey-Greenstein scattering phase function (0 texture taps).
+fn henyey_greenstein_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    return (1.0 - g2) / (12.56637061 * pow(denom, 1.5));
+}
+
+// Dual-lobe water volume in-scattering: forward-peaked marine suspension (g = +0.72)
+// blended with fine mineral backscatter (g = -0.25), normalized around isotropic 1/(4*PI).
+fn dual_lobe_water_inscatter(cos_theta: f32) -> f32 {
+    let fwd = henyey_greenstein_phase(cos_theta, 0.72);
+    let back = henyey_greenstein_phase(cos_theta, -0.25);
+    let phase = mix(back, fwd, 0.68);
+    return clamp(phase * 12.56637061, 0.35, 2.85);
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
@@ -182,11 +198,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     water_depth = max(water_depth + continuum_wake_h, 0.0);
 
-    // Beer-Lambert silt absorption: exp(-depth * vec3(0.42, 0.16, 0.08))
+    // P18 Subnautica 2: Physical wavelength-dependent Beer-Lambert RGB optical extinction
+    // exp(-vec3(0.42, 0.14, 0.065) * optical_depth) + analytical dual-lobe Henyey-Greenstein
+    // forward/back water volume in-scattering (0 extra texture taps).
+    let ndotv = max(dot(world_n, pbr.V), 0.001);
+    let sin2_refract = (1.0 - ndotv * ndotv) * (1.0 / (1.333 * 1.333));
+    let cos_refract = sqrt(max(1.0 - sin2_refract, 0.20));
     let absorb_scale = select(1.0, water.deep_color.a, water.deep_color.a > 0.01);
-    let sigma = vec3(0.42, 0.16, 0.08) * absorb_scale;
-    let transmittance = exp(-water_depth * sigma);
-    let volume_scatter = mix(water.deep_color.rgb, water.shallow_color.rgb, exp(-water_depth * 0.55));
+    let optical_depth = water_depth * (absorb_scale / max(cos_refract, 0.45));
+    let transmittance = exp(-vec3(0.42, 0.14, 0.065) * optical_depth);
+
+    let light_down = normalize(vec3(-0.32, -0.84, -0.44) - world_n * 0.22);
+    let hg_cos = clamp(dot(pbr.V, light_down), -1.0, 1.0);
+    let hg_inscatter = dual_lobe_water_inscatter(hg_cos);
+    let depth_scatter = mix(water.deep_color.rgb, water.shallow_color.rgb, exp(-optical_depth * 0.48));
+    let volume_scatter = depth_scatter * (0.72 + 0.28 * hg_inscatter);
 
     // Shallow UV refraction
     let refract_str = select(0.04, water.wave_params.y, water.wave_params.y > 0.0);
@@ -205,7 +231,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let water_body = refracted_bed * shore_wet_dark * transmittance + volume_scatter * (vec3(1.0) - transmittance);
 
     // Schlick Fresnel
-    let ndotv = max(dot(world_n, pbr.V), 0.001);
     let f0 = select(0.02, water.wave_params.z, water.wave_params.z > 0.0);
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
 

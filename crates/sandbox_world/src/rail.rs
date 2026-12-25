@@ -356,7 +356,7 @@ impl Sandbox {
     }
 
     pub fn board_train_for(&mut self, agent: crate::agents::AgentId, id: Point) -> TrainAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.board_train(id);
         }
         if self.npc_custody.trains.contains_key(&agent) {
@@ -398,7 +398,7 @@ impl Sandbox {
     }
 
     pub fn alight_train_for(&mut self, agent: crate::agents::AgentId) -> TrainAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.alight_train();
         }
         let Some(&ride) = self.npc_custody.trains.get(&agent) else {

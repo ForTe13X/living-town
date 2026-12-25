@@ -8,7 +8,7 @@ use crate::{
 
 /// A separate crossing-facing receiving approach. The curb remains public
 /// land. Only the new, checked pavement is owned by the HighStreet site.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SideReceiving {
     pub sidewalk: Point,
     pub street: Point,

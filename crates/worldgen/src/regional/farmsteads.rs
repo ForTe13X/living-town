@@ -29,7 +29,7 @@ const COMPOUND: u64 = 0x815c_c3b9_0365_534d;
 const GARDEN: u64 = 0x2664_5919_59ac_6533;
 const GROWTH: u64 = 0x5432_f21e_8b39_55c7;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FarmsteadSite {
     /// Stable site key for this generator and seed.
     pub id: Point,
@@ -84,6 +84,7 @@ pub(super) struct FarmTile {
     pub(super) feature: Option<Feature>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct FarmsteadAtlas {
     parcels: Vec<FarmParcel>,
     sites: Vec<FarmsteadSite>,
@@ -304,7 +305,7 @@ fn select_frontage(atlas: &RegionAtlas, segment: CountyRoadSegment) -> Option<(P
 
 /// The parcel's y coordinate runs inward from the county road. Its four
 /// rotations keep building walls and entry paths on the cardinal tile grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Frame {
     access: Point,
     facing: u8,
@@ -343,6 +344,7 @@ impl Frame {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct FarmParcel {
     frame: Frame,
     house: FarmBuilding,
@@ -530,7 +532,7 @@ impl FarmParcel {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct FarmBuilding {
     shell: Rect,
     recess: Option<Rect>,
@@ -568,7 +570,8 @@ impl FarmBuilding {
     }
 
     fn room(self, point: Point) -> RoomKind {
-        if point.x == self.door().x || point.y == self.shell.min.y + 1 {
+        let door_x = self.door().x;
+        if point.x == door_x || point.y == self.shell.min.y + 1 {
             RoomKind::Circulation
         } else if self.kind == BuildingKind::Workshop {
             if point.y < self.shell.max.y - 3 {
@@ -577,7 +580,19 @@ impl FarmBuilding {
                 RoomKind::Storage
             }
         } else if point.y < self.divider() {
-            RoomKind::Workshop
+            if point.x < door_x {
+                RoomKind::Living
+            } else {
+                RoomKind::Kitchen
+            }
+        } else if self.recess.is_some() {
+            if point.x >= door_x - 2 && point.x < door_x {
+                RoomKind::Bath
+            } else {
+                RoomKind::Rest
+            }
+        } else if point.x > door_x {
+            RoomKind::Bath
         } else {
             RoomKind::Rest
         }
@@ -598,16 +613,29 @@ impl FarmBuilding {
         let left = self.shell.min.x + 1;
         let right = self.shell.max.x - 2;
         let back = self.shell.max.y - 2;
-        let slots = match self.kind {
-            BuildingKind::House => [
-                (d.x - 2, d.y + 3, PropRole::Table),
-                (d.x - 3, d.y + 3, PropRole::Chair),
-                (right, d.y + 2, PropRole::Counter),
-                (left, back, PropRole::Cot),
-                (left + 1, back, PropRole::Lamp),
-                (left, back - 1, PropRole::Shelf),
-            ],
-            _ => [
+        let div = self.divider();
+        let slots: Vec<(i32, i32, PropRole)> = match self.kind {
+            BuildingKind::House => {
+                let mut house_slots = vec![
+                    (d.x - 2, d.y + 3, PropRole::Table),
+                    (d.x - 3, d.y + 3, PropRole::Chair),
+                    (right, d.y + 2, PropRole::Counter),
+                    (right, d.y + 3, PropRole::Shelf),
+                    (left, back, PropRole::Cot),
+                    (left + 1, back, PropRole::Lamp),
+                ];
+                if self.recess.is_some() {
+                    house_slots.push((d.x - 2, back, PropRole::Shelf));
+                    house_slots.push((d.x - 2, back - 1, PropRole::Counter));
+                    house_slots.push((d.x - 2, div + 1, PropRole::Chair));
+                } else {
+                    house_slots.push((right, back, PropRole::Shelf));
+                    house_slots.push((right, back - 1, PropRole::Counter));
+                    house_slots.push((right - 1, back, PropRole::Chair));
+                }
+                house_slots
+            }
+            _ => vec![
                 (left, d.y + 2, PropRole::Counter),
                 (left, d.y + 4, PropRole::Lamp),
                 (right, d.y + 3, PropRole::Table),

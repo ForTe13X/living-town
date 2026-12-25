@@ -21,7 +21,7 @@ struct Fit {
     reversed: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Rect {
     origin: Point,
     width: i32,

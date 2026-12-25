@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::RegionalWorld;
 use crate::{BuildingPlan, ChunkCoord, Feature, Point, Terrain, Tile, storeys::FloorCellKind};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AirportTier {
     Municipal,
     Regional,
@@ -71,14 +71,14 @@ impl AirportTier {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportContact {
     pub point: Point,
     pub stand: Point,
     pub facing: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AirportFixtureKind {
     CheckIn,
     Claim,
@@ -86,14 +86,14 @@ pub enum AirportFixtureKind {
     Gate,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportFixture {
     pub point: Point,
     pub facing: u8,
     pub kind: AirportFixtureKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportBounds {
     pub min: Point,
     pub max: Point,
@@ -124,7 +124,7 @@ impl AirportBounds {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportRunway {
     pub bounds: AirportBounds,
     pub start: Point,
@@ -162,7 +162,7 @@ impl AirportSurface {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportTerminal {
     pub id: Point,
     pub terminal: BuildingPlan,
@@ -297,7 +297,7 @@ impl Frame {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct AirportAtlas {
     sites: Vec<AirportTerminal>,
 }

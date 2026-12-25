@@ -1359,8 +1359,19 @@ fn build_rotated_interior_plan(
                 && lx < grid_cols - 1
                 && !(lx == door_col || lx == door_col - 1);
             let passable = (!is_outer || is_door) && !is_partition;
+            let is_bath_corner =
+                lz > divider_row && lz < grid_rows - 1 && lx >= grid_cols - 3 && lx < grid_cols - 1;
+            let is_townhouse_kitchen = archetype == RotatedInteriorArchetype::CourtyardTownhouse
+                && lz > divider_row
+                && lz < grid_rows - 1
+                && lx > 0
+                && lx <= 2;
             let room = if is_door || lx == door_col {
                 RoomKind::Circulation
+            } else if is_bath_corner {
+                RoomKind::Bath
+            } else if is_townhouse_kitchen {
+                RoomKind::Kitchen
             } else if lz < divider_row {
                 front_room
             } else {
@@ -1399,6 +1410,16 @@ fn build_rotated_interior_plan(
             );
             add_fixture("tavern_dining_table_a", [hx * 0.35, -hz * 0.30], 0.0);
             add_fixture("tavern_dining_table_b", [-hx * 0.35, hz * 0.30], 0.0);
+            add_fixture(
+                "restroom_toilet",
+                [hx * 0.68, hz * 0.68],
+                std::f64::consts::PI,
+            );
+            add_fixture(
+                "restroom_vanity",
+                [hx * 0.44, hz * 0.68],
+                std::f64::consts::PI,
+            );
             if let Some(patio) = patio_obb {
                 let p_frame = RigidInteriorFrame::new(patio);
                 for (tag, lx) in [
@@ -1417,12 +1438,32 @@ fn build_rotated_interior_plan(
         RotatedInteriorArchetype::CornerBistroCafe => {
             add_fixture("espresso_counter", [-hx * 0.40, 0.0], 0.0);
             add_fixture("cafe_table", [hx * 0.35, -hz * 0.25], 0.0);
+            add_fixture(
+                "restroom_toilet",
+                [hx * 0.68, hz * 0.68],
+                std::f64::consts::PI,
+            );
+            add_fixture(
+                "restroom_vanity",
+                [hx * 0.44, hz * 0.68],
+                std::f64::consts::PI,
+            );
         }
         RotatedInteriorArchetype::ArtisanAtelierShop => {
             add_fixture("display_shelf", [-hx * 0.45, -hz * 0.35], 0.0);
             add_fixture(
                 "craft_workbench",
                 [hx * 0.40, hz * 0.45],
+                std::f64::consts::PI,
+            );
+            add_fixture(
+                "restroom_toilet",
+                [hx * 0.68, hz * 0.68],
+                std::f64::consts::PI,
+            );
+            add_fixture(
+                "restroom_vanity",
+                [hx * 0.44, hz * 0.68],
                 std::f64::consts::PI,
             );
         }
@@ -1433,11 +1474,34 @@ fn build_rotated_interior_plan(
                 [hx * 0.30, hz * 0.35],
                 std::f64::consts::FRAC_PI_2,
             );
+            add_fixture("hearth_cookstove", [-hx * 0.62, hz * 0.62], 0.0);
+            add_fixture(
+                "homestead_bedstead",
+                [-hx * 0.15, hz * 0.62],
+                std::f64::consts::PI,
+            );
+            add_fixture("bath_toilet", [hx * 0.68, hz * 0.68], std::f64::consts::PI);
+            add_fixture("bath_vanity", [hx * 0.44, hz * 0.68], std::f64::consts::PI);
+            add_fixture(
+                "bath_shower",
+                [hx * 0.68, hz * 0.42],
+                -std::f64::consts::FRAC_PI_2,
+            );
         }
         RotatedInteriorArchetype::CivicGalleryHall => {
             add_fixture("reading_table_a", [-hx * 0.35, -hz * 0.15], 0.0);
             add_fixture("reading_table_b", [hx * 0.35, -hz * 0.15], 0.0);
             add_fixture("archivist_desk", [0.0, hz * 0.50], std::f64::consts::PI);
+            add_fixture(
+                "restroom_toilet",
+                [hx * 0.68, hz * 0.68],
+                std::f64::consts::PI,
+            );
+            add_fixture(
+                "restroom_vanity",
+                [hx * 0.44, hz * 0.68],
+                std::f64::consts::PI,
+            );
         }
     }
 

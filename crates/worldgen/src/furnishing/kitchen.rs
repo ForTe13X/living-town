@@ -16,14 +16,14 @@ use crate::{
 };
 use room::{Reservations, RoomFit};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum KitchenRunKind {
     Straight,
     Return,
     Single,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KitchenModule {
     pub point: Point,
     pub approach: Point,
@@ -33,7 +33,7 @@ pub struct KitchenModule {
     pub reused: bool,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KitchenRun {
     /// Lowest ordered cell in the resolved Kitchen room component.
     pub room: Point,

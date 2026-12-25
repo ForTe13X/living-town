@@ -12,7 +12,9 @@ const COMPACT_PROGRAM: u64 = 0xf2cb_72c0_01bd_62e5;
 const KITCHEN_EXIT: u64 = 0xd4cc_ff2f_9ce3_71bd;
 const NEIGHBORS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum CompactHouseFamily {
     /// Front hall with separate doors into the living room and kitchen.
     EntryHall,
@@ -22,20 +24,20 @@ pub enum CompactHouseFamily {
     TwoStorey,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum StackProgram {
     OpenHall,
     Standard,
     FamilyRooms,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct KitchenExit {
     door: (i32, i32),
     outside: (i32, i32),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::regional) struct CompactHouse {
     pub(in crate::regional) family: CompactHouseFamily,
     stack: StackProgram,

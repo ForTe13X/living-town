@@ -4,12 +4,14 @@
 #![warn(clippy::unwrap_used)]
 
 use super::grid::DIRS;
-use crate::agents::{AgentId, AgentKinematic, FLAG_ALIVE, FLAG_IN_TRANSIT, FLAG_SEATED};
+use super::orca::kinematic_world_pos_2d;
+use crate::agents::{AgentId, AgentKinematic, FLAG_ALIVE, FLAG_SEATED, FLAG_SLEEPING};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use worldgen::{Point, storeys::StoreyPosition};
+use worldgen::{Point, regional::nav_topology::CrosswalkZone2D, storeys::StoreyPosition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum VehicleKind {
@@ -231,10 +233,11 @@ impl ParkingLedger {
     }
 }
 
-/// Per-doorway FIFO slot queue + polite auto-close tracking.
+/// Per-doorway FIFO slot queue + exiting-before-entering priority + polite auto-close tracking.
 #[derive(Clone, Debug, Default)]
 pub struct DoorwayQueue {
     pub queue: VecDeque<AgentId>,
+    exiting_agents: SmallVec<[AgentId; 4]>,
     pub opened_by_npc: bool,
     pub idle_ticks: u8,
 }
@@ -245,13 +248,74 @@ pub struct DoorwayQueueManager {
 }
 
 impl DoorwayQueueManager {
-    pub fn request_slot(&mut self, door: StoreyPosition, agent: AgentId) -> bool {
+    /// Minimum exterior standoff distance (`1.2 m`) where waiting entering NPCs queue outside a doorway.
+    pub const EXTERIOR_STANDOFF_M: f32 = 1.2;
+
+    /// Request doorway traversal priority with exiting-before-entering arbitration.
+    ///
+    /// Exiting agents preempt waiting entering agents so rooms never deadlock with doorway ping-pong.
+    pub fn request_slot_prioritized(
+        &mut self,
+        door: StoreyPosition,
+        agent: AgentId,
+        is_exiting: bool,
+    ) -> bool {
         let entry = self.queues.entry(door).or_default();
-        if !entry.queue.contains(&agent) {
+        if let Some(pos) = entry.queue.iter().position(|&a| a == agent) {
+            if is_exiting && !entry.exiting_agents.contains(&agent) {
+                entry.exiting_agents.push(agent);
+                let target_idx = entry
+                    .queue
+                    .iter()
+                    .take_while(|id| entry.exiting_agents.contains(id))
+                    .count();
+                if pos > target_idx {
+                    entry.queue.remove(pos);
+                    entry.queue.insert(target_idx, agent);
+                }
+            }
+        } else if is_exiting {
+            let insert_idx = entry
+                .queue
+                .iter()
+                .take_while(|id| entry.exiting_agents.contains(id))
+                .count();
+            entry.queue.insert(insert_idx, agent);
+            entry.exiting_agents.push(agent);
+        } else {
             entry.queue.push_back(agent);
         }
         entry.idle_ticks = 0;
         entry.queue.front().copied() == Some(agent)
+    }
+
+    pub fn request_slot(&mut self, door: StoreyPosition, agent: AgentId) -> bool {
+        self.request_slot_prioritized(door, agent, false)
+    }
+
+    /// Return `Some(rank)` (`0` = active holder, `>= 1` = queued waiting outside) for `agent` at `door`.
+    #[inline]
+    pub fn queue_position(&self, door: StoreyPosition, agent: AgentId) -> Option<usize> {
+        self.queues
+            .get(&door)
+            .and_then(|entry| entry.queue.iter().position(|&a| a == agent))
+    }
+
+    /// Compute continuous exterior standoff wait point (`1.2 m` + `0.75 m * (rank - 1)`) outside `door`.
+    #[inline]
+    pub fn exterior_standoff_point(
+        door: Point,
+        outward_dir: [f32; 2],
+        queue_rank: usize,
+    ) -> [f32; 2] {
+        let len = outward_dir[0].hypot(outward_dir[1]);
+        let (ox, oz) = if len > 1e-4 {
+            (outward_dir[0] / len, outward_dir[1] / len)
+        } else {
+            (0.0, 1.0)
+        };
+        let dist = Self::EXTERIOR_STANDOFF_M + 0.75 * queue_rank.saturating_sub(1) as f32;
+        [door.x as f32 + ox * dist, door.y as f32 + oz * dist]
     }
 
     pub fn release_slot(&mut self, door: StoreyPosition, agent: AgentId) {
@@ -261,6 +325,7 @@ impl DoorwayQueueManager {
             } else {
                 entry.queue.retain(|&a| a != agent);
             }
+            entry.exiting_agents.retain(|a| *a != agent);
             entry.idle_ticks = 0;
         }
     }
@@ -272,7 +337,7 @@ impl DoorwayQueueManager {
     }
 
     /// Remove stale queue entries for agents that are no longer alive or no longer
-    /// on/adjacent to `door` (e.g., after moving away or finishing transit).
+    /// within doorway approach range (`<= 2` tiles to accommodate `1.2 m` exterior standoff).
     pub fn prune_stale(&mut self, kinematics: &[AgentKinematic]) {
         if self.queues.is_empty() {
             return;
@@ -286,8 +351,11 @@ impl DoorwayQueueManager {
                     return false;
                 }
                 let dist = k.pos_x.abs_diff(door.point.x) + k.pos_y.abs_diff(door.point.y);
-                dist <= 1
+                dist <= 2
             });
+            state
+                .exiting_agents
+                .retain(|id| state.queue.iter().any(|q| *q == *id));
             !state.queue.is_empty() || state.opened_by_npc
         });
     }
@@ -682,7 +750,7 @@ where
             scratch.desired_keys[idx] = 0;
             continue;
         }
-        if k.flags & FLAG_SEATED != 0 {
+        if k.flags & (FLAG_SEATED | FLAG_SLEEPING) != 0 {
             scratch.desired_keys[idx] = 0;
             if k.pos_x != k.goal_x || k.pos_y != k.goal_y {
                 k.blocked_ticks = k.blocked_ticks.saturating_add(1);
@@ -819,7 +887,7 @@ where
                 level: k.level,
             };
             if has_vehicles
-                && k.flags & FLAG_IN_TRANSIT == 0
+                && k.flags & (FLAG_SEATED | FLAG_SLEEPING) == 0
                 && k.level == 0
                 && vehicle_tiles.contains(&next_pt)
             {
@@ -841,9 +909,36 @@ where
             }
             let md_next =
                 i64::from(next_pt.x.abs_diff(goal.x)) + i64::from(next_pt.y.abs_diff(goal.y));
-            let step_dot = (next_pt.x - here.x) * dx + (next_pt.y - here.y) * dy;
-            if md_next >= md_here && !(k.blocked_ticks >= 2 && step_dot >= 0 && fallback_key == 0) {
-                continue;
+            let step_x = next_pt.x - here.x;
+            let step_y = next_pt.y - here.y;
+            let step_dot = step_x * dx + step_y * dy;
+            if md_next >= md_here {
+                // Prevent 1-tile dead-end ORCA ping-pong (especially when already adjacent `md_here == 1`
+                // to an occupied goal): only sidestep perpendicular if it doesn't reverse previous velocity
+                // and actually opens a forward tile toward `goal`.
+                let reverses_vel = step_x * i32::from(k.vel_x) + step_y * i32::from(k.vel_y) < 0;
+                let fwd_pt = if dx != 0 && dy == 0 {
+                    Point::new(next_pt.x + dx.signum(), next_pt.y)
+                } else {
+                    Point::new(next_pt.x, next_pt.y + dy.signum())
+                };
+                let can_advance_past = md_here > 1
+                    && fwd_pt.in_bounds()
+                    && can_traverse(
+                        next_pos,
+                        StoreyPosition {
+                            point: fwd_pt,
+                            level: k.level,
+                        },
+                    );
+                if !(k.blocked_ticks >= 2
+                    && step_dot >= 0
+                    && fallback_key == 0
+                    && !reverses_vel
+                    && can_advance_past)
+                {
+                    continue;
+                }
             }
             let next_key = pack_storey_occ_key(next_pos);
             if !scratch.tile_occ.contains_key(next_key) {
@@ -914,7 +1009,7 @@ where
         let idx = scratch.active_movers[i] as usize;
         if scratch.moved_epoch[idx] == epoch
             || kinematics[idx].flags & FLAG_ALIVE == 0
-            || kinematics[idx].flags & FLAG_SEATED != 0
+            || kinematics[idx].flags & (FLAG_SEATED | FLAG_SLEEPING) != 0
         {
             continue;
         }
@@ -931,7 +1026,7 @@ where
             || scratch.moved_epoch[other_idx] == epoch
             || other_idx == idx
             || kinematics[other_idx].flags & FLAG_ALIVE == 0
-            || kinematics[other_idx].flags & FLAG_SEATED != 0
+            || kinematics[other_idx].flags & (FLAG_SEATED | FLAG_SLEEPING) != 0
         {
             continue;
         }
@@ -957,7 +1052,7 @@ where
             continue;
         }
         if has_vehicles
-            && kinematics[other_idx].flags & FLAG_IN_TRANSIT == 0
+            && kinematics[other_idx].flags & (FLAG_SEATED | FLAG_SLEEPING) == 0
             && kinematics[other_idx].level == 0
             && vehicle_tiles.contains(&here.point)
         {
@@ -973,7 +1068,13 @@ where
         let other_idle_at_goal = scratch.desired_keys[other_idx] == 0
             && kinematics[other_idx].pos_x == kinematics[other_idx].goal_x
             && kinematics[other_idx].pos_y == kinematics[other_idx].goal_y;
+        // Only swap past an idle-at-goal agent when `idx` is passing *beyond* `target` along its
+        // movement axis (never swapping directly onto a shared final goal tile, which oscillates!).
+        let passing_beyond_target = step_dx * (kinematics[idx].goal_x - target.point.x)
+            + step_dy * (kinematics[idx].goal_y - target.point.y)
+            > 0;
         let allow_idle_swap = other_idle_at_goal
+            && passing_beyond_target
             && kinematics[idx].blocked_ticks >= 1
             && here_door.is_none()
             && target_door.is_none();
@@ -1040,7 +1141,8 @@ fn apply_move(k: &mut AgentKinematic, target: StoreyPosition) {
 }
 
 /// Check bidirectional vehicle-NPC yielding: returns `true` if the vehicle should hold
-/// for a pedestrian ahead on `next_cells`, and `false` if clear.
+/// for any awake ground-level pedestrian (including walkers with `FLAG_IN_TRANSIT` set!)
+/// ahead on `vehicle_next_cells`, and `false` if clear.
 #[inline]
 pub fn vehicle_should_yield_to_pedestrians(
     vehicle_next_cells: &[Point],
@@ -1048,8 +1150,143 @@ pub fn vehicle_should_yield_to_pedestrians(
 ) -> bool {
     kinematics.iter().any(|k| {
         k.flags & FLAG_ALIVE != 0
-            && k.flags & FLAG_IN_TRANSIT == 0
+            && k.flags & (FLAG_SEATED | FLAG_SLEEPING) == 0
             && k.level == 0
             && vehicle_next_cells.contains(&Point::new(k.pos_x, k.pos_y))
     })
+}
+
+/// Check bidirectional vehicle-NPC yielding across both direct vehicle cells AND any
+/// `CrosswalkZone2D` overlapping or bordering `vehicle_next_cells`.
+#[inline]
+pub fn vehicle_should_yield_on_crosswalks(
+    vehicle_next_cells: &[Point],
+    crosswalks: &[CrosswalkZone2D],
+    kinematics: &[AgentKinematic],
+) -> bool {
+    if vehicle_should_yield_to_pedestrians(vehicle_next_cells, kinematics) {
+        return true;
+    }
+    if crosswalks.is_empty() || vehicle_next_cells.is_empty() {
+        return false;
+    }
+    for &cw in crosswalks {
+        let vehicle_approaching_cw = vehicle_next_cells
+            .iter()
+            .any(|pt| cw.contains(f64::from(pt.x), f64::from(pt.y), 1.5));
+        if !vehicle_approaching_cw {
+            continue;
+        }
+        let ped_on_crosswalk = kinematics.iter().any(|k| {
+            if k.flags & FLAG_ALIVE == 0
+                || k.flags & (FLAG_SEATED | FLAG_SLEEPING) != 0
+                || k.level != 0
+            {
+                return false;
+            }
+            let pos = kinematic_world_pos_2d(k);
+            cw.contains(f64::from(pos[0]), f64::from(pos[1]), 0.35)
+        });
+        if ped_on_crosswalk {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::FLAG_IN_TRANSIT;
+    use worldgen::RoadTier;
+
+    #[test]
+    fn walking_npc_with_flag_in_transit_yields_to_vehicle_and_triggers_crosswalk_yield() {
+        let walker = AgentKinematic {
+            pos_x: 5,
+            pos_y: 5,
+            goal_x: 7,
+            goal_y: 5,
+            level: 0,
+            flags: FLAG_ALIVE | FLAG_IN_TRANSIT,
+            ..Default::default()
+        };
+        let mut kins = vec![walker];
+        let mut doors = DoorwayQueueManager::default();
+        let vehicle_tiles = [Point::new(6, 5)];
+
+        // Walking NPC with FLAG_IN_TRANSIT MUST yield instead of stepping into vehicle tile (6, 5).
+        let stats = step_crowd_movements(
+            &mut kins,
+            &mut doors,
+            &vehicle_tiles,
+            |_, _| true,
+            |_| None,
+            |_| false,
+            |_| {},
+        );
+        assert!(
+            stats.yields >= 1,
+            "walking NPC (FLAG_IN_TRANSIT set) must yield to vehicle tiles"
+        );
+        assert_ne!((kins[0].pos_x, kins[0].pos_y), (6, 5));
+
+        // Vehicle approaching tile (5, 5) MUST yield to walking pedestrian (FLAG_IN_TRANSIT set).
+        assert!(vehicle_should_yield_to_pedestrians(
+            &[Point::new(5, 5)],
+            &[walker]
+        ));
+
+        // Vehicle approaching crosswalk at (5, 5) yields to pedestrian standing at (5.0, 6.0) on crosswalk.
+        let cw = CrosswalkZone2D {
+            id: 1,
+            edge_id: 2,
+            center: [5.0, 5.5],
+            across_dir: [0.0, 1.0],
+            along_dir: [1.0, 0.0],
+            half_width_across_m: 3.0,
+            half_depth_along_m: 1.8,
+            road_tier: RoadTier::Collector,
+        };
+        let crossing_ped = AgentKinematic {
+            pos_x: 5,
+            pos_y: 6,
+            level: 0,
+            flags: FLAG_ALIVE | FLAG_IN_TRANSIT,
+            ..Default::default()
+        };
+        assert!(vehicle_should_yield_on_crosswalks(
+            &[Point::new(4, 5)],
+            &[cw],
+            &[crossing_ped]
+        ));
+    }
+
+    #[test]
+    fn doorway_queue_prioritizes_exiting_before_entering_with_1_2m_standoff() {
+        let mut doors = DoorwayQueueManager::default();
+        let door = StoreyPosition {
+            point: Point::new(10, 10),
+            level: 0,
+        };
+        let enter_a = AgentId(1);
+        let enter_b = AgentId(2);
+        let exit_c = AgentId(3);
+
+        assert!(doors.request_slot_prioritized(door, enter_a, false));
+        assert!(!doors.request_slot_prioritized(door, enter_b, false));
+        // Exiting agent preempts waiting entering agents cleanly!
+        assert!(doors.request_slot_prioritized(door, exit_c, true));
+        assert_eq!(doors.queue_position(door, exit_c), Some(0));
+        assert_eq!(doors.queue_position(door, enter_a), Some(1));
+        assert_eq!(doors.queue_position(door, enter_b), Some(2));
+
+        let standoff_1 = DoorwayQueueManager::exterior_standoff_point(door.point, [0.0, -1.0], 1);
+        assert!((standoff_1[1] - (10.0 - 1.2)).abs() < 1e-4);
+        let standoff_2 = DoorwayQueueManager::exterior_standoff_point(door.point, [0.0, -1.0], 2);
+        assert!((standoff_2[1] - (10.0 - 1.95)).abs() < 1e-4);
+
+        doors.release_slot(door, exit_c);
+        assert_eq!(doors.queue_position(door, enter_a), Some(0));
+    }
 }

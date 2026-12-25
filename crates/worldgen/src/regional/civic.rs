@@ -25,7 +25,7 @@ const OUTSIDE_EDGE: i32 = 210;
 const PROBE_SPACING: usize = 24;
 const MAX_GRADE: u16 = 4;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct CivicAtlas {
     sites: Vec<CivicSite>,
     chunks: FxHashMap<ChunkCoord, Vec<ChunkSite>>,
@@ -34,7 +34,7 @@ pub(super) struct CivicAtlas {
     park_surfaces: FxHashMap<Point, ParkFieldhouseSurface>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct ChunkSite {
     index: usize,
     building: bool,

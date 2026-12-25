@@ -327,19 +327,62 @@ impl Sandbox {
         FerryAction::Alighted
     }
 
+    /// Find the nearest ferry `(route_id, stop_index)` within `reach` tiles of an arbitrary ground
+    /// point (shared identically by protagonist and NPCs).
+    pub(crate) fn nearby_ferry_at(&self, at: Point, reach: u32) -> Option<(Point, usize)> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        region
+            .ferry_routes()
+            .iter()
+            .flat_map(|r| [(r.id, 0usize, r.pier_a), (r.id, 1usize, r.pier_b)])
+            .filter_map(|(route_id, stop, pier)| {
+                let d = pier.x.abs_diff(at.x).saturating_add(pier.y.abs_diff(at.y));
+                (d <= reach).then_some((d, route_id, stop))
+            })
+            .min_by_key(|&(d, route_id, stop)| (d, route_id, stop))
+            .map(|(_, route_id, stop)| (route_id, stop))
+    }
+
     pub fn board_ferry_for(&mut self, agent: AgentId, route: Point) -> FerryAction {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.board_ferry(route);
         }
         if self.npc_custody.ferries.contains_key(&agent) {
             return FerryAction::AlreadyRiding;
         }
+        let Some(k) = self.agents.get_kinematic(agent) else {
+            return FerryAction::NotAtPier;
+        };
+        if k.level != 0 {
+            return FerryAction::NotAtPier;
+        }
+        let agent_pt = Point::new(k.pos_x, k.pos_y);
+        let stops = ferry_endpoints(self.worldgen(), route);
+        // Symmetric pier proximity check (matches protagonist's `nearby_ferry(4)`).
+        let stop_opt = self
+            .nearby_ferry_at(agent_pt, 4)
+            .filter(|&(r, _)| r == route)
+            .map(|(_, s)| s)
+            .or_else(|| {
+                stops.iter().enumerate().find_map(|(idx, &sp)| {
+                    (sp.x
+                        .abs_diff(agent_pt.x)
+                        .saturating_add(sp.y.abs_diff(agent_pt.y))
+                        <= 4)
+                        .then_some(idx)
+                })
+            });
+        let Some(stop) = stop_opt else {
+            return FerryAction::NotAtPier;
+        };
         let Some(pose) = self.ferry_pose(route) else {
             return FerryAction::NotAtPier;
         };
-        let Some(stop) = pose.berth else {
+        if pose.berth != Some(stop) {
             return FerryAction::DoorsClosed;
-        };
+        }
         if pose.passengers >= pose.capacity {
             return FerryAction::Full;
         }
@@ -355,13 +398,15 @@ impl Sandbox {
             km.pos_x = pose.anchor.x;
             km.pos_y = pose.anchor.y;
             km.level = 0;
+            km.sub_x = 0;
+            km.sub_y = 0;
             km.flags |= FLAG_SEATED | FLAG_IN_TRANSIT;
         }
         FerryAction::Boarded
     }
 
     pub fn alight_ferry_for(&mut self, agent: AgentId) -> FerryAction {
-        if agent == AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.alight_ferry();
         }
         let Some(ride) = self.npc_custody.ferries.remove(&agent) else {
@@ -371,12 +416,39 @@ impl Sandbox {
         let trip = FerryTrip::new(stops);
         let stop = trip
             .berth(self.inhabitant_tick())
-            .unwrap_or(ride.boarded_at);
-        let landing = stops[stop];
+            .unwrap_or(ride.boarded_at)
+            .min(1);
+        let pier_target = match self.worldgen() {
+            WorldSource::Region(region) => region
+                .ferry_routes()
+                .iter()
+                .find(|r| {
+                    r.id == ride.route || r.pier_a == ride.route || r.channel_start == ride.route
+                })
+                .map_or(stops[stop], |r| if stop == 0 { r.pier_a } else { r.pier_b }),
+            WorldSource::Expedition(_) => stops[stop],
+        };
+        let landing = if self.ground_is_walkable(pier_target) {
+            pier_target
+        } else {
+            (1..=16i32)
+                .flat_map(|r| {
+                    (-r..=r).flat_map(move |dy| {
+                        (-r..=r).filter_map(move |dx| {
+                            (dx.abs().max(dy.abs()) == r)
+                                .then_some(Point::new(pier_target.x + dx, pier_target.y + dy))
+                        })
+                    })
+                })
+                .find(|&p| p.in_bounds() && self.ground_is_walkable(p))
+                .unwrap_or(pier_target)
+        };
         if let Some(km) = self.agents.get_kinematic_mut(agent) {
             km.pos_x = landing.x;
             km.pos_y = landing.y;
             km.level = 0;
+            km.sub_x = 0;
+            km.sub_y = 0;
             km.flags &= !(FLAG_SEATED | FLAG_IN_TRANSIT);
         }
         FerryAction::Alighted

@@ -16,7 +16,7 @@ const MAX_LINKS: usize = 96;
 const WALK_MARGIN: i32 = 2;
 const CONTACT_REACH: u32 = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MedicalStretcherAction {
     Start,
     Advance,
@@ -25,7 +25,7 @@ pub enum MedicalStretcherAction {
     PivotRight,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalStretcherStep {
     pub at: Point,
     /// Clockwise quarter-turns from north.
@@ -52,7 +52,7 @@ impl MedicalStretcherStep {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalStretcherTransfer {
     pub bay: u8,
     pub staging: Point,

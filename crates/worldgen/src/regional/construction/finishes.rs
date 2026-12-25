@@ -10,7 +10,7 @@ use crate::regional::{
     feed_mills::site::{Frame, valid_grade},
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct FinishZones(BTreeMap<Point, ConstructionFinish>);
 
 impl FinishZones {

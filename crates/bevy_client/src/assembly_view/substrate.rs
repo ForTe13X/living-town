@@ -1,10 +1,15 @@
 //! Material weights for unreserved regional ground at shared metre vertices.
 
+use super::continuum_field::{ContinuumWaterMeta, Ring1ContinuumState};
 use super::*;
 use crate::Expedition;
 use bevy::{
+    asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
-    render::render_resource::{AsBindGroup, ShaderType},
+    render::{
+        render_resource::{AsBindGroup, ShaderType},
+        storage::ShaderBuffer,
+    },
     shader::ShaderRef,
 };
 use worldgen::{
@@ -81,7 +86,68 @@ pub(crate) struct NaturalSoil {
     shore_palette: ShorePalette,
     #[uniform(14)]
     soil_params: Vec4,
+    #[storage(15, read_only)]
+    continuum_cells: Handle<ShaderBuffer>,
+    #[uniform(16)]
+    continuum_meta: ContinuumWaterMeta,
+    #[uniform(17)]
+    weather_season: Vec4,
+    #[uniform(18)]
+    seasonal_turf_tint: Vec4,
     appearance: SoilAppearance,
+}
+
+/// Shared seasonal turf chroma uniform synced 1:1 with `outdoors.rs` grass & botanical cards
+/// (warm dormant olive/sage-ochre in Winter, golden-olive in Autumn, lush green in Spring/Summer).
+pub(crate) fn seasonal_soil_turf_tint(season: sandbox_world::Season) -> Vec4 {
+    match season {
+        sandbox_world::Season::Spring => Vec4::new(0.95, 1.05, 0.88, 0.04),
+        sandbox_world::Season::Summer => Vec4::new(1.00, 1.00, 1.00, 0.00),
+        sandbox_world::Season::Autumn => Vec4::new(1.16, 0.90, 0.72, 0.24),
+        sandbox_world::Season::Winter => Vec4::new(1.06, 0.88, 0.76, 0.38),
+    }
+}
+
+/// Live `(rain_wetness_01, season_code, snow_cover_01, puddle_coverage_01)` uniform vector for
+/// `natural_soil.wesl` driven directly from `Sandbox::weather` + `evaluate_active_wet_puddles`
+/// (`0` chunk rebuilds during rain/drying/season transitions).
+pub(crate) fn compute_soil_weather_season_vec(world: &Sandbox) -> Vec4 {
+    let weather = world.weather();
+    let puddle_profile = super::non_grid::evaluate_active_wet_puddles(world);
+    let base_precip = (f32::from(weather.precipitation) * 0.001).clamp(0.0, 1.0);
+    let rain_wet = match weather.precipitation_state {
+        sandbox_world::PrecipitationState::HeavyStorm => base_precip.max(0.95),
+        sandbox_world::PrecipitationState::Rain => base_precip.max(0.78),
+        sandbox_world::PrecipitationState::LightRain => base_precip.max(0.45),
+        sandbox_world::PrecipitationState::Snow => 0.12,
+        sandbox_world::PrecipitationState::None => match weather.kind {
+            sandbox_world::WeatherKind::Storm => 0.92,
+            sandbox_world::WeatherKind::Rain => 0.76,
+            sandbox_world::WeatherKind::Fog => 0.28,
+            _ => (puddle_profile.coverage_01 * 0.85).clamp(0.0, 1.0),
+        },
+    };
+    let season_code = match world.season() {
+        sandbox_world::Season::Spring => 0.0,
+        sandbox_world::Season::Summer => 1.0,
+        sandbox_world::Season::Autumn => 2.0,
+        sandbox_world::Season::Winter => 3.0,
+    };
+    let snow_cover = if weather.precipitation_state == sandbox_world::PrecipitationState::Snow {
+        0.72
+    } else if weather.kind == sandbox_world::WeatherKind::ColdSnap
+        || (world.season() == sandbox_world::Season::Winter && weather.ambient_temp_c() <= 0.5)
+    {
+        0.34
+    } else {
+        0.0
+    };
+    Vec4::new(
+        rain_wet.clamp(0.0, 1.0),
+        season_code,
+        snow_cover,
+        puddle_profile.coverage_01.clamp(0.0, 1.0),
+    )
 }
 
 impl Material for NaturalSoil {
@@ -91,7 +157,12 @@ impl Material for NaturalSoil {
 }
 
 impl NaturalSoil {
-    fn load(server: &AssetServer, kit: &Kit, appearance: SoilAppearance) -> Self {
+    fn load(
+        server: &AssetServer,
+        kit: &Kit,
+        appearance: SoilAppearance,
+        continuum_cells: Handle<ShaderBuffer>,
+    ) -> Self {
         let load = |name: &str, channel: &str| {
             let is_srgb = channel == "Diffuse";
             server
@@ -150,6 +221,13 @@ impl NaturalSoil {
                 },
             },
             soil_params: Vec4::new(1.0, 4.0, 0.035, 0.35),
+            continuum_cells,
+            continuum_meta: ContinuumWaterMeta {
+                origin_and_grid: IVec4::ZERO,
+                scale_params: Vec4::new(0.5, 2.4, 1.8, 1.0),
+            },
+            weather_season: Vec4::new(0.0, 1.0, 0.0, 0.0),
+            seasonal_turf_tint: Vec4::new(1.0, 1.0, 1.0, 0.0),
             appearance,
         }
     }
@@ -165,17 +243,47 @@ pub(super) fn uses_fitted_turf(version: u32) -> bool {
 
 /// F9 can replace the generator version after PostStartup. Allocate the material
 /// before the restored world streams its first chunk and share it across visits.
+/// Also updates live rain wetness, seasonal turf chroma, and Ring-1 continuum metadata in-place
+/// (`0` chunk rebuilds during rain/drying/season changes).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     expedition: Res<Expedition>,
     mut assets: ResMut<ViewAssets>,
     server: Res<AssetServer>,
     mut materials: ResMut<Assets<NaturalSoil>>,
     quality: Option<Res<super::quality::QualityTier>>,
+    continuum: Option<Res<Ring1ContinuumState>>,
+    mut shader_buffers: Option<ResMut<Assets<ShaderBuffer>>>,
+    mut wet_puddle_mats: Option<ResMut<Assets<super::surfaces::ContinuumPatchyWetnessMaterial>>>,
+    mut weath_mats: Option<ResMut<Assets<super::surfaces::FacadeWeatheringMaterial>>>,
 ) {
+    super::surfaces::ensure_extended_materials(
+        &assets,
+        &server,
+        continuum.as_deref(),
+        wet_puddle_mats.as_deref_mut(),
+        weath_mats.as_deref_mut(),
+    );
     let world = &expedition.world;
     let appearance = SoilAppearance::for_version(world.generation_version());
     let pom_steps = quality.map_or(4.0, |q| q.pom_steps());
     let desired_params = Vec4::new(expedition.zoom, pom_steps, 0.035, 0.35);
+    let desired_weather = compute_soil_weather_season_vec(world);
+    let desired_turf_tint = seasonal_soil_turf_tint(world.season());
+    let desired_meta = if let Some(state) = continuum.as_deref() {
+        let orig = state.field.origin_cell_xz();
+        let grid_n = state.field.grid_n() as i32;
+        let pitch = state.field.cell_pitch_m();
+        ContinuumWaterMeta {
+            origin_and_grid: IVec4::new(orig[0], orig[1], grid_n, 1),
+            scale_params: Vec4::new(pitch, 2.4, 1.8, 1.0),
+        }
+    } else {
+        ContinuumWaterMeta {
+            origin_and_grid: IVec4::ZERO,
+            scale_params: Vec4::new(0.5, 2.4, 1.8, 1.0),
+        }
+    };
     if enabled(world)
         && assets.live.as_ref().is_some_and(|live| {
             live.substrate
@@ -184,8 +292,20 @@ pub(crate) fn prepare(
                 .is_none_or(|soil| soil.appearance != appearance)
         })
     {
-        let mut soil = NaturalSoil::load(&server, &assets.kit, appearance);
+        let cells_handle = if let Some(state) = continuum.as_deref() {
+            state.cells_buffer.clone()
+        } else if let Some(bufs) = shader_buffers.as_deref_mut() {
+            let mut empty = ShaderBuffer::new(vec![0u8; 16], RenderAssetUsages::RENDER_WORLD);
+            empty.label = "natural_soil_continuum_fallback".into();
+            bufs.add(empty)
+        } else {
+            Handle::default()
+        };
+        let mut soil = NaturalSoil::load(&server, &assets.kit, appearance, cells_handle);
         soil.soil_params = desired_params;
+        soil.weather_season = desired_weather;
+        soil.seasonal_turf_tint = desired_turf_tint;
+        soil.continuum_meta = desired_meta;
         let material = materials.add(soil);
         if let Some(live) = &mut assets.live {
             live.substrate = Some(material);
@@ -195,9 +315,24 @@ pub(crate) fn prepare(
         .as_ref()
         .and_then(|live| live.substrate.as_ref())
         && let Some(mut soil) = materials.get_mut(handle)
-        && soil.soil_params != desired_params
     {
-        soil.soil_params = desired_params;
+        if soil.soil_params != desired_params {
+            soil.soil_params = desired_params;
+        }
+        if soil.weather_season != desired_weather {
+            soil.weather_season = desired_weather;
+        }
+        if soil.seasonal_turf_tint != desired_turf_tint {
+            soil.seasonal_turf_tint = desired_turf_tint;
+        }
+        if soil.continuum_meta != desired_meta {
+            soil.continuum_meta = desired_meta;
+        }
+        if let Some(state) = continuum.as_deref()
+            && soil.continuum_cells != state.cells_buffer
+        {
+            soil.continuum_cells = state.cells_buffer.clone();
+        }
     }
 }
 

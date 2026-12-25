@@ -20,7 +20,7 @@ const XD40_BERTH_ADVANCE: f32 = 2.80;
 const XD40_HALF_LENGTH: f32 = 6.45;
 const XD40_HALF_WIDTH: f32 = 1.395;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Circuit {
     origin: Point,
     legs: [(Point, [i32; 2], usize); 4],

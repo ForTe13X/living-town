@@ -7,7 +7,9 @@
 use crate::Sandbox;
 use crate::agents::{AgentId, FLAG_ALIVE};
 use crate::ai::blackboard::{BlackboardJobKind, JobTicket, TicketStatus};
+use crate::economy::SupplySkuFamily;
 use crate::economy::accounts::AccountId;
+use crate::interaction_fx::{InteractionVerb, SkuInteractionEvent};
 use crate::names::format_name;
 use crate::needs::{ConditionFlags, NeedsPacked};
 use crate::ownership::OwnershipZone;
@@ -127,7 +129,8 @@ impl Sandbox {
     /// other. The menu and the answer ask the same question. Earlier ring
     /// entries win exact ties, as in the ordinary two-way gossip exchange.
     pub(crate) fn shop_news(&self, speaker: AgentId) -> Option<crate::memory::EpisodicMemory> {
-        let heard = self.agent_memory_ring(AgentId(0));
+        let active = self.active_protagonist_id();
+        let heard = self.agent_memory_ring(active);
         let now = self.inhabitant_tick();
         self.agent_memories(speaker)
             .iter()
@@ -140,15 +143,15 @@ impl Sandbox {
     }
 
     pub fn player_needs(&self) -> NeedsPacked {
-        self.agent_needs(AgentId(0))
+        self.agent_needs(self.active_protagonist_id())
     }
 
     pub fn player_conditions(&self) -> ConditionFlags {
-        self.agent_conditions(AgentId(0))
+        self.agent_conditions(self.active_protagonist_id())
     }
 
     pub fn player_routine_summary(&self) -> Option<String> {
-        let state = self.agent_routine(AgentId(0))?;
+        let state = self.agent_routine(self.active_protagonist_id())?;
         let atomic = state
             .active_atomic
             .as_ref()
@@ -157,18 +160,19 @@ impl Sandbox {
         Some(format!("{} | Media: {:?}", atomic, state.media.channel))
     }
 
-    /// Return alive autonomous NPCs within `radius_m` of the player for HUD interaction menu.
+    /// Return alive autonomous NPCs within `radius_m` of the active protagonist for HUD interaction menu.
     pub fn nearby_interactable_npcs(&self, radius_m: i32) -> Vec<(AgentId, String, Point)> {
         let p = self.player();
         let lvl = self.player_level();
+        let active = self.active_protagonist_id();
         let r = radius_m.max(1);
         let mut out = Vec::new();
         for (idx, k) in self.agents.kinematics().iter().enumerate() {
-            if idx == 0 || (k.flags & FLAG_ALIVE) == 0 || k.level != lvl {
+            let id = AgentId(idx as u32);
+            if id == active || (k.flags & FLAG_ALIVE) == 0 || k.level != lvl {
                 continue;
             }
             if k.pos_x.abs_diff(p.x) + k.pos_y.abs_diff(p.y) <= r as u32 {
-                let id = AgentId(idx as u32);
                 let name = self
                     .agents
                     .ui_name(id)
@@ -196,6 +200,7 @@ impl Sandbox {
     }
 
     fn open_contracts_near(&self, site: Point) -> Vec<JobTicket> {
+        let active = self.active_protagonist_id();
         let mut list = Vec::new();
         // Inspect recent blackboard tickets by sequential scan up to active range.
         let mut id = 1u64;
@@ -206,12 +211,9 @@ impl Sandbox {
                 if (t.site == site
                     || t.district == self.district_anchor_at(site)
                     || t.kind == BlackboardJobKind::RepairRelay)
-                    && matches!(
-                        t.status,
-                        TicketStatus::Open
-                            | TicketStatus::Claimed(AgentId(0))
-                            | TicketStatus::InProgress(AgentId(0))
-                    )
+                    && (t.status == TicketStatus::Open
+                        || t.status == TicketStatus::Claimed(active)
+                        || t.status == TicketStatus::InProgress(active))
                 {
                     list.push(*t);
                 }
@@ -226,7 +228,8 @@ impl Sandbox {
     /// Build the structured `InteractionMenu` for `npc` (`Buy/Sell`, `Converse/Rumors`,
     /// `BlackboardContract`, `FirstAidRescue`).
     pub fn interaction_menu_for(&self, npc: AgentId) -> Option<InteractionMenu> {
-        if npc == AgentId(0) || !self.agents.is_alive(npc) {
+        let active = self.active_protagonist_id();
+        if npc == active || !self.agents.is_alive(npc) {
             return None;
         }
         let warm = self.agents.get_warm(npc)?;
@@ -280,8 +283,11 @@ impl Sandbox {
                     }
                 }
             }
-            for (item, qty) in shelf_totals {
-                if quotes.len() >= 6 {
+            let mut sorted_shelf: Vec<(ItemKind, u16)> = shelf_totals.into_iter().collect();
+            sorted_shelf
+                .sort_by_key(|&(item, _)| (SupplySkuFamily::from_item_kind(item), item.label()));
+            for (item, qty) in sorted_shelf {
+                if quotes.len() >= 16 {
                     break;
                 }
                 if qty == 0 || quotes.iter().any(|q| q.item == item) {
@@ -303,7 +309,7 @@ impl Sandbox {
         }
 
         // 2. Converse / Rumors offer
-        let player_stable = self.agents.get_warm(AgentId(0)).map_or(0, |w| w.stable_id);
+        let player_stable = self.agents.get_warm(active).map_or(0, |w| w.stable_id);
         let rel = self
             .social
             .relations
@@ -331,10 +337,8 @@ impl Sandbox {
                 site: t.site,
                 target: t.target,
                 reward_cents: contract_reward_cents(t.kind),
-                accepted_by_player: matches!(
-                    t.status,
-                    TicketStatus::Claimed(AgentId(0)) | TicketStatus::InProgress(AgentId(0))
-                ),
+                accepted_by_player: t.status == TicketStatus::Claimed(active)
+                    || t.status == TicketStatus::InProgress(active),
                 completed: t.status == TicketStatus::Completed,
             }));
         }
@@ -344,15 +348,7 @@ impl Sandbox {
         let conds = self.agents.conditions_of(npc);
         let injured = conds.any_medical() || needs.health < 75;
         if injured {
-            let has_bandage = self
-                .inventory()
-                .iter()
-                .any(|s| s.item == ItemKind::Bandage && s.quantity > 0)
-                || self
-                    .agents
-                    .bag_of(AgentId(0))
-                    .iter()
-                    .any(|s| s.item == ItemKind::Bandage && s.quantity > 0);
+            let has_bandage = self.protagonist_item_count(ItemKind::Bandage) > 0;
             offers.push(DialogueOffer::FirstAidRescue(RescueOffer {
                 patient: npc,
                 injured,
@@ -384,14 +380,16 @@ impl Sandbox {
         })
     }
 
-    /// Execute a structured `DialogueAction` between `AgentId(0)` (player) and `npc`.
+    /// Execute a structured `DialogueAction` between the active protagonist and `npc`.
     pub fn execute_dialogue_action(
         &mut self,
         npc: AgentId,
         action: DialogueAction,
     ) -> DialogueOutcome {
         self.ensure_player_agent();
-        if npc == AgentId(0) || !self.agents.is_alive(npc) {
+        let active = self.active_protagonist_id();
+        let player_acc = self.protagonist_account_id();
+        if npc == active || !self.agents.is_alive(npc) {
             return DialogueOutcome {
                 accepted: false,
                 summary: "No valid citizen nearby.".into(),
@@ -408,7 +406,7 @@ impl Sandbox {
             .agents
             .get_warm(npc)
             .map_or(u64::from(npc.0), |w| w.stable_id);
-        let player_stable = self.agents.get_warm(AgentId(0)).map_or(0, |w| w.stable_id);
+        let player_stable = self.agents.get_warm(active).map_or(0, |w| w.stable_id);
         let tick = self.inhabitant_tick();
         use crate::inhabitants::bonds::SocialAction;
         let request = match action {
@@ -438,7 +436,7 @@ impl Sandbox {
         let dx_p = npc_pos.point.x - player_pt.x;
         let dy_p = npc_pos.point.y - player_pt.y;
         if (dx_p != 0 || dy_p != 0)
-            && let Some(pk) = self.agents.get_kinematic_mut(AgentId(0))
+            && let Some(pk) = self.agents.get_kinematic_mut(active)
         {
             pk.facing = if dx_p.abs() >= dy_p.abs() {
                 if dx_p > 0 { 1 } else { 3 }
@@ -497,7 +495,7 @@ impl Sandbox {
                 if self
                     .economy
                     .accounts
-                    .transfer(AccountId::Player, seller_acc, total_cost)
+                    .transfer(player_acc, seller_acc, total_cost)
                     .is_err()
                 {
                     return DialogueOutcome {
@@ -511,10 +509,10 @@ impl Sandbox {
                 }
                 if bag_avail >= qty {
                     let taken = self.agents.remove_bag_item(npc, item, qty);
-                    self.agents.add_bag_item(AgentId(0), item, taken);
+                    let _ = self.add_agent_bag_item(active, item, taken);
                 } else if site_avail >= qty {
                     let consumed = self.economy.spoilage.consume_from_site(site, item, qty);
-                    self.agents.add_bag_item(AgentId(0), item, consumed);
+                    let _ = self.add_agent_bag_item(active, item, consumed);
                 } else if let Some(shop_id) = active_shop_id {
                     // Deduct real shelf stock and place the purchased item directly into the player's carry pocket
                     // so `inventory()` and held shopping bags reflect the paid purchase without double-counting.
@@ -540,9 +538,19 @@ impl Sandbox {
                     if bought > 0 {
                         let slot = self.stock.pocket.entry(item).or_default();
                         *slot = slot.saturating_add(bought);
+                        self.stock.revision = self.stock.revision.wrapping_add(1);
                     }
                 }
                 self.sync_player_to_agent();
+                self.push_interaction_fx(SkuInteractionEvent::for_item(
+                    tick,
+                    active,
+                    Some(npc),
+                    npc_pos,
+                    InteractionVerb::Purchase,
+                    item,
+                    -SkuInteractionEvent::clamp_cents(total_cost),
+                ));
                 self.social.record_pair(
                     player_stable,
                     npc_stable,
@@ -574,7 +582,7 @@ impl Sandbox {
                 }
                 let player_bag: u16 = self
                     .agents
-                    .bag_of(AgentId(0))
+                    .bag_of(active)
                     .iter()
                     .find(|s| s.item == item)
                     .map_or(0, |s| s.quantity);
@@ -599,7 +607,7 @@ impl Sandbox {
                 if self
                     .economy
                     .accounts
-                    .transfer(buyer_acc, AccountId::Player, total_payout)
+                    .transfer(buyer_acc, player_acc, total_payout)
                     .is_err()
                 {
                     return DialogueOutcome {
@@ -611,13 +619,18 @@ impl Sandbox {
                         contract_status: None,
                     };
                 }
-                let taken_bag = self.agents.remove_bag_item(AgentId(0), item, qty);
-                let rem = qty.saturating_sub(taken_bag);
-                if rem > 0 {
-                    self.remove_pocket_qty(item, rem);
-                }
+                let _ = self.remove_agent_bag_item(active, item, qty);
                 self.agents.add_bag_item(npc, item, qty);
                 self.sync_player_to_agent();
+                self.push_interaction_fx(SkuInteractionEvent::for_item(
+                    tick,
+                    active,
+                    Some(npc),
+                    npc_pos,
+                    InteractionVerb::Sell,
+                    item,
+                    SkuInteractionEvent::clamp_cents(total_payout),
+                ));
                 DialogueOutcome {
                     accepted: true,
                     summary: format!("Sold {}x {} for {} cents.", qty, item.label(), total_payout),
@@ -643,8 +656,7 @@ impl Sandbox {
                         });
                 if credit {
                     self.agents.record_relation(npc, player_stable, tick, false);
-                    self.agents
-                        .record_relation(AgentId(0), npc_stable, tick, false);
+                    self.agents.record_relation(active, npc_stable, tick, false);
                     self.social.record_pair(
                         player_stable,
                         npc_stable,
@@ -664,7 +676,7 @@ impl Sandbox {
                     if matches!(action, DialogueAction::AskRumors)
                         && let Some(m) = self.shop_news(npc)
                     {
-                        self.record_agent_memory(AgentId(0), m.retold(tick));
+                        self.record_agent_memory(active, m.retold(tick));
                         let point = m.place.point;
                         let near = point
                             .x
@@ -678,7 +690,7 @@ impl Sandbox {
                         Vec::new()
                     }
                 } else {
-                    self.gossip_between(npc, AgentId(0));
+                    self.gossip_between(npc, active);
                     self.agent_memories(npc)
                         .iter()
                         .map(|m| {
@@ -733,17 +745,14 @@ impl Sandbox {
                         contract_status: Some(ticket.status),
                     };
                 }
-                let ok = self
-                    .ai_state
-                    .blackboard
-                    .mark_in_progress(ticket_id, AgentId(0));
+                let ok = self.ai_state.blackboard.mark_in_progress(ticket_id, active);
                 DialogueOutcome {
                     accepted: ok,
                     summary: format!("Accepted: {}", contract_title(ticket.kind)),
                     cents_delta: 0,
                     reputation_delta: 0,
                     rumors: Vec::new(),
-                    contract_status: Some(TicketStatus::InProgress(AgentId(0))),
+                    contract_status: Some(TicketStatus::InProgress(active)),
                 }
             }
             DialogueAction::CompleteContract { ticket_id } => {
@@ -767,11 +776,7 @@ impl Sandbox {
                         contract_status: Some(ticket.status),
                     };
                 }
-                if !self
-                    .ai_state
-                    .blackboard
-                    .complete_ticket(ticket_id, AgentId(0))
-                {
+                if !self.ai_state.blackboard.complete_ticket(ticket_id, active) {
                     return DialogueOutcome {
                         accepted: false,
                         summary: "You must accept this contract first.".into(),
@@ -787,11 +792,10 @@ impl Sandbox {
                         .accounts
                         .seed_account(AccountId::Municipality, reward);
                 }
-                let _ = self.economy.accounts.transfer(
-                    AccountId::Municipality,
-                    AccountId::Player,
-                    reward,
-                );
+                let _ = self
+                    .economy
+                    .accounts
+                    .transfer(AccountId::Municipality, player_acc, reward);
                 self.social
                     .player_reputation
                     .adjust_npc(npc_stable, district, 15);
@@ -821,10 +825,7 @@ impl Sandbox {
                         contract_status: None,
                     };
                 }
-                let used_bandage = self
-                    .agents
-                    .remove_bag_item(AgentId(0), ItemKind::Bandage, 1)
-                    > 0;
+                let used_bandage = self.remove_agent_bag_item(active, ItemKind::Bandage, 1) > 0;
                 let heal = if used_bandage { 40 } else { 20 };
                 needs.health = needs.health.saturating_add(heal).min(100);
                 needs.stress = needs.stress.saturating_sub(15);
@@ -834,6 +835,15 @@ impl Sandbox {
                 }
                 self.agents.set_needs(npc, needs);
                 self.agents.set_conditions(npc, conds);
+                self.push_interaction_fx(SkuInteractionEvent::for_item(
+                    tick,
+                    active,
+                    Some(npc),
+                    npc_pos,
+                    InteractionVerb::Treat,
+                    ItemKind::Bandage,
+                    0,
+                ));
                 self.social
                     .player_reputation
                     .adjust_npc(npc_stable, district, 12);
@@ -886,11 +896,10 @@ impl Sandbox {
                         .accounts
                         .seed_account(AccountId::Municipality, stipend);
                 }
-                let _ = self.economy.accounts.transfer(
-                    AccountId::Municipality,
-                    AccountId::Player,
-                    stipend,
-                );
+                let _ =
+                    self.economy
+                        .accounts
+                        .transfer(AccountId::Municipality, player_acc, stipend);
                 self.social
                     .player_reputation
                     .adjust_npc(npc_stable, district, 20);

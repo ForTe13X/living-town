@@ -21,7 +21,7 @@ pub struct StoreyPosition {
     pub level: i8,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DwellingPlan {
     pub entrance: StoreyPosition,
     /// Sorted private room cells on the entrance level, excluding the threshold.
@@ -97,7 +97,7 @@ pub struct VerticalPortal {
     pub bidirectional: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StairFlight {
     pub lower: StoreyPosition,
     pub upper: StoreyPosition,
@@ -105,7 +105,7 @@ pub struct StairFlight {
     pub treads: [Point; 3],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FloorCellKind {
     Room(RoomKind),
     Wall,
@@ -120,21 +120,25 @@ impl FloorCellKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FloorCell {
     pub point: Point,
     pub kind: FloorCellKind,
 }
 
 /// An architectural boundary on the common edge of two cardinal neighbors.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum FloorEdgeKind {
     Wall,
     Window,
     Door { anchor: Point },
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct FloorEdge {
     pub a: Point,
     pub b: Point,
@@ -175,7 +179,7 @@ pub struct RiserCore {
     pub max_level: i8,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FloorPlan {
     /// Sorted by canonical endpoints. Legacy plans represent partitions using cells.
     pub edges: Vec<FloorEdge>,
@@ -323,7 +327,7 @@ impl FloorPlan {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BuildingStoreys {
     pub upper_home: BTreeMap<i8, Vec<crate::furnishing::upper_home::UpperRoom>>,
     pub lodging: BTreeMap<i8, Vec<crate::furnishing::lodging::GuestRoom>>,

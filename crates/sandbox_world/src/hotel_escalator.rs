@@ -95,7 +95,7 @@ impl Sandbox {
         agent: crate::agents::AgentId,
         hotel: Point,
     ) -> bool {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self
                 .nearby_hotel_escalator()
                 .is_some_and(|e| e.hotel == hotel)

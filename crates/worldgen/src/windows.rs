@@ -66,7 +66,7 @@ pub fn compact_window_bay(floor: &FloorPlan, point: Point, side: usize) -> Optio
     selected.then_some(room)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CurtainBay {
     pub wall: StoreyPosition,
     pub inside: Point,

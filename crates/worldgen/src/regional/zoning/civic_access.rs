@@ -32,13 +32,14 @@ pub(super) struct Contact {
     pub(super) approach: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Reach {
     pub(super) metres: u16,
     pub(super) entrance: Point,
     pub(super) toward: Point,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CivicRoads(BTreeMap<u32, FxHashMap<Point, Reach>>);
 
 impl CivicRoads {

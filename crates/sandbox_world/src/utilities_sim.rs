@@ -4,6 +4,7 @@
 
 #![warn(clippy::unwrap_used)]
 
+use crate::weather::WeatherState;
 use crate::{Sandbox, WorldSource};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,115 @@ pub struct DistrictUtilityStatus {
 pub struct UtilitiesSimState {
     pub districts: FxHashMap<Point, DistrictUtilityOverride>,
     pub global_reason: Option<UtilityOutageReason>,
+}
+
+#[inline]
+fn utility_fault_roll_bp(district: Point, tick: u64, salt: u64) -> u16 {
+    let mut x = (district.x as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (district.y as i64 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ tick.wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ salt;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((x ^ (x >> 31)) % 10_000) as u16
+}
+
+impl UtilitiesSimState {
+    /// Evaluate localized weather (`StormDamage`) and peak-load (`Overload`) utility faults
+    /// across active districts. Returns newly faulted `(district, reason)` pairs.
+    pub fn step_weather_and_load_faults(
+        &mut self,
+        weather: WeatherState,
+        tick: u64,
+        active_district_loads: &[(Point, u32)],
+    ) -> Vec<(Point, UtilityOutageReason)> {
+        let mut new_faults = Vec::new();
+        let storm_severity = weather.storm_fault_severity_01();
+        let storm_chance_bp = (storm_severity * 1_200.0).round().clamp(0.0, 1_500.0) as u16;
+        let load_threshold = if weather.is_freezing() || weather.ambient_temp_c_tenths >= 320 {
+            60u32
+        } else {
+            80u32
+        };
+
+        for &(district, load) in active_district_loads {
+            let entry = self.districts.entry(district).or_default();
+            if !entry.power_on || !entry.water_on {
+                continue;
+            }
+            if storm_chance_bp > 0
+                && utility_fault_roll_bp(district, tick, 0x5708_DA11) < storm_chance_bp
+            {
+                entry.power_on = false;
+                if weather.is_freezing()
+                    && utility_fault_roll_bp(district, tick, 0xF802_E11E) < 2_500
+                {
+                    entry.water_on = false;
+                }
+                entry.outage_reason = Some(UtilityOutageReason::StormDamage);
+                new_faults.push((district, UtilityOutageReason::StormDamage));
+                continue;
+            }
+            if load >= load_threshold {
+                let excess = load.saturating_sub(load_threshold).saturating_add(1);
+                let overload_bp = (excess.saturating_mul(25)).min(1_500) as u16;
+                if utility_fault_roll_bp(district, tick, 0x07E8_10AD) < overload_bp {
+                    entry.power_on = false;
+                    entry.outage_reason = Some(UtilityOutageReason::Overload);
+                    new_faults.push((district, UtilityOutageReason::Overload));
+                }
+            }
+        }
+        new_faults
+    }
+
+    /// Physically restore power and water for a faulted district (`true` if a fault was cleared).
+    pub fn repair_district_utility(&mut self, district: Point) -> bool {
+        let Some(entry) = self.districts.get_mut(&district) else {
+            return false;
+        };
+        if entry.power_on && entry.water_on && entry.outage_reason.is_none() {
+            return false;
+        }
+        entry.power_on = true;
+        entry.water_on = true;
+        entry.outage_reason = None;
+        true
+    }
+
+    /// Deterministic sorted list of currently faulted districts and their outage reasons.
+    pub fn active_fault_districts(&self) -> Vec<(Point, UtilityOutageReason)> {
+        let mut out: Vec<(Point, UtilityOutageReason)> = self
+            .districts
+            .iter()
+            .filter(|(_, d)| !d.power_on || !d.water_on)
+            .map(|(&pt, d)| {
+                (
+                    pt,
+                    d.outage_reason
+                        .or(self.global_reason)
+                        .unwrap_or(UtilityOutageReason::ManualOverride),
+                )
+            })
+            .collect();
+        out.sort_by_key(|(pt, _)| (pt.x, pt.y));
+        out
+    }
+}
+
+/// Free-function wrapper for [`UtilitiesSimState::step_weather_and_load_faults`].
+pub fn step_weather_and_load_faults(
+    state: &mut UtilitiesSimState,
+    weather: WeatherState,
+    tick: u64,
+    active_district_loads: &[(Point, u32)],
+) -> Vec<(Point, UtilityOutageReason)> {
+    state.step_weather_and_load_faults(weather, tick, active_district_loads)
+}
+
+/// Free-function wrapper for [`UtilitiesSimState::repair_district_utility`].
+pub fn repair_district_utility(state: &mut UtilitiesSimState, district: Point) -> bool {
+    state.repair_district_utility(district)
 }
 
 pub(crate) fn district_anchor_for(source: &WorldSource, point: Point) -> Point {
@@ -190,5 +300,118 @@ impl Sandbox {
             // Unheated building drifts close to outdoor temperature (+2.0°C passive insulation)
             outdoor.saturating_add(20)
         }
+    }
+
+    /// Evaluate localized storm & peak-load faults across active districts using live world weather.
+    pub fn step_weather_and_load_faults(
+        &mut self,
+        active_district_loads: &[(Point, u32)],
+    ) -> Vec<(Point, UtilityOutageReason)> {
+        let weather = self.weather();
+        let tick = self.inhabitant_tick();
+        let normalized: Vec<(Point, u32)> = active_district_loads
+            .iter()
+            .map(|&(pt, load)| (self.district_anchor_at(pt), load))
+            .collect();
+        self.utilities_sim
+            .step_weather_and_load_faults(weather, tick, &normalized)
+    }
+
+    /// Utility technician repair hook restoring power & water to a district (returns `true` if repaired).
+    pub fn repair_district_utility(&mut self, district: Point) -> bool {
+        let anchor = self.district_anchor_at(district);
+        let repaired_district = self.utilities_sim.repair_district_utility(anchor);
+        if repaired_district {
+            return true;
+        }
+        if !self.routines.utilities.power_on || !self.routines.utilities.water_on {
+            self.routines.utilities.power_on = true;
+            self.routines.utilities.water_on = true;
+            self.utilities_sim.global_reason = None;
+            return true;
+        }
+        false
+    }
+
+    /// List currently faulted districts (sorted deterministically by coordinates).
+    pub fn active_utility_outage_districts(&self) -> Vec<(Point, UtilityOutageReason)> {
+        self.utilities_sim.active_fault_districts()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weather::WeatherKind;
+
+    #[test]
+    fn storm_and_overload_faults_drop_indoor_temp_until_technician_repairs() {
+        let mut world = Sandbox::new(42);
+        world.set_season_day(15); // Winter
+        world.set_weather_override(Some(WeatherKind::Storm));
+        let weather = world.weather();
+        let district = world.district_anchor_at(Point::new(0, 0));
+
+        // 1. Storm triggers localized StormDamage outage deterministically.
+        let mut faulted_storm = false;
+        for step in 1..=200u64 {
+            let faults = step_weather_and_load_faults(
+                &mut world.utilities_sim,
+                weather,
+                step * 15,
+                &[(district, 20)],
+            );
+            if faults
+                .iter()
+                .any(|&(d, r)| d == district && r == UtilityOutageReason::StormDamage)
+            {
+                faulted_storm = true;
+                break;
+            }
+        }
+        assert!(
+            faulted_storm,
+            "severe storm must trigger localized StormDamage fault"
+        );
+        assert!(!world.building_has_power(district));
+        let status = world.district_utilities_at(district);
+        assert_eq!(status.outage_reason, Some(UtilityOutageReason::StormDamage));
+        assert!(
+            world.effective_indoor_temp_tenths(district) < 150,
+            "winter outage indoor temp should chill well below heated 20°C"
+        );
+
+        // 2. Technician repair restores power/water and indoor heating.
+        assert!(world.repair_district_utility(district));
+        assert!(world.building_has_power(district));
+        assert!(world.building_has_water(district));
+        assert!(world.effective_indoor_temp_tenths(district) >= 200);
+        assert!(
+            !world.repair_district_utility(district),
+            "second repair on healthy district returns false"
+        );
+
+        // 3. Peak grid load triggers localized Overload outage even in clear weather.
+        world.set_weather_override(Some(WeatherKind::Clear));
+        let clear = world.weather();
+        let mut faulted_overload = false;
+        for step in 1..=200u64 {
+            let faults = step_weather_and_load_faults(
+                &mut world.utilities_sim,
+                clear,
+                step * 10,
+                &[(district, 140)],
+            );
+            if faults
+                .iter()
+                .any(|&(d, r)| d == district && r == UtilityOutageReason::Overload)
+            {
+                faulted_overload = true;
+                break;
+            }
+        }
+        assert!(faulted_overload, "peak load must trigger Overload outage");
+        assert!(repair_district_utility(&mut world.utilities_sim, district));
+        assert!(world.active_utility_outage_districts().is_empty());
     }
 }

@@ -12,7 +12,9 @@ use crate::{
 
 use super::RegionalWorld;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum NtsMicroKind {
     /// 9x6 m (~24 m^2 net clear zone) Railway Micro-Studio — Tokyo Hinoki & Lime 60-30-10 palette.
     RailwayStudio,
@@ -62,7 +64,7 @@ impl NtsMicroKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct NtsMicroUnit {
     pub id: Point,
     pub kind: NtsMicroKind,
@@ -129,7 +131,7 @@ impl NtsMicroUnit {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct NtsMicroAtlas {
     units: Vec<NtsMicroUnit>,
     by_id: BTreeMap<Point, usize>,

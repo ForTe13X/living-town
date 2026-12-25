@@ -22,7 +22,7 @@ const SCREEN: i32 = BACK - 1;
 const SEAT_BANK: [i32; 7] = [-5, -2, -1, 0, 1, 2, 5];
 const STAIR_SIDE: u64 = 0x40da_c51e_9881_7493;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanCinemaAccess {
     pub entrance: Point,
     pub inward: [i32; 2],

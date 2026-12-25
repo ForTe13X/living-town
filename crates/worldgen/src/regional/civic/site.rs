@@ -29,7 +29,7 @@ impl CivicTile {
 }
 
 /// One furnished library, its managed grounds, and its existing road connection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CivicSite {
     /// Public entrance and stable building ID.
     pub id: Point,
@@ -457,7 +457,7 @@ impl CivicSite {
                 };
                 match (x - sink_x, y == back) {
                     (0, true) => Some(Counter),
-                    (1, true) => Some(Chair),
+                    (1, true) => Some(Shelf),
                     _ => None,
                 }
             }

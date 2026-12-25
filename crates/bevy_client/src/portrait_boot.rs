@@ -1,6 +1,5 @@
-//! The standing HM08 outfits include closed ankle boots. The bare forefoot
-//! has a separate toe joint, while the outsole follows the foot. During
-//! push-off an exposed toe can otherwise come through a rigid outsole.
+//! Covered foot-triangle culling & leather boot shading helpers.
+//! Live CC0 v3 `LOD0` actors use `modular_wardrobe_v3_sculpt.glb` footwear slots.
 use bevy::{
     mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     prelude::*,

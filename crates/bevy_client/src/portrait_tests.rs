@@ -58,13 +58,9 @@ fn face_proportions_persist_through_expression_and_do_not_move_eye_contacts() {
     assert_ne!(a.neutral, b.neutral);
     assert_eq!(&a.weights([1.; 5])[5..], &a.weights([0.; 5])[5..]);
     assert!(a.neutral.iter().all(|x| x.abs() <= 1.));
-    for name in [
-        "claire_parisian",
-        "julien_parisian",
-        "elena_alpine",
-        "marcus_engineer",
-    ] {
-        let body = fit(&format!("char_{name}_Body")).expect("a supported portrait has a fit");
+    for name in ["claire", "julien", "elena", "marcus"] {
+        let body =
+            fit(&format!("cc0_portrait_{name}_Body")).expect("a supported portrait has a fit");
         for side in [1., -1.] {
             for height in [-5., 0., 4.] {
                 let eye = Vec3::new(body.eye.x * side, body.eye.y + height, body.eye.z + 6.);
@@ -80,13 +76,8 @@ fn face_proportions_persist_through_expression_and_do_not_move_eye_contacts() {
 
 #[test]
 fn temple_and_throat_hold_soft_occlusion_without_tinting_the_mouth_or_palm() {
-    for n in [
-        "claire_parisian",
-        "julien_parisian",
-        "elena_alpine",
-        "marcus_engineer",
-    ] {
-        let body = fit(&format!("char_{n}_Body")).expect("a supported portrait has a fit");
+    for n in ["claire", "julien", "elena", "marcus"] {
+        let body = fit(&format!("cc0_portrait_{n}_Body")).expect("a supported portrait has a fit");
         let at = |p: Vec3| body.shelter((p + body.eye.with_x(0.)) * 0.001);
         for point in [
             Vec3::new(75., -4., -36.),
@@ -108,13 +99,9 @@ fn temple_and_throat_hold_soft_occlusion_without_tinting_the_mouth_or_palm() {
 
 #[test]
 fn both_eyes_have_a_convex_highlight_and_an_unchanged_back() {
-    for name in [
-        "claire_parisian",
-        "elena_alpine",
-        "julien_parisian",
-        "marcus_engineer",
-    ] {
-        let fit = fit(&format!("char_{name}_Eyes")).expect("a supported portrait has a fit");
+    for name in ["claire", "elena", "julien", "marcus"] {
+        let fit =
+            fit(&format!("cc0_portrait_{name}_Eyes")).expect("a supported portrait has a fit");
         for sign in [-1., 1.] {
             let mut center = fit.eye;
             center.x *= sign;
@@ -144,7 +131,7 @@ fn hair_cards_taper_without_moving_roots_or_mutating_other_topologies() {
         .collect();
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, points);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 6]);
-    let body = fit("char_elena_alpine_").expect("a supported portrait has a fit");
+    let body = fit("cc0_portrait_elena").expect("a supported portrait has a fit");
     assert!(!hair::dress(body, &mut mesh, 0));
     let uv: Vec<[f32; 2]> = [0., 1.]
         .into_iter()
@@ -208,12 +195,13 @@ fn collar_keeps_source_joint_indices_and_normalized_skin_weights() {
 #[test]
 fn speaking_opens_the_real_lip_seam_and_rests_nearly_closed() {
     for (name, a, b) in [
-        ("elena_alpine", [1.22, 22.07], [-0.03, 22.45]),
-        ("claire_parisian", [0.89, 20.87], [-0.39, 21.13]),
-        ("julien_parisian", [0.91, 18.34], [-0.30, 18.69]),
-        ("marcus_engineer", [0.90, 19.85], [-0.30, 20.95]),
+        ("elena", [1.22, 22.07], [-0.03, 22.45]),
+        ("claire", [0.89, 20.87], [-0.39, 21.13]),
+        ("julien", [0.91, 18.34], [-0.30, 18.69]),
+        ("marcus", [0.90, 19.85], [-0.30, 20.95]),
     ] {
-        let fit = fit(&format!("char_{name}_Body")).expect("a supported portrait has a fit");
+        let fit =
+            fit(&format!("cc0_portrait_{name}_Body")).expect("a supported portrait has a fit");
         let edge = |p: [f32; 2], u, weight| {
             let point = Vec3::new(0., fit.eye.y - fit.mouth_down + p[0], fit.eye.z + p[1]) * 0.001;
             let shape = fit.fitted_shape(point, Vec2::new(u, 529.2) / 1024.);
@@ -228,7 +216,7 @@ fn speaking_opens_the_real_lip_seam_and_rests_nearly_closed() {
 #[test]
 fn speaking_smile_keeps_a_broad_lower_curve_and_raised_corners() {
     // Contact, outer edge and commissures on the two real lip loops.
-    let f = fit("char_elena_alpine_Body").expect("a supported portrait has a fit");
+    let f = fit("cc0_portrait_elena_Body").expect("a supported portrait has a fit");
     for sign in [-1., 1.] {
         let sample = |x: f32, y: f32, z: f32, u: f32, open: f32| {
             let at = Vec3::new(x * sign, f.eye.y - f.mouth_down + y, f.eye.z + z) * 0.001;
@@ -252,7 +240,7 @@ fn speaking_smile_keeps_a_broad_lower_curve_and_raised_corners() {
 
 #[test]
 fn voiced_vowels_keep_the_lip_corners_together() {
-    let f = fit("char_elena_alpine_Body").expect("a supported portrait has a fit");
+    let f = fit("cc0_portrait_elena_Body").expect("a supported portrait has a fit");
     for side in [-1., 1.] {
         let lip = |x: f32, y: f32, z, u| {
             let p = Vec3::new(side * x, f.eye.y - f.mouth_down + y, f.eye.z + z);
@@ -269,13 +257,9 @@ fn voiced_vowels_keep_the_lip_corners_together() {
 
 #[test]
 fn smiling_does_not_drive_the_lids_through_each_other() {
-    for body in [
-        "claire_parisian",
-        "elena_alpine",
-        "julien_parisian",
-        "marcus_engineer",
-    ] {
-        let fit = fit(&format!("char_{body}_Body")).expect("a supported portrait has a fit");
+    for body in ["claire", "elena", "julien", "marcus"] {
+        let fit =
+            fit(&format!("cc0_portrait_{body}_Body")).expect("a supported portrait has a fit");
         for x in [-7., -1., 6.] {
             for smile in [0., 0.25, 0.65, 1.] {
                 let close = |y| {
@@ -301,7 +285,7 @@ fn lip_cues_are_local_finite_and_end_before_release() {
             }
         }
     }
-    let elena = fit("char_elena_alpine_Body").expect("a supported portrait has a fit");
+    let elena = fit("cc0_portrait_elena_Body").expect("a supported portrait has a fit");
     let upper = elena.shape(Vec3::new(0., 1.532, 0.052));
     let lower = elena.shape(Vec3::new(0., 1.525, 0.048));
     assert!(lower.open.y < -0.004 && upper.open.y > 0.);
@@ -314,7 +298,7 @@ fn a_downward_glance_does_not_pierce_the_lower_lid_during_a_blink() {
     // Millimetres in the right half of the Julien skin. Sample the actual
     // triangle at the outer rim, including a point below the lash. Testing
     // the two edges alone misses the speck that appeared in the reverse.
-    let fit = fit("char_julien_parisian_Body").expect("a supported portrait has a fit");
+    let fit = fit("cc0_portrait_julien_Body").expect("a supported portrait has a fit");
     let moved = |p: Vec3| {
         let shape = fit.shape((fit.eye + p) * 0.001);
         p + shape.blink * 1000.
@@ -342,13 +326,9 @@ fn a_downward_glance_does_not_pierce_the_lower_lid_during_a_blink() {
 
 #[test]
 fn eyelid_edges_close_together_without_moving_the_jaw_or_shirt() {
-    for name in [
-        "claire_parisian",
-        "elena_alpine",
-        "julien_parisian",
-        "marcus_engineer",
-    ] {
-        let fit = fit(&format!("char_{name}_Body")).expect("a supported portrait has a fit");
+    for name in ["claire", "elena", "julien", "marcus"] {
+        let fit =
+            fit(&format!("cc0_portrait_{name}_Body")).expect("a supported portrait has a fit");
         let high = fit.eye + Vec3::new(0., 4., 8.);
         let low = fit.eye + Vec3::new(0., -5., 7.);
         let close = |v: Vec3| v.y + fit.shape(v * 0.001).blink.y * 1000.;
@@ -395,11 +375,29 @@ fn saved_dyes_and_groom_have_independent_bounded_variants() {
 }
 
 #[test]
+fn cc0_v3_shop_expression_drives_native_42ch_facs_without_touching_pca_or_soma() {
+    let mut weights = vec![0.0_f32; 42];
+    for (i, slot) in weights[..18].iter_mut().enumerate() {
+        *slot = (i as f32 - 8.5) * 0.05;
+    }
+    let identity_before = weights[..18].to_vec();
+    apply_shop_expression_to_cc0_facs(&mut weights, 0.85, 0.72, 0.30, [0.55, 0.40]);
+    assert_eq!(&weights[..18], identity_before.as_slice());
+    assert!((weights[18] - 0.85).abs() < 1e-5);
+    assert!((weights[19] - 0.85).abs() < 1e-5);
+    assert!((weights[26] - 0.30).abs() < 1e-5);
+    assert!((weights[31] - 0.55).abs() < 1e-5);
+    assert!((weights[32] - 0.72).abs() < 1e-5);
+    assert!((weights[33] - 0.72).abs() < 1e-5);
+    assert!((weights[36] - 0.40).abs() < 1e-5);
+    assert!(weights[37] > 0.30);
+    assert!(weights[39] > 0.35 && weights[40] > 0.35);
+}
+
+#[test]
 fn four_grooms_keep_shipping_hair_vertices_clear_of_the_eyes() {
-    use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology};
     use std::{fs, path::Path};
 
-    // Read only the packed float attributes of the shipped cards.
     fn floats<const N: usize>(g: &serde_json::Value, bin: &[u8], id: usize) -> Vec<[f32; N]> {
         let a = &g["accessors"][id];
         let b = &g["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
@@ -413,7 +411,7 @@ fn four_grooms_keep_shipping_hair_vertices_clear_of_the_eyes() {
         let start = b["byteOffset"].as_u64().unwrap_or(0) as usize
             + a["byteOffset"].as_u64().unwrap_or(0) as usize;
         let n = a["count"].as_u64().unwrap() as usize;
-        assert!(n <= 32_000 && stride * n <= b["byteLength"].as_u64().unwrap() as usize);
+        assert!(n <= 64_000 && stride * n <= b["byteLength"].as_u64().unwrap() as usize);
         bin[start..start + stride * n]
             .chunks_exact(stride)
             .map(|v| {
@@ -422,90 +420,63 @@ fn four_grooms_keep_shipping_hair_vertices_clear_of_the_eyes() {
             .collect()
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/kits/models");
-    for actor in [
-        "claire_parisian",
-        "elena_alpine",
-        "julien_parisian",
-        "marcus_engineer",
-    ] {
-        let file = fs::read(root.join(format!("char_{actor}.glb"))).unwrap();
-        let n = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
-        let json: serde_json::Value = serde_json::from_slice(&file[20..20 + n]).unwrap();
-        let bin = &file[28 + n..];
-        let name = format!("char_{actor}_HairCardsMesh");
-        let fit = fit(&name).unwrap();
-        let hair = json["meshes"]
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/kits/characters");
+    let body_file = fs::read(root.join("cc0_human_v3_sculpt_lod0.glb")).unwrap();
+    let body_n = u32::from_le_bytes(body_file[12..16].try_into().unwrap()) as usize;
+    let body_json: serde_json::Value = serde_json::from_slice(&body_file[20..20 + body_n]).unwrap();
+    assert_eq!(
+        body_json["skins"][0]["joints"].as_array().unwrap().len(),
+        72
+    );
+    assert_eq!(
+        body_json["meshes"][0]["primitives"][0]["targets"]
             .as_array()
             .unwrap()
-            .iter()
-            .find(|m| m["name"] == name)
-            .unwrap();
-        let index = |key: &str| hair["primitives"][0]["attributes"][key].as_u64().unwrap() as usize;
-        let positions = floats::<3>(&json, bin, index("POSITION"));
-        let uv = floats::<2>(&json, bin, index("TEXCOORD_0"));
-        let mut source = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::MAIN_WORLD,
+            .len(),
+        42
+    );
+
+    let ward_file = fs::read(root.join("modular_wardrobe_v3_sculpt.glb")).unwrap();
+    let ward_n = u32::from_le_bytes(ward_file[12..16].try_into().unwrap()) as usize;
+    let ward_json: serde_json::Value = serde_json::from_slice(&ward_file[20..20 + ward_n]).unwrap();
+    let ward_bin = &ward_file[28 + ward_n..];
+    let hair_meshes: Vec<&serde_json::Value> = ward_json["meshes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["name"].as_str().is_some_and(|n| n.starts_with("hair_")))
+        .collect();
+    assert_eq!(hair_meshes.len(), 48);
+
+    // Canonical CC0 v3 LOD0 eye centers (±30.4 mm, 1605 mm, 117 mm).
+    let eye_ref = Vec3::new(30.4, 1605.0, 117.0);
+    for mesh in hair_meshes {
+        let name = mesh["name"].as_str().unwrap();
+        let attrs = &mesh["primitives"][0]["attributes"];
+        let positions = floats::<3>(
+            &ward_json,
+            ward_bin,
+            attrs["POSITION"].as_u64().unwrap() as usize,
         );
-        source.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
-        source.insert_attribute(
-            Mesh::ATTRIBUTE_NORMAL,
-            floats::<3>(&json, bin, index("NORMAL")),
+        let normals = floats::<3>(
+            &ward_json,
+            ward_bin,
+            attrs["NORMAL"].as_u64().unwrap() as usize,
         );
-        source.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv.clone());
-        let mut samples: Vec<Vec<Vec3>> = Vec::new();
-        for style in 0..4 {
-            let mut mesh = source.clone();
-            assert!(hair::dress(fit, &mut mesh, style), "{name}");
-            let Some(VertexAttributeValues::Float32x3(points)) =
-                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-            else {
-                panic!()
-            };
-            let Some(VertexAttributeValues::Float32x3(normals)) =
-                mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
-            else {
-                panic!()
-            };
-            let Some(VertexAttributeValues::Float32x4(tints)) =
-                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
-            else {
-                panic!()
-            };
-            assert_eq!(points.len(), positions.len());
-            assert_eq!(tints.len(), points.len());
-            assert!(tints.iter().all(|rgba| rgba[3] == 1.));
-            let mut gap = f32::INFINITY;
-            let mut fringe = vec![];
-            for (i, &p) in points.iter().enumerate() {
-                let q = Vec3::from_array(p) * 1000.;
-                let eye = fit.eye.with_x(fit.eye.x.copysign(q.x));
-                assert!(
-                    q.is_finite() && Vec3::from_array(normals[i]).is_normalized(),
-                    "{name} {style} {i}"
-                );
-                gap = gap.min(q.distance(eye));
-                if uv[i][1] == 0. && positions[i][1] * 1000. > fit.eye.y + 40. {
-                    assert!(
-                        q.distance(Vec3::from_array(positions[i]) * 1000.) < 0.01,
-                        "root {name} {style} {i}"
-                    );
-                }
-                if uv[i][0] == 0.5 && uv[i][1] == 1. && positions[i][2] * 1000. > eye.z - 31. {
-                    fringe.push(q);
-                }
-            }
-            assert!(gap > 12., "{name} {style} nearest point {gap} mm");
-            for other in &samples {
-                let changed = other
-                    .iter()
-                    .zip(&fringe)
-                    .filter(|(a, b)| a.distance(**b) > 6.)
-                    .count();
-                assert!(changed > 16, "{name} {style} only {changed} changed tips");
-            }
-            samples.push(fringe);
+        assert!(!positions.is_empty() && positions.len() == normals.len());
+        let mut gap_mm = f32::INFINITY;
+        for (i, &p) in positions.iter().enumerate() {
+            let q = Vec3::from_array(p) * 1000.0;
+            let eye = eye_ref.with_x(eye_ref.x.copysign(q.x));
+            assert!(
+                q.is_finite() && Vec3::from_array(normals[i]).is_normalized(),
+                "{name} vert {i}"
+            );
+            gap_mm = gap_mm.min(q.distance(eye));
         }
+        assert!(
+            gap_mm > 12.0,
+            "{name} nearest hair vertex {gap_mm:.2} mm from eye"
+        );
     }
 }

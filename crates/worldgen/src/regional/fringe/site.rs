@@ -25,7 +25,7 @@ impl FringeTile {
 }
 
 /// A house relocated from the same municipality to an existing road shoulder.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FringeSite {
     /// The new street-facing door and building identity.
     pub id: Point,

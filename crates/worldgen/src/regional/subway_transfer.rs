@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{RegionalWorld, SubwayStation, TractTile, UrbanCrossingTile, UrbanDistrict};
 use crate::{ChunkCoord, Point, Terrain, Tile, storeys::StoreyPosition};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SubwayTransferSurface {
     Walk { toward_station: [i32; 2] },
     Crossing { toward_station: [i32; 2] },
@@ -15,7 +15,7 @@ pub enum SubwayTransferSurface {
     FixtureBay,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SubwayTransferFixtureKind {
     Information,
     Bench,
@@ -23,7 +23,7 @@ pub enum SubwayTransferFixtureKind {
     BicycleRack,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayTransferFixture {
     pub anchor: Point,
     /// World direction facing the public arrival side of the court.
@@ -33,7 +33,7 @@ pub struct SubwayTransferFixture {
     pub kind: SubwayTransferFixtureKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayTransferCourt {
     pub station: Point,
     /// The Prairie Loop bus line and boarding stop.
@@ -44,7 +44,7 @@ pub struct SubwayTransferCourt {
     pub fixtures: Vec<SubwayTransferFixture>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct SubwayTransferAtlas {
     courts: BTreeMap<Point, SubwayTransferCourt>,
     surfaces: BTreeMap<ChunkCoord, BTreeMap<Point, SubwayTransferSurface>>,

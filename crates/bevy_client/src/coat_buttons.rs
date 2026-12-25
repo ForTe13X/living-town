@@ -1,6 +1,5 @@
-//! The HM08 primitives named "Belt" contain three or four loose coat buttons.
-//! Keep the original disks, align each with its placket and weight it like
-//! the coat underneath. This runs once per mesh in the portrait cache.
+//! Coat placket button alignment & skin-weight interpolation helpers.
+//! Live CC0 v3 `LOD0` actors use canonical `modular_wardrobe_v3_sculpt.glb` outerwear.
 use super::{Mesh, Quat, Vec3, VertexAttributeValues};
 
 // Centre Y, old Z, coat Z (millimetres), dz/dy, and per mille for
@@ -10,14 +9,14 @@ use super::{Mesh, Quat, Vec3, VertexAttributeValues};
 struct Pin(f32, f32, f32, f32, [u16; 4]);
 
 fn pins(name: &str) -> &'static [Pin] {
-    if name.starts_with("char_claire_parisian_") {
+    if name.starts_with("cc0_portrait_claire") {
         return &[
             Pin(1270.37, 67.54, 53.58, -0.515, [0, 2, 10, 10]),
             Pin(1165.37, 80.21, 76.91, -0.030, [5, 250, 0, 0]),
             Pin(1060.37, 79.70, 76.38, 0.028, [50, 813, 0, 0]),
         ];
     }
-    if name.starts_with("char_marcus_engineer_") {
+    if name.starts_with("cc0_portrait_marcus") {
         return &[
             Pin(1436.58, 37.15, -5.65, -0.384, [0, 0, 57, 56]),
             Pin(1331.58, 37.15, 19.28, -0.173, [2, 102, 0, 0]),
@@ -25,7 +24,7 @@ fn pins(name: &str) -> &'static [Pin] {
             Pin(1121.58, 37.15, 19.78, -0.129, [63, 876, 0, 0]),
         ];
     }
-    if name.starts_with("char_elena_alpine_") {
+    if name.starts_with("cc0_portrait_elena") {
         return &[
             Pin(1304.14, 59.44, 51.23, -0.496, [0, 2, 13, 13]),
             Pin(1199.14, 79.24, 75.89, -0.025, [4, 221, 0, 0]),
@@ -33,7 +32,7 @@ fn pins(name: &str) -> &'static [Pin] {
             Pin(989.14, 78.05, 74.97, 0.021, [199, 741, 0, 0]),
         ];
     }
-    if name.starts_with("char_julien_parisian_") {
+    if name.starts_with("cc0_portrait_julien") {
         return &[
             Pin(1419.21, 36.68, -4.09, -0.421, [0, 0, 55, 54]),
             Pin(1314.21, 36.68, 20.43, -0.081, [2, 114, 0, 0]),
@@ -123,10 +122,10 @@ mod tests {
     #[test]
     fn each_placket_uses_its_own_depth_and_influences() {
         for name in [
-            "char_claire_parisian_",
-            "char_elena_alpine_",
-            "char_julien_parisian_",
-            "char_marcus_engineer_",
+            "cc0_portrait_claire",
+            "cc0_portrait_elena",
+            "cc0_portrait_julien",
+            "cc0_portrait_marcus",
         ] {
             let rows = pins(name);
             let p: Vec<_> = rows
@@ -161,7 +160,7 @@ mod tests {
             }
             assert!(w.iter().all(|v| (v.iter().sum::<f32>() - 1.).abs() < 1e-5));
             let lower = *w.last().expect("button sampled at the lower placket");
-            if name == "char_julien_parisian_" {
+            if name == "cc0_portrait_julien" {
                 let s = super::super::front::placket_spine(rows.last().unwrap().0 * 0.001);
                 assert_eq!(lower[0], 0.);
                 assert!((lower[1] - s).abs() < 0.0005);

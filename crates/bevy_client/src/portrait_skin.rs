@@ -1,4 +1,5 @@
-//! Detail for the HM08 atlas. The face occupies about 150 texels across.
+//! Local facial/hand skin detail pass utilities. Live CC0 v3 `LOD0` actors use
+//! `assets/kits/characters/textures/char_skin-{Diffuse,arm,nor_gl}.ktx2`.
 //! Retain source coordinates and maps. Generate the finer
 //! pigmentation once per skin and sample it through a second UV channel.
 use super::{PortraitCache, falloff, smooth, window};
@@ -515,9 +516,9 @@ mod tests {
             ..default()
         };
         let mut actor = original.clone();
-        cache.complexion(&mut actor, &mut images, "char_elena_alpine_Body");
+        cache.complexion(&mut actor, &mut images, "cc0_portrait_elena_Body");
         let mut other = original;
-        cache.complexion(&mut other, &mut images, "char_elena_alpine_Body");
+        cache.complexion(&mut other, &mut images, "cc0_portrait_elena_Body");
         assert_eq!(actor.base_color_channel, UvChannel::Uv1);
         assert_eq!(actor.normal_map_channel, UvChannel::Uv0);
         assert_eq!(actor.base_color_texture, other.base_color_texture);

@@ -330,7 +330,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_upper_dental_arch_stays_behind_the_lip_and_faces_outward() {
-        let fit = super::super::fit("char_claire_parisian_Body").expect("supported Claire skin");
+        let fit = super::super::fit("cc0_portrait_claire_Body").expect("supported portrait skin");
         let mut vs = vec![[0.; 3]; fit.count];
         vs[474] = [0., 1.492, 0.045];
         let mut p = vec![];
@@ -380,7 +380,7 @@ mod tests {
             asset::RenderAssetUsages,
             mesh::{Indices, PrimitiveTopology},
         };
-        let fit = super::super::fit("char_claire_parisian_Body").expect("supported Claire skin");
+        let fit = super::super::fit("cc0_portrait_claire_Body").expect("supported portrait skin");
         let n = fit.count;
         let mut m = Mesh::new(
             PrimitiveTopology::TriangleList,

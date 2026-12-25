@@ -1,21 +1,18 @@
 //! Street-level transit controls and projection of the signed bus fleet.
 use super::{
     Batch, ChunkGeometry, Lod, PAVEMENT_HEIGHT, Surface, VehicleCutawayLight, VehicleCutawayOwner,
-    VehicleCutawayRoof, VehicleCutawayTarget, ViewAssets, color,
-    compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
+    VehicleCutawayRoof, VehicleCutawayTarget, ViewAssets, color, compound_grocery::grocery_clerk,
     ground, terrain_y,
 };
 use crate::{
     Expedition,
-    character_cast::{
-        CharacterCastAssets, SimCastActor, spawn_crowd_cc0_actor, update_crowd_cc0_actor,
-    },
+    character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
     footfall_audio::Cue,
     sound,
 };
 use bevy::{gltf::GltfAssetLabel, prelude::*};
 use sandbox_world::{
-    BusAction, BusCommuter, BusCommuterActivity, BusPose, Sandbox, WORLD_TICK, WorldSource,
+    BusAction, BusCommuterActivity, BusPose, Sandbox, WORLD_TICK, WorldSource,
     inhabitants::Temperament,
     resident_dna::ResidentDNA,
     site_cast_sim::{ActorHeldProp, ActorPosture},
@@ -23,6 +20,7 @@ use sandbox_world::{
 use std::collections::BTreeMap;
 use worldgen::{
     Point,
+    furnishing::InteriorUse,
     regional::{BusLoop, BusStop, BusStopKind, RegionalWorld},
 };
 
@@ -294,11 +292,28 @@ fn asset(server: &AssetServer, path: &'static str) -> WorldAssetRoot {
     WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(path)))
 }
 
+/// Single-owner commuter partition: `transit.rs` renders ONLY seated `Aboard` bus riders
+/// inside `BusView`; all non-`Aboard` (`Walking`/`Waiting`/`Visiting`) commuters are owned
+/// exclusively by `crowd.rs` so commuters never double-spawn.
+#[inline]
+pub(crate) fn owns_bus_commuter_activity(activity: BusCommuterActivity) -> bool {
+    activity == BusCommuterActivity::Aboard
+}
+
+/// Canonical `(posture, pose_hint)` for each XD40 bus seat slot (`0` = seated driver, `1..4` = riders).
+#[inline]
+pub(crate) fn bus_occupant_pose(slot: usize) -> (ActorPosture, Cc0PoseHint) {
+    if slot == 0 {
+        (ActorPosture::SitTable, Cc0PoseHint::DriveVehicle)
+    } else {
+        (ActorPosture::SitTable, Cc0PoseHint::None)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     stops: BTreeMap<(Point, usize), Entity>,
     buses: BTreeMap<Point, BusView>,
-    commuters: BTreeMap<u64, CommuterView>,
     marker: Option<Handle<Mesh>>,
 }
 
@@ -318,7 +333,7 @@ impl BusView {
         commands: &mut Commands,
         server: &AssetServer,
         world: &Sandbox,
-        cast_assets: Option<&CharacterCastAssets>,
+        registry: Option<&CharacterAssetRegistry>,
         line_id: Point,
         pose: BusPose,
         origin: Point,
@@ -357,7 +372,7 @@ impl BusView {
                 ChildOf(root),
             ));
         }
-        let occupants = Self::spawn_occupants(commands, cast_assets, line_id, root_pose, pose);
+        let occupants = Self::spawn_occupants(commands, registry, line_id, root_pose, pose);
         let leaf_poses = bus_door_leaf_transforms(pose);
         let leaves = leaf_poses.map(|tf| {
             commands
@@ -383,44 +398,52 @@ impl BusView {
 
     fn spawn_occupants(
         commands: &mut Commands,
-        cast_assets: Option<&CharacterCastAssets>,
+        registry: Option<&CharacterAssetRegistry>,
         line_id: Point,
         root_pose: Transform,
         pose: BusPose,
     ) -> [Option<Entity>; 4] {
-        let Some(ca) = cast_assets else {
+        let Some(reg) = registry else {
             return [None; 4];
         };
-        let yaw = pose.forward[0].atan2(pose.forward[1]);
+        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
         std::array::from_fn(|idx| {
             let actor_id = 0xB050_0000_0000_0000_u64
                 ^ (((line_id.x as i64 as u64) & 0xFFFF_FFFF) << 24)
                 ^ (((line_id.y as i64 as u64) & 0xFFFF) << 8)
                 ^ (idx as u64 + 1);
-            let age = if idx == 0 {
-                38
+            let dna = if idx == 0 {
+                grocery_clerk::role_dna(actor_id, "Bus Driver", InteriorUse::Service)
             } else {
-                (24 + ((actor_id.wrapping_mul(31)) % 36)) as u8
+                let age = (24 + ((actor_id.wrapping_mul(31)) % 36)) as u8;
+                ResidentDNA::from_stable_id(actor_id, age, Temperament::Steady)
             };
-            let dna = ResidentDNA::from_stable_id(actor_id, age, Temperament::Steady);
             let world_pos = root_pose.transform_point(XD40_CABIN_SEATS[idx]);
-            let ent = spawn_crowd_cc0_actor(
-                commands,
-                ca,
-                actor_id,
-                dna,
-                true,
-                world_pos,
-                yaw,
-                ActorPosture::SitTable,
-                idx as f32 * 0.37,
-            );
-            // Driver (idx 0) stays visible at all times; passengers start hidden until seated/cutaway.
-            commands.entity(ent).insert(if idx == 0 {
+            let (posture, pose_hint) = bus_occupant_pose(idx);
+            // Driver (`idx == 0`) stays visible at all times in both ISO & ArchViz;
+            // aboard passengers show whenever seated or during cabin cutaway.
+            let visibility = if idx == 0 {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
-            });
+            };
+            let ent = grocery_clerk::spawn_transit_cc0_actor(
+                commands,
+                reg,
+                format!("BusOccupantCC0_{idx}_{actor_id}"),
+                format!("bus_occupant_{idx}_{actor_id}"),
+                actor_id,
+                dna,
+                world_pos,
+                yaw,
+                posture,
+                pose_hint,
+                ActorHeldProp::None,
+                idx == 0,
+                idx as f32 * 0.37,
+                0.0,
+                visibility,
+            );
             Some(ent)
         })
     }
@@ -437,7 +460,7 @@ impl BusView {
         &mut self,
         commands: &mut Commands,
         world: &Sandbox,
-        transforms: &mut Query<&mut Transform>,
+        transforms: &mut Query<&mut Transform, Without<SimCastActor>>,
         pose: BusPose,
         origin: Point,
         cutaway_active: bool,
@@ -477,16 +500,18 @@ impl BusView {
     fn project_occupants(
         &mut self,
         commands: &mut Commands,
-        cast_assets: Option<&CharacterCastAssets>,
+        registry: Option<&CharacterAssetRegistry>,
         sim_actors: &mut Query<(&mut SimCastActor, &mut Transform)>,
         root_pose: Transform,
         pose: BusPose,
         cutaway_active: bool,
         other_passengers: u8,
+        dt: f32,
+        elapsed_s: f32,
     ) {
-        if self.occupants[0].is_none() && cast_assets.is_some() {
+        if self.occupants[0].is_none() && registry.is_some() {
             self.occupants =
-                Self::spawn_occupants(commands, cast_assets, self.line_id, root_pose, pose);
+                Self::spawn_occupants(commands, registry, self.line_id, root_pose, pose);
             self.occupant_visible = [true, false, false, false];
         }
         let visible_passengers = if cutaway_active {
@@ -494,10 +519,10 @@ impl BusView {
         } else {
             (other_passengers as usize).min(2)
         };
-        let yaw = pose.forward[0].atan2(pose.forward[1]);
+        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
         for (idx, maybe_ent) in self.occupants.iter().enumerate() {
             let Some(ent) = *maybe_ent else { continue };
-            // Slot 0 = seated bus driver (ALWAYS visible, exterior & cutaway).
+            // Slot 0 = seated bus driver (ALWAYS visible, exterior & cutaway, ISO & ArchViz).
             let should_show = idx == 0 || (idx - 1) < visible_passengers;
             if self.occupant_visible[idx] != should_show {
                 self.occupant_visible[idx] = should_show;
@@ -509,15 +534,19 @@ impl BusView {
             }
             if should_show {
                 let seat_world = root_pose.transform_point(XD40_CABIN_SEATS[idx]);
+                let (posture, pose_hint) = bus_occupant_pose(idx);
                 if let Ok((mut actor, mut tf)) = sim_actors.get_mut(ent) {
-                    update_crowd_cc0_actor(
+                    grocery_clerk::update_transit_cc0_actor(
                         &mut actor,
                         &mut tf,
                         seat_world,
                         yaw,
-                        ActorPosture::SitTable,
+                        posture,
+                        pose_hint,
                         0.0,
                         ActorHeldProp::None,
+                        dt,
+                        elapsed_s,
                     );
                 }
             }
@@ -613,92 +642,32 @@ fn stop_scene(
     root
 }
 
-struct CommuterView {
-    root: Entity,
-    person: Clerk,
-}
-
-impl CommuterView {
-    fn spawn(
-        commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        assets: &ViewAssets,
-        pool: &mut super::inhabited::CharacterAssetPool,
-        id: u64,
-    ) -> Self {
-        let root = commands
-            .spawn((Transform::IDENTITY, Visibility::Inherited))
-            .id();
-        let person = Clerk::attach_for_pooled(
-            commands,
-            meshes,
-            assets,
-            pool,
-            root,
-            id,
-            worldgen::furnishing::InteriorUse::Domestic,
-        );
-        Self { root, person }
-    }
-
-    fn project(
-        &self,
-        commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
-        pose: BusCommuter,
-        origin: Point,
-        base: f32,
-    ) {
-        let [x, z] = pose.position;
-        let root_pose = Transform::from_xyz(x - origin.x as f32, base, z - origin.y as f32)
-            .with_rotation(rotation(pose.forward));
-        if let Ok(mut t) = transforms.get_mut(self.root) {
-            *t = root_pose;
-        } else {
-            commands.entity(self.root).insert(root_pose);
-        }
-        let motion = ClerkMotion {
-            walk_metres: pose.walked_metres,
-            stride: if pose.activity == BusCommuterActivity::Walking {
-                1.
-            } else {
-                0.
-            },
-            load: ClerkLoad::Empty,
-        };
-        self.person.apply_poses(motion, commands, transforms);
-    }
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     server: Res<AssetServer>,
     assets: Res<ViewAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut pool: ResMut<super::inhabited::CharacterAssetPool>,
-    cast_assets: Option<Res<CharacterCastAssets>>,
-    mut tf_queries: ParamSet<(
-        Query<&mut Transform>,
-        Query<(&mut SimCastActor, &mut Transform)>,
-    )>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     expedition: Res<Expedition>,
     mut sound_cues: MessageWriter<crate::SoundCueMessage>,
     mut scene: Local<Scene>,
 ) {
     let mut old_stops = std::mem::take(&mut scene.stops);
     let mut old_buses = std::mem::take(&mut scene.buses);
-    let mut old_commuters = std::mem::take(&mut scene.commuters);
     let origin = expedition.render_origin;
     let world = &expedition.world;
     let player = world.player();
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
     let active_cutaway = super::active_vehicle_cutaway_target(world);
     let mut cues = Vec::new();
-    let mut pending_occupants: Vec<(Point, Transform, BusPose, bool, u8)> = Vec::new();
     if !super::subway::below_street(world)
         && let Some(region) = region(world)
     {
-        let mut transforms = tf_queries.p0();
         for line in region.bus_loops() {
             for (index, stop) in line.stops.iter().enumerate() {
                 if distance(player, stop.boarding) <= VIEW_METRES {
@@ -742,15 +711,22 @@ pub(crate) fn sync(
                 .filter(|pose| is_cutaway_bus || distance(player, pose.anchor) <= VIEW_METRES)
             {
                 let cutaway_active = is_cutaway_bus && expedition.door_transfer.is_none();
+                // Single-owner commuter boundary: `BusView` renders ONLY seated `Aboard` riders
+                // (counted in `pose.passengers` + driver); walking/waiting non-`Aboard` commuters
+                // are owned solely by `crowd.rs` so they never double-spawn.
+                let aboard_commuter = world
+                    .bus_commuter(line.id)
+                    .is_some_and(|c| owns_bus_commuter_activity(c.activity));
                 let other_passengers = pose
                     .passengers
-                    .saturating_sub(u8::from(world.riding_bus() == Some(line.id)));
+                    .saturating_sub(u8::from(world.riding_bus() == Some(line.id)))
+                    .max(u8::from(aboard_commuter));
                 let mut view = old_buses.remove(&line.id).unwrap_or_else(|| {
                     BusView::spawn(
                         &mut commands,
                         &server,
                         world,
-                        cast_assets.as_deref(),
+                        registry.as_deref(),
                         line.id,
                         pose,
                         origin,
@@ -769,59 +745,18 @@ pub(crate) fn sync(
                 {
                     cues.push(cue);
                 }
-                pending_occupants.push((
-                    line.id,
-                    root_pose,
-                    pose,
-                    cutaway_active,
-                    other_passengers,
-                ));
-                scene.buses.insert(line.id, view);
-            }
-            if let Some(pose) = world.bus_commuter(line.id)
-                && matches!(
-                    pose.activity,
-                    BusCommuterActivity::Walking | BusCommuterActivity::Waiting
-                )
-            {
-                let [x, z] = pose.position.map(|n| n.round() as i32);
-                let point = Point::new(x, z);
-                if distance(player, point) <= VIEW_METRES {
-                    let person = old_commuters.remove(&pose.id).unwrap_or_else(|| {
-                        CommuterView::spawn(&mut commands, &mut meshes, &assets, &mut pool, pose.id)
-                    });
-                    let ty = terrain_y(
-                        world,
-                        origin,
-                        pose.position[0] - origin.x as f32,
-                        pose.position[1] - origin.y as f32,
-                    );
-                    let base = ty
-                        + if world.tile(point).terrain == worldgen::Terrain::Pavement {
-                            PAVEMENT_HEIGHT
-                        } else {
-                            0.
-                        };
-                    let id = pose.id;
-                    person.project(&mut commands, &mut transforms, pose, origin, base);
-                    scene.commuters.insert(id, person);
-                }
-            }
-        }
-    }
-    if !pending_occupants.is_empty() {
-        let mut sim_actors = tf_queries.p1();
-        for (line_id, root_pose, pose, cutaway_active, other_passengers) in pending_occupants {
-            if let Some(view) = scene.buses.get_mut(&line_id) {
                 view.project_occupants(
                     &mut commands,
-                    cast_assets.as_deref(),
+                    registry.as_deref(),
                     &mut sim_actors,
                     root_pose,
                     pose,
                     cutaway_active,
                     other_passengers,
+                    dt,
+                    elapsed_s,
                 );
+                scene.buses.insert(line.id, view);
             }
         }
     }
@@ -830,9 +765,6 @@ pub(crate) fn sync(
     }
     for view in old_buses.into_values() {
         view.despawn(&mut commands);
-    }
-    for person in old_commuters.into_values() {
-        commands.entity(person.root).despawn();
     }
     for cue in cues {
         sound_cues.write(crate::SoundCueMessage(cue));
@@ -894,5 +826,31 @@ mod tests {
         // Driver seat sits inside the forward steering cockpit (slot 0) and is distinct from passengers.
         assert!(XD40_CABIN_SEATS[0].z < -4.5);
         assert!(XD40_CABIN_SEATS[1].z > -2.0);
+    }
+
+    #[test]
+    fn transit_owns_only_aboard_bus_commuters_and_drives_canonical_driver_pose() {
+        assert!(owns_bus_commuter_activity(BusCommuterActivity::Aboard));
+        assert!(!owns_bus_commuter_activity(BusCommuterActivity::Walking));
+        assert!(!owns_bus_commuter_activity(BusCommuterActivity::Waiting));
+        assert!(!owns_bus_commuter_activity(BusCommuterActivity::Visiting));
+
+        assert_eq!(
+            bus_occupant_pose(0),
+            (ActorPosture::SitTable, Cc0PoseHint::DriveVehicle)
+        );
+        for slot in 1..4 {
+            assert_eq!(
+                bus_occupant_pose(slot),
+                (ActorPosture::SitTable, Cc0PoseHint::None)
+            );
+        }
+
+        // Verify bus cabin yaw matches vehicle forward direction `(sin(yaw), cos(yaw))`.
+        let pose = sample_bus_pose(None, 0.0);
+        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
+        let dir = Quat::from_rotation_y(yaw) * Vec3::Z;
+        assert!((dir.x - pose.forward[0]).abs() < 1e-5);
+        assert!((dir.z - pose.forward[1]).abs() < 1e-5);
     }
 }

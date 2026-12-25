@@ -17,18 +17,18 @@ fn step(p: Point, f: u8) -> Point {
     let (dx, dy) = DELTA[usize::from(f % 4)];
     Point::new(p.x + dx, p.y + dy)
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SeatForm {
     Sofa,
     PairedChairs,
     Armchair,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SeatingRug {
     pub cells: Vec<Point>,
     pub facing: u8,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SeatingGroup {
     /// From left to right looking in the direction the occupant faces.
     pub seats: Vec<Point>,
@@ -41,7 +41,7 @@ pub struct SeatingGroup {
     pub variant: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TelevisionFixture {
     pub point: Point,
     /// Direction from the screen towards its viewer.

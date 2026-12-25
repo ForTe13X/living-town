@@ -48,7 +48,7 @@ pub(crate) const LANDMARK_RADIUS_METRES: i32 = 440;
 
 pub use courts::{CourtKind, CourtTile, PublicCourt};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Rect {
     pub(crate) min: Point,
     pub(crate) max: Point,
@@ -107,14 +107,14 @@ pub struct UrbanBlockV2Features {
     pub contour_shift_y: i32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Block {
     pub(crate) rect: Rect,
     pub(crate) key: Point,
 }
 
 /// Original district allocation on one signed public street.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SourceFrontage {
     pub block: Point,
     pub slot: i32,
@@ -125,7 +125,7 @@ pub struct SourceFrontage {
     pub right: i32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BuildingLot {
     body: Rect,
     wing: Option<Rect>,
@@ -138,7 +138,7 @@ pub(crate) struct BuildingLot {
     program: Option<LotProgram>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum LotProgram {
     Attached(attached::AttachedLayout),
     Workshop(WorkshopLayout),

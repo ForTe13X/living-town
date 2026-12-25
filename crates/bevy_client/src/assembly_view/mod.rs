@@ -100,13 +100,17 @@ pub mod livestock_farm;
 pub(crate) mod market_pavilion;
 mod market_porter;
 pub(crate) mod market_receiving;
-mod megaprojects;
+pub(crate) mod megaprojects;
 mod mesh_lod;
 mod modular_venues;
 mod motel;
 mod neighborhood_hall;
 pub(crate) mod non_grid;
-pub use non_grid::{effective_crop_day_of_year, set_crop_day_of_year_override};
+pub use non_grid::{
+    ActiveNonGridInterior, ActiveNonGridInteriorRoot, NON_GRID_WALL_THICKNESS_M,
+    NonGridInteriorKey, NonGridShellPiece, effective_crop_day_of_year, non_grid_floor_y,
+    non_grid_storey_height, set_crop_day_of_year_override,
+};
 mod nts_micro;
 mod occlusion;
 pub(crate) mod oilseed_press;
@@ -248,6 +252,17 @@ pub(crate) fn shelf_grip(
 
 pub fn ground(point: Point) -> Vec3 {
     Vec3::new(point.x as f32, 0.0, point.y as f32)
+}
+
+/// World-to-render-local ground offset performing signed `i32` subtraction before `f32`
+/// conversion so sub-millimetre precision holds across the full `±300 km` regional domain.
+#[inline]
+pub fn ground_rel(pt: Point, origin: Point) -> Vec3 {
+    Vec3::new(
+        pt.x.saturating_sub(origin.x) as f32,
+        0.0,
+        pt.y.saturating_sub(origin.y) as f32,
+    )
 }
 
 pub(crate) const MAX_COASTAL_RELIEF: f32 = RegionalWorld::MAX_COASTAL_RELIEF;
@@ -439,6 +454,28 @@ pub(crate) fn cutaway_matches(
     }
 }
 
+/// Whether a vehicle roof should be hidden for interior cutaway inspection.
+///
+/// Only top-down `CameraMode::Orthographic` interior cutaway mode hides the boarded vehicle's
+/// roof. In exterior `CameraMode::ArchVizPerspective` follow-cam (or when `force_exterior` or
+/// `door_transfer` is active), roofs remain `Visibility::Inherited` so driven cars and RVs
+/// render as closed exterior vehicles with roof, pillars, and cabin glass intact.
+#[inline]
+pub(crate) fn should_hide_vehicle_cutaway_roof(
+    camera_mode: crate::CameraMode,
+    force_exterior: bool,
+    transferring: bool,
+    active_kind: Option<sandbox_world::VehicleCutawayKind>,
+    active_target: Option<VehicleCutawayTarget>,
+    kind: sandbox_world::VehicleCutawayKind,
+    owner: Option<VehicleCutawayOwner>,
+) -> bool {
+    if camera_mode == crate::CameraMode::ArchVizPerspective || force_exterior || transferring {
+        return false;
+    }
+    cutaway_matches(active_kind, active_target, kind, owner)
+}
+
 pub(crate) fn update_vehicle_cutaways(
     expedition: Res<crate::Expedition>,
     mut roofs: Query<(
@@ -459,8 +496,15 @@ pub(crate) fn update_vehicle_cutaways(
     let target_owner = active_vehicle_cutaway_target(&expedition.world);
     let transferring = expedition.door_transfer.is_some();
     for (roof, owner, mut vis) in &mut roofs {
-        let hide =
-            cutaway_matches(target_kind, target_owner, roof.0, owner.copied()) && !transferring;
+        let hide = should_hide_vehicle_cutaway_roof(
+            expedition.camera_mode,
+            expedition.force_exterior,
+            transferring,
+            target_kind,
+            target_owner,
+            roof.0,
+            owner.copied(),
+        );
         vis.set_if_neq(if hide {
             Visibility::Hidden
         } else {
@@ -468,7 +512,15 @@ pub(crate) fn update_vehicle_cutaways(
         });
     }
     for (light_tag, owner, mut light) in &mut lights {
-        let active = cutaway_matches(target_kind, target_owner, light_tag.0, owner.copied());
+        let active = should_hide_vehicle_cutaway_roof(
+            expedition.camera_mode,
+            expedition.force_exterior,
+            false,
+            target_kind,
+            target_owner,
+            light_tag.0,
+            owner.copied(),
+        );
         let desired = if active {
             match light_tag.0 {
                 sandbox_world::VehicleCutawayKind::Car => 2_200.0,
@@ -722,11 +774,41 @@ fn active_megaproject_anchor(world: &Sandbox) -> Option<Point> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CutawayStateSignature {
+    seed: u64,
+    version: u32,
+    force_exterior: bool,
+    archviz: bool,
+    active: Option<Point>,
+    active_non_grid_id: Option<u64>,
+    level: i8,
+    above: Option<Point>,
+    in_hotel: bool,
+    foreground_hash: u64,
+}
+
+fn hash_foreground_limits(limits: &std::collections::BTreeMap<Point, i8>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (limits.len() as u64);
+    for (&pt, &lvl) in limits {
+        h ^= (pt.x as u32 as u64) << 32 | (pt.y as u32 as u64);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+        h ^= lvl as u8 as u64;
+        h = h.rotate_left(11);
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn update_cutaway(
     expedition: Res<crate::Expedition>,
     foreground: Res<ForegroundCutaway>,
     mut cutaway_epoch: Option<ResMut<CutawayEpoch>>,
     mut grocery_section: Local<grocery_section::Selection>,
+    mut last_sig: Local<Option<CutawayStateSignature>>,
+    added_pieces: Query<(), Added<Cutaway>>,
+    added_cellars: Query<(), Added<CellarGrade>>,
+    added_non_grid_shells: Query<(), Added<NonGridShellPiece>>,
     mut pieces: Query<(
         &Cutaway,
         Option<&RegionalOccluder>,
@@ -734,12 +816,21 @@ pub(crate) fn update_cutaway(
         &mut Visibility,
     )>,
     mut cellar_grades: Query<(&CellarGrade, &mut Visibility), Without<Cutaway>>,
+    mut non_grid_shells: Query<
+        (&NonGridShellPiece, &mut Visibility),
+        (Without<Cutaway>, Without<CellarGrade>),
+    >,
 ) {
     let active = if expedition.force_exterior {
         None
     } else {
         crate::streaming::active_building(&expedition.world)
             .or_else(|| active_megaproject_anchor(&expedition.world))
+    };
+    let active_non_grid_id = if expedition.force_exterior {
+        None
+    } else {
+        expedition.world.active_non_grid_building().map(|b| b.id)
     };
     let level = expedition.world.player_level();
     let grocery = if expedition.force_exterior {
@@ -755,8 +846,35 @@ pub(crate) fn update_cutaway(
                 .compact_owner_at(expedition.world.player(), 1)
         })
         .filter(|&owner| Some(owner) != active);
+    let archviz = expedition.is_archviz();
     let in_hotel = !expedition.force_exterior
         && expedition.world.active_building_kind() == Some(BuildingKind::Hotel);
+    let foreground_hash = if archviz {
+        0
+    } else {
+        hash_foreground_limits(foreground.limits())
+    };
+    let sig = CutawayStateSignature {
+        seed: expedition.world.seed(),
+        version: expedition.world.generation_version(),
+        force_exterior: expedition.force_exterior,
+        archviz,
+        active,
+        active_non_grid_id,
+        level,
+        above,
+        in_hotel,
+        foreground_hash,
+    };
+    if *last_sig == Some(sig)
+        && added_pieces.is_empty()
+        && added_cellars.is_empty()
+        && added_non_grid_shells.is_empty()
+    {
+        return;
+    }
+    *last_sig = Some(sig);
+
     let mut changed = false;
     for (cutaway, layer, party, mut visibility) in &mut pieces {
         let next = if expedition.force_exterior {
@@ -769,7 +887,7 @@ pub(crate) fn update_cutaway(
             || party.is_some_and(|p| {
                 active == Some(p.0) || above == Some(p.0) && layer.is_some_and(|l| l.level > level)
             })
-            || (!expedition.is_archviz()
+            || (!archviz
                 && layer.is_some_and(|layer| foreground.hidden(cutaway.building, layer.level)))
         {
             Visibility::Hidden
@@ -790,18 +908,71 @@ pub(crate) fn update_cutaway(
             changed = true;
         }
     }
+    for (shell, mut visibility) in &mut non_grid_shells {
+        let next = if active_non_grid_id == Some(shell.0) {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if visibility.set_if_neq(next) {
+            changed = true;
+        }
+    }
     if changed && let Some(epoch) = cutaway_epoch.as_deref_mut() {
         epoch.bump();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreyQuickSignature {
+    force_exterior: bool,
+    render_origin: Point,
+    restore_epoch: u64,
+    player: Point,
+    level: i8,
+    view_sign: Point,
+    seed: u64,
+    version: u32,
+    scenery_rev: u64,
+    open_storey_doors_len: usize,
 }
 
 pub fn sync_storey_view(
     mut commands: Commands,
     expedition: Res<crate::Expedition>,
     mut view: ResMut<ActiveStoreyView>,
+    mut last_quick_sig: Local<Option<StoreyQuickSignature>>,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<ViewAssets>,
 ) {
+    let eye = expedition.view_offset().unwrap_or(crate::CAMERA_OFFSET);
+    let view_sign = Point::new(eye.x.signum() as i32, eye.z.signum() as i32);
+    let quick_sig = StoreyQuickSignature {
+        force_exterior: expedition.force_exterior,
+        render_origin: expedition.render_origin,
+        restore_epoch: expedition.view_restore_epoch,
+        player: expedition.world.player(),
+        level: expedition.world.player_level(),
+        view_sign,
+        seed: expedition.world.seed(),
+        version: expedition.world.generation_version(),
+        scenery_rev: expedition.world.scenery_revision(),
+        open_storey_doors_len: expedition.world.open_storey_doors().len(),
+    };
+    if *last_quick_sig == Some(quick_sig) {
+        return;
+    }
+    *last_quick_sig = Some(quick_sig);
+
+    // Fast path when outdoors: zero multi-storey interior building queries needed.
+    if expedition.force_exterior || expedition.world.active_building_plan().is_none() {
+        if let Some((_, entity)) = view.scene.take() {
+            commands.entity(entity).despawn();
+        }
+        view.opened.clear();
+        view.render_origin = Some(expedition.render_origin);
+        return;
+    }
     let hotel = if expedition.world.active_building_kind() == Some(BuildingKind::Hotel) {
         match expedition.world.worldgen() {
             WorldSource::Region(r) => r
@@ -1038,7 +1209,7 @@ pub fn sync_storey_view(
     if view.render_origin != Some(expedition.render_origin) {
         if let Some((key, entity)) = view.scene {
             commands.entity(entity).insert(Transform::from_translation(
-                ground(key.building) - ground(expedition.render_origin) + Vec3::Y * view.pad_y,
+                ground_rel(key.building, expedition.render_origin) + Vec3::Y * view.pad_y,
             ));
         }
         view.render_origin = Some(expedition.render_origin);
@@ -1093,6 +1264,26 @@ pub(crate) fn install_room_view(app: &mut App) {
     );
 }
 
+fn has_oilseed_presses(exp: Option<Res<crate::Expedition>>) -> bool {
+    exp.is_some_and(|e| {
+        matches!(
+            e.world.worldgen(),
+            WorldSource::Region(r)
+                if r.features().oilseed_presses && !r.oilseed_presses().is_empty()
+        )
+    })
+}
+
+fn has_construction_pairs(exp: Option<Res<crate::Expedition>>) -> bool {
+    exp.is_some_and(|e| {
+        matches!(
+            e.world.worldgen(),
+            WorldSource::Region(r)
+                if r.features().construction_materials && !r.construction_pairs().is_empty()
+        )
+    })
+}
+
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 struct SyncExplorerChain;
 
@@ -1117,10 +1308,12 @@ impl Plugin for AssemblyViewPlugin {
         public_venue::install(app);
         install_room_view(app);
         app.init_resource::<ActiveStoreyView>()
+            .init_resource::<ActiveNonGridInterior>()
             .init_resource::<ForegroundCutaway>()
             .init_resource::<RetailSight>()
             .init_resource::<CutawayEpoch>()
             .init_resource::<LiveMovingVehicles>()
+            .init_resource::<parking::ActiveVehicleSmoothPose>()
             .init_resource::<occlusion::OcclusionCache>()
             .init_resource::<inhabited::CharacterAssetPool>()
             .init_resource::<livestock_farm::FaunaPool>()
@@ -1130,7 +1323,13 @@ impl Plugin for AssemblyViewPlugin {
             .allow_ambiguous_resource::<Assets<inhabited::CharacterPaletteMaterial>>()
             .allow_ambiguous_resource::<Assets<Image>>()
             .allow_ambiguous_resource::<Messages<crate::SoundCueMessage>>()
+            .allow_ambiguous_resource::<crate::unified_motion::SkuGestureOverlayQueue>()
             .allow_ambiguous_component::<Transform>()
+            .allow_ambiguous_component::<crate::unified_motion::ActorSimLink>()
+            .allow_ambiguous_component::<crate::unified_motion::Cc0UnifiedActorRig>()
+            .allow_ambiguous_component::<crate::unified_motion::ActorLocomotionState>()
+            .allow_ambiguous_component::<crate::unified_motion::SkuGestureOverlay>()
+            .allow_ambiguous_component::<crate::unified_motion::ActorPostureInertializer>()
             .allow_ambiguous_component::<Visibility>()
             .allow_ambiguous_component::<Mesh3d>()
             .allow_ambiguous_component::<MeshMaterial3d<StandardMaterial>>()
@@ -1171,6 +1370,7 @@ impl Plugin for AssemblyViewPlugin {
                 Update,
                 (
                     crate::follow_explorer,
+                    parking::sync,
                     crate::explorer_figure::animate,
                     crate::explorer_figure::sync_skin,
                     crate::houseplants::carry_model,
@@ -1187,22 +1387,37 @@ impl Plugin for AssemblyViewPlugin {
                 Update,
                 (
                     sync_storey_view,
-                    sync_hall_windows,
+                    non_grid::sync_active_non_grid_interior,
+                    sync_hall_windows.run_if(any_with_component::<HallPane>),
                     sync_retail_sight.before(workshop_section::update),
-                    workshop_section::update,
+                    workshop_section::update
+                        .run_if(any_with_component::<workshop_section::StreetSection>),
                     crate::shop_lighting::sync,
                     sync_works_carts,
-                    sync_works_loading,
-                    outdoor_worktop::sync,
-                    grain_elevator::sync,
-                    feed_mill::sync,
-                    oilseed_press::sync,
-                    construction_yard::sync,
+                    sync_works_loading.run_if(any_with_component::<work_block::loading::Shutter>),
+                    outdoor_worktop::sync.run_if(any_with_component::<outdoor_worktop::Goods>),
+                    grain_elevator::sync.run_if(any_with_component::<grain_elevator::GrainTruck>),
+                    feed_mill::sync.run_if(
+                        any_with_component::<feed_mill::FeedTruck>
+                            .or_else(any_with_component::<feed_mill::StageLight>),
+                    ),
+                    oilseed_press::sync.run_if(
+                        any_with_component::<oilseed_press::PressLamp>
+                            .or_else(any_with_component::<oilseed_press::Packout>)
+                            .or_else(any_with_component::<oilseed_press::MealHaul>)
+                            .or_else(has_oilseed_presses),
+                    ),
+                    construction_yard::sync.run_if(
+                        any_with_component::<construction_yard::MachineLight>
+                            .or_else(any_with_component::<construction_yard::YardStock>)
+                            .or_else(any_with_component::<construction_yard::AggregateTruck>)
+                            .or_else(has_construction_pairs),
+                    ),
                     carton_works::sync,
-                    cladding::sync_finishes,
-                    livestock_farm::sync_hogs,
+                    cladding::sync_finishes.run_if(any_with_component::<cladding::BindFinish>),
+                    livestock_farm::sync_hogs.run_if(any_with_component::<livestock_farm::Hog>),
                     livestock_farm::sync_fauna,
-                    livestock_farm::sync_trucks,
+                    livestock_farm::sync_trucks.run_if(any_with_component::<livestock_farm::Truck>),
                 )
                     .in_set(SyncParallelViews)
                     .run_if(crate::native_movie::fixed::gameplay_step),
@@ -1213,9 +1428,11 @@ impl Plugin for AssemblyViewPlugin {
                     hospital_lift::sync,
                     hotel_escalator::sync,
                     residential_suite::sync,
-                    sync_emergency_roof,
-                    market_pavilion::sync_roofs,
-                    market_receiving::sync,
+                    sync_emergency_roof.run_if(any_with_component::<emergency::CoveredRoof>),
+                    market_pavilion::sync_roofs
+                        .run_if(any_with_component::<market_pavilion::RoofCover>),
+                    market_receiving::sync
+                        .run_if(any_with_component::<market_receiving::MovingLoad>),
                     sync_grocery_delivery,
                     preserves_market::sync,
                     transit::sync.before(airport_link::sync),
@@ -1223,7 +1440,6 @@ impl Plugin for AssemblyViewPlugin {
                     rail::sync,
                     surface_rail::sync.before(transit::sync),
                     ferry::sync,
-                    parking::sync,
                 )
                     .in_set(SyncParallelViews)
                     .run_if(crate::native_movie::fixed::gameplay_step),
@@ -1240,9 +1456,9 @@ impl Plugin for AssemblyViewPlugin {
                     laundry::sync_room
                         .after(sync_storey_view)
                         .before(laundry::animate),
-                    laundry::animate,
+                    laundry::animate.run_if(any_with_component::<laundry::LaundryDrum>),
                     library_print::sync.before(library_print::animate),
-                    library_print::animate,
+                    library_print::animate.run_if(any_with_component::<library_print::PrintScan>),
                     crate::stretcher::sync,
                 )
                     .in_set(SyncParallelViews)
@@ -1658,5 +1874,183 @@ mod tests {
             .expect("moving non-boarded shuttle should match");
         assert_eq!(nearest.id, 3);
         assert_eq!(nearest.kind, MovingVehicleKind::AirportShuttle);
+    }
+
+    #[test]
+    fn ground_rel_preserves_exact_submillimetre_precision_at_250km() {
+        let origin = Point::new(268_416, -279_984);
+        let pt = Point::new(268_419, -279_971);
+        let rel = ground_rel(pt, origin);
+        assert_eq!(rel, Vec3::new(3.0, 0.0, 13.0));
+
+        // Shifting both world point and render origin by +96 m preserves identical local coordinates.
+        let origin_rebased = Point::new(origin.x + 96, origin.y - 96);
+        let rel_rebased = ground_rel(pt, origin_rebased);
+        let shift = ground_rel(origin, origin_rebased);
+        assert_eq!(rel + shift, rel_rebased);
+        assert_eq!(rel_rebased, Vec3::new(-93.0, 0.0, 109.0));
+    }
+
+    #[test]
+    fn update_cutaway_signature_skips_unchanged_frames_and_catches_newly_added_pieces() {
+        let mut app = App::new();
+        app.insert_resource(crate::Expedition::test_instance(Sandbox::new(42)))
+            .init_resource::<ForegroundCutaway>()
+            .init_resource::<CutawayEpoch>()
+            .add_systems(Update, update_cutaway);
+
+        let bldg = Point::new(10, 10);
+        let piece = app
+            .world_mut()
+            .spawn((
+                Cutaway {
+                    building: bldg,
+                    inside: true,
+                },
+                Visibility::Visible,
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(piece).unwrap(),
+            Visibility::Hidden
+        );
+        let epoch1 = app.world().resource::<CutawayEpoch>().0;
+
+        // Stationary frame with zero changes skips full-world scan cleanly.
+        app.update();
+        assert_eq!(app.world().resource::<CutawayEpoch>().0, epoch1);
+
+        // Streaming a new chunk with an Added<Cutaway> piece evaluates even while player is stationary.
+        let added_piece = app
+            .world_mut()
+            .spawn((
+                Cutaway {
+                    building: bldg,
+                    inside: true,
+                },
+                Visibility::Visible,
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(added_piece).unwrap(),
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
+    fn update_cutaway_hides_active_non_grid_shell_and_restores_on_exit() {
+        let region =
+            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
+                .expect("v400 regional world");
+        let (bldg, fixtures) = region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|t| t.buildings.iter())
+            .copied()
+            .find_map(|b| {
+                if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
+                    return None;
+                }
+                if region
+                    .non_grid_building_at_door_or_interior(b.approach_world)
+                    .is_some()
+                {
+                    return None;
+                }
+                let fx = region.non_grid_interior_fixtures(b.id)?;
+                let entry_matches = region
+                    .non_grid_building_at_door_or_interior(fx.entry)
+                    .is_some_and(|hit| hit.id == b.id);
+                entry_matches.then_some((b, fx))
+            })
+            .expect("v400 non-grid building");
+
+        let world = Sandbox::from_region_at(region, bldg.approach_world)
+            .expect("sandbox at outdoor approach");
+        let mut app = App::new();
+        app.insert_resource(crate::Expedition::test_instance(world))
+            .init_resource::<ForegroundCutaway>()
+            .init_resource::<CutawayEpoch>()
+            .add_systems(Update, update_cutaway);
+
+        let active_shell = app
+            .world_mut()
+            .spawn((NonGridShellPiece(bldg.id), Visibility::Inherited))
+            .id();
+        let neighbor_shell = app
+            .world_mut()
+            .spawn((
+                NonGridShellPiece(bldg.id.wrapping_add(1)),
+                Visibility::Inherited,
+            ))
+            .id();
+
+        // Outdoors -> both shells stay visible.
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(active_shell).unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(neighbor_shell).unwrap(),
+            Visibility::Inherited
+        );
+
+        // Entering `bldg` hides ONLY `NonGridShellPiece(bldg.id)` instantaneously.
+        assert!(
+            app.world_mut()
+                .resource_mut::<crate::Expedition>()
+                .world
+                .teleport_to_storey(StoreyPosition {
+                    point: fixtures.entry,
+                    level: 0,
+                })
+        );
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(active_shell).unwrap(),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(neighbor_shell).unwrap(),
+            Visibility::Inherited
+        );
+
+        // `--exterior` restores the shell even while inside.
+        app.world_mut()
+            .resource_mut::<crate::Expedition>()
+            .force_exterior = true;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(active_shell).unwrap(),
+            Visibility::Inherited
+        );
+        app.world_mut()
+            .resource_mut::<crate::Expedition>()
+            .force_exterior = false;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(active_shell).unwrap(),
+            Visibility::Hidden
+        );
+
+        // Exiting outdoors restores `Visibility::Inherited`.
+        assert!(
+            app.world_mut()
+                .resource_mut::<crate::Expedition>()
+                .world
+                .teleport_to_storey(StoreyPosition {
+                    point: bldg.approach_world,
+                    level: 0,
+                })
+        );
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(active_shell).unwrap(),
+            Visibility::Inherited
+        );
     }
 }

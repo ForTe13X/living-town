@@ -23,6 +23,7 @@ pub(super) enum VisitMap {
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Layers {
+    world_version: Option<u32>,
     pcg_v2: bool,
     venues_v2: bool,
     non_grid_towns: bool,
@@ -36,8 +37,35 @@ struct Layers {
 
 impl Layers {
     // Explicit switches only add to the generator defaults. Visits to the
-    // real-scale fixtures always use that historical generator unmodified.
+    // real-scale fixtures always use that historical generator unmodified unless
+    // the caller explicitly pinned `--world-version`.
     fn resolve(mut self, map: VisitMap) -> (u32, Option<WorldFeatures>) {
+        if let Some(explicit_version) = self.world_version {
+            match map {
+                VisitMap::Ordinary | VisitMap::RealScale => {}
+                VisitMap::Venues => self.venues_v2 = true,
+                VisitMap::NtsMicro => self.nts_micro = true,
+                VisitMap::ThirdPlaces => self.urban_planning = true,
+                VisitMap::Modular => self.modular_variants = true,
+                VisitMap::Megaprojects => self.megaprojects = true,
+                VisitMap::Geology => {
+                    self.pcg_v2 = true;
+                    self.geology_v3 = true;
+                }
+            }
+            let base = WorldFeatures::for_version(explicit_version);
+            let mut f = base;
+            f.venues_v2 |= self.venues_v2;
+            f.non_grid_towns |= self.non_grid_towns;
+            f.megaprojects |= self.megaprojects;
+            f.nts_micro |= self.nts_micro;
+            f.urban_planning_v1 |= self.urban_planning;
+            f.modular_variants_v1 |= self.modular_variants;
+            f.macro_atlas_v2 |= self.macro_atlas_v2;
+            f.geology_v3 |= self.geology_v3;
+            f.pcg_v2 |= self.pcg_v2 || self.macro_atlas_v2 || self.geology_v3;
+            return (explicit_version, (f != base).then_some(f));
+        }
         match map {
             VisitMap::Ordinary => {}
             VisitMap::RealScale => return (REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION, None),
@@ -94,6 +122,47 @@ impl VisitRegion {
         }
     }
 
+    pub(super) fn from_options(options: &super::Options) -> Self {
+        let world_version = options
+            .world_version
+            .or_else(|| options.classic_atlas.then_some(REGION_GENERATOR_VERSION));
+        Self {
+            seed: options.seed,
+            layers: Layers {
+                world_version,
+                pcg_v2: options.pcg_v2,
+                venues_v2: options.venues_v2,
+                non_grid_towns: options.non_grid_towns,
+                megaprojects: options.megaprojects,
+                nts_micro: options.nts_micro,
+                urban_planning: options.urban_planning,
+                modular_variants: options.modular_variants,
+                macro_atlas_v2: options.macro_atlas_v2,
+                geology_v3: options.geology_v3,
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) fn seed(self) -> u64 {
+        self.seed
+    }
+
+    /// Add required modern layers (`pcg_v2`, `non_grid_towns`) for presets that depend on them
+    /// unless the caller explicitly pinned an older `--world-version` or `--classic-atlas`.
+    pub(super) fn with_required_layers(mut self, pcg_v2: bool, non_grid_towns: bool) -> Self {
+        if self.layers.world_version.is_none() {
+            self.layers.pcg_v2 |= pcg_v2;
+            self.layers.non_grid_towns |= non_grid_towns;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolve_version(self, map: VisitMap) -> u32 {
+        self.layers.resolve(map).0
+    }
+
     pub(super) fn load(self, map: VisitMap) -> Option<RegionalWorld> {
         let (version, features) = self.layers.resolve(map);
         // Cargo integration tests run from crates/bevy_client. Follow the
@@ -122,20 +191,7 @@ impl VisitRegion {
     }
 
     pub(super) fn expedition(options: &super::Options) -> Option<Sandbox> {
-        let trip = Self {
-            seed: options.seed,
-            layers: Layers {
-                pcg_v2: options.pcg_v2,
-                venues_v2: options.venues_v2,
-                non_grid_towns: options.non_grid_towns,
-                megaprojects: options.megaprojects,
-                nts_micro: options.nts_micro,
-                urban_planning: options.urban_planning,
-                modular_variants: options.modular_variants,
-                macro_atlas_v2: options.macro_atlas_v2,
-                geology_v3: options.geology_v3,
-            },
-        };
+        let trip = Self::from_options(options);
         trip.enter(VisitMap::Ordinary, |region| {
             let start = if options.non_grid_towns {
                 region.non_grid_start_point()
@@ -219,6 +275,46 @@ mod tests {
         assert_eq!(
             layers.resolve(VisitMap::Geology).0,
             PCG_V3_REGION_GENERATOR_VERSION
+        );
+    }
+
+    #[test]
+    fn cli_visit_presets_promote_to_v400_by_default_and_honor_explicit_world_version() {
+        let parse = |args: &str| {
+            crate::Options::parse_args(args.split_whitespace().map(String::from)).unwrap()
+        };
+        for (cli, map) in [
+            ("--visit wet-puddles", VisitMap::ThirdPlaces),
+            ("--visit civic-group-circle", VisitMap::ThirdPlaces),
+            ("--visit civic-plaza", VisitMap::ThirdPlaces),
+            ("--visit cable-bridge", VisitMap::Megaprojects),
+            ("--visit car-cutaway", VisitMap::Ordinary),
+            ("--visit winter-snow", VisitMap::Ordinary),
+        ] {
+            let opts = parse(cli);
+            let trip = VisitRegion::from_options(&opts);
+            assert_eq!(
+                trip.resolve_version(map),
+                PCG_V3_REGION_GENERATOR_VERSION,
+                "`{cli}` must promote to modern v400 instead of falling back to v215"
+            );
+        }
+
+        // Explicit `--world-version` and `--classic-atlas` are strictly honored without overriding.
+        let v215 = parse("--visit wet-puddles --world-version 215");
+        assert_eq!(
+            VisitRegion::from_options(&v215).resolve_version(VisitMap::ThirdPlaces),
+            REGION_GENERATOR_VERSION
+        );
+        let classic = parse("--visit wet-puddles --classic-atlas");
+        assert_eq!(
+            VisitRegion::from_options(&classic).resolve_version(VisitMap::ThirdPlaces),
+            REGION_GENERATOR_VERSION
+        );
+        let v300 = parse("--visit cable-bridge --world-version 300");
+        assert_eq!(
+            VisitRegion::from_options(&v300).resolve_version(VisitMap::Megaprojects),
+            PCG_V2_REGION_GENERATOR_VERSION
         );
     }
 }

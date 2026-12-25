@@ -14,7 +14,9 @@ pub use amenities::{PrintAmenity, PrintAmenityKind};
 
 const STEPS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum PrintFixtureKind {
     Intake,
     Press,
@@ -22,7 +24,7 @@ pub enum PrintFixtureKind {
     Supply,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PrintFixture {
     pub kind: PrintFixtureKind,
     pub at: Point,
@@ -46,7 +48,9 @@ impl PrintFixture {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum LibraryPrintLayout {
     Compact,
     Wide,

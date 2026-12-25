@@ -15,7 +15,7 @@ const BIN: i32 = 1024;
 const WALK: u32 = 600;
 const DRAW: u64 = 0xd1d2_9128_c61a_1018;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StudioDonor {
     pub door: Point,
     pub units: u8,
@@ -23,12 +23,12 @@ pub struct StudioDonor {
     /// Axis-aligned polyline, from the former door to the receiver entrance.
     pub route: Vec<Point>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StudioTransfer {
     pub receiver: StudioBuilding,
     pub donors: Vec<StudioDonor>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StudioWardBudget {
     pub center: Point,
     pub settlement: u32,
@@ -50,11 +50,13 @@ pub struct StudioWardBudget {
     pub funded_units: usize,
     pub funded_buildings: usize,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ResolvedWard {
     pub(super) donors: BTreeSet<Point>,
     transfers: Vec<StudioTransfer>,
     budget: StudioWardBudget,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ward {
     anchor: Settlement,
     key: Point,
@@ -63,9 +65,10 @@ struct Ward {
     catalog_units: usize,
     catalog_small: usize,
     catalog_large: usize,
+    #[serde(with = "super::bin_codec::once_lock_serde")]
     decided: OnceLock<ResolvedWard>,
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct TransferAtlas {
     wards: Vec<Ward>,
     by_key: FxHashMap<(u32, Point), usize>,

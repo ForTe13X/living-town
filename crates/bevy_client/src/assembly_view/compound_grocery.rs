@@ -1,16 +1,23 @@
 //! Project the fitted receiving, storage and sales contacts without adding obstacles.
 use super::*;
-use sandbox_world::stock::{
-    CompoundGroceryHandlerPose, CompoundGroceryTransferKind, GroceryHandlingPhase, ItemKind,
-    StockContainer,
+use crate::character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor};
+use sandbox_world::{
+    site_cast_sim::{ActorHeldProp, ActorPosture},
+    stock::{
+        CompoundGroceryHandlerPose, CompoundGroceryTransferKind, GroceryHandlingPhase, ItemKind,
+        StockContainer,
+    },
 };
-use worldgen::regional::{CompoundGrocery, CompoundGroceryKind};
+use worldgen::{
+    furnishing::InteriorUse,
+    regional::{CompoundGrocery, CompoundGroceryKind},
+};
 
 use super::inhabited::stock::FittedTop;
 
 #[path = "grocery_clerk.rs"]
 pub(in crate::assembly_view) mod grocery_clerk;
-use grocery_clerk::{Clerk, ClerkLoad, ClerkMotion};
+use grocery_clerk::{ClerkLoad, ClerkMotion};
 #[path = "grocery_delivery.rs"]
 pub(super) mod delivery;
 
@@ -187,10 +194,17 @@ fn facing(side: u8) -> Quat {
     Quat::from_rotation_y(-FRAC_PI_2 * f32::from(side))
 }
 
+/// Links a deferred canonical CC0 v3 grocery clerk actor back to its crate-handling root entity.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+struct HandlingClerkActor(Entity);
+
 pub(super) struct HandlingRig {
     id: u64,
     root: Entity,
-    clerk: Clerk,
+    actor: Option<Entity>,
+    deferred: bool,
+    occupation: &'static str,
+    interior_use: InteriorUse,
     lug: Lug,
 }
 
@@ -233,11 +247,11 @@ impl Lug {
         Self { root, apples }
     }
 
-    fn project(
+    fn project<TF: bevy::ecs::query::QueryFilter, VF: bevy::ecs::query::QueryFilter>(
         &self,
         commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
-        visibilities: &mut Query<&mut Visibility>,
+        transforms: &mut Query<&mut Transform, TF>,
+        visibilities: &mut Query<&mut Visibility, VF>,
         transform: Option<Transform>,
         units: u16,
     ) {
@@ -276,8 +290,99 @@ fn lug_model(server: &AssetServer) -> Handle<WorldAsset> {
     server.load(GltfAssetLabel::Scene(0).from_asset("kits/models/grocer165-produce-lug.glb"))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sync_deferred_clerk_actor(
+    commands: &mut Commands,
+    root_id: Entity,
+    actor_id: u64,
+    occupation: &'static str,
+    interior_use: InteriorUse,
+    world_pos: Vec3,
+    yaw_rad: f32,
+    posture: ActorPosture,
+    held_prop: ActorHeldProp,
+    move_speed_mps: f32,
+) {
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(root_id).is_err() {
+            return;
+        }
+        let (dt, elapsed_s) = world
+            .get_resource::<Time>()
+            .map_or((1.0 / 60.0, 0.0), |t| (t.delta_secs(), t.elapsed_secs()));
+        let existing = {
+            let mut q = world.query::<(Entity, &HandlingClerkActor)>();
+            q.iter(world)
+                .find_map(|(e, tag)| (tag.0 == root_id).then_some(e))
+        };
+        if let Some(ent) = existing {
+            let mut q = world.query::<(&mut SimCastActor, &mut Transform)>();
+            if let Ok((mut actor, mut tf)) = q.get_mut(world, ent) {
+                grocery_clerk::update_transit_cc0_actor(
+                    &mut actor,
+                    &mut tf,
+                    world_pos,
+                    yaw_rad,
+                    posture,
+                    Cc0PoseHint::None,
+                    move_speed_mps,
+                    held_prop,
+                    dt,
+                    elapsed_s,
+                );
+            }
+            if let Some(mut vis) = world.get_mut::<Visibility>(ent) {
+                vis.set_if_neq(Visibility::Inherited);
+            }
+            return;
+        }
+        if !world.contains_resource::<CharacterAssetRegistry>() {
+            return;
+        }
+        let dna = grocery_clerk::role_dna(actor_id, occupation, interior_use);
+        world.resource_scope(|world, registry: Mut<CharacterAssetRegistry>| {
+            let mut cmds = world.commands();
+            let ent = grocery_clerk::spawn_transit_cc0_actor(
+                &mut cmds,
+                &registry,
+                format!("GroceryClerkCC0_{actor_id}"),
+                format!("grocery_clerk_{actor_id}"),
+                actor_id,
+                dna,
+                world_pos,
+                yaw_rad,
+                posture,
+                Cc0PoseHint::None,
+                held_prop,
+                true,
+                (actor_id & 31) as f32 * 0.13,
+                move_speed_mps,
+                Visibility::Inherited,
+            );
+            cmds.entity(ent).insert(HandlingClerkActor(root_id));
+        });
+        world.flush();
+    });
+}
+
+fn despawn_deferred_clerk_actor(commands: &mut Commands, root_id: Entity) {
+    commands.queue(move |world: &mut World| {
+        let stale: Vec<Entity> = {
+            let mut q = world.query::<(Entity, &HandlingClerkActor)>();
+            q.iter(world)
+                .filter_map(|(e, tag)| (tag.0 == root_id).then_some(e))
+                .collect()
+        };
+        for ent in stale {
+            if let Ok(e) = world.get_entity_mut(ent) {
+                e.despawn();
+            }
+        }
+    });
+}
+
 impl HandlingRig {
-    fn spawn(
+    fn spawn_deferred(
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
         assets: &ViewAssets,
@@ -288,17 +393,81 @@ impl HandlingRig {
         let root = commands
             .spawn((Transform::IDENTITY, Visibility::Hidden))
             .id();
-        let clerk = Clerk::attach_pooled(commands, meshes, assets, pool, root, id);
         let lug = Lug::spawn(commands, meshes, assets, pool, model, root);
         Self {
             id,
             root,
-            clerk,
+            actor: None,
+            deferred: true,
+            occupation: "Grocery Clerk",
+            interior_use: InteriorUse::Retail,
             lug,
         }
     }
 
-    fn project(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_with_registry(
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        assets: &ViewAssets,
+        pool: &mut inhabited::CharacterAssetPool,
+        registry: Option<&CharacterAssetRegistry>,
+        model: Handle<WorldAsset>,
+        id: u64,
+        occupation: &'static str,
+        interior_use: InteriorUse,
+        initial_pos: Vec3,
+        initial_yaw: f32,
+        posture: ActorPosture,
+        held_prop: ActorHeldProp,
+        move_speed_mps: f32,
+    ) -> Self {
+        let root = commands
+            .spawn((Transform::IDENTITY, Visibility::Hidden))
+            .id();
+        let lug = Lug::spawn(commands, meshes, assets, pool, model, root);
+        let actor = registry.map(|reg| {
+            let dna = grocery_clerk::role_dna(id, occupation, interior_use);
+            grocery_clerk::spawn_transit_cc0_actor(
+                commands,
+                reg,
+                format!("GroceryWorkerCC0_{id}"),
+                format!("grocery_worker_{id}"),
+                id,
+                dna,
+                initial_pos,
+                initial_yaw,
+                posture,
+                Cc0PoseHint::None,
+                held_prop,
+                true,
+                (id & 31) as f32 * 0.13,
+                move_speed_mps,
+                Visibility::Inherited,
+            )
+        });
+        Self {
+            id,
+            root,
+            actor,
+            deferred: false,
+            occupation,
+            interior_use,
+            lug,
+        }
+    }
+
+    pub(super) fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.root).despawn();
+        if let Some(actor) = self.actor {
+            commands.entity(actor).despawn();
+        }
+        if self.deferred {
+            despawn_deferred_clerk_actor(commands, self.root);
+        }
+    }
+
+    fn project_deferred(
         &self,
         commands: &mut Commands,
         transforms: &mut Query<&mut Transform>,
@@ -309,34 +478,63 @@ impl HandlingRig {
     ) {
         let moving = pose.at != pose.next;
         let distance = if moving { fraction } else { 0. };
-        let position = (ground(pose.at) - ground(origin))
-            .lerp(ground(pose.next) - ground(origin), distance)
+        let position = ground_rel(pose.at, origin).lerp(ground_rel(pose.next, origin), distance)
             + Vec3::Y * FLOOR;
         let motion = ClerkMotion {
             walk_metres: pose.walked_metres as f32 + distance,
             stride: (std::f32::consts::PI * distance).sin(),
             load: handling_load(pose, fraction),
         };
-        self.show(
+        let root_pose = Transform::from_translation(position).with_rotation(facing(pose.facing));
+        if let Ok(mut t) = transforms.get_mut(self.root) {
+            *t = root_pose;
+        } else {
+            commands.entity(self.root).insert(root_pose);
+        }
+        if let Ok(mut vis) = visibilities.get_mut(self.root) {
+            vis.set_if_neq(Visibility::Inherited);
+        } else {
+            commands.entity(self.root).insert(Visibility::Inherited);
+        }
+        let yaw_rad = grocery_clerk::cardinal_facing_yaw_rad(pose.facing);
+        let (posture, held_prop, move_speed) = motion.cc0_pose(moving, false);
+        sync_deferred_clerk_actor(
+            commands,
+            self.root,
+            self.id,
+            self.occupation,
+            self.interior_use,
+            position,
+            yaw_rad,
+            posture,
+            held_prop,
+            move_speed,
+        );
+        self.lug.project(
             commands,
             transforms,
             visibilities,
-            position,
-            pose.facing,
-            motion,
+            motion.crate_pose(),
             pose.cargo,
         );
     }
 
-    fn show(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_direct(
+        &mut self,
         commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
+        registry: Option<&CharacterAssetRegistry>,
+        sim_actors: &mut Query<(&mut SimCastActor, &mut Transform)>,
+        transforms: &mut Query<&mut Transform, Without<SimCastActor>>,
         visibilities: &mut Query<&mut Visibility>,
         position: Vec3,
         direction: u8,
+        moving: bool,
+        delivery_tote_when_empty: bool,
         motion: ClerkMotion,
         units: u16,
+        dt: f32,
+        elapsed_s: f32,
     ) {
         let root_pose = Transform::from_translation(position).with_rotation(facing(direction));
         if let Ok(mut t) = transforms.get_mut(self.root) {
@@ -349,7 +547,45 @@ impl HandlingRig {
         } else {
             commands.entity(self.root).insert(Visibility::Inherited);
         }
-        self.clerk.apply_poses(motion, commands, transforms);
+        let yaw_rad = grocery_clerk::cardinal_facing_yaw_rad(direction);
+        let (posture, held_prop, move_speed) = motion.cc0_pose(moving, delivery_tote_when_empty);
+        if self.actor.is_none()
+            && let Some(reg) = registry
+        {
+            let dna = grocery_clerk::role_dna(self.id, self.occupation, self.interior_use);
+            self.actor = Some(grocery_clerk::spawn_transit_cc0_actor(
+                commands,
+                reg,
+                format!("GroceryWorkerCC0_{}", self.id),
+                format!("grocery_worker_{}", self.id),
+                self.id,
+                dna,
+                position,
+                yaw_rad,
+                posture,
+                Cc0PoseHint::None,
+                held_prop,
+                true,
+                (self.id & 31) as f32 * 0.13,
+                move_speed,
+                Visibility::Inherited,
+            ));
+        } else if let Some(actor_ent) = self.actor
+            && let Ok((mut actor, mut tf)) = sim_actors.get_mut(actor_ent)
+        {
+            grocery_clerk::update_transit_cc0_actor(
+                &mut actor,
+                &mut tf,
+                position,
+                yaw_rad,
+                posture,
+                Cc0PoseHint::None,
+                move_speed,
+                held_prop,
+                dt,
+                elapsed_s,
+            );
+        }
         self.lug.project(
             commands,
             transforms,
@@ -393,6 +629,7 @@ fn handling_load(pose: CompoundGroceryHandlerPose, fraction: f32) -> ClerkLoad {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_handler(
     rig: &mut Option<HandlingRig>,
     commands: &mut Commands,
@@ -411,13 +648,13 @@ pub(super) fn sync_handler(
             .map(|pose| (pose, origin))
     });
     if let Some(rig) = rig.take_if(|rig| wanted.is_none_or(|(pose, _)| pose.id != rig.id)) {
-        commands.entity(rig.root).despawn();
+        rig.despawn(commands);
     }
     if let Some((pose, origin)) = wanted {
         let rig = rig.get_or_insert_with(|| {
-            HandlingRig::spawn(commands, meshes, assets, pool, lug_model(server), pose.id)
+            HandlingRig::spawn_deferred(commands, meshes, assets, pool, lug_model(server), pose.id)
         });
-        rig.project(
+        rig.project_deferred(
             commands,
             transforms,
             visibilities,

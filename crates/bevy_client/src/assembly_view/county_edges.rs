@@ -18,8 +18,8 @@ const HALF_WIDTH: f64 = RoadClass::Local.half_width_metres() as f64;
 const SHOULDER: f64 = HALF_WIDTH + 0.24;
 pub(super) const SHOULDER_FEATHER: f64 = 0.16;
 const CORNER_REACH: f64 = std::f64::consts::FRAC_1_SQRT_2;
-const ASPHALT_Y: f32 = 0.014;
-const GRAVEL_Y: f32 = 0.008;
+const ASPHALT_Y: f32 = 0.018;
+const GRAVEL_Y: f32 = 0.011;
 const PAINT_Y: f32 = ASPHALT_Y + 0.006;
 const DASH_SPACING: f64 = 8.0;
 const DASH_LENGTH: f64 = 2.8;
@@ -67,10 +67,11 @@ impl ChunkCountyEdges {
         let center = to_vec(point);
         let origin = to_vec(self.origin);
         let distance = distance_to_axes(&self.axes, center);
-        let grade = geom.relief.as_deref().filter(|surface| {
-            surface.has_county_grade() && tile_has_grade(surface, center - origin)
-        });
-        let graded = grade.is_some();
+        let grade = geom
+            .relief
+            .as_deref()
+            .filter(|surface| tile_has_grade(surface, center - origin));
+        let graded = geom.relief.is_some();
         if lod != Lod::Far && distance < CORNER_REACH + DASH_HALF_WIDTH {
             for axis in &self.axes {
                 axis.paint(&mut geom.decor, center, origin, grade);
@@ -112,7 +113,13 @@ fn tile_has_grade(surface: &TerrainSurface, center: DVec2) -> bool {
         })
 }
 
-fn fill_tile(batch: &mut Batch, center: DVec2, elevation: f32, tint: Tint, graded: bool) {
+pub(super) fn fill_tile(
+    batch: &mut Batch,
+    center: DVec2,
+    elevation: f32,
+    tint: Tint,
+    graded: bool,
+) {
     let at = Vec3::new(center.x as f32, elevation, center.y as f32);
     if graded {
         batch.ground_patch(at, [tint; 9]);
@@ -334,11 +341,12 @@ impl TileField {
         self.0.iter().flatten().any(|s| s.distance < width)
     }
 
+    #[cfg(test)]
     pub(super) fn draw(&self, batch: &mut Batch, origin: DVec2, width: f64, y: f32, tint: Tint) {
         self.draw_surface(batch, origin, width, y, tint, false);
     }
 
-    fn draw_surface(
+    pub(super) fn draw_surface(
         &self,
         batch: &mut Batch,
         origin: DVec2,
@@ -358,18 +366,7 @@ impl TileField {
         self.draw_range(batch, origin, [f64::NEG_INFINITY, width], y, |_| tint);
     }
 
-    pub(super) fn draw_gravel(
-        &self,
-        geom: &mut ChunkGeometry,
-        origin: DVec2,
-        width: f64,
-        y: f32,
-        tint: Tint,
-    ) {
-        self.draw_gravel_surface(geom, origin, width, y, tint, false);
-    }
-
-    fn draw_gravel_surface(
+    pub(super) fn draw_gravel_surface(
         &self,
         geom: &mut ChunkGeometry,
         origin: DVec2,

@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    BuildingKind, BuildingPlan, ChunkCoord, Point, PropRole, PropSlot, RoomKind, Terrain, Tile,
+    BuildingKind, BuildingPlan, ChunkCoord, FixtureKind, FixtureSlot, Point, PropRole, PropSlot,
+    RoomKind, Terrain, Tile,
     storeys::{BuildingStoreys, FloorCell, FloorCellKind, FloorPlan, StairFlight, StoreyPosition},
 };
 
@@ -16,7 +17,7 @@ const CARDINAL: [[i32; 2]; 4] = [[0, 1], [1, 0], [0, -1], [-1, 0]];
 const TRANSFER_LIMIT: usize = 55;
 const HALF_PLATFORM: i32 = 15;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SubwaySurface {
     Entry,
     Guard,
@@ -29,7 +30,7 @@ pub enum SubwaySurface {
     StairOpening,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SubwayFixtureKind {
     Entrance,
     Exit,
@@ -40,7 +41,7 @@ pub enum SubwayFixtureKind {
     PlatformSign,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayFixture {
     pub at: StoreyPosition,
     /// World direction toward the face of the fixture.
@@ -48,13 +49,13 @@ pub struct SubwayFixture {
     pub kind: SubwayFixtureKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayLiftStop {
     pub landing: StoreyPosition,
     pub cab: StoreyPosition,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayLift {
     pub cab: Point,
     /// Surface, mezzanine, and platform landings in that order.
@@ -69,7 +70,7 @@ impl SubwayLift {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayStation {
     pub id: Point,
     pub building: BuildingPlan,
@@ -105,9 +106,39 @@ impl SubwayStation {
             _ => None,
         }
     }
+
+    /// Accessible mezzanine (`level = -1`) public restroom fixtures (`Toilet` + `Vanity`).
+    pub fn restroom_fixtures(&self) -> Vec<(i8, FixtureSlot)> {
+        let Some(storeys) = self.building.resolved_storeys.as_ref() else {
+            return Vec::new();
+        };
+        let Some(mezz) = storeys.floor(-1) else {
+            return Vec::new();
+        };
+        mezz.props
+            .iter()
+            .filter(|p| mezz.cell(p.point) == Some(FloorCellKind::Room(RoomKind::Bath)))
+            .filter_map(|p| {
+                let kind = match p.role {
+                    PropRole::Shelf => FixtureKind::Toilet,
+                    PropRole::Counter => FixtureKind::Vanity,
+                    _ => return None,
+                };
+                Some((
+                    -1,
+                    FixtureSlot {
+                        point: p.point,
+                        kind,
+                        facing: p.facing,
+                        room: RoomKind::Bath,
+                    },
+                ))
+            })
+            .collect()
+    }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct SubwayAtlas {
     sites: BTreeMap<Point, SubwayStation>,
     owners: BTreeMap<StoreyPosition, Point>,
@@ -597,9 +628,19 @@ fn build_span(
             cab: o.at(level, 3, 3),
         }),
     };
+    let bath_points = [o.point(-3, 5), o.point(-3, 4)];
     let floors: Vec<_> = [0, -1, -2]
         .into_iter()
-        .map(|level| floor(level, &roles, &fixtures, o.street()))
+        .map(|level| {
+            floor(
+                level,
+                &roles,
+                &fixtures,
+                o.street(),
+                bath_points,
+                o.street(),
+            )
+        })
         .collect();
     let ground = &floors[0];
     let tiles = ground.cells.iter().map(|cell| cell.point).collect();
@@ -659,17 +700,23 @@ fn floor(
     roles: &BTreeMap<StoreyPosition, SubwaySurface>,
     fixtures: &[SubwayFixture],
     axis: [i32; 2],
+    bath_points: [Point; 2],
+    bath_face: [i32; 2],
 ) -> FloorPlan {
     use SubwaySurface::{Guard, StairOpening, Track, Unpaid};
     let cells = roles
         .iter()
         .filter(|(at, _)| at.level == level)
         .map(|(at, &role)| {
-            let kind = match role {
-                Guard => FloorCellKind::Wall,
-                Track | StairOpening => FloorCellKind::Opening,
-                Unpaid => FloorCellKind::Room(RoomKind::Reception),
-                _ => FloorCellKind::Room(RoomKind::Circulation),
+            let kind = if level == -1 && role == Unpaid && bath_points.contains(&at.point) {
+                FloorCellKind::Room(RoomKind::Bath)
+            } else {
+                match role {
+                    Guard => FloorCellKind::Wall,
+                    Track | StairOpening => FloorCellKind::Opening,
+                    Unpaid => FloorCellKind::Room(RoomKind::Reception),
+                    _ => FloorCellKind::Room(RoomKind::Circulation),
+                }
             };
             FloorCell {
                 point: at.point,
@@ -678,6 +725,31 @@ fn floor(
         })
         .collect();
     let mut props = Vec::new();
+    if level == -1 {
+        let facing = crate::geom::facing_from_delta(bath_face[0], bath_face[1]).unwrap_or(0);
+        if roles.get(&StoreyPosition {
+            point: bath_points[0],
+            level: -1,
+        }) == Some(&Unpaid)
+        {
+            props.push(PropSlot {
+                point: bath_points[0],
+                role: PropRole::Shelf,
+                facing,
+            });
+        }
+        if roles.get(&StoreyPosition {
+            point: bath_points[1],
+            level: -1,
+        }) == Some(&Unpaid)
+        {
+            props.push(PropSlot {
+                point: bath_points[1],
+                role: PropRole::Counter,
+                facing,
+            });
+        }
+    }
     for fixture in fixtures.iter().filter(|fixture| fixture.at.level == level) {
         let kind = match fixture.kind {
             SubwayFixtureKind::TicketMachine => PropRole::Counter,

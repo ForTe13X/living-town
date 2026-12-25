@@ -523,6 +523,34 @@ impl Sandbox {
             .or_else(|| self.gameplay_loop.intertown_treaties.last());
         compose_intertown_diplomacy_utterance(latest_treaty, latest_embargo, day)
     }
+
+    /// Compute live net regional tariff pressure (`bps`, negative = treaty relief, positive = embargo
+    /// surcharge) and an optional [`crate::supply_network::SupplyShockConfig`] derived directly from
+    /// active [`InterTownTradeTreaty`]s and unsettled [`RivalGuildEmbargoState`]s.
+    pub fn intertown_net_tariff_pressure_bps(
+        &self,
+        supply_day: u16,
+    ) -> (i32, Option<crate::supply_network::SupplyShockConfig>) {
+        let max_relief: u32 = self
+            .active_intertown_treaties()
+            .map(|t| t.tariff_relief_bps)
+            .max()
+            .unwrap_or(0);
+        let max_embargo: u32 = self
+            .active_rival_guild_embargoes()
+            .map(|e| e.tariff_spread_bps)
+            .max()
+            .unwrap_or(0);
+        let net_bps = (max_embargo as i32) - (max_relief as i32);
+        let shock = (max_embargo > 0).then_some(crate::supply_network::SupplyShockConfig {
+            start_day: supply_day,
+            end_day: supply_day.saturating_add(1),
+            affected_gateway: crate::supply_network::TradeGatewayKind::ContinentalRailHub,
+            extra_tariff_bps: max_embargo.min(u32::from(u16::MAX)) as u16,
+            throughput_multiplier: (1.0 - (max_embargo as f32 / 6_000.0)).clamp(0.35, 0.95),
+        });
+        (net_bps, shock)
+    }
 }
 
 /// Compose a provenanced diplomat / merchant utterance from live treaty or embargo state.

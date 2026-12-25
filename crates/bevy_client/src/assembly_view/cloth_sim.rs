@@ -111,6 +111,94 @@ fn ogc_pcg_unit_f32(v_in: u32) -> f32 {
     (ogc_pcg_hash_u32(v_in) & 0x00ff_ffff) as f32 / (0x0100_0000_u32 as f32)
 }
 
+/// Physical Adobe OpenPBR wet-weather fabric surface & kinetic response: porous weave internal-
+/// reflection darkening, water-film clearcoat (`IOR 1.333`), sheen/anisotropy collapse, and
+/// capillary water mass / viscous drag factors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenPbrWetClothResponse {
+    pub base_rgb: [f32; 3],
+    pub roughness: f32,
+    pub coat_weight: f32,
+    pub coat_roughness: f32,
+    pub sheen_weight: f32,
+    pub anisotropy_retention: f32,
+    pub wet_mass_factor: f32,
+    pub wet_drag_factor: f32,
+}
+
+/// Pure deterministic Adobe OpenPBR wet-weather fabric anisotropy darkening & water-film coat
+/// response. Zero wetness (`wetness_01 <= 0.0`) preserves exact dry fabric parameters.
+pub fn compute_openpbr_wet_cloth_response(
+    base_rgb: [f32; 3],
+    roughness: f32,
+    porosity_01: f32,
+    sheen_01: f32,
+    wetness_01: f32,
+) -> OpenPbrWetClothResponse {
+    let w = wetness_01.clamp(0.0, 1.0);
+    let p = porosity_01.clamp(0.0, 1.0);
+    let s = sheen_01.clamp(0.0, 1.0);
+    let r0 = roughness.clamp(0.04, 1.0);
+    let c0 = [
+        base_rgb[0].clamp(0.0, 1.0),
+        base_rgb[1].clamp(0.0, 1.0),
+        base_rgb[2].clamp(0.0, 1.0),
+    ];
+
+    if w <= 0.0 {
+        return OpenPbrWetClothResponse {
+            base_rgb: c0,
+            roughness: r0,
+            coat_weight: 0.0,
+            coat_roughness: 0.18,
+            sheen_weight: s,
+            anisotropy_retention: 1.0,
+            wet_mass_factor: 1.0,
+            wet_drag_factor: 1.0,
+        };
+    }
+
+    // 1. Porous capillary absorption saturates first (`w_abs`), increasing internal total reflection
+    //    path length so porous weaves darken and gain rich chromatic saturation.
+    let w_abs = (w / 0.65).clamp(0.0, 1.0);
+    let darken_exp = 1.0 + 0.85 * p * w_abs;
+    let darken_atten = 1.0 - 0.36 * p * w_abs;
+    let wet_rgb = [
+        (c0[0].powf(darken_exp) * darken_atten).clamp(0.0, 1.0),
+        (c0[1].powf(darken_exp) * darken_atten).clamp(0.0, 1.0),
+        (c0[2].powf(darken_exp) * darken_atten).clamp(0.0, 1.0),
+    ];
+
+    // 2. Surface water film pools after inter-fiber pores fill, forming an IOR 1.333 clearcoat
+    //    and dropping roughness smoothly toward wet specular sheen.
+    let film_threshold = 0.25 * p;
+    let w_film = ((w - film_threshold) / (1.0 - film_threshold).max(0.1)).clamp(0.0, 1.0);
+    let coat_weight = (w_film * (0.35 + 0.65 * w)).clamp(0.0, 1.0);
+    let coat_roughness = (0.18 - 0.12 * w_film).clamp(0.05, 0.18);
+    let target_wet_r = 0.10 + 0.14 * p * (1.0 - w_film);
+    let eff_roughness =
+        (r0 + (target_wet_r.min(r0) - r0) * (0.35 * w + 0.65 * w_film)).clamp(0.06, 1.0);
+
+    // 3. Matted wet fibers flatten dry grazing micro-fiber fuzz and warp/weft anisotropy.
+    let sheen_weight = (s * (1.0 - 0.72 * w * (0.45 + 0.55 * p))).clamp(0.0, 1.0);
+    let anisotropy_retention = (1.0 - 0.68 * w_film).clamp(0.0, 1.0);
+
+    // 4. Physical capillary mass & viscous drag multipliers for wet hem damping.
+    let wet_mass_factor = 1.0 + 0.65 * w * (0.35 + 0.65 * p);
+    let wet_drag_factor = 1.0 + 0.45 * w * (0.50 + 0.50 * p);
+
+    OpenPbrWetClothResponse {
+        base_rgb: wet_rgb,
+        roughness: eff_roughness,
+        coat_weight,
+        coat_roughness,
+        sheen_weight,
+        anisotropy_retention,
+        wet_mass_factor,
+        wet_drag_factor,
+    }
+}
+
 /// Pure CPU parity mirror of `assets/shaders/ogc_cloth_xpbd.wesl::verlet_predict` for `G1`
 /// frame-rate invariance tests (`dt = 1/30`, `1/60`, `1/144` over `2.0 s` < 1.5% divergence).
 pub fn step_ogc_vertex_predict_cpu(
@@ -121,6 +209,31 @@ pub fn step_ogc_vertex_predict_cpu(
     wind_dir: Vec3,
     wind_strength: f32,
     gravity_y: f32,
+) {
+    step_ogc_vertex_predict_cpu_with_wetness(
+        vertex,
+        v_idx,
+        dt,
+        elapsed_s,
+        wind_dir,
+        wind_strength,
+        gravity_y,
+        0.0,
+    );
+}
+
+/// Pure CPU parity mirror of `assets/shaders/ogc_cloth_xpbd.wesl::verlet_predict` including
+/// P18 OpenPBR wet-weather cloth mass/drag damping (`wetness_01 == 0.0` is bit-identical to `G1`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_ogc_vertex_predict_cpu_with_wetness(
+    vertex: &mut OgcClothVertex,
+    v_idx: u32,
+    dt: f32,
+    elapsed_s: f32,
+    wind_dir: Vec3,
+    wind_strength: f32,
+    gravity_y: f32,
+    wetness_01: f32,
 ) {
     let inv_mass = vertex.pos[3];
     let rest = Vec3::from_slice(&vertex.rest_pos[0..3]);
@@ -134,6 +247,14 @@ pub fn step_ogc_vertex_predict_cpu(
     let dt = dt.clamp(1.0 / 240.0, 1.0 / 30.0);
     let elapsed = (elapsed_s.max(0.0) + 0.5 * dt) % OGC_TIME_WRAP_SECS;
     let gravity = Vec3::new(0.0, gravity_y, 0.0);
+    let wet_u16 = (wetness_01.clamp(0.0, 1.0) * 65_535.0).round() as u32;
+    let wetness = (wet_u16 as f32) * (1.0 / 65_535.0);
+    let eff_wind_strength = if wetness > 0.0 {
+        let wet_mass = 1.0 + 0.65 * wetness;
+        wind_strength / wet_mass
+    } else {
+        wind_strength
+    };
 
     let cur = Vec3::from_slice(&vertex.pos[0..3]);
     let prev = Vec3::from_slice(&vertex.prev_pos[0..3]);
@@ -154,12 +275,15 @@ pub fn step_ogc_vertex_predict_cpu(
     let wave_a = (elapsed * 2.3 + rest.x * 4.2 + rest.y * 2.8).cos();
     let wave_b = (elapsed * 4.7 - rest.z * 5.1).sin();
     let gust = 0.70 + 0.32 * wave_a + 0.16 * wave_b + jitter;
-    let wind_acc = wind_dir * (wind_strength * gust * inv_mass.clamp(0.15, 1.0));
+    let wind_acc = wind_dir * (eff_wind_strength * gust * inv_mass.clamp(0.15, 1.0));
     let accel = gravity + wind_acc;
 
     let tether_base =
         ((1.0 - inv_mass) * 0.36 + vertex.cloth_meta[1] * 0.14 + 0.14).clamp(0.14, 0.85);
-    let omega = 12.0 + tether_base * 48.0;
+    let mut omega = 12.0 + tether_base * 48.0;
+    if wetness > 0.0 {
+        omega *= 1.0 + 0.45 * wetness;
+    }
     let drag_decay = ogc_damping_factor(omega, dt);
     let tether_alpha = ogc_tether_alpha(omega, dt);
 
@@ -944,7 +1068,8 @@ fn pack_obstacles_bytes(obs: &[OgcCapsuleObstacle]) -> Vec<u8> {
 }
 
 /// Extract `OgcClothVertex`s and race-free graph-colored `OgcEdgeConstraint`s directly from a
-/// `modular_wardrobe_v2.glb` mesh whose `COLOR_0` encodes `(r=pin, g=layer, b=bubble, a=compliance)`.
+/// canonical `modular_wardrobe_v3_sculpt.glb` mesh whose `COLOR_0` encodes
+/// `(r=pin [1.0 pinned .. 0.0 free -> inv_mass = 1.0 - r], g=layer, b=bubble, a=compliance)`.
 pub fn build_ogc_cloth_data_from_mesh(mesh: &Mesh, actor_slot: u32) -> Option<OgcClothMeshData> {
     let Some(VertexAttributeValues::Float32x3(positions)) =
         mesh.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -969,24 +1094,28 @@ pub fn build_ogc_cloth_data_from_mesh(mesh: &Mesh, actor_slot: u32) -> Option<Og
                 ]
             })
             .collect(),
-        _ => vec![[0.0, 0.33, 0.40, 0.25]; n],
+        // Untagged meshes default to fully pinned (`COLOR_0.r = 1.0` -> `inv_mass = 0.0`).
+        _ => vec![[1.0, 0.33, 0.40, 0.25]; n],
     };
 
+    // Canonical Wave 5B `COLOR_0.r` convention: `1.0` = pinned (`inv_mass = 0.0`), `0.0` = free
+    // (`inv_mass = 1.0`), i.e. unconditionally `inv_mass = 1.0 - COLOR_0.r`.
     let mut has_free_cloth = false;
     let mut vertices = Vec::with_capacity(n);
     for (&pos, &col) in positions.iter().zip(colors.iter()) {
-        let pin = col[0].clamp(0.0, 1.0);
-        if pin > 0.02 {
+        let pin_weight = col[0].clamp(0.0, 1.0);
+        let inv_mass = (1.0 - pin_weight).clamp(0.0, 1.0);
+        if inv_mass > 0.02 {
             has_free_cloth = true;
         }
         let layer = (col[1] * 3.0).round().clamp(0.0, 3.0);
         let bubble = (col[2] * 0.020).clamp(0.004, 0.024);
         let compliance = col[3].clamp(0.02, 1.0);
         vertices.push(OgcClothVertex {
-            pos: [pos[0], pos[1], pos[2], pin],
+            pos: [pos[0], pos[1], pos[2], inv_mass],
             prev_pos: [pos[0], pos[1], pos[2], bubble],
             rest_pos: [pos[0], pos[1], pos[2], layer],
-            cloth_meta: [compliance, 1.0 - pin, actor_slot as f32, 0.0],
+            cloth_meta: [compliance, pin_weight, actor_slot as f32, 0.0],
         });
     }
 
@@ -1603,9 +1732,14 @@ pub struct OgcClothSimJob {
     pub edge_count: u32,
     pub wind_dir: Vec3,
     pub wind_strength: f32,
+    pub wetness_01: f32,
     pub seed: u32,
     pub obstacles: Vec<OgcCapsuleObstacle>,
 }
+
+/// Live ambient outdoor weather wetness `[0.0, 1.0]` fed into GPU OGC cloth jobs (`0` allocations).
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct OgcClothWeatherWetness(pub f32);
 
 /// Telemetry resource reporting GPU OGC cloth workload (`<= 32` active `LOD0` heroes).
 #[derive(Resource, Default, Clone, Copy, Debug)]
@@ -1627,6 +1761,7 @@ struct ExtractedOgcJob {
     obstacle_count: u32,
     wind_dir: Vec3,
     wind_strength: f32,
+    wetness_01: f32,
     seed: u32,
     obstacles: Vec<OgcCapsuleObstacle>,
 }
@@ -1715,9 +1850,43 @@ pub fn pack_ogc_dynamic_uniform_slots(
     color_ranges: &[OgcEdgeColorRange],
     align: usize,
 ) -> (Vec<u8>, Vec<u32>) {
+    pack_ogc_dynamic_uniform_slots_with_wetness(
+        dt,
+        elapsed_s,
+        vertex_count,
+        edge_count,
+        obstacle_count,
+        wind_dir,
+        wind_strength,
+        0.0,
+        seed,
+        color_ranges,
+        align,
+    )
+}
+
+/// Pack dynamic uniform buffer slots with P18 OpenPBR wet-weather fabric wetness `[0.0, 1.0]`
+/// encoded in `counts[3]` upper 16 bits (`wetness_01 == 0.0` is bit-identical to `counts[3] == substeps`).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ogc_dynamic_uniform_slots_with_wetness(
+    dt: f32,
+    elapsed_s: f32,
+    vertex_count: u32,
+    edge_count: u32,
+    obstacle_count: u32,
+    wind_dir: Vec3,
+    wind_strength: f32,
+    wetness_01: f32,
+    seed: u32,
+    color_ranges: &[OgcEdgeColorRange],
+    align: usize,
+) -> (Vec<u8>, Vec<u32>) {
     let stride = align.max(256).max(size_of::<OgcSimUniforms>());
     let total_slots = 1 + color_ranges.len();
     let mut bytes = vec![0u8; total_slots * stride];
+
+    let wet_u16 = (wetness_01.clamp(0.0, 1.0) * 65_535.0).round() as u32;
+    let packed_substeps_wet = (OGC_XPBD_SUBSTEPS & 0xffff) | ((wet_u16 & 0xffff) << 16);
 
     let base_u = OgcSimUniforms {
         dt_time_wind: [
@@ -1726,7 +1895,12 @@ pub fn pack_ogc_dynamic_uniform_slots(
             wind_strength,
             -9.81,
         ],
-        counts: [vertex_count, edge_count, obstacle_count, OGC_XPBD_SUBSTEPS],
+        counts: [
+            vertex_count,
+            edge_count,
+            obstacle_count,
+            packed_substeps_wet,
+        ],
         wind_dir: [wind_dir.x, wind_dir.y, wind_dir.z, seed as f32],
         dispatch_span: [0, 0, 0, 0],
     };
@@ -1762,31 +1936,49 @@ struct PreparedOgcClothFrame {
     jobs: Vec<PreparedOgcJob>,
 }
 
+/// Per-frame GPU OGC cloth dispatch budget (closest visible hero garments so Rain never floods
+/// the render thread with 40+ per-garment uniform allocations and compute passes).
+const OGC_MAX_DISPATCH_JOBS: usize = 8;
+
 fn extract_ogc_cloth_jobs(
     time: Extract<Res<Time>>,
+    weather_wetness: Extract<Option<Res<OgcClothWeatherWetness>>>,
+    player_roots: Extract<Query<(), With<crate::character_cast::PlayerCastActorRoot>>>,
     jobs: Extract<Query<&OgcClothSimJob>>,
     mut extracted: ResMut<ExtractedOgcClothFrame>,
 ) {
     extracted.dt = time.delta_secs().clamp(1.0 / 240.0, 0.05);
     extracted.elapsed_s = time.elapsed_secs().rem_euclid(OGC_TIME_WRAP_SECS);
     extracted.jobs.clear();
-    for job in jobs.iter().take(OGC_MAX_ACTIVE_ACTORS * 4) {
-        if job.vertex_count == 0 {
-            continue;
+    let ambient_wet = weather_wetness
+        .as_deref()
+        .map_or(0.0, |w| w.0)
+        .clamp(0.0, 1.0);
+    // Priority 0: always extract Protagonist garments first, then fill remaining slots up to
+    // `OGC_MAX_DISPATCH_JOBS` with nearby hero garments.
+    for pass_protagonist in [true, false] {
+        for job in jobs.iter() {
+            if extracted.jobs.len() >= OGC_MAX_DISPATCH_JOBS {
+                return;
+            }
+            if job.vertex_count == 0 || player_roots.contains(job.actor_root) != pass_protagonist {
+                continue;
+            }
+            extracted.jobs.push(ExtractedOgcJob {
+                vertices_id: job.vertices_buf.id(),
+                edges_id: job.edges_buf.id(),
+                obstacles_id: job.obstacles_buf.id(),
+                color_ranges: job.color_ranges.clone(),
+                vertex_count: job.vertex_count,
+                edge_count: job.edge_count,
+                obstacle_count: job.obstacles.len() as u32,
+                wind_dir: job.wind_dir,
+                wind_strength: job.wind_strength,
+                wetness_01: job.wetness_01.max(ambient_wet).clamp(0.0, 1.0),
+                seed: job.seed,
+                obstacles: job.obstacles.clone(),
+            });
         }
-        extracted.jobs.push(ExtractedOgcJob {
-            vertices_id: job.vertices_buf.id(),
-            edges_id: job.edges_buf.id(),
-            obstacles_id: job.obstacles_buf.id(),
-            color_ranges: job.color_ranges.clone(),
-            vertex_count: job.vertex_count,
-            edge_count: job.edge_count,
-            obstacle_count: job.obstacles.len() as u32,
-            wind_dir: job.wind_dir,
-            wind_strength: job.wind_strength,
-            seed: job.seed,
-            obstacles: job.obstacles.clone(),
-        });
     }
 }
 
@@ -1830,7 +2022,7 @@ fn prepare_ogc_cloth_buffers(
             }
         }
 
-        let (dyn_bytes, color_uniform_offsets) = pack_ogc_dynamic_uniform_slots(
+        let (dyn_bytes, color_uniform_offsets) = pack_ogc_dynamic_uniform_slots_with_wetness(
             extracted.dt,
             extracted.elapsed_s,
             job.vertex_count,
@@ -1838,6 +2030,7 @@ fn prepare_ogc_cloth_buffers(
             job.obstacle_count,
             job.wind_dir,
             job.wind_strength,
+            job.wetness_01,
             job.seed,
             &job.color_ranges,
             min_align,
@@ -1893,43 +2086,60 @@ fn dispatch_ogc_cloth_compute(
 
     let command_encoder = ctx.command_encoder();
 
-    for job in &prepared.jobs {
-        let v_groups = job.vertex_count.div_ceil(OGC_WORKGROUP_SIZE);
-        if v_groups == 0 {
-            continue;
-        }
-        {
-            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("ogc_cloth_verlet_predict"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(p_predict);
-            pass.set_bind_group(0, &job.bind_group, &[0]);
-            pass.dispatch_workgroups(v_groups, 1, 1);
-        }
-
-        for _sub in 0..OGC_XPBD_SUBSTEPS {
-            for (c_idx, range) in job.color_ranges.iter().enumerate() {
-                let e_groups = range.count.div_ceil(OGC_WORKGROUP_SIZE);
-                if e_groups == 0 {
-                    continue;
-                }
-                let dyn_off = job.color_uniform_offsets[c_idx];
-                let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-                    label: Some("ogc_cloth_xpbd_edges"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(p_edges);
-                pass.set_bind_group(0, &job.bind_group, &[dyn_off]);
-                pass.dispatch_workgroups(e_groups, 1, 1);
+    // Batch all active jobs into shared WGPU compute passes per stage/substep/color so CPU
+    // render-thread pass encoding scales as O(substeps * colors) instead of O(jobs * substeps * colors)!
+    {
+        let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("ogc_cloth_verlet_predict"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(p_predict);
+        for job in &prepared.jobs {
+            let v_groups = job.vertex_count.div_ceil(OGC_WORKGROUP_SIZE);
+            if v_groups == 0 {
+                continue;
             }
-            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("ogc_cloth_capsule_project"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(p_project);
             pass.set_bind_group(0, &job.bind_group, &[0]);
             pass.dispatch_workgroups(v_groups, 1, 1);
+        }
+    }
+
+    let max_colors = prepared
+        .jobs
+        .iter()
+        .map(|j| j.color_ranges.len())
+        .max()
+        .unwrap_or(0);
+
+    for _sub in 0..OGC_XPBD_SUBSTEPS {
+        for c_idx in 0..max_colors {
+            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("ogc_cloth_xpbd_edges"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(p_edges);
+            for job in &prepared.jobs {
+                if let Some(range) = job.color_ranges.get(c_idx) {
+                    let e_groups = range.count.div_ceil(OGC_WORKGROUP_SIZE);
+                    if e_groups > 0 {
+                        let dyn_off = job.color_uniform_offsets[c_idx];
+                        pass.set_bind_group(0, &job.bind_group, &[dyn_off]);
+                        pass.dispatch_workgroups(e_groups, 1, 1);
+                    }
+                }
+            }
+        }
+        let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("ogc_cloth_capsule_project"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(p_project);
+        for job in &prepared.jobs {
+            let v_groups = job.vertex_count.div_ceil(OGC_WORKGROUP_SIZE);
+            if v_groups > 0 {
+                pass.set_bind_group(0, &job.bind_group, &[0]);
+                pass.dispatch_workgroups(v_groups, 1, 1);
+            }
         }
     }
 }
@@ -1995,6 +2205,7 @@ pub fn create_ogc_garment_resources(
         edge_count: data.edges.len() as u32,
         wind_dir: wind_dir.normalize_or(Vec3::Z),
         wind_strength,
+        wetness_01: 0.0,
         seed,
         obstacles,
     };
@@ -2003,9 +2214,26 @@ pub fn create_ogc_garment_resources(
 }
 
 fn update_ogc_cloth_telemetry(
+    expedition: Option<Res<crate::Expedition>>,
+    mut weather_wetness: ResMut<OgcClothWeatherWetness>,
     jobs: Query<&OgcClothSimJob>,
     mut telemetry: ResMut<OgcClothGpuTelemetry>,
 ) {
+    let wet = expedition.as_deref().map_or(0.0, |exp| {
+        let w = exp.world.weather();
+        if exp.world.active_building_plan().is_some() {
+            0.0
+        } else {
+            let p = (f32::from(w.precipitation) * 0.001).clamp(0.0, 1.0);
+            match w.kind {
+                sandbox_world::WeatherKind::Storm => p.max(0.85),
+                sandbox_world::WeatherKind::Rain => p.max(0.60),
+                sandbox_world::WeatherKind::Fog => p.max(0.18),
+                _ => p * 0.5,
+            }
+        }
+    });
+    weather_wetness.0 = wet;
     let mut active = 0usize;
     let mut verts = 0usize;
     let mut edges = 0usize;
@@ -2069,6 +2297,7 @@ impl Plugin for ClothSimPlugin {
         }
         app.init_resource::<ClothSimClock>()
             .init_resource::<ClothWeaveMaterialCache>()
+            .init_resource::<OgcClothWeatherWetness>()
             .init_resource::<OgcClothGpuTelemetry>()
             .allow_ambiguous_resource::<Assets<OgcGarmentMaterial>>()
             .add_systems(PostUpdate, (step_dynamic_cloth, update_ogc_cloth_telemetry));
@@ -2351,10 +2580,11 @@ mod tests {
         mesh.insert_attribute(
             Mesh::ATTRIBUTE_COLOR,
             vec![
-                [0.0, 0.66, 0.5, 0.25],
-                [0.0, 0.66, 0.5, 0.25],
+                // Canonical `COLOR_0.r = 1.0` pinned waist/top row, `0.0` free bottom hem (`inv_mass = 1.0 - r`).
                 [1.0, 0.66, 0.5, 0.25],
                 [1.0, 0.66, 0.5, 0.25],
+                [0.0, 0.66, 0.5, 0.25],
+                [0.0, 0.66, 0.5, 0.25],
             ],
         );
         mesh.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
@@ -2362,6 +2592,10 @@ mod tests {
         let data = build_ogc_cloth_data_from_mesh(&mesh, 3).expect("cloth mesh data");
         assert!(data.has_free_cloth);
         assert_eq!(data.vertices.len(), 4);
+        assert!(data.vertices[0].pos[3] <= 1e-6);
+        assert!(data.vertices[1].pos[3] <= 1e-6);
+        assert!((data.vertices[2].pos[3] - 1.0).abs() < 1e-6);
+        assert!((data.vertices[3].pos[3] - 1.0).abs() < 1e-6);
         assert!(!data.edges.is_empty());
         assert!(!data.color_ranges.is_empty());
 
@@ -2553,6 +2787,91 @@ mod tests {
         assert!(p144.length() > 0.01);
         assert!(p30.distance(p144) / p144.length() < 0.015);
         assert!(p60.distance(p144) / p144.length() < 0.015);
+    }
+
+    #[test]
+    fn ogc_builder_honors_upper_waist_color0_r1_pins_and_free_hem_release() {
+        let mut skirt = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        skirt.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [-0.18, 1.01, 0.14],
+                [0.18, 1.01, 0.14],
+                [0.26, 0.22, 0.16],
+                [-0.26, 0.22, 0.16],
+            ],
+        );
+        skirt.insert_attribute(
+            Mesh::ATTRIBUTE_COLOR,
+            vec![
+                [1.0, 0.33, 0.70, 0.34],
+                [1.0, 0.33, 0.70, 0.34],
+                [0.28, 0.33, 0.70, 0.34],
+                [0.28, 0.33, 0.70, 0.34],
+            ],
+        );
+        skirt.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+        let data = build_ogc_cloth_data_from_mesh(&skirt, 11).expect("pinned skirt data");
+        assert!(data.has_free_cloth);
+        assert!(data.vertices[0].pos[3] <= 0.001, "waist must be pinned");
+        assert!(data.vertices[1].pos[3] <= 0.001, "waist must be pinned");
+        assert!(
+            (data.vertices[2].pos[3] - 0.72).abs() < 1e-4,
+            "hem must be free"
+        );
+
+        // Uniform COLOR_0.r = 1.0 rigid garment has zero free cloth.
+        let mut shirt = skirt.clone();
+        shirt.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0, 0.0, 0.4, 0.15]; 4]);
+        let rigid = build_ogc_cloth_data_from_mesh(&shirt, 12).expect("rigid shirt data");
+        assert!(!rigid.has_free_cloth);
+        assert!(rigid.vertices.iter().all(|v| v.pos[3] <= 0.001));
+
+        // Canonical COLOR_0.r = 1.0 pinned / 0.0 free applies unconditionally even when
+        // pinned vertices sit BELOW free vertices (no Y-band auto-detect heuristic!).
+        let mut inverted = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        inverted.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [-0.15, 0.20, 0.10],
+                [0.15, 0.20, 0.10],
+                [0.15, 0.90, 0.10],
+                [-0.15, 0.90, 0.10],
+            ],
+        );
+        inverted.insert_attribute(
+            Mesh::ATTRIBUTE_COLOR,
+            vec![
+                [1.0, 0.33, 0.60, 0.30],
+                [1.0, 0.33, 0.60, 0.30],
+                [0.35, 0.33, 0.60, 0.30],
+                [0.0, 0.33, 0.60, 0.30],
+            ],
+        );
+        inverted.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+        let inv_data = build_ogc_cloth_data_from_mesh(&inverted, 13).expect("inverted cloth data");
+        assert!(inv_data.has_free_cloth);
+        assert!(inv_data.vertices[0].pos[3] <= 1e-6);
+        assert!(inv_data.vertices[1].pos[3] <= 1e-6);
+        assert!((inv_data.vertices[2].pos[3] - 0.65).abs() < 1e-5);
+        assert!((inv_data.vertices[3].pos[3] - 1.0).abs() < 1e-5);
+
+        // Untagged mesh without COLOR_0 safely defaults to fully pinned (`has_free_cloth == false`).
+        let mut untagged = inverted.clone();
+        let _ = untagged.remove_attribute(Mesh::ATTRIBUTE_COLOR);
+        let untagged_data = build_ogc_cloth_data_from_mesh(&untagged, 14).expect("untagged mesh");
+        assert!(!untagged_data.has_free_cloth);
+        assert!(untagged_data.vertices.iter().all(|v| v.pos[3] <= 1e-6));
+
+        // Shader header documents the exact `1.0 - COLOR_0.r` convention.
+        let wesl_src = include_str!("../../../../assets/shaders/ogc_cloth_xpbd.wesl");
+        assert!(wesl_src.contains("1.0 - COLOR_0.r"));
     }
 
     #[test]
@@ -2834,5 +3153,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn openpbr_wet_cloth_darkens_porous_weave_coats_water_film_and_damps_hem_flutter_invariantly() {
+        let dry = compute_openpbr_wet_cloth_response([0.48, 0.36, 0.28], 0.84, 0.85, 0.60, 0.0);
+        assert_eq!(dry.base_rgb, [0.48, 0.36, 0.28]);
+        assert!((dry.roughness - 0.84).abs() < 1e-6);
+        assert_eq!(dry.coat_weight, 0.0);
+        assert!((dry.sheen_weight - 0.60).abs() < 1e-6);
+        assert!((dry.anisotropy_retention - 1.0).abs() < 1e-6);
+        assert!((dry.wet_mass_factor - 1.0).abs() < 1e-6);
+        assert!((dry.wet_drag_factor - 1.0).abs() < 1e-6);
+
+        let soaked_wool =
+            compute_openpbr_wet_cloth_response([0.48, 0.36, 0.28], 0.84, 0.85, 0.60, 0.90);
+        let wet_raincoat =
+            compute_openpbr_wet_cloth_response([0.48, 0.36, 0.28], 0.50, 0.05, 0.15, 0.90);
+        // Porous wool darkens significantly more diffusely than non-porous coated rainwear.
+        assert!(soaked_wool.base_rgb[0] < dry.base_rgb[0] * 0.60);
+        assert!(wet_raincoat.base_rgb[0] > soaked_wool.base_rgb[0] * 1.40);
+        // Both drop roughness toward smooth water film and engage OpenPBR clearcoat.
+        assert!(soaked_wool.roughness < 0.30);
+        assert!(soaked_wool.coat_weight > 0.60);
+        assert!(soaked_wool.coat_roughness < 0.12);
+        assert!(soaked_wool.sheen_weight < dry.sheen_weight * 0.50);
+        assert!(soaked_wool.anisotropy_retention < 0.50);
+        assert!(soaked_wool.wet_mass_factor > 1.35);
+        assert!(soaked_wool.wet_drag_factor > 1.25);
+
+        // Zero-wetness step_ogc_vertex_predict_cpu_with_wetness is bit-identical to G1 path,
+        // while rain wetness physically damps fluttering outer hems AND preserves < 1.5% G1 invariance!
+        let rest = Vec3::new(0.20, 0.82, 0.12);
+        let wind = Vec3::new(0.35, 0.0, 0.94).normalize();
+        let make_v = || OgcClothVertex {
+            pos: [rest.x, rest.y, rest.z, 0.95],
+            prev_pos: [rest.x, rest.y, rest.z, 0.010],
+            rest_pos: [rest.x, rest.y, rest.z, 2.0],
+            cloth_meta: [0.18, 0.12, 5.0, 0.0],
+        };
+        let mut v_dry_ref = make_v();
+        let mut v_dry_zero = make_v();
+        step_ogc_vertex_predict_cpu(&mut v_dry_ref, 13, 1.0 / 60.0, 0.5, wind, 4.5, -9.81);
+        step_ogc_vertex_predict_cpu_with_wetness(
+            &mut v_dry_zero,
+            13,
+            1.0 / 60.0,
+            0.5,
+            wind,
+            4.5,
+            -9.81,
+            0.0,
+        );
+        assert_eq!(v_dry_ref.pos, v_dry_zero.pos);
+        assert_eq!(v_dry_ref.prev_pos, v_dry_zero.prev_pos);
+
+        let run_wet = |hz: u32, wetness: f32| -> Vec3 {
+            let dt = 1.0 / hz as f32;
+            let mut v = make_v();
+            for s in 0..(hz * 2) {
+                step_ogc_vertex_predict_cpu_with_wetness(
+                    &mut v,
+                    13,
+                    dt,
+                    s as f32 * dt,
+                    wind,
+                    5.2,
+                    -9.81,
+                    wetness,
+                );
+            }
+            Vec3::from_slice(&v.pos[0..3]) - rest
+        };
+
+        let dry_60 = run_wet(60, 0.0);
+        let wet_30 = run_wet(30, 0.85);
+        let wet_60 = run_wet(60, 0.85);
+        let wet_144 = run_wet(144, 0.85);
+        assert!(
+            wet_60.length() < dry_60.length() * 0.65,
+            "rain-soaked cloth hem must damp wind flutter significantly: wet={:.4} vs dry={:.4}",
+            wet_60.length(),
+            dry_60.length()
+        );
+        assert!(wet_30.distance(wet_144) / wet_144.length().max(1e-4) < 0.015);
+        assert!(wet_60.distance(wet_144) / wet_144.length().max(1e-4) < 0.015);
+
+        // Verify wet uniform packing keeps counts[3] low 16 bits = substeps and high 16 bits = wetness.
+        let (bytes_wet, _) = pack_ogc_dynamic_uniform_slots_with_wetness(
+            1.0 / 60.0,
+            1.0,
+            64,
+            32,
+            8,
+            wind,
+            4.0,
+            0.75,
+            3,
+            &[],
+            256,
+        );
+        let packed_w = u32::from_le_bytes(bytes_wet[28..32].try_into().expect("4B counts.w"));
+        assert_eq!(packed_w & 0xffff, OGC_XPBD_SUBSTEPS);
+        let decoded_wet = ((packed_w >> 16) as f32) / 65_535.0;
+        assert!((decoded_wet - 0.75).abs() < 1e-4);
     }
 }

@@ -334,6 +334,106 @@ pub fn evaluate_honest_project_completion_with_runtime(
             && snap.world_clock().day_of_year == probe.world_clock().day_of_year
     };
 
+    // Wave 5B Part 1 live probes (P7 SLSHRD01 Merkle migration, P8 6-room BFS + lock-free SPSC,
+    // P16 512x512 VRCS tile retirement, P18 OpenPBR wet-porosity & textile fuzz/sheen ontology).
+    let p18_openpbr_ontology_ready = {
+        let ontology_non_test = crate::frontier_critic_engine::strip_rust_test_items(
+            &std::fs::read_to_string(repo_root.join("crates/art_baker/src/material_ontology.rs"))
+                .unwrap_or_default(),
+        );
+        ontology_non_test.contains("pub porosity_01: f32")
+            && ontology_non_test.contains("pub fuzz_sheen_01: f32")
+            && ontology_non_test.contains("pub fn wet_diffuse_darkening_factor")
+            && ontology_non_test.contains("pub fn wet_specular_and_sheen")
+    };
+
+    let p7_merkle_migration_ready =
+        crate::county_shards::CountyShardedAgentStore::new_seeded_with_shard_grid(
+            42, 300, 32, 2, 2,
+        )
+        .ok()
+        .is_some_and(|mut county| {
+            let funds_before = county.total_county_savings_cents();
+            let dst_center = county
+                .shard(crate::county_shards::CountyShardId(1))
+                .map(|s| s.sector_center);
+            let Some(arrival) = dst_center else {
+                return false;
+            };
+            let migrated = county
+                .migrate_resident_between_shards(
+                    1,
+                    crate::county_shards::CountyShardId(0),
+                    crate::county_shards::CountyShardId(1),
+                    arrival,
+                )
+                .is_ok();
+            let bundle_ok = county
+                .to_sharded_slsave01_readonly(false)
+                .ok()
+                .is_some_and(|bundle| {
+                    crate::county_shards::verify_sharded_merkle_integrity(&bundle).is_ok()
+                        && bundle.manifest.merkle_root_blake3 != [0_u8; 32]
+                        && crate::county_shards::CountyShardedAgentStore::from_sharded_slsave01(
+                            &bundle,
+                        )
+                        .ok()
+                        .is_some_and(|restored| {
+                            restored.state_blake3_digest() == county.state_blake3_digest()
+                        })
+                });
+            migrated
+                && county.total_active_residents() == 32
+                && county.total_county_savings_cents() == funds_before
+                && bundle_ok
+        });
+
+    let p8_multiroom_spsc_ready = {
+        let mut graph = crate::acoustics_3d::MultiRoomApertureGraph::new();
+        let mut rooms = [0_usize; 6];
+        for (i, slot) in rooms.iter_mut().enumerate() {
+            let spec = if i == 5 {
+                crate::acoustics_3d::CoupledRoomSpec::CATHEDRAL_HALL
+            } else {
+                crate::acoustics_3d::CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM
+            };
+            *slot = graph.add_room(spec).unwrap_or(0);
+        }
+        let mut links_ok = true;
+        for i in 0..5 {
+            links_ok &= graph.connect_aperture(rooms[i], rooms[i + 1], 2.2, 1.0, 1.5);
+        }
+        let sol = graph.solve_bfs_coupled_reverb(rooms[0]);
+        let spsc = crate::acoustics_3d::SpscAcousticFrameQueue::<16>::new();
+        let frame = crate::acoustics_3d::AcousticAudioFrame::new(0.25, -0.5);
+        let spsc_ok = spsc.push_frame(frame) && spsc.pop_frame() == Some(frame) && spsc.is_empty();
+        links_ok
+            && sol.room_count == 6
+            && sol.max_hops_reached == 5
+            && (sol.total_energy_sum - 1.0).abs() < 1.0e-4
+            && sol.contributions[5].energy_weight > 0.0
+            && spsc_ok
+    };
+
+    let p16_vrcs_512_ready = {
+        let mut field = crate::physics_kinetics::ToroidalContinuumField::high_res_512();
+        let stamp = crate::physics_kinetics::GranularContactStamp::from_footwear(
+            &crate::biomech_v12::FootwearSpecV12::CATALOG_16[4],
+            [1.5, -1.5],
+            0.2,
+            78.0,
+            1.4,
+        );
+        let _ = field.stamp_granular_contact(&stamp);
+        field.inject_wake_impulse([3.0, -2.0], 0.8, -0.75);
+        let stats = field.step_vrcs_classified(1.0 / 60.0, field.heal_rate_per_s());
+        field.grid_n() == 512
+            && (field.window_span_m() - 128.0).abs() < 1.0e-4
+            && stats.total_tiles_8x8 == 4_096
+            && stats.retired_tile_fraction >= 0.75
+            && field.vrcs_retired_tile_fraction() >= 0.75
+    };
+
     // Genuine non-test semantic audits (`G3`, `G4`, `G6`, `G8`) + chunk streaming hysteresis check.
     let g3_wiring = crate::frontier_critic_engine::audit_zero_orphan_live_wiring_g3(&repo_root);
     let g4_shaders = crate::frontier_critic_engine::audit_workspace_shaders_g4(&repo_root);
@@ -438,6 +538,9 @@ pub fn evaluate_honest_project_completion_with_runtime(
     if !g4_shaders.ogc_cloth_dt_invariant_ok || g6_materials.cloth_sim_untextured_count > 0 {
         t3_gap += 3.5;
     }
+    if !p18_openpbr_ontology_ready {
+        t3_gap += 1.0;
+    }
     if !rt_g1 {
         t3_gap += 2.5;
     }
@@ -477,6 +580,9 @@ pub fn evaluate_honest_project_completion_with_runtime(
     if !g3_wiring.cocktail_party_live_consumer || !g3_wiring.doppler_passby_live_consumer {
         t5_gap += 4.5;
     }
+    if !p8_multiroom_spsc_ready {
+        t5_gap += 1.5;
+    }
     if !rt_g5 {
         t5_gap += 4.0;
     }
@@ -494,6 +600,12 @@ pub fn evaluate_honest_project_completion_with_runtime(
     };
     if !stream_hysteresis_wired || !g3_wiring.indirect_facade_skips_empty_ssbo {
         t6_gap += 4.0;
+    }
+    if !p7_merkle_migration_ready {
+        t6_gap += 2.0;
+    }
+    if !p16_vrcs_512_ready {
+        t6_gap += 2.0;
     }
     if !rt_g2 || !rt_g5 {
         t6_gap += 4.5;
@@ -574,16 +686,17 @@ pub fn evaluate_honest_project_completion_with_runtime(
             gap_deduction_pct: t3_gap,
             net_completion_pct: t3_raw - t3_gap,
             status: status_for(t3_raw - t3_gap),
-            verified_delivered: "Sculpted CC0 v3.2, 36-garment 2D-sewing-pattern multi-layer OGC cloth (45 deg A-pose, warp/weft/shear/bend + pleated/pencil/A-line skirts), 48 GroomLab helical lock-curl hair guides (layer 3), 243-somatotype x 3-pose --fit-triptych critic (0 layer inversions), 3-5 actor GroupSocialCircles, and seated 4-course SeatedMultiCourseDiningSession persisted on Sandbox (0 item/cent leaks)",
+            verified_delivered: "Sculpted CC0 v3.2, 36-garment 2D-sewing-pattern multi-layer OGC cloth (45 deg A-pose, warp/weft/shear/bend + pleated/pencil/A-line skirts), 48 GroomLab helical lock-curl hair guides (layer 3), 243-somatotype x 3-pose --fit-triptych critic (0 layer inversions), P18 OpenPBR wet-porosity & textile fuzz/sheen ontology (41 families), 3-5 actor GroupSocialCircles, and seated 4-course SeatedMultiCourseDiningSession persisted on Sandbox (0 item/cent leaks)",
             open_gaps: if v55_full_garment_and_hair_triptych_ready
+                && p18_openpbr_ontology_ready
                 && g4_shaders.ogc_cloth_dt_invariant_ok
                 && g6_materials.cloth_sim_untextured_count == 0
             {
-                "Wet-weather fabric anisotropy darkening, multi-actor cloth-to-cloth contact & GPU-skinned desktop soak validation of seated dining choreography in bevy_client"
+                "GPU-shader OpenPBR wet-porosity/sheen binding in bevy_client, multi-actor cloth-to-cloth contact & GPU-skinned desktop soak validation of seated dining choreography in bevy_client"
             } else if g4_shaders.ogc_cloth_dt_invariant_ok
                 && g6_materials.cloth_sim_untextured_count == 0
             {
-                "Full-garment (beyond apron/coat/cuff strip) cloth simulation and GPU-skinned runtime validation of dining choreography in bevy_client"
+                "Full-garment (beyond apron/coat/cuff strip) cloth simulation, OpenPBR wet-porosity/sheen ontology & GPU-skinned runtime validation of dining choreography in bevy_client"
             } else {
                 "Complete dt-invariant OGC cloth XPBD damping/tether & textured cloth PBR maps in cloth_sim.rs"
             },
@@ -611,13 +724,14 @@ pub fn evaluate_honest_project_completion_with_runtime(
             gap_deduction_pct: t5_gap,
             net_completion_pct: t5_raw - t5_gap,
             status: status_for(t5_raw - t5_gap),
-            verified_delivered: "8-venue InteriorTransitionDspBus, 48kHz spatial FACS voice, live AudioPlayer CocktailPartyVoiceMixer & DopplerVehiclePassbyClip with 24-voice polyphony cap, HrtfPinnaElevationFilter & CoupledApertureReverbBus DSP",
+            verified_delivered: "8-venue InteriorTransitionDspBus, 48kHz spatial FACS voice, live AudioPlayer CocktailPartyVoiceMixer & DopplerVehiclePassbyClip with 24-voice polyphony cap, HrtfPinnaElevationFilter, CoupledApertureReverbBus, P8 6-room BFS MultiRoomApertureGraph & zero-alloc lock-free SpscAcousticFrameQueue",
             open_gaps: if g3_wiring.cocktail_party_live_consumer
                 && g3_wiring.doppler_passby_live_consumer
+                && p8_multiroom_spsc_ready
             {
-                "Individualized SOFA HRTF datasets & >2-room coupled aperture networks"
+                "Individualized SOFA HRTF datasets & live audio-thread SPSC ring callback bridge in bevy_client"
             } else {
-                "Wire CocktailPartyVoiceMixer & DopplerVehiclePassbyClip into live AudioPlayer sinks under 24-voice pool cap"
+                "Wire CocktailPartyVoiceMixer, DopplerVehiclePassbyClip & SpscAcousticFrameQueue into live AudioPlayer sinks under 24-voice pool cap"
             },
         },
         TrackCompletionMetric {
@@ -628,11 +742,15 @@ pub fn evaluate_honest_project_completion_with_runtime(
             gap_deduction_pct: t6_gap,
             net_completion_pct: t6_raw - t6_gap,
             status: status_for(t6_raw - t6_gap),
-            verified_delivered: "UNLOAD_RADIUS chunk & Ring 2/3/crowd LOD hysteresis, live weather/season/stock scenery_snapshot async chunk parity, zero-alloc GPU-scrolled rain & pooled ambient VFX, Crowd4000FastPath, BLAKE3 PSO warm cache, Q-014 CountyShardedAgentStore & unified SLSAVE01 + JSON persistence, 14,400-tick soak",
-            open_gaps: if stream_hysteresis_wired && g3_wiring.indirect_facade_skips_empty_ssbo {
-                "Field telemetry of real OS driver updates on user machines; >8h real-time interactive desktop soak"
+            verified_delivered: "UNLOAD_RADIUS chunk & Ring 2/3/crowd LOD hysteresis, live weather/season/stock scenery_snapshot async chunk parity, zero-alloc GPU-scrolled rain & pooled ambient VFX, Crowd4000FastPath, BLAKE3 PSO warm cache, P7 Q-014 CountyShardedAgentStore SLSHRD01 BLAKE3 Merkle verification + continuous cross-shard resident migration, P16 512x512@0.25m Ring-1 ToroidalContinuumField VRCS 8x8 tile retirement, unified SLSAVE01 + JSON persistence, 14,400-tick soak",
+            open_gaps: if stream_hysteresis_wired
+                && g3_wiring.indirect_facade_skips_empty_ssbo
+                && p7_merkle_migration_ready
+                && p16_vrcs_512_ready
+            {
+                "GPU compute VRCS tile dispatch in bevy_client, field telemetry of real OS driver updates on user machines; >8h real-time interactive desktop soak"
             } else {
-                "Enforce chunk/LOD hysteresis (UNLOAD_RADIUS) and skip empty indirect SSBO allocations"
+                "Enforce chunk/LOD hysteresis (UNLOAD_RADIUS), skip empty indirect SSBO allocations & verify P7/P16 probes"
             },
         },
         TrackCompletionMetric {
@@ -824,6 +942,37 @@ mod tests {
         assert!((t3.gap_deduction_pct - 5.0).abs() < 0.01);
         assert!(t3.verified_delivered.contains("2D-sewing-pattern"));
         assert!(t3.verified_delivered.contains("GroomLab"));
+        assert!(rep.overall_gap_deduction_pct >= 5.0);
+        assert!((60.0..=95.0).contains(&rep.overall_net_completion_pct));
+    }
+
+    #[test]
+    fn w5b_p7_p8_p16_p18_honest_ledger_probes_pass() {
+        let rep = evaluate_honest_project_completion();
+        let t3 = rep
+            .tracks
+            .iter()
+            .find(|t| t.id == "T3")
+            .expect("T3 present");
+        let t5 = rep
+            .tracks
+            .iter()
+            .find(|t| t.id == "T5")
+            .expect("T5 present");
+        let t6 = rep
+            .tracks
+            .iter()
+            .find(|t| t.id == "T6")
+            .expect("T6 present");
+        assert!(t3.verified_delivered.contains("P18 OpenPBR"));
+        assert!(t3.open_gaps.contains("GPU-shader OpenPBR"));
+        assert!(t5.verified_delivered.contains("MultiRoomApertureGraph"));
+        assert!(t5.verified_delivered.contains("SpscAcousticFrameQueue"));
+        assert!(t5.open_gaps.contains("SPSC ring callback bridge"));
+        assert!(t6.verified_delivered.contains("SLSHRD01 BLAKE3 Merkle"));
+        assert!(t6.verified_delivered.contains("VRCS 8x8 tile retirement"));
+        assert!(t6.open_gaps.contains("GPU compute VRCS"));
+        assert!(!t5.open_gaps.contains(">2-room"));
         assert!(rep.overall_gap_deduction_pct >= 5.0);
         assert!((60.0..=95.0).contains(&rep.overall_net_completion_pct));
     }

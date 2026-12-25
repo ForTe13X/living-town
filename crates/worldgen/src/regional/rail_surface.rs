@@ -3,32 +3,64 @@
 use rustc_hash::FxHashMap;
 
 use crate::{
-    CHUNK_SIZE, ChunkCoord, Point, Terrain, Tile,
+    CHUNK_SIZE, ChunkCoord, FixtureKind, FixtureSlot, Point, RoomKind, Terrain, Tile,
     geom::{distance_squared, in_corridor},
     region::{RegionAtlas, SettlementKind},
 };
 
 const RAIL_BIN_M: i32 = 2_048;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RailLineKind {
     Mainline,
     FreightSpur,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RailSegment {
     pub from: Point,
     pub to: Point,
     pub kind: RailLineKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RailStation {
     pub id: Point,
     pub settlement_id: u32,
     pub platform_min: Point,
     pub platform_max: Point,
+}
+
+impl RailStation {
+    /// Accessible public comfort-station tile on the station platform (strictly off the track).
+    pub const fn comfort_station_tile(self) -> Point {
+        let x = self.platform_min.x + 2;
+        let y = if self.platform_min.y != self.id.y {
+            self.platform_min.y
+        } else {
+            self.platform_max.y - 1
+        };
+        Point::new(x, y)
+    }
+
+    /// Public restroom (`Toilet` + `Vanity`) fixture anchors on this rail station platform.
+    pub const fn restroom_fixtures(self) -> [FixtureSlot; 2] {
+        let base = self.comfort_station_tile();
+        [
+            FixtureSlot {
+                point: base,
+                kind: FixtureKind::Toilet,
+                facing: 2,
+                room: RoomKind::Bath,
+            },
+            FixtureSlot {
+                point: Point::new(base.x + 1, base.y),
+                kind: FixtureKind::Vanity,
+                facing: 2,
+                room: RoomKind::Bath,
+            },
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +71,7 @@ pub enum RailTileKind {
     BridgeDeck,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceRailNetwork {
     segments: Vec<RailSegment>,
     stations: Vec<RailStation>,

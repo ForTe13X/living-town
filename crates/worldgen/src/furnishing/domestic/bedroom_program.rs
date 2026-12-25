@@ -19,34 +19,42 @@ use crate::furnishing::{
 const DIRECTIONS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const REST: Cell = Cell::Room(RoomKind::Rest);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BedroomLayout {
     Bedside,
     Wardrobe,
     Dressing,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BedroomSize {
     Compact,
     Standard,
     Generous,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BedroomFinishTier {
     Serviceable,
     Refined,
     Premium,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BedroomThreshold {
     pub inside: Point,
     pub outside: Point,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BedroomZoneKind {
     Entry,
     Circulation,
@@ -55,20 +63,22 @@ pub enum BedroomZoneKind {
     Dressing,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BedroomZone {
     pub kind: BedroomZoneKind,
     pub cells: Vec<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BedroomContactKind {
     Bed,
     Nightstand,
     Storage,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BedroomContact {
     pub kind: BedroomContactKind,
     pub fixture: Point,
@@ -77,14 +87,16 @@ pub struct BedroomContact {
     pub route: Vec<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BedroomStorage {
     pub slot: PropSlot,
     pub stand: Point,
     pub reused: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BedroomDecorKind {
     BotanicalPrint,
     TextilePrint,
@@ -92,7 +104,7 @@ pub enum BedroomDecorKind {
     CeramicSet,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BedroomDecorMount {
     Wall {
         inside: Point,
@@ -109,13 +121,13 @@ pub enum BedroomDecorMount {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BedroomDecor {
     pub kind: BedroomDecorKind,
     pub mount: BedroomDecorMount,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DomesticBedroomPlan {
     pub layout: BedroomLayout,
     pub size: BedroomSize,

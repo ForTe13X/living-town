@@ -78,6 +78,7 @@ impl Sandbox {
                 self.advance_inhabitants();
             }
         }
+        self.step_living_world_budgeted(ticks);
         ticks
     }
 }

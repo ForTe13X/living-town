@@ -14,14 +14,14 @@ use rear::{RearAccess, Surface};
 const CARDINAL: [[i32; 2]; 4] = [[0, 1], [1, 0], [0, -1], [-1, 0]];
 const WALK_LIMIT: u16 = 110;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ParkFieldhouseSurface {
     Walk,
     Terrace,
     Service,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParkFieldhouseAccess {
     pub building: Point,
     pub district: Point,

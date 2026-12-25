@@ -15,7 +15,7 @@ const TRAIN_TAIL: i32 = 8;
 const TRANSFER_BUDGET: usize = 156;
 const BETWEEN_PLATFORMS: i32 = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayRailStop {
     pub station: Point,
     pub boarding: StoreyPosition,
@@ -24,7 +24,7 @@ pub struct SubwayRailStop {
     pub side: [i32; 2],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubwayRailLine {
     pub id: Point,
     pub stops: [SubwayRailStop; 2],
@@ -43,7 +43,7 @@ impl SubwayRailLine {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct RailAtlas {
     lines: BTreeMap<Point, SubwayRailLine>,
     corridor: BTreeSet<Point>,

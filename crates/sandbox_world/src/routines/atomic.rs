@@ -686,6 +686,19 @@ pub struct ActiveAtomic {
     pub requires_water: bool,
     #[serde(default)]
     pub used_water_measure: bool,
+    /// Optional specialized `agents::atomic_code::*` override (e.g. `CLEAN_RESTROOM`,
+    /// `TREAT_PATIENT`, `REPAIR_UTILITY`, `RESTOCK_SHELF`, `COOK_STOVE`, `DISPATCH_FREIGHT`,
+    /// `ATTEND_SCHOOL`, `VISIT_LIBRARY`, `CIVIC_ERRAND`, `DO_LAUNDRY`, `BUY_APPAREL`, `RELIEVE_STRESS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic_code_override: Option<u8>,
+}
+
+impl ActiveAtomic {
+    #[inline]
+    pub fn effective_atomic_code(&self) -> u8 {
+        self.atomic_code_override
+            .unwrap_or_else(|| crate::agents::atomic_code::from_atomic_kind(self.kind))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

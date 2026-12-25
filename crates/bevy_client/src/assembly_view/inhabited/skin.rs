@@ -6,7 +6,6 @@ use super::{
 use bevy::{
     asset::RenderAssetUsages,
     camera::{primitives::Aabb, visibility::NoAutoAabb},
-    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
     mesh::{
         Indices, PrimitiveTopology, VertexAttributeValues,
         skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
@@ -95,15 +94,30 @@ impl From<Fabric> for Paint {
 }
 
 impl Paint {
-    fn fabric(self) -> Option<(&'static str, f32, f32)> {
+    /// Procedural weave scale (`repeat_m`), roughness, and dielectric reflectance for headless or
+    /// archival legacy figure tests (zero KTX2 texture dependencies).
+    fn recipe(self) -> Option<(f32, f32, f32)> {
         match self {
-            Self::Knit => Some(("everyday-knit", 0.28, 0.19)),
-            Self::Twill => Some(("work-twill", 0.36, 0.22)),
-            Self::Scrub => Some(("clinic-scrub", 0.26, 0.24)),
-            Self::Denim => Some(("work-denim", 0.34, 0.20)),
-            Self::Leather => Some(("boot-leather", 0.25, 0.27)),
+            Self::Knit => Some((0.28, 0.92, 0.19)),
+            Self::Twill => Some((0.36, 0.88, 0.22)),
+            Self::Scrub => Some((0.26, 0.86, 0.24)),
+            Self::Denim => Some((0.34, 0.90, 0.20)),
+            Self::Leather => Some((0.25, 0.62, 0.27)),
             Self::Linen => None,
         }
+    }
+}
+
+fn procedural_cloth_material(
+    base_color: Color,
+    perceptual_roughness: f32,
+    reflectance: f32,
+) -> StandardMaterial {
+    StandardMaterial {
+        base_color,
+        perceptual_roughness,
+        reflectance,
+        ..default()
     }
 }
 
@@ -113,8 +127,9 @@ pub(in crate::assembly_view::inhabited) struct Fabrics {
 }
 
 impl Fabrics {
-    pub(in crate::assembly_view::inhabited) fn load(
-        server: &AssetServer,
+    /// Build lightweight procedural fallback materials for headless or archival legacy figure
+    /// paths with zero external KTX2 texture loads.
+    pub(in crate::assembly_view::inhabited) fn procedural(
         materials: &mut Assets<StandardMaterial>,
     ) -> Self {
         let cloth = [
@@ -125,33 +140,14 @@ impl Fabrics {
             Paint::Leather,
         ]
         .map(|paint| {
-            let (name, _, reflectance) = paint.fabric().expect("resident fabric recipe");
-            let load = |suffix, srgb| {
-                server
-                    .load_builder()
-                    .with_settings(move |settings: &mut ImageLoaderSettings| {
-                        settings.is_srgb = srgb;
-                        settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                            address_mode_u: ImageAddressMode::Repeat,
-                            address_mode_v: ImageAddressMode::Repeat,
-                            anisotropy_clamp: 16,
-                            ..ImageSamplerDescriptor::linear()
-                        });
-                    })
-                    .load(format!("kits/surfaces/person-{name}-{suffix}.ktx2"))
-            };
-            let arm = load("arm", false);
-            materials.add(StandardMaterial {
-                // Retain cloth dyes under the same interior lighting as the old linen.
-                base_color: Color::linear_rgb(0.94, 0.94, 0.94),
-                base_color_texture: Some(load("Diffuse", true)),
-                normal_map_texture: Some(load("nor_gl", false)),
-                metallic_roughness_texture: Some(arm.clone()),
-                occlusion_texture: Some(arm),
-                perceptual_roughness: 1.0,
+            let (_, perceptual_roughness, reflectance) =
+                paint.recipe().unwrap_or((0.32, 0.90, 0.20));
+            // Retain cloth dyes under the same interior lighting as the old linen.
+            materials.add(procedural_cloth_material(
+                Color::linear_rgb(0.94, 0.94, 0.94),
+                perceptual_roughness,
                 reflectance,
-                ..default()
-            })
+            ))
         });
         let contact_shadow = materials.add(StandardMaterial {
             base_color: Color::WHITE,
@@ -309,24 +305,12 @@ pub(in crate::assembly_view) struct HeldItemMeshKey {
     pub keeper_board: bool,
 }
 
-#[derive(Clone)]
-pub(in crate::assembly_view) struct PorterMeshHandles {
-    pub torso: Handle<Mesh>,
-    pub trim: Handle<Mesh>,
-    pub head: Handle<Mesh>,
-    pub sleeve: Handle<Mesh>,
-    pub forearm: Handle<Mesh>,
-    pub thigh: Handle<Mesh>,
-    pub shin: Handle<Mesh>,
-}
-
-/// Shared character mesh, palette material, held-item, shadow blob, and outdoor porter mesh pools.
+/// Shared character mesh, palette material, held-item, and shadow blob pools.
 #[derive(Resource, Default)]
 pub struct CharacterAssetPool {
     archetype_meshes: FxHashMap<CharacterArchetypeKey, Handle<Mesh>>,
     palette_materials: FxHashMap<CharacterMaterialKey, Handle<CharacterPaletteMaterial>>,
     held_items: FxHashMap<HeldItemMeshKey, Handle<Mesh>>,
-    porter_parts: FxHashMap<(u8, u8), PorterMeshHandles>,
     apple_meshes: FxHashMap<(u16, u8), Handle<Mesh>>,
     contact_shadow_mesh: Option<Handle<Mesh>>,
 }
@@ -345,7 +329,7 @@ impl CharacterAssetPool {
     }
 
     pub fn porter_mesh_group_count(&self) -> usize {
-        self.porter_parts.len()
+        0
     }
 
     pub(in crate::assembly_view) fn contact_shadow_mesh(
@@ -413,12 +397,7 @@ impl CharacterAssetPool {
         let mut base = standard_materials
             .get(base_handle)
             .cloned()
-            .unwrap_or_else(|| StandardMaterial {
-                base_color: Color::WHITE,
-                perceptual_roughness: 0.92,
-                reflectance: 0.18,
-                ..default()
-            });
+            .unwrap_or_else(|| procedural_cloth_material(Color::WHITE, 0.92, 0.18));
         // `CharacterPalette` carries linear dye colors; keep base_color white/neutral.
         base.base_color = Color::WHITE;
         let handle = palette_materials.add(CharacterPaletteMaterial {
@@ -445,37 +424,6 @@ impl CharacterAssetPool {
         let handle = meshes.add(mesh);
         self.held_items.insert(key, handle.clone());
         handle
-    }
-
-    pub(in crate::assembly_view) fn get_or_build_porter_parts(
-        &mut self,
-        appearance: u64,
-        use_: InteriorUse,
-        meshes: &mut Assets<Mesh>,
-    ) -> PorterMeshHandles {
-        let appearance_bucket = (appearance & 15) as u8;
-        let use_bucket = use_ as u8;
-        let key = (appearance_bucket, use_bucket);
-        if let Some(handles) = self.porter_parts.get(&key) {
-            return handles.clone();
-        }
-        let mixed = (u64::from(appearance_bucket) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let parts = super::PorterParts::fitted_for(mixed, use_);
-        let mut add_rw = |mut mesh: Mesh| {
-            mesh.asset_usage = RenderAssetUsages::RENDER_WORLD;
-            meshes.add(mesh)
-        };
-        let handles = PorterMeshHandles {
-            torso: add_rw(parts.torso),
-            trim: add_rw(parts.trim),
-            head: add_rw(parts.head),
-            sleeve: add_rw(parts.sleeve),
-            forearm: add_rw(parts.forearm),
-            thigh: add_rw(parts.thigh),
-            shin: add_rw(parts.shin),
-        };
-        self.porter_parts.insert(key, handles.clone());
-        handles
     }
 
     pub(in crate::assembly_view) fn get_or_build_apple_mesh(
@@ -698,8 +646,8 @@ fn build_merged_archetype_mesh(key: CharacterArchetypeKey) -> Mesh {
     }
     let repeat = if key.tailored {
         Paint::from(wardrobe.fabric(Part::Garment))
-            .fabric()
-            .map_or(0.32, |(_, repeat, _)| repeat)
+            .recipe()
+            .map_or(0.32, |(repeat, _, _)| repeat)
     } else {
         0.32
     };
@@ -993,5 +941,41 @@ mod tests {
         }
         assert!(unique_keys.len() <= MAX_CHARACTER_ARCHETYPES);
         assert!(pool.archetype_mesh_count() <= MAX_CHARACTER_ARCHETYPES);
+    }
+
+    #[test]
+    fn procedural_fabrics_load_zero_legacy_person_ktx2_textures() {
+        let mut materials = Assets::<StandardMaterial>::default();
+        let fabrics = Fabrics::procedural(&mut materials);
+        for paint in [
+            Paint::Knit,
+            Paint::Twill,
+            Paint::Scrub,
+            Paint::Denim,
+            Paint::Leather,
+            Paint::Linen,
+        ] {
+            let handle = fabrics
+                .base_material(paint)
+                .expect("procedural fallback material handle");
+            let mat = materials
+                .get(handle)
+                .expect("procedural fallback material asset");
+            assert!(mat.base_color_texture.is_none());
+            assert!(mat.normal_map_texture.is_none());
+            assert!(mat.metallic_roughness_texture.is_none());
+            assert!(mat.occlusion_texture.is_none());
+            assert!(mat.perceptual_roughness.is_finite() && mat.perceptual_roughness > 0.0);
+            assert!(mat.reflectance.is_finite() && mat.reflectance > 0.0);
+        }
+        let shadow = materials
+            .get(fabrics.contact_shadow())
+            .expect("contact shadow material asset");
+        assert!(shadow.base_color_texture.is_none());
+        let src = include_str!("skin.rs");
+        assert!(
+            !src.contains(concat!("kits/surfaces/", "person-")),
+            "inhabited/skin.rs must not reference retired legacy KTX2 textures"
+        );
     }
 }

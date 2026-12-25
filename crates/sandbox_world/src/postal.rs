@@ -91,7 +91,7 @@ struct BranchEdits {
 #[derive(Default)]
 pub(super) struct PostalState {
     branches: BTreeMap<Point, BranchEdits>,
-    carried: Option<PostalParcel>,
+    pub(crate) carried: Option<PostalParcel>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -360,14 +360,14 @@ impl Sandbox {
         self.postal.load_collection(branch)
     }
 
-    /// Unified postal operation for both player (`AgentId(0)`) and autonomous NPCs.
+    /// Unified postal operation for both active protagonist and autonomous NPCs.
     pub fn operate_postal_for(
         &mut self,
         agent: crate::agents::AgentId,
         branch: Point,
         fixture: Point,
     ) -> PostalAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.operate_postal(branch, fixture);
         }
         let Some(k) = self.agents.get_kinematic(agent) else {

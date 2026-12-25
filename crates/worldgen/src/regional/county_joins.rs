@@ -21,7 +21,7 @@ const MAX_VISITS: usize = 6_000;
 const COUNTY_SETBACKS: [usize; 7] = [0, 4, 10, 20, 36, 56, 80];
 const CARDINAL: [(i32, i32); 4] = [(0, -1), (-1, 0), (1, 0), (0, 1)];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CountyJoinStatus {
     /// The joined route uses both sides of the original centerline crossing.
     Direct,
@@ -31,7 +31,7 @@ pub enum CountyJoinStatus {
     Unserved,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CountyConnection {
     pub settlement: u32,
     pub outside: Point,
@@ -57,6 +57,7 @@ impl CountyConnection {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CountyJoins {
     pub(super) entries: Vec<CountyConnection>,
     bins: FxHashMap<Point, Vec<Leg>>,

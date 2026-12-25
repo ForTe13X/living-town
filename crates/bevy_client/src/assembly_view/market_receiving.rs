@@ -1,6 +1,10 @@
 //! Market unloading, preparation and chilled storage at their signed contacts.
+use super::compound_grocery::grocery_clerk;
 use super::*;
-use crate::Expedition;
+use crate::{
+    Expedition,
+    character_cast::{CharacterAssetRegistry, SimCastActor},
+};
 use sandbox_world::stock::{ItemKind, MarketVehiclePose};
 use worldgen::regional::{MarketReceiving, MarketReceivingKind, MarketReceivingTile};
 
@@ -500,7 +504,7 @@ enum MovingKind {
 
 struct CartCargo {
     crates: [Entity; 2],
-    fruit: [Entity; 8],
+    fruit: [Option<Entity>; 8],
     rig: Option<CartRig>,
 }
 
@@ -539,7 +543,7 @@ fn attach_vehicles(
         let deck = commands
             .spawn((ChildOf(cart), Transform::IDENTITY, Visibility::Inherited))
             .id();
-        let worker = market_porter::Porter::attach(commands, meshes, assets, cart, appearance);
+        let worker = market_porter::Porter::new(appearance);
         CartRig { deck, worker }
     });
     let deck = rig.as_ref().map_or(cart, |rig| rig.deck);
@@ -565,10 +569,10 @@ fn attach_vehicles(
             0.151,
             index,
         );
-        let child = item
-            .spawn(commands, meshes, assets, crates[index / 4])
-            .expect("apple mesh");
-        commands.entity(child).insert(Visibility::Hidden);
+        let child = item.spawn(commands, meshes, assets, crates[index / 4]);
+        if let Some(child) = child {
+            commands.entity(child).insert(Visibility::Hidden);
+        }
         child
     });
     commands.entity(cart).insert(MovingLoad {
@@ -578,71 +582,136 @@ fn attach_vehicles(
     });
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync(
+    mut commands: Commands,
     expedition: Res<Expedition>,
-    mut moving: Query<(&MovingLoad, &mut Transform, &mut Visibility)>,
-    mut cargo: Query<&mut Visibility, Without<MovingLoad>>,
-    mut motion_parts: Query<&mut Transform, Without<MovingLoad>>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
+    mut moving: Query<
+        (Entity, &mut MovingLoad, &mut Transform, &mut Visibility),
+        Without<SimCastActor>,
+    >,
+    mut cargo: Query<&mut Visibility, (Without<MovingLoad>, Without<SimCastActor>)>,
+    mut motion_parts: Query<&mut Transform, (Without<MovingLoad>, Without<SimCastActor>)>,
+    mut sim_actors: Query<
+        (&mut SimCastActor, &mut Transform, &mut Visibility),
+        Without<MovingLoad>,
+    >,
 ) {
     let world = &expedition.world;
     let fraction = world.tick_fraction();
-    for (load, mut transform, mut visibility) in &mut moving {
-        let state = world.market_receiving_stock(load.site);
+    let render_origin = expedition.render_origin;
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
+    for (cart_ent, mut load, mut transform, mut visibility) in &mut moving {
+        let site = load.site;
+        let load_origin = load.origin;
+        let state = world.market_receiving_stock(site);
         let (pose, height, nose) = match &load.kind {
             MovingKind::Van => (
                 state.and_then(|stock| stock.truck),
                 0.,
                 Quat::from_rotation_y(2. * FRAC_PI_2),
             ),
-            MovingKind::Cart(cart) => {
-                let pose = state.and_then(|stock| stock.cart);
-                if let Some(rig) = &cart.rig
-                    && let Some(porter) = world.market_porter(load.site)
-                {
-                    rig.animate(porter, fraction, &mut motion_parts);
-                }
-                let units = pose.map_or(0, |cart| usize::from(cart.cargo));
-                for (entities, count) in [
-                    (&cart.crates[..], units.div_ceil(4)),
-                    (&cart.fruit[..], units),
-                ] {
-                    for (index, &entity) in entities.iter().enumerate() {
-                        if let Ok(mut visible) = cargo.get_mut(entity) {
-                            visible.set_if_neq(if index < count {
-                                Visibility::Inherited
-                            } else {
-                                Visibility::Hidden
-                            });
-                        }
-                    }
-                }
-                (pose, PAVEMENT_HEIGHT, Quat::IDENTITY)
-            }
+            MovingKind::Cart(_) => (
+                state.and_then(|stock| stock.cart),
+                PAVEMENT_HEIGHT,
+                Quat::IDENTITY,
+            ),
         };
         let Some(MarketVehiclePose {
             at,
             next,
             facing: heading,
+            cargo: cargo_units,
             ..
         }) = pose
         else {
             visibility.set_if_neq(Visibility::Hidden);
+            if let MovingKind::Cart(cart) = &load.kind
+                && let Some(rig) = &cart.rig
+                && let Some(actor_ent) = rig.worker.actor
+                && let Ok((_, _, mut actor_vis)) = sim_actors.get_mut(actor_ent)
+            {
+                actor_vis.set_if_neq(Visibility::Hidden);
+            }
             continue;
         };
-        let origin = ground(load.origin);
+        let origin = ground(load_origin);
+        let cart_rot = facing(heading) * nose;
         transform.translation =
             (ground(at) - origin).lerp(ground(next) - origin, fraction) + Vec3::Y * height;
-        transform.rotation = facing(heading) * nose;
+        transform.rotation = cart_rot;
         visibility.set_if_neq(Visibility::Inherited);
+
+        if let MovingKind::Cart(cart) = &mut load.kind {
+            let units = usize::from(cargo_units);
+            for (index, &entity) in cart.crates.iter().enumerate() {
+                if let Ok(mut visible) = cargo.get_mut(entity) {
+                    visible.set_if_neq(if index < units.div_ceil(4) {
+                        Visibility::Inherited
+                    } else {
+                        Visibility::Hidden
+                    });
+                }
+            }
+            for (index, entity) in cart.fruit.iter().copied().enumerate() {
+                if let Some(entity) = entity
+                    && let Ok(mut visible) = cargo.get_mut(entity)
+                {
+                    visible.set_if_neq(if index < units {
+                        Visibility::Inherited
+                    } else {
+                        Visibility::Hidden
+                    });
+                }
+            }
+            if let Some(rig) = &mut cart.rig
+                && let Some(porter) = world.market_porter(site)
+            {
+                let cart_world_pos = ground_rel(at, render_origin)
+                    .lerp(ground_rel(next, render_origin), fraction)
+                    + Vec3::Y * height;
+                let cart_world_tf =
+                    Transform::from_translation(cart_world_pos).with_rotation(cart_rot);
+                let yaw_rad = grocery_clerk::cardinal_facing_yaw_rad(heading);
+                rig.animate(
+                    &mut commands,
+                    cart_ent,
+                    registry.as_deref(),
+                    porter,
+                    fraction,
+                    cart_world_tf,
+                    yaw_rad,
+                    dt,
+                    elapsed_s,
+                    &mut motion_parts,
+                    &mut sim_actors,
+                );
+            }
+        }
     }
 }
 
 impl CartRig {
+    #[allow(clippy::too_many_arguments)]
     fn animate(
-        &self,
+        &mut self,
+        commands: &mut Commands,
+        cart_ent: Entity,
+        registry: Option<&CharacterAssetRegistry>,
         porter: sandbox_world::stock::MarketPorterPose,
         portion: f32,
-        transforms: &mut Query<&mut Transform, Without<MovingLoad>>,
+        cart_world_tf: Transform,
+        yaw_rad: f32,
+        dt: f32,
+        elapsed_s: f32,
+        transforms: &mut Query<&mut Transform, (Without<MovingLoad>, Without<SimCastActor>)>,
+        sim_actors: &mut Query<
+            (&mut SimCastActor, &mut Transform, &mut Visibility),
+            Without<MovingLoad>,
+        >,
     ) {
         let moving = porter.cart.at != porter.cart.next;
         let motion = market_porter::PorterMotion {
@@ -657,10 +726,34 @@ impl CartRig {
         if let Ok(mut deck) = transforms.get_mut(self.deck) {
             *deck = motion.deck();
         }
-        for (part, pose) in self.worker.poses(motion) {
-            if let Ok(mut transform) = transforms.get_mut(part) {
-                *transform = pose;
-            }
+        let worker_world_pos = cart_world_tf.transform_point(motion.worker_local_offset());
+        if self.worker.actor.is_none()
+            && let Some(reg) = registry
+        {
+            let porter_actor =
+                self.worker
+                    .ensure_spawned(commands, reg, worker_world_pos, yaw_rad, motion, true);
+            // Guarantee zero leaked world-space CC0 actors when the chunk despawns `cart_ent`.
+            commands.entity(cart_ent).observe(
+                move |_removed: On<Remove<MovingLoad>>, mut commands: Commands| {
+                    commands.entity(porter_actor).try_despawn();
+                },
+            );
+            return;
+        }
+        if let Some(actor_ent) = self.worker.actor
+            && let Ok((mut actor, mut tf, mut vis)) = sim_actors.get_mut(actor_ent)
+        {
+            vis.set_if_neq(Visibility::Inherited);
+            market_porter::Porter::update_actor(
+                &mut actor,
+                &mut tf,
+                worker_world_pos,
+                yaw_rad,
+                motion,
+                dt,
+                elapsed_s,
+            );
         }
     }
 }

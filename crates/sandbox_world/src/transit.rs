@@ -209,6 +209,21 @@ impl<'a> Circuit<'a> {
             self.index(cell + 1) != here && self.line.road_footprint(here).contains(&pedestrian)
         })
     }
+
+    fn next_footprint_cells(self, phase: u64) -> smallvec::SmallVec<[Point; 16]> {
+        let mut cells = smallvec::SmallVec::<[Point; 16]>::new();
+        for cell in phase..phase + METRES_PER_TICK {
+            let here = self.index(cell);
+            if self.index(cell + 1) != here {
+                for &pt in self.line.road_footprint(here) {
+                    if !cells.contains(&pt) {
+                        cells.push(pt);
+                    }
+                }
+            }
+        }
+        cells
+    }
 }
 
 pub(crate) fn bus_cycle_len(line: &BusLoop) -> u64 {
@@ -274,14 +289,29 @@ impl Sandbox {
         }
     }
 
-    pub fn bus_pose(&self, line: Point) -> Option<BusPose> {
-        let run = Circuit::new(region(self.worldgen())?.bus_loop(line)?);
-        let phase = self.transit.phase(run, self.inhabitant_tick());
-        let yielding = self.riding_bus().is_none()
+    fn bus_yields_to_any_pedestrian(&self, run: Circuit<'_>, phase: u64) -> bool {
+        let player_ped = self.riding_bus().is_none()
             && self.riding_airport_link().is_none()
             && self.riding_airport_coach().is_none()
             && self.player_level == 0
             && run.yields_to(phase, self.player);
+        if player_ped {
+            return true;
+        }
+        let next_cells = run.next_footprint_cells(phase);
+        if next_cells.is_empty() {
+            return false;
+        }
+        crate::nav::crowd_steer::vehicle_should_yield_to_pedestrians(
+            &next_cells,
+            self.agents.kinematics(),
+        )
+    }
+
+    pub fn bus_pose(&self, line: Point) -> Option<BusPose> {
+        let run = Circuit::new(region(self.worldgen())?.bus_loop(line)?);
+        let phase = self.transit.phase(run, self.inhabitant_tick());
+        let yielding = self.bus_yields_to_any_pedestrian(run, phase);
         let (position, forward) =
             run.frame(phase, if yielding { 0.0 } else { self.tick_fraction() });
         let next_stop = run.next_stop(phase);
@@ -373,7 +403,7 @@ impl Sandbox {
     }
 
     pub fn board_bus_for(&mut self, agent: crate::agents::AgentId, line: Point) -> BusAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.board_bus(line);
         }
         if self.npc_custody.buses.contains_key(&agent) {
@@ -414,7 +444,7 @@ impl Sandbox {
     }
 
     pub fn alight_bus_for(&mut self, agent: crate::agents::AgentId) -> BusAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.alight_bus();
         }
         let Some(&ride) = self.npc_custody.buses.get(&agent) else {
@@ -479,7 +509,7 @@ impl Sandbox {
             region.bus_loops().any(|line| {
                 let run = Circuit::new(line);
                 let phase = self.transit.phase(run, self.inhabitant_tick());
-                let holding = run.yields_to(phase, self.player);
+                let holding = self.bus_yields_to_any_pedestrian(run, phase);
                 run.covers(
                     phase,
                     if holding { 0.0 } else { self.tick_fraction() },
@@ -494,31 +524,78 @@ impl Sandbox {
         if previous >= now || self.generation_version() < BUS_REGION_GENERATOR_VERSION {
             return;
         }
+        // Keep NPC bus passengers synced to their bus anchor even while protagonist is elsewhere.
+        if !self.npc_custody.buses.is_empty() {
+            let npc_rides: Vec<_> = self
+                .npc_custody
+                .buses
+                .iter()
+                .map(|(&aid, &ride)| (aid, ride.line))
+                .collect();
+            for (aid, line) in npc_rides {
+                if let Some(pose) = self.bus_pose(line)
+                    && let Some(km) = self.agents.get_kinematic_mut(aid)
+                {
+                    km.pos_x = pose.anchor.x;
+                    km.pos_y = pose.anchor.y;
+                    km.level = 0;
+                }
+            }
+        }
         if self.riding_airport_link().is_some() || self.riding_airport_coach().is_some() {
             return;
         }
         if let Some(line) = self.riding_bus() {
             if let Some(pose) = self.bus_pose(line) {
                 self.player = pose.anchor;
+                self.sync_player_to_agent();
             }
-            return;
-        }
-        if self.player_level != 0
-            || !matches!(
-                self.base_tile(self.player).terrain,
-                Terrain::Road | Terrain::Bridge
-            )
-        {
             return;
         }
         let source = self.generator.clone();
         let Some(region) = region(&source) else {
             return;
         };
+        let mut ground_peds: smallvec::SmallVec<[Point; 16]> = smallvec::SmallVec::new();
+        if self.player_level == 0
+            && matches!(
+                self.base_tile(self.player).terrain,
+                Terrain::Road | Terrain::Bridge
+            )
+        {
+            ground_peds.push(self.player);
+        }
+        for (idx, k) in self.agents.kinematics().iter().enumerate() {
+            if (k.flags & crate::agents::FLAG_ALIVE) == 0
+                || k.level != 0
+                || (k.flags & (crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING)) != 0
+            {
+                continue;
+            }
+            if idx == self.active_protagonist_id.0 as usize {
+                continue;
+            }
+            let pt = Point::new(k.pos_x, k.pos_y);
+            if matches!(self.base_tile(pt).terrain, Terrain::Road | Terrain::Bridge)
+                && !ground_peds.contains(&pt)
+            {
+                ground_peds.push(pt);
+            }
+        }
+        if ground_peds.is_empty() {
+            return;
+        }
         for line in region.bus_loops() {
-            if !line.lane.iter().any(|point| {
-                point.x.abs_diff(self.player.x) <= 6 && point.y.abs_diff(self.player.y) <= 6
-            }) {
+            let near_peds: smallvec::SmallVec<[Point; 8]> = ground_peds
+                .iter()
+                .copied()
+                .filter(|&ped| {
+                    line.lane
+                        .iter()
+                        .any(|p| p.x.abs_diff(ped.x) <= 6 && p.y.abs_diff(ped.y) <= 6)
+                })
+                .collect();
+            if near_peds.is_empty() {
                 continue;
             }
             let run = Circuit::new(line);
@@ -527,7 +604,7 @@ impl Sandbox {
             let limit = (now - previous).min(run.cycle);
             if let Some(elapsed) = (0..limit).find(|&elapsed| {
                 let phase = self.transit.phase(run, previous + elapsed);
-                run.yields_to(phase, self.player)
+                near_peds.iter().any(|&ped| run.yields_to(phase, ped))
             }) {
                 *self.transit.delays.entry(line.id).or_default() += now - previous - elapsed;
             }

@@ -3,7 +3,7 @@
 // analytical dt-invariant exponential damping (`exp(-omega * dt)` / `1.0 - exp(-omega * dt)`).
 
 struct OgcClothVertex {
-    // xyz = simulated position (actor-local), w = inv_mass (`0.0` pinned .. `1.0` free, from COLOR_0.r)
+    // xyz = simulated position (actor-local), w = inv_mass (`0.0` pinned .. `1.0` free; computed as `1.0 - COLOR_0.r` where canonical `COLOR_0.r = 1.0` is pinned and `0.0` is free)
     pos: vec4<f32>,
     // xyz = previous Verlet position (reconstructed from velocity * dt), w = OGC safety bubble radius m
     prev_pos: vec4<f32>,
@@ -30,7 +30,7 @@ struct OgcCapsuleObstacle {
 struct OgcSimUniforms {
     // x = dt, y = elapsed_s, z = wind_strength, w = gravity_y
     dt_time_wind: vec4<f32>,
-    // x = vertex_count, y = edge_count, z = obstacle_count, w = substeps
+    // x = vertex_count, y = edge_count, z = obstacle_count, w = (substeps & 0xffffu) | (wetness_u16 << 16u)
     counts: vec4<u32>,
     // xyz = wind_dir, w = actor_seed_f
     wind_dir: vec4<f32>,
@@ -123,6 +123,14 @@ fn verlet_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
     let elapsed = (max(u_sim.dt_time_wind.y, 0.0) + 0.5 * dt) % OGC_TIME_WRAP_SECS;
     let wind_strength = u_sim.dt_time_wind.z;
     let gravity = vec3<f32>(0.0, u_sim.dt_time_wind.w, 0.0);
+    // P18 OpenPBR wet-weather cloth mass & drag factor packed in counts.w[31:16].
+    // Zero wetness is bit-identical to the baseline G1 path.
+    let wetness_01 = f32((u_sim.counts.w >> 16u) & 0xffffu) * (1.0 / 65535.0);
+    var eff_wind_strength = wind_strength;
+    if (wetness_01 > 0.0) {
+        let wet_mass = 1.0 + 0.65 * wetness_01;
+        eff_wind_strength = wind_strength / wet_mass;
+    }
 
     let cur = v.pos.xyz;
     let rest = v.rest_pos.xyz;
@@ -143,13 +151,16 @@ fn verlet_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wave_a = cos(elapsed * 2.3 + rest.x * 4.2 + rest.y * 2.8);
     let wave_b = sin(elapsed * 4.7 - rest.z * 5.1);
     let gust = 0.70 + 0.32 * wave_a + 0.16 * wave_b + jitter;
-    let wind_acc = u_sim.wind_dir.xyz * (wind_strength * gust * clamp(inv_mass, 0.15, 1.0));
+    let wind_acc = u_sim.wind_dir.xyz * (eff_wind_strength * gust * clamp(inv_mass, 0.15, 1.0));
     let accel = gravity + wind_acc;
 
     // Frame-rate-invariant critically-damped tether & aerodynamic drag integrator:
     // exact analytical solution of x'' + 2*omega*x' + omega^2*(x - rest) = accel.
     let tether_base = clamp((1.0 - inv_mass) * 0.36 + v.cloth_meta.y * 0.14 + 0.14, 0.14, 0.85);
-    let omega = 12.0 + tether_base * 48.0;
+    var omega = 12.0 + tether_base * 48.0;
+    if (wetness_01 > 0.0) {
+        omega = omega * (1.0 + 0.45 * wetness_01);
+    }
     let drag_decay = exp(-omega * dt);
     let tether_alpha = 1.0 - exp(-omega * dt);
 

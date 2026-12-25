@@ -1,4 +1,5 @@
-//! HM08 drives four digits with one bone. Fit a corrective in its bind
+//! Bind-space finger curl corrective helpers (live CC0 v3 `LOD0` actors articulate
+//! individual `Index1..3`/`Middle1..3`/`Ring1..3`/`Pinky1..3`/`Thumb1..3` joints directly).
 //! frame. This lets the little and ring fingers give first as the hand
 //! eases away. Carry uses an independent grip. Pickup and transfer use the
 //! original skin.

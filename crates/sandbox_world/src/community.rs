@@ -439,6 +439,9 @@ impl CommunityLedger {
                     if let Some(roster) = households.workplace_rosters.get_mut(&wp) {
                         roster.retain(|&id| id != m.agent);
                     }
+                    m.occupation_role = None;
+                    m.work_sector = None;
+                    m.wage_cents_per_hour = 0;
                     summary.retired += 1;
                 }
                 if !m.is_head && (19..=26).contains(&m.age_years) {

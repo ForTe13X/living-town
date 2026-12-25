@@ -43,14 +43,37 @@ pub enum FrontageZone {
     Civic,
 }
 
+mod operations_cache_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{BlockCache, OperationBlock};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<BlockCache<OperationBlock>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.is_some().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<BlockCache<OperationBlock>>, D::Error> {
+        Ok(bool::deserialize(deserializer)?.then(BlockCache::default))
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Zoning {
     civic: CivicDemand,
     works: Option<WorksRoads>,
     commercial_runs: Option<CommercialStreetRuns>,
+    #[serde(skip)]
     yards: BlockCache<Arc<Vec<FrontageYard>>>,
+    #[serde(with = "operations_cache_serde")]
     operations: Option<BlockCache<OperationBlock>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum CivicDemand {
     Radius(BTreeMap<u32, Vec<Point>>),
     Roads(CivicRoads),

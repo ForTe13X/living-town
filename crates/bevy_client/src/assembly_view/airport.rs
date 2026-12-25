@@ -2,18 +2,27 @@
 use super::*;
 use super::{
     VehicleCutawayLight, VehicleCutawayRoof, airport_passenger_hall as hall_view,
-    compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
-    surfaces::SurfaceBatches,
-    terrain_y,
+    compound_grocery::grocery_clerk, surfaces::SurfaceBatches, terrain_y,
 };
-use crate::{CAMERA_OFFSET, Expedition, footfall_audio::Cue, sound};
+use crate::{
+    CAMERA_OFFSET, Expedition,
+    character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
+    footfall_audio::Cue,
+    sound,
+};
 use bevy::gltf::GltfAssetLabel;
 use sandbox_world::{
     AirportAction, AirportContactKind, AirportTripPhase, VehicleCutawayKind, WORLD_TICK,
+    inhabitants::Temperament,
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
 };
-use worldgen::regional::{
-    AirportFixtureKind, AirportPassengerHall, AirportSurface, AirportTerminal, AirportTier,
-    RegionalWorld,
+use worldgen::{
+    furnishing::InteriorUse,
+    regional::{
+        AirportFixtureKind, AirportPassengerHall, AirportSurface, AirportTerminal, AirportTier,
+        RegionalWorld,
+    },
 };
 
 const CHECK_IN: &str = "kits/models/airport175-checkin.glb";
@@ -340,20 +349,101 @@ pub(crate) struct Scene {
     aircraft: Vec<AircraftView>,
 }
 
+fn aircraft_seat_offsets(regional_jet: bool) -> [Vec3; 5] {
+    if regional_jet {
+        [
+            Vec3::new(1.04, 2.36, -3.72),
+            Vec3::new(-1.04, 2.36, -0.96),
+            Vec3::new(0.56, 2.36, 1.80),
+            Vec3::new(-0.42, 2.34, -11.60),
+            Vec3::new(0.42, 2.34, -11.60),
+        ]
+    } else {
+        [
+            Vec3::new(1.42, 2.71, -6.52),
+            Vec3::new(-0.50, 2.71, -3.76),
+            Vec3::new(0.96, 2.71, -1.92),
+            // Captain and first officer seated in the forward Boeing 737-800 flight deck.
+            Vec3::new(-0.48, 2.69, -14.85),
+            Vec3::new(0.48, 2.69, -14.85),
+        ]
+    }
+}
+
+/// Canonical `(posture, pose_hint)` for aircraft seats (`0..3` = cabin riders, `3..5` = flight-deck pilots).
+#[inline]
+pub(crate) fn aircraft_occupant_pose(slot: usize) -> (ActorPosture, Cc0PoseHint) {
+    if slot >= 3 {
+        (ActorPosture::SitTable, Cc0PoseHint::DriveVehicle)
+    } else {
+        (ActorPosture::SitTable, Cc0PoseHint::None)
+    }
+}
+
 struct AircraftView {
     id: Point,
+    regional_jet: bool,
     root: Entity,
     roof: Entity,
-    passengers: [(Entity, Clerk); 5],
+    occupants: [Option<Entity>; 5],
+    occupant_visible: [bool; 5],
 }
 
 impl AircraftView {
+    fn spawn_occupants(
+        commands: &mut Commands,
+        registry: Option<&CharacterAssetRegistry>,
+        id: Point,
+        pose: Transform,
+        regional_jet: bool,
+    ) -> [Option<Entity>; 5] {
+        let Some(reg) = registry else {
+            return [None; 5];
+        };
+        let seat_offsets = aircraft_seat_offsets(regional_jet);
+        let yaw = grocery_clerk::neg_z_vehicle_forward_yaw_rad(pose);
+        std::array::from_fn(|idx| {
+            let seed_id = ((id.x as i64 as u64) << 32)
+                ^ (id.y as i64 as u64)
+                ^ (0x4149_5200 + (idx as u64) * 37);
+            let is_pilot = idx >= 3;
+            let dna = if is_pilot {
+                grocery_clerk::role_dna(seed_id, "Aircraft Pilot", InteriorUse::Service)
+            } else {
+                let age = (22 + ((seed_id.wrapping_mul(37)) % 44)) as u8;
+                ResidentDNA::from_stable_id(seed_id, age, Temperament::Steady)
+            };
+            let (posture, pose_hint) = aircraft_occupant_pose(idx);
+            let world_pos = pose.transform_point(seat_offsets[idx]);
+            let visibility = if is_pilot {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            Some(grocery_clerk::spawn_transit_cc0_actor(
+                commands,
+                reg,
+                format!("AircraftOccupantCC0_{idx}_{seed_id}"),
+                format!("aircraft_occupant_{idx}_{seed_id}"),
+                seed_id,
+                dna,
+                world_pos,
+                yaw,
+                posture,
+                pose_hint,
+                ActorHeldProp::None,
+                is_pilot,
+                idx as f32 * 0.29,
+                0.0,
+                visibility,
+            ))
+        })
+    }
+
     fn spawn(
         commands: &mut Commands,
         server: &AssetServer,
-        meshes: &mut Assets<Mesh>,
-        assets: &ViewAssets,
-        pool: &mut super::inhabited::CharacterAssetPool,
+        registry: Option<&CharacterAssetRegistry>,
         id: Point,
         pose: Transform,
         regional_jet: bool,
@@ -394,49 +484,21 @@ impl AircraftView {
                 ChildOf(root),
             ));
         }
-        let seat_offsets = if regional_jet {
-            [
-                Vec3::new(1.04, 2.36, -3.72),
-                Vec3::new(-1.04, 2.36, -0.96),
-                Vec3::new(0.56, 2.36, 1.80),
-                Vec3::new(-0.42, 2.34, -11.60),
-                Vec3::new(0.42, 2.34, -11.60),
-            ]
-        } else {
-            [
-                Vec3::new(1.42, 2.71, -6.52),
-                Vec3::new(-0.50, 2.71, -3.76),
-                Vec3::new(0.96, 2.71, -1.92),
-                // Captain and first officer seated in the forward Boeing 737-800 flight deck.
-                Vec3::new(-0.48, 2.69, -14.85),
-                Vec3::new(0.48, 2.69, -14.85),
-            ]
-        };
-        let passengers = [0usize, 1, 2, 3, 4].map(|idx| {
-            let p_root = commands
-                .spawn((
-                    Transform::from_translation(seat_offsets[idx]),
-                    Visibility::Inherited,
-                    ChildOf(root),
-                ))
-                .id();
-            let seed_id = ((id.x as i64 as u64) << 32)
-                ^ (id.y as i64 as u64)
-                ^ (0x4149_5200 + (idx as u64) * 37);
-            let role_use = if idx >= 3 {
-                worldgen::furnishing::InteriorUse::Service
-            } else {
-                worldgen::furnishing::InteriorUse::Domestic
-            };
-            let person =
-                Clerk::attach_for_pooled(commands, meshes, assets, pool, p_root, seed_id, role_use);
-            (p_root, person)
-        });
+        let occupants = Self::spawn_occupants(commands, registry, id, pose, regional_jet);
         Self {
             id,
+            regional_jet,
             root,
             roof,
-            passengers,
+            occupants,
+            occupant_visible: [false, false, false, true, true],
+        }
+    }
+
+    fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.root).despawn();
+        for ent in self.occupants.into_iter().flatten() {
+            commands.entity(ent).despawn();
         }
     }
 }
@@ -1265,19 +1327,24 @@ fn terminal_geometry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     server: Res<AssetServer>,
     assets: Res<ViewAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut pool: ResMut<super::inhabited::CharacterAssetPool>,
-    mut transforms: Query<&mut Transform>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     expedition: Res<Expedition>,
     mut scene: Local<Scene>,
 ) {
     let world = &expedition.world;
     let player = world.player();
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
     let near = region(world).and_then(|region| {
         region
             .airports()
@@ -1385,26 +1452,32 @@ pub(crate) fn sync(
         }
     }
     let mut old_aircraft = std::mem::take(&mut scene.aircraft);
-    let motion = ClerkMotion {
-        walk_metres: 0.0,
-        stride: 0.0,
-        load: ClerkLoad::Empty,
-    };
     for (id, pose, regional_jet) in desired_planes {
-        let mut av = if let Some(idx) = old_aircraft.iter().position(|a| a.id == id) {
+        let mut av = if let Some(idx) = old_aircraft
+            .iter()
+            .position(|a| a.id == id && a.regional_jet == regional_jet)
+        {
             old_aircraft.swap_remove(idx)
         } else {
             AircraftView::spawn(
                 &mut commands,
                 &server,
-                &mut meshes,
-                &assets,
-                &mut pool,
+                registry.as_deref(),
                 id,
                 pose,
                 regional_jet,
             )
         };
+        if av.occupants[0].is_none() && registry.is_some() {
+            av.occupants = AircraftView::spawn_occupants(
+                &mut commands,
+                registry.as_deref(),
+                av.id,
+                pose,
+                av.regional_jet,
+            );
+            av.occupant_visible = [false, false, false, true, true];
+        }
         if let Ok(mut t) = transforms.get_mut(av.root) {
             *t = pose;
         } else {
@@ -1417,27 +1490,42 @@ pub(crate) fn sync(
         } else {
             Visibility::Inherited
         });
-        for (p_root, person) in &av.passengers {
-            commands.entity(*p_root).insert(if hide_roof {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-            if hide_roof {
-                person.apply_traveler_poses(
-                    motion,
-                    Vec3::ZERO,
-                    true,
-                    &mut commands,
-                    &mut transforms,
+        let seat_offsets = aircraft_seat_offsets(av.regional_jet);
+        let yaw = grocery_clerk::neg_z_vehicle_forward_yaw_rad(pose);
+        for (idx, seat) in seat_offsets.into_iter().enumerate() {
+            let Some(ent) = av.occupants[idx] else {
+                continue;
+            };
+            let visible = idx >= 3 || hide_roof;
+            if av.occupant_visible[idx] != visible {
+                av.occupant_visible[idx] = visible;
+                commands.entity(ent).insert(if visible {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+            }
+            if visible && let Ok((mut actor, mut actor_tf)) = sim_actors.get_mut(ent) {
+                let world_pos = pose.transform_point(seat);
+                let (posture, pose_hint) = aircraft_occupant_pose(idx);
+                grocery_clerk::update_transit_cc0_actor(
+                    &mut actor,
+                    &mut actor_tf,
+                    world_pos,
+                    yaw,
+                    posture,
+                    pose_hint,
+                    0.0,
+                    ActorHeldProp::None,
+                    dt,
+                    elapsed_s,
                 );
             }
         }
-        let _ = &mut av;
         scene.aircraft.push(av);
     }
     for old in old_aircraft {
-        commands.entity(old.root).despawn();
+        old.despawn(&mut commands);
     }
 }
 
@@ -1533,4 +1621,33 @@ fn belt_point(phase: f32) -> [f32; 2] {
         [HALF + angle.sin() * RADIUS, -angle.cos() * RADIUS]
     };
     if travelling_back { [-x, -z] } else { [x, z] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aircraft_occupants_separate_pilots_from_passengers_with_canonical_forward_yaw() {
+        for slot in 0..3 {
+            assert_eq!(
+                aircraft_occupant_pose(slot),
+                (ActorPosture::SitTable, Cc0PoseHint::None)
+            );
+        }
+        for slot in 3..5 {
+            assert_eq!(
+                aircraft_occupant_pose(slot),
+                (ActorPosture::SitTable, Cc0PoseHint::DriveVehicle)
+            );
+        }
+        for fwd in [[0.0_f32, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]] {
+            let aircraft_tf =
+                Transform::from_rotation(Quat::from_rotation_y((-fwd[0]).atan2(-fwd[1])));
+            let yaw = grocery_clerk::neg_z_vehicle_forward_yaw_rad(aircraft_tf);
+            let got = Quat::from_rotation_y(yaw) * Vec3::Z;
+            assert!((got.x - fwd[0]).abs() < 1e-5);
+            assert!((got.z - fwd[1]).abs() < 1e-5);
+        }
+    }
 }

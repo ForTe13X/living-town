@@ -74,6 +74,14 @@ pub struct PhysicalMaterialSpec {
     /// Direct-ray panel transmission loss (`dB`, strictly positive).
     pub transmission_loss_db: f32,
     pub footfall_timbre: FootfallTimbre,
+    /// OpenPBR capillary pore-volume porosity in `[0.0, 1.0]` (`0.0` on metals/glass/glaze,
+    /// `0.35..=0.72` on porous brick/timber/soil/velvet/linen).
+    #[serde(default)]
+    pub porosity_01: f32,
+    /// OpenPBR microfiber grazing retro-reflective fuzz/sheen weight in `[0.0, 1.0]`
+    /// (`0.35..=0.85` on woven textiles/foliage, `0.0` on hard stone/metal/glass).
+    #[serde(default)]
+    pub fuzz_sheen_01: f32,
 }
 
 impl PhysicalMaterialSpec {
@@ -81,6 +89,74 @@ impl PhysicalMaterialSpec {
     pub fn normal_incidence_f0(&self) -> f32 {
         let ratio = (self.f0_ior - 1.0) / (self.f0_ior + 1.0);
         ratio * ratio
+    }
+
+    /// Ångström internal-reflection wet diffuse darkening multiplier in `[0.42, 1.0]`.
+    ///
+    /// Porous dielectrics darken as capillary water (`n_w = 1.333`) traps internally scattered
+    /// rays; impermeable metals, glass, and vitrified glazes (`porosity_01 == 0.0`) remain `1.0`.
+    pub fn wet_diffuse_darkening_factor(&self, wetness_01: f32) -> f32 {
+        let w = if wetness_01.is_finite() {
+            wetness_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p = self.porosity_01.clamp(0.0, 1.0);
+        if self.is_conductor || p <= 0.0 || w <= 0.0 {
+            return 1.0;
+        }
+        const N_WATER: f32 = 1.333;
+        let sat = w.powf(0.75) * p;
+        let denom = 1.0 + (N_WATER * N_WATER - 1.0) * sat;
+        (1.0 / denom).clamp(0.42, 1.0)
+    }
+
+    /// Compute wet-surface `(effective_f0, effective_roughness, effective_sheen)` under a liquid
+    /// water film (`n_w = 1.333`):
+    /// - Dielectric specular `F0` converges smoothly toward the water-film coat envelope
+    ///   `0.02..=0.04` while conductors retain metallic conductance attenuated by the water
+    ///   interface index contrast plus the top air-water coat reflection.
+    /// - Micro-roughness smooths monotonically as the water meniscus fills surface pores.
+    /// - Standing woven/foliage microfibers mat down under surface tension, collapsing `fuzz_sheen_01`.
+    pub fn wet_specular_and_sheen(&self, wetness_01: f32) -> (f32, f32, f32) {
+        let w = if wetness_01.is_finite() {
+            wetness_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p = self.porosity_01.clamp(0.0, 1.0);
+        let dry_f0 = self.normal_incidence_f0();
+        let dry_rough = 0.5 * (self.roughness_range[0] + self.roughness_range[1]);
+        let dry_sheen = self.fuzz_sheen_01.clamp(0.0, 1.0);
+        if w <= 0.0 {
+            return (dry_f0, dry_rough, dry_sheen);
+        }
+
+        const N_WATER: f32 = 1.333;
+        const WATER_RATIO: f32 = (N_WATER - 1.0) / (N_WATER + 1.0);
+        const WATER_FILM_F0: f32 = WATER_RATIO * WATER_RATIO; // ~0.02037
+
+        // Porous substrates wick water internally before building a glossy surface film.
+        let film = w.powf(1.0 + 0.65 * p);
+
+        let effective_f0 = if self.is_conductor {
+            let wm_ratio = (self.f0_ior - N_WATER) / (self.f0_ior + N_WATER);
+            let wet_metal_f0 =
+                (WATER_FILM_F0 + (1.0 - WATER_FILM_F0) * wm_ratio * wm_ratio).clamp(0.35, 0.99);
+            dry_f0 + (wet_metal_f0 - dry_f0) * film
+        } else {
+            let coat_target_f0 = (WATER_FILM_F0 + 0.014 * (1.0 - p)).clamp(0.02, 0.04);
+            dry_f0 + (coat_target_f0 - dry_f0) * film
+        };
+
+        let target_wet_rough = (0.045 + 0.24 * p).min(dry_rough).max(0.015);
+        let effective_roughness =
+            (dry_rough + (target_wet_rough - dry_rough) * film).clamp(0.015, 1.0);
+
+        // Surface tension mats wet microfibers flat against yarns/cuticles (~86% collapse at w = 1).
+        let effective_sheen = (dry_sheen * (1.0 - 0.86 * w.powf(0.8))).clamp(0.0, 1.0);
+
+        (effective_f0, effective_roughness, effective_sheen)
     }
 
     /// Verify all coupled visual PBR and 3D acoustic invariants on this specification.
@@ -154,6 +230,51 @@ impl PhysicalMaterialSpec {
                 self.family_id, self.transmission_loss_db
             ));
         }
+        if !self.porosity_01.is_finite() || !(0.0..=1.0).contains(&self.porosity_01) {
+            return Err(format!(
+                "family `{}` porosity_01 {} outside [0.0, 1.0]",
+                self.family_id, self.porosity_01
+            ));
+        }
+        if !self.fuzz_sheen_01.is_finite() || !(0.0..=1.0).contains(&self.fuzz_sheen_01) {
+            return Err(format!(
+                "family `{}` fuzz_sheen_01 {} outside [0.0, 1.0]",
+                self.family_id, self.fuzz_sheen_01
+            ));
+        }
+        if self.is_conductor && (self.porosity_01 != 0.0 || self.fuzz_sheen_01 != 0.0) {
+            return Err(format!(
+                "conductor family `{}` must have porosity_01 == 0.0 and fuzz_sheen_01 == 0.0",
+                self.family_id
+            ));
+        }
+        if self.acoustic_class == AcousticClass::Glass
+            && (self.porosity_01 != 0.0 || self.fuzz_sheen_01 != 0.0)
+        {
+            return Err(format!(
+                "glass family `{}` must have porosity_01 == 0.0 and fuzz_sheen_01 == 0.0",
+                self.family_id
+            ));
+        }
+        let wet_dark = self.wet_diffuse_darkening_factor(1.0);
+        if !wet_dark.is_finite() || !(0.42..=1.0).contains(&wet_dark) {
+            return Err(format!(
+                "family `{}` wet_diffuse_darkening_factor(1.0) {} outside [0.42, 1.0]",
+                self.family_id, wet_dark
+            ));
+        }
+        let (wet_f0, wet_rough, wet_sheen) = self.wet_specular_and_sheen(1.0);
+        if !wet_f0.is_finite()
+            || !wet_rough.is_finite()
+            || !wet_sheen.is_finite()
+            || !(0.015..=1.0).contains(&wet_rough)
+            || !(0.0..=1.0).contains(&wet_sheen)
+        {
+            return Err(format!(
+                "family `{}` invalid wet_specular_and_sheen(1.0)=({wet_f0}, {wet_rough}, {wet_sheen})",
+                self.family_id
+            ));
+        }
         let _ = (self.acoustic_class.as_str(), self.footfall_timbre.as_str());
         Ok(())
     }
@@ -185,6 +306,63 @@ pub const REQUIRED_DEDICATED_SEMANTIC_FAMILIES: [&str; 14] = [
     "matte-polymer",
 ];
 
+/// Physically derived OpenPBR `(porosity_01, fuzz_sheen_01)` per canonical material family.
+///
+/// Kept as a pure helper invoked by `spec(...)` so the 10-argument `spec(...)` call syntax in
+/// `canonical_material_ontology()` remains 100% compatible with `tools/validate_asset_library.py`.
+fn derive_openpbr_porosity_and_fuzz(
+    family_id: &str,
+    is_conductor: bool,
+    acoustic_class: AcousticClass,
+) -> (f32, f32) {
+    if is_conductor || acoustic_class == AcousticClass::Glass {
+        return (0.0, 0.0);
+    }
+    match family_id {
+        // Impermeable vitrified ceramic/porcelain glazes & sealed clearcoats
+        "ceramic-glaze"
+        | "porcelain"
+        | "v53-cream-porcelain"
+        | "v53-porcelain-enamel-sign"
+        | "vehicle-coat" => (0.0, 0.0),
+        // Thin sealed industrial coatings & elastomers
+        "painted-metal" => (0.02, 0.0),
+        "matte-polymer" => (0.04, 0.0),
+        "rubber" => (0.05, 0.0),
+        // Dense metamorphic stone & porous architectural masonry/plaster
+        "v53-dark-honed-slate" => (0.14, 0.0),
+        "v53-dressed-ashlar-stone" => (0.42, 0.0),
+        "concrete" => (0.46, 0.0),
+        "plaster" => (0.56, 0.0),
+        "brick" => (0.58, 0.0),
+        // Porous structural & weathered timber + furrowed tree bark
+        "v53-oiled-walnut-tray" => (0.35, 0.04),
+        "oak-timber" => (0.44, 0.05),
+        "aged-wood" => (0.52, 0.08),
+        "rural-weathered-oak" => (0.56, 0.08),
+        "v53-charred-barrel-oak" => (0.58, 0.06),
+        "v53-linden-furrowed-bark" => (0.64, 0.22),
+        // Organic soils, crust, cellulose prints & grain leather
+        "v53-glazed-pastry-crust" => (0.36, 0.08),
+        "leather" => (0.38, 0.14),
+        "matte-print" => (0.48, 0.18),
+        "soil-loam" => (0.70, 0.10),
+        "rural-furrowed-loam" => (0.72, 0.12),
+        // Woven textiles, fibrous thatch & pubescent foliage (`fuzz_sheen_01` in 0.35..=0.85)
+        "foliage-leaf" => (0.18, 0.42),
+        "v53-linden-leaf-cluster" => (0.22, 0.50),
+        "foliage-matte" => (0.24, 0.56),
+        "rural-golden-straw" => (0.62, 0.58),
+        "linen-fabric" => (0.68, 0.78),
+        _ => match acoustic_class {
+            AcousticClass::Stone => (0.35, 0.0),
+            AcousticClass::Wood => (0.46, 0.06),
+            AcousticClass::Velvet => (0.60, 0.55),
+            AcousticClass::Glass => (0.0, 0.0),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spec(
     family_id: &str,
@@ -198,6 +376,8 @@ fn spec(
     transmission_loss_db: f32,
     footfall_timbre: FootfallTimbre,
 ) -> PhysicalMaterialSpec {
+    let (porosity_01, fuzz_sheen_01) =
+        derive_openpbr_porosity_and_fuzz(family_id, is_conductor, acoustic_class);
     PhysicalMaterialSpec {
         family_id: family_id.to_string(),
         is_conductor,
@@ -209,6 +389,8 @@ fn spec(
         sabine_absorption_hi,
         transmission_loss_db,
         footfall_timbre,
+        porosity_01,
+        fuzz_sheen_01,
     }
 }
 
@@ -897,5 +1079,189 @@ mod tests {
         assert!(!clear.is_conductor);
         assert_eq!(clear.metallic_factor, 0.0);
         assert_eq!(clear.acoustic_class, AcousticClass::Glass);
+    }
+
+    #[test]
+    fn p18_openpbr_wet_porosity_and_fuzz_sheen_physics_holds_across_all_41_families() {
+        let manifest = build_ontology_manifest().expect("valid ontology manifest");
+        assert_eq!(
+            manifest.family_count, 41,
+            "expected all 41 canonical material families"
+        );
+
+        for spec in &manifest.families {
+            spec.validate()
+                .expect("family validates with OpenPBR fields");
+            assert!((0.0..=1.0).contains(&spec.porosity_01));
+            assert!((0.0..=1.0).contains(&spec.fuzz_sheen_01));
+
+            // Metals, glass, and vitrified glazes must be strictly non-porous with zero fuzz sheen.
+            if spec.is_conductor
+                || spec.acoustic_class == AcousticClass::Glass
+                || matches!(
+                    spec.family_id.as_str(),
+                    "ceramic-glaze"
+                        | "porcelain"
+                        | "v53-cream-porcelain"
+                        | "v53-porcelain-enamel-sign"
+                        | "vehicle-coat"
+                )
+            {
+                assert_eq!(
+                    spec.porosity_01, 0.0,
+                    "{} must have zero porosity",
+                    spec.family_id
+                );
+                assert_eq!(
+                    spec.fuzz_sheen_01, 0.0,
+                    "{} must have zero fuzz_sheen_01",
+                    spec.family_id
+                );
+                assert_eq!(
+                    spec.wet_diffuse_darkening_factor(1.0),
+                    1.0,
+                    "{} non-porous family must not darken diffuse via pore absorption",
+                    spec.family_id
+                );
+            }
+
+            // Hard architectural stone/masonry/metal must carry zero microfiber fuzz sheen.
+            if matches!(
+                spec.family_id.as_str(),
+                "brick"
+                    | "concrete"
+                    | "plaster"
+                    | "v53-dark-honed-slate"
+                    | "v53-dressed-ashlar-stone"
+            ) {
+                assert_eq!(
+                    spec.fuzz_sheen_01, 0.0,
+                    "hard mineral {} must have zero fuzz sheen",
+                    spec.family_id
+                );
+            }
+
+            // Porous brick, timber, soil, and woven linen must sit in [0.35, 0.72].
+            if matches!(
+                spec.family_id.as_str(),
+                "brick"
+                    | "oak-timber"
+                    | "aged-wood"
+                    | "rural-weathered-oak"
+                    | "v53-charred-barrel-oak"
+                    | "v53-oiled-walnut-tray"
+                    | "soil-loam"
+                    | "rural-furrowed-loam"
+                    | "linen-fabric"
+            ) {
+                assert!(
+                    (0.35..=0.72).contains(&spec.porosity_01),
+                    "{} porosity {} outside [0.35, 0.72]",
+                    spec.family_id,
+                    spec.porosity_01
+                );
+            }
+
+            // Woven textiles & foliage must exhibit strong grazing fuzz/sheen in [0.35, 0.85].
+            if matches!(
+                spec.family_id.as_str(),
+                "linen-fabric"
+                    | "rural-golden-straw"
+                    | "foliage-leaf"
+                    | "foliage-matte"
+                    | "v53-linden-leaf-cluster"
+            ) {
+                assert!(
+                    (0.35..=0.85).contains(&spec.fuzz_sheen_01),
+                    "{} fuzz_sheen_01 {} outside [0.35, 0.85]",
+                    spec.family_id,
+                    spec.fuzz_sheen_01
+                );
+            }
+
+            // Dry baseline identity & NaN sanitization.
+            assert_eq!(spec.wet_diffuse_darkening_factor(0.0), 1.0);
+            assert_eq!(spec.wet_diffuse_darkening_factor(f32::NAN), 1.0);
+            let (f0_dry, r_dry, s_dry) = spec.wet_specular_and_sheen(0.0);
+            assert!((f0_dry - spec.normal_incidence_f0()).abs() < 1e-6);
+            assert!(
+                (r_dry - 0.5 * (spec.roughness_range[0] + spec.roughness_range[1])).abs() < 1e-6
+            );
+            assert!((s_dry - spec.fuzz_sheen_01).abs() < 1e-6);
+
+            // Monotonic wet darkening, roughness smoothing, water-film F0, and sheen collapse.
+            let mut prev_dark = 1.0_f32;
+            let mut prev_rough = r_dry;
+            let mut prev_sheen = s_dry;
+            for step in 1..=5 {
+                let w = step as f32 * 0.2;
+                let dark = spec.wet_diffuse_darkening_factor(w);
+                let (f0_w, r_w, s_w) = spec.wet_specular_and_sheen(w);
+                assert!(dark.is_finite() && (0.42..=1.0).contains(&dark));
+                assert!(f0_w.is_finite() && r_w.is_finite() && s_w.is_finite());
+                assert!(
+                    dark <= prev_dark + 1e-6,
+                    "{} darkening non-monotonic at w={w}: {dark} > {prev_dark}",
+                    spec.family_id
+                );
+                assert!(
+                    r_w <= prev_rough + 1e-6,
+                    "{} wet roughness non-monotonic at w={w}: {r_w} > {prev_rough}",
+                    spec.family_id
+                );
+                assert!(
+                    s_w <= prev_sheen + 1e-6,
+                    "{} wet sheen non-monotonic at w={w}: {s_w} > {prev_sheen}",
+                    spec.family_id
+                );
+                prev_dark = dark;
+                prev_rough = r_w;
+                prev_sheen = s_w;
+            }
+
+            let (f0_wet, r_wet, s_wet) = spec.wet_specular_and_sheen(1.0);
+            if !spec.is_conductor {
+                assert!(
+                    (0.02..=0.04).contains(&f0_wet),
+                    "dielectric {} wet water-film coat F0 {f0_wet} outside [0.02, 0.04]",
+                    spec.family_id
+                );
+            } else {
+                assert!(
+                    f0_wet < f0_dry && f0_wet >= 0.35,
+                    "conductor {} wet F0 {f0_wet} should modestly attenuate below dry {f0_dry}",
+                    spec.family_id
+                );
+            }
+            if spec.porosity_01 >= 0.35 {
+                assert!(
+                    spec.wet_diffuse_darkening_factor(1.0) <= 0.80,
+                    "porous {} must darken noticeably at w=1.0 (got {})",
+                    spec.family_id,
+                    spec.wet_diffuse_darkening_factor(1.0)
+                );
+                assert!(
+                    r_wet < r_dry * 0.65,
+                    "porous {} wet meniscus should smooth roughness ({r_dry} -> {r_wet})",
+                    spec.family_id
+                );
+            }
+            if spec.fuzz_sheen_01 >= 0.35 {
+                assert!(
+                    s_wet <= spec.fuzz_sheen_01 * 0.20,
+                    "fuzzy {} must collapse microfiber sheen >=80% when soaked ({} -> {s_wet})",
+                    spec.family_id,
+                    spec.fuzz_sheen_01
+                );
+            }
+        }
+
+        // Verify strictly additive JSON export includes porosity_01 and fuzz_sheen_01.
+        let json = serde_json::to_string(&manifest).expect("serialize manifest");
+        assert!(json.contains("\"porosity_01\""));
+        assert!(json.contains("\"fuzz_sheen_01\""));
+        let roundtrip: MaterialOntologyManifest =
+            serde_json::from_str(&json).expect("deserialize manifest");
+        assert_eq!(roundtrip, manifest);
     }
 }

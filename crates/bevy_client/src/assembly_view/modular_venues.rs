@@ -113,6 +113,35 @@ fn facing_quat(facing: u8) -> Quat {
     }
 }
 
+/// Compute the render-local `(position, rotation)` for the live swappable `OPEN`/`CLOSED` door
+/// status plaque on an enclosed modular venue (`None` for open-air sites).
+pub(super) fn status_plaque_anchor(
+    site: &PlacedVariantSite,
+    origin: worldgen::Point,
+    base_y: f32,
+) -> Option<(Vec3, Quat)> {
+    if site.is_open_air {
+        return None;
+    }
+    let world_w = (site.max.x - site.min.x).max(4) as f32;
+    let world_d = (site.max.y - site.min.y).max(4) as f32;
+    let (local_w, local_d) = if site.facing % 2 == 1 {
+        (world_d, world_w)
+    } else {
+        (world_w, world_d)
+    };
+    let base = ground(site.min) - ground(origin) + Vec3::new(-0.5, base_y + FLOOR, -0.5);
+    let local = Vec3::new(
+        (local_w * 0.5 + 1.38).min(local_w - 0.65),
+        1.94,
+        local_d + 0.145,
+    );
+    Some((
+        facing_to_world_pt(base, site.facing, local_w, local_d, local),
+        facing_quat(site.facing),
+    ))
+}
+
 impl Pen<'_> {
     #[inline]
     fn pt(&self, local: Vec3) -> Vec3 {
@@ -638,7 +667,7 @@ impl Pen<'_> {
         if let Some(first) = theme.menu_tags.first() {
             plaque_lines.push(first.replace('_', " ").to_ascii_uppercase());
         } else {
-            plaque_lines.push("OPEN DAILY".to_string());
+            plaque_lines.push("HOUSE SPECIALS".to_string());
         }
         self.mesh.add_sign(super::signage::DiegeticSign::new(
             plaque_pos,

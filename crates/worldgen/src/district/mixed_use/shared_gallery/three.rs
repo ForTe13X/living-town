@@ -5,7 +5,7 @@ use crate::storeys::{FloorEdge, FloorEdgeKind};
 
 const THIRD_FLAT: u64 = 0xa65f_d1c7_8e9b_7452;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ThirdFlat {
     living_entries: [bool; 3],
     walls: [i32; 2],

@@ -152,7 +152,7 @@ impl Sandbox {
         id: Point,
         action: LiftAction,
     ) -> bool {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.nearby_subway_lift() == Some(id) && self.operate_subway_lift(action);
         }
         let Some(k) = self.agents.get_kinematic(agent) else {

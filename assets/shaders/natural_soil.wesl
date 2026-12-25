@@ -21,6 +21,10 @@ import bevy_pbr::render::{
 @group(constants::MATERIAL_BIND_GROUP) @binding(12) var grass_arm: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(13) var<uniform> shore: ShorePalette;
 @group(constants::MATERIAL_BIND_GROUP) @binding(14) var<uniform> soil_params: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(15) var<storage, read> continuum_cells: array<vec4<f32>>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(16) var<uniform> continuum_meta: ContinuumSoilMeta;
+@group(constants::MATERIAL_BIND_GROUP) @binding(17) var<uniform> soil_weather_season: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(18) var<uniform> seasonal_turf_tint: vec4<f32>;
 
 struct ShorePalette {
     deep: vec4<f32>,
@@ -28,6 +32,47 @@ struct ShorePalette {
     silt: vec4<f32>,
     grass: vec4<f32>,
 };
+
+struct ContinuumSoilMeta {
+    // x = origin_cell_x, y = origin_cell_z, z = grid_n, w = enabled_flag
+    origin_and_grid: vec4<i32>,
+    // x = cell_pitch_m, y = granular_normal_scale, z = wake_normal_scale, w = pore_wet_darkening
+    scale_params: vec4<f32>,
+};
+
+fn soil_continuum_read_cell(gx: i32, gz: i32) -> vec4<f32> {
+    let n_i = continuum_meta.origin_and_grid.z;
+    if (n_i <= 0 || continuum_meta.origin_and_grid.w == 0) {
+        return vec4<f32>(0.0);
+    }
+    let ox = continuum_meta.origin_and_grid.x;
+    let oz = continuum_meta.origin_and_grid.y;
+    if (gx < ox || gx >= ox + n_i || gz < oz || gz >= oz + n_i) {
+        return vec4<f32>(0.0);
+    }
+    let tx = u32(((gx % n_i) + n_i) % n_i);
+    let tz = u32(((gz % n_i) + n_i) % n_i);
+    let idx = tz * u32(n_i) + tx;
+    if (idx >= arrayLength(&continuum_cells)) {
+        return vec4<f32>(0.0);
+    }
+    return continuum_cells[idx];
+}
+
+fn soil_continuum_sample_bilinear(world_xz: vec2<f32>) -> vec4<f32> {
+    let pitch = max(continuum_meta.scale_params.x, 0.05);
+    let fx = world_xz.x / pitch - 0.5;
+    let fz = world_xz.y / pitch - 0.5;
+    let gx0 = i32(floor(fx));
+    let gz0 = i32(floor(fz));
+    let ux = fx - f32(gx0);
+    let uz = fz - f32(gz0);
+    let c00 = soil_continuum_read_cell(gx0, gz0);
+    let c10 = soil_continuum_read_cell(gx0 + 1, gz0);
+    let c01 = soil_continuum_read_cell(gx0, gz0 + 1);
+    let c11 = soil_continuum_read_cell(gx0 + 1, gz0 + 1);
+    return mix(mix(c00, c10, ux), mix(c01, c11, ux), uz);
+}
 
 struct GroundLayer {
     albedo: vec3<f32>,
@@ -76,6 +121,44 @@ fn unpack_bc5_normal(rg: vec2<f32>) -> vec3<f32> {
     let xy = rg * 2.0 - 1.0;
     let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
     return vec3(xy, z);
+}
+
+// P2 Chrominance Lock (Truth Tracks Rule #2): Rec.709 luminance & unit-luma chromaticity helpers.
+fn rec709_luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn unit_luma_chroma(c: vec3<f32>) -> vec3<f32> {
+    return c / max(rec709_luma(c), 1e-4);
+}
+
+// Strictly zero-mean luminance-only micro-detail modulation backed purely by integer PCG noise.
+fn pcg_zero_mean_detail_luma(world_xz: vec2<f32>, layer_height: f32) -> f32 {
+    let n_fine = value_noise(world_xz * 2.15 + vec2<f32>(31.7, -19.3)) - 0.5;
+    let n_mid = value_noise(world_xz * 0.73 + vec2<f32>(-13.1, 27.9)) - 0.5;
+    let h_centered = clamp(layer_height - 0.5, -0.5, 0.5);
+    return clamp(0.11 * n_fine + 0.08 * n_mid + 0.09 * h_centered, -0.18, 0.18);
+}
+
+// Shared Ring 1-3 macro-chrominance field (linear RGB matched to distant_lod Ring 2/3 soil tints)
+// synced with `seasonal_turf_tint` so close hex-tiled scans & outdoors grass match across all 4 seasons.
+fn shared_ring123_macro_chroma(hw: vec4<f32>, macro_n: f32) -> vec3<f32> {
+    let w_sum = max(hw.r + hw.g + hw.b + hw.a, 1e-5);
+    let wn = hw / w_sum;
+    let loam_ring = vec3<f32>(0.178, 0.147, 0.078);
+    let litter_ring = vec3<f32>(0.043, 0.095, 0.030);
+    let silt_ring = vec3<f32>(0.107, 0.156, 0.059);
+    let summer_grass_ring = vec3<f32>(0.188, 0.262, 0.076);
+    let tint_valid = dot(seasonal_turf_tint.rgb, vec3<f32>(1.0)) > 0.01;
+    let tint_rgb = select(vec3<f32>(1.0), seasonal_turf_tint.rgb, tint_valid);
+    let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
+    // Warm dormant olive/sage-ochre target for winter/late-autumn turf (never neutral concrete grey).
+    let dormant_sage_ochre = vec3<f32>(0.198, 0.204, 0.112);
+    let grass_ring = mix(summer_grass_ring * tint_rgb, dormant_sage_ochre, dormant_mix);
+    let seasonal_litter = mix(litter_ring, vec3<f32>(0.102, 0.098, 0.058), dormant_mix * 0.55);
+    let ring_base = loam_ring * wn.r + seasonal_litter * wn.g + silt_ring * wn.b + grass_ring * wn.a;
+    let macro_tint = mix(vec3<f32>(0.94, 0.97, 0.90), vec3<f32>(1.08, 1.06, 0.97), macro_n);
+    return ring_base * macro_tint;
 }
 
 // Mikkelsen / Heitz-Neyret simplex hex-tiling: computes 3 triangle vertices & barycentric weights.
@@ -188,7 +271,15 @@ fn sample_splat_layer(
         dv * grass_scale,
         grass_hex,
     );
-    turf.albedo *= shore.grass.rgb * vec3(1.02, 1.10, 0.94);
+    let tint_valid = dot(seasonal_turf_tint.rgb, vec3<f32>(1.0)) > 0.01;
+    let tint_rgb = select(vec3<f32>(1.0), seasonal_turf_tint.rgb, tint_valid);
+    let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
+    turf.albedo *= shore.grass.rgb * vec3(1.02, 1.10, 0.94) * tint_rgb;
+    if dormant_mix > 0.001 {
+        let t_luma = rec709_luma(turf.albedo);
+        let dormant_target = vec3<f32>(t_luma * 1.08, t_luma * 1.06, t_luma * 0.66);
+        turf.albedo = mix(turf.albedo, dormant_target, dormant_mix);
+    }
     if roadside > 0.0 {
         turf.normal = normalize(vec3(turf.normal.xy * (1.0 - 0.46 * roadside), turf.normal.z));
         turf.albedo *= 1.0 - 0.06 * roadside;
@@ -406,11 +497,26 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         hw = weights;
     }
 
-    // Macro low-frequency color & roughness variation (~0.03 m^-1)
+    // P2 Chrominance Lock: strictly zero-mean delta-L micro-detail modulation + shared Ring 1-3
+    // macro-chrominance blend so close terrain tiles match mid/far horizon soil chroma seamlessly
+    // without mip/distance chromaticity drift (pure integer PCG hash, zero extra texture taps).
     let world_xz = vertex.world_position.xz;
     let macro_n = 0.65 * value_noise(world_xz * 0.031) + 0.35 * value_noise(world_xz * 0.097 + vec2(17.3, -9.1));
-    let macro_tint = mix(vec3(0.92, 0.96, 0.88), vec3(1.12, 1.09, 0.96), macro_n);
-    ground.albedo *= macro_tint;
+    let cam_dist = length(view.world_position.xyz - vertex.world_position.xyz);
+    let macro_rgb = shared_ring123_macro_chroma(hw, macro_n);
+    let macro_luma = max(rec709_luma(macro_rgb), 1e-4);
+    let macro_chroma = macro_rgb / macro_luma;
+    let scan_luma = max(rec709_luma(ground.albedo), 1e-4);
+    let scan_chroma = ground.albedo / scan_luma;
+    let ring_blend = smoothstep(26.0, 132.0, cam_dist);
+    let chroma_lock = mix(0.24, 0.90, ring_blend);
+    let locked_chroma = unit_luma_chroma(mix(scan_chroma, macro_chroma, chroma_lock));
+    let base_luma = mix(scan_luma, macro_luma, smoothstep(52.0, 140.0, cam_dist) * 0.42);
+    let macro_luma_mod = 1.0 + (macro_n - 0.5) * 0.14;
+    let micro_fade = smoothstep(140.0, 18.0, cam_dist);
+    let detail_luma = pcg_zero_mean_detail_luma(world_xz, ground.height);
+    let final_luma = max(base_luma * macro_luma_mod * (1.0 + detail_luma * micro_fade), 0.0);
+    ground.albedo = locked_chroma * final_luma;
     ground.ao_roughness.y = clamp(ground.ao_roughness.y + (macro_n - 0.5) * 0.10, 0.15, 0.99);
 
     let arid_rock_mask = smoothstep(0.32, 0.72, hw.r + hw.b) * (1.0 - smoothstep(0.08, 0.36, hw.a)) * smoothstep(135.0, 260.0, alt_m) * (1.0 - alpine_rock_mask);
@@ -555,13 +661,98 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         world_n = normalize(mix(normalize(mix(wn, world_n, 0.85)), world_n, exposed));
     }
 
+    // Ring-1 toroidal continuum granular footprints/tire tracks + live rain wetness & soil puddles
+    // (0 extra texture taps; pure storage buffer + integer PCG value noise).
+    var continuum_cell = vec4<f32>(0.0);
+    var continuum_wake_grad = vec2<f32>(0.0);
+    var continuum_rut_dep = 0.0;
+    if continuum_meta.origin_and_grid.w != 0 && continuum_meta.origin_and_grid.z > 0 {
+        let pitch = max(continuum_meta.scale_params.x, 0.05);
+        continuum_cell = soil_continuum_sample_bilinear(world_xz);
+        let c_px = soil_continuum_sample_bilinear(world_xz + vec2<f32>(pitch, 0.0));
+        let c_nx = soil_continuum_sample_bilinear(world_xz - vec2<f32>(pitch, 0.0));
+        let c_pz = soil_continuum_sample_bilinear(world_xz + vec2<f32>(0.0, pitch));
+        let c_nz = soil_continuum_sample_bilinear(world_xz - vec2<f32>(0.0, pitch));
+        let inv_2p = 1.0 / (2.0 * pitch);
+        let gran_grad = vec2<f32>(c_px.x - c_nx.x, c_pz.x - c_nz.x) * (continuum_meta.scale_params.y * inv_2p);
+        continuum_wake_grad = vec2<f32>(c_px.z - c_nx.z, c_pz.z - c_nz.z) * (continuum_meta.scale_params.z * inv_2p);
+        continuum_rut_dep = smoothstep(0.002, 0.028, -continuum_cell.x);
+        let rut_rim = smoothstep(0.002, 0.018, continuum_cell.x);
+        if continuum_rut_dep > 0.001 || rut_rim > 0.001 {
+            ground.albedo *= (1.0 - 0.34 * continuum_rut_dep + 0.05 * rut_rim);
+            ground.ao_roughness.x *= (1.0 - 0.24 * continuum_rut_dep);
+            world_n = normalize(vec3<f32>(
+                world_n.x - gran_grad.x,
+                max(world_n.y, 0.25),
+                world_n.z - gran_grad.y,
+            ));
+        }
+    }
+
+    // Lowland winter snow / cold-snap dusting (`soil_weather_season.z`), carved open by continuum tracks.
+    let winter_snow = clamp(soil_weather_season.z, 0.0, 1.0);
+    if winter_snow > 0.02 {
+        let snow_n = 0.62 * value_noise(world_xz * 0.22 + vec2<f32>(4.3, -7.1))
+            + 0.38 * value_noise(world_xz * 0.68 - vec2<f32>(12.1, 6.4));
+        let dust_w = clamp(
+            winter_snow * smoothstep(0.68, 0.90, wn.y) * (0.58 + 0.42 * snow_n) * (1.0 - 0.72 * continuum_rut_dep),
+            0.0,
+            0.88,
+        );
+        let frost_albedo = mix(vec3<f32>(0.76, 0.81, 0.88), vec3<f32>(0.90, 0.93, 0.96), snow_n);
+        ground.albedo = mix(ground.albedo, frost_albedo, dust_w);
+        ground.ao_roughness.y = mix(ground.ao_roughness.y, 0.42, dust_w);
+    }
+
+    // Live rain wetness, squeezed pore-water sheen, and organic rain puddles on flat earth/turf.
+    let rain_wetness = clamp(soil_weather_season.x, 0.0, 1.0);
+    let puddle_cov = clamp(soil_weather_season.w, 0.0, 1.0);
+    let pore_wet = clamp(continuum_cell.y * continuum_meta.scale_params.w, 0.0, 1.0);
+    let eff_wet = clamp(max(rain_wetness, pore_wet * 0.85), 0.0, 1.0);
+    var soil_puddle = 0.0;
+    var soil_reflectance = mix(0.46, 0.29, exposed);
+    if eff_wet > 0.01 && shore_dist >= 0.0 {
+        let wet_var = 0.56 + 0.44 * macro_n;
+        let damp_soil = clamp(eff_wet * wet_var, 0.0, 1.0);
+        let puddle_n = 0.62 * value_noise(world_xz * 0.28 + vec2<f32>(3.7, -5.1))
+            + 0.38 * value_noise(world_xz * 0.82 - vec2<f32>(9.3, 4.2));
+        let thresh = mix(0.76, 0.54, puddle_cov);
+        let flat_ground = smoothstep(0.84, 0.95, wn.y);
+        soil_puddle = smoothstep(thresh, thresh + 0.14, puddle_n)
+            * flat_ground
+            * eff_wet
+            * smoothstep(0.05, 0.28, puddle_cov)
+            * (1.0 - hw.a * 0.35);
+
+        let damp_dark = mix(1.0, mix(0.68, 0.46, soil_puddle), damp_soil);
+        ground.albedo *= damp_dark;
+        let damp_rough = mix(ground.ao_roughness.y, max(ground.ao_roughness.y * 0.52, 0.24), damp_soil);
+        ground.ao_roughness.y = mix(damp_rough, 0.032, soil_puddle);
+        soil_reflectance = mix(soil_reflectance, 0.78, max(soil_puddle, damp_soil * 0.32));
+        if soil_puddle > 0.01 {
+            let wake_n = normalize(vec3<f32>(
+                wn.x - continuum_wake_grad.x,
+                max(wn.y, 0.45),
+                wn.z - continuum_wake_grad.y,
+            ));
+            world_n = normalize(mix(world_n, wake_n, soil_puddle * 0.92));
+        }
+    }
+
     pbr.material.base_color = vec4(ground.albedo, 1.0);
     pbr.material.perceptual_roughness = ground.ao_roughness.y;
-    pbr.material.reflectance = vec3(mix(0.46, 0.29, exposed));
+    pbr.material.reflectance = vec3(soil_reflectance);
     pbr.diffuse_occlusion *= ground.ao_roughness.x;
     pbr.N = world_n;
 
     var result: FragmentOutput;
-    result.color = main_pass_post_lighting_processing(pbr, apply_pbr_lighting(pbr));
+    var lit = apply_pbr_lighting(pbr);
+    if soil_puddle > 0.01 {
+        let ndotv = max(dot(pbr.N, pbr.V), 0.001);
+        let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
+        let sky_mirror = vec3<f32>(0.36, 0.43, 0.52) * ((0.16 + 0.84 * fresnel) * soil_puddle * 0.48);
+        lit = vec4<f32>(lit.rgb + sky_mirror, lit.a);
+    }
+    result.color = main_pass_post_lighting_processing(pbr, lit);
     return result;
 }

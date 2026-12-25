@@ -174,14 +174,95 @@ impl Sandbox {
         self.fauna.spawn(species, pos, pos)
     }
 
-    /// Deterministically seed wildlife across a local/regional area covering all 12 species.
+    /// Species-aware tile filter backed by [`Sandbox::is_wild_fauna_tile_allowed`]:
+    /// - Wild prey (`Deer`, `Fox`, `Hare`, `Grouse`, `Turkey`) strictly require open rural
+    ///   habitat (`is_wild_fauna_tile_allowed`, rejecting buildings, cellars, roads, plazas & urban cores).
+    /// - Waterfowl (`Mallard`, `Heron`) allow open water tiles or wild rural habitat.
+    /// - Urban-tolerant commensals/pets (`Dog`, `Cat`, `Crow`, `Raccoon`, `Rodent`) stay strictly
+    ///   outdoors and clear of building interiors, non-grid OBBs, features, water, and cellars.
+    pub fn is_fauna_species_tile_allowed(&self, species: AnimalSpecies, pt: Point) -> bool {
+        if !pt.in_bounds() {
+            return false;
+        }
+        if species.flees_vehicles_and_player() {
+            return self.is_wild_fauna_tile_allowed(pt);
+        }
+        if species.water_loving() {
+            let tile = self.tile(pt);
+            if tile.terrain == Terrain::Water && tile.feature.is_none() {
+                return true;
+            }
+            return self.is_wild_fauna_tile_allowed(pt);
+        }
+        // Urban-tolerant species: never inside buildings, non-grid OBBs, features, water, or cellars.
+        let tile = self.tile(pt);
+        if tile.feature.is_some()
+            || matches!(
+                tile.terrain,
+                Terrain::Water | Terrain::Floor | Terrain::Rock
+            )
+            || self.effective_building_id_at(pt).is_some()
+            || self.is_indoor_or_building_tile(pt)
+            || self.is_blocked_by_non_grid_building(pt)
+        {
+            return false;
+        }
+        if let crate::WorldSource::Region(region) = self.worldgen()
+            && region.features().pcg_v2
+        {
+            let wx = f64::from(pt.x);
+            let wz = f64::from(pt.y);
+            for rur in region.outer_rural_interiors_in_chunk(pt.chunk()) {
+                if let Some(rc) = &rur.root_cellar {
+                    let dx = wx - rc.stairwell_obb.center[0];
+                    let dz = wz - rc.stairwell_obb.center[1];
+                    let (s, c) = rc.stairwell_obb.angle_rad.sin_cos();
+                    let lx = dx * c + dz * s;
+                    let lz = -dx * s + dz * c;
+                    if lx.abs() <= rc.stairwell_obb.half_extents[0] + 1.5
+                        && lz.abs() <= rc.stairwell_obb.half_extents[1] + 1.5
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn find_allowed_fauna_spawn(&self, species: AnimalSpecies, base: Point) -> Option<Point> {
+        if self.is_fauna_species_tile_allowed(species, base) {
+            return Some(base);
+        }
+        // Deterministic expanding ring search so urban-core seeds place wild prey cleanly in
+        // surrounding rural meadows rather than inside buildings, cellars, or plazas.
+        for ring in [4i32, 8, 14, 24, 40, 64, 96, 140, 200, 280, 420, 600] {
+            for step in 0..16i32 {
+                let (dx, dy) = match step % 4 {
+                    0 => (ring, -ring + (step / 4) * (ring / 2)),
+                    1 => (-ring, ring - (step / 4) * (ring / 2)),
+                    2 => (-ring + (step / 4) * (ring / 2), ring),
+                    _ => (ring - (step / 4) * (ring / 2), -ring),
+                };
+                let cand = Point::new(base.x + dx, base.y + dy);
+                if self.is_fauna_species_tile_allowed(species, cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    /// Deterministically seed wildlife across a local/regional area covering all 12 species,
+    /// enforcing [`Sandbox::is_wild_fauna_tile_allowed`] so zero wild fauna spawn indoors,
+    /// inside building cellars, or inside non-grid urban cores.
     pub fn seed_wildlife_around(&mut self, center: Point) {
         for (i, &species) in AnimalSpecies::ALL.iter().enumerate() {
             let offset_x = ((i as i32 * 7) % 29) - 14;
             let offset_y = ((i as i32 * 11) % 29) - 14;
             let pt = Point::new(center.x + offset_x, center.y + offset_y);
-            if pt.in_bounds() {
-                self.fauna.spawn(species, pt, pt);
+            if let Some(valid) = self.find_allowed_fauna_spawn(species, pt) {
+                self.fauna.spawn(species, valid, valid);
             }
         }
     }
@@ -250,10 +331,16 @@ impl Sandbox {
                 };
                 let steps = (elapsed_ticks as i32).clamp(1, 3);
                 for _ in 0..steps {
-                    let next = Point::new(animal.pos.x + fdx, animal.pos.y + fdy);
-                    if next.in_bounds() && self.tile(next).terrain != Terrain::Water {
+                    let candidates = [(fdx, fdy), (-fdy, fdx), (fdy, -fdx)];
+                    if let Some((sx, sy, next)) = candidates.into_iter().find_map(|(cx, cy)| {
+                        let n = Point::new(animal.pos.x + cx, animal.pos.y + cy);
+                        self.is_fauna_species_tile_allowed(animal.species, n)
+                            .then_some((cx, cy, n))
+                    }) {
                         animal.pos = next;
-                        animal.facing = facing_from_step(fdx, fdy, animal.facing);
+                        animal.facing = facing_from_step(sx, sy, animal.facing);
+                    } else {
+                        break;
                     }
                 }
                 animal.target = Some(animal.pos);
@@ -281,10 +368,16 @@ impl Sandbox {
                     let (dx, dy) = step_toward(animal.pos, bin_pt);
                     let steps = (elapsed_ticks as i32).clamp(1, 2);
                     for _ in 0..steps {
-                        let next = Point::new(animal.pos.x + dx, animal.pos.y + dy);
-                        if next.in_bounds() {
+                        let candidates = [(dx, dy), (-dy, dx), (dy, -dx)];
+                        if let Some((sx, sy, next)) = candidates.into_iter().find_map(|(cx, cy)| {
+                            let n = Point::new(animal.pos.x + cx, animal.pos.y + cy);
+                            self.is_fauna_species_tile_allowed(animal.species, n)
+                                .then_some((cx, cy, n))
+                        }) {
                             animal.pos = next;
-                            animal.facing = facing_from_step(dx, dy, animal.facing);
+                            animal.facing = facing_from_step(sx, sy, animal.facing);
+                        } else {
+                            break;
                         }
                     }
                 }
@@ -313,6 +406,59 @@ impl Sandbox {
             }
 
             self.fauna.animals[idx] = animal;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_wildlife_and_step_fauna_never_enter_buildings_or_urban_core() {
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        );
+        features.pcg_v2 = true;
+        features.non_grid_towns = true;
+        let mut world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("v400 region");
+        let center = match world.worldgen() {
+            crate::WorldSource::Region(r) => r.non_grid_start_point(),
+            crate::WorldSource::Expedition(_) => Point::new(0, 0),
+        };
+
+        world.seed_wildlife_around(center);
+        for animal in world.fauna_agents() {
+            assert!(
+                world.is_fauna_species_tile_allowed(animal.species, animal.pos),
+                "seeded {:?} landed on disallowed tile {:?}",
+                animal.species,
+                animal.pos
+            );
+            if animal.species.flees_vehicles_and_player() {
+                assert!(
+                    world.is_wild_fauna_tile_allowed(animal.pos),
+                    "wild prey {:?} must satisfy is_wild_fauna_tile_allowed at {:?}",
+                    animal.species,
+                    animal.pos
+                );
+            }
+        }
+
+        // Step wildlife with player near each animal; fleeing must stay strictly on allowed tiles.
+        world.step_fauna_ticks(3);
+        for animal in world.fauna_agents() {
+            assert!(
+                world.is_fauna_species_tile_allowed(animal.species, animal.pos),
+                "stepped {:?} moved onto disallowed tile {:?}",
+                animal.species,
+                animal.pos
+            );
         }
     }
 }

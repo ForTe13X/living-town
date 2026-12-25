@@ -739,7 +739,7 @@ fn still_beside(world: &Sandbox, id: u64) -> bool {
     let Some(slot) = agents.slot_for_stable_id(id) else {
         return false;
     };
-    if slot == AgentId(0) || !agents.is_alive(slot) {
+    if slot == world.active_protagonist_id() || !agents.is_alive(slot) {
         return false;
     }
     let pos = world.agent_position(slot);
@@ -792,9 +792,10 @@ fn start_showcase_dialogue(world: &Sandbox, npc_cursor: usize) -> MultiTurnDialo
         .map(|(id, _, _)| id)
         .collect();
     if live_ids.is_empty() {
-        for idx in 1..world.agent_store().len().min(32) {
+        let active_id = world.active_protagonist_id();
+        for idx in 0..world.agent_store().len().min(32) {
             let id = AgentId(idx as u32);
-            if world.agent_store().is_alive(id) {
+            if id != active_id && world.agent_store().is_alive(id) {
                 live_ids.push(id);
             }
         }
@@ -817,7 +818,7 @@ fn start_showcase_dialogue(world: &Sandbox, npc_cursor: usize) -> MultiTurnDialo
     let ctx = DialogueWorldContext {
         npc_stable_id: npc_id,
         npc_name: npc_name.to_string(),
-        player_stable_id: 0,
+        player_stable_id: world.protagonist_economy_id(),
         tick: world.inhabitant_tick(),
         player_career_tier: gl.career.tier,
         active_hazard: gl.hazard.active_hazard,

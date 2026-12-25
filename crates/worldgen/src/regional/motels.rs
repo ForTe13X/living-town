@@ -28,19 +28,23 @@ const COURT_DEPTH: i32 = 10;
 // Two metre pedestrian path, a planted separation, and a five metre vehicle driveway.
 const LANES: [i32; 7] = [-1, 0, 5, 6, 7, 8, 9];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum MotelContext {
     RuralGateway,
     TownNeighborhood,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum MotelDistrictFit {
     TownCollector,
     SparseCollector,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MotelBuilding {
     pub site: MotelSite,
     pub context: MotelContext,
@@ -64,7 +68,9 @@ pub struct MotelBuilding {
     apron_depth: i32,
     shoulders: [i32; 7],
     bounds: Rect,
+    #[serde(skip)]
     plan: Arc<OnceLock<BuildingPlan>>,
+    #[serde(skip)]
     gallery: Arc<OnceLock<Option<MotelGallery>>>,
 }
 impl MotelBuilding {
@@ -214,7 +220,7 @@ impl MotelBuilding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MotelSitingStats {
     pub context: MotelContext,
     pub tier: SettlementKind,
@@ -239,10 +245,16 @@ impl MotelSitingStats {
 }
 const MAX_MOTEL_PLAN_CACHE: usize = 512;
 
+fn default_motel_plan_cache() -> Mutex<LruCache<Point, Arc<BuildingPlan>>> {
+    Mutex::new(LruCache::new(MAX_MOTEL_PLAN_CACHE))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct MotelAtlas {
     sites: Vec<MotelBuilding>,
     chunks: FxHashMap<ChunkCoord, Vec<usize>>,
     stats: Vec<MotelSitingStats>,
+    #[serde(skip, default = "default_motel_plan_cache")]
     plan_cache: Mutex<LruCache<Point, Arc<BuildingPlan>>>,
 }
 

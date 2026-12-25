@@ -6,7 +6,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum WorksWarehouseZone {
     Receiving,
     Aisle,
@@ -16,7 +18,7 @@ pub enum WorksWarehouseZone {
     Washroom,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorksWarehouseDock {
     pub door: Point,
     pub rack: Point,
@@ -25,7 +27,7 @@ pub struct WorksWarehouseDock {
     pub route: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorksWarehouseLayout {
     pub partition: Vec<[Point; 2]>,
     pub openings: Vec<[Point; 2]>,

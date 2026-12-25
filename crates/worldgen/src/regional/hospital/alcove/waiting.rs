@@ -18,7 +18,7 @@ fn distance(a: Point, b: Point) -> u32 {
 }
 const PUBLIC: FloorCellKind = FloorCellKind::Room(RoomKind::Circulation);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClinicalWaiting {
     pub sofa: [PropSlot; 2],
     pub picture_wall: [Point; 2],

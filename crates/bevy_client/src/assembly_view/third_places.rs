@@ -24,6 +24,29 @@ use super::{
 };
 use crate::scene_kit::fixture_catalog::grounded_prop_y;
 
+/// Path to the imported Civic Plaza corner shade tree that receives ArchViz sightline Bayer dither.
+pub(super) const PLAZA_LINDEN_TREE_PATH: &str = "kits/models/urban_plaza_linden_tree.glb";
+
+/// Compute the render-local `(position, rotation)` for the live swappable `OPEN`/`CLOSED` door
+/// status plaque on an enclosed third-place venue (`Cafe` / `TavernPub`; `None` for open-air plazas).
+pub(super) fn status_plaque_anchor(
+    site: &ThirdPlaceSite,
+    origin: worldgen::Point,
+    base_y: f32,
+) -> Option<(Vec3, Quat)> {
+    if site.kind.is_open_air() {
+        return None;
+    }
+    let (wi, di) = site.kind.footprint_m();
+    let w = wi as f32;
+    let d = di as f32;
+    let base = ground(site.min) - ground(origin) + Vec3::new(-0.5, base_y + FLOOR, -0.5);
+    Some((
+        base + Vec3::new((w * 0.5 + 1.24).min(w - 0.65), 1.92, d + 0.145),
+        Quat::IDENTITY,
+    ))
+}
+
 struct Builder<'a> {
     mesh: &'a mut Batch,
     base: Vec3,
@@ -65,6 +88,59 @@ impl Builder<'_> {
         let p2 = self.base + Vec3::new(x1, y, z1);
         let p3 = self.base + Vec3::new(x1, y, z0);
         self.mesh.surface_face([p0, p1, p2, p3], tint, s);
+    }
+
+    #[inline]
+    fn surface_tapered(
+        &mut self,
+        base: Vec3,
+        size: Vec3,
+        top_scale: f32,
+        tint: Tint,
+        surface: Surface,
+    ) {
+        let x = 0.5 * size.x;
+        let z = 0.5 * size.z;
+        let ring = [
+            Vec3::new(-x, 0.0, -z),
+            Vec3::new(-x, 0.0, z),
+            Vec3::new(x, 0.0, z),
+            Vec3::new(x, 0.0, -z),
+        ];
+        self.mesh.surface_prism(
+            ring.map(|p| base + p),
+            ring.map(|p| base + Vec3::Y * size.y + p * top_scale),
+            tint,
+            surface,
+        );
+    }
+
+    #[inline]
+    fn octagonal_up_disc(
+        &mut self,
+        cx: f32,
+        cz: f32,
+        y: f32,
+        apothem: f32,
+        tint: Tint,
+        surface: Surface,
+    ) {
+        // Matches octagonal fountain rim segments placed at `ang = (i + 0.5) * TAU / 8`, whose
+        // 8 interior corners sit at `theta = k * TAU / 8` with circumradius `apothem / cos(PI/8)`.
+        let r_vert = apothem / (std::f32::consts::PI / 8.0).cos();
+        let center = self.base + Vec3::new(cx, y, cz);
+        let verts: [Vec3; 8] = std::array::from_fn(|k| {
+            let a = (k as f32) * TAU / 8.0;
+            self.base + Vec3::new(cx + a.sin() * r_vert, y, cz + a.cos() * r_vert)
+        });
+        for k in 0..4 {
+            let i0 = k * 2;
+            let i1 = i0 + 1;
+            let i2 = (i0 + 2) % 8;
+            // CCW when viewed from +Y -> exact +Y upward surface normal.
+            self.mesh
+                .surface_face([center, verts[i0], verts[i1], verts[i2]], tint, surface);
+        }
     }
 
     #[inline]
@@ -318,6 +394,7 @@ impl Builder<'_> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hipped_roof(
         &mut self,
         x0: f32,
@@ -329,6 +406,7 @@ impl Builder<'_> {
         inset: f32,
         tint: Tint,
         ridge_tint: Tint,
+        snow: worldgen::WinterSnowDriftProfile,
     ) {
         let rx0 = (x0 + inset).min((x0 + x1) * 0.5 - 0.1);
         let rx1 = (x1 - inset).max((x0 + x1) * 0.5 + 0.1);
@@ -346,6 +424,32 @@ impl Builder<'_> {
         self.quad_ccw([b, a, r0, r1], shade_n, Surface::Slate);
         self.quad_ccw([c, b, r1, r1], shade_e, Surface::Slate);
         self.quad_ccw([a, d, r0, r0], shade_e, Surface::Slate);
+        if snow.active {
+            let cap_h = snow.roof_snow_cap_thickness_m.clamp(0.12, 0.30);
+            let snow_tint = color([0.95, 0.97, 1.0], 1.0);
+            let lift = Vec3::Y * cap_h;
+            let lift_r = Vec3::Y * (cap_h * 1.08);
+            self.quad_ccw(
+                [d + lift, c + lift, r1 + lift_r, r0 + lift_r],
+                snow_tint,
+                Surface::Felt,
+            );
+            self.quad_ccw(
+                [b + lift, a + lift, r0 + lift_r, r1 + lift_r],
+                snow_tint,
+                Surface::Felt,
+            );
+            self.quad_ccw(
+                [c + lift, b + lift, r1 + lift_r, r1 + lift_r],
+                snow_tint,
+                Surface::Felt,
+            );
+            self.quad_ccw(
+                [a + lift, d + lift, r0 + lift_r, r0 + lift_r],
+                snow_tint,
+                Surface::Felt,
+            );
+        }
         // Solid fascia soffit plate so no edge hairline shows underneath.
         self.rect(x0, x1, y_eave - 0.14, y_eave + 0.02, z0, z1, ridge_tint);
         // Ridge coping beam.
@@ -360,6 +464,7 @@ impl Builder<'_> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gabled_roof(
         &mut self,
         x0: f32,
@@ -371,6 +476,7 @@ impl Builder<'_> {
         tint: Tint,
         gable: Tint,
         trim: Tint,
+        snow: worldgen::WinterSnowDriftProfile,
     ) {
         let rz = (z0 + z1) * 0.5;
         let a = Vec3::new(x0, y_eave, z0);
@@ -382,6 +488,22 @@ impl Builder<'_> {
         let shade_n = [tint[0] * 0.82, tint[1] * 0.83, tint[2] * 0.86, tint[3]];
         self.quad_ccw([d, c, r1, r0], tint, Surface::Slate);
         self.quad_ccw([b, a, r0, r1], shade_n, Surface::Slate);
+        if snow.active {
+            let cap_h = snow.roof_snow_cap_thickness_m.clamp(0.12, 0.30);
+            let snow_tint = color([0.95, 0.97, 1.0], 1.0);
+            let lift = Vec3::Y * cap_h;
+            let lift_r = Vec3::Y * (cap_h * 1.08);
+            self.quad_ccw(
+                [d + lift, c + lift, r1 + lift_r, r0 + lift_r],
+                snow_tint,
+                Surface::Felt,
+            );
+            self.quad_ccw(
+                [b + lift, a + lift, r0 + lift_r, r1 + lift_r],
+                snow_tint,
+                Surface::Felt,
+            );
+        }
         // Inset masonry gable end triangles.
         let gx0 = x0 + 0.35;
         let gx1 = x1 - 0.35;
@@ -429,11 +551,13 @@ pub(super) fn build_site_geometry(
     let hour = f32::from(minute_of_day) / 60.0;
     let evening = !(6.5..18.5).contains(&hour);
 
+    let snow_seed = (site.id.x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (site.id.y as u64);
+    let snow = super::non_grid::evaluate_active_winter_snow(world, 28.0, snow_seed);
+
     match site.kind {
-        ThirdPlaceKind::Cafe => build_cafe(&mut output, base, w, d, evening),
-        ThirdPlaceKind::TavernPub => build_tavern(&mut output, base, w, d, evening),
+        ThirdPlaceKind::Cafe => build_cafe(&mut output, base, w, d, evening, snow),
+        ThirdPlaceKind::TavernPub => build_tavern(&mut output, base, w, d, evening, snow),
         ThirdPlaceKind::CivicPlaza => {
-            let wet_puddles_01 = super::non_grid::evaluate_active_wet_puddles(world).coverage_01;
             build_civic_plaza(
                 &mut output.exterior.ground,
                 Some(&mut output.exterior_imports),
@@ -442,7 +566,7 @@ pub(super) fn build_site_geometry(
                 d,
                 evening,
                 minute_of_day,
-                wet_puddles_01,
+                snow,
                 Lod::Near,
             );
             build_civic_plaza(
@@ -453,7 +577,7 @@ pub(super) fn build_site_geometry(
                 d,
                 evening,
                 minute_of_day,
-                wet_puddles_01,
+                snow,
                 Lod::Near,
             );
             output.interior_lights.push(work_block::office::Light {
@@ -480,11 +604,12 @@ pub(super) fn emit_chunk_open_plazas(
     let minute_of_day = world.world_clock().minute_of_day % 1_440;
     let hour = f32::from(minute_of_day) / 60.0;
     let evening = !(6.5..18.5).contains(&hour);
-    let wet_puddles_01 = super::non_grid::evaluate_active_wet_puddles(world).coverage_01;
     for site in region.third_places() {
         if !site.kind.is_open_air() || site.min.chunk() != coord {
             continue;
         }
+        let snow_seed = (site.id.x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (site.id.y as u64);
+        let snow = super::non_grid::evaluate_active_winter_snow(world, 28.0, snow_seed);
         let base = ground(site.min) - origin + Vec3::new(-0.5, FLOOR, -0.5);
         let (wi, di) = site.kind.footprint_m();
         build_civic_plaza(
@@ -495,13 +620,20 @@ pub(super) fn emit_chunk_open_plazas(
             di as f32,
             evening,
             minute_of_day,
-            wet_puddles_01,
+            snow,
             lod,
         );
     }
 }
 
-fn build_cafe(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening: bool) {
+fn build_cafe(
+    output: &mut BuildingGeometry,
+    base: Vec3,
+    w: f32,
+    d: f32,
+    evening: bool,
+    snow: worldgen::WinterSnowDriftProfile,
+) {
     let cream = color([0.92, 0.88, 0.80], 1.0);
     let forest = color([0.16, 0.32, 0.24], 1.0);
     let forest_dark = color([0.11, 0.23, 0.17], 1.0);
@@ -894,6 +1026,7 @@ fn build_cafe(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening
             2.9,
             slate,
             forest_dark,
+            snow,
         );
         eb.rect(
             2.05,
@@ -1155,7 +1288,14 @@ fn build_cafe(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening
     ]);
 }
 
-fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening: bool) {
+fn build_tavern(
+    output: &mut BuildingGeometry,
+    base: Vec3,
+    w: f32,
+    d: f32,
+    evening: bool,
+    snow: worldgen::WinterSnowDriftProfile,
+) {
     let brick = color([0.48, 0.24, 0.19], 1.0);
     let mahogany = color([0.24, 0.13, 0.09], 1.0);
     let walnut = color([0.36, 0.22, 0.14], 1.0);
@@ -1295,6 +1435,7 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
             slate,
             brick,
             mahogany,
+            snow,
         );
         for &cx in &[1.2_f32, w - 2.1] {
             eb.rect(cx, cx + 0.92, h_ext + 0.45, h_ext + 2.95, 4.45, 5.55, brick);
@@ -1571,7 +1712,7 @@ fn build_civic_plaza(
     d: f32,
     evening: bool,
     minute_of_day: u16,
-    wet_puddles_01: f32,
+    snow: worldgen::WinterSnowDriftProfile,
     lod: Lod,
 ) {
     let mut pb = Builder { mesh, base };
@@ -1582,9 +1723,11 @@ fn build_civic_plaza(
     let cedar = color([0.64, 0.44, 0.26], 1.0);
     let steel = color([0.17, 0.19, 0.21], 1.0);
     let bronze = color([0.36, 0.30, 0.20], 1.0);
-    let basin_bed = color([0.12, 0.30, 0.34], 1.0);
-    let water = color([0.23, 0.62, 0.69], 0.90);
-    let spray = color([0.80, 0.93, 0.96], 0.88);
+    let basin_bed = color([0.16, 0.21, 0.22], 1.0);
+    // Neutral subtle mineral tint lets `Surface::PoolWater` (`water.wesl`) drive Snell Beer-Lambert
+    // absorption, dual-scroll capillary ripples, caustics, and mirror Fresnel sky reflections.
+    let water = color([0.88, 0.94, 0.96], 0.92);
+    let spray = color([0.86, 0.92, 0.96], 0.72);
     let soil = color([0.26, 0.20, 0.14], 1.0);
     let globe = if evening {
         color([1.0, 0.91, 0.66], 1.0)
@@ -1595,8 +1738,20 @@ fn build_civic_plaza(
     let cz = d * 0.5;
 
     // Stepped limestone plaza terrace & geometric herringbone-inspired brick quadrants.
+    // Top paved deck uses `Surface::ParkSetts` / `Surface::FrontageBroomConcrete` / `Surface::Terrazzo`
+    // so live `ContinuumPatchyWetnessMaterial` (`patchy_wetness.wesl`) drives rain puddles,
+    // Fresnel sky reflections, and pedestrian footfall ripples across the entire plaza!
     pb.rect(-0.55, w + 0.55, -FLOOR, 0.10, -0.55, d + 0.55, curb);
     pb.rect(-0.20, w + 0.20, 0.10, 0.18, -0.20, d + 0.20, limestone);
+    pb.up_quad(
+        -0.18,
+        w + 0.18,
+        0.184,
+        -0.18,
+        d + 0.18,
+        limestone,
+        Surface::ParkSetts,
+    );
     for qz in [0.55_f32, cz + 1.55] {
         for qx in [0.55_f32, cx + 1.55] {
             let qw = cx - 2.10;
@@ -1613,7 +1768,7 @@ fn build_civic_plaza(
                         tz0,
                         tz0 + tw - 0.08,
                         tint,
-                        Surface::FrontageBroomConcrete,
+                        Surface::CornerClaySetts,
                     );
                 }
             }
@@ -1627,7 +1782,7 @@ fn build_civic_plaza(
             Vec3::new(7.4, 0.03, 3.2),
             Quat::from_rotation_y(ang),
             limestone,
-            Surface::TowerDressedStone,
+            Surface::Terrazzo,
         );
     }
     for &(sx0, sx1) in &[(-0.15_f32, 5.45), (10.55, w + 0.15)] {
@@ -1663,73 +1818,57 @@ fn build_civic_plaza(
             Surface::Terrazzo,
         );
     }
-    pb.up_quad(
-        cx - 2.38,
-        cx + 2.38,
-        0.22,
-        cz - 2.38,
-        cz + 2.38,
-        basin_bed,
-        Surface::Concrete,
-    );
-    pb.up_quad(
-        cx - 2.42,
-        cx + 2.42,
-        0.56,
-        cz - 2.42,
-        cz + 2.42,
-        water,
-        Surface::PoolWater,
-    );
-    // Double pedestal stone bowls & delicate central jet plume.
-    pb.mesh.tapered(
+    // Exact octagonal stone basin bed & `Surface::PoolWater` (`water.wesl`) tucked cleanly inside
+    // the 8-sided dressed-limestone rim (`r_mid = 2.65`, inner apothem = `2.48 m`).
+    pb.octagonal_up_disc(cx, cz, 0.22, 2.50, basin_bed, Surface::TowerDressedStone);
+    pb.octagonal_up_disc(cx, cz, 0.56, 2.52, water, Surface::PoolWater);
+    // Double carved PBR masonry pedestal stone bowls (`TowerDressedStone` / `ResidentialLimestone`),
+    // rippled `Surface::PoolWater` upper basin & translucent `Surface::Water` jet plume.
+    pb.surface_tapered(
         base + Vec3::new(cx, 0.22, cz),
         Vec3::new(1.15, 0.95, 1.15),
         0.62,
         curb,
+        Surface::TowerDressedStone,
     );
-    pb.mesh.tapered(
+    pb.surface_tapered(
         base + Vec3::new(cx, 1.14, cz),
         Vec3::new(1.10, 0.34, 1.10),
         1.85,
         limestone,
+        Surface::ResidentialLimestone,
     );
-    pb.up_quad(
-        cx - 0.84,
-        cx + 0.84,
-        1.49,
-        cz - 0.84,
-        cz + 0.84,
-        water,
-        Surface::PoolWater,
-    );
-    pb.mesh.tapered(
+    pb.octagonal_up_disc(cx, cz, 1.49, 0.84, water, Surface::PoolWater);
+    pb.surface_tapered(
         base + Vec3::new(cx, 1.44, cz),
         Vec3::new(0.56, 0.72, 0.56),
         0.58,
         curb,
+        Surface::TowerDressedStone,
     );
-    pb.mesh.tapered(
+    pb.surface_tapered(
         base + Vec3::new(cx, 2.12, cz),
         Vec3::new(0.54, 0.24, 0.54),
         1.72,
         limestone,
+        Surface::ResidentialLimestone,
     );
-    pb.mesh.tapered(
+    // Cast-bronze finial nozzle & animated translucent water jet / concentric ripple ring.
+    pb.surface_tapered(
         base + Vec3::new(cx, 2.34, cz),
-        Vec3::new(0.18, 0.92, 0.18),
-        0.25,
-        spray,
+        Vec3::new(0.18, 0.24, 0.18),
+        0.52,
+        bronze,
+        Surface::TowerDressedStone,
     );
-    pb.rect(
-        cx - 0.32,
-        cx + 0.32,
-        0.57,
-        0.60,
-        cz - 0.32,
-        cz + 0.32,
+    pb.surface_tapered(
+        base + Vec3::new(cx, 2.56, cz),
+        Vec3::new(0.12, 0.72, 0.12),
+        0.24,
         spray,
+        Surface::Water,
     );
+    pb.octagonal_up_disc(cx, cz, 0.574, 0.44, spray, Surface::PoolWater);
 
     // 4 raised stone seat-planters cradling multi-tier tapered corner shade trees.
     for (idx, &(px, pz)) in [
@@ -1774,7 +1913,7 @@ fn build_civic_plaza(
                 let yaw = (idx as f32) * 1.48 + 0.35;
                 let sc = 0.94 + (idx % 3) as f32 * 0.04;
                 out_imports.push(ImportedFixture {
-                    path: "kits/models/urban_plaza_linden_tree.glb",
+                    path: PLAZA_LINDEN_TREE_PATH,
                     pose: Transform::from_translation(base + Vec3::new(px, 0.625, pz))
                         .with_rotation(Quat::from_rotation_y(yaw))
                         .with_scale(Vec3::splat(sc)),
@@ -1833,11 +1972,12 @@ fn build_civic_plaza(
         (4.85, 11.15),
         (11.15, 11.15),
     ] {
-        pb.mesh.tapered(
+        pb.surface_tapered(
             base + Vec3::new(lx, 0.18, lz),
             Vec3::new(0.32, 0.55, 0.32),
             0.52,
             steel,
+            Surface::TowerDressedStone,
         );
         pb.rect(
             lx - 0.055,
@@ -1932,11 +2072,12 @@ fn build_civic_plaza(
         curb,
         Surface::TowerDressedStone,
     );
-    pb.mesh.tapered(
+    pb.surface_tapered(
         base + Vec3::new(clx, 3.12, clz),
         Vec3::new(0.46, 0.36, 0.46),
         0.78,
         bronze,
+        Surface::TowerDressedStone,
     );
     // Chamfered 4-sided bronze clock drum (`y = 3.48..4.34`).
     let clock_cy = 3.91_f32;
@@ -2021,11 +2162,12 @@ fn build_civic_plaza(
         );
     }
     // Stepped bronze pagoda cap + warm glowing civic lantern finial on top (`y = 4.34..4.98`).
-    pb.mesh.tapered(
+    pb.surface_tapered(
         base + Vec3::new(clx, 4.34, clz),
         Vec3::new(0.92, 0.24, 0.92),
         0.42,
         bronze,
+        Surface::TowerDressedStone,
     );
     pb.rect(
         clx - 0.15,
@@ -2036,44 +2178,35 @@ fn build_civic_plaza(
         clz + 0.15,
         globe,
     );
-    pb.mesh.tapered(
+    pb.surface_tapered(
         base + Vec3::new(clx, 4.84, clz),
         Vec3::new(0.36, 0.18, 0.36),
         0.10,
         brass_bright,
+        Surface::TowerDressedStone,
     );
 
-    // `v53` Priority `3` (`T4` `WetWeatherPuddleProfile`): Thin specular rain-puddle water films &
-    // damp stone reflection rims across the paved brick & limestone CivicPlaza apron.
-    if wet_puddles_01 > 0.05 {
-        let cov = wet_puddles_01.clamp(0.18, 0.95);
-        let damp_rim = color([0.24, 0.22, 0.20], 0.85);
-        let puddle_film = color([0.13, 0.25, 0.34], 0.94);
-        for (px_p, pz_p, hw_p, hd_p) in [
-            (cx * 0.46, cz * 0.44, 1.85 * cov, 1.25 * cov),
-            (w - cx * 0.46, cz * 0.46, 1.75 * cov, 1.18 * cov),
-            (cx * 0.44, d - cz * 0.44, 1.95 * cov, 1.32 * cov),
-            (w - cx * 0.44, d - cz * 0.42, 1.80 * cov, 1.24 * cov),
-            (cx, d - 2.35, 2.35 * cov, 1.05 * cov),
-            (cx, 2.35, 2.10 * cov, 0.95 * cov),
-        ] {
-            pb.up_quad(
-                px_p - hw_p - 0.22,
-                px_p + hw_p + 0.22,
-                0.248,
-                pz_p - hd_p - 0.22,
-                pz_p + hd_p + 0.22,
-                damp_rim,
-                Surface::Asphalt,
-            );
-            pb.up_quad(
-                px_p - hw_p,
-                px_p + hw_p,
-                0.256,
-                pz_p - hd_p,
-                pz_p + hd_p,
-                puddle_film,
-                Surface::Water,
+    // Winter windward snow drifts tucked against north pergola & perimeter parapets when snowpack is active.
+    if snow.active {
+        let snow_tint = color([0.95, 0.97, 1.0], 1.0);
+        let drift_h = snow.windward_eave_drift_height_m.clamp(0.18, 0.42);
+        // Snow cap along north pergola cedar beams & windward drift behind north parapet.
+        pb.mesh.surface_box(
+            base + Vec3::new(
+                8.0,
+                3.20 + snow.roof_snow_cap_thickness_m.clamp(0.06, 0.16) * 0.5,
+                1.74,
+            ),
+            Vec3::new(5.1, snow.roof_snow_cap_thickness_m.clamp(0.06, 0.16), 2.10),
+            snow_tint,
+            Surface::Felt,
+        );
+        for &(sx0, sx1) in &[(0.15_f32, 5.20), (10.80, w - 0.15)] {
+            pb.mesh.surface_box(
+                base + Vec3::new((sx0 + sx1) * 0.5, 0.20 + drift_h * 0.40, 0.58),
+                Vec3::new((sx1 - sx0).max(0.5), drift_h * 0.80, 0.85),
+                snow_tint,
+                Surface::Felt,
             );
         }
     }

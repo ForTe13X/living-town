@@ -4,7 +4,7 @@ use super::{WorksAddress, WorksAtlas, WorksDistrictKind, WorksSurface, bare};
 use crate::{Point, regional::RegionalWorld};
 use std::cmp::Reverse;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorksPedestrianPassage {
     /// First tile of the connection to the existing public footway.
     pub public_landing: Point,

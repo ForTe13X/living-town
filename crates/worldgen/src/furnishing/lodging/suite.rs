@@ -6,21 +6,27 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry as MapEntry};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum GuestSuiteLayout {
     Compact,
     Standard,
     Extended,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum GuestFinishTier {
     Serviceable,
     Refined,
     Premium,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum GuestZoneKind {
     Entry,
     Circulation,
@@ -32,7 +38,7 @@ pub enum GuestZoneKind {
     Bathing,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestSuiteZone {
     pub kind: GuestZoneKind,
     /// Floor cells owned by this zone, including its fixture footprints.
@@ -53,7 +59,9 @@ impl GuestSuiteZone {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum GuestDecorKind {
     Stationery,
     DeskReading,
@@ -61,13 +69,13 @@ pub enum GuestDecorKind {
     ShelfCollection,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestDecor {
     pub support: PropSlot,
     pub kind: GuestDecorKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestSuitePlan {
     pub layout: GuestSuiteLayout,
     pub tier: GuestFinishTier,

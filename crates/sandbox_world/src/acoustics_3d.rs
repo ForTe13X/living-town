@@ -15,6 +15,7 @@
 
 use std::f32::consts::PI;
 use std::ops::{Add, Sub};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Canonical audio sample rate matching `bevy-survival-lab` `v47/v48/v49` spatial audio mux.
 pub const SAMPLE_RATE_HZ: f32 = 48_000.0;
@@ -4489,6 +4490,644 @@ impl CoupledApertureReverbBus {
 }
 
 // =============================================================================
+// WAVE 5B P8: N-ROOM (<= 6-ROOM BFS) COUPLED APERTURE GRAPH & LOCK-FREE SPSC QUEUE
+// =============================================================================
+
+/// Maximum number of coupled rooms supported by [`MultiRoomApertureGraph`].
+pub const MAX_COUPLED_ROOMS: usize = 6;
+
+/// Weighted doorway / corridor acoustic aperture connecting two coupled rooms (`room_a <-> room_b`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ApertureLink {
+    pub room_a: usize,
+    pub room_b: usize,
+    /// Open doorway or corridor cross-sectional area (`m^2`, clamped to `0.0..=12.0`).
+    pub area_m2: f32,
+    /// Smooth doorway openness weight (`0.0` = closed, `1.0` = fully open) for click-free crossfade.
+    pub openness_01: f32,
+    /// Corridor propagation path length (`m`, `>= 0.0`) contributing delay and air/wall damping.
+    pub corridor_length_m: f32,
+}
+
+impl ApertureLink {
+    #[inline]
+    pub fn effective_area_m2(&self) -> f32 {
+        finite_or(self.area_m2, 0.0).clamp(0.0, 12.0)
+            * finite_or(self.openness_01, 0.0).clamp(0.0, 1.0)
+    }
+}
+
+/// Per-room energy-conserving coupling contribution emitted by
+/// [`MultiRoomApertureGraph::solve_bfs_coupled_reverb`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoomCouplingContribution {
+    pub room_index: usize,
+    pub bfs_hops: u8,
+    /// Passive energy-conserving weight (`sum_i energy_weight == 1.0` across reachable rooms).
+    pub energy_weight: f32,
+    /// Constant-power amplitude gain (`sqrt(energy_weight)`).
+    pub amplitude_gain: f32,
+    /// Aperture-loaded Eyring reverberation time (`s`) of this room.
+    pub effective_rt60_s: f32,
+    /// Cumulative edge-diffraction low-pass cutoff (`Hz`) along the shortest BFS path.
+    pub diffraction_lpf_hz: f32,
+    /// Propagation pre-delay (`ms`) from listener room through corridor apertures.
+    pub propagation_delay_ms: f32,
+}
+
+/// Complete `<= 6`-room BFS coupled-aperture reverb solution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiRoomCoupledSolution {
+    pub listener_room: usize,
+    pub room_count: usize,
+    pub max_hops_reached: u8,
+    pub contributions: [RoomCouplingContribution; MAX_COUPLED_ROOMS],
+    /// Strictly conserved passive total energy (`<= 1.0 + 1e-5`).
+    pub total_energy_sum: f32,
+    /// Listener-room early decay `RT60` (`s`).
+    pub early_rt60_s: f32,
+    /// Dominant coupled late-tail `RT60` (`s`) across reachable rooms with active coupling.
+    pub dominant_late_rt60_s: f32,
+    /// Energy-weighted blended aperture diffraction cutoff (`Hz`).
+    pub blended_diffraction_lpf_hz: f32,
+}
+
+/// Fixed-capacity (`<= 6`-room) undirected coupled-room acoustic aperture graph generalizing
+/// [`CoupledApertureReverbBus`] to multi-room corridors, halls, vaults, and sanctuaries with
+/// zero heap allocation during BFS solving.
+#[derive(Clone, Debug)]
+pub struct MultiRoomApertureGraph {
+    rooms: [CoupledRoomSpec; MAX_COUPLED_ROOMS],
+    room_count: usize,
+    links: [[Option<ApertureLink>; MAX_COUPLED_ROOMS]; MAX_COUPLED_ROOMS],
+}
+
+impl Default for MultiRoomApertureGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiRoomApertureGraph {
+    pub fn new() -> Self {
+        Self {
+            rooms: [CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM; MAX_COUPLED_ROOMS],
+            room_count: 0,
+            links: [[None; MAX_COUPLED_ROOMS]; MAX_COUPLED_ROOMS],
+        }
+    }
+
+    /// Add up to [`MAX_COUPLED_ROOMS`] (`6`) rooms, returning the assigned room index.
+    pub fn add_room(&mut self, spec: CoupledRoomSpec) -> Option<usize> {
+        if self.room_count >= MAX_COUPLED_ROOMS {
+            return None;
+        }
+        let idx = self.room_count;
+        self.rooms[idx] = spec;
+        self.room_count += 1;
+        Some(idx)
+    }
+
+    #[inline]
+    pub fn room_count(&self) -> usize {
+        self.room_count
+    }
+
+    #[inline]
+    pub fn room(&self, idx: usize) -> Option<CoupledRoomSpec> {
+        (idx < self.room_count).then_some(self.rooms[idx])
+    }
+
+    /// Connect two distinct rooms via a symmetric weighted doorway/corridor aperture.
+    pub fn connect_aperture(
+        &mut self,
+        room_a: usize,
+        room_b: usize,
+        area_m2: f32,
+        openness_01: f32,
+        corridor_length_m: f32,
+    ) -> bool {
+        if room_a >= self.room_count || room_b >= self.room_count || room_a == room_b {
+            return false;
+        }
+        let area = finite_or(area_m2, 0.0).clamp(0.0, 12.0);
+        let open = finite_or(openness_01, 0.0).clamp(0.0, 1.0);
+        let len = finite_or(corridor_length_m, 0.0).clamp(0.0, 60.0);
+        self.links[room_a][room_b] = Some(ApertureLink {
+            room_a,
+            room_b,
+            area_m2: area,
+            openness_01: open,
+            corridor_length_m: len,
+        });
+        self.links[room_b][room_a] = Some(ApertureLink {
+            room_a: room_b,
+            room_b: room_a,
+            area_m2: area,
+            openness_01: open,
+            corridor_length_m: len,
+        });
+        true
+    }
+
+    /// Smoothly adjust the openness (`0.0..=1.0`) of an existing doorway/corridor aperture.
+    pub fn set_aperture_openness(
+        &mut self,
+        room_a: usize,
+        room_b: usize,
+        openness_01: f32,
+    ) -> bool {
+        if room_a >= self.room_count || room_b >= self.room_count || room_a == room_b {
+            return false;
+        }
+        let open = finite_or(openness_01, 0.0).clamp(0.0, 1.0);
+        let Some(ab) = self.links[room_a][room_b].as_mut() else {
+            return false;
+        };
+        ab.openness_01 = open;
+        if let Some(ba) = self.links[room_b][room_a].as_mut() {
+            ba.openness_01 = open;
+        }
+        true
+    }
+
+    /// Solve energy-conserving coupled reverb weights, aperture-loaded Eyring `RT60`s, edge
+    /// diffraction LPF cutoffs, and propagation pre-delays via zero-alloc level-order BFS from
+    /// `listener_room` across up to `6` connected rooms.
+    pub fn solve_bfs_coupled_reverb(&self, listener_room: usize) -> MultiRoomCoupledSolution {
+        let mut contributions = [RoomCouplingContribution::default(); MAX_COUPLED_ROOMS];
+        if self.room_count == 0 {
+            return MultiRoomCoupledSolution {
+                listener_room: 0,
+                room_count: 0,
+                max_hops_reached: 0,
+                contributions,
+                total_energy_sum: 0.0,
+                early_rt60_s: 0.14,
+                dominant_late_rt60_s: 0.14,
+                blended_diffraction_lpf_hz: 8_000.0,
+            };
+        }
+
+        let n = self.room_count.min(MAX_COUPLED_ROOMS);
+        let root = listener_room.min(n - 1);
+
+        let mut absorption_m2 = [1.0_f32; MAX_COUPLED_ROOMS];
+        let mut room_rt60 = [0.2_f32; MAX_COUPLED_ROOMS];
+        for i in 0..n {
+            let mut open_area = 0.0_f32;
+            for j in 0..n {
+                if let Some(link) = self.links[i][j] {
+                    open_area += link.effective_area_m2();
+                }
+            }
+            absorption_m2[i] = self.rooms[i].eyring_absorption_area_m2().max(0.05);
+            room_rt60[i] = self.rooms[i].eyring_rt60_s(open_area).clamp(0.14, 2.80);
+        }
+
+        let mut hops = [u8::MAX; MAX_COUPLED_ROOMS];
+        let mut raw_energy = [0.0_f32; MAX_COUPLED_ROOMS];
+        let mut path_lpf = [8_000.0_f32; MAX_COUPLED_ROOMS];
+        let mut path_delay_ms = [0.0_f32; MAX_COUPLED_ROOMS];
+        let mut queue = [0_usize; MAX_COUPLED_ROOMS];
+        let mut q_head = 0_usize;
+        let mut q_tail = 0_usize;
+
+        hops[root] = 0;
+        raw_energy[root] = 1.0;
+        queue[q_tail] = root;
+        q_tail += 1;
+
+        let mut max_hops = 0_u8;
+        while q_head < q_tail {
+            let u = queue[q_head];
+            q_head += 1;
+            let next_hop = hops[u].saturating_add(1);
+            if usize::from(next_hop) >= n {
+                continue;
+            }
+            for v in 0..n {
+                let Some(link) = self.links[u][v] else {
+                    continue;
+                };
+                let s_ap = link.effective_area_m2();
+                if s_ap <= 1.0e-5 {
+                    continue;
+                }
+                // Only advance forward across BFS depth layers so loops never inject feedback gain.
+                if hops[v] < next_hop {
+                    continue;
+                }
+                let kappa_u = s_ap / (absorption_m2[u] + s_ap);
+                let kappa_v = s_ap / (absorption_m2[v] + s_ap);
+                let corridor_atten = (-0.08 * link.corridor_length_m.max(0.0)).exp();
+                // Symmetric one-hop aperture energy coupling `sqrt(kappa_u * kappa_v)` (Kuttruff
+                // coupled-volume exchange) so 6-room chains remain audible across all 5 hops while
+                // attenuating strictly monotonically per doorway.
+                let transfer = raw_energy[u] * (kappa_u * kappa_v).sqrt() * corridor_atten;
+                if transfer <= 1.0e-7 {
+                    continue;
+                }
+                let a_eq = (s_ap.max(0.05) / PI).sqrt();
+                let edge_lpf = (SPEED_OF_SOUND_MPS / (PI * a_eq) * 6.0).clamp(900.0, 8_000.0);
+                let cand_lpf = path_lpf[u].min(edge_lpf);
+                let cand_delay = path_delay_ms[u]
+                    + (link.corridor_length_m.max(0.0) + 1.5) / SPEED_OF_SOUND_MPS * 1_000.0;
+
+                if hops[v] == u8::MAX {
+                    hops[v] = next_hop;
+                    raw_energy[v] = transfer;
+                    path_lpf[v] = cand_lpf;
+                    path_delay_ms[v] = cand_delay;
+                    max_hops = max_hops.max(next_hop);
+                    if q_tail < MAX_COUPLED_ROOMS {
+                        queue[q_tail] = v;
+                        q_tail += 1;
+                    }
+                } else if hops[v] == next_hop {
+                    // Parallel doorway/corridor at identical BFS depth: combine passively.
+                    let prev_e = raw_energy[v];
+                    let sum_e = prev_e + transfer;
+                    path_lpf[v] = (path_lpf[v] * prev_e + cand_lpf * transfer) / sum_e.max(1e-7);
+                    path_delay_ms[v] = path_delay_ms[v].min(cand_delay);
+                    raw_energy[v] = sum_e;
+                }
+            }
+        }
+
+        // Strict passive energy normalization: total energy across all coupled rooms == 1.0.
+        let mut raw_sum = 0.0_f32;
+        for e in raw_energy.iter().take(n) {
+            raw_sum += *e;
+        }
+        let inv_norm = if raw_sum > 1.0e-7 { 1.0 / raw_sum } else { 1.0 };
+
+        let mut total_energy = 0.0_f32;
+        let mut dominant_late = room_rt60[root];
+        let mut blended_lpf = 0.0_f32;
+
+        for i in 0..n {
+            let w_e = (raw_energy[i] * inv_norm).clamp(0.0, 1.0);
+            let amp = w_e.sqrt();
+            contributions[i] = RoomCouplingContribution {
+                room_index: i,
+                bfs_hops: hops[i],
+                energy_weight: w_e,
+                amplitude_gain: amp,
+                effective_rt60_s: room_rt60[i],
+                diffraction_lpf_hz: if w_e > 0.0 { path_lpf[i] } else { 900.0 },
+                propagation_delay_ms: if w_e > 0.0 { path_delay_ms[i] } else { 0.0 },
+            };
+            total_energy += w_e;
+            if w_e > 1.0e-5 {
+                dominant_late = dominant_late.max(room_rt60[i]);
+                blended_lpf += w_e * path_lpf[i];
+            }
+        }
+
+        MultiRoomCoupledSolution {
+            listener_room: root,
+            room_count: n,
+            max_hops_reached: max_hops,
+            contributions,
+            total_energy_sum: total_energy,
+            early_rt60_s: room_rt60[root],
+            dominant_late_rt60_s: dominant_late,
+            blended_diffraction_lpf_hz: blended_lpf.clamp(900.0, 8_000.0),
+        }
+    }
+}
+
+/// Real-time `48 kHz` stereo DSP reverb bus driven by [`MultiRoomApertureGraph`] with per-sample
+/// smoothed doorway crossfade gains and diffraction LPFs (`0` clicks, `0` clipping, `0` denormals).
+#[derive(Clone, Debug)]
+pub struct MultiRoomCoupledReverbBus {
+    graph: MultiRoomApertureGraph,
+    listener_room: usize,
+    solution: MultiRoomCoupledSolution,
+    smoothed_gains: [f32; MAX_COUPLED_ROOMS],
+    smoothed_lpfs: [f32; MAX_COUPLED_ROOMS],
+    fdns: [StereoFdnReverb; MAX_COUPLED_ROOMS],
+    lpfs_l: [OnePoleLpf; MAX_COUPLED_ROOMS],
+    lpfs_r: [OnePoleLpf; MAX_COUPLED_ROOMS],
+}
+
+impl MultiRoomCoupledReverbBus {
+    pub fn new(graph: MultiRoomApertureGraph, listener_room: usize) -> Self {
+        let solution = graph.solve_bfs_coupled_reverb(listener_room);
+        let mut smoothed_gains = [0.0_f32; MAX_COUPLED_ROOMS];
+        let mut smoothed_lpfs = [4_000.0_f32; MAX_COUPLED_ROOMS];
+        for i in 0..solution.room_count {
+            smoothed_gains[i] = solution.contributions[i].amplitude_gain;
+            smoothed_lpfs[i] = solution.contributions[i].diffraction_lpf_hz;
+        }
+        Self {
+            graph,
+            listener_room: solution.listener_room,
+            solution,
+            smoothed_gains,
+            smoothed_lpfs,
+            fdns: std::array::from_fn(|_| StereoFdnReverb::new()),
+            lpfs_l: [OnePoleLpf::default(); MAX_COUPLED_ROOMS],
+            lpfs_r: [OnePoleLpf::default(); MAX_COUPLED_ROOMS],
+        }
+    }
+
+    #[inline]
+    pub fn solution(&self) -> &MultiRoomCoupledSolution {
+        &self.solution
+    }
+
+    pub fn set_listener_room(&mut self, listener_room: usize) {
+        self.listener_room = listener_room;
+        self.solution = self.graph.solve_bfs_coupled_reverb(self.listener_room);
+    }
+
+    pub fn set_aperture_openness(&mut self, room_a: usize, room_b: usize, openness_01: f32) {
+        if self
+            .graph
+            .set_aperture_openness(room_a, room_b, openness_01)
+        {
+            self.solution = self.graph.solve_bfs_coupled_reverb(self.listener_room);
+        }
+    }
+
+    pub fn clear_tails(&mut self) {
+        for i in 0..MAX_COUPLED_ROOMS {
+            self.fdns[i].clear();
+            self.lpfs_l[i].z1 = 0.0;
+            self.lpfs_r[i].z1 = 0.0;
+            self.smoothed_gains[i] = self.solution.contributions[i].amplitude_gain;
+            self.smoothed_lpfs[i] = self.solution.contributions[i].diffraction_lpf_hz;
+        }
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        const GLIDE: f32 = 0.0008;
+        let in_l = flush_denormal_f32(finite_or(in_l, 0.0));
+        let in_r = flush_denormal_f32(finite_or(in_r, 0.0));
+        let n = self.solution.room_count.min(MAX_COUPLED_ROOMS);
+
+        let mut mix_l = 0.0_f32;
+        let mut mix_r = 0.0_f32;
+        let mut gain_sq_sum = 0.0_f32;
+        for i in 0..n {
+            let target_g = self.solution.contributions[i].amplitude_gain;
+            let target_lpf = self.solution.contributions[i].diffraction_lpf_hz;
+            self.smoothed_gains[i] += GLIDE * (target_g - self.smoothed_gains[i]);
+            self.smoothed_lpfs[i] += GLIDE * (target_lpf - self.smoothed_lpfs[i]);
+            let g = flush_denormal_f32(self.smoothed_gains[i]);
+            if g <= 1.0e-5 && target_g <= 1.0e-5 {
+                continue;
+            }
+            let rt60 = self.solution.contributions[i].effective_rt60_s;
+            let lpf = self.smoothed_lpfs[i].clamp(900.0, 8_000.0);
+            let (rl, rr) = self.fdns[i].process_stereo(in_l, in_r, rt60, lpf.max(2_200.0));
+            for d in &mut self.fdns[i].damp {
+                d.z1 = flush_denormal_f32(d.z1);
+            }
+            let fl = flush_denormal_f32(self.lpfs_l[i].process(rl, lpf));
+            let fr = flush_denormal_f32(self.lpfs_r[i].process(rr, lpf));
+            self.lpfs_l[i].z1 = flush_denormal_f32(self.lpfs_l[i].z1);
+            self.lpfs_r[i].z1 = flush_denormal_f32(self.lpfs_r[i].z1);
+            mix_l += g * fl;
+            mix_r += g * fr;
+            gain_sq_sum += g * g;
+        }
+        // Passive gain normalization during transient crossfades prevents summed headroom spikes.
+        let norm = if gain_sq_sum > 1.0 {
+            1.0 / gain_sq_sum.sqrt()
+        } else {
+            1.0
+        };
+        let (sl, sr) = soft_limit_stereo(mix_l * norm, mix_r * norm);
+        (flush_denormal_f32(sl), flush_denormal_f32(sr))
+    }
+
+    /// Render a `48 kHz` stereo impulse response with an optional mid-render doorway openness
+    /// crossfade `(room_a, room_b, new_openness_01)`.
+    pub fn render_impulse_response_48k(
+        &mut self,
+        duration_s: f32,
+        doorway_crossfade: Option<(usize, usize, f32)>,
+    ) -> CoupledReverbRender {
+        let n = ((finite_or(duration_s, 3.0).clamp(0.5, 6.0)) * SAMPLE_RATE_HZ) as usize;
+        let mut left = Vec::with_capacity(n);
+        let mut right = Vec::with_capacity(n);
+        let mut peak = 0.0_f32;
+        let mut clipped = 0_usize;
+        let mut bad = 0_usize;
+        let mut max_step = 0.0_f32;
+        let mut prev = (0.0_f32, 0.0_f32);
+        for i in 0..n {
+            if i == n / 3
+                && let Some((a, b, open)) = doorway_crossfade
+            {
+                self.set_aperture_openness(a, b, open);
+            }
+            let x = if i == 0 { 0.5 } else { 0.0 };
+            let (l, r) = self.process_stereo(x, x);
+            for v in [l, r] {
+                if !v.is_finite() || (v != 0.0 && v.abs() < f32::MIN_POSITIVE) {
+                    bad += 1;
+                }
+                if v.abs() >= 1.0 {
+                    clipped += 1;
+                }
+                peak = peak.max(v.abs());
+            }
+            if i > 2 {
+                max_step = max_step.max((l - prev.0).abs()).max((r - prev.1).abs());
+            }
+            prev = (l, r);
+            left.push(l);
+            right.push(r);
+        }
+        let mut edc = vec![0.0_f64; n];
+        let mut run = 0.0_f64;
+        for i in (0..n).rev() {
+            run += 0.5 * (f64::from(left[i]).powi(2) + f64::from(right[i]).powi(2));
+            edc[i] = run;
+        }
+        let e0 = edc.first().copied().unwrap_or(0.0).max(1.0e-30);
+        let time_at_db = |db: f64| -> Option<f32> {
+            edc.iter()
+                .position(|&e| 10.0 * (e / e0).max(1.0e-30).log10() <= db)
+                .map(|i| i as f32 / SAMPLE_RATE_HZ)
+        };
+        let slope_rt60 = |a_db: f64, b_db: f64| -> f32 {
+            match (time_at_db(a_db), time_at_db(b_db)) {
+                (Some(ta), Some(tb)) if tb > ta => (tb - ta) * 60.0 / (b_db - a_db).abs() as f32,
+                _ => 0.0,
+            }
+        };
+        let early = slope_rt60(-1.0, -8.0);
+        let late = slope_rt60(-20.0, -40.0);
+        CoupledReverbRender {
+            sample_rate_hz: SAMPLE_RATE_U32,
+            left,
+            right,
+            early_decay_rt60_s: early,
+            late_decay_rt60_s: late,
+            dual_slope_detected: early > 0.0 && late >= 1.3 * early,
+            peak_abs: peak,
+            clipped_samples: clipped,
+            nan_or_denormal_samples: bad,
+            max_sample_step: max_step,
+        }
+    }
+}
+
+/// Stereo audio sample frame transferred across [`SpscAcousticFrameQueue`] with zero heap allocation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AcousticAudioFrame {
+    pub left: f32,
+    pub right: f32,
+}
+
+impl AcousticAudioFrame {
+    #[inline]
+    pub const fn new(left: f32, right: f32) -> Self {
+        Self { left, right }
+    }
+
+    #[inline]
+    pub fn pack_u64(self) -> u64 {
+        let l = u64::from(self.left.to_bits());
+        let r = u64::from(self.right.to_bits());
+        l | (r << 32)
+    }
+
+    #[inline]
+    pub fn unpack_u64(bits: u64) -> Self {
+        Self {
+            left: f32::from_bits(bits as u32),
+            right: f32::from_bits((bits >> 32) as u32),
+        }
+    }
+}
+
+/// Bounded, `#![forbid(unsafe_code)]` lock-free Single-Producer Single-Consumer (SPSC) stereo audio
+/// frame ring buffer with fixed const capacity `N` and **zero heap allocations** after init.
+///
+/// Packs each stereo `(left, right)` `f32` frame into a single `AtomicU64` slot coordinated by
+/// `Acquire`/`Release` monotonic sequence counters, making it wait-free for real-time audio
+/// callback streaming without locks or unsafe pointers.
+#[derive(Debug)]
+pub struct SpscAcousticFrameQueue<const N: usize> {
+    slots: [AtomicU64; N],
+    write_seq: AtomicU64,
+    read_seq: AtomicU64,
+}
+
+impl<const N: usize> Default for SpscAcousticFrameQueue<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> SpscAcousticFrameQueue<N> {
+    /// Create an empty fixed-capacity SPSC ring buffer (`0` heap allocations).
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            write_seq: AtomicU64::new(0),
+            read_seq: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+
+    /// Approximate unread frame count currently queued in the ring buffer.
+    #[inline]
+    pub fn len(&self) -> usize {
+        let w = self.write_seq.load(Ordering::Acquire);
+        let r = self.read_seq.load(Ordering::Acquire);
+        w.wrapping_sub(r) as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.len() >= N
+    }
+
+    /// Producer-side wait-free push. Returns `false` cleanly (zero block, zero alloc) when full.
+    #[inline]
+    pub fn push_frame(&self, frame: AcousticAudioFrame) -> bool {
+        if N == 0 {
+            return false;
+        }
+        let w = self.write_seq.load(Ordering::Relaxed);
+        let r = self.read_seq.load(Ordering::Acquire);
+        if w.wrapping_sub(r) >= N as u64 {
+            return false;
+        }
+        let idx = (w % (N as u64)) as usize;
+        self.slots[idx].store(frame.pack_u64(), Ordering::Relaxed);
+        self.write_seq.store(w.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Consumer-side wait-free pop for real-time audio callbacks (`None` when underrun/empty).
+    #[inline]
+    pub fn pop_frame(&self) -> Option<AcousticAudioFrame> {
+        if N == 0 {
+            return None;
+        }
+        let r = self.read_seq.load(Ordering::Relaxed);
+        let w = self.write_seq.load(Ordering::Acquire);
+        if r == w {
+            return None;
+        }
+        let idx = (r % (N as u64)) as usize;
+        let bits = self.slots[idx].load(Ordering::Relaxed);
+        self.read_seq.store(r.wrapping_add(1), Ordering::Release);
+        Some(AcousticAudioFrame::unpack_u64(bits))
+    }
+
+    #[inline]
+    pub fn push_stereo(&self, left: f32, right: f32) -> bool {
+        self.push_frame(AcousticAudioFrame::new(left, right))
+    }
+
+    #[inline]
+    pub fn pop_stereo(&self) -> Option<(f32, f32)> {
+        self.pop_frame().map(|f| (f.left, f.right))
+    }
+
+    /// Consumer-side zero-allocation batch drain directly into stereo output buffers.
+    pub fn drain_into_stereo(&self, out_left: &mut [f32], out_right: &mut [f32]) -> usize {
+        let limit = out_left.len().min(out_right.len());
+        let mut count = 0;
+        while count < limit {
+            let Some(frame) = self.pop_frame() else {
+                break;
+            };
+            out_left[count] = frame.left;
+            out_right[count] = frame.right;
+            count += 1;
+        }
+        count
+    }
+
+    /// Advance consumer sequence to match current producer sequence (drop queued backlog cleanly).
+    pub fn clear(&self) {
+        let w = self.write_seq.load(Ordering::Acquire);
+        self.read_seq.store(w, Ordering::Release);
+    }
+}
+
+// =============================================================================
 // UNIFIED FLOOR-GRID ENCLOSURE, APERTURE, TRANSMISSION & VENUE ACOUSTIC QUERIES
 // =============================================================================
 
@@ -5639,5 +6278,183 @@ mod tests {
         assert_eq!(bus.rt60_coupled_late_s, prev_late);
         let (zl, zr) = bus.process_stereo(0.0, 0.0);
         assert_eq!((zl, zr), (0.0, 0.0));
+    }
+
+    #[test]
+    fn p8_six_room_bfs_coupled_aperture_graph_conserves_energy_and_crossfades_click_free() {
+        let mut graph = MultiRoomApertureGraph::new();
+        let r0 = graph
+            .add_room(CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM)
+            .expect("room 0");
+        let r1 = graph
+            .add_room(CoupledRoomSpec {
+                volume_m3: 85.0,
+                surface_m2: 120.0,
+                mean_absorption_01: 0.14,
+            })
+            .expect("room 1");
+        let r2 = graph
+            .add_room(CoupledRoomSpec {
+                volume_m3: 160.0,
+                surface_m2: 195.0,
+                mean_absorption_01: 0.10,
+            })
+            .expect("room 2");
+        let r3 = graph
+            .add_room(CoupledRoomSpec::STONE_ROOT_CELLAR)
+            .expect("room 3");
+        let r4 = graph
+            .add_room(CoupledRoomSpec {
+                volume_m3: 320.0,
+                surface_m2: 310.0,
+                mean_absorption_01: 0.06,
+            })
+            .expect("room 4");
+        let r5 = graph
+            .add_room(CoupledRoomSpec::CATHEDRAL_HALL)
+            .expect("room 5");
+        assert!(
+            graph
+                .add_room(CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM)
+                .is_none(),
+            "graph capacity capped strictly at 6 rooms"
+        );
+        assert_eq!(graph.room_count(), MAX_COUPLED_ROOMS);
+
+        // Link 6 rooms along a corridor chain plus a parallel branch (r1 <-> r3).
+        assert!(graph.connect_aperture(r0, r1, 2.2, 1.0, 1.2));
+        assert!(graph.connect_aperture(r1, r2, 2.4, 1.0, 2.0));
+        assert!(graph.connect_aperture(r2, r3, 2.0, 1.0, 1.8));
+        assert!(graph.connect_aperture(r3, r4, 2.6, 1.0, 2.4));
+        assert!(graph.connect_aperture(r4, r5, 3.2, 1.0, 3.0));
+
+        let sol_open = graph.solve_bfs_coupled_reverb(r0);
+        assert_eq!(sol_open.room_count, 6);
+        assert_eq!(sol_open.max_hops_reached, 5);
+        assert!(
+            (sol_open.total_energy_sum - 1.0).abs() < 1.0e-4,
+            "coupled multi-room energy must be strictly conserved: {}",
+            sol_open.total_energy_sum
+        );
+        // Hop distances match 0..=5 and each successive room attenuates passively.
+        for i in 0..6 {
+            assert_eq!(sol_open.contributions[i].bfs_hops, i as u8);
+            assert!(sol_open.contributions[i].energy_weight > 0.0);
+            if i > 0 {
+                assert!(
+                    sol_open.contributions[i].energy_weight
+                        < sol_open.contributions[i - 1].energy_weight,
+                    "hop {i} energy must attenuate monotonically"
+                );
+                assert!(
+                    sol_open.contributions[i].propagation_delay_ms
+                        > sol_open.contributions[i - 1].propagation_delay_ms
+                );
+            }
+        }
+        assert!(sol_open.dominant_late_rt60_s > sol_open.early_rt60_s * 2.0);
+
+        // Closing doorway (r2, r3) isolates rooms 3, 4, 5 while preserving energy conservation.
+        assert!(graph.set_aperture_openness(r2, r3, 0.0));
+        let sol_closed = graph.solve_bfs_coupled_reverb(r0);
+        assert_eq!(sol_closed.max_hops_reached, 2);
+        assert!((sol_closed.total_energy_sum - 1.0).abs() < 1.0e-4);
+        for i in 3..6 {
+            assert_eq!(sol_closed.contributions[i].energy_weight, 0.0);
+            assert_eq!(sol_closed.contributions[i].amplitude_gain, 0.0);
+        }
+
+        // Smooth doorway crossfade sweep produces continuous energy transfer & click-free 48 kHz DSP.
+        let mut prev_r3_energy = 0.0_f32;
+        for step in 1..=10 {
+            let open = step as f32 * 0.1;
+            assert!(graph.set_aperture_openness(r2, r3, open));
+            let s = graph.solve_bfs_coupled_reverb(r0);
+            assert!((s.total_energy_sum - 1.0).abs() < 1.0e-4);
+            assert!(s.contributions[r3].energy_weight > prev_r3_energy);
+            prev_r3_energy = s.contributions[r3].energy_weight;
+        }
+
+        // Add direct sanctuary doorway r0 <-> r5 for pronounced dual-slope cathedral tail render.
+        assert!(graph.connect_aperture(r0, r5, 2.2, 0.25, 0.8));
+        let mut bus = MultiRoomCoupledReverbBus::new(graph, r0);
+        let ir = bus.render_impulse_response_48k(3.0, Some((r0, r5, 1.0)));
+        assert_eq!(ir.clipped_samples, 0);
+        assert_eq!(ir.nan_or_denormal_samples, 0);
+        assert!(
+            ir.max_sample_step < 0.08,
+            "doorway crossfade produced discontinuity: {}",
+            ir.max_sample_step
+        );
+        assert!(
+            ir.dual_slope_detected,
+            "expected multi-room dual-slope decay: early={} late={}",
+            ir.early_decay_rt60_s, ir.late_decay_rt60_s
+        );
+    }
+
+    #[test]
+    fn p8_spsc_acoustic_frame_queue_lock_free_fifo_and_zero_alloc_streaming() {
+        let q: SpscAcousticFrameQueue<64> = SpscAcousticFrameQueue::new();
+        assert_eq!(q.capacity(), 64);
+        assert!(q.is_empty());
+        assert!(!q.is_full());
+        assert_eq!(q.pop_frame(), None);
+
+        // Fill exact capacity 64 and verify overflow returns false cleanly.
+        for i in 0..64_u32 {
+            let f = AcousticAudioFrame::new(i as f32 * 0.01, -(i as f32) * 0.005);
+            assert!(q.push_frame(f));
+        }
+        assert!(q.is_full());
+        assert_eq!(q.len(), 64);
+        assert!(!q.push_stereo(0.5, 0.5));
+
+        // Drain half into pre-allocated stereo buffers and verify exact FIFO bit-identity.
+        let mut buf_l = [0.0_f32; 32];
+        let mut buf_r = [0.0_f32; 32];
+        assert_eq!(q.drain_into_stereo(&mut buf_l, &mut buf_r), 32);
+        assert_eq!(q.len(), 32);
+        for i in 0..32_usize {
+            assert_eq!(buf_l[i].to_bits(), (i as f32 * 0.01).to_bits());
+            assert_eq!(buf_r[i].to_bits(), (-(i as f32) * 0.005).to_bits());
+        }
+        q.clear();
+        assert!(q.is_empty());
+
+        // Real concurrent producer/consumer OS thread streaming of 100,000 stereo frames!
+        let ring = SpscAcousticFrameQueue::<256>::new();
+        let total_frames = 100_000_u32;
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                for i in 0..total_frames {
+                    let frame = AcousticAudioFrame::new(
+                        (i as f32) * 1.0e-5 - 0.5,
+                        0.5 - (i as f32) * 1.0e-5,
+                    );
+                    while !ring.push_frame(frame) {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            let consumer = scope.spawn(|| {
+                let mut received = 0_u32;
+                while received < total_frames {
+                    if let Some(frame) = ring.pop_frame() {
+                        let exp_l = (received as f32) * 1.0e-5 - 0.5;
+                        let exp_r = 0.5 - (received as f32) * 1.0e-5;
+                        assert_eq!(frame.left.to_bits(), exp_l.to_bits());
+                        assert_eq!(frame.right.to_bits(), exp_r.to_bits());
+                        received += 1;
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+                received
+            });
+            producer.join().expect("producer thread ok");
+            assert_eq!(consumer.join().expect("consumer thread ok"), total_frames);
+        });
+        assert!(ring.is_empty());
     }
 }

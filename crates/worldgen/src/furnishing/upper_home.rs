@@ -8,14 +8,14 @@ use crate::{
 };
 use std::collections::{BTreeSet, VecDeque};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UpperProgram {
     StairLanding,
     ShopSitting,
     ShopStudy,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WallShelf {
     /// Walkable interior square with a single high-mounted container.
     pub anchor: Point,
@@ -25,7 +25,7 @@ pub struct WallShelf {
     pub approach: Point,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum WallRelation {
     /// Names describe orientation to the parcel's registered street entrance.
     StreetFacing,
@@ -39,14 +39,14 @@ pub enum WallRelation {
     InteriorPartition,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UpperWall {
     pub inside: Point,
     pub outward: (i32, i32),
     pub relation: WallRelation,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UpperRoom {
     pub program: UpperProgram,
     pub building: Point,

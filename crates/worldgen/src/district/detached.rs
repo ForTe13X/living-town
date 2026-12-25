@@ -15,14 +15,16 @@ const PARTITIONS: u64 = 0xf921_a394_0fa1_117b;
 const FURNISHINGS: u64 = 0x3405_16ae_91e7_d84f;
 
 /// The floorplate and circulation family of a fitted detached house.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum DetachedHouseFamily {
     CenterHall,
     SideHallWing,
     RearStair,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct DetachedLayout {
     origin: Point,
     facing: i32,
@@ -35,7 +37,7 @@ pub(super) struct DetachedLayout {
     furnishing_key: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Ground {
     Center {
         hall: i32,
@@ -50,7 +52,7 @@ enum Ground {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Shape {
     body: Rect,
     wing: Option<Rect>,

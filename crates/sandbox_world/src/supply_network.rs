@@ -292,6 +292,49 @@ impl RegionalSupplyEngine {
         self.on_order.get(market_idx).copied().unwrap_or(0.0)
     }
 
+    /// Food price index expressed in basis points (`10_000 = 1.00x`, clamped `[5_000, 20_000]`).
+    pub fn price_index_bps(&self) -> u16 {
+        let idx = if self.last_food_price_index.is_finite() {
+            self.last_food_price_index
+        } else {
+            1.0
+        };
+        (idx * 10_000.0).round().clamp(5_000.0, 20_000.0) as u16
+    }
+
+    /// Map a WCO HS family (`0..=57`, including Wave 5 toiletry/pharmacy/dairy/flour `29..=33`
+    /// and Wave 7 everyday retail `34..=57`) to its regional wholesale market bucket and draw
+    /// conserved physical units for town replenishment.
+    pub fn draw_regional_wholesale_stock(&mut self, hs_family: u8, requested_units: f32) -> f32 {
+        if !requested_units.is_finite() || requested_units <= 0.0 || self.inv.is_empty() {
+            return 0.0;
+        }
+        let bucket_idx = self
+            .defs
+            .iter()
+            .position(|m| m.sku.hs_family() == hs_family)
+            .unwrap_or(match hs_family {
+                29..=31 => 5, // Soap/Tissue/OTC packaging -> industrial pulp/timber wholesale pool
+                32 => 2,      // Fresh Dairy -> dairy market pool
+                33 => 1,      // Milled Flour -> wheat/grain pool
+                8 | 39 => 3,  // Bakery & Artisanal Pastries -> bakery pool
+                3 | 4 | 36 | 56 | 57 => 4, // Orchard, Produce, Florist & Garden -> orchard pool
+                5 | 38 => 6,  // Coffee, Craft Sodas & Bottled Tea -> beverage pool
+                34 | 35 => 0, // Poultry/Sausage & Chilled Fish/Seafood -> meat/protein pool
+                37 | 40 => 1, // Dry Pasta/Rice & Olive Oil/Condiments -> grain/pantry pool
+                41..=44 => 5, // OTC Cold/Pain, Shampoo, Detergent, Oral Care -> industrial/chem pool
+                45..=49 | 52 | 53 | 55 => 5, // Apparel, Footwear, Linens, Tools, Cookware, Media -> timber/mfg pool
+                50 | 51 | 54 => 9, // LED Bulbs, Batteries, Personal Electronics -> electronics pool
+                _ => 0,
+            });
+        let Some(avail) = self.inv.get_mut(bucket_idx) else {
+            return 0.0;
+        };
+        let drawn = avail.min(requested_units).max(0.0);
+        *avail -= drawn;
+        drawn
+    }
+
     /// Advance the regional supply network by one simulated day.
     pub fn step_day(&mut self, shock: Option<&SupplyShockConfig>) -> DailyMarketSnapshot {
         self.day = self.day.saturating_add(1);
@@ -387,7 +430,9 @@ impl RegionalSupplyEngine {
                     self.dom_units[idx] += actual_prod;
                 }
                 _ => {
-                    let gw = TradeGatewayKind::for_sourcing(spec.sourcing).expect("import gateway");
+                    let Some(gw) = TradeGatewayKind::for_sourcing(spec.sourcing) else {
+                        continue;
+                    };
                     let (lead_days, _) = gw.lead_days_and_freight_bps();
                     let active_shock = shock.filter(|s| {
                         s.affected_gateway == gw && day >= s.start_day && day <= s.end_day

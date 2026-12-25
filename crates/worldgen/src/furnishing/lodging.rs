@@ -16,14 +16,14 @@ pub use suite::{
     GuestZoneKind,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GuestAccess {
     Corridor,
     OutdoorGrade,
     OutdoorGallery,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestBed {
     pub head: Point,
     pub foot: Point,
@@ -42,7 +42,7 @@ impl GuestBed {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GuestTvSupport {
     LowStand,
     Drawers,
@@ -50,7 +50,7 @@ pub enum GuestTvSupport {
     FloorConsole,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GuestRoomStyle {
     MotorCourt,
     MixedHotel,
@@ -63,13 +63,13 @@ pub enum GuestRoomStyle {
     GalleryPrintCourt,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestTelevision {
     pub slot: PropSlot,
     pub support: GuestTvSupport,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GuestBathKind {
     Sink,
     Toilet,
@@ -77,20 +77,20 @@ pub enum GuestBathKind {
     Shower,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestBathFixture {
     pub slot: PropSlot,
     pub kind: GuestBathKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestWall {
     /// Room-side anchor, with the solid wall directly behind the inward normal.
     pub point: Point,
     pub facing: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GuestAdornment {
     WaterSet,
     MiniatureTree,
@@ -98,7 +98,7 @@ pub enum GuestAdornment {
 }
 
 /// Outcome of the property's parallel single-bed allocation for this suite.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GuestTwinFit {
     NotRequested,
     /// The property requested a pair but the footprint or its approaches did not fit.
@@ -107,7 +107,7 @@ pub enum GuestTwinFit {
     SharedWritingTable,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GuestRoom {
     /// Building, signed floor and guest-side entrance identify the suite.
     pub entrance: Point,

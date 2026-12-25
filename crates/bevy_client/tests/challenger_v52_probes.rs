@@ -158,6 +158,7 @@ fn probe_five_tier_crowd_4000_plus_and_zero_legacy_clerk_capsules() {
             height_scale: 1.0,
             palette_packed: [0xffe0_c4a8, 0xff3b_7675, 0xff36_444b, 0xff41_332a],
             flags: 0,
+            ..Default::default()
         });
     }
     app.world_mut().resource_mut::<CrowdFeed>().agents = agents;

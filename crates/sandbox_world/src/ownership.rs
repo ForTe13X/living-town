@@ -115,6 +115,26 @@ impl Sandbox {
         self.ownership.zone_overrides.insert(pos, zone);
     }
 
+    fn non_grid_building_role_at(
+        &self,
+        pos: StoreyPosition,
+    ) -> Option<worldgen::regional::NonGridBuildingRole> {
+        if let Some((b, fx)) = &self.active_non_grid
+            && Self::non_grid_level_walkable(b, fx, pos)
+        {
+            return Some(b.role());
+        }
+        let crate::WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        if !region.features().non_grid_towns {
+            return None;
+        }
+        region
+            .non_grid_building_at_door_or_interior(pos.point)
+            .map(|b| b.role())
+    }
+
     pub fn ownership_at(&self, pos: StoreyPosition) -> OwnershipZone {
         if let Some(&ov) = self.ownership.zone_overrides.get(&pos) {
             return ov;
@@ -122,6 +142,24 @@ impl Sandbox {
         let active_building = self
             .active_building_plan()
             .filter(|b| b.id == self.worldgen().building_id_at(pos.point).unwrap_or(b.id));
+        if active_building.is_none()
+            && self.effective_building_id_at(pos.point).is_none()
+            && let Some(role) = self.non_grid_building_role_at(pos)
+        {
+            use worldgen::regional::NonGridBuildingRole as R;
+            return match role {
+                R::ResidentialHouse | R::ApartmentBlock => OwnershipZone::Private,
+                R::HotelLodging if pos.level > 0 => OwnershipZone::Private,
+                R::WorkshopIndustrial | R::WarehouseDepot => OwnershipZone::StaffOnly,
+                R::GroceryShop
+                | R::DinerCafe
+                | R::BarLounge
+                | R::CinemaEntertainment
+                | R::CivicHall
+                | R::ClinicApothecary
+                | R::HotelLodging => OwnershipZone::Public,
+            };
+        }
         let building_kind = active_building.map(|b| b.kind);
         let is_r2_venue = active_building.is_some_and(|b| {
             matches!(self.worldgen(), crate::WorldSource::Region(r) if r.building_r2_venue(b.id).is_some())
@@ -228,7 +266,7 @@ impl Sandbox {
         qty: u16,
     ) -> OwnershipTakeOutcome {
         let zone = self.ownership_at(at);
-        if zone == OwnershipZone::Public && at.level == 0 && self.active_building_plan().is_none() {
+        if zone == OwnershipZone::Public && at.level == 0 && !self.is_indoors() {
             return OwnershipTakeOutcome {
                 taken: true,
                 witnessed: false,

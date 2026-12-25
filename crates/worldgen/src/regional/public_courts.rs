@@ -11,7 +11,7 @@ pub use market::{
     MarketPavilion, MarketPavilionKind, MarketPavilionTile, MarketStall, MarketStallKind,
 };
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct CourtAtlas {
     courts: Vec<PublicCourt>,
     by_chunk: FxHashMap<ChunkCoord, Vec<usize>>,

@@ -20,6 +20,7 @@ use crate::ai::social_acting::{
 };
 use crate::biomech_v12::pcg_hash_u32;
 use crate::economy::accounts::{AccountId, EconomyError, base_price_cents};
+use crate::interaction_fx::{InteractionVerb, SkuInteractionEvent};
 use crate::names::format_name;
 use crate::needs::ConditionFlags;
 use crate::ontology::{ActorObjectAssemblage, AssemblageObject, IcatusDivision, IsicSection};
@@ -2475,9 +2476,11 @@ impl Sandbox {
         }
         let unit_price = self.economy.prices.price_cents(shop, item);
         let total_cost = unit_price.saturating_mul(i64::from(qty));
+        let active = self.active_protagonist_id();
+        let buyer_acc = self.protagonist_account_id();
         self.economy
             .accounts
-            .transfer(AccountId::Player, AccountId::Business(shop), total_cost)?;
+            .transfer(buyer_acc, AccountId::Business(shop), total_cost)?;
         let player_site = self.player();
         let chilled = self.building_has_power(player_site);
         self.economy
@@ -2489,9 +2492,19 @@ impl Sandbox {
             .update_from_stock_ratio(shop, item, rem, 15);
 
         let now = self.inhabitant_tick();
+        let fx_pos = self.agent_position(active);
+        self.push_interaction_fx(SkuInteractionEvent::for_item(
+            now,
+            active,
+            None,
+            fx_pos,
+            InteractionVerb::Purchase,
+            item,
+            -SkuInteractionEvent::clamp_cents(total_cost),
+        ));
         self.record_assemblage_event(ActorObjectAssemblage {
             tick: now,
-            actor: AgentId(0),
+            actor: active,
             object: AssemblageObject::Item(item),
             icatus: IcatusDivision::UnpaidDomestic,
             isic: Some(IsicSection::G),
@@ -2543,9 +2556,9 @@ impl Sandbox {
         } else {
             AccountId::BankReserve
         };
-        self.economy
-            .accounts
-            .transfer(payer, AccountId::Player, revenue)?;
+        let active = self.active_protagonist_id();
+        let seller_acc = self.protagonist_account_id();
+        self.economy.accounts.transfer(payer, seller_acc, revenue)?;
         let chilled = self.building_has_power(shop);
         self.economy
             .spoilage
@@ -2556,9 +2569,19 @@ impl Sandbox {
             .update_from_stock_ratio(shop, item, new_qty, 15);
 
         let now = self.inhabitant_tick();
+        let fx_pos = self.agent_position(active);
+        self.push_interaction_fx(SkuInteractionEvent::for_item(
+            now,
+            active,
+            None,
+            fx_pos,
+            InteractionVerb::Sell,
+            item,
+            SkuInteractionEvent::clamp_cents(revenue),
+        ));
         self.record_assemblage_event(ActorObjectAssemblage {
             tick: now,
-            actor: AgentId(0),
+            actor: active,
             object: AssemblageObject::Item(item),
             icatus: IcatusDivision::Employment,
             isic: Some(IsicSection::G),
@@ -2579,7 +2602,7 @@ impl Sandbox {
                 && self
                     .economy
                     .accounts
-                    .transfer(AccountId::Municipality, AccountId::Player, c.reward_cents)
+                    .transfer(AccountId::Municipality, seller_acc, c.reward_cents)
                     .is_ok()
             {
                 c.completed = true;
@@ -2628,17 +2651,22 @@ impl Sandbox {
         {
             return Err("no fresh ingredient available in player pantry");
         }
-        let mut p_needs = self.agents.needs_of(AgentId(0));
+        let active = self.active_protagonist_id();
+        let player_acc = self.protagonist_account_id();
+        let mut p_needs = self.agents.needs_of(active);
         let hunger_before = p_needs.hunger;
         p_needs.hunger = p_needs.hunger.saturating_sub(28);
         p_needs.morale = p_needs.morale.saturating_add(14).min(100);
         p_needs.warmth = p_needs.warmth.saturating_add(8).min(100);
-        self.agents.set_needs(AgentId(0), p_needs);
+        self.agents.set_needs(active, p_needs);
 
         let mut citizens_fed = 0usize;
         if share_with_citizens {
             let n_agents = self.agents.len();
-            for idx in 1..n_agents {
+            for idx in 0..n_agents {
+                if idx == active.0 as usize {
+                    continue;
+                }
                 if citizens_fed >= 8 {
                     break;
                 }
@@ -2659,7 +2687,7 @@ impl Sandbox {
             && self
                 .economy
                 .accounts
-                .transfer(AccountId::Municipality, AccountId::Player, 450)
+                .transfer(AccountId::Municipality, player_acc, 450)
                 .is_ok()
         {
             tip_cents += 450;
@@ -2671,7 +2699,7 @@ impl Sandbox {
                 && self
                     .economy
                     .accounts
-                    .transfer(AccountId::Municipality, AccountId::Player, c.reward_cents)
+                    .transfer(AccountId::Municipality, player_acc, c.reward_cents)
                     .is_ok()
             {
                 c.completed = true;
@@ -2688,9 +2716,19 @@ impl Sandbox {
             .saturating_add(rep_gain);
 
         let now = self.inhabitant_tick();
+        let fx_pos = self.agent_position(active);
+        self.push_interaction_fx(SkuInteractionEvent::for_item(
+            now,
+            active,
+            None,
+            fx_pos,
+            InteractionVerb::Cook,
+            ingredient,
+            SkuInteractionEvent::clamp_cents(tip_cents),
+        ));
         self.record_assemblage_event(ActorObjectAssemblage {
             tick: now,
-            actor: AgentId(0),
+            actor: active,
             object: AssemblageObject::Item(ingredient),
             icatus: IcatusDivision::UnpaidDomestic,
             isic: Some(IsicSection::I),
@@ -2810,6 +2848,8 @@ impl Sandbox {
             self.gameplay_loop.shocks_resolved =
                 self.gameplay_loop.shocks_resolved.saturating_add(1);
 
+            let active = self.active_protagonist_id();
+            let player_acc = self.protagonist_account_id();
             let mut bounty = 0i64;
             let mut rep_gain = 10i16;
             let mut settled_commission = false;
@@ -2819,7 +2859,7 @@ impl Sandbox {
                     && self
                         .economy
                         .accounts
-                        .transfer(AccountId::Municipality, AccountId::Player, c.reward_cents)
+                        .transfer(AccountId::Municipality, player_acc, c.reward_cents)
                         .is_ok()
                 {
                     c.completed = true;
@@ -2834,7 +2874,7 @@ impl Sandbox {
                 && self
                     .economy
                     .accounts
-                    .transfer(AccountId::Municipality, AccountId::Player, 1_500)
+                    .transfer(AccountId::Municipality, player_acc, 1_500)
                     .is_ok()
             {
                 bounty += 1_500;
@@ -2859,7 +2899,7 @@ impl Sandbox {
             let ratio = price as f32 / base_bread as f32;
             self.record_assemblage_event(ActorObjectAssemblage {
                 tick: now,
-                actor: AgentId(0),
+                actor: active,
                 object: AssemblageObject::Item(ItemKind::Bread),
                 icatus: IcatusDivision::Employment,
                 isic: Some(IsicSection::H),
@@ -2921,12 +2961,13 @@ impl Sandbox {
                     self.gameplay_loop.housing.mortgage_rate_bps_per_week =
                         next_tier.mortgage_rate_bps_per_week();
                 }
+                let player_acc = self.protagonist_account_id();
                 let bonus = next_tier.promotion_bonus_cents();
                 let paid_bonus = if bonus > 0
                     && self
                         .economy
                         .accounts
-                        .transfer(AccountId::Municipality, AccountId::Player, bonus)
+                        .transfer(AccountId::Municipality, player_acc, bonus)
                         .is_ok()
                 {
                     self.gameplay_loop.career.total_promotion_bonuses_cents = self
@@ -2939,14 +2980,15 @@ impl Sandbox {
                     0
                 };
                 self.ensure_player_agent();
-                let mut pn = self.agents.needs_of(AgentId(0));
+                let active = self.active_protagonist_id();
+                let mut pn = self.agents.needs_of(active);
                 pn.morale = pn.morale.saturating_add(10).min(100);
-                self.agents.set_needs(AgentId(0), pn);
+                self.agents.set_needs(active, pn);
 
                 let now = self.inhabitant_tick();
                 self.record_assemblage_event(ActorObjectAssemblage {
                     tick: now,
-                    actor: AgentId(0),
+                    actor: active,
                     object: AssemblageObject::Item(ItemKind::Notebook),
                     icatus: IcatusDivision::Employment,
                     isic: Some(IsicSection::O),
@@ -2984,9 +3026,10 @@ impl Sandbox {
             return Err(EconomyError::InsufficientFunds);
         }
         let deposit = tier.weekly_rent_cents();
+        let player_acc = self.protagonist_account_id();
         self.economy
             .accounts
-            .transfer(AccountId::Player, AccountId::Municipality, deposit)?;
+            .transfer(player_acc, AccountId::Municipality, deposit)?;
         let h = &mut self.gameplay_loop.housing;
         h.tier = tier;
         h.tenure = HousingTenure::Rented;
@@ -3025,9 +3068,10 @@ impl Sandbox {
             return Err(EconomyError::InsufficientFunds);
         }
         let down_payment = tier.down_payment_cents();
+        let player_acc = self.protagonist_account_id();
         self.economy
             .accounts
-            .transfer(AccountId::Player, AccountId::BankReserve, down_payment)?;
+            .transfer(player_acc, AccountId::BankReserve, down_payment)?;
 
         let rate_bps = self.gameplay_loop.career.tier.mortgage_rate_bps_per_week();
         let principal = tier.purchase_price_cents().saturating_sub(down_payment);
@@ -3046,14 +3090,15 @@ impl Sandbox {
         h.total_housing_paid_cents = h.total_housing_paid_cents.saturating_add(down_payment);
 
         self.ensure_player_agent();
-        let mut pn = self.agents.needs_of(AgentId(0));
+        let active = self.active_protagonist_id();
+        let mut pn = self.agents.needs_of(active);
         pn.morale = pn.morale.saturating_add(12).min(100);
-        self.agents.set_needs(AgentId(0), pn);
+        self.agents.set_needs(active, pn);
 
         let now = self.inhabitant_tick();
         self.record_assemblage_event(ActorObjectAssemblage {
             tick: now,
-            actor: AgentId(0),
+            actor: active,
             object: AssemblageObject::Item(ItemKind::DepositSlip),
             icatus: IcatusDivision::UnpaidDomestic,
             isic: Some(IsicSection::K),
@@ -3091,9 +3136,10 @@ impl Sandbox {
             return Err(EconomyError::InvalidAmount);
         }
         let pay = cents.min(self.gameplay_loop.housing.mortgage_principal_cents);
+        let player_acc = self.protagonist_account_id();
         self.economy
             .accounts
-            .transfer(AccountId::Player, AccountId::BankReserve, pay)?;
+            .transfer(player_acc, AccountId::BankReserve, pay)?;
         let h = &mut self.gameplay_loop.housing;
         h.mortgage_principal_cents = h.mortgage_principal_cents.saturating_sub(pay);
         h.equity_cents = h.equity_cents.saturating_add(pay);
@@ -3133,9 +3179,8 @@ impl Sandbox {
         } else {
             AccountId::Municipality
         };
-        self.economy
-            .accounts
-            .transfer(AccountId::Player, payee, pay)?;
+        let player_acc = self.protagonist_account_id();
+        self.economy.accounts.transfer(player_acc, payee, pay)?;
         let h = &mut self.gameplay_loop.housing;
         h.arrears_cents = h.arrears_cents.saturating_sub(pay);
         h.total_housing_paid_cents = h.total_housing_paid_cents.saturating_add(pay);
@@ -3147,10 +3192,11 @@ impl Sandbox {
         }
         if fully_recovered {
             self.ensure_player_agent();
-            let mut pn = self.agents.needs_of(AgentId(0));
+            let active = self.active_protagonist_id();
+            let mut pn = self.agents.needs_of(active);
             pn.morale = pn.morale.saturating_add(6).min(100);
             pn.stress = pn.stress.saturating_sub(8);
-            self.agents.set_needs(AgentId(0), pn);
+            self.agents.set_needs(active, pn);
             self.social.player_reputation.global_score =
                 self.social.player_reputation.global_score.saturating_add(4);
         }
@@ -3184,13 +3230,15 @@ impl Sandbox {
         self.gameplay_loop.career.weeks_served =
             self.gameplay_loop.career.weeks_served.saturating_add(1);
 
-        // 1. Pay weekly career stipend (conserved Municipality -> Player).
+        // 1. Pay weekly career stipend (conserved Municipality -> protagonist wallet).
+        let active = self.active_protagonist_id();
+        let player_acc = self.protagonist_account_id();
         let stipend = self.gameplay_loop.career.tier.weekly_stipend_cents();
         let stipend_paid = if stipend > 0
             && self
                 .economy
                 .accounts
-                .transfer(AccountId::Municipality, AccountId::Player, stipend)
+                .transfer(AccountId::Municipality, player_acc, stipend)
                 .is_ok()
         {
             self.gameplay_loop.career.total_stipends_cents = self
@@ -3236,7 +3284,7 @@ impl Sandbox {
             if self
                 .economy
                 .accounts
-                .transfer(AccountId::Player, payee, due_cents)
+                .transfer(player_acc, payee, due_cents)
                 .is_ok()
             {
                 paid_cents = due_cents;
@@ -3263,17 +3311,17 @@ impl Sandbox {
                 h.arrears_weeks = h.arrears_weeks.saturating_add(1);
                 if h.arrears_weeks == 1 {
                     h.standing = HousingStanding::GraceWarning;
-                    let mut pn = self.agents.needs_of(AgentId(0));
+                    let mut pn = self.agents.needs_of(active);
                     pn.morale = pn.morale.saturating_sub(5);
                     pn.stress = pn.stress.saturating_add(6).min(100);
-                    self.agents.set_needs(AgentId(0), pn);
+                    self.agents.set_needs(active, pn);
                 } else if h.arrears_weeks <= ARREARS_GRACE_WEEKS {
                     h.standing = HousingStanding::FinalNotice;
                     h.arrears_cents = h.arrears_cents.saturating_add(250);
-                    let mut pn = self.agents.needs_of(AgentId(0));
+                    let mut pn = self.agents.needs_of(active);
                     pn.morale = pn.morale.saturating_sub(8);
                     pn.stress = pn.stress.saturating_add(10).min(100);
-                    self.agents.set_needs(AgentId(0), pn);
+                    self.agents.set_needs(active, pn);
                 } else if h.tier != HousingTier::SharedRoom {
                     // Grace period expired -> downgrade housing tier; refund net equity if mortgaged.
                     let prev_tenure = h.tenure;
@@ -3297,7 +3345,7 @@ impl Sandbox {
                     if refund > 0 {
                         let _ = self.economy.accounts.transfer(
                             AccountId::BankReserve,
-                            AccountId::Player,
+                            player_acc,
                             refund,
                         );
                     }
@@ -3306,17 +3354,17 @@ impl Sandbox {
                         .player_reputation
                         .global_score
                         .saturating_sub(12);
-                    let mut pn = self.agents.needs_of(AgentId(0));
+                    let mut pn = self.agents.needs_of(active);
                     pn.morale = pn.morale.saturating_sub(14);
                     pn.stress = pn.stress.saturating_add(15).min(100);
-                    self.agents.set_needs(AgentId(0), pn);
+                    self.agents.set_needs(active, pn);
                 } else {
                     h.standing = HousingStanding::DelinquentShelter;
                     h.arrears_weeks = h.arrears_weeks.min(4);
-                    let mut pn = self.agents.needs_of(AgentId(0));
+                    let mut pn = self.agents.needs_of(active);
                     pn.morale = pn.morale.saturating_sub(6);
                     pn.stress = pn.stress.saturating_add(8).min(100);
-                    self.agents.set_needs(AgentId(0), pn);
+                    self.agents.set_needs(active, pn);
                 }
             }
         }
@@ -3389,6 +3437,22 @@ impl Sandbox {
             (ItemKind::StonewareMug, 12, false),
             (ItemKind::Wrench, 10, false),
             (ItemKind::Igniter, 10, false),
+            (ItemKind::FishFillet, 12, true),
+            (ItemKind::PastaPack, 16, false),
+            (ItemKind::CraftSoda, 16, false),
+            (ItemKind::PastryBox, 12, false),
+            (ItemKind::OliveOil, 10, false),
+            (ItemKind::ColdMedicine, 14, false),
+            (ItemKind::Shampoo, 12, false),
+            (ItemKind::Detergent, 12, false),
+            (ItemKind::WinterCoat, 8, false),
+            (ItemKind::RainBoots, 8, false),
+            (ItemKind::Umbrella, 10, false),
+            (ItemKind::BedLinens, 8, false),
+            (ItemKind::LightBulb, 14, false),
+            (ItemKind::BatteryPack, 14, false),
+            (ItemKind::CastIronPan, 8, false),
+            (ItemKind::CutFlowers, 10, false),
         ];
         for &(item, min_qty, chilled) in catalog {
             let have = self.economy.spoilage.site_qty(shop, item);
@@ -3402,6 +3466,107 @@ impl Sandbox {
                 .prices
                 .update_from_stock_ratio(shop, item, qty, 12);
         }
+    }
+
+    /// Grounded use of everyday retail items (`ColdMedicine`, `Shampoo`, `Umbrella`, `CraftSoda`,
+    /// `PastryBox`, `LightBulb`, `CutFlowers`, `Detergent`) for ANY actor (Protagonist OR NPC),
+    /// applying real physiological/condition relief and emitting a matched `SkuInteractionEvent`.
+    pub fn use_everyday_item_for_agent(
+        &mut self,
+        actor: AgentId,
+        item: ItemKind,
+    ) -> Result<&'static str, &'static str> {
+        if !self.agents.is_alive(actor) {
+            return Err("actor is not alive");
+        }
+        let reusable = item.is_reusable_tool();
+        if reusable {
+            if self.agent_bag_item_count(actor, item) == 0 {
+                return Err("item not carried");
+            }
+        } else if self.remove_agent_bag_item(actor, item, 1) == 0 {
+            let site = self.agent_position(actor).point;
+            if self.economy.spoilage.consume_from_site(site, item, 1) == 0 {
+                return Err("item not available");
+            }
+        }
+
+        let mut needs = self.agents.needs_of(actor);
+        let mut conds = self.agents.conditions_of(actor);
+        let mut drives = self.agents.drives_of(actor);
+        let (verb, summary) = match item {
+            ItemKind::ColdMedicine => {
+                conds.set(ConditionFlags::FEVER, false);
+                needs.health = needs.health.saturating_add(18).min(100);
+                needs.stress = needs.stress.saturating_sub(10);
+                needs.morale = needs.morale.saturating_add(6).min(100);
+                drives.comfort = drives.comfort.saturating_add(8).min(100);
+                (InteractionVerb::Treat, "Took cold & fever medicine")
+            }
+            ItemKind::Shampoo => {
+                needs.hygiene = needs.hygiene.saturating_add(22).min(100);
+                needs.morale = needs.morale.saturating_add(6).min(100);
+                drives.comfort = drives.comfort.saturating_add(6).min(100);
+                (InteractionVerb::Wash, "Washed with shampoo")
+            }
+            ItemKind::Detergent => {
+                let mut ap = self.agents.apparel_of(actor);
+                ap.soil_01 = 0.0;
+                ap.last_wash_tick = self.inhabitant_tick();
+                self.agents.set_apparel(actor, ap);
+                needs.hygiene = needs.hygiene.saturating_add(8).min(100);
+                drives.comfort = drives.comfort.saturating_add(6).min(100);
+                (InteractionVerb::Wash, "Laundered clothes with detergent")
+            }
+            ItemKind::Umbrella => {
+                conds.set(ConditionFlags::WET, false);
+                needs.stress = needs.stress.saturating_sub(4);
+                drives.comfort = drives.comfort.saturating_add(6).min(100);
+                (InteractionVerb::EquipUse, "Opened folding umbrella")
+            }
+            ItemKind::CraftSoda => {
+                needs.thirst = needs.thirst.saturating_sub(28);
+                needs.morale = needs.morale.saturating_add(6).min(100);
+                (InteractionVerb::ConsumeDrink, "Drank craft soda")
+            }
+            ItemKind::PastryBox => {
+                needs.hunger = needs.hunger.saturating_sub(22);
+                needs.morale = needs.morale.saturating_add(8).min(100);
+                (InteractionVerb::ConsumeEat, "Ate bakery pastries")
+            }
+            ItemKind::LightBulb => {
+                needs.morale = needs.morale.saturating_add(4).min(100);
+                drives.comfort = drives.comfort.saturating_add(5).min(100);
+                (InteractionVerb::ToggleLight, "Installed LED light bulb")
+            }
+            ItemKind::CutFlowers => {
+                needs.morale = needs.morale.saturating_add(10).min(100);
+                needs.stress = needs.stress.saturating_sub(8);
+                drives.comfort = drives.comfort.saturating_add(6).min(100);
+                (InteractionVerb::EquipUse, "Arranged cut flowers")
+            }
+            _ => return Err("item does not support direct everyday use"),
+        };
+
+        self.agents.set_needs(actor, needs);
+        self.agents.set_conditions(actor, conds);
+        self.agents.set_drives(actor, drives);
+        let tick = self.inhabitant_tick();
+        let pos = self.agent_position(actor);
+        self.push_interaction_fx(SkuInteractionEvent::for_item(
+            tick, actor, None, pos, verb, item, 0,
+        ));
+        Ok(summary)
+    }
+
+    /// Active protagonist wrapper for [`Self::use_everyday_item_for_agent`].
+    pub fn player_use_everyday_item(
+        &mut self,
+        item: ItemKind,
+    ) -> Result<&'static str, &'static str> {
+        self.ensure_player_agent();
+        let active = self.active_protagonist_id();
+        self.use_everyday_item_for_agent(active, item)
     }
 
     /// Deterministically populate up to `count` new distinct multi-day quests on the player's
@@ -3603,18 +3768,22 @@ impl Sandbox {
                 self.economy
                     .spoilage
                     .consume_from_site(player_site, ingredient, meals_required);
-                let mut pn = self.agents.needs_of(AgentId(0));
+                let active = self.active_protagonist_id();
+                let mut pn = self.agents.needs_of(active);
                 pn.hunger = pn.hunger.saturating_sub(24);
                 pn.warmth = pn.warmth.saturating_add(10).min(100);
                 pn.morale = pn.morale.saturating_add(10).min(100);
-                self.agents.set_needs(AgentId(0), pn);
+                self.agents.set_needs(active, pn);
                 let cap = self
                     .gameplay_loop
                     .housing
                     .tier
                     .hosting_capacity()
                     .max(usize::from(min_citizens_fed));
-                for idx in 1..self.agents.len() {
+                for idx in 0..self.agents.len() {
+                    if idx == active.0 as usize {
+                        continue;
+                    }
                     if citizens_helped >= cap {
                         break;
                     }
@@ -3681,8 +3850,12 @@ impl Sandbox {
                         .consume_from_site(player_site, ItemKind::Bandage, 1);
                     primary_item = Some((ItemKind::Bandage, -1));
                 }
-                let player_stable = self.agents.get_warm(AgentId(0)).map_or(0, |w| w.stable_id);
-                for idx in 1..self.agents.len() {
+                let active = self.active_protagonist_id();
+                let player_stable = self.agents.get_warm(active).map_or(0, |w| w.stable_id);
+                for idx in 0..self.agents.len() {
+                    if idx == active.0 as usize {
+                        continue;
+                    }
                     if citizens_helped >= usize::from(patients_required) {
                         break;
                     }
@@ -3739,8 +3912,12 @@ impl Sandbox {
                     .tier
                     .hosting_capacity()
                     .max(usize::from(min_attendees));
-                let player_stable = self.agents.get_warm(AgentId(0)).map_or(0, |w| w.stable_id);
-                for idx in 1..self.agents.len() {
+                let active = self.active_protagonist_id();
+                let player_stable = self.agents.get_warm(active).map_or(0, |w| w.stable_id);
+                for idx in 0..self.agents.len() {
+                    if idx == active.0 as usize {
+                        continue;
+                    }
                     if citizens_helped >= cap {
                         break;
                     }
@@ -3796,9 +3973,11 @@ impl Sandbox {
         }
 
         // 4. Transfer conserved reward & set zero-double-apply completion lock.
+        let active = self.active_protagonist_id();
+        let player_acc = self.protagonist_account_id();
         self.economy
             .accounts
-            .transfer(AccountId::Municipality, AccountId::Player, final_reward)
+            .transfer(AccountId::Municipality, player_acc, final_reward)
             .map_err(|_| QuestError::InsufficientTreasury)?;
 
         {
@@ -3832,10 +4011,10 @@ impl Sandbox {
             .saturating_sub(housing_relief)
             .saturating_add(hazard_strain)
             .max(2);
-        let mut pn = self.agents.needs_of(AgentId(0));
+        let mut pn = self.agents.needs_of(active);
         pn.fatigue = pn.fatigue.saturating_add(applied_fatigue).min(100);
         pn.morale = pn.morale.saturating_add(6).min(100);
-        self.agents.set_needs(AgentId(0), pn);
+        self.agents.set_needs(active, pn);
 
         let rep_gain = q_snap.reputation_reward;
         self.social
@@ -3851,7 +4030,7 @@ impl Sandbox {
         // Telemetry-only assemblage event (0 double-apply).
         self.record_assemblage_event(ActorObjectAssemblage {
             tick: now,
-            actor: AgentId(0),
+            actor: active,
             object: primary_item.map_or(AssemblageObject::Item(ItemKind::Notebook), |(it, _)| {
                 AssemblageObject::Item(it)
             }),
@@ -4038,7 +4217,8 @@ impl Sandbox {
             .saturating_add(fuel_hours.saturating_add(bonus_hours))
             .min(72);
 
-        let mut pn = self.agents.needs_of(AgentId(0));
+        let active = self.active_protagonist_id();
+        let mut pn = self.agents.needs_of(active);
         let warmth_before = pn.warmth;
         let boost =
             14u8.saturating_add(self.gameplay_loop.housing.tier.warmth_insulation_bonus() / 2);
@@ -4049,14 +4229,14 @@ impl Sandbox {
         }
         pn.stress = pn.stress.saturating_sub(8);
         pn.morale = pn.morale.saturating_add(6).min(100);
-        self.agents.set_needs(AgentId(0), pn);
+        self.agents.set_needs(active, pn);
 
-        let mut cond = self.agents.conditions_of(AgentId(0));
+        let mut cond = self.agents.conditions_of(active);
         cond.set(ConditionFlags::WET, false);
         if pn.warmth >= 35 {
             cond.set(ConditionFlags::COLD, false);
         }
-        self.agents.set_conditions(AgentId(0), cond);
+        self.agents.set_conditions(active, cond);
 
         Ok(HearthMitigationOutcome {
             hearth_lit: self.gameplay_loop.hazard.hearth_lit,
@@ -4102,9 +4282,14 @@ impl Sandbox {
             .saturating_sub(qty.saturating_mul(350))
             .max(10_000);
 
+        let active = self.active_protagonist_id();
+        let player_acc = self.protagonist_account_id();
         let cap = self.gameplay_loop.housing.tier.hosting_capacity();
         let mut assisted = 0usize;
-        for idx in 1..self.agents.len() {
+        for idx in 0..self.agents.len() {
+            if idx == active.0 as usize {
+                continue;
+            }
             if assisted >= cap {
                 break;
             }
@@ -4128,7 +4313,7 @@ impl Sandbox {
         let stipend_paid = if self
             .economy
             .accounts
-            .transfer(AccountId::Municipality, AccountId::Player, stipend)
+            .transfer(AccountId::Municipality, player_acc, stipend)
             .is_ok()
         {
             stipend
@@ -4174,8 +4359,9 @@ impl Sandbox {
     /// applying exposure penalties when unsheltered vs. housing-tier & hearth mitigation indoors.
     pub fn step_survival_hazard_hours(&mut self, hours: u16) -> HazardStepOutcome {
         self.ensure_player_agent();
-        let mut pn = self.agents.needs_of(AgentId(0));
-        let mut cond = self.agents.conditions_of(AgentId(0));
+        let active = self.active_protagonist_id();
+        let mut pn = self.agents.needs_of(active);
+        let mut cond = self.agents.conditions_of(active);
         let mut resolved = false;
         let ordinance_warmth = self
             .gameplay_loop
@@ -4302,8 +4488,8 @@ impl Sandbox {
             }
         }
 
-        self.agents.set_needs(AgentId(0), pn);
-        self.agents.set_conditions(AgentId(0), cond);
+        self.agents.set_needs(active, pn);
+        self.agents.set_conditions(active, cond);
 
         HazardStepOutcome {
             active_hazard: self.gameplay_loop.hazard.active_hazard,
@@ -4378,12 +4564,13 @@ impl Sandbox {
     /// Start a grounded 3-to-5 turn dialogue session with `npc`, pulling real `MemoryRing`,
     /// `SocialLedger`, career tier, shared meals, active hazards, and persisted relationship memory.
     pub fn start_npc_dialogue_session(&self, npc: AgentId) -> Option<MultiTurnDialogueSession> {
-        if npc == AgentId(0) || !self.agents.is_alive(npc) {
+        let active = self.active_protagonist_id();
+        if npc == active || !self.agents.is_alive(npc) {
             return None;
         }
         let warm = self.agents.get_warm(npc)?;
         let npc_stable = warm.stable_id;
-        let player_stable = self.agents.get_warm(AgentId(0)).map_or(0, |w| w.stable_id);
+        let player_stable = self.agents.get_warm(active).map_or(0, |w| w.stable_id);
         let prev_mem = self.gameplay_loop.npc_dialogue_memories.get(&npc_stable);
         let traits = self
             .ai_state
@@ -4428,7 +4615,8 @@ impl Sandbox {
     /// so relationship history persists across conversations and `SLSAVE01` saves.
     pub fn commit_npc_dialogue_outcome(&mut self, outcome: &DialogueOutcomeSummary) {
         self.ensure_player_agent();
-        let player_stable = self.agents.get_warm(AgentId(0)).map_or(0, |w| w.stable_id);
+        let active = self.active_protagonist_id();
+        let player_stable = self.agents.get_warm(active).map_or(0, |w| w.stable_id);
         let tick = self.inhabitant_tick();
         outcome.apply_to_social_ledger(&mut self.social, player_stable, tick);
         self.gameplay_loop
@@ -4552,6 +4740,8 @@ impl Sandbox {
         let mut rep_delta = 3i16;
         let mut protected_delta = 0u32;
 
+        let active = self.active_protagonist_id();
+        let player_acc = self.protagonist_account_id();
         while new_stage_units >= snap.stage_units_target && !stage_after.is_terminal() {
             new_stage_units -= snap.stage_units_target;
             stage_after = stage_after.next_active();
@@ -4559,7 +4749,7 @@ impl Sandbox {
             if self
                 .economy
                 .accounts
-                .transfer(AccountId::Municipality, AccountId::Player, stage_grant)
+                .transfer(AccountId::Municipality, player_acc, stage_grant)
                 .is_ok()
             {
                 grant_paid += stage_grant;
@@ -4578,7 +4768,7 @@ impl Sandbox {
             if self
                 .economy
                 .accounts
-                .transfer(AccountId::Municipality, AccountId::Player, bonus)
+                .transfer(AccountId::Municipality, player_acc, bonus)
                 .is_ok()
             {
                 grant_paid += bonus;
@@ -4618,7 +4808,10 @@ impl Sandbox {
 
         // Lift morale & health/warmth of protected citizens + apply realistic player volunteer fatigue.
         let mut helped = 0u32;
-        for slot in 1..self.agents.len() {
+        for slot in 0..self.agents.len() {
+            if slot == active.0 as usize {
+                continue;
+            }
             if helped >= protected_delta.max(4) {
                 break;
             }
@@ -4638,7 +4831,7 @@ impl Sandbox {
             }
         }
 
-        let mut pn = self.agents.needs_of(AgentId(0));
+        let mut pn = self.agents.needs_of(active);
         pn.fatigue = pn
             .fatigue
             .saturating_add((volunteer_hours.saturating_mul(2)).max(3))
@@ -4647,7 +4840,7 @@ impl Sandbox {
             .morale
             .saturating_add(if resolved_now { 14 } else { 6 })
             .min(100);
-        self.agents.set_needs(AgentId(0), pn);
+        self.agents.set_needs(active, pn);
 
         self.social.player_reputation.global_score = self
             .social
@@ -4703,6 +4896,7 @@ impl Sandbox {
                 ));
             }
         }
+        let active = self.active_protagonist_id();
         for (cid, kind, rep_loss, morale_loss) in escalated {
             self.social.player_reputation.global_score = self
                 .social
@@ -4710,9 +4904,9 @@ impl Sandbox {
                 .global_score
                 .saturating_sub(rep_loss / 2)
                 .clamp(-1000, 1000);
-            let mut pn = self.agents.needs_of(AgentId(0));
+            let mut pn = self.agents.needs_of(active);
             pn.morale = pn.morale.saturating_sub(morale_loss.unsigned_abs() as u8);
-            self.agents.set_needs(AgentId(0), pn);
+            self.agents.set_needs(active, pn);
             self.gameplay_loop.push_ledger(DailyLedgerEntry {
                 day: u32::from(self.world_clock().day_of_year),
                 tick: now,
@@ -4947,10 +5141,12 @@ impl Sandbox {
         } else {
             AccountId::Municipality
         };
+        let active = self.active_protagonist_id();
+        let player_acc = self.protagonist_account_id();
         let paid = if self
             .economy
             .accounts
-            .transfer(payer, AccountId::Player, payout_due)
+            .transfer(payer, player_acc, payout_due)
             .is_ok()
         {
             payout_due
@@ -5021,7 +5217,7 @@ impl Sandbox {
 
         self.record_assemblage_event(ActorObjectAssemblage {
             tick: now,
-            actor: AgentId(0),
+            actor: active,
             object: AssemblageObject::Item(snap.commodity),
             icatus: IcatusDivision::Employment,
             isic: Some(IsicSection::H),
@@ -5173,8 +5369,9 @@ impl Sandbox {
             return Ok(0);
         }
         let dues = guild.default_dues_cents();
+        let player_acc = self.protagonist_account_id();
         self.economy.accounts.transfer(
-            AccountId::Player,
+            player_acc,
             AccountId::Business(snap.escrow_hall_site),
             dues,
         )?;
@@ -5226,9 +5423,10 @@ impl Sandbox {
             .get(&guild)
             .map(|g| g.escrow_hall_site)
             .ok_or(EconomyError::InvalidAmount)?;
+        let player_acc = self.protagonist_account_id();
         self.economy
             .accounts
-            .transfer(AccountId::Player, AccountId::Business(hall), cents)?;
+            .transfer(player_acc, AccountId::Business(hall), cents)?;
         let new_bal = self.economy.accounts.balance(AccountId::Business(hall));
         if let Some(g) = self.gameplay_loop.coop_guilds.get_mut(&guild) {
             g.escrow_balance_cents = new_bal;
@@ -5500,12 +5698,13 @@ impl Sandbox {
             return 0;
         }
 
+        let player_acc = self.protagonist_account_id();
         let mut paid_total = 0_i64;
         if snap.player_enrolled
             && self
                 .economy
                 .accounts
-                .transfer(hall_acc, AccountId::Player, per_member)
+                .transfer(hall_acc, player_acc, per_member)
                 .is_ok()
         {
             paid_total = paid_total.saturating_add(per_member);
@@ -5536,7 +5735,7 @@ impl Sandbox {
     /// Evaluate and update bounded adaptive difficulty & reward pacing multipliers (`v52` Priority `2b`).
     pub fn update_adaptive_pacing_tuner(&mut self) -> AdaptivePacingState {
         self.ensure_player_agent();
-        let pn = self.agents.needs_of(AgentId(0));
+        let pn = self.agents.needs_of(self.active_protagonist_id());
         let prev_stress = u16::from(self.gameplay_loop.pacing.rolling_stress_avg);
         let cur_stress = (prev_stress * 3 + u16::from(pn.stress)) / 4;
 

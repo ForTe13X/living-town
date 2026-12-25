@@ -27,6 +27,7 @@ pub(crate) enum Shortcut {
     TrajectoryPrevious,
     StageNext,
     StagePrevious,
+    PossessNpc,
 }
 
 use Shortcut::*;
@@ -73,9 +74,32 @@ pub(crate) fn shortcut(keys: &ButtonInput<KeyCode>) -> Option<Shortcut> {
     {
         return None;
     }
+    // Explicit `Shift+F7` possess chord takes precedence over bare `F7` (`Life` HUD toggle).
+    if keys.just_pressed(KeyCode::F7) && keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
+    {
+        return Some(PossessNpc);
+    }
     BINDINGS
         .iter()
         .find_map(|&(key, action)| keys.just_pressed(key).then_some(action))
+}
+
+/// Returns `true` when the player triggers live `[P]` / `[Shift+F7]` NPC possession without
+/// colliding with `Alt+P` diplomacy (`gameplay_panel.rs`) or houseplant `[P]` when no NPC is inspected.
+pub(crate) fn possess_requested(keys: &ButtonInput<KeyCode>, has_inspected_npc: bool) -> bool {
+    if !has_inspected_npc {
+        return false;
+    }
+    if shortcut(keys) == Some(PossessNpc) {
+        return true;
+    }
+    keys.just_pressed(KeyCode::KeyP)
+        && !keys.any_pressed([
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+        ])
 }
 
 /// F12 has three different consumers. Resolve the chord once so that
@@ -190,5 +214,26 @@ mod tests {
             keys.press(other);
             assert_eq!(shortcut(&keys), None);
         }
+    }
+
+    #[test]
+    fn possess_shortcut_respects_inspected_npc_and_alt_p_diplomacy_chord() {
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyP);
+        assert!(!possess_requested(&keys, false));
+        assert!(possess_requested(&keys, true));
+
+        // Alt+P stays reserved for gameplay_panel diplomacy.
+        let mut alt_p = ButtonInput::default();
+        alt_p.press(KeyCode::AltLeft);
+        alt_p.press(KeyCode::KeyP);
+        assert!(!possess_requested(&alt_p, true));
+
+        // Shift+F7 triggers Shortcut::PossessNpc without toggling bare F7 Life HUD.
+        let mut shift_f7 = ButtonInput::default();
+        shift_f7.press(KeyCode::ShiftLeft);
+        shift_f7.press(KeyCode::F7);
+        assert_eq!(shortcut(&shift_f7), Some(PossessNpc));
+        assert!(possess_requested(&shift_f7, true));
     }
 }

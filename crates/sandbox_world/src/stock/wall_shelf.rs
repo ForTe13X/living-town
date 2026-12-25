@@ -40,6 +40,22 @@ impl ItemKind {
             Milk => 100,
             Meat => 50,
             Manure => 200,
+            FishFillet => 45,
+            PastaPack => 50,
+            CraftSoda => 40,
+            PastryBox => 35,
+            OliveOil => 75,
+            ColdMedicine => 12,
+            Shampoo => 45,
+            Detergent => 120,
+            WinterCoat => 150,
+            RainBoots => 130,
+            Umbrella => 45,
+            BedLinens => 140,
+            LightBulb => 10,
+            BatteryPack => 25,
+            CastIronPan => 220,
+            CutFlowers => 30,
         }
     }
 
@@ -72,6 +88,19 @@ impl ItemKind {
             SteelStock => 1_200,
             Board | RoughBoard | Manure => 2_000,
             Timber | CornGrain | SoybeanMeal | PelletedFeed => 3_000,
+            ColdMedicine | LightBulb => 120,
+            BatteryPack => 240,
+            CutFlowers => 300,
+            PastryBox => 350,
+            CraftSoda => 400,
+            FishFillet | Shampoo | Umbrella => 450,
+            PastaPack => 500,
+            OliveOil => 750,
+            Detergent => 1_200,
+            RainBoots => 1_300,
+            BedLinens => 1_400,
+            WinterCoat => 1_500,
+            CastIronPan => 2_200,
         }
     }
 
@@ -102,6 +131,16 @@ impl ItemKind {
             Manure => 3_500,
             Board | RoughBoard | Basketball => 5_000,
             Timber | CornGrain | SoybeanMeal | PelletedFeed => 7_500,
+            ColdMedicine | BatteryPack => 180,
+            LightBulb => 220,
+            CraftSoda | Shampoo | FishFillet => 450,
+            OliveOil | PastaPack => 700,
+            PastryBox | Umbrella | CutFlowers => 900,
+            Detergent => 1_400,
+            CastIronPan => 1_800,
+            RainBoots => 2_400,
+            BedLinens => 2_800,
+            WinterCoat => 3_200,
         }
     }
 

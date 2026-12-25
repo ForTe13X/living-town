@@ -1,37 +1,37 @@
-//! `v48`–`v52` `CharGen-ECS v2.0` CC0 Character Assembly, Zero-Clip SDF Coupling & Living Presence.
+//! `v48`–`v52` / Wave 5B `CharGen-ECS` Canonical CC0 v3 Character Assembly, Zero-Clip SDF
+//! Coupling & Living Presence.
 //!
-//! Replaces the 4-clone `ActorArchetype` ceiling and `LegacyClerkBody` capsules with:
-//! 1. **`ResidentMeshAssembler` (`ResidentDNA` + `modular_wardrobe_v2.glb`):**
+//! Powered exclusively by [`CharacterAssetRegistry`] (`assets/kits/characters/character_manifest.json`)
+//! with zero legacy MakeHuman HM08 (`char_*.glb`) or capsule fallbacks:
+//! 1. **`ResidentMeshAssembler` (`ResidentDNA` + `modular_wardrobe_v3_sculpt.glb` / `modular_wardrobe_v3_lod1.glb`):**
 //!    Assembles infinite deterministic humans on CC0 `72`-joint `LOD0` (`12` face PCA + `6` soma +
-//!    `24` ARKit FACS morphs) and `38`-joint `LOD1` (`6` soma morphs) using `36` garments,
-//!    `48` hairstyles, `16` footwear meshes (`FootwearSpecV12`), and shared KTX2 PBR maps
-//!    (`<= 58 MB` total VRAM) driven by `ResidentDNA::contextual_wardrobe`.
+//!    `24` ARKit FACS morphs) and `38`-joint `LOD1`/`LOD2` using `36` garments, `48` hairstyles,
+//!    `16` footwear meshes (`FootwearSpecV12`), and 5 shared KTX2 PBR maps (`<= 58 MB` total VRAM)
+//!    driven by `ResidentDNA::contextual_wardrobe`.
 //! 2. **Whole-Scene `FurnAffordanceSDF` + `zeroclip_v14` Sit/Prop Coupling:**
 //!    Pulls chairs (`+16.5 cm`), steers pelvis approach corridors from `t = 0.0 s`, projects
 //!    4-probe feet/shins clear of chair legs & stretcher rings, performs ZMP descent and chair
 //!    tuck-in (`-9.5 cm`), and runs two-stage zero-clip swivel arm IK for hand props & grips.
 //! 3. **WGPU OGC Cloth + Hair XPBD (`cloth_sim::OgcClothSimJob`):**
-//!    Uploads `COLOR_0` tagged garments/hair onto the `RenderApp` compute solver with live body
-//!    + `FurnAffordanceSDF` capsules (`0` GPU->CPU readback).
+//!    Uploads canonical `COLOR_0.r = 1.0`-pinned garments onto the `RenderApp` compute solver with
+//!    live body + `FurnAffordanceSDF` capsules (`0` GPU->CPU readback).
 //! 4. **Expressive Living Presence (`VOR` + `24`-ch `FACS` + `SlmMicroActAdapter`):**
 //!    Evaluates `evaluate_social_micro_acting` / optional `SlmMicroActAdapter` (`SlmEndpointConfig`)
 //!    for `LOD0` focus actors, driving 24 GPU FACS channels, `15/min` blinks, `0.24 Hz`
-//!    breathing, and `compute_vor_gaze_v13` eyeball/cervical counter-rotation.
+//!    breathing, and unified `character_gaze` / `compute_vor_gaze_v13` eyeball & head tracking.
 #![warn(clippy::unwrap_used)]
 #![allow(deprecated)]
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use bevy::{
-    gltf::GltfAssetLabel,
-    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
-    mesh::{VertexAttributeValues, skinning::SkinnedMesh},
+    mesh::{Indices, VertexAttributeValues, skinning::SkinnedMesh},
     prelude::*,
 };
 use sandbox_world::{
     DinerSeatInput, DiningChoreographyFrame, DiningCourseStage, DiningServiceLedger,
-    DiningServicePhase, DiningVenueKind, PrecipitationState, SeatedMultiCourseDiningSession,
+    DiningServicePhase, DiningVenueKind, PrecipitationState, Sandbox,
+    SeatedMultiCourseDiningSession, WorldSource,
     ai::{
         social_acting::{
             MicroActingDirective, SlmMicroActAdapter, SocialActingInput, VisemeFrame,
@@ -41,9 +41,10 @@ use sandbox_world::{
         traits::Traits,
     },
     biomech_v12::{
-        FootwearGaitClass, FootwearSpecV12, InertialSpring1D, PropPendulum1Dof,
-        compute_foot_bank_rad, compute_sobel_sole_tread_relief, compute_vor_gaze_v13,
-        evaluate_sole_ground_guard_v47, pcg_unit_f32, thoracic_breath_pitch_rad,
+        FootwearGaitClass, FootwearSpecV12, InertialSpring1D, LegIkInputV12, PropPendulum1Dof,
+        Vec3f as BiomechVec3, compute_foot_bank_rad, compute_sobel_sole_tread_relief,
+        compute_vor_gaze_v13, evaluate_sole_ground_guard_v47, pcg_unit_f32, solve_leg_3rocker_v12,
+        standard_sole_probes,
     },
     inhabitants::Temperament,
     needs::NeedsPacked,
@@ -65,13 +66,15 @@ use sandbox_world::{
         steer_hip_approach_corridor,
     },
 };
-use worldgen::furnishing::affordance::{FurnAffordanceSDF, FurnKind, FurnPrimitive};
+use worldgen::{
+    Point,
+    furnishing::affordance::{FurnAffordanceSDF, FurnKind, FurnPrimitive},
+};
 
 use crate::{
-    Expedition, ExplorerView, SlmEndpointConfig,
+    Expedition, SlmEndpointConfig,
     alpine_hud::AlpineHudState,
     assembly_view::{
-        LegacyClerkBody,
         cloth_sim::{
             OgcCapsuleObstacle, OgcClothMeshData, OgcClothSimJob, OgcGarmentMaterial,
             append_furn_affordance_capsules, build_live_body_capsules_from_bones,
@@ -84,28 +87,51 @@ use crate::{
     lighting_cycle::CircadianLightingState,
 };
 
-pub const CC0_LOD0_ASSET_PATH: &str = "kits/characters/cc0_human_v3_sculpt_lod0.glb";
-pub const CC0_LOD1_ASSET_PATH: &str = "kits/characters/cc0_human_v3_sculpt_lod1.glb";
-pub const CC0_LOD2_ASSET_PATH: &str = "kits/characters/cc0_human_v3_sculpt_lod2.glb";
-pub const MODULAR_WARDROBE_ASSET_PATH: &str = "kits/characters/modular_wardrobe_v3_sculpt.glb";
+pub use crate::character_registry::{
+    CC0_LOD0_ASSET_PATH, CC0_LOD1_ASSET_PATH, CC0_LOD2_ASSET_PATH, Cc0BodyLod,
+    CharacterAssetRegistry, CharacterCastPostSet, CharacterPbrTextures, CharacterRegistryPlugin,
+    CharacterRegistryStartupSet, CharacterVatAssets, HeldPropAssets,
+    MODULAR_WARDROBE_LOD0_ASSET_PATH, MODULAR_WARDROBE_LOD1_ASSET_PATH,
+    resolve_wardrobe_lod_handles,
+};
+pub use crate::unified_motion::{
+    ActorLocomotionState, ActorPostureInertializer, ActorSimLink, Cc0UnifiedActorRig,
+    SkuActorTrigger, SkuGestureKind, SkuGestureOverlay, SkuGestureOverlayQueue,
+    UnifiedLocomotionPose, UnifiedPropKind, evaluate_unified_locomotion,
+};
+use crate::unified_motion::{
+    apply_char_space_bone_delta, build_umbrella_canopy_dome_mesh, compute_foot_char_pitch_delta,
+    evaluate_sku_gesture_overlay, posture_inertial_slot, posture_state_id,
+    solve_npc_driver_steering_cc0_arms, solve_seated_floor_contact_leg_ik, solve_unified_cc0_arm,
+};
+
+/// Backward-compatible alias for `MODULAR_WARDROBE_LOD0_ASSET_PATH`.
+pub const MODULAR_WARDROBE_ASSET_PATH: &str = MODULAR_WARDROBE_LOD0_ASSET_PATH;
 
 /// Minimum linear per-channel albedo floor (`>= 0.045` linear, ~`0.24` sRGB) for dark garments
 /// and footwear so neither daylight ArchViz nor twilight/night storm produces `RGB(0,0,0)` dead-black
 /// trousers or coats.
 pub const GARMENT_DARK_ALBEDO_LINEAR_FLOOR: f32 = 0.048;
 
+/// Alpha-mask cutoff for `WardrobeHair` & hair cards matching the mip alpha-coverage target
+/// (`0.50`) so feathered low-alpha tip noise (`0.32..0.48`) never leaves stray dark pixels on
+/// shirt collars or winter coats.
+pub const HAIR_ALPHA_MASK_CUTOFF: f32 = 0.52;
+
+/// Waistband tuck separation plane (`m`) culling `WardrobeInnerTop` below `1.012 m` when
+/// `!has_closed_outer` so trouser/jean waistbands form a crisp sawtooth-free horizontal seam.
+pub const WAISTBAND_TUCK_CULL_Y_M: f32 = 1.012;
+
+/// Ankle/shoe collar clearance ceiling (`m`) culling long-trouser lower hems below `0.085 m`
+/// so sneaker and boot collars never Z-fight with trouser cuffs.
+pub const ANKLE_SHOE_CLEARANCE_Y_M: f32 = 0.085;
+
 /// Distance threshold (`m`) beyond which non-hero CC0 rigs step down from `LOD1` (`38j` mid) to
 /// `LOD2` (`38j` distant `cc0_human_v3_sculpt_lod2.glb`).
 pub const CC0_LOD2_MIN_DISTANCE_M: f32 = 38.0;
 
-/// Skeletal rig detail tier selected for sculpted CC0 characters.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Cc0RigLod {
-    #[default]
-    Lod0,
-    Lod1,
-    Lod2,
-}
+/// Skeletal rig detail tier selected for sculpted CC0 characters (canonical alias of [`Cc0BodyLod`]).
+pub type Cc0RigLod = Cc0BodyLod;
 
 /// Deterministic distance/rank selector across `LOD0` (`72j` hero), `LOD1` (`38j` mid), and
 /// `LOD2` (`38j` distant `cc0_human_v3_sculpt_lod2.glb`).
@@ -131,7 +157,6 @@ pub fn enforce_garment_albedo_floor(color: Color) -> Color {
     )
 }
 
-const TOTAL_WARDROBE_MESHES: usize = 100;
 const HAIR_MESH_OFFSET: usize = 36;
 const FOOTWEAR_MESH_OFFSET: usize = 84;
 
@@ -144,43 +169,378 @@ const LOD0_TO_LOD1_JOINT_MAP: [u16; 72] = [
     27, 28, 29, 29, 30, 31, 32, 32, 33, 33, 33, 34, 34, 34, 35, 35, 35, 36, 37, 37, 28,
 ];
 
-/// Clone a raw `modular_wardrobe_v2.glb` mesh for clean PBR rendering:
-/// 1. Strips `COLOR_0` (which carries OGC cloth sim metadata `pin/layer/bubble/compliance` — leaving
-///    it on the mesh causes `StandardMaterial` to multiply albedo by `(0,0,0)` on pinned upper torsos
-///    and `(0,1,0)` lime-green on hair!).
-/// 2. Applies subtle outward normal clearance (`inflate_m`) so garments & hair never clip into
-///    somatotype-morphed skin.
-/// 3. Remaps `72`-joint `JOINTS_0` indices onto `38`-joint `LOD1` rigs when `remap_to_lod1` is true.
-fn prepare_clean_wardrobe_mesh(base: &Mesh, inflate_m: f32, remap_to_lod1: bool) -> Mesh {
+/// Returns `true` for continuous skirts (`13` midi, `16` pencil, `22` flowing A-line).
+#[inline]
+pub(crate) fn is_skirt_mesh_idx(mesh_idx: usize) -> bool {
+    matches!(mesh_idx, 13 | 16 | 22)
+}
+
+/// Returns `true` for knee/calf-length closed outer coats (`24` trench, `25` wool overcoat,
+/// `30` rain slicker, `32` clinical lab coat).
+#[inline]
+pub(crate) fn is_long_coat_mesh_idx(mesh_idx: usize) -> bool {
+    matches!(mesh_idx, 24 | 25 | 30 | 32)
+}
+
+/// Returns `true` for all flowing garments carrying Wave 4 `COLOR_0.r = 1.0` upper-waist/collar
+/// OGC pins and free-draping lower hems (`13, 16, 22, 24, 25, 30, 32, 34`).
+#[inline]
+pub(crate) fn is_flowing_ogc_mesh_idx(mesh_idx: usize) -> bool {
+    matches!(mesh_idx, 13 | 16 | 22 | 24 | 25 | 30 | 32 | 34)
+}
+
+/// Returns `true` for closed full-sleeve coats, hip-length jackets, and buttoned blazers (`24..=33`)
+/// that enclose the full chest/shoulders from `y = 0.80..1.487 m` (excluding `34` chef apron and
+/// `35` sleeveless retail waistcoat/hi-vis vest, which layer cleanly over `WardrobeInnerTop`).
+#[inline]
+pub(crate) fn is_closed_outer_torso_mesh_idx(mesh_idx: usize) -> bool {
+    (24..=33).contains(&mesh_idx)
+}
+
+/// Cull occluded index-buffer triangles whose 3 vertices all lie inside `[y_min, y_max]`
+/// (and optionally `|x| <= max_abs_x`) WITHOUT mutating vertex count or morph-target vertex indices!
+pub(crate) fn cull_mesh_triangles_in_y_band(
+    mesh: &mut Mesh,
+    y_min: f32,
+    y_max: f32,
+    max_abs_x: Option<f32>,
+) -> usize {
+    cull_mesh_triangles_in_y_band_mode(mesh, y_min, y_max, max_abs_x, false, None)
+}
+
+/// Vertex-inclusive variant culling any triangle where **any** of its 3 vertices lies inside
+/// `[y_min, y_max]` (and optionally `|x| <= max_abs_x`), while preserving any triangle whose
+/// highest vertex exceeds `max_tri_y_ceiling` (protecting visible neck rings on coarse `LOD1`
+/// meshes) WITHOUT mutating vertex count or morph-target vertex indices!
+pub(crate) fn cull_mesh_triangles_in_y_band_any_vertex(
+    mesh: &mut Mesh,
+    y_min: f32,
+    y_max: f32,
+    max_abs_x: Option<f32>,
+    max_tri_y_ceiling: Option<f32>,
+) -> usize {
+    cull_mesh_triangles_in_y_band_mode(mesh, y_min, y_max, max_abs_x, true, max_tri_y_ceiling)
+}
+
+fn cull_mesh_triangles_in_y_band_mode(
+    mesh: &mut Mesh,
+    y_min: f32,
+    y_max: f32,
+    max_abs_x: Option<f32>,
+    any_vertex: bool,
+    max_tri_y_ceiling: Option<f32>,
+) -> usize {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).cloned()
+    else {
+        return 0;
+    };
+    let vert_occluded = |idx: usize| -> bool {
+        let Some(&p) = positions.get(idx) else {
+            return false;
+        };
+        let y_ok = p[1] >= y_min && p[1] <= y_max;
+        let x_ok = max_abs_x.is_none_or(|lim| p[0].abs() <= lim);
+        y_ok && x_ok
+    };
+    let tri_under_ceiling = |i0: usize, i1: usize, i2: usize| -> bool {
+        let Some(ceil) = max_tri_y_ceiling else {
+            return true;
+        };
+        [i0, i1, i2]
+            .into_iter()
+            .all(|i| positions.get(i).is_some_and(|p| p[1] <= ceil))
+    };
+    let tri_occluded = |i0: usize, i1: usize, i2: usize| -> bool {
+        if !tri_under_ceiling(i0, i1, i2) {
+            return false;
+        }
+        let o0 = vert_occluded(i0);
+        let o1 = vert_occluded(i1);
+        let o2 = vert_occluded(i2);
+        if any_vertex {
+            o0 || o1 || o2
+        } else {
+            o0 && o1 && o2
+        }
+    };
+    let mut removed = 0usize;
+    if let Some(indices) = mesh.indices_mut() {
+        match indices {
+            Indices::U16(v) => {
+                let mut kept = Vec::with_capacity(v.len());
+                for tri in v.chunks_exact(3) {
+                    if tri_occluded(
+                        usize::from(tri[0]),
+                        usize::from(tri[1]),
+                        usize::from(tri[2]),
+                    ) {
+                        removed += 1;
+                    } else {
+                        kept.extend_from_slice(tri);
+                    }
+                }
+                *v = kept;
+            }
+            Indices::U32(v) => {
+                let mut kept = Vec::with_capacity(v.len());
+                for tri in v.chunks_exact(3) {
+                    if tri_occluded(tri[0] as usize, tri[1] as usize, tri[2] as usize) {
+                        removed += 1;
+                    } else {
+                        kept.extend_from_slice(tri);
+                    }
+                }
+                *v = kept;
+            }
+        }
+    }
+    removed
+}
+
+/// Compute a compact occlusion bitmask for the underlying CC0 body skin mesh based on the active
+/// modular wardrobe layers so chest skin, shoulders, pelvis, and covered leg segments never poke
+/// through inner tops, trousers, skirts, or long coats while keeping neck, head, face morphs,
+/// exposed arms, and exposed lower calves/knees intact.
+pub(crate) fn compute_body_occlusion_mask(spec: &AssembledWardrobeSpec) -> u8 {
+    let mut mask = 0u8;
+    // Bit 0: chest/mid-torso & clavicle band covered by inner top (`00..11`) or outer layer.
+    if spec.inner_top_mesh_idx < MODULAR_INNER_TOP_COUNT as usize
+        || spec.outer_layer_mesh_idx.is_some()
+    {
+        mask |= 0x01;
+    }
+    // Bit 1: pelvis & upper thighs covered by bottoms (`12..23`).
+    if (12..=23).contains(&spec.bottom_mesh_idx) {
+        mask |= 0x02;
+    }
+    // Bit 2: full lower legs covered by long trousers/overalls (`12, 14, 15, 17, 19, 20, 21, 23`).
+    if matches!(spec.bottom_mesh_idx, 12 | 14 | 15 | 17 | 19 | 20 | 21 | 23) {
+        mask |= 0x04;
+    }
+    // Bit 3: knee/upper-calf skin covered by midi skirt (`13`).
+    if spec.bottom_mesh_idx == 13 {
+        mask |= 0x08;
+    }
+    // Bit 4: lower-calf skin covered by flowing A-line skirt (`22`).
+    if spec.bottom_mesh_idx == 22 {
+        mask |= 0x10;
+    }
+    // Bit 5: full torso + upper-arm skin covered by long-sleeve shirt or closed outer coat (`24..=33`).
+    if matches!(spec.inner_top_mesh_idx, 2..=6 | 9 | 11)
+        || spec
+            .outer_layer_mesh_idx
+            .is_some_and(is_closed_outer_torso_mesh_idx)
+    {
+        mask |= 0x20;
+    }
+    // Bit 6: upper-shoulder caps covered by sleeved inner tops (`00..09, 11`, excluding `10` tank)
+    // or closed sleeved outer coats (`24..=33`).
+    if matches!(spec.inner_top_mesh_idx, 0..=9 | 11)
+        || spec
+            .outer_layer_mesh_idx
+            .is_some_and(is_closed_outer_torso_mesh_idx)
+    {
+        mask |= 0x40;
+    }
+    mask
+}
+
+/// LOD-aware CC0 body occlusion builder (preserving exact vertex indices so all 42 `LOD0`
+/// PCA/soma/FACS morph targets remain bit-exact): when `vertex_inclusive_shoulders` is `true`
+/// (`LOD1`/`LOD2`), upper-shoulder and clavicle occlusion switches to vertex-inclusive (`any`
+/// vertex in band, capped strictly below the neck ring at `y <= 1.468 m`) so coarse straddling
+/// shoulder triangles on `cc0_human_v3_sculpt_lod1.glb` are cleanly culled.
+pub(crate) fn build_occluded_cc0_body_mesh_for_lod(
+    base: &Mesh,
+    mask: u8,
+    vertex_inclusive_shoulders: bool,
+) -> Mesh {
+    const NECK_SAFE_CEILING_Y: f32 = 1.468;
+    let mut out = base.clone();
+    if (mask & 0x01) != 0 {
+        // Cull chest & mid-torso skin strictly below collarbone/neck opening (`y <= 1.40`).
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 0.98, 1.40, Some(0.19));
+        // Cull upper-chest / clavicle skin (`y = [1.34, 1.445], |x| <= 0.145`), strictly below neck ring.
+        if vertex_inclusive_shoulders {
+            let _ = cull_mesh_triangles_in_y_band_any_vertex(
+                &mut out,
+                1.34,
+                1.445,
+                Some(0.145),
+                Some(NECK_SAFE_CEILING_Y),
+            );
+        } else {
+            let _ = cull_mesh_triangles_in_y_band(&mut out, 1.34, 1.445, Some(0.145));
+        }
+    }
+    if (mask & 0x02) != 0 {
+        // Cull pelvis & upper-thigh skin inside bottoms waistband/hip shell.
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 0.59, 0.995, Some(0.22));
+    }
+    if (mask & 0x04) != 0 {
+        // Cull full covered leg skin beneath long trousers (leaving ankle/foot above 0.085 clean).
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 0.11, 0.61, Some(0.22));
+    }
+    if (mask & 0x08) != 0 {
+        // Cull mid-thigh & knee skin occluded inside pleated midi skirt (`y = [0.339, 1.016]`).
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 0.39, 0.61, Some(0.22));
+    }
+    if (mask & 0x10) != 0 {
+        // Cull calf skin occluded inside flowing A-line skirt (`y = [0.161, 1.016]`).
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 0.22, 0.61, Some(0.22));
+    }
+    if (mask & 0x20) != 0 {
+        // Cull mid/upper-arm skin inside long-sleeve shirt/coat sleeves (`y <= 1.44`, stopping short of wrists).
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 1.08, 1.44, Some(0.44));
+        if vertex_inclusive_shoulders {
+            let _ = cull_mesh_triangles_in_y_band_any_vertex(
+                &mut out,
+                1.32,
+                1.44,
+                Some(0.44),
+                Some(NECK_SAFE_CEILING_Y),
+            );
+        }
+    }
+    if (mask & 0x40) != 0 {
+        // Cull upper-shoulder caps (`y = [1.32, 1.445], |x| <= 0.215`) beneath sleeved tops & coats.
+        if vertex_inclusive_shoulders {
+            let _ = cull_mesh_triangles_in_y_band_any_vertex(
+                &mut out,
+                1.32,
+                1.445,
+                Some(0.215),
+                Some(NECK_SAFE_CEILING_Y),
+            );
+        } else {
+            let _ = cull_mesh_triangles_in_y_band(&mut out, 1.32, 1.445, Some(0.215));
+        }
+    }
+    out
+}
+
+/// Clone a raw `modular_wardrobe_v3_sculpt.glb` mesh for clean PBR rendering:
+/// 1. Strips `COLOR_0` (which carries OGC cloth sim metadata `pin/layer/bubble/compliance`).
+/// 2. Optionally culls inner garment triangles occluded beneath outer skirts/coats, waistbands,
+///    or shoe collars (`cull_y_range` / `extra_cull_y_range`).
+/// 3. Applies calibrated outward normal shell clearance (`inflate_m`) across `y_range` on BOTH
+///    `LOD0` and `LOD1/2`, inflating along the full 3D normal for `y >= 1.34` so top-of-shoulder
+///    vertices retain full `+6–8 mm` clearance on `LOD1`.
+/// 4. Optionally pushes `WardrobeHair` vertices below `y = 1.49 m` smoothly outward from the neck
+///    (`hair_collar_clearance_m`, ramped `1.50 -> 1.30 m`) so shirts/coats never slice hair cards.
+/// 5. Remaps `72`-joint `JOINTS_0` indices onto `38`-joint `LOD1`/`LOD2` rigs when `remap_to_lod1`.
+#[cfg(test)]
+fn prepare_clean_wardrobe_mesh(
+    base: &Mesh,
+    inflate_m: f32,
+    y_range: (f32, f32),
+    cull_y_range: Option<(f32, f32)>,
+    remap_to_lod1: bool,
+) -> Mesh {
+    prepare_clean_wardrobe_mesh_ext(
+        base,
+        inflate_m,
+        y_range,
+        cull_y_range,
+        false,
+        None,
+        0.0,
+        remap_to_lod1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_clean_wardrobe_mesh_ext(
+    base: &Mesh,
+    inflate_m: f32,
+    y_range: (f32, f32),
+    cull_y_range: Option<(f32, f32)>,
+    cull_any_vertex: bool,
+    extra_any_cull_y_range: Option<(f32, f32)>,
+    hair_collar_clearance_m: f32,
+    remap_to_lod1: bool,
+) -> Mesh {
     let mut out = base.clone();
     let _ = out.remove_attribute(Mesh::ATTRIBUTE_COLOR);
 
-    if inflate_m > 0.0
+    if let Some((cy_min, cy_max)) = cull_y_range {
+        if cull_any_vertex {
+            let _ = cull_mesh_triangles_in_y_band_any_vertex(&mut out, cy_min, cy_max, None, None);
+        } else {
+            let _ = cull_mesh_triangles_in_y_band(&mut out, cy_min, cy_max, None);
+        }
+    }
+    if let Some((ey_min, ey_max)) = extra_any_cull_y_range {
+        let _ = cull_mesh_triangles_in_y_band_any_vertex(&mut out, ey_min, ey_max, None, None);
+    }
+
+    if (inflate_m > 0.0 || hair_collar_clearance_m > 0.0)
         && let Some(VertexAttributeValues::Float32x3(norms)) =
             out.attribute(Mesh::ATTRIBUTE_NORMAL).cloned()
         && let Some(VertexAttributeValues::Float32x3(pos)) =
             out.attribute_mut(Mesh::ATTRIBUTE_POSITION)
     {
-        // Only gently widen lower-body outward horizontally `(nx, 0, nz)` for `LOD1` twist-bone
-        // shin (`<= 0.64 m` when `inflate_m <= 0.005`) or outer-coat hip/skirt (`<= 1.12 m` when
-        // `inflate_m > 0.005`) clearance — never displace upper-torso collars/lapels/armholes!
-        let (y_top, y_fade) = if inflate_m > 0.005 {
-            (1.12_f32, 0.24_f32)
-        } else {
-            (0.64_f32, 0.16_f32)
-        };
-        for (p, n) in pos.iter_mut().zip(norms.iter()) {
-            let y = p[1];
-            if !(0.06..y_top).contains(&y) || n[1].abs() >= 0.72 {
-                continue;
+        if inflate_m > 0.0 {
+            let (y_bot, y_top) = y_range;
+            let fade_band = 0.08_f32;
+            for (p, n) in pos.iter_mut().zip(norms.iter()) {
+                let y = p[1];
+                if y < y_bot || y > y_top {
+                    continue;
+                }
+                let fade_top = ((y_top - y) / fade_band).clamp(0.0, 1.0);
+                let fade_bot = if y_bot <= 0.12 {
+                    1.0
+                } else {
+                    ((y - y_bot) / fade_band).clamp(0.0, 1.0)
+                };
+                let fade = fade_top.min(fade_bot);
+                if y >= 1.34 {
+                    // Upper-shoulder zone (`y >= 1.34`): remove `n[1].abs() >= 0.78` skip and
+                    // inflate along the full 3D normal so `LOD1` shoulders retain `+6–8 mm` clearance.
+                    let n3 = Vec3::from_array(*n);
+                    let len = n3.length();
+                    if len > 1e-4 {
+                        let d = (n3 / len) * (inflate_m * fade);
+                        p[0] += d.x;
+                        p[1] += d.y;
+                        p[2] += d.z;
+                    }
+                } else {
+                    if n[1].abs() >= 0.78 {
+                        continue;
+                    }
+                    let h = Vec2::new(n[0], n[2]);
+                    let len = h.length();
+                    if len > 1e-4 {
+                        let d = (h / len) * (inflate_m * fade);
+                        p[0] += d.x;
+                        p[2] += d.y;
+                    }
+                }
             }
-            let fade = ((y_top - y) / y_fade).clamp(0.0, 1.0);
-            let h = Vec2::new(n[0], n[2]);
-            let len = h.length();
-            if len > 1e-4 {
-                let d = (h / len) * (inflate_m * fade);
-                p[0] += d.x;
-                p[2] += d.y;
+        }
+        if hair_collar_clearance_m > 0.0 {
+            // Smoothly push lower hair cards (`y < 1.49 m`) outward away from the neck/collar axis
+            // (`+8 mm`, or `+16 mm` when wearing a closed coat, ramped smoothly `1.50 -> 1.30 m`).
+            const NECK_CENTER_Z: f32 = -0.015;
+            for (p, n) in pos.iter_mut().zip(norms.iter()) {
+                let y = p[1];
+                if y >= 1.49 {
+                    continue;
+                }
+                let t = ((1.50 - y) / 0.20).clamp(0.0, 1.0);
+                let smooth = t * t * (3.0 - 2.0 * t);
+                let radial = Vec2::new(p[0], p[2] - NECK_CENTER_Z);
+                let dir = if radial.length_squared() > 1e-6 {
+                    radial.normalize()
+                } else {
+                    Vec2::new(n[0], n[2]).normalize_or(Vec2::NEG_Y)
+                };
+                let push = hair_collar_clearance_m * smooth;
+                p[0] += dir.x * push;
+                p[2] += dir.y * push;
             }
         }
     }
@@ -215,13 +575,8 @@ fn prepare_clean_wardrobe_mesh(base: &Mesh, inflate_m: f32, remap_to_lod1: bool)
     out
 }
 
-/// `PostUpdate` ordering set for all `CharacterCastPlugin` transform/prop updates so camera
-/// followers (`F8` resident follow-cam) read freshly stepped actor poses before transform propagation.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CharacterCastPostSet;
-
-/// Maximum radius (`m`) around the active `ArchViz` camera where near-field `LegacyClerkBody`
-/// anchors are upgraded onto CC0 `ResidentDNA` modular rigs (`0` capsules rendered!).
+/// Compatibility radius constant (`m`) retained for critic/telemetry parity after direct
+/// `spawn_canonical_cc0_actor` transit/clerk migration.
 pub const CLERK_UPGRADE_RADIUS_M: f32 = 38.0;
 
 /// Curated 64-entry European fabric dye palette (`ResidentDNA::fabric_palettes`).
@@ -280,12 +635,187 @@ pub(crate) struct PullableChairAnchor {
     pub base_translation: Vec3,
 }
 
-/// One observed living-world [`sandbox_world::inhabitants::Resident`] projected into `ArchViz`.
+/// Universal pickable resident/NPC identifier attached to indoor `figure::Person.root`
+/// (`inhabited.rs`, both ISO & ArchViz), `SimCastActor` (living-world & showcase), and `CrowdCC0`
+/// entities so LMB ray-picking and hover inspection work identically in ISO and ArchViz modes.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PickableResidentId(pub u64);
+
+/// Deterministic showcase actor ID (bit 63 set so it never collides with live `AgentStore` IDs).
+pub fn showcase_pickable_id(actor_key: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in actor_key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3_u64);
+    }
+    0x8000_0000_0000_0000_u64 | (h & 0x7fff_ffff_ffff_ffff_u64)
+}
+
+/// Returns `true` for groceries, food, beverages, toiletries, pharmacy goods, and daily-life
+/// purchases carried home in a physical `WovenMarketTote` instead of a generic leather briefcase.
+pub const fn is_market_tote_item(item: sandbox_world::stock::ItemKind) -> bool {
+    use sandbox_world::stock::ItemKind;
+    matches!(
+        item,
+        ItemKind::Bread
+            | ItemKind::Apple
+            | ItemKind::Beans
+            | ItemKind::Tea
+            | ItemKind::Soap
+            | ItemKind::Bandage
+            | ItemKind::Antiseptic
+            | ItemKind::Preserves
+            | ItemKind::Popcorn
+            | ItemKind::Ham
+            | ItemKind::Bacon
+            | ItemKind::Egg
+            | ItemKind::Orange
+            | ItemKind::SaladGreens
+            | ItemKind::Mushrooms
+            | ItemKind::CoffeeGrounds
+            | ItemKind::OrangeJuice
+            | ItemKind::PreparedBreakfast
+            | ItemKind::ConvenienceSandwich
+            | ItemKind::Toothbrush
+            | ItemKind::Milk
+            | ItemKind::Meat
+            | ItemKind::BlankPaper
+            | ItemKind::FruitMash
+            | ItemKind::Cloth
+            | ItemKind::CornGrain
+            | ItemKind::FishFillet
+            | ItemKind::PastaPack
+            | ItemKind::CraftSoda
+            | ItemKind::PastryBox
+            | ItemKind::OliveOil
+            | ItemKind::ColdMedicine
+            | ItemKind::Shampoo
+            | ItemKind::Detergent
+            | ItemKind::WinterCoat
+            | ItemKind::RainBoots
+            | ItemKind::Umbrella
+            | ItemKind::BedLinens
+            | ItemKind::CutFlowers
+    )
+}
+
+/// Resolve the bone-socketed hand prop for a living or crowd NPC from their carried `ItemKind`
+/// and active `ActorPosture` (`0` extra draw calls when returning `ActorHeldProp::None`).
+pub const fn held_prop_for_carried_item(
+    item: Option<sandbox_world::stock::ItemKind>,
+    posture: ActorPosture,
+) -> ActorHeldProp {
+    use sandbox_world::stock::ItemKind;
+    if matches!(
+        posture,
+        ActorPosture::UseToilet
+            | ActorPosture::TakeShower
+            | ActorPosture::WashHands
+            | ActorPosture::SupineBed
+    ) {
+        return ActorHeldProp::None;
+    }
+    if let Some(kind) = item {
+        if is_market_tote_item(kind) {
+            return ActorHeldProp::WovenMarketTote;
+        }
+        return match kind {
+            ItemKind::ReferenceBook
+            | ItemKind::PictureBook
+            | ItemKind::Magazine
+            | ItemKind::Paperback
+            | ItemKind::PhotoBook
+            | ItemKind::ReadingGuide
+            | ItemKind::Notebook
+            | ItemKind::LocalNewspaper
+            | ItemKind::DailyNewspaper => ActorHeldProp::OpenBook,
+            ItemKind::BrewedCoffee | ItemKind::StonewareMug | ItemKind::GlazedBowl => {
+                ActorHeldProp::EspressoCup
+            }
+            ItemKind::MokaPot
+            | ItemKind::CeramicPlate
+            | ItemKind::EarthenwareJug
+            | ItemKind::CastIronPan => ActorHeldProp::CastIronSkillet,
+            ItemKind::LightBulb | ItemKind::BatteryPack | ItemKind::Igniter => {
+                ActorHeldProp::BrassLantern
+            }
+            _ => ActorHeldProp::Briefcase,
+        };
+    }
+    match posture {
+        ActorPosture::SitReading => ActorHeldProp::OpenBook,
+        ActorPosture::CarryBag => ActorHeldProp::WovenMarketTote,
+        ActorPosture::OperateMachine
+        | ActorPosture::ShopBrowse
+        | ActorPosture::EntertainCheer
+        | ActorPosture::CleanSweep
+        | ActorPosture::TreatPatient
+        | ActorPosture::CookStove
+        | ActorPosture::RepairUtility => ActorHeldProp::None,
+        _ => ActorHeldProp::from_posture(posture),
+    }
+}
+
+/// Optional biomech pose refinement for transit vehicle drivers/pilots, cart-pushing porters,
+/// and Wave 6 shelf-restocking / freight-dispatching workers without mutating `SimCastActor` fields.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum Cc0PoseHint {
+    #[default]
+    None,
+    DriveVehicle,
+    PushCart,
+    RestockShelf,
+    DispatchFreight,
+}
+
+/// Returns `true` for active occupational labor postures (including Wave 6 `CleanSweep`,
+/// `TreatPatient`, `CookStove`, and `RepairUtility`).
+#[inline]
+pub(crate) const fn is_working_posture(posture: ActorPosture) -> bool {
+    matches!(
+        posture,
+        ActorPosture::WorkTending
+            | ActorPosture::OperateMachine
+            | ActorPosture::CleanSweep
+            | ActorPosture::TreatPatient
+            | ActorPosture::CookStove
+            | ActorPosture::RepairUtility
+    )
+}
+
+/// Derive a Wave 6 `Cc0PoseHint` refinement from a live `sandbox_world::agents::atomic_code`.
+#[inline]
+pub(crate) const fn pose_hint_for_atomic_code(code: u8) -> Cc0PoseHint {
+    use sandbox_world::agents::atomic_code as ac;
+    match code {
+        ac::RESTOCK_SHELF => Cc0PoseHint::RestockShelf,
+        ac::DISPATCH_FREIGHT => Cc0PoseHint::DispatchFreight,
+        _ => Cc0PoseHint::None,
+    }
+}
+
+/// Live labor role & atomic action context attached alongside `SimCastActor` on living residents
+/// and crowd NPCs to drive role-authentic workwear and lazy hand tools without breaking external
+/// `SimCastActor` struct literals.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActorLaborContext {
+    pub work_role_code: u8,
+    pub current_atomic: u8,
+}
+
+/// One observed living-world [`sandbox_world::inhabitants::Resident`] projected onto canonical
+/// CC0 v3 actors across ISO, ArchViz, hospital patients, and bed-resting residents.
 #[derive(Clone, Debug)]
 pub struct ObservedLivingResident {
     pub resident_id: u64,
     pub dna: ResidentDNA,
     pub posture: ActorPosture,
+    pub held_prop: ActorHeldProp,
+    pub carrying_item: Option<sandbox_world::stock::ItemKind>,
+    pub sleeping: bool,
+    pub is_patient: bool,
+    pub current_atomic: u8,
+    pub work_role_code: u8,
     pub world_pos: Vec3,
     pub yaw_rad: f32,
     pub phase_offset_s: f32,
@@ -293,23 +823,22 @@ pub struct ObservedLivingResident {
     pub working: bool,
     pub seat_affordance: Option<FurnAffordanceSDF>,
     pub nearby_furn_sdfs: Vec<FurnAffordanceSDF>,
+    pub wardrobe_override: Option<AssembledWardrobeSpec>,
 }
 
 /// Live bridge written by `assembly_view::inhabited::sync` (`Update`) and consumed by
-/// `CharacterCastPlugin` (`PostUpdate`) to render living-world residents with CC0 `ResidentDNA` rigs.
+/// `CharacterCastPlugin` (`PostUpdate`) to render living-world residents with canonical CC0 v3 rigs.
 #[derive(Resource, Default, Debug)]
 pub struct LivingResidentCastBridge {
     pub active: bool,
     pub residents: Vec<ObservedLivingResident>,
 }
 
-/// Marker distinguishing procedural `CC0HumanLOD0Body`/`LOD1Body` rigs from Cycles-baked
-/// MakeHuman HM08 rigged actors (`char_claire/julien/elena/marcus.glb`).
-#[derive(Component, Clone, Copy, Debug)]
-struct Cc0ProceduralRig;
+/// Marker identifying canonical sculpted CC0 v3 (`72j`/`38j`) procedural character rigs.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Cc0ProceduralRig;
 
-/// Deterministic mapping from a 64-byte `ResidentDNA` onto its closest Cycles-baked MakeHuman HM08
-/// photorealistic rigged archetype (preserving exact sex, stature scale, wardrobe palette & footwear).
+/// Deterministic mapping from a 64-byte `ResidentDNA` onto an archetype tag for legacy telemetry.
 pub(crate) fn archetype_for_dna(dna: ResidentDNA) -> ActorArchetype {
     let female = (dna.sex_chrom & 1) == 0;
     let alt = ((dna.seed >> 4) & 1) == 1;
@@ -321,7 +850,7 @@ pub(crate) fn archetype_for_dna(dna: ResidentDNA) -> ActorArchetype {
     }
 }
 
-/// Attached to every live rigged character entity (showcase, living-world, or crowd).
+/// Attached to every live rigged character entity (player, living-world, transit, showcase, or crowd).
 #[derive(Component, Clone, Debug)]
 pub struct SimCastActor {
     pub actor_key: String,
@@ -330,6 +859,7 @@ pub struct SimCastActor {
     pub is_lod0: bool,
     pub desired_posture: ActorPosture,
     pub active_posture: Option<ActorPosture>,
+    pub pose_hint: Cc0PoseHint,
     pub desired_held_prop: ActorHeldProp,
     pub working: bool,
     pub phase_offset_s: f32,
@@ -361,6 +891,9 @@ pub struct SimCastActor {
     pub nearby_furn_sdfs: Vec<FurnAffordanceSDF>,
     /// Elapsed sit-transition timer (`s`) driving ergonomic `+16.5 cm` pull-back & `-9.5 cm` tuck-in.
     pub sit_elapsed_s: f32,
+    /// Optional explicit modular wardrobe override (used by unified player `ClothingState`,
+    /// hospital patient gowns, or custom role uniforms).
+    pub wardrobe_override: Option<AssembledWardrobeSpec>,
 }
 
 fn actor_speed_detune(key: &str) -> f32 {
@@ -397,26 +930,41 @@ pub fn compute_stride_locked_speed(
         | ActorPosture::SitReading
         | ActorPosture::LookAround
         | ActorPosture::WarmWave
-        | ActorPosture::RestStretch => idle_detune.clamp(0.88, 1.12),
+        | ActorPosture::RestStretch
+        | ActorPosture::UseToilet
+        | ActorPosture::TakeShower
+        | ActorPosture::WashHands
+        | ActorPosture::SupineBed
+        | ActorPosture::OperateMachine
+        | ActorPosture::ShopBrowse
+        | ActorPosture::EntertainCheer
+        | ActorPosture::CleanSweep
+        | ActorPosture::TreatPatient
+        | ActorPosture::CookStove
+        | ActorPosture::RepairUtility => idle_detune.clamp(0.88, 1.12),
     }
 }
 
-#[derive(Component)]
-pub(crate) struct LivingResidentActorRoot(pub(crate) u64);
+#[derive(Component, Clone, Copy, Debug)]
+pub struct LivingResidentActorRoot(pub u64);
 
-#[derive(Component)]
-struct PlayerCastActorRoot;
-
-#[derive(Component)]
-struct ClerkUpgradeActorRoot(Entity);
+/// Marker attached to the ONE unified CC0 v3 `LOD0` player entity across both ISO and ArchViz
+/// (used by `shop_performance`, `shop_contact`, and excluded from NPC `drive_cc0_skeletal_biomech`).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PlayerCastActorRoot;
 
 #[derive(Component)]
 struct CrowdCc0ActorTag;
 
+/// Marker indicating an actor spawned with the hero `cc0_human_v3_sculpt_lod0.glb` (`72`-joint)
+/// rig so living-resident & crowd transitions can detect `LOD0 <-> LOD1 <-> LOD2` tier changes.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Cc0Lod0Rig;
+
 /// Marker indicating an actor spawned with the lightweight distant `cc0_human_v3_sculpt_lod2.glb`
 /// rig (`38`-joint skeleton matching `LOD1`).
-#[derive(Component, Clone, Copy, Debug)]
-struct Cc0Lod2Rig;
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Cc0Lod2Rig;
 
 #[derive(Component, Clone, Copy, Debug)]
 struct CivicGroupShowcaseActorTag(u64);
@@ -483,8 +1031,38 @@ struct ActorFootwearAttached {
     contact: Option<Entity>,
 }
 
-#[derive(Component)]
-struct ModularWardrobeAttached;
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ModularWardrobeAttached;
+
+/// Tag placed on spawned modular garment/hair/footwear child entities so recycled crowd rigs
+/// or player wardrobe changes cleanly despawn only old wardrobe meshes while preserving their
+/// live skeleton hierarchy.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct WardrobeAttachedGarment;
+
+/// Preserves the pristine un-culled glTF body mesh handle on a `CC0Human*Body` entity so pool
+/// recycling across trousers/shorts/skirts always regenerates occlusion from the full mesh.
+#[derive(Component, Clone)]
+struct Cc0OriginalBodyMesh(Handle<Mesh>);
+
+/// Retry / rebuild marker so `assemble_resident_wardrobe_meshes` only scans newly added
+/// `SkinnedMesh` entities or explicit pending rebuilds (0 per-frame scans of world chunks!).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PendingActorWardrobeRebuild;
+
+/// Retry / rebuild marker so `polish_v35_character_materials` only scans newly added `Mesh3d` /
+/// `MeshMaterial3d` entities or explicit pending rebuilds (0 per-frame scans of 30k+ world meshes!).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PendingActorMaterialPolish;
+
+/// Lightweight candidate tag recorded on ALL CC0 `R_Hand`/`L_Hand` bones (Protagonist AND NPCs!)
+/// so unified hand prop meshes (`UnifiedPropKind`, `47 <= 64` bits) spawn LAZILY only when needed!
+#[derive(Component, Clone, Copy, Debug)]
+struct Cc0HandSocketCandidate {
+    actor_ent: Entity,
+    is_right: bool,
+    spawned_mask: u64,
+}
 
 #[derive(Component)]
 struct Cc0AnimPaused;
@@ -493,10 +1071,13 @@ struct Cc0AnimPaused;
 struct Cc0Lod0MorphTarget(Entity);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cc0BoneRole {
+pub(crate) enum Cc0BoneRole {
     Hips,
-    SpineNeutral,
+    Spine,
+    Spine1,
     ChestOrSpine2,
+    LClavicle,
+    RClavicle,
     Neck,
     Head,
     Eye,
@@ -505,20 +1086,37 @@ enum Cc0BoneRole {
     RThigh,
     LShin,
     RShin,
-    Foot,
+    LFoot,
+    RFoot,
+    LToe,
+    RToe,
     LUpperArm,
     RUpperArm,
     LForearm,
     RForearm,
+    LHand,
+    RHand,
+    /// Relaxed articulated finger bone (`digit`: 0=Thumb, 1=Index, 2=Middle, 3=Ring, 4=Pinky; `phalanx`: 1..=3).
+    LFinger {
+        digit: u8,
+        phalanx: u8,
+    },
+    RFinger {
+        digit: u8,
+        phalanx: u8,
+    },
 }
 
 impl Cc0BoneRole {
-    fn from_name(n: &str) -> Option<Self> {
+    pub(crate) fn from_name(n: &str) -> Option<Self> {
         match n {
             "Hips" => Some(Self::Hips),
-            "Spine" | "Spine1" => Some(Self::SpineNeutral),
+            "Spine" => Some(Self::Spine),
+            "Spine1" => Some(Self::Spine1),
             "Spine2" | "Chest" => Some(Self::ChestOrSpine2),
-            "Neck" => Some(Self::Neck),
+            "L_Shoulder" | "L_Clavicle" => Some(Self::LClavicle),
+            "R_Shoulder" | "R_Clavicle" => Some(Self::RClavicle),
+            "Neck" | "Neck1" => Some(Self::Neck),
             "Head" => Some(Self::Head),
             "L_Eye" | "R_Eye" => Some(Self::Eye),
             "Jaw" => Some(Self::Jaw),
@@ -526,13 +1124,161 @@ impl Cc0BoneRole {
             "R_Thigh" => Some(Self::RThigh),
             "L_Shin" => Some(Self::LShin),
             "R_Shin" => Some(Self::RShin),
-            "L_Foot" | "R_Foot" => Some(Self::Foot),
+            "L_Foot" => Some(Self::LFoot),
+            "R_Foot" => Some(Self::RFoot),
+            "L_ToeBase" | "L_Toe" => Some(Self::LToe),
+            "R_ToeBase" | "R_Toe" => Some(Self::RToe),
             "L_UpperArm" => Some(Self::LUpperArm),
             "R_UpperArm" => Some(Self::RUpperArm),
             "L_Forearm" => Some(Self::LForearm),
             "R_Forearm" => Some(Self::RForearm),
+            "L_Hand" => Some(Self::LHand),
+            "R_Hand" => Some(Self::RHand),
+            "L_Thumb1" => Some(Self::LFinger {
+                digit: 0,
+                phalanx: 1,
+            }),
+            "L_Thumb2" => Some(Self::LFinger {
+                digit: 0,
+                phalanx: 2,
+            }),
+            "L_Thumb3" => Some(Self::LFinger {
+                digit: 0,
+                phalanx: 3,
+            }),
+            "L_Index1" => Some(Self::LFinger {
+                digit: 1,
+                phalanx: 1,
+            }),
+            "L_Index2" => Some(Self::LFinger {
+                digit: 1,
+                phalanx: 2,
+            }),
+            "L_Index3" => Some(Self::LFinger {
+                digit: 1,
+                phalanx: 3,
+            }),
+            "L_Middle1" => Some(Self::LFinger {
+                digit: 2,
+                phalanx: 1,
+            }),
+            "L_Middle2" => Some(Self::LFinger {
+                digit: 2,
+                phalanx: 2,
+            }),
+            "L_Middle3" => Some(Self::LFinger {
+                digit: 2,
+                phalanx: 3,
+            }),
+            "L_Ring1" => Some(Self::LFinger {
+                digit: 3,
+                phalanx: 1,
+            }),
+            "L_Ring2" => Some(Self::LFinger {
+                digit: 3,
+                phalanx: 2,
+            }),
+            "L_Ring3" => Some(Self::LFinger {
+                digit: 3,
+                phalanx: 3,
+            }),
+            "L_Pinky1" => Some(Self::LFinger {
+                digit: 4,
+                phalanx: 1,
+            }),
+            "L_Pinky2" => Some(Self::LFinger {
+                digit: 4,
+                phalanx: 2,
+            }),
+            "L_Pinky3" => Some(Self::LFinger {
+                digit: 4,
+                phalanx: 3,
+            }),
+            "R_Thumb1" => Some(Self::RFinger {
+                digit: 0,
+                phalanx: 1,
+            }),
+            "R_Thumb2" => Some(Self::RFinger {
+                digit: 0,
+                phalanx: 2,
+            }),
+            "R_Thumb3" => Some(Self::RFinger {
+                digit: 0,
+                phalanx: 3,
+            }),
+            "R_Index1" => Some(Self::RFinger {
+                digit: 1,
+                phalanx: 1,
+            }),
+            "R_Index2" => Some(Self::RFinger {
+                digit: 1,
+                phalanx: 2,
+            }),
+            "R_Index3" => Some(Self::RFinger {
+                digit: 1,
+                phalanx: 3,
+            }),
+            "R_Middle1" => Some(Self::RFinger {
+                digit: 2,
+                phalanx: 1,
+            }),
+            "R_Middle2" => Some(Self::RFinger {
+                digit: 2,
+                phalanx: 2,
+            }),
+            "R_Middle3" => Some(Self::RFinger {
+                digit: 2,
+                phalanx: 3,
+            }),
+            "R_Ring1" => Some(Self::RFinger {
+                digit: 3,
+                phalanx: 1,
+            }),
+            "R_Ring2" => Some(Self::RFinger {
+                digit: 3,
+                phalanx: 2,
+            }),
+            "R_Ring3" => Some(Self::RFinger {
+                digit: 3,
+                phalanx: 3,
+            }),
+            "R_Pinky1" => Some(Self::RFinger {
+                digit: 4,
+                phalanx: 1,
+            }),
+            "R_Pinky2" => Some(Self::RFinger {
+                digit: 4,
+                phalanx: 2,
+            }),
+            "R_Pinky3" => Some(Self::RFinger {
+                digit: 4,
+                phalanx: 3,
+            }),
             _ => None,
         }
+    }
+
+    /// Core visible skeletal joints driven on mid-distance `LOD1`/`LOD2` crowd rigs (`14` bones
+    /// instead of `34–54`, eliminating per-frame ECS iteration & propagation on sub-pixel fingers).
+    #[inline]
+    pub(crate) fn is_lod1_core(self) -> bool {
+        matches!(
+            self,
+            Self::Hips
+                | Self::Spine
+                | Self::ChestOrSpine2
+                | Self::Head
+                | Self::LThigh
+                | Self::RThigh
+                | Self::LShin
+                | Self::RShin
+                | Self::LFoot
+                | Self::RFoot
+                | Self::LUpperArm
+                | Self::RUpperArm
+                | Self::LForearm
+                | Self::RForearm
+        )
     }
 }
 
@@ -541,6 +1287,7 @@ struct Cc0BoneRest {
     actor_ent: Entity,
     role: Cc0BoneRole,
     rot: Quat,
+    rest_world_rot: Quat,
     pos: Vec3,
     posed_once: bool,
 }
@@ -554,7 +1301,7 @@ fn quantize_color_key(c: Color) -> [u8; 3] {
     ]
 }
 
-/// Action-grounded `v44` physical PBR hand props attached directly to live `R_Hand`/`L_Hand` bones.
+/// Action-grounded `v44`–Wave 6 physical PBR hand props attached directly to live `R_Hand`/`L_Hand` bones.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HeldPropKind {
     Briefcase,
@@ -567,6 +1314,10 @@ pub enum HeldPropKind {
     BrassLantern,
     GlacierCleaver,
     LuthierViolin,
+    BroomMop,
+    MedicalClipboard,
+    UtilityWrench,
+    SupplyCrate,
 }
 
 impl HeldPropKind {
@@ -584,6 +1335,327 @@ impl HeldPropKind {
             ActorHeldProp::GlacierCleaver => Some(Self::GlacierCleaver),
             ActorHeldProp::LuthierViolin => Some(Self::LuthierViolin),
         }
+    }
+
+    #[inline]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u16)
+    }
+}
+
+/// Resolve the active bone-socketed physical hand prop for a `SimCastActor`, honoring explicit
+/// `ActorHeldProp` items first and falling back to Wave 6 labor tools (`BroomMop`,
+/// `MedicalClipboard`, `CastIronSkillet`, `UtilityWrench`, `SupplyCrate`) driven by live
+/// `ActorPosture`, `Cc0PoseHint`, and `ActorLaborContext::current_atomic`.
+pub fn resolve_actor_held_prop_kind(
+    actor: &SimCastActor,
+    labor_ctx: Option<&ActorLaborContext>,
+) -> Option<HeldPropKind> {
+    use sandbox_world::agents::atomic_code as ac;
+    if actor.desired_held_prop != ActorHeldProp::None {
+        return HeldPropKind::from_actor_prop(actor.desired_held_prop);
+    }
+    match actor.desired_posture {
+        ActorPosture::CleanSweep => return Some(HeldPropKind::BroomMop),
+        ActorPosture::TreatPatient => return Some(HeldPropKind::MedicalClipboard),
+        ActorPosture::CookStove => return Some(HeldPropKind::CastIronSkillet),
+        ActorPosture::RepairUtility => return Some(HeldPropKind::UtilityWrench),
+        _ => {}
+    }
+    match actor.pose_hint {
+        Cc0PoseHint::RestockShelf | Cc0PoseHint::DispatchFreight => {
+            return Some(HeldPropKind::SupplyCrate);
+        }
+        _ => {}
+    }
+    match labor_ctx.map_or(0, |c| c.current_atomic) {
+        ac::CLEAN_RESTROOM => Some(HeldPropKind::BroomMop),
+        ac::TREAT_PATIENT => Some(HeldPropKind::MedicalClipboard),
+        ac::COOK_STOVE => Some(HeldPropKind::CastIronSkillet),
+        ac::REPAIR_UTILITY => Some(HeldPropKind::UtilityWrench),
+        ac::RESTOCK_SHELF | ac::DISPATCH_FREIGHT => Some(HeldPropKind::SupplyCrate),
+        _ => None,
+    }
+}
+
+/// Normalize any merged `RoutinePropKind` alias onto its canonical lazy CGI hand prop (`0..=17`)
+/// so every SKU trigger & routine prop renders cleanly with `0 B` extra texture VRAM.
+#[inline]
+pub const fn canonical_unified_hand_prop(prop: UnifiedPropKind) -> UnifiedPropKind {
+    match prop {
+        UnifiedPropKind::CoffeeMugLeft => UnifiedPropKind::EspressoCup,
+        UnifiedPropKind::GroceryBag => UnifiedPropKind::WovenMarketTote,
+        UnifiedPropKind::Clipboard => UnifiedPropKind::MedicalClipboard,
+        UnifiedPropKind::MokaPot | UnifiedPropKind::Spatula => UnifiedPropKind::CastIronSkillet,
+        UnifiedPropKind::Fork => UnifiedPropKind::WoodenTastingSpoon,
+        UnifiedPropKind::PrepHam
+        | UnifiedPropKind::PrepBacon
+        | UnifiedPropKind::PrepGrilledToast
+        | UnifiedPropKind::PrepOrangeJuice
+        | UnifiedPropKind::PrepSimpleSalad
+        | UnifiedPropKind::PrepFriedMushrooms
+        | UnifiedPropKind::PrepSandwich
+        | UnifiedPropKind::PlateHam
+        | UnifiedPropKind::PlateBacon
+        | UnifiedPropKind::PlateGrilledToast
+        | UnifiedPropKind::PlateOrangeJuice
+        | UnifiedPropKind::PlateSimpleSalad
+        | UnifiedPropKind::PlateFriedMushrooms
+        | UnifiedPropKind::PlateSandwich
+        | UnifiedPropKind::BreakfastPlate => UnifiedPropKind::WovenMarketTote,
+        UnifiedPropKind::Pen
+        | UnifiedPropKind::Handheld
+        | UnifiedPropKind::Toothbrush
+        | UnifiedPropKind::Microphone
+        | UnifiedPropKind::Dumbbell
+        | UnifiedPropKind::LeftDumbbell
+        | UnifiedPropKind::Headphones
+        | UnifiedPropKind::ShowerMist => UnifiedPropKind::Briefcase,
+        other => other,
+    }
+}
+
+/// Resolve the unified lazy hand prop ([`UnifiedPropKind`]) for ANY actor (`Protagonist` or
+/// `NPC`), prioritizing live per-SKU gesture overlays (`UmbrellaCanopy`, `BeverageBottle`,
+/// `FlowerBouquet`, `MedicinePackBottle`, etc.) before falling back to carried/labor props.
+pub fn resolve_actor_unified_prop_kind(
+    actor: &SimCastActor,
+    labor_ctx: Option<&ActorLaborContext>,
+    gesture_opt: Option<&SkuGestureOverlay>,
+    is_player: bool,
+) -> Option<UnifiedPropKind> {
+    if let Some(g) = gesture_opt
+        && g.active
+        && let Some(p) = g.prop
+    {
+        return Some(canonical_unified_hand_prop(p));
+    }
+    if is_player {
+        // Protagonist's baseline routine props (mug/plate/book/bag) render via `explorer_skin`,
+        // while explicit SKU props (`UmbrellaCanopy`, `BeverageBottle`, `FlowerBouquet`,
+        // `MedicinePackBottle`) and checkout/offer handoffs render via this unified lazy spawner!
+        return UnifiedPropKind::from_actor_prop(actor.desired_held_prop)
+            .map(canonical_unified_hand_prop);
+    }
+    resolve_actor_held_prop_kind(actor, labor_ctx)
+        .map(UnifiedPropKind::from_held_prop)
+        .map(canonical_unified_hand_prop)
+}
+
+/// Liquid precipitation regimes that trigger outdoor rain umbrellas & raincoats (excludes `Snow`).
+#[inline]
+pub(crate) const fn is_liquid_rain(precip: PrecipitationState) -> bool {
+    matches!(
+        precip,
+        PrecipitationState::LightRain | PrecipitationState::Rain | PrecipitationState::HeavyStorm
+    )
+}
+
+/// Deterministic ~60% umbrella vs ~40% raincoat split for outdoor synthetic crowd rainwalkers.
+#[inline]
+pub(crate) const fn synthetic_actor_carries_umbrella(dna: ResidentDNA) -> bool {
+    (dna.seed % 10) < 6
+}
+
+/// Curated 8-swatch European rain-street umbrella canopy palette (`>= 0.245` sRGB, `0 B` texture VRAM).
+const UMBRELLA_CANOPY_SWATCHES: [[f32; 3]; 8] = [
+    [0.245, 0.340, 0.520], // Slate navy
+    [0.580, 0.250, 0.285], // Burgundy crimson
+    [0.250, 0.440, 0.340], // Pine forest
+    [0.740, 0.560, 0.250], // Mustard ochre
+    [0.430, 0.275, 0.460], // Plum aubergine
+    [0.260, 0.480, 0.520], // Coastal teal
+    [0.320, 0.340, 0.380], // Graphite slate
+    [0.260, 0.420, 0.660], // Cobalt blue
+];
+
+#[inline]
+pub(crate) const fn umbrella_canopy_swatch_idx(dna: ResidentDNA) -> usize {
+    ((dna.seed >> 4) as usize) % UMBRELLA_CANOPY_SWATCHES.len()
+}
+
+/// Per-DNA umbrella canopy RGB tint (paired with zero-VRAM shared untextured `StandardMaterial`s).
+#[inline]
+pub(crate) const fn umbrella_canopy_tint_for_dna(dna: ResidentDNA) -> [f32; 3] {
+    UMBRELLA_CANOPY_SWATCHES[umbrella_canopy_swatch_idx(dna)]
+}
+
+/// Curated 4-swatch weatherproof rain slicker colors for outdoor non-umbrella rainwalkers (slot `30`).
+const RAINCOAT_SLICKER_SWATCHES: [[f32; 3]; 4] = [
+    [0.780, 0.610, 0.245], // Classic yellow rain slicker
+    [0.340, 0.440, 0.310], // Waxed olive mac
+    [0.250, 0.340, 0.490], // Maritime navy oilskin
+    [0.640, 0.340, 0.270], // Brick-terracotta rain anorak
+];
+
+/// Evaluate outdoor weather exposure PER ACTOR from its render-local world position (never
+/// coupling NPCs to the protagonist's `world.is_indoors()` shelter status!).
+pub(crate) fn is_actor_outdoors_at_pos(
+    world: &Sandbox,
+    render_origin: Point,
+    render_pos: Vec3,
+    is_player: bool,
+) -> bool {
+    if is_player {
+        return !world.is_indoors() && world.player_level() >= 0;
+    }
+    if !render_pos.is_finite() {
+        return false;
+    }
+    let pt = Point::new(
+        render_origin.x.saturating_add(render_pos.x.round() as i32),
+        render_origin.y.saturating_add(render_pos.z.round() as i32),
+    );
+    if world.tile(pt).terrain == worldgen::Terrain::Floor {
+        return false;
+    }
+    if world.effective_building_id_at(pt).is_some() {
+        return false;
+    }
+    if let WorldSource::Region(region) = world.worldgen()
+        && (region.non_grid_building_at_door_or_interior(pt).is_some()
+            || region.point_blocked_by_non_grid_building(pt, world.pinned_legacy_building()))
+    {
+        return false;
+    }
+    true
+}
+
+/// Canonical per-actor rain-umbrella policy covering protagonist, living residents
+/// (`LivingResidentActorRoot -> slot_for_stable_id`), and synthetic crowd actors (`id >= 0xC000...`
+/// or `agent_slot == None`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn actor_should_raise_umbrella_in_rain(
+    world: &Sandbox,
+    render_origin: Point,
+    render_pos: Vec3,
+    dna: ResidentDNA,
+    posture: ActorPosture,
+    is_player: bool,
+    is_crowd: bool,
+    resident_stable_id: Option<u64>,
+    pickable_id: Option<u64>,
+    sim_link: Option<sandbox_world::agents::AgentId>,
+) -> bool {
+    if !is_liquid_rain(world.weather().precipitation_state) {
+        return false;
+    }
+    if matches!(
+        posture,
+        ActorPosture::SitTable
+            | ActorPosture::SitReading
+            | ActorPosture::UseToilet
+            | ActorPosture::SupineBed
+            | ActorPosture::TakeShower
+    ) {
+        return false;
+    }
+    if !is_actor_outdoors_at_pos(world, render_origin, render_pos, is_player) {
+        return false;
+    }
+    if is_player {
+        let aid = world.active_protagonist_id();
+        return world.agent_bag_item_count(aid, sandbox_world::stock::ItemKind::Umbrella) > 0;
+    }
+    let is_synthetic_sentinel = pickable_id.is_some_and(|id| id >= 0xC000_0000_0000_0000);
+    if is_synthetic_sentinel {
+        return synthetic_actor_carries_umbrella(dna);
+    }
+    let resolved_agent = resident_stable_id
+        .and_then(|sid| world.agent_store().slot_for_stable_id(sid))
+        .or_else(|| sim_link.filter(|&aid| world.agent_store().is_alive(aid)));
+    if let Some(aid) = resolved_agent {
+        world.agent_bag_item_count(aid, sandbox_world::stock::ItemKind::Umbrella) > 0
+    } else if is_crowd {
+        synthetic_actor_carries_umbrella(dna)
+    } else {
+        false
+    }
+}
+
+/// Cached procedural meshes for Wave 6 labor props + Wave 7 `#660` zero-VRAM per-SKU CGI props
+/// (`UmbrellaCanopy`, `BeverageBottle`, `FlowerBouquet`, `MedicinePackBottle`) reusing existing
+/// `HeldPropAssets` PBR `StandardMaterial` handles cleanly (`0 B` extra texture VRAM for `G6`!).
+#[derive(Clone, Debug)]
+struct LaborPropMeshes {
+    broom_handle: Handle<Mesh>,
+    broom_cap: Handle<Mesh>,
+    broom_bristles: Handle<Mesh>,
+    clipboard_board: Handle<Mesh>,
+    clipboard_paper: Handle<Mesh>,
+    clipboard_clip: Handle<Mesh>,
+    cross_h: Handle<Mesh>,
+    cross_v: Handle<Mesh>,
+    wrench_shaft: Handle<Mesh>,
+    wrench_jaw: Handle<Mesh>,
+    crate_body: Handle<Mesh>,
+    crate_band: Handle<Mesh>,
+    crate_label: Handle<Mesh>,
+    // Wave 7 Track B: 4 new zero-VRAM procedural CGI meshes (#660)
+    umbrella_canopy: Handle<Mesh>,
+    umbrella_shaft: Handle<Mesh>,
+    umbrella_handle: Handle<Mesh>,
+    umbrella_canopy_mats: Option<[Handle<StandardMaterial>; 8]>,
+    bottle_body: Handle<Mesh>,
+    bottle_neck: Handle<Mesh>,
+    bottle_cap: Handle<Mesh>,
+    bouquet_wrap: Handle<Mesh>,
+    bouquet_stem: Handle<Mesh>,
+    bouquet_bud: Handle<Mesh>,
+    med_box: Handle<Mesh>,
+    med_vial: Handle<Mesh>,
+    med_cap: Handle<Mesh>,
+}
+
+impl LaborPropMeshes {
+    fn build(meshes: &mut Assets<Mesh>) -> Self {
+        Self {
+            broom_handle: meshes.add(Cylinder::new(0.014, 1.24)),
+            broom_cap: meshes.add(Cuboid::new(0.24, 0.044, 0.042)),
+            broom_bristles: meshes.add(Cuboid::new(0.26, 0.11, 0.054)),
+            clipboard_board: meshes.add(Cuboid::new(0.21, 0.012, 0.28)),
+            clipboard_paper: meshes.add(Cuboid::new(0.18, 0.008, 0.23)),
+            clipboard_clip: meshes.add(Cuboid::new(0.08, 0.016, 0.028)),
+            cross_h: meshes.add(Cuboid::new(0.055, 0.009, 0.016)),
+            cross_v: meshes.add(Cuboid::new(0.016, 0.009, 0.055)),
+            wrench_shaft: meshes.add(Cuboid::new(0.022, 0.014, 0.28)),
+            wrench_jaw: meshes.add(Cuboid::new(0.056, 0.016, 0.055)),
+            crate_body: meshes.add(Cuboid::new(0.24, 0.20, 0.26)),
+            crate_band: meshes.add(Cuboid::new(0.25, 0.024, 0.27)),
+            crate_label: meshes.add(Cuboid::new(0.11, 0.006, 0.08)),
+            umbrella_canopy: meshes.add(build_umbrella_canopy_dome_mesh(0.48, 0.16)),
+            umbrella_shaft: meshes.add(Cylinder::new(0.009, 0.78)),
+            umbrella_handle: meshes.add(Cuboid::new(0.024, 0.090, 0.026)),
+            umbrella_canopy_mats: None,
+            bottle_body: meshes.add(Cylinder::new(0.036, 0.160)),
+            bottle_neck: meshes.add(Cylinder::new(0.015, 0.075)),
+            bottle_cap: meshes.add(Cylinder::new(0.017, 0.020)),
+            bouquet_wrap: meshes.add(Cylinder::new(0.048, 0.190)),
+            bouquet_stem: meshes.add(Cylinder::new(0.006, 0.240)),
+            bouquet_bud: meshes.add(Sphere::new(0.034)),
+            med_box: meshes.add(Cuboid::new(0.095, 0.065, 0.038)),
+            med_vial: meshes.add(Cylinder::new(0.018, 0.068)),
+            med_cap: meshes.add(Cylinder::new(0.020, 0.016)),
+        }
+    }
+
+    fn build_with_materials(
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Self {
+        let mut built = Self::build(meshes);
+        let mats = UMBRELLA_CANOPY_SWATCHES.map(|rgb| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(rgb[0], rgb[1], rgb[2]),
+                perceptual_roughness: 0.32,
+                metallic: 0.02,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        });
+        built.umbrella_canopy_mats = Some(mats);
+        built
     }
 }
 
@@ -607,9 +1679,11 @@ struct ActorHandPropsAttached;
 #[derive(Component, Clone, Copy, Debug)]
 struct ActorHandPropSocket {
     actor_ent: Entity,
-    kind: HeldPropKind,
+    kind: UnifiedPropKind,
     base_rot: Quat,
     pendulum: Option<PropPendulum1Dof>,
+    /// Smooth `0.28 s` pop-open scale progress for `UmbrellaCanopy` (`1.0` for rigid props).
+    open_ease: f32,
 }
 
 // ============================================================================
@@ -617,7 +1691,7 @@ struct ActorHandPropSocket {
 // ============================================================================
 
 /// Fully resolved modular CC0 wardrobe, pigment & morph specification for a `ResidentDNA`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AssembledWardrobeSpec {
     pub inner_top_mesh_idx: usize,
     pub bottom_mesh_idx: usize,
@@ -722,11 +1796,17 @@ impl ResidentMeshAssembler {
             || temp_c < 18.0
             || !matches!(precip, PrecipitationState::None)
             || (dna.seed & 3) != 0;
-        let outer_layer_mesh_idx = show_outer.then_some(
-            (MODULAR_INNER_TOP_COUNT
-                + MODULAR_BOTTOM_COUNT
-                + (slots[2] % MODULAR_OUTER_LAYER_COUNT)) as usize,
-        );
+        let rain_slicker =
+            is_liquid_rain(precip) && !working && !synthetic_actor_carries_umbrella(dna);
+        let outer_layer_mesh_idx = if rain_slicker {
+            Some(30) // garment_30_rain_slicker for the ~40% non-umbrella outdoor rainwalkers
+        } else {
+            show_outer.then_some(
+                (MODULAR_INNER_TOP_COUNT
+                    + MODULAR_BOTTOM_COUNT
+                    + (slots[2] % MODULAR_OUTER_LAYER_COUNT)) as usize,
+            )
+        };
 
         let hair_mesh_idx =
             HAIR_MESH_OFFSET + (dna.hair_style_id % MODULAR_HAIRSTYLE_COUNT) as usize;
@@ -736,7 +1816,11 @@ impl ResidentMeshAssembler {
 
         let c_in = Self::palette_rgb(dna.fabric_palettes[0]);
         let c_bot = Self::palette_rgb(dna.fabric_palettes[1]);
-        let c_out = Self::palette_rgb(dna.fabric_palettes[2]);
+        let c_out = if rain_slicker {
+            RAINCOAT_SLICKER_SWATCHES[((dna.seed >> 6) as usize) % RAINCOAT_SLICKER_SWATCHES.len()]
+        } else {
+            Self::palette_rgb(dna.fabric_palettes[2])
+        };
         let c_shoe = Self::palette_rgb(dna.fabric_palettes[3]);
 
         let mut face_pca_weights = [0.0_f32; 12];
@@ -771,295 +1855,437 @@ impl ResidentMeshAssembler {
     }
 }
 
-#[derive(Clone)]
-struct HeldPropAssets {
-    mat_leather: Handle<StandardMaterial>,
-    mat_brass: Handle<StandardMaterial>,
-    mat_aluminum: Handle<StandardMaterial>,
-    mat_book_cover: Handle<StandardMaterial>,
-    mat_pages: Handle<StandardMaterial>,
-    mat_espresso: Handle<StandardMaterial>,
-    mat_cast_iron: Handle<StandardMaterial>,
-    mat_sear_jus: Handle<StandardMaterial>,
-    mat_olivewood: Handle<StandardMaterial>,
-    mat_wicker_tote: Handle<StandardMaterial>,
-    mat_produce_red: Handle<StandardMaterial>,
-    mat_produce_herb: Handle<StandardMaterial>,
-    mat_baguette: Handle<StandardMaterial>,
-    mat_lantern_glow: Handle<StandardMaterial>,
-    mat_violin_amber: Handle<StandardMaterial>,
-    case_body: Handle<Mesh>,
-    case_flap: Handle<Mesh>,
-    case_strap: Handle<Mesh>,
-    case_clasp: Handle<Mesh>,
-    case_handle_bar: Handle<Mesh>,
-    case_handle_post: Handle<Mesh>,
-    pole_grip: Handle<Mesh>,
-    pole_collar: Handle<Mesh>,
-    pole_shaft: Handle<Mesh>,
-    pole_basket: Handle<Mesh>,
-    pole_tip: Handle<Mesh>,
-    book_spine: Handle<Mesh>,
-    book_cover: Handle<Mesh>,
-    book_pages: Handle<Mesh>,
-    cup_body: Handle<Mesh>,
-    cup_crema: Handle<Mesh>,
-    cup_handle: Handle<Mesh>,
-    skillet_pan: Handle<Mesh>,
-    skillet_sear: Handle<Mesh>,
-    skillet_handle: Handle<Mesh>,
-    spoon_shaft: Handle<Mesh>,
-    spoon_bowl: Handle<Mesh>,
-    tote_body: Handle<Mesh>,
-    tote_strap: Handle<Mesh>,
-    tote_tomato: Handle<Mesh>,
-    tote_herb: Handle<Mesh>,
-    tote_baguette: Handle<Mesh>,
-    lantern_cap: Handle<Mesh>,
-    lantern_glass: Handle<Mesh>,
-    lantern_post: Handle<Mesh>,
-    cleaver_blade: Handle<Mesh>,
-    cleaver_handle: Handle<Mesh>,
-    violin_lower_bout: Handle<Mesh>,
-    violin_upper_bout: Handle<Mesh>,
-    violin_neck: Handle<Mesh>,
-    violin_tailpiece: Handle<Mesh>,
-    shoe_lug_sole: Handle<Mesh>,
-    shoe_welt_collar: Handle<Mesh>,
-    shoe_crimson_sole: Handle<Mesh>,
-    shoe_heel_pin: Handle<Mesh>,
-    shoe_loafer_bar: Handle<Mesh>,
-    shoe_cork_wedge: Handle<Mesh>,
+/// Build a deterministic clinical patient gown [`AssembledWardrobeSpec`] for hospital ward
+/// residents rendered via canonical CC0 v3 rigs.
+pub fn clinical_patient_wardrobe_spec(dna: ResidentDNA) -> AssembledWardrobeSpec {
+    let mut spec = ResidentMeshAssembler::resolve_wardrobe_spec(
+        dna,
+        12.0,
+        PrecipitationState::None,
+        22.0,
+        false,
+    );
+    const GOWN_SWATCHES: [[f32; 3]; 4] = [
+        [0.678, 0.780, 0.788], // Pale clinical seafoam
+        [0.792, 0.784, 0.686], // Warm cotton ecru
+        [0.710, 0.757, 0.816], // Soft ward slate-blue
+        [0.698, 0.780, 0.722], // Sage hospital linen
+    ];
+    let g = GOWN_SWATCHES[((dna.seed >> 8) & 3) as usize];
+    spec.inner_top_mesh_idx = 0;
+    spec.bottom_mesh_idx = 12;
+    spec.outer_layer_mesh_idx = Some(32); // Knee-length clinical gown/coat (`32`)
+    spec.inner_color = enforce_garment_albedo_floor(Color::srgb(g[0], g[1], g[2]));
+    spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.635, 0.682, 0.690));
+    spec.outer_color = enforce_garment_albedo_floor(Color::srgb(g[0], g[1], g[2]));
+    spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.55, 0.58, 0.60));
+    spec
 }
 
-impl HeldPropAssets {
-    fn load(
-        server: &AssetServer,
-        meshes: &mut Assets<Mesh>,
-        materials: &mut Assets<StandardMaterial>,
-    ) -> Self {
-        use crate::assembly_view::alpine_sanctuary::load_tiled_pbr_material;
-        let mat_leather = load_tiled_pbr_material(
-            server,
-            materials,
-            "person-boot-leather",
-            Color::srgb(0.68, 0.40, 0.22),
-            false,
-        );
-        let mat_brass = load_tiled_pbr_material(
-            server,
-            materials,
-            "cinema-industrial-steel",
-            Color::srgb(0.95, 0.80, 0.42),
-            false,
-        );
-        let mat_aluminum = load_tiled_pbr_material(
-            server,
-            materials,
-            "cinema-industrial-steel",
-            Color::srgb(0.84, 0.88, 0.92),
-            false,
-        );
-        let mat_book_cover = load_tiled_pbr_material(
-            server,
-            materials,
-            "bank-tobacco-twill",
-            Color::srgb(0.76, 0.32, 0.24),
-            false,
-        );
-        let mat_pages = load_tiled_pbr_material(
-            server,
-            materials,
-            "clinical-sheet",
-            Color::srgb(0.96, 0.93, 0.86),
-            false,
-        );
-        let mat_espresso = load_tiled_pbr_material(
-            server,
-            materials,
-            "person-boot-leather",
-            Color::srgb(0.24, 0.14, 0.08),
-            false,
-        );
-        let mat_cast_iron = load_tiled_pbr_material(
-            server,
-            materials,
-            "cinema-industrial-steel",
-            Color::srgb(0.22, 0.24, 0.27),
-            false,
-        );
-        let mat_sear_jus = load_tiled_pbr_material(
-            server,
-            materials,
-            "person-boot-leather",
-            Color::srgb(0.68, 0.34, 0.14),
-            false,
-        );
-        let mat_olivewood = load_tiled_pbr_material(
-            server,
-            materials,
-            "person-boot-leather",
-            Color::srgb(0.86, 0.66, 0.38),
-            false,
-        );
-        let mat_wicker_tote = load_tiled_pbr_material(
-            server,
-            materials,
-            "bank-tobacco-twill",
-            Color::srgb(0.82, 0.70, 0.50),
-            false,
-        );
-        let mat_produce_red = load_tiled_pbr_material(
-            server,
-            materials,
-            "person-boot-leather",
-            Color::srgb(0.84, 0.22, 0.16),
-            false,
-        );
-        let mat_produce_herb = load_tiled_pbr_material(
-            server,
-            materials,
-            "bank-tobacco-twill",
-            Color::srgb(0.24, 0.58, 0.26),
-            false,
-        );
-        let mat_baguette = load_tiled_pbr_material(
-            server,
-            materials,
-            "clinical-sheet",
-            Color::srgb(0.88, 0.68, 0.36),
-            false,
-        );
-        let mat_lantern_glow = {
-            let h = load_tiled_pbr_material(
-                server,
-                materials,
-                "clinical-sheet",
-                Color::srgb(1.0, 0.86, 0.44),
-                false,
-            );
-            if let Some(mut m) = materials.get_mut(&h) {
-                m.emissive = LinearRgba::new(4.4, 2.7, 0.72, 1.0);
-            }
-            h
-        };
-        let mat_violin_amber = load_tiled_pbr_material(
-            server,
-            materials,
-            "wood_floor",
-            Color::srgb(0.86, 0.44, 0.14),
-            false,
-        );
+/// Curated zero-VRAM workwear uniform category unifying all 8 `LaborSector`s, all 21
+/// `FacilityRole`s, `Sandbox::agent_work_role_code` (`0..=11`), and indoor `Resident.occupation`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum LaborWorkwearProfile {
+    #[default]
+    None,
+    AgricultureFarm,
+    ManufacturingWorkshop,
+    LogisticsFreight,
+    RetailClerk,
+    KitchenHospitality,
+    HealthcareClinic,
+    SanitationUtility,
+    CivicEducation,
+    EntertainmentLeisure,
+}
 
-        Self {
-            mat_leather,
-            mat_brass,
-            mat_aluminum,
-            mat_book_cover,
-            mat_pages,
-            mat_espresso,
-            mat_cast_iron,
-            mat_sear_jus,
-            mat_olivewood,
-            mat_wicker_tote,
-            mat_produce_red,
-            mat_produce_herb,
-            mat_baguette,
-            mat_lantern_glow,
-            mat_violin_amber,
-            case_body: meshes.add(Cuboid::new(0.088, 0.275, 0.395)),
-            case_flap: meshes.add(Cuboid::new(0.094, 0.088, 0.398)),
-            case_strap: meshes.add(Cuboid::new(0.096, 0.278, 0.022)),
-            case_clasp: meshes.add(Cuboid::new(0.100, 0.028, 0.030)),
-            case_handle_bar: meshes.add(Cuboid::new(0.020, 0.018, 0.118)),
-            case_handle_post: meshes.add(Cuboid::new(0.018, 0.044, 0.018)),
-            pole_grip: meshes.add(Cylinder::new(0.017, 0.145)),
-            pole_collar: meshes.add(Cylinder::new(0.021, 0.022)),
-            pole_shaft: meshes.add(Cylinder::new(0.0085, 0.96)),
-            pole_basket: meshes.add(Cylinder::new(0.044, 0.010)),
-            pole_tip: meshes.add(Cone::new(0.0085, 0.046)),
-            book_spine: meshes.add(Cuboid::new(0.022, 0.016, 0.205)),
-            book_cover: meshes.add(Cuboid::new(0.142, 0.007, 0.206)),
-            book_pages: meshes.add(Cuboid::new(0.132, 0.014, 0.194)),
-            cup_body: meshes.add(Cylinder::new(0.036, 0.068)),
-            cup_crema: meshes.add(Cylinder::new(0.031, 0.006)),
-            cup_handle: meshes.add(Cuboid::new(0.024, 0.032, 0.010)),
-            skillet_pan: meshes.add(Cylinder::new(0.125, 0.044)),
-            skillet_sear: meshes.add(Cylinder::new(0.108, 0.009)),
-            skillet_handle: meshes.add(Cuboid::new(0.024, 0.012, 0.165)),
-            spoon_shaft: meshes.add(Cuboid::new(0.014, 0.010, 0.275)),
-            spoon_bowl: meshes.add(Cylinder::new(0.028, 0.012)),
-            tote_body: meshes.add(Cuboid::new(0.148, 0.235, 0.320)),
-            tote_strap: meshes.add(Cuboid::new(0.018, 0.088, 0.018)),
-            tote_tomato: meshes.add(Sphere::new(0.036)),
-            tote_herb: meshes.add(Cuboid::new(0.068, 0.072, 0.068)),
-            tote_baguette: meshes.add(Cylinder::new(0.026, 0.28)),
-            lantern_cap: meshes.add(Cylinder::new(0.068, 0.024)),
-            lantern_glass: meshes.add(Cylinder::new(0.052, 0.145)),
-            lantern_post: meshes.add(Cylinder::new(0.008, 0.155)),
-            cleaver_blade: meshes.add(Cuboid::new(0.008, 0.105, 0.215)),
-            cleaver_handle: meshes.add(Cuboid::new(0.024, 0.032, 0.132)),
-            violin_lower_bout: meshes.add(Cylinder::new(0.098, 0.038)),
-            violin_upper_bout: meshes.add(Cylinder::new(0.076, 0.036)),
-            violin_neck: meshes.add(Cuboid::new(0.024, 0.020, 0.265)),
-            violin_tailpiece: meshes.add(Cuboid::new(0.036, 0.012, 0.112)),
-            shoe_lug_sole: meshes.add(Cuboid::new(0.070, 0.010, 0.188)),
-            shoe_welt_collar: meshes.add(Cylinder::new(0.048, 0.016)),
-            shoe_crimson_sole: meshes.add(Cuboid::new(0.056, 0.008, 0.128)),
-            shoe_heel_pin: meshes.add(Cylinder::new(0.011, 0.052)),
-            shoe_loafer_bar: meshes.add(Cuboid::new(0.060, 0.008, 0.016)),
-            shoe_cork_wedge: meshes.add(Cuboid::new(0.070, 0.016, 0.186)),
+impl LaborWorkwearProfile {
+    /// Map canonical `Sandbox::agent_work_role_code` (`0..=11`, aligned with `#527` & `#530`)
+    /// onto its curated workwear uniform profile (`0=None`, `10=Student`, `11=Retiree` -> `None`).
+    pub const fn from_work_role_code(code: u8) -> Self {
+        match code {
+            1 => Self::AgricultureFarm,
+            2 => Self::ManufacturingWorkshop,
+            3 => Self::LogisticsFreight,
+            4 => Self::RetailClerk,
+            5 => Self::KitchenHospitality,
+            6 => Self::HealthcareClinic,
+            7 => Self::SanitationUtility,
+            8 => Self::CivicEducation,
+            9 => Self::EntertainmentLeisure,
+            _ => Self::None,
         }
     }
+
+    pub const fn to_work_role_code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::AgricultureFarm => 1,
+            Self::ManufacturingWorkshop => 2,
+            Self::LogisticsFreight => 3,
+            Self::RetailClerk => 4,
+            Self::KitchenHospitality => 5,
+            Self::HealthcareClinic => 6,
+            Self::SanitationUtility => 7,
+            Self::CivicEducation => 8,
+            Self::EntertainmentLeisure => 9,
+        }
+    }
+
+    /// Map any live `sandbox_world::economy::FacilityRole` onto its visually unmistakable workwear.
+    pub const fn from_facility_role(role: sandbox_world::economy::FacilityRole) -> Self {
+        use sandbox_world::economy::FacilityRole as FR;
+        match role {
+            FR::Farm | FR::Mill | FR::Dairy => Self::AgricultureFarm,
+            FR::Factory | FR::SoapPaperWorks | FR::TextileApparelWorks => {
+                Self::ManufacturingWorkshop
+            }
+            FR::Warehouse => Self::LogisticsFreight,
+            FR::Grocery | FR::ClothingShop | FR::Laundromat => Self::RetailClerk,
+            FR::Diner | FR::Cafe | FR::Bakery => Self::KitchenHospitality,
+            FR::Clinic => Self::HealthcareClinic,
+            FR::PublicRestroom | FR::SanitationDepot | FR::UtilityPlant => Self::SanitationUtility,
+            FR::School | FR::Library | FR::CivicBankPost => Self::CivicEducation,
+            FR::Entertainment => Self::EntertainmentLeisure,
+        }
+    }
+
+    /// Map any of the 8 `sandbox_world::economy::LaborSector`s onto its canonical workwear profile.
+    pub const fn from_labor_sector(sector: sandbox_world::economy::LaborSector) -> Self {
+        use sandbox_world::economy::LaborSector as LS;
+        match sector {
+            LS::AgricultureFood => Self::AgricultureFarm,
+            LS::ManufacturingApparel => Self::ManufacturingWorkshop,
+            LS::LogisticsFreight => Self::LogisticsFreight,
+            LS::RetailHospitality => Self::RetailClerk,
+            LS::HealthcarePharmacy => Self::HealthcareClinic,
+            LS::SanitationUtilities => Self::SanitationUtility,
+            LS::EducationCivic => Self::CivicEducation,
+            LS::EntertainmentLeisure => Self::EntertainmentLeisure,
+        }
+    }
+
+    /// Fallback role-workwear classifier for indoor residents not yet assigned via `HouseholdLedger`.
+    pub fn from_occupation_and_use(
+        occupation: &str,
+        interior_use: worldgen::furnishing::InteriorUse,
+    ) -> Self {
+        let occ = occupation.to_ascii_lowercase();
+        if occ.contains("doctor")
+            || occ.contains("nurse")
+            || occ.contains("clin")
+            || occ.contains("medic")
+            || occ.contains("pharm")
+            || matches!(
+                interior_use,
+                worldgen::furnishing::InteriorUse::Clinical
+                    | worldgen::furnishing::InteriorUse::Nursing
+            )
+        {
+            return Self::HealthcareClinic;
+        }
+        if occ.contains("chef")
+            || occ.contains("cook")
+            || occ.contains("baker")
+            || occ.contains("barista")
+            || occ.contains("server")
+            || occ.contains("kitchen")
+            || occ.contains("diner")
+        {
+            return Self::KitchenHospitality;
+        }
+        if occ.contains("janitor")
+            || occ.contains("sanit")
+            || occ.contains("clean")
+            || occ.contains("utility")
+            || occ.contains("electric")
+            || occ.contains("plumb")
+            || occ.contains("waterworks")
+        {
+            return Self::SanitationUtility;
+        }
+        if occ.contains("clerk")
+            || occ.contains("shop")
+            || occ.contains("grocer")
+            || occ.contains("cashier")
+            || occ.contains("merchant")
+            || occ.contains("laundr")
+            || matches!(interior_use, worldgen::furnishing::InteriorUse::Retail)
+        {
+            return Self::RetailClerk;
+        }
+        if occ.contains("farm")
+            || occ.contains("dairy")
+            || occ.contains("miller")
+            || occ.contains("orchard")
+            || occ.contains("garden")
+        {
+            return Self::AgricultureFarm;
+        }
+        if occ.contains("driver")
+            || occ.contains("freight")
+            || occ.contains("warehouse")
+            || occ.contains("courier")
+            || occ.contains("porter")
+            || occ.contains("dispatch")
+        {
+            return Self::LogisticsFreight;
+        }
+        if occ.contains("factory")
+            || occ.contains("machinist")
+            || occ.contains("smith")
+            || occ.contains("wood")
+            || occ.contains("metal")
+            || occ.contains("textile")
+            || occ.contains("weaver")
+            || occ.contains("tailor")
+            || occ.contains("engineer")
+            || matches!(
+                interior_use,
+                worldgen::furnishing::InteriorUse::Metalworking
+                    | worldgen::furnishing::InteriorUse::Woodworking
+            )
+        {
+            return Self::ManufacturingWorkshop;
+        }
+        if occ.contains("teacher")
+            || occ.contains("librar")
+            || occ.contains("bank")
+            || occ.contains("postal")
+            || occ.contains("civic")
+            || occ.contains("steward")
+            || occ.contains("architect")
+            || occ.contains("office")
+        {
+            return Self::CivicEducation;
+        }
+        if occ.contains("music")
+            || occ.contains("host")
+            || occ.contains("theater")
+            || occ.contains("cinema")
+            || occ.contains("lounge")
+            || occ.contains("bartend")
+        {
+            return Self::EntertainmentLeisure;
+        }
+        Self::None
+    }
+}
+
+/// Curated, deterministic zero-VRAM role workwear resolver shared across `character_cast.rs`,
+/// `inhabited.rs`, and `crowd.rs` (`LOD0`/`LOD1`/`LOD2`/`VAT`/`Impostor`), mapping live labor
+/// sectors & `FacilityRole`s onto unmistakable combinations of the existing 36 garment slots +
+/// calibrated role color palettes (`0` extra textures/VRAM!).
+pub fn role_workwear_spec(
+    dna: ResidentDNA,
+    profile: LaborWorkwearProfile,
+    hour: f32,
+    precip: PrecipitationState,
+    temp_c: f32,
+    working: bool,
+) -> AssembledWardrobeSpec {
+    let mut spec = ResidentMeshAssembler::resolve_wardrobe_spec(dna, hour, precip, temp_c, working);
+    if !working || profile == LaborWorkwearProfile::None {
+        return spec;
+    }
+
+    let is_rain = matches!(
+        precip,
+        PrecipitationState::LightRain | PrecipitationState::Rain | PrecipitationState::HeavyStorm
+    );
+    let alt = (dna.seed & 1) == 1;
+    let alt2 = ((dna.seed >> 1) & 1) == 1;
+
+    match profile {
+        LaborWorkwearProfile::None => {}
+        LaborWorkwearProfile::HealthcareClinic => {
+            if !alt {
+                // Physician / clinician: crisp white clinical lab coat (`32`) over white oxford.
+                spec.inner_top_mesh_idx = 2;
+                spec.bottom_mesh_idx = 12;
+                spec.outer_layer_mesh_idx = Some(32);
+                spec.footwear_mesh_idx = 93;
+                spec.inner_color = enforce_garment_albedo_floor(Color::srgb(0.88, 0.90, 0.92));
+                spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.28, 0.34, 0.42));
+                spec.outer_color = enforce_garment_albedo_floor(Color::srgb(0.86, 0.89, 0.91));
+                spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.30, 0.27, 0.26));
+            } else {
+                // Nurse / medical tech: unmistakable teal clinic scrubs (`8`) + work trousers (`20`).
+                spec.inner_top_mesh_idx = 8;
+                spec.bottom_mesh_idx = 20;
+                spec.outer_layer_mesh_idx = None;
+                spec.footwear_mesh_idx = 92;
+                spec.inner_color = enforce_garment_albedo_floor(Color::srgb(0.24, 0.54, 0.56));
+                spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.22, 0.48, 0.50));
+                spec.outer_color = spec.inner_color;
+                spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.82, 0.84, 0.86));
+            }
+        }
+        LaborWorkwearProfile::KitchenHospitality => {
+            // Diner / bakery / café: crisp white shirt + charcoal trousers + chef bib apron (`34`).
+            spec.inner_top_mesh_idx = if alt { 0 } else { 2 };
+            spec.bottom_mesh_idx = if alt { 20 } else { 12 };
+            spec.outer_layer_mesh_idx = Some(34);
+            spec.footwear_mesh_idx = 89;
+            spec.inner_color = enforce_garment_albedo_floor(Color::srgb(0.90, 0.90, 0.88));
+            spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.26, 0.27, 0.30));
+            spec.outer_color = enforce_garment_albedo_floor(if alt2 {
+                Color::srgb(0.26, 0.38, 0.30) // Barista forest-green apron
+            } else {
+                Color::srgb(0.88, 0.89, 0.86) // Crisp chef/baker white apron
+            });
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.28, 0.26, 0.25));
+        }
+        LaborWorkwearProfile::RetailClerk => {
+            // Retail / grocery / laundromat clerk: collared shirt + chinos + shop apron (`34`) or vest (`35`).
+            spec.inner_top_mesh_idx = if alt { 7 } else { 2 };
+            spec.bottom_mesh_idx = 15;
+            spec.outer_layer_mesh_idx = Some(if alt2 { 35 } else { 34 });
+            spec.footwear_mesh_idx = if alt { 92 } else { 93 };
+            spec.inner_color = enforce_garment_albedo_floor(if alt {
+                Color::srgb(0.68, 0.78, 0.86)
+            } else {
+                Color::srgb(0.85, 0.82, 0.74)
+            });
+            spec.bottom_color = enforce_garment_albedo_floor(if alt {
+                Color::srgb(0.26, 0.32, 0.42)
+            } else {
+                Color::srgb(0.56, 0.49, 0.38)
+            });
+            spec.outer_color = enforce_garment_albedo_floor(if alt2 {
+                Color::srgb(0.54, 0.24, 0.28) // Claret shop waistcoat
+            } else {
+                Color::srgb(0.24, 0.50, 0.32) // Grocer forest-green shop apron
+            });
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.32, 0.28, 0.26));
+        }
+        LaborWorkwearProfile::SanitationUtility => {
+            // Sanitation / restroom / utility tech: steel polo + dark navy cargo pants + hi-vis vest (`35`)
+            // or hi-vis utility PPE jacket (`33`) + lug-sole combat boots (`88`).
+            spec.inner_top_mesh_idx = 7;
+            spec.bottom_mesh_idx = 17;
+            spec.outer_layer_mesh_idx = Some(if is_rain {
+                30
+            } else if temp_c < 12.0 || alt2 {
+                33
+            } else {
+                35
+            });
+            spec.footwear_mesh_idx = 88;
+            spec.inner_color = enforce_garment_albedo_floor(Color::srgb(0.42, 0.46, 0.50));
+            spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.25, 0.29, 0.38));
+            spec.outer_color = enforce_garment_albedo_floor(if alt2 && !is_rain {
+                Color::srgb(0.86, 0.50, 0.16) // Hi-vis utility safety amber-orange
+            } else {
+                Color::srgb(0.84, 0.80, 0.20) // Hi-vis safety yellow-lime vest/shell
+            });
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.28, 0.26, 0.25));
+        }
+        LaborWorkwearProfile::ManufacturingWorkshop => {
+            // Factory / soap-paper / apparel works: flannel/henley + cargo/overalls + durable PPE jacket (`33`).
+            spec.inner_top_mesh_idx = if alt { 9 } else { 11 };
+            spec.bottom_mesh_idx = if alt2 { 23 } else { 17 };
+            spec.outer_layer_mesh_idx = Some(33);
+            spec.footwear_mesh_idx = 88;
+            spec.inner_color = enforce_garment_albedo_floor(Color::srgb(0.54, 0.56, 0.58));
+            spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.26, 0.35, 0.48));
+            spec.outer_color = enforce_garment_albedo_floor(if alt {
+                Color::srgb(0.32, 0.42, 0.50) // Durable workshop slate PPE jacket
+            } else {
+                Color::srgb(0.76, 0.54, 0.22) // Industrial ochre canvas work jacket
+            });
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.32, 0.27, 0.25));
+        }
+        LaborWorkwearProfile::AgricultureFarm => {
+            // Farm / dairy / grain mill: flannel workshirt (`11`) + indigo carpenter overalls (`23`) + field boots (`99`).
+            spec.inner_top_mesh_idx = 11;
+            spec.bottom_mesh_idx = 23;
+            spec.outer_layer_mesh_idx = if is_rain {
+                Some(30)
+            } else if temp_c < 11.0 {
+                Some(27)
+            } else {
+                None
+            };
+            spec.footwear_mesh_idx = 99;
+            spec.inner_color = enforce_garment_albedo_floor(if alt {
+                Color::srgb(0.38, 0.48, 0.32) // Loden olive flannel
+            } else {
+                Color::srgb(0.66, 0.34, 0.26) // Rust-barn flannel
+            });
+            spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.27, 0.38, 0.52));
+            spec.outer_color = enforce_garment_albedo_floor(if is_rain {
+                Color::srgb(0.36, 0.46, 0.30)
+            } else {
+                Color::srgb(0.34, 0.42, 0.52)
+            });
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.38, 0.30, 0.25));
+        }
+        LaborWorkwearProfile::LogisticsFreight => {
+            // Warehouse / freight driver: transit sky polo + dark trousers + cobalt work trucker jacket (`27`).
+            spec.inner_top_mesh_idx = 7;
+            spec.bottom_mesh_idx = 20;
+            spec.outer_layer_mesh_idx = Some(if is_rain { 30 } else { 27 });
+            spec.footwear_mesh_idx = 89;
+            spec.inner_color = enforce_garment_albedo_floor(Color::srgb(0.56, 0.68, 0.80));
+            spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.26, 0.30, 0.38));
+            spec.outer_color = enforce_garment_albedo_floor(Color::srgb(0.26, 0.36, 0.56));
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.30, 0.27, 0.25));
+        }
+        LaborWorkwearProfile::CivicEducation => {
+            // Civic hall / bank / school / library: ivory blouse/oxford + wool slacks/skirt + blazer (`26`),
+            // tweed sportcoat (`28`), or cardigan (`29`).
+            spec.inner_top_mesh_idx = if dna.is_female() { 3 } else { 2 };
+            spec.bottom_mesh_idx = if dna.is_female() && !alt { 16 } else { 19 };
+            let outer_slot = match dna.seed % 3 {
+                0 => 26,
+                1 => 28,
+                _ => 29,
+            };
+            spec.outer_layer_mesh_idx = Some(outer_slot);
+            spec.footwear_mesh_idx = 93;
+            spec.inner_color = enforce_garment_albedo_floor(if alt {
+                Color::srgb(0.76, 0.82, 0.88)
+            } else {
+                Color::srgb(0.88, 0.86, 0.80)
+            });
+            spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.28, 0.30, 0.35));
+            spec.outer_color = enforce_garment_albedo_floor(match outer_slot {
+                26 => Color::srgb(0.25, 0.31, 0.44), // Tailored civic navy blazer
+                28 => Color::srgb(0.52, 0.45, 0.36), // Academic camel tweed sportcoat
+                _ => Color::srgb(0.46, 0.28, 0.30),  // Library burgundy cardigan
+            });
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.32, 0.26, 0.25));
+        }
+        LaborWorkwearProfile::EntertainmentLeisure => {
+            // Venue / theater / lounge host: crisp shirt + tailored trousers/skirt + bordeaux/indigo waistcoat (`35`).
+            spec.inner_top_mesh_idx = if dna.is_female() { 3 } else { 2 };
+            spec.bottom_mesh_idx = if dna.is_female() && !alt { 16 } else { 12 };
+            spec.outer_layer_mesh_idx = Some(35);
+            spec.footwear_mesh_idx = 93;
+            spec.inner_color = enforce_garment_albedo_floor(Color::srgb(0.88, 0.88, 0.86));
+            spec.bottom_color = enforce_garment_albedo_floor(Color::srgb(0.26, 0.27, 0.32));
+            spec.outer_color = enforce_garment_albedo_floor(if alt {
+                Color::srgb(0.28, 0.30, 0.48) // Velvet indigo host waistcoat
+            } else {
+                Color::srgb(0.52, 0.22, 0.28) // Bordeaux venue waistcoat
+            });
+            spec.footwear_color = enforce_garment_albedo_floor(Color::srgb(0.28, 0.26, 0.26));
+        }
+    }
+
+    spec
 }
 
 #[derive(Component)]
-struct CastMaterialPolished;
+pub(crate) struct CastMaterialPolished;
 
-#[derive(Clone)]
-struct SharedCharTexSet {
-    diffuse: Handle<Image>,
-    normal: Handle<Image>,
-    arm: Handle<Image>,
-}
-
-fn load_char_tex_set(server: &AssetServer, stem: &str) -> SharedCharTexSet {
-    let load_one = |suffix: &str, srgb: bool| {
-        server
-            .load_builder()
-            .with_settings(move |settings: &mut ImageLoaderSettings| {
-                settings.is_srgb = srgb;
-                settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: ImageAddressMode::Repeat,
-                    address_mode_v: ImageAddressMode::Repeat,
-                    anisotropy_clamp: 8,
-                    ..ImageSamplerDescriptor::linear()
-                });
-            })
-            .load(format!("kits/characters/textures/{stem}-{suffix}.ktx2"))
-    };
-    SharedCharTexSet {
-        diffuse: load_one("Diffuse", true),
-        normal: load_one("nor_gl", false),
-        arm: load_one("arm", false),
-    }
-}
-
-#[derive(Clone)]
-struct ArchetypeAssetBundle {
-    scene: Handle<WorldAsset>,
-    graph: Handle<AnimationGraph>,
-    nodes: [AnimationNodeIndex; ActorPosture::CLIP_COUNT],
-}
-
-/// Pre-loaded Cycles-baked MakeHuman HM08 12-clip rigged humans (active photorealistic renderer
-/// driven by `ResidentDNA`) alongside CC0 `72j`/`38j` + `modular_wardrobe_v2.glb` infrastructure.
+/// Canonical CC0 v3 character cast handle bundle & runtime mesh/material/OGC cache.
+///
+/// Delegates 100% of asset loading to [`CharacterAssetRegistry`] (ZERO HM08 GLB/48-clip loads,
+/// ZERO duplicate texture/mesh loads, distinct `LOD0` `72j` and `LOD1`/`LOD2` `38j` wardrobes).
 #[derive(Resource)]
 pub struct CharacterCastAssets {
-    hm08_claire: ArchetypeAssetBundle,
-    hm08_julien: ArchetypeAssetBundle,
-    hm08_elena: ArchetypeAssetBundle,
-    hm08_marcus: ArchetypeAssetBundle,
     pub lod0_scene: Handle<WorldAsset>,
     pub lod0_graph: Handle<AnimationGraph>,
     pub lod0_idle_node: AnimationNodeIndex,
@@ -1069,17 +2295,23 @@ pub struct CharacterCastAssets {
     pub lod2_scene: Handle<WorldAsset>,
     pub lod2_graph: Handle<AnimationGraph>,
     pub lod2_idle_node: AnimationNodeIndex,
+    /// `LOD0` (`72j`) modular wardrobe primitive handles (`modular_wardrobe_v3_sculpt.glb`).
     pub wardrobe_meshes: Vec<Handle<Mesh>>,
-    wardrobe_clean_cache: HashMap<(usize, bool), Handle<Mesh>>,
+    /// `LOD1`/`LOD2` (`38j`) decimated modular wardrobe handles (`modular_wardrobe_v3_lod1.glb`).
+    pub wardrobe_lod1_meshes: Vec<Handle<Mesh>>,
+    wardrobe_clean_cache: HashMap<(usize, bool, u8), Handle<Mesh>>,
+    body_occluded_cache: HashMap<(AssetId<Mesh>, u8, bool), Handle<Mesh>>,
     wardrobe_material_cache: HashMap<(u8, [u8; 3]), Handle<StandardMaterial>>,
     #[allow(dead_code)]
     prewarmed_pso_materials: Vec<Handle<StandardMaterial>>,
     ogc_cloth_cache: HashMap<usize, OgcClothMeshData>,
-    skin_tex: SharedCharTexSet,
-    fabric_tex: SharedCharTexSet,
-    hair_tex: SharedCharTexSet,
-    footwear_tex: SharedCharTexSet,
+    skin_tex: CharacterPbrTextures,
+    eye_tex: CharacterPbrTextures,
+    fabric_tex: CharacterPbrTextures,
+    hair_tex: CharacterPbrTextures,
+    footwear_tex: CharacterPbrTextures,
     props: HeldPropAssets,
+    labor_props: Option<LaborPropMeshes>,
 }
 
 impl CharacterCastAssets {
@@ -1091,79 +2323,28 @@ impl CharacterCastAssets {
         }
     }
 
-    fn hm08(&self, arch: ActorArchetype) -> &ArchetypeAssetBundle {
-        match arch {
-            ActorArchetype::ClaireParisian => &self.hm08_claire,
-            ActorArchetype::JulienParisian => &self.hm08_julien,
-            ActorArchetype::ElenaAlpine => &self.hm08_elena,
-            ActorArchetype::MarcusEngineer => &self.hm08_marcus,
+    pub fn wardrobe_handles_for_lod(&self, lod: Cc0RigLod) -> &[Handle<Mesh>] {
+        match lod {
+            Cc0RigLod::Lod0 => &self.wardrobe_meshes,
+            Cc0RigLod::Lod1 | Cc0RigLod::Lod2 => &self.wardrobe_lod1_meshes,
         }
     }
 
-    fn load(
-        server: &AssetServer,
-        graphs: &mut Assets<AnimationGraph>,
-        meshes: &mut Assets<Mesh>,
+    /// Build [`CharacterCastAssets`] directly from the single canonical [`CharacterAssetRegistry`]
+    /// without issuing any duplicate asset loads or legacy HM08 loads.
+    pub fn from_registry(
+        registry: &CharacterAssetRegistry,
         materials: &mut Assets<StandardMaterial>,
     ) -> Self {
-        let build_hm08 = |arch: ActorArchetype, graphs: &mut Assets<AnimationGraph>| {
-            let path = arch.asset_path();
-            let scene = server.load(GltfAssetLabel::Scene(0).from_asset(path));
-            let mut graph = AnimationGraph::new();
-            let mut nodes = [AnimationNodeIndex::default(); ActorPosture::CLIP_COUNT];
-            for (idx, slot) in nodes.iter_mut().enumerate() {
-                let clip: Handle<AnimationClip> =
-                    server.load(GltfAssetLabel::Animation(idx).from_asset(path));
-                *slot = graph.add_clip(clip, 1.0, graph.root);
-            }
-            ArchetypeAssetBundle {
-                scene,
-                graph: graphs.add(graph),
-                nodes,
-            }
-        };
-        let hm08_claire = build_hm08(ActorArchetype::ClaireParisian, graphs);
-        let hm08_julien = build_hm08(ActorArchetype::JulienParisian, graphs);
-        let hm08_elena = build_hm08(ActorArchetype::ElenaAlpine, graphs);
-        let hm08_marcus = build_hm08(ActorArchetype::MarcusEngineer, graphs);
+        let skin_tex = registry.skin_tex.clone();
+        let eye_tex = registry.eye_tex.clone();
+        let fabric_tex = registry.fabric_tex.clone();
+        let hair_tex = registry.hair_tex.clone();
+        let footwear_tex = registry.footwear_tex.clone();
 
-        let lod0_scene = server.load(GltfAssetLabel::Scene(0).from_asset(CC0_LOD0_ASSET_PATH));
-        let lod0_clip: Handle<AnimationClip> =
-            server.load(GltfAssetLabel::Animation(0).from_asset(CC0_LOD0_ASSET_PATH));
-        let (lod0_graph, lod0_idle_node) = AnimationGraph::from_clip(lod0_clip);
-
-        let lod1_scene = server.load(GltfAssetLabel::Scene(0).from_asset(CC0_LOD1_ASSET_PATH));
-        let lod1_clip: Handle<AnimationClip> =
-            server.load(GltfAssetLabel::Animation(0).from_asset(CC0_LOD1_ASSET_PATH));
-        let (lod1_graph, lod1_idle_node) = AnimationGraph::from_clip(lod1_clip);
-
-        let lod2_scene = server.load(GltfAssetLabel::Scene(0).from_asset(CC0_LOD2_ASSET_PATH));
-        let lod2_clip: Handle<AnimationClip> =
-            server.load(GltfAssetLabel::Animation(0).from_asset(CC0_LOD2_ASSET_PATH));
-        let (lod2_graph, lod2_idle_node) = AnimationGraph::from_clip(lod2_clip);
-
-        let mut wardrobe_meshes = Vec::with_capacity(TOTAL_WARDROBE_MESHES);
-        for mesh_idx in 0..TOTAL_WARDROBE_MESHES {
-            wardrobe_meshes.push(
-                server.load(
-                    GltfAssetLabel::Primitive {
-                        mesh: mesh_idx,
-                        primitive: 0,
-                    }
-                    .from_asset(MODULAR_WARDROBE_ASSET_PATH),
-                ),
-            );
-        }
-
-        let skin_tex = load_char_tex_set(server, "char_skin");
-        let fabric_tex = load_char_tex_set(server, "wardrobe_fabrics");
-        let hair_tex = load_char_tex_set(server, "hair_strands");
-        let footwear_tex = load_char_tex_set(server, "footwear_leather");
-
-        // Startup cold PSO material pre-warming: keep canonical StandardMaterial bind-group layouts
-        // (skin SSS/clearcoat, double-sided fabric, AlphaMode::Mask(0.32) hair, clearcoat leather
-        // footwear, and specular eye) registered from frame 0 so shader specialization completes
-        // during warmup rather than stalling mid-route.
+        // Startup cold PSO material pre-warming: keep all 5 canonical textured StandardMaterial
+        // bind-group layouts (skin SSS, double-sided fabric, AlphaMode::Mask(0.52) hair,
+        // clearcoat leather footwear, and specular textured eye) registered from frame 0.
         let prewarmed_pso_materials = vec![
             materials.add(StandardMaterial {
                 base_color: Color::srgb(0.84, 0.68, 0.58),
@@ -1199,7 +2380,7 @@ impl CharacterCastAssets {
                 occlusion_texture: Some(hair_tex.arm.clone()),
                 perceptual_roughness: 1.0,
                 reflectance: 0.14,
-                alpha_mode: AlphaMode::Mask(0.32),
+                alpha_mode: AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF),
                 double_sided: true,
                 cull_mode: None,
                 ..default()
@@ -1220,6 +2401,10 @@ impl CharacterCastAssets {
             }),
             materials.add(StandardMaterial {
                 base_color: Color::WHITE,
+                base_color_texture: Some(eye_tex.diffuse.clone()),
+                normal_map_texture: Some(eye_tex.normal.clone()),
+                metallic_roughness_texture: Some(eye_tex.arm.clone()),
+                occlusion_texture: Some(eye_tex.arm.clone()),
                 perceptual_roughness: 0.05,
                 reflectance: 0.62,
                 clearcoat: 0.98,
@@ -1229,29 +2414,29 @@ impl CharacterCastAssets {
         ];
 
         Self {
-            hm08_claire,
-            hm08_julien,
-            hm08_elena,
-            hm08_marcus,
-            lod0_scene,
-            lod0_graph: graphs.add(lod0_graph),
-            lod0_idle_node,
-            lod1_scene,
-            lod1_graph: graphs.add(lod1_graph),
-            lod1_idle_node,
-            lod2_scene,
-            lod2_graph: graphs.add(lod2_graph),
-            lod2_idle_node,
-            wardrobe_meshes,
+            lod0_scene: registry.lod0_scene.clone(),
+            lod0_graph: registry.lod0_graph.clone(),
+            lod0_idle_node: registry.lod0_idle_node,
+            lod1_scene: registry.lod1_scene.clone(),
+            lod1_graph: registry.lod1_graph.clone(),
+            lod1_idle_node: registry.lod1_idle_node,
+            lod2_scene: registry.lod2_scene.clone(),
+            lod2_graph: registry.lod2_graph.clone(),
+            lod2_idle_node: registry.lod2_idle_node,
+            wardrobe_meshes: registry.wardrobe_lod0_meshes.clone(),
+            wardrobe_lod1_meshes: registry.wardrobe_lod1_meshes.clone(),
             wardrobe_clean_cache: HashMap::new(),
+            body_occluded_cache: HashMap::new(),
             wardrobe_material_cache: HashMap::new(),
             prewarmed_pso_materials,
             ogc_cloth_cache: HashMap::new(),
             skin_tex,
+            eye_tex,
             fabric_tex,
             hair_tex,
             footwear_tex,
-            props: HeldPropAssets::load(server, meshes, materials),
+            props: registry.props.clone(),
+            labor_props: None,
         }
     }
 }
@@ -1346,8 +2531,154 @@ impl ActiveTwoActorHandoffs {
     }
 }
 
+/// Step dt-invariant [`ActorLocomotionState`] & [`SkuGestureOverlay`] on ALL unified CC0 actors
+/// (`Protagonist` and `NPC`, `LOD0`/`LOD1`/`LOD2`), drain [`SkuGestureOverlayQueue`] pushed by
+/// `sku_interaction_fx.rs`/`crowd.rs`/`lib.rs`, auto-raise `UmbrellaCanopy` outdoors in rain,
+/// and fire [`ActiveTwoActorHandoffs`] on checkout/offer events (`#558` + `#660`).
+#[allow(clippy::type_complexity)]
+fn step_unified_actor_locomotion_and_gestures(
+    time: Res<Time>,
+    expedition: Option<Res<Expedition>>,
+    mut queue: ResMut<SkuGestureOverlayQueue>,
+    mut handoffs: ResMut<ActiveTwoActorHandoffs>,
+    mut actors: Query<
+        (
+            Entity,
+            &SimCastActor,
+            &Transform,
+            Option<&ActorSimLink>,
+            Option<&LivingResidentActorRoot>,
+            Option<&PickableResidentId>,
+            Has<CrowdCc0ActorTag>,
+            Has<PlayerCastActorRoot>,
+            Option<&Visibility>,
+            Option<&mut ActorLocomotionState>,
+            Option<&mut SkuGestureOverlay>,
+        ),
+        With<Cc0ProceduralRig>,
+    >,
+) {
+    use sandbox_world::agents::AgentId;
+
+    let dt = time.delta_secs().clamp(1.0 / 240.0, 0.1);
+    let exp_ref = expedition.as_deref();
+    let active_protagonist = exp_ref.map_or(AgentId(0), |e| e.world.active_protagonist_id());
+
+    // Build O(1) lookup from `AgentId` -> `(Entity, stable_id, world_pos)` for pending SKU triggers.
+    let pending_triggers: Vec<SkuActorTrigger> = queue.pending.drain(..).collect();
+    if !pending_triggers.is_empty() {
+        let mut by_agent: HashMap<AgentId, (Entity, u64, Vec3)> =
+            HashMap::with_capacity(actors.iter().len());
+        for (ent, actor, tf, link_opt, res_opt, _, _, is_player, vis_opt, _, _) in &actors {
+            if vis_opt == Some(&Visibility::Hidden) {
+                continue;
+            }
+            let agent_id = if is_player {
+                active_protagonist
+            } else if let Some(link) = link_opt {
+                link.0
+            } else if let Some(res) = res_opt
+                && let Some(exp) = exp_ref
+                && let Some(slot) = exp.world.agent_store().slot_for_stable_id(res.0)
+            {
+                slot
+            } else {
+                continue;
+            };
+            let stable_id = res_opt.map_or(actor.dna.seed, |r| r.0);
+            by_agent.insert(agent_id, (ent, stable_id, tf.translation));
+        }
+
+        for trig in pending_triggers {
+            if let Some(&(actor_ent, giver_sid, giver_pos)) = by_agent.get(&trig.actor) {
+                if let Ok((_, _, _, _, _, _, _, _, _, _, Some(mut overlay))) =
+                    actors.get_mut(actor_ent)
+                {
+                    overlay.trigger(trig.gesture, trig.prop, trig.duration_s, trig.tint_rgb);
+                }
+                if trig.trigger_handoff
+                    && let Some(target_id) = trig.target_actor
+                    && let Some(&(_, recv_sid, recv_pos)) = by_agent.get(&target_id)
+                {
+                    let prop = trig.prop.map_or(
+                        ActorHeldProp::WovenMarketTote,
+                        UnifiedPropKind::to_actor_prop,
+                    );
+                    handoffs.begin_handoff(giver_sid, recv_sid, prop, 1, giver_pos, recv_pos);
+                }
+            }
+        }
+    }
+
+    // Step dt-invariant integrated stride phase & gesture envelopes for every visible CC0 rig!
+    for (
+        _,
+        actor,
+        tf,
+        link_opt,
+        res_opt,
+        pick_opt,
+        is_crowd,
+        is_player,
+        vis_opt,
+        loco_opt,
+        gesture_opt,
+    ) in &mut actors
+    {
+        if vis_opt == Some(&Visibility::Hidden) {
+            continue;
+        }
+        if let Some(mut loco) = loco_opt {
+            let fw = actor.dna.footwear_spec();
+            let climbing = actor.desired_posture == ActorPosture::ClimbStairs;
+            let eff_speed = if actor.desired_posture.is_locomotion() {
+                actor.move_speed_mps
+            } else {
+                0.0
+            };
+            loco.advance(
+                eff_speed,
+                actor.smoothed_yaw_rad,
+                dt,
+                actor.height_scale,
+                fw.stride_multiplier(),
+                climbing,
+            );
+        }
+        if let Some(mut gesture) = gesture_opt {
+            gesture.step(dt);
+            if let Some(exp) = exp_ref {
+                let should_raise = actor_should_raise_umbrella_in_rain(
+                    &exp.world,
+                    exp.render_origin,
+                    tf.translation,
+                    actor.dna,
+                    actor.desired_posture,
+                    is_player,
+                    is_crowd,
+                    res_opt.map(|r| r.0),
+                    pick_opt.map(|p| p.0),
+                    link_opt.map(|l| l.0),
+                );
+                if gesture.active && gesture.kind == SkuGestureKind::HoldUmbrella && !should_raise {
+                    gesture.active = false;
+                    gesture.prop = None;
+                } else if !gesture.active && should_raise {
+                    gesture.trigger(
+                        SkuGestureKind::HoldUmbrella,
+                        Some(UnifiedPropKind::UmbrellaCanopy),
+                        1.5,
+                        umbrella_canopy_tint_for_dna(actor.dna),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Step live two-actor handoffs cleanly outside `shop_encounter` (`shop_performance` owns inside-shop
-/// bread exchanges), synchronizing facing yaw, zero-clip stance, and exact custody prop transfer.
+/// bread exchanges), synchronizing facing yaw, zero-clip stance, and exact custody prop transfer
+/// identically for BOTH Protagonist and NPCs!
 #[allow(clippy::type_complexity)]
 fn step_two_actor_handoffs(
     time: Res<Time>,
@@ -1361,8 +2692,9 @@ fn step_two_actor_handoffs(
             &mut Transform,
             Option<&LivingResidentActorRoot>,
             Option<&Visibility>,
+            Has<PlayerCastActorRoot>,
         ),
-        (With<Cc0ProceduralRig>, Without<PlayerCastActorRoot>),
+        With<Cc0ProceduralRig>,
     >,
 ) {
     let in_shop = expedition
@@ -1384,8 +2716,9 @@ fn step_two_actor_handoffs(
     // per interval. The explicit walkthrough can stage an example.
     if scan {
         let mut candidates = Vec::new();
-        for (_, actor, tf, res, vis) in &actors {
-            if !actor.is_lod0
+        for (_, actor, tf, res, vis, is_player) in &actors {
+            if is_player
+                || !actor.is_lod0
                 || vis == Some(&Visibility::Hidden)
                 || !tf.translation.is_finite()
                 || actor.working
@@ -1436,14 +2769,18 @@ fn step_two_actor_handoffs(
     if handoffs.handoffs.is_empty() {
         return;
     }
-    for (_, mut actor, mut tf, res, _) in &mut actors {
+    for (_, mut actor, mut tf, res, _, is_player) in &mut actors {
         let id = res.map_or(actor.dna.seed, |r| r.0);
         if let Some((reach_w, target_yaw, held_opt)) = handoffs.actor_state(id) {
-            let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, target_yaw);
-            actor.smoothed_yaw_rad += dyaw * (1.0 - (-10.0 * dt).exp());
-            tf.rotation = Quat::from_rotation_y(actor.smoothed_yaw_rad);
+            if !is_player {
+                let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, target_yaw);
+                actor.smoothed_yaw_rad += dyaw * (1.0 - (-10.0 * dt).exp());
+                tf.rotation = Quat::from_rotation_y(actor.smoothed_yaw_rad);
+            }
             if reach_w > 0.05 {
-                actor.desired_posture = ActorPosture::IdleRelaxed;
+                if !is_player {
+                    actor.desired_posture = ActorPosture::IdleRelaxed;
+                }
                 actor.desired_held_prop = held_opt.unwrap_or(ActorHeldProp::None);
             }
         }
@@ -1566,7 +2903,9 @@ fn step_group_social_circles(
                     Name::new(format!("CivicGroupCC0_{sid}")),
                     CivicGroupShowcaseActorTag(sid),
                     LivingResidentActorRoot(sid),
+                    PickableResidentId(showcase_pickable_id(&key)),
                     Cc0ProceduralRig,
+                    Cc0Lod0Rig,
                     SimCastActor {
                         actor_key: key.clone(),
                         archetype: archetype_for_dna(dna),
@@ -1574,6 +2913,7 @@ fn step_group_social_circles(
                         is_lod0: true,
                         desired_posture: ActorPosture::ConverseNatural,
                         active_posture: None,
+                        pose_hint: Cc0PoseHint::None,
                         desired_held_prop: ActorHeldProp::None,
                         working: false,
                         phase_offset_s: idx as f32 * 0.63,
@@ -1591,6 +2931,7 @@ fn step_group_social_circles(
                         seat_affordance: None,
                         nearby_furn_sdfs: Vec::new(),
                         sit_elapsed_s: 0.0,
+                        wardrobe_override: None,
                     },
                     WorldAssetRoot(ca.lod0_scene.clone()),
                     Transform::from_translation(center_local).with_scale(Vec3::splat(h_scale)),
@@ -1981,7 +3322,9 @@ fn step_seated_dining_choreography(
                 Name::new(format!("SeatedDinerCC0_{aid}")),
                 SeatedDiningShowcaseActorTag(aid),
                 LivingResidentActorRoot(aid),
+                PickableResidentId(showcase_pickable_id(&key)),
                 Cc0ProceduralRig,
+                Cc0Lod0Rig,
                 SimCastActor {
                     actor_key: key.clone(),
                     archetype: archetype_for_dna(dna),
@@ -1989,6 +3332,7 @@ fn step_seated_dining_choreography(
                     is_lod0: true,
                     desired_posture: ActorPosture::SitTable,
                     active_posture: None,
+                    pose_hint: Cc0PoseHint::None,
                     desired_held_prop: ActorHeldProp::WoodenTastingSpoon,
                     working: false,
                     phase_offset_s: idx as f32 * 0.41,
@@ -2006,6 +3350,7 @@ fn step_seated_dining_choreography(
                     seat_affordance: None,
                     nearby_furn_sdfs: Vec::new(),
                     sit_elapsed_s: 4.0,
+                    wardrobe_override: None,
                 },
                 WorldAssetRoot(ca.lod0_scene.clone()),
                 Transform::from_translation(seat_ground)
@@ -2031,7 +3376,9 @@ fn step_seated_dining_choreography(
                 Name::new("SeatedDiningServerCC0_Apron"),
                 SeatedDiningShowcaseActorTag(SERVER_ACTOR_ID),
                 LivingResidentActorRoot(SERVER_ACTOR_ID),
+                PickableResidentId(showcase_pickable_id(&key)),
                 Cc0ProceduralRig,
+                Cc0Lod0Rig,
                 SimCastActor {
                     actor_key: key.clone(),
                     archetype: archetype_for_dna(server_dna),
@@ -2039,6 +3386,7 @@ fn step_seated_dining_choreography(
                     is_lod0: true,
                     desired_posture: ActorPosture::WorkTending,
                     active_posture: None,
+                    pose_hint: Cc0PoseHint::None,
                     desired_held_prop: ActorHeldProp::CastIronSkillet,
                     working: true,
                     phase_offset_s: 0.19,
@@ -2056,6 +3404,7 @@ fn step_seated_dining_choreography(
                     seat_affordance: None,
                     nearby_furn_sdfs: Vec::new(),
                     sit_elapsed_s: 0.0,
+                    wardrobe_override: None,
                 },
                 WorldAssetRoot(ca.lod0_scene.clone()),
                 Transform::from_translation(table_local).with_scale(Vec3::splat(h_scale)),
@@ -2389,35 +3738,359 @@ impl Default for SocialActingBridge {
     }
 }
 
-/// Spawn a crowd `LOD0` (`72`-joint) or `LOD1` (`38`-joint) CC0 character driven by `ResidentDNA`.
+/// Resolve desired `Cc0RigLod` for a crowd actor relative to camera/player `focus` (NOT
+/// `render_origin`!) with hysteresis around `CC0_LOD2_MIN_DISTANCE_M = 38 m`.
+pub(crate) fn crowd_cc0_rig_lod_for_focus(
+    world_pos: Vec3,
+    focus: Vec3,
+    is_lod0: bool,
+    currently_lod2: bool,
+) -> Cc0RigLod {
+    if is_lod0 {
+        return Cc0RigLod::Lod0;
+    }
+    let dist_sq = world_pos.distance_squared(focus);
+    let threshold = if currently_lod2 {
+        CC0_LOD2_MIN_DISTANCE_M - 2.25
+    } else {
+        CC0_LOD2_MIN_DISTANCE_M + 2.25
+    };
+    if dist_sq > threshold * threshold {
+        Cc0RigLod::Lod2
+    } else {
+        Cc0RigLod::Lod1
+    }
+}
+
+/// Canonical height scale shared identically across `CrowdCC0` (`LOD0`/`LOD1`/`LOD2`) and `VAT`.
+#[inline]
+pub(crate) fn crowd_height_scale_from_dna(dna: ResidentDNA) -> f32 {
+    (dna.height_meters() / 1.718).clamp(0.75, 1.15)
+}
+
+/// Canonical spawn specification for any CC0 v3 character actor (player, transit riders,
+/// vehicle drivers, clerks, porters, showcases, or crowd citizens).
+#[derive(Clone, Debug)]
+pub struct Cc0ActorSpawnSpec {
+    pub name: String,
+    pub actor_key: String,
+    pub pickable_id: Option<u64>,
+    pub dna: ResidentDNA,
+    pub lod: Cc0BodyLod,
+    pub world_pos: Vec3,
+    pub yaw_rad: f32,
+    pub posture: ActorPosture,
+    pub pose_hint: Cc0PoseHint,
+    pub held_prop: ActorHeldProp,
+    pub working: bool,
+    pub phase_offset_s: f32,
+    pub move_speed_mps: f32,
+    pub height_scale: Option<f32>,
+    pub wardrobe_override: Option<AssembledWardrobeSpec>,
+    pub visibility: Visibility,
+}
+
+impl Cc0ActorSpawnSpec {
+    pub fn new(
+        actor_key: impl Into<String>,
+        dna: ResidentDNA,
+        lod: Cc0BodyLod,
+        world_pos: Vec3,
+        yaw_rad: f32,
+    ) -> Self {
+        let key = actor_key.into();
+        let name = format!("CanonicalCC0_{key}");
+        Self {
+            name,
+            actor_key: key,
+            pickable_id: None,
+            dna,
+            lod,
+            world_pos,
+            yaw_rad,
+            posture: ActorPosture::IdleRelaxed,
+            pose_hint: Cc0PoseHint::None,
+            held_prop: ActorHeldProp::None,
+            working: false,
+            phase_offset_s: (dna.seed & 31) as f32 * 0.13,
+            move_speed_mps: 0.0,
+            height_scale: None,
+            wardrobe_override: None,
+            visibility: Visibility::Visible,
+        }
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    pub fn with_pickable_id(mut self, id: u64) -> Self {
+        self.pickable_id = Some(id);
+        self
+    }
+
+    pub fn with_posture(mut self, posture: ActorPosture) -> Self {
+        self.posture = posture;
+        self
+    }
+
+    pub fn with_pose_hint(mut self, pose_hint: Cc0PoseHint) -> Self {
+        self.pose_hint = pose_hint;
+        self
+    }
+
+    pub fn with_held_prop(mut self, prop: ActorHeldProp) -> Self {
+        self.held_prop = prop;
+        self
+    }
+
+    pub fn with_working(mut self, working: bool) -> Self {
+        self.working = working;
+        self
+    }
+
+    pub fn with_phase_offset_s(mut self, phase: f32) -> Self {
+        self.phase_offset_s = phase;
+        self
+    }
+
+    pub fn with_move_speed_mps(mut self, speed: f32) -> Self {
+        self.move_speed_mps = speed;
+        self
+    }
+
+    pub fn with_height_scale(mut self, scale: f32) -> Self {
+        self.height_scale = Some(scale);
+        self
+    }
+
+    pub fn with_wardrobe_override(mut self, spec: AssembledWardrobeSpec) -> Self {
+        self.wardrobe_override = Some(spec);
+        self
+    }
+
+    pub fn with_visibility(mut self, visibility: Visibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+}
+
+/// Spawn a canonical CC0 v3 character actor directly from [`CharacterAssetRegistry`].
+///
+/// Attaches [`Cc0ProceduralRig`], [`SimCastActor`], [`WorldAssetRoot`], optional
+/// [`PickableResidentId`], and [`Cc0Lod0Rig`] / [`Cc0Lod2Rig`] so wardrobe assembly,
+/// biomechanics, hand props, and VOR gaze engage automatically in `PostUpdate`.
+pub fn spawn_canonical_cc0_actor(
+    commands: &mut Commands,
+    registry: &CharacterAssetRegistry,
+    spec: Cc0ActorSpawnSpec,
+) -> Entity {
+    let detune = actor_speed_detune(&spec.actor_key);
+    let archetype = archetype_for_dna(spec.dna);
+    let h_scale = spec
+        .height_scale
+        .unwrap_or_else(|| crowd_height_scale_from_dna(spec.dna));
+    let is_lod0 = spec.lod == Cc0BodyLod::Lod0;
+    let scene = registry.body_scene(spec.lod);
+    let working = spec.working || is_working_posture(spec.posture);
+    let mut ent_cmd = commands.spawn((
+        Name::new(spec.name),
+        Cc0ProceduralRig,
+        Cc0UnifiedActorRig {
+            agent_id: sandbox_world::agents::AgentId(spec.pickable_id.unwrap_or(0) as u32),
+            is_protagonist: false,
+            lod: spec.lod,
+            height_scale: h_scale,
+        },
+        ActorSimLink(sandbox_world::agents::AgentId(
+            spec.pickable_id.unwrap_or(0) as u32,
+        )),
+        ActorLocomotionState::new(spec.dna.seed, h_scale),
+        SkuGestureOverlay::default(),
+        ActorPostureInertializer::default(),
+        SimCastActor {
+            actor_key: spec.actor_key,
+            archetype,
+            dna: spec.dna,
+            is_lod0,
+            desired_posture: spec.posture,
+            active_posture: None,
+            pose_hint: spec.pose_hint,
+            desired_held_prop: spec.held_prop,
+            working,
+            phase_offset_s: spec.phase_offset_s,
+            move_speed_mps: spec.move_speed_mps,
+            prev_speed_mps: spec.move_speed_mps,
+            smoothed_yaw_rad: spec.yaw_rad,
+            yaw_vel_rad_s: 0.0,
+            idle_speed_detune: detune,
+            prev_pos: spec.world_pos,
+            wardrobe_tint: living_wardrobe_tint(spec.dna.seed),
+            height_scale: h_scale,
+            yaw_inertial: InertialSpring1D::default(),
+            vor_head_yaw_rad: 0.0,
+            micro_acting: MicroActingDirective::default(),
+            seat_affordance: None,
+            nearby_furn_sdfs: Vec::new(),
+            sit_elapsed_s: 0.0,
+            wardrobe_override: spec.wardrobe_override,
+        },
+        WorldAssetRoot(scene),
+        Transform::from_translation(spec.world_pos)
+            .with_rotation(Quat::from_rotation_y(spec.yaw_rad))
+            .with_scale(Vec3::splat(h_scale)),
+        spec.visibility,
+    ));
+    if let Some(pick_id) = spec.pickable_id {
+        ent_cmd.insert(PickableResidentId(pick_id));
+    }
+    match spec.lod {
+        Cc0BodyLod::Lod0 => {
+            ent_cmd.insert(Cc0Lod0Rig);
+        }
+        Cc0BodyLod::Lod2 => {
+            ent_cmd.insert(Cc0Lod2Rig);
+        }
+        Cc0BodyLod::Lod1 => {}
+    }
+    ent_cmd.id()
+}
+
+/// Update an existing canonical CC0 actor's world transform, yaw inertialization, posture, and
+/// held prop (shared cleanly across transit, clerks, porters, and crowd agents).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_crowd_cc0_actor(
+pub fn update_canonical_cc0_actor(
+    actor: &mut SimCastActor,
+    tf: &mut Transform,
+    world_pos: Vec3,
+    target_yaw_rad: f32,
+    posture: ActorPosture,
+    move_speed_mps: f32,
+    held_prop: ActorHeldProp,
+    dt: f32,
+    elapsed_s: f32,
+) {
+    update_crowd_cc0_actor_timed(
+        actor,
+        tf,
+        world_pos,
+        target_yaw_rad,
+        posture,
+        move_speed_mps,
+        held_prop,
+        dt,
+        elapsed_s,
+    );
+}
+
+/// Rebind an existing canonical CC0 actor's DNA and/or explicit [`AssembledWardrobeSpec`] in place,
+/// despawning stale [`WardrobeAttachedGarment`] children and marking `CC0HumanLOD*Body`/`Eyes`
+/// children for immediate face-morph, skin-material, and modular wardrobe re-assembly.
+#[allow(clippy::type_complexity)]
+pub fn rebind_canonical_cc0_wardrobe(
+    commands: &mut Commands,
+    actor_ent: Entity,
+    actor: &mut SimCastActor,
+    new_dna: ResidentDNA,
+    wardrobe_override: Option<AssembledWardrobeSpec>,
+    children_q: &Query<&Children>,
+    wardrobe_nodes: &Query<(Option<&Name>, Has<WardrobeAttachedGarment>)>,
+) {
+    actor.dna = new_dna;
+    actor.archetype = archetype_for_dna(new_dna);
+    actor.wardrobe_tint = living_wardrobe_tint(new_dna.seed);
+    actor.wardrobe_override = wardrobe_override;
+
+    let mut stack = Vec::with_capacity(48);
+    stack.push(actor_ent);
+    while let Some(cur) = stack.pop() {
+        if let Ok(children) = children_q.get(cur) {
+            for child in children.iter() {
+                if let Ok((name_opt, is_wardrobe)) = wardrobe_nodes.get(child) {
+                    if is_wardrobe {
+                        commands.entity(child).try_despawn();
+                        continue;
+                    }
+                    let nm = name_opt.map_or("", Name::as_str);
+                    if nm.contains("CC0HumanLOD0Body")
+                        || nm.contains("CC0HumanLOD1Body")
+                        || nm.contains("CC0HumanLOD2Body")
+                        || nm.contains("CC0HumanLOD0Eyes")
+                        || nm.contains("CC0HumanLOD1Eyes")
+                        || nm.contains("CC0HumanLOD2Eyes")
+                    {
+                        commands
+                            .entity(child)
+                            .remove::<ModularWardrobeAttached>()
+                            .remove::<CastMaterialPolished>()
+                            .insert((PendingActorWardrobeRebuild, PendingActorMaterialPolish));
+                    }
+                }
+                stack.push(child);
+            }
+        }
+    }
+}
+
+/// Spawn a crowd CC0 actor with an explicit `ActorHeldProp`, `ActorLaborContext`, `working`
+/// shift flag, `Cc0PoseHint`, and universal [`PickableResidentId`] for ISO + ArchViz inspection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_crowd_cc0_actor_for_focus_with_labor(
     commands: &mut Commands,
     assets: &CharacterCastAssets,
     id: u64,
     dna: ResidentDNA,
     is_lod0: bool,
     world_pos: Vec3,
+    focus: Vec3,
     yaw_rad: f32,
     posture: ActorPosture,
+    held_prop: ActorHeldProp,
+    move_speed_mps: f32,
     phase_offset_s: f32,
+    work_role_code: u8,
+    current_atomic: u8,
+    working: bool,
+    pose_hint: Cc0PoseHint,
 ) -> Entity {
     let key = format!("crowd_{id}");
     let detune = actor_speed_detune(&key);
     let archetype = archetype_for_dna(dna);
-    let h_scale = living_height_scale(dna.seed);
+    let h_scale = crowd_height_scale_from_dna(dna);
     let rig_lod = if is_lod0 {
         Cc0RigLod::Lod0
-    } else if world_pos.length_squared() > CC0_LOD2_MIN_DISTANCE_M * CC0_LOD2_MIN_DISTANCE_M {
+    } else if world_pos.distance_squared(focus) > CC0_LOD2_MIN_DISTANCE_M * CC0_LOD2_MIN_DISTANCE_M
+    {
         Cc0RigLod::Lod2
     } else {
         Cc0RigLod::Lod1
     };
     let scene = assets.cc0_scene_for_lod(rig_lod);
+    let body_lod = match rig_lod {
+        Cc0RigLod::Lod0 => Cc0BodyLod::Lod0,
+        Cc0RigLod::Lod1 => Cc0BodyLod::Lod1,
+        Cc0RigLod::Lod2 => Cc0BodyLod::Lod2,
+    };
     let mut ent_cmd = commands.spawn((
         Name::new(format!("CrowdCC0_{id}")),
         CrowdCc0ActorTag,
+        PickableResidentId(id),
         Cc0ProceduralRig,
+        Cc0UnifiedActorRig {
+            agent_id: sandbox_world::agents::AgentId(id as u32),
+            is_protagonist: false,
+            lod: body_lod,
+            height_scale: h_scale,
+        },
+        ActorSimLink(sandbox_world::agents::AgentId(id as u32)),
+        ActorLocomotionState::new(dna.seed, h_scale),
+        SkuGestureOverlay::default(),
+        ActorPostureInertializer::default(),
+        ActorLaborContext {
+            work_role_code,
+            current_atomic,
+        },
         SimCastActor {
             actor_key: key,
             archetype,
@@ -2425,15 +4098,12 @@ pub(crate) fn spawn_crowd_cc0_actor(
             is_lod0,
             desired_posture: posture,
             active_posture: None,
-            desired_held_prop: ActorHeldProp::from_posture(posture),
-            working: false,
+            pose_hint,
+            desired_held_prop: held_prop,
+            working: working || is_working_posture(posture),
             phase_offset_s,
-            move_speed_mps: if posture.is_locomotion() {
-                dna_natural_walk_speed_mps(dna)
-            } else {
-                0.0
-            },
-            prev_speed_mps: 0.0,
+            move_speed_mps,
+            prev_speed_mps: move_speed_mps,
             smoothed_yaw_rad: yaw_rad,
             yaw_vel_rad_s: 0.0,
             idle_speed_detune: detune,
@@ -2446,6 +4116,7 @@ pub(crate) fn spawn_crowd_cc0_actor(
             seat_affordance: None,
             nearby_furn_sdfs: Vec::new(),
             sit_elapsed_s: 0.0,
+            wardrobe_override: None,
         },
         WorldAssetRoot(scene),
         Transform::from_translation(world_pos)
@@ -2453,29 +4124,196 @@ pub(crate) fn spawn_crowd_cc0_actor(
             .with_scale(Vec3::splat(h_scale)),
         Visibility::Visible,
     ));
-    if rig_lod == Cc0RigLod::Lod2 {
+    if rig_lod == Cc0RigLod::Lod0 {
+        ent_cmd.insert(Cc0Lod0Rig);
+    } else if rig_lod == Cc0RigLod::Lod2 {
         ent_cmd.insert(Cc0Lod2Rig);
     }
     ent_cmd.id()
 }
 
-pub(crate) fn update_crowd_cc0_actor(
+/// Spawn a crowd CC0 actor with an explicit `ActorHeldProp` (e.g. `WovenMarketTote`, `OpenBook`)
+/// and universal [`PickableResidentId`] attached for ISO + ArchViz inspection.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn spawn_crowd_cc0_actor_for_focus_with_prop(
+    commands: &mut Commands,
+    assets: &CharacterCastAssets,
+    id: u64,
+    dna: ResidentDNA,
+    is_lod0: bool,
+    world_pos: Vec3,
+    focus: Vec3,
+    yaw_rad: f32,
+    posture: ActorPosture,
+    held_prop: ActorHeldProp,
+    move_speed_mps: f32,
+    phase_offset_s: f32,
+) -> Entity {
+    spawn_crowd_cc0_actor_for_focus_with_labor(
+        commands,
+        assets,
+        id,
+        dna,
+        is_lod0,
+        world_pos,
+        focus,
+        yaw_rad,
+        posture,
+        held_prop,
+        move_speed_mps,
+        phase_offset_s,
+        0,
+        0,
+        is_working_posture(posture),
+        Cc0PoseHint::None,
+    )
+}
+
+/// Update an existing `CrowdCC0` actor with velocity-locked gait speed, smooth inertial yaw
+/// turning (`0` 1-frame `180°` snaps!), `compute_foot_bank_rad` turn banking, and `compute_vor_gaze_v13`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_crowd_cc0_actor_timed(
     actor: &mut SimCastActor,
     tf: &mut Transform,
+    world_pos: Vec3,
+    target_yaw_rad: f32,
+    posture: ActorPosture,
+    move_speed_mps: f32,
+    held_prop: ActorHeldProp,
+    dt: f32,
+    elapsed_s: f32,
+) {
+    let dt = dt.clamp(1.0 / 240.0, 0.1);
+    let teleported = tf.translation.distance_squared(world_pos) > 16.0;
+    actor.prev_speed_mps = actor.move_speed_mps;
+    if teleported {
+        actor.move_speed_mps = move_speed_mps;
+        actor.smoothed_yaw_rad = target_yaw_rad;
+        actor.yaw_vel_rad_s = 0.0;
+        actor.yaw_inertial = InertialSpring1D::default();
+        actor.vor_head_yaw_rad = 0.0;
+    } else {
+        let speed_alpha = 1.0 - (-10.0 * dt).exp();
+        actor.move_speed_mps += (move_speed_mps - actor.move_speed_mps) * speed_alpha;
+        let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, target_yaw_rad);
+        if dyaw.abs() > 0.65 && actor.yaw_inertial.elapsed_s >= actor.yaw_inertial.duration_s {
+            actor.yaw_inertial = InertialSpring1D::start(-dyaw * 0.28, actor.yaw_vel_rad_s, 0.30);
+        }
+        let yaw_alpha = 1.0 - (-8.5 * dt).exp();
+        let max_step = 4.4 * dt;
+        let step = (dyaw * yaw_alpha).clamp(-max_step, max_step);
+        actor.smoothed_yaw_rad += step;
+        let yv_alpha = 1.0 - (-9.5 * dt).exp();
+        actor.yaw_vel_rad_s += ((step / dt) - actor.yaw_vel_rad_s) * yv_alpha;
+    }
+    let inert_off = actor.yaw_inertial.step(dt);
+    let vor = compute_vor_gaze_v13(
+        actor.smoothed_yaw_rad,
+        actor.yaw_vel_rad_s,
+        target_yaw_rad,
+        elapsed_s + actor.phase_offset_s,
+    );
+    actor.vor_head_yaw_rad = vor.head_yaw_local_rad;
+    actor.desired_posture = if posture.is_locomotion()
+        && posture != ActorPosture::CarryBag
+        && actor.move_speed_mps < 0.08
+    {
+        ActorPosture::IdleRelaxed
+    } else {
+        posture
+    };
+    actor.desired_held_prop = held_prop;
+    actor.working = is_working_posture(actor.desired_posture);
+    actor.prev_pos = world_pos;
+    tf.translation = world_pos;
+    // M4: NEVER rock root Transform from ankles! Pure yaw only; bank/lean live in pelvis/spine.
+    tf.rotation = Quat::from_rotation_y(actor.smoothed_yaw_rad + inert_off * 0.22);
+}
+
+/// Rebind a recycled pooled `CrowdCC0` entity in place to a new `agent.id` + `ResidentDNA`:
+/// updates height, stature scale, DNA, tint, despawns old modular wardrobe children, and flags
+/// `CC0Human*Body`/`Eyes` for immediate face-morph, skin-tone, and outfit re-assembly!
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn rebind_crowd_cc0_actor_identity(
+    commands: &mut Commands,
+    ent: Entity,
+    actor: &mut SimCastActor,
+    tf: &mut Transform,
+    id: u64,
+    dna: ResidentDNA,
+    is_lod0: bool,
     world_pos: Vec3,
     yaw_rad: f32,
     posture: ActorPosture,
     move_speed_mps: f32,
-    held_prop: ActorHeldProp,
+    phase_offset_s: f32,
+    children_q: &Query<&Children>,
+    wardrobe_nodes: &Query<(Option<&Name>, Has<WardrobeAttachedGarment>)>,
 ) {
-    actor.prev_speed_mps = actor.move_speed_mps;
-    actor.move_speed_mps = move_speed_mps;
-    actor.smoothed_yaw_rad = yaw_rad;
+    rebind_crowd_cc0_actor_identity_with_prop(
+        commands,
+        ent,
+        actor,
+        tf,
+        id,
+        dna,
+        is_lod0,
+        world_pos,
+        yaw_rad,
+        posture,
+        ActorHeldProp::from_posture(posture),
+        move_speed_mps,
+        phase_offset_s,
+        children_q,
+        wardrobe_nodes,
+    );
+}
+
+/// Rebind a recycled pooled `CrowdCC0` entity with an explicit `ActorHeldProp` and updated
+/// [`PickableResidentId`] so picking & carried props stay 1:1 synchronized on recycle.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn rebind_crowd_cc0_actor_identity_with_prop(
+    commands: &mut Commands,
+    ent: Entity,
+    actor: &mut SimCastActor,
+    tf: &mut Transform,
+    id: u64,
+    dna: ResidentDNA,
+    is_lod0: bool,
+    world_pos: Vec3,
+    yaw_rad: f32,
+    posture: ActorPosture,
+    held_prop: ActorHeldProp,
+    move_speed_mps: f32,
+    phase_offset_s: f32,
+    children_q: &Query<&Children>,
+    wardrobe_nodes: &Query<(Option<&Name>, Has<WardrobeAttachedGarment>)>,
+) {
+    let key = format!("crowd_{id}");
+    let h_scale = crowd_height_scale_from_dna(dna);
+    commands.entity(ent).insert(PickableResidentId(id));
+    actor.actor_key = key.clone();
+    actor.is_lod0 = is_lod0;
     actor.desired_posture = posture;
+    actor.active_posture = None;
+    actor.pose_hint = Cc0PoseHint::None;
     actor.desired_held_prop = held_prop;
+    actor.working = is_working_posture(posture);
+    actor.phase_offset_s = phase_offset_s;
+    actor.move_speed_mps = move_speed_mps;
+    actor.prev_speed_mps = move_speed_mps;
+    actor.smoothed_yaw_rad = yaw_rad;
+    actor.yaw_vel_rad_s = 0.0;
+    actor.idle_speed_detune = actor_speed_detune(&key);
     actor.prev_pos = world_pos;
+    actor.height_scale = h_scale;
+    actor.yaw_inertial = InertialSpring1D::default();
+    actor.vor_head_yaw_rad = 0.0;
     tf.translation = world_pos;
     tf.rotation = Quat::from_rotation_y(yaw_rad);
+    tf.scale = Vec3::splat(h_scale);
+
+    rebind_canonical_cc0_wardrobe(commands, ent, actor, dna, None, children_q, wardrobe_nodes);
 }
 
 /// Ensure character mesh has MikkTSpace tangents so baked tangent-space normals shade cleanly.
@@ -2486,71 +4324,6 @@ pub fn ensure_character_tangents(mesh: &mut Mesh) -> bool {
     false
 }
 
-/// Retract concealed MakeHuman HM08 interior foot/toe vertices (`y < 0.056 m`, fully enclosed
-/// inside `BootsMesh` `y = 0.000..0.082 m` & `TrousersMesh` `y >= 0.052 m`) smoothly toward each
-/// foot's interior midfoot centerline so sculpted `L_Toe`/`R_Toe`-skinned big toes never poke
-/// `1–2 mm` through curved leather standing shoe caps in any posture, while preserving exact
-/// `+2.00 mm` grounded `BootsMesh` sole contact and C0 continuity above `y = 0.056 m`.
-pub fn tuck_hm08_concealed_foot_vertices(mesh: &mut Mesh) -> usize {
-    const FOOT_TUCK_CEILING_Y: f32 = 0.056;
-    const BLEND_SPAN_Y: f32 = 0.024;
-    let Some(VertexAttributeValues::Float32x3(positions)) =
-        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-    else {
-        return 0;
-    };
-
-    let mut left_sum = [0.0_f32; 2];
-    let mut left_n = 0_u32;
-    let mut right_sum = [0.0_f32; 2];
-    let mut right_n = 0_u32;
-    for p in positions.iter() {
-        if p[1] < FOOT_TUCK_CEILING_Y {
-            if p[0] >= 0.0 {
-                left_sum[0] += p[0];
-                left_sum[1] += p[2];
-                left_n += 1;
-            } else {
-                right_sum[0] += p[0];
-                right_sum[1] += p[2];
-                right_n += 1;
-            }
-        }
-    }
-    if left_n == 0 && right_n == 0 {
-        return 0;
-    }
-    let left_center = if left_n > 0 {
-        [left_sum[0] / left_n as f32, left_sum[1] / left_n as f32]
-    } else {
-        [0.18, -0.02]
-    };
-    let right_center = if right_n > 0 {
-        [right_sum[0] / right_n as f32, right_sum[1] / right_n as f32]
-    } else {
-        [-0.18, -0.02]
-    };
-
-    let mut tucked = 0usize;
-    for p in positions.iter_mut() {
-        if p[1] < FOOT_TUCK_CEILING_Y {
-            let t = ((FOOT_TUCK_CEILING_Y - p[1]) / BLEND_SPAN_Y).clamp(0.0, 1.0);
-            let [cx, cz] = if p[0] >= 0.0 {
-                left_center
-            } else {
-                right_center
-            };
-            // Pull medial/lateral toe breadth inward and retract forefoot behind the leather toe cap.
-            p[0] = cx + (p[0] - cx) * (1.0 - 0.48 * t);
-            let target_z = cz - 0.018;
-            p[2] = target_z + (p[2] - target_z) * (1.0 - 0.42 * t);
-            p[1] += (0.024 - p[1]) * (0.35 * t);
-            tucked += 1;
-        }
-    }
-    tucked
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum V35MaterialSlot {
     Skin,
@@ -2559,10 +4332,6 @@ pub(crate) enum V35MaterialSlot {
     ScalpCap,
     Boots,
     Garment,
-}
-
-pub(crate) fn is_hm08_skin_mesh_name(name: &str) -> bool {
-    classify_v35_mesh_slot(name) == V35MaterialSlot::Skin && !name.contains("CC0Human")
 }
 
 pub(crate) fn classify_v35_mesh_slot(name: &str) -> V35MaterialSlot {
@@ -2600,10 +4369,29 @@ fn find_actor_ancestor(
     None
 }
 
+fn find_actor_ancestor_with_labor(
+    start: Entity,
+    parents: &Query<&ChildOf>,
+    actors: &Query<(&SimCastActor, Option<&ActorLaborContext>)>,
+) -> Option<Entity> {
+    let mut cur = start;
+    for _ in 0..20 {
+        if actors.contains(cur) {
+            return Some(cur);
+        }
+        if let Ok(child_of) = parents.get(cur) {
+            cur = child_of.parent();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 fn find_actor_ancestor_any(
     start: Entity,
     parents: &Query<&ChildOf>,
-    cc0_rigs: &Query<(), With<Cc0ProceduralRig>>,
+    cc0_rigs: &Query<(), (With<Cc0ProceduralRig>, Without<PlayerCastActorRoot>)>,
 ) -> Option<Entity> {
     let mut cur = start;
     for _ in 0..20 {
@@ -2621,13 +4409,39 @@ fn find_actor_ancestor_any(
 
 fn init_character_cast_assets(
     mut commands: Commands,
-    server: Res<AssetServer>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    existing_cast: Option<Res<CharacterCastAssets>>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    server: Option<Res<AssetServer>>,
+    graphs: Option<ResMut<Assets<AnimationGraph>>>,
+    meshes: Option<ResMut<Assets<Mesh>>>,
+    materials: Option<ResMut<Assets<StandardMaterial>>>,
 ) {
-    let bundle = CharacterCastAssets::load(&server, &mut graphs, &mut meshes, &mut materials);
-    commands.insert_resource(bundle);
+    if existing_cast.is_some() {
+        return;
+    }
+    let Some(mut materials) = materials else {
+        return;
+    };
+    if let Some(reg) = registry.as_deref() {
+        let mut bundle = CharacterCastAssets::from_registry(reg, &mut materials);
+        if let Some(mut meshes) = meshes {
+            bundle.labor_props = Some(LaborPropMeshes::build_with_materials(
+                &mut meshes,
+                &mut materials,
+            ));
+        }
+        commands.insert_resource(bundle);
+    } else if let (Some(server), Some(mut graphs), Some(mut meshes)) = (server, graphs, meshes) {
+        // Headless/isolated test fallback when `CharacterCastPlugin` runs without `CharacterRegistryPlugin`.
+        let reg = CharacterAssetRegistry::load(&server, &mut graphs, &mut meshes, &mut materials);
+        let mut bundle = CharacterCastAssets::from_registry(&reg, &mut materials);
+        bundle.labor_props = Some(LaborPropMeshes::build_with_materials(
+            &mut meshes,
+            &mut materials,
+        ));
+        commands.insert_resource(reg);
+        commands.insert_resource(bundle);
+    }
 }
 
 // ============================================================================
@@ -2686,7 +4500,12 @@ fn build_zeroclip_scene_from_affordances(
     for n in nearby {
         let target = if matches!(
             n.kind,
-            FurnKind::Chair | FurnKind::DiningChair | FurnKind::Barstool | FurnKind::TransitSeat
+            FurnKind::Chair
+                | FurnKind::DiningChair
+                | FurnKind::Barstool
+                | FurnKind::TransitSeat
+                | FurnKind::Armchair
+                | FurnKind::Sofa
         ) {
             &mut scene.chair_obstacles
         } else {
@@ -2756,6 +4575,8 @@ fn translate_pulled_seat_affordances(
                     | FurnKind::DiningChair
                     | FurnKind::Barstool
                     | FurnKind::TransitSeat
+                    | FurnKind::Armchair
+                    | FurnKind::Sofa
             ) && let Some(c) = furn_seat_center_xz(furn)
                 && (c[0] - home_xy[0]).hypot(c[1] - home_xy[1]) < 0.25
             {
@@ -2767,18 +4588,17 @@ fn translate_pulled_seat_affordances(
     Some((home_xy, chair_xy))
 }
 
-/// Project seated left (`side_sign = -1.0`) or right (`+1.0`) thigh lateral splay (`rad`) via
-/// `zeroclip_v14::project_foot_clear_of_chair_and_table` in rotated world XZ at actual storey `y`.
+/// Project seated left (`side_sign = -1.0`) or right (`+1.0`) outward-positive thigh lateral
+/// splay (`rad`, `> 0` spreads knee outward) via `zeroclip_v14::project_foot_clear_of_chair_and_table`
+/// in rotated world XZ at actual storey `y` (`M5` symmetric splay sign fix!).
 pub fn project_seated_thigh_splay_rad(actor: &SimCastActor, side_sign: f32) -> f32 {
-    let default_splay = if side_sign < 0.0 {
-        -0.06
-    } else if actor.seat_affordance.is_some() {
-        0.06
+    let default_outward = if actor.seat_affordance.is_some() {
+        0.06_f32
     } else {
-        0.04
+        0.04_f32
     };
     if actor.seat_affordance.is_none() && actor.nearby_furn_sdfs.is_empty() {
-        return default_splay;
+        return default_outward;
     }
 
     let scene = build_zeroclip_scene_from_affordances(
@@ -2802,7 +4622,9 @@ pub fn project_seated_thigh_splay_rad(actor: &SimCastActor, side_sign: f32) -> f
         4,
     );
     let local_lateral_delta = (proj.x - foot_wx) * cy + (proj.y - foot_wz) * (-sy);
-    (local_lateral_delta * 0.6 + default_splay * 0.35).clamp(-0.18, 0.18)
+    // Outward deflection is along `side_sign` (`-1` for left, `+1` for right in this frame);
+    // return outward-positive splay (`> 0` moves each thigh away from the midline!).
+    (side_sign * local_lateral_delta * 0.6 + default_outward * 0.65).clamp(-0.14, 0.22)
 }
 
 /// Apply `t = 0.0 s` hip approach-corridor steering + ergonomic chair pull-back/tuck-in (`zeroclip_v14`)
@@ -3375,26 +5197,28 @@ fn sync_site_cast_actors(
                         }
                     }
                     let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, spec.yaw_rad);
-                    if dyaw.abs() > 0.55 {
+                    if dyaw.abs() > 0.55
+                        && actor.yaw_inertial.elapsed_s >= actor.yaw_inertial.duration_s
+                    {
                         actor.yaw_inertial =
                             InertialSpring1D::start(-dyaw * 0.30, actor.yaw_vel_rad_s, 0.28);
                     }
+                    let yaw_alpha = 1.0 - (-12.0 * dt).exp();
                     let max_step = 4.2 * dt;
-                    let step = (dyaw * (dt * 12.0).min(1.0)).clamp(-max_step, max_step);
+                    let step = (dyaw * yaw_alpha).clamp(-max_step, max_step);
                     actor.smoothed_yaw_rad += step;
-                    actor.yaw_vel_rad_s = actor.yaw_vel_rad_s * 0.72 + (step / dt) * 0.28;
+                    let yv_alpha = 1.0 - (-9.5 * dt).exp();
+                    let spd_alpha = 1.0 - (-10.0 * dt).exp();
+                    actor.yaw_vel_rad_s += ((step / dt) - actor.yaw_vel_rad_s) * yv_alpha;
                     actor.prev_speed_mps = actor.move_speed_mps;
-                    actor.move_speed_mps = actor.move_speed_mps * 0.65 + spec.move_speed_mps * 0.35;
+                    actor.move_speed_mps +=
+                        (spec.move_speed_mps - actor.move_speed_mps) * spd_alpha;
                     actor.prev_pos = target_pos;
                     actor.seat_affordance = seat_sdf;
                     actor.nearby_furn_sdfs = nearby_sdfs;
                     actor.working = matches!(spec.posture, ActorPosture::WorkTending);
 
-                    let fw = actor.dna.footwear_spec();
                     let inert_off = actor.yaw_inertial.step(dt);
-                    let bank_rad =
-                        compute_foot_bank_rad(0.0, actor.yaw_vel_rad_s * actor.move_speed_mps, fw)
-                            .clamp(-0.075, 0.075);
                     let vor = compute_vor_gaze_v13(
                         actor.smoothed_yaw_rad,
                         actor.yaw_vel_rad_s,
@@ -3402,34 +5226,11 @@ fn sync_site_cast_actors(
                         time.elapsed_secs() + actor.phase_offset_s,
                     );
                     actor.vor_head_yaw_rad = vor.head_yaw_local_rad;
-                    let (breath_rad, idle_contrapposto_roll, idle_sway_x) = if !spec
-                        .posture
-                        .is_locomotion()
-                        && !matches!(
-                            spec.posture,
-                            ActorPosture::SitTable | ActorPosture::SitReading
-                        ) {
-                        let t_ph = time.elapsed_secs() + actor.phase_offset_s;
-                        let breath =
-                            thoracic_breath_pitch_rad(time.elapsed_secs(), actor.phase_offset_s)
-                                * 0.26;
-                        let sway_s = (std::f32::consts::TAU * 0.18 * t_ph).sin();
-                        (breath, sway_s * 0.0155, sway_s * 0.0065)
-                    } else if !spec.posture.is_locomotion() {
-                        (
-                            thoracic_breath_pitch_rad(time.elapsed_secs(), actor.phase_offset_s)
-                                * 0.24,
-                            0.0,
-                            0.0,
-                        )
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    };
+                    // M4: NEVER rock or slide root `Transform` from ankles! Keep feet planted flat;
+                    // contrapposto sway, cornering bank, and 0.24 Hz breathing apply inside pelvis/spine.
                     let yaw_rot = Quat::from_rotation_y(actor.smoothed_yaw_rad + inert_off * 0.25);
-                    tf.translation = target_pos + yaw_rot * Vec3::new(idle_sway_x, 0.0, 0.0);
-                    tf.rotation = yaw_rot
-                        * Quat::from_rotation_z(bank_rad + idle_contrapposto_roll)
-                        * Quat::from_rotation_x(breath_rad);
+                    tf.translation = target_pos;
+                    tf.rotation = yaw_rot;
                     actor.desired_posture = spec.posture;
                     actor.desired_held_prop = spec.held_prop;
                 }
@@ -3439,6 +5240,18 @@ fn sync_site_cast_actors(
                 let h_scale = 1.0_f32;
                 commands.spawn((
                     Name::new(format!("SimCast_{}", spec.actor_id)),
+                    PickableResidentId(showcase_pickable_id(spec.actor_id)),
+                    Cc0ProceduralRig,
+                    Cc0Lod0Rig,
+                    Cc0UnifiedActorRig {
+                        agent_id: sandbox_world::agents::AgentId(0),
+                        is_protagonist: false,
+                        lod: Cc0BodyLod::Lod0,
+                        height_scale: h_scale,
+                    },
+                    ActorLocomotionState::new(spec.dna.seed, h_scale),
+                    SkuGestureOverlay::default(),
+                    ActorPostureInertializer::default(),
                     SimCastActor {
                         actor_key: spec.actor_id.to_string(),
                         archetype,
@@ -3446,6 +5259,7 @@ fn sync_site_cast_actors(
                         is_lod0: true,
                         desired_posture: spec.posture,
                         active_posture: None,
+                        pose_hint: Cc0PoseHint::None,
                         desired_held_prop: spec.held_prop,
                         working: matches!(spec.posture, ActorPosture::WorkTending),
                         phase_offset_s: spec.anim_phase_s,
@@ -3463,8 +5277,9 @@ fn sync_site_cast_actors(
                         seat_affordance: seat_sdf,
                         nearby_furn_sdfs: nearby_sdfs,
                         sit_elapsed_s: 0.0,
+                        wardrobe_override: None,
                     },
-                    WorldAssetRoot(assets.hm08(archetype).scene.clone()),
+                    WorldAssetRoot(assets.lod0_scene.clone()),
                     Transform::from_translation(raw_pos)
                         .with_rotation(Quat::from_rotation_y(spec.yaw_rad))
                         .with_scale(Vec3::splat(h_scale)),
@@ -3498,7 +5313,7 @@ fn exit_stride(t: f32, dt: f32) -> f32 {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_living_resident_actors(
     mut commands: Commands,
     expedition: Option<Res<Expedition>>,
@@ -3521,7 +5336,10 @@ fn sync_living_resident_actors(
             &mut SimCastActor,
             &mut Transform,
             &mut Visibility,
-            Has<Cc0ProceduralRig>,
+            Has<Cc0Lod0Rig>,
+            Has<Cc0Lod2Rig>,
+            Has<crate::assembly_view::inhabited::PatientFigure>,
+            Option<&mut ActorLaborContext>,
         ),
         (
             Without<PullableChairAnchor>,
@@ -3537,13 +5355,15 @@ fn sync_living_resident_actors(
             Without<Camera3d>,
         ),
     >,
+    children_q: Query<&Children>,
+    wardrobe_nodes: Query<(Option<&Name>, Has<WardrobeAttachedGarment>)>,
 ) {
     let Some(assets) = assets.as_deref() else {
         return;
     };
 
     if !bridge.active || bridge.residents.is_empty() {
-        for (ent, _, _, _, _, _) in &spawned {
+        for (ent, _, _, _, _, _, _, _, _) in &spawned {
             commands.entity(ent).try_despawn();
         }
         return;
@@ -3552,18 +5372,13 @@ fn sync_living_resident_actors(
     let in_shop = expedition
         .as_deref()
         .is_some_and(crate::shop_encounter::in_shop);
-    let want_cc0_v3 = !in_shop;
     let cam_pos = cameras
         .iter()
         .next()
         .map_or(Vec3::ZERO, |tf| tf.translation);
     let mut by_id: HashMap<u64, Entity> = HashMap::new();
-    for (ent, tag, _, _, _, has_cc0) in &spawned {
-        if has_cc0 != want_cc0_v3 {
-            commands.entity(ent).try_despawn();
-        } else {
-            by_id.insert(tag.0, ent);
-        }
+    for (ent, tag, _, _, _, _, _, _, _) in &spawned {
+        by_id.insert(tag.0, ent);
     }
 
     let dt = time.delta_secs().clamp(1e-4, 0.1);
@@ -3580,8 +5395,13 @@ fn sync_living_resident_actors(
             .then(|| (&e.world, ground(e.render_origin)))
     });
     for (idx, obs) in bridge.residents.iter().enumerate() {
+        let is_supine = obs.sleeping || obs.posture == ActorPosture::SupineBed;
+        let resolved_override = obs.wardrobe_override.clone().or_else(|| {
+            obs.is_patient
+                .then(|| clinical_patient_wardrobe_spec(obs.dna))
+        });
         let mut obs_world_pos = obs.world_pos;
-        if let Some((world, ro)) = outdoor_grounding_ctx {
+        if !is_supine && let Some((world, ro)) = outdoor_grounding_ctx {
             let (wx, wz) = crate::assembly_view::crowd::nudge_off_raised_plaza_obstacle(
                 world,
                 ro.x + obs_world_pos.x,
@@ -3610,164 +5430,311 @@ fn sync_living_resident_actors(
         };
         let organic_yaw_bias =
             ((obs.resident_id.wrapping_mul(2_654_435_761) & 0xff) as f32 / 255.0 - 0.5) * 0.22;
-        if let Some(ent) = by_id.remove(&obs.resident_id) {
-            if let Ok((_, _, mut actor, mut tf, mut cur_vis, _)) = spawned.get_mut(ent) {
-                let seated_pose = matches!(
-                    obs.posture,
-                    ActorPosture::SitTable | ActorPosture::SitReading
-                );
-                if restored {
-                    actor.sit_elapsed_s = 0.;
+        let existing_ent = by_id.remove(&obs.resident_id);
+        let mut respawn_existing = false;
+        if let Some(ent) = existing_ent
+            && let Ok((
+                _,
+                _,
+                mut actor,
+                mut tf,
+                mut cur_vis,
+                is_lod0_rig,
+                is_lod2_rig,
+                has_patient_marker,
+                mut labor_ctx_opt,
+            )) = spawned.get_mut(ent)
+        {
+            let cur_lod = if is_lod0_rig {
+                Cc0RigLod::Lod0
+            } else if is_lod2_rig {
+                Cc0RigLod::Lod2
+            } else {
+                Cc0RigLod::Lod1
+            };
+            let dist_sq = obs_world_pos.distance_squared(cam_pos);
+            let lod0_r = LOD0_MAX_DISTANCE_M + if is_lod0_rig { 2.0 } else { -2.0 };
+            let want_lod0 = in_shop
+                || (obs.visible && idx < MAX_LOD0_HERO_ENTITIES && dist_sq <= lod0_r * lod0_r);
+            let want_lod = if want_lod0 {
+                Cc0RigLod::Lod0
+            } else {
+                crowd_cc0_rig_lod_for_focus(obs_world_pos, cam_pos, false, is_lod2_rig)
+            };
+            if want_lod != cur_lod {
+                commands.entity(ent).try_despawn();
+                respawn_existing = true;
+            } else {
+                if obs.is_patient && !has_patient_marker {
+                    commands
+                        .entity(ent)
+                        .insert(crate::assembly_view::inhabited::PatientFigure(
+                            obs.resident_id,
+                        ));
+                } else if !obs.is_patient && has_patient_marker {
+                    commands
+                        .entity(ent)
+                        .remove::<crate::assembly_view::inhabited::PatientFigure>();
                 }
-                if seated_pose {
-                    actor.sit_elapsed_s += dt;
+                let prev_role_code = labor_ctx_opt.as_ref().map_or(0, |c| c.work_role_code);
+                let workwear_changed =
+                    actor.working != obs.working || prev_role_code != obs.work_role_code;
+                if let Some(ref mut ctx) = labor_ctx_opt {
+                    ctx.work_role_code = obs.work_role_code;
+                    ctx.current_atomic = obs.current_atomic;
                 } else {
-                    actor.sit_elapsed_s = 0.0;
+                    commands.entity(ent).insert(ActorLaborContext {
+                        work_role_code: obs.work_role_code,
+                        current_atomic: obs.current_atomic,
+                    });
                 }
-                let (steered_target, pulled_chair_xy) =
-                    apply_furn_affordance_hip_and_chair_zeroclip(
-                        obs_world_pos,
-                        obs.yaw_rad,
-                        obs.posture,
-                        actor.sit_elapsed_s,
-                        obs.seat_affordance.as_ref(),
-                        &obs.nearby_furn_sdfs,
+                actor.working = obs.working;
+                actor.pose_hint = pose_hint_for_atomic_code(obs.current_atomic);
+                if actor.wardrobe_override != resolved_override
+                    || (resolved_override.is_none() && workwear_changed)
+                {
+                    rebind_canonical_cc0_wardrobe(
+                        &mut commands,
+                        ent,
+                        &mut actor,
+                        obs.dna,
+                        resolved_override.clone(),
+                        &children_q,
+                        &wardrobe_nodes,
                     );
-                let mut active_seat_sdf = obs.seat_affordance.clone();
-                let mut active_nearby_sdfs = obs.nearby_furn_sdfs.clone();
-                if let Some((home_xy, chair_xy)) = translate_pulled_seat_affordances(
-                    pulled_chair_xy,
-                    obs_world_pos,
-                    &mut active_seat_sdf,
-                    &mut active_nearby_sdfs,
-                ) {
-                    for (chair_ent, anchor, mut chair_tf) in &mut chairs {
-                        if (anchor.base_translation.y - obs_world_pos.y).abs() < 1.0
-                            && (anchor.base_translation.x - home_xy[0])
-                                .hypot(anchor.base_translation.z - home_xy[1])
-                                < 0.55
-                        {
-                            chair_tf.translation.x = chair_xy[0];
-                            chair_tf.translation.z = chair_xy[1];
-                            claimed_chairs.push(chair_ent);
+                } else {
+                    actor.dna = obs.dna;
+                }
+                actor.is_lod0 = want_lod0;
+
+                if is_supine {
+                    // Preserve exact mattress elevation & yaw verbatim (no organic jitter, breath
+                    // tilt, or furniture corridor deflection) for `bedside::Mattress` alignment.
+                    actor.sit_elapsed_s = 0.0;
+                    actor.prev_speed_mps = 0.0;
+                    actor.move_speed_mps = 0.0;
+                    actor.yaw_vel_rad_s = 0.0;
+                    actor.smoothed_yaw_rad = obs.yaw_rad;
+                    actor.prev_pos = obs_world_pos;
+                    actor.seat_affordance = None;
+                    actor.nearby_furn_sdfs = obs.nearby_furn_sdfs.clone();
+                    actor.desired_posture = ActorPosture::SupineBed;
+                    actor.desired_held_prop = ActorHeldProp::None;
+                    tf.translation = obs_world_pos;
+                    tf.rotation = Quat::from_rotation_y(obs.yaw_rad);
+                    cur_vis.set_if_neq(vis);
+                } else {
+                    let seated_pose = matches!(
+                        obs.posture,
+                        ActorPosture::SitTable | ActorPosture::SitReading
+                    );
+                    if restored {
+                        actor.sit_elapsed_s = 0.;
+                    }
+                    if seated_pose {
+                        actor.sit_elapsed_s += dt;
+                    } else {
+                        actor.sit_elapsed_s = 0.0;
+                    }
+                    let (steered_target, pulled_chair_xy) =
+                        apply_furn_affordance_hip_and_chair_zeroclip(
+                            obs_world_pos,
+                            obs.yaw_rad,
+                            obs.posture,
+                            actor.sit_elapsed_s,
+                            obs.seat_affordance.as_ref(),
+                            &obs.nearby_furn_sdfs,
+                        );
+                    let mut active_seat_sdf = obs.seat_affordance.clone();
+                    let mut active_nearby_sdfs = obs.nearby_furn_sdfs.clone();
+                    if let Some((home_xy, chair_xy)) = translate_pulled_seat_affordances(
+                        pulled_chair_xy,
+                        obs_world_pos,
+                        &mut active_seat_sdf,
+                        &mut active_nearby_sdfs,
+                    ) {
+                        for (chair_ent, anchor, mut chair_tf) in &mut chairs {
+                            if (anchor.base_translation.y - obs_world_pos.y).abs() < 1.0
+                                && (anchor.base_translation.x - home_xy[0])
+                                    .hypot(anchor.base_translation.z - home_xy[1])
+                                    < 0.55
+                            {
+                                chair_tf.translation.x = chair_xy[0];
+                                chair_tf.translation.z = chair_xy[1];
+                                claimed_chairs.push(chair_ent);
+                            }
                         }
                     }
-                }
 
-                let prev = tf.translation;
-                let departure = expedition
-                    .as_deref()
-                    .and_then(|e| e.visit.departure(obs.resident_id))
-                    .filter(|&t| t < 1.50 && prev.distance_squared(steered_target) < 2.25);
-                actor.prev_speed_mps = actor.move_speed_mps;
-                if restored || prev.distance_squared(steered_target) > 9.0 {
-                    actor.active_posture = None;
-                    actor.prev_speed_mps = 0.;
-                    tf.translation = steered_target;
-                    actor.smoothed_yaw_rad = obs.yaw_rad + organic_yaw_bias;
-                    actor.yaw_vel_rad_s = 0.0;
-                    actor.move_speed_mps = 0.0;
-                } else {
-                    let portion = departure.map_or(pos_alpha, |t| exit_stride(t, dt));
-                    tf.translation = prev.lerp(steered_target, portion);
-                    let delta_xz = Vec2::new(tf.translation.x - prev.x, tf.translation.z - prev.z);
-                    let inst_speed = delta_xz.length() / dt;
-                    actor.move_speed_mps = if departure.is_some() {
-                        inst_speed
+                    let prev = tf.translation;
+                    let departure = expedition
+                        .as_deref()
+                        .and_then(|e| e.visit.departure(obs.resident_id))
+                        .filter(|&t| t < 1.50 && prev.distance_squared(steered_target) < 2.25);
+                    actor.prev_speed_mps = actor.move_speed_mps;
+                    if restored || prev.distance_squared(steered_target) > 9.0 {
+                        actor.active_posture = None;
+                        actor.prev_speed_mps = 0.;
+                        tf.translation = steered_target;
+                        actor.smoothed_yaw_rad = obs.yaw_rad + organic_yaw_bias;
+                        actor.yaw_vel_rad_s = 0.0;
+                        actor.move_speed_mps = 0.0;
                     } else {
-                        actor.move_speed_mps * 0.78 + inst_speed * 0.22
-                    };
-
-                    let desired_yaw =
-                        if actor.move_speed_mps > 0.16 && delta_xz.length_squared() > 1e-6 {
-                            delta_xz.x.atan2(delta_xz.y)
-                        } else if obs.posture == ActorPosture::SitTable {
-                            obs.yaw_rad
+                        let portion = departure.map_or(pos_alpha, |t| exit_stride(t, dt));
+                        tf.translation = prev.lerp(steered_target, portion);
+                        let delta_xz =
+                            Vec2::new(tf.translation.x - prev.x, tf.translation.z - prev.z);
+                        let inst_speed = delta_xz.length() / dt;
+                        let spd_alpha = 1.0 - (-8.0 * dt).exp();
+                        actor.move_speed_mps = if departure.is_some() {
+                            inst_speed
                         } else {
-                            obs.yaw_rad + organic_yaw_bias
+                            actor.move_speed_mps + (inst_speed - actor.move_speed_mps) * spd_alpha
                         };
-                    let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, desired_yaw);
-                    let limit = if departure.is_some() {
-                        5.85 * dt
+
+                        let desired_yaw =
+                            if actor.move_speed_mps > 0.16 && delta_xz.length_squared() > 1e-6 {
+                                delta_xz.x.atan2(delta_xz.y)
+                            } else if obs.posture == ActorPosture::SitTable {
+                                obs.yaw_rad
+                            } else {
+                                obs.yaw_rad + organic_yaw_bias
+                            };
+                        let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, desired_yaw);
+                        if dyaw.abs() > 0.55
+                            && actor.yaw_inertial.elapsed_s >= actor.yaw_inertial.duration_s
+                        {
+                            actor.yaw_inertial =
+                                InertialSpring1D::start(-dyaw * 0.28, actor.yaw_vel_rad_s, 0.28);
+                        }
+                        let limit = if departure.is_some() {
+                            5.85 * dt
+                        } else {
+                            3.8 * dt
+                        };
+                        let step = (dyaw * yaw_alpha).clamp(-limit, limit);
+                        actor.smoothed_yaw_rad += step;
+                        let yv_alpha = 1.0 - (-9.0 * dt).exp();
+                        actor.yaw_vel_rad_s += ((step / dt) - actor.yaw_vel_rad_s) * yv_alpha;
+                    }
+                    actor.prev_pos = tf.translation;
+                    actor.seat_affordance = active_seat_sdf;
+                    actor.nearby_furn_sdfs = active_nearby_sdfs;
+
+                    let inert_off = actor.yaw_inertial.step(dt);
+                    let vor = compute_vor_gaze_v13(
+                        actor.smoothed_yaw_rad,
+                        actor.yaw_vel_rad_s,
+                        obs.yaw_rad,
+                        time.elapsed_secs() + actor.phase_offset_s,
+                    );
+                    actor.vor_head_yaw_rad = vor.head_yaw_local_rad;
+                    // M4: Pure root yaw only — NEVER rock root Transform from ankles!
+                    tf.rotation = Quat::from_rotation_y(actor.smoothed_yaw_rad + inert_off * 0.22);
+
+                    let effective_posture =
+                        if seated_pose || matches!(obs.posture, ActorPosture::UseToilet) {
+                            obs.posture
+                        } else if let Some(t) = departure {
+                            if (0.16..0.91).contains(&t) {
+                                if obs.carrying_item.is_some() {
+                                    ActorPosture::CarryBag
+                                } else {
+                                    ActorPosture::WalkNatural
+                                }
+                            } else {
+                                ActorPosture::IdleRelaxed
+                            }
+                        } else if actor.move_speed_mps > 0.16 {
+                            if obs.carrying_item.is_some() {
+                                ActorPosture::CarryBag
+                            } else if obs.posture.is_locomotion() {
+                                obs.posture
+                            } else {
+                                ActorPosture::WalkNatural
+                            }
+                        } else if obs.posture.is_locomotion()
+                            && obs.posture != ActorPosture::CarryBag
+                            && actor.move_speed_mps < 0.08
+                        {
+                            ActorPosture::IdleRelaxed
+                        } else {
+                            obs.posture
+                        };
+                    actor.desired_posture = effective_posture;
+                    actor.desired_held_prop = if obs.held_prop != ActorHeldProp::None {
+                        obs.held_prop
                     } else {
-                        3.8 * dt
+                        held_prop_for_carried_item(obs.carrying_item, effective_posture)
                     };
-                    let step = (dyaw * yaw_alpha).clamp(-limit, limit);
-                    actor.smoothed_yaw_rad += step;
-                    actor.yaw_vel_rad_s = actor.yaw_vel_rad_s * 0.75 + (step / dt) * 0.25;
+                    cur_vis.set_if_neq(vis);
                 }
-                actor.prev_pos = tf.translation;
-                actor.dna = obs.dna;
-                actor.working = obs.working;
-                // Update the attention tier as the player approaches or leaves.
-                let radius = LOD0_MAX_DISTANCE_M + if actor.is_lod0 { 2.0 } else { 0.0 };
-                actor.is_lod0 = obs.visible
-                    && idx < MAX_LOD0_HERO_ENTITIES
-                    && obs_world_pos.distance_squared(cam_pos) <= radius * radius;
-                actor.seat_affordance = active_seat_sdf;
-                actor.nearby_furn_sdfs = active_nearby_sdfs;
-
-                let roll = if departure.is_some() { 0.015 } else { 0.075 };
-                let bank_rad =
-                    (-actor.yaw_vel_rad_s * actor.move_speed_mps * 0.045).clamp(-roll, roll);
-                let breath_rad = if actor.move_speed_mps <= 0.16 {
-                    thoracic_breath_pitch_rad(time.elapsed_secs(), actor.phase_offset_s) * 0.24
-                } else {
-                    0.0
-                };
-                tf.rotation = Quat::from_rotation_y(actor.smoothed_yaw_rad)
-                    * Quat::from_rotation_z(bank_rad)
-                    * Quat::from_rotation_x(breath_rad);
-
-                let effective_posture = if seated_pose {
-                    obs.posture
-                } else if let Some(t) = departure {
-                    if (0.16..0.91).contains(&t) {
-                        ActorPosture::WalkNatural
-                    } else {
-                        ActorPosture::IdleRelaxed
-                    }
-                } else if actor.move_speed_mps > 0.16 {
-                    if obs.posture.is_locomotion() {
-                        obs.posture
-                    } else {
-                        ActorPosture::WalkNatural
-                    }
-                } else if obs.posture.is_locomotion() && actor.move_speed_mps < 0.08 {
-                    ActorPosture::IdleRelaxed
-                } else {
-                    obs.posture
-                };
-                actor.desired_posture = effective_posture;
-                actor.desired_held_prop = ActorHeldProp::from_posture(effective_posture);
-                cur_vis.set_if_neq(vis);
             }
-        } else {
+        }
+        if existing_ent.is_none() || respawn_existing {
             let key = format!("resident_{}", obs.resident_id);
             let detune = actor_speed_detune(&key);
             let tint = living_wardrobe_tint(obs.dna.seed);
-            let archetype = portrait::living_face(obs.dna, obs.resident_id);
+            let archetype = archetype_for_dna(obs.dna);
             let h_scale = living_height_scale(obs.dna.seed);
-            let rig_lod = select_cc0_rig_lod(obs_world_pos.distance(cam_pos), obs.visible, idx);
-            let is_lod0 = rig_lod == Cc0RigLod::Lod0;
-            let scene = if want_cc0_v3 {
-                assets.cc0_scene_for_lod(rig_lod)
+            let rig_lod = if in_shop {
+                Cc0RigLod::Lod0
             } else {
-                assets.hm08(archetype).scene.clone()
+                select_cc0_rig_lod(obs_world_pos.distance(cam_pos), obs.visible, idx)
             };
-            let init_yaw = if obs.posture == ActorPosture::SitTable {
+            let is_lod0 = rig_lod == Cc0RigLod::Lod0;
+            let scene = assets.cc0_scene_for_lod(rig_lod);
+            let init_yaw = if is_supine
+                || matches!(
+                    obs.posture,
+                    ActorPosture::SitTable | ActorPosture::UseToilet
+                ) {
                 obs.yaw_rad
             } else {
                 obs.yaw_rad + organic_yaw_bias
             };
-            let init_posture = if obs.posture.is_locomotion() {
+            let init_posture = if is_supine {
+                ActorPosture::SupineBed
+            } else if obs.posture.is_locomotion() && obs.posture != ActorPosture::CarryBag {
                 ActorPosture::IdleRelaxed
             } else {
                 obs.posture
             };
+            let init_prop = if is_supine {
+                ActorHeldProp::None
+            } else if obs.held_prop != ActorHeldProp::None {
+                obs.held_prop
+            } else {
+                held_prop_for_carried_item(obs.carrying_item, init_posture)
+            };
+            let linked_agent = expedition
+                .as_deref()
+                .and_then(|e| e.world.agent_store().slot_for_stable_id(obs.resident_id))
+                .unwrap_or(sandbox_world::agents::AgentId(0));
+            let body_lod = match rig_lod {
+                Cc0RigLod::Lod0 => Cc0BodyLod::Lod0,
+                Cc0RigLod::Lod1 => Cc0BodyLod::Lod1,
+                Cc0RigLod::Lod2 => Cc0BodyLod::Lod2,
+            };
             let mut spawned_ent = commands.spawn((
                 Name::new(format!("LivingResidentCC0_{}", obs.resident_id)),
                 LivingResidentActorRoot(obs.resident_id),
+                PickableResidentId(obs.resident_id),
+                Cc0ProceduralRig,
+                Cc0UnifiedActorRig {
+                    agent_id: linked_agent,
+                    is_protagonist: false,
+                    lod: body_lod,
+                    height_scale: h_scale,
+                },
+                ActorSimLink(linked_agent),
+                ActorLocomotionState::new(obs.dna.seed, h_scale),
+                SkuGestureOverlay::default(),
+                ActorPostureInertializer::default(),
+                ActorLaborContext {
+                    work_role_code: obs.work_role_code,
+                    current_atomic: obs.current_atomic,
+                },
                 SimCastActor {
                     actor_key: key,
                     archetype,
@@ -3775,7 +5742,8 @@ fn sync_living_resident_actors(
                     is_lod0,
                     desired_posture: init_posture,
                     active_posture: None,
-                    desired_held_prop: ActorHeldProp::from_posture(init_posture),
+                    pose_hint: pose_hint_for_atomic_code(obs.current_atomic),
+                    desired_held_prop: init_prop,
                     working: obs.working,
                     phase_offset_s: obs.phase_offset_s,
                     move_speed_mps: 0.0,
@@ -3789,9 +5757,14 @@ fn sync_living_resident_actors(
                     yaw_inertial: InertialSpring1D::default(),
                     vor_head_yaw_rad: 0.0,
                     micro_acting: MicroActingDirective::default(),
-                    seat_affordance: obs.seat_affordance.clone(),
+                    seat_affordance: if is_supine {
+                        None
+                    } else {
+                        obs.seat_affordance.clone()
+                    },
                     nearby_furn_sdfs: obs.nearby_furn_sdfs.clone(),
                     sit_elapsed_s: 0.0,
+                    wardrobe_override: resolved_override,
                 },
                 WorldAssetRoot(scene),
                 Transform::from_translation(obs_world_pos)
@@ -3799,11 +5772,15 @@ fn sync_living_resident_actors(
                     .with_scale(Vec3::splat(h_scale)),
                 vis,
             ));
-            if want_cc0_v3 {
-                spawned_ent.insert(Cc0ProceduralRig);
-                if rig_lod == Cc0RigLod::Lod2 {
-                    spawned_ent.insert(Cc0Lod2Rig);
-                }
+            if obs.is_patient {
+                spawned_ent.insert(crate::assembly_view::inhabited::PatientFigure(
+                    obs.resident_id,
+                ));
+            }
+            if rig_lod == Cc0RigLod::Lod0 {
+                spawned_ent.insert(Cc0Lod0Rig);
+            } else if rig_lod == Cc0RigLod::Lod2 {
+                spawned_ent.insert(Cc0Lod2Rig);
             }
         }
     }
@@ -3826,439 +5803,11 @@ fn sync_living_resident_actors(
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn sync_archviz_player_cast_actor(
-    mut commands: Commands,
-    mut last_epoch: Local<u64>,
-    time: Res<Time>,
-    assets: Option<Res<CharacterCastAssets>>,
-    expedition: Option<Res<Expedition>>,
-    civic_circle: Option<Res<CivicGroupCircleLaunch>>,
-    seated_dining: Option<Res<SeatedDiningShowcaseLaunch>>,
-    cameras: Query<
-        &Transform,
-        (
-            With<Camera3d>,
-            Without<ExplorerView>,
-            Without<PlayerCastActorRoot>,
-        ),
-    >,
-    mut explorers: Query<
-        (&Transform, &mut Visibility),
-        (
-            With<ExplorerView>,
-            Without<PlayerCastActorRoot>,
-            Without<Camera3d>,
-        ),
-    >,
-    mut player_actors: Query<
-        (Entity, &mut SimCastActor, &mut Transform, &mut Visibility),
-        (
-            With<PlayerCastActorRoot>,
-            Without<ExplorerView>,
-            Without<Camera3d>,
-        ),
-    >,
-) {
-    let Some(exp) = expedition.as_deref() else {
-        return;
-    };
-    let in_archviz = exp.is_archviz();
-    let show_living_player = in_archviz && exp.proc_interior.is_none();
-
-    if !in_archviz {
-        if civic_circle.as_deref().is_some_and(|c| c.0)
-            || seated_dining.as_deref().is_some_and(|s| s.0)
-        {
-            for (_, mut vis) in &mut explorers {
-                vis.set_if_neq(Visibility::Hidden);
-            }
-        }
-        for (ent, _, _, _) in &player_actors {
-            commands.entity(ent).try_despawn();
-        }
-        return;
-    }
-
-    let mut explorer_pos = None;
-    for (tf, mut vis) in &mut explorers {
-        vis.set_if_neq(Visibility::Hidden);
-        explorer_pos = Some(tf.translation);
-    }
-
-    if !show_living_player {
-        for (ent, _, _, _) in &player_actors {
-            commands.entity(ent).try_despawn();
-        }
-        return;
-    }
-
-    let (Some(assets), Some(world_pos)) = (assets.as_deref(), explorer_pos) else {
-        return;
-    };
-
-    let world_pos = world_pos + crate::shop_encounter::sole_offset(exp);
-    let cam_too_close = cameras.iter().next().is_some_and(|cam_tf| {
-        cam_tf
-            .translation
-            .distance_squared(world_pos + Vec3::Y * 1.45)
-            < 0.90
-    });
-    let follow_hides_player = std::env::var_os("HIDE_ARCHVIZ_PLAYER").is_some()
-        || civic_circle.as_deref().is_some_and(|c| c.0)
-        || seated_dining.as_deref().is_some_and(|d| d.0)
-        || std::env::var_os("HIDE_DINING_PLAYER").is_some();
-    let target_vis = if follow_hides_player
-        || (cam_too_close
-            && exp.bread.beat.is_none()
-            && !exp
-                .shelf_reach
-                .as_ref()
-                .is_some_and(|r| r.presentation(&exp.world).is_some()))
-    {
-        Visibility::Hidden
-    } else {
-        Visibility::Visible
-    };
-
-    let dt = time.delta_secs().clamp(1e-4, 0.1);
-    let restored =
-        std::mem::replace(&mut *last_epoch, exp.view_restore_epoch) != exp.view_restore_epoch;
-    let pos_alpha = 1.0 - (-8.0 * dt).exp();
-    let yaw_alpha = 1.0 - (-7.5 * dt).exp();
-
-    if let Ok((_, mut actor, mut tf, mut vis)) = player_actors.single_mut() {
-        let prev = tf.translation;
-        actor.prev_speed_mps = actor.move_speed_mps;
-        if restored || prev.distance_squared(world_pos) > 12.0 {
-            actor.active_posture = None;
-            actor.prev_speed_mps = 0.;
-            tf.translation = world_pos;
-            actor.move_speed_mps = 0.0;
-            actor.yaw_vel_rad_s = 0.0;
-        } else {
-            tf.translation = prev.lerp(world_pos, pos_alpha);
-            let delta_xz = Vec2::new(tf.translation.x - prev.x, tf.translation.z - prev.z);
-            let inst_speed = delta_xz.length() / dt;
-            actor.move_speed_mps = actor.move_speed_mps * 0.76 + inst_speed * 0.24;
-            if actor.move_speed_mps > 0.16 && delta_xz.length_squared() > 1e-6 {
-                let desired_yaw = delta_xz.x.atan2(delta_xz.y);
-                let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, desired_yaw);
-                let step = (dyaw * yaw_alpha).clamp(-4.0 * dt, 4.0 * dt);
-                actor.smoothed_yaw_rad += step;
-                actor.yaw_vel_rad_s = actor.yaw_vel_rad_s * 0.75 + (step / dt) * 0.25;
-            } else {
-                actor.yaw_vel_rad_s *= 0.82;
-            }
-        }
-        actor.prev_pos = tf.translation;
-        // Stop on the final footfall as the rendered player arrives. At the
-        // end of a multi-cell walk the filtered speed can still report a run
-        // for half a second after the two roots have already met.
-        let landing = crate::shop_encounter::in_shop(exp)
-            && exp.path.is_empty()
-            && exp.step_cooldown <= 0.
-            && tf.translation.distance_squared(world_pos) < 0.185_f32.powi(2);
-        if landing {
-            let remaining = tf.translation.distance(world_pos);
-            actor.move_speed_mps = actor.move_speed_mps.min(remaining * 8.);
-        }
-        let bank_rad = (-actor.yaw_vel_rad_s * actor.move_speed_mps * 0.045).clamp(-0.075, 0.075);
-        tf.rotation =
-            Quat::from_rotation_y(actor.smoothed_yaw_rad) * Quat::from_rotation_z(bank_rad);
-        actor.desired_posture = if actor.move_speed_mps > 0.16 && !landing {
-            ActorPosture::WalkNatural
-        } else {
-            ActorPosture::IdleRelaxed
-        };
-        vis.set_if_neq(target_vis);
-    } else {
-        let dna = ResidentDNA::from_resident(
-            exp.world.seed() ^ 0x504C_4159,
-            1990,
-            1,
-            "Explorer",
-            worldgen::furnishing::InteriorUse::Domestic,
-            Temperament::Steady,
-            exp.world.seed(),
-        );
-        let archetype = ActorArchetype::JulienParisian;
-        let h_scale = 1.0_f32;
-        let init_yaw = 0.42_f32;
-        commands.spawn((
-            Name::new("ArchVizPlayerCC0_LOD0"),
-            PlayerCastActorRoot,
-            SimCastActor {
-                actor_key: "archviz_player".to_string(),
-                archetype,
-                dna,
-                is_lod0: true,
-                desired_posture: ActorPosture::IdleRelaxed,
-                active_posture: None,
-                desired_held_prop: ActorHeldProp::None,
-                working: false,
-                phase_offset_s: 0.35,
-                move_speed_mps: 0.0,
-                prev_speed_mps: 0.0,
-                smoothed_yaw_rad: init_yaw,
-                yaw_vel_rad_s: 0.0,
-                idle_speed_detune: 0.98,
-                prev_pos: world_pos,
-                wardrobe_tint: [0.96, 1.04, 1.14],
-                height_scale: h_scale,
-                yaw_inertial: InertialSpring1D::default(),
-                vor_head_yaw_rad: 0.0,
-                micro_acting: MicroActingDirective::default(),
-                seat_affordance: None,
-                nearby_furn_sdfs: Vec::new(),
-                sit_elapsed_s: 0.0,
-            },
-            WorldAssetRoot(assets.hm08(archetype).scene.clone()),
-            Transform::from_translation(world_pos)
-                .with_rotation(Quat::from_rotation_y(init_yaw))
-                .with_scale(Vec3::splat(h_scale)),
-            target_vis,
-        ));
-    }
-}
-
-/// Upgrades ALL near-field (`<= 38 m`, zero `20`-entity cliff!) `LegacyClerkBody` anchors onto
-/// CC0 `ResidentDNA` modular rigs (`LOD0` within `18 m` up to cap, `LOD1` within `38 m`).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn sync_legacy_clerk_replacements(
-    mut commands: Commands,
-    time: Res<Time>,
-    assets: Option<Res<CharacterCastAssets>>,
-    expedition: Option<Res<Expedition>>,
-    cameras: Query<
-        &Transform,
-        (
-            With<Camera3d>,
-            Without<LegacyClerkBody>,
-            Without<ClerkUpgradeActorRoot>,
-        ),
-    >,
-    parents: Query<
-        (Option<&GlobalTransform>, &Transform, Option<&Visibility>),
-        (Without<LegacyClerkBody>, Without<ClerkUpgradeActorRoot>),
-    >,
-    mut clerks: Query<
-        (Entity, &ChildOf, &LegacyClerkBody, &mut Visibility),
-        Without<ClerkUpgradeActorRoot>,
-    >,
-    mut upgraded: Query<
-        (
-            Entity,
-            &ClerkUpgradeActorRoot,
-            &mut SimCastActor,
-            &mut Transform,
-            &mut Visibility,
-        ),
-        (Without<LegacyClerkBody>, Without<Camera3d>),
-    >,
-) {
-    let active = expedition
-        .as_deref()
-        .is_some_and(|e| e.is_archviz() && e.proc_interior.is_none());
-    let Some(assets) = assets.as_deref() else {
-        return;
-    };
-
-    if !active {
-        for (_, _, _, mut vis) in &mut clerks {
-            vis.set_if_neq(Visibility::Hidden);
-        }
-        for (ent, _, _, _, _) in &upgraded {
-            commands.entity(ent).try_despawn();
-        }
-        return;
-    }
-
-    let cam_pos = cameras
-        .iter()
-        .next()
-        .map_or(Vec3::ZERO, |tf| tf.translation);
-    let player_focus = expedition.as_deref().map_or(cam_pos, |e| {
-        ground(e.world.player()) - ground(e.render_origin)
-    });
-    let max_d2 = CLERK_UPGRADE_RADIUS_M * CLERK_UPGRADE_RADIUS_M;
-
-    let mut candidates: Vec<(f32, Entity, LegacyClerkBody, Vec3, f32)> = Vec::new();
-    for (body_ent, child_of, clerk, mut vis) in &mut clerks {
-        // LegacyClerkBody never renders capsules; keep its anchor hidden unconditionally.
-        vis.set_if_neq(Visibility::Hidden);
-        let Ok((parent_gtf, parent_tf, parent_vis)) = parents.get(child_of.parent()) else {
-            continue;
-        };
-        if matches!(parent_vis, Some(Visibility::Hidden)) {
-            continue;
-        }
-        let (mut pos, rot) = if let Some(gtf) = parent_gtf
-            && gtf.translation().length_squared() > 1e-4
-        {
-            let (_, r, t) = gtf.to_scale_rotation_translation();
-            (t, r)
-        } else {
-            (parent_tf.translation, parent_tf.rotation)
-        };
-        if let Some(exp) = expedition.as_deref()
-            && exp.world.active_building_plan().is_none()
-            && exp.world.player_level() == 0
-        {
-            let ro = ground(exp.render_origin);
-            let (wx, wz) = crate::assembly_view::crowd::nudge_off_raised_plaza_obstacle(
-                &exp.world,
-                ro.x + pos.x,
-                ro.z + pos.z,
-            );
-            let (gy, walkable) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
-                &exp.world,
-                [wx, wz],
-                pos.y,
-                0.0,
-            );
-            pos.x = wx - ro.x;
-            pos.z = wz - ro.z;
-            pos.y = if walkable {
-                gy
-            } else {
-                pos.y
-                    .max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
-            };
-        }
-        let d2 = pos
-            .distance_squared(cam_pos)
-            .min(pos.distance_squared(player_focus));
-        if d2 <= max_d2 {
-            let fwd = rot * Vec3::NEG_Z;
-            let yaw = fwd.x.atan2(fwd.z);
-            candidates.push((d2, body_ent, *clerk, pos, yaw));
-        }
-    }
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut by_body: HashMap<Entity, Entity> = HashMap::new();
-    for (ent, tag, _, _, _) in &upgraded {
-        by_body.insert(tag.0, ent);
-    }
-
-    let dt = time.delta_secs().clamp(1e-4, 0.1);
-    let pos_alpha = 1.0 - (-8.5 * dt).exp();
-    let yaw_alpha = 1.0 - (-7.5 * dt).exp();
-
-    for (idx, (d2, body_ent, clerk, world_pos, facing_yaw)) in candidates.into_iter().enumerate() {
-        if let Some(actor_ent) = by_body.remove(&body_ent) {
-            if let Ok((_, _, mut actor, mut tf, mut vis)) = upgraded.get_mut(actor_ent) {
-                let prev = tf.translation;
-                actor.prev_speed_mps = actor.move_speed_mps;
-                if prev.distance_squared(world_pos) > 9.0 {
-                    tf.translation = world_pos;
-                    actor.smoothed_yaw_rad = facing_yaw;
-                    actor.move_speed_mps = 0.0;
-                    actor.yaw_vel_rad_s = 0.0;
-                } else {
-                    tf.translation = prev.lerp(world_pos, pos_alpha);
-                    let delta_xz = Vec2::new(tf.translation.x - prev.x, tf.translation.z - prev.z);
-                    let inst_speed = delta_xz.length() / dt;
-                    actor.move_speed_mps = actor.move_speed_mps * 0.78 + inst_speed * 0.22;
-                    let desired_yaw =
-                        if actor.move_speed_mps > 0.16 && delta_xz.length_squared() > 1e-6 {
-                            delta_xz.x.atan2(delta_xz.y)
-                        } else {
-                            facing_yaw
-                        };
-                    let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, desired_yaw);
-                    let step = (dyaw * yaw_alpha).clamp(-3.8 * dt, 3.8 * dt);
-                    actor.smoothed_yaw_rad += step;
-                    actor.yaw_vel_rad_s = actor.yaw_vel_rad_s * 0.75 + (step / dt) * 0.25;
-                }
-                actor.prev_pos = tf.translation;
-                let bank_rad =
-                    (-actor.yaw_vel_rad_s * actor.move_speed_mps * 0.045).clamp(-0.075, 0.075);
-                tf.rotation =
-                    Quat::from_rotation_y(actor.smoothed_yaw_rad) * Quat::from_rotation_z(bank_rad);
-                actor.desired_posture = if actor.move_speed_mps > 0.16 {
-                    match clerk.appearance % 3 {
-                        0 => ActorPosture::WalkNatural,
-                        1 => ActorPosture::StrutBrisk,
-                        _ => ActorPosture::CarryBag,
-                    }
-                } else if clerk.appearance.is_multiple_of(3) {
-                    ActorPosture::LookAround
-                } else {
-                    ActorPosture::IdleRelaxed
-                };
-                actor.desired_held_prop = ActorHeldProp::from_posture(actor.desired_posture);
-                vis.set_if_neq(Visibility::Visible);
-            }
-        } else {
-            let dna = ResidentDNA::from_resident(
-                clerk.appearance,
-                1992 - (clerk.appearance % 40) as u16,
-                (clerk.appearance % 12) as u8,
-                "Clerk",
-                clerk.interior_use,
-                Temperament::Steady,
-                clerk.appearance,
-            );
-            let rig_lod = select_cc0_rig_lod(d2.sqrt(), true, idx);
-            let is_lod0 = rig_lod == Cc0RigLod::Lod0;
-            let archetype = archetype_for_dna(dna);
-            let scene = assets.cc0_scene_for_lod(rig_lod);
-            let key = format!("clerk_{}", clerk.appearance);
-            let detune = actor_speed_detune(&key);
-            let tint = living_wardrobe_tint(dna.seed);
-            let h_scale = living_height_scale(dna.seed);
-            let mut clerk_cmd = commands.spawn((
-                Name::new(format!("ClerkUpgradeCC0_{}", clerk.appearance)),
-                ClerkUpgradeActorRoot(body_ent),
-                Cc0ProceduralRig,
-                SimCastActor {
-                    actor_key: key,
-                    archetype,
-                    dna,
-                    is_lod0,
-                    desired_posture: ActorPosture::IdleRelaxed,
-                    active_posture: None,
-                    desired_held_prop: ActorHeldProp::None,
-                    working: true,
-                    phase_offset_s: (clerk.appearance & 31) as f32 * 0.13,
-                    move_speed_mps: 0.0,
-                    prev_speed_mps: 0.0,
-                    smoothed_yaw_rad: facing_yaw,
-                    yaw_vel_rad_s: 0.0,
-                    idle_speed_detune: detune,
-                    prev_pos: world_pos,
-                    wardrobe_tint: tint,
-                    height_scale: h_scale,
-                    yaw_inertial: InertialSpring1D::default(),
-                    vor_head_yaw_rad: 0.0,
-                    micro_acting: MicroActingDirective::default(),
-                    seat_affordance: None,
-                    nearby_furn_sdfs: Vec::new(),
-                    sit_elapsed_s: 0.0,
-                },
-                WorldAssetRoot(scene),
-                Transform::from_translation(world_pos)
-                    .with_rotation(Quat::from_rotation_y(facing_yaw))
-                    .with_scale(Vec3::splat(h_scale)),
-                Visibility::Visible,
-            ));
-            if rig_lod == Cc0RigLod::Lod2 {
-                clerk_cmd.insert(Cc0Lod2Rig);
-            }
-        }
-    }
-
-    for (_, stale_ent) in by_body {
-        commands.entity(stale_ent).try_despawn();
-    }
-}
-
-/// Attaches modular `modular_wardrobe_v2.glb` garments, hairstyles, and footwear onto newly
-/// spawned CC0 `72`-joint (`LOD0`) and `38`-joint (`LOD1`) characters sharing their `SkinnedMesh`,
-/// wires WGPU OGC cloth/hair XPBD (`OgcClothSimJob` + `OgcGarmentMaterial`) for `LOD0` flowing
-/// primitives, and writes initial `12` face PCA + `6` soma morph weights!
+/// Attaches modular `modular_wardrobe_v3_sculpt.glb` (`LOD0` `72j`) or
+/// `modular_wardrobe_v3_lod1.glb` (`LOD1`/`LOD2` `38j`) garments, hairstyles, and footwear onto
+/// newly spawned CC0 characters sharing their `SkinnedMesh`, honors `actor.wardrobe_override` 1:1,
+/// wires WGPU OGC cloth XPBD (`OgcClothSimJob` + `OgcGarmentMaterial`) for `LOD0` flowing
+/// primitives (`<= 8` jobs), and writes initial `12` face PCA morph weights!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn assemble_resident_wardrobe_meshes(
     mut commands: Commands,
@@ -4266,7 +5815,10 @@ fn assemble_resident_wardrobe_meshes(
     circadian: Option<Res<CircadianLightingState>>,
     expedition: Option<Res<Expedition>>,
     parents: Query<&ChildOf>,
-    actors: Query<&SimCastActor>,
+    actors: Query<(&SimCastActor, Option<&ActorLaborContext>)>,
+    actor_transforms: Query<&Transform, With<SimCastActor>>,
+    player_roots: Query<(), With<PlayerCastActorRoot>>,
+    existing_ogc_jobs: Query<(), With<OgcClothSimJob>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
@@ -4276,14 +5828,21 @@ fn assemble_resident_wardrobe_meshes(
             Entity,
             Option<&Name>,
             &SkinnedMesh,
+            &Mesh3d,
+            Option<&Cc0OriginalBodyMesh>,
             Option<&mut MorphWeights>,
         ),
-        Without<ModularWardrobeAttached>,
+        (
+            Without<ModularWardrobeAttached>,
+            Or<(Added<SkinnedMesh>, With<PendingActorWardrobeRebuild>)>,
+        ),
     >,
 ) {
     let Some(assets) = assets.as_deref_mut() else {
         return;
     };
+    const MAX_ACTIVE_OGC_CLOTH_JOBS: usize = 8;
+    let mut active_ogc_jobs = existing_ogc_jobs.iter().count();
     let (hour, temp_c) = circadian.as_deref().map_or((14.0, 18.0), |c| {
         (f32::from(c.minute_of_day) / 60.0, c.ambient_temp_c)
     });
@@ -4291,7 +5850,7 @@ fn assemble_resident_wardrobe_meshes(
         e.world.weather().precipitation_state
     });
 
-    for (body_ent, name_opt, skinned, morph_opt) in &mut bodies {
+    for (body_ent, name_opt, skinned, body_mesh_h, orig_body_opt, morph_opt) in &mut bodies {
         let name = name_opt.map_or("", Name::as_str);
         let is_cc0_body = name.contains("CC0HumanLOD0Body")
             || name.contains("CC0HumanLOD1Body")
@@ -4302,24 +5861,46 @@ fn assemble_resident_wardrobe_meshes(
         if !is_cc0_body && !is_cc0_eyes {
             continue;
         }
-        let Some(actor_ent) = find_actor_ancestor(body_ent, &parents, &actors) else {
+        let Some(actor_ent) = find_actor_ancestor_with_labor(body_ent, &parents, &actors) else {
             continue;
         };
-        let Ok(actor) = actors.get(actor_ent) else {
+        let Ok((actor, labor_ctx)) = actors.get(actor_ent) else {
             continue;
         };
 
-        let spec = ResidentMeshAssembler::resolve_wardrobe_spec(
-            actor.dna,
-            hour,
-            precip,
-            temp_c,
-            actor.working,
-        );
+        let actor_precip = if let Some(exp) = expedition.as_deref()
+            && let Ok(actor_tf) = actor_transforms.get(actor_ent)
+        {
+            if is_actor_outdoors_at_pos(
+                &exp.world,
+                exp.render_origin,
+                actor_tf.translation,
+                player_roots.contains(actor_ent),
+            ) {
+                precip
+            } else {
+                PrecipitationState::None
+            }
+        } else {
+            precip
+        };
+        let spec = actor.wardrobe_override.clone().unwrap_or_else(|| {
+            let role_profile = labor_ctx.map_or(LaborWorkwearProfile::None, |c| {
+                LaborWorkwearProfile::from_work_role_code(c.work_role_code)
+            });
+            role_workwear_spec(
+                actor.dna,
+                role_profile,
+                hour,
+                actor_precip,
+                temp_c,
+                actor.working,
+            )
+        });
 
         // Apply deterministic 12 face PCA morph targets immediately on spawn while keeping the
-        // 6 body somatotype morph channels at 0.0 so non-morphing `modular_wardrobe_v3_sculpt.glb`
-        // garments preserve `#104`'s exact sculpted multi-layer clearances (`0` poke-through!).
+        // 6 body somatotype morph channels at 0.0 so non-morphing modular wardrobe garments
+        // preserve exact sculpted multi-layer clearances (`0` poke-through!).
         if let Some(mut mw) = morph_opt {
             let weights = mw.weights_mut();
             if weights.len() >= 18 {
@@ -4338,90 +5919,235 @@ fn assemble_resident_wardrobe_meshes(
 
         if is_cc0_eyes {
             let mut ent_cmd = commands.entity(body_ent);
-            ent_cmd.insert(ModularWardrobeAttached);
+            ent_cmd
+                .remove::<PendingActorWardrobeRebuild>()
+                .insert(ModularWardrobeAttached);
             if name.contains("CC0HumanLOD0Eyes") {
                 ent_cmd.insert(Cc0Lod0MorphTarget(actor_ent));
             }
             continue;
         }
 
-        // Wait until modular_wardrobe_v3_sculpt.glb meshes are loaded before spawning attachments.
-        if assets
-            .wardrobe_meshes
-            .first()
-            .and_then(|h| meshes.get(h))
-            .is_none()
-        {
+        // Wait until all active wardrobe primitives from the rig's LOD wardrobe GLB finish
+        // async loading so no actor ever attaches a partial outfit and marks `ModularWardrobeAttached`.
+        let active_mesh_ready = [
+            Some(spec.inner_top_mesh_idx),
+            Some(spec.bottom_mesh_idx),
+            Some(spec.hair_mesh_idx),
+            Some(spec.footwear_mesh_idx),
+            spec.outer_layer_mesh_idx,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|idx| {
+            let h_opt = if actor.is_lod0 {
+                assets.wardrobe_meshes.get(idx)
+            } else {
+                assets.wardrobe_lod1_meshes.get(idx)
+            };
+            h_opt.and_then(|h| meshes.get(h)).is_some()
+        });
+        if !active_mesh_ready {
+            commands
+                .entity(body_ent)
+                .insert(PendingActorWardrobeRebuild);
             continue;
         }
 
         let Some(parent_of_body) = parents.get(body_ent).ok().map(ChildOf::parent) else {
+            commands
+                .entity(body_ent)
+                .insert(PendingActorWardrobeRebuild);
             continue;
         };
 
-        // Sculpted CC0 v3 garments already carry exact radial clearances (+3.8/+12/+20..30 mm),
-        // calibrated ARM roughness maps (`perceptual_roughness = 1.0` -> zero double squaring!),
-        // and feathered alpha-masked salon hair cards (`AlphaMode::Mask(0.32)`).
+        // Cull occluded body skin triangles beneath inner tops, trousers, skirts, and coats while
+        // preserving exact vertex indices (100% compatible with 42 LOD0 face/FACS morph targets).
+        // On LOD1/LOD2, upper-shoulder occlusion is vertex-inclusive (`any` vertex in covered band)
+        // so coarse straddling shoulder tris on `cc0_human_v3_sculpt_lod1.glb` never poke through.
+        let base_body_handle = orig_body_opt
+            .map(|o| o.0.clone())
+            .unwrap_or_else(|| body_mesh_h.0.clone());
+        let body_occ_mask = compute_body_occlusion_mask(&spec);
+        let vertex_inclusive_shoulders = !actor.is_lod0;
+        if body_occ_mask != 0
+            && let Some(orig_body_mesh) = meshes.get(&base_body_handle).cloned()
+        {
+            let body_cache_key = (
+                base_body_handle.id(),
+                body_occ_mask,
+                vertex_inclusive_shoulders,
+            );
+            let occluded_h = if let Some(h) = assets.body_occluded_cache.get(&body_cache_key) {
+                h.clone()
+            } else {
+                let culled = build_occluded_cc0_body_mesh_for_lod(
+                    &orig_body_mesh,
+                    body_occ_mask,
+                    vertex_inclusive_shoulders,
+                );
+                let h = meshes.add(culled);
+                assets.body_occluded_cache.insert(body_cache_key, h.clone());
+                h
+            };
+            commands
+                .entity(body_ent)
+                .insert((Cc0OriginalBodyMesh(base_body_handle), Mesh3d(occluded_h)));
+        } else if orig_body_opt.is_none() {
+            commands
+                .entity(body_ent)
+                .insert(Cc0OriginalBodyMesh(base_body_handle));
+        }
+
+        let outer_opt = spec.outer_layer_mesh_idx;
+        let has_long_coat = outer_opt.is_some_and(is_long_coat_mesh_idx);
+        let has_closed_outer = outer_opt.is_some_and(is_closed_outer_torso_mesh_idx);
+        let bottom_is_skirt = is_skirt_mesh_idx(spec.bottom_mesh_idx);
+        let bottom_is_overalls = spec.bottom_mesh_idx == 23;
+        let bottom_needs_ankle_clearance = !bottom_is_skirt && spec.bottom_mesh_idx != 18;
+
+        // Determine occluded inner-garment culling bands so trousers/shirts NEVER punch through
+        // closed outer coats or jackets during walking or sitting! When a closed full-torso outer
+        // coat (`24..=33`) is worn, omit `WardrobeInnerTop` completely so zero upper-chest shirt
+        // band pokes through the coat yoke AND cut skinned draw count. When `!has_closed_outer`,
+        // cleanly tuck `WardrobeInnerTop` at `WAISTBAND_TUCK_CULL_Y_M` (`1.012 m`) so jeans/trouser
+        // waistbands form a crisp sawtooth-free horizontal seam, and clear long-trouser ankle hems
+        // against shoe collars at `y <= 0.085 m`.
+        let (bottom_base_bucket, bottom_upper_cull): (u8, Option<(f32, f32)>) = if has_long_coat {
+            (1, Some((0.575, 1.05)))
+        } else if has_closed_outer {
+            (2, Some((0.84, 1.05)))
+        } else {
+            (0, None)
+        };
+        let bottom_bucket = bottom_base_bucket | (u8::from(bottom_needs_ankle_clearance) << 4);
+        let bottom_ankle_cull =
+            bottom_needs_ankle_clearance.then_some((0.0_f32, ANKLE_SHOE_CLEARANCE_Y_M));
+
+        // Layered shell clearances (`inflate_m`) across BOTH LOD0 & LOD1/2:
+        // Body < InnerTop (+4.5/7.0mm up to y=1.52m) <= Bottom (+5.5/7.5mm, overalls +9.5/11.5mm)
+        // < OuterLayer (+12.0/14.5mm up to y=1.54m), plus Hair (+8/16mm collar clearance < 1.49m).
         let mut slots: Vec<(
             &'static str,
             usize,
             Color,
-            &SharedCharTexSet,
+            &CharacterPbrTextures,
             f32,
             bool,
             f32,
-        )> = vec![
-            (
+            (f32, f32),
+            (u8, Option<(f32, f32)>, bool, Option<(f32, f32)>, f32),
+        )> = Vec::with_capacity(5);
+        if !has_closed_outer {
+            let tuck_any = !bottom_is_skirt;
+            let tuck_bucket = if tuck_any { 1_u8 } else { 2_u8 };
+            slots.push((
                 "WardrobeInnerTop",
                 spec.inner_top_mesh_idx,
                 spec.inner_color,
                 &assets.fabric_tex,
                 1.0,
                 false,
+                if actor.is_lod0 { 0.0045 } else { 0.0070 },
+                (0.96, 1.52),
+                (
+                    tuck_bucket,
+                    Some((0.0, WAISTBAND_TUCK_CULL_Y_M)),
+                    tuck_any,
+                    None,
+                    0.0,
+                ),
+            ));
+        }
+        slots.push((
+            "WardrobeBottom",
+            spec.bottom_mesh_idx,
+            spec.bottom_color,
+            &assets.fabric_tex,
+            1.0,
+            actor.is_lod0 && is_flowing_ogc_mesh_idx(spec.bottom_mesh_idx),
+            if bottom_is_overalls {
+                if actor.is_lod0 { 0.0095 } else { 0.0115 }
+            } else if bottom_is_skirt {
+                if actor.is_lod0 { 0.0065 } else { 0.0085 }
+            } else if actor.is_lod0 {
+                0.0055
+            } else {
+                0.0075
+            },
+            if bottom_is_overalls {
+                (0.06, 1.34)
+            } else {
+                (0.06, 1.03)
+            },
+            (
+                bottom_bucket,
+                bottom_upper_cull,
+                false,
+                bottom_ankle_cull,
                 0.0,
             ),
+        ));
+        slots.push((
+            "WardrobeHair",
+            spec.hair_mesh_idx,
+            spec.hair_color,
+            &assets.hair_tex,
+            1.0,
+            false,
+            0.0,
+            (1.10, 1.80),
             (
-                "WardrobeBottom",
-                spec.bottom_mesh_idx,
-                spec.bottom_color,
-                &assets.fabric_tex,
-                1.0,
+                u8::from(has_closed_outer),
+                None,
                 false,
-                if actor.is_lod0 { 0.0 } else { 0.0040 },
+                None,
+                if has_closed_outer { 0.016 } else { 0.008 },
             ),
-            (
-                "WardrobeHair",
-                spec.hair_mesh_idx,
-                spec.hair_color,
-                &assets.hair_tex,
-                1.0,
-                false,
-                0.0,
-            ),
-            (
-                "WardrobeFootwear",
-                spec.footwear_mesh_idx,
-                spec.footwear_color,
-                &assets.footwear_tex,
-                1.0,
-                false,
-                0.0,
-            ),
-        ];
-        if let Some(outer_idx) = spec.outer_layer_mesh_idx {
+        ));
+        slots.push((
+            "WardrobeFootwear",
+            spec.footwear_mesh_idx,
+            spec.footwear_color,
+            &assets.footwear_tex,
+            1.0,
+            false,
+            0.0,
+            (0.0, 0.35),
+            (0, None, false, None, 0.0),
+        ));
+        if let Some(outer_idx) = outer_opt {
             slots.push((
                 "WardrobeOuterLayer",
                 outer_idx,
                 spec.outer_color,
                 &assets.fabric_tex,
                 1.0,
-                false,
-                if actor.is_lod0 { 0.0 } else { 0.0095 },
+                actor.is_lod0 && is_flowing_ogc_mesh_idx(outer_idx),
+                if actor.is_lod0 { 0.0120 } else { 0.0145 },
+                (0.44, 1.54),
+                (0, None, false, None, 0.0),
             ));
         }
 
-        for (slot_name, mesh_idx, color, tex_set, roughness, allow_ogc, inflate_m) in slots {
-            let Some(raw_handle) = assets.wardrobe_meshes.get(mesh_idx).cloned() else {
+        for (
+            slot_name,
+            mesh_idx,
+            color,
+            tex_set,
+            roughness,
+            allow_ogc,
+            inflate_m,
+            y_range,
+            (cull_bucket, cull_y_range, cull_any_vertex, extra_any_cull, hair_collar_clearance_m),
+        ) in slots
+        {
+            let Some(raw_handle) = if actor.is_lod0 {
+                assets.wardrobe_meshes.get(mesh_idx)
+            } else {
+                assets.wardrobe_lod1_meshes.get(mesh_idx)
+            }
+            .cloned() else {
                 continue;
             };
             let Some(raw_mesh) = meshes.get(&raw_handle).cloned() else {
@@ -4438,12 +6164,22 @@ fn assemble_resident_wardrobe_meshes(
                 assets.ogc_cloth_cache.insert(mesh_idx, data);
             }
 
-            // Build or fetch cached clean mesh (COLOR_0 stripped, exact sculpted clearance, LOD1 remapped).
-            let cache_key = (mesh_idx, actor.is_lod0);
+            // Build or fetch cached clean mesh (COLOR_0 stripped, occluded inner triangles culled,
+            // calibrated shell clearance + hair collar push applied; `modular_wardrobe_v3_lod1.glb` is natively 38j!).
+            let cache_key = (mesh_idx, actor.is_lod0, cull_bucket);
             let clean_handle = if let Some(h) = assets.wardrobe_clean_cache.get(&cache_key) {
                 h.clone()
             } else {
-                let clean = prepare_clean_wardrobe_mesh(&raw_mesh, inflate_m, !actor.is_lod0);
+                let clean = prepare_clean_wardrobe_mesh_ext(
+                    &raw_mesh,
+                    inflate_m,
+                    y_range,
+                    cull_y_range,
+                    cull_any_vertex,
+                    extra_any_cull,
+                    hair_collar_clearance_m,
+                    false,
+                );
                 let h = meshes.add(clean);
                 assets.wardrobe_clean_cache.insert(cache_key, h.clone());
                 h
@@ -4474,7 +6210,7 @@ fn assemble_resident_wardrobe_meshes(
                 clearcoat: if is_shoe { 0.12 } else { 0.0 },
                 clearcoat_perceptual_roughness: 0.30,
                 alpha_mode: if is_hair {
-                    AlphaMode::Mask(0.32)
+                    AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF)
                 } else {
                     AlphaMode::Opaque
                 },
@@ -4487,9 +6223,12 @@ fn assemble_resident_wardrobe_meshes(
                 ..default()
             };
 
+            let is_player_actor = player_roots.contains(actor_ent);
             let mut use_ogc = false;
             if allow_ogc
                 && actor.is_lod0
+                && (active_ogc_jobs < MAX_ACTIVE_OGC_CLOTH_JOBS
+                    || (is_player_actor && active_ogc_jobs <= MAX_ACTIVE_OGC_CLOTH_JOBS))
                 && let Some(data) = assets.ogc_cloth_cache.get(&mesh_idx)
                 && data.has_free_cloth
                 && !data.edges.is_empty()
@@ -4514,10 +6253,12 @@ fn assemble_resident_wardrobe_meshes(
                     job,
                     CastMaterialPolished,
                     ModularWardrobeAttached,
+                    WardrobeAttachedGarment,
                     Transform::IDENTITY,
                     Visibility::Inherited,
                     ChildOf(parent_of_body),
                 ));
+                active_ogc_jobs += 1;
                 use_ogc = true;
             }
 
@@ -4545,6 +6286,7 @@ fn assemble_resident_wardrobe_meshes(
                     skinned.clone(),
                     CastMaterialPolished,
                     ModularWardrobeAttached,
+                    WardrobeAttachedGarment,
                     Transform::IDENTITY,
                     Visibility::Inherited,
                     ChildOf(parent_of_body),
@@ -4553,28 +6295,23 @@ fn assemble_resident_wardrobe_meshes(
         }
 
         let mut body_cmd = commands.entity(body_ent);
-        body_cmd.insert(ModularWardrobeAttached);
+        body_cmd
+            .remove::<PendingActorWardrobeRebuild>()
+            .insert(ModularWardrobeAttached);
         if name.contains("CC0HumanLOD0Body") {
             body_cmd.insert(Cc0Lod0MorphTarget(actor_ent));
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn polish_v35_character_materials(
     mut commands: Commands,
-    mut portraits: ResMut<portrait::PortraitCache>,
-    inverse: Res<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
-    skins: Query<&SkinnedMesh>,
-    mut images: ResMut<Assets<Image>>,
-    residents: Query<&LivingResidentActorRoot>,
-    players: Query<(), With<PlayerCastActorRoot>>,
     parents: Query<&ChildOf>,
     actors: Query<&SimCastActor>,
     assets: Option<Res<CharacterCastAssets>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut tucked_sim_meshes: Local<HashMap<AssetId<Mesh>, Handle<Mesh>>>,
     mut cc0_skin_mat_cache: Local<HashMap<(u8, [u8; 3]), Handle<StandardMaterial>>>,
     mut candidates: Query<
         (
@@ -4583,7 +6320,14 @@ fn polish_v35_character_materials(
             &Mesh3d,
             &mut MeshMaterial3d<StandardMaterial>,
         ),
-        Without<CastMaterialPolished>,
+        (
+            Without<CastMaterialPolished>,
+            Or<(
+                Added<Mesh3d>,
+                Added<MeshMaterial3d<StandardMaterial>>,
+                With<PendingActorMaterialPolish>,
+            )>,
+        ),
     >,
 ) {
     for (entity, name_opt, mesh_h, mut mat_h) in &mut candidates {
@@ -4597,96 +6341,24 @@ fn polish_v35_character_materials(
         let footwear = actor.dna.footwear_spec();
         let pcg_micro = (pcg_unit_f32(actor_seed, 19) - 0.5) * 0.08;
         let Some(orig_mat) = materials.get(&mat_h.0).cloned() else {
+            commands.entity(entity).insert(PendingActorMaterialPolish);
             continue;
         };
         let mesh_name = name_opt.map_or("", Name::as_str);
-        let resident = residents.contains(actor_ent);
-        let local_cast = resident || players.contains(actor_ent);
-        let look = portrait::Look::new(&actor.dna, resident);
         if let Some(mut mesh) = meshes.get_mut(&mesh_h.0) {
             let _ = ensure_character_tangents(&mut mesh);
         }
 
-        let mut fitted_body = false;
-        let mut fitted_scalp = false;
-        if local_cast
-            && (mesh_name.contains("_Body")
-                || mesh_name.contains("_Eyes")
-                || mesh_name.contains("_HairCards")
-                || mesh_name.contains("_ScalpCap")
-                || mesh_name.contains("_Collar")
-                || mesh_name.contains("_Coat")
-                || (players.contains(actor_ent) && mesh_name.contains("_Trousers"))
-                || mesh_name.contains("_Belt")
-                || mesh_name.contains("_Boots"))
-            && let Some(h) = portraits.variant(
-                mesh_name,
-                &mesh_h.0,
-                &mut meshes,
-                look,
-                skins
-                    .get(entity)
-                    .ok()
-                    .and_then(|s| inverse.get(&s.inverse_bindposes))
-                    .map(|m| &m[..]),
-            )
-        {
-            let mut entity = commands.entity(entity);
-            entity.insert(Mesh3d(h));
-            fitted_scalp = mesh_name.contains("_ScalpCap");
-            if mesh_name.contains("_Body") {
-                fitted_body = true;
-                let face = portrait::Face::new(actor_ent, actor.dna);
-                let weights = face.weights([0.; 5]).to_vec();
-                entity.insert((face, bevy::mesh::morph::MeshMorphWeights::Value { weights }));
-            } else if mesh_name.contains("_Trousers") {
-                entity.insert((
-                    shop_performance::pickup::Waistband(actor_ent),
-                    bevy::mesh::morph::MeshMorphWeights::Value { weights: vec![0.] },
-                ));
-            } else if mesh_name.contains("_HairCards")
-                && let Ok(skin) = skins.get(entity.id())
-                && let Some(rest) = inverse.get(&skin.inverse_bindposes)
-                && let Some(motion) = portrait::hair::Hair::new(&skin.joints, &rest[..])
-            {
-                entity.insert(motion);
-            }
-        }
-
-        // For non-portrait HM08 actors (e.g. CharacterCast showcase or any unfitted fallback),
-        // clone once and omit all concealed forefoot triangles (`y < 0.094 m`, inside closed
-        // 133 mm ankle boots) while leaving the shared glTF asset untouched for `portrait.rs`.
-        if !fitted_body && is_hm08_skin_mesh_name(mesh_name) {
-            let clean_h = if let Some(cached) = tucked_sim_meshes.get(&mesh_h.0.id()) {
-                Some(cached.clone())
-            } else if let Some(mut clean) = meshes.get(&mesh_h.0).cloned() {
-                let _ = tuck_hm08_concealed_foot_vertices(&mut clean);
-                portrait::boot::covered_skin(&mut clean);
-                let _ = ensure_character_tangents(&mut clean);
-                let handle = meshes.add(clean);
-                tucked_sim_meshes.insert(mesh_h.0.id(), handle.clone());
-                Some(handle)
-            } else {
-                None
-            };
-            if let Some(handle) = clean_h {
-                commands.entity(entity).insert(Mesh3d(handle));
-            }
-        }
         let mut polished = orig_mat;
         match classify_v35_mesh_slot(mesh_name) {
             V35MaterialSlot::Skin => {
-                // Sculpted CC0 v3 bodies use calibrated Cycles-baked ARM roughness (`1.0` factor).
-                // Fitted HM08 bodies retain their baked UVs and get local detail below.
                 if mesh_name.contains("CC0Human") {
-                    let spec = ResidentMeshAssembler::resolve_wardrobe_spec(
-                        actor.dna,
-                        14.0,
-                        PrecipitationState::None,
-                        18.0,
-                        actor.working,
-                    );
-                    polished.base_color = spec.skin_color;
+                    let skin_color = actor
+                        .wardrobe_override
+                        .as_ref()
+                        .map(|s| s.skin_color)
+                        .unwrap_or_else(|| ResidentMeshAssembler::pigment(actor.dna).0);
+                    polished.base_color = skin_color;
                     if let Some(ref ca) = assets {
                         polished.base_color_texture = Some(ca.skin_tex.diffuse.clone());
                         polished.normal_map_texture = Some(ca.skin_tex.normal.clone());
@@ -4712,6 +6384,12 @@ fn polish_v35_character_materials(
             V35MaterialSlot::Eye => {
                 if mesh_name.contains("CC0Human") {
                     polished.base_color = Color::WHITE;
+                    if let Some(ref ca) = assets {
+                        polished.base_color_texture = Some(ca.eye_tex.diffuse.clone());
+                        polished.normal_map_texture = Some(ca.eye_tex.normal.clone());
+                        polished.metallic_roughness_texture = Some(ca.eye_tex.arm.clone());
+                        polished.occlusion_texture = Some(ca.eye_tex.arm.clone());
+                    }
                 }
                 polished.perceptual_roughness = 0.05;
                 polished.reflectance = 0.62;
@@ -4719,10 +6397,9 @@ fn polish_v35_character_materials(
                 polished.clearcoat_perceptual_roughness = 0.025;
             }
             V35MaterialSlot::HairCards => {
-                polished.alpha_mode = AlphaMode::Mask(0.32);
+                polished.alpha_mode = AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF);
                 polished.double_sided = true;
                 polished.cull_mode = None;
-                // Spread fine card highlights across a wider lobe to reduce sparkle in motion.
                 polished.perceptual_roughness = (0.53 + pcg_micro).clamp(0.48, 0.60);
                 polished.reflectance = 0.36;
                 polished.clearcoat = 0.04;
@@ -4765,112 +6442,6 @@ fn polish_v35_character_materials(
             }
         }
 
-        if local_cast && mesh_name.starts_with("char_") {
-            if mesh_name.contains("_Coat") || mesh_name.contains("_Trousers") {
-                portraits.dress(
-                    &mut polished,
-                    &mut images,
-                    look,
-                    mesh_name.contains("_Coat"),
-                );
-                // Enforce physically plausible dark-garment albedo floor AFTER portrait cloth dye
-                // so dark trousers/coats never crush to `RGB(0,0,0)` dead-black in daylight or dusk.
-                polished.base_color = enforce_garment_albedo_floor(polished.base_color);
-            }
-            if mesh_name.contains("_Belt") {
-                // The standing HM08 belt primitive contains the brass fasteners.
-                polished.base_color = Color::srgb(0.49, 0.36, 0.21);
-                polished.base_color_texture = None;
-                polished.metallic_roughness_texture = None;
-                polished.metallic = 0.54;
-                polished.reflectance = 0.31;
-                polished.clearcoat = 0.;
-                polished.perceptual_roughness = 0.42;
-            }
-            if mesh_name.contains("_HairCards") {
-                // Translucent cards read wall depth in the focus pass. Write
-                // strand coverage into the depth prepass for the visible locks.
-                if portraits.portrait_map(&mut polished, &mut images, true) {
-                    let hair = ResidentMeshAssembler::pigment(actor.dna).1.to_linear();
-                    polished.base_color = portrait::hair_tone(hair);
-                }
-                polished.alpha_mode = AlphaMode::Mask(portrait::HAIR_CUTOFF);
-                // A clear varnish produces an almost white patch on the
-                // fringe at grazing angles under the window bounce.
-                polished.clearcoat = 0.;
-                polished.specular_tint = Color::srgb(0.94, 0.798, 0.708);
-                polished.reflectance = 0.204;
-                polished.perceptual_roughness = 0.751;
-                // Bevy 0.20.1 can skip the anisotropy basis on the
-                // prepass-normal path. A zero bitangent reaching the
-                // environment reflection contaminated the close-up.
-                // Use the combed normal field under both render paths.
-                polished.anisotropy_strength = 0.;
-                polished.diffuse_transmission = 0.083;
-                polished.metallic = 0.;
-            }
-            if mesh_name.contains("_ScalpCap") {
-                let hair = ResidentMeshAssembler::pigment(actor.dna).1.to_linear();
-                if fitted_scalp {
-                    portraits.roots(&mut polished, &mut images, hair);
-                } else {
-                    polished.base_color = Color::linear_rgb(
-                        0.36 * hair.red + 0.011,
-                        0.36 * hair.green + 0.009,
-                        0.36 * hair.blue + 0.009,
-                    );
-                    polished.base_color_texture = None;
-                }
-            }
-            if mesh_name.contains("_Collar") || mesh_name.contains("_InnerKnit") {
-                // Dye the scarf independently of the shell and undershirt.
-                // The fitted collar has its own seam and repeating stitch coordinates.
-                polished.base_color_texture = None;
-                polished.occlusion_texture = None;
-                polished.metallic_roughness_texture = None;
-                polished.normal_map_texture = None;
-                polished.metallic = 0.;
-                polished.base_color =
-                    enforce_garment_albedo_floor(Color::srgb(0.205, 0.160, 0.135));
-                if mesh_name.contains("_Collar") {
-                    portraits.knitted_edge(&mut polished, &mut images, look);
-                    polished.base_color = enforce_garment_albedo_floor(polished.base_color);
-                }
-                polished.perceptual_roughness = 0.91;
-            }
-            if mesh_name.contains("_Eyes") {
-                portraits.portrait_map(&mut polished, &mut images, false);
-                polished.perceptual_roughness = 0.218;
-                polished.reflectance = 0.49;
-                polished.clearcoat = 0.61;
-                polished.clearcoat_perceptual_roughness = 0.172;
-            }
-            if mesh_name.contains("_Body") {
-                // Never redirect the base color unless the fitted mesh
-                // carrying the matching second UV set was installed.
-                if fitted_body {
-                    portraits.complexion(&mut polished, &mut images, mesh_name);
-                }
-                // Apply the same relative pigment on the hands and the face.
-                let skin = ResidentMeshAssembler::pigment(actor.dna).0.to_linear();
-                let original = polished.base_color.to_linear();
-                let relative = |x: f32| 0.21 + 0.79 * x.clamp(0.16, 1.21);
-                polished.base_color = Color::linear_rgba(
-                    original.red * relative(skin.red / 0.672),
-                    original.green * relative(skin.green / 0.394),
-                    original.blue * relative(skin.blue / 0.262),
-                    original.alpha,
-                );
-                // Mix a broad skin response with a softer highlight
-                // across the cheek and the tip of the nose.
-                polished.diffuse_transmission = 0.073;
-                polished.clearcoat = 0.039;
-                polished.clearcoat_perceptual_roughness = 0.45;
-                polished.reflectance = 0.378;
-                polished.perceptual_roughness = 0.542;
-                polished.metallic = 0.;
-            }
-        }
         mat_h.0 = if mesh_name.contains("CC0Human") {
             let is_eyes = mesh_name.contains("Eyes");
             if !is_eyes && actor.is_lod0 && mesh_name.contains("LOD0Body") {
@@ -4896,7 +6467,10 @@ fn polish_v35_character_materials(
         } else {
             materials.add(polished)
         };
-        commands.entity(entity).insert(CastMaterialPolished);
+        commands
+            .entity(entity)
+            .remove::<PendingActorMaterialPolish>()
+            .insert(CastMaterialPolished);
     }
 }
 
@@ -4904,12 +6478,7 @@ fn drive_sim_cast_animations(
     mut commands: Commands,
     assets: Option<Res<CharacterCastAssets>>,
     parents: Query<&ChildOf>,
-    mut actors: Query<(
-        &mut SimCastActor,
-        Option<&Cc0ProceduralRig>,
-        Has<Cc0Lod2Rig>,
-        Has<PlayerCastActorRoot>,
-    )>,
+    mut actors: Query<(&mut SimCastActor, Has<Cc0Lod2Rig>)>,
     mut players: Query<
         (
             Entity,
@@ -4941,86 +6510,35 @@ fn drive_sim_cast_animations(
         let Some(actor_ent) = found else {
             continue;
         };
-        let Ok((mut actor, cc0_rig, is_lod2, visitor)) = actors.get_mut(actor_ent) else {
+        let Ok((mut actor, is_lod2)) = actors.get_mut(actor_ent) else {
             continue;
         };
 
-        if cc0_rig.is_some() {
-            let (graph, _node) = if actor.is_lod0 {
-                (&assets.lod0_graph, assets.lod0_idle_node)
-            } else if is_lod2 {
-                (&assets.lod2_graph, assets.lod2_idle_node)
-            } else {
-                (&assets.lod1_graph, assets.lod1_idle_node)
-            };
-            // Stop (rather than pause) glTF clip playback on procedural CC0 rigs so Bevy's
-            // `AnimationSystems` never writes frozen `t=0` A-pose keyframes over `drive_cc0_skeletal_biomech`
-            // bones on skipped LOD1/LOD2 cadence frames.
-            player.stop_all();
-            if graph_opt.is_none() || transitions_opt.is_none() {
-                commands.entity(player_ent).insert((
-                    AnimationGraphHandle(graph.clone()),
-                    AnimationTransitions::new(),
-                    Cc0AnimPaused,
-                ));
-            } else {
-                commands.entity(player_ent).insert(Cc0AnimPaused);
-            }
-            actor.active_posture = Some(actor.desired_posture);
-            continue;
+        let graph = if actor.is_lod0 {
+            &assets.lod0_graph
+        } else if is_lod2 {
+            &assets.lod2_graph
+        } else {
+            &assets.lod1_graph
+        };
+        // Stop glTF clip playback on canonical procedural CC0 rigs so Bevy's `AnimationSystems`
+        // never overwrites `drive_cc0_skeletal_biomech` or `explorer_figure` bones with frozen
+        // `t = 0` A-pose keyframes.
+        player.stop_all();
+        if graph_opt.is_none() || transitions_opt.is_none() {
+            commands.entity(player_ent).insert((
+                AnimationGraphHandle(graph.clone()),
+                AnimationTransitions::new(),
+                Cc0AnimPaused,
+            ));
+        } else {
+            commands.entity(player_ent).insert(Cc0AnimPaused);
         }
-
-        // Cycles-baked MakeHuman HM08 full 12-clip motion-captured animation playback with
-        // continuous velocity-coupled stride lock & smooth 0.34 s cross-fade!
-        let bundle = assets.hm08(actor.archetype);
-        let node = bundle.nodes[actor.desired_posture.clip_index()];
-        let target_speed = compute_stride_locked_speed(
-            actor.dna,
-            actor.desired_posture,
-            actor.move_speed_mps,
-            actor.idle_speed_detune,
-        );
-
-        if graph_opt.is_none() || transitions_opt.is_none() || actor.active_posture.is_none() {
-            // Snapping a root on restore also retires the old cross-fade. A
-            // mid-stride F9 must start with planted feet in the restored pose.
-            player.stop_all();
-            let mut transitions = AnimationTransitions::new();
-            let active = transitions.play(&mut player, node, Duration::ZERO).repeat();
-            active.set_speed(target_speed);
-            if actor.phase_offset_s > 0.0 {
-                active.seek_to(actor.phase_offset_s);
-            }
-            commands
-                .entity(player_ent)
-                .insert((AnimationGraphHandle(bundle.graph.clone()), transitions));
-            actor.active_posture = Some(actor.desired_posture);
-        } else if let Some(mut transitions) = transitions_opt {
-            if actor.active_posture != Some(actor.desired_posture) {
-                let blend_s = match (actor.active_posture, actor.desired_posture) {
-                    (Some(ActorPosture::WalkNatural), ActorPosture::ClimbStairs)
-                    | (Some(ActorPosture::ClimbStairs), ActorPosture::WalkNatural) => 0.24,
-                    (Some(ActorPosture::WalkNatural), ActorPosture::IdleRelaxed)
-                        if visitor && actor.move_speed_mps > 0.16 =>
-                    {
-                        0.19
-                    }
-                    _ => 0.34,
-                };
-                transitions
-                    .play(&mut player, node, Duration::from_secs_f32(blend_s))
-                    .repeat()
-                    .set_speed(target_speed);
-                actor.active_posture = Some(actor.desired_posture);
-            } else if let Some(active) = player.animation_mut(node) {
-                active.set_speed(target_speed);
-            }
-        }
+        actor.active_posture = Some(actor.desired_posture);
     }
 }
 
-/// Fallback for a rig still streaming and an inexpensive target for social attention.
-/// Standing offsets are the midpoints from the inverse bind matrices of the HM08 skins.
+/// Canonical eye position estimate for CC0 v3 rigs (`1.718 m` base stature -> `1.592 m` eye line).
 pub(crate) fn acting_eye_position(actor: &SimCastActor, root: &GlobalTransform) -> Vec3 {
     let seated = matches!(
         actor.desired_posture,
@@ -5030,13 +6548,7 @@ pub(crate) fn acting_eye_position(actor: &SimCastActor, root: &GlobalTransform) 
         return root.translation()
             + Vec3::Y * crate::camera_lens::eye_height(actor.height_scale, true);
     }
-    let (height, forward) = match actor.archetype {
-        ActorArchetype::ClaireParisian => (1.556, 0.025),
-        ActorArchetype::ElenaAlpine => (1.593, 0.025),
-        ActorArchetype::JulienParisian => (1.698, 0.005),
-        ActorArchetype::MarcusEngineer => (1.717, 0.001),
-    };
-    root.transform_point(Vec3::new(0.0, height, forward))
+    root.transform_point(Vec3::new(0.0, 1.592, 0.088))
 }
 
 /// Current HM08 residents receive skeletal head/eye directives. Facial weights only
@@ -5058,6 +6570,7 @@ fn sync_social_micro_acting_and_facs(
         &mut SimCastActor,
         &GlobalTransform,
         Option<&LivingResidentActorRoot>,
+        Option<&ActorSimLink>,
         Option<&Visibility>,
         Has<Cc0ProceduralRig>,
         Has<PlayerCastActorRoot>,
@@ -5077,7 +6590,7 @@ fn sync_social_micro_acting_and_facs(
     // Initializing the resource must never create a second, transient worker.
     if bridge.configured_url.as_deref() != desired_url
         && (desired_url.is_none()
-            || actors.iter().any(|(_, actor, _, _, visible, _, _, _)| {
+            || actors.iter().any(|(_, actor, _, _, _, visible, _, _, _)| {
                 actor.is_lod0 && visible != Some(&Visibility::Hidden)
             }))
     {
@@ -5093,7 +6606,7 @@ fn sync_social_micro_acting_and_facs(
     let max_social_crowd_d2 = 26.0_f32 * 26.0_f32;
     let mut actor_positions = Vec::with_capacity(64);
     let mut visitor = None;
-    for (_, actor, gtf, resident, visible, _, player, is_crowd) in &actors {
+    for (_, actor, gtf, resident, _, visible, _, player, is_crowd) in &actors {
         if visible == Some(&Visibility::Hidden) {
             continue;
         }
@@ -5132,7 +6645,9 @@ fn sync_social_micro_acting_and_facs(
 
     let mut nearby_scratch: Vec<(u64, f32)> = Vec::with_capacity(16);
     let mut facs_by_actor: HashMap<Entity, [f32; 24]> = HashMap::new();
-    for (actor_ent, mut actor, gtf, resident, visible, procedural, is_player, _) in &mut actors {
+    for (actor_ent, mut actor, gtf, resident, sim_link, visible, procedural, is_player, _) in
+        &mut actors
+    {
         if !actor.is_lod0 || visible == Some(&Visibility::Hidden) {
             continue;
         }
@@ -5154,7 +6669,20 @@ fn sync_social_micro_acting_and_facs(
                 nearby_scratch.push((other_id, local.length()));
             }
         }
-        let traits = if resident.is_some() {
+        let source = expedition.as_deref().and_then(|e| {
+            let world = &e.world;
+            let id = if is_player {
+                world.active_protagonist_id()
+            } else if let Some(link) = sim_link {
+                link.0
+            } else {
+                world.agent_store().slot_for_stable_id(resident?.0)?
+            };
+            let warm = world.agent_store().get_warm(id)?;
+            Some((world, id, warm))
+        });
+        let has_sim_source = source.is_some();
+        let traits = if resident.is_some() || has_sim_source {
             Traits::from_stable_id(me)
         } else {
             Traits {
@@ -5163,12 +6691,6 @@ fn sync_social_micro_acting_and_facs(
                 ..Default::default()
             }
         };
-        let source = resident.and_then(|r| {
-            let world = &expedition.as_deref()?.world;
-            let id = world.agent_store().slot_for_stable_id(r.0)?;
-            let warm = world.agent_store().get_warm(id)?;
-            Some((world, id, warm))
-        });
         let needs = source.map_or_else(NeedsPacked::default, |(world, id, warm)| {
             let mut needs = world.agent_needs(id);
             needs.hunger = warm.hunger;
@@ -5187,7 +6709,7 @@ fn sync_social_micro_acting_and_facs(
             traits,
             temperament,
             memory: source.and_then(|(world, id, _)| world.agent_memory_ring(id)),
-            social: if resident.is_some() {
+            social: if has_sim_source {
                 ledger
             } else {
                 &fallback_ledger
@@ -5200,7 +6722,7 @@ fn sync_social_micro_acting_and_facs(
             dir.gaze_target_id = None;
         }
 
-        if !is_player && !at_counter {
+        if !at_counter {
             if let Some(group_pose) = groups.as_deref().and_then(|g| g.member_pose_by_id.get(&me)) {
                 dir.gaze_target_id = Some(group_pose.gaze_target_actor_id);
                 for ch in 0..24 {
@@ -5232,41 +6754,59 @@ fn sync_social_micro_acting_and_facs(
         }
         if procedural {
             facs_by_actor.insert(actor_ent, dir.facs_24);
-        } else {
-            let angles = dir.gaze_target_id.and_then(|partner| {
-                let index = actor_positions
-                    .binary_search_by_key(&partner, |p| p.0)
-                    .ok()?;
-                crate::character_gaze::sight_angles(to_local * (actor_positions[index].1 - my_pos))
-            });
-
-            // Empty-handed shop staff check the nearest worktop between customers.
-            // Use a real surface in their forward field. The pair's targeted gaze
-            // still has the last word whenever a greeting or a handoff begins.
-            let angles = angles.or_else(|| {
-                if actor.working
-                    && actor.desired_posture == ActorPosture::IdleRelaxed
-                    && resident.is_some()
-                    && expedition
-                        .as_deref()
-                        .is_some_and(crate::shop_encounter::in_shop)
-                {
-                    shop_performance::service_glance(
-                        my_pos,
-                        to_local,
-                        &actor.nearby_furn_sdfs,
+            // Drive live VOR cervical gaze (`compute_vor_gaze_v13`) toward the selected nearby
+            // social partner whenever not already locked by an active `GroupSocialCircle`.
+            let in_group = groups
+                .as_deref()
+                .is_some_and(|g| g.member_pose_by_id.contains_key(&me));
+            if !in_group
+                && let Some(partner) = dir.gaze_target_id
+                && let Ok(index) = actor_positions.binary_search_by_key(&partner, |p| p.0)
+            {
+                let delta_w = actor_positions[index].1 - my_pos;
+                if delta_w.x.hypot(delta_w.z) > 0.15 {
+                    let target_bearing = delta_w.x.atan2(delta_w.z);
+                    let vor = compute_vor_gaze_v13(
+                        actor.smoothed_yaw_rad,
+                        actor.yaw_vel_rad_s,
+                        target_bearing,
                         t + actor.phase_offset_s,
-                    )
-                } else {
-                    None
+                    );
+                    actor.vor_head_yaw_rad = vor.head_yaw_local_rad;
                 }
-            });
-            let reading = actor.desired_posture == ActorPosture::SitReading;
-            bridge.attention.insert(
-                actor_ent,
-                crate::character_gaze::attention(angles, reading, actor.vor_head_yaw_rad),
-            );
+            }
         }
+        // Populate two-stage VOR head + eyeball gaze (`character_gaze::Attention`) for ALL LOD0
+        // actors (including canonical `Cc0ProceduralRig` living residents, shop staff, and showcases).
+        let angles = dir.gaze_target_id.and_then(|partner| {
+            let index = actor_positions
+                .binary_search_by_key(&partner, |p| p.0)
+                .ok()?;
+            crate::character_gaze::sight_angles(to_local * (actor_positions[index].1 - my_pos))
+        });
+        let angles = angles.or_else(|| {
+            if actor.working
+                && actor.desired_posture == ActorPosture::IdleRelaxed
+                && resident.is_some()
+                && expedition
+                    .as_deref()
+                    .is_some_and(crate::shop_encounter::in_shop)
+            {
+                shop_performance::service_glance(
+                    my_pos,
+                    to_local,
+                    &actor.nearby_furn_sdfs,
+                    t + actor.phase_offset_s,
+                )
+            } else {
+                None
+            }
+        });
+        let reading = actor.desired_posture == ActorPosture::SitReading;
+        bridge.attention.insert(
+            actor_ent,
+            crate::character_gaze::attention(angles, reading, actor.vor_head_yaw_rad),
+        );
         actor.micro_acting = dir;
     }
 
@@ -5334,44 +6874,2473 @@ fn sync_social_micro_acting_and_facs(
     }
 }
 
-#[derive(Clone, Copy)]
-struct PrecomputedActorBiomech {
-    ph: f32,
-    walk_sin: f32,
-    walk_cos: f32,
-    walk2_sin_abs: f32,
-    walking: bool,
-    seated: bool,
-    reading: bool,
-    has_prop: bool,
-    heel_pitch: f32,
-    breath_024: f32,
-    slouch: f32,
-    vor_head_yaw_rad: f32,
-    eye_pitch_facs: f32,
-    jaw_rad: f32,
-    seat_drop: f32,
-    splay_l: f32,
-    splay_r: f32,
-    handoff_reach_w: f32,
-    ik_reach_l: f32,
-    ik_reach_r: f32,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PrecomputedActorBiomech {
+    pub ph: f32,
+    pub posture: ActorPosture,
+    pub gesture_kind: SkuGestureKind,
+    pub driving: bool,
+    pub reading: bool,
+    pub breath_024: f32,
+    pub vor_head_yaw_rad: f32,
+    pub eye_pitch_facs: f32,
+    pub eye_glance_yaw: f32,
+    pub eye_glance_pitch: f32,
+    pub jaw_rad: f32,
+    pub hips_offset: Vec3,
+    pub hips_yaw: f32,
+    pub hips_pitch: f32,
+    pub hips_roll: f32,
+    pub spine_pitch: f32,
+    pub spine_roll: f32,
+    pub spine1_pitch: f32,
+    pub spine1_yaw: f32,
+    pub chest_pitch: f32,
+    pub chest_yaw: f32,
+    pub head_yaw_extra: f32,
+    pub head_pitch_extra: f32,
+    pub head_roll_extra: f32,
+    // Leg 3-rocker IK outputs (`solve_leg_3rocker_v12` + `evaluate_sole_ground_guard_v47`)
+    pub hip_pitch_l: f32,
+    pub hip_pitch_r: f32,
+    pub hip_splay_l: f32,
+    pub hip_splay_r: f32,
+    pub knee_flex_l: f32,
+    pub knee_flex_r: f32,
+    /// Desired WORLD-SPACE ankle dorsiflexion (`+` toes UP, `0` flat, `-` heel lift); shin tilt
+    /// is subtracted via `compute_foot_char_pitch_delta` in `drive_cc0_skeletal_biomech` (M5)!
+    pub ankle_pitch_l: f32,
+    pub ankle_pitch_r: f32,
+    pub foot_bank_rad: f32,
+    pub mtp_toe_l: f32,
+    pub mtp_toe_r: f32,
+    // Arm Codman 2:1 + 3-capsule anti-clip outputs (`solve_unified_cc0_arm` / steering IK)
+    pub clavicle_lift_l: f32,
+    pub clavicle_lift_r: f32,
+    pub clavicle_protract_l: f32,
+    pub clavicle_protract_r: f32,
+    pub arm_adduct_l: f32,
+    pub arm_adduct_r: f32,
+    pub arm_pitch_l: f32,
+    pub arm_pitch_r: f32,
+    pub arm_yaw_l: f32,
+    pub arm_yaw_r: f32,
+    pub elbow_flex_l: f32,
+    pub elbow_flex_r: f32,
+    /// Optional direct singularity-free CC0 arm local deltas from `solve_unified_cc0_arm` / steering IK.
+    pub arm_ik_deltas_l: Option<(Quat, Quat)>,
+    pub arm_ik_deltas_r: Option<(Quat, Quat)>,
+    pub wrist_flex_l: f32,
+    pub wrist_flex_r: f32,
+    pub wrist_roll_l: f32,
+    pub wrist_roll_r: f32,
+    pub finger_curl_l: f32,
+    pub finger_curl_r: f32,
+    pub finger_splay_l: f32,
+    pub finger_splay_r: f32,
 }
 
-/// Captures rest bone poses on spawn and drives `72`-joint / `38`-joint skeletal gait,
-/// ZMP seated posture (`zeroclip_v14` 4-probe foot clearance + two-stage arm IK), `0.24 Hz`
-/// breathing, and live `compute_vor_gaze_v13` eyeball/neck/head tracking with distance &
-/// camera-frustum cadence throttling for mid/far crowd agents (`> 22..35..65 m`)!
+/// Pure, unit-testable Wave 7 CC0 skeletal biomechanics solver coupling:
+/// - M1–M6 unified `evaluate_unified_locomotion` (true stance/swing, dt-invariant phase, exact
+///   `2*amp = stride_len/2` stride lock, smooth `-cos(2*tau)` pelvis vault, contrapposto idle)
+/// - `biomech_v12::solve_leg_3rocker_v12` + wired `evaluate_sole_ground_guard_v47` (`+2.0 mm` flush)
+/// - `solve_seated_floor_contact_leg_ik` (`0 mm` seated toe floor clip!)
+/// - `solve_unified_cc0_arm` (`solve_arm_3capsule_v12` cleared `(u,f)` -> singularity-free CC0 IK)
+/// - `solve_npc_driver_steering_cc0_arms` (real steering-wheel IK for NPC drivers!)
+/// - `evaluate_sku_gesture_overlay` (per-SKU upper-body gestures!)
+#[allow(dead_code)]
+pub(crate) fn evaluate_cc0_biomech_pose(
+    actor: &SimCastActor,
+    t: f32,
+    handoff_reach_w: f32,
+    foot_dy_l: f32,
+    foot_dy_r: f32,
+    cross_slope_rad: f32,
+) -> PrecomputedActorBiomech {
+    evaluate_cc0_biomech_pose_with_state(
+        actor,
+        None,
+        None,
+        t,
+        handoff_reach_w,
+        foot_dy_l,
+        foot_dy_r,
+        [0.0, 0.0],
+        cross_slope_rad,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_cc0_biomech_pose_with_state(
+    actor: &SimCastActor,
+    loco_opt: Option<&ActorLocomotionState>,
+    gesture_opt: Option<&SkuGestureOverlay>,
+    t: f32,
+    handoff_reach_w: f32,
+    foot_dy_l: f32,
+    foot_dy_r: f32,
+    foot_pitch: [f32; 2],
+    cross_slope_rad: f32,
+) -> PrecomputedActorBiomech {
+    let ph = t + actor.phase_offset_s;
+    let posture = actor.desired_posture;
+    let fw = actor.dna.footwear_spec();
+    let walking = posture.is_locomotion() && actor.move_speed_mps > 0.06;
+    let climbing = posture == ActorPosture::ClimbStairs;
+    let driving = actor.pose_hint == Cc0PoseHint::DriveVehicle;
+    let pushing_cart = actor.pose_hint == Cc0PoseHint::PushCart;
+    let restock_shelf = actor.pose_hint == Cc0PoseHint::RestockShelf;
+    let dispatch_freight = actor.pose_hint == Cc0PoseHint::DispatchFreight;
+    let restock_phase = if restock_shelf {
+        (ph * 1.45).sin() * 0.5 + 0.5
+    } else {
+        0.0
+    };
+    let seated = driving
+        || matches!(
+            posture,
+            ActorPosture::SitTable | ActorPosture::SitReading | ActorPosture::UseToilet
+        );
+    let supine = matches!(posture, ActorPosture::SupineBed);
+    let reading = matches!(posture, ActorPosture::SitReading);
+    let has_prop = actor.desired_held_prop != ActorHeldProp::None
+        || gesture_opt.is_some_and(|g| g.active && g.prop.is_some());
+    let slouch = (f32::from(actor.dna.age_years.saturating_sub(55)) / 40.0) * 0.06;
+
+    // Build/borrow dt-invariant `ActorLocomotionState` (M1, M2, M3, M4, M6).
+    let mut fallback_loco;
+    let loco_ref: &ActorLocomotionState = if let Some(l) = loco_opt {
+        l
+    } else {
+        fallback_loco = ActorLocomotionState::new(actor.dna.seed, actor.height_scale);
+        let speed = if walking {
+            actor.move_speed_mps.max(0.45)
+        } else {
+            0.0
+        };
+        let stride_len = ActorLocomotionState::stride_length_for_speed(
+            speed,
+            actor.height_scale,
+            fw.stride_multiplier(),
+            climbing,
+        );
+        fallback_loco.speed_mps = speed;
+        fallback_loco.stride_len_m = stride_len;
+        fallback_loco.gait_blend = if walking { 1.0 } else { 0.0 };
+        fallback_loco.sprint_01 = if posture == ActorPosture::StrutBrisk {
+            0.75
+        } else {
+            ((speed - 1.85) / 1.55).clamp(0.0, 1.0)
+        };
+        fallback_loco.climbing_stairs = climbing;
+        fallback_loco.yaw_vel_rps = actor.yaw_vel_rad_s;
+        fallback_loco.stride_phase = if walking {
+            (ph * speed.min(3.30) / stride_len.max(0.50)).rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        fallback_loco.set_foot_ground([foot_dy_l, foot_dy_r], foot_pitch);
+        &fallback_loco
+    };
+
+    // M4: Wire `evaluate_sole_ground_guard_v47` (`+2.00 mm` flush sole clearance, zero hover!).
+    let sole_guard = evaluate_sole_ground_guard_v47(fw, 1.0);
+    let ankle_z = sole_guard.guarded_ankle_z_m;
+    let sole_probes = standard_sole_probes(ankle_z);
+
+    let loco_pose =
+        evaluate_unified_locomotion(loco_ref, ph, 1.0, ankle_z, walking && !seated && !supine);
+    let breath_024 = (std::f32::consts::TAU * 0.24 * ph).sin();
+
+    // 1. Solve M1/M3/M4 stride-locked 3-rocker leg IK (`solve_leg_3rocker_v12`) with dual-foot
+    //    longitudinal + lateral terrain/stair elevation deltas!
+    let dy_l = foot_dy_l.clamp(-0.24, 0.28);
+    let dy_r = foot_dy_r.clamp(-0.24, 0.28);
+    let terrain_hip_drop = if seated || supine {
+        0.0
+    } else {
+        dy_l.min(dy_r).min(0.0)
+    };
+
+    let fwd_l = loco_pose.foot_fwd[0];
+    let fwd_r = loco_pose.foot_fwd[1];
+    let lift_l = loco_pose.foot_lift[0] + loco_pose.rocker3_ankle_lift[0];
+    let lift_r = loco_pose.foot_lift[1] + loco_pose.rocker3_ankle_lift[1];
+    let stance_l = loco_pose.stance_weight[0];
+    let stance_r = loco_pose.stance_weight[1];
+
+    // M4 + M6: Reference exact standing rest span + smooth `-cos(2*tau)` vault (drops hip at
+    // double-support so legs never compress/hover, extends naturally when idle with 0° crouch!).
+    let hip_z = (0.8983 + terrain_hip_drop + loco_pose.pelvis_vault_y + (ankle_z - 0.0713))
+        .clamp(0.62, 0.96);
+    let hip_l_w = BiomechVec3::new(0.105, 0.0, hip_z);
+    let hip_r_w = BiomechVec3::new(-0.105, 0.0, hip_z);
+    let leg_l = solve_leg_3rocker_v12(&LegIkInputV12 {
+        hip_world: hip_l_w,
+        thigh_len: 0.4112,
+        shin_len: 0.4179,
+        target_ankle: BiomechVec3::new(0.105, -fwd_l, ankle_z + dy_l + lift_l),
+        pelvis_fwd: BiomechVec3::new(0.0, -1.0, 0.0),
+        pelvis_left: BiomechVec3::X,
+        is_left: true,
+        is_walk: walking,
+        stance_weight: stance_l,
+        ankle_to_sole: ankle_z,
+        sole_probes_local: sole_probes,
+        footwear: fw,
+    });
+    let leg_r = solve_leg_3rocker_v12(&LegIkInputV12 {
+        hip_world: hip_r_w,
+        thigh_len: 0.4112,
+        shin_len: 0.4179,
+        target_ankle: BiomechVec3::new(-0.105, -fwd_r, ankle_z + dy_r + lift_r),
+        pelvis_fwd: BiomechVec3::new(0.0, -1.0, 0.0),
+        pelvis_left: BiomechVec3::X,
+        is_left: false,
+        is_walk: walking,
+        stance_weight: stance_r,
+        ankle_to_sole: ankle_z,
+        sole_probes_local: sole_probes,
+        footwear: fw,
+    });
+
+    // M5 seated floor-contact IK: `Hips.y = seat_surface_y + 0.095 * h_scale` (glutes ON cushion!)
+    // and ankle planted flush at `floor_y + ankle_z` (`0 mm` toe floor clip!).
+    let seat_drop = if posture == ActorPosture::UseToilet {
+        actor.seat_affordance.as_ref().map_or(-0.42, |s| {
+            (s.seat_surface_y + 0.080 - 0.9067).clamp(-0.48, -0.40)
+        })
+    } else if seated {
+        actor.seat_affordance.as_ref().map_or(-0.35, |s| {
+            (s.seat_surface_y + 0.095 - 0.9067).clamp(-0.46, -0.26)
+        })
+    } else {
+        0.0
+    };
+    let seated_hips_y = (0.9067 + seat_drop).max(0.42);
+    let (seated_hip_p, seated_knee_f, seated_ankle_w) = solve_seated_floor_contact_leg_ik(
+        seated_hips_y,
+        0.0,
+        ankle_z,
+        0.4112,
+        0.4179,
+        if posture == ActorPosture::UseToilet {
+            0.29
+        } else {
+            0.34
+        },
+    );
+
+    let thigh_pitch_from_ik = |hip_w: BiomechVec3, knee_w: BiomechVec3| -> f32 {
+        let v = knee_w - hip_w;
+        // pelvis_fwd is -Y in biomech_v12 Z-up space; downward is -Z.
+        (-v.y).atan2((-v.z).max(0.04)).clamp(-0.68, 1.48)
+    };
+    let (hip_pitch_l, hip_pitch_r, knee_flex_l, knee_flex_r, hip_splay_l, hip_splay_r) =
+        if posture == ActorPosture::UseToilet {
+            (
+                seated_hip_p.max(1.24),
+                seated_hip_p.max(1.24),
+                seated_knee_f.max(1.28),
+                seated_knee_f.max(1.28),
+                0.10, // M5 outward-positive symmetric thigh splay!
+                0.10,
+            )
+        } else if seated {
+            (
+                seated_hip_p,
+                seated_hip_p,
+                seated_knee_f,
+                seated_knee_f,
+                project_seated_thigh_splay_rad(actor, -1.0),
+                project_seated_thigh_splay_rad(actor, 1.0),
+            )
+        } else if supine {
+            (0.14, 0.22, 0.24, 0.36, 0.05, 0.05)
+        } else if posture == ActorPosture::RepairUtility {
+            (0.58, 0.58, 1.04, 1.04, 0.06, 0.06)
+        } else if posture == ActorPosture::CleanSweep {
+            (0.16, 0.12, 0.24, 0.20, 0.05, 0.05)
+        } else if restock_shelf && posture == ActorPosture::WorkTending {
+            let crouch = 1.0 - restock_phase;
+            (
+                0.08 + crouch * 0.34,
+                0.08 + crouch * 0.34,
+                0.14 + crouch * 0.58,
+                0.14 + crouch * 0.58,
+                0.04,
+                0.04,
+            )
+        } else if posture == ActorPosture::OperateMachine {
+            (0.12, 0.12, 0.22, 0.22, 0.04, 0.04)
+        } else if climbing && walking {
+            let base_hl = thigh_pitch_from_ik(hip_l_w, leg_l.knee_world);
+            let base_hr = thigh_pitch_from_ik(hip_r_w, leg_r.knee_world);
+            let climb_l = (loco_pose.foot_lift[0] / 0.19).clamp(0.0, 1.0) * 0.42;
+            let climb_r = (loco_pose.foot_lift[1] / 0.19).clamp(0.0, 1.0) * 0.42;
+            (
+                (base_hl + climb_l).clamp(-0.45, 0.96),
+                (base_hr + climb_r).clamp(-0.45, 0.96),
+                (leg_l.knee_flex_deg.to_radians() + climb_l * 1.15).clamp(0.06, 1.28),
+                (leg_r.knee_flex_deg.to_radians() + climb_r * 1.15).clamp(0.06, 1.28),
+                0.0,
+                0.0,
+            )
+        } else if walking {
+            (
+                thigh_pitch_from_ik(hip_l_w, leg_l.knee_world),
+                thigh_pitch_from_ik(hip_r_w, leg_r.knee_world),
+                leg_l.knee_flex_deg.to_radians().clamp(0.04, 1.18),
+                leg_r.knee_flex_deg.to_radians().clamp(0.04, 1.18),
+                0.0,
+                0.0,
+            )
+        } else {
+            // M4 contrapposto idle: narrow stance (`idle_thigh_splay < 0`) + natural unloaded knee
+            // softness (`~2.5°` loaded, `~10°` unloaded — ZERO `24–27°` crouch!).
+            let kl = leg_l
+                .knee_flex_deg
+                .to_radians()
+                .min(0.14)
+                .max(loco_pose.idle_knee_break[0]);
+            let kr = leg_r
+                .knee_flex_deg
+                .to_radians()
+                .min(0.14)
+                .max(loco_pose.idle_knee_break[1]);
+            (
+                (kl * 0.48).clamp(0.0, 0.20),
+                (kr * 0.48).clamp(0.0, 0.20),
+                kl,
+                kr,
+                loco_pose.idle_thigh_splay[0],
+                loco_pose.idle_thigh_splay[1],
+            )
+        };
+
+    // M5: Store world-space ankle dorsiflexion (exact shin tilt subtracted in `drive_cc0_skeletal_biomech`!).
+    let ankle_pitch_l = if seated {
+        seated_ankle_w
+    } else if supine {
+        -0.18
+    } else if walking {
+        loco_pose.world_ankle_dorsi[0].clamp(-0.42, 0.34)
+    } else {
+        foot_pitch[0].clamp(-0.28, 0.28)
+    };
+    let ankle_pitch_r = if seated {
+        seated_ankle_w
+    } else if supine {
+        -0.18
+    } else if walking {
+        loco_pose.world_ankle_dorsi[1].clamp(-0.42, 0.34)
+    } else {
+        foot_pitch[1].clamp(-0.28, 0.28)
+    };
+    let mtp_toe_l = if seated || supine {
+        0.02
+    } else if walking {
+        loco_pose.mtp_toe_dorsi[0].clamp(0.0, 0.52)
+    } else {
+        0.0
+    };
+    let mtp_toe_r = if seated || supine {
+        0.02
+    } else if walking {
+        loco_pose.mtp_toe_dorsi[1].clamp(0.0, 0.52)
+    } else {
+        0.0
+    };
+    let foot_bank_rad = compute_foot_bank_rad(
+        cross_slope_rad,
+        actor.yaw_vel_rad_s * actor.move_speed_mps,
+        fw,
+    );
+
+    // 2. Pelvis, lumbar Spine, thoracic Spine1, Chest & expressive Head offsets across all postures.
+    //    M4/M6: smooth `-cos(2*tau)` vault, correct-sign counter-twist, accel lean & cornering bank
+    //    strictly on pelvis/spine (NEVER root Transform!).
+    let hips_pitch = if supine {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    };
+    let hips_roll = if seated || supine {
+        0.0
+    } else {
+        loco_pose.pelvis_roll
+    };
+    let (
+        hips_offset,
+        hips_yaw,
+        spine_pitch,
+        spine_roll,
+        spine1_pitch,
+        spine1_yaw,
+        chest_pitch,
+        chest_yaw,
+        mut head_yaw_extra,
+        mut head_pitch_extra,
+        head_roll_extra,
+    ) = match posture {
+        ActorPosture::UseToilet => (
+            Vec3::new(0.0, seat_drop.min(-0.42), 0.02),
+            0.0,
+            0.12,
+            0.0,
+            0.06,
+            0.0,
+            breath_024 * 0.022 + slouch,
+            0.0,
+            0.0,
+            0.18,
+            0.0,
+        ),
+        ActorPosture::TakeShower => {
+            let sway = (ph * 1.4).sin();
+            (
+                Vec3::new(sway * 0.012, terrain_hip_drop, 0.0),
+                sway * 0.08,
+                -0.04,
+                sway * 0.025,
+                -0.03,
+                sway * 0.05,
+                breath_024 * 0.028 + slouch,
+                sway * 0.04,
+                sway * 0.08,
+                -0.14 + (ph * 2.4).sin() * 0.07,
+                sway * 0.04,
+            )
+        }
+        ActorPosture::WashHands => {
+            let scrub = (ph * 3.6).sin();
+            (
+                Vec3::new(0.0, terrain_hip_drop, 0.0),
+                scrub * 0.02,
+                0.10,
+                0.0,
+                0.08,
+                scrub * 0.03,
+                breath_024 * 0.022 + slouch + 0.04,
+                0.0,
+                scrub * 0.05,
+                0.24,
+                0.0,
+            )
+        }
+        ActorPosture::SupineBed => {
+            let sleep_breath = (ph * 1.25).sin();
+            (
+                Vec3::new(0.0, -0.52 + sleep_breath * 0.006, 0.16),
+                0.0,
+                0.02,
+                0.0,
+                0.02,
+                0.0,
+                sleep_breath * 0.034,
+                0.0,
+                0.20,
+                0.06 + sleep_breath * 0.02,
+                0.04,
+            )
+        }
+        ActorPosture::OperateMachine => {
+            let work = (ph * 2.4).sin();
+            (
+                Vec3::new(work * 0.014, terrain_hip_drop - 0.02, 0.0),
+                work * 0.04,
+                0.08,
+                -work * 0.02,
+                0.06,
+                work * 0.05,
+                breath_024 * 0.026 + slouch + 0.03,
+                work * 0.05,
+                work * 0.08,
+                0.16,
+                0.0,
+            )
+        }
+        ActorPosture::ShopBrowse => {
+            let scan = (ph * 0.75).sin();
+            (
+                Vec3::new(scan * 0.012, terrain_hip_drop, 0.0),
+                scan * 0.035,
+                0.02,
+                -scan * 0.016,
+                0.015,
+                scan * 0.09,
+                breath_024 * 0.024 + slouch,
+                scan * 0.07,
+                scan * 0.28,
+                (ph * 0.52).cos() * 0.14,
+                scan * 0.03,
+            )
+        }
+        ActorPosture::EntertainCheer => {
+            let groove = (ph * 4.6).sin();
+            (
+                Vec3::new(groove * 0.014, terrain_hip_drop + groove.abs() * 0.028, 0.0),
+                groove * 0.07,
+                -0.02,
+                (ph * 2.3).sin() * 0.05,
+                -0.02,
+                groove * 0.06,
+                breath_024 * 0.030 + slouch,
+                groove * 0.05,
+                (ph * 2.3).sin() * 0.12,
+                -0.06 + (ph * 9.2).sin() * 0.04,
+                (ph * 2.3).cos() * 0.08,
+            )
+        }
+        ActorPosture::SitTable | ActorPosture::SitReading => (
+            Vec3::new(0.0, seat_drop, 0.02),
+            0.0,
+            0.04,
+            0.0,
+            0.03 + if reading { 0.06 } else { 0.0 },
+            0.0,
+            breath_024 * 0.024 + slouch,
+            0.0,
+            0.0,
+            if reading { 0.24 } else { 0.03 },
+            0.0,
+        ),
+        ActorPosture::ClimbStairs => (
+            Vec3::new(
+                loco_pose.pelvis_sway_x,
+                terrain_hip_drop + loco_pose.pelvis_vault_y * 1.35,
+                0.0,
+            ),
+            loco_pose.pelvis_yaw * 1.15,
+            0.075 + loco_pose.pelvis_pitch_lean * 0.4,
+            loco_pose.spine_roll,
+            0.065,
+            loco_pose.thorax_yaw * 0.45,
+            breath_024 * 0.028 + slouch + 0.03,
+            loco_pose.thorax_yaw * 0.55,
+            0.0,
+            0.06,
+            0.0,
+        ),
+        ActorPosture::StrutBrisk => (
+            Vec3::new(
+                loco_pose.pelvis_sway_x,
+                terrain_hip_drop + loco_pose.pelvis_vault_y * 1.25,
+                0.0,
+            ),
+            loco_pose.pelvis_yaw * 1.20,
+            0.035 + loco_pose.pelvis_pitch_lean * 0.5,
+            loco_pose.spine_roll,
+            0.030 + loco_pose.pelvis_pitch_lean * 0.3,
+            loco_pose.thorax_yaw * 0.45,
+            breath_024 * 0.026 + slouch,
+            loco_pose.thorax_yaw * 0.55,
+            0.0,
+            -0.02,
+            0.0,
+        ),
+        ActorPosture::CarryBag => (
+            Vec3::new(
+                loco_pose.pelvis_sway_x,
+                terrain_hip_drop + loco_pose.pelvis_vault_y,
+                0.0,
+            ),
+            loco_pose.pelvis_yaw * 0.85,
+            0.02 + loco_pose.pelvis_pitch_lean * 0.4,
+            -0.035 + loco_pose.spine_roll * 0.5, // Leftward counter-lean balancing right-hand bag
+            0.015,
+            loco_pose.thorax_yaw * 0.40,
+            breath_024 * 0.024 + slouch,
+            loco_pose.thorax_yaw * 0.45,
+            0.0,
+            0.0,
+            0.02,
+        ),
+        ActorPosture::WalkNatural => (
+            Vec3::new(
+                loco_pose.pelvis_sway_x,
+                terrain_hip_drop + loco_pose.pelvis_vault_y,
+                0.0,
+            ),
+            loco_pose.pelvis_yaw,
+            loco_pose.pelvis_pitch_lean * 0.55,
+            loco_pose.spine_roll,
+            loco_pose.pelvis_pitch_lean * 0.45,
+            loco_pose.thorax_yaw * 0.45,
+            breath_024 * 0.026 + slouch,
+            loco_pose.thorax_yaw * 0.55,
+            0.0,
+            0.0,
+            0.0,
+        ),
+        ActorPosture::ConverseNatural => {
+            let talk_phrase = (ph * 1.45).sin();
+            let sway = (ph * 0.65).sin();
+            (
+                Vec3::new(
+                    loco_pose.pelvis_sway_x * 0.6 + sway * 0.010,
+                    terrain_hip_drop,
+                    0.0,
+                ),
+                sway * 0.03,
+                0.015,
+                loco_pose.spine_roll * 0.6 - sway * 0.018,
+                0.02 + talk_phrase * 0.018,
+                talk_phrase * 0.045,
+                breath_024 * 0.028 + slouch,
+                talk_phrase * 0.04,
+                (ph * 0.92).sin() * 0.075,
+                (ph * 1.85).sin() * 0.055,
+                (ph * 0.72).cos() * 0.048,
+            )
+        }
+        ActorPosture::CleanSweep => {
+            let sweep = (ph * 3.4).sin();
+            (
+                Vec3::new(sweep * 0.022, terrain_hip_drop - 0.02, 0.0),
+                sweep * 0.10,
+                0.10,
+                -sweep * 0.03,
+                0.06,
+                sweep * 0.24,
+                breath_024 * 0.024 + slouch + 0.03,
+                sweep * 0.16,
+                sweep * 0.12,
+                0.24,
+                -sweep * 0.03,
+            )
+        }
+        ActorPosture::TreatPatient => {
+            let check = (ph * 1.9).sin();
+            (
+                Vec3::new(check * 0.008, terrain_hip_drop, 0.0),
+                check * 0.02,
+                0.055,
+                0.0,
+                0.045,
+                check * 0.03,
+                breath_024 * 0.022 + slouch + 0.02,
+                check * 0.03,
+                (ph * 1.1).sin() * 0.08,
+                0.22 + check * 0.03,
+                0.02,
+            )
+        }
+        ActorPosture::CookStove => {
+            let stir_x = (ph * 4.8).cos();
+            let stir_z = (ph * 4.8).sin();
+            (
+                Vec3::new(stir_x * 0.010, terrain_hip_drop, 0.0),
+                stir_x * 0.025,
+                0.095,
+                -stir_x * 0.015,
+                0.070,
+                stir_x * 0.05,
+                breath_024 * 0.022 + slouch + 0.03,
+                stir_z * 0.03,
+                stir_x * 0.06,
+                0.24,
+                0.0,
+            )
+        }
+        ActorPosture::RepairUtility => {
+            let ratchet = (ph * 6.5).sin();
+            (
+                Vec3::new(ratchet * 0.006, terrain_hip_drop - 0.22, 0.02),
+                ratchet * 0.02,
+                0.14,
+                0.0,
+                0.09,
+                ratchet * 0.03,
+                breath_024 * 0.024 + slouch + 0.04,
+                ratchet * 0.03,
+                ratchet * 0.04,
+                0.18,
+                0.0,
+            )
+        }
+        ActorPosture::WorkTending => {
+            if restock_shelf {
+                let crouch = 1.0 - restock_phase;
+                (
+                    Vec3::new(0.0, terrain_hip_drop - 0.14 * crouch, 0.0),
+                    0.0,
+                    0.12 * crouch - 0.03 * restock_phase,
+                    0.0,
+                    0.08 * crouch - 0.02 * restock_phase,
+                    0.0,
+                    breath_024 * 0.024 + slouch,
+                    0.0,
+                    0.0,
+                    0.20 * crouch - 0.14 * restock_phase,
+                    0.0,
+                )
+            } else {
+                let work_sw = (ph * 1.75).sin();
+                (
+                    Vec3::new(work_sw * 0.010, terrain_hip_drop, 0.0),
+                    work_sw * 0.025,
+                    0.065,
+                    0.0,
+                    0.055,
+                    work_sw * 0.04,
+                    breath_024 * 0.024 + slouch + 0.03,
+                    work_sw * 0.04,
+                    work_sw * 0.06,
+                    0.19,
+                    0.0,
+                )
+            }
+        }
+        ActorPosture::LookAround => {
+            let scan = (ph * 0.58).sin();
+            let glance_up = (ph * 0.37 + 1.1).sin().max(0.0) * 0.14;
+            (
+                Vec3::new(scan * 0.012, terrain_hip_drop, 0.0),
+                scan * 0.04,
+                0.0,
+                -scan * 0.018,
+                0.0,
+                scan * 0.14,
+                breath_024 * 0.026 + slouch,
+                scan * 0.10,
+                scan * 0.34,
+                -glance_up,
+                scan * 0.045,
+            )
+        }
+        ActorPosture::WarmWave => {
+            let greet = (ph * 1.1).sin();
+            (
+                Vec3::new(-0.012, terrain_hip_drop, 0.0),
+                -0.04,
+                -0.02,
+                -0.025,
+                -0.015,
+                -0.05,
+                breath_024 * 0.028 + slouch,
+                -0.04,
+                0.05,
+                -0.05,
+                0.065 + greet * 0.025,
+            )
+        }
+        ActorPosture::RestStretch => {
+            let stretch = ((ph * 0.42).sin() * 0.5 + 0.5).powi(2);
+            (
+                Vec3::new(0.0, terrain_hip_drop + stretch * 0.012, 0.0),
+                0.0,
+                -0.055 * stretch,
+                0.0,
+                -0.085 * stretch,
+                0.0,
+                breath_024 * 0.032 + slouch - 0.06 * stretch,
+                0.0,
+                0.0,
+                -0.12 * stretch,
+                (ph * 0.42).cos() * 0.04 * stretch,
+            )
+        }
+        ActorPosture::IdleRelaxed => (
+            // M4 contrapposto idle stance: subtle weight shift over loaded leg + counter-tilted spine!
+            Vec3::new(loco_pose.pelvis_sway_x, terrain_hip_drop, 0.0),
+            loco_pose.pelvis_yaw,
+            0.008,
+            loco_pose.spine_roll,
+            0.008,
+            0.0,
+            loco_pose.breath_pitch + slouch,
+            0.0,
+            loco_pose.head_glance_yaw,
+            loco_pose.head_glance_pitch,
+            0.0,
+        ),
+    };
+
+    // 3. Solve `solve_unified_cc0_arm` (`solve_arm_3capsule_v12` cleared `(u,f)` + Codman 2:1
+    //    clavicle rhythm + `>= 10°` elbow floor -> singularity-free `solve_cc0_arm_deltas`)!
+    let solve_arm_side = |is_left: bool,
+                          base_adduct: f32,
+                          base_pitch: f32,
+                          base_elbow: f32,
+                          base_yaw: f32|
+     -> (f32, f32, f32, f32, f32, Option<(Quat, Quat)>) {
+        let out_s = if is_left { 1.0_f32 } else { -1.0_f32 };
+        let elev_lat = (std::f32::consts::FRAC_PI_4 - base_adduct).clamp(-0.35, 1.35);
+        let dir_h_cc0 = Vec3::new(
+            out_s * elev_lat.sin() * base_pitch.cos().max(0.2),
+            -elev_lat.cos() * base_pitch.cos(),
+            base_pitch.sin(),
+        )
+        .normalize_or(Vec3::NEG_Y);
+        let fore_pitch = base_pitch + base_elbow;
+        let dir_f_cc0 = Vec3::new(
+            out_s * (elev_lat * 0.65).sin() - base_yaw * 0.25,
+            -fore_pitch.cos() * elev_lat.cos().max(0.15),
+            fore_pitch.sin(),
+        )
+        .normalize_or(dir_h_cc0);
+        let (clav_lift, clav_pro, du, df, u_clr, _) = solve_unified_cc0_arm(
+            !is_left,
+            1.0,
+            0.168,
+            terrain_hip_drop,
+            dir_h_cc0,
+            dir_f_cc0,
+            leg_l.knee_world,
+            leg_r.knee_world,
+        );
+        let solved_lat = (u_clr.x * out_s)
+            .atan2((-u_clr.y).max(0.15))
+            .clamp(-0.35, 1.35);
+        // Allow relaxed hanging idle arms (`0.685` -> ~5.7° from vertical) without flaring outward!
+        let cleared_adduct = (std::f32::consts::FRAC_PI_4 - solved_lat)
+            .max(base_adduct - 0.06)
+            .clamp(-0.95, 0.72);
+        let cleared_pitch = base_pitch.clamp(-0.55, 2.05);
+        let cleared_elbow = base_elbow.max(0.18);
+        // Preserve explicit local arm yaw (e.g., WarmWave / WashHands) via direct local Euler
+        // when `|base_yaw| > 0.35`, otherwise apply exact cleared 3-capsule CC0 IK!
+        let ik_opt = (base_yaw.abs() <= 0.35 && base_adduct >= 0.0).then_some((du, df));
+        (
+            clav_lift + loco_pose.clavicle_breath_lift * 0.65,
+            clav_pro,
+            cleared_adduct,
+            cleared_pitch,
+            cleared_elbow,
+            ik_opt,
+        )
+    };
+
+    // Baseline desired `(adduct, pitch, elbow, yaw, wrist_flex, wrist_roll, finger_curl, finger_splay)` per side.
+    let (
+        (
+            mut des_add_l,
+            mut des_pit_l,
+            mut des_elb_l,
+            arm_yaw_l,
+            wrist_flex_l,
+            mut wrist_roll_l,
+            mut finger_curl_l,
+            finger_splay_l,
+        ),
+        (
+            mut des_add_r,
+            mut des_pit_r,
+            mut des_elb_r,
+            arm_yaw_r,
+            wrist_flex_r,
+            mut wrist_roll_r,
+            mut finger_curl_r,
+            finger_splay_r,
+        ),
+    ) = if driving {
+        let steer = (actor.yaw_vel_rad_s * 0.45).clamp(-0.65, 0.65);
+        (
+            (
+                0.44,
+                0.88 + steer * 0.12,
+                0.62,
+                0.14,
+                -0.06,
+                0.22,
+                0.78,
+                1.0,
+            ),
+            (
+                0.44,
+                0.88 - steer * 0.12,
+                0.62,
+                -0.14,
+                -0.06,
+                -0.22,
+                0.78,
+                1.0,
+            ),
+        )
+    } else if pushing_cart {
+        (
+            (0.48, 0.68, 0.52, 0.06, -0.10, 0.08, 0.66, 1.0),
+            (0.48, 0.68, 0.52, -0.06, -0.10, -0.08, 0.66, 1.0),
+        )
+    } else if handoff_reach_w > 0.01 {
+        (
+            (
+                loco_pose.idle_arm_adduct[0],
+                0.05,
+                0.24,
+                0.0,
+                0.04,
+                0.15,
+                0.28,
+                1.0,
+            ),
+            (
+                0.56 * (1.0 - 0.32 * handoff_reach_w),
+                0.86 * handoff_reach_w,
+                0.20 + 0.72 * handoff_reach_w,
+                0.0,
+                -0.12 * handoff_reach_w,
+                0.28 * handoff_reach_w,
+                0.58,
+                1.0,
+            ),
+        )
+    } else {
+        match posture {
+            ActorPosture::UseToilet => (
+                (0.50, 0.42, 0.96, 0.10, 0.04, 0.08, 0.34, 1.0),
+                (0.50, 0.42, 0.96, -0.10, 0.04, -0.08, 0.34, 1.0),
+            ),
+            ActorPosture::TakeShower => {
+                let scrub_l = (ph * 4.6 - 1.6).sin();
+                let scrub_r = (ph * 4.6 + 1.6).sin();
+                (
+                    (
+                        0.24 - scrub_l * 0.10,
+                        1.18 + scrub_l * 0.24,
+                        1.42 + scrub_l * 0.16,
+                        0.22,
+                        -0.08,
+                        0.18,
+                        0.22,
+                        0.85,
+                    ),
+                    (
+                        0.24 - scrub_r * 0.10,
+                        1.22 + scrub_r * 0.24,
+                        1.44 + scrub_r * 0.16,
+                        -0.22,
+                        -0.08,
+                        -0.18,
+                        0.22,
+                        0.85,
+                    ),
+                )
+            }
+            ActorPosture::WashHands => {
+                let lather = (ph * 7.2).sin();
+                let rinse = (ph * 7.2).cos();
+                (
+                    (
+                        0.44,
+                        0.56 + lather * 0.08,
+                        1.18 + rinse * 0.14,
+                        0.34,
+                        -0.10 + lather * 0.12,
+                        0.42 + rinse * 0.20,
+                        0.38,
+                        0.90,
+                    ),
+                    (
+                        0.44,
+                        0.56 - lather * 0.08,
+                        1.18 - rinse * 0.14,
+                        -0.34,
+                        -0.10 - lather * 0.12,
+                        -0.42 - rinse * 0.20,
+                        0.38,
+                        0.90,
+                    ),
+                )
+            }
+            ActorPosture::SupineBed => {
+                let sb = (ph * 1.25).sin();
+                (
+                    (0.54, 0.16 + sb * 0.02, 0.68, 0.12, 0.04, 0.10, 0.24, 1.0),
+                    (0.54, 0.18 + sb * 0.02, 0.76, -0.12, 0.04, -0.10, 0.24, 1.0),
+                )
+            }
+            ActorPosture::OperateMachine => {
+                let pull_r = (ph * 3.1).sin();
+                let pull_l = (ph * 3.1 + 1.8).cos();
+                (
+                    (
+                        0.48 - pull_l.abs() * 0.04,
+                        0.56 + pull_l * 0.20,
+                        0.96 + pull_l * 0.22,
+                        0.18,
+                        -0.12 + pull_l * 0.12,
+                        0.18,
+                        0.64,
+                        1.0,
+                    ),
+                    (
+                        0.48 - pull_r.abs() * 0.04,
+                        0.62 + pull_r * 0.22,
+                        1.02 + pull_r * 0.22,
+                        -0.18,
+                        -0.12 + pull_r * 0.12,
+                        -0.18,
+                        0.66,
+                        1.0,
+                    ),
+                )
+            }
+            ActorPosture::ShopBrowse => {
+                let reach = (((ph * 0.65).sin() - 0.10).max(0.0) / 0.90).powf(1.2);
+                (
+                    (
+                        0.56 - breath_024 * 0.02,
+                        0.06,
+                        0.26,
+                        0.0,
+                        0.04,
+                        0.0,
+                        0.30,
+                        1.0,
+                    ),
+                    (
+                        0.50 - reach * 0.12,
+                        0.18 + reach * 0.68,
+                        0.36 + reach * 0.66,
+                        -0.16 * reach,
+                        -0.12 * reach,
+                        -0.28 * reach,
+                        0.32 + reach * 0.24,
+                        0.92,
+                    ),
+                )
+            }
+            ActorPosture::EntertainCheer => {
+                let cheer_l = (ph * 4.6 - 1.2).sin();
+                let cheer_r = (ph * 4.6 + 1.2).sin();
+                (
+                    (
+                        0.22 - cheer_l * 0.12,
+                        0.82 + cheer_l * 0.30,
+                        1.14 + cheer_l * 0.18,
+                        0.28,
+                        -0.10,
+                        0.20,
+                        0.26,
+                        0.82,
+                    ),
+                    (
+                        0.22 - cheer_r * 0.12,
+                        0.86 + cheer_r * 0.30,
+                        1.16 + cheer_r * 0.18,
+                        -0.28,
+                        -0.10,
+                        -0.20,
+                        0.26,
+                        0.82,
+                    ),
+                )
+            }
+            ActorPosture::SitReading => (
+                (0.46, 0.44, 1.18, 0.14, -0.08, 0.45, 0.56, 1.0),
+                (0.46, 0.44, 1.18, -0.14, -0.08, -0.45, 0.56, 1.0),
+            ),
+            ActorPosture::SitTable => {
+                let table_top_y = actor
+                    .nearby_furn_sdfs
+                    .iter()
+                    .find(|f| matches!(f.kind, FurnKind::CafeTable | FurnKind::Desk))
+                    .map_or(0.745, |f| f.seat_surface_y.max(0.745));
+                // M5: place SitTable hands at `table_surface_y + 0.035` (`~0.78 m`, zero table clip!).
+                let target_wrist_z = (table_top_y + 0.035).clamp(0.76, 0.88);
+                let solve_arm_reach = |sgn: f32| -> f32 {
+                    let shoulder = ZVec3::new(sgn * 0.18, 0.0, 1.38 + seat_drop);
+                    let wrist_t = ZVec3::new(sgn * 0.16, 0.34, target_wrist_z);
+                    let torso_obs = [CapsuleSdf {
+                        a: ZVec3::new(0.0, 0.0, 0.92 + seat_drop),
+                        b: ZVec3::new(0.0, 0.0, 1.40 + seat_drop),
+                        radius: 0.145,
+                    }];
+                    let ik = solve_twostage_zeroclip_arm_ik(
+                        shoulder,
+                        wrist_t,
+                        0.26,
+                        0.25,
+                        ZVec3::new(sgn * 0.4, -0.5, -0.3),
+                        0.0,
+                        0.045,
+                        0.015,
+                        0.08,
+                        &torso_obs,
+                    );
+                    (0.50 + (ik.elbow.y - shoulder.y).abs() * 0.48).clamp(0.42, 0.76)
+                };
+                let (rl, rr) = (solve_arm_reach(-1.0), solve_arm_reach(1.0));
+                let sip = if has_prop {
+                    (ph * 0.85).sin().max(0.0) * 0.18
+                } else {
+                    0.0
+                };
+                (
+                    (
+                        0.46,
+                        rl,
+                        1.06,
+                        0.08,
+                        0.05,
+                        0.15,
+                        if has_prop { 0.52 } else { 0.28 },
+                        1.0,
+                    ),
+                    (
+                        0.46,
+                        rr + sip,
+                        1.08 + sip * 0.4,
+                        -0.08,
+                        -0.06,
+                        -0.18,
+                        if has_prop { 0.62 } else { 0.28 },
+                        1.0,
+                    ),
+                )
+            }
+            ActorPosture::ConverseNatural => {
+                // Relaxed waist-level alternating conversational phrases (spending ~55% of time
+                // resting naturally at the sides so idle crowd NPCs never hold frozen outstretched arms).
+                let g_r = (((ph * 0.95).sin() - 0.15).max(0.0) / 0.85).powf(1.2);
+                let g_l = (((ph * 0.82 + 2.6).sin() - 0.22).max(0.0) / 0.78).powf(1.2);
+                let beat_r = (ph * 2.80).sin() * 0.06 * g_r;
+                let beat_l = (ph * 2.30 + 0.8).sin() * 0.05 * g_l;
+                (
+                    (
+                        0.58 - g_l * 0.06,
+                        0.04 + g_l * 0.18 + beat_l,
+                        0.24 + g_l * 0.62,
+                        0.20 * g_l,
+                        -0.08 * g_l,
+                        0.32 * g_l,
+                        0.28 - 0.08 * g_l,
+                        0.92,
+                    ),
+                    (
+                        0.58 - g_r * 0.06,
+                        0.04 + g_r * 0.20 + beat_r,
+                        0.24 + g_r * 0.68,
+                        -0.22 * g_r,
+                        -0.10 * g_r,
+                        -0.36 * g_r,
+                        0.26 - 0.08 * g_r,
+                        0.92,
+                    ),
+                )
+            }
+            ActorPosture::CleanSweep => {
+                // Angled two-hand broom/mop grip sweeping laterally across the floor.
+                let sweep = (ph * 3.4).sin();
+                (
+                    (
+                        0.44 - sweep * 0.08,
+                        0.56 + sweep * 0.14,
+                        1.02 - sweep * 0.10,
+                        0.26 + sweep * 0.16,
+                        -0.08,
+                        0.18 + sweep * 0.16,
+                        0.74,
+                        1.0,
+                    ),
+                    (
+                        0.42 + sweep * 0.08,
+                        0.36 - sweep * 0.16,
+                        0.86 + sweep * 0.10,
+                        -0.22 + sweep * 0.18,
+                        -0.10,
+                        -0.16 + sweep * 0.22,
+                        0.78,
+                        1.0,
+                    ),
+                )
+            }
+            ActorPosture::TreatPatient => {
+                // L_Hand holds medical clipboard at chest; R_Hand calm clinical check/charting reach.
+                let inspect = (ph * 1.9).sin() * 0.5 + 0.5;
+                (
+                    (0.44, 0.42, 1.25, 0.20, -0.06, 0.36, 0.64, 1.0),
+                    (
+                        0.44 - inspect * 0.06,
+                        0.50 + inspect * 0.32,
+                        0.90 - inspect * 0.18,
+                        -0.16,
+                        -0.10 + inspect * 0.08,
+                        -0.24,
+                        0.54,
+                        0.96,
+                    ),
+                )
+            }
+            ActorPosture::CookStove => {
+                // L_Hand braces/seasons while R_Hand drives circular stirring/saute orbit (`4.8 rad/s`).
+                let orb_x = (ph * 4.8).cos();
+                let orb_z = (ph * 4.8).sin();
+                (
+                    (
+                        0.46,
+                        0.48 + orb_z * 0.04,
+                        1.04,
+                        0.16,
+                        -0.08,
+                        0.20,
+                        0.72,
+                        1.0,
+                    ),
+                    (
+                        0.44 + orb_x * 0.08,
+                        0.58 + orb_z * 0.14,
+                        1.06 - orb_z * 0.12,
+                        -0.18 + orb_x * 0.12,
+                        -0.12 + orb_z * 0.08,
+                        orb_x * 0.34,
+                        0.78,
+                        1.0,
+                    ),
+                )
+            }
+            ActorPosture::RepairUtility => {
+                // Utility crouch: L_Hand braces conduit/panel; R_Hand rapid wrench ratchet (`6.5 rad/s`).
+                let ratchet = (ph * 6.5).sin();
+                (
+                    (0.46, 0.62, 0.92, 0.18, -0.10, 0.20, 0.68, 1.0),
+                    (
+                        0.44,
+                        0.66 + ratchet * 0.08,
+                        0.98 + ratchet * 0.10,
+                        -0.18,
+                        -0.12 + ratchet * 0.10,
+                        ratchet * 0.55,
+                        0.82,
+                        1.0,
+                    ),
+                )
+            }
+            ActorPosture::WorkTending => {
+                if restock_shelf {
+                    // Two-phase waist-crouch crate lift -> overhead shelf place (`arm_pitch = 1.05`).
+                    let lift = restock_phase;
+                    let pitch = 0.36 + lift * 0.69;
+                    let elbow = 1.06 - lift * 0.34;
+                    (
+                        (
+                            0.42 - lift * 0.10,
+                            pitch,
+                            elbow,
+                            0.16,
+                            -0.08,
+                            0.24,
+                            0.76,
+                            1.0,
+                        ),
+                        (
+                            0.42 - lift * 0.10,
+                            pitch,
+                            elbow,
+                            -0.16,
+                            -0.08,
+                            -0.24,
+                            0.76,
+                            1.0,
+                        ),
+                    )
+                } else if dispatch_freight {
+                    // Waist-level two-hand freight crate carry/load stance.
+                    let shift = (ph * 1.8).sin() * 0.06;
+                    (
+                        (0.42, 0.48 + shift, 1.08, 0.22, -0.06, 0.28, 0.78, 1.0),
+                        (0.42, 0.48 - shift, 1.08, -0.22, -0.06, -0.28, 0.78, 1.0),
+                    )
+                } else {
+                    // Counter/workbench bimanual tending & sorting motion with elbows tucked naturally.
+                    let sweep_r = (ph * 2.1).sin();
+                    let sweep_l = (ph * 2.1 + 1.9).cos();
+                    (
+                        (
+                            0.52 - sweep_l.abs() * 0.03,
+                            0.30 + sweep_l * 0.10,
+                            0.88 + sweep_l * 0.14,
+                            0.16 + sweep_l * 0.08,
+                            -0.12 + sweep_l * 0.08,
+                            0.22,
+                            if has_prop { 0.58 } else { 0.36 },
+                            1.0,
+                        ),
+                        (
+                            0.52 - sweep_r.abs() * 0.03,
+                            0.34 + sweep_r * 0.12,
+                            0.92 + sweep_r * 0.14,
+                            -0.16 + sweep_r * 0.08,
+                            -0.12 + sweep_r * 0.08,
+                            -0.22,
+                            if has_prop { 0.62 } else { 0.38 },
+                            1.0,
+                        ),
+                    )
+                }
+            }
+            ActorPosture::WarmWave => {
+                // Natural brief overhead greeting wave (~2.4 s every 11 s) with external humeral
+                // rotation (`arm_yaw_r = +1.25`) so the forearm bends UPWARD to head height
+                // (`y ~ 1.56 m`) instead of sticking horizontally outward, relaxing smoothly back
+                // to natural resting arms between waves!
+                let cycle = ph.rem_euclid(11.0);
+                let env_in = ((cycle - 0.35) / 0.45).clamp(0.0, 1.0);
+                let env_out = ((2.75 - cycle) / 0.55).clamp(0.0, 1.0);
+                let raw_env = env_in.min(env_out);
+                let env = raw_env * raw_env * (3.0 - 2.0 * raw_env);
+                let wave = (ph * 6.4).sin() * env;
+                (
+                    (
+                        0.58 - breath_024 * 0.02,
+                        0.04,
+                        0.22,
+                        0.0,
+                        0.04,
+                        0.0,
+                        0.28,
+                        1.0,
+                    ),
+                    (
+                        0.58 + (-0.25 - 0.58) * env + wave * 0.08,
+                        0.03 + 0.47 * env,
+                        0.22 + 1.38 * env + wave * 0.12,
+                        1.25 * env,
+                        0.04 + wave * 0.22,
+                        -0.25 * env,
+                        0.30 - 0.22 * env,
+                        1.0 - 0.50 * env,
+                    ),
+                )
+            }
+            ActorPosture::LookAround => {
+                // Subtle relaxed shoulder/elbow poise while scanning surroundings (never outstretched).
+                let ponder = (((ph * 0.42).sin() - 0.25).max(0.0) / 0.75).powf(1.2);
+                (
+                    (
+                        0.58 - breath_024 * 0.02,
+                        0.04,
+                        0.22,
+                        0.0,
+                        0.04,
+                        0.0,
+                        0.30,
+                        1.0,
+                    ),
+                    (
+                        0.56 - ponder * 0.04,
+                        0.04 + ponder * 0.14,
+                        0.24 + ponder * 0.52,
+                        -0.14 * ponder,
+                        -0.06 * ponder,
+                        -0.18 * ponder,
+                        0.32,
+                        1.0,
+                    ),
+                )
+            }
+            ActorPosture::RestStretch => {
+                let stretch = ((ph * 0.42).sin() * 0.5 + 0.5).powi(2);
+                (
+                    (
+                        0.55 - stretch * 0.92,
+                        0.08 + stretch * 0.78,
+                        0.24 + stretch * 0.68,
+                        0.12 * stretch,
+                        -0.12 * stretch,
+                        0.22 * stretch,
+                        0.24 - 0.10 * stretch,
+                        0.85,
+                    ),
+                    (
+                        0.55 - stretch * 0.92,
+                        0.08 + stretch * 0.78,
+                        0.24 + stretch * 0.68,
+                        -0.12 * stretch,
+                        -0.12 * stretch,
+                        -0.22 * stretch,
+                        0.24 - 0.10 * stretch,
+                        0.85,
+                    ),
+                )
+            }
+            ActorPosture::CarryBag => {
+                let sw_l = loco_pose.arm_swing[0];
+                let elb_l = 0.22 + loco_pose.forearm_lag_flex[0];
+                (
+                    (
+                        loco_pose.idle_arm_adduct[0],
+                        sw_l,
+                        elb_l,
+                        0.0,
+                        0.04,
+                        0.15,
+                        0.30,
+                        1.0,
+                    ),
+                    // Braced carrying arm cleanly adducted along hip (no wing-out!) + firm grip curl!
+                    (
+                        0.58,
+                        0.10 + loco_pose.arm_swing[1] * 0.25,
+                        0.34,
+                        0.0,
+                        0.06,
+                        -0.14,
+                        0.68,
+                        1.0,
+                    ),
+                )
+            }
+            ActorPosture::ClimbStairs => (
+                (
+                    0.60,
+                    0.14 + loco_pose.arm_swing[0] * 1.15,
+                    0.38 + loco_pose.forearm_lag_flex[0] * 1.1,
+                    0.0,
+                    0.05,
+                    0.12,
+                    0.34,
+                    1.0,
+                ),
+                (
+                    0.58,
+                    if has_prop {
+                        0.44 + loco_pose.arm_swing[1] * 0.45
+                    } else {
+                        0.14 + loco_pose.arm_swing[1] * 1.15
+                    },
+                    if has_prop {
+                        0.68
+                    } else {
+                        0.38 + loco_pose.forearm_lag_flex[1] * 1.1
+                    },
+                    0.0,
+                    0.05,
+                    -0.12,
+                    if has_prop { 0.66 } else { 0.34 },
+                    1.0,
+                ),
+            ),
+            ActorPosture::StrutBrisk => (
+                (
+                    0.62,
+                    loco_pose.arm_swing[0] * 1.15,
+                    0.30 + loco_pose.forearm_lag_flex[0] * 1.15,
+                    0.0,
+                    0.04,
+                    0.14,
+                    0.34,
+                    1.0,
+                ),
+                (
+                    0.62,
+                    loco_pose.arm_swing[1] * 1.15,
+                    0.30 + loco_pose.forearm_lag_flex[1] * 1.15,
+                    0.0,
+                    0.04,
+                    -0.14,
+                    0.34,
+                    1.0,
+                ),
+            ),
+            ActorPosture::WalkNatural => (
+                (
+                    loco_pose.idle_arm_adduct[0],
+                    loco_pose.arm_swing[0],
+                    0.22 + loco_pose.forearm_lag_flex[0],
+                    0.0,
+                    0.04,
+                    0.16,
+                    0.30,
+                    1.0,
+                ),
+                (
+                    loco_pose.idle_arm_adduct[1],
+                    loco_pose.arm_swing[1],
+                    0.22 + loco_pose.forearm_lag_flex[1],
+                    0.0,
+                    0.04,
+                    -0.16,
+                    0.30,
+                    1.0,
+                ),
+            ),
+            ActorPosture::IdleRelaxed => (
+                // M4 natural relaxed shoulder/elbow hang clearing A-pose flare (~5.7° from vertical)!
+                (
+                    loco_pose.idle_arm_adduct[0],
+                    loco_pose.idle_arm_pitch[0],
+                    loco_pose.idle_elbow_flex[0],
+                    0.0,
+                    0.05,
+                    0.16,
+                    0.30,
+                    1.0,
+                ),
+                (
+                    loco_pose.idle_arm_adduct[1],
+                    loco_pose.idle_arm_pitch[1],
+                    loco_pose.idle_elbow_flex[1],
+                    0.0,
+                    0.05,
+                    -0.16,
+                    0.30,
+                    1.0,
+                ),
+            ),
+        }
+    };
+
+    // Apply live per-SKU gesture overlay (`SipTilt`, `HoldUmbrella`, `ApplyMedicine`,
+    // `InstallBulb`, `HoldBouquet`, `PageFlip`, etc.) symmetrically on NPCs!
+    let mut gesture_jaw_add = 0.0_f32;
+    let gesture_kind = gesture_opt
+        .filter(|g| g.active)
+        .map_or(SkuGestureKind::None, |g| g.kind);
+    if let Some(g) = gesture_opt.filter(|g| g.active) {
+        let gd = evaluate_sku_gesture_overlay(g);
+        if gd.weight > 0.005 {
+            let w = gd.weight;
+            if let Some(v) = gd.arm_adduct_l {
+                des_add_l += (v - des_add_l) * w;
+            }
+            if let Some(v) = gd.arm_pitch_l {
+                des_pit_l += (v - des_pit_l) * w;
+            }
+            if let Some(v) = gd.elbow_flex_l {
+                des_elb_l += (v - des_elb_l) * w;
+            }
+            if let Some(v) = gd.wrist_roll_l {
+                wrist_roll_l += (v - wrist_roll_l) * w;
+            }
+            if let Some(v) = gd.arm_adduct_r {
+                des_add_r += (v - des_add_r) * w;
+            }
+            if let Some(v) = gd.arm_pitch_r {
+                des_pit_r += (v - des_pit_r) * w;
+            }
+            if let Some(v) = gd.elbow_flex_r {
+                des_elb_r += (v - des_elb_r) * w;
+            }
+            if let Some(v) = gd.wrist_roll_r {
+                wrist_roll_r += (v - wrist_roll_r) * w;
+            }
+            if let Some(v) = gd.finger_curl_l {
+                finger_curl_l = finger_curl_l.max(v * w);
+            }
+            if let Some(v) = gd.finger_curl_r {
+                finger_curl_r = finger_curl_r.max(v * w);
+            }
+            head_pitch_extra += gd.head_pitch_add;
+            gesture_jaw_add = gd.jaw_add;
+        }
+    }
+
+    let (mut clav_lift_l, clav_pro_l, arm_adduct_l, arm_pitch_l, elbow_flex_l, mut arm_ik_deltas_l) =
+        solve_arm_side(true, des_add_l, des_pit_l, des_elb_l, arm_yaw_l);
+    let (
+        mut clav_lift_r,
+        clav_pro_r,
+        mut arm_adduct_r,
+        arm_pitch_r,
+        elbow_flex_r,
+        mut arm_ik_deltas_r,
+    ) = solve_arm_side(false, des_add_r, des_pit_r, des_elb_r, arm_yaw_r);
+
+    // Wire real `solve_driver_steering_arms` IK for NPC vehicle drivers too (`#677` Deliverable 2)!
+    if driving {
+        let steer_rad = (actor.yaw_vel_rad_s * 0.45).clamp(-0.75, 0.75);
+        let ([(ul, fl), (ur, fr)], [cl_drv, cr_drv]) =
+            solve_npc_driver_steering_cc0_arms(steer_rad, false);
+        clav_lift_l = cl_drv;
+        clav_lift_r = cr_drv;
+        arm_ik_deltas_l = Some(crate::explorer_figure::solve_cc0_arm_deltas(
+            false, cl_drv, ul, fl,
+        ));
+        arm_ik_deltas_r = Some(crate::explorer_figure::solve_cc0_arm_deltas(
+            true, cr_drv, ur, fr,
+        ));
+    }
+
+    // Preserve explicit upward overhead wave abduction & Codman clavicle lift scaled by wave envelope!
+    if posture == ActorPosture::WarmWave {
+        let cycle = ph.rem_euclid(11.0);
+        let raw_env = ((cycle - 0.35) / 0.45)
+            .clamp(0.0, 1.0)
+            .min(((2.75 - cycle) / 0.55).clamp(0.0, 1.0));
+        let env = raw_env * raw_env * (3.0 - 2.0 * raw_env);
+        arm_adduct_r = if env > 0.02 {
+            des_add_r
+        } else {
+            loco_pose.idle_arm_adduct[1]
+        };
+        clav_lift_r = clav_lift_r.max(0.18 * env);
+        if env > 0.02 {
+            arm_ik_deltas_r = None;
+        }
+    } else if posture == ActorPosture::CarryBag {
+        clav_lift_r = (clav_lift_r + 0.065).clamp(-0.08, 0.22);
+    } else if restock_shelf && posture == ActorPosture::WorkTending {
+        clav_lift_l = clav_lift_l.max(0.18 * restock_phase);
+        clav_lift_r = clav_lift_r.max(0.18 * restock_phase);
+    }
+
+    // Keep head yaw clear of glance when a dedicated scanning posture owns head yaw.
+    if posture == ActorPosture::IdleRelaxed {
+        head_yaw_extra = loco_pose.head_glance_yaw;
+    }
+
+    PrecomputedActorBiomech {
+        ph,
+        posture,
+        gesture_kind,
+        driving,
+        reading,
+        breath_024,
+        vor_head_yaw_rad: actor.vor_head_yaw_rad,
+        eye_pitch_facs: (actor.micro_acting.facs_24[19] - actor.micro_acting.facs_24[18]) * 0.14,
+        eye_glance_yaw: loco_pose.eye_glance_yaw,
+        eye_glance_pitch: loco_pose.eye_glance_pitch,
+        jaw_rad: (actor.micro_acting.facs_24[12] * 0.26 + gesture_jaw_add).clamp(0.0, 0.36),
+        hips_offset,
+        hips_yaw,
+        hips_pitch,
+        hips_roll,
+        spine_pitch,
+        spine_roll,
+        spine1_pitch,
+        spine1_yaw,
+        chest_pitch,
+        chest_yaw,
+        head_yaw_extra,
+        head_pitch_extra,
+        head_roll_extra,
+        hip_pitch_l,
+        hip_pitch_r,
+        hip_splay_l,
+        hip_splay_r,
+        knee_flex_l,
+        knee_flex_r,
+        ankle_pitch_l,
+        ankle_pitch_r,
+        foot_bank_rad,
+        mtp_toe_l,
+        mtp_toe_r,
+        clavicle_lift_l: clav_lift_l,
+        clavicle_lift_r: clav_lift_r,
+        clavicle_protract_l: clav_pro_l,
+        clavicle_protract_r: clav_pro_r,
+        arm_adduct_l,
+        arm_adduct_r,
+        arm_pitch_l,
+        arm_pitch_r,
+        arm_yaw_l,
+        arm_yaw_r,
+        elbow_flex_l,
+        elbow_flex_r,
+        arm_ik_deltas_l,
+        arm_ik_deltas_r,
+        wrist_flex_l,
+        wrist_flex_r,
+        wrist_roll_l,
+        wrist_roll_r,
+        finger_curl_l,
+        finger_curl_r,
+        finger_splay_l,
+        finger_splay_r,
+    }
+}
+
+/// Lightweight analytic biomechanics evaluator for mid-distance `LOD1`/`LOD2` crowd rigs
+/// using the EXACT SAME M1–M6 unified locomotion curves (`evaluate_unified_locomotion`) as `LOD0`!
+#[allow(dead_code)]
+fn evaluate_cc0_biomech_lod1_fast(actor: &SimCastActor, t: f32) -> PrecomputedActorBiomech {
+    evaluate_cc0_biomech_lod1_with_state(actor, None, None, t)
+}
+
+fn evaluate_cc0_biomech_lod1_with_state(
+    actor: &SimCastActor,
+    loco_opt: Option<&ActorLocomotionState>,
+    gesture_opt: Option<&SkuGestureOverlay>,
+    t: f32,
+) -> PrecomputedActorBiomech {
+    let ph = t + actor.phase_offset_s;
+    let posture = actor.desired_posture;
+    let fw = actor.dna.footwear_spec();
+    let walking = posture.is_locomotion() && actor.move_speed_mps > 0.06;
+    let climbing = posture == ActorPosture::ClimbStairs;
+    let driving = actor.pose_hint == Cc0PoseHint::DriveVehicle;
+    let pushing_cart = actor.pose_hint == Cc0PoseHint::PushCart;
+    let restock_shelf = actor.pose_hint == Cc0PoseHint::RestockShelf;
+    let dispatch_freight = actor.pose_hint == Cc0PoseHint::DispatchFreight;
+    let restock_phase = if restock_shelf {
+        (ph * 1.45).sin() * 0.5 + 0.5
+    } else {
+        0.0
+    };
+    let seated = driving
+        || matches!(
+            posture,
+            ActorPosture::SitTable | ActorPosture::SitReading | ActorPosture::UseToilet
+        );
+    let supine = matches!(posture, ActorPosture::SupineBed);
+    let reading = matches!(posture, ActorPosture::SitReading);
+    let breath_024 = (std::f32::consts::TAU * 0.24 * ph).sin();
+
+    let mut fallback_loco;
+    let loco_ref: &ActorLocomotionState = if let Some(l) = loco_opt {
+        l
+    } else {
+        fallback_loco = ActorLocomotionState::new(actor.dna.seed, actor.height_scale);
+        let speed = if walking {
+            actor.move_speed_mps.max(0.45)
+        } else {
+            0.0
+        };
+        let stride_len = ActorLocomotionState::stride_length_for_speed(
+            speed,
+            actor.height_scale,
+            fw.stride_multiplier(),
+            climbing,
+        );
+        fallback_loco.speed_mps = speed;
+        fallback_loco.stride_len_m = stride_len;
+        fallback_loco.gait_blend = if walking { 1.0 } else { 0.0 };
+        fallback_loco.sprint_01 = if posture == ActorPosture::StrutBrisk {
+            0.75
+        } else {
+            ((speed - 1.85) / 1.55).clamp(0.0, 1.0)
+        };
+        fallback_loco.climbing_stairs = climbing;
+        fallback_loco.stride_phase = if walking {
+            (ph * speed.min(3.30) / stride_len.max(0.50)).rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        &fallback_loco
+    };
+
+    let ankle_z = evaluate_sole_ground_guard_v47(fw, 1.0).guarded_ankle_z_m;
+    let loco_pose =
+        evaluate_unified_locomotion(loco_ref, ph, 1.0, ankle_z, walking && !seated && !supine);
+
+    let (
+        hip_pitch_l,
+        hip_pitch_r,
+        knee_flex_l,
+        knee_flex_r,
+        hip_splay_l,
+        hip_splay_r,
+        hips_offset,
+        hips_yaw,
+        hips_pitch,
+        hips_roll,
+    ) = if supine {
+        (
+            0.14,
+            0.22,
+            0.24,
+            0.36,
+            0.05,
+            0.05,
+            Vec3::new(0.0, -0.52, 0.16),
+            0.0,
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+        )
+    } else if seated {
+        let drop: f32 = if posture == ActorPosture::UseToilet {
+            -0.42
+        } else {
+            -0.35
+        };
+        let (sh, sk, _) = solve_seated_floor_contact_leg_ik(
+            (0.9067_f32 + drop).max(0.42),
+            0.0,
+            ankle_z,
+            0.4112,
+            0.4179,
+            0.33,
+        );
+        (
+            sh,
+            sh,
+            sk,
+            sk,
+            0.06,
+            0.06,
+            Vec3::new(0.0, drop, 0.02),
+            0.0,
+            0.0,
+            0.0,
+        )
+    } else if posture == ActorPosture::RepairUtility {
+        (
+            0.56,
+            0.56,
+            1.00,
+            1.00,
+            0.06,
+            0.06,
+            Vec3::new(0.0, -0.22, 0.02),
+            0.0,
+            0.0,
+            0.0,
+        )
+    } else if posture == ActorPosture::CleanSweep {
+        let sweep = (ph * 3.4).sin();
+        (
+            0.14,
+            0.10,
+            0.22,
+            0.18,
+            0.04,
+            0.04,
+            Vec3::new(sweep * 0.018, -0.02, 0.0),
+            sweep * 0.09,
+            0.0,
+            0.0,
+        )
+    } else if restock_shelf && posture == ActorPosture::WorkTending {
+        let crouch = 1.0 - restock_phase;
+        (
+            0.08 + crouch * 0.30,
+            0.08 + crouch * 0.30,
+            0.14 + crouch * 0.52,
+            0.14 + crouch * 0.52,
+            0.04,
+            0.04,
+            Vec3::new(0.0, -0.14 * crouch, 0.0),
+            0.0,
+            0.0,
+            0.0,
+        )
+    } else if walking {
+        // M1 + M3 + M6 unified LOD1 locomotion: planted stance sweeps backward, lifted swing
+        // advances forward with peak knee flex, smooth `-cos(2*tau)` pelvis vault, correct twist!
+        (
+            loco_pose.lod1_hip_pitch[0],
+            loco_pose.lod1_hip_pitch[1],
+            loco_pose.lod1_knee_flex[0],
+            loco_pose.lod1_knee_flex[1],
+            0.0,
+            0.0,
+            Vec3::new(loco_pose.pelvis_sway_x, loco_pose.pelvis_vault_y, 0.0),
+            loco_pose.pelvis_yaw,
+            0.0,
+            loco_pose.pelvis_roll,
+        )
+    } else {
+        // M4 contrapposto idle stance on LOD1!
+        (
+            loco_pose.lod1_hip_pitch[0],
+            loco_pose.lod1_hip_pitch[1],
+            loco_pose.lod1_knee_flex[0],
+            loco_pose.lod1_knee_flex[1],
+            loco_pose.idle_thigh_splay[0],
+            loco_pose.idle_thigh_splay[1],
+            Vec3::new(loco_pose.pelvis_sway_x, 0.0, 0.0),
+            0.0,
+            0.0,
+            loco_pose.pelvis_roll,
+        )
+    };
+
+    let (
+        mut arm_adduct_l,
+        mut arm_pitch_l,
+        mut elbow_flex_l,
+        mut arm_adduct_r,
+        mut arm_pitch_r,
+        mut elbow_flex_r,
+    ) = if driving {
+        (0.44, 0.88, 0.62, 0.44, 0.88, 0.62)
+    } else if pushing_cart {
+        (0.48, 0.68, 0.52, 0.48, 0.68, 0.52)
+    } else if supine {
+        (0.54, 0.16, 0.68, 0.54, 0.18, 0.76)
+    } else if posture == ActorPosture::TakeShower {
+        let s = (ph * 4.6).sin() * 0.20;
+        (0.24, 1.18 - s, 1.42, 0.24, 1.20 + s, 1.44)
+    } else if posture == ActorPosture::WashHands {
+        let s = (ph * 7.2).sin() * 0.08;
+        (0.44, 0.56 + s, 1.18, 0.44, 0.56 - s, 1.18)
+    } else if posture == ActorPosture::CleanSweep {
+        let sweep = (ph * 3.4).sin();
+        (
+            0.44 - sweep * 0.08,
+            0.56 + sweep * 0.14,
+            1.00,
+            0.42 + sweep * 0.08,
+            0.36 - sweep * 0.16,
+            0.86,
+        )
+    } else if posture == ActorPosture::TreatPatient {
+        let inspect = (ph * 1.9).sin() * 0.5 + 0.5;
+        (
+            0.44,
+            0.42,
+            1.25,
+            0.44 - inspect * 0.06,
+            0.50 + inspect * 0.30,
+            0.88 - inspect * 0.16,
+        )
+    } else if posture == ActorPosture::CookStove {
+        let orb_x = (ph * 4.8).cos();
+        let orb_z = (ph * 4.8).sin();
+        (
+            0.46,
+            0.48,
+            1.04,
+            0.44 + orb_x * 0.08,
+            0.58 + orb_z * 0.14,
+            1.04 - orb_z * 0.10,
+        )
+    } else if posture == ActorPosture::RepairUtility {
+        let ratchet = (ph * 6.5).sin();
+        (
+            0.46,
+            0.62,
+            0.92,
+            0.44,
+            0.66 + ratchet * 0.08,
+            0.98 + ratchet * 0.10,
+        )
+    } else if restock_shelf && posture == ActorPosture::WorkTending {
+        let pitch = 0.36 + restock_phase * 0.69;
+        let elbow = 1.06 - restock_phase * 0.34;
+        (0.42, pitch, elbow, 0.42, pitch, elbow)
+    } else if dispatch_freight && posture == ActorPosture::WorkTending {
+        (0.42, 0.48, 1.06, 0.42, 0.48, 1.06)
+    } else if posture == ActorPosture::OperateMachine {
+        let s = (ph * 3.1).sin() * 0.18;
+        (0.48, 0.56 - s, 0.96, 0.48, 0.60 + s, 1.02)
+    } else if posture == ActorPosture::ShopBrowse {
+        let reach = (((ph * 0.65).sin() - 0.10).max(0.0) / 0.90).powf(1.2);
+        (
+            loco_pose.idle_arm_adduct[0],
+            0.06,
+            0.24,
+            0.50 - reach * 0.10,
+            0.18 + reach * 0.62,
+            0.34 + reach * 0.60,
+        )
+    } else if posture == ActorPosture::EntertainCheer {
+        let s = (ph * 4.6).sin() * 0.24;
+        (0.24, 0.82 - s, 1.14, 0.24, 0.86 + s, 1.16)
+    } else if seated {
+        (0.46, 0.54, 1.06, 0.46, 0.54, 1.06)
+    } else if posture == ActorPosture::CarryBag {
+        (
+            loco_pose.idle_arm_adduct[0],
+            loco_pose.arm_swing[0],
+            0.22 + loco_pose.forearm_lag_flex[0],
+            0.58,
+            0.10,
+            0.34,
+        )
+    } else if walking {
+        (
+            loco_pose.idle_arm_adduct[0],
+            loco_pose.arm_swing[0],
+            0.22 + loco_pose.forearm_lag_flex[0],
+            loco_pose.idle_arm_adduct[1],
+            loco_pose.arm_swing[1],
+            0.22 + loco_pose.forearm_lag_flex[1],
+        )
+    } else if posture == ActorPosture::ConverseNatural {
+        let g_r = (((ph * 0.95).sin() - 0.15).max(0.0) / 0.85).powf(1.2);
+        (
+            loco_pose.idle_arm_adduct[0],
+            0.04,
+            0.24,
+            loco_pose.idle_arm_adduct[1] - g_r * 0.10,
+            0.04 + g_r * 0.18,
+            0.24 + g_r * 0.58,
+        )
+    } else {
+        // M4 relaxed arms clearing A-pose flare on LOD1 too!
+        (
+            loco_pose.idle_arm_adduct[0],
+            loco_pose.idle_arm_pitch[0],
+            loco_pose.idle_elbow_flex[0],
+            loco_pose.idle_arm_adduct[1],
+            loco_pose.idle_arm_pitch[1],
+            loco_pose.idle_elbow_flex[1],
+        )
+    };
+
+    let gesture_kind = gesture_opt
+        .filter(|g| g.active)
+        .map_or(SkuGestureKind::None, |g| g.kind);
+    let mut head_pitch_add = 0.0_f32;
+    if let Some(g) = gesture_opt.filter(|g| g.active) {
+        let gd = evaluate_sku_gesture_overlay(g);
+        if gd.weight > 0.005 {
+            let w = gd.weight;
+            if let Some(v) = gd.arm_adduct_l {
+                arm_adduct_l += (v - arm_adduct_l) * w;
+            }
+            if let Some(v) = gd.arm_pitch_l {
+                arm_pitch_l += (v - arm_pitch_l) * w;
+            }
+            if let Some(v) = gd.elbow_flex_l {
+                elbow_flex_l += (v - elbow_flex_l) * w;
+            }
+            if let Some(v) = gd.arm_adduct_r {
+                arm_adduct_r += (v - arm_adduct_r) * w;
+            }
+            if let Some(v) = gd.arm_pitch_r {
+                arm_pitch_r += (v - arm_pitch_r) * w;
+            }
+            if let Some(v) = gd.elbow_flex_r {
+                elbow_flex_r += (v - elbow_flex_r) * w;
+            }
+            head_pitch_add = gd.head_pitch_add;
+        }
+    }
+
+    let (arm_ik_deltas_l, arm_ik_deltas_r) = if driving {
+        let steer_rad = (actor.yaw_vel_rad_s * 0.45).clamp(-0.75, 0.75);
+        let ([(ul, fl), (ur, fr)], [cl_drv, cr_drv]) =
+            solve_npc_driver_steering_cc0_arms(steer_rad, false);
+        (
+            Some(crate::explorer_figure::solve_cc0_arm_deltas(
+                false, cl_drv, ul, fl,
+            )),
+            Some(crate::explorer_figure::solve_cc0_arm_deltas(
+                true, cr_drv, ur, fr,
+            )),
+        )
+    } else {
+        (None, None)
+    };
+
+    PrecomputedActorBiomech {
+        ph,
+        posture,
+        gesture_kind,
+        driving,
+        reading,
+        breath_024,
+        vor_head_yaw_rad: actor.vor_head_yaw_rad,
+        eye_pitch_facs: 0.0,
+        eye_glance_yaw: loco_pose.eye_glance_yaw,
+        eye_glance_pitch: loco_pose.eye_glance_pitch,
+        jaw_rad: 0.0,
+        hips_offset,
+        hips_yaw,
+        hips_pitch,
+        hips_roll,
+        spine_pitch: match posture {
+            ActorPosture::CleanSweep => 0.10,
+            ActorPosture::TreatPatient => 0.055,
+            ActorPosture::CookStove => 0.095,
+            ActorPosture::RepairUtility => 0.14,
+            _ if walking => loco_pose.pelvis_pitch_lean * 0.55,
+            _ => 0.01,
+        },
+        spine_roll: if seated || supine {
+            0.0
+        } else {
+            loco_pose.spine_roll
+        },
+        spine1_pitch: match posture {
+            ActorPosture::CleanSweep => 0.06,
+            ActorPosture::CookStove => 0.07,
+            ActorPosture::RepairUtility => 0.09,
+            _ if walking => loco_pose.pelvis_pitch_lean * 0.45,
+            _ => 0.0,
+        },
+        spine1_yaw: if posture == ActorPosture::CleanSweep {
+            (ph * 3.4).sin() * 0.24
+        } else if walking {
+            loco_pose.thorax_yaw * 0.45
+        } else {
+            0.0
+        },
+        chest_pitch: loco_pose.breath_pitch,
+        chest_yaw: if posture == ActorPosture::CleanSweep {
+            (ph * 3.4).sin() * 0.16
+        } else if walking {
+            loco_pose.thorax_yaw * 0.55
+        } else {
+            0.0
+        },
+        head_yaw_extra: loco_pose.head_glance_yaw,
+        head_pitch_extra: match posture {
+            ActorPosture::CleanSweep | ActorPosture::CookStove => 0.24,
+            ActorPosture::TreatPatient => 0.22,
+            ActorPosture::RepairUtility => 0.18,
+            _ => loco_pose.head_glance_pitch,
+        } + head_pitch_add,
+        head_roll_extra: 0.0,
+        hip_pitch_l,
+        hip_pitch_r,
+        hip_splay_l,
+        hip_splay_r,
+        knee_flex_l,
+        knee_flex_r,
+        ankle_pitch_l: if seated || supine {
+            0.0
+        } else {
+            loco_pose.world_ankle_dorsi[0]
+        },
+        ankle_pitch_r: if seated || supine {
+            0.0
+        } else {
+            loco_pose.world_ankle_dorsi[1]
+        },
+        foot_bank_rad: 0.0,
+        mtp_toe_l: if walking {
+            loco_pose.mtp_toe_dorsi[0]
+        } else {
+            0.0
+        },
+        mtp_toe_r: if walking {
+            loco_pose.mtp_toe_dorsi[1]
+        } else {
+            0.0
+        },
+        clavicle_lift_l: loco_pose.clavicle_breath_lift,
+        clavicle_lift_r: loco_pose.clavicle_breath_lift,
+        clavicle_protract_l: 0.0,
+        clavicle_protract_r: 0.0,
+        arm_adduct_l,
+        arm_adduct_r,
+        arm_pitch_l,
+        arm_pitch_r,
+        arm_yaw_l: 0.0,
+        arm_yaw_r: 0.0,
+        elbow_flex_l,
+        elbow_flex_r,
+        arm_ik_deltas_l,
+        arm_ik_deltas_r,
+        wrist_flex_l: 0.04,
+        wrist_flex_r: 0.04,
+        wrist_roll_l: 0.14,
+        wrist_roll_r: -0.14,
+        finger_curl_l: 0.30,
+        finger_curl_r: 0.30,
+        finger_splay_l: 1.0,
+        finger_splay_r: 1.0,
+    }
+}
+
+/// Sample dual-foot `(dy_l, dy_r, [pitch_l, pitch_r], cross_slope_rad)` **longitudinal + lateral**
+/// terrain/plaza/road/bridge/stair surface elevation deltas relative to `actor_pos.y` (M5!).
+fn sample_dual_foot_ground_deltas(
+    expedition: Option<&Expedition>,
+    grounding: &mut sandbox_world::site_cast_sim::CrowdGroundingScratch,
+    actor_pos: Vec3,
+    yaw_rad: f32,
+    posture: ActorPosture,
+    foot_fwd_l: f32,
+    foot_fwd_r: f32,
+) -> (f32, f32, [f32; 2], f32) {
+    if matches!(
+        posture,
+        ActorPosture::SitTable
+            | ActorPosture::SitReading
+            | ActorPosture::UseToilet
+            | ActorPosture::SupineBed
+    ) {
+        return (0.0, 0.0, [0.0, 0.0], 0.0);
+    }
+    let Some(exp) = expedition else {
+        return (0.0, 0.0, [0.0, 0.0], 0.0);
+    };
+    if exp.world.active_building_plan().is_some() || exp.world.player_level() != 0 {
+        return (0.0, 0.0, [0.0, 0.0], 0.0);
+    }
+    let ro = ground(exp.render_origin);
+    let (sy, cy) = yaw_rad.sin_cos();
+    let fwd_x = sy;
+    let fwd_z = cy;
+    let left_x = cy;
+    let left_z = -sy;
+    let wx = ro.x + actor_pos.x;
+    let wz = ro.z + actor_pos.z;
+
+    let sample_foot = |grounding: &mut sandbox_world::site_cast_sim::CrowdGroundingScratch,
+                       lat_s: f32,
+                       fwd_off: f32|
+     -> (f32, f32) {
+        let fx = wx + left_x * (lat_s * 0.105) + fwd_x * fwd_off;
+        let fz = wz + left_z * (lat_s * 0.105) + fwd_z * fwd_off;
+        let (y_mid, w_mid) = grounding.resolve_world_surface_y(&exp.world, [fx, fz]);
+        if !w_mid {
+            return (0.0, 0.0);
+        }
+        let dy = (y_mid - actor_pos.y).clamp(-0.24, 0.28);
+        // Sample toe vs heel longitudinally (`±0.11 m`) to match slope pitch cleanly!
+        let (y_toe, wt) =
+            grounding.resolve_world_surface_y(&exp.world, [fx + fwd_x * 0.11, fz + fwd_z * 0.11]);
+        let (y_heel, wh) =
+            grounding.resolve_world_surface_y(&exp.world, [fx - fwd_x * 0.11, fz - fwd_z * 0.11]);
+        let pitch = if wt && wh {
+            ((y_toe - y_heel) / 0.22).atan().clamp(-0.34, 0.34)
+        } else {
+            0.0
+        };
+        (dy, pitch)
+    };
+
+    let (dy_l, pitch_l) = sample_foot(grounding, 1.0, foot_fwd_l);
+    let (dy_r, pitch_r) = sample_foot(grounding, -1.0, foot_fwd_r);
+    let cross_slope = ((dy_l - dy_r) / 0.21).atan().clamp(-0.35, 0.35);
+    (dy_l, dy_r, [pitch_l, pitch_r], cross_slope)
+}
+
+/// Evaluate pure character-space `(delta_pos, rot, use_char_conjugate)` for any bone in an
+/// evaluated [`PrecomputedActorBiomech`] frame (`M5` conjugate rest frames + exact shin-tilt
+/// ankle subtraction + symmetric outward-positive thigh splay!).
+fn eval_biomech_bone_target(
+    role: Cc0BoneRole,
+    eval: &PrecomputedActorBiomech,
+) -> (Vec3, Quat, bool) {
+    match role {
+        Cc0BoneRole::Hips => (
+            eval.hips_offset,
+            (Quat::from_rotation_y(eval.hips_yaw)
+                * Quat::from_rotation_z(eval.hips_roll)
+                * Quat::from_rotation_x(eval.hips_pitch))
+            .normalize(),
+            true,
+        ),
+        Cc0BoneRole::Spine => (
+            Vec3::ZERO,
+            (Quat::from_rotation_x(eval.spine_pitch) * Quat::from_rotation_z(eval.spine_roll))
+                .normalize(),
+            true,
+        ),
+        Cc0BoneRole::Spine1 => (
+            Vec3::ZERO,
+            (Quat::from_rotation_x(eval.spine1_pitch) * Quat::from_rotation_y(eval.spine1_yaw))
+                .normalize(),
+            true,
+        ),
+        Cc0BoneRole::ChestOrSpine2 => (
+            Vec3::ZERO,
+            (Quat::from_rotation_x(eval.chest_pitch) * Quat::from_rotation_y(eval.chest_yaw))
+                .normalize(),
+            true,
+        ),
+        Cc0BoneRole::LClavicle => (
+            Vec3::ZERO,
+            (Quat::from_rotation_z(eval.clavicle_lift_l)
+                * Quat::from_rotation_y(-eval.clavicle_protract_l))
+            .normalize(),
+            true,
+        ),
+        Cc0BoneRole::RClavicle => (
+            Vec3::ZERO,
+            (Quat::from_rotation_z(-eval.clavicle_lift_r)
+                * Quat::from_rotation_y(eval.clavicle_protract_r))
+            .normalize(),
+            true,
+        ),
+        Cc0BoneRole::Neck => {
+            let yaw =
+                (eval.vor_head_yaw_rad * 0.35 + eval.head_yaw_extra * 0.35).clamp(-0.42, 0.42);
+            let pitch = eval.breath_024 * 0.012 + eval.head_pitch_extra * 0.35;
+            (
+                Vec3::ZERO,
+                (Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)).normalize(),
+                true,
+            )
+        }
+        Cc0BoneRole::Head => {
+            let ambient = if eval.reading || eval.posture == ActorPosture::LookAround {
+                0.0
+            } else {
+                (std::f32::consts::TAU * 0.11 * eval.ph).sin() * 0.05
+            };
+            let yaw = (eval.head_yaw_extra * 0.65 + ambient).clamp(-0.46, 0.46);
+            let roll =
+                (std::f32::consts::TAU * 0.16 * eval.ph + 0.7).sin() * 0.022 + eval.head_roll_extra;
+            let pitch = eval.breath_024 * 0.016 + eval.head_pitch_extra * 0.65;
+            (
+                Vec3::ZERO,
+                (Quat::from_rotation_y(yaw)
+                    * Quat::from_rotation_z(roll)
+                    * Quat::from_rotation_x(pitch))
+                .normalize(),
+                true,
+            )
+        }
+        Cc0BoneRole::Eye => {
+            let saccade =
+                (std::f32::consts::TAU * 0.35 * eval.ph).sin() * 0.025 + eval.eye_glance_yaw * 0.65;
+            let eye_pitch = eval.eye_pitch_facs * 0.5 + eval.eye_glance_pitch;
+            (
+                Vec3::ZERO,
+                (Quat::from_rotation_z(saccade) * Quat::from_rotation_x(-eye_pitch)).normalize(),
+                false,
+            )
+        }
+        Cc0BoneRole::Jaw => (Vec3::ZERO, Quat::from_rotation_x(eval.jaw_rad), true),
+        // M5 character-space thighs: `+hip_pitch` swings leg FORWARD (`-X`); `+hip_splay` spreads
+        // BOTH legs symmetrically OUTWARD (`L = +Z`, `R = -Z`), `-adduct` narrows idle stance!
+        Cc0BoneRole::LThigh => (
+            Vec3::ZERO,
+            (Quat::from_rotation_x(-eval.hip_pitch_l) * Quat::from_rotation_z(eval.hip_splay_l))
+                .normalize(),
+            true,
+        ),
+        Cc0BoneRole::RThigh => (
+            Vec3::ZERO,
+            (Quat::from_rotation_x(-eval.hip_pitch_r) * Quat::from_rotation_z(-eval.hip_splay_r))
+                .normalize(),
+            true,
+        ),
+        Cc0BoneRole::LShin => (Vec3::ZERO, Quat::from_rotation_x(eval.knee_flex_l), true),
+        Cc0BoneRole::RShin => (Vec3::ZERO, Quat::from_rotation_x(eval.knee_flex_r), true),
+        // M5 exact shin-tilt subtraction so toes NEVER plunge `-12°` idle or `-58°` push-off!
+        Cc0BoneRole::LFoot => (
+            Vec3::ZERO,
+            (Quat::from_rotation_x(compute_foot_char_pitch_delta(
+                eval.hip_pitch_l,
+                eval.knee_flex_l,
+                eval.ankle_pitch_l,
+            )) * Quat::from_rotation_z(eval.foot_bank_rad))
+            .normalize(),
+            true,
+        ),
+        Cc0BoneRole::RFoot => (
+            Vec3::ZERO,
+            (Quat::from_rotation_x(compute_foot_char_pitch_delta(
+                eval.hip_pitch_r,
+                eval.knee_flex_r,
+                eval.ankle_pitch_r,
+            )) * Quat::from_rotation_z(eval.foot_bank_rad))
+            .normalize(),
+            true,
+        ),
+        Cc0BoneRole::LToe => (Vec3::ZERO, Quat::from_rotation_x(-eval.mtp_toe_l), true),
+        Cc0BoneRole::RToe => (Vec3::ZERO, Quat::from_rotation_x(-eval.mtp_toe_r), true),
+        Cc0BoneRole::LUpperArm => {
+            if let Some((du, _)) = eval.arm_ik_deltas_l {
+                (Vec3::ZERO, du, false)
+            } else {
+                (
+                    Vec3::ZERO,
+                    (Quat::from_rotation_z(-eval.arm_adduct_l)
+                        * Quat::from_rotation_x(eval.arm_pitch_l)
+                        * Quat::from_rotation_y(eval.arm_yaw_l))
+                    .normalize(),
+                    false,
+                )
+            }
+        }
+        Cc0BoneRole::RUpperArm => {
+            if let Some((du, _)) = eval.arm_ik_deltas_r {
+                (Vec3::ZERO, du, false)
+            } else {
+                (
+                    Vec3::ZERO,
+                    (Quat::from_rotation_z(eval.arm_adduct_r)
+                        * Quat::from_rotation_x(eval.arm_pitch_r)
+                        * Quat::from_rotation_y(eval.arm_yaw_r))
+                    .normalize(),
+                    false,
+                )
+            }
+        }
+        Cc0BoneRole::LForearm => {
+            if let Some((_, df)) = eval.arm_ik_deltas_l {
+                (Vec3::ZERO, df, false)
+            } else {
+                (Vec3::ZERO, Quat::from_rotation_x(eval.elbow_flex_l), false)
+            }
+        }
+        Cc0BoneRole::RForearm => {
+            if let Some((_, df)) = eval.arm_ik_deltas_r {
+                (Vec3::ZERO, df, false)
+            } else {
+                (Vec3::ZERO, Quat::from_rotation_x(eval.elbow_flex_r), false)
+            }
+        }
+        Cc0BoneRole::LHand => (
+            Vec3::ZERO,
+            (Quat::from_rotation_z(-eval.wrist_flex_l) * Quat::from_rotation_y(eval.wrist_roll_l))
+                .normalize(),
+            false,
+        ),
+        Cc0BoneRole::RHand => (
+            Vec3::ZERO,
+            (Quat::from_rotation_z(eval.wrist_flex_r) * Quat::from_rotation_y(eval.wrist_roll_r))
+                .normalize(),
+            false,
+        ),
+        Cc0BoneRole::LFinger { digit, phalanx } | Cc0BoneRole::RFinger { digit, phalanx } => {
+            let is_right = matches!(role, Cc0BoneRole::RFinger { .. });
+            let sgn = if is_right { 1.0_f32 } else { -1.0_f32 };
+            let base_curl = if is_right {
+                eval.finger_curl_r
+            } else {
+                eval.finger_curl_l
+            };
+            let splay_cancel = if is_right {
+                eval.finger_splay_r
+            } else {
+                eval.finger_splay_l
+            };
+            let digit_mult = match digit {
+                0 => 0.45,
+                1 => 0.78,
+                2 => 0.96,
+                3 => 1.12,
+                _ => 1.28,
+            };
+            let phalanx_mult = match phalanx {
+                1 => 0.92,
+                2 => 1.10,
+                _ => 0.72,
+            };
+            let curl = (base_curl * digit_mult * phalanx_mult).clamp(0.03, 1.05);
+            let adduct_x = if phalanx == 1 {
+                match digit {
+                    0 => -0.14 * splay_cancel,
+                    1 => -0.16 * splay_cancel,
+                    2 => 0.0,
+                    3 => 0.09 * splay_cancel,
+                    _ => 0.18 * splay_cancel,
+                }
+            } else {
+                0.0
+            };
+            (
+                Vec3::ZERO,
+                (Quat::from_rotation_x(adduct_x) * Quat::from_rotation_z(sgn * curl)).normalize(),
+                false,
+            )
+        }
+    }
+}
+
+/// Captures rest bone poses (`rot` + character-space `rest_world_rot`) on spawn and drives
+/// `72`-joint / `38`-joint skeletal gait with M1–M6 unified locomotion, character-space conjugate
+/// frames, `C^2` Bollo quintic `PostureInertializer`, and zero 7.5 Hz stutter on moving `LOD1` rigs!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive_cc0_skeletal_biomech(
     mut commands: Commands,
     time: Res<Time>,
+    expedition: Option<Res<Expedition>>,
     mut frame_tick: Local<u32>,
-    mut eval_cache: Local<rustc_hash::FxHashMap<Entity, Option<PrecomputedActorBiomech>>>,
+    mut eval_cache: Local<
+        rustc_hash::FxHashMap<
+            Entity,
+            Option<(
+                PrecomputedActorBiomech,
+                Option<(
+                    Vec3,
+                    [Quat; sandbox_world::biomech_v12::POSTURE_INERTIAL_BONE_COUNT],
+                )>,
+            )>,
+        >,
+    >,
+    mut grounding_cache: Local<(
+        u64,
+        u32,
+        sandbox_world::site_cast_sim::CrowdGroundingScratch,
+    )>,
     handoffs: Option<Res<ActiveTwoActorHandoffs>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     parents: Query<&ChildOf>,
-    actors: Query<
+    mut actors: Query<
         (
             Entity,
             &SimCastActor,
@@ -5379,28 +9348,108 @@ fn drive_cc0_skeletal_biomech(
             Option<&LivingResidentActorRoot>,
             Option<&Visibility>,
             Has<CrowdCc0ActorTag>,
+            Option<&ActorLocomotionState>,
+            Option<&SkuGestureOverlay>,
+            Option<&mut ActorPostureInertializer>,
         ),
         Without<Cc0BoneRest>,
     >,
-    cc0_rigs: Query<(), With<Cc0ProceduralRig>>,
-    unbound_bones: Query<
-        (Entity, &Name, &Transform),
-        (Without<Cc0BoneRest>, Or<(Added<Name>, Added<ChildOf>)>),
+    cc0_rigs: Query<(), (With<Cc0ProceduralRig>, Without<PlayerCastActorRoot>)>,
+    mut unbound_bones: Query<
+        (Entity, &Name, &mut Transform),
+        (
+            Without<Cc0BoneRest>,
+            Without<SimCastActor>,
+            Or<(Added<Name>, Added<ChildOf>)>,
+        ),
     >,
-    mut bones: Query<(&mut Cc0BoneRest, &mut Transform)>,
+    mut bones: Query<(Entity, &mut Cc0BoneRest, &mut Transform), Without<SimCastActor>>,
 ) {
     *frame_tick = frame_tick.wrapping_add(1);
     let tick_n = *frame_tick;
 
-    for (ent, name, tf) in &unbound_bones {
-        if let Some(role) = Cc0BoneRole::from_name(name.as_str())
-            && let Some(actor_ent) = find_actor_ancestor_any(ent, &parents, &cc0_rigs)
-        {
+    // Bind newly spawned bones, computing exact character-space `rest_world_rot` for M5 conjugates!
+    if !unbound_bones.is_empty() {
+        let mut rest_rot_map: HashMap<Entity, Quat> = HashMap::with_capacity(128);
+        for (bent, rest, _) in &bones {
+            rest_rot_map.insert(bent, rest.rot);
+        }
+        let mut candidates: Vec<(Entity, Entity, Cc0BoneRole, Quat, Vec3, bool)> = Vec::new();
+        for (ent, name, mut tf) in &mut unbound_bones {
+            rest_rot_map.insert(ent, tf.rotation);
+            if let Some(role) = Cc0BoneRole::from_name(name.as_str())
+                && let Some(actor_ent) = find_actor_ancestor_any(ent, &parents, &cc0_rigs)
+            {
+                let is_lod0 = actors
+                    .get(actor_ent)
+                    .is_ok_and(|(_, a, _, _, _, _, _, _, _)| a.is_lod0);
+                if !is_lod0 && !role.is_lod1_core() {
+                    if let Cc0BoneRole::LFinger { digit, phalanx }
+                    | Cc0BoneRole::RFinger { digit, phalanx } = role
+                    {
+                        let sgn = if matches!(role, Cc0BoneRole::RFinger { .. }) {
+                            1.0_f32
+                        } else {
+                            -1.0_f32
+                        };
+                        let d_m = match digit {
+                            0 => 0.45,
+                            1 => 0.78,
+                            2 => 0.96,
+                            3 => 1.12,
+                            _ => 1.28,
+                        };
+                        let p_m = match phalanx {
+                            1 => 0.92,
+                            2 => 1.10,
+                            _ => 0.72,
+                        };
+                        let curl: f32 = (0.30_f32 * d_m * p_m).clamp(0.03, 1.05);
+                        let adduct_x = if phalanx == 1 {
+                            match digit {
+                                0 => -0.14,
+                                1 => -0.16,
+                                2 => 0.0,
+                                3 => 0.09,
+                                _ => 0.18,
+                            }
+                        } else {
+                            0.0
+                        };
+                        tf.rotation = (tf.rotation
+                            * Quat::from_rotation_x(adduct_x)
+                            * Quat::from_rotation_z(sgn * curl))
+                        .normalize();
+                    }
+                    continue;
+                }
+                candidates.push((ent, actor_ent, role, tf.rotation, tf.translation, is_lod0));
+            }
+        }
+        for (ent, actor_ent, role, local_rot, local_pos, _) in candidates {
+            let mut chain = [Quat::IDENTITY; 20];
+            let mut len = 0usize;
+            let mut cur = ent;
+            while cur != actor_ent && len < chain.len() {
+                if let Some(&r) = rest_rot_map.get(&cur) {
+                    chain[len] = r;
+                    len += 1;
+                }
+                let Ok(co) = parents.get(cur) else {
+                    break;
+                };
+                cur = co.parent();
+            }
+            let mut rest_world_rot = Quat::IDENTITY;
+            for r in chain[..len].iter().rev() {
+                rest_world_rot = (rest_world_rot * *r).normalize();
+            }
             commands.entity(ent).insert(Cc0BoneRest {
                 actor_ent,
                 role,
-                rot: tf.rotation,
-                pos: tf.translation,
+                rot: local_rot,
+                rest_world_rot,
+                pos: local_pos,
                 posed_once: false,
             });
         }
@@ -5413,110 +9462,106 @@ fn drive_cc0_skeletal_biomech(
         )
     });
     let t = time.elapsed_secs();
+    let dt = time.delta_secs().clamp(1.0 / 240.0, 0.1);
+    let exp_ref = expedition.as_deref();
+    if let Some(exp) = exp_ref {
+        let key = (exp.world.seed(), exp.world.generation_version());
+        if (grounding_cache.0, grounding_cache.1) != key {
+            grounding_cache.0 = key.0;
+            grounding_cache.1 = key.1;
+            grounding_cache.2.clear();
+        }
+    }
+    let grounding_scratch = &mut grounding_cache.2;
     eval_cache.clear();
 
-    let compute_actor_eval = |actor: &SimCastActor,
-                              res_opt: Option<&LivingResidentActorRoot>|
-     -> PrecomputedActorBiomech {
-        let actor_stable_id = res_opt.map_or(actor.dna.seed, |r| r.0);
-        let handoff_reach_w = handoffs
-            .as_deref()
-            .and_then(|h| h.actor_state(actor_stable_id))
-            .map_or(0.0, |(w, _, _)| w);
-        let ph = t + actor.phase_offset_s;
-        let stride_speed = compute_stride_locked_speed(
-            actor.dna,
-            actor.desired_posture,
-            actor.move_speed_mps,
-            actor.idle_speed_detune,
-        );
-        let walk_cycle = ph * stride_speed * 4.8;
-        let (walk_sin, walk_cos) = walk_cycle.sin_cos();
-        let walk2_sin_abs = (walk_cycle * 2.0).sin().abs();
-        let walking = actor.desired_posture.is_locomotion() && actor.move_speed_mps > 0.12;
-        let seated = matches!(
-            actor.desired_posture,
-            ActorPosture::SitTable | ActorPosture::SitReading
-        );
-        let reading = matches!(actor.desired_posture, ActorPosture::SitReading);
-        let has_prop = actor.desired_held_prop != ActorHeldProp::None;
-        let fw = actor.dna.footwear_spec();
-        let heel_pitch = (fw.heel_height_mm / 100.0 * 0.24).clamp(0.0, 0.28);
-        let breath_024 = (std::f32::consts::TAU * 0.24 * ph).sin();
-        let slouch = (f32::from(actor.dna.age_years.saturating_sub(55)) / 40.0) * 0.06;
-        let seat_drop = if seated {
-            actor
-                .seat_affordance
-                .as_ref()
-                .map_or(-0.42, |s| (s.seat_surface_y - 0.90).clamp(-0.52, -0.32))
-        } else {
-            0.0
-        };
-        let (splay_l, splay_r) = if seated {
-            (
-                project_seated_thigh_splay_rad(actor, -1.0),
-                project_seated_thigh_splay_rad(actor, 1.0),
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        let solve_arm_reach = |sgn: f32| -> f32 {
-            let shoulder = sandbox_world::zeroclip_v14::Vec3::new(sgn * 0.18, 0.0, 1.38);
-            let wrist_t = if seated {
-                sandbox_world::zeroclip_v14::Vec3::new(sgn * 0.16, 0.34, 0.78)
-            } else {
-                sandbox_world::zeroclip_v14::Vec3::new(sgn * 0.24, 0.14, 0.86)
-            };
-            let torso_obs = [CapsuleSdf {
-                a: sandbox_world::zeroclip_v14::Vec3::new(0.0, 0.0, 0.92),
-                b: sandbox_world::zeroclip_v14::Vec3::new(0.0, 0.0, 1.40),
-                radius: 0.145,
-            }];
-            let ik = solve_twostage_zeroclip_arm_ik(
-                shoulder,
-                wrist_t,
-                0.26,
-                0.25,
-                sandbox_world::zeroclip_v14::Vec3::new(sgn * 0.4, -0.5, -0.3),
-                0.0,
-                0.045,
-                0.015,
-                0.08,
-                &torso_obs,
-            );
-            (0.36 + (ik.elbow.y - shoulder.y).abs() * 0.5).clamp(0.24, 0.58)
-        };
-        let (ik_reach_l, ik_reach_r) = if seated || has_prop {
-            (solve_arm_reach(-1.0), solve_arm_reach(1.0))
-        } else {
-            (0.0, 0.0)
-        };
-        PrecomputedActorBiomech {
-            ph,
-            walk_sin,
-            walk_cos,
-            walk2_sin_abs,
-            walking,
-            seated,
-            reading,
-            has_prop,
-            heel_pitch,
-            breath_024,
-            slouch,
-            vor_head_yaw_rad: actor.vor_head_yaw_rad,
-            eye_pitch_facs: (actor.micro_acting.facs_24[19] - actor.micro_acting.facs_24[18])
-                * 0.14,
-            jaw_rad: (actor.micro_acting.facs_24[12] * 0.26).clamp(0.0, 0.32),
-            seat_drop,
-            splay_l,
-            splay_r,
-            handoff_reach_w,
-            ik_reach_l,
-            ik_reach_r,
-        }
-    };
+    const CORE_24_ROLES: [Cc0BoneRole; 24] = [
+        Cc0BoneRole::Hips,
+        Cc0BoneRole::Spine,
+        Cc0BoneRole::Spine1,
+        Cc0BoneRole::ChestOrSpine2,
+        Cc0BoneRole::LClavicle,
+        Cc0BoneRole::RClavicle,
+        Cc0BoneRole::Neck,
+        Cc0BoneRole::Head,
+        Cc0BoneRole::LThigh,
+        Cc0BoneRole::RThigh,
+        Cc0BoneRole::LShin,
+        Cc0BoneRole::RShin,
+        Cc0BoneRole::LFoot,
+        Cc0BoneRole::RFoot,
+        Cc0BoneRole::LToe,
+        Cc0BoneRole::RToe,
+        Cc0BoneRole::LUpperArm,
+        Cc0BoneRole::RUpperArm,
+        Cc0BoneRole::LForearm,
+        Cc0BoneRole::RForearm,
+        Cc0BoneRole::LHand,
+        Cc0BoneRole::RHand,
+        Cc0BoneRole::Jaw,
+        Cc0BoneRole::Eye,
+    ];
 
-    for (actor_ent, actor, actor_tf, res_opt, vis_opt, is_crowd) in &actors {
+    let compute_actor_eval =
+        |actor: &SimCastActor,
+         actor_tf: &Transform,
+         res_opt: Option<&LivingResidentActorRoot>,
+         loco_opt: Option<&ActorLocomotionState>,
+         gesture_opt: Option<&SkuGestureOverlay>,
+         grounding_scratch: &mut sandbox_world::site_cast_sim::CrowdGroundingScratch,
+         sample_ground: bool|
+         -> PrecomputedActorBiomech {
+            if !actor.is_lod0 {
+                return evaluate_cc0_biomech_lod1_with_state(actor, loco_opt, gesture_opt, t);
+            }
+            let actor_stable_id = res_opt.map_or(actor.dna.seed, |r| r.0);
+            let handoff_reach_w = handoffs
+                .as_deref()
+                .and_then(|h| h.actor_state(actor_stable_id))
+                .map_or(0.0, |(w, _, _)| w);
+            let (dy_l, dy_r, foot_pitch, cross_slope) = if sample_ground {
+                let (fl, fr) = loco_opt.map_or((0.0, 0.0), |l| {
+                    let p =
+                        evaluate_unified_locomotion(l, t + actor.phase_offset_s, 1.0, 0.0713, true);
+                    (p.foot_fwd[0], p.foot_fwd[1])
+                });
+                sample_dual_foot_ground_deltas(
+                    exp_ref,
+                    grounding_scratch,
+                    actor_tf.translation,
+                    actor.smoothed_yaw_rad,
+                    actor.desired_posture,
+                    fl,
+                    fr,
+                )
+            } else {
+                (0.0, 0.0, [0.0, 0.0], 0.0)
+            };
+            evaluate_cc0_biomech_pose_with_state(
+                actor,
+                loco_opt,
+                gesture_opt,
+                t,
+                handoff_reach_w,
+                dy_l,
+                dy_r,
+                foot_pitch,
+                cross_slope,
+            )
+        };
+
+    for (
+        actor_ent,
+        actor,
+        actor_tf,
+        res_opt,
+        vis_opt,
+        is_crowd,
+        loco_opt,
+        gesture_opt,
+        mut inert_opt,
+    ) in &mut actors
+    {
         if !cc0_rigs.contains(actor_ent) {
             continue;
         }
@@ -5524,17 +9569,18 @@ fn drive_cc0_skeletal_biomech(
             eval_cache.insert(actor_ent, None);
             continue;
         }
-        let cadence = if !is_crowd || actor.is_lod0 {
+        // M6: Remove choppy `cadence = 4/8` (`7.5 Hz`) stutter on visible moving `LOD1` rigs!
+        // Every visible moving `LOD1` rig updates every frame (`~0.4 µs/actor`, `< 0.10 ms` total).
+        let is_moving = actor.move_speed_mps > 0.05 || actor.desired_posture.is_locomotion();
+        let cadence = if !is_crowd || actor.is_lod0 || is_moving {
             1_u32
         } else if let Some((cam_pos, cam_fwd)) = cam_pose {
             let to_actor = (actor_tf.translation + Vec3::Y * 1.0) - cam_pos;
             let d2 = to_actor.length_squared();
             let in_frustum = d2 < 16.0 || (to_actor.normalize_or_zero().dot(cam_fwd) >= -0.25);
             if !in_frustum {
-                8
-            } else if d2 > 36.0 * 36.0 {
                 4
-            } else if d2 > 22.0 * 22.0 {
+            } else if d2 > 34.0 * 34.0 {
                 2
             } else {
                 1
@@ -5544,212 +9590,120 @@ fn drive_cc0_skeletal_biomech(
         };
         let active_this_frame =
             cadence <= 1 || ((tick_n.wrapping_add(actor_ent.index_u32())) & (cadence - 1)) == 0;
-        let eval = active_this_frame.then(|| compute_actor_eval(actor, res_opt));
+        let eval = active_this_frame.then(|| {
+            let ev = compute_actor_eval(
+                actor,
+                actor_tf,
+                res_opt,
+                loco_opt,
+                gesture_opt,
+                grounding_scratch,
+                actor.is_lod0,
+            );
+            let blended = inert_opt.as_deref_mut().map(|inert| {
+                let target_bones: [Quat; 24] =
+                    std::array::from_fn(|i| eval_biomech_bone_target(CORE_24_ROLES[i], &ev).1);
+                let pid = posture_state_id(ev.posture, ev.gesture_kind, ev.driving);
+                inert.evaluate_and_blend(pid, dt, ev.hips_offset, &target_bones)
+            });
+            (ev, blended)
+        });
         eval_cache.insert(actor_ent, eval);
     }
 
-    for (mut rest, mut tf) in &mut bones {
-        let eval = match eval_cache.get(&rest.actor_ent).copied() {
-            Some(Some(ev)) => ev,
+    for (_, mut rest, mut tf) in &mut bones {
+        let (eval, blended) = match eval_cache.get(&rest.actor_ent).copied() {
+            Some(Some(entry)) => entry,
             Some(None) if rest.posed_once => continue,
             _ => {
-                let Ok((_, actor, _, res_opt, _, _)) = actors.get(rest.actor_ent) else {
+                let Ok((_, actor, actor_tf, res_opt, _, _, loco_opt, gesture_opt, _)) =
+                    actors.get(rest.actor_ent)
+                else {
                     continue;
                 };
-                let ev = compute_actor_eval(actor, res_opt);
-                eval_cache.insert(rest.actor_ent, Some(ev));
-                ev
+                let ev = compute_actor_eval(
+                    actor,
+                    actor_tf,
+                    res_opt,
+                    loco_opt,
+                    gesture_opt,
+                    grounding_scratch,
+                    actor.is_lod0,
+                );
+                let entry = (ev, None);
+                eval_cache.insert(rest.actor_ent, Some(entry));
+                entry
             }
         };
         if !rest.posed_once {
             rest.posed_once = true;
         }
-        if rest.role == Cc0BoneRole::SpineNeutral {
-            continue;
+
+        let (mut delta_pos, mut rot, use_conjugate) = eval_biomech_bone_target(rest.role, &eval);
+        if let Some((blended_hips, blended_bones)) = blended {
+            if rest.role == Cc0BoneRole::Hips {
+                delta_pos = blended_hips;
+            }
+            if let Some(slot) = posture_inertial_slot(rest.role) {
+                rot = blended_bones[slot];
+            }
         }
 
-        let (delta_pos, delta_rot) = match rest.role {
-            Cc0BoneRole::Hips => {
-                if eval.seated {
-                    (Vec3::new(0.0, eval.seat_drop, 0.02), Quat::IDENTITY)
-                } else if eval.walking {
-                    let bob = eval.walk2_sin_abs * 0.026;
-                    let sway = eval.walk_sin * 0.018;
-                    (
-                        Vec3::new(sway, bob, 0.0),
-                        Quat::from_rotation_y(eval.walk_cos * 0.06),
-                    )
-                } else {
-                    (Vec3::ZERO, Quat::IDENTITY)
-                }
-            }
-            Cc0BoneRole::ChestOrSpine2 => {
-                let breath_pitch = eval.breath_024 * 0.028 + eval.slouch;
-                let counter_yaw = if eval.walking {
-                    -eval.walk_cos * 0.075
-                } else {
-                    0.0
-                };
-                (
-                    Vec3::ZERO,
-                    Quat::from_rotation_x(breath_pitch) * Quat::from_rotation_y(counter_yaw),
-                )
-            }
-            Cc0BoneRole::Neck => {
-                let yaw = eval.vor_head_yaw_rad * 0.45;
-                let breath_nod = eval.breath_024 * 0.012;
-                (
-                    Vec3::ZERO,
-                    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(breath_nod),
-                )
-            }
-            Cc0BoneRole::Head => {
-                let ambient = if eval.reading {
-                    0.0
-                } else {
-                    (std::f32::consts::TAU * 0.11 * eval.ph).sin() * 0.10
-                };
-                let yaw = (eval.vor_head_yaw_rad * 0.55 + ambient).clamp(-0.26, 0.26);
-                let roll = (std::f32::consts::TAU * 0.16 * eval.ph + 0.7).sin() * 0.028;
-                let pitch = if eval.reading {
-                    0.22
-                } else {
-                    eval.breath_024 * 0.016
-                };
-                (
-                    Vec3::ZERO,
-                    Quat::from_rotation_y(yaw)
-                        * Quat::from_rotation_z(roll)
-                        * Quat::from_rotation_x(pitch),
-                )
-            }
-            Cc0BoneRole::Eye => {
-                let saccade = (std::f32::consts::TAU * 0.35 * eval.ph).sin() * 0.08;
-                let eye_yaw = (eval.vor_head_yaw_rad * 0.65 + saccade).clamp(-0.28, 0.28);
-                let eye_pitch = if eval.reading {
-                    0.18
-                } else {
-                    eval.eye_pitch_facs
-                };
-                (
-                    Vec3::ZERO,
-                    Quat::from_rotation_z(eye_yaw) * Quat::from_rotation_x(-eye_pitch),
-                )
-            }
-            Cc0BoneRole::Jaw => (Vec3::ZERO, Quat::from_rotation_x(-eval.jaw_rad)),
-            Cc0BoneRole::LThigh => {
-                if eval.seated {
-                    (
-                        Vec3::ZERO,
-                        Quat::from_rotation_x(1.42) * Quat::from_rotation_z(-eval.splay_l),
-                    )
-                } else if eval.walking {
-                    (Vec3::ZERO, Quat::from_rotation_x(eval.walk_sin * 0.42))
-                } else {
-                    (Vec3::ZERO, Quat::IDENTITY)
-                }
-            }
-            Cc0BoneRole::RThigh => {
-                if eval.seated {
-                    (
-                        Vec3::ZERO,
-                        Quat::from_rotation_x(1.42) * Quat::from_rotation_z(eval.splay_r),
-                    )
-                } else if eval.walking {
-                    (Vec3::ZERO, Quat::from_rotation_x(-eval.walk_sin * 0.42))
-                } else {
-                    (Vec3::ZERO, Quat::IDENTITY)
-                }
-            }
-            Cc0BoneRole::LShin => {
-                if eval.seated {
-                    (Vec3::ZERO, Quat::from_rotation_x(-1.42))
-                } else if eval.walking {
-                    let bend = eval.walk_cos.max(0.0) * 0.56;
-                    (Vec3::ZERO, Quat::from_rotation_x(-bend))
-                } else {
-                    (Vec3::ZERO, Quat::IDENTITY)
-                }
-            }
-            Cc0BoneRole::RShin => {
-                if eval.seated {
-                    (Vec3::ZERO, Quat::from_rotation_x(-1.42))
-                } else if eval.walking {
-                    let bend = (-eval.walk_cos).max(0.0) * 0.56;
-                    (Vec3::ZERO, Quat::from_rotation_x(-bend))
-                } else {
-                    (Vec3::ZERO, Quat::IDENTITY)
-                }
-            }
-            Cc0BoneRole::Foot => (Vec3::ZERO, Quat::from_rotation_x(-eval.heel_pitch)),
-            Cc0BoneRole::LUpperArm | Cc0BoneRole::RUpperArm => {
-                let is_right = rest.role == Cc0BoneRole::RUpperArm;
-                let sgn = if is_right { 1.0_f32 } else { -1.0_f32 };
-                let base_adduct = Quat::from_rotation_z(sgn * (0.56 - eval.breath_024 * 0.02));
-                if is_right && eval.handoff_reach_w > 0.01 {
-                    let reach_fwd = 0.82 * eval.handoff_reach_w;
-                    let adduct = 0.56 * (1.0 - 0.30 * eval.handoff_reach_w);
-                    (
-                        Vec3::ZERO,
-                        Quat::from_rotation_z(sgn * adduct) * Quat::from_rotation_x(reach_fwd),
-                    )
-                } else if eval.seated || eval.has_prop {
-                    let reach_fwd = if is_right {
-                        eval.ik_reach_r
-                    } else {
-                        eval.ik_reach_l
-                    };
-                    (
-                        Vec3::ZERO,
-                        Quat::from_rotation_z(sgn * 0.50) * Quat::from_rotation_x(reach_fwd),
-                    )
-                } else if eval.walking {
-                    let swing = sgn * eval.walk_sin * 0.28;
-                    (Vec3::ZERO, base_adduct * Quat::from_rotation_x(swing))
-                } else {
-                    (Vec3::ZERO, base_adduct)
-                }
-            }
-            Cc0BoneRole::LForearm | Cc0BoneRole::RForearm => {
-                let is_right = rest.role == Cc0BoneRole::RForearm;
-                let bend = if is_right && eval.handoff_reach_w > 0.01 {
-                    0.18 + 0.72 * eval.handoff_reach_w
-                } else if eval.seated || eval.has_prop {
-                    0.88
-                } else if eval.walking {
-                    let fwd = if is_right {
-                        eval.walk_sin.max(0.0)
-                    } else {
-                        (-eval.walk_sin).max(0.0)
-                    };
-                    0.22 + fwd * 0.22
-                } else {
-                    0.18
-                };
-                (Vec3::ZERO, Quat::from_rotation_x(bend))
-            }
-            Cc0BoneRole::SpineNeutral => (Vec3::ZERO, Quat::IDENTITY),
-        };
-
         tf.translation = rest.pos + delta_pos;
-        tf.rotation = (rest.rot * delta_rot).normalize();
+        tf.rotation = if use_conjugate {
+            apply_char_space_bone_delta(rest.rot, rest.rest_world_rot, rot)
+        } else {
+            (rest.rot * rot).normalize()
+        };
     }
 }
 
 /// Keeps `OgcClothSimJob::obstacles` synchronized with live animated `LOD0` joint capsules
 /// (`GlobalTransform`s for hips, chest, neck, head, arms, thighs, shins) and nearby
-/// `FurnAffordanceSDF` obstacles every frame (`0` GPU->CPU readback!).
+/// `FurnAffordanceSDF` obstacles with zero per-frame heap `String` allocations!
 fn sync_ogc_cloth_obstacles(
+    mut frame_tick: Local<u32>,
     actors: Query<(&SimCastActor, &GlobalTransform)>,
     children_q: Query<&Children>,
     bone_nodes: Query<(&Name, &GlobalTransform), Without<OgcClothSimJob>>,
     mut jobs: Query<&mut OgcClothSimJob>,
 ) {
+    *frame_tick = frame_tick.wrapping_add(1);
+    let tick = *frame_tick;
+
+    let bone_slot = |n: &str| -> Option<usize> {
+        match n {
+            "Hips" => Some(0),
+            "Spine1" => Some(1),
+            "Spine2" => Some(2),
+            "Chest" => Some(3),
+            "Neck" => Some(4),
+            "Head" => Some(5),
+            "L_Thigh" => Some(6),
+            "L_Shin" => Some(7),
+            "L_Foot" => Some(8),
+            "R_Thigh" => Some(9),
+            "R_Shin" => Some(10),
+            "R_Foot" => Some(11),
+            "L_UpperArm" => Some(12),
+            "L_Forearm" => Some(13),
+            "L_Hand" => Some(14),
+            "R_UpperArm" => Some(15),
+            "R_Forearm" => Some(16),
+            "R_Hand" => Some(17),
+            _ => None,
+        }
+    };
+
     let mut actor_obs_cache: HashMap<Entity, Vec<OgcCapsuleObstacle>> = HashMap::new();
-    let mut bone_positions: HashMap<String, Vec3> = HashMap::with_capacity(20);
     let mut stack: Vec<Entity> = Vec::with_capacity(64);
 
     for mut job in &mut jobs {
+        // Stagger per-actor capsule obstacle updates at 30 Hz (zero visible difference on cloth
+        // colliders, cuts bone tree traversal CPU in half).
+        if !job.obstacles.is_empty() && ((tick.wrapping_add(job.actor_root.index_u32())) & 1) != 0 {
+            continue;
+        }
         let obs = if let Some(cached) = actor_obs_cache.get(&job.actor_root) {
             cached.clone()
         } else {
@@ -5759,39 +9713,15 @@ fn sync_ogc_cloth_obstacles(
             let world_from_local = gtf.to_matrix();
             let local_from_world = world_from_local.inverse();
 
-            bone_positions.clear();
+            let mut bone_pos_arr: [Option<Vec3>; 18] = [None; 18];
             stack.clear();
             stack.push(job.actor_root);
             while let Some(cur) = stack.pop() {
-                if let Ok((name, b_gtf)) = bone_nodes.get(cur) {
-                    let n = name.as_str();
-                    if matches!(
-                        n,
-                        "Hips"
-                            | "Spine"
-                            | "Spine1"
-                            | "Spine2"
-                            | "Chest"
-                            | "Neck"
-                            | "Head"
-                            | "L_UpperArm"
-                            | "L_Forearm"
-                            | "L_Hand"
-                            | "R_UpperArm"
-                            | "R_Forearm"
-                            | "R_Hand"
-                            | "L_Thigh"
-                            | "L_Shin"
-                            | "L_Foot"
-                            | "R_Thigh"
-                            | "R_Shin"
-                            | "R_Foot"
-                    ) {
-                        bone_positions.insert(
-                            n.to_string(),
-                            local_from_world.transform_point3(b_gtf.translation()),
-                        );
-                    }
+                if let Ok((name, b_gtf)) = bone_nodes.get(cur)
+                    && let Some(slot) = bone_slot(name.as_str())
+                {
+                    bone_pos_arr[slot] =
+                        Some(local_from_world.transform_point3(b_gtf.translation()));
                 }
                 if let Ok(children) = children_q.get(cur) {
                     stack.extend(children.iter());
@@ -5799,7 +9729,7 @@ fn sync_ogc_cloth_obstacles(
             }
 
             let mut built = build_live_body_capsules_from_bones(actor.height_scale, |name| {
-                bone_positions.get(name).copied()
+                bone_slot(name).and_then(|s| bone_pos_arr[s])
             });
             if let Some(ref seat) = actor.seat_affordance {
                 append_furn_affordance_capsules(seat, world_from_local, &mut built);
@@ -5815,11 +9745,8 @@ fn sync_ogc_cloth_obstacles(
                     }
                     _ => HeldPropContactKind::BistroServingTray,
                 };
-                let hand_local = bone_positions.get("R_Hand").copied().unwrap_or(Vec3::new(
-                    0.16,
-                    0.98 * actor.height_scale,
-                    0.34,
-                ));
+                let hand_local =
+                    bone_pos_arr[17].unwrap_or(Vec3::new(0.16, 0.98 * actor.height_scale, 0.34));
                 let hand_zup = ZVec3::from_y_up(hand_local.to_array());
                 let prop_cap = HeldPropClothCapsule::from_hand_sweep(
                     contact_kind,
@@ -5863,9 +9790,10 @@ fn spawn_briefcase_prop(
             Name::new("HeldProp_Briefcase"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::Briefcase,
+                kind: UnifiedPropKind::Briefcase,
                 base_rot: rot,
                 pendulum: Some(PropPendulum1Dof::briefcase_default()),
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.055, 0.0) + rot * Vec3::new(-0.042, 0.0, 0.0),
@@ -5945,9 +9873,10 @@ fn spawn_trekking_pole_prop(
             Name::new("HeldProp_TrekkingPole"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::TrekkingPole,
+                kind: UnifiedPropKind::TrekkingPole,
                 base_rot: rot,
                 pendulum: None,
+                open_ease: 1.0,
             },
             Transform::from_translation(Vec3::new(0.0, 0.055, 0.0)).with_rotation(rot),
             Visibility::Hidden,
@@ -6012,9 +9941,10 @@ fn spawn_espresso_cup_prop(
             Name::new("HeldProp_EspressoCup"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::EspressoCup,
+                kind: UnifiedPropKind::EspressoCup,
                 base_rot: rot,
                 pendulum: None,
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.050, 0.0) + rot * Vec3::new(0.015, 0.024, 0.02),
@@ -6063,9 +9993,10 @@ fn spawn_open_book_prop(
             Name::new("HeldProp_OpenBook"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::OpenBook,
+                kind: UnifiedPropKind::OpenBook,
                 base_rot: rot,
                 pendulum: None,
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.052, 0.0) + rot * Vec3::new(-0.085, 0.032, 0.04),
@@ -6134,9 +10065,10 @@ fn spawn_cast_iron_skillet_prop(
             Name::new("HeldProp_CastIronSkillet"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::CastIronSkillet,
+                kind: UnifiedPropKind::CastIronSkillet,
                 base_rot: rot,
                 pendulum: None,
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.052, 0.0) + rot * Vec3::new(0.0, 0.025, 0.04),
@@ -6188,9 +10120,10 @@ fn spawn_wooden_tasting_spoon_prop(
             Name::new("HeldProp_WoodenTastingSpoon"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::WoodenTastingSpoon,
+                kind: UnifiedPropKind::WoodenTastingSpoon,
                 base_rot: rot,
                 pendulum: None,
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.050, 0.0) + rot * Vec3::new(0.0, 0.018, 0.02),
@@ -6237,9 +10170,10 @@ fn spawn_woven_market_tote_prop(
             Name::new("HeldProp_WovenMarketTote"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::WovenMarketTote,
+                kind: UnifiedPropKind::WovenMarketTote,
                 base_rot: rot,
                 pendulum: Some(PropPendulum1Dof::briefcase_default()),
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.055, 0.0) + rot * Vec3::new(-0.052, 0.0, 0.0),
@@ -6325,9 +10259,10 @@ fn spawn_brass_lantern_prop(
             Name::new("HeldProp_BrassLantern"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::BrassLantern,
+                kind: UnifiedPropKind::BrassLantern,
                 base_rot: rot,
                 pendulum: Some(PropPendulum1Dof::lantern_default()),
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.055, 0.0) + rot * Vec3::new(-0.045, 0.0, 0.03),
@@ -6400,9 +10335,10 @@ fn spawn_glacier_cleaver_prop(
             Name::new("HeldProp_GlacierCleaver"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::GlacierCleaver,
+                kind: UnifiedPropKind::GlacierCleaver,
                 base_rot: rot,
                 pendulum: None,
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.052, 0.0) + rot * Vec3::new(-0.015, 0.015, 0.05),
@@ -6454,9 +10390,10 @@ fn spawn_luthier_violin_prop(
             Name::new("HeldProp_LuthierViolin"),
             ActorHandPropSocket {
                 actor_ent,
-                kind: HeldPropKind::LuthierViolin,
+                kind: UnifiedPropKind::LuthierViolin,
                 base_rot: rot,
                 pendulum: None,
+                open_ease: 1.0,
             },
             Transform::from_translation(
                 Vec3::new(0.0, 0.052, 0.0) + rot * Vec3::new(0.028, 0.024, 0.06),
@@ -6503,26 +10440,552 @@ fn spawn_luthier_violin_prop(
     }
 }
 
+fn spawn_broom_mop_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let base_rot = hand_socket_rotation(
+        Vec3::new(0.253, -0.447, 0.858),
+        Vec3::new(-0.028, 0.883, 0.468),
+    );
+    let rot = base_rot * Quat::from_rotation_x(0.22);
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_BroomMop"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::BroomMop,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 1.0,
+            },
+            Transform::from_translation(Vec3::new(0.0, 0.055, 0.0)).with_rotation(rot),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    for (mesh, mat, offset) in [
+        (
+            labor.broom_handle.clone(),
+            p.mat_olivewood.clone(),
+            Vec3::new(0.0, -0.34, 0.0),
+        ),
+        (
+            labor.broom_cap.clone(),
+            p.mat_brass.clone(),
+            Vec3::new(0.0, -0.95, 0.0),
+        ),
+        (
+            labor.broom_bristles.clone(),
+            p.mat_wicker_tote.clone(),
+            Vec3::new(0.0, -1.025, 0.0),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset),
+            ChildOf(root),
+        ));
+    }
+}
+
+fn spawn_medical_clipboard_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let base_rot = hand_socket_rotation(
+        Vec3::new(0.191, 0.322, 0.927),
+        Vec3::new(0.076, 0.937, -0.341),
+    );
+    let rot = base_rot * Quat::from_rotation_x(-0.46);
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_MedicalClipboard"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::MedicalClipboard,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 1.0,
+            },
+            Transform::from_translation(
+                Vec3::new(0.0, 0.052, 0.0) + rot * Vec3::new(-0.06, 0.025, 0.05),
+            )
+            .with_rotation(rot),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    for (mesh, mat, offset) in [
+        (
+            labor.clipboard_board.clone(),
+            p.mat_aluminum.clone(),
+            Vec3::ZERO,
+        ),
+        (
+            labor.clipboard_paper.clone(),
+            p.mat_pages.clone(),
+            Vec3::new(0.0, 0.008, -0.01),
+        ),
+        (
+            labor.clipboard_clip.clone(),
+            p.mat_brass.clone(),
+            Vec3::new(0.0, 0.014, 0.12),
+        ),
+        (
+            labor.cross_h.clone(),
+            p.mat_produce_red.clone(),
+            Vec3::new(0.0, 0.013, 0.02),
+        ),
+        (
+            labor.cross_v.clone(),
+            p.mat_produce_red.clone(),
+            Vec3::new(0.0, 0.013, 0.02),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset),
+            ChildOf(root),
+        ));
+    }
+}
+
+fn spawn_utility_wrench_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let rot = hand_socket_rotation(
+        Vec3::new(0.152, -0.766, 0.624),
+        Vec3::new(0.320, 0.636, 0.702),
+    );
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_UtilityWrench"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::UtilityWrench,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 1.0,
+            },
+            Transform::from_translation(
+                Vec3::new(0.0, 0.052, 0.0) + rot * Vec3::new(-0.01, 0.012, 0.04),
+            )
+            .with_rotation(rot),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    for (mesh, mat, offset) in [
+        (
+            labor.wrench_shaft.clone(),
+            p.mat_aluminum.clone(),
+            Vec3::new(0.0, 0.0, 0.08),
+        ),
+        (
+            labor.wrench_jaw.clone(),
+            p.mat_cast_iron.clone(),
+            Vec3::new(0.0, 0.0, 0.22),
+        ),
+        (
+            p.case_clasp.clone(),
+            p.mat_brass.clone(),
+            Vec3::new(0.0, 0.0, 0.17),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset),
+            ChildOf(root),
+        ));
+    }
+}
+
+fn spawn_supply_crate_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let rot = hand_socket_rotation(
+        Vec3::new(0.221, -0.827, 0.517),
+        Vec3::new(0.340, 0.562, 0.754),
+    );
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_SupplyCrate"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::SupplyCrate,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 1.0,
+            },
+            Transform::from_translation(
+                Vec3::new(0.0, 0.055, 0.0) + rot * Vec3::new(-0.04, 0.03, 0.12),
+            )
+            .with_rotation(rot),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    for (mesh, mat, offset) in [
+        (
+            labor.crate_body.clone(),
+            p.mat_olivewood.clone(),
+            Vec3::ZERO,
+        ),
+        (
+            labor.crate_band.clone(),
+            p.mat_cast_iron.clone(),
+            Vec3::new(0.0, 0.06, 0.0),
+        ),
+        (
+            labor.crate_band.clone(),
+            p.mat_cast_iron.clone(),
+            Vec3::new(0.0, -0.06, 0.0),
+        ),
+        (
+            labor.crate_label.clone(),
+            p.mat_pages.clone(),
+            Vec3::new(0.0, 0.104, 0.0),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset),
+            ChildOf(root),
+        ));
+    }
+}
+
+fn spawn_umbrella_canopy_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    dna: ResidentDNA,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let base_rot = hand_socket_rotation(
+        Vec3::new(0.253, -0.447, 0.858),
+        Vec3::new(-0.028, 0.883, 0.468),
+    );
+    let rot = base_rot * Quat::from_rotation_x(-0.08);
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_UmbrellaCanopy"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::UmbrellaCanopy,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 0.0,
+            },
+            Transform::from_translation(Vec3::new(0.0, 0.055, 0.0))
+                .with_rotation(rot)
+                .with_scale(Vec3::splat(0.001)),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    let canopy_mat = labor.umbrella_canopy_mats.as_ref().map_or_else(
+        || p.mat_book_cover.clone(),
+        |mats| mats[umbrella_canopy_swatch_idx(dna)].clone(),
+    );
+    for (mesh, mat, offset) in [
+        (
+            labor.umbrella_handle.clone(),
+            p.mat_olivewood.clone(),
+            Vec3::new(0.0, 0.0, 0.0),
+        ),
+        (
+            labor.umbrella_shaft.clone(),
+            p.mat_aluminum.clone(),
+            Vec3::new(0.0, 0.38, 0.0),
+        ),
+        (
+            labor.umbrella_canopy.clone(),
+            canopy_mat,
+            Vec3::new(0.0, 0.66, 0.0),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset),
+            ChildOf(root),
+        ));
+    }
+}
+
+fn spawn_beverage_bottle_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let rot = hand_socket_rotation(
+        Vec3::new(-0.057, 0.187, 0.981),
+        Vec3::new(-0.550, 0.814, -0.187),
+    );
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_BeverageBottle"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::BeverageBottle,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 1.0,
+            },
+            Transform::from_translation(
+                Vec3::new(0.0, 0.050, 0.0) + rot * Vec3::new(0.012, 0.020, 0.018),
+            )
+            .with_rotation(rot),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    for (mesh, mat, offset) in [
+        (
+            labor.bottle_body.clone(),
+            p.mat_produce_herb.clone(),
+            Vec3::new(0.0, 0.020, 0.0),
+        ),
+        (
+            labor.bottle_neck.clone(),
+            p.mat_pages.clone(),
+            Vec3::new(0.0, 0.135, 0.0),
+        ),
+        (
+            labor.bottle_cap.clone(),
+            p.mat_aluminum.clone(),
+            Vec3::new(0.0, 0.180, 0.0),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset),
+            ChildOf(root),
+        ));
+    }
+}
+
+fn spawn_flower_bouquet_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let base_rot = hand_socket_rotation(
+        Vec3::new(0.191, 0.322, 0.927),
+        Vec3::new(0.076, 0.937, -0.341),
+    );
+    let rot = base_rot * Quat::from_rotation_x(-0.24);
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_FlowerBouquet"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::FlowerBouquet,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 1.0,
+            },
+            Transform::from_translation(
+                Vec3::new(0.0, 0.052, 0.0) + rot * Vec3::new(-0.02, 0.025, 0.03),
+            )
+            .with_rotation(rot),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    let parts = [
+        (
+            labor.bouquet_wrap.clone(),
+            p.mat_wicker_tote.clone(),
+            Vec3::new(0.0, 0.02, 0.0),
+            Quat::IDENTITY,
+        ),
+        (
+            labor.bouquet_stem.clone(),
+            p.mat_produce_herb.clone(),
+            Vec3::new(-0.014, 0.07, 0.010),
+            Quat::from_rotation_z(0.14),
+        ),
+        (
+            labor.bouquet_stem.clone(),
+            p.mat_produce_herb.clone(),
+            Vec3::new(0.015, 0.07, -0.008),
+            Quat::from_rotation_z(-0.14),
+        ),
+        (
+            labor.bouquet_stem.clone(),
+            p.mat_produce_herb.clone(),
+            Vec3::new(0.0, 0.08, -0.014),
+            Quat::from_rotation_x(-0.12),
+        ),
+        (
+            labor.bouquet_bud.clone(),
+            p.mat_produce_red.clone(),
+            Vec3::new(-0.032, 0.185, 0.020),
+            Quat::IDENTITY,
+        ),
+        (
+            labor.bouquet_bud.clone(),
+            p.mat_baguette.clone(),
+            Vec3::new(0.030, 0.182, -0.012),
+            Quat::IDENTITY,
+        ),
+        (
+            labor.bouquet_bud.clone(),
+            p.mat_pages.clone(),
+            Vec3::new(0.002, 0.205, 0.004),
+            Quat::IDENTITY,
+        ),
+        (
+            labor.bouquet_bud.clone(),
+            p.mat_produce_red.clone(),
+            Vec3::new(0.020, 0.172, 0.028),
+            Quat::IDENTITY,
+        ),
+        (
+            labor.bouquet_bud.clone(),
+            p.mat_pages.clone(),
+            Vec3::new(-0.022, 0.174, -0.024),
+            Quat::IDENTITY,
+        ),
+    ];
+    for (mesh, mat, offset, r) in parts {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset).with_rotation(r),
+            ChildOf(root),
+        ));
+    }
+}
+
+fn spawn_medicine_pack_bottle_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    p: &HeldPropAssets,
+    labor: &LaborPropMeshes,
+) {
+    let rot = hand_socket_rotation(
+        Vec3::new(-0.057, 0.187, 0.981),
+        Vec3::new(-0.550, 0.814, -0.187),
+    );
+    let root = commands
+        .spawn((
+            Name::new("HeldProp_MedicinePackBottle"),
+            ActorHandPropSocket {
+                actor_ent,
+                kind: UnifiedPropKind::MedicinePackBottle,
+                base_rot: rot,
+                pendulum: None,
+                open_ease: 1.0,
+            },
+            Transform::from_translation(
+                Vec3::new(0.0, 0.050, 0.0) + rot * Vec3::new(0.010, 0.020, 0.015),
+            )
+            .with_rotation(rot),
+            Visibility::Hidden,
+            ChildOf(hand_ent),
+        ))
+        .id();
+    for (mesh, mat, offset) in [
+        (
+            labor.med_box.clone(),
+            p.mat_pages.clone(),
+            Vec3::new(-0.020, 0.015, 0.0),
+        ),
+        (
+            labor.cross_h.clone(),
+            p.mat_produce_red.clone(),
+            Vec3::new(-0.020, 0.015, 0.022),
+        ),
+        (
+            labor.cross_v.clone(),
+            p.mat_produce_red.clone(),
+            Vec3::new(-0.020, 0.015, 0.022),
+        ),
+        (
+            labor.med_vial.clone(),
+            p.mat_lantern_glow.clone(),
+            Vec3::new(0.042, 0.020, 0.0),
+        ),
+        (
+            labor.med_cap.clone(),
+            p.mat_aluminum.clone(),
+            Vec3::new(0.042, 0.060, 0.0),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat),
+            CastMaterialPolished,
+            Transform::from_translation(offset),
+            ChildOf(root),
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_actor_hand_props(
     mut commands: Commands,
     time: Res<Time>,
     assets: Option<Res<CharacterCastAssets>>,
     parents: Query<&ChildOf>,
-    actors: Query<(&SimCastActor, Has<CrowdCc0ActorTag>)>,
-    player: Query<(), With<PlayerCastActorRoot>>,
+    actors: Query<(
+        &SimCastActor,
+        Has<CrowdCc0ActorTag>,
+        Option<&ActorLaborContext>,
+        Option<&SkuGestureOverlay>,
+        Has<PlayerCastActorRoot>,
+    )>,
     unattached_hands: Query<
         (Entity, &Name),
         (
             Without<ActorHandPropsAttached>,
+            Without<Cc0HandSocketCandidate>,
             Or<(Added<Name>, Added<ChildOf>)>,
         ),
     >,
+    mut lazy_hands: Query<(Entity, &mut Cc0HandSocketCandidate)>,
     mut sockets: Query<(&mut ActorHandPropSocket, &mut Transform, &mut Visibility)>,
 ) {
     let Some(assets) = assets.as_deref() else {
         return;
     };
+    let labor_meshes = assets.labor_props.as_ref();
     for (hand_ent, name) in &unattached_hands {
         let bone_name = name.as_str();
         if bone_name != "R_Hand" && bone_name != "L_Hand" {
@@ -6531,37 +10994,62 @@ fn sync_actor_hand_props(
         let mut cur = hand_ent;
         let mut found_actor = None;
         for _ in 0..20 {
-            if let Ok((a, is_crowd)) = actors.get(cur) {
-                found_actor = Some((cur, a.is_lod0, is_crowd));
+            if let Ok((a, is_crowd, labor_ctx, gesture_opt, is_player)) = actors.get(cur) {
+                found_actor = Some((
+                    cur,
+                    a.dna,
+                    a.is_lod0,
+                    is_crowd,
+                    is_player,
+                    resolve_actor_unified_prop_kind(a, labor_ctx, gesture_opt, is_player),
+                ));
                 break;
             }
             let Ok(co) = parents.get(cur) else { break };
             cur = co.parent();
         }
-        let Some((actor_ent, is_lod0, is_crowd)) = found_actor else {
+        let Some((actor_ent, actor_dna, is_lod0, is_crowd, is_player, desired_kind)) = found_actor
+        else {
             continue;
         };
-        // The player uses the inventory, never the ten staged prop assemblies.
-        if player.contains(actor_ent) {
+        let is_right = bone_name == "R_Hand";
+
+        // Wave 7 Track 6 (`#558`/`#660`): Protagonist and NPCs share ONE unified lazy
+        // `Cc0HandSocketCandidate` (`spawned_mask: u64`) pipeline — no `if player.contains` skip!
+        if is_player || !is_lod0 {
+            let mut mask = 0u64;
+            if let Some(kind) = desired_kind
+                && spawn_single_lazy_hand_prop(
+                    &mut commands,
+                    hand_ent,
+                    actor_ent,
+                    actor_dna,
+                    is_right,
+                    kind,
+                    &assets.props,
+                    labor_meshes,
+                )
+            {
+                mask |= kind.bit();
+            }
             let mut entity = commands.entity(hand_ent);
-            entity.insert(ActorHandPropsAttached);
-            if bone_name == "L_Hand" {
-                entity.insert(shop_performance::bag::Wrist(actor_ent));
+            entity.insert(Cc0HandSocketCandidate {
+                actor_ent,
+                is_right,
+                spawned_mask: mask,
+            });
+            if is_player {
+                entity.insert(ActorHandPropsAttached);
+                if !is_right {
+                    entity.insert(shop_performance::bag::Wrist(actor_ent));
+                }
             }
             continue;
         }
-        if is_crowd && !is_lod0 {
-            // Distant `LOD1` (`18..65 m`) crowd citizens only carry `Briefcase` (`CarryBag`) or
-            // `OpenBook` (`SitReading`), eliminating ~20,000 permanently hidden child entities.
-            if bone_name == "R_Hand" {
-                spawn_briefcase_prop(&mut commands, hand_ent, actor_ent, &assets.props);
-            } else {
-                spawn_open_book_prop(&mut commands, hand_ent, actor_ent, &assets.props);
-            }
-            commands.entity(hand_ent).insert(ActorHandPropsAttached);
-            continue;
-        }
-        if bone_name == "R_Hand" {
+
+        let _ = is_crowd;
+        let mut mask = 0u64;
+        if is_right {
             spawn_briefcase_prop(&mut commands, hand_ent, actor_ent, &assets.props);
             spawn_trekking_pole_prop(&mut commands, hand_ent, actor_ent, &assets.props);
             spawn_espresso_cup_prop(&mut commands, hand_ent, actor_ent, &assets.props);
@@ -6569,25 +11057,104 @@ fn sync_actor_hand_props(
             spawn_woven_market_tote_prop(&mut commands, hand_ent, actor_ent, &assets.props);
             spawn_brass_lantern_prop(&mut commands, hand_ent, actor_ent, &assets.props);
             spawn_glacier_cleaver_prop(&mut commands, hand_ent, actor_ent, &assets.props);
+            mask |= UnifiedPropKind::Briefcase.bit()
+                | UnifiedPropKind::TrekkingPole.bit()
+                | UnifiedPropKind::EspressoCup.bit()
+                | UnifiedPropKind::CastIronSkillet.bit()
+                | UnifiedPropKind::WovenMarketTote.bit()
+                | UnifiedPropKind::BrassLantern.bit()
+                | UnifiedPropKind::GlacierCleaver.bit();
         } else {
             spawn_open_book_prop(&mut commands, hand_ent, actor_ent, &assets.props);
             spawn_wooden_tasting_spoon_prop(&mut commands, hand_ent, actor_ent, &assets.props);
             spawn_luthier_violin_prop(&mut commands, hand_ent, actor_ent, &assets.props);
+            mask |= UnifiedPropKind::OpenBook.bit()
+                | UnifiedPropKind::WoodenTastingSpoon.bit()
+                | UnifiedPropKind::LuthierViolin.bit();
         }
-        commands.entity(hand_ent).insert(ActorHandPropsAttached);
+        // Keep `ActorHandPropsAttached` for `shop_performance.rs`, while also attaching
+        // `Cc0HandSocketCandidate` so Wave 6 labor props + Wave 7 `#660` zero-VRAM SKU props
+        // (`UmbrellaCanopy`, `BeverageBottle`, `FlowerBouquet`, `MedicinePackBottle`) spawn
+        // LAZILY on `LOD0` as well (`0` idle overhead)!
+        if let Some(kind) = desired_kind
+            && (mask & kind.bit()) == 0
+            && spawn_single_lazy_hand_prop(
+                &mut commands,
+                hand_ent,
+                actor_ent,
+                actor_dna,
+                is_right,
+                kind,
+                &assets.props,
+                labor_meshes,
+            )
+        {
+            mask |= kind.bit();
+        }
+        commands.entity(hand_ent).insert((
+            ActorHandPropsAttached,
+            Cc0HandSocketCandidate {
+                actor_ent,
+                is_right,
+                spawned_mask: mask,
+            },
+        ));
+    }
+
+    // Lazily materialize each requested hand prop on Protagonist / `LOD0` / `LOD1` / `LOD2`
+    // hand candidates the first frame its actor actually requests it!
+    for (hand_ent, mut cand) in &mut lazy_hands {
+        let Ok((actor, _, labor_ctx, gesture_opt, is_player)) = actors.get(cand.actor_ent) else {
+            continue;
+        };
+        let Some(kind) = resolve_actor_unified_prop_kind(actor, labor_ctx, gesture_opt, is_player)
+        else {
+            continue;
+        };
+        let bit = kind.bit();
+        if (cand.spawned_mask & bit) != 0 {
+            continue;
+        }
+        if spawn_single_lazy_hand_prop(
+            &mut commands,
+            hand_ent,
+            cand.actor_ent,
+            actor.dna,
+            cand.is_right,
+            kind,
+            &assets.props,
+            labor_meshes,
+        ) {
+            cand.spawned_mask |= bit;
+        }
     }
 
     let dt = time.delta_secs().clamp(1.0 / 240.0, 0.05);
     let t = time.elapsed_secs();
     for (mut socket, mut tf, mut vis) in &mut sockets {
-        let actor_opt = actors.get(socket.actor_ent).ok().map(|(a, _)| a);
-        let desired = actor_opt.and_then(|a| HeldPropKind::from_actor_prop(a.desired_held_prop));
+        let actor_entry = actors.get(socket.actor_ent).ok();
+        let actor_opt = actor_entry.map(|(a, _, _, _, _)| a);
+        let desired = actor_entry.and_then(|(a, _, ctx, gesture_opt, is_player)| {
+            resolve_actor_unified_prop_kind(a, ctx, gesture_opt, is_player)
+        });
         let target_vis = if desired == Some(socket.kind) {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
         vis.set_if_neq(target_vis);
+
+        if socket.kind == UnifiedPropKind::UmbrellaCanopy {
+            if target_vis == Visibility::Visible {
+                socket.open_ease = (socket.open_ease + dt / 0.28).clamp(0.0, 1.0);
+                let u = socket.open_ease;
+                let smooth = u * u * (3.0 - 2.0 * u);
+                tf.scale = Vec3::splat(0.001 + 0.999 * smooth);
+            } else {
+                socket.open_ease = 0.0;
+                tf.scale = Vec3::splat(0.001);
+            }
+        }
 
         if target_vis == Visibility::Visible
             && let (Some(actor), Some(pend)) = (actor_opt, socket.pendulum.as_mut())
@@ -6605,6 +11172,133 @@ fn sync_actor_hand_props(
             tf.rotation = socket.base_rot
                 * Quat::from_rotation_x(pitch_rad)
                 * Quat::from_rotation_z(roll_rad);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_single_lazy_hand_prop(
+    commands: &mut Commands,
+    hand_ent: Entity,
+    actor_ent: Entity,
+    dna: ResidentDNA,
+    is_right: bool,
+    kind: UnifiedPropKind,
+    p: &HeldPropAssets,
+    labor: Option<&LaborPropMeshes>,
+) -> bool {
+    let kind = canonical_unified_hand_prop(kind);
+    if is_right {
+        match kind {
+            UnifiedPropKind::Briefcase => {
+                spawn_briefcase_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::TrekkingPole => {
+                spawn_trekking_pole_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::EspressoCup => {
+                spawn_espresso_cup_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::CastIronSkillet => {
+                spawn_cast_iron_skillet_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::WovenMarketTote => {
+                spawn_woven_market_tote_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::BrassLantern => {
+                spawn_brass_lantern_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::GlacierCleaver => {
+                spawn_glacier_cleaver_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::BroomMop => {
+                if let Some(lm) = labor {
+                    spawn_broom_mop_prop(commands, hand_ent, actor_ent, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            UnifiedPropKind::UtilityWrench => {
+                if let Some(lm) = labor {
+                    spawn_utility_wrench_prop(commands, hand_ent, actor_ent, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            UnifiedPropKind::SupplyCrate => {
+                if let Some(lm) = labor {
+                    spawn_supply_crate_prop(commands, hand_ent, actor_ent, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            UnifiedPropKind::UmbrellaCanopy => {
+                if let Some(lm) = labor {
+                    spawn_umbrella_canopy_prop(commands, hand_ent, actor_ent, dna, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            UnifiedPropKind::BeverageBottle => {
+                if let Some(lm) = labor {
+                    spawn_beverage_bottle_prop(commands, hand_ent, actor_ent, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            UnifiedPropKind::MedicinePackBottle => {
+                if let Some(lm) = labor {
+                    spawn_medicine_pack_bottle_prop(commands, hand_ent, actor_ent, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    } else {
+        match kind {
+            UnifiedPropKind::OpenBook => {
+                spawn_open_book_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::WoodenTastingSpoon => {
+                spawn_wooden_tasting_spoon_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::LuthierViolin => {
+                spawn_luthier_violin_prop(commands, hand_ent, actor_ent, p);
+                true
+            }
+            UnifiedPropKind::MedicalClipboard => {
+                if let Some(lm) = labor {
+                    spawn_medical_clipboard_prop(commands, hand_ent, actor_ent, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            UnifiedPropKind::FlowerBouquet => {
+                if let Some(lm) = labor {
+                    spawn_flower_bouquet_prop(commands, hand_ent, actor_ent, p, lm);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -6651,37 +11345,12 @@ pub fn footwear_pbr_finish(fw: FootwearSpecV12, pcg_micro: f32) -> ([f32; 3], f3
     }
 }
 
-/// Exact per-archetype `L_Foot`/`R_Foot` bind-pose `(up_local, fwd_local)` axes extracted from
-/// MakeHuman HM08 `inverseBindMatrices` so bone-socketed `v12` outsoles stay level on the ground
-/// without lateral roll or toe-cap overhang across all 4 rigged archetypes.
-pub(crate) fn hm08_foot_socket_axes(archetype: ActorArchetype, is_left: bool) -> (Vec3, Vec3) {
-    let sign = if is_left { -1.0_f32 } else { 1.0_f32 };
-    match archetype {
-        ActorArchetype::ClaireParisian => (
-            Vec3::new(sign * 0.118, -0.467, 0.877),
-            Vec3::new(0.0, 0.883, 0.470),
-        ),
-        ActorArchetype::ElenaAlpine => (
-            Vec3::new(sign * 0.085, -0.476, 0.875),
-            Vec3::new(0.0, 0.879, 0.477),
-        ),
-        ActorArchetype::JulienParisian => (
-            Vec3::new(sign * 0.043, -0.444, 0.895),
-            Vec3::new(0.0, 0.896, 0.445),
-        ),
-        ActorArchetype::MarcusEngineer => (
-            Vec3::new(sign * 0.058, -0.442, 0.895),
-            Vec3::new(0.0, 0.897, 0.443),
-        ),
-    }
-}
-
-/// Mount Report 64/67 modular bone-socketed textured KTX2 PBR `v12` footwear hardware & `+2.00 mm`
-/// sole-ground guard directly onto `L_Foot` & `R_Foot` bones driven by `actor.dna.footwear_spec()`.
+/// Attach lightweight [`ActorFootwearAttached`] contact anchors onto canonical CC0 `L_Foot` /
+/// `R_Foot` bones so `shop_contact::ground` renders grounded contact penumbras without spawning
+/// legacy bolt-on rigid `FootwearV12_*` shoe parts (CC0 footwear is skinned via modular wardrobe!).
 #[allow(clippy::type_complexity)]
 fn sync_actor_footwear_v12(
     mut commands: Commands,
-    assets: Option<Res<CharacterCastAssets>>,
     parents: Query<&ChildOf>,
     actors: Query<&SimCastActor>,
     unattached_feet: Query<
@@ -6691,19 +11360,7 @@ fn sync_actor_footwear_v12(
             Or<(Added<Name>, Added<ChildOf>)>,
         ),
     >,
-    fitted: Query<
-        (),
-        Or<(
-            With<LivingResidentActorRoot>,
-            With<PlayerCastActorRoot>,
-            With<Cc0ProceduralRig>,
-        )>,
-    >,
 ) {
-    let Some(assets) = assets.as_deref() else {
-        return;
-    };
-    let p = &assets.props;
     for (foot_ent, name) in &unattached_feet {
         let bone_name = name.as_str();
         if bone_name != "L_Foot" && bone_name != "R_Foot" {
@@ -6712,131 +11369,14 @@ fn sync_actor_footwear_v12(
         let Some(actor_ent) = find_actor_ancestor(foot_ent, &parents, &actors) else {
             continue;
         };
-        let Ok(actor) = actors.get(actor_ent) else {
-            continue;
-        };
         commands.entity(foot_ent).insert(ActorFootwearAttached {
             owner: actor_ent,
             contact: None,
         });
-        // The standing HM08 meshes already have closed, weighted boots.
-        // Keep the grounding contact without spawning a second rigid shoe
-        // through the instep or leaving it visible under a hidden actor.
-        if fitted.contains(actor_ent) {
-            continue;
-        }
-        let fw = actor.dna.footwear_spec();
-        let sole_guard = evaluate_sole_ground_guard_v47(fw, actor.height_scale);
-        let is_left = bone_name == "L_Foot";
-        let (up_local, fwd_local) = hm08_foot_socket_axes(actor.archetype, is_left);
-        let rot = hand_socket_rotation(up_local, fwd_local);
-        // Align outsole centerline with HM08 BootsMesh center (+6.5 mm lateral from ankle joint)
-        // and tuck 4 mm aft so forefoot plates never protrude past tapered leather toe caps.
-        let lateral_x = if is_left { 0.0065 } else { -0.0065 };
-        let root = commands
-            .spawn((
-                Name::new(format!("FootwearV12_{}_{:?}", bone_name, fw.gait_class)),
-                Transform::from_translation(
-                    rot * Vec3::new(lateral_x, sole_guard.foot_socket_y_delta_m, 0.004),
-                )
-                .with_rotation(rot),
-                Visibility::Visible,
-                ChildOf(foot_ent),
-            ))
-            .id();
-
-        let parts: Vec<(Handle<Mesh>, Handle<StandardMaterial>, Vec3)> = match fw.gait_class {
-            FootwearGaitClass::HighHeel | FootwearGaitClass::MidHeel => vec![
-                (
-                    p.shoe_crimson_sole.clone(),
-                    p.mat_produce_red.clone(),
-                    Vec3::new(0.0, -0.063, 0.074),
-                ),
-                (
-                    p.shoe_heel_pin.clone(),
-                    p.mat_brass.clone(),
-                    Vec3::new(0.0, -0.038, -0.034),
-                ),
-                (
-                    p.shoe_welt_collar.clone(),
-                    p.mat_brass.clone(),
-                    Vec3::new(0.0, 0.032, 0.0),
-                ),
-            ],
-            FootwearGaitClass::BootHeavy => vec![
-                (
-                    p.shoe_lug_sole.clone(),
-                    p.mat_cast_iron.clone(),
-                    Vec3::new(0.0, -0.063, 0.048),
-                ),
-                (
-                    p.shoe_welt_collar.clone(),
-                    p.mat_brass.clone(),
-                    Vec3::new(0.0, 0.048, 0.0),
-                ),
-            ],
-            FootwearGaitClass::BootAnkle => vec![
-                (
-                    p.shoe_lug_sole.clone(),
-                    p.mat_leather.clone(),
-                    Vec3::new(0.0, -0.064, 0.048),
-                ),
-                (
-                    p.shoe_welt_collar.clone(),
-                    p.mat_brass.clone(),
-                    Vec3::new(0.0, 0.036, 0.0),
-                ),
-            ],
-            FootwearGaitClass::SneakerAthletic => vec![
-                (
-                    p.shoe_lug_sole.clone(),
-                    p.mat_pages.clone(),
-                    Vec3::new(0.0, -0.062, 0.050),
-                ),
-                (
-                    p.shoe_loafer_bar.clone(),
-                    p.mat_aluminum.clone(),
-                    Vec3::new(0.0, -0.042, -0.052),
-                ),
-            ],
-            FootwearGaitClass::FlatDress => vec![
-                (
-                    p.shoe_loafer_bar.clone(),
-                    p.mat_brass.clone(),
-                    Vec3::new(0.0, 0.014, 0.080),
-                ),
-                (
-                    p.shoe_lug_sole.clone(),
-                    p.mat_leather.clone(),
-                    Vec3::new(0.0, -0.065, 0.046),
-                ),
-            ],
-            FootwearGaitClass::Sandal => vec![
-                (
-                    p.shoe_cork_wedge.clone(),
-                    p.mat_wicker_tote.clone(),
-                    Vec3::new(0.0, -0.059, 0.048),
-                ),
-                (
-                    p.shoe_welt_collar.clone(),
-                    p.mat_olivewood.clone(),
-                    Vec3::new(0.0, 0.022, 0.0),
-                ),
-            ],
-        };
-        for (mesh, mat, offset) in parts {
-            commands.spawn((
-                Mesh3d(mesh),
-                MeshMaterial3d(mat),
-                CastMaterialPolished,
-                Transform::from_translation(offset),
-                ChildOf(root),
-            ));
-        }
     }
 }
 
-/// Bound only to the HM08 chain Neck -> Head -> Eye.L / Eye.R.
+/// Bound to canonical CC0 v3 gaze chains (`Neck`/`Neck1` -> `Head` -> `L_Eye` / `R_Eye`).
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct ActorHeadGazeBound {
     pub actor_ent: Entity,
@@ -6858,7 +11398,6 @@ fn sync_living_character_head_gaze(
     names: Query<&Name>,
     actors: Query<&SimCastActor>,
     bridge: Res<SocialActingBridge>,
-    cc0_rigs: Query<(), With<Cc0ProceduralRig>>,
     unbound: Query<
         (Entity, &Name, &Transform, &ChildOf),
         (
@@ -6869,29 +11408,24 @@ fn sync_living_character_head_gaze(
     mut bound_joints: Query<(&mut ActorHeadGazeBound, &mut Transform)>,
 ) {
     for (ent, name, tf, parent) in &unbound {
-        let parent_name = match name.as_str() {
-            "Eye.L" | "Eye.R" => "Head",
-            "Head" => "Neck",
-            _ => continue,
-        };
-        if !names
-            .get(parent.parent())
-            .is_ok_and(|n| n.as_str() == parent_name)
-        {
+        let Ok(parent_name) = names.get(parent.parent()) else {
             continue;
-        }
+        };
+        let Some(kind) =
+            crate::character_gaze::classify_gaze_joint(name.as_str(), parent_name.as_str())
+        else {
+            continue;
+        };
         let Some(actor_ent) = find_actor_ancestor(ent, &parents, &actors) else {
             continue;
         };
-        if cc0_rigs.contains(actor_ent) {
-            continue;
-        }
+        let is_eye = kind == crate::character_gaze::GazeJointKind::Eye;
         commands.entity(ent).insert(ActorHeadGazeBound {
             actor_ent,
-            is_eye: parent_name == "Head",
+            is_eye,
             base_translation: tf.translation,
             last_written_translation: tf.translation,
-            center_in_joint: if parent_name == "Head" {
+            center_in_joint: if is_eye {
                 crate::character_gaze::eye_center_local(tf.translation)
             } else {
                 Vec3::ZERO
@@ -6901,8 +11435,8 @@ fn sync_living_character_head_gaze(
             angles: Vec2::ZERO,
         });
     }
-    // AnimationSystems has already sampled this frame. Carry the last unmodified
-    // rotation when clips are paused, so overlays never accumulate on themselves.
+    // `drive_cc0_skeletal_biomech` (or `explorer_figure`) has already sampled this frame. Carry
+    // the last unmodified rotation when joints hold steady so overlays never accumulate drift.
     for (mut joint, mut tf) in &mut bound_joints {
         let intent = bridge
             .attention
@@ -6956,7 +11490,16 @@ pub struct CharacterCastPlugin;
 
 impl Plugin for CharacterCastPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<LivingResidentCastBridge>()
+        app.allow_ambiguous_component::<SimCastActor>()
+            .allow_ambiguous_component::<ActorSimLink>()
+            .allow_ambiguous_component::<Cc0UnifiedActorRig>()
+            .allow_ambiguous_component::<ActorLocomotionState>()
+            .allow_ambiguous_component::<SkuGestureOverlay>()
+            .allow_ambiguous_component::<ActorPostureInertializer>()
+            .allow_ambiguous_resource::<SkuGestureOverlayQueue>()
+            .add_message::<crate::home_activity::PlayerFixtureAnimEvent>()
+            .init_resource::<SkuGestureOverlayQueue>()
+            .init_resource::<LivingResidentCastBridge>()
             .init_resource::<SocialActingBridge>()
             .init_resource::<ActiveTwoActorHandoffs>()
             .init_resource::<ActiveGroupSocialCircles>()
@@ -6974,7 +11517,7 @@ impl Plugin for CharacterCastPlugin {
             .add_systems(
                 Startup,
                 (
-                    init_character_cast_assets,
+                    init_character_cast_assets.after(CharacterRegistryStartupSet),
                     crate::shop_bread::prepare,
                     shop_performance::bag::prepare,
                 ),
@@ -6995,8 +11538,7 @@ impl Plugin for CharacterCastPlugin {
                     sync_third_place_2k_anchors,
                     sync_site_cast_actors,
                     sync_living_resident_actors,
-                    sync_archviz_player_cast_actor,
-                    sync_legacy_clerk_replacements,
+                    step_unified_actor_locomotion_and_gestures,
                     (
                         step_two_actor_handoffs,
                         step_group_social_circles,
@@ -7015,8 +11557,8 @@ impl Plugin for CharacterCastPlugin {
                     sync_social_micro_acting_and_facs.after(bevy::app::AnimationSystems),
                     shop_performance::direct_attention,
                     portrait::expression,
-                    sync_living_character_head_gaze,
                     drive_cc0_skeletal_biomech,
+                    sync_living_character_head_gaze,
                     sync_ogc_cloth_obstacles,
                     sync_actor_hand_props,
                     sync_actor_footwear_v12,
@@ -7042,7 +11584,7 @@ impl Plugin for CharacterCastPlugin {
 mod tests {
     use super::*;
     use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::{Indices, PrimitiveTopology};
+    use bevy::mesh::PrimitiveTopology;
     use std::collections::HashSet;
 
     #[test]
@@ -7316,6 +11858,7 @@ mod tests {
                 is_lod0: true,
                 desired_posture: ActorPosture::SitTable,
                 active_posture: Some(ActorPosture::SitTable),
+                pose_hint: Cc0PoseHint::None,
                 desired_held_prop: ActorHeldProp::EspressoCup,
                 working: false,
                 phase_offset_s: 0.0,
@@ -7333,6 +11876,7 @@ mod tests {
                 seat_affordance: Some(seat),
                 nearby_furn_sdfs: vec![table],
                 sit_elapsed_s: 1.2,
+                wardrobe_override: None,
             }
         };
 
@@ -7401,100 +11945,299 @@ mod tests {
     }
 
     #[test]
-    fn v49_hm08_toe_tuck_and_foot_socket_axes_eliminate_toe_cap_poke() {
-        assert!(is_hm08_skin_mesh_name("char_julien_parisian_Body"));
-        assert!(is_hm08_skin_mesh_name("char_elena_alpine_Body"));
-        assert!(is_hm08_skin_mesh_name("char_claire_parisian_Body"));
-        assert!(is_hm08_skin_mesh_name("char_marcus_engineer_Body"));
-        assert!(is_hm08_skin_mesh_name("char_julien_parisian_BodyMesh"));
-        assert!(!is_hm08_skin_mesh_name("CC0HumanLOD0Body"));
-        assert!(!is_hm08_skin_mesh_name("char_julien_parisian_Boots"));
+    fn wave5b_canonical_registry_delegation_wardrobe_lods_patients_beds_and_cc0_gaze() {
+        use bevy::asset::AssetPlugin;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::time::TimeUpdateStrategy;
 
-        let mut mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        mesh.insert_attribute(
-            Mesh::ATTRIBUTE_POSITION,
-            vec![
-                // Left big-toe tip & heel (y < 0.056 -> tucked inward & aft)
-                [0.1596, 0.0141, 0.0862],
-                [0.2377, 0.0150, 0.0780],
-                [0.2014, 0.0200, -0.1500],
-                // Right big-toe tip, lateral edge & heel
-                [-0.1596, 0.0141, 0.0862],
-                [-0.2377, 0.0150, 0.0780],
-                [-0.2014, 0.0200, -0.1500],
-                // Ankle/shin above boot cuff (y >= 0.056 -> untouched)
-                [0.2000, 0.0800, -0.1000],
-            ],
-        );
-        let tucked = tuck_hm08_concealed_foot_vertices(&mut mesh);
-        assert_eq!(tucked, 6);
-        let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        else {
-            panic!("missing positions");
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(1.0 / 30.0),
+            ))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .init_asset::<AnimationGraph>()
+            .init_asset::<AnimationClip>()
+            .init_asset::<WorldAsset>()
+            .init_resource::<LivingResidentCastBridge>()
+            .init_resource::<SocialActingBridge>()
+            .add_plugins(CharacterRegistryPlugin)
+            .add_systems(
+                Startup,
+                init_character_cast_assets.after(CharacterRegistryStartupSet),
+            )
+            .add_systems(
+                Update,
+                (sync_living_resident_actors, sync_living_character_head_gaze).chain(),
+            );
+        app.update();
+
+        // 1. CharacterCastAssets delegates 1:1 to CharacterAssetRegistry with distinct LOD0/LOD1 wardrobes.
+        let (reg_lod0, reg_lod1, cast_lod0, cast_lod1) = {
+            let reg = app
+                .world()
+                .get_resource::<CharacterAssetRegistry>()
+                .expect("CharacterAssetRegistry loaded");
+            let cast = app
+                .world()
+                .get_resource::<CharacterCastAssets>()
+                .expect("CharacterCastAssets delegated");
+            (
+                resolve_wardrobe_lod_handles(reg, Cc0BodyLod::Lod0)[0].id(),
+                resolve_wardrobe_lod_handles(reg, Cc0BodyLod::Lod1)[0].id(),
+                cast.wardrobe_handles_for_lod(Cc0RigLod::Lod0)[0].id(),
+                cast.wardrobe_handles_for_lod(Cc0RigLod::Lod1)[0].id(),
+            )
         };
-        assert!(
-            pos[0][0] > 0.176,
-            "left medial big toe must tuck inside Julien boot cap (>0.176), got {}",
-            pos[0][0]
-        );
-        assert!(
-            pos[0][2] < 0.065,
-            "left big toe tip must retract behind boot cap (<0.065), got {}",
-            pos[0][2]
-        );
-        assert!(
-            pos[3][0] < -0.176,
-            "right medial big toe must tuck symmetrically, got {}",
-            pos[3][0]
-        );
-        assert_eq!(
-            pos[6],
-            [0.2000, 0.0800, -0.1000],
-            "vertices above boot cuff must stay untouched"
+        assert_eq!(reg_lod0, cast_lod0);
+        assert_eq!(reg_lod1, cast_lod1);
+        assert_ne!(
+            cast_lod0, cast_lod1,
+            "LOD0 (72j) and LOD1/LOD2 (38j) wardrobe handles must be distinct"
         );
 
-        // Verify `portrait::boot::covered_skin` also strips concealed toe triangles (`y < 0.094 m`)
-        // while keeping ankle/shin triangles (`y >= 0.094 m`) intact for zero-toe-poke parity.
-        let mut boot_mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        boot_mesh.insert_attribute(
-            Mesh::ATTRIBUTE_POSITION,
-            vec![
-                [0.16, 0.014, 0.086],
-                [0.24, 0.015, 0.078],
-                [0.20, 0.020, -0.150],
-                [0.20, 0.120, -0.050],
-                [0.22, 0.280, -0.040],
-                [0.18, 0.280, -0.060],
-            ],
-        );
-        boot_mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
-        let _ = tuck_hm08_concealed_foot_vertices(&mut boot_mesh);
-        portrait::boot::covered_skin(&mut boot_mesh);
-        assert_eq!(
-            boot_mesh.indices().map(Indices::len),
-            Some(3),
-            "concealed forefoot triangle below 0.094 m must be omitted"
-        );
+        // 2. Living resident bridge spawns hospital patients (with PatientFigure + clinical gown)
+        //    and bed-resting residents (SupineBed with exact mattress world_pos & yaw verbatim).
+        let patient_dna = ResidentDNA::from_stable_id(9_001, 44, Temperament::Steady);
+        let sleeper_dna = ResidentDNA::from_stable_id(9_002, 29, Temperament::Easygoing);
+        let bed_pos = Vec3::new(4.25, 0.44, -2.15);
+        let bed_yaw = std::f32::consts::FRAC_PI_2;
+        {
+            let mut bridge = app.world_mut().resource_mut::<LivingResidentCastBridge>();
+            bridge.active = true;
+            bridge.residents = vec![
+                ObservedLivingResident {
+                    resident_id: 9_001,
+                    dna: patient_dna,
+                    posture: ActorPosture::IdleRelaxed,
+                    held_prop: ActorHeldProp::None,
+                    carrying_item: None,
+                    sleeping: false,
+                    is_patient: true,
+                    current_atomic: 0,
+                    work_role_code: 0,
+                    world_pos: Vec3::new(1.0, 0.0, 1.0),
+                    yaw_rad: 0.0,
+                    phase_offset_s: 0.1,
+                    visible: true,
+                    working: false,
+                    seat_affordance: None,
+                    nearby_furn_sdfs: Vec::new(),
+                    wardrobe_override: None,
+                },
+                ObservedLivingResident {
+                    resident_id: 9_002,
+                    dna: sleeper_dna,
+                    posture: ActorPosture::SupineBed,
+                    held_prop: ActorHeldProp::None,
+                    carrying_item: None,
+                    sleeping: true,
+                    is_patient: false,
+                    current_atomic: 0,
+                    work_role_code: 0,
+                    world_pos: bed_pos,
+                    yaw_rad: bed_yaw,
+                    phase_offset_s: 0.2,
+                    visible: true,
+                    working: false,
+                    seat_affordance: None,
+                    nearby_furn_sdfs: Vec::new(),
+                    wardrobe_override: None,
+                },
+            ];
+        }
+        app.update();
 
-        for arch in [
-            ActorArchetype::ClaireParisian,
-            ActorArchetype::ElenaAlpine,
-            ActorArchetype::JulienParisian,
-            ActorArchetype::MarcusEngineer,
-        ] {
-            for is_left in [false, true] {
-                let (up, fwd) = hm08_foot_socket_axes(arch, is_left);
-                let q = hand_socket_rotation(up, fwd);
-                assert!(q.is_normalized());
-                assert!((Mat3::from_quat(q).determinant() - 1.0).abs() < 1e-4);
+        let mut patient_ent = None;
+        let mut sleeper_ent = None;
+        let mut q = app.world_mut().query::<(
+            Entity,
+            &LivingResidentActorRoot,
+            &SimCastActor,
+            &Transform,
+            Has<Cc0ProceduralRig>,
+            Has<crate::assembly_view::inhabited::PatientFigure>,
+        )>();
+        for (ent, root, actor, tf, has_cc0, has_patient) in q.iter(app.world()) {
+            assert!(
+                has_cc0,
+                "living resident must spawn with canonical Cc0ProceduralRig"
+            );
+            if root.0 == 9_001 {
+                patient_ent = Some(ent);
+                assert!(has_patient, "hospital patient must carry PatientFigure");
+                let gown = actor
+                    .wardrobe_override
+                    .as_ref()
+                    .expect("patient clinical gown override");
+                assert_eq!(gown.outer_layer_mesh_idx, Some(32));
+            } else if root.0 == 9_002 {
+                sleeper_ent = Some(ent);
+                assert!(!has_patient);
+                assert_eq!(actor.desired_posture, ActorPosture::SupineBed);
+                assert!(
+                    tf.translation.distance(bed_pos) < 1e-5,
+                    "SupineBed must preserve exact mattress world_pos verbatim"
+                );
+                assert!((actor.smoothed_yaw_rad - bed_yaw).abs() < 1e-5);
             }
         }
+        assert!(patient_ent.is_some() && sleeper_ent.is_some());
+
+        // 3. Canonical CC0 gaze binds directly onto `Cc0ProceduralRig` Neck1 -> Head -> L_Eye/R_Eye.
+        let gaze_actor = patient_ent.expect("patient actor entity");
+        let neck1 = app
+            .world_mut()
+            .spawn((
+                Name::new("Neck1"),
+                Transform::default(),
+                ChildOf(gaze_actor),
+            ))
+            .id();
+        let head = app
+            .world_mut()
+            .spawn((Name::new("Head"), Transform::default(), ChildOf(neck1)))
+            .id();
+        let eye_rest = Quat::from_xyzw(0.0, 0.6995554, 0.7145784, 0.0).normalize();
+        let l_eye = app
+            .world_mut()
+            .spawn((
+                Name::new("L_Eye"),
+                Transform::from_xyz(0.030445, 0.033045, 0.087581).with_rotation(eye_rest),
+                ChildOf(head),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<SocialActingBridge>()
+            .attention
+            .insert(
+                gaze_actor,
+                crate::character_gaze::Attention {
+                    head: Vec2::new(0.22, 0.06),
+                    eyes: Vec2::new(0.18, 0.04),
+                },
+            );
+        app.update();
+        app.update();
+
+        let head_bound = app
+            .world()
+            .get::<ActorHeadGazeBound>(head)
+            .expect("CC0 Head must bind ActorHeadGazeBound");
+        assert_eq!(head_bound.actor_ent, gaze_actor);
+        assert!(!head_bound.is_eye);
+        let eye_bound = app
+            .world()
+            .get::<ActorHeadGazeBound>(l_eye)
+            .expect("CC0 L_Eye must bind ActorHeadGazeBound");
+        assert_eq!(eye_bound.actor_ent, gaze_actor);
+        assert!(eye_bound.is_eye);
+        let eye_tf = app.world().get::<Transform>(l_eye).expect("eye transform");
+        assert_ne!(
+            eye_tf.rotation, eye_rest,
+            "CC0 L_Eye must rotate toward social attention target"
+        );
+
+        // 4. `spawn_canonical_cc0_actor`, `rebind_canonical_cc0_wardrobe` & `Cc0PoseHint` biomech.
+        let driver_dna = ResidentDNA::from_stable_id(9_003, 38, Temperament::Industrious);
+        let driver_ent = {
+            let spec = Cc0ActorSpawnSpec::new(
+                "bus_driver_0",
+                driver_dna,
+                Cc0BodyLod::Lod1,
+                Vec3::new(10.0, 0.0, 5.0),
+                0.5,
+            )
+            .with_pickable_id(9_003)
+            .with_posture(ActorPosture::SitTable)
+            .with_pose_hint(Cc0PoseHint::DriveVehicle);
+            let reg = app
+                .world_mut()
+                .remove_resource::<CharacterAssetRegistry>()
+                .expect("registry");
+            let id = {
+                let mut cmd = app.world_mut().commands();
+                spawn_canonical_cc0_actor(&mut cmd, &reg, spec)
+            };
+            app.world_mut().insert_resource(reg);
+            app.world_mut().flush();
+            id
+        };
+        let old_garment = app
+            .world_mut()
+            .spawn((
+                Name::new("WardrobeBottom"),
+                WardrobeAttachedGarment,
+                ChildOf(driver_ent),
+            ))
+            .id();
+        let body_child = app
+            .world_mut()
+            .spawn((
+                Name::new("CC0HumanLOD1Body"),
+                ModularWardrobeAttached,
+                CastMaterialPolished,
+                ChildOf(driver_ent),
+            ))
+            .id();
+        let new_dna = ResidentDNA::from_stable_id(9_004, 41, Temperament::Steady);
+        let custom_spec = clinical_patient_wardrobe_spec(new_dna);
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut actors: Query<&mut SimCastActor>,
+                      children_q: Query<&Children>,
+                      wardrobe_nodes: Query<(Option<&Name>, Has<WardrobeAttachedGarment>)>| {
+                    if let Ok(mut actor) = actors.get_mut(driver_ent) {
+                        rebind_canonical_cc0_wardrobe(
+                            &mut commands,
+                            driver_ent,
+                            &mut actor,
+                            new_dna,
+                            Some(custom_spec.clone()),
+                            &children_q,
+                            &wardrobe_nodes,
+                        );
+                    }
+                },
+            )
+            .expect("rebind system ran");
+        app.world_mut().flush();
+        assert!(
+            app.world().get_entity(old_garment).is_err(),
+            "rebind_canonical_cc0_wardrobe must despawn stale WardrobeAttachedGarment children"
+        );
+        assert!(
+            app.world()
+                .get::<PendingActorWardrobeRebuild>(body_child)
+                .is_some(),
+            "rebind_canonical_cc0_wardrobe must flag CC0 body for wardrobe rebuild"
+        );
+        assert!(
+            app.world()
+                .get::<ModularWardrobeAttached>(body_child)
+                .is_none(),
+            "rebind_canonical_cc0_wardrobe must clear ModularWardrobeAttached on CC0 body"
+        );
+        let driver_actor = app
+            .world()
+            .get::<SimCastActor>(driver_ent)
+            .expect("driver SimCastActor");
+        assert_eq!(driver_actor.pose_hint, Cc0PoseHint::DriveVehicle);
+        assert!(driver_actor.wardrobe_override.is_some());
+        assert!(app.world().get::<Cc0ProceduralRig>(driver_ent).is_some());
+        let drive_pose = evaluate_cc0_biomech_pose(driver_actor, 1.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(drive_pose.arm_pitch_l > 0.75 && drive_pose.arm_pitch_r > 0.75);
+        assert!(drive_pose.finger_curl_l > 0.60 && drive_pose.finger_curl_r > 0.60);
+
+        let mut porter_actor = driver_actor.clone();
+        porter_actor.desired_posture = ActorPosture::WalkNatural;
+        porter_actor.pose_hint = Cc0PoseHint::PushCart;
+        let cart_pose = evaluate_cc0_biomech_pose(&porter_actor, 1.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(cart_pose.arm_pitch_l > 0.60 && cart_pose.arm_pitch_r > 0.60);
+        assert!(cart_pose.finger_curl_l > 0.60 && cart_pose.finger_curl_r > 0.60);
     }
 
     #[test]
@@ -7574,7 +12317,7 @@ mod tests {
         );
         raw.insert_indices(Indices::U32(vec![0, 1, 2]));
 
-        let clean_lod1 = prepare_clean_wardrobe_mesh(&raw, 0.0, true);
+        let clean_lod1 = prepare_clean_wardrobe_mesh(&raw, 0.0, (0.0, 2.0), None, true);
         assert!(clean_lod1.attribute(Mesh::ATTRIBUTE_COLOR).is_none());
         assert!(clean_lod1.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
         if let Some(VertexAttributeValues::Uint16x4(remapped)) =
@@ -7707,5 +12450,1207 @@ mod tests {
         );
         assert_eq!(flush_seated_dining_to_sandbox(&mut dining, &mut world), 0);
         assert_eq!(world.dining_ledger().portions_served, 16);
+    }
+
+    #[test]
+    fn cc0_bone_roles_bind_clavicles_spine1_wrists_toes_and_relaxed_fingers() {
+        assert_eq!(
+            Cc0BoneRole::from_name("L_Shoulder"),
+            Some(Cc0BoneRole::LClavicle)
+        );
+        assert_eq!(
+            Cc0BoneRole::from_name("R_Shoulder"),
+            Some(Cc0BoneRole::RClavicle)
+        );
+        assert_eq!(Cc0BoneRole::from_name("Spine1"), Some(Cc0BoneRole::Spine1));
+        assert_eq!(Cc0BoneRole::from_name("L_Hand"), Some(Cc0BoneRole::LHand));
+        assert_eq!(Cc0BoneRole::from_name("R_Hand"), Some(Cc0BoneRole::RHand));
+        assert_eq!(Cc0BoneRole::from_name("L_ToeBase"), Some(Cc0BoneRole::LToe));
+        assert_eq!(Cc0BoneRole::from_name("R_ToeBase"), Some(Cc0BoneRole::RToe));
+        assert_eq!(Cc0BoneRole::from_name("L_Toe"), Some(Cc0BoneRole::LToe));
+        assert_eq!(
+            Cc0BoneRole::from_name("L_Index1"),
+            Some(Cc0BoneRole::LFinger {
+                digit: 1,
+                phalanx: 1
+            })
+        );
+        assert_eq!(
+            Cc0BoneRole::from_name("R_Pinky3"),
+            Some(Cc0BoneRole::RFinger {
+                digit: 4,
+                phalanx: 3
+            })
+        );
+    }
+
+    #[test]
+    fn cc0_biomech_produces_distinct_expressive_poses_across_all_12_postures_and_focus_lod() {
+        let dna = ResidentDNA::from_stable_id(0xABCD_1234, 34, Temperament::Steady);
+        let mk_actor = |posture: ActorPosture, speed: f32| SimCastActor {
+            actor_key: "test".into(),
+            archetype: archetype_for_dna(dna),
+            dna,
+            is_lod0: true,
+            desired_posture: posture,
+            active_posture: Some(posture),
+            pose_hint: Cc0PoseHint::None,
+            desired_held_prop: ActorHeldProp::from_posture(posture),
+            working: posture == ActorPosture::WorkTending,
+            phase_offset_s: 0.25,
+            move_speed_mps: speed,
+            prev_speed_mps: speed,
+            smoothed_yaw_rad: 0.0,
+            yaw_vel_rad_s: 0.3,
+            idle_speed_detune: 1.0,
+            prev_pos: Vec3::ZERO,
+            wardrobe_tint: [1.0; 3],
+            height_scale: 1.0,
+            yaw_inertial: InertialSpring1D::default(),
+            vor_head_yaw_rad: 0.18,
+            micro_acting: MicroActingDirective::default(),
+            seat_affordance: None,
+            nearby_furn_sdfs: Vec::new(),
+            sit_elapsed_s: 1.0,
+            wardrobe_override: None,
+        };
+
+        let idle = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::IdleRelaxed, 0.0),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let wave = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::WarmWave, 0.0),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let work = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::WorkTending, 0.0),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let look = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::LookAround, 0.0),
+            1.2,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let stretch = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::RestStretch, 0.0),
+            3.7,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let climb = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::ClimbStairs, 0.55),
+            0.7,
+            0.0,
+            0.14,
+            0.0,
+            0.0,
+        );
+        let conv = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::ConverseNatural, 0.0),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let carry = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::CarryBag, 1.15),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+
+        // WarmWave raises right arm overhead & triggers Codman clavicle lift during its brief
+        // greeting burst (`ph = 1.25`), then smoothly relaxes back to side rest (`ph = 6.25`) so
+        // idle crowd actors NEVER freeze with a stiff horizontal arm!
+        assert!(wave.arm_adduct_r < 0.0 && wave.clavicle_lift_r >= 0.15 && wave.arm_yaw_r > 0.8);
+        let wave_rest = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::WarmWave, 0.0),
+            6.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert!(
+            wave_rest.arm_adduct_r > 0.45 && wave_rest.elbow_flex_r < 0.35,
+            "WarmWave must relax back to natural resting side between bursts"
+        );
+        // WorkTending leans forward at waist/counter and raises both forearms.
+        assert!(work.spine_pitch > 0.05 && work.elbow_flex_r > 0.80);
+        // LookAround scans head & Spine1 far wider than Idle.
+        assert!(look.head_yaw_extra.abs() > 0.15 && look.spine1_yaw.abs() > 0.06);
+        // RestStretch extends Spine1 backward while lifting both arms.
+        assert!(stretch.spine1_pitch < -0.02);
+        // ClimbStairs lifts swing knee substantially higher than Idle.
+        assert!(climb.knee_flex_l.max(climb.knee_flex_r) > 0.55);
+        // ConverseNatural modulates arm pitch/elbow distinctly from IdleRelaxed.
+        assert!((conv.elbow_flex_r - idle.elbow_flex_r).abs() > 0.15);
+        // CarryBag applies firm grip curl on right fingers & opposite spine counter-lean.
+        assert!(carry.finger_curl_r > 0.60 && carry.spine_roll < -0.02);
+        // Relaxed hands curl naturally (> 0.20) on idle (no starfish hands!).
+        assert!(idle.finger_curl_l >= 0.25 && idle.finger_curl_r >= 0.25);
+
+        // Focus-relative LOD selection: an actor 100 m from render_origin but only 22 m from focus
+        // MUST select LOD1 (NOT LOD2!).
+        let focus = Vec3::new(100.0, 0.0, 0.0);
+        let near_focus = Vec3::new(122.0, 0.0, 0.0);
+        let far_focus = Vec3::new(145.0, 0.0, 0.0);
+        assert_eq!(
+            crowd_cc0_rig_lod_for_focus(near_focus, focus, false, false),
+            Cc0RigLod::Lod1
+        );
+        assert_eq!(
+            crowd_cc0_rig_lod_for_focus(far_focus, focus, false, false),
+            Cc0RigLod::Lod2
+        );
+    }
+
+    #[test]
+    fn wardrobe_occlusion_culling_removes_covered_trouser_and_chest_tris_preserving_vertices() {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                // Lower trouser leg below coat hem (must be KEPT!)
+                [0.08, 0.25, 0.05],
+                [0.14, 0.25, 0.05],
+                [0.11, 0.45, 0.05],
+                // Upper trouser thigh inside long coat y > 0.575 (must be CULLED!)
+                [0.08, 0.70, 0.05],
+                [0.14, 0.70, 0.05],
+                [0.11, 0.92, 0.05],
+            ],
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 6]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 6]);
+        mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
+
+        let removed = cull_mesh_triangles_in_y_band(&mut mesh, 0.575, 1.05, None);
+        assert_eq!(removed, 1);
+        // Vertex count unchanged (morph target indices stay 100% valid!), only 1 triangle left!
+        assert_eq!(mesh.count_vertices(), 6);
+        let Some(Indices::U32(idx)) = mesh.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(idx.as_slice(), &[0, 1, 2]);
+    }
+
+    #[test]
+    fn wave5_cc0_biomech_covers_all_7_new_routine_postures_and_market_tote_props() {
+        use sandbox_world::stock::ItemKind;
+
+        let dna = ResidentDNA::from_stable_id(0x55AA_1024, 31, Temperament::Steady);
+        let mk_actor = |posture: ActorPosture| SimCastActor {
+            actor_key: "wave5_test".into(),
+            archetype: archetype_for_dna(dna),
+            dna,
+            is_lod0: true,
+            desired_posture: posture,
+            active_posture: Some(posture),
+            pose_hint: Cc0PoseHint::None,
+            desired_held_prop: held_prop_for_carried_item(None, posture),
+            working: matches!(
+                posture,
+                ActorPosture::WorkTending | ActorPosture::OperateMachine
+            ),
+            phase_offset_s: 0.15,
+            move_speed_mps: 0.0,
+            prev_speed_mps: 0.0,
+            smoothed_yaw_rad: 0.0,
+            yaw_vel_rad_s: 0.0,
+            idle_speed_detune: 1.0,
+            prev_pos: Vec3::ZERO,
+            wardrobe_tint: [1.0; 3],
+            height_scale: 1.0,
+            yaw_inertial: InertialSpring1D::default(),
+            vor_head_yaw_rad: 0.0,
+            micro_acting: MicroActingDirective::default(),
+            seat_affordance: None,
+            nearby_furn_sdfs: Vec::new(),
+            sit_elapsed_s: 1.0,
+            wardrobe_override: None,
+        };
+
+        let toilet =
+            evaluate_cc0_biomech_pose(&mk_actor(ActorPosture::UseToilet), 1.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(
+            toilet.hips_offset.y <= -0.40 && toilet.knee_flex_l > 1.2 && toilet.spine_pitch > 0.08
+        );
+
+        let shower =
+            evaluate_cc0_biomech_pose(&mk_actor(ActorPosture::TakeShower), 1.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(
+            shower.arm_pitch_r > 0.85
+                && shower.elbow_flex_r > 1.15
+                && shower.head_pitch_extra < 0.0
+        );
+
+        let wash =
+            evaluate_cc0_biomech_pose(&mk_actor(ActorPosture::WashHands), 1.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(
+            wash.spine_pitch > 0.08
+                && wash.elbow_flex_l > 0.95
+                && wash.arm_yaw_l > 0.25
+                && wash.arm_yaw_r < -0.25
+        );
+
+        let bed =
+            evaluate_cc0_biomech_pose(&mk_actor(ActorPosture::SupineBed), 1.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(bed.hips_pitch < -1.4 && bed.hips_offset.y < -0.45);
+
+        let machine = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::OperateMachine),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert!(
+            machine.finger_curl_r > 0.60
+                && machine.knee_flex_l > 0.18
+                && machine.elbow_flex_r > 0.75
+        );
+
+        let browse =
+            evaluate_cc0_biomech_pose(&mk_actor(ActorPosture::ShopBrowse), 2.1, 0.0, 0.0, 0.0, 0.0);
+        assert!(browse.head_yaw_extra.abs() > 0.12 && browse.arm_pitch_r > browse.arm_pitch_l);
+
+        let cheer = evaluate_cc0_biomech_pose(
+            &mk_actor(ActorPosture::EntertainCheer),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert!(cheer.arm_pitch_l > 0.50 && cheer.arm_pitch_r > 0.50 && cheer.elbow_flex_r > 0.90);
+
+        // Food, groceries, and toiletries map directly to WovenMarketTote; books -> OpenBook; tools -> Briefcase.
+        assert_eq!(
+            held_prop_for_carried_item(Some(ItemKind::Bread), ActorPosture::CarryBag),
+            ActorHeldProp::WovenMarketTote
+        );
+        assert_eq!(
+            held_prop_for_carried_item(Some(ItemKind::Soap), ActorPosture::CarryBag),
+            ActorHeldProp::WovenMarketTote
+        );
+        assert_eq!(
+            held_prop_for_carried_item(Some(ItemKind::Milk), ActorPosture::CarryBag),
+            ActorHeldProp::WovenMarketTote
+        );
+        assert_eq!(
+            held_prop_for_carried_item(Some(ItemKind::Toothbrush), ActorPosture::CarryBag),
+            ActorHeldProp::WovenMarketTote
+        );
+        assert_eq!(
+            held_prop_for_carried_item(Some(ItemKind::Paperback), ActorPosture::SitReading),
+            ActorHeldProp::OpenBook
+        );
+        assert_eq!(
+            held_prop_for_carried_item(Some(ItemKind::DepositSlip), ActorPosture::CarryBag),
+            ActorHeldProp::Briefcase
+        );
+        // Personal care / sleep postures keep hands empty even if warm state lingers.
+        assert_eq!(
+            held_prop_for_carried_item(Some(ItemKind::Soap), ActorPosture::TakeShower),
+            ActorHeldProp::None
+        );
+
+        // Showcase pickable IDs always set bit 63 so they never collide with live AgentStore IDs.
+        let s_id = showcase_pickable_id("konbini_claire");
+        assert_ne!(s_id & 0x8000_0000_0000_0000, 0);
+        assert_eq!(s_id, showcase_pickable_id("konbini_claire"));
+    }
+
+    #[test]
+    fn wave6_role_workwear_maps_all_8_labor_sectors_and_facility_roles_with_albedo_floor() {
+        use sandbox_world::economy::{FacilityRole, LaborSector};
+
+        let mut dna_even = ResidentDNA::from_stable_id(0x1002, 34, Temperament::Steady);
+        dna_even.seed &= !1;
+        let mut dna_odd = ResidentDNA::from_stable_id(0x1003, 34, Temperament::Industrious);
+        dna_odd.seed |= 1;
+        let mut distinct_silhouettes = HashSet::new();
+
+        for sector in LaborSector::ALL {
+            let profile = LaborWorkwearProfile::from_labor_sector(sector);
+            assert_ne!(profile, LaborWorkwearProfile::None);
+            let spec = role_workwear_spec(
+                dna_even,
+                profile,
+                11.0,
+                PrecipitationState::None,
+                19.0,
+                true,
+            );
+            assert!(spec.inner_top_mesh_idx < 12);
+            assert!((12..24).contains(&spec.bottom_mesh_idx));
+            if let Some(outer) = spec.outer_layer_mesh_idx {
+                assert!((24..36).contains(&outer));
+            }
+            assert!((84..100).contains(&spec.footwear_mesh_idx));
+            for c in [
+                spec.inner_color,
+                spec.bottom_color,
+                spec.outer_color,
+                spec.footwear_color,
+            ] {
+                let lin = c.to_linear();
+                assert!(
+                    lin.red >= 0.045 && lin.green >= 0.045 && lin.blue >= 0.045,
+                    "sector {sector:?} crushed dark albedo: {lin:?}"
+                );
+            }
+            distinct_silhouettes.insert((
+                spec.inner_top_mesh_idx,
+                spec.bottom_mesh_idx,
+                spec.outer_layer_mesh_idx,
+                spec.footwear_mesh_idx,
+            ));
+        }
+        assert!(
+            distinct_silhouettes.len() >= 6,
+            "8 labor sectors must yield unmistakable distinct uniforms, got {}",
+            distinct_silhouettes.len()
+        );
+
+        // Verify signature role combinations (doctor coat + nurse scrubs, chef apron, hi-vis vest,
+        // farm overalls, civic blazer).
+        let doc = role_workwear_spec(
+            dna_even,
+            LaborWorkwearProfile::from_facility_role(FacilityRole::Clinic),
+            10.0,
+            PrecipitationState::None,
+            20.0,
+            true,
+        );
+        assert_eq!(doc.outer_layer_mesh_idx, Some(32));
+        let nurse = role_workwear_spec(
+            dna_odd,
+            LaborWorkwearProfile::from_facility_role(FacilityRole::Clinic),
+            10.0,
+            PrecipitationState::None,
+            20.0,
+            true,
+        );
+        assert_eq!(nurse.inner_top_mesh_idx, 8);
+        assert_eq!(nurse.outer_layer_mesh_idx, None);
+
+        let chef = role_workwear_spec(
+            dna_even,
+            LaborWorkwearProfile::from_facility_role(FacilityRole::Bakery),
+            10.0,
+            PrecipitationState::None,
+            20.0,
+            true,
+        );
+        assert_eq!(chef.outer_layer_mesh_idx, Some(34));
+
+        let sanitation = role_workwear_spec(
+            ResidentDNA::from_stable_id(0x2000, 32, Temperament::Steady),
+            LaborWorkwearProfile::from_facility_role(FacilityRole::SanitationDepot),
+            10.0,
+            PrecipitationState::None,
+            20.0,
+            true,
+        );
+        assert!(matches!(sanitation.outer_layer_mesh_idx, Some(33 | 35)));
+
+        let farmer = role_workwear_spec(
+            dna_even,
+            LaborWorkwearProfile::from_facility_role(FacilityRole::Farm),
+            10.0,
+            PrecipitationState::None,
+            20.0,
+            true,
+        );
+        assert_eq!(farmer.bottom_mesh_idx, 23);
+
+        // Round-trip every work_role_code `1..=9`, while `0`/`10`/`11` stay civilian.
+        for code in 1u8..=9 {
+            let p = LaborWorkwearProfile::from_work_role_code(code);
+            assert_eq!(p.to_work_role_code(), code);
+        }
+        assert_eq!(
+            LaborWorkwearProfile::from_work_role_code(10),
+            LaborWorkwearProfile::None
+        );
+        assert_eq!(
+            LaborWorkwearProfile::from_work_role_code(11),
+            LaborWorkwearProfile::None
+        );
+    }
+
+    #[test]
+    fn wave6_labor_postures_and_lazy_props_drive_lod0_and_lod1_distinctly() {
+        use sandbox_world::agents::atomic_code as ac;
+
+        let dna = ResidentDNA::from_stable_id(0x7777_8888, 36, Temperament::Industrious);
+        let mk = |posture: ActorPosture, hint: Cc0PoseHint| SimCastActor {
+            actor_key: "w6_labor".into(),
+            archetype: archetype_for_dna(dna),
+            dna,
+            is_lod0: true,
+            desired_posture: posture,
+            active_posture: Some(posture),
+            pose_hint: hint,
+            desired_held_prop: ActorHeldProp::None,
+            working: true,
+            phase_offset_s: 0.0,
+            move_speed_mps: 0.0,
+            prev_speed_mps: 0.0,
+            smoothed_yaw_rad: 0.0,
+            yaw_vel_rad_s: 0.0,
+            idle_speed_detune: 1.0,
+            prev_pos: Vec3::ZERO,
+            wardrobe_tint: [1.0; 3],
+            height_scale: 1.0,
+            yaw_inertial: InertialSpring1D::default(),
+            vor_head_yaw_rad: 0.0,
+            micro_acting: MicroActingDirective::default(),
+            seat_affordance: None,
+            nearby_furn_sdfs: Vec::new(),
+            sit_elapsed_s: 0.0,
+            wardrobe_override: None,
+        };
+
+        let sweep_actor = mk(ActorPosture::CleanSweep, Cc0PoseHint::None);
+        let sweep_lod0 = evaluate_cc0_biomech_pose(&sweep_actor, 0.45, 0.0, 0.0, 0.0, 0.0);
+        let sweep_lod1 = evaluate_cc0_biomech_lod1_fast(&sweep_actor, 0.45);
+        assert!(sweep_lod0.spine1_yaw.abs() > 0.15 && sweep_lod1.spine1_yaw.abs() > 0.15);
+        assert_eq!(
+            resolve_actor_held_prop_kind(&sweep_actor, None),
+            Some(HeldPropKind::BroomMop)
+        );
+
+        let treat_actor = mk(ActorPosture::TreatPatient, Cc0PoseHint::None);
+        let treat_lod0 = evaluate_cc0_biomech_pose(&treat_actor, 0.8, 0.0, 0.0, 0.0, 0.0);
+        let treat_lod1 = evaluate_cc0_biomech_lod1_fast(&treat_actor, 0.8);
+        assert!(treat_lod0.elbow_flex_l >= 1.20 && treat_lod1.elbow_flex_l >= 1.20);
+        assert!(treat_lod0.head_pitch_extra >= 0.18 && treat_lod1.head_pitch_extra >= 0.18);
+        assert_eq!(
+            resolve_actor_held_prop_kind(&treat_actor, None),
+            Some(HeldPropKind::MedicalClipboard)
+        );
+
+        let cook_actor = mk(ActorPosture::CookStove, Cc0PoseHint::None);
+        let cook_lod0 = evaluate_cc0_biomech_pose(&cook_actor, 0.35, 0.0, 0.0, 0.0, 0.0);
+        let cook_lod1 = evaluate_cc0_biomech_lod1_fast(&cook_actor, 0.35);
+        assert!(cook_lod0.arm_pitch_r > 0.45 && cook_lod1.arm_pitch_r > 0.45);
+        assert_eq!(
+            resolve_actor_held_prop_kind(&cook_actor, None),
+            Some(HeldPropKind::CastIronSkillet)
+        );
+
+        let repair_actor = mk(ActorPosture::RepairUtility, Cc0PoseHint::None);
+        let repair_lod0 = evaluate_cc0_biomech_pose(&repair_actor, 0.25, 0.0, 0.0, 0.0, 0.0);
+        let repair_lod1 = evaluate_cc0_biomech_lod1_fast(&repair_actor, 0.25);
+        assert!(repair_lod0.hips_offset.y <= -0.20 && repair_lod1.hips_offset.y <= -0.20);
+        assert!(repair_lod0.wrist_roll_r.abs() > 0.30);
+        assert_eq!(
+            resolve_actor_held_prop_kind(&repair_actor, None),
+            Some(HeldPropKind::UtilityWrench)
+        );
+
+        let restock_actor = mk(ActorPosture::WorkTending, Cc0PoseHint::RestockShelf);
+        assert_eq!(
+            resolve_actor_held_prop_kind(&restock_actor, None),
+            Some(HeldPropKind::SupplyCrate)
+        );
+        let ctx_freight = ActorLaborContext {
+            work_role_code: 3,
+            current_atomic: ac::DISPATCH_FREIGHT,
+        };
+        let idle_freight = mk(ActorPosture::WorkTending, Cc0PoseHint::None);
+        assert_eq!(
+            resolve_actor_held_prop_kind(&idle_freight, Some(&ctx_freight)),
+            Some(HeldPropKind::SupplyCrate)
+        );
+    }
+
+    #[test]
+    fn wave6_fixes_1_and_2_lod1_shoulder_waistband_ankle_and_hair_collar_clearance() {
+        // Fix #1a: sleeveless waistcoat (`35`) is NOT a closed full-sleeve outer torso layer.
+        assert!(!is_closed_outer_torso_mesh_idx(35));
+        assert!(is_closed_outer_torso_mesh_idx(32));
+
+        // Fix #1b: `prepare_clean_wardrobe_mesh` inflates top-of-shoulder normal `[0, 1, 0]` for
+        // `y >= 1.34` up to `y_top = 1.52` along full 3D normal (retaining +6..8 mm clearance!).
+        let mut shoulder_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        shoulder_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.14, 1.40, 0.0], [0.16, 1.40, 0.04], [0.12, 1.40, 0.04]],
+        );
+        shoulder_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+        shoulder_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        );
+        shoulder_mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
+        let inflated =
+            prepare_clean_wardrobe_mesh(&shoulder_mesh, 0.0070, (0.96, 1.52), None, false);
+        let Some(VertexAttributeValues::Float32x3(pos)) =
+            inflated.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected Float32x3 positions");
+        };
+        assert!(
+            pos[0][1] >= 1.4065,
+            "top-of-shoulder vertex at y=1.40 must inflate vertically along 3D normal >= +6.5 mm, got {}",
+            pos[0][1]
+        );
+
+        // Fix #1c: LOD1 upper-shoulder body occlusion uses vertex-inclusive culling (culling coarse
+        // straddling shoulder tris while preserving neck tris above 1.468 m and vertex count!).
+        let mut body_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        body_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                // Straddling coarse LOD1 shoulder tri (1 vert at 1.42 in band, 2 verts outside at 1.45)
+                [0.16, 1.42, 0.0],
+                [0.24, 1.45, 0.0],
+                [0.23, 1.45, 0.04],
+                // Visible neck tri above 1.468 m (MUST be kept!)
+                [0.05, 1.48, 0.0],
+                [-0.05, 1.48, 0.0],
+                [0.0, 1.52, 0.02],
+            ],
+        );
+        body_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 6]);
+        body_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 6]);
+        body_mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
+        let culled_lod1 = build_occluded_cc0_body_mesh_for_lod(&body_mesh, 0x41, true);
+        assert_eq!(culled_lod1.count_vertices(), 6);
+        let Some(Indices::U32(kept_lod1)) = culled_lod1.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(
+            kept_lod1.as_slice(),
+            &[3, 4, 5],
+            "LOD1 vertex-inclusive shoulder culling must cull straddling shoulder tri and keep neck tri"
+        );
+
+        // Fix #2a: Waistband tuck culling (`y <= 1.012`) & ankle shoe collar clearance (`y <= 0.085`).
+        let mut shirt_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        shirt_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                // Overlap hem below 1.012 (must be culled when tucked!)
+                [0.0, 0.99, 0.10],
+                [0.08, 0.99, 0.10],
+                [0.04, 1.015, 0.10],
+                // Crisp torso above waistband (must be kept!)
+                [0.0, 1.02, 0.10],
+                [0.08, 1.02, 0.10],
+                [0.04, 1.12, 0.10],
+            ],
+        );
+        shirt_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 6]);
+        shirt_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 6]);
+        shirt_mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
+        let tucked = prepare_clean_wardrobe_mesh_ext(
+            &shirt_mesh,
+            0.0045,
+            (0.96, 1.52),
+            Some((0.0, WAISTBAND_TUCK_CULL_Y_M)),
+            true,
+            None,
+            0.0,
+            false,
+        );
+        let Some(Indices::U32(kept_tuck)) = tucked.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(kept_tuck.as_slice(), &[3, 4, 5]);
+
+        // Fix #2b: Hair alpha cutoff `0.52` and smooth outward collar clearance below `y = 1.49 m`.
+        assert!((HAIR_ALPHA_MASK_CUTOFF - 0.52).abs() < 1e-6);
+        let mut hair_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        hair_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.0, 1.32, -0.10], // Hanging over collar/coat back (< 1.49)
+                [0.0, 1.62, -0.10], // Upper scalp (>= 1.49, must NOT move!)
+                [0.05, 1.32, -0.10],
+            ],
+        );
+        hair_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, -1.0]; 3]);
+        hair_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        );
+        hair_mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
+        let hair_shirt = prepare_clean_wardrobe_mesh_ext(
+            &hair_mesh,
+            0.0,
+            (1.10, 1.80),
+            None,
+            false,
+            None,
+            0.008,
+            false,
+        );
+        let hair_coat = prepare_clean_wardrobe_mesh_ext(
+            &hair_mesh,
+            0.0,
+            (1.10, 1.80),
+            None,
+            false,
+            None,
+            0.016,
+            false,
+        );
+        let Some(VertexAttributeValues::Float32x3(p_shirt)) =
+            hair_shirt.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected positions");
+        };
+        let Some(VertexAttributeValues::Float32x3(p_coat)) =
+            hair_coat.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected positions");
+        };
+        assert!(
+            p_shirt[0][2] < -0.106,
+            "lower hair must clear shirt collar outward (-Z), got {}",
+            p_shirt[0][2]
+        );
+        assert!(
+            p_coat[0][2] < p_shirt[0][2] - 0.006,
+            "coat hair clearance (+16 mm) must push farther than shirt (+8 mm): coat={} shirt={}",
+            p_coat[0][2],
+            p_shirt[0][2]
+        );
+        assert!(
+            (p_coat[1][2] - (-0.10)).abs() < 1e-6,
+            "crown hair above 1.49 m must remain untouched"
+        );
+    }
+
+    #[test]
+    fn wave7_m1_m6_lod0_and_lod1_kinematics_eliminate_moonwalk_spin_crouch_plunge_and_rocking() {
+        let dna = ResidentDNA::from_stable_id(0x7001_0042, 29, Temperament::Steady);
+        let mk_actor = |posture: ActorPosture, speed: f32| SimCastActor {
+            actor_key: "w7_m1_m6".into(),
+            archetype: archetype_for_dna(dna),
+            dna,
+            is_lod0: true,
+            desired_posture: posture,
+            active_posture: Some(posture),
+            pose_hint: Cc0PoseHint::None,
+            desired_held_prop: ActorHeldProp::None,
+            working: false,
+            phase_offset_s: 0.0,
+            move_speed_mps: speed,
+            prev_speed_mps: speed,
+            smoothed_yaw_rad: 0.0,
+            yaw_vel_rad_s: 0.0,
+            idle_speed_detune: 1.0,
+            prev_pos: Vec3::ZERO,
+            wardrobe_tint: [1.0; 3],
+            height_scale: 1.0,
+            yaw_inertial: InertialSpring1D::default(),
+            vor_head_yaw_rad: 0.0,
+            micro_acting: MicroActingDirective::default(),
+            seat_affordance: None,
+            nearby_furn_sdfs: Vec::new(),
+            sit_elapsed_s: 0.0,
+            wardrobe_override: None,
+        };
+
+        // M1: In BOTH LOD0 & LOD1, planted stance foot (phase 0.05 -> 0.45) sweeps strictly BACKWARD
+        // (hip_pitch_l decreases from forward `+` toward trailing `-`), while lifted swing foot
+        // (phase 0.55 -> 0.95) advances strictly FORWARD with knee lift!
+        let walk_actor = mk_actor(ActorPosture::WalkNatural, 1.35);
+        let mut s_early = ActorLocomotionState::new(dna.seed, 1.0);
+        s_early.speed_mps = 1.35;
+        s_early.gait_blend = 1.0;
+        s_early.stride_len_m = 1.30;
+        s_early.stride_phase = 0.05;
+
+        let mut s_late = s_early;
+        s_late.stride_phase = 0.45;
+
+        let mut s_swing_early = s_early;
+        s_swing_early.stride_phase = 0.55;
+        let mut s_swing_late = s_early;
+        s_swing_late.stride_phase = 0.95;
+
+        let lod0_st_a = evaluate_cc0_biomech_pose_with_state(
+            &walk_actor,
+            Some(&s_early),
+            None,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            [0.0; 2],
+            0.0,
+        );
+        let lod0_st_b = evaluate_cc0_biomech_pose_with_state(
+            &walk_actor,
+            Some(&s_late),
+            None,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            [0.0; 2],
+            0.0,
+        );
+        let lod0_sw_a = evaluate_cc0_biomech_pose_with_state(
+            &walk_actor,
+            Some(&s_swing_early),
+            None,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            [0.0; 2],
+            0.0,
+        );
+        let lod0_sw_b = evaluate_cc0_biomech_pose_with_state(
+            &walk_actor,
+            Some(&s_swing_late),
+            None,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            [0.0; 2],
+            0.0,
+        );
+        assert!(
+            lod0_st_a.hip_pitch_l > lod0_st_b.hip_pitch_l,
+            "LOD0 M1: planted left stance leg must sweep backward ({} -> {})",
+            lod0_st_a.hip_pitch_l,
+            lod0_st_b.hip_pitch_l
+        );
+        assert!(
+            lod0_sw_b.hip_pitch_l > lod0_sw_a.hip_pitch_l,
+            "LOD0 M1: lifted left swing leg must advance forward ({} -> {})",
+            lod0_sw_a.hip_pitch_l,
+            lod0_sw_b.hip_pitch_l
+        );
+
+        let lod1_st_a =
+            evaluate_cc0_biomech_lod1_with_state(&walk_actor, Some(&s_early), None, 1.0);
+        let lod1_st_b = evaluate_cc0_biomech_lod1_with_state(&walk_actor, Some(&s_late), None, 1.0);
+        let lod1_sw_a =
+            evaluate_cc0_biomech_lod1_with_state(&walk_actor, Some(&s_swing_early), None, 1.0);
+        let lod1_sw_b =
+            evaluate_cc0_biomech_lod1_with_state(&walk_actor, Some(&s_swing_late), None, 1.0);
+        assert!(
+            lod1_st_a.hip_pitch_l > lod1_st_b.hip_pitch_l,
+            "LOD1 M1: planted left stance leg must sweep backward ({} -> {})",
+            lod1_st_a.hip_pitch_l,
+            lod1_st_b.hip_pitch_l
+        );
+        assert!(
+            lod1_sw_b.hip_pitch_l > lod1_sw_a.hip_pitch_l,
+            "LOD1 M1: lifted left swing leg must advance forward ({} -> {})",
+            lod1_sw_a.hip_pitch_l,
+            lod1_sw_b.hip_pitch_l
+        );
+
+        // M4: Contrapposto idle has relaxed shoulders (arm_adduct >= 0.65, clearing A-pose flare!),
+        // zero `24-27 deg` standing knee crouch, and zero root-Transform ankle tilt!
+        let mut idle_actor = mk_actor(ActorPosture::IdleRelaxed, 0.0);
+        let idle_state = ActorLocomotionState::new(dna.seed, 1.0);
+        let idle_pose = evaluate_cc0_biomech_pose_with_state(
+            &idle_actor,
+            Some(&idle_state),
+            None,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            [0.0; 2],
+            0.0,
+        );
+        assert!(
+            idle_pose.arm_adduct_l >= 0.65 && idle_pose.arm_adduct_r >= 0.65,
+            "M4 idle arms must adduct naturally clearing A-pose: L={} R={}",
+            idle_pose.arm_adduct_l,
+            idle_pose.arm_adduct_r
+        );
+        assert!(
+            idle_pose.knee_flex_l.min(idle_pose.knee_flex_r) < 0.22,
+            "M4 idle loaded knee must stay soft (<12.6 deg, no 24-27 deg crouch): L={} R={}",
+            idle_pose.knee_flex_l,
+            idle_pose.knee_flex_r
+        );
+
+        let mut tf = Transform::from_translation(Vec3::ZERO);
+        update_crowd_cc0_actor_timed(
+            &mut idle_actor,
+            &mut tf,
+            Vec3::new(0.2, 0.0, 0.3),
+            0.75,
+            ActorPosture::WalkNatural,
+            1.4,
+            ActorHeldProp::None,
+            1.0 / 60.0,
+            1.0,
+        );
+        let root_up = tf.rotation * Vec3::Y;
+        assert!(
+            (root_up - Vec3::Y).length() < 1e-5,
+            "M4 root Transform must remain pure upright yaw (zero ankle rock!), got up={root_up:?}"
+        );
+
+        // M5: Character-space conjugate Hips yaw produces ZERO roll on `-25.8 deg` bind-pitched Hips,
+        // and shin-tilt subtraction keeps push-off foot flat/dorsiflexed instead of `-58 deg` plunge.
+        let hips_rest_world = Quat::from_rotation_x(-25.8_f32.to_radians());
+        let mut yaw_eval = idle_pose;
+        yaw_eval.hips_yaw = 0.35;
+        yaw_eval.hips_pitch = 0.0;
+        yaw_eval.hips_roll = 0.0;
+        let (_, q_char_hips, is_char) = eval_biomech_bone_target(Cc0BoneRole::Hips, &yaw_eval);
+        assert!(is_char);
+        let world_hips_after =
+            apply_char_space_bone_delta(hips_rest_world, hips_rest_world, q_char_hips);
+        let right_axis = world_hips_after * Vec3::X;
+        assert!(
+            right_axis.y.abs() < 1e-5,
+            "M5 conjugate Hips yaw must produce 0.0 spurious roll, got right.y={}",
+            right_axis.y
+        );
+
+        let push_pitch = compute_foot_char_pitch_delta(-0.22, 0.56, 0.0);
+        // Combined world foot tilt = shin_tilt (0.56 - (-0.22) = 0.78) + foot_char_x (-0.78) == 0.0!
+        assert!(
+            ((0.56 - (-0.22)) + push_pitch).abs() < 1e-5,
+            "M5 ankle compensation must cancel parent shin tilt exactly, got {push_pitch}"
+        );
+
+        // M6: Smooth `-cos(2*tau)` vault peaks at mid-stance (0.25) and troughs at double-support (0.0),
+        // and `ActorPostureInertializer` C^2-blends Walk -> Sit transitions smoothly over 0.34 s.
+        let mut s_ds = s_early;
+        s_ds.stride_phase = 0.0;
+        let mut s_ms = s_early;
+        s_ms.stride_phase = 0.25;
+        let p_ds = evaluate_unified_locomotion(&s_ds, 1.0, 1.0, 0.016, true);
+        let p_ms = evaluate_unified_locomotion(&s_ms, 1.0, 1.0, 0.016, true);
+        assert!(
+            p_ms.pelvis_vault_y > p_ds.pelvis_vault_y + 0.025,
+            "M6 pelvis vault must peak at mid-stance ({}) above double-support ({})",
+            p_ms.pelvis_vault_y,
+            p_ds.pelvis_vault_y
+        );
+
+        let mut inert = ActorPostureInertializer::new(posture_state_id(
+            ActorPosture::WalkNatural,
+            SkuGestureKind::None,
+            false,
+        ));
+        let walk_bones = [Quat::IDENTITY; sandbox_world::biomech_v12::POSTURE_INERTIAL_BONE_COUNT];
+        let mut sit_bones = walk_bones;
+        sit_bones[8] = Quat::from_rotation_x(-1.35);
+        let _ = inert.evaluate_and_blend(
+            posture_state_id(ActorPosture::WalkNatural, SkuGestureKind::None, false),
+            1.0 / 60.0,
+            Vec3::ZERO,
+            &walk_bones,
+        );
+        let sit_id = posture_state_id(ActorPosture::SitTable, SkuGestureKind::None, false);
+        let mut mid_hips = Vec3::ZERO;
+        for _ in 0..9 {
+            mid_hips = inert
+                .evaluate_and_blend(sit_id, 1.0 / 60.0, Vec3::new(0.0, -0.36, 0.0), &sit_bones)
+                .0;
+        }
+        assert!(
+            (-0.32..-0.05).contains(&mid_hips.y),
+            "M6 PostureInertializer must smoothly interpolate Sit hips drop at 0.15 s without 1-frame snap, got {}",
+            mid_hips.y
+        );
+        let mut settled_hips = mid_hips;
+        for _ in 0..18 {
+            settled_hips = inert
+                .evaluate_and_blend(sit_id, 1.0 / 60.0, Vec3::new(0.0, -0.36, 0.0), &sit_bones)
+                .0;
+        }
+        assert!(
+            (settled_hips.y - (-0.36)).abs() < 1e-4,
+            "M6 PostureInertializer must settle cleanly to Sit hips target by 0.45 s, got {}",
+            settled_hips.y
+        );
+    }
+
+    #[test]
+    fn wave7_unified_protagonist_and_npc_lazy_sku_props_and_zero_vram_meshes() {
+        let dna = ResidentDNA::from_stable_id(0x7777_0007, 33, Temperament::Steady);
+        let actor = SimCastActor {
+            actor_key: "w7_prop_actor".into(),
+            archetype: archetype_for_dna(dna),
+            dna,
+            is_lod0: true,
+            desired_posture: ActorPosture::IdleRelaxed,
+            active_posture: Some(ActorPosture::IdleRelaxed),
+            pose_hint: Cc0PoseHint::None,
+            desired_held_prop: ActorHeldProp::None,
+            working: false,
+            phase_offset_s: 0.0,
+            move_speed_mps: 0.0,
+            prev_speed_mps: 0.0,
+            smoothed_yaw_rad: 0.0,
+            yaw_vel_rad_s: 0.0,
+            idle_speed_detune: 1.0,
+            prev_pos: Vec3::ZERO,
+            wardrobe_tint: [1.0; 3],
+            height_scale: 1.0,
+            yaw_inertial: InertialSpring1D::default(),
+            vor_head_yaw_rad: 0.0,
+            micro_acting: MicroActingDirective::default(),
+            seat_affordance: None,
+            nearby_furn_sdfs: Vec::new(),
+            sit_elapsed_s: 0.0,
+            wardrobe_override: None,
+        };
+
+        for (gesture_kind, prop_kind) in [
+            (
+                SkuGestureKind::HoldUmbrella,
+                UnifiedPropKind::UmbrellaCanopy,
+            ),
+            (SkuGestureKind::SipTilt, UnifiedPropKind::BeverageBottle),
+            (SkuGestureKind::HoldBouquet, UnifiedPropKind::FlowerBouquet),
+            (
+                SkuGestureKind::ApplyMedicine,
+                UnifiedPropKind::MedicinePackBottle,
+            ),
+        ] {
+            let mut overlay = SkuGestureOverlay::default();
+            overlay.trigger(gesture_kind, Some(prop_kind), 1.6, [1.0, 1.0, 1.0]);
+            // Protagonist (`is_player = true`) and NPC (`is_player = false`) resolve IDENTICALLY!
+            assert_eq!(
+                resolve_actor_unified_prop_kind(&actor, None, Some(&overlay), true),
+                Some(prop_kind)
+            );
+            assert_eq!(
+                resolve_actor_unified_prop_kind(&actor, None, Some(&overlay), false),
+                Some(prop_kind)
+            );
+        }
+
+        // Verify all 4 new zero-VRAM procedural CGI meshes build with valid geometry (`0 B` texture VRAM).
+        let mut meshes = Assets::<Mesh>::default();
+        let labor = LaborPropMeshes::build(&mut meshes);
+        for handle in [
+            &labor.umbrella_canopy,
+            &labor.umbrella_shaft,
+            &labor.umbrella_handle,
+            &labor.bottle_body,
+            &labor.bottle_neck,
+            &labor.bottle_cap,
+            &labor.bouquet_wrap,
+            &labor.bouquet_stem,
+            &labor.bouquet_bud,
+            &labor.med_box,
+            &labor.med_vial,
+            &labor.med_cap,
+        ] {
+            let mesh = meshes.get(handle).expect("procedural SKU mesh must exist");
+            assert!(mesh.count_vertices() >= 8);
+        }
+
+        // Verify real NPC driver steering IK yields valid distinct arm vectors for car & bicycle.
+        let (car_dirs, _) = solve_npc_driver_steering_cc0_arms(0.45, false);
+        let (bike_dirs, _) = solve_npc_driver_steering_cc0_arms(-0.35, true);
+        assert!(car_dirs[0].0.is_normalized() && car_dirs[1].0.is_normalized());
+        assert!(bike_dirs[0].1.is_normalized() && bike_dirs[1].1.is_normalized());
+        assert!((car_dirs[0].0 - car_dirs[1].0).length() > 0.05);
+    }
+
+    #[test]
+    fn wave9_per_actor_rain_umbrella_and_raincoat_independent_of_player_indoors() {
+        // 1. Verify ~60% umbrella vs ~40% raincoat slot `30` split in liquid rain (excluding Snow).
+        let mut umbrella_carriers = 0usize;
+        let mut raincoat_wearers = 0usize;
+        let mut canopy_tints = std::collections::BTreeSet::new();
+        for seed in 0..100u64 {
+            let dna = ResidentDNA::from_stable_id(10_000 + seed, 32, Temperament::Steady);
+            let rain_spec = ResidentMeshAssembler::resolve_wardrobe_spec(
+                dna,
+                14.0,
+                PrecipitationState::Rain,
+                19.0,
+                false,
+            );
+            let snow_spec = ResidentMeshAssembler::resolve_wardrobe_spec(
+                dna,
+                14.0,
+                PrecipitationState::Snow,
+                -2.0,
+                false,
+            );
+            if synthetic_actor_carries_umbrella(dna) {
+                umbrella_carriers += 1;
+                let tint = umbrella_canopy_tint_for_dna(dna);
+                assert!(tint.iter().all(|c| (0.24..=0.95).contains(c)));
+                canopy_tints.insert((
+                    (tint[0] * 100.0) as u32,
+                    (tint[1] * 100.0) as u32,
+                    (tint[2] * 100.0) as u32,
+                ));
+            } else {
+                raincoat_wearers += 1;
+                assert_eq!(
+                    rain_spec.outer_layer_mesh_idx,
+                    Some(30),
+                    "non-umbrella outdoor rainwalker must wear raincoat slot 30"
+                );
+            }
+            // Snow must NOT trigger liquid-rain umbrella carry.
+            assert!(!is_liquid_rain(PrecipitationState::Snow));
+            assert!(snow_spec.outer_layer_mesh_idx.is_some());
+        }
+        assert!(
+            (45..=75).contains(&umbrella_carriers),
+            "expected ~60% umbrella carriers, got {umbrella_carriers}"
+        );
+        assert_eq!(umbrella_carriers + raincoat_wearers, 100);
+        assert!(
+            canopy_tints.len() >= 4,
+            "per-DNA umbrella canopy tints should show clear visual variety"
+        );
+
+        // 2. Verify outdoor NPC raises umbrella even when the PROTAGONIST is indoors!
+        let mut world =
+            Sandbox::new_site_visit(42, worldgen::regional::SiteKind::Home).expect("home visit");
+        assert!(world.is_indoors(), "protagonist should start indoors");
+        world.set_season_day(180); // Warm summer so WeatherKind::Rain yields liquid rain (not Snow)
+        world.set_weather_override(Some(sandbox_world::WeatherKind::Rain));
+        assert!(
+            is_liquid_rain(world.weather().precipitation_state),
+            "summer rain override must yield liquid rain precipitation"
+        );
+        let player_pt = world.player();
+        let origin = player_pt.chunk().origin();
+        // Find a nearby outdoor tile (not Floor / not inside any building).
+        let outdoor_pt = (-32..=32_i32)
+            .flat_map(|dz| {
+                (-32..=32_i32).map(move |dx| Point::new(player_pt.x + dx, player_pt.y + dz))
+            })
+            .find(|&pt| {
+                world.tile(pt).terrain != worldgen::Terrain::Floor
+                    && world.effective_building_id_at(pt).is_none()
+            })
+            .expect("nearby outdoor tile outside home");
+        let outdoor_render_pos = Vec3::new(
+            (outdoor_pt.x - origin.x) as f32,
+            0.0,
+            (outdoor_pt.y - origin.y) as f32,
+        );
+        let indoor_render_pos = Vec3::new(
+            (world.player().x - origin.x) as f32,
+            0.0,
+            (world.player().y - origin.y) as f32,
+        );
+        assert!(is_actor_outdoors_at_pos(
+            &world,
+            origin,
+            outdoor_render_pos,
+            false
+        ));
+        assert!(!is_actor_outdoors_at_pos(
+            &world,
+            origin,
+            indoor_render_pos,
+            true
+        ));
+
+        // Pick a DNA with `(seed % 10) < 6` for a synthetic outdoor crowd walker.
+        let umbrella_dna = (1..200u64)
+            .map(|k| {
+                ResidentDNA::from_stable_id(0xC000_0000_0000_0000 | k, 30, Temperament::Steady)
+            })
+            .find(|&d| synthetic_actor_carries_umbrella(d))
+            .expect("umbrella-carrying DNA");
+        let synth_id = 0xC000_0000_0000_0042_u64;
+        assert!(
+            actor_should_raise_umbrella_in_rain(
+                &world,
+                origin,
+                outdoor_render_pos,
+                umbrella_dna,
+                ActorPosture::WalkNatural,
+                false,
+                true,
+                None,
+                Some(synth_id),
+                Some(sandbox_world::agents::AgentId(synth_id as u32)),
+            ),
+            "outdoor synthetic NPC must raise umbrella in rain even while protagonist is indoors"
+        );
+        // Same NPC indoors must NOT raise an umbrella!
+        assert!(
+            !actor_should_raise_umbrella_in_rain(
+                &world,
+                origin,
+                indoor_render_pos,
+                umbrella_dna,
+                ActorPosture::WalkNatural,
+                false,
+                true,
+                None,
+                Some(synth_id),
+                Some(sandbox_world::agents::AgentId(synth_id as u32)),
+            ),
+            "indoor NPC must never raise an umbrella"
+        );
+
+        // Zero-VRAM canopy materials: all 8 shared materials have `base_color_texture: None`.
+        let mut meshes = Assets::<Mesh>::default();
+        let mut mats = Assets::<StandardMaterial>::default();
+        let labor = LaborPropMeshes::build_with_materials(&mut meshes, &mut mats);
+        let canopy_mats = labor
+            .umbrella_canopy_mats
+            .expect("umbrella canopy materials initialized");
+        for h in &canopy_mats {
+            let m = mats.get(h).expect("material exists");
+            assert!(
+                m.base_color_texture.is_none(),
+                "umbrella canopy tints must use 0 B extra texture VRAM"
+            );
+        }
     }
 }

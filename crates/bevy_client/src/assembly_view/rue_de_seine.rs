@@ -1706,6 +1706,7 @@ pub(super) fn spawn_rue_de_seine_extras(
                             SkuShape::BoxCarton => Vec3::new(0.112, 0.225, 0.076),
                             SkuShape::CylinderCanTin => Vec3::new(0.088, 0.162, 0.088),
                             SkuShape::TallBottle => Vec3::new(0.078, 0.262, 0.078),
+                            _ => Vec3::new(0.112, 0.210, 0.084),
                         };
                         sku_batch.push_if_stocked(
                             SkuPlacement {

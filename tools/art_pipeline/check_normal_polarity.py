@@ -83,6 +83,7 @@ def check_normal_polarity(assets_dir: Path) -> dict:
     vegetation_dir = assets_dir / "kits/vegetation"
     decals_dir = assets_dir / "kits/decals"
     shared_dir = assets_dir / "kits/shared_pbr"
+    char_tex_dir = assets_dir / "kits/characters/textures"
 
     surface_normals = sorted(surfaces_dir.glob("*-nor_gl.ktx2")) if surfaces_dir.is_dir() else []
     surface_pngs = sorted(surfaces_dir.glob("*-nor_gl.png")) if surfaces_dir.is_dir() else []
@@ -93,6 +94,7 @@ def check_normal_polarity(assets_dir: Path) -> dict:
     )
     decal_normals = sorted(decals_dir.glob("*-nor_gl.ktx2")) if decals_dir.is_dir() else []
     shared_normals = sorted(shared_dir.glob("*-nor_gl.ktx2")) if shared_dir.is_dir() else []
+    char_normals = sorted(char_tex_dir.glob("*-nor_gl.ktx2")) if char_tex_dir.is_dir() else []
 
     to_decode: set[Path] = set()
     for path in surface_normals:
@@ -132,6 +134,13 @@ def check_normal_polarity(assets_dir: Path) -> dict:
             cand = shared_dir / f"{stem}-{suffix}.ktx2"
             if cand.exists():
                 to_decode.add(cand)
+    for path in char_normals:
+        to_decode.add(path)
+        stem = path.name[: -len("-nor_gl.ktx2")]
+        for suffix in ("arm", "Diffuse"):
+            cand = char_tex_dir / f"{stem}-{suffix}.ktx2"
+            if cand.exists():
+                to_decode.add(cand)
 
     decoded_mip0 = decode_ktx2_mip0_map(sorted(to_decode)) if to_decode else {}
     ktx2_headers = {p: read_ktx2(p) for p in to_decode}
@@ -139,7 +148,7 @@ def check_normal_polarity(assets_dir: Path) -> dict:
     results: list[dict] = []
     errors: list[str] = []
 
-    def inspect_triplet_ktx2(normal_path: Path, folder: Path) -> None:
+    def inspect_triplet_ktx2(normal_path: Path, folder: Path, *, uv_atlas: bool = False) -> None:
         stem = normal_path.name[: -len("-nor_gl.ktx2")]
         img = ktx2_headers[normal_path]
         mip0 = decoded_mip0[normal_path]
@@ -158,7 +167,7 @@ def check_normal_polarity(assets_dir: Path) -> dict:
                 item_errors.append(
                     f"{normal_path.name}: water wave normal polarity mismatch (corr={corr_water})"
                 )
-        else:
+        elif not uv_atlas:
             arm_path = folder / f"{stem}-arm.ktx2"
             dif_path = folder / f"{stem}-Diffuse.ktx2"
             if arm_path in decoded_mip0:
@@ -281,6 +290,9 @@ def check_normal_polarity(assets_dir: Path) -> dict:
         inspect_triplet_ktx2(path, decals_dir)
     for path in shared_normals:
         inspect_triplet_ktx2(path, shared_dir)
+    for path in char_normals:
+        stem = path.name[: -len("-nor_gl.ktx2")]
+        inspect_triplet_ktx2(path, char_tex_dir, uv_atlas=(stem in ("char_skin", "char_eye")))
 
     if not results:
         errors.append(f"No normal maps found under {assets_dir / 'kits'}")
@@ -332,8 +344,10 @@ def check_mipmaps(assets_dir: Path, *, strict_p2: bool = False) -> dict:
                     arm_paths_to_check.append(path)
         elif rel.startswith("shared_pbr/") and path.name.endswith("-arm.ktx2"):
             stem = path.name[: -len("-arm.ktx2")]
-            if not stem.startswith(("emb_", "char_")) and stem not in INTENTIONALLY_METALLIC_STEMS:
+            if not stem.startswith("emb_") and stem not in INTENTIONALLY_METALLIC_STEMS:
                 arm_paths_to_check.append(path)
+        elif rel.startswith("characters/textures/") and path.name.endswith("-arm.ktx2"):
+            arm_paths_to_check.append(path)
         ktx2_checked += 1
 
     surface_pngs = []

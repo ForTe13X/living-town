@@ -598,41 +598,6 @@ fn shin(c: &Clothes) -> Batch {
     m
 }
 
-/// The yard shift wears the same clothes and uses the same shaped joints as the mill crew.
-pub(crate) struct PorterParts {
-    pub torso: Mesh,
-    pub trim: Mesh,
-    pub head: Mesh,
-    pub sleeve: Mesh,
-    pub forearm: Mesh,
-    pub thigh: Mesh,
-    pub shin: Mesh,
-}
-
-impl PorterParts {
-    pub fn fitted(appearance: u64) -> Self {
-        Self::fitted_for(appearance, InteriorUse::Woodworking)
-    }
-
-    pub fn fitted_for(appearance: u64, use_: InteriorUse) -> Self {
-        let c = Clothes::fitted(appearance, use_, false);
-        let (garment, trim) = torso(&c, use_, appearance);
-        let mut face = head(&c, use_, appearance);
-        for vertex in &mut face.positions {
-            vertex[1] += NECK_HEIGHT;
-        }
-        Self {
-            torso: linen_mesh(garment),
-            trim: trim.into_mesh(),
-            head: face.into_mesh(),
-            sleeve: linen_mesh(sleeve(&c)),
-            forearm: forearm(&c).into_mesh(),
-            thigh: linen_mesh(thigh(&c)),
-            shin: shin(&c).into_mesh(),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct HeldItem {
     kind: ItemKind,
@@ -707,7 +672,7 @@ pub(super) struct Person {
 }
 
 enum Visual {
-    Rigid { trim: Entity },
+    Rigid { trim: Option<Entity> },
     Skinned(skin::Figure),
 }
 
@@ -766,6 +731,9 @@ impl Person {
         } else {
             commands.entity(self.root).insert(Visibility::Inherited);
         }
+        commands
+            .entity(self.root)
+            .insert(crate::character_cast::PickableResidentId(r.id));
         if patient {
             commands.entity(self.root).insert(PatientFigure(r.id));
         } else if self.patient {
@@ -820,7 +788,10 @@ impl Person {
         palette_materials: &mut Assets<CharacterPaletteMaterial>,
         binding: Option<SkinBinding<'_>>,
     ) -> Self {
-        let live = assets.live.as_ref().expect("inhabited materials installed");
+        let linen_mat = assets
+            .live
+            .as_ref()
+            .map_or_else(|| assets.material.clone(), |live| live.linen.clone());
         let legacy = binding
             .is_none()
             .then(|| Clothes::fitted(r.appearance, r.interior_use, patient));
@@ -828,6 +799,7 @@ impl Person {
         let facing = PI - FRAC_PI_2 * f32::from(r.facing);
         let root = commands
             .spawn((
+                crate::character_cast::PickableResidentId(r.id),
                 Transform::from_translation(pos)
                     .with_rotation(Quat::from_rotation_y(facing))
                     .with_scale(Vec3::splat(height)),
@@ -850,7 +822,7 @@ impl Person {
                     if fabric {
                         (
                             Mesh3d(meshes.add(linen_mesh(batch))),
-                            MeshMaterial3d(live.linen.clone()),
+                            MeshMaterial3d(linen_mat.clone()),
                         )
                     } else {
                         (
@@ -914,20 +886,19 @@ impl Person {
                 binding,
             ))
         } else {
-            let clothes = legacy.expect("archived resident uses its rigid parts");
+            let clothes =
+                legacy.unwrap_or_else(|| Clothes::fitted(r.appearance, r.interior_use, patient));
             let (garment, trim) = torso(&clothes, r.interior_use, r.appearance);
             commands.entity(root).insert((
                 Mesh3d(meshes.add(linen_mesh(garment))),
-                MeshMaterial3d(live.linen.clone()),
+                MeshMaterial3d(linen_mat),
             ));
             commands.entity(head_joint).insert((
                 Mesh3d(meshes.add(head(&clothes, r.interior_use, r.appearance).into_mesh())),
                 MeshMaterial3d(assets.material.clone()),
             ));
             Visual::Rigid {
-                trim: trim
-                    .spawn(commands, meshes, assets, root)
-                    .expect("body trim includes the neck"),
+                trim: trim.spawn(commands, meshes, assets, root),
             }
         };
         Self {
@@ -1000,9 +971,11 @@ impl Person {
                     commands
                         .entity(self.root)
                         .insert(Mesh3d(meshes.add(linen_mesh(garment))));
-                    commands
-                        .entity(*trim_entity)
-                        .insert(Mesh3d(meshes.add(trim.into_mesh())));
+                    if let Some(trim_id) = *trim_entity {
+                        commands
+                            .entity(trim_id)
+                            .insert(Mesh3d(meshes.add(trim.into_mesh())));
+                    }
                     commands.entity(self.head).insert(Mesh3d(
                         meshes.add(head(&clothes, r.interior_use, r.appearance).into_mesh()),
                     ));
@@ -1139,9 +1112,7 @@ impl Person {
                         assets
                             .live
                             .as_ref()
-                            .expect("inhabited materials installed")
-                            .linen
-                            .clone()
+                            .map_or_else(|| assets.material.clone(), |live| live.linen.clone())
                     } else {
                         assets.material.clone()
                     };

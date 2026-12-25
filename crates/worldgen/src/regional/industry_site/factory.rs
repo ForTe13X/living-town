@@ -10,7 +10,9 @@ use crate::{
 
 const SECTOR: u64 = 0xd357_5add_c2f9_9319;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum FactorySector {
     TextileMill,
     WoodProducts,

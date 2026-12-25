@@ -37,7 +37,9 @@ const TIERS: [SettlementKind; 4] = [
     SettlementKind::Metro,
 ];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum TractRejection {
     RoadMouth,
     Terrain,
@@ -62,7 +64,7 @@ impl TractRejection {
     ];
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TractFitStats {
     pub tier: SettlementKind,
     pub candidates: usize,
@@ -79,7 +81,7 @@ impl TractFitStats {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct TractAtlas {
     tracts: Vec<SettlementTract>,
     stats: Vec<TractFitStats>,

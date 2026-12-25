@@ -143,7 +143,7 @@ impl Sandbox {
     }
 
     pub fn take_stretcher_for(&mut self, agent: crate::agents::AgentId, site: Point) -> bool {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.take_stretcher(site);
         }
         let Some(k) = self.agents.get_kinematic(agent) else {
@@ -172,7 +172,7 @@ impl Sandbox {
     }
 
     pub fn release_stretcher_for(&mut self, agent: crate::agents::AgentId) -> bool {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             self.release_stretcher()
         } else {
             self.npc_custody.stretchers.remove(&agent).is_some()
@@ -184,7 +184,7 @@ impl Sandbox {
         agent: crate::agents::AgentId,
         advance: bool,
     ) -> StretcherMove {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.drive_stretcher(advance);
         }
         let Some(&site) = self.npc_custody.stretchers.get(&agent) else {
@@ -253,7 +253,10 @@ impl Sandbox {
             km.pos_x = operator.x;
             km.pos_y = operator.y;
         }
-        StretcherMove::Moved(self.stretcher_pose(site).expect("moved fitted stretcher"))
+        match self.stretcher_pose(site) {
+            Some(pose) => StretcherMove::Moved(pose),
+            None => StretcherMove::NotHeld,
+        }
     }
 
     fn stretcher_occupies(&self, except: Option<Point>, point: Point) -> bool {
@@ -330,7 +333,10 @@ impl Sandbox {
         if operator != from {
             self.move_player_to(operator);
         }
-        StretcherMove::Moved(self.stretcher_pose(site).expect("moved fitted stretcher"))
+        match self.stretcher_pose(site) {
+            Some(pose) => StretcherMove::Moved(pose),
+            None => StretcherMove::NotHeld,
+        }
     }
 
     pub(super) fn stretcher_edits(&self) -> Vec<StretcherEdit> {

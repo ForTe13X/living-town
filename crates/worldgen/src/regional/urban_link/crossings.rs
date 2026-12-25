@@ -6,7 +6,7 @@ use crate::{Point, Terrain};
 const ROAD_WIDTH: i32 = 2 * HALF + 1;
 
 /// Two adjacent pedestrian lanes sharing the carriageway with vehicles.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanCrossing {
     /// The two sidewalk squares adjoining the road on the first block's side.
     pub entry: [Point; 2],

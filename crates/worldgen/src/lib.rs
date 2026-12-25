@@ -36,6 +36,7 @@ pub mod windows;
 use serde::{Deserialize, Serialize};
 use settlement::{Plot, RoadPosition};
 
+pub use citadel::{CitadelApproachRoad, CitadelPlan};
 pub use config::{
     ArchitecturalEra, CivicArchetypeKind, FixtureKind, FixtureSlot, FloraSpecies, R2VenueKind,
     WorldgenConfigError, WorldgenSpecs,
@@ -43,6 +44,7 @@ pub use config::{
 pub use district::{
     CourtKind, CourtTile, DetachedHouseFamily, PublicCourt, StreetPattern, UrbanBlockV2Features,
 };
+pub use furnishing::affordance::affordance_for_seating_form;
 pub use furnishing::{
     FurnAffordanceSDF, FurnKind, FurnPrimitive, MAX_FURN_OBSTACLES, SlideRail,
     affordance_for_activity_role, affordance_for_domestic_role, affordance_for_prop_slot,
@@ -61,28 +63,36 @@ pub use regional::{
 pub use regional::{
     AgriculturalCustodySocket, AgriculturalSocketRole, BARN_HAYLOFT_MEZZANINE_ELEVATION_M,
     BarnHayloftMezzaninePlan, BarnVerticalTraversalPath, BridgeCrossing, BridgeSpan,
-    ChunkStreamingBatchView, CivicSite, CivicTile, CropGrowthStage, CropStageVisualProfile,
-    CustodyTier, DefaultTownInteriorClass, DefaultTownSkuAtlas, EvaluatedRuralCropPlot,
-    ExteriorAccess, ExteriorAccessKind, FerryRouteCandidate, FoundationKind, FringeSite,
-    FringeTile, HayloftBaleStorageSocket, HayloftSafetyRailSpan, IndustrialSite, IndustryKind,
-    IndustryTile, JunctionFillet, LayerRegistry, MOD90_PAVING_MAX_SEARCH_M, MOD90_PAVING_MIN_SEG_M,
-    NonGridBlock, NonGridNode, NonGridParcel, NonGridRoadEdge, NonGridTownPlan, OrientedBox,
-    OuterRuralArchetype, OuterRuralCropPlot, OuterRuralInteriorPlan, OuterRuralVillageAtlas,
-    PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION, ParcelPad, ParcelUse,
-    PavingJointSample, PlacedVenueV2, PlazaSurfaceKind, PlazaSurfaceSample, Q010DrawBudgetReport,
-    Q010TownSummary, Q011RuralTownSummary, Q013_ATLAS_COLS, Q013_ATLAS_ROWS,
-    Q013_MAX_SKU_ATLAS_VRAM_MIB, Q013_SHARED_SKU_ATLAS_VRAM_MIB, Q013_SKUS_PER_DOMAIN,
-    Q013_TOTAL_DISTINCT_SKU_ARCHETYPES, Q013DefaultTownSkuSummary, RING3_HORIZON_SPAN_M,
-    RailLineKind, RailSegment, RailStation, RailTileKind, RigidInteriorFrame, RoadCorridorGrade,
+    ChunkStreamingBatchView, CivicSite, CivicTile, ConjunctionHub2D, CropGrowthStage,
+    CropStageVisualProfile, CrosswalkZone2D, CurbCarSlot2D, CustodyTier, DefaultTownInteriorClass,
+    DefaultTownSkuAtlas, EvaluatedRuralCropPlot, ExteriorAccess, ExteriorAccessKind,
+    FerryRouteCandidate, FoundationKind, FringeSite, FringeTile, HayloftBaleStorageSocket,
+    HayloftSafetyRailSpan, IndustrialSite, IndustryKind, IndustryTile, JunctionFillet, LandmarkId,
+    LandmarkKind, LayerRegistry, MOD90_PAVING_MAX_SEARCH_M, MOD90_PAVING_MIN_SEG_M, NonGridBlock,
+    NonGridBuilding, NonGridBuildingRole, NonGridFixtureAnchor, NonGridFixtureKind,
+    NonGridInteriorFixtures, NonGridNode, NonGridParcel, NonGridRoadEdge, NonGridTownAtlas,
+    NonGridTownPlan, NonGridTypology, OrientedBox, OuterRuralArchetype, OuterRuralCropPlot,
+    OuterRuralInteriorPlan, OuterRuralVillageAtlas, PCG_V2_REGION_GENERATOR_VERSION,
+    PCG_V3_REGION_GENERATOR_VERSION, ParcelPad, ParcelUse, PavingJointSample, PlacedVenueV2,
+    PlazaSurfaceKind, PlazaSurfaceSample, Q010DrawBudgetReport, Q010TownSummary,
+    Q011RuralTownSummary, Q013_ATLAS_COLS, Q013_ATLAS_ROWS, Q013_MAX_SKU_ATLAS_VRAM_MIB,
+    Q013_SHARED_SKU_ATLAS_VRAM_MIB, Q013_SKUS_PER_DOMAIN, Q013_TOTAL_DISTINCT_SKU_ARCHETYPES,
+    Q013DefaultTownSkuSummary, RING3_HORIZON_SPAN_M, RailLineKind, RailSegment, RailStation,
+    RailTileKind, RegionalLandmark, RegionalLandmarkCatalog, RigidInteriorFrame, RoadCorridorGrade,
     RoadRibbonCurbSpec, RoadTier, RotatedFixtureAnchor, RotatedInteriorArchetype,
     RotatedInteriorPlan, RotatedInteriorPortal, RotatedRoomCell, RuralFeatureKind, RvSite,
     RvSiteKind, SPLINE_LANE_DRIP_WIDTH_M, SiteLayer, SkuAtlasArchetypeEntry, SkuAtlasBatch,
-    SkuDomainCategory, SkuShelfInstancePod, SkuShelfSlotDescriptor, SplineRoadRibbon,
-    SplineRoadSample, SplineRoadWearSample, StageDag, StageDagError, StageSpec, StreetUtility,
-    Tensor2, TownArchetype, TownFourTierCustodyChain, TownStreamingBatchDescriptor,
-    UrbanMorphologyMetrics, UrbanRibbonAtlas, UtilityKind, VenueCategory, VerticalLadderLink,
-    WorldFeatures, XpbdClothAnchorSpan, XpbdClothKind, build_canonical_1248_sku_atlas_catalog,
-    obb_overlaps_sat, quantize_paving_angle_mod90, sample_civic_plaza_local_surface,
+    SkuDomainCategory, SkuShelfInstancePod, SkuShelfSlotDescriptor, SkuSubcategory,
+    SplineRoadRibbon, SplineRoadSample, SplineRoadWearSample, StageDag, StageDagError, StageSpec,
+    StaticObstacle2D, StaticObstacleKind, StaticObstacleShape2D, StreetFixture2D,
+    StreetFixtureKind2D, StreetUtility, Tensor2, TownArchetype, TownFourTierCustodyChain,
+    TownStreamingBatchDescriptor, UrbanMorphologyMetrics, UrbanRibbonAtlas, UtilityKind,
+    VenueCategory, VerticalLadderLink, WorldFeatures, XpbdClothAnchorSpan, XpbdClothKind,
+    build_canonical_1248_sku_atlas_catalog, build_canonical_sku_atlas_catalog,
+    non_grid_conjunction_hubs_in_chunk, non_grid_crosswalks_in_chunk,
+    non_grid_curb_car_slots_in_chunk, non_grid_static_obstacles_in_chunk,
+    non_grid_street_fixtures_in_chunk, obb_overlaps_sat, quantize_paving_angle_mod90,
+    sample_civic_plaza_local_surface,
 };
 pub use settlement::assembly::{
     BuildingKind, BuildingPlan, PropRole, PropSlot, RoomKind, StorefrontPlan,

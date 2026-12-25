@@ -14,13 +14,17 @@ mod sites;
 pub use amenities::{PostalAmenity, PostalAmenityKind};
 pub use collection::{PostalCollection, PostalCollectionSize};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum PostalTier {
     Local,
     District,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum PostalFixtureKind {
     Intake,
     Lockers,
@@ -28,7 +32,7 @@ pub enum PostalFixtureKind {
     Dispatch,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PostalFixture {
     pub at: Point,
     pub approach: Point,
@@ -37,7 +41,7 @@ pub struct PostalFixture {
     pub kind: PostalFixtureKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PostalBranch {
     pub id: Point,
     pub tier: PostalTier,
@@ -74,7 +78,7 @@ impl PostalBranch {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct PostalAtlas {
     branches: BTreeMap<Point, PostalBranch>,
 }

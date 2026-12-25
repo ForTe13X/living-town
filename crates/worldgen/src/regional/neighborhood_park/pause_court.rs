@@ -9,13 +9,13 @@ use super::{ParkPavilion, ParkPlant, TractTile, public_distances};
 const SIDES: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 const BENCH_GAP: u32 = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ParkPauseCourtSize {
     Single,
     Paired,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParkPauseSeat {
     pub bench: Point,
     /// From the bench toward the paved working side.
@@ -25,7 +25,7 @@ pub struct ParkPauseSeat {
     pub approach: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParkPauseCourt {
     pub size: ParkPauseCourtSize,
     pub join: Point,

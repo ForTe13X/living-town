@@ -287,14 +287,14 @@ impl Sandbox {
         action
     }
 
-    /// Unified library print operation for both player (`AgentId(0)`) and autonomous NPCs.
+    /// Unified library print operation for both active protagonist and autonomous NPCs.
     pub fn operate_library_print_for(
         &mut self,
         agent: crate::agents::AgentId,
         entrance: Point,
         fixture: Point,
     ) -> LibraryPrintAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.operate_library_print(entrance, fixture);
         }
         use LibraryPrintAction::*;

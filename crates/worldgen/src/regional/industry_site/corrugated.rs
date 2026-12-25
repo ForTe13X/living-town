@@ -11,7 +11,7 @@ use crate::regional::{
 
 const DIRS: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum CorrugatedFit {
     Converter(CorrugatedTier),
     Packing {
@@ -20,7 +20,7 @@ pub(super) enum CorrugatedFit {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct LocalFixture {
     x: i8,
     row: i8,

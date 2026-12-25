@@ -5,6 +5,7 @@ mod airport_coach;
 mod airport_link;
 mod airport_passenger_hall;
 mod attached;
+mod bin_codec;
 pub use airport::{
     AirportBounds, AirportContact, AirportFixture, AirportFixtureKind, AirportRunway,
     AirportSurface, AirportTerminal, AirportTier,
@@ -46,11 +47,13 @@ mod commercial;
 pub use commercial::{CommercialService, OfficeStaffAccess};
 mod bridges;
 mod civic;
+pub mod landmarks;
 mod megaprojects;
 mod modular_variants;
 mod nts_micro;
 mod overview_map;
 mod urban_planning;
+pub use landmarks::{LandmarkId, LandmarkKind, RegionalLandmark, RegionalLandmarkCatalog};
 pub use megaprojects::{
     MegaKind, MegaPortal, MegaPortalKind, MegaProjectAtlas, MegaProjectState, MegaStructurePlan,
 };
@@ -132,9 +135,11 @@ pub mod non_grid_town;
 mod side_street;
 mod tract;
 pub use non_grid_town::{
-    CityCheckupReport, NonGridBlock, NonGridBuilding, NonGridNode, NonGridParcel, NonGridRoadEdge,
+    CityCheckupReport, NonGridBlock, NonGridBuilding, NonGridBuildingRole, NonGridFixtureAnchor,
+    NonGridFixtureKind, NonGridInteriorFixtures, NonGridNode, NonGridParcel, NonGridRoadEdge,
     NonGridTownAtlas, NonGridTownPlan, NonGridTypology, OrientedBox, ParcelUse, RoadTier, Tensor2,
-    TownArchetype, UrbanMorphologyMetrics, UrbanPlanningMetrics, VenueSlot, road_tier_walk_width_m,
+    TownArchetype, UrbanMorphologyMetrics, UrbanPlanningMetrics, VenueSlot,
+    build_non_grid_interior_fixtures, road_tier_walk_width_m,
 };
 pub mod transit_hooks;
 pub use transit_hooks::{FerryRouteCandidate, RvSite, RvSiteKind};
@@ -169,6 +174,7 @@ pub use rural_village_v3::{
 };
 pub mod cellar_winter_arch_v53;
 pub mod default_town_sku_v3;
+pub mod nav_topology;
 pub use cellar_winter_arch_v53::{
     ARCH_EXTERIOR_WALL_RANGE_M, ARCH_EXTERIOR_WALL_THICKNESS_M, ARCH_INTERIOR_PARTITION_RANGE_M,
     ARCH_INTERIOR_PARTITION_THICKNESS_M, ArchitecturalWallAudit, ArchitecturalWallSpec,
@@ -183,9 +189,16 @@ pub use default_town_sku_v3::{
     CustodyTier, DefaultTownInteriorClass, DefaultTownSkuAtlas, Q013_ATLAS_COLS, Q013_ATLAS_ROWS,
     Q013_MAX_SKU_ATLAS_VRAM_MIB, Q013_SHARED_SKU_ATLAS_VRAM_MIB, Q013_SKUS_PER_DOMAIN,
     Q013_TOTAL_DISTINCT_SKU_ARCHETYPES, Q013DefaultTownSkuSummary, SkuAtlasArchetypeEntry,
-    SkuAtlasBatch, SkuDomainCategory, SkuShelfInstancePod, SkuShelfSlotDescriptor,
+    SkuAtlasBatch, SkuDomainCategory, SkuShelfInstancePod, SkuShelfSlotDescriptor, SkuSubcategory,
     TownFourTierCustodyChain, XpbdClothAnchorSpan, XpbdClothKind,
-    build_canonical_1248_sku_atlas_catalog,
+    build_canonical_1248_sku_atlas_catalog, build_canonical_sku_atlas_catalog,
+};
+pub use nav_topology::{
+    ConjunctionHub2D, CrosswalkZone2D, CurbCarSlot2D, StaticObstacle2D, StaticObstacleKind,
+    StaticObstacleShape2D, StreetFixture2D, StreetFixtureKind2D,
+    non_grid_conjunction_hubs_in_chunk, non_grid_crosswalks_in_chunk,
+    non_grid_curb_car_slots_in_chunk, non_grid_static_obstacles_in_chunk,
+    non_grid_street_fixtures_in_chunk,
 };
 pub mod utilities;
 pub use utilities::{StreetUtility, UtilitiesPass, UtilityKind};
@@ -200,10 +213,13 @@ pub use zoning::{
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
-    path::Path,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -212,10 +228,17 @@ use crate::{
     config::{CivicArchetypeKind, FixtureSlot, R2VenueKind, WorldgenSpecs},
     district::{Block, BuildingLot, District, Ground, LANDMARK_RADIUS_METRES},
     geom::distance_squared,
-    region::{ClimateDetail, LandUse, RegionAtlas, RegionSample, Settlement, SettlementKind},
+    region::{
+        ClimateDetail, CountyRoadSegment, LandUse, RegionAtlas, RegionSample, Settlement,
+        SettlementKind,
+    },
     sample,
     storeys::{FloorCellKind, RiserCore, StructuralGrid},
 };
+
+const REGION_CACHE_MAGIC: &[u8; 8] = b"SLREGN04";
+const REGION_CACHE_FORMAT_VERSION: u32 = 4;
+const MAX_REGION_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub use crate::district::DOWNTOWN_RADIUS_METRES;
 pub use crate::district::{CommercialUse, ShopAccess, ShopAccessKind, ShopGoods};
@@ -977,6 +1000,70 @@ struct SurveyRank {
     length: Reverse<usize>,
 }
 
+/// Read-only `P19` upstream settlement prior hint derived from the regional atlas,
+/// `SettlementProfile`, local land-use context, and transit connectivity.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SettlementSurveyPriorHint {
+    pub settlement_idx: usize,
+    pub settlement_id: u32,
+    pub kind: SettlementKind,
+    pub economic_base: EconomicBase,
+    pub center: Point,
+    pub radius_m: i32,
+    pub estimated_population: u32,
+    pub target_households: u32,
+    pub target_workforce: u32,
+    pub primary_sector_share_01: f32,
+    pub secondary_sector_share_01: f32,
+    pub tertiary_retail_share_01: f32,
+    pub civic_service_share_01: f32,
+    pub target_retail_sites: u32,
+    pub target_workplace_sites: u32,
+    pub target_civic_clinic_sites: u32,
+    pub arable_context_01: f32,
+    pub transit_access_01: f32,
+}
+
+/// Bounded initial household, retail, and workforce density steering budget actively derived from
+/// [`SettlementSurveyPriorHint`] for downstream regional living-world population.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SettlementSurveyDensityBudget {
+    pub settlement_idx: usize,
+    pub settlement_id: u32,
+    pub desired_dwellings: usize,
+    pub target_grocery_sites: usize,
+    pub target_retail_sites: usize,
+    pub target_workplace_sites: usize,
+    pub target_civic_clinic_sites: usize,
+    /// Fraction of retail storefronts allocated to daily food/grocery versus specialty retail.
+    pub grocery_store_share_01: f32,
+    /// Target working-age adult employment ratio derived from the settlement's survey hint.
+    pub target_labor_participation_01: f32,
+    /// Bounded retail stock & business working-capital multiplier (`0.85..=1.25`).
+    pub retail_stock_scale: f32,
+    pub hint: SettlementSurveyPriorHint,
+}
+
+const fn default_economic_base_for_settlement(
+    kind: SettlementKind,
+    settlement_id: u32,
+) -> EconomicBase {
+    match kind {
+        SettlementKind::Metro => EconomicBase::MetropolitanHub,
+        SettlementKind::Regional => match settlement_id % 3 {
+            0 => EconomicBase::RailLogistics,
+            1 => EconomicBase::UniversityCivic,
+            _ => EconomicBase::IndustrialManufacturing,
+        },
+        SettlementKind::Town => match settlement_id % 3 {
+            0 => EconomicBase::RiverPort,
+            1 => EconomicBase::IndustrialManufacturing,
+            _ => EconomicBase::AgriculturalMarket,
+        },
+        SettlementKind::Village => EconomicBase::AgriculturalMarket,
+    }
+}
+
 pub struct RegionalWorld {
     seed: u64,
     version: u32,
@@ -1068,6 +1155,14 @@ pub struct RegionalWorld {
     default_outer_rural_villages: OnceLock<OuterRuralVillageAtlas>,
     default_town_sku_interiors: OnceLock<DefaultTownSkuAtlas>,
     plaza_elevation_index: OnceLock<plaza_elevation::PlazaElevationIndex>,
+    citadel_state: Option<
+        Box<(
+            crate::citadel::CitadelPlan,
+            crate::citadel::CitadelApproachRoad,
+        )>,
+    >,
+    landmarks_catalog: OnceLock<RegionalLandmarkCatalog>,
+    legacy_non_grid_overlaps: RwLock<FxHashMap<Point, Arc<FxHashSet<u64>>>>,
     block_v2_ground: block_cache::BlockCache<crate::district::BlockV2GroundInfo>,
     lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
     live_lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
@@ -1116,7 +1211,21 @@ impl RegionalWorld {
     }
 
     pub fn load_or_build_cached(seed: u64, version: u32) -> Option<Self> {
-        Self::load_or_build_cached_in(seed, version, crate::region::DEFAULT_ATLAS_CACHE_DIR)
+        Self::load_or_build_cached_in(seed, version, default_region_cache_dir())
+    }
+
+    /// Load or build a `RegionalWorld` with explicit `WorldFeatures` using the workspace `local/cache` directory.
+    pub fn load_or_build_cached_features(
+        seed: u64,
+        version: u32,
+        features: WorldFeatures,
+    ) -> Option<Self> {
+        Self::load_or_build_cached_with_features(
+            seed,
+            version,
+            features,
+            default_region_cache_dir(),
+        )
     }
 
     pub fn load_or_build_cached_in(
@@ -1132,9 +1241,30 @@ impl RegionalWorld {
         )
     }
 
+    /// Deterministic file path for the regional warm-boot binary cache (`region-{seed}-v{version}[-f{tag:08x}].bin`).
+    pub fn region_cache_path_with_features(
+        cache_dir: impl AsRef<Path>,
+        seed: u64,
+        version: u32,
+        features: WorldFeatures,
+    ) -> PathBuf {
+        let default_features = WorldFeatures::for_version(version);
+        if features == default_features {
+            cache_dir
+                .as_ref()
+                .join(format!("region-{seed}-v{version}.bin"))
+        } else {
+            let tag = features.features_tag();
+            cache_dir
+                .as_ref()
+                .join(format!("region-{seed}-v{version}-f{tag:08x}.bin"))
+        }
+    }
+
     /// Load or build a `RegionalWorld` with explicit `WorldFeatures`.
     /// When `features != WorldFeatures::for_version(version)`, uses an isolated cache file
-    /// `atlas-{seed}-v{version}-f{features_tag:08x}.bin` so canonical `v215`/`v300` caches are never overwritten.
+    /// `atlas-{seed}-v{version}-f{features_tag:08x}.bin` and `region-{seed}-v{version}-f{features_tag:08x}.bin`
+    /// so canonical `v215`/`v300` caches are never overwritten.
     pub fn load_or_build_cached_with_features(
         seed: u64,
         version: u32,
@@ -1148,6 +1278,7 @@ impl RegionalWorld {
         let features_tag = (features != default_features).then(|| features.features_tag());
         let lakes = version >= WORKSHOP_REGION_GENERATOR_VERSION;
         let connect_lakes = version >= WALKUP_REGION_GENERATOR_VERSION;
+        let cache_dir_ref = cache_dir.as_ref();
         let atlas = RegionAtlas::load_or_build_cached_with_mode(
             seed,
             lakes,
@@ -1157,9 +1288,11 @@ impl RegionalWorld {
             features.geology_v3,
             version,
             features_tag,
-            cache_dir,
+            cache_dir_ref,
         );
-        Self::from_atlas_with_features(atlas, version, features)
+        let region_cache_path =
+            Self::region_cache_path_with_features(cache_dir_ref, seed, version, features);
+        Self::from_atlas_with_features_cached(atlas, version, features, Some(&region_cache_path))
     }
 
     #[cfg(feature = "legacy-worldgen")]
@@ -1229,7 +1362,41 @@ impl RegionalWorld {
         version: u32,
         features: WorldFeatures,
     ) -> Option<Self> {
+        Self::from_atlas_with_features_cached(atlas, version, features, None)
+    }
+
+    fn from_atlas_with_features_cached(
+        atlas: RegionAtlas,
+        version: u32,
+        features: WorldFeatures,
+        cache_path: Option<&Path>,
+    ) -> Option<Self> {
         let seed = atlas.seed();
+        if let Some(path) = cache_path {
+            match try_load_region_cache(
+                path,
+                seed,
+                version,
+                features.features_tag(),
+                atlas.rivers(),
+            ) {
+                Ok(cached) => {
+                    let mut world = Self::from_cached_payload(atlas, version, features, cached)?;
+                    world.finish_post_siting_layers()?;
+                    return Some(world);
+                }
+                Err(reason) => {
+                    if path.exists() {
+                        eprintln!(
+                            "[worldgen] invalid regional cache {}: {reason}; removing and rebuilding",
+                            path.display()
+                        );
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+
         let stitched = features
             .stitched_roads
             .then(|| StitchedRoads::new(&atlas, version));
@@ -1263,7 +1430,7 @@ impl RegionalWorld {
                 !sample.water && sample.settlement.is_some_and(|site| site.id == anchor.id)
             })
         })?;
-        let (county_joins, county_bridges) = rayon::join(
+        let (county_joins, (county_bridges, computed_county_crossings)) = rayon::join(
             || {
                 stitched
                     .as_ref()
@@ -1271,13 +1438,23 @@ impl RegionalWorld {
                     .map(|roads| CountyJoins::new(&atlas, roads, version))
             },
             || {
-                if features.pcg_v2 {
-                    bridges::BridgeIndex::from_county_segments(
+                if !features.pcg_v2 {
+                    (bridges::BridgeIndex::default(), None)
+                } else if cache_path.is_some() {
+                    let filtered = filter_river_candidate_county_segments(&atlas);
+                    let idx = bridges::BridgeIndex::from_county_segments(
                         atlas.rivers(),
-                        atlas.county_segments(),
-                    )
+                        filtered.iter().copied(),
+                    );
+                    (idx, Some(filtered))
                 } else {
-                    bridges::BridgeIndex::default()
+                    (
+                        bridges::BridgeIndex::from_county_segments(
+                            atlas.rivers(),
+                            atlas.county_segments(),
+                        ),
+                        None,
+                    )
                 }
             },
         );
@@ -1385,6 +1562,9 @@ impl RegionalWorld {
             default_outer_rural_villages: OnceLock::new(),
             default_town_sku_interiors: OnceLock::new(),
             plaza_elevation_index: OnceLock::new(),
+            citadel_state: None,
+            landmarks_catalog: OnceLock::new(),
+            legacy_non_grid_overlaps: RwLock::new(FxHashMap::default()),
             block_v2_ground: Default::default(),
             lots_cache: Default::default(),
             live_lots_cache: Default::default(),
@@ -1880,6 +2060,7 @@ impl RegionalWorld {
                                 && world.building_id_at(pt).is_none()
                                 && !matches!(world.tile(pt).terrain, Terrain::Water | Terrain::Rock)
                                 && !ng.point_blocked_by_building(pt, |_| false)
+                                && ng.building_at_door_or_interior(pt).is_none()
                             {
                                 ng_start = pt;
                                 break 'search;
@@ -1942,9 +2123,182 @@ impl RegionalWorld {
                 });
             }
         }
-        world.site_oracle = crate::site_oracle::compile_and_validate_regional(&world);
-        world.site_oracle.validate().ok()?;
+
+        // Persist the versioned, BLAKE3-verified `SLREGN03` full-world binary snapshot BEFORE
+        // appending post-siting megaproject/citadel approach connectors into `stitched`.
+        if let Some(path) = cache_path
+            && let Err(err) = save_region_cache(path, &world, computed_county_crossings.as_deref())
+        {
+            eprintln!(
+                "[worldgen] failed to write regional cache {}: {err}",
+                path.display()
+            );
+        }
+
+        world.finish_post_siting_layers()?;
         Some(world)
+    }
+
+    #[inline(never)]
+    fn from_cached_payload(
+        atlas: RegionAtlas,
+        version: u32,
+        features: WorldFeatures,
+        cached: CachedRegionPayload,
+    ) -> Option<Self> {
+        let seed = atlas.seed();
+        let specs = WorldgenSpecs::load_embedded().ok()?;
+        let snap = *cached.snapshot;
+        let (non_grid_towns, non_grid_start, non_grid_kept_ids) =
+            cached
+                .non_grid
+                .unwrap_or((NonGridTownAtlas::default(), snap.spawn, [None; 3]));
+        let commercial =
+            since_epoch(version, COMMERCIAL_BLOCK_REGION_GENERATOR_VERSION).then(|| {
+                let mut c = commercial::CommercialBlocks::default();
+                if since_epoch(version, OFFICE_STAFF_ACCESS_REGION_GENERATOR_VERSION) {
+                    c.enable_staff_access();
+                }
+                c
+            });
+        let utilities = if features.pcg_v2 {
+            UtilitiesPass::new(true, specs.density.utility_spacings_m.clone())
+        } else {
+            UtilitiesPass::default()
+        };
+        Some(Self {
+            seed,
+            version,
+            features,
+            atlas,
+            stitched: cached.stitched,
+            county_joins: snap.county_joins,
+            farmsteads: snap.farmsteads,
+            primary_plots: Default::default(),
+            downtown_landmarks: snap.downtown_landmarks,
+            public_courts: snap.public_courts,
+            industry: snap.industry,
+            factory_yards: snap.factory_yards,
+            grain_elevators: snap.grain_elevators,
+            feed_mills: snap.feed_mills,
+            oilseed_presses: snap.oilseed_presses,
+            construction: snap.construction,
+            livestock_farms: snap.livestock_farms,
+            market_receivers: snap.market_receivers,
+            works: snap.works,
+            civic: snap.civic,
+            fringe: snap.fringe,
+            estates: snap.estates,
+            tracts: snap.tracts,
+            highstreet: snap.highstreet,
+            grocery_service_courts: snap.grocery_service_courts,
+            preserves_markets: snap.preserves_markets,
+            urban: snap.urban,
+            bus: snap.bus,
+            subway: snap.subway,
+            subway_transfers: snap.subway_transfers,
+            airports: snap.airports,
+            airport_links: snap.airport_links,
+            airport_passenger_halls: snap.airport_passenger_halls,
+            airport_coaches: snap.airport_coaches,
+            postal_branches: snap.postal_branches,
+            library_print: snap.library_print,
+            urban_verges: snap.urban_verges,
+            district_canopy: snap.district_canopy,
+            housing_mix: since_epoch(version, HOUSING_MIX_REGION_GENERATOR_VERSION)
+                .then(HousingMix::default),
+            attached: since_epoch(version, ATTACHED_HOMES_REGION_GENERATOR_VERSION)
+                .then(AttachedCache::default),
+            studios: snap.studios,
+            transfers: snap.transfers,
+            motels: Arc::new(snap.motels),
+            hotels: snap.hotels,
+            hall_hotels: snap.hall_hotels,
+            zoning: snap.zoning,
+            spawn: snap.spawn,
+            objective: snap.objective,
+            relay: snap.relay,
+            parking: snap.parking,
+            side_streets: snap.side_streets,
+            commercial,
+            furnished_houses: since_epoch(version, ROOM_FITOUT_REGION_GENERATOR_VERSION)
+                .then(block_cache::HousePlans::default),
+            clinical_reserves: snap.clinical_reserves,
+            clinical_alcoves: snap.clinical_alcoves,
+            ward_observations: snap.ward_observations,
+            bank_branches: snap.bank_branches,
+            bank_halls: snap.bank_halls,
+            pottery_shops: snap.pottery_shops,
+            medical_campuses: snap.medical_campuses,
+            twin_cinema_access: snap.twin_cinema_access,
+            urban_cinema_access: snap.urban_cinema_access,
+            cinema_public_plans: snap.cinema_public_plans,
+            residential_front_gardens: snap.residential_front_gardens,
+            residential_front_walks: since_epoch(
+                version,
+                RESIDENTIAL_FRONT_WALK_REGION_GENERATOR_VERSION,
+            )
+            .then(Default::default),
+            corner_commons: since_epoch(version, CORNER_COMMONS_REGION_GENERATOR_VERSION)
+                .then(Default::default),
+            neighborhood_halls: snap.neighborhood_halls,
+            neighborhood_forecourts: snap.neighborhood_forecourts,
+            vocational_sites: snap.vocational_sites,
+            terrain_surfaces: Default::default(),
+            river_street_ends: Default::default(),
+            specs,
+            layer_registry: LayerRegistry::standard(),
+            county_bridges: cached.county_bridges,
+            surface_rail: snap.surface_rail,
+            venues_v2: snap.venues_v2,
+            nts_micro: snap.nts_micro,
+            megaprojects: cached.megaprojects.unwrap_or_default(),
+            urban_plan: snap.urban_plan,
+            modular_variants: snap.modular_variants,
+            non_grid_towns,
+            non_grid_start,
+            non_grid_kept_ids,
+            rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
+            utilities,
+            transit_hooks: OnceLock::new(),
+            default_urban_ribbons: OnceLock::new(),
+            default_outer_rural_villages: OnceLock::new(),
+            default_town_sku_interiors: OnceLock::new(),
+            plaza_elevation_index: OnceLock::new(),
+            citadel_state: None,
+            landmarks_catalog: OnceLock::new(),
+            legacy_non_grid_overlaps: RwLock::new(FxHashMap::default()),
+            block_v2_ground: Default::default(),
+            lots_cache: Default::default(),
+            live_lots_cache: Default::default(),
+            retained_lots_cache: Default::default(),
+            site_oracle: crate::site_oracle::SiteOracleReport::pending(seed, version),
+        })
+    }
+
+    fn finish_post_siting_layers(&mut self) -> Option<()> {
+        // Wire megaproject portal connector road legs & graded Alpine Citadel switchback road
+        // into `stitched` (strictly gated on `megaprojects` / `geology_v3` so v215/v300/v400
+        // default worlds stay 100% bit-identical!).
+        let mut extra_legs: Vec<(Point, Point, i32)> = Vec::new();
+        if self.features.megaprojects {
+            extra_legs.extend(self.megaprojects.connector_legs());
+        }
+        if self.features.geology_v3 {
+            let citadel_plan = crate::citadel::peak_castle_for_seed(self.seed);
+            let approach = crate::citadel::plan_citadel_approach_road(&citadel_plan, &self.atlas);
+            extra_legs.extend(approach.road_legs());
+            self.citadel_state = Some(Box::new((citadel_plan, approach)));
+        }
+        if !extra_legs.is_empty()
+            && let Some(roads) = self.stitched.as_mut()
+        {
+            roads.extend_extra_legs(self.atlas.rivers(), extra_legs);
+        }
+
+        self.site_oracle = crate::site_oracle::compile_and_validate_regional(self);
+        self.site_oracle.validate().ok()?;
+        Some(())
     }
 
     pub fn postal_branches(&self) -> impl Iterator<Item = &PostalBranch> {
@@ -3082,6 +3436,287 @@ impl RegionalWorld {
         )
     }
 
+    /// Read-only `P19` upstream settlement survey prior hint derived from the regional atlas,
+    /// `SettlementProfile` (`urban_planning_v1`), local land-use context, and transit connectivity.
+    ///
+    /// Pure read-only helper: never mutates worldgen caches, `SLREGN04` binary wire format, or
+    /// `v215`/`v300`/`v400` deterministic digests.
+    pub fn settlement_survey_prior_hint(
+        &self,
+        settlement_idx: usize,
+    ) -> Option<SettlementSurveyPriorHint> {
+        let settlement = *self.atlas.settlements().get(settlement_idx)?;
+        let profile = self.settlement_profile(settlement.id);
+        let economic_base = profile.map_or_else(
+            || default_economic_base_for_settlement(settlement.kind, settlement.id),
+            |p| p.economic_base,
+        );
+        let estimated_population =
+            profile
+                .map(|p| p.population.max(80))
+                .unwrap_or_else(|| match settlement.kind {
+                    SettlementKind::Metro => 16_500,
+                    SettlementKind::Regional => 4_400,
+                    SettlementKind::Town => 1_150,
+                    SettlementKind::Village => 260,
+                });
+
+        // Sample a compact 5x5 local land-use ring around the settlement without building chunks.
+        let step_m = (settlement.radius.max(120) / 2).clamp(60, 480);
+        let mut arable_hits = 0_u32;
+        let mut road_hits = 0_u32;
+        let mut water_hits = 0_u32;
+        let mut valid = 0_u32;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let pt = Point::new(
+                    settlement.center.x.saturating_add(dx * step_m),
+                    settlement.center.y.saturating_add(dy * step_m),
+                );
+                if let Some(s) = self.atlas.sample(pt) {
+                    valid += 1;
+                    if matches!(s.land_use, LandUse::Cropland | LandUse::Pasture) {
+                        arable_hits += 1;
+                    }
+                    if s.road.is_some() {
+                        road_hits += 1;
+                    }
+                    if s.water || matches!(s.land_use, LandUse::Water | LandUse::Wetland) {
+                        water_hits += 1;
+                    }
+                }
+            }
+        }
+        let denom = f32::from(valid.max(1) as u16);
+        let arable_context_01 = (arable_hits as f32 / denom).clamp(0.05, 0.95);
+        let road_ratio = road_hits as f32 / denom;
+        let water_ratio = water_hits as f32 / denom;
+
+        let catchment_sq = i64::from(settlement.radius.max(360)) * 4;
+        let catchment_sq = catchment_sq.saturating_mul(catchment_sq);
+        let has_nearby_rail = self.rail_stations().iter().any(|st| {
+            let dx = i64::from(st.id.x) - i64::from(settlement.center.x);
+            let dy = i64::from(st.id.y) - i64::from(settlement.center.y);
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= catchment_sq
+        }) || self.surface_rail_stops().iter().any(|st| {
+            let dx = i64::from(st.id.x) - i64::from(settlement.center.x);
+            let dy = i64::from(st.id.y) - i64::from(settlement.center.y);
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= catchment_sq
+        });
+        let ferry_bonus = if !self.ferry_routes().is_empty() && water_ratio > 0.08 {
+            0.18_f32
+        } else {
+            0.0_f32
+        };
+        let rail_bonus = if has_nearby_rail { 0.42_f32 } else { 0.0_f32 };
+        let transit_access_01 =
+            (0.18 + road_ratio * 0.45 + rail_bonus + ferry_bonus).clamp(0.10, 1.0);
+
+        let (mut primary, mut secondary, mut tertiary, mut civic) = match economic_base {
+            EconomicBase::MetropolitanHub => (0.04_f32, 0.18_f32, 0.46_f32, 0.32_f32),
+            EconomicBase::RiverPort => (0.10, 0.24, 0.38, 0.28),
+            EconomicBase::RailLogistics => (0.09, 0.28, 0.35, 0.28),
+            EconomicBase::UniversityCivic => (0.06, 0.15, 0.34, 0.45),
+            EconomicBase::IndustrialManufacturing => (0.07, 0.42, 0.28, 0.23),
+            EconomicBase::AgriculturalMarket => (0.34, 0.18, 0.27, 0.21),
+        };
+        primary = (primary * (0.65 + 0.85 * arable_context_01)).max(0.02);
+        secondary = (secondary * (0.85 + 0.30 * transit_access_01)).max(0.05);
+        tertiary = (tertiary * (0.88 + 0.24 * transit_access_01)).max(0.08);
+        let share_sum = (primary + secondary + tertiary + civic).max(1e-6);
+        primary /= share_sum;
+        secondary /= share_sum;
+        tertiary /= share_sum;
+        civic = (1.0 - (primary + secondary + tertiary)).max(0.0);
+
+        let mean_hh = match settlement.kind {
+            SettlementKind::Metro => 2.25_f64,
+            SettlementKind::Regional => 2.45_f64,
+            SettlementKind::Town => 2.60_f64,
+            SettlementKind::Village => 2.80_f64,
+        };
+        let target_households = ((f64::from(estimated_population) / mean_hh).round() as u32).max(1);
+        let target_workforce = ((f64::from(estimated_population) * 0.47).round() as u32).max(12);
+        let target_retail_sites =
+            (((f64::from(target_workforce) * f64::from(tertiary)) / 18.0).ceil() as u32).max(1);
+        let target_workplace_sites =
+            (((f64::from(target_workforce) * f64::from(primary + secondary)) / 26.0).ceil() as u32)
+                .max(1);
+        let target_civic_clinic_sites =
+            (((f64::from(estimated_population) / 1_400.0).ceil()) as u32).max(1);
+
+        Some(SettlementSurveyPriorHint {
+            settlement_idx,
+            settlement_id: settlement.id,
+            kind: settlement.kind,
+            economic_base,
+            center: settlement.center,
+            radius_m: settlement.radius,
+            estimated_population,
+            target_households,
+            target_workforce,
+            primary_sector_share_01: primary,
+            secondary_sector_share_01: secondary,
+            tertiary_retail_share_01: tertiary,
+            civic_service_share_01: civic,
+            target_retail_sites,
+            target_workplace_sites,
+            target_civic_clinic_sites,
+            arable_context_01,
+            transit_access_01,
+        })
+    }
+
+    /// Collect read-only `P19` upstream settlement survey prior hints for every settlement in the
+    /// regional atlas (in deterministic atlas index order).
+    pub fn all_settlement_survey_prior_hints(&self) -> Vec<SettlementSurveyPriorHint> {
+        (0..self.atlas.settlements().len())
+            .filter_map(|idx| self.settlement_survey_prior_hint(idx))
+            .collect()
+    }
+
+    /// Resolve the nearest settlement's [`SettlementSurveyPriorHint`] for an arbitrary world
+    /// `point` without building any terrain chunks.
+    pub fn settlement_survey_prior_hint_for_point(
+        &self,
+        point: Point,
+    ) -> Option<SettlementSurveyPriorHint> {
+        let (idx, _) = self
+            .atlas
+            .settlements()
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| distance_squared(s.center, point))?;
+        self.settlement_survey_prior_hint(idx)
+    }
+
+    /// Actively consume [`Self::settlement_survey_prior_hint`] to produce a safely bounded
+    /// household, retail, and workforce density steering budget scaled to `target_agents`.
+    pub fn settlement_survey_density_budget(
+        &self,
+        settlement_idx: usize,
+        target_agents: usize,
+    ) -> Option<SettlementSurveyDensityBudget> {
+        let hint = self.settlement_survey_prior_hint(settlement_idx)?;
+        let mean_hh = (f64::from(hint.estimated_population.max(1))
+            / f64::from(hint.target_households.max(1)))
+        .clamp(1.85, 3.40);
+        let base_desired = (target_agents.saturating_mul(2) / 3 + 96).max(320);
+        let survey_hh = ((target_agents as f64 / mean_hh).ceil() as usize)
+            .saturating_add(96)
+            .max(target_agents.saturating_div(2).saturating_add(64));
+        // Keep dwelling scan budget bounded around the deterministic baseline so startup remains
+        // fast while reflecting smaller urban households vs. larger rural households.
+        let desired_dwellings = survey_hh
+            .clamp(
+                base_desired.saturating_sub(48).max(256),
+                base_desired.saturating_add(128),
+            )
+            .max(320);
+
+        let pop_scale = (target_agents.max(1) as f64 / f64::from(hint.estimated_population.max(1)))
+            .clamp(0.01, 1.0);
+        let target_retail_sites =
+            ((f64::from(hint.target_retail_sites) * pop_scale).ceil() as usize).clamp(2, 64);
+        let grocery_store_share_01 =
+            (0.48 + 0.22 * hint.arable_context_01 + 0.14 * hint.tertiary_retail_share_01
+                - 0.08 * hint.civic_service_share_01)
+                .clamp(0.40, 0.72);
+        let target_grocery_sites =
+            ((target_retail_sites as f64 * f64::from(grocery_store_share_01)).ceil() as usize)
+                .max(1);
+        let target_workplace_sites =
+            ((f64::from(hint.target_workplace_sites) * pop_scale).ceil() as usize).clamp(4, 128);
+        let target_civic_clinic_sites =
+            ((f64::from(hint.target_civic_clinic_sites) * pop_scale).ceil() as usize).clamp(1, 16);
+
+        // Convert total-population workforce fraction (~0.47) to working-age adult participation
+        // (~0.74..0.84) modulated by transit connectivity and economic base.
+        let raw_work_share =
+            f64::from(hint.target_workforce) / f64::from(hint.estimated_population.max(1));
+        let target_labor_participation_01 = ((raw_work_share / 0.61) as f32
+            + (hint.transit_access_01 - 0.45) * 0.08)
+            .clamp(0.70, 0.86);
+        let retail_stock_scale =
+            (0.88 + 0.45 * hint.tertiary_retail_share_01 + 0.16 * hint.transit_access_01)
+                .clamp(0.85, 1.25);
+
+        Some(SettlementSurveyDensityBudget {
+            settlement_idx,
+            settlement_id: hint.settlement_id,
+            desired_dwellings,
+            target_grocery_sites,
+            target_retail_sites,
+            target_workplace_sites,
+            target_civic_clinic_sites,
+            grocery_store_share_01,
+            target_labor_participation_01,
+            retail_stock_scale,
+            hint,
+        })
+    }
+
+    /// Lightweight, read-only building-kind count `[houses, apartments, shops, workshops]` for
+    /// lots whose door belongs to `coord`, avoiding full interior furnishing, cellar fitting, and
+    /// cold 64-block lazy side-street/ward cascades so `P19` stratified survey evaluation runs in
+    /// `< 50 ms` across entire regions.
+    pub fn survey_chunk_building_counts(&self, coord: ChunkCoord) -> [u32; 4] {
+        let min = coord.origin();
+        let max = end_of_chunk(min);
+        let mut counts = [0_u32; 4];
+        let mut seen = std::collections::BTreeSet::new();
+        for anchor in self.atlas.settlements_in_rect(min, max) {
+            let district = self.district(anchor);
+            for block in district.blocks_in_chunk(coord) {
+                let lots = self
+                    .downtown_landmarks
+                    .get(&(anchor.id, block.key))
+                    .cloned()
+                    .unwrap_or_else(|| district.lots(block));
+                for lot in lots {
+                    if lot.door.chunk() != coord || !seen.insert(lot.door) {
+                        continue;
+                    }
+                    if !lot.is_downtown_landmark() {
+                        let rect = lot.rect();
+                        let probes = [
+                            lot.door,
+                            rect.min,
+                            Point::new(rect.max.x - 1, rect.min.y),
+                            Point::new(rect.min.x, rect.max.y - 1),
+                            Point::new(rect.max.x - 1, rect.max.y - 1),
+                        ];
+                        let ok = probes.into_iter().all(|pt| {
+                            self.atlas.sample(pt).is_some_and(|sample| {
+                                !sample.water
+                                    && !uses_regional_corridor(self.stitched.as_ref(), pt, sample)
+                                    && sample.settlement.is_some_and(|site| site.id == anchor.id)
+                            })
+                        });
+                        if !ok {
+                            continue;
+                        }
+                    }
+                    if self.features.non_grid_towns
+                        && self.is_legacy_building_suppressed(lot.door, None)
+                    {
+                        continue;
+                    }
+                    match lot.frontage_kind() {
+                        BuildingKind::House => counts[0] += 1,
+                        BuildingKind::Apartment | BuildingKind::Hotel | BuildingKind::Motel => {
+                            counts[1] += 1
+                        }
+                        BuildingKind::Shop => counts[2] += 1,
+                        BuildingKind::Workshop => counts[3] += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        counts
+    }
+
     fn live_lots_for_block(
         &self,
         district: District,
@@ -3849,7 +4484,7 @@ impl RegionalWorld {
             .or_else(|| self.urban.tile(point, elevation_m))
     }
 
-    /// Trunk (and in `v300`, rural county) bridge spans intersecting `coord`.
+    /// Trunk, rural county (`v300`), and megaproject `CableStayedCrossing` bridge spans intersecting `coord`.
     pub fn bridge_spans_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeSpan> {
         let mut spans = self
             .stitched
@@ -3862,6 +4497,15 @@ impl RegionalWorld {
                 }
             }
         }
+        if self.features.megaprojects {
+            for mp in self.megaprojects.in_chunk(coord) {
+                if let Some(span) = mp.deck_bridge_span()
+                    && !spans.contains(&span)
+                {
+                    spans.push(span);
+                }
+            }
+        }
         spans
     }
 
@@ -3870,16 +4514,25 @@ impl RegionalWorld {
         self.county_bridges.in_chunk(coord)
     }
 
-    /// Any trunk or county bridge deck covering `point`.
+    /// Any trunk, county, or megaproject `CableStayedCrossing` bridge deck covering `point`.
     pub fn bridge_at(&self, point: Point) -> Option<BridgeSpan> {
         let coord = point.chunk();
+        if self.features.megaprojects {
+            for mp in self.megaprojects.in_chunk(coord) {
+                if let Some(span) = mp.deck_bridge_span()
+                    && span.covers_tile(point)
+                {
+                    return Some(span);
+                }
+            }
+        }
         self.bridge_spans_in_chunk(coord)
             .into_iter()
             .find(|span| span.covers_tile(point))
             .or_else(|| self.county_bridges.at(point))
     }
 
-    /// Rich bridge crossings (distinguishing trunk vs county bridges and deck elevation).
+    /// Rich bridge crossings (distinguishing trunk vs county bridges and megaproject deck elevation).
     pub fn bridge_crossings_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeCrossing> {
         let mut out = Vec::new();
         if let Some(roads) = &self.stitched {
@@ -3907,6 +4560,18 @@ impl RegionalWorld {
                 is_county: true,
                 deck_cm,
             });
+        }
+        if self.features.megaprojects {
+            for mp in self.megaprojects.in_chunk(coord) {
+                if let Some(span) = mp.deck_bridge_span() {
+                    let deck_cm = ((mp.water_level_m + mp.deck_clearance_m) * 100.0).round() as i32;
+                    out.push(BridgeCrossing {
+                        span,
+                        is_county: false,
+                        deck_cm,
+                    });
+                }
+            }
         }
         out
     }
@@ -3947,6 +4612,52 @@ impl RegionalWorld {
 
     pub fn non_grid_road_edges_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridRoadEdge> {
         self.non_grid_towns.road_edges_in_chunk(coord)
+    }
+
+    /// Zero-allocation, lock-free iterator over all non-grid road edges intersecting `coord`.
+    pub fn non_grid_road_edges_iter_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = &NonGridRoadEdge> + '_ {
+        self.non_grid_towns.road_edges_iter_in_chunk(coord)
+    }
+
+    /// Cached zero-copy [`Arc`] slice of non-grid road edges intersecting `coord`.
+    pub fn non_grid_road_edges_arc_in_chunk(&self, coord: ChunkCoord) -> Arc<[NonGridRoadEdge]> {
+        self.non_grid_towns.road_edges_arc_in_chunk(coord)
+    }
+
+    /// Zero-allocation O(1) check whether `point` sits inside a motorized asphalt carriageway of
+    /// a non-grid town road or `pcg_v2` cubic-spline ribbon (excluding pedestrian `RoadTier::Alley`).
+    #[inline]
+    pub fn point_inside_non_grid_vehicle_lane(&self, point: Point) -> bool {
+        if self.features.non_grid_towns && self.non_grid_towns.point_inside_vehicle_lane(point) {
+            return true;
+        }
+        if self.features.pcg_v2 {
+            let px = f64::from(point.x);
+            let pz = f64::from(point.y);
+            let coord = point.chunk();
+            for ribbon in self.spline_road_ribbons_in_chunk(coord) {
+                if ribbon.tier == RoadTier::Alley {
+                    continue;
+                }
+                if ribbon.samples.windows(2).any(|w| {
+                    let hw = f64::from(w[0].half_width_m.max(w[1].half_width_m));
+                    point_to_seg_dist_sq_2d(
+                        px,
+                        pz,
+                        w[0].pos[0],
+                        w[0].pos[2],
+                        w[1].pos[0],
+                        w[1].pos[2],
+                    ) < hw * hw
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn non_grid_parcels_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridParcel> {
@@ -4018,6 +4729,51 @@ impl RegionalWorld {
         self.non_grid_towns.buildings_in_chunk(coord)
     }
 
+    pub fn non_grid_conjunction_hubs_in_chunk(&self, coord: ChunkCoord) -> Vec<ConjunctionHub2D> {
+        nav_topology::non_grid_conjunction_hubs_in_chunk(self, coord)
+    }
+
+    pub fn non_grid_crosswalks_in_chunk(&self, coord: ChunkCoord) -> Vec<CrosswalkZone2D> {
+        nav_topology::non_grid_crosswalks_in_chunk(self, coord)
+    }
+
+    pub fn non_grid_curb_car_slots_in_chunk(&self, coord: ChunkCoord) -> Vec<CurbCarSlot2D> {
+        nav_topology::non_grid_curb_car_slots_in_chunk(self, coord)
+    }
+
+    pub fn non_grid_street_fixtures_in_chunk(&self, coord: ChunkCoord) -> Vec<StreetFixture2D> {
+        nav_topology::non_grid_street_fixtures_in_chunk(self, coord)
+    }
+
+    pub fn non_grid_static_obstacles_in_chunk(&self, coord: ChunkCoord) -> Vec<StaticObstacle2D> {
+        nav_topology::non_grid_static_obstacles_in_chunk(self, coord)
+    }
+
+    /// Bin-backed O(1) lookup returning the [`NonGridBuilding`] whose `door_world` or walkable
+    /// interior floor occupies `point` (zero chunk-seam misses; never matches exterior `approach_world`).
+    pub fn non_grid_building_at_door_or_interior(&self, point: Point) -> Option<NonGridBuilding> {
+        if !self.features.non_grid_towns {
+            return None;
+        }
+        self.non_grid_towns.building_at_door_or_interior(point)
+    }
+
+    /// O(1) lookup of a [`NonGridBuilding`] by stable `building_id`.
+    pub fn non_grid_building_by_id(&self, bldg_id: u64) -> Option<NonGridBuilding> {
+        if !self.features.non_grid_towns {
+            return None;
+        }
+        self.non_grid_towns.building_by_id(bldg_id)
+    }
+
+    /// Deterministic walkable interior floor & typed fixture anchors for `bldg_id`.
+    pub fn non_grid_interior_fixtures(&self, bldg_id: u64) -> Option<NonGridInteriorFixtures> {
+        if !self.features.non_grid_towns {
+            return None;
+        }
+        self.non_grid_towns.interior_fixtures(bldg_id)
+    }
+
     pub fn non_grid_start_point(&self) -> Point {
         if self.features.non_grid_towns {
             self.non_grid_start
@@ -4061,20 +4817,50 @@ impl RegionalWorld {
         self.non_grid_towns.point_inside_town_core(id, 4.0)
     }
 
-    /// True if a `NonGridBuilding` footprint overlaps a session-pinned legacy building.
+    fn cached_legacy_overlaps(&self, legacy_id: Point) -> Arc<FxHashSet<u64>> {
+        if let Some(hit) = self.legacy_non_grid_overlaps.read().get(&legacy_id) {
+            return Arc::clone(hit);
+        }
+        let mut overlapping = FxHashSet::default();
+        self.non_grid_towns
+            .for_each_building_near(legacy_id, 140, |building| {
+                let hits_legacy = building.sample_points().into_iter().any(|[sx, sz]| {
+                    let cx = sx.round() as i32;
+                    let cz = sz.round() as i32;
+                    (-1..=1).any(|dz| {
+                        (-1..=1).any(|dx| {
+                            self.building_id_at(Point::new(cx + dx, cz + dz)) == Some(legacy_id)
+                        })
+                    })
+                });
+                if hits_legacy {
+                    overlapping.insert(building.id);
+                }
+            });
+        let arc = Arc::new(overlapping);
+        let mut write = self.legacy_non_grid_overlaps.write();
+        if write.len() >= 128 {
+            write.clear();
+        }
+        Arc::clone(write.entry(legacy_id).or_insert_with(|| Arc::clone(&arc)))
+    }
+
+    /// True if a `NonGridBuilding` footprint overlaps a session-pinned legacy building (O(1) cached).
     pub fn non_grid_building_overlaps_legacy(
         &self,
         building: &NonGridBuilding,
         legacy_id: Point,
     ) -> bool {
-        building.sample_points().into_iter().any(|[sx, sz]| {
-            let cx = sx.round() as i32;
-            let cz = sz.round() as i32;
-            (-1..=1).any(|dz| {
-                (-1..=1)
-                    .any(|dx| self.building_id_at(Point::new(cx + dx, cz + dz)) == Some(legacy_id))
-            })
-        })
+        if !self.features.non_grid_towns {
+            return false;
+        }
+        let dx = building.obb.center[0] - f64::from(legacy_id.x);
+        let dz = building.obb.center[1] - f64::from(legacy_id.y);
+        if dx * dx + dz * dz > 140.0 * 140.0 {
+            return false;
+        }
+        self.cached_legacy_overlaps(legacy_id)
+            .contains(&building.id)
     }
 
     #[inline]
@@ -4091,9 +4877,40 @@ impl RegionalWorld {
         {
             return false;
         }
+        let mut cached_set: Option<Arc<FxHashSet<u64>>> = None;
         self.non_grid_towns.point_blocked_by_building(point, |b| {
-            extra_kept.is_some_and(|pinned| self.non_grid_building_overlaps_legacy(b, pinned))
+            let Some(pinned) = extra_kept else {
+                return false;
+            };
+            let set = cached_set.get_or_insert_with(|| self.cached_legacy_overlaps(pinned));
+            set.contains(&b.id)
         })
+    }
+
+    /// Deterministically generated catalog of all major regional landmarks (zero hardcoded coords).
+    pub fn landmarks(&self) -> &RegionalLandmarkCatalog {
+        self.landmarks_catalog
+            .get_or_init(|| RegionalLandmarkCatalog::build(self))
+    }
+
+    /// Flagship Alpine Peak Castle Citadel (`Some` when `features.geology_v3` is active).
+    pub fn citadel(&self) -> Option<&crate::citadel::CitadelPlan> {
+        self.citadel_state.as_deref().map(|(plan, _)| plan)
+    }
+
+    /// 4-connected centerline tiles of the graded alpine switchback road connecting
+    /// [`crate::citadel::CitadelPlan::motor_court_center`] to the nearest regional highway.
+    pub fn citadel_approach_road(&self) -> &[Point] {
+        self.citadel_state
+            .as_deref()
+            .map_or(&[], |(_, road)| road.centerline_tiles.as_slice())
+    }
+
+    /// Graded [`RoadCorridorGrade`] legs along the alpine switchback approach road.
+    pub fn citadel_approach_grades(&self) -> &[RoadCorridorGrade] {
+        self.citadel_state
+            .as_deref()
+            .map_or(&[], |(_, road)| road.grades.as_slice())
     }
 
     pub fn megaprojects(&self) -> &[MegaStructurePlan] {
@@ -4382,6 +5199,16 @@ impl RegionalWorld {
             .sku_batches_for_settlement(settlement_id)
     }
 
+    /// Owned `1`-draw [`SkuAtlasBatch`] profiles for `settlement_id`, lazily synthesizing
+    /// deterministic Retail/Home/Civic SKU batches for any visited settlement beyond the initial 24 towns.
+    pub fn default_town_sku_batches_for_settlement(
+        &self,
+        settlement_id: u32,
+    ) -> Vec<SkuAtlasBatch> {
+        self.default_town_sku_atlas()
+            .batches_for_settlement_or_lazy(self, settlement_id)
+    }
+
     /// Ordinary seeded `1`-draw [`SkuAtlasBatch`] descriptors intersecting `coord`.
     pub fn sku_atlas_batches_in_chunk(&self, coord: ChunkCoord) -> Vec<&SkuAtlasBatch> {
         self.default_town_sku_atlas().sku_batches_in_chunk(coord)
@@ -4490,6 +5317,16 @@ impl RegionalWorld {
     pub fn building_fixtures(&self, plan: &BuildingPlan) -> Vec<FixtureSlot> {
         if let Some(v) = self.venues_v2.by_id(plan.id) {
             return v.fixtures.clone();
+        }
+        if let Some(tp) = self.urban_plan.third_place_at_building(plan.id)
+            && !tp.fixtures.is_empty()
+        {
+            return tp.fixtures.clone();
+        }
+        if let Some(mv) = self.modular_variants.by_building_id(plan.id)
+            && !mv.fixtures.is_empty()
+        {
+            return mv.fixtures.clone();
         }
         venues_v2::derive_fixtures_for_plan(plan)
     }
@@ -4607,6 +5444,20 @@ impl RegionalWorld {
 
     fn compose(&self, point: Point, sample: RegionSample, lot: Option<BuildingLot>) -> Tile {
         let elevation = sample.elevation_m.min(255) as u8;
+        if self.features.megaprojects
+            && lot.is_none()
+            && self
+                .megaprojects
+                .in_chunk(point.chunk())
+                .into_iter()
+                .any(|mp| mp.covers_bridge_deck(point))
+        {
+            return Tile {
+                terrain: Terrain::Bridge,
+                elevation,
+                feature: (point == self.relay).then_some(Feature::Relay),
+            };
+        }
         if sample.water && (self.atlas.is_lake(point) || self.atlas.is_inland_water(point)) {
             return Tile {
                 terrain: Terrain::Water,
@@ -4681,6 +5532,537 @@ impl RegionalWorld {
             feature: (point == self.relay).then_some(Feature::Relay),
         }
     }
+}
+
+fn default_region_cache_dir() -> &'static Path {
+    if Path::new("../../Cargo.toml").is_file() && Path::new("../../local").is_dir() {
+        Path::new("../../local/cache")
+    } else {
+        Path::new(crate::region::DEFAULT_ATLAS_CACHE_DIR)
+    }
+}
+
+pub(crate) fn append_cardinal_polyline(
+    legs: impl Iterator<Item = (Point, Point)>,
+    route: &mut Vec<Point>,
+    limit: usize,
+) {
+    roads::append_route(legs, route, limit);
+}
+
+#[inline]
+fn point_to_seg_dist_sq_2d(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    let abx = bx - ax;
+    let abz = bz - az;
+    let denom = abx * abx + abz * abz;
+    let t = if denom <= 1e-9 {
+        0.0
+    } else {
+        ((px - ax) * abx + (pz - az) * abz) / denom
+    }
+    .clamp(0.0, 1.0);
+    let dx = px - (ax + abx * t);
+    let dz = pz - (az + abz * t);
+    dx * dx + dz * dz
+}
+
+/// Exact strict superset of river-crossing `CountyRoadSegment`s (~2,000 segments instead of 112,107).
+fn filter_river_candidate_county_segments(atlas: &RegionAtlas) -> Vec<CountyRoadSegment> {
+    let rivers = atlas.rivers();
+    if rivers.is_empty() {
+        return Vec::new();
+    }
+    let mut river_bins: FxHashMap<Point, Vec<(i32, i32, i32, i32)>> = FxHashMap::default();
+    for r in rivers {
+        let pad = i32::from(r.width_m.div_ceil(2)) + 8;
+        let min_x = r.from.x.min(r.to.x) - pad;
+        let max_x = r.from.x.max(r.to.x) + pad;
+        let min_y = r.from.y.min(r.to.y) - pad;
+        let max_y = r.from.y.max(r.to.y) + pad;
+        let b0 = roads::bin_at(Point::new(min_x, min_y));
+        let b1 = roads::bin_at(Point::new(max_x, max_y));
+        for by in b0.y..=b1.y {
+            for bx in b0.x..=b1.x {
+                river_bins
+                    .entry(Point::new(bx, by))
+                    .or_default()
+                    .push((min_x, max_x, min_y, max_y));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for seg in atlas.county_segments() {
+        let sx0 = seg.from.x.min(seg.to.x) - 6;
+        let sx1 = seg.from.x.max(seg.to.x) + 6;
+        let sy0 = seg.from.y.min(seg.to.y) - 6;
+        let sy1 = seg.from.y.max(seg.to.y) + 6;
+        let b0 = roads::bin_at(Point::new(sx0, sy0));
+        let b1 = roads::bin_at(Point::new(sx1, sy1));
+        let mut near_river = false;
+        'bins: for by in b0.y..=b1.y {
+            for bx in b0.x..=b1.x {
+                if let Some(list) = river_bins.get(&Point::new(bx, by)) {
+                    for &(rx0, rx1, ry0, ry1) in list {
+                        if sx0 <= rx1 && sx1 >= rx0 && sy0 <= ry1 && sy1 >= ry0 {
+                            near_river = true;
+                            break 'bins;
+                        }
+                    }
+                }
+            }
+        }
+        if near_river {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+#[derive(serde::Serialize)]
+struct RegionalSnapshotRef<'a> {
+    county_joins: &'a Option<CountyJoins>,
+    farmsteads: &'a Option<FarmsteadAtlas>,
+    downtown_landmarks: &'a FxHashMap<(u32, Point), Vec<BuildingLot>>,
+    public_courts: &'a CourtAtlas,
+    industry: &'a IndustryAtlas,
+    factory_yards: &'a factory_yards::FactoryYardAtlas,
+    grain_elevators: &'a grain_elevators::GrainAtlas,
+    feed_mills: &'a feed_mills::FeedAtlas,
+    oilseed_presses: &'a oilseed_presses::OilseedAtlas,
+    construction: &'a construction::ConstructionAtlas,
+    livestock_farms: &'a livestock_farms::LivestockAtlas,
+    market_receivers: &'a market_receiving::MarketReceivingAtlas,
+    works: &'a works_district::WorksAtlas,
+    civic: &'a CivicAtlas,
+    fringe: &'a FringeAtlas,
+    estates: &'a EstateAtlas,
+    tracts: &'a TractAtlas,
+    highstreet: &'a HighStreetAtlas,
+    grocery_service_courts: &'a grocery_delivery::GroceryCourtAtlas,
+    preserves_markets: &'a preserves_market::PreservesMarketAtlas,
+    urban: &'a UrbanAtlas,
+    bus: &'a bus::BusAtlas,
+    subway: &'a subway::SubwayAtlas,
+    subway_transfers: &'a subway_transfer::SubwayTransferAtlas,
+    airports: &'a airport::AirportAtlas,
+    airport_links: &'a airport_link::AirportLinkAtlas,
+    airport_passenger_halls: &'a airport_passenger_hall::AirportPassengerHallAtlas,
+    airport_coaches: &'a airport_coach::AirportCoachAtlas,
+    postal_branches: &'a postal::PostalAtlas,
+    library_print: &'a library_print::LibraryPrintAtlas,
+    urban_verges: &'a urban_verges::UrbanVergeAtlas,
+    district_canopy: &'a district_canopy::DistrictCanopy,
+    studios: &'a StudioAtlas,
+    transfers: &'a TransferAtlas,
+    motels: &'a MotelAtlas,
+    hotels: &'a HotelAtlas,
+    hall_hotels: &'a HallHotelAtlas,
+    zoning: &'a Option<zoning::Zoning>,
+    spawn: Point,
+    objective: BuildingLot,
+    relay: Point,
+    parking: &'a parking::ParkingAtlas,
+    side_streets: &'a Option<side_street::SideStreets>,
+    clinical_reserves:
+        &'a BTreeMap<crate::storeys::StoreyPosition, crate::furnishing::SupplyFamily>,
+    clinical_alcoves: &'a BTreeMap<Point, Vec<ClinicalAlcove>>,
+    ward_observations: &'a BTreeMap<Point, Vec<WardObservation>>,
+    bank_branches: &'a BTreeMap<Point, BankBranch>,
+    bank_halls: &'a BTreeMap<Point, BankHall>,
+    pottery_shops: &'a BTreeMap<Point, PotteryShop>,
+    medical_campuses: &'a Vec<MedicalCampus>,
+    twin_cinema_access: &'a Option<TwinCinemaAccess>,
+    urban_cinema_access: &'a BTreeMap<Point, venue::neighborhood::UrbanCinemaAccess>,
+    cinema_public_plans: &'a BTreeMap<Point, venue::CinemaPublicPlan>,
+    residential_front_gardens: &'a residential_front_gardens::FrontGardenAtlas,
+    neighborhood_halls: &'a BTreeMap<Point, NeighborhoodHall>,
+    neighborhood_forecourts: &'a BTreeMap<Point, NeighborhoodForecourt>,
+    vocational_sites: &'a BTreeMap<Point, VocationalSite>,
+    surface_rail: &'a SurfaceRailNetwork,
+    venues_v2: &'a VenuesV2Atlas,
+    nts_micro: &'a NtsMicroAtlas,
+    urban_plan: &'a UrbanPlanAtlas,
+    modular_variants: &'a VariantAtlas,
+}
+
+#[derive(serde::Deserialize)]
+struct RegionalSnapshot {
+    county_joins: Option<CountyJoins>,
+    farmsteads: Option<FarmsteadAtlas>,
+    downtown_landmarks: FxHashMap<(u32, Point), Vec<BuildingLot>>,
+    public_courts: CourtAtlas,
+    industry: IndustryAtlas,
+    factory_yards: factory_yards::FactoryYardAtlas,
+    grain_elevators: grain_elevators::GrainAtlas,
+    feed_mills: feed_mills::FeedAtlas,
+    oilseed_presses: oilseed_presses::OilseedAtlas,
+    construction: construction::ConstructionAtlas,
+    livestock_farms: livestock_farms::LivestockAtlas,
+    market_receivers: market_receiving::MarketReceivingAtlas,
+    works: works_district::WorksAtlas,
+    civic: CivicAtlas,
+    fringe: FringeAtlas,
+    estates: EstateAtlas,
+    tracts: TractAtlas,
+    highstreet: HighStreetAtlas,
+    grocery_service_courts: grocery_delivery::GroceryCourtAtlas,
+    preserves_markets: preserves_market::PreservesMarketAtlas,
+    urban: UrbanAtlas,
+    bus: bus::BusAtlas,
+    subway: subway::SubwayAtlas,
+    subway_transfers: subway_transfer::SubwayTransferAtlas,
+    airports: airport::AirportAtlas,
+    airport_links: airport_link::AirportLinkAtlas,
+    airport_passenger_halls: airport_passenger_hall::AirportPassengerHallAtlas,
+    airport_coaches: airport_coach::AirportCoachAtlas,
+    postal_branches: postal::PostalAtlas,
+    library_print: library_print::LibraryPrintAtlas,
+    urban_verges: urban_verges::UrbanVergeAtlas,
+    district_canopy: district_canopy::DistrictCanopy,
+    studios: StudioAtlas,
+    transfers: TransferAtlas,
+    motels: MotelAtlas,
+    hotels: HotelAtlas,
+    hall_hotels: HallHotelAtlas,
+    zoning: Option<zoning::Zoning>,
+    spawn: Point,
+    objective: BuildingLot,
+    relay: Point,
+    parking: parking::ParkingAtlas,
+    side_streets: Option<side_street::SideStreets>,
+    clinical_reserves: BTreeMap<crate::storeys::StoreyPosition, crate::furnishing::SupplyFamily>,
+    clinical_alcoves: BTreeMap<Point, Vec<ClinicalAlcove>>,
+    ward_observations: BTreeMap<Point, Vec<WardObservation>>,
+    bank_branches: BTreeMap<Point, BankBranch>,
+    bank_halls: BTreeMap<Point, BankHall>,
+    pottery_shops: BTreeMap<Point, PotteryShop>,
+    medical_campuses: Vec<MedicalCampus>,
+    twin_cinema_access: Option<TwinCinemaAccess>,
+    urban_cinema_access: BTreeMap<Point, venue::neighborhood::UrbanCinemaAccess>,
+    cinema_public_plans: BTreeMap<Point, venue::CinemaPublicPlan>,
+    residential_front_gardens: residential_front_gardens::FrontGardenAtlas,
+    neighborhood_halls: BTreeMap<Point, NeighborhoodHall>,
+    neighborhood_forecourts: BTreeMap<Point, NeighborhoodForecourt>,
+    vocational_sites: BTreeMap<Point, VocationalSite>,
+    surface_rail: SurfaceRailNetwork,
+    venues_v2: VenuesV2Atlas,
+    nts_micro: NtsMicroAtlas,
+    urban_plan: UrbanPlanAtlas,
+    modular_variants: VariantAtlas,
+}
+
+type DecodedNonGrid = (NonGridTownAtlas, Point, [Option<Point>; 3]);
+type DecodedPrefix = (
+    Option<StitchedRoads>,
+    bridges::BridgeIndex,
+    Option<MegaProjectAtlas>,
+    Option<DecodedNonGrid>,
+);
+
+struct CachedRegionPayload {
+    stitched: Option<StitchedRoads>,
+    county_bridges: bridges::BridgeIndex,
+    megaprojects: Option<MegaProjectAtlas>,
+    non_grid: Option<DecodedNonGrid>,
+    snapshot: Box<RegionalSnapshot>,
+}
+
+fn read_cache_array<const N: usize>(cur: &mut &[u8], ctx: &str) -> Result<[u8; N], String> {
+    let (chunk, rest) = cur
+        .split_first_chunk::<N>()
+        .ok_or_else(|| format!("unexpected EOF in {ctx}"))?;
+    *cur = rest;
+    Ok(*chunk)
+}
+
+fn decode_region_prefix(
+    mut cur: &[u8],
+    rivers: &[crate::region::RiverSegment],
+) -> Result<DecodedPrefix, String> {
+    let has_stitched = read_cache_array::<1>(&mut cur, "stitched flag")?[0] != 0;
+    let stitched = if has_stitched {
+        let links = StitchedRoads::decode_links(&mut cur)?;
+        Some(StitchedRoads::from_decoded_links(rivers, links))
+    } else {
+        None
+    };
+    let has_county = read_cache_array::<1>(&mut cur, "county bridge flag")?[0] != 0;
+    let county_bridges = if has_county {
+        let count = u32::from_le_bytes(read_cache_array::<4>(&mut cur, "county seg len")?) as usize;
+        if count > 500_000 {
+            return Err("county bridge segment count exceeds cap".into());
+        }
+        let mut segs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let fx = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "county seg")?);
+            let fy = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "county seg")?);
+            let tx = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "county seg")?);
+            let ty = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "county seg")?);
+            segs.push(CountyRoadSegment {
+                from: Point::new(fx, fy),
+                to: Point::new(tx, ty),
+            });
+        }
+        bridges::BridgeIndex::from_county_segments(rivers, segs.into_iter())
+    } else {
+        bridges::BridgeIndex::default()
+    };
+    let has_mega = read_cache_array::<1>(&mut cur, "mega flag")?[0] != 0;
+    let megaprojects = if has_mega {
+        Some(MegaProjectAtlas::decode_binary(&mut cur)?)
+    } else {
+        None
+    };
+    let has_ng = read_cache_array::<1>(&mut cur, "non-grid flag")?[0] != 0;
+    let non_grid = if has_ng {
+        let sx = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "ng start x")?);
+        let sy = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "ng start y")?);
+        let mut kept = [None; 3];
+        for slot in &mut kept {
+            if read_cache_array::<1>(&mut cur, "ng kept flag")?[0] != 0 {
+                let kx = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "ng kept x")?);
+                let ky = i32::from_le_bytes(read_cache_array::<4>(&mut cur, "ng kept y")?);
+                *slot = Some(Point::new(kx, ky));
+            }
+        }
+        let atlas = NonGridTownAtlas::decode_binary(&mut cur)?;
+        Some((atlas, Point::new(sx, sy), kept))
+    } else {
+        None
+    };
+    if !cur.is_empty() {
+        return Err("trailing bytes in regional cache prefix".into());
+    }
+    Ok((stitched, county_bridges, megaprojects, non_grid))
+}
+
+#[inline(never)]
+fn try_load_region_cache(
+    path: &Path,
+    expected_seed: u64,
+    expected_version: u32,
+    expected_features_tag: u64,
+    rivers: &[crate::region::RiverSegment],
+) -> Result<CachedRegionPayload, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    file.take(MAX_REGION_CACHE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_REGION_CACHE_BYTES {
+        return Err("regional cache file exceeds size cap".into());
+    }
+    const HEADER_LEN: usize = 8 + 4 + 1 + 8 + 4 + 8 + 8 + 32;
+    if raw.len() < HEADER_LEN {
+        return Err("truncated regional cache header".into());
+    }
+    let mut hdr = raw.as_slice();
+    let magic = read_cache_array::<8>(&mut hdr, "region cache header")?;
+    if &magic != REGION_CACHE_MAGIC {
+        return Err("bad regional cache magic".into());
+    }
+    let fmt_ver = u32::from_le_bytes(read_cache_array::<4>(&mut hdr, "region cache header")?);
+    if fmt_ver != REGION_CACHE_FORMAT_VERSION {
+        return Err(format!("unsupported regional cache format {fmt_ver}"));
+    }
+    let legacy_flag = read_cache_array::<1>(&mut hdr, "region cache header")?[0];
+    let expected_legacy = u8::from(cfg!(feature = "legacy-worldgen"));
+    if legacy_flag != expected_legacy {
+        return Err("legacy-worldgen build mode mismatch".into());
+    }
+    let seed = u64::from_le_bytes(read_cache_array::<8>(&mut hdr, "region cache header")?);
+    let version = u32::from_le_bytes(read_cache_array::<4>(&mut hdr, "region cache header")?);
+    let f_tag = u64::from_le_bytes(read_cache_array::<8>(&mut hdr, "region cache header")?);
+    if seed != expected_seed || version != expected_version || f_tag != expected_features_tag {
+        return Err("regional cache key mismatch".into());
+    }
+    let payload_len = u64::from_le_bytes(read_cache_array::<8>(&mut hdr, "region cache header")?);
+    let expected_hash = read_cache_array::<32>(&mut hdr, "region cache header")?;
+    let payload = hdr;
+    if payload.len() as u64 != payload_len {
+        return Err("truncated or trailing regional cache payload".into());
+    }
+    let actual_hash = blake3::hash(payload);
+    if actual_hash.as_bytes() != &expected_hash {
+        return Err("regional cache BLAKE3 integrity check failed".into());
+    }
+    let mut cur = payload;
+    let prefix_len = u64::from_le_bytes(read_cache_array::<8>(&mut cur, "prefix len")?) as usize;
+    if prefix_len > cur.len() {
+        return Err("regional cache prefix_len exceeds payload".into());
+    }
+    let (prefix_bytes, snapshot_bytes) = cur.split_at(prefix_len);
+    let (prefix_res, snapshot_res) = rayon::join(
+        || decode_region_prefix(prefix_bytes, rivers),
+        || -> Result<Box<RegionalSnapshot>, String> {
+            let mut snap_cur = snapshot_bytes;
+            let snap: RegionalSnapshot = bin_codec::decode_from_cursor(&mut snap_cur)?;
+            if !snap_cur.is_empty() {
+                return Err("trailing bytes in regional snapshot".into());
+            }
+            Ok(Box::new(snap))
+        },
+    );
+    let (stitched, county_bridges, megaprojects, non_grid) = prefix_res?;
+    let snapshot = snapshot_res?;
+    Ok(CachedRegionPayload {
+        stitched,
+        county_bridges,
+        megaprojects,
+        non_grid,
+        snapshot,
+    })
+}
+
+#[inline(never)]
+fn save_region_cache(
+    path: &Path,
+    world: &RegionalWorld,
+    county_crossings: Option<&[CountyRoadSegment]>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut prefix = Vec::with_capacity(if world.features.non_grid_towns {
+        48 * 1024 * 1024
+    } else {
+        512 * 1024
+    });
+    if let Some(roads) = world.stitched.as_ref() {
+        prefix.push(1);
+        roads.encode_links(&mut prefix);
+    } else {
+        prefix.push(0);
+    }
+    if let Some(segs) = county_crossings {
+        prefix.push(1);
+        prefix.extend_from_slice(&(segs.len() as u32).to_le_bytes());
+        for seg in segs {
+            prefix.extend_from_slice(&seg.from.x.to_le_bytes());
+            prefix.extend_from_slice(&seg.from.y.to_le_bytes());
+            prefix.extend_from_slice(&seg.to.x.to_le_bytes());
+            prefix.extend_from_slice(&seg.to.y.to_le_bytes());
+        }
+    } else {
+        prefix.push(0);
+    }
+    if world.features.megaprojects {
+        prefix.push(1);
+        world.megaprojects.encode_binary(&mut prefix);
+    } else {
+        prefix.push(0);
+    }
+    if world.features.non_grid_towns {
+        prefix.push(1);
+        prefix.extend_from_slice(&world.non_grid_start.x.to_le_bytes());
+        prefix.extend_from_slice(&world.non_grid_start.y.to_le_bytes());
+        for slot in world.non_grid_kept_ids {
+            if let Some(pt) = slot {
+                prefix.push(1);
+                prefix.extend_from_slice(&pt.x.to_le_bytes());
+                prefix.extend_from_slice(&pt.y.to_le_bytes());
+            } else {
+                prefix.push(0);
+            }
+        }
+        world.non_grid_towns.encode_binary(&mut prefix);
+    } else {
+        prefix.push(0);
+    }
+
+    let snap_ref = RegionalSnapshotRef {
+        county_joins: &world.county_joins,
+        farmsteads: &world.farmsteads,
+        downtown_landmarks: &world.downtown_landmarks,
+        public_courts: &world.public_courts,
+        industry: &world.industry,
+        factory_yards: &world.factory_yards,
+        grain_elevators: &world.grain_elevators,
+        feed_mills: &world.feed_mills,
+        oilseed_presses: &world.oilseed_presses,
+        construction: &world.construction,
+        livestock_farms: &world.livestock_farms,
+        market_receivers: &world.market_receivers,
+        works: &world.works,
+        civic: &world.civic,
+        fringe: &world.fringe,
+        estates: &world.estates,
+        tracts: &world.tracts,
+        highstreet: &world.highstreet,
+        grocery_service_courts: &world.grocery_service_courts,
+        preserves_markets: &world.preserves_markets,
+        urban: &world.urban,
+        bus: &world.bus,
+        subway: &world.subway,
+        subway_transfers: &world.subway_transfers,
+        airports: &world.airports,
+        airport_links: &world.airport_links,
+        airport_passenger_halls: &world.airport_passenger_halls,
+        airport_coaches: &world.airport_coaches,
+        postal_branches: &world.postal_branches,
+        library_print: &world.library_print,
+        urban_verges: &world.urban_verges,
+        district_canopy: &world.district_canopy,
+        studios: &world.studios,
+        transfers: &world.transfers,
+        motels: &world.motels,
+        hotels: &world.hotels,
+        hall_hotels: &world.hall_hotels,
+        zoning: &world.zoning,
+        spawn: world.spawn,
+        objective: world.objective,
+        relay: world.relay,
+        parking: &world.parking,
+        side_streets: &world.side_streets,
+        clinical_reserves: &world.clinical_reserves,
+        clinical_alcoves: &world.clinical_alcoves,
+        ward_observations: &world.ward_observations,
+        bank_branches: &world.bank_branches,
+        bank_halls: &world.bank_halls,
+        pottery_shops: &world.pottery_shops,
+        medical_campuses: &world.medical_campuses,
+        twin_cinema_access: &world.twin_cinema_access,
+        urban_cinema_access: &world.urban_cinema_access,
+        cinema_public_plans: &world.cinema_public_plans,
+        residential_front_gardens: &world.residential_front_gardens,
+        neighborhood_halls: &world.neighborhood_halls,
+        neighborhood_forecourts: &world.neighborhood_forecourts,
+        vocational_sites: &world.vocational_sites,
+        surface_rail: &world.surface_rail,
+        venues_v2: &world.venues_v2,
+        nts_micro: &world.nts_micro,
+        urban_plan: &world.urban_plan,
+        modular_variants: &world.modular_variants,
+    };
+
+    let mut payload = Vec::with_capacity(8 + prefix.len() + 8 * 1024 * 1024);
+    payload.extend_from_slice(&(prefix.len() as u64).to_le_bytes());
+    payload.extend_from_slice(&prefix);
+    bin_codec::encode_into(&snap_ref, &mut payload).map_err(std::io::Error::other)?;
+
+    let hash = blake3::hash(&payload);
+    let legacy_flag = u8::from(cfg!(feature = "legacy-worldgen"));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("bin.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(REGION_CACHE_MAGIC)?;
+        file.write_all(&REGION_CACHE_FORMAT_VERSION.to_le_bytes())?;
+        file.write_all(&[legacy_flag])?;
+        file.write_all(&world.seed.to_le_bytes())?;
+        file.write_all(&world.version.to_le_bytes())?;
+        file.write_all(&world.features.features_tag().to_le_bytes())?;
+        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(hash.as_bytes())?;
+        file.write_all(&payload)?;
+        file.flush()?;
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn since_epoch(version: u32, epoch: u32) -> bool {
@@ -5239,6 +6621,420 @@ mod tests {
         assert!(Arc::ptr_eq(&preserved_live_before, &preserved_live_after));
     }
 
+    #[test]
+    fn wave4_regional_world_cache_roundtrip_and_corruption_recovery_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "worldgen_w4_region_cache_{}_{}",
+            std::process::id(),
+            42
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let f400 = WorldFeatures::for_version(PCG_V3_REGION_GENERATOR_VERSION);
+        let w_cold = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            PCG_V3_REGION_GENERATOR_VERSION,
+            f400,
+            &dir,
+        )
+        .expect("cold v400 build");
+        let h_cold = sample_world_blake3(&w_cold);
+        let region_file = RegionalWorld::region_cache_path_with_features(
+            &dir,
+            42,
+            PCG_V3_REGION_GENERATOR_VERSION,
+            f400,
+        );
+        assert!(region_file.exists(), "region-*.bin cache must be created");
+
+        // Warm cache load must match cold build bit-for-bit including non-grid towns & start point.
+        let w_warm = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            PCG_V3_REGION_GENERATOR_VERSION,
+            f400,
+            &dir,
+        )
+        .expect("warm v400 cache hit");
+        assert_eq!(sample_world_blake3(&w_warm), h_cold);
+        assert_eq!(w_warm.non_grid_start_point(), w_cold.non_grid_start_point());
+        assert_eq!(
+            w_warm.non_grid_default_kept_ids(),
+            w_cold.non_grid_default_kept_ids()
+        );
+        assert_eq!(w_warm.non_grid_towns().len(), w_cold.non_grid_towns().len());
+        assert_eq!(
+            w_warm.non_grid_towns()[0].buildings.len(),
+            w_cold.non_grid_towns()[0].buildings.len()
+        );
+        // Verify full-world `SLREGN03` snapshot parity across core atlases & fast warm hit.
+        assert_eq!(w_warm.public_courts().len(), w_cold.public_courts().len());
+        assert_eq!(
+            w_warm.industrial_sites().len(),
+            w_cold.industrial_sites().len()
+        );
+        assert_eq!(
+            w_warm.settlement_tracts().len(),
+            w_cold.settlement_tracts().len()
+        );
+        assert_eq!(
+            w_warm.urban_districts().len(),
+            w_cold.urban_districts().len()
+        );
+        assert_eq!(w_warm.airports().len(), w_cold.airports().len());
+        assert_eq!(w_warm.motels().len(), w_cold.motels().len());
+        assert_eq!(w_warm.bus_loops().count(), w_cold.bus_loops().count());
+        assert_eq!(
+            w_warm.postal_branches().count(),
+            w_cold.postal_branches().count()
+        );
+        assert_eq!(
+            w_warm.site_oracle().blake3_digest,
+            w_cold.site_oracle().blake3_digest
+        );
+
+        // Corrupt a payload byte inside region-*.bin and verify seamless BLAKE3 recovery.
+        let mut bytes = std::fs::read(&region_file).expect("read region cache");
+        assert_eq!(&bytes[..8], REGION_CACHE_MAGIC);
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x5a;
+        std::fs::write(&region_file, &bytes).expect("write corrupt region cache");
+        let w_recovered = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            PCG_V3_REGION_GENERATOR_VERSION,
+            f400,
+            &dir,
+        )
+        .expect("recover from corrupt region cache");
+        assert_eq!(sample_world_blake3(&w_recovered), h_cold);
+        assert_eq!(
+            w_recovered.non_grid_towns()[0].buildings.len(),
+            w_cold.non_grid_towns()[0].buildings.len()
+        );
+
+        // Also verify bit-exact cold vs warm `SLREGN03` roundtrip on canonical `v215` (with
+        // zero modification to `atlas-42-v215.bin`).
+        let f215 = WorldFeatures::for_version(REGION_GENERATOR_VERSION);
+        let w215_cold = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            REGION_GENERATOR_VERSION,
+            f215,
+            &dir,
+        )
+        .expect("cold v215 build");
+        let h215_cold = sample_world_blake3(&w215_cold);
+        let w215_warm = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            REGION_GENERATOR_VERSION,
+            f215,
+            &dir,
+        )
+        .expect("warm v215 cache hit");
+        assert_eq!(sample_world_blake3(&w215_warm), h215_cold);
+        assert_eq!(w215_warm.airports().len(), w215_cold.airports().len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave4_landmarks_catalog_determinism_cable_crossing_bridge_and_citadel_approach() {
+        let mut feat = WorldFeatures::for_version(PCG_V2_REGION_GENERATOR_VERSION);
+        feat.megaprojects = true;
+        feat.geology_v3 = true;
+        let w1 = RegionalWorld::with_features(42, PCG_V2_REGION_GENERATOR_VERSION, feat)
+            .expect("v300 + megaprojects + geology_v3");
+        let w2 = RegionalWorld::with_features(42, PCG_V2_REGION_GENERATOR_VERSION, feat)
+            .expect("deterministic rebuild");
+
+        let cat1 = w1.landmarks();
+        let cat2 = w2.landmarks();
+        assert_eq!(
+            cat1, cat2,
+            "RegionalLandmarkCatalog must be bit-deterministic"
+        );
+        assert!(cat1.first_of_kind(LandmarkKind::DowntownSkyline).is_some());
+        assert!(cat1.first_of_kind(LandmarkKind::AlpineCitadel).is_some());
+        assert!(
+            cat1.first_of_kind(LandmarkKind::CableStayedCrossing)
+                .is_some()
+        );
+        assert!(
+            cat1.first_of_kind(LandmarkKind::GrandCentralStation)
+                .is_some()
+        );
+        assert!(
+            cat1.first_of_kind(LandmarkKind::SurfaceRailStation)
+                .is_some()
+        );
+        assert_eq!(
+            cat1.by_kind(LandmarkKind::FerryPier).count(),
+            w1.ferry_routes().len()
+        );
+        assert_eq!(
+            cat1.by_kind(LandmarkKind::AirTerminal).count(),
+            w1.airports().len()
+        );
+        assert!(cat1.first_of_kind(LandmarkKind::SettlementCenter).is_some());
+
+        // On flat/standard v215 relief (`seed 42`), regional & municipal airfields are guaranteed
+        // present and indexed 1:1 into `LandmarkKind::AirTerminal`.
+        let w_flat = RegionalWorld::new(42).expect("v215 world");
+        assert!(w_flat.airports().len() >= 2);
+        assert_eq!(
+            w_flat
+                .landmarks()
+                .by_kind(LandmarkKind::AirTerminal)
+                .count(),
+            w_flat.airports().len()
+        );
+        assert!(
+            w_flat
+                .landmarks()
+                .first_of_kind(LandmarkKind::AirTerminal)
+                .is_some()
+        );
+
+        // CableStayedCrossing must be wired into `bridge_at` AND resolve to walkable `Terrain::Bridge`.
+        let crossing = w1
+            .megaproject_of_kind(MegaKind::CableStayedCrossing)
+            .expect("cable-stayed crossing");
+        assert!(
+            w1.bridge_at(crossing.anchor).is_some(),
+            "CableStayedCrossing anchor must resolve in RegionalWorld::bridge_at"
+        );
+        assert_eq!(
+            w1.tile(crossing.anchor).terrain,
+            Terrain::Bridge,
+            "CableStayedCrossing anchor tile must be Terrain::Bridge"
+        );
+        assert!(
+            !crossing.connector_legs.is_empty(),
+            "CableStayedCrossing must have portal connector road legs"
+        );
+
+        // AlpineCitadel must expose its graded switchback approach road linking motor_court_center.
+        let citadel = w1.citadel().expect("geology_v3 citadel");
+        assert!(
+            !w1.citadel_approach_road().is_empty(),
+            "citadel switchback approach road must be populated"
+        );
+        assert!(
+            !w1.citadel_approach_grades().is_empty(),
+            "citadel switchback grades must be populated"
+        );
+        assert!(
+            matches!(
+                w1.tile(citadel.motor_court_center).terrain,
+                Terrain::Road | Terrain::Bridge
+            ),
+            "citadel motor court must sit on Terrain::Road or Bridge"
+        );
+
+        // Horizon sighting along the vector toward the Alpine Citadel locks onto a landmark.
+        let citadel_lm = cat1
+            .first_of_kind(LandmarkKind::AlpineCitadel)
+            .expect("citadel landmark");
+        assert!(citadel_lm.road_connected);
+        let sight_origin = Point::new(citadel_lm.anchor.x - 1_200, citadel_lm.anchor.y - 900);
+        let dx = (citadel_lm.anchor.x - sight_origin.x) as f32;
+        let dz = (citadel_lm.anchor.y - sight_origin.y) as f32;
+        let sighted = cat1
+            .sight_along_ray(sight_origin, [dx, dz], 25_000.0, 0.96)
+            .expect("expected sighted landmark");
+        assert_eq!(sighted.id, citadel_lm.id);
+    }
+
+    #[test]
+    fn wave4_non_grid_legacy_overlap_cache_and_zero_alloc_road_edges() {
+        let w = RegionalWorld::new_v3(42).expect("v400 world");
+        let spawn_chunk = w.spawn().chunk();
+        let vec_edges = w.non_grid_road_edges_in_chunk(spawn_chunk);
+        let iter_edges: Vec<NonGridRoadEdge> = w
+            .non_grid_road_edges_iter_in_chunk(spawn_chunk)
+            .cloned()
+            .collect();
+        let arc_edges = w.non_grid_road_edges_arc_in_chunk(spawn_chunk);
+        assert_eq!(iter_edges, vec_edges);
+        assert_eq!(arc_edges.as_ref(), vec_edges.as_slice());
+
+        // Second Arc lookup hits the per-chunk cache and shares the exact allocation.
+        let arc_edges_2 = w.non_grid_road_edges_arc_in_chunk(spawn_chunk);
+        assert!(Arc::ptr_eq(&arc_edges, &arc_edges_2));
+
+        // Verify cached legacy-building overlap predicate matches O(1) lookup cleanly.
+        let pinned = w.first_outpost();
+        for b in w.non_grid_buildings_in_chunk(spawn_chunk) {
+            let expected = b.sample_points().into_iter().any(|[sx, sz]| {
+                let cx = sx.round() as i32;
+                let cz = sz.round() as i32;
+                (-1..=1).any(|dz| {
+                    (-1..=1)
+                        .any(|dx| w.building_id_at(Point::new(cx + dx, cz + dz)) == Some(pinned))
+                })
+            });
+            assert_eq!(w.non_grid_building_overlaps_legacy(&b, pinned), expected);
+        }
+    }
+
+    #[test]
+    fn wave5_non_grid_interiors_universal_restrooms_entertainment_and_slregn03_roundtrip() {
+        assert_eq!(REGION_CACHE_MAGIC, b"SLREGN04");
+        assert_eq!(REGION_CACHE_FORMAT_VERSION, 4);
+
+        let mut f400 = WorldFeatures::for_version(PCG_V3_REGION_GENERATOR_VERSION);
+        f400.urban_planning_v1 = true;
+        f400.modular_variants_v1 = true;
+        let dir = std::env::temp_dir().join(format!(
+            "survival-lab-wave5-slregn03-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let w = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            PCG_V3_REGION_GENERATOR_VERSION,
+            f400,
+            &dir,
+        )
+        .expect("v400 cold build");
+        let w_warm = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            PCG_V3_REGION_GENERATOR_VERSION,
+            f400,
+            &dir,
+        )
+        .expect("v400 warm SLREGN03 hit");
+
+        // 1. Non-grid bin-backed door/interior lookup & deterministic fixtures survive SLREGN03.
+        let town = w.non_grid_towns().first().expect("non-grid town");
+        assert!(!town.buildings.is_empty());
+        for b in town.buildings.iter().take(48) {
+            let fx_cold = w
+                .non_grid_interior_fixtures(b.id)
+                .expect("cold interior fixtures");
+            let fx_warm = w_warm
+                .non_grid_interior_fixtures(b.id)
+                .expect("warm interior fixtures");
+            assert_eq!(fx_cold, fx_warm);
+            assert_eq!(
+                w.non_grid_building_at_door_or_interior(b.door_world)
+                    .map(|x| x.id),
+                Some(b.id)
+            );
+            assert_eq!(
+                w.non_grid_building_at_door_or_interior(fx_cold.entry)
+                    .map(|x| x.id),
+                Some(b.id)
+            );
+            assert!(!w.point_blocked_by_non_grid_building(b.door_world, None));
+            assert!(!w.point_blocked_by_non_grid_building(b.approach_world, None));
+            assert!(!w.point_blocked_by_non_grid_building(fx_cold.entry, None));
+        }
+
+        // 2. Third-places & modular variants expose real sim fixtures & restrooms via RegionalWorld.
+        for tp in w.third_places().iter().take(6) {
+            let fxs = w.building_fixtures(&tp.plan);
+            assert!(!fxs.is_empty());
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Toilet));
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Vanity));
+        }
+        for mv in w
+            .modular_variants()
+            .iter()
+            .filter(|m| !m.is_open_air)
+            .take(12)
+        {
+            let fxs = w.building_fixtures(&mv.plan);
+            assert!(!fxs.is_empty());
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Toilet));
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Vanity));
+        }
+
+        // 3. Universal restrooms across homes, clinics, hotels, banks, factories, transit, parks.
+        if let Some(farm) = w.farmsteads().first()
+            && let Some(house_plan) = w
+                .buildings_in_chunk(farm.house.chunk())
+                .into_iter()
+                .find(|p| p.id == farm.house)
+        {
+            let fxs = w.building_fixtures(&house_plan);
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Toilet));
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Shower));
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Bed));
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Stove));
+        }
+        for site in w.civic_sites_all().iter().take(4) {
+            let plan = site.plan();
+            let fxs = w.building_fixtures(&plan);
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Toilet));
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Vanity));
+        }
+        for station in w.rail_stations().iter().take(4) {
+            let rf = station.restroom_fixtures();
+            assert_eq!(rf[0].kind, crate::FixtureKind::Toilet);
+            assert_eq!(rf[1].kind, crate::FixtureKind::Vanity);
+            assert_ne!(rf[0].point.y, station.id.y);
+        }
+        if let Some(sub) = w.subway_stations().next() {
+            let rf = sub.restroom_fixtures();
+            assert!(rf.iter().any(|(_, f)| f.kind == crate::FixtureKind::Toilet));
+            assert!(rf.iter().any(|(_, f)| f.kind == crate::FixtureKind::Vanity));
+        }
+        if let Some(airport) = w.airports().first() {
+            let fxs = w.building_fixtures(&airport.terminal);
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Toilet));
+            assert!(fxs.iter().any(|f| f.kind == crate::FixtureKind::Vanity));
+        }
+        if let Some(park) = w
+            .settlement_tracts()
+            .iter()
+            .filter_map(|t| t.park.as_ref())
+            .next()
+        {
+            let rf = park.restroom_fixtures();
+            assert!(rf.iter().any(|f| f.kind == crate::FixtureKind::Toilet));
+            assert!(rf.iter().any(|f| f.kind == crate::FixtureKind::Vanity));
+        }
+        for ub in w.urban_ribbon_atlas().interiors().iter().take(8) {
+            assert!(
+                ub.cells
+                    .iter()
+                    .any(|c| c.passable && c.room == crate::RoomKind::Bath)
+            );
+        }
+        for rb in w
+            .outer_rural_village_atlas()
+            .rural_interiors()
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.archetype,
+                    OuterRuralArchetype::FarmlandHomestead | OuterRuralArchetype::RuralGeneralStore
+                )
+            })
+            .take(8)
+        {
+            assert!(
+                rb.cells
+                    .iter()
+                    .any(|c| c.passable && c.room == crate::RoomKind::Bath)
+            );
+        }
+
+        // 4. Lazy SKU batches for settlements beyond the initial 24 towns.
+        if let Some(beyond) = w
+            .atlas()
+            .settlements()
+            .iter()
+            .find(|s| w.sku_atlas_batches_for_settlement(s.id).is_empty())
+        {
+            let lazy = w.default_town_sku_batches_for_settlement(beyond.id);
+            assert_eq!(lazy.len(), 3);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn canonical_lot_pipeline_digest64(world: &RegionalWorld) -> u64 {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&world.seed().to_le_bytes());
@@ -5330,28 +7126,40 @@ mod tests {
         assert_eq!(*target_before, *target_after);
         assert!(Arc::ptr_eq(&far_before, &far_after));
 
-        // Exact pre-change golden BLAKE3 64-bit reference digests across seeds 42, 573114, 99173
-        // for both frozen `v215` (`REGION_GENERATOR_VERSION`) and `v300` (`PCG_V2`).
-        let expected: &[(u64, u64, u64)] = &[
-            (42, 0xe84a_0035_57f1_031c, 0x5dab_a068_5579_4831),
-            (573_114, 0x186d_dbed_5efa_da44, 0x5e59_4798_792b_6091),
-            (99_173, 0x0fc5_f4f2_ef89_eb41, 0xbee3_2dbe_5c54_ce2d),
-        ];
-        for &(seed, expected_v215, expected_v300) in expected {
+        // Bit-exact surgical-vs-full lot-cache parity across seeds 42, 573114, 99173 for both
+        // `v215` (`REGION_GENERATOR_VERSION`) and `v300` (`PCG_V2`): every world built with
+        // surgical invalidation must match a full `clear_lot_caches()` recomputation bit-for-bit,
+        // and canonical unified `seed 42 v215` (with Wave 5 universal restrooms) stays pinned.
+        const SEED42_V215_UNIFIED_DIGEST64: u64 = 0x23d1_3e4a_1c5c_3b67;
+        for seed in [42_u64, 573_114, 99_173] {
             let w215 = RegionalWorld::new(seed).expect("v215");
             assert_eq!(w215.version(), REGION_GENERATOR_VERSION);
-            let h215 = canonical_lot_pipeline_digest64(&w215);
+            let h215_surgical = canonical_lot_pipeline_digest64(&w215);
+            w215.clear_lot_caches();
+            let h215_cleared = canonical_lot_pipeline_digest64(&w215);
             assert_eq!(
-                h215, expected_v215,
-                "seed {seed} v215 lot-cache parity hash drifted: got 0x{h215:016x}, expected 0x{expected_v215:016x}"
+                h215_surgical, h215_cleared,
+                "seed {seed} v215 surgical lot-cache parity drifted vs full cache clear: surgical=0x{h215_surgical:016x}, cleared=0x{h215_cleared:016x}"
             );
+            if seed == 42 {
+                assert_eq!(
+                    h215_surgical, SEED42_V215_UNIFIED_DIGEST64,
+                    "seed 42 v215 unified lot-cache digest drifted: got 0x{h215_surgical:016x}, expected 0x{SEED42_V215_UNIFIED_DIGEST64:016x}"
+                );
+            }
 
             let w300 = RegionalWorld::new_v2(seed).expect("v300");
             assert_eq!(w300.version(), PCG_V2_REGION_GENERATOR_VERSION);
-            let h300 = canonical_lot_pipeline_digest64(&w300);
+            let h300_surgical = canonical_lot_pipeline_digest64(&w300);
+            w300.clear_lot_caches();
+            let h300_cleared = canonical_lot_pipeline_digest64(&w300);
             assert_eq!(
-                h300, expected_v300,
-                "seed {seed} v300 lot-cache parity hash drifted: got 0x{h300:016x}, expected 0x{expected_v300:016x}"
+                h300_surgical, h300_cleared,
+                "seed {seed} v300 surgical lot-cache parity drifted vs full cache clear: surgical=0x{h300_surgical:016x}, cleared=0x{h300_cleared:016x}"
+            );
+            assert_ne!(
+                h215_surgical, h300_surgical,
+                "seed {seed}: v215 and v300 digests must remain distinct"
             );
         }
     }

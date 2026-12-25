@@ -19,7 +19,7 @@ use crate::{
     ChunkView, Expedition, LOAD_BUDGET, REBASE_DISTANCE, SimSet,
     assembly_view::{
         self, BuiltChunk, ChunkBuildConfig, Lod, ViewAssets, build_chunk_cpu, commit_built_chunk,
-        draw_chunk, ground, outdoors, subway,
+        draw_chunk, ground, ground_rel, outdoors, subway,
     },
     native_movie, scene_kit, site_observation,
 };
@@ -27,7 +27,16 @@ use crate::{
 pub const MAX_INFLIGHT_CHUNK_TASKS: usize = 8;
 pub const MAX_INFLIGHT_MESH_TASKS: usize = 8;
 pub const MAX_MAIN_COMMITS_PER_FRAME: usize = 4;
+/// Hard cap on synchronous main-thread `draw_chunk` calls per frame for regional worlds
+/// (used ONLY when `player_chunk` is missing; all `is_dirty`/cutaway rebuilds run async).
+pub const MAX_SYNC_DRAW_CHUNKS_PER_FRAME: usize = 1;
 pub const MAIN_COMMIT_BUDGET: Duration = Duration::from_micros(500);
+/// Elevated commit cap & budget (`<= 1.5 ms`) during high-speed driving or multi-km tours.
+pub const HIGH_SPEED_MAX_MAIN_COMMITS_PER_FRAME: usize = 8;
+pub const HIGH_SPEED_MAIN_COMMIT_BUDGET: Duration = Duration::from_micros(1_500);
+/// Velocity-proportional vehicle lookahead bounds (`40–120 m`).
+pub const VEHICLE_LOOKAHEAD_MIN_M: f32 = 40.0;
+pub const VEHICLE_LOOKAHEAD_MAX_M: f32 = 120.0;
 pub const MAX_VISITED_CHUNKS: usize = 4_096;
 pub const CLIENT_STREAM_RADIUS: i32 = sandbox_world::STREAM_RADIUS;
 /// Hysteresis retention radius for client chunk views (`STREAM_RADIUS + 1`).
@@ -123,6 +132,7 @@ impl FromIterator<ChunkCoord> for VisitedChunks {
 pub struct StreamTelemetry {
     pub tour_active: bool,
     pub tour_lookahead: Option<Point>,
+    pub travel_speed_mps: f32,
     pub last_work_elapsed: Option<Duration>,
     pub last_rebuilt: bool,
 }
@@ -243,7 +253,7 @@ pub struct StreamingState {
     authoritative_only: bool,
     async_world: Option<Arc<Sandbox>>,
     async_weather_sig: Option<AsyncWeatherSignature>,
-    async_player_sig: Option<(ChunkCoord, i32, i32)>,
+    async_scenery_rev: Option<u64>,
     rural_cutaway_states: FxHashMap<u64, bool>,
     last_rural_check: Option<(Point, usize, bool)>,
     edited_chunks: FxHashSet<ChunkCoord>,
@@ -271,7 +281,7 @@ impl StreamingState {
         self.authoritative_only = false;
         self.async_world = None;
         self.async_weather_sig = None;
-        self.async_player_sig = None;
+        self.async_scenery_rev = None;
         self.rural_cutaway_states.clear();
         self.last_rural_check = None;
     }
@@ -299,6 +309,15 @@ impl StreamingState {
                 .retain(|(key, _)| key.coord != coord);
             self.ready_outdoors.remove(&coord);
         }
+    }
+
+    pub(crate) fn invalidate_chunk_tasks(&mut self, coord: ChunkCoord) {
+        self.inflight_chunk_builds
+            .retain(|key, _| key.coord != coord);
+        self.inflight_meshes.retain(|key, _| key.coord != coord);
+        self.ready_chunk_builds
+            .retain(|(key, _)| key.coord != coord);
+        self.ready_outdoors.remove(&coord);
     }
 
     pub fn is_chunk_edited(&self, coord: ChunkCoord) -> bool {
@@ -350,12 +369,7 @@ impl StreamingState {
         self.async_world.as_ref()
     }
 
-    pub(crate) fn has_outdoor_in_flight(
-        &self,
-        coord: ChunkCoord,
-        lod: Lod,
-        request_epoch: u64,
-    ) -> bool {
+    pub fn has_outdoor_in_flight(&self, coord: ChunkCoord, lod: Lod, request_epoch: u64) -> bool {
         self.inflight_meshes.contains_key(&ChunkTaskKey {
             coord,
             lod,
@@ -548,31 +562,24 @@ impl StreamingState {
         if self.authoritative_only || !matches!(world.worldgen(), WorldSource::Region(_)) {
             self.async_world = None;
             self.async_weather_sig = None;
-            self.async_player_sig = None;
+            self.async_scenery_rev = None;
             return;
         }
         let weather_sig = AsyncWeatherSignature::capture(world, hours_since_rain);
-        let player = world.player();
-        let player_sig = (
-            player.chunk(),
-            player.x.div_euclid(8),
-            player.y.div_euclid(8),
-        );
+        // O(1) monotonic scenery revision replaces the old 8 m `div_euclid(8)` clone trigger
+        // and per-frame `BTreeMap` equality checks.
+        let scenery_rev = world.scenery_revision();
         let worker_matches = self.async_world.as_deref().is_some_and(|worker| {
             std::ptr::eq(worker.worldgen(), world.worldgen())
                 && worker.pinned_legacy_building() == world.pinned_legacy_building()
-                && world.scenery_snapshot_matches(worker)
-        });
-        if !worker_matches
-            || self.async_weather_sig != Some(weather_sig)
-            || self.async_player_sig != Some(player_sig)
-        {
+        }) && self.async_scenery_rev == Some(scenery_rev);
+        if !worker_matches || self.async_weather_sig != Some(weather_sig) {
             let weather_changed = self
                 .async_weather_sig
                 .is_some_and(|prev| prev != weather_sig);
             self.async_world = Some(world.scenery_snapshot());
             self.async_weather_sig = Some(weather_sig);
-            self.async_player_sig = Some(player_sig);
+            self.async_scenery_rev = Some(scenery_rev);
             if weather_changed {
                 let dropped = self.inflight_chunk_builds.len() + self.ready_chunk_builds.len();
                 self.inflight_chunk_builds.clear();
@@ -683,7 +690,20 @@ impl StreamingState {
         }
     }
 
-    fn pop_next_ready_chunk_build(&mut self) -> Option<(ChunkTaskKey, BuiltChunk)> {
+    fn pop_next_ready_chunk_build(
+        &mut self,
+        priority_center: ChunkCoord,
+    ) -> Option<(ChunkTaskKey, BuiltChunk)> {
+        if let Some(center_idx) = self.ready_chunk_builds.iter().position(|(key, _)| {
+            key.coord == priority_center
+                && key.request_epoch == self.request_epoch
+                && self.desired.contains(&key.coord)
+                && !self.is_chunk_edited(key.coord)
+        }) && let Some((key, built)) = self.ready_chunk_builds.remove(center_idx)
+        {
+            self.total_committed_chunks = self.total_committed_chunks.saturating_add(1);
+            return Some((key, *built));
+        }
         let initial_len = self.ready_chunk_builds.len();
         let mut deferred = 0usize;
         while let Some((key, built)) = self.ready_chunk_builds.pop_front() {
@@ -859,6 +879,7 @@ impl Plugin for StreamingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<StreamingState>()
             .init_resource::<StreamTelemetry>()
+            .init_resource::<crate::HorizonNavState>()
             .add_systems(
                 Update,
                 rebase_origin
@@ -875,22 +896,53 @@ impl Plugin for StreamingPlugin {
 }
 
 /// Authoritative streaming tile tracking live moving vehicle position (when riding/driving
-/// a cutaway conveyance) or the explorer's ground tile otherwise.
+/// a cutaway conveyance) or the explorer's ground tile otherwise. Uses exact `i32` addition
+/// against `render_origin` to preserve precision across `±300 km` coordinates.
 pub(crate) fn live_stream_point(world: &Sandbox, render_origin: Point) -> Point {
     crate::vehicle_rider_position(world, render_origin)
         .map(|local| {
-            let world_pos = local + ground(render_origin);
-            Point::new(world_pos.x.round() as i32, world_pos.z.round() as i32)
+            Point::new(
+                render_origin.x.saturating_add(local.x.round() as i32),
+                render_origin.y.saturating_add(local.z.round() as i32),
+            )
         })
         .unwrap_or_else(|| world.player())
 }
 
-/// Forward lookahead point (`40 m` along `vehicle_seat_heading`) so streaming continuously
-/// prefetches chunks ahead of moving buses, cars, RVs, trains, and ferries.
-pub(crate) fn vehicle_stream_lookahead(world: &Sandbox, render_origin: Point) -> Option<Point> {
+/// Velocity-proportional forward streaming lookahead distance in metres (`40–120 m`).
+pub fn vehicle_lookahead_distance_m(speed_mps: f32) -> f32 {
+    let spd = if speed_mps.is_finite() {
+        speed_mps.max(0.0)
+    } else {
+        0.0
+    };
+    (32.0 + spd * 3.8).clamp(VEHICLE_LOOKAHEAD_MIN_M, VEHICLE_LOOKAHEAD_MAX_M)
+}
+
+/// Forward lookahead point (`40–120 m` proportional to speed along active route corridor or
+/// `vehicle_seat_heading`) so streaming continuously prefetches chunks ahead of moving vehicles.
+pub(crate) fn vehicle_stream_lookahead(
+    world: &Sandbox,
+    render_origin: Point,
+    speed_mps: f32,
+    active_route: Option<&sandbox_world::nav::LongHorizonRoute>,
+) -> Option<Point> {
     let heading = crate::vehicle_seat_heading(world)?;
     let base = live_stream_point(world, render_origin);
-    let lead_m = 40.0_f32;
+    let effective_speed = if speed_mps > 0.5 {
+        speed_mps
+    } else {
+        match world.driven_vehicle().map(|v| v.kind) {
+            Some(sandbox_world::nav::VehicleKind::Car) => 17.2,
+            Some(sandbox_world::nav::VehicleKind::Rv) => 13.9,
+            Some(sandbox_world::nav::VehicleKind::Bicycle) => 7.4,
+            _ => 12.0,
+        }
+    };
+    let lead_m = vehicle_lookahead_distance_m(effective_speed);
+    if let Some(route) = active_route {
+        return Some(route.current_corridor_ahead(base, lead_m.round() as i32));
+    }
     Some(Point::new(
         base.x
             .saturating_add((heading.sin() * lead_m).round() as i32),
@@ -1031,13 +1083,16 @@ pub fn rebase_origin(mut commands: Commands, mut expedition: ResMut<Expedition>)
         return;
     }
     expedition.render_origin = point.chunk().origin();
-    let offset = ground(expedition.render_origin);
     for (&coord, view) in &expedition.views {
         commands
             .entity(view.entity)
-            .insert(Transform::from_translation(ground(coord.origin()) - offset));
+            .insert(Transform::from_translation(ground_rel(
+                coord.origin(),
+                expedition.render_origin,
+            )));
     }
-    expedition.camera_snap = true;
+    // Never set `expedition.camera_snap = true` here: `follow_explorer` shifts the camera,
+    // player, and `IsoCameraFeelState` seamlessly by `origin_shift` without popping lookahead.
     expedition.origin_shifts += 1;
 }
 
@@ -1053,6 +1108,7 @@ pub(crate) fn stream_view(
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<ViewAssets>,
     surface_weather: Option<Res<crate::rain::SurfaceWeatherState>>,
+    horizon_nav: Option<Res<crate::HorizonNavState>>,
     mut telemetry: Option<ResMut<StreamTelemetry>>,
     mut observer: Option<ResMut<site_observation::Observation>>,
 ) {
@@ -1064,6 +1120,9 @@ pub(crate) fn stream_view(
     streaming.ensure_async_world(&expedition.world, hours_since_rain);
     dirty_rural_cutaway_transitions(&mut expedition, &mut streaming);
     let is_tour = telemetry.as_ref().is_some_and(|t| t.tour_active);
+    let travel_speed_mps = telemetry.as_ref().map_or(0.0, |t| t.travel_speed_mps);
+    let high_speed =
+        is_tour || expedition.world.vehicle_cutaway_target().is_some() || travel_speed_mps >= 8.0;
     let profiling_active = observer
         .as_ref()
         .is_some_and(|o| o.profiling() && o.render_ready());
@@ -1071,17 +1130,47 @@ pub(crate) fn stream_view(
     let stream_center = stream_point.chunk();
     let ring_settled = initial_chunk_ring_settled(&expedition);
     let resident_committed = streaming.poll_resident_chunks(&mut expedition.world, stream_center);
-    let stream_budget = if profiling_active { 1 } else { LOAD_BUDGET };
-    let stream_limit = if profiling_active || (ring_settled && !expedition.views.is_empty()) {
-        Some(started + Duration::from_micros(250))
+    let commit_budget = if high_speed && !profiling_active {
+        HIGH_SPEED_MAIN_COMMIT_BUDGET
     } else {
-        Some(stream_deadline(started, is_tour))
+        MAIN_COMMIT_BUDGET
     };
-    let deadline = Some(stream_deadline(started, is_tour));
+    let max_commits = if high_speed && !profiling_active {
+        HIGH_SPEED_MAX_MAIN_COMMITS_PER_FRAME
+    } else {
+        MAX_MAIN_COMMITS_PER_FRAME
+    };
+    let stream_budget = if profiling_active {
+        1
+    } else if high_speed {
+        LOAD_BUDGET + 2
+    } else {
+        LOAD_BUDGET
+    };
+    let stream_limit = if profiling_active {
+        Some(started + Duration::from_micros(250))
+    } else if ring_settled && !expedition.views.is_empty() {
+        Some(started + Duration::from_micros(if high_speed { 650 } else { 250 }))
+    } else {
+        Some(stream_deadline(started, is_tour || high_speed))
+    };
+    let deadline = Some(stream_deadline(started, is_tour || high_speed));
+    let long_route = horizon_nav.as_deref().and_then(|n| n.long_route.as_ref());
     let ahead = telemetry
         .as_ref()
         .and_then(|t| t.tour_lookahead)
-        .or_else(|| vehicle_stream_lookahead(&expedition.world, expedition.render_origin))
+        .or_else(|| {
+            vehicle_stream_lookahead(
+                &expedition.world,
+                expedition.render_origin,
+                travel_speed_mps,
+                long_route,
+            )
+        })
+        .or_else(|| {
+            long_route
+                .map(|lr| lr.current_corridor_ahead(stream_point, VEHICLE_LOOKAHEAD_MIN_M as i32))
+        })
         .or_else(|| {
             if expedition.hotel_camera && expedition.zoom > 3. {
                 expedition
@@ -1105,9 +1194,10 @@ pub(crate) fn stream_view(
         }
     }
     if loaded
-        && started.elapsed() >= MAIN_COMMIT_BUDGET
+        && started.elapsed() >= commit_budget
         && ring_settled
         && !expedition.views.is_empty()
+        && expedition.views.contains_key(&stream_center)
     {
         let elapsed = started.elapsed();
         if let Some(telemetry) = telemetry.as_deref_mut() {
@@ -1120,28 +1210,56 @@ pub(crate) fn stream_view(
         return;
     }
     let active_building = active_building(&expedition.world);
+    let active_ng_owner_chunk = expedition
+        .world
+        .active_non_grid_building()
+        .map(|b| b.owner_chunk());
     let focus = expedition
         .camera_focus
         .unwrap_or_else(|| ground(stream_point));
     streaming.mark_desired(expedition.world.resident().keys().copied());
-    // Capture edits before polling. A completed stale build must never clear a live dirty flag.
-    for &coord in &expedition.dirty {
-        streaming.mark_chunk_edited(coord);
+    if let Some(owner) = active_ng_owner_chunk {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let nc = ChunkCoord::new(owner.x + dx, owner.y + dz);
+                if nc.origin().in_bounds() {
+                    streaming.insert_desired(nc);
+                }
+            }
+        }
+    }
+    let is_regional = matches!(expedition.world.worldgen(), WorldSource::Region(_));
+    // Capture dirty chunks before polling so a completed stale build never clears a live edit.
+    // On regional worlds (when not `authoritative_only`), invalidate stale async tasks and refresh
+    // `async_world` once so dirty/cutaway rebuilds run off-thread on `AsyncComputeTaskPool`
+    // instead of poisoning `edited_chunks` and forcing multi-chunk synchronous `draw_chunk` stalls.
+    if !expedition.dirty.is_empty() {
+        if is_regional && !streaming.authoritative_only {
+            for &coord in &expedition.dirty {
+                streaming.invalidate_chunk_tasks(coord);
+            }
+            streaming.async_world = Some(expedition.world.scenery_snapshot());
+            streaming.async_scenery_rev = Some(expedition.world.scenery_revision());
+        } else {
+            for &coord in &expedition.dirty {
+                streaming.mark_chunk_edited(coord);
+            }
+        }
     }
     let _ = streaming.poll_completed(started);
     streaming.collect_ready_chunk_builds();
 
     let mut committed_async_count = 0usize;
-    while committed_async_count < MAX_MAIN_COMMITS_PER_FRAME {
-        if (committed_async_count > 0
-            && (profiling_active || started.elapsed() >= MAIN_COMMIT_BUDGET))
+    while committed_async_count < max_commits {
+        if (committed_async_count > 0 && (profiling_active || started.elapsed() >= commit_budget))
             || (loaded
                 && !expedition.views.is_empty()
-                && (profiling_active || started.elapsed() >= MAIN_COMMIT_BUDGET))
+                && expedition.views.contains_key(&stream_center)
+                && (profiling_active || started.elapsed() >= commit_budget))
         {
             break;
         }
-        let Some((key, built)) = streaming.pop_next_ready_chunk_build() else {
+        let Some((key, built)) = streaming.pop_next_ready_chunk_build(stream_center) else {
             break;
         };
         if let Some(view) = expedition.views.remove(&key.coord) {
@@ -1155,9 +1273,7 @@ pub(crate) fn stream_view(
             built,
         );
         commands.entity(entity).insert((
-            Transform::from_translation(
-                ground(key.coord.origin()) - ground(expedition.render_origin),
-            ),
+            Transform::from_translation(ground_rel(key.coord.origin(), expedition.render_origin)),
             if subway::below_street(&expedition.world) {
                 Visibility::Hidden
             } else {
@@ -1183,8 +1299,16 @@ pub(crate) fn stream_view(
         .filter_map(|&coord| {
             let previous = expedition.views.get(&coord).map(|view| view.lod);
             let distance = chunk_distance(coord, focus);
-            let lod = chunk_lod(distance, expedition.camera_scale, previous);
-            let priority = if previous.is_none() || expedition.dirty.contains(&coord) {
+            let pinned_near = chunk_pinned_near_for_active_non_grid(&expedition.world, coord);
+            let lod = if pinned_near {
+                Lod::Near
+            } else {
+                chunk_lod(distance, expedition.camera_scale, previous)
+            };
+            let priority = if previous.is_none()
+                || expedition.dirty.contains(&coord)
+                || (active_ng_owner_chunk == Some(coord) && previous != Some(Lod::Near))
+            {
                 0
             } else if Some(lod) != previous {
                 1
@@ -1203,7 +1327,11 @@ pub(crate) fn stream_view(
             break;
         }
         let is_dirty = expedition.dirty.contains(&coord);
-        let needs_authoritative = is_dirty || streaming.is_chunk_edited(coord);
+        let needs_authoritative = if is_regional && async_world.is_some() {
+            streaming.is_chunk_edited(coord)
+        } else {
+            is_dirty || streaming.is_chunk_edited(coord)
+        };
         if (needs_authoritative || async_world.is_none()) && sync_outdoor_spawned {
             continue;
         }
@@ -1223,19 +1351,34 @@ pub(crate) fn stream_view(
     let mut sync_rebuilt = false;
     let mut sync_count = 0usize;
     let player_chunk = stream_center;
+    let sync_chunk_cap = if is_regional {
+        MAX_SYNC_DRAW_CHUNKS_PER_FRAME
+    } else {
+        max_commits.max(LOAD_BUDGET)
+    };
     for (_, _, coord, lod) in build {
         let is_dirty = expedition.dirty.contains(&coord);
-        let needs_authoritative = is_dirty || streaming.is_chunk_edited(coord);
+        let missing_player_chunk = coord == player_chunk && !expedition.views.contains_key(&coord);
         if let (Some(worker_world), Some(cfg)) = (&async_world, &cfg)
-            && !needs_authoritative
+            && !missing_player_chunk
         {
-            let _ = streaming.try_spawn_chunk_build_task(
+            if streaming.try_spawn_chunk_build_task(
                 Arc::clone(worker_world),
                 coord,
                 lod,
                 cfg.clone(),
                 active_building,
-            );
+            ) && is_dirty
+            {
+                // Clear dirty once the fresh-snapshot async rebuild is in flight so subsequent
+                // frames do not repeatedly invalidate it before it finishes.
+                expedition.dirty.remove(&coord);
+            }
+            continue;
+        }
+        // On regional worlds, hard-cap synchronous `draw_chunk` to `1` chunk/frame and ONLY when
+        // `player_chunk` is missing (or when `authoritative_only` failover is active).
+        if is_regional && !missing_player_chunk && !streaming.authoritative_only {
             continue;
         }
         if committed_async && coord != player_chunk && !is_dirty && ring_settled {
@@ -1244,12 +1387,14 @@ pub(crate) fn stream_view(
         if !expedition.views.is_empty()
             && ring_settled
             && !is_dirty
-            && (committed_async || started.elapsed() >= MAIN_COMMIT_BUDGET)
+            && !missing_player_chunk
+            && (committed_async || started.elapsed() >= commit_budget)
         {
             continue;
         }
-        if sync_count >= MAX_MAIN_COMMITS_PER_FRAME.max(LOAD_BUDGET)
+        if sync_count >= sync_chunk_cap
             || ((sync_count > 0 || committed_async)
+                && !missing_player_chunk
                 && deadline.is_some_and(|limit| Instant::now() >= limit))
         {
             continue;
@@ -1267,7 +1412,7 @@ pub(crate) fn stream_view(
             active_building,
         );
         commands.entity(entity).insert((
-            Transform::from_translation(ground(coord.origin()) - ground(expedition.render_origin)),
+            Transform::from_translation(ground_rel(coord.origin(), expedition.render_origin)),
             if subway::below_street(&expedition.world) {
                 Visibility::Hidden
             } else {
@@ -1316,11 +1461,19 @@ pub fn chunk_lod(distance: f32, scale: f32, previous: Option<Lod>) -> Lod {
     }
 }
 
+pub(crate) fn chunk_pinned_near_for_active_non_grid(world: &Sandbox, coord: ChunkCoord) -> bool {
+    world.active_non_grid_building().is_some_and(|b| {
+        let owner = b.owner_chunk();
+        (coord.x - owner.x).abs() <= 1 && (coord.y - owner.y).abs() <= 1
+    })
+}
+
 pub fn active_building(world: &Sandbox) -> Option<Point> {
     world
         .active_building_plan()
         .filter(|_| !assembly_view::on_open_shop_stair(world) && !world.on_service_roof())
         .map(|building| building.id)
+        .or_else(|| world.active_non_grid_building().map(|b| b.door_world))
 }
 
 #[cfg(test)]
@@ -1529,5 +1682,134 @@ mod tests {
             }
         }
         assert!(initial_chunk_ring_settled(&exp));
+    }
+
+    #[test]
+    fn rebase_origin_avoids_camera_snap_pop_and_keeps_exact_chunk_offsets() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let world = Sandbox::new_region(42).expect("regional sandbox");
+        let mut exp = Expedition::test_instance(world);
+        let start = exp.world.player();
+        // Simulate having driven > 96 m (`REBASE_DISTANCE`) away from the previous render origin.
+        exp.render_origin = Point::new(start.x - 120, start.y);
+        exp.camera_snap = false;
+
+        let mut app = App::new();
+        let view_ent = app.world_mut().spawn(Transform::IDENTITY).id();
+        let chunk_coord = start.chunk();
+        exp.views.insert(
+            chunk_coord,
+            ChunkView {
+                entity: view_ent,
+                lod: Lod::Near,
+            },
+        );
+        app.insert_resource(exp);
+        app.world_mut()
+            .run_system_once(rebase_origin)
+            .expect("rebase_origin runs");
+
+        let exp_after = app.world().resource::<Expedition>();
+        assert_eq!(exp_after.origin_shifts, 1);
+        assert_eq!(exp_after.render_origin, chunk_coord.origin());
+        assert!(
+            !exp_after.camera_snap,
+            "rebase_origin must NOT set camera_snap = true (zero 96m lookahead pop)"
+        );
+        let tf = app.world().get::<Transform>(view_ent).expect("chunk tf");
+        assert_eq!(
+            tf.translation,
+            ground_rel(chunk_coord.origin(), exp_after.render_origin)
+        );
+    }
+
+    #[test]
+    fn ensure_async_world_uses_o1_scenery_revision_without_8m_movement_clones() {
+        let mut world = Sandbox::new_region(42).expect("regional sandbox");
+        let mut state = StreamingState::default();
+        state.ensure_async_world(&world, None);
+        let snap1 = Arc::clone(state.async_world().expect("initial snapshot"));
+        let rev1 = world.scenery_revision();
+
+        // Moving 24+ metres without editing doors/stock/weather must NOT clone `scenery_snapshot()`.
+        let p = world.player();
+        let _ = world.move_near_outdoor(Point::new(p.x + 24, p.y + 16), 32);
+        assert_eq!(world.scenery_revision(), rev1);
+        state.ensure_async_world(&world, None);
+        let snap_after_move = state.async_world().expect("still cached");
+        assert!(
+            Arc::ptr_eq(&snap1, snap_after_move),
+            "8m+ movement must not trigger redundant scenery_snapshot() clones"
+        );
+
+        // Velocity-proportional lookahead scales cleanly in [40, 120] m.
+        assert!((vehicle_lookahead_distance_m(0.0) - VEHICLE_LOOKAHEAD_MIN_M).abs() < 1e-4);
+        assert!(vehicle_lookahead_distance_m(17.2) > 90.0);
+        assert!((vehicle_lookahead_distance_m(30.0) - VEHICLE_LOOKAHEAD_MAX_M).abs() < 1e-4);
+    }
+
+    #[test]
+    fn active_building_and_near_pinning_track_active_v400_non_grid_building() {
+        use worldgen::storeys::StoreyPosition;
+
+        let region =
+            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
+                .expect("v400 regional world");
+        let (bldg, fixtures) = region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|t| t.buildings.iter())
+            .copied()
+            .find_map(|b| {
+                if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
+                    return None;
+                }
+                if region
+                    .non_grid_building_at_door_or_interior(b.approach_world)
+                    .is_some()
+                {
+                    return None;
+                }
+                let fx = region.non_grid_interior_fixtures(b.id)?;
+                let entry_matches = region
+                    .non_grid_building_at_door_or_interior(fx.entry)
+                    .is_some_and(|hit| hit.id == b.id);
+                entry_matches.then_some((b, fx))
+            })
+            .expect("v400 non-grid building");
+
+        let mut world =
+            Sandbox::from_region_at(region, bldg.approach_world).expect("sandbox at approach");
+        let owner = bldg.owner_chunk();
+        assert!(!chunk_pinned_near_for_active_non_grid(&world, owner));
+
+        assert!(world.teleport_to_storey(StoreyPosition {
+            point: fixtures.entry,
+            level: 0,
+        }));
+        assert_eq!(active_building(&world), Some(bldg.door_world));
+        assert!(chunk_pinned_near_for_active_non_grid(&world, owner));
+        assert!(chunk_pinned_near_for_active_non_grid(
+            &world,
+            ChunkCoord::new(owner.x + 1, owner.y - 1)
+        ));
+        assert!(!chunk_pinned_near_for_active_non_grid(
+            &world,
+            ChunkCoord::new(owner.x + 2, owner.y)
+        ));
+    }
+
+    #[test]
+    fn wave9_regional_sync_draw_cap_is_one_and_dirty_invalidation_preserves_async_mode() {
+        assert_eq!(MAX_SYNC_DRAW_CHUNKS_PER_FRAME, 1);
+        let mut state = StreamingState::default();
+        let coord = ChunkCoord::new(3, -4);
+        assert!(!state.is_chunk_edited(coord));
+        // Invalidating stale async tasks for a dirty regional chunk must NOT poison `edited_chunks`
+        // or trigger `authoritative_only` failover.
+        state.invalidate_chunk_tasks(coord);
+        assert!(!state.is_chunk_edited(coord));
+        assert!(!state.authoritative_only);
     }
 }

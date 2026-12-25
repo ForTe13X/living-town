@@ -396,6 +396,7 @@ fn measure_g2_hysteresis_thrash() -> (usize, usize) {
                 height_scale: 1.0,
                 palette_packed: [0xffe0_c4a8, 0xff3b_7675, 0xff36_444b, 0xff41_332a],
                 flags: 0,
+                ..Default::default()
             })
             .collect::<Vec<_>>()
     };

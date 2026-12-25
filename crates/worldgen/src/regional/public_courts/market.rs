@@ -1,20 +1,20 @@
 //! Paired market bays around a retained public passage.
 use crate::{CourtTile, Feature, Point, PublicCourt, Terrain, Tile};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarketPavilionKind {
     Compact,
     Extended,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarketStallKind {
     Produce,
     Pantry,
     Craft,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarketStall {
     /// Middle of the three-metre sales counter.
     pub point: Point,
@@ -71,7 +71,7 @@ impl MarketPavilionTile {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarketPavilion {
     pub court: PublicCourt,
     pub kind: MarketPavilionKind,

@@ -141,10 +141,10 @@ mod tests {
     #[test]
     fn the_undercoat_ends_above_the_ear_and_curves_down_the_nape() {
         for name in [
-            "char_elena_alpine_",
-            "char_claire_parisian_",
-            "char_julien_parisian_",
-            "char_marcus_engineer_",
+            "cc0_portrait_elena",
+            "cc0_portrait_claire",
+            "cc0_portrait_julien",
+            "cc0_portrait_marcus",
         ] {
             let fit = super::super::fit(name).unwrap();
             assert!(margin(fit, Vec3::new(66., 25., -21.)) < -6.);

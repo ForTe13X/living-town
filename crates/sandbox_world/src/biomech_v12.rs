@@ -120,7 +120,77 @@ pub struct Quatf {
     pub z: f32,
 }
 
+impl Default for Quatf {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 impl Quatf {
+    pub const IDENTITY: Self = Self {
+        w: 1.0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    #[inline]
+    pub const fn from_xyzw(xyzw: [f32; 4]) -> Self {
+        Self {
+            w: xyzw[3],
+            x: xyzw[0],
+            y: xyzw[1],
+            z: xyzw[2],
+        }
+    }
+
+    #[inline]
+    pub const fn to_xyzw(self) -> [f32; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    #[inline]
+    pub fn dot(self, o: Self) -> f32 {
+        self.w * o.w + self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    #[inline]
+    pub fn normalized(self) -> Self {
+        let len = self.dot(self).sqrt();
+        if len > 1e-6 {
+            let inv = 1.0 / len;
+            Self {
+                w: self.w * inv,
+                x: self.x * inv,
+                y: self.y * inv,
+                z: self.z * inv,
+            }
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    #[inline]
+    pub const fn conjugate(self) -> Self {
+        Self {
+            w: self.w,
+            x: -self.x,
+            y: -self.y,
+            z: -self.z,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub fn mul(self, o: Self) -> Self {
+        Self {
+            w: self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
+            x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
+            y: self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
+            z: self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
+        }
+    }
+
     #[inline]
     pub fn from_axis_angle(axis: Vec3f, angle_rad: f32) -> Self {
         let a = axis.normalized();
@@ -131,6 +201,25 @@ impl Quatf {
             y: a.y * s,
             z: a.z * s,
         }
+    }
+
+    /// Extract shortest-arc `(unit_axis, angle_rad)` with `angle_rad` in `[0, PI]`.
+    #[inline]
+    pub fn to_axis_angle(self) -> (Vec3f, f32) {
+        let mut q = self.normalized();
+        if q.w < 0.0 {
+            q.w = -q.w;
+            q.x = -q.x;
+            q.y = -q.y;
+            q.z = -q.z;
+        }
+        let sin_half = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+        if sin_half < 1e-6 {
+            return (Vec3f::X, 0.0);
+        }
+        let inv = 1.0 / sin_half;
+        let angle = 2.0 * sin_half.atan2(q.w);
+        (Vec3f::new(q.x * inv, q.y * inv, q.z * inv), angle)
     }
 
     #[inline]
@@ -407,7 +496,8 @@ pub fn solve_leg_3rocker_v12(inp: &LegIkInputV12) -> LegIkOutputV12 {
     };
 
     let (ankle_pitch_deg, mtp_toe_deg, reach_frac): (f32, f32, f32) = if !inp.is_walk {
-        (base_p, base_mtp, if inp.is_left { 0.9984 } else { 0.9950 })
+        // Natural standing/seated leg reach (`0°` locked standing extension without artificial crouch).
+        (base_p, base_mtp, 0.99999)
     } else if inp.stance_weight >= 0.60 {
         if rel_fwd > 0.11 {
             (
@@ -458,11 +548,18 @@ pub fn solve_leg_3rocker_v12(inp: &LegIkInputV12) -> LegIkOutputV12 {
     let solve_ik_once = |target_a: Vec3f| -> (Vec3f, Vec3f, f32, f32) {
         let d_vec = target_a.sub(inp.hip_world);
         let full_len = inp.thigh_len + inp.shin_len;
-        let max_d = full_len * reach_frac.clamp(0.985, 0.9992);
+        let max_d = if inp.is_walk {
+            full_len * reach_frac.clamp(0.985, 0.9992)
+        } else {
+            full_len
+        };
         let min_d = (inp.thigh_len - inp.shin_len).abs() + 0.030;
         let raw_d = d_vec.length();
+        // Apply asymptotic `tanh` soft-IK reach compression ONLY during dynamic walking (`is_walk`)
+        // to eliminate knee-pop; standing/seated (`!is_walk`) uses exact geometric extension so standing
+        // legs reach `0°` locked/natural extension with `0 mm` foot hover instead of `24–27°` crouch!
         let soft_start = full_len * 0.92;
-        let d_soft = if raw_d > soft_start {
+        let d_soft = if inp.is_walk && raw_d > soft_start {
             let span = (max_d - soft_start).max(1e-4);
             soft_start + span * ((raw_d - soft_start) / span).tanh()
         } else {
@@ -558,6 +655,10 @@ pub struct ArmClearanceInputV12 {
 pub struct ArmClearanceOutputV12 {
     pub elbow_world: Vec3f,
     pub wrist_world: Vec3f,
+    /// Full cleared unit humerus direction (`shoulder -> elbow`) after 3-capsule `75/25` clearance.
+    pub dir_humerus_cleared: Vec3f,
+    /// Full cleared unit forearm direction (`elbow -> wrist`) after 3-capsule `75/25` clearance & `>= 10°` elbow floor.
+    pub dir_forearm_cleared: Vec3f,
     pub clavicle_lift_deg: f32,
     pub clavicle_protract_deg: f32,
     pub elbow_flex_deg: f32,
@@ -652,6 +753,16 @@ pub fn solve_arm_3capsule_v12(inp: &ArmClearanceInputV12) -> ArmClearanceOutputV
         }
     }
 
+    // Re-verify the >= 10 deg supple elbow flexion floor after clearance rotations.
+    if v_hum.dot(v_for).clamp(-1.0, 1.0).acos().to_degrees() < 10.2 {
+        let q_elbow = Quatf::from_axis_angle(inp.char_left, (-10.5_f32).to_radians());
+        let cand_for = q_elbow.rotate_vec(v_hum).normalized();
+        let cand_angle = v_hum.dot(cand_for).clamp(-1.0, 1.0).acos().to_degrees();
+        if cand_angle >= 10.0 {
+            v_for = cand_for;
+        }
+    }
+
     let elbow_flex_deg = v_hum.dot(v_for).clamp(-1.0, 1.0).acos().to_degrees();
 
     let e_fin = inp.shoulder_world.add(v_hum.scale(inp.upper_arm_len));
@@ -678,6 +789,8 @@ pub fn solve_arm_3capsule_v12(inp: &ArmClearanceInputV12) -> ArmClearanceOutputV
     ArmClearanceOutputV12 {
         elbow_world: e_fin,
         wrist_world: w_fin,
+        dir_humerus_cleared: v_hum,
+        dir_forearm_cleared: v_for,
         clavicle_lift_deg: clav_lift_deg,
         clavicle_protract_deg: clav_protract_deg,
         elbow_flex_deg,
@@ -963,8 +1076,14 @@ impl InertialSpring1D {
     /// Evaluate exact `C^2` quintic offset `x(t)` and advance clock by `dt`. Returns `0.0` once `t >= duration_s`.
     pub fn step(&mut self, dt: f32) -> f32 {
         self.elapsed_s = (self.elapsed_s + dt.max(0.0)).min(self.duration_s);
+        self.value()
+    }
+
+    /// Current `C^2` quintic offset `x(elapsed_s)` without advancing time.
+    #[inline]
+    pub fn value(&self) -> f32 {
         let t1 = self.duration_s;
-        if self.elapsed_s >= t1 {
+        if self.elapsed_s >= t1 || t1 <= 1e-6 {
             return 0.0;
         }
         let u = (self.elapsed_s / t1).clamp(0.0, 1.0);
@@ -974,6 +1093,185 @@ impl InertialSpring1D {
         let c4 = 15.0 * self.x0 + 8.0 * v + 3.0 * a;
         let c5 = -(6.0 * self.x0 + 3.0 * v + a);
         ((((c5 * u + c4) * u + c3) * u + a) * u + v) * u + self.x0
+    }
+
+    /// Current analytical derivative `x'(elapsed_s)` for smooth velocity continuity on mid-blend re-triggers.
+    #[inline]
+    pub fn velocity(&self) -> f32 {
+        let t1 = self.duration_s;
+        if self.elapsed_s >= t1 || t1 <= 1e-6 {
+            return 0.0;
+        }
+        let u = (self.elapsed_s / t1).clamp(0.0, 1.0);
+        let v = self.v0 * t1;
+        let a = 0.5 * self.a0 * t1 * t1;
+        let c3 = -(10.0 * self.x0 + 6.0 * v + 3.0 * a);
+        let c4 = 15.0 * self.x0 + 8.0 * v + 3.0 * a;
+        let c5 = -(6.0 * self.x0 + 3.0 * v + a);
+        let dx_du = (((5.0 * c5 * u + 4.0 * c4) * u + 3.0 * c3) * u + 2.0 * a) * u + v;
+        dx_du / t1
+    }
+
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.elapsed_s >= self.duration_s
+    }
+}
+
+/// Fixed inline bone-slot count (`24`) for zero-allocation `C^2` Bollo quintic [`PostureInertializer`].
+pub const POSTURE_INERTIAL_BONE_COUNT: usize = 24;
+
+/// Zero-allocation `C^2` Bollo-2018 quintic pose inertializer (`hips_pos_offset: [f32; 3]` +
+/// `[Quatf; 24]` bone delta springs) eliminating 1-frame posture snaps on ANY action switch
+/// (`Idle <-> Walk <-> Run <-> Sit <-> Carry <-> Work <-> Talk <-> SupineBed`), dt-invariant
+/// across `30/60/144/240 Hz`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PostureInertializer {
+    pub hips_pos_offset: [f32; 3],
+    pub bone_rot_offsets: [Quatf; POSTURE_INERTIAL_BONE_COUNT],
+    pub active_posture_id: u16,
+    pub duration_s: f32,
+    pub elapsed_s: f32,
+    hips_springs: [InertialSpring1D; 3],
+    bone_axes: [Vec3f; POSTURE_INERTIAL_BONE_COUNT],
+    bone_angle_springs: [InertialSpring1D; POSTURE_INERTIAL_BONE_COUNT],
+}
+
+impl Default for PostureInertializer {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl PostureInertializer {
+    pub fn new(initial_posture_id: u16) -> Self {
+        Self {
+            hips_pos_offset: [0.0; 3],
+            bone_rot_offsets: [Quatf::IDENTITY; POSTURE_INERTIAL_BONE_COUNT],
+            active_posture_id: initial_posture_id,
+            duration_s: 0.28,
+            elapsed_s: 0.28,
+            hips_springs: [InertialSpring1D::default(); 3],
+            bone_axes: [Vec3f::X; POSTURE_INERTIAL_BONE_COUNT],
+            bone_angle_springs: [InertialSpring1D::default(); POSTURE_INERTIAL_BONE_COUNT],
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.elapsed_s < self.duration_s
+    }
+
+    /// Hard-reset all springs to zero offset on teleport / spawn / possess rebase.
+    pub fn reset(&mut self, posture_id: u16) {
+        *self = Self::new(posture_id);
+    }
+
+    /// Snapshot `q_err = q_prev * q_target.conjugate()` and `hips_err = prev_hips - target_hips`
+    /// and launch `C^2` Bollo quintic decay springs over `duration_s` (`0.22..0.36 s` recommended).
+    pub fn trigger_transition(
+        &mut self,
+        new_posture_id: u16,
+        prev_hips_pos: [f32; 3],
+        target_hips_pos: [f32; 3],
+        prev_bones: &[Quatf; POSTURE_INERTIAL_BONE_COUNT],
+        target_bones: &[Quatf; POSTURE_INERTIAL_BONE_COUNT],
+        duration_s: f32,
+    ) {
+        let dur = duration_s.clamp(0.08, 0.65);
+        self.active_posture_id = new_posture_id;
+        self.duration_s = dur;
+        self.elapsed_s = 0.0;
+
+        for k in 0..3 {
+            let x0 = prev_hips_pos[k] - target_hips_pos[k];
+            let v0 = self.hips_springs[k].velocity();
+            self.hips_springs[k] = InertialSpring1D::start(x0, v0, dur);
+            self.hips_pos_offset[k] = x0;
+        }
+
+        for i in 0..POSTURE_INERTIAL_BONE_COUNT {
+            let q_err = prev_bones[i]
+                .normalized()
+                .mul(target_bones[i].normalized().conjugate())
+                .normalized();
+            let (axis, angle) = q_err.to_axis_angle();
+            self.bone_axes[i] = axis;
+            self.bone_angle_springs[i] = InertialSpring1D::start(angle, 0.0, dur);
+            self.bone_rot_offsets[i] = if angle > 1e-5 {
+                Quatf::from_axis_angle(axis, angle)
+            } else {
+                Quatf::IDENTITY
+            };
+        }
+    }
+
+    /// Convenience wrapper accepting `[x, y, z, w]` quaternion arrays (e.g. `glam::Quat::to_array()`).
+    pub fn trigger_transition_xyzw(
+        &mut self,
+        new_posture_id: u16,
+        prev_hips_pos: [f32; 3],
+        target_hips_pos: [f32; 3],
+        prev_bones_xyzw: &[[f32; 4]; POSTURE_INERTIAL_BONE_COUNT],
+        target_bones_xyzw: &[[f32; 4]; POSTURE_INERTIAL_BONE_COUNT],
+        duration_s: f32,
+    ) {
+        let prev_q = std::array::from_fn(|i| Quatf::from_xyzw(prev_bones_xyzw[i]));
+        let tgt_q = std::array::from_fn(|i| Quatf::from_xyzw(target_bones_xyzw[i]));
+        self.trigger_transition(
+            new_posture_id,
+            prev_hips_pos,
+            target_hips_pos,
+            &prev_q,
+            &tgt_q,
+            duration_s,
+        );
+    }
+
+    /// Advance all `C^2` Bollo quintic springs by `dt_s` (strictly dt-invariant, zero heap allocs).
+    pub fn step(&mut self, dt_s: f32) {
+        if !self.is_active() {
+            return;
+        }
+        let dt = dt_s.max(0.0);
+        self.elapsed_s = (self.elapsed_s + dt).min(self.duration_s);
+        for k in 0..3 {
+            self.hips_pos_offset[k] = self.hips_springs[k].step(dt);
+        }
+        for i in 0..POSTURE_INERTIAL_BONE_COUNT {
+            let angle = self.bone_angle_springs[i].step(dt);
+            self.bone_rot_offsets[i] = if angle.abs() > 1e-5 {
+                Quatf::from_axis_angle(self.bone_axes[i], angle)
+            } else {
+                Quatf::IDENTITY
+            };
+        }
+    }
+
+    /// Apply current inertialized hips translation offset onto `target_hips_pos`.
+    #[inline]
+    pub fn apply_hips(&self, target_hips_pos: [f32; 3]) -> [f32; 3] {
+        [
+            target_hips_pos[0] + self.hips_pos_offset[0],
+            target_hips_pos[1] + self.hips_pos_offset[1],
+            target_hips_pos[2] + self.hips_pos_offset[2],
+        ]
+    }
+
+    /// Apply current inertialized bone quaternion offset onto `target_rot` (`q_out = offset * target`).
+    #[inline]
+    pub fn apply_bone(&self, bone_idx: usize, target_rot: Quatf) -> Quatf {
+        if !self.is_active() || bone_idx >= POSTURE_INERTIAL_BONE_COUNT {
+            return target_rot;
+        }
+        self.bone_rot_offsets[bone_idx].mul(target_rot).normalized()
+    }
+
+    /// Convenience `[x, y, z, w]` bone application wrapper for `glam::Quat`.
+    #[inline]
+    pub fn apply_bone_xyzw(&self, bone_idx: usize, target_rot_xyzw: [f32; 4]) -> [f32; 4] {
+        self.apply_bone(bone_idx, Quatf::from_xyzw(target_rot_xyzw))
+            .to_xyzw()
     }
 }
 
@@ -2477,6 +2775,166 @@ mod tests {
     }
 
     #[test]
+    fn w7_standing_leg_ik_extends_naturally_without_tanh_crouch_or_hover() {
+        let fw = FootwearSpecV12::FLAT_DEFAULT;
+        let a_z = fw.ankle_elevation_m(1.0);
+        let full_len = 0.43_f32 + 0.42_f32;
+        // Full standing extension above the +1.0 mm guarded sole clearance (`raw_d == full_len`):
+        // reaches exact 0° locked standing extension with zero tanh crouch and zero hover.
+        let stand_locked = solve_leg_3rocker_v12(&LegIkInputV12 {
+            hip_world: Vec3f::new(0.09, 0.0, a_z + 0.001 + full_len),
+            thigh_len: 0.43,
+            shin_len: 0.42,
+            target_ankle: Vec3f::new(0.09, 0.0, a_z + 0.001),
+            pelvis_fwd: Vec3f::new(0.0, -1.0, 0.0),
+            pelvis_left: Vec3f::X,
+            is_left: true,
+            is_walk: false,
+            stance_weight: 1.0,
+            ankle_to_sole: a_z,
+            sole_probes_local: standard_sole_probes(a_z),
+            footwear: fw,
+        });
+        assert!(
+            stand_locked.knee_flex_deg <= 0.5,
+            "fully extended standing knee must reach ~0 deg instead of 24-27 deg tanh crouch, got {:.2} deg",
+            stand_locked.knee_flex_deg
+        );
+        assert!(
+            (stand_locked.ankle_world.z - (a_z + 0.001)).abs() <= 0.001,
+            "standing foot must not hover (ankle_z={:.4}, target={:.4})",
+            stand_locked.ankle_world.z,
+            a_z + 0.001
+        );
+        assert!(stand_locked.min_sole_z_mm >= 0.50);
+
+        // Standing directly at floor z = 0 (`target_ankle.z = a_z`): 8-probe sole guard adds +0.9 mm
+        // (~5.25 deg exact geometric bend, down from 24-27 deg tanh crouch) with < 2 mm ankle delta.
+        let stand_floor = solve_leg_3rocker_v12(&LegIkInputV12 {
+            hip_world: Vec3f::new(0.09, 0.0, a_z + full_len),
+            thigh_len: 0.43,
+            shin_len: 0.42,
+            target_ankle: Vec3f::new(0.09, 0.0, a_z),
+            pelvis_fwd: Vec3f::new(0.0, -1.0, 0.0),
+            pelvis_left: Vec3f::X,
+            is_left: true,
+            is_walk: false,
+            stance_weight: 1.0,
+            ankle_to_sole: a_z,
+            sole_probes_local: standard_sole_probes(a_z),
+            footwear: fw,
+        });
+        assert!(
+            stand_floor.knee_flex_deg <= 6.0,
+            "standing knee with +0.9 mm floor guard must stay <= 6 deg instead of 24-27 deg tanh crouch, got {:.2} deg",
+            stand_floor.knee_flex_deg
+        );
+        assert!(
+            (stand_floor.ankle_world.z - a_z).abs() <= 0.0025,
+            "standing foot must not hover +2.5-4.5 cm (ankle_z={:.4}, target={a_z:.4})",
+            stand_floor.ankle_world.z
+        );
+        assert!(stand_floor.min_sole_z_mm >= 0.50);
+
+        // Walking mid-stance still preserves soft-IK knee bend (>= 6 deg) to prevent knee-pop!
+        let walk_mid = solve_leg_3rocker_v12(&LegIkInputV12 {
+            hip_world: Vec3f::new(0.09, 0.0, 0.94),
+            thigh_len: 0.43,
+            shin_len: 0.42,
+            target_ankle: Vec3f::new(0.09, 0.0, a_z),
+            pelvis_fwd: Vec3f::new(0.0, 1.0, 0.0),
+            pelvis_left: Vec3f::X,
+            is_left: true,
+            is_walk: true,
+            stance_weight: 1.0,
+            ankle_to_sole: a_z,
+            sole_probes_local: standard_sole_probes(a_z),
+            footwear: fw,
+        });
+        assert!(
+            walk_mid.knee_flex_deg >= 6.0,
+            "walking soft-IK must retain >= 6 deg anti-knee-pop bend, got {:.2}",
+            walk_mid.knee_flex_deg
+        );
+    }
+
+    #[test]
+    fn w7_arm_3capsule_emits_full_cleared_unit_directions_and_elbow_floor() {
+        let out = solve_arm_3capsule_v12(&ArmClearanceInputV12 {
+            shoulder_world: Vec3f::new(-0.18, 0.0, 1.42),
+            upper_arm_len: 0.30,
+            forearm_len: 0.27,
+            dir_humerus: Vec3f::new(0.20, 0.0, -0.98).normalized(),
+            dir_forearm: Vec3f::new(0.20, 0.0, -0.98).normalized(),
+            char_fwd: Vec3f::new(0.0, -1.0, 0.0),
+            char_left: Vec3f::X,
+            is_left: false,
+            rig_scale: 1.0,
+            torso_clearance_m: 0.248,
+            spine_a: Vec3f::new(0.0, 0.0, 0.92),
+            spine_b: Vec3f::new(0.0, 0.0, 1.38),
+            thigh_l_a: Vec3f::new(0.09, 0.0, 0.90),
+            thigh_l_b: Vec3f::new(0.09, -0.10, 0.50),
+            thigh_r_a: Vec3f::new(-0.09, 0.0, 0.90),
+            thigh_r_b: Vec3f::new(-0.09, 0.12, 0.50),
+        });
+        assert!((out.dir_humerus_cleared.length() - 1.0).abs() < 1e-4);
+        assert!((out.dir_forearm_cleared.length() - 1.0).abs() < 1e-4);
+        let expected_wrist = out.elbow_world.add(out.dir_forearm_cleared.scale(0.27));
+        assert!(expected_wrist.sub(out.wrist_world).length() < 1e-4);
+        assert!(out.elbow_flex_deg >= 10.0);
+        assert!(out.max_capsule_pen_mm < 0.05);
+    }
+
+    #[test]
+    fn w7_posture_inertializer_is_c2_dt_invariant_and_settles_identically() {
+        let mut init_60 = PostureInertializer::new(0);
+        let mut init_144 = PostureInertializer::new(0);
+
+        let prev_hips = [0.0, 0.92, 0.0];
+        let target_hips = [0.0, 0.50, 0.04];
+        let prev_bones = [Quatf::IDENTITY; POSTURE_INERTIAL_BONE_COUNT];
+        let mut target_bones = [Quatf::IDENTITY; POSTURE_INERTIAL_BONE_COUNT];
+        target_bones[1] = Quatf::from_axis_angle(Vec3f::X, 1.35);
+        target_bones[2] = Quatf::from_axis_angle(Vec3f::Z, -0.65);
+
+        init_60.trigger_transition(4, prev_hips, target_hips, &prev_bones, &target_bones, 0.30);
+        init_144.trigger_transition(4, prev_hips, target_hips, &prev_bones, &target_bones, 0.30);
+
+        // At t = 0, inertialized output equals previous pose exactly (zero 1-frame snap!).
+        let h0 = init_60.apply_hips(target_hips);
+        assert!((h0[1] - prev_hips[1]).abs() < 1e-5);
+        let b0 = init_60.apply_bone(1, target_bones[1]);
+        assert!(b0.dot(prev_bones[1]).abs() > 0.9999);
+
+        // Advance both by exact 0.15 s at 60 Hz (9 steps) vs 144 Hz (21.6 -> exact 0.15 s via 18 steps of 1/120).
+        for _ in 0..9 {
+            init_60.step(0.15 / 9.0);
+        }
+        for _ in 0..18 {
+            init_144.step(0.15 / 18.0);
+        }
+        assert!(
+            (init_60.hips_pos_offset[1] - init_144.hips_pos_offset[1]).abs() < 1e-4,
+            "Bollo quintic PostureInertializer must be dt-invariant"
+        );
+        assert!(
+            init_60.bone_rot_offsets[1]
+                .dot(init_144.bone_rot_offsets[1])
+                .abs()
+                > 0.9999
+        );
+
+        // Finish full 0.30 s duration -> settles identically to target pose.
+        for _ in 0..10 {
+            init_60.step(0.02);
+        }
+        assert!(!init_60.is_active());
+        assert_eq!(init_60.apply_hips(target_hips), target_hips);
+        assert_eq!(init_60.apply_bone(1, target_bones[1]), target_bones[1]);
+    }
+
+    #[test]
     fn p10_implement_catalog_grip_inertia_and_30_60_144hz_invariance_pass() {
         assert_eq!(PhysicalImplementSpec::CATALOG_6.len(), 6);
         for spec in PhysicalImplementSpec::CATALOG_6 {
@@ -2494,26 +2952,28 @@ mod tests {
         }
 
         // Physical inertia spectrum: knife < hammer < balanced longsword < quarterstaff < felling axe < sledge.
-        assert!(
-            PhysicalImplementSpec::UTILITY_KNIFE.rotational_inertia_kg_m2
-                < PhysicalImplementSpec::BLACKSMITH_HAMMER.rotational_inertia_kg_m2
-        );
-        assert!(
-            PhysicalImplementSpec::BLACKSMITH_HAMMER.rotational_inertia_kg_m2
-                < PhysicalImplementSpec::LONGSWORD_BLADE.rotational_inertia_kg_m2
-        );
-        assert!(
-            PhysicalImplementSpec::LONGSWORD_BLADE.rotational_inertia_kg_m2
-                < PhysicalImplementSpec::QUARTERSTAFF.rotational_inertia_kg_m2
-        );
-        assert!(
-            PhysicalImplementSpec::QUARTERSTAFF.rotational_inertia_kg_m2
-                < PhysicalImplementSpec::FELLING_AXE.rotational_inertia_kg_m2
-        );
-        assert!(
-            PhysicalImplementSpec::FELLING_AXE.rotational_inertia_kg_m2
-                < PhysicalImplementSpec::MASONRY_SLEDGE.rotational_inertia_kg_m2
-        );
+        const {
+            assert!(
+                PhysicalImplementSpec::UTILITY_KNIFE.rotational_inertia_kg_m2
+                    < PhysicalImplementSpec::BLACKSMITH_HAMMER.rotational_inertia_kg_m2
+            );
+            assert!(
+                PhysicalImplementSpec::BLACKSMITH_HAMMER.rotational_inertia_kg_m2
+                    < PhysicalImplementSpec::LONGSWORD_BLADE.rotational_inertia_kg_m2
+            );
+            assert!(
+                PhysicalImplementSpec::LONGSWORD_BLADE.rotational_inertia_kg_m2
+                    < PhysicalImplementSpec::QUARTERSTAFF.rotational_inertia_kg_m2
+            );
+            assert!(
+                PhysicalImplementSpec::QUARTERSTAFF.rotational_inertia_kg_m2
+                    < PhysicalImplementSpec::FELLING_AXE.rotational_inertia_kg_m2
+            );
+            assert!(
+                PhysicalImplementSpec::FELLING_AXE.rotational_inertia_kg_m2
+                    < PhysicalImplementSpec::MASONRY_SLEDGE.rotational_inertia_kg_m2
+            );
+        }
 
         // 1. Mid-swing (0.30 s) AND 2.0 s dynamic 3D figure-8 swing across 30 / 60 / 144 Hz (< 1.5% divergence).
         let rates = [30_u32, 60, 144];

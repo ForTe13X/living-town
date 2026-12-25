@@ -81,6 +81,21 @@ impl WeatherKind {
             Self::ColdSnap => "Cold snap",
         }
     }
+
+    #[inline]
+    pub const fn is_wet_precipitation(self) -> bool {
+        matches!(self, Self::Rain | Self::Storm)
+    }
+
+    #[inline]
+    pub const fn is_storm(self) -> bool {
+        matches!(self, Self::Storm)
+    }
+
+    #[inline]
+    pub const fn is_cold_snap(self) -> bool {
+        matches!(self, Self::ColdSnap)
+    }
 }
 
 #[derive(
@@ -124,6 +139,37 @@ pub struct WeatherState {
 impl WeatherState {
     pub fn ambient_temp_c(self) -> f32 {
         f32::from(self.ambient_temp_c_tenths) * 0.1
+    }
+
+    #[inline]
+    pub const fn is_raining(self) -> bool {
+        matches!(
+            self.precipitation_state,
+            PrecipitationState::LightRain
+                | PrecipitationState::Rain
+                | PrecipitationState::HeavyStorm
+        )
+    }
+
+    #[inline]
+    pub const fn is_freezing(self) -> bool {
+        self.ambient_temp_c_tenths <= 20
+    }
+
+    /// Normalized severity (`0.0..=1.0`) for localized weather-driven power/water grid faults.
+    pub fn storm_fault_severity_01(self) -> f32 {
+        match self.kind {
+            WeatherKind::Storm => (0.45
+                + f32::from(self.wind_exposure) / 2_000.0
+                + f32::from(self.precipitation) / 3_000.0)
+                .clamp(0.45, 1.0),
+            WeatherKind::ColdSnap if self.wind_exposure >= 500 || self.precipitation >= 250 => {
+                ((f32::from(self.wind_exposure) + f32::from(self.precipitation)) / 3_000.0)
+                    .clamp(0.10, 0.45)
+            }
+            WeatherKind::Rain if self.wind_exposure >= 650 && self.precipitation >= 550 => 0.15,
+            _ => 0.0,
+        }
     }
 }
 
@@ -493,5 +539,33 @@ mod tests {
         let cold = world.weather();
         assert_eq!(cold.kind, WeatherKind::ColdSnap);
         assert!(cold.ambient_temp_c_tenths < winter_clear.ambient_temp_c_tenths);
+    }
+
+    #[test]
+    fn weather_helpers_classify_wet_freezing_and_storm_fault_severity() {
+        let mut world = Sandbox::new(42);
+        world.set_season_day(196);
+        world.set_weather_override(Some(WeatherKind::Clear));
+        let clear = world.weather();
+        assert!(!clear.kind.is_wet_precipitation());
+        assert!(!clear.is_raining());
+        assert_eq!(clear.storm_fault_severity_01(), 0.0);
+
+        world.set_weather_override(Some(WeatherKind::Rain));
+        let rain = world.weather();
+        assert!(rain.kind.is_wet_precipitation());
+        assert!(rain.is_raining());
+
+        world.set_weather_override(Some(WeatherKind::Storm));
+        let storm = world.weather();
+        assert!(storm.kind.is_storm());
+        assert!(storm.kind.is_wet_precipitation());
+        assert!(storm.storm_fault_severity_01() >= 0.45);
+
+        world.set_season_day(15);
+        world.set_weather_override(Some(WeatherKind::ColdSnap));
+        let cold = world.weather();
+        assert!(cold.kind.is_cold_snap());
+        assert!(cold.is_freezing());
     }
 }

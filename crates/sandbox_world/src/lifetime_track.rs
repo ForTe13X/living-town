@@ -1,13 +1,16 @@
-//! Phase 4 (`v19`): Multi-Cohort Lifetime-Track QA Engine & Real-Time Anomaly Detectors.
+//! Phase 4 (`v19`) / Wave 5: Multi-Cohort Lifetime-Track QA Engine & Real-Time Anomaly Detectors.
 //!
 //! Tracks a stratified sample of residents across `HouseholdKind × AgeBracket` over circadian and
-//! seasonal cycles, running four automated defect detectors in real time:
+//! seasonal cycles, recording physiological needs, `CharacterDrivesPacked` (`bladder`, `fun`,
+//! `social`), personal wallet balance, toiletry/entertainment/work/pantry counters, and running
+//! five automated defect detectors in real time:
 //! 1. [`AnomalyKind::DoorwayPingPong`] — catches `A -> B -> A -> B` oscillation deadlocks.
 //! 2. [`AnomalyKind::NavStall`] — catches residents frozen in transit (`FLAG_IN_TRANSIT` / `CommuteTravel`).
 //! 3. [`AnomalyKind::ActionPlaceMismatch`] — catches indoor-only actions (`Sleep`, `TakeShower`,
 //!    `UseToilet`, `PrepareBreakfast`) executed outdoors without a building shell.
 //! 4. [`AnomalyKind::NeedsCritical`] — catches sustained critical hunger (`>= 92`), fatigue (`>= 95`),
-//!    or hygiene (`<= 8`) indicating broken life-schedule fulfillment.
+//!    thirst (`>= 95`), bladder (`>= 98`), or hygiene (`<= 8`) indicating broken life-schedule fulfillment.
+//! 5. [`AnomalyKind::TeleportJump`] — catches non-transit positional warps (`dist > max_step_per_tick`).
 
 #![warn(clippy::unwrap_used)]
 
@@ -22,7 +25,10 @@ use worldgen::Point;
 
 use crate::{
     Sandbox,
-    agents::{AgentId, FLAG_IN_TRANSIT},
+    agents::{
+        AgentId, FLAG_IN_TRANSIT, WARM_FLAG_VEHICLE_BICYCLE, WARM_FLAG_VEHICLE_CAR,
+        WARM_FLAG_VEHICLE_FERRY, WARM_FLAG_VEHICLE_RV,
+    },
     households::{AgeBracket, CohortRepresentative, HouseholdKind},
     routines::atomic::AtomicKind,
 };
@@ -38,6 +44,7 @@ pub enum AnomalyKind {
     NavStall,
     ActionPlaceMismatch,
     NeedsCritical,
+    TeleportJump,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +81,24 @@ pub struct CohortTrackPoint {
     pub fatigue: u8,
     pub hygiene: u8,
     pub morale: u8,
+    #[serde(default)]
+    pub thirst: u8,
+    #[serde(default)]
+    pub bladder: u8,
+    #[serde(default)]
+    pub fun: u8,
+    #[serde(default)]
+    pub social: u8,
+    #[serde(default)]
+    pub wallet_cents: i64,
+    #[serde(default)]
+    pub toiletry_uses: u32,
+    #[serde(default)]
+    pub entertainment_visits: u32,
+    #[serde(default)]
+    pub work_shifts_completed: u32,
+    #[serde(default)]
+    pub pantry_restocks: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +117,30 @@ pub struct ResidentTrackSummary {
     pub max_hunger: u8,
     pub max_fatigue: u8,
     pub min_hygiene: u8,
+    #[serde(default)]
+    pub max_thirst: u8,
+    #[serde(default)]
+    pub max_bladder: u8,
+    #[serde(default)]
+    pub min_fun: u8,
+    #[serde(default)]
+    pub max_fun: u8,
+    #[serde(default)]
+    pub min_social: u8,
+    #[serde(default)]
+    pub max_social: u8,
+    #[serde(default)]
+    pub final_wallet_cents: i64,
+    #[serde(default)]
+    pub toiletry_uses: u32,
+    #[serde(default)]
+    pub entertainment_visits: u32,
+    #[serde(default)]
+    pub work_shifts_completed: u32,
+    #[serde(default)]
+    pub pantry_restocks: u32,
+    #[serde(default)]
+    pub teleport_jumps: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,9 +154,25 @@ pub struct LifetimeTrackReport {
     pub anomalies: Vec<AnomalyEvent>,
 }
 
+/// Optional Wave 5 extended sample metrics passed to [`LifetimeTrackHarness::observe_sample_extended`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtendedTrackMetrics {
+    pub thirst: u8,
+    pub bladder: u8,
+    pub fun: u8,
+    pub social: u8,
+    pub wallet_cents: i64,
+    pub toiletry_uses: u32,
+    pub entertainment_visits: u32,
+    pub work_shifts_completed: u32,
+    pub pantry_restocks: u32,
+    pub using_vehicle_or_transit: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ResidentDetectorState {
     recent_tiles: VecDeque<(Point, i8)>,
+    last_tick: Option<u64>,
     stall_streak: u16,
     critical_needs_streak: u16,
     distinct_tiles: BTreeSet<(i32, i32, i8)>,
@@ -115,10 +180,22 @@ struct ResidentDetectorState {
     indoor_samples: usize,
     outdoor_samples: usize,
     anomaly_count: usize,
+    teleport_jumps: usize,
     min_hunger: u8,
     max_hunger: u8,
     max_fatigue: u8,
     min_hygiene: u8,
+    max_thirst: u8,
+    max_bladder: u8,
+    min_fun: u8,
+    max_fun: u8,
+    min_social: u8,
+    max_social: u8,
+    final_wallet_cents: i64,
+    toiletry_uses: u32,
+    entertainment_visits: u32,
+    work_shifts_completed: u32,
+    pantry_restocks: u32,
     last_emitted: BTreeMap<AnomalyKind, u64>,
 }
 
@@ -126,6 +203,7 @@ impl Default for ResidentDetectorState {
     fn default() -> Self {
         Self {
             recent_tiles: VecDeque::new(),
+            last_tick: None,
             stall_streak: 0,
             critical_needs_streak: 0,
             distinct_tiles: BTreeSet::new(),
@@ -133,16 +211,28 @@ impl Default for ResidentDetectorState {
             indoor_samples: 0,
             outdoor_samples: 0,
             anomaly_count: 0,
+            teleport_jumps: 0,
             min_hunger: 100,
             max_hunger: 0,
             max_fatigue: 0,
             min_hygiene: 100,
+            max_thirst: 0,
+            max_bladder: 0,
+            min_fun: 100,
+            max_fun: 0,
+            min_social: 100,
+            max_social: 0,
+            final_wallet_cents: 0,
+            toiletry_uses: 0,
+            entertainment_visits: 0,
+            work_shifts_completed: 0,
+            pantry_restocks: 0,
             last_emitted: BTreeMap::new(),
         }
     }
 }
 
-/// Stateful multi-cohort observer running all 4 real-time anomaly detectors.
+/// Stateful multi-cohort observer running all 5 real-time anomaly detectors.
 #[derive(Clone, Debug)]
 pub struct LifetimeTrackHarness {
     pub cohort: Vec<CohortRepresentative>,
@@ -179,17 +269,38 @@ impl LifetimeTrackHarness {
             let Some(km) = world.agents.get_kinematic(rep.agent) else {
                 continue;
             };
+            let warm = world.agents.get_warm(rep.agent);
             let pos = Point::new(km.pos_x, km.pos_y);
             let level = km.level;
-            let indoors = world.effective_building_id_at(pos).is_some();
+            let indoors = level != 0 || world.is_indoor_or_building_tile(pos);
             let needs = world.agents.needs_of(rep.agent);
-            let atomic_kind = world
-                .agent_routine(rep.agent)
-                .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind));
+            let drives = world.agents.drives_of(rep.agent);
+            let routine = world.agent_routine(rep.agent);
+            let atomic_kind = routine.and_then(|r| r.active_atomic.as_ref().map(|a| a.kind));
             let in_transit = (km.flags & FLAG_IN_TRANSIT) != 0
                 || matches!(atomic_kind, Some(AtomicKind::CommuteTravel));
+            let vehicle_mask = WARM_FLAG_VEHICLE_BICYCLE
+                | WARM_FLAG_VEHICLE_CAR
+                | WARM_FLAG_VEHICLE_RV
+                | WARM_FLAG_VEHICLE_FERRY;
+            let using_vehicle_or_transit = warm.is_some_and(|w| (w.flags & vehicle_mask) != 0);
+            let sid = warm.map_or(rep.stable_id, |w| w.stable_id);
+            let wallet_cents = world.agent_wallet_cents(sid);
 
-            let ev = self.observe_sample(
+            let ext = ExtendedTrackMetrics {
+                thirst: needs.thirst,
+                bladder: drives.bladder,
+                fun: drives.fun,
+                social: drives.social,
+                wallet_cents,
+                toiletry_uses: routine.map_or(0, |r| r.toiletry_uses),
+                entertainment_visits: routine.map_or(0, |r| r.entertainment_visits),
+                work_shifts_completed: routine.map_or(0, |r| r.work_shifts_completed),
+                pantry_restocks: routine.map_or(0, |r| r.pantry_restocks),
+                using_vehicle_or_transit,
+            };
+
+            let ev = self.observe_sample_extended(
                 &rep,
                 tick,
                 clock.year,
@@ -205,6 +316,7 @@ impl LifetimeTrackHarness {
                 needs.fatigue,
                 needs.hygiene,
                 needs.morale,
+                ext,
             );
             newly_detected.extend(ev);
         }
@@ -230,12 +342,54 @@ impl LifetimeTrackHarness {
         hygiene: u8,
         morale: u8,
     ) -> Vec<AnomalyEvent> {
+        self.observe_sample_extended(
+            rep,
+            tick,
+            year,
+            day_of_year,
+            minute_of_day,
+            clock_hhmm,
+            pos,
+            level,
+            indoors,
+            in_transit,
+            atomic_kind,
+            hunger,
+            fatigue,
+            hygiene,
+            morale,
+            ExtendedTrackMetrics::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_sample_extended(
+        &mut self,
+        rep: &CohortRepresentative,
+        tick: u64,
+        year: u32,
+        day_of_year: u16,
+        minute_of_day: u16,
+        clock_hhmm: String,
+        pos: Point,
+        level: i8,
+        indoors: bool,
+        in_transit: bool,
+        atomic_kind: Option<AtomicKind>,
+        hunger: u8,
+        fatigue: u8,
+        hygiene: u8,
+        morale: u8,
+        ext: ExtendedTrackMetrics,
+    ) -> Vec<AnomalyEvent> {
         let st = self.states.entry(rep.agent).or_default();
         let prev_pos = st.recent_tiles.back().copied();
+        let prev_tick = st.last_tick;
         st.recent_tiles.push_back((pos, level));
         if st.recent_tiles.len() > POSITION_WINDOW {
             st.recent_tiles.pop_front();
         }
+        st.last_tick = Some(tick);
         st.distinct_tiles.insert((pos.x, pos.y, level));
         st.samples += 1;
         if indoors {
@@ -247,6 +401,17 @@ impl LifetimeTrackHarness {
         st.max_hunger = st.max_hunger.max(hunger);
         st.max_fatigue = st.max_fatigue.max(fatigue);
         st.min_hygiene = st.min_hygiene.min(hygiene);
+        st.max_thirst = st.max_thirst.max(ext.thirst);
+        st.max_bladder = st.max_bladder.max(ext.bladder);
+        st.min_fun = st.min_fun.min(ext.fun);
+        st.max_fun = st.max_fun.max(ext.fun);
+        st.min_social = st.min_social.min(ext.social);
+        st.max_social = st.max_social.max(ext.social);
+        st.final_wallet_cents = ext.wallet_cents;
+        st.toiletry_uses = st.toiletry_uses.max(ext.toiletry_uses);
+        st.entertainment_visits = st.entertainment_visits.max(ext.entertainment_visits);
+        st.work_shifts_completed = st.work_shifts_completed.max(ext.work_shifts_completed);
+        st.pantry_restocks = st.pantry_restocks.max(ext.pantry_restocks);
 
         self.points.push(CohortTrackPoint {
             tick,
@@ -267,6 +432,15 @@ impl LifetimeTrackHarness {
             fatigue,
             hygiene,
             morale,
+            thirst: ext.thirst,
+            bladder: ext.bladder,
+            fun: ext.fun,
+            social: ext.social,
+            wallet_cents: ext.wallet_cents,
+            toiletry_uses: ext.toiletry_uses,
+            entertainment_visits: ext.entertainment_visits,
+            work_shifts_completed: ext.work_shifts_completed,
+            pantry_restocks: ext.pantry_restocks,
         });
 
         let mut detected = Vec::new();
@@ -281,6 +455,9 @@ impl LifetimeTrackHarness {
             }
             state.last_emitted.insert(kind, tick);
             state.anomaly_count += 1;
+            if kind == AnomalyKind::TeleportJump {
+                state.teleport_jumps += 1;
+            }
             let event = AnomalyEvent {
                 tick,
                 year,
@@ -348,20 +525,60 @@ impl LifetimeTrackHarness {
         }
 
         // Detector 4: NeedsCritical (sustained critical physiological neglect across >= 4 samples).
-        if hunger >= 92 || fatigue >= 95 || hygiene <= 8 {
+        if hunger >= 92 || fatigue >= 95 || hygiene <= 8 || ext.thirst >= 95 || ext.bladder >= 98 {
             st.critical_needs_streak = st.critical_needs_streak.saturating_add(1);
             if st.critical_needs_streak >= CRITICAL_NEEDS_THRESHOLD {
                 emit(
                     AnomalyKind::NeedsCritical,
                     format!(
-                        "critical needs sustained ({} samples): hunger={} fatigue={} hygiene={}",
-                        st.critical_needs_streak, hunger, fatigue, hygiene
+                        "critical needs sustained ({} samples): hunger={} thirst={} bladder={} fatigue={} hygiene={}",
+                        st.critical_needs_streak, hunger, ext.thirst, ext.bladder, fatigue, hygiene
                     ),
                     st,
                 );
             }
         } else {
             st.critical_needs_streak = 0;
+        }
+
+        // Detector 5: TeleportJump (`dist > max_step_per_tick` without vehicle/transit).
+        if let (Some((prev_pt, prev_lvl)), Some(ptick)) = (prev_pos, prev_tick) {
+            let dt = tick.saturating_sub(ptick);
+            let horiz_dist = u64::from(pos.x.abs_diff(prev_pt.x))
+                .saturating_add(u64::from(pos.y.abs_diff(prev_pt.y)));
+            let max_allowed = if ext.using_vehicle_or_transit {
+                if dt == 0 {
+                    6
+                } else {
+                    dt.saturating_mul(6).saturating_add(16)
+                }
+            } else if dt == 0 {
+                2
+            } else {
+                // Permits Tier-0 (1 m/tick) and staggered Tier-1 (up to 8 m on bucket tick)
+                // while immediately catching any >= 11 m single-tick or >= 39 m / 15-tick snap.
+                dt.saturating_mul(2).saturating_add(8)
+            };
+            let level_jump = level.abs_diff(prev_lvl);
+            let bad_level_jump = dt <= 1 && level_jump > 1;
+            if horiz_dist > max_allowed || bad_level_jump {
+                emit(
+                    AnomalyKind::TeleportJump,
+                    format!(
+                        "non-transit jump from ({},{},L{}) to ({},{},L{}) (dist={}m in dt={} ticks, limit={}m)",
+                        prev_pt.x,
+                        prev_pt.y,
+                        prev_lvl,
+                        pos.x,
+                        pos.y,
+                        level,
+                        horiz_dist,
+                        dt,
+                        max_allowed
+                    ),
+                    st,
+                );
+            }
         }
 
         self.anomalies.extend(detected.iter().cloned());
@@ -395,6 +612,18 @@ impl LifetimeTrackHarness {
                     max_hunger: st.map_or(0, |s| s.max_hunger),
                     max_fatigue: st.map_or(0, |s| s.max_fatigue),
                     min_hygiene: st.map_or(0, |s| if s.samples == 0 { 0 } else { s.min_hygiene }),
+                    max_thirst: st.map_or(0, |s| s.max_thirst),
+                    max_bladder: st.map_or(0, |s| s.max_bladder),
+                    min_fun: st.map_or(0, |s| if s.samples == 0 { 0 } else { s.min_fun }),
+                    max_fun: st.map_or(0, |s| s.max_fun),
+                    min_social: st.map_or(0, |s| if s.samples == 0 { 0 } else { s.min_social }),
+                    max_social: st.map_or(0, |s| s.max_social),
+                    final_wallet_cents: st.map_or(0, |s| s.final_wallet_cents),
+                    toiletry_uses: st.map_or(0, |s| s.toiletry_uses),
+                    entertainment_visits: st.map_or(0, |s| s.entertainment_visits),
+                    work_shifts_completed: st.map_or(0, |s| s.work_shifts_completed),
+                    pantry_restocks: st.map_or(0, |s| s.pantry_restocks),
+                    teleport_jumps: st.map_or(0, |s| s.teleport_jumps),
                 }
             })
             .collect();
@@ -411,7 +640,7 @@ impl LifetimeTrackHarness {
 
     pub fn write_artifacts(&self, dir: &Path) -> Result<LifetimeTrackReport, String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let mut jsonl = String::with_capacity(self.points.len() * 180);
+        let mut jsonl = String::with_capacity(self.points.len() * 240);
         for pt in &self.points {
             let line = serde_json::to_string(pt).map_err(|e| e.to_string())?;
             jsonl.push_str(&line);
@@ -464,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn detectors_catch_ping_pong_nav_stall_place_mismatch_and_critical_needs() {
+    fn detectors_catch_ping_pong_nav_stall_place_mismatch_critical_needs_and_teleport_jump() {
         let rep = sample_rep(1);
         let mut harness = LifetimeTrackHarness::new(vec![rep.clone()]);
 
@@ -510,7 +739,7 @@ mod tests {
                 0,
                 500,
                 "08:20".into(),
-                Point::new(20, 20),
+                Point::new(15, 11),
                 0,
                 false,
                 true,
@@ -534,7 +763,7 @@ mod tests {
             0,
             540,
             "09:00".into(),
-            Point::new(25, 25),
+            Point::new(20, 11),
             0,
             false,
             false,
@@ -560,7 +789,7 @@ mod tests {
                 0,
                 600,
                 "10:00".into(),
-                Point::new(10, 10),
+                Point::new(20, 11),
                 0,
                 true,
                 false,
@@ -576,8 +805,32 @@ mod tests {
         }
         assert!(caught_needs, "expected NeedsCritical detector to trigger");
 
+        // 5. TeleportJump (24 m jump in 1 tick on foot).
+        let tp_evs = harness.observe_sample(
+            &rep,
+            46,
+            1,
+            0,
+            606,
+            "10:06".into(),
+            Point::new(44, 11),
+            0,
+            true,
+            false,
+            None,
+            20,
+            20,
+            80,
+            75,
+        );
+        assert!(
+            tp_evs.iter().any(|e| e.kind == AnomalyKind::TeleportJump),
+            "expected TeleportJump detector to catch 24m 1-tick pedestrian snap"
+        );
+
         let report = harness.build_report();
-        assert_eq!(report.total_anomalies, 4);
-        assert_eq!(report.anomalies_by_kind.len(), 4);
+        assert_eq!(report.total_anomalies, 5);
+        assert_eq!(report.anomalies_by_kind.len(), 5);
+        assert_eq!(report.residents[0].teleport_jumps, 1);
     }
 }

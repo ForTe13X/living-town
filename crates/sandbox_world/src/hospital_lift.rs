@@ -332,7 +332,7 @@ impl Sandbox {
         hospital: Point,
         action: LiftAction,
     ) -> bool {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.nearby_hospital_lift() == Some(hospital)
                 && self.operate_hospital_lift(action);
         }

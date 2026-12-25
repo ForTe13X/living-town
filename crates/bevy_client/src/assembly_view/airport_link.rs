@@ -7,24 +7,22 @@ use std::collections::BTreeMap;
 use bevy::{gltf::GltfAssetLabel, prelude::*, world_serialization::WorldAssetRoot};
 use sandbox_world::{
     BusAction, BusPose, Sandbox, WORLD_TICK, WorldSource,
-    inhabitants::Temperament,
-    resident_dna::ResidentDNA,
     site_cast_sim::{ActorHeldProp, ActorPosture},
 };
 use worldgen::{
     ChunkCoord, Point,
+    furnishing::InteriorUse,
     regional::{AirportLinkStop, AirportLinkSurface, RegionalWorld},
 };
 
 use super::{
     ChunkGeometry, Lod, PAVEMENT_HEIGHT, Surface, VehicleCutawayLight, VehicleCutawayOwner,
-    VehicleCutawayRoof, VehicleCutawayTarget, color, ground, terrain_y, transit::DoorTransfer,
+    VehicleCutawayRoof, VehicleCutawayTarget, color, compound_grocery::grocery_clerk, ground,
+    terrain_y, transit::DoorTransfer,
 };
 use crate::{
     Expedition,
-    character_cast::{
-        CharacterCastAssets, SimCastActor, spawn_crowd_cc0_actor, update_crowd_cc0_actor,
-    },
+    character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
     footfall_audio::Cue,
     sound,
 };
@@ -238,12 +236,6 @@ fn rotation([x, z]: [f32; 2]) -> Quat {
     Quat::from_rotation_y((-x).atan2(-z))
 }
 
-pub(super) fn vehicle_pose(pose: BusPose, origin: Point) -> Transform {
-    let [x, z] = pose.position;
-    Transform::from_xyz(x - origin.x as f32, 0.0, z - origin.y as f32)
-        .with_rotation(rotation(pose.forward))
-}
-
 pub(super) fn grounded_vehicle_pose(world: &Sandbox, pose: BusPose, origin: Point) -> Transform {
     let [x, z] = pose.position;
     let dx = x - origin.x as f32;
@@ -451,41 +443,50 @@ impl Shuttle {
 
     fn spawn_driver(
         commands: &mut Commands,
-        cast_assets: Option<&CharacterCastAssets>,
+        registry: Option<&CharacterAssetRegistry>,
         id: Point,
         coach: bool,
         initial: Transform,
         pose: BusPose,
     ) -> Option<Entity> {
-        let ca = cast_assets?;
+        let reg = registry?;
         let actor_id = (if coach {
             0xC0AC_0000_0000_0000_u64
         } else {
             0xA1B0_0000_0000_0000_u64
         }) ^ (((id.x as i64 as u64) & 0xFFFF_FFFF) << 24)
             ^ ((id.y as i64 as u64) & 0x00FF_FFFF);
-        let dna = ResidentDNA::from_stable_id(actor_id, 41, Temperament::Steady);
+        let occupation = if coach {
+            "Coach Driver"
+        } else {
+            "Shuttle Driver"
+        };
+        let dna = grocery_clerk::role_dna(actor_id, occupation, InteriorUse::Service);
         let seat_world = initial.transform_point(Self::driver_seat_local(coach));
-        let yaw = pose.forward[0].atan2(pose.forward[1]);
-        let ent = spawn_crowd_cc0_actor(
+        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
+        Some(grocery_clerk::spawn_transit_cc0_actor(
             commands,
-            ca,
+            reg,
+            format!("AirportLinkDriverCC0_{actor_id}"),
+            format!("airport_link_driver_{actor_id}"),
             actor_id,
             dna,
-            true,
             seat_world,
             yaw,
             ActorPosture::SitTable,
+            Cc0PoseHint::DriveVehicle,
+            ActorHeldProp::None,
+            true,
             0.19,
-        );
-        commands.entity(ent).insert(Visibility::Inherited);
-        Some(ent)
+            0.0,
+            Visibility::Inherited,
+        ))
     }
 
     fn spawn(
         commands: &mut Commands,
         server: &AssetServer,
-        cast_assets: Option<&CharacterCastAssets>,
+        registry: Option<&CharacterAssetRegistry>,
         id: Point,
         initial: Transform,
         pose: BusPose,
@@ -536,7 +537,7 @@ impl Shuttle {
                 ChildOf(root),
             ))
             .id();
-        let driver = Self::spawn_driver(commands, cast_assets, id, coach, initial, pose);
+        let driver = Self::spawn_driver(commands, registry, id, coach, initial, pose);
         Self {
             id,
             coach,
@@ -558,10 +559,12 @@ impl Shuttle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     server: Res<AssetServer>,
-    cast_assets: Option<Res<CharacterCastAssets>>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
     mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
     expedition: Res<Expedition>,
     mut sound_cues: MessageWriter<crate::SoundCueMessage>,
@@ -571,6 +574,8 @@ pub(crate) fn sync(
     let world = &expedition.world;
     let player = world.player();
     let origin = expedition.render_origin;
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
     let active_cutaway = super::active_vehicle_cutaway_target(world);
     let mut cues = Vec::new();
     if world.player_level() == 0
@@ -602,7 +607,7 @@ pub(crate) fn sync(
                 Shuttle::spawn(
                     &mut commands,
                     &server,
-                    cast_assets.as_deref(),
+                    registry.as_deref(),
                     id,
                     transform,
                     pose,
@@ -617,10 +622,10 @@ pub(crate) fn sync(
                     Visibility::Inherited
                 },
             );
-            if visual.driver.is_none() && cast_assets.is_some() {
+            if visual.driver.is_none() && registry.is_some() {
                 visual.driver = Shuttle::spawn_driver(
                     &mut commands,
-                    cast_assets.as_deref(),
+                    registry.as_deref(),
                     visual.id,
                     visual.coach,
                     transform,
@@ -631,15 +636,18 @@ pub(crate) fn sync(
                 && let Ok((mut actor, mut tf)) = sim_actors.get_mut(driver)
             {
                 let seat_world = transform.transform_point(Shuttle::driver_seat_local(coach));
-                let yaw = pose.forward[0].atan2(pose.forward[1]);
-                update_crowd_cc0_actor(
+                let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
+                grocery_clerk::update_transit_cc0_actor(
                     &mut actor,
                     &mut tf,
                     seat_world,
                     yaw,
                     ActorPosture::SitTable,
+                    Cc0PoseHint::DriveVehicle,
                     0.0,
                     ActorHeldProp::None,
+                    dt,
+                    elapsed_s,
                 );
             }
             let door = if pose.door_stop.is_some() {
@@ -677,5 +685,23 @@ pub(crate) fn sync(
     }
     for cue in cues {
         sound_cues.write(crate::SoundCueMessage(cue));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn airport_link_driver_seat_and_forward_yaw_align_with_vehicle_nose() {
+        assert!(Shuttle::driver_seat_local(false).z < -1.5);
+        assert!(Shuttle::driver_seat_local(true).z < -5.0);
+        for fwd in [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]] {
+            let vehicle_tf = Transform::from_rotation(rotation(fwd));
+            let yaw = grocery_clerk::forward_yaw_rad(fwd);
+            let vehicle_fwd = vehicle_tf.rotation * Vec3::NEG_Z;
+            let driver_fwd = Quat::from_rotation_y(yaw) * Vec3::Z;
+            assert!(vehicle_fwd.distance(driver_fwd) < 1e-5);
+        }
     }
 }

@@ -11,9 +11,11 @@ use std::{collections::BTreeMap, sync::Arc};
 const COTTAGE: u64 = 0x6534_13f0_e547_dbe2;
 const CONTEXT: i32 = 112;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct SideStreets {
+    #[serde(skip)]
     blocks: BlockCache<Arc<Vec<BuildingLot>>>,
+    #[serde(skip)]
     frontages: BlockCache<Arc<Vec<BuildingLot>>>,
     special: BTreeMap<(i32, i32), Vec<Point>>,
 }

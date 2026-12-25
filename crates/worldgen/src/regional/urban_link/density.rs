@@ -10,7 +10,7 @@ use crate::regional::{TractParcelKind, tract::site::within};
 
 const PROGRAM: u64 = 0x61e4_a784_378f_0a12;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanDensityFitStats {
     pub medium_districts: usize,
     pub selected: usize,
@@ -19,7 +19,7 @@ pub struct UrbanDensityFitStats {
     pub activated: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct DenseFrontage {
     pub block: usize,
     waypoints: [Point; 4],

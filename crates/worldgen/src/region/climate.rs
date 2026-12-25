@@ -247,8 +247,10 @@ impl ClimateGrid {
         let runoff_factor = runoff_i.clamp(200, 900) as u16;
 
         // Physical temperature in tenths of °C matching M3.2 contract.
+        // Lake-effect moderation (0..=80 within 8 km of major water) realistically damps seasonal
+        // amplitude by up to 5.0 °C without collapsing winter lows above freezing during cold snaps.
         let annual_mean_tenths = (i32::from(base.temperature) - 500) * 10 / 25 + 120;
-        let swing_amplitude = (140 - i32::from(lake_moderation) * 4).max(60);
+        let swing_amplitude = (145 - i32::from(lake_moderation) * 5 / 8).max(95);
         let seasonal_tenths = (f64::from(swing_amplitude) * seasonal_cos).round() as i32;
         let insol_tenths = (i32::from(insolation) - 500) / 30;
         let ambient_temp_c_tenths =
@@ -283,4 +285,50 @@ pub(crate) fn climate_sample_fast(seed: u64, point: Point) -> (u16, u16) {
     let lapse = (height_m - 180) * 3 / 5;
     let temperature = bound(470 + latitude + local_warmth - lapse);
     (temperature, moisture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winter_cold_snap_reaches_sub_freezing_even_with_lake_moderation() {
+        let grid = ClimateGrid::new_v2(573_114);
+        let sample_pt = Point::new(63_200, -212_200);
+        let jan_inland = grid.sample_detail(sample_pt, 25, 12_000);
+        let jan_lakeside = grid.sample_detail(sample_pt, 25, 500);
+        let jul_inland = grid.sample_detail(sample_pt, 196, 12_000);
+        let jul_lakeside = grid.sample_detail(sample_pt, 196, 500);
+
+        // Lake moderation still strictly damps seasonal swing compared to inland.
+        let inland_swing = jul_inland.ambient_temp_c_tenths - jan_inland.ambient_temp_c_tenths;
+        let lakeside_swing =
+            jul_lakeside.ambient_temp_c_tenths - jan_lakeside.ambient_temp_c_tenths;
+        assert!(
+            lakeside_swing < inland_swing,
+            "lake moderation must damp seasonal swing ({lakeside_swing} < {inland_swing})"
+        );
+        assert!(
+            lakeside_swing >= 160,
+            "lakeside seasonal swing must retain genuine winter/summer contrast, got {lakeside_swing}"
+        );
+
+        // Applying WeatherKind::ColdSnap (-85 tenths = -8.5 °C) in mid-January stays sub-freezing
+        // both inland and near lakes so winter snowpack renders reliably.
+        assert!(
+            jan_inland.ambient_temp_c_tenths - 85 <= 0,
+            "inland Jan cold snap should be <= 0 °C, got {} tenths",
+            jan_inland.ambient_temp_c_tenths - 85
+        );
+        assert!(
+            jan_lakeside.ambient_temp_c_tenths - 85 <= 0,
+            "lakeside Jan cold snap should be <= 0 °C, got {} tenths",
+            jan_lakeside.ambient_temp_c_tenths - 85
+        );
+        assert!(
+            jul_lakeside.ambient_temp_c_tenths >= 180,
+            "July lakeside temperature must remain warm summer, got {} tenths",
+            jul_lakeside.ambient_temp_c_tenths
+        );
+    }
 }

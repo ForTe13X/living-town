@@ -21,7 +21,7 @@ const PROGRAM: u64 = 0x90e1_e55f_ddc8_af7b;
 const HALF_WINDOW: i32 = 500;
 const BIN: i32 = 512;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StudioBuilding {
     pub site: StudioSite,
     pub neighborhood: Point,
@@ -85,12 +85,14 @@ pub struct StudioBudget {
     pub filled_units: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Neighborhood {
     anchor: Settlement,
     center: Point,
     bounds: Rect,
     blocks: Vec<Block>,
     slots: Vec<u8>,
+    #[serde(with = "super::bin_codec::once_lock_serde")]
     buildings: OnceLock<Vec<StudioBuilding>>,
 }
 
@@ -126,10 +128,17 @@ impl Neighborhood {
 
 const MAX_STUDIO_PLAN_CACHE: usize = 512;
 
+fn default_studio_plan_cache() -> Mutex<LruCache<Point, Arc<BuildingPlan>>> {
+    Mutex::new(LruCache::new(MAX_STUDIO_PLAN_CACHE))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct StudioAtlas {
     neighborhoods: Vec<Neighborhood>,
     bins: FxHashMap<Point, Vec<usize>>,
+    #[serde(skip)]
     catalogue: OnceLock<Vec<StudioBuilding>>,
+    #[serde(skip, default = "default_studio_plan_cache")]
     plan_cache: Mutex<LruCache<Point, Arc<BuildingPlan>>>,
 }
 

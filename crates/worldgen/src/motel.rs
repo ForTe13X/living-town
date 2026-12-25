@@ -20,7 +20,7 @@ const CARDINAL: [Point; 4] = [
     Point::new(-1, 0),
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MotelSite {
     /// Interior anchor of the reception door on the street facade.
     pub entrance: Point,

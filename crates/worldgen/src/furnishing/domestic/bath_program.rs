@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const FINISH: u64 = 0x09b1_4b68_2fae_6a02;
 const DECOR: u64 = 0x579c_b062_ebdf_6221;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BathFinishTier {
     Serviceable,
     Refined,
     Premium,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BathThreshold {
     pub door: Point,
     /// The side outside the bath. For a tile door this is the door cell itself.
@@ -23,7 +23,9 @@ pub struct BathThreshold {
     pub inside: Point,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BathZoneKind {
     Circulation,
     Vanity,
@@ -31,13 +33,13 @@ pub enum BathZoneKind {
     Wet,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BathZone {
     pub kind: BathZoneKind,
     pub cells: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BathAccess {
     pub role: DomesticRole,
     pub fixture: Point,
@@ -45,7 +47,7 @@ pub struct BathAccess {
     pub cells: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BathServiceWall {
     /// From the backing wall toward the room.
     pub facing: u8,
@@ -53,14 +55,14 @@ pub struct BathServiceWall {
     pub bays: Vec<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BathDecorationKind {
     SoapDish,
     TowelRack,
     ToiletryLedge,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BathDecorationSupport {
     VanityRim {
         anchor: Point,
@@ -76,13 +78,13 @@ pub enum BathDecorationSupport {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BathDecoration {
     pub kind: BathDecorationKind,
     pub support: BathDecorationSupport,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DomesticBathPlan {
     pub threshold: BathThreshold,
     pub tier: BathFinishTier,

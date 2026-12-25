@@ -13,12 +13,153 @@ mod fittings;
 #[path = "interior_light/visibility.rs"]
 mod visibility;
 use visibility::{Mask, RoomShade};
+/// Hard cap on pooled transient interaction `PointLight` entities (`#660` Track C).
+pub const MAX_INTERACTION_LIGHTS: usize = 4;
+
+/// Transient point-light impulse driven by per-SKU interactions (`ElectricalBulbGlow`,
+/// `ClinicMedicineRelief`), smoothly fading and hiding in place with zero entity churn.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct TransientInteractionLight {
+    pub remaining_s: f32,
+    pub total_s: f32,
+    pub peak_intensity: f32,
+    pub color: Color,
+}
+
+/// Bounded ring-recycled pool of `<= MAX_INTERACTION_LIGHTS` (`4`) transient interaction lights.
+#[derive(Resource, Default, Debug)]
+pub struct InteractionLightPool {
+    entities: Vec<Entity>,
+    cursor: usize,
+}
+
+impl InteractionLightPool {
+    /// Number of pooled transient interaction light entities spawned (`<= MAX_INTERACTION_LIGHTS`).
+    #[cfg(test)]
+    pub(crate) fn pooled_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    /// Spawn or ring-recycle one transient interaction light at render-local `world_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger<F: bevy::ecs::query::QueryFilter>(
+        &mut self,
+        commands: &mut Commands,
+        lights: &mut Query<
+            (
+                &mut PointLight,
+                &mut Transform,
+                &mut Visibility,
+                &mut TransientInteractionLight,
+            ),
+            F,
+        >,
+        world_pos: Vec3,
+        color: Color,
+        peak_intensity: f32,
+        range: f32,
+        duration_s: f32,
+    ) {
+        let dur = duration_s.clamp(0.15, 2.5);
+        let intensity = peak_intensity.clamp(250.0, 24_000.0);
+        let range = range.clamp(1.5, 8.0);
+        let spec = TransientInteractionLight {
+            remaining_s: dur,
+            total_s: dur,
+            peak_intensity: intensity,
+            color,
+        };
+        if self.entities.len() < MAX_INTERACTION_LIGHTS {
+            let ent = commands
+                .spawn((
+                    PointLight {
+                        color,
+                        intensity,
+                        range,
+                        radius: 0.14,
+                        shadow_maps_enabled: false,
+                        ..default()
+                    },
+                    Transform::from_translation(world_pos),
+                    Visibility::Inherited,
+                    spec,
+                ))
+                .id();
+            self.entities.push(ent);
+            return;
+        }
+        let slot = self.cursor % MAX_INTERACTION_LIGHTS;
+        self.cursor = self.cursor.wrapping_add(1);
+        let ent = self.entities[slot];
+        if let Ok((mut pl, mut tf, mut vis, mut tr)) = lights.get_mut(ent) {
+            pl.color = color;
+            pl.intensity = intensity;
+            pl.range = range;
+            tf.translation = world_pos;
+            *vis = Visibility::Inherited;
+            *tr = spec;
+        } else {
+            commands.entity(ent).insert((
+                PointLight {
+                    color,
+                    intensity,
+                    range,
+                    radius: 0.14,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(world_pos),
+                Visibility::Inherited,
+                spec,
+            ));
+        }
+    }
+}
+
+fn tick_interaction_lights(
+    time: Res<Time>,
+    mut lights: Query<
+        (
+            &mut PointLight,
+            &mut Visibility,
+            &mut TransientInteractionLight,
+        ),
+        Without<super::ambient_vfx::AmbientFlickerLight>,
+    >,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    for (mut pl, mut vis, mut tr) in &mut lights {
+        if tr.remaining_s <= 0.0 {
+            if pl.intensity > 0.0 {
+                pl.intensity = 0.0;
+            }
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        tr.remaining_s = (tr.remaining_s - dt).max(0.0);
+        let frac = (tr.remaining_s / tr.total_s.max(0.05)).clamp(0.0, 1.0);
+        // Smooth bell rise on first 18% then soft exponential-like tail so flashes never pop.
+        let elapsed_frac = 1.0 - frac;
+        let rise = (elapsed_frac / 0.18).clamp(0.0, 1.0);
+        let env = rise * frac * frac.sqrt();
+        pl.color = tr.color;
+        pl.intensity = tr.peak_intensity * env;
+        vis.set_if_neq(if tr.remaining_s > 0.0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+}
+
 pub(crate) fn install(app: &mut App) {
     super::storeys::install_mill_sight(app);
-    app.add_plugins((
-        MaterialPlugin::<RoomShade>::default(),
-        MaterialPlugin::<exterior::ExteriorShade>::default(),
-    ));
+    app.init_resource::<InteractionLightPool>()
+        .add_plugins((
+            MaterialPlugin::<RoomShade>::default(),
+            MaterialPlugin::<exterior::ExteriorShade>::default(),
+        ))
+        .add_systems(PostUpdate, tick_interaction_lights);
 }
 
 use bevy::camera::visibility::RenderLayers;
@@ -55,6 +196,38 @@ struct Luminaire {
     base_shadow: bool,
 }
 
+/// Marks active lighting root spawned for an occupied `v400` `NonGridBuilding` floor.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonGridInteriorLight(pub u64);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NonGridLightAddress {
+    building_id: u64,
+    seed: u64,
+    version: u32,
+    level: i8,
+    origin: Point,
+    archviz: bool,
+}
+
+struct NonGridLuminaire {
+    entity: Entity,
+    rect_entity: Option<Entity>,
+    lumens: f32,
+    rect_lumens: f32,
+}
+
+#[derive(Default)]
+pub(crate) struct NonGridLightState {
+    address: Option<NonGridLightAddress>,
+    root: Option<Entity>,
+    lamps: Vec<NonGridLuminaire>,
+    probe: Option<Entity>,
+    power_on: bool,
+    venue_open: bool,
+    sleeping: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Interior {
     restore_epoch: u64,
@@ -68,6 +241,323 @@ pub(crate) struct Interior {
     grocery_sales: Option<BTreeSet<Point>>,
     probe: Option<Entity>,
     sleeping: bool,
+    venue_power_on: bool,
+    venue_open: bool,
+    non_grid: NonGridLightState,
+}
+
+/// Returns `true` for commercial, civic, and industrial `v400` non-grid building roles whose
+/// overhead lamps dim outside staffed operating hours.
+pub(crate) const fn non_grid_role_is_commercial_or_civic(
+    role: worldgen::regional::NonGridBuildingRole,
+) -> bool {
+    use worldgen::regional::NonGridBuildingRole as R;
+    !matches!(
+        role,
+        R::ResidentialHouse | R::ApartmentBlock | R::HotelLodging
+    )
+}
+
+/// Compute live interior lamp intensity multiplier for a `v400` `NonGridBuilding` from district
+/// utility power, staffed operating hours, and domestic sleep nightlight mode.
+pub(crate) const fn non_grid_lamp_intensity_scale(
+    role: worldgen::regional::NonGridBuildingRole,
+    power_on: bool,
+    venue_open: bool,
+    sleeping: bool,
+) -> f32 {
+    if !power_on {
+        return 0.0;
+    }
+    let domestic = !non_grid_role_is_commercial_or_civic(role);
+    if sleeping && domestic {
+        0.04
+    } else if non_grid_role_is_commercial_or_civic(role) && !venue_open {
+        0.18
+    } else {
+        1.0
+    }
+}
+
+fn non_grid_role_lamp_spec(role: worldgen::regional::NonGridBuildingRole) -> (Color, f32, f32) {
+    use worldgen::regional::NonGridBuildingRole as R;
+    match role {
+        R::ClinicApothecary => (Color::srgb(0.98, 0.99, 1.0), 56_000.0, 12.0),
+        R::GroceryShop | R::CivicHall | R::WorkshopIndustrial | R::WarehouseDepot => {
+            (Color::srgb(1.0, 0.94, 0.84), 55_000.0, 12.0)
+        }
+        R::DinerCafe | R::BarLounge | R::HotelLodging | R::CinemaEntertainment => {
+            (Color::srgb(1.0, 0.89, 0.72), 48_000.0, 11.5)
+        }
+        R::ResidentialHouse | R::ApartmentBlock => (Color::srgb(1.0, 0.91, 0.78), 46_000.0, 11.0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_non_grid_lights(
+    commands: &mut Commands,
+    expedition: &crate::Expedition,
+    ng_state: &mut NonGridLightState,
+    time: &Time,
+    live: &mut Query<&mut PointLight, Without<TransientInteractionLight>>,
+    live_rects: &mut Query<&mut bevy::light::RectLight>,
+    live_probes: &mut Query<&mut bevy::light::EnvironmentMapLight>,
+    images: &mut Assets<Image>,
+    occupied_legacy: bool,
+) {
+    let world = &expedition.world;
+    let ng_building = (!expedition.force_exterior && !occupied_legacy)
+        .then(|| world.active_non_grid_building())
+        .flatten();
+    let archviz = expedition.is_archviz();
+    let origin = expedition.render_origin;
+    let level = world.player_level();
+    let address = ng_building.map(|b| NonGridLightAddress {
+        building_id: b.id,
+        seed: world.seed(),
+        version: world.generation_version(),
+        level,
+        origin,
+        archviz,
+    });
+
+    let compute_env = |b: worldgen::regional::NonGridBuilding| {
+        let role = b.role();
+        let power_on = world.district_utilities_at(b.door_world).power_on;
+        let minute = world.world_clock().minute_of_day % 1440;
+        let venue_open = !non_grid_role_is_commercial_or_civic(role)
+            || world.is_venue_open_and_staffed(b.door_world, minute);
+        let sleeping = world.player_bed_rest().is_some()
+            || matches!(
+                world
+                    .agent_routine(world.active_protagonist_id())
+                    .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind)),
+                Some(sandbox_world::routines::atomic::AtomicKind::Sleep)
+            );
+        let scale = non_grid_lamp_intensity_scale(role, power_on, venue_open, sleeping);
+        let domestic = !non_grid_role_is_commercial_or_civic(role);
+        let target_probe = if !power_on {
+            55.0
+        } else if sleeping && domestic {
+            80.0
+        } else if !domestic && !venue_open {
+            135.0
+        } else {
+            440.0
+        };
+        (power_on, venue_open, sleeping, scale, target_probe)
+    };
+
+    if ng_state.address != address {
+        if let Some(root) = ng_state.root.take() {
+            commands.entity(root).despawn();
+        }
+        *ng_state = NonGridLightState {
+            address,
+            ..default()
+        };
+        if let Some(b) = ng_building {
+            let (power_on, venue_open, sleeping, scale, target_probe) = compute_env(b);
+            let root = commands
+                .spawn((
+                    NonGridInteriorLight(b.id),
+                    Transform::default(),
+                    Visibility::Inherited,
+                ))
+                .id();
+            ng_state.root = Some(root);
+            ng_state.power_on = power_on;
+            ng_state.venue_open = venue_open;
+            ng_state.sleeping = sleeping;
+
+            let floor_y = super::non_grid::non_grid_floor_y(world, &b, level);
+            let storey_h = super::non_grid::non_grid_storey_height(&b);
+            let lamp_y = floor_y + (storey_h - 0.30).clamp(2.15, 2.95);
+            let cx = (b.obb.center[0] - f64::from(origin.x)) as f32;
+            let cz = (b.obb.center[1] - f64::from(origin.y)) as f32;
+            let center = Vec3::new(cx, 0.0, cz);
+            let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
+            let hw = (b.obb.half_extents[0] as f32).max(1.8);
+            let hd = (b.obb.half_extents[1] as f32).max(1.8);
+            let (lamp_color, base_lumens, lamp_range) = non_grid_role_lamp_spec(b.role());
+            let capped_lumens = base_lumens.min(MAX_CEILING_LAMP_LUMENS);
+
+            let long_half = hw.max(hd);
+            let offsets: &[f32] = if long_half > 6.2 {
+                &[-0.52, 0.0, 0.52]
+            } else if long_half >= 3.4 {
+                &[-0.42, 0.42]
+            } else {
+                &[0.0]
+            };
+            let initial_vis = if scale > 0.0 {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            for &frac in offsets {
+                let local_xz = if hw >= hd {
+                    Vec3::new(frac * hw, lamp_y, 0.0)
+                } else {
+                    Vec3::new(0.0, lamp_y, frac * hd)
+                };
+                let pos = center + rot * local_xz;
+                let lamp_entity = commands
+                    .spawn((
+                        PointLight {
+                            color: lamp_color,
+                            intensity: capped_lumens * scale,
+                            range: lamp_range,
+                            radius: 0.35,
+                            shadow_maps_enabled: false,
+                            ..default()
+                        },
+                        Transform::from_translation(pos),
+                        initial_vis,
+                        ChildOf(root),
+                    ))
+                    .id();
+                let (rect_entity, rect_lumens) = if archviz {
+                    let rl = capped_lumens * 0.42;
+                    let rect = commands
+                        .spawn((
+                            bevy::light::RectLight {
+                                color: lamp_color,
+                                intensity: rl * scale,
+                                range: lamp_range,
+                                width: 1.10,
+                                height: 0.45,
+                            },
+                            Transform::IDENTITY.looking_at(Vec3::NEG_Y, Vec3::Z),
+                            ChildOf(lamp_entity),
+                        ))
+                        .id();
+                    (Some(rect), rl)
+                } else {
+                    (None, 0.0)
+                };
+                ng_state.lamps.push(NonGridLuminaire {
+                    entity: lamp_entity,
+                    rect_entity,
+                    lumens: capped_lumens,
+                    rect_lumens,
+                });
+            }
+
+            let probe_map = bevy::light::EnvironmentMapLight::hemispherical_gradient(
+                images,
+                Color::srgb(0.92, 0.89, 0.83),
+                Color::srgb(0.72, 0.68, 0.61),
+                Color::srgb(0.42, 0.38, 0.33),
+            );
+            let probe_entity = commands
+                .spawn((
+                    bevy::light::LightProbe::default(),
+                    bevy::camera::primitives::Aabb {
+                        center: bevy::math::Vec3A::ZERO,
+                        half_extents: bevy::math::Vec3A::splat(0.5),
+                    },
+                    bevy::light::ParallaxCorrection::Auto,
+                    bevy::light::EnvironmentMapLight {
+                        intensity: target_probe,
+                        ..probe_map
+                    },
+                    Transform::from_xyz(cx, floor_y + storey_h * 0.5, cz)
+                        .with_rotation(rot)
+                        .with_scale(Vec3::new(
+                            (hw * 2.0).max(4.0),
+                            storey_h,
+                            (hd * 2.0).max(4.0),
+                        )),
+                    ChildOf(root),
+                ))
+                .id();
+            ng_state.probe = Some(probe_entity);
+        }
+        return;
+    }
+
+    let Some(b) = ng_building else {
+        return;
+    };
+    let (power_on, venue_open, sleeping, scale, target_probe) = compute_env(b);
+    let env_changed = ng_state.power_on != power_on
+        || ng_state.venue_open != venue_open
+        || ng_state.sleeping != sleeping;
+    if env_changed {
+        ng_state.power_on = power_on;
+        ng_state.venue_open = venue_open;
+        ng_state.sleeping = sleeping;
+        let vis = if scale > 0.0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        for lamp in &ng_state.lamps {
+            commands.entity(lamp.entity).insert(vis);
+        }
+    }
+    let dt = time.delta_secs();
+    let blend = if dt <= 1e-4 {
+        1.0
+    } else {
+        1.0 - (-dt * 8.0).exp()
+    };
+    for lamp in &ng_state.lamps {
+        if let Ok(mut light) = live.get_mut(lamp.entity) {
+            let target = lamp.lumens * scale;
+            if (light.intensity - target).abs() > 0.2 {
+                light.intensity += (target - light.intensity) * blend;
+            }
+        }
+        if let Some(rect_entity) = lamp.rect_entity
+            && let Ok(mut rect) = live_rects.get_mut(rect_entity)
+        {
+            let target = lamp.rect_lumens * scale;
+            if (rect.intensity - target).abs() > 0.2 {
+                rect.intensity += (target - rect.intensity) * blend;
+            }
+        }
+    }
+    if let Some(probe_entity) = ng_state.probe
+        && let Ok(mut probe) = live_probes.get_mut(probe_entity)
+        && (probe.intensity - target_probe).abs() > 0.5
+    {
+        probe.intensity += (target_probe - probe.intensity) * blend;
+    }
+}
+
+/// Returns `true` for commercial, civic, and industrial venues whose overhead lamps dim outside
+/// staffed operating hours.
+pub(crate) const fn is_commercial_or_civic_venue(kind: BuildingKind) -> bool {
+    !matches!(
+        kind,
+        BuildingKind::House | BuildingKind::Apartment | BuildingKind::Hotel | BuildingKind::Motel
+    )
+}
+
+/// Compute live interior lamp intensity multiplier from utility power, venue operating/staffed
+/// state, and domestic sleep nightlight mode.
+pub(crate) const fn venue_lamp_intensity_scale(
+    kind: BuildingKind,
+    power_on: bool,
+    venue_open: bool,
+    sleeping: bool,
+) -> f32 {
+    if !power_on {
+        return 0.0;
+    }
+    let domestic_rest = matches!(
+        kind,
+        BuildingKind::House | BuildingKind::Apartment | BuildingKind::Hotel | BuildingKind::Motel
+    );
+    if sleeping && domestic_rest {
+        0.02
+    } else if is_commercial_or_civic_venue(kind) && !venue_open {
+        0.14
+    } else {
+        1.0
+    }
 }
 
 pub(crate) const MAX_CEILING_LAMP_LUMENS: f32 = 60_000.0;
@@ -262,7 +752,7 @@ pub(crate) fn update(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut state: Local<Interior>,
     time: Res<Time>,
-    mut live: Query<&mut PointLight>,
+    mut live: Query<&mut PointLight, Without<TransientInteractionLight>>,
     mut live_rects: Query<&mut bevy::light::RectLight>,
     mut live_probes: Query<&mut bevy::light::EnvironmentMapLight>,
     mut shades: ResMut<Assets<RoomShade>>,
@@ -321,8 +811,10 @@ pub(crate) fn update(
         if let Some(e) = state.root.take() {
             commands.entity(e).despawn();
         }
+        let preserved_non_grid = std::mem::take(&mut state.non_grid);
         *state = Interior {
             address,
+            non_grid: preserved_non_grid,
             ..default()
         };
         if let Some((b, f)) = occupied {
@@ -813,6 +1305,17 @@ pub(crate) fn update(
     }
     // An outdoor restore consumes the epoch too, so a later doorway still fades normally.
     state.restore_epoch = expedition.view_restore_epoch;
+    sync_non_grid_lights(
+        &mut commands,
+        &expedition,
+        &mut state.non_grid,
+        &time,
+        &mut live,
+        &mut live_rects,
+        &mut live_probes,
+        &mut images,
+        occupied.is_some(),
+    );
     let Some((building, floor)) = occupied else {
         return;
     };
@@ -826,11 +1329,19 @@ pub(crate) fn update(
     let sleeping = world.player_bed_rest().is_some()
         || matches!(
             world
-                .agent_routine(sandbox_world::agents::AgentId(0))
+                .agent_routine(world.active_protagonist_id())
                 .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind)),
             Some(sandbox_world::routines::atomic::AtomicKind::Sleep)
         );
-    let mut changed = restored || state.eye != Some(eye) || state.sleeping != sleeping;
+    let power_on = world.district_utilities_at(building.id).power_on;
+    let minute = world.world_clock().minute_of_day % 1440;
+    let venue_open = !is_commercial_or_civic_venue(building.kind)
+        || world.is_venue_open_and_staffed(building.id, minute);
+    let mut changed = restored
+        || state.eye != Some(eye)
+        || state.sleeping != sleeping
+        || state.venue_power_on != power_on
+        || state.venue_open != venue_open;
     for (p, e, was) in &mut state.doors {
         let now = open(*p);
         if now != *was {
@@ -846,6 +1357,8 @@ pub(crate) fn update(
     if changed {
         state.eye = Some(eye);
         state.sleeping = sleeping;
+        state.venue_power_on = power_on;
+        state.venue_open = venue_open;
         let mut seen = lit_cells_through(floor, eye, open, rail);
         if let Some(exterior) = &state.exterior {
             exterior.update(
@@ -862,6 +1375,7 @@ pub(crate) fn update(
                 &mut exterior_shades,
             );
         }
+        let lamp_scale = venue_lamp_intensity_scale(building.kind, power_on, venue_open, sleeping);
         let state = &mut *state;
         for lamp in &mut state.lamps {
             let in_range = lamp.point.x.abs_diff(eye.x) + lamp.point.y.abs_diff(eye.y) <= 24;
@@ -874,19 +1388,7 @@ pub(crate) fn update(
             } else {
                 0.
             };
-            // Dim residential/lodging overhead lighting to a cozy nightlight level while sleeping.
-            let domestic_rest = matches!(
-                building.kind,
-                BuildingKind::House
-                    | BuildingKind::Apartment
-                    | BuildingKind::Hotel
-                    | BuildingKind::Motel
-            );
-            lamp.gain = if sleeping && domestic_rest {
-                base_gain * 0.02
-            } else {
-                base_gain
-            };
+            lamp.gain = base_gain * lamp_scale;
             commands.entity(lamp.entity).insert(if lamp.gain > 0. {
                 Visibility::Inherited
             } else {
@@ -968,8 +1470,12 @@ pub(crate) fn update(
                 | BuildingKind::Hotel
                 | BuildingKind::Motel
         );
-        let target_probe = if state.sleeping && domestic_rest {
+        let target_probe = if !state.venue_power_on {
+            45.0
+        } else if state.sleeping && domestic_rest {
             65.0
+        } else if is_commercial_or_civic_venue(building.kind) && !state.venue_open {
+            115.0
         } else {
             340.0
         };
@@ -1125,6 +1631,185 @@ mod tests {
             cells
                 .iter()
                 .all(|p| fixtures.iter().any(|q| p.x.abs_diff(q.x) < 5))
+        );
+    }
+
+    #[test]
+    fn wave5_venue_lamps_respond_to_open_closed_state_and_utility_power_outage() {
+        // Open powered shop runs at full illumination.
+        assert!(
+            (venue_lamp_intensity_scale(BuildingKind::Shop, true, true, false) - 1.0).abs() < 1e-6
+        );
+        // Closed staffed-off venue dims down to subtle security glow (0.14).
+        let closed_scale = venue_lamp_intensity_scale(BuildingKind::Shop, true, false, false);
+        assert!(closed_scale > 0.05 && closed_scale < 0.25);
+        // District power blackout cuts electric lamps completely to 0.0 regardless of open state.
+        assert_eq!(
+            venue_lamp_intensity_scale(BuildingKind::Shop, false, true, false),
+            0.0
+        );
+        assert_eq!(
+            venue_lamp_intensity_scale(BuildingKind::House, false, true, false),
+            0.0
+        );
+        // Domestic sleep retains cozy 0.02 nightlight when powered.
+        assert!(
+            (venue_lamp_intensity_scale(BuildingKind::House, true, true, true) - 0.02).abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn non_grid_interior_lights_spawn_respect_power_and_despawn_cleanly() {
+        use worldgen::regional::NonGridBuildingRole as R;
+        use worldgen::storeys::StoreyPosition;
+
+        assert!(
+            (non_grid_lamp_intensity_scale(R::GroceryShop, true, true, false) - 1.0).abs() < 1e-6
+        );
+        assert!(non_grid_lamp_intensity_scale(R::GroceryShop, true, false, false) < 0.25);
+        assert_eq!(
+            non_grid_lamp_intensity_scale(R::GroceryShop, false, true, false),
+            0.0
+        );
+        assert_eq!(
+            non_grid_lamp_intensity_scale(R::ResidentialHouse, false, true, false),
+            0.0
+        );
+        assert!(
+            (non_grid_lamp_intensity_scale(R::ResidentialHouse, true, true, true) - 0.04).abs()
+                < 1e-6
+        );
+
+        let region =
+            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
+                .expect("v400 regional world");
+        let (bldg, fixtures) = region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|t| t.buildings.iter())
+            .copied()
+            .find_map(|b| {
+                if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
+                    return None;
+                }
+                if region
+                    .non_grid_building_at_door_or_interior(b.approach_world)
+                    .is_some()
+                {
+                    return None;
+                }
+                let fx = region.non_grid_interior_fixtures(b.id)?;
+                let entry_matches = region
+                    .non_grid_building_at_door_or_interior(fx.entry)
+                    .is_some_and(|hit| hit.id == b.id);
+                entry_matches.then_some((b, fx))
+            })
+            .expect("v400 non-grid building for lighting test");
+
+        let world =
+            Sandbox::from_region_at(region, bldg.approach_world).expect("sandbox at approach");
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
+            .insert_resource(crate::Expedition::test_instance(world))
+            .add_systems(
+                Update,
+                |mut commands: Commands,
+                 expedition: Res<crate::Expedition>,
+                 mut ng_state: Local<NonGridLightState>,
+                 time: Res<Time>,
+                 mut live: Query<&mut PointLight, Without<TransientInteractionLight>>,
+                 mut live_rects: Query<&mut bevy::light::RectLight>,
+                 mut live_probes: Query<&mut bevy::light::EnvironmentMapLight>,
+                 mut images: ResMut<Assets<Image>>| {
+                    sync_non_grid_lights(
+                        &mut commands,
+                        &expedition,
+                        &mut ng_state,
+                        &time,
+                        &mut live,
+                        &mut live_rects,
+                        &mut live_probes,
+                        &mut images,
+                        false,
+                    );
+                },
+            );
+
+        // Outdoors -> 0 non-grid interior lights.
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&NonGridInteriorLight>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+
+        // Enter non-grid building in ArchViz -> spawns lit PointLight(s) + RectLight(s) + LightProbe.
+        {
+            let mut exp = app.world_mut().resource_mut::<crate::Expedition>();
+            exp.camera_mode = crate::CameraMode::ArchVizPerspective;
+            assert!(exp.world.teleport_to_storey(StoreyPosition {
+                point: fixtures.entry,
+                level: 0,
+            }));
+        }
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&NonGridInteriorLight>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        let lit_intensities: Vec<f32> = app
+            .world_mut()
+            .query::<&PointLight>()
+            .iter(app.world())
+            .map(|l| l.intensity)
+            .collect();
+        assert!(!lit_intensities.is_empty());
+        assert!(lit_intensities.iter().all(|&i| i > 1_000.0));
+
+        // District power outage cuts non-grid interior PointLight intensity to 0.0.
+        app.world_mut()
+            .resource_mut::<crate::Expedition>()
+            .world
+            .set_district_power(Some(bldg.door_world), false);
+        app.update();
+        let blackout_intensities: Vec<f32> = app
+            .world_mut()
+            .query::<&PointLight>()
+            .iter(app.world())
+            .map(|l| l.intensity)
+            .collect();
+        assert!(blackout_intensities.iter().all(|&i| i <= 1.0));
+
+        // Exiting outdoors despawns all non-grid light roots cleanly.
+        assert!(
+            app.world_mut()
+                .resource_mut::<crate::Expedition>()
+                .world
+                .teleport_to_storey(StoreyPosition {
+                    point: bldg.approach_world,
+                    level: 0,
+                })
+        );
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&NonGridInteriorLight>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        assert_eq!(
+            app.world_mut()
+                .query::<&PointLight>()
+                .iter(app.world())
+                .count(),
+            0
         );
     }
 }

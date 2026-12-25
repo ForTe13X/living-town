@@ -33,7 +33,8 @@ pub fn demographics_spec() -> &'static DemographicsSpec {
 }
 
 use crate::{
-    BuildingKind, BuildingPlan, CHUNK_SIZE, ChunkCoord, Feature, Point, RoomKind, Terrain, Tile,
+    BuildingKind, BuildingPlan, CHUNK_SIZE, ChunkCoord, Feature, FixtureKind, FixtureSlot, Point,
+    PropSlot, RoomKind, Terrain, Tile,
     config::{Per1000Km2Budget, WorldgenSpecs},
     geom::distance_squared,
     region::{REGION_AREA_KM2, RegionAtlas, RoadClass, Settlement, SettlementKind},
@@ -75,7 +76,7 @@ impl EconomicBase {
 }
 
 /// Deterministic population and central-place profile sidecar keyed by `Settlement::id`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettlementProfile {
     pub settlement_id: u32,
     pub kind: SettlementKind,
@@ -90,7 +91,7 @@ pub struct SettlementProfile {
 
 /// Comparison of generated region settlement counts against `assets/worldgen/density_budgets.ron`
 /// `Per1000Km2Budget` (which was previously deserialized without being consumed).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DensityBudgetAudit {
     pub target_regional: usize,
     pub actual_regional: usize,
@@ -126,7 +127,7 @@ impl DensityBudgetAudit {
 }
 
 /// Gravity-weighted lateral chord link complementing the regional spanning-tree highway graph.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GravityRoadLink {
     pub from_id: u32,
     pub to_id: u32,
@@ -215,7 +216,9 @@ pub fn bid_rent_value(
 }
 
 /// Signature Oldenburg "third place" showcase archetypes introduced in Report 16 §4.3 (`v8a`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum ThirdPlaceKind {
     /// 12×9 m neighborhood specialty coffeehouse with sunlit bistro patio & pastry bar.
     Cafe,
@@ -257,7 +260,7 @@ impl ThirdPlaceKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThirdPlaceSite {
     pub id: Point,
     pub settlement_id: u32,
@@ -266,6 +269,8 @@ pub struct ThirdPlaceSite {
     pub max: Point,
     pub spawn_point: Point,
     pub plan: BuildingPlan,
+    #[serde(default)]
+    pub fixtures: Vec<FixtureSlot>,
 }
 
 impl ThirdPlaceSite {
@@ -279,7 +284,7 @@ impl ThirdPlaceSite {
 }
 
 /// Complete opt-in `v8a` macro urban planning atlas attached to [`RegionalWorld`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct UrbanPlanAtlas {
     profiles: Vec<SettlementProfile>,
     by_settlement: BTreeMap<u32, usize>,
@@ -874,6 +879,11 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
     } else {
         Point::new(min.x + w / 2, min.y + d / 2 + 1)
     };
+    // Carve an accessible walled restroom (`RoomKind::Bath`) corner in every third place.
+    let in_bath = |x: i32, y: i32| match kind {
+        ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => x >= max.x - 4 && y <= min.y + 3,
+        ThirdPlaceKind::CivicPlaza => x <= min.x + 3 && y <= min.y + 3,
+    };
     let mut tiles = Vec::with_capacity((w * d) as usize);
     let mut room_tiles = Vec::with_capacity((w * d) as usize);
     let mut cells = Vec::with_capacity((w * d) as usize);
@@ -882,15 +892,19 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
         for x in min.x..max.x {
             let p = Point::new(x, y);
             tiles.push(p);
-            let room = match kind {
-                ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => {
-                    if y <= min.y + 2 {
-                        RoomKind::Kitchen
-                    } else {
-                        RoomKind::Living
+            let room = if in_bath(x, y) {
+                RoomKind::Bath
+            } else {
+                match kind {
+                    ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => {
+                        if y <= min.y + 2 {
+                            RoomKind::Kitchen
+                        } else {
+                            RoomKind::Living
+                        }
                     }
+                    ThirdPlaceKind::CivicPlaza => RoomKind::Circulation,
                 }
-                ThirdPlaceKind::CivicPlaza => RoomKind::Circulation,
             };
             room_tiles.push((p, room));
             cells.push(FloorCell {
@@ -926,16 +940,180 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
             if x + 1 == max.x {
                 edges.push(FloorEdge::new(p, Point::new(max.x, y), FloorEdgeKind::Wall));
             }
+            match kind {
+                ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => {
+                    if x + 1 == max.x - 4 && y <= min.y + 3 {
+                        let right = Point::new(x + 1, y);
+                        let ek = if y == min.y + 2 {
+                            FloorEdgeKind::Door { anchor: right }
+                        } else {
+                            FloorEdgeKind::Wall
+                        };
+                        edges.push(FloorEdge::new(p, right, ek));
+                    }
+                    if y == min.y + 3 && x >= max.x - 4 {
+                        edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
+                    }
+                }
+                ThirdPlaceKind::CivicPlaza => {
+                    if x == min.x + 3 && y <= min.y + 3 {
+                        let right = Point::new(x + 1, y);
+                        let ek = if y == min.y + 2 {
+                            FloorEdgeKind::Door { anchor: p }
+                        } else {
+                            FloorEdgeKind::Wall
+                        };
+                        edges.push(FloorEdge::new(p, right, ek));
+                    }
+                    if y == min.y + 3 && x <= min.x + 3 {
+                        edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
+                    }
+                }
+            }
         }
     }
     cells.sort_unstable_by_key(|c| c.point);
+    edges.sort_unstable();
+    edges.dedup();
+
+    let mut fixtures = Vec::new();
+    let mut props = Vec::new();
+    let mut push_fx = |pt: Point, fk: FixtureKind, facing: u8| {
+        if pt.x < min.x
+            || pt.x >= max.x
+            || pt.y < min.y
+            || pt.y >= max.y
+            || pt == door
+            || pt == spawn_point
+            || props.iter().any(|p: &PropSlot| p.point == pt)
+        {
+            return;
+        }
+        let room = room_tiles
+            .iter()
+            .find(|&&(p, _)| p == pt)
+            .map_or(RoomKind::Living, |&(_, r)| r);
+        fixtures.push(FixtureSlot {
+            point: pt,
+            kind: fk,
+            facing,
+            room,
+        });
+        props.push(PropSlot {
+            point: pt,
+            role: super::venues_v2::prop_role_for_fixture(fk),
+            facing,
+        });
+    };
+
+    match kind {
+        ThirdPlaceKind::Cafe => {
+            push_fx(Point::new(max.x - 2, min.y + 1), FixtureKind::Toilet, 3);
+            push_fx(Point::new(max.x - 3, min.y + 1), FixtureKind::Vanity, 2);
+            push_fx(
+                Point::new(min.x + 2, min.y + 1),
+                FixtureKind::CoffeeMachine,
+                2,
+            );
+            push_fx(Point::new(min.x + 4, min.y + 1), FixtureKind::Stove, 2);
+            push_fx(Point::new(min.x + 6, min.y + 1), FixtureKind::Fridge, 2);
+            push_fx(Point::new(min.x + 3, min.y + 2), FixtureKind::BarCounter, 2);
+            push_fx(Point::new(min.x + 5, min.y + 2), FixtureKind::Toaster, 2);
+            push_fx(
+                Point::new(min.x + 2, min.y + 5),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 5, min.y + 5),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 9, min.y + 5),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 1, min.y + 4),
+                FixtureKind::BookshopShelf,
+                1,
+            );
+            push_fx(Point::new(min.x + 1, min.y + 6), FixtureKind::Radio, 1);
+        }
+        ThirdPlaceKind::TavernPub => {
+            push_fx(Point::new(max.x - 2, min.y + 1), FixtureKind::Toilet, 3);
+            push_fx(Point::new(max.x - 3, min.y + 1), FixtureKind::Vanity, 2);
+            push_fx(Point::new(min.x + 2, min.y + 1), FixtureKind::Stove, 2);
+            push_fx(Point::new(min.x + 4, min.y + 1), FixtureKind::Fridge, 2);
+            push_fx(Point::new(min.x + 3, min.y + 2), FixtureKind::BarCounter, 2);
+            push_fx(Point::new(min.x + 6, min.y + 2), FixtureKind::BarCounter, 2);
+            push_fx(
+                Point::new(min.x + 2, min.y + 5),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 5, min.y + 5),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 9, min.y + 5),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 11, min.y + 6),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(Point::new(min.x + 2, min.y + 7), FixtureKind::StageSeat, 1);
+            push_fx(Point::new(min.x + 4, min.y + 7), FixtureKind::StageSeat, 1);
+            push_fx(
+                Point::new(min.x + 12, min.y + 5),
+                FixtureKind::ArcadeCabinet,
+                3,
+            );
+            push_fx(Point::new(min.x + 1, min.y + 4), FixtureKind::Radio, 1);
+        }
+        ThirdPlaceKind::CivicPlaza => {
+            push_fx(Point::new(min.x + 1, min.y + 1), FixtureKind::Toilet, 1);
+            push_fx(Point::new(min.x + 2, min.y + 1), FixtureKind::Vanity, 2);
+            push_fx(Point::new(min.x + 5, min.y + 4), FixtureKind::StageSeat, 2);
+            push_fx(Point::new(min.x + 10, min.y + 4), FixtureKind::StageSeat, 2);
+            push_fx(Point::new(min.x + 4, min.y + 11), FixtureKind::StageSeat, 0);
+            push_fx(
+                Point::new(min.x + 11, min.y + 11),
+                FixtureKind::StageSeat,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 12, min.y + 3),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 13, min.y + 8),
+                FixtureKind::DiningTable,
+                0,
+            );
+            push_fx(
+                Point::new(min.x + 2, min.y + 8),
+                FixtureKind::BookshopShelf,
+                1,
+            );
+        }
+    }
+    props.sort_unstable_by_key(|p| p.point);
+
     let resolved_storeys = Some(Box::new(BuildingStoreys {
         id: door,
         floors: vec![FloorPlan {
             edges,
             level: 0,
             cells,
-            props: Vec::new(),
+            props: props.clone(),
         }],
         stairs: Vec::new(),
         lodging: Default::default(),
@@ -955,7 +1133,7 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
         supply: Point::new(min.x + w / 2, min.y + 2),
         tiles,
         room_tiles,
-        props: Vec::new(),
+        props,
         resolved_storeys,
         dwellings: Vec::new(),
         detached_family: None,
@@ -969,6 +1147,7 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
         max,
         spawn_point,
         plan,
+        fixtures,
     }
 }
 
@@ -1119,6 +1298,77 @@ mod tests {
                 region.first_third_place(kind).is_some(),
                 "missing third place {kind:?}"
             );
+        }
+    }
+
+    #[test]
+    fn third_place_sites_populate_restrooms_and_entertainment_fixtures() {
+        for kind in ThirdPlaceKind::ALL {
+            let site = build_third_place_site(1, kind, Point::new(100, 200));
+            assert!(!site.plan.props.is_empty(), "{kind:?} must populate props");
+            assert!(!site.fixtures.is_empty(), "{kind:?} must populate fixtures");
+            assert!(
+                site.plan
+                    .room_tiles
+                    .iter()
+                    .any(|&(_, r)| r == RoomKind::Bath),
+                "{kind:?} must carve RoomKind::Bath"
+            );
+            assert!(
+                site.fixtures
+                    .iter()
+                    .any(|f| f.kind == FixtureKind::Toilet && f.room == RoomKind::Bath),
+                "{kind:?} must have accessible Toilet in Bath"
+            );
+            assert!(
+                site.fixtures
+                    .iter()
+                    .any(|f| f.kind == FixtureKind::Vanity && f.room == RoomKind::Bath),
+                "{kind:?} must have accessible Vanity in Bath"
+            );
+            match kind {
+                ThirdPlaceKind::Cafe => {
+                    assert!(
+                        site.fixtures
+                            .iter()
+                            .any(|f| f.kind == FixtureKind::CoffeeMachine)
+                    );
+                    assert!(
+                        site.fixtures
+                            .iter()
+                            .any(|f| f.kind == FixtureKind::BookshopShelf)
+                    );
+                }
+                ThirdPlaceKind::TavernPub => {
+                    assert!(
+                        site.fixtures
+                            .iter()
+                            .any(|f| f.kind == FixtureKind::BarCounter)
+                    );
+                    assert!(
+                        site.fixtures
+                            .iter()
+                            .any(|f| f.kind == FixtureKind::StageSeat)
+                    );
+                    assert!(
+                        site.fixtures
+                            .iter()
+                            .any(|f| f.kind == FixtureKind::ArcadeCabinet)
+                    );
+                }
+                ThirdPlaceKind::CivicPlaza => {
+                    assert!(
+                        site.fixtures
+                            .iter()
+                            .any(|f| f.kind == FixtureKind::StageSeat)
+                    );
+                    assert!(
+                        site.fixtures
+                            .iter()
+                            .any(|f| f.kind == FixtureKind::BookshopShelf)
+                    );
+                }
+            }
         }
     }
 

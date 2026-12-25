@@ -9,13 +9,13 @@ use crate::{ChunkCoord, Feature, Point, Terrain, Tile};
 
 use super::{PrimaryPlot, RegionalWorld};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MarketReceivingKind {
     Compact,
     Extended,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MarketReceivingTile {
     Ground,
     Vehicle,
@@ -40,7 +40,7 @@ impl MarketReceivingTile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MarketReceivingStation {
     pub point: Point,
     pub stand: Point,
@@ -48,7 +48,7 @@ pub struct MarketReceivingStation {
     pub capacity: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MarketStaffWash {
     pub point: Point,
     pub stand: Point,
@@ -56,14 +56,14 @@ pub struct MarketStaffWash {
     pub facing: u8,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MarketCartRoute {
     pub stall: Point,
     /// Starts at the reserve stand and ends behind the addressed counter.
     pub path: Vec<Point>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MarketReceiving {
     pub court: Point,
     pub source: PrimaryPlot,
@@ -98,7 +98,7 @@ impl MarketReceiving {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct MarketReceivingAtlas {
     sites: Vec<MarketReceiving>,
     by_id: FxHashMap<Point, usize>,

@@ -24,7 +24,7 @@ pub use road::{
     RoadFit as CoachRoadFit, RoadRejection as CoachRoadRejection, coach_envelope,
 };
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct AirportCoachAtlas {
     bays: BTreeMap<Point, CoachBay>,
     airport_buses: BTreeMap<Point, Point>,

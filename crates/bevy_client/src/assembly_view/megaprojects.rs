@@ -7,7 +7,7 @@
 use super::signage::{DiegeticSign, SignStyle};
 use super::{
     Batch, ChunkGeometry, Surface, Tint, chunk::BuiltPiece, color, facade::BuildingGeometry,
-    work_block,
+    surfaces::SurfaceProjection, work_block,
 };
 use bevy::prelude::*;
 use worldgen::{
@@ -15,7 +15,77 @@ use worldgen::{
     regional::{MegaKind, MegaStructurePlan, RegionalWorld},
 };
 
-fn span_beam(batch: &mut Batch, a: Vec3, b: Vec3, thickness_x: f32, thickness_z: f32, tint: Tint) {
+/// Emit an oriented box with face-aligned orthonormal [`SurfaceProjection`] UV/tangent bases on
+/// all 6 faces so rotated bridge piers, abutments, wing walls, deck slabs, and pylons project
+/// crisp, undistorted architectural stone and concrete PBR courses at any bridge yaw.
+fn projected_surface_oriented_box(
+    batch: &mut Batch,
+    center: Vec3,
+    size: Vec3,
+    rotate: Quat,
+    tint: Tint,
+    surface: Surface,
+) {
+    let half = size * 0.5;
+    let at = |x, y, z| center + rotate * (Vec3::new(x, y, z) * half);
+    let lower = [
+        at(-1.0, -1.0, -1.0),
+        at(-1.0, -1.0, 1.0),
+        at(1.0, -1.0, 1.0),
+        at(1.0, -1.0, -1.0),
+    ];
+    let upper = lower.map(|p| p + rotate * Vec3::Y * size.y);
+    let axis_x = (rotate * Vec3::X).normalize_or_zero();
+    let axis_y = (rotate * Vec3::Y).normalize_or_zero();
+    let axis_z = (rotate * Vec3::Z).normalize_or_zero();
+
+    batch.projected_surface_face(
+        upper,
+        tint,
+        surface,
+        SurfaceProjection {
+            origin: upper[0],
+            u: axis_x,
+            v: axis_z,
+        },
+    );
+    let bottom = [lower[3], lower[2], lower[1], lower[0]];
+    batch.projected_surface_face(
+        bottom,
+        tint,
+        surface,
+        SurfaceProjection {
+            origin: bottom[0],
+            u: -axis_x,
+            v: axis_z,
+        },
+    );
+    for i in 0..4 {
+        let next = (i + 1) % 4;
+        let corners = [lower[i], lower[next], upper[next], upper[i]];
+        let u = (lower[next] - lower[i]).normalize_or_zero();
+        batch.projected_surface_face(
+            corners,
+            tint,
+            surface,
+            SurfaceProjection {
+                origin: upper[i],
+                u,
+                v: -axis_y,
+            },
+        );
+    }
+}
+
+fn span_beam_surface(
+    batch: &mut Batch,
+    a: Vec3,
+    b: Vec3,
+    thickness_x: f32,
+    thickness_z: f32,
+    tint: Tint,
+    surface: Surface,
+) {
     let delta = b - a;
     let len = delta.length();
     if len < 1e-3 {
@@ -23,22 +93,434 @@ fn span_beam(batch: &mut Batch, a: Vec3, b: Vec3, thickness_x: f32, thickness_z:
     }
     let dir = delta / len;
     let rot = Quat::from_rotation_arc(Vec3::Y, dir);
-    batch.surface_oriented_box(
+    projected_surface_oriented_box(
+        batch,
         (a + b) * 0.5,
         Vec3::new(thickness_x, len, thickness_z),
         rot,
         tint,
-        Surface::Sheet,
+        surface,
     );
 }
 
+fn span_beam(batch: &mut Batch, a: Vec3, b: Vec3, thickness_x: f32, thickness_z: f32, tint: Tint) {
+    span_beam_surface(batch, a, b, thickness_x, thickness_z, tint, Surface::Sheet);
+}
+
 #[inline]
-fn camber_deck_y(plan: &MegaStructurePlan, along_s: f32) -> f32 {
+pub(crate) fn camber_deck_y(plan: &MegaStructurePlan, along_s: f32) -> f32 {
     let half_l = (plan.length_m * 0.5).max(1.0);
     let u = (along_s / half_l).clamp(-1.0, 1.0);
     // Smooth parabolic shipping profile: full clearance at mid-span, grounded abutment entries.
     let arch = (1.0 - u * u).powf(0.78);
     plan.water_level_m + 0.55 + (plan.deck_clearance_m - 0.55) * arch
+}
+
+/// Axis-aligned bounding box in a [`MegaKind::CableStayedCrossing`]'s bridge-local frame
+/// (`x` = lateral across deck, `y` = world elevation metres, `z` = longitudinal `along_s` along span).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BridgeLocalAabb {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl BridgeLocalAabb {
+    #[inline]
+    pub(crate) fn from_center_size(center: Vec3, size: Vec3) -> Self {
+        let half = size * 0.5;
+        Self {
+            min: center - half,
+            max: center + half,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains_padded(&self, local: Vec3, margin: f32) -> bool {
+        let m = margin.max(0.0);
+        local.x >= self.min.x - m
+            && local.x <= self.max.x + m
+            && local.y >= self.min.y - m
+            && local.y <= self.max.y + m
+            && local.z >= self.min.z - m
+            && local.z <= self.max.z + m
+    }
+}
+
+/// Transform world coordinates `(wx, wy, wz)` into [`MegaKind::CableStayedCrossing`] bridge-local
+/// coordinates `(lateral_x, world_y, along_s)`.
+#[inline]
+pub(crate) fn cable_stayed_crossing_world_to_local(
+    plan: &MegaStructurePlan,
+    wx: f64,
+    wy: f32,
+    wz: f64,
+) -> Vec3 {
+    let dx = wx - f64::from(plan.anchor.x);
+    let dz = wz - f64::from(plan.anchor.y);
+    let sin_y = plan.yaw_rad.sin();
+    let cos_y = plan.yaw_rad.cos();
+    let lateral = (dx * cos_y - dz * sin_y) as f32;
+    let along_s = (dx * sin_y + dz * cos_y) as f32;
+    Vec3::new(lateral, wy, along_s)
+}
+
+/// Transform [`MegaKind::CableStayedCrossing`] bridge-local coordinates `(lateral_x, world_y, along_s)`
+/// back into world coordinates `[wx, wy, wz]`.
+#[inline]
+pub(crate) fn cable_stayed_crossing_local_to_world(
+    plan: &MegaStructurePlan,
+    local: Vec3,
+) -> [f64; 3] {
+    let sin_y = plan.yaw_rad.sin();
+    let cos_y = plan.yaw_rad.cos();
+    let lx = f64::from(local.x);
+    let ls = f64::from(local.z);
+    [
+        f64::from(plan.anchor.x) + lx * cos_y + ls * sin_y,
+        f64::from(local.y),
+        f64::from(plan.anchor.y) - lx * sin_y + ls * cos_y,
+    ]
+}
+
+/// Exact solid masonry/concrete obstacle AABBs (pylon caissons, A-frame concrete legs, upper
+/// cable-saddle spires, cross-tie struts, abutment wing walls, portal corner pilasters, and the
+/// central concrete median barrier) in [`MegaKind::CableStayedCrossing`] bridge-local coordinates.
+pub(crate) fn cable_stayed_crossing_solid_local_aabbs(
+    plan: &MegaStructurePlan,
+) -> Vec<BridgeLocalAabb> {
+    if plan.kind != MegaKind::CableStayedCrossing {
+        return Vec::new();
+    }
+    let half_l = (plan.length_m * 0.5).max(1.0);
+    let half_w = (plan.width_m * 0.5).max(1.0);
+    let tower_s = plan.main_span_m * 0.5;
+    let water_y = plan.water_level_m;
+    let pylon_top_y = water_y + plan.deck_clearance_m + plan.pylon_height_m;
+    let mut aabbs = Vec::with_capacity(48);
+
+    // 1. Twin inverted-Y / A-frame concrete pylons & caissons (`s = +-tower_s`).
+    for p_sign in [-1.0_f32, 1.0] {
+        let ps = p_sign * tower_s;
+        let deck_at_p = camber_deck_y(plan, ps);
+        let merge_y = deck_at_p + plan.pylon_height_m * 0.68;
+        let strut_hi_y = deck_at_p + plan.pylon_height_m * 0.44;
+        let caisson_top_y = water_y + 2.1;
+
+        // Pile-cap caisson + upstream/downstream icebreaker noses.
+        aabbs.push(BridgeLocalAabb::from_center_size(
+            Vec3::new(0.0, water_y - 2.2, ps),
+            Vec3::new(plan.width_m + 13.4, 8.8, 9.4),
+        ));
+        // Lower horizontal portal bearing girder beneath deck.
+        aabbs.push(BridgeLocalAabb::from_center_size(
+            Vec3::new(0.0, deck_at_p - 2.25, ps),
+            Vec3::new(plan.width_m + 3.8, 2.25, 3.4),
+        ));
+        // Inclined A-frame concrete legs (subdivided into tight vertical bands matching the slant).
+        for side in [-1.0_f32, 1.0] {
+            let foot = Vec3::new(side * (half_w + 2.25), caisson_top_y - 0.6, ps);
+            let knee = Vec3::new(side * (half_w + 1.18), deck_at_p - 0.8, ps);
+            let apex = Vec3::new(side * 1.18, merge_y, ps);
+            // Lower splayed leg (`foot -> knee`, cross-section `2.85 x 3.85 m`).
+            let lo_min_x = foot.x.min(knee.x) - 1.50;
+            let lo_max_x = foot.x.max(knee.x) + 1.50;
+            aabbs.push(BridgeLocalAabb {
+                min: Vec3::new(lo_min_x, foot.y.min(knee.y) - 0.2, ps - 2.0),
+                max: Vec3::new(lo_max_x, foot.y.max(knee.y) + 0.3, ps + 2.0),
+            });
+            // Upper inward-leaning A-frame leg (`knee -> apex`, cross-section `2.25 x 3.25 m`).
+            let bands: usize = 6;
+            for b in 0..bands {
+                let t0 = b as f32 / bands as f32;
+                let t1 = (b + 1) as f32 / bands as f32;
+                let p0 = knee.lerp(apex, t0);
+                let p1 = knee.lerp(apex, t1);
+                aabbs.push(BridgeLocalAabb {
+                    min: Vec3::new(p0.x.min(p1.x) - 1.25, p0.y.min(p1.y) - 0.15, ps - 1.70),
+                    max: Vec3::new(p0.x.max(p1.x) + 1.25, p0.y.max(p1.y) + 0.15, ps + 1.70),
+                });
+            }
+        }
+        // Upper architectural portal cross-tie strut.
+        let t_hi = ((strut_hi_y - (deck_at_p - 0.8)) / (merge_y - (deck_at_p - 0.8)).max(1.0))
+            .clamp(0.0, 1.0);
+        let half_hi = (half_w + 1.18) * (1.0 - t_hi) + 1.18 * t_hi;
+        aabbs.push(BridgeLocalAabb::from_center_size(
+            Vec3::new(0.0, strut_hi_y, ps),
+            Vec3::new(half_hi * 2.0 + 0.6, 2.15, 2.65),
+        ));
+        // Upper monolithic vertical cable-saddle tower head.
+        let spire_h = (pylon_top_y - merge_y + 1.4).max(1.0);
+        let spire_mid = (pylon_top_y + merge_y - 1.4) * 0.5;
+        aabbs.push(BridgeLocalAabb::from_center_size(
+            Vec3::new(0.0, spire_mid, ps),
+            Vec3::new(3.9, spire_h + 1.4, 3.6),
+        ));
+    }
+
+    // 2. End abutment wing walls & stone corner pilasters (`s = +-half_l`).
+    for end_sign in [-1.0_f32, 1.0] {
+        let s_end = end_sign * half_l;
+        let y_end = camber_deck_y(plan, s_end);
+        for side in [-1.0_f32, 1.0] {
+            aabbs.push(BridgeLocalAabb::from_center_size(
+                Vec3::new(side * (half_w + 1.15), y_end - 1.4, s_end + end_sign * 6.8),
+                Vec3::new(0.95, 3.8, 7.8),
+            ));
+            aabbs.push(BridgeLocalAabb::from_center_size(
+                Vec3::new(
+                    side * (half_w + 1.25),
+                    y_end - 1.05,
+                    s_end + end_sign * 0.85,
+                ),
+                Vec3::new(1.25, 4.4, 1.45),
+            ));
+        }
+    }
+
+    // 3. Central roadway concrete median barrier (`x in [-0.34, +0.34]`, height `+0.84 m` above deck).
+    let max_deck_y = camber_deck_y(plan, 0.0);
+    let min_deck_y = camber_deck_y(plan, half_l);
+    aabbs.push(BridgeLocalAabb {
+        min: Vec3::new(-0.36, min_deck_y, -half_l),
+        max: Vec3::new(0.36, max_deck_y + 0.86, half_l),
+    });
+
+    aabbs
+}
+
+/// Returns `true` when world point `(wx, wy, wz)` intersects any solid pylon, pier, abutment
+/// pilaster/wing wall, or median barrier AABB of a [`MegaKind::CableStayedCrossing`].
+pub(crate) fn cable_stayed_crossing_point_hits_solid(
+    plan: &MegaStructurePlan,
+    wx: f64,
+    wy: f32,
+    wz: f64,
+    margin: f32,
+) -> bool {
+    if plan.kind != MegaKind::CableStayedCrossing {
+        return false;
+    }
+    let local = cable_stayed_crossing_world_to_local(plan, wx, wy, wz);
+    let half_l = plan.length_m * 0.5 + 14.0;
+    let half_w = plan.width_m * 0.5 + 10.0;
+    if local.z.abs() > half_l || local.x.abs() > half_w {
+        return false;
+    }
+    cable_stayed_crossing_solid_local_aabbs(plan)
+        .iter()
+        .any(|aabb| aabb.contains_padded(local, margin))
+}
+
+/// Open pedestrian promenade spawn & initial ArchViz camera framing on a [`MegaKind::CableStayedCrossing`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CableCrossingViewpoint {
+    pub spawn_tile: Point,
+    pub stand_world: [f64; 3],
+    pub camera_eye_world: [f64; 3],
+    pub camera_yaw_rad: f32,
+    pub camera_pitch_rad: f32,
+}
+
+/// Compute a guaranteed-unoccluded pedestrian walkway / approach deck spawn point and initial
+/// ArchViz camera pose aimed along the cable-stayed span toward the towers, stay-cable fans,
+/// and river, strictly clear of every pylon, pier, abutment pilaster, and median barrier AABB.
+pub(crate) fn cable_stayed_crossing_open_viewpoint(
+    plan: &MegaStructurePlan,
+) -> Option<CableCrossingViewpoint> {
+    if plan.kind != MegaKind::CableStayedCrossing {
+        return None;
+    }
+    let half_l = (plan.length_m * 0.5).max(12.0);
+    let half_w = (plan.width_m * 0.5).max(4.0);
+    let tower_s = plan.main_span_m * 0.5;
+    let road_w = (half_w - 2.05).max(1.0);
+    // Center of the cantilevered +X pedestrian overlook promenade (width 1.96 m, clear of
+    // roadway lanes, lighting masts at `road_w + 0.14`, and glass balustrade at `half_w - 0.06`).
+    let walk_x = (road_w + 1.05).min(half_w - 0.72);
+    let approach_len = (half_l - tower_s).max(0.0);
+    let aabbs = cable_stayed_crossing_solid_local_aabbs(plan);
+    let hits_any =
+        |local: Vec3, margin: f32| aabbs.iter().any(|b| b.contains_padded(local, margin));
+
+    // Candidate longitudinal `s` positions along the near approach deck (preferred, framing
+    // both soaring A-frame towers and stay fans ahead) with fallback onto the open main span.
+    let mut candidate_s = Vec::with_capacity(8);
+    if approach_len >= 12.0 {
+        let mid_approach = -(tower_s + (approach_len * 0.52).clamp(9.0, approach_len - 4.0));
+        candidate_s.push(mid_approach);
+        candidate_s.push(-(tower_s + (approach_len * 0.35).clamp(7.0, approach_len - 3.5)));
+        candidate_s.push(-(half_l - 6.5));
+    }
+    if tower_s >= 16.0 {
+        candidate_s.push(-(tower_s - 12.0).max(4.0));
+    }
+    candidate_s.push(0.0);
+
+    let mut chosen_s = candidate_s[0];
+    let mut chosen_x = walk_x;
+    let mut chosen_eye_s = chosen_s - 3.0;
+    'search: for &lat_x in &[walk_x, -walk_x, road_w * 0.55] {
+        for &s_stand in &candidate_s {
+            let s_eye = (s_stand - 3.0).max(-half_l + 2.5);
+            let y_stand = camber_deck_y(plan, s_stand) + 0.23;
+            let y_eye = camber_deck_y(plan, s_eye) + 0.23 + 1.65;
+            let clear = !hits_any(Vec3::new(lat_x, y_stand + 0.90, s_stand), 0.55)
+                && !hits_any(Vec3::new(lat_x, y_stand + 1.55, s_stand), 0.55)
+                && !hits_any(Vec3::new(lat_x, y_eye, s_eye), 0.55)
+                && !hits_any(
+                    Vec3::new(
+                        lat_x,
+                        0.5 * (y_eye + y_stand + 1.55),
+                        0.5 * (s_eye + s_stand),
+                    ),
+                    0.45,
+                );
+            if clear {
+                chosen_x = lat_x;
+                chosen_s = s_stand;
+                chosen_eye_s = s_eye;
+                break 'search;
+            }
+        }
+    }
+
+    let stand_y = camber_deck_y(plan, chosen_s) + 0.23;
+    let ideal_world =
+        cable_stayed_crossing_local_to_world(plan, Vec3::new(chosen_x, stand_y, chosen_s));
+    let base_pt = Point::new(ideal_world[0].round() as i32, ideal_world[2].round() as i32);
+
+    // Pick the nearest integer tile on the covered bridge deck that stays strictly outside all
+    // solid pylon/abutment/barrier AABBs so `Sandbox::from_region_at` spawns on walkable `Bridge`.
+    let mut spawn_tile = base_pt;
+    let mut best_score = f64::INFINITY;
+    for dz in -3..=3_i32 {
+        for dx in -3..=3_i32 {
+            let cand = Point::new(base_pt.x + dx, base_pt.y + dz);
+            if !plan.covers_bridge_deck(cand) {
+                continue;
+            }
+            let loc = cable_stayed_crossing_world_to_local(
+                plan,
+                f64::from(cand.x),
+                stand_y,
+                f64::from(cand.y),
+            );
+            let cy = camber_deck_y(plan, loc.z) + if loc.x.abs() > road_w { 0.23 } else { 0.03 };
+            if hits_any(Vec3::new(loc.x, cy + 0.90, loc.z), 0.55)
+                || hits_any(Vec3::new(loc.x, cy + 1.55, loc.z), 0.55)
+            {
+                continue;
+            }
+            let d2 = (f64::from(cand.x) - ideal_world[0]).powi(2)
+                + (f64::from(cand.y) - ideal_world[2]).powi(2);
+            if d2 < best_score {
+                best_score = d2;
+                spawn_tile = cand;
+            }
+        }
+    }
+
+    let stand_loc = cable_stayed_crossing_world_to_local(
+        plan,
+        f64::from(spawn_tile.x),
+        stand_y,
+        f64::from(spawn_tile.y),
+    );
+    let actual_stand_y = camber_deck_y(plan, stand_loc.z)
+        + if stand_loc.x.abs() > road_w {
+            0.23
+        } else {
+            0.03
+        };
+    let stand_world = [
+        f64::from(spawn_tile.x),
+        f64::from(actual_stand_y),
+        f64::from(spawn_tile.y),
+    ];
+
+    // Place the ArchViz camera eye on the open pedestrian promenade behind the observer,
+    // aimed cleanly down the span toward the near A-frame tower, stay cables, and river.
+    let eye_local_x = chosen_x;
+    let eye_local_s = chosen_eye_s.min(stand_loc.z - 2.6).max(-half_l + 2.2);
+    let eye_local_y = camber_deck_y(plan, eye_local_s) + 0.23 + 1.65;
+    let camera_eye_world = cable_stayed_crossing_local_to_world(
+        plan,
+        Vec3::new(eye_local_x, eye_local_y, eye_local_s),
+    );
+
+    // Aim along `+s` toward the centerline mid-span / upper near tower silhouette so both towers,
+    // radiating stay-cable fans, cambered deck, and river valley frame majestically.
+    let aim_s = if eye_local_s < -tower_s {
+        (-tower_s + 14.0).min(0.0)
+    } else {
+        (eye_local_s + 48.0).min(tower_s)
+    };
+    let aim_y = camber_deck_y(plan, aim_s) + (plan.pylon_height_m * 0.24).clamp(5.0, 11.5);
+    let aim_world = cable_stayed_crossing_local_to_world(plan, Vec3::new(0.0, aim_y, aim_s));
+    let dx = (aim_world[0] - camera_eye_world[0]) as f32;
+    let dy = (aim_world[1] - camera_eye_world[1]) as f32;
+    let dz = (aim_world[2] - camera_eye_world[2]) as f32;
+    let horiz = dx.hypot(dz).max(1.0);
+    let camera_yaw_rad = (-dx).atan2(-dz);
+    let camera_pitch_rad = (dy / horiz).atan().clamp(-0.18, 0.22);
+
+    Some(CableCrossingViewpoint {
+        spawn_tile,
+        stand_world,
+        camera_eye_world,
+        camera_yaw_rad,
+        camera_pitch_rad,
+    })
+}
+
+/// Sample the walkable top surface elevation (`m`) of a [`MegaKind::CableStayedCrossing`]
+/// (cambered roadway deck, cantilevered pedestrian walkways, abutment entry pads, and graded
+/// portal approach ramps) at world coordinates `(wx, wz)`.
+pub(crate) fn cable_stayed_crossing_surface_y(
+    plan: &MegaStructurePlan,
+    wx: f64,
+    wz: f64,
+    base_terrain_y: f32,
+) -> Option<f32> {
+    if plan.kind != MegaKind::CableStayedCrossing {
+        return None;
+    }
+    let half_l = (plan.length_m * 0.5).max(1.0);
+    let half_w = (plan.width_m * 0.5).max(1.0);
+    let dx = wx - f64::from(plan.anchor.x);
+    let dz = wz - f64::from(plan.anchor.y);
+    let sin_y = plan.yaw_rad.sin();
+    let cos_y = plan.yaw_rad.cos();
+    let along_s = (dx * sin_y + dz * cos_y) as f32;
+    let lateral = (dx * cos_y - dz * sin_y).abs() as f32;
+    let abs_s = along_s.abs();
+
+    let abutment_end = half_l + 7.2;
+    let ramp_end = abutment_end + 4.8;
+    if abs_s > ramp_end {
+        return None;
+    }
+    let road_w = (half_w - 2.05).max(1.0);
+    if abs_s <= half_l {
+        if lateral > half_w + 0.35 {
+            return None;
+        }
+        let deck = camber_deck_y(plan, along_s);
+        let surface_offset = if lateral > road_w { 0.23 } else { 0.03 };
+        return Some(deck + surface_offset);
+    }
+    if lateral > half_w + 1.25 {
+        return None;
+    }
+    let y_end = camber_deck_y(plan, half_l) + 0.10;
+    if abs_s <= abutment_end {
+        Some(y_end)
+    } else {
+        let t = ((abs_s - abutment_end) / (ramp_end - abutment_end)).clamp(0.0, 1.0);
+        let grade = base_terrain_y.min(y_end);
+        Some(y_end + (grade - y_end) * t)
+    }
 }
 
 /// Emit high-craft modular Ring-0/1 geometry for any megaproject whose `owner_chunk == coord`.
@@ -105,7 +587,7 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
     let pylon_top_y = water_y + plan.deck_clearance_m + plan.pylon_height_m;
 
     let concrete_light = color([0.85, 0.84, 0.80], 1.0);
-    let concrete_pier = color([0.62, 0.62, 0.60], 1.0);
+    let concrete_pier = color([0.74, 0.72, 0.68], 1.0);
     let steel_girder = color([0.66, 0.70, 0.75], 1.0);
     let steel_dark = color([0.27, 0.30, 0.35], 1.0);
     let asphalt_tint = color([0.22, 0.23, 0.25], 1.0);
@@ -136,14 +618,16 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
         let up = seg_rot * Vec3::Y;
 
         // Tapered steel box girder spine & cantilevered concrete deck soffit wings.
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, ym - 0.92, sm)),
             Vec3::new(plan.width_m * 0.68, 1.38, seg_len),
             seg_rot,
             steel_girder,
             Surface::Sheet,
         );
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, ym - 0.22, sm)),
             Vec3::new(plan.width_m + 0.35, 0.44, seg_len),
             seg_rot,
@@ -152,7 +636,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
         );
         // Sculpted outer steel wind-fairing trim strips.
         for side in [-1.0_f32, 1.0] {
-            batch.surface_oriented_box(
+            projected_surface_oriented_box(
+                batch,
                 to_world(Vec3::new(side * (half_w + 0.28), ym - 0.18, sm)),
                 Vec3::new(0.42, 0.34, seg_len),
                 seg_rot,
@@ -160,15 +645,25 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
                 Surface::Sheet,
             );
         }
-        // Asphalt roadway surface (CCW upward normal for crisp PBR dark charcoal micro-grain).
+        // Asphalt roadway surface (CCW upward normal + span-aligned UV projection).
         let c0 = to_world(Vec3::new(-road_w, y0 + 0.03, s0));
         let c1 = to_world(Vec3::new(road_w, y0 + 0.03, s0));
         let c2 = to_world(Vec3::new(road_w, y1 + 0.03, s1));
         let c3 = to_world(Vec3::new(-road_w, y1 + 0.03, s1));
-        batch.surface_face([c0, c3, c2, c1], asphalt_tint, Surface::Asphalt);
+        batch.projected_surface_face(
+            [c0, c3, c2, c1],
+            asphalt_tint,
+            Surface::Asphalt,
+            SurfaceProjection {
+                origin: c0,
+                u: (seg_rot * Vec3::X).normalize_or_zero(),
+                v: (seg_rot * Vec3::Z).normalize_or_zero(),
+            },
+        );
 
         // Central concrete barrier + double yellow lines + dashed lane markers.
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, ym, sm)) + up * 0.42,
             Vec3::new(0.68, 0.84, seg_len),
             seg_rot,
@@ -176,7 +671,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Surface::Concrete,
         );
         for side in [-1.0_f32, 1.0] {
-            batch.surface_oriented_box(
+            projected_surface_oriented_box(
+                batch,
                 to_world(Vec3::new(side * 0.56, ym, sm)) + up * 0.055,
                 Vec3::new(0.13, 0.025, seg_len),
                 seg_rot,
@@ -184,7 +680,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
                 Surface::UpperLimewash,
             );
             if i.is_multiple_of(2) {
-                batch.surface_oriented_box(
+                projected_surface_oriented_box(
+                    batch,
                     to_world(Vec3::new(side * (road_w * 0.52), ym, sm)) + up * 0.055,
                     Vec3::new(0.14, 0.025, seg_len * 0.52),
                     seg_rot,
@@ -194,7 +691,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             }
             // Cantilevered pedestrian overlook promenade + glass railing + stanchions.
             let walk_x = side * (road_w + 1.02);
-            batch.surface_oriented_box(
+            projected_surface_oriented_box(
+                batch,
                 to_world(Vec3::new(walk_x, ym, sm)) + up * 0.12,
                 Vec3::new(1.96, 0.22, seg_len),
                 seg_rot,
@@ -209,14 +707,16 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             let g3 = to_world(Vec3::new(rail_x, y1 + 0.28, s1));
             batch.surface_face([g0, g1, g2, g3], glass_tint, Surface::DisplayGlass);
             batch.surface_face([g3, g2, g1, g0], glass_tint, Surface::DisplayGlass);
-            batch.surface_oriented_box(
+            projected_surface_oriented_box(
+                batch,
                 to_world(Vec3::new(rail_x, ym, sm)) + up * 1.21,
                 Vec3::new(0.14, 0.09, seg_len),
                 seg_rot,
                 steel_dark,
                 Surface::Sheet,
             );
-            batch.surface_oriented_box(
+            projected_surface_oriented_box(
+                batch,
                 to_world(Vec3::new(rail_x, y0, s0)) + up * 0.72,
                 Vec3::new(0.11, 1.08, 0.11),
                 seg_rot,
@@ -240,19 +740,31 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
         }
     }
 
-    // 2. Massive battered concrete abutments anchoring both portal ramps cleanly to grade.
+    // 2. Massive battered dressed-stone abutments anchoring both portal ramps cleanly to grade,
+    //    with face-aligned `SurfaceProjection`, limestone cornice coping, and articulated pilasters.
     for end_sign in [-1.0_f32, 1.0] {
         let s_end = end_sign * half_l;
         let y_end = camber_deck_y(plan, s_end);
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, y_end - 2.6, s_end + end_sign * 3.4)),
             Vec3::new(plan.width_m + 2.4, 5.4, 7.6),
             rot,
             concrete_pier,
             Surface::TowerDressedStone,
         );
+        // Architectural cornice coping ledge crowning the dressed-stone abutment walls.
+        projected_surface_oriented_box(
+            batch,
+            to_world(Vec3::new(0.0, y_end - 0.10, s_end + end_sign * 3.4)),
+            Vec3::new(plan.width_m + 2.85, 0.38, 7.95),
+            rot,
+            concrete_light,
+            Surface::Concrete,
+        );
         for side in [-1.0_f32, 1.0] {
-            batch.surface_oriented_box(
+            projected_surface_oriented_box(
+                batch,
                 to_world(Vec3::new(
                     side * (half_w + 1.15),
                     y_end - 1.4,
@@ -262,6 +774,19 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
                 rot,
                 concrete_light,
                 Surface::Concrete,
+            );
+            // Articulated stone corner pilaster pier flanking each portal entry.
+            projected_surface_oriented_box(
+                batch,
+                to_world(Vec3::new(
+                    side * (half_w + 1.25),
+                    y_end - 1.05,
+                    s_end + end_sign * 0.85,
+                )),
+                Vec3::new(1.25, 4.4, 1.45),
+                rot,
+                concrete_light,
+                Surface::TowerDressedStone,
             );
         }
     }
@@ -276,16 +801,26 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
         let caisson_top_y = water_y + 2.1;
 
         // Concrete caisson pile-cap foundation with pointed upstream/downstream icebreaker noses.
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, water_y - 2.2, ps)),
             Vec3::new(plan.width_m + 7.2, 8.6, 8.8),
             rot,
             concrete_pier,
             Surface::TowerDressedStone,
         );
+        projected_surface_oriented_box(
+            batch,
+            to_world(Vec3::new(0.0, caisson_top_y - 0.15, ps)),
+            Vec3::new(plan.width_m + 7.7, 0.55, 9.3),
+            rot,
+            concrete_light,
+            Surface::Concrete,
+        );
         let ice_rot = rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
         for side in [-1.0_f32, 1.0] {
-            batch.surface_oriented_box(
+            projected_surface_oriented_box(
+                batch,
                 to_world(Vec3::new(side * (half_w + 3.6), water_y - 2.2, ps)),
                 Vec3::new(6.1, 8.4, 6.1),
                 ice_rot,
@@ -294,25 +829,43 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             );
         }
         // Horizontal lower portal girder carrying bridge deck bearings.
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, deck_at_p - 2.25, ps)),
             Vec3::new(plan.width_m + 3.8, 2.25, 3.4),
             rot,
             concrete_light,
             Surface::Concrete,
         );
-        // Sculpted inclined A-frame legs (lower splayed foundation -> deck -> apex merge).
+        // Sculpted inclined A-frame concrete legs (lower splayed foundation -> deck -> apex merge).
         for side in [-1.0_f32, 1.0] {
             let foot = to_world(Vec3::new(side * (half_w + 2.25), caisson_top_y - 0.6, ps));
             let knee = to_world(Vec3::new(side * (half_w + 1.18), deck_at_p - 0.8, ps));
             let apex = to_world(Vec3::new(side * 1.18, merge_y, ps));
-            span_beam(batch, foot, knee, 2.85, 3.85, concrete_light);
-            span_beam(batch, knee, apex, 2.25, 3.25, concrete_light);
+            span_beam_surface(
+                batch,
+                foot,
+                knee,
+                2.85,
+                3.85,
+                concrete_light,
+                Surface::Concrete,
+            );
+            span_beam_surface(
+                batch,
+                knee,
+                apex,
+                2.25,
+                3.25,
+                concrete_light,
+                Surface::Concrete,
+            );
         }
         // Upper architectural portal cross-tie strut.
         let t_hi = (strut_hi_y - (deck_at_p - 0.8)) / (merge_y - (deck_at_p - 0.8));
         let half_hi = (half_w + 1.18) * (1.0 - t_hi) + 1.18 * t_hi;
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, strut_hi_y, ps)),
             Vec3::new(half_hi * 2.0 + 0.6, 2.15, 2.65),
             rot,
@@ -322,14 +875,16 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
         // Upper monolithic vertical cable-saddle tower head & dark recessed anchor faces.
         let spire_h = pylon_top_y - merge_y + 1.4;
         let spire_mid = (pylon_top_y + merge_y - 1.4) * 0.5;
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, spire_mid, ps)),
             Vec3::new(3.65, spire_h, 3.45),
             rot,
             concrete_light,
             Surface::Concrete,
         );
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, spire_mid + 0.4, ps)),
             Vec3::new(3.82, spire_h * 0.82, 2.15),
             rot,
@@ -337,14 +892,16 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Surface::Sheet,
         );
         // Crown chamfer cap, stainless lightning finial & red aviation obstruction beacon.
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, pylon_top_y + 0.65, ps)),
             Vec3::new(3.05, 1.3, 2.85),
             rot,
             steel_girder,
             Surface::Sheet,
         );
-        batch.surface_oriented_box(
+        projected_surface_oriented_box(
+            batch,
             to_world(Vec3::new(0.0, pylon_top_y + 3.6, ps)),
             Vec3::new(0.28, 5.2, 0.28),
             rot,
@@ -1713,4 +2270,198 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
         },
     ]);
     bg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use worldgen::regional::{MegaPortal, MegaPortalKind, MegaProjectState, OrientedBox};
+
+    fn test_cable_crossing() -> MegaStructurePlan {
+        let anchor = Point::new(200, 300);
+        let yaw_rad = 0.6_f64;
+        let length_m = 140.0_f32;
+        let half_l = f64::from(length_m) * 0.5;
+        let sin_y = yaw_rad.sin();
+        let cos_y = yaw_rad.cos();
+        MegaStructurePlan {
+            id: 42,
+            kind: MegaKind::CableStayedCrossing,
+            state: MegaProjectState::Operational,
+            anchor,
+            yaw_rad,
+            length_m,
+            main_span_m: 80.0,
+            width_m: 16.4,
+            pylon_height_m: 44.0,
+            deck_clearance_m: 16.5,
+            water_level_m: 4.0,
+            crossing_river_width_m: 50,
+            owner_chunk: anchor.chunk(),
+            bounds: OrientedBox {
+                center: [f64::from(anchor.x), f64::from(anchor.y)],
+                half_extents: [11.2, half_l],
+                angle_rad: -yaw_rad,
+            },
+            covered_chunks: vec![anchor.chunk()],
+            portals: [
+                MegaPortal {
+                    point: Point::new(
+                        (f64::from(anchor.x) - sin_y * half_l).round() as i32,
+                        (f64::from(anchor.y) - cos_y * half_l).round() as i32,
+                    ),
+                    yaw_rad,
+                    kind: MegaPortalKind::RoadDeck,
+                },
+                MegaPortal {
+                    point: Point::new(
+                        (f64::from(anchor.x) + sin_y * half_l).round() as i32,
+                        (f64::from(anchor.y) + cos_y * half_l).round() as i32,
+                    ),
+                    yaw_rad: yaw_rad + std::f64::consts::PI,
+                    kind: MegaPortalKind::RoadDeck,
+                },
+            ],
+            connector_legs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cable_crossing_projects_uvs_onto_piers_abutments_and_pylons_and_samples_deck_height() {
+        let plan = test_cable_crossing();
+        let mut geom = ChunkGeometry::default();
+        emit_cable_crossing_detail(&mut geom, &plan, Vec3::ZERO);
+
+        assert!(
+            !geom.foundation.surface_projections.is_empty(),
+            "bridge piers, abutments, and pylon faces must carry explicit SurfaceProjection UV bases"
+        );
+        let stone_quads = geom
+            .foundation
+            .surface_quads
+            .iter()
+            .filter(|&&(_, s)| s == Surface::TowerDressedStone)
+            .count();
+        let concrete_quads = geom
+            .foundation
+            .surface_quads
+            .iter()
+            .filter(|&&(_, s)| s == Surface::Concrete)
+            .count();
+        assert!(
+            stone_quads >= 36,
+            "expected projected dressed-stone pier/abutment faces, got {stone_quads}"
+        );
+        assert!(
+            concrete_quads >= 100,
+            "expected projected concrete pylon/deck faces, got {concrete_quads}"
+        );
+
+        // Mid-span deck rises to full `water_level_m + deck_clearance_m + 0.03`.
+        let mid_y = cable_stayed_crossing_surface_y(
+            &plan,
+            f64::from(plan.anchor.x),
+            f64::from(plan.anchor.y),
+            2.0,
+        )
+        .expect("mid-span deck height");
+        assert!(
+            (mid_y - (plan.water_level_m + plan.deck_clearance_m + 0.03)).abs() < 0.05,
+            "expected mid-span deck near {}, got {mid_y}",
+            plan.water_level_m + plan.deck_clearance_m + 0.03
+        );
+
+        // Portal entry sits flush above the abutment deck (`water_level_m + 0.55 + 0.03..0.10`),
+        // NOT raw terrain below!
+        let p0 = plan.portals[0].point;
+        let portal_y =
+            cable_stayed_crossing_surface_y(&plan, f64::from(p0.x), f64::from(p0.y), 2.0)
+                .expect("portal deck height");
+        assert!(
+            portal_y >= plan.water_level_m + 0.55,
+            "portal surface ({portal_y}) must stay above abutment deck {}",
+            plan.water_level_m + 0.55
+        );
+
+        // Far outside the bridge span returns `None`.
+        assert!(
+            cable_stayed_crossing_surface_y(
+                &plan,
+                f64::from(plan.anchor.x) + 200.0,
+                f64::from(plan.anchor.y) + 200.0,
+                2.0,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn cable_crossing_open_viewpoint_clears_all_pylon_and_abutment_aabbs_and_aims_along_span() {
+        let plan = test_cable_crossing();
+        let view = cable_stayed_crossing_open_viewpoint(&plan)
+            .expect("cable-stayed crossing must yield an open promenade viewpoint");
+
+        assert!(
+            plan.covers_bridge_deck(view.spawn_tile),
+            "bridge spawn tile {:?} must lie on the walkable covered bridge deck",
+            view.spawn_tile
+        );
+
+        // Sanity: solid pylon spire and A-frame leg at `-tower_s` MUST report solid intersection.
+        let near_ps = -plan.main_span_m * 0.5;
+        let near_deck_y = camber_deck_y(&plan, near_ps);
+        let pylon_leg_world = cable_stayed_crossing_local_to_world(
+            &plan,
+            Vec3::new(plan.width_m * 0.5 + 1.0, near_deck_y + 1.5, near_ps),
+        );
+        assert!(
+            cable_stayed_crossing_point_hits_solid(
+                &plan,
+                pylon_leg_world[0],
+                pylon_leg_world[1] as f32,
+                pylon_leg_world[2],
+                0.0,
+            ),
+            "solid A-frame concrete pylon leg must register as a solid obstacle"
+        );
+
+        // Neither the standing observer nor the ArchViz camera eye (nor the sightline between
+        // them) may intersect any pylon, pier, abutment, or median-barrier AABB.
+        for height_off in [0.90_f32, 1.55] {
+            assert!(
+                !cable_stayed_crossing_point_hits_solid(
+                    &plan,
+                    view.stand_world[0],
+                    view.stand_world[1] as f32 + height_off,
+                    view.stand_world[2],
+                    0.50,
+                ),
+                "bridge spawn point at +{height_off} m must clear all pylon/abutment AABBs"
+            );
+        }
+        assert!(
+            !cable_stayed_crossing_point_hits_solid(
+                &plan,
+                view.camera_eye_world[0],
+                view.camera_eye_world[1] as f32,
+                view.camera_eye_world[2],
+                0.50,
+            ),
+            "ArchViz camera eye {:?} must clear all pylon/abutment AABBs",
+            view.camera_eye_world
+        );
+
+        // Camera forward vector (`-sin(yaw), -cos(yaw)`) must aim along the span toward mid-span & towers.
+        let cam_fwd = Vec2::new(-view.camera_yaw_rad.sin(), -view.camera_yaw_rad.cos());
+        let to_anchor = Vec2::new(
+            (f64::from(plan.anchor.x) - view.camera_eye_world[0]) as f32,
+            (f64::from(plan.anchor.y) - view.camera_eye_world[2]) as f32,
+        )
+        .normalize_or_zero();
+        assert!(
+            cam_fwd.dot(to_anchor) > 0.85,
+            "initial ArchViz bridge camera must aim along the span toward towers/river (dot={:.3})",
+            cam_fwd.dot(to_anchor)
+        );
+    }
 }

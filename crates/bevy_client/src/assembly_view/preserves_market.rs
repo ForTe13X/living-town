@@ -1,9 +1,12 @@
 //! Fixtures and render poses for the signed dry-grocery delivery.
 use super::*;
-use crate::Expedition;
+use crate::{
+    Expedition,
+    character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
+};
 use compound_grocery::{
     delivery::{self as grocery_delivery, VanShell},
-    grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
+    grocery_clerk::{self, ClerkLoad, ClerkMotion},
 };
 use sandbox_world::{
     preserves_market::{PreservesMarketPhase, PreservesMarketUnloader},
@@ -178,81 +181,125 @@ pub(super) fn attach_receiving(
 }
 
 struct Unloader {
+    id: u64,
     root: Entity,
-    body: Clerk,
+    actor: Option<Entity>,
     carton: Entity,
 }
 
 impl Unloader {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        assets: &ViewAssets,
-        pool: &mut inhabited::CharacterAssetPool,
         server: &AssetServer,
+        registry: Option<&CharacterAssetRegistry>,
         id: Point,
+        initial_pos: Vec3,
+        initial_yaw: f32,
+        motion: ClerkMotion,
+        walking: bool,
     ) -> Self {
+        let actor_id = visual_sample(196, id);
         let root = commands
             .spawn((Transform::IDENTITY, Visibility::Inherited))
             .id();
-        let body = Clerk::attach_for_pooled(
-            commands,
-            meshes,
-            assets,
-            pool,
-            root,
-            visual_sample(196, id),
-            InteriorUse::Retail,
-        );
+        let (posture, held_prop, move_speed) = motion.cc0_pose(walking, true);
+        let actor = registry.map(|reg| {
+            let dna = grocery_clerk::role_dna(actor_id, "Market Clerk", InteriorUse::Retail);
+            grocery_clerk::spawn_transit_cc0_actor(
+                commands,
+                reg,
+                format!("PreservesUnloaderCC0_{actor_id}"),
+                format!("preserves_unloader_{actor_id}"),
+                actor_id,
+                dna,
+                initial_pos,
+                initial_yaw,
+                posture,
+                Cc0PoseHint::None,
+                held_prop,
+                true,
+                (actor_id & 31) as f32 * 0.13,
+                move_speed,
+                Visibility::Inherited,
+            )
+        });
         let carton = model(commands, server, root, CASE, Transform::IDENTITY);
-        Self { root, body, carton }
+        Self {
+            id: actor_id,
+            root,
+            actor,
+            carton,
+        }
     }
 
+    fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.root).despawn();
+        if let Some(actor) = self.actor {
+            commands.entity(actor).despawn();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn project(
-        &self,
+        &mut self,
         commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
+        registry: Option<&CharacterAssetRegistry>,
+        sim_actors: &mut Query<(&mut SimCastActor, &mut Transform)>,
+        transforms: &mut Query<&mut Transform, Without<SimCastActor>>,
         visibilities: &mut Query<&mut Visibility, Without<ReceivingCase>>,
-        world: &Sandbox,
-        market: &PreservesMarket,
-        origin: Point,
-        worker: PreservesMarketUnloader,
+        position: Vec3,
+        yaw_rad: f32,
+        facing: u8,
+        walking: bool,
+        motion: ClerkMotion,
+        dt: f32,
+        elapsed_s: f32,
     ) {
-        let center = |point| {
-            let y = if world.worldgen().building_id_at(point) == Some(market.grocer) {
-                FLOOR
-            } else if world.tile(point).terrain == Terrain::Pavement {
-                PAVEMENT_HEIGHT
-            } else {
-                0.
-            };
-            ground(point) - ground(origin) + Vec3::Y * y
-        };
-        let walking = worker.at != worker.next && !worker.waiting;
-        let fraction = if walking { world.tick_fraction() } else { 0. };
-        let position = center(worker.at).lerp(center(worker.next), fraction);
-        let metres = market
-            .receiving
-            .iter()
-            .position(|&p| p == worker.at)
-            .unwrap_or(0) as f32;
-        let motion = ClerkMotion {
-            walk_metres: metres + fraction,
-            stride: (std::f32::consts::PI * fraction).sin(),
-            load: if worker.cargo == 0 {
-                ClerkLoad::Empty
-            } else {
-                ClerkLoad::Carry
-            },
-        };
-        let root_pose =
-            Transform::from_translation(position).with_rotation(direction(worker.facing));
+        let root_pose = Transform::from_translation(position).with_rotation(direction(facing));
         if let Ok(mut t) = transforms.get_mut(self.root) {
             *t = root_pose;
         } else {
             commands.entity(self.root).insert(root_pose);
         }
-        self.body.apply_poses(motion, commands, transforms);
+        let (posture, held_prop, move_speed) = motion.cc0_pose(walking, true);
+        if self.actor.is_none()
+            && let Some(reg) = registry
+        {
+            let dna = grocery_clerk::role_dna(self.id, "Market Clerk", InteriorUse::Retail);
+            self.actor = Some(grocery_clerk::spawn_transit_cc0_actor(
+                commands,
+                reg,
+                format!("PreservesUnloaderCC0_{}", self.id),
+                format!("preserves_unloader_{}", self.id),
+                self.id,
+                dna,
+                position,
+                yaw_rad,
+                posture,
+                Cc0PoseHint::None,
+                held_prop,
+                true,
+                (self.id & 31) as f32 * 0.13,
+                move_speed,
+                Visibility::Inherited,
+            ));
+        } else if let Some(actor_ent) = self.actor
+            && let Ok((mut actor, mut tf)) = sim_actors.get_mut(actor_ent)
+        {
+            grocery_clerk::update_transit_cc0_actor(
+                &mut actor,
+                &mut tf,
+                position,
+                yaw_rad,
+                posture,
+                Cc0PoseHint::None,
+                move_speed,
+                held_prop,
+                dt,
+                elapsed_s,
+            );
+        }
         if let Some(pose) = motion.crate_pose() {
             if let Ok(mut t) = transforms.get_mut(self.carton) {
                 *t = pose;
@@ -272,6 +319,43 @@ impl Unloader {
     }
 }
 
+fn unloader_state(
+    world: &Sandbox,
+    market: &PreservesMarket,
+    origin: Point,
+    worker: PreservesMarketUnloader,
+) -> (Vec3, f32, bool, ClerkMotion) {
+    let center = |point| {
+        let y = if world.worldgen().building_id_at(point) == Some(market.grocer) {
+            FLOOR
+        } else if world.tile(point).terrain == Terrain::Pavement {
+            PAVEMENT_HEIGHT
+        } else {
+            0.
+        };
+        ground_rel(point, origin) + Vec3::Y * y
+    };
+    let walking = worker.at != worker.next && !worker.waiting;
+    let fraction = if walking { world.tick_fraction() } else { 0. };
+    let position = center(worker.at).lerp(center(worker.next), fraction);
+    let metres = market
+        .receiving
+        .iter()
+        .position(|&p| p == worker.at)
+        .unwrap_or(0) as f32;
+    let motion = ClerkMotion {
+        walk_metres: metres + fraction,
+        stride: (std::f32::consts::PI * fraction).sin(),
+        load: if worker.cargo == 0 {
+            ClerkLoad::Empty
+        } else {
+            ClerkLoad::Carry
+        },
+    };
+    let yaw_rad = grocery_clerk::cardinal_facing_yaw_rad(worker.facing);
+    (position, yaw_rad, walking, motion)
+}
+
 struct Van {
     shell: VanShell,
     cargo: Entity,
@@ -281,19 +365,22 @@ struct Van {
 #[derive(Default)]
 pub(crate) struct Fleet(BTreeMap<Point, Van>);
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    assets: Res<ViewAssets>,
     server: Res<AssetServer>,
-    mut pool: ResMut<inhabited::CharacterAssetPool>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
     exp: Res<Expedition>,
     mut fleet: Local<Fleet>,
     mut stacks: Query<(&ReceivingCase, &mut Visibility)>,
-    mut transforms: Query<&mut Transform>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     mut visibilities: Query<&mut Visibility, Without<ReceivingCase>>,
 ) {
     let world = &exp.world;
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
     for (case, mut visible) in &mut stacks {
         let show = world
             .preserves_market_status(case.id)
@@ -377,28 +464,37 @@ pub(crate) fn sync(
                     || world.worldgen().building_id_at(worker.at) != Some(market.grocer)
             });
             if let Some(worker) = worker {
+                let (position, yaw_rad, walking, motion) =
+                    unloader_state(world, market, origin, worker);
                 van.worker
                     .get_or_insert_with(|| {
                         Unloader::spawn(
                             &mut commands,
-                            &mut meshes,
-                            &assets,
-                            &mut pool,
                             &server,
+                            registry.as_deref(),
                             market.grocer,
+                            position,
+                            yaw_rad,
+                            motion,
+                            walking,
                         )
                     })
                     .project(
                         &mut commands,
+                        registry.as_deref(),
+                        &mut sim_actors,
                         &mut transforms,
                         &mut visibilities,
-                        world,
-                        market,
-                        origin,
-                        worker,
+                        position,
+                        yaw_rad,
+                        worker.facing,
+                        walking,
+                        motion,
+                        dt,
+                        elapsed_s,
                     );
             } else if let Some(worker) = van.worker.take() {
-                commands.entity(worker.root).despawn();
+                worker.despawn(&mut commands);
             }
             fleet.0.insert(market.converter, van);
         }
@@ -406,7 +502,7 @@ pub(crate) fn sync(
     for van in previous.into_values() {
         commands.entity(van.shell.root).despawn();
         if let Some(worker) = van.worker {
-            commands.entity(worker.root).despawn();
+            worker.despawn(&mut commands);
         }
     }
 }

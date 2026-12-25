@@ -69,12 +69,23 @@ RUST_HARDCODED_RAW_TEXTURES = frozenset({
     "kits/models/wetland-reel.jpg",
 })
 
-# Dead GLBs permanently retired in Wave 3 (must never return)
+# Dead GLBs permanently retired in Wave 3 & Wave 5B (must never return)
 RETIRED_DEAD_GLBS = frozenset({
     "kits/models/transit172-shuttle.glb",
     "kits/models/airport175-commuter-aircraft.glb",
     "kits/models/airport175-regional-e175.glb",
     "kits/models/transit173-tile-liner.glb",
+    "kits/characters/cc0_human_v2_lod0.glb",
+    "kits/characters/cc0_human_v2_lod1.glb",
+    "kits/characters/modular_wardrobe_v2.glb",
+    "kits/characters/humanoid_lod1.glb",
+    "kits/models/char_claire_parisian.glb",
+    "kits/models/char_elena_alpine.glb",
+    "kits/models/char_julien_parisian.glb",
+    "kits/models/char_marcus_engineer.glb",
+    "kits/models/hero_vivid_27j_10facs.glb",
+    "kits/models/explorer-skinned.glb",
+    "kits/models/explorer-skinned-v141.glb",
 })
 
 # Intentional elevated/hanging panels, overlays mounted at parent origin, and hinged/lift door leaves
@@ -89,19 +100,12 @@ INTENTIONAL_ELEVATED_FLOOR_GAP_MODELS = frozenset({
 })
 
 PRESERVE_COLOR0_FILES = frozenset({
-    "humanoid_lod1.glb",
-    "modular_wardrobe_v2.glb",
+    "cc0_human_v3_vat.glb",
     "modular_wardrobe_v3_sculpt.glb",
+    "modular_wardrobe_v3_lod1.glb",
 })
 
 # Dynamic Rust loader patterns for KTX2 orphan hygiene
-DYNAMIC_PERSON_SURFACES = frozenset({
-    "everyday-knit",
-    "work-twill",
-    "clinic-scrub",
-    "work-denim",
-    "boot-leather",
-})
 DYNAMIC_TREE_SPECIES = frozenset({"oak", "birch"})
 KNOWN_ORPHAN_VEG_FILES = frozenset({
     "kits/vegetation/prairie-understory-nor_gl.ktx2",
@@ -352,8 +356,6 @@ def check_orphan_ktx2_and_strays(
             if stem.endswith(suf):
                 stem = stem[: -len(suf)]
                 break
-        if stem.startswith("person-") and stem[len("person-") :] in DYNAMIC_PERSON_SURFACES:
-            continue
         if rel.startswith("kits/vegetation/") and any(stem == f"{sp}-spray" for sp in DYNAMIC_TREE_SPECIES):
             continue
         if (
@@ -383,10 +385,12 @@ def check_v3_character_and_vat_parity(assets_dir: pathlib.Path) -> list[str]:
         return errors
 
     expected_v3 = {
-        "cc0_human_v3_sculpt_lod0.glb": (72, 42, None),
-        "cc0_human_v3_sculpt_lod1.glb": (38, 6, None),
+        "cc0_human_v3_sculpt_lod0.glb": (72, 42, 30000),
+        "cc0_human_v3_sculpt_lod1.glb": (38, 6, 12000),
         "cc0_human_v3_sculpt_lod2.glb": (38, 0, 4000),
-        "modular_wardrobe_v3_sculpt.glb": (72, 0, None),
+        "modular_wardrobe_v3_sculpt.glb": (72, 0, 95000),
+        "modular_wardrobe_v3_lod1.glb": (38, 0, 36000),
+        "cc0_human_v3_vat.glb": (19, 0, 900),
     }
     for fname, (exp_j, exp_m, max_t) in expected_v3.items():
         p = char_dir / fname
@@ -408,7 +412,7 @@ def check_v3_character_and_vat_parity(assets_dir: pathlib.Path) -> list[str]:
             tris = sum(mesh_tris(doc, mi) for mi in range(len(doc.get("meshes", []))))
             if tris > max_t:
                 errors.append(f"{fname}: triangles={tris} > {max_t}")
-        if fname == "modular_wardrobe_v3_sculpt.glb":
+        if fname in ("modular_wardrobe_v3_sculpt.glb", "modular_wardrobe_v3_lod1.glb"):
             mnames = [m.get("name", "") for m in doc.get("meshes", [])]
             ng = sum(1 for n in mnames if n.startswith("garment_"))
             nh = sum(1 for n in mnames if n.startswith("hair_"))
@@ -419,6 +423,10 @@ def check_v3_character_and_vat_parity(assets_dir: pathlib.Path) -> list[str]:
     vm_path = char_dir / "vat_manifest.json"
     if vm_path.is_file():
         vm = json.loads(vm_path.read_text(encoding="utf-8"))
+        if vm.get("mesh_file") != "cc0_human_v3_vat.glb":
+            errors.append(f"vat_manifest.json mesh_file={vm.get('mesh_file')!r}, expected 'cc0_human_v3_vat.glb'")
+        if len(vm.get("joint_names", [])) != 19 or "R_Foot" not in vm.get("joint_names", []):
+            errors.append(f"vat_manifest.json expected 19 joints including R_Foot")
         for key, fmt_key in (("vat_pos_file", "vat_pos_vk_format"), ("vat_nrm_file", "vat_nrm_vk_format")):
             vp = char_dir / vm[key]
             if not vp.is_file():
@@ -435,6 +443,20 @@ def check_v3_character_and_vat_parity(assets_dir: pathlib.Path) -> list[str]:
                 errors.append(f"{vp.name}: vkFormat {vk} != {vm[fmt_key]}")
             if lv != 1:
                 errors.append(f"{vp.name}: levelCount={lv}, expected 1")
+
+    # Enforce Gates C1, C2, C3 (global character VRAM <= 58 MiB, manifest SHA-256/slot parity,
+    # IBM parity < 1e-4, normalized weights, zero lower-leg skirt weights, COLOR_0 pins, hair alpha 10%-40%)
+    art_dir = pathlib.Path(__file__).resolve().parent / "art_pipeline"
+    if art_dir.is_dir():
+        if str(art_dir) not in sys.path:
+            sys.path.insert(0, str(art_dir))
+        try:
+            from check_fixture_catalog import check_char_vram
+
+            vram_res = check_char_vram(assets_dir)
+            errors.extend(vram_res.get("errors", []))
+        except Exception as exc:
+            errors.append(f"Gate C1-C3 check_char_vram import/exec failed: {exc}")
     return errors
 
 

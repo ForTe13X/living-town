@@ -185,11 +185,14 @@ impl VanShell {
         }
     }
 
-    pub(in crate::assembly_view) fn show<F: bevy::ecs::query::QueryFilter>(
+    pub(in crate::assembly_view) fn show<
+        TF: bevy::ecs::query::QueryFilter,
+        VF: bevy::ecs::query::QueryFilter,
+    >(
         &self,
         commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
-        visibilities: &mut Query<&mut Visibility, F>,
+        transforms: &mut Query<&mut Transform, TF>,
+        visibilities: &mut Query<&mut Visibility, VF>,
         transform: Transform,
         open: bool,
     ) {
@@ -255,14 +258,14 @@ impl Van {
     fn despawn(self, commands: &mut Commands) {
         commands.entity(self.shell.root).despawn();
         if let Some(worker) = self.worker {
-            commands.entity(worker.root).despawn();
+            worker.despawn(commands);
         }
     }
 
     fn project_van(
         &self,
         commands: &mut Commands,
-        transforms: &mut Query<&mut Transform>,
+        transforms: &mut Query<&mut Transform, Without<SimCastActor>>,
         visibilities: &mut Query<&mut Visibility>,
         world: &Sandbox,
         origin: Point,
@@ -287,13 +290,17 @@ impl Van {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<ViewAssets>,
     server: Res<AssetServer>,
     mut pool: ResMut<inhabited::CharacterAssetPool>,
-    mut transforms: Query<&mut Transform>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     mut visibilities: Query<&mut Visibility>,
     expedition: Res<Expedition>,
     mut fleet: Local<Fleet>,
@@ -303,6 +310,8 @@ pub(crate) fn sync(
     {
         return;
     }
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
     let mut previous = std::mem::take(&mut fleet.0);
     let origin = expedition.render_origin;
     let active = world.active_building_plan().map(|plan| plan.id);
@@ -333,28 +342,45 @@ pub(crate) fn sync(
             .worker
             .take_if(|old| worker.is_none_or(|pose| pose.id != old.id))
         {
-            commands.entity(old.root).despawn();
+            old.despawn(&mut commands);
         }
         if let Some(worker) = worker {
+            let (position, motion) = unloader_motion(world, origin, shop, transform, worker);
+            let moving = worker.at != worker.next;
+            let yaw = grocery_clerk::cardinal_facing_yaw_rad(worker.facing);
+            let (posture, held_prop, move_speed) = motion.cc0_pose(moving, true);
             let body = van.worker.get_or_insert_with(|| {
-                HandlingRig::spawn(
+                HandlingRig::spawn_with_registry(
                     &mut commands,
                     &mut meshes,
                     &assets,
                     &mut pool,
+                    registry.as_deref(),
                     lug_model(&server),
                     worker.id,
+                    "Delivery Driver",
+                    InteriorUse::Service,
+                    position,
+                    yaw,
+                    posture,
+                    held_prop,
+                    move_speed,
                 )
             });
-            let (position, motion) = unloader_motion(world, origin, shop, transform, worker);
-            body.show(
+            body.project_direct(
                 &mut commands,
+                registry.as_deref(),
+                &mut sim_actors,
                 &mut transforms,
                 &mut visibilities,
                 position,
                 worker.facing,
+                moving,
+                true,
                 motion,
                 worker.cargo,
+                dt,
+                elapsed_s,
             );
         }
         fleet.0.insert(shop, van);
@@ -370,7 +396,7 @@ pub(in crate::assembly_view) fn center(
     pose: GroceryVanPose,
 ) -> Vec3 {
     let [x, z] = pose.offset_mm.map(|offset| f32::from(offset) / 1000.);
-    ground(pose.point) - ground(origin) + Vec3::new(x, pavement(world, pose.point), z)
+    ground_rel(pose.point, origin) + Vec3::new(x, pavement(world, pose.point), z)
 }
 
 pub(in crate::assembly_view) fn heading(pose: GroceryVanPose) -> Quat {
@@ -398,7 +424,7 @@ fn unloader_motion(
         } else {
             pavement(world, point)
         };
-        ground(point) - ground(origin) + Vec3::Y * y
+        ground_rel(point, origin) + Vec3::Y * y
     };
     let fraction = world.tick_fraction();
     let distance = if worker.at == worker.next {

@@ -106,8 +106,8 @@ impl Sandbox {
         self.terrain_step_without_stretcher(from, to)
     }
 
-    /// Checks whether `point` is covered by any trunk or rural county `BridgeSpan` or
-    /// carries `Terrain::Bridge`.
+    /// Checks whether `point` is covered by any trunk, rural county, or `CableStayedCrossing`
+    /// `BridgeSpan` / deck footprint, or carries `Terrain::Bridge`.
     pub(crate) fn is_bridge_tile(&self, point: Point) -> bool {
         if self.base_tile(point).terrain == Terrain::Bridge {
             return true;
@@ -115,7 +115,48 @@ impl Sandbox {
         let WorldSource::Region(region) = self.worldgen() else {
             return false;
         };
-        region.bridge_at(point).is_some()
+        if region.bridge_at(point).is_some() {
+            return true;
+        }
+        let wx = f64::from(point.x);
+        let wz = f64::from(point.y);
+        region
+            .megaprojects_in_chunk(point.chunk())
+            .into_iter()
+            .any(|m| {
+                m.kind == worldgen::regional::MegaKind::CableStayedCrossing && {
+                    let dx = wx - m.bounds.center[0];
+                    let dz = wz - m.bounds.center[1];
+                    let c = m.bounds.angle_rad.cos();
+                    let s = m.bounds.angle_rad.sin();
+                    let lx = dx * c + dz * s;
+                    let lz = -dx * s + dz * c;
+                    lx.abs() <= m.bounds.half_extents[0] + 0.75
+                        && lz.abs() <= m.bounds.half_extents[1] + 2.0
+                }
+            })
+    }
+
+    pub(crate) fn is_citadel_graded_surface(&self, point: Point) -> bool {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return false;
+        };
+        let Some(citadel) = region.citadel() else {
+            return false;
+        };
+        for anchor in [
+            citadel.motor_court_center,
+            citadel.approach_bridge_start,
+            citadel.courtyard_center,
+        ] {
+            if point.x.abs_diff(anchor.x) <= 14 && point.y.abs_diff(anchor.y) <= 14 {
+                return true;
+            }
+        }
+        region
+            .citadel_approach_road()
+            .iter()
+            .any(|&rp| point.x.abs_diff(rp.x) <= 5 && point.y.abs_diff(rp.y) <= 5)
     }
 
     /// Evaluates terrain slope, bridge ramp transitions, foundation stairs/ramps/skirts,
@@ -148,17 +189,25 @@ impl Sandbox {
             return evaluate_step_grade(0, 0, TerrainStepKind::Bridge, to_flooded, true);
         }
 
-        // Entering or exiting a bridge via road, pavement, or longitudinal ramp approach.
+        // Entering or exiting a bridge via road, pavement, dry riverbank approach, or longitudinal ramp.
         if from_bridged && !to_bridged {
-            let ramp_or_road = matches!(to_tile.terrain, Terrain::Road | Terrain::Pavement)
-                || from_bridge.is_some_and(|span| bridge_deck_or_ramp_covers(span, to));
+            let ramp_or_road = matches!(
+                to_tile.terrain,
+                Terrain::Road | Terrain::Pavement | Terrain::Grass | Terrain::Field | Terrain::Sand
+            ) || from_bridge
+                .is_some_and(|span| bridge_deck_or_ramp_covers(span, to))
+                || self.is_bridge_tile(from);
             if ramp_or_road && to_tile.terrain != Terrain::Water {
                 return evaluate_step_grade(0, 0, TerrainStepKind::Bridge, to_flooded, false);
             }
         }
         if !from_bridged && to_bridged {
-            let ramp_or_road = matches!(from_tile.terrain, Terrain::Road | Terrain::Pavement)
-                || to_bridge.is_some_and(|span| bridge_deck_or_ramp_covers(span, from));
+            let ramp_or_road = matches!(
+                from_tile.terrain,
+                Terrain::Road | Terrain::Pavement | Terrain::Grass | Terrain::Field | Terrain::Sand
+            ) || to_bridge
+                .is_some_and(|span| bridge_deck_or_ramp_covers(span, from))
+                || self.is_bridge_tile(to);
             if ramp_or_road && from_tile.terrain != Terrain::Water {
                 return evaluate_step_grade(0, 0, TerrainStepKind::Bridge, to_flooded, true);
             }
@@ -196,8 +245,10 @@ impl Sandbox {
         let from_cm = region.height_cm(from);
         let to_cm = region.height_cm(to);
 
-        // Building floors and doorway thresholds are flat/graded locally.
+        // Building floors, non-grid building doors/interiors, and doorway thresholds are flat/graded locally.
         if (from_tile.terrain == Terrain::Floor && to_tile.terrain == Terrain::Floor)
+            || self.is_non_grid_door_or_interior(from)
+            || self.is_non_grid_door_or_interior(to)
             || matches!(
                 self.floor_edge(from, to, 0).map(|e| e.kind),
                 Some(FloorEdgeKind::Door { .. })
@@ -275,14 +326,22 @@ impl Sandbox {
             }
         }
 
-        // Graded road corridors maintain walkable engineering grades.
-        if from_tile.terrain == Terrain::Road
-            && to_tile.terrain == Terrain::Road
-            && region
-                .road_corridor_grades_in_chunk(from.chunk())
-                .into_iter()
-                .any(|g| g.sample_cm(from, from_cm).is_some() && g.sample_cm(to, to_cm).is_some())
-        {
+        // Graded road corridors, non-grid paved vehicle lanes, and Alpine Citadel switchbacks
+        // maintain drivable/walkable engineered grades (still rejecting flooded unbridged cells).
+        if self.is_citadel_graded_surface(from) && self.is_citadel_graded_surface(to) {
+            return evaluate_step_grade(
+                from_cm,
+                to_cm,
+                TerrainStepKind::RoadCorridor,
+                to_flooded,
+                to_bridged,
+            );
+        }
+        let from_engineered_road = matches!(from_tile.terrain, Terrain::Road | Terrain::Bridge)
+            || self.point_on_non_grid_road_surface(from);
+        let to_engineered_road = matches!(to_tile.terrain, Terrain::Road | Terrain::Bridge)
+            || self.point_on_non_grid_road_surface(to);
+        if from_engineered_road && to_engineered_road {
             return evaluate_step_grade(
                 from_cm,
                 to_cm,

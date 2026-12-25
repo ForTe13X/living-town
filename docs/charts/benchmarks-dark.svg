@@ -14,36 +14,36 @@
   <text x="454" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">56.8 FPS · 17.6 ms median</text>
   <line x1="32" y1="135" x2="454" y2="135" stroke="#21262d" stroke-width="1"/>
   <circle cx="38" cy="152" r="3.5" fill="#58a6ff"/>
-  <text x="50" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Instanced Retail Shelves</text>
-  <text x="454" y="156" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">1 draw call (1,248 items)</text>
+  <text x="50" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">GPU Horizon &amp; Retail</text>
+  <text x="454" y="156" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">16 km arena · 1-draw shelves</text>
   <line x1="32" y1="173" x2="454" y2="173" stroke="#21262d" stroke-width="1"/>
   <circle cx="38" cy="190" r="3.5" fill="#a371f7"/>
   <text x="50" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Frame-Rate Stability</text>
   <text x="454" y="194" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">&lt; 1.5% drift (30/60/144 Hz)</text>
   <line x1="32" y1="211" x2="454" y2="211" stroke="#21262d" stroke-width="1"/>
   <circle cx="38" cy="228" r="3.5" fill="#a371f7"/>
-  <text x="50" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Terrain Shader Budget</text>
-  <text x="454" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">&lt;= 20 texture taps</text>
+  <text x="50" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Continuum &amp; Water</text>
+  <text x="454" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">512² VRCS · Beer–Lambert RGB</text>
   <line x1="32" y1="249" x2="454" y2="249" stroke="#21262d" stroke-width="1"/>
   <circle cx="38" cy="266" r="3.5" fill="#d29922"/>
   <text x="50" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">3D Spatial Audio Engine</text>
-  <text x="454" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">24-voice HRTF &amp; Doppler</text>
+  <text x="454" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">6-room BFS · 24-voice HRTF</text>
   <line x1="32" y1="287" x2="454" y2="287" stroke="#21262d" stroke-width="1"/>
   <circle cx="38" cy="304" r="3.5" fill="#d29922"/>
-  <text x="50" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Long-Run Save Soak (4h)</text>
-  <text x="454" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">0 drift · unified save</text>
+  <text x="50" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Sharded Save &amp; Soak</text>
+  <text x="454" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">102.4k Merkle · 0 drift 4h</text>
   <rect x="486" y="8" width="462" height="324" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="506" y="38" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.6" fill="#8b949e">WORLD &amp; SIMULATION SPECS</text>
   <rect x="844" y="23" width="84" height="22" rx="11" fill="#12261e"/>
   <text x="886" y="38" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#3fb950">100% CC0</text>
   <line x1="506" y1="54" x2="928" y2="54" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="76" r="3.5" fill="#3fb950"/>
-  <text x="524" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Walk-In Interiors</text>
-  <text x="928" y="80" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">404 shops · 48 root cellars</text>
+  <text x="524" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Dual-Mode Interiors</text>
+  <text x="928" y="80" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">404 shops · enclosed ArchViz</text>
   <line x1="506" y1="97" x2="928" y2="97" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="114" r="3.5" fill="#58a6ff"/>
   <text x="524" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Procedural Facades</text>
-  <text x="928" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">3,840 material &amp; trim styles</text>
+  <text x="928" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">3,840 styles · 48 root cellars</text>
   <line x1="506" y1="135" x2="928" y2="135" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="152" r="3.5" fill="#58a6ff"/>
   <text x="524" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Vehicles &amp; Transit</text>
@@ -51,17 +51,17 @@
   <line x1="506" y1="173" x2="928" y2="173" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="190" r="3.5" fill="#a371f7"/>
   <text x="524" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Characters &amp; Cloth</text>
-  <text x="928" y="194" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Sculpted hair · pattern cloth</text>
+  <text x="928" y="194" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">36 pattern garments · 48 hair</text>
   <line x1="506" y1="211" x2="928" y2="211" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="228" r="3.5" fill="#a371f7"/>
-  <text x="524" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Terrain &amp; Water Physics</text>
-  <text x="928" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Granular tracks · shallow wakes</text>
+  <text x="524" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Night &amp; Weather PBR</text>
+  <text x="928" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">32B light tree · OpenPBR wet</text>
   <line x1="506" y1="249" x2="928" y2="249" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="266" r="3.5" fill="#d29922"/>
   <text x="524" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Asset Library</text>
-  <text x="928" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">622 CC0 full PBR · 0 paid</text>
+  <text x="928" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">613 CC0 full PBR · 0 paid</text>
   <line x1="506" y1="287" x2="928" y2="287" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="304" r="3.5" fill="#d29922"/>
   <text x="524" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Cross-GPU &amp; Tests</text>
-  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">1,826 Rust tests · Vulkan/DX12</text>
+  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">2,124 Rust tests · Vulkan/DX12</text>
 </svg>

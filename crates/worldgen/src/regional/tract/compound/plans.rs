@@ -127,6 +127,18 @@ pub(super) fn shop(
             frame.at(right - 1, REAR_WALL - 2),
         ),
     ];
+    if kind == TractShopKind::Produce && right - 1 > door_x {
+        props.push(slot(
+            frame.at(right, REAR_WALL - 3),
+            PropRole::Shelf,
+            frame.at(right - 1, REAR_WALL - 3),
+        ));
+        props.push(slot(
+            frame.at(right - 1, REAR_WALL - 3),
+            PropRole::Counter,
+            frame.at(right - 1, REAR_WALL - 2),
+        ));
+    }
     for y in front + 1..divider {
         let display = match kind {
             TractShopKind::Produce => PropRole::Table,
@@ -147,6 +159,12 @@ pub(super) fn shop(
                 Cell::Wall
             } else if v < divider {
                 Cell::Room(RoomKind::Retail)
+            } else if kind == TractShopKind::Produce
+                && v == REAR_WALL - 3
+                && u >= right - 1
+                && u > door_x
+            {
+                Cell::Room(RoomKind::Bath)
             } else if u >= right - 1 && v >= REAR_WALL - 2 {
                 // Two staff work sides face the receiving aisle. The aisle
                 // and the independent merchant stock shelf stay in Storage.

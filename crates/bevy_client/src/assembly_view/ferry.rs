@@ -3,14 +3,23 @@
 
 use super::{
     Batch, Surface, VehicleCutawayLight, VehicleCutawayOwner, VehicleCutawayRoof,
-    VehicleCutawayTarget, ViewAssets, color,
-    compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
-    ground, terrain_y,
+    VehicleCutawayTarget, ViewAssets, color, compound_grocery::grocery_clerk, ground_rel,
+    terrain_y,
 };
-use crate::{Expedition, footfall_audio::Cue, sound};
+use crate::{
+    Expedition,
+    character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
+    footfall_audio::Cue,
+    sound,
+};
 use bevy::{gltf::GltfAssetLabel, prelude::*};
-use sandbox_world::{FerryAction, FerryPose, Sandbox, VehicleCutawayKind, WORLD_TICK, WorldSource};
-use worldgen::Point;
+use sandbox_world::{
+    FerryAction, FerryPose, Sandbox, VehicleCutawayKind, WORLD_TICK, WorldSource,
+    inhabitants::Temperament,
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
+};
+use worldgen::{Point, furnishing::InteriorUse};
 
 const HULL: &str = "kits/models/vehicle-ferry.glb";
 const ROOF: &str = "kits/models/vehicle-ferry-roof.glb";
@@ -136,18 +145,98 @@ pub(crate) fn hint(world: &Sandbox) -> Option<String> {
     Some(format!("Ferry pier   /   {instruction}"))
 }
 
-/// Transform rebasing a pier baked around `pier_origin` into the current `render_origin`.
+/// Transform rebasing a pier baked around `pier_origin` into the current `render_origin`
+/// using exact signed `i32` subtraction before `f32` conversion (`ground_rel`).
 pub(crate) fn pier_rebase_transform(pier_origin: Point, render_origin: Point) -> Transform {
-    Transform::from_translation(ground(pier_origin) - ground(render_origin))
+    Transform::from_translation(ground_rel(pier_origin, render_origin))
+}
+
+/// Ferry cabin occupant slots: `[0..2]` = seated cabin passengers, `[2]` = standing captain at helm.
+pub(crate) const FERRY_CABIN_OCCUPANTS: [(Vec3, bool); 3] = [
+    (Vec3::new(-1.78, 1.48, -2.55), true),
+    (Vec3::new(1.78, 1.48, 2.10), true),
+    // Standing ferry captain behind the forward 26 m catamaran helm console.
+    (Vec3::new(0.0, 1.48, -5.35), false),
+];
+
+/// Canonical `(posture, pose_hint)` for each ferry cabin slot (`seated` passenger vs helm captain).
+#[inline]
+pub(crate) fn ferry_occupant_pose(seated: bool) -> (ActorPosture, Cc0PoseHint) {
+    if seated {
+        (ActorPosture::SitTable, Cc0PoseHint::None)
+    } else {
+        (ActorPosture::WorkTending, Cc0PoseHint::DriveVehicle)
+    }
 }
 
 struct FerryView {
     route: Point,
     root: Entity,
     roof: Entity,
-    passengers: [(Entity, Clerk, bool); 3],
+    occupants: [Option<Entity>; 3],
+    occupant_visible: [bool; 3],
     pier: Entity,
     pier_origin: Point,
+}
+
+impl FerryView {
+    fn spawn_occupants(
+        commands: &mut Commands,
+        registry: Option<&CharacterAssetRegistry>,
+        route: Point,
+        root_pose: Transform,
+        pose: &FerryPose,
+    ) -> [Option<Entity>; 3] {
+        let Some(reg) = registry else {
+            return [None; 3];
+        };
+        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
+        std::array::from_fn(|idx| {
+            let (offset, seated) = FERRY_CABIN_OCCUPANTS[idx];
+            let seed_id = ((route.x as i64 as u64) << 32)
+                ^ (route.y as i64 as u64)
+                ^ (0x4645_5252 + (idx as u64) * 31);
+            let dna = if seated {
+                let age = (24 + ((seed_id.wrapping_mul(31)) % 40)) as u8;
+                ResidentDNA::from_stable_id(seed_id, age, Temperament::Steady)
+            } else {
+                grocery_clerk::role_dna(seed_id, "Ferry Captain", InteriorUse::Service)
+            };
+            let (posture, pose_hint) = ferry_occupant_pose(seated);
+            let world_pos = root_pose.transform_point(offset);
+            // Helm captain stays visible at all times (ISO & ArchViz); cabin passengers show in cutaway.
+            let visibility = if seated {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+            Some(grocery_clerk::spawn_transit_cc0_actor(
+                commands,
+                reg,
+                format!("FerryOccupantCC0_{idx}_{seed_id}"),
+                format!("ferry_occupant_{idx}_{seed_id}"),
+                seed_id,
+                dna,
+                world_pos,
+                yaw,
+                posture,
+                pose_hint,
+                ActorHeldProp::None,
+                !seated,
+                idx as f32 * 0.31,
+                0.0,
+                visibility,
+            ))
+        })
+    }
+
+    fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.root).despawn();
+        commands.entity(self.pier).despawn();
+        for ent in self.occupants.into_iter().flatten() {
+            commands.entity(ent).despawn();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -176,10 +265,9 @@ fn spawn_pier(
     let deck_tint = color([0.46, 0.34, 0.22], 1.0);
     let post_tint = color([0.28, 0.21, 0.14], 1.0);
     let mut add_berth = |channel_pt: Point, pier_pt: Point| {
-        let dx = (channel_pt.x - origin.x) as f32;
-        let dz = (channel_pt.y - origin.y) as f32;
-        let water_y = terrain_y(world, origin, dx, dz);
-        let base = ground(channel_pt) - ground(origin) + Vec3::Y * water_y;
+        let rel = ground_rel(channel_pt, route);
+        let water_y = terrain_y(world, route, rel.x, rel.z);
+        let base = rel + Vec3::Y * water_y;
         let to_bank = Vec3::new(
             (pier_pt.x - channel_pt.x) as f32,
             0.0,
@@ -219,54 +307,65 @@ fn spawn_pier(
         .spawn((
             Mesh3d(meshes.add(batch.into_mesh())),
             MeshMaterial3d(assets.material.clone()),
-            Transform::IDENTITY,
+            pier_rebase_transform(route, origin),
             Visibility::Inherited,
         ))
         .id()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     server: Res<AssetServer>,
     assets: Res<ViewAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut pool: ResMut<super::inhabited::CharacterAssetPool>,
-    mut transforms: Query<&mut Transform>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     expedition: Res<Expedition>,
     mut scene: Local<Scene>,
 ) {
     let world = &expedition.world;
     let origin = expedition.render_origin;
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
     let Some(route) = active_route(world) else {
         if let Some(old) = scene.ferry.take() {
-            commands.entity(old.root).despawn();
-            commands.entity(old.pier).despawn();
+            old.despawn(&mut commands);
         }
         return;
     };
     let Some(pose) = world.ferry_pose(route) else {
+        if let Some(view) = scene.ferry.as_ref() {
+            let pier_tf = pier_rebase_transform(view.pier_origin, origin);
+            if let Ok(mut t) = transforms.get_mut(view.pier) {
+                *t = pier_tf;
+            } else {
+                commands.entity(view.pier).insert(pier_tf);
+            }
+        }
         return;
     };
     if dist(pose.anchor, world.player()) > VIEW_METRES
         && world.vehicle_cutaway_target() != Some(VehicleCutawayKind::Ferry)
     {
         if let Some(old) = scene.ferry.take() {
-            commands.entity(old.root).despawn();
-            commands.entity(old.pier).despawn();
+            old.despawn(&mut commands);
         }
         return;
     }
 
+    let tf = body_pose(world, &pose, origin);
     let rebuild = scene.ferry.as_ref().is_none_or(|v| v.route != route);
     if rebuild {
         if let Some(old) = scene.ferry.take() {
-            commands.entity(old.root).despawn();
-            commands.entity(old.pier).despawn();
+            old.despawn(&mut commands);
         }
         let root = commands
             .spawn((
                 WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(HULL))),
-                body_pose(world, &pose, origin),
+                tf,
                 Visibility::Inherited,
             ))
             .id();
@@ -296,40 +395,8 @@ pub(crate) fn sync(
                 ChildOf(root),
             ));
         }
-        let seat_offsets = [
-            (Vec3::new(-1.78, 1.48, -2.55), true),
-            (Vec3::new(1.78, 1.48, 2.10), true),
-            // Standing ferry captain behind the forward 26 m catamaran helm console.
-            (Vec3::new(0.0, 1.48, -5.35), false),
-        ];
-        let passengers = [0usize, 1, 2].map(|idx| {
-            let (offset, seated) = seat_offsets[idx];
-            let p_root = commands
-                .spawn((
-                    Transform::from_translation(offset),
-                    Visibility::Inherited,
-                    ChildOf(root),
-                ))
-                .id();
-            let seed_id = ((route.x as i64 as u64) << 32)
-                ^ (route.y as i64 as u64)
-                ^ (0x4645_5252 + (idx as u64) * 31);
-            let role_use = if seated {
-                worldgen::furnishing::InteriorUse::Domestic
-            } else {
-                worldgen::furnishing::InteriorUse::Service
-            };
-            let person = Clerk::attach_for_pooled(
-                &mut commands,
-                &mut meshes,
-                &assets,
-                &mut pool,
-                p_root,
-                seed_id,
-                role_use,
-            );
-            (p_root, person, seated)
-        });
+        let occupants =
+            FerryView::spawn_occupants(&mut commands, registry.as_deref(), route, tf, &pose);
         let pier = spawn_pier(
             &mut commands,
             &mut meshes,
@@ -343,14 +410,24 @@ pub(crate) fn sync(
             route,
             root,
             roof,
-            passengers,
+            occupants,
+            occupant_visible: [false, false, true],
             pier,
-            pier_origin: origin,
+            pier_origin: route,
         });
     }
 
-    if let Some(view) = scene.ferry.as_ref() {
-        let tf = body_pose(world, &pose, origin);
+    if let Some(view) = scene.ferry.as_mut() {
+        if view.occupants[0].is_none() && registry.is_some() {
+            view.occupants = FerryView::spawn_occupants(
+                &mut commands,
+                registry.as_deref(),
+                view.route,
+                tf,
+                &pose,
+            );
+            view.occupant_visible = [false, false, true];
+        }
         if let Ok(mut t) = transforms.get_mut(view.root) {
             *t = tf;
         } else {
@@ -369,24 +446,34 @@ pub(crate) fn sync(
         } else {
             Visibility::Inherited
         });
-        let motion = ClerkMotion {
-            walk_metres: 0.0,
-            stride: 0.0,
-            load: ClerkLoad::Empty,
-        };
-        for (p_root, person, seated) in &view.passengers {
-            commands.entity(*p_root).insert(if cutaway {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-            if cutaway {
-                person.apply_traveler_poses(
-                    motion,
-                    Vec3::ZERO,
-                    *seated,
-                    &mut commands,
-                    &mut transforms,
+        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
+        for (idx, (offset, seated)) in FERRY_CABIN_OCCUPANTS.iter().copied().enumerate() {
+            let Some(ent) = view.occupants[idx] else {
+                continue;
+            };
+            let visible = !seated || cutaway;
+            if view.occupant_visible[idx] != visible {
+                view.occupant_visible[idx] = visible;
+                commands.entity(ent).insert(if visible {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+            }
+            if visible && let Ok((mut actor, mut actor_tf)) = sim_actors.get_mut(ent) {
+                let world_pos = tf.transform_point(offset);
+                let (posture, pose_hint) = ferry_occupant_pose(seated);
+                grocery_clerk::update_transit_cc0_actor(
+                    &mut actor,
+                    &mut actor_tf,
+                    world_pos,
+                    yaw,
+                    posture,
+                    pose_hint,
+                    0.0,
+                    ActorHeldProp::None,
+                    dt,
+                    elapsed_s,
                 );
             }
         }
@@ -409,6 +496,19 @@ mod tests {
             Vec3::ZERO
         );
 
+        // Verify exact i32-first pier rebasing at 250 km regional coordinates (0 ULP error).
+        let far_pier = Point::new(258_411, -264_103);
+        let far_origin_a = Point::new(258_408, -264_096);
+        let far_origin_b = Point::new(258_504, -264_000);
+        assert_eq!(
+            pier_rebase_transform(far_pier, far_origin_a).translation,
+            Vec3::new(3.0, 0.0, -7.0)
+        );
+        assert_eq!(
+            pier_rebase_transform(far_pier, far_origin_b).translation,
+            Vec3::new(-93.0, 0.0, -103.0)
+        );
+
         let mut world = Sandbox::new(42);
         let route = world.player();
         assert_eq!(world.board_ferry_at(route, 0, true), FerryAction::Boarded);
@@ -418,5 +518,21 @@ mod tests {
         let action = interact(&mut expedition);
         assert_eq!(action, Some(FerryAction::Alighted));
         assert!(expedition.world.riding_ferry().is_none());
+
+        assert_eq!(
+            ferry_occupant_pose(true),
+            (ActorPosture::SitTable, Cc0PoseHint::None)
+        );
+        assert_eq!(
+            ferry_occupant_pose(false),
+            (ActorPosture::WorkTending, Cc0PoseHint::DriveVehicle)
+        );
+        for fwd in [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]] {
+            let hull_tf = Transform::from_rotation(rotation(fwd));
+            let yaw = grocery_clerk::forward_yaw_rad(fwd);
+            let hull_fwd = hull_tf.rotation * Vec3::NEG_Z;
+            let actor_fwd = Quat::from_rotation_y(yaw) * Vec3::Z;
+            assert!(hull_fwd.distance(actor_fwd) < 1e-5);
+        }
     }
 }

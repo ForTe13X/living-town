@@ -10,7 +10,7 @@ const PLOT_CHANCE: u64 = 0x2c8a_915f_3278_18a9;
 const PLOT_LAYOUT: u64 = 0xdcc0_fbf7_6bce_d5c3;
 const RELAY_X: i32 = 88;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OutpostKind {
     Storehouse,
     FieldStation,

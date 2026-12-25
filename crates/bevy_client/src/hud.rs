@@ -64,7 +64,7 @@ pub const FOCUS_RING_LIGHT_SURFACE_COLOR: Color = Color::srgb(0.05, 0.24, 0.62);
 
 /// Wrapped regional-atlas controls bar (`<= 80` chars per line, preserving every keybind label).
 pub const ATLAS_CONTROLS_BAR: &str = "WASD  Move     E  Use     I  Bag     K  Talk     J  Rest\n\
-M  Map     F12  Journal     V  View     F5 / F9  Save & load";
+M  Map     F12  Journal     V  View     P  Possess     F5 / F9  Save & load";
 /// Wrapped compact controls bar (`<= 80` chars per line, preserving every keybind label).
 pub const SIMPLE_CONTROLS_BAR: &str = "WASD  Move     E  Use     I  Bag     M  Overview\n\
 Wheel  Zoom     F5 / F9  Save & load";
@@ -994,7 +994,7 @@ pub fn update_hud(
     let objective = target(&expedition.world);
     let distance = manhattan(player, objective);
     let browsing = regional_exploration(&expedition, distance);
-    let indoors = expedition.world.active_building_plan().is_some();
+    let indoors = expedition.world.is_indoors();
     let regional_roam = browsing || expedition.world.atlas().is_some();
     let live_status = sanitize_live_status(
         expedition.status.as_str(),
@@ -1033,25 +1033,29 @@ pub fn update_hud(
         }
         _ => None,
     };
-    let design = expedition
-        .world
-        .active_building_plan()
-        .filter(|_| expedition.ordinary_play)
-        .map(|building| {
-            let address = (
-                expedition.world.seed(),
-                expedition.world.generation_version(),
-                building.id,
-            );
-            if let Some((previous, label)) = *last_design
-                && address == previous
-            {
-                return label;
-            }
+    let design = if !expedition.ordinary_play {
+        None
+    } else if let Some(building) = expedition.world.active_building_plan() {
+        let address = (
+            expedition.world.seed(),
+            expedition.world.generation_version(),
+            building.id,
+        );
+        if let Some((previous, label)) = *last_design
+            && address == previous
+        {
+            Some(label)
+        } else {
             let label = assembly_view::design_school(&expedition.world, building.id).label();
             *last_design = Some((address, label));
-            label
-        });
+            Some(label)
+        }
+    } else {
+        expedition
+            .world
+            .active_non_grid_building()
+            .map(|b| b.identity.genre.label())
+    };
     let direction = match (objective.x.cmp(&player.x), objective.y.cmp(&player.y)) {
         (std::cmp::Ordering::Equal, std::cmp::Ordering::Equal) => "HERE".into(),
         (dx, dy) => format!(
@@ -1157,7 +1161,7 @@ pub fn update_hud(
             {
                 if let Some(school) = design {
                     format!("{school} Architecture")
-                } else if expedition.world.active_building_plan().is_some() {
+                } else if expedition.world.is_indoors() {
                     "Neighborhood Interior".into()
                 } else {
                     format!("{} District", kit.0.name())
@@ -1674,5 +1678,60 @@ mod tests {
         assert!(!indoor.contains("outpost"), "got: {indoor}");
         let regional = sanitize_live_status(outpost, 0.0, false, true);
         assert!(!regional.contains("outpost"), "got: {regional}");
+    }
+
+    #[test]
+    fn v400_non_grid_building_surfaces_genre_architecture_in_hud_objective() {
+        let mut world = sandbox_world::Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            worldgen::regional::WorldFeatures::for_version(
+                worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            ),
+        )
+        .expect("v400 regional sandbox");
+        let target = match world.worldgen() {
+            sandbox_world::WorldSource::Region(region) => region
+                .non_grid_towns()
+                .iter()
+                .flat_map(|t| t.buildings.iter().copied())
+                .find_map(|b| {
+                    let fix = region.non_grid_interior_fixtures(b.id)?;
+                    Some((b, fix.entry))
+                }),
+            _ => None,
+        };
+        let (bldg, entry_pt) = target.expect("v400 non-grid building");
+        assert!(world.teleport_to_storey(worldgen::storeys::StoreyPosition {
+            point: entry_pt,
+            level: 0,
+        }));
+        let expected_genre = bldg.identity.genre.label();
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(ActiveKit(
+                crate::Kit::builtin("coastal").expect("coastal kit"),
+            ))
+            .insert_resource(Expedition::test_instance(world))
+            .add_systems(Update, update_hud);
+        app.world_mut()
+            .spawn((HudField::Objective, Text::new(""), Node::default()));
+        app.update();
+
+        let obj = app
+            .world_mut()
+            .query::<(&HudField, &Text)>()
+            .iter(app.world())
+            .find_map(|(f, t)| matches!(f, HudField::Objective).then(|| t.0.clone()))
+            .expect("Objective text");
+        assert!(
+            obj.contains(expected_genre),
+            "expected v400 genre '{expected_genre}' in HUD objective, got '{obj}'"
+        );
+        assert!(
+            !obj.contains("District"),
+            "HUD objective indoors in v400 building must not fall back to District: {obj}"
+        );
     }
 }

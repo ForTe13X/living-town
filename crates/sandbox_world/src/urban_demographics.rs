@@ -307,6 +307,45 @@ pub fn score_dwelling_bid_rent(
         + jitter * 0.35
 }
 
+/// Bid-rent relocation utility combining `score_dwelling_bid_rent`, district rent pressure
+/// (`rent_multiplier_bps`), and workplace commute impedance so households organically relocate
+/// closer to new jobs or out of overheated rent districts.
+#[allow(clippy::too_many_arguments)]
+pub fn score_relocation_dwelling(
+    monthly_income: u32,
+    desired_beds: u8,
+    has_kids: bool,
+    has_car: bool,
+    hh_culture: u8,
+    same_culture_share: f64,
+    offer: &DwellingOffer,
+    rent_multiplier_bps: u16,
+    primary_workplace: Option<Point>,
+    jitter: f64,
+) -> f64 {
+    let mut adjusted = *offer;
+    adjusted.monthly_rent_usd =
+        (offer.monthly_rent_usd * (f64::from(rent_multiplier_bps.max(5_000)) / 10_000.0)).max(50.0);
+    let base = score_dwelling_bid_rent(
+        monthly_income,
+        desired_beds,
+        has_kids,
+        has_car,
+        hh_culture,
+        same_culture_share,
+        &adjusted,
+        jitter,
+    );
+    let commute_pen = if let Some(wp) = primary_workplace {
+        let dist_m = f64::from(wp.x - offer.building.x).hypot(f64::from(wp.y - offer.building.y));
+        let scale = if has_car { 550.0 } else { 220.0 };
+        (dist_m / scale).min(8.0)
+    } else {
+        0.0
+    };
+    base - commute_pen
+}
+
 /// Gravity-impedance workplace assignment (`exp(-beta * dist_m)`) replacing uniform `idx % len()`.
 pub fn assign_weighted_workplace(
     seed: u64,
@@ -377,9 +416,11 @@ pub fn hydrate_resident_from_agent(
     if let Some(&h_idx) = households.agent_to_household.get(&slot)
         && let Some(hh) = households.households.get(h_idx)
         && let Some(member) = hh.members.iter().find(|m| m.agent == slot)
-        && member.bracket == AgeBracket::Youth
+        && (member.bracket == AgeBracket::Youth
+            || member.bracket == AgeBracket::Retiree
+            || member.occupation_role.is_some())
     {
-        resident.occupation = "Student";
+        resident.occupation = member.occupation_label();
     }
 }
 

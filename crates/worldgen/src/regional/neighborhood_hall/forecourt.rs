@@ -3,7 +3,7 @@
 use super::{CARDINAL, NeighborhoodHall, NeighborhoodHallProgram, Point, TractParcel, contains};
 use crate::regional::TractParcelKind;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NeighborhoodForecourt {
     pub hall: Point,
     pub min: Point,

@@ -12,10 +12,15 @@ pub(crate) mod network;
 mod riparian;
 
 use std::{
+    collections::hash_map::DefaultHasher,
     fs::{self, File},
+    hash::{Hash, Hasher},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
@@ -85,7 +90,9 @@ pub enum LandUse {
     Water,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum SettlementKind {
     Village,
     Town,
@@ -93,7 +100,7 @@ pub enum SettlementKind {
     Metro,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Settlement {
     pub id: u32,
     pub center: Point,
@@ -101,7 +108,9 @@ pub struct Settlement {
     pub radius: i32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum RoadClass {
     Local,
     Collector,
@@ -601,7 +610,17 @@ impl RegionAtlas {
         encoder.write_all(&payload)?;
         let compressed = encoder.finish()?;
         let hash = blake3::hash(&compressed);
-        let tmp_path = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+        static ATLAS_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = ATLAS_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tid_hasher = DefaultHasher::new();
+        std::thread::current().id().hash(&mut tid_hasher);
+        let tid_nonce = tid_hasher.finish() & 0xffff_ffff;
+        let tmp_path = path.with_extension(format!(
+            "bin.tmp.{}.{}.{:08x}",
+            std::process::id(),
+            seq,
+            tid_nonce
+        ));
         {
             let mut file = File::create(&tmp_path)?;
             file.write_all(ATLAS_CACHE_MAGIC)?;
@@ -616,6 +635,11 @@ impl RegionAtlas {
         }
         if let Err(err) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
+            // Another thread/process may have atomically published the identical deterministic
+            // cache file right ahead of us (common on Windows during concurrent same-seed tests).
+            if path.exists() {
+                return Ok(());
+            }
             return Err(err);
         }
         Ok(())
@@ -2025,5 +2049,40 @@ mod tests {
 
         assert!(RegionAtlas::decode_binary(&[], 42, false, false).is_err());
         assert!(RegionAtlas::decode_binary(&[1, 0, 0, 0], 42, false, false).is_err());
+    }
+
+    #[test]
+    fn concurrent_same_seed_atlas_cache_writes_never_collide() {
+        let atlas = RegionAtlas::new(42);
+        let dir = std::env::temp_dir().join(format!("sl_d14_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("atlas-42-v300.bin");
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let atlas_ref = &atlas;
+                let path_ref = &target;
+                scope.spawn(move || {
+                    for _ in 0..3 {
+                        atlas_ref
+                            .save_cached(path_ref, 300, 3)
+                            .expect("concurrent save_cached must never collide with os error 2");
+                    }
+                });
+            }
+        });
+
+        assert!(target.is_file(), "published atlas cache file must exist");
+        let leftover_tmps = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftover_tmps, 0, "no orphan .tmp files may remain");
+        let loaded =
+            RegionAtlas::try_load_cached(&target, 42, 300, 3).expect("reloaded cache must verify");
+        assert_eq!(loaded.settlements().len(), atlas.settlements().len());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

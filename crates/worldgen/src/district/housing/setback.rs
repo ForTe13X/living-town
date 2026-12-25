@@ -12,7 +12,7 @@ enum Edge {
     FarSide,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct TopSetback {
     rear: u8,
     far_side: u8,

@@ -19,6 +19,9 @@ pub const DEFAULT_PACK_JSON: &str = include_str!("../../../../assets/rules/commo
 /// Embedded Report 17 `v9c` modular venue variants soft-clause overlay (`13` clauses, `V9_S01..V9_S13`).
 pub const MODULAR_VARIANTS_OVERLAY_JSON: &str =
     include_str!("../../../../assets/rules/overlays/modular_variants_v9c.json");
+/// Embedded Wave 7 `v54` everyday SKU `ObjectTraits` overlay (`ItemKind` `71..=86`).
+pub const EVERYDAY_SKUS_OVERLAY_JSON: &str =
+    include_str!("../../../../assets/rules/overlays/everyday_skus_v54.json");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RawPack {
@@ -135,6 +138,15 @@ impl CompiledDiagram {
     /// Compile the embedded baseline pack merged in-memory with `modular_variants_v9c.json` (`v45`).
     pub fn with_modular_variants_overlay() -> Result<Self, String> {
         Self::from_json_with_overlays(DEFAULT_PACK_JSON, &[MODULAR_VARIANTS_OVERLAY_JSON])
+    }
+
+    /// Compile the embedded baseline pack merged in-memory with `everyday_skus_v54.json` (`v54`),
+    /// populating `ObjectTraits` for `ItemKind` `71..=86` without mutating frozen `commonsense_v1.json`.
+    pub fn with_everyday_skus_overlay() -> Result<Self, String> {
+        Self::from_json_with_overlays(
+            DEFAULT_PACK_JSON,
+            &[MODULAR_VARIANTS_OVERLAY_JSON, EVERYDAY_SKUS_OVERLAY_JSON],
+        )
     }
 
     /// Compile a base JSON commonsense pack merged in-memory with zero or more optional overlay
@@ -374,6 +386,15 @@ pub fn modular_variants_diagram() -> &'static CompiledDiagram {
     })
 }
 
+/// Process-wide lazily compiled baseline pack + `modular_variants_v9c` + `everyday_skus_v54` overlays.
+pub fn everyday_skus_diagram() -> &'static CompiledDiagram {
+    static CELL: OnceLock<CompiledDiagram> = OnceLock::new();
+    CELL.get_or_init(|| match CompiledDiagram::with_everyday_skus_overlay() {
+        Ok(d) => d,
+        Err(msg) => panic!("embedded commonsense + everyday_skus_v54 overlay is invalid: {msg}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +430,48 @@ mod tests {
                 .soft_clauses
                 .iter()
                 .any(|c| c.id == "V9_S13_late_night_youth_unaccompanied_penalty")
+        );
+    }
+
+    #[test]
+    fn v54_everyday_skus_overlay_populates_traits_without_touching_frozen_g3_pack() {
+        let base = default_diagram();
+        let merged = everyday_skus_diagram();
+        assert_eq!(merged.hard_axioms.len(), base.hard_axioms.len());
+        assert!(
+            merged
+                .item_traits(ItemKind::Umbrella)
+                .has(ObjectTraits::RAIN_SHIELD)
+        );
+        assert!(
+            merged
+                .item_traits(ItemKind::ColdMedicine)
+                .has(ObjectTraits::PERSONAL_HYGIENE)
+        );
+        assert!(
+            merged
+                .item_traits(ItemKind::Shampoo)
+                .has(ObjectTraits::PERSONAL_HYGIENE)
+        );
+        assert!(
+            merged
+                .item_traits(ItemKind::LightBulb)
+                .has(ObjectTraits::LIGHT_SOURCE)
+        );
+        assert!(
+            merged
+                .item_traits(ItemKind::PastryBox)
+                .has(ObjectTraits::HANDHELD_EDIBLE)
+        );
+        assert!(
+            merged
+                .item_traits(ItemKind::CraftSoda)
+                .has(ObjectTraits::COLD_BEVERAGE)
+        );
+        assert!(
+            merged
+                .item_traits(ItemKind::CastIronPan)
+                .has(ObjectTraits::HEAT_HAZARD)
         );
     }
 }

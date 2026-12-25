@@ -17,19 +17,19 @@ use super::{GrainStation, RegionalWorld, roads::Leg};
 const ORDER: u64 = 0x0d75_6b18_56bf_65ca;
 const TARGET_PAIRS: usize = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConstructionKind {
     Reclamation,
     Precast,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConstructionTier {
     Compact,
     Standard,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConstructionTile {
     Ground,
     Vehicle,
@@ -54,7 +54,9 @@ impl ConstructionTile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum ConstructionFinish {
     GravelApron,
     CrusherPad,
@@ -65,7 +67,7 @@ pub enum ConstructionFinish {
     Verge,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConstructionYard {
     /// Staff entrance and, for the precast hall, grade BuildingPlan key.
     pub id: Point,
@@ -112,7 +114,7 @@ impl ConstructionYard {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConstructionPair {
     pub reclamation: ConstructionYard,
     pub precast: ConstructionYard,
@@ -131,7 +133,9 @@ impl ConstructionPair {
 
 type YardCells = BTreeMap<Point, ConstructionTile>;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 struct Owner {
     index: usize,
     receiver: bool,
@@ -147,13 +151,13 @@ impl Owner {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ConstructionChunk {
     cells: BTreeMap<Point, (Owner, ConstructionTile)>,
     yards: BTreeSet<Owner>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ConstructionAtlas {
     pairs: Vec<ConstructionPair>,
     chunks: FxHashMap<ChunkCoord, ConstructionChunk>,

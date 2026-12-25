@@ -60,7 +60,7 @@ fn macro_bin(point: Point) -> Point {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct GardenSiteRef {
     is_urban: bool,
     index: usize,
@@ -72,13 +72,14 @@ struct FrontGardenBinData {
     cells: FxHashMap<Point, (Point, usize)>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct FrontGardenMacroBin {
     sites: Vec<GardenSiteRef>,
+    #[serde(skip)]
     resolved: OnceLock<FrontGardenBinData>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FrontGardenAtlas {
     bins: BTreeMap<(i32, i32), FrontGardenMacroBin>,
     touching_bins: FxHashMap<(i32, i32), Vec<(i32, i32)>>,

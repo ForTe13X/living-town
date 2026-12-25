@@ -53,6 +53,7 @@ pub(crate) struct LifetimeTrackDriver {
     harness: Option<LifetimeTrackHarness>,
     captured_shots: Vec<String>,
     anomaly_shots: usize,
+    elapsed_sim_minutes: u32,
     written: bool,
 }
 
@@ -64,6 +65,7 @@ impl LifetimeTrackDriver {
             harness: None,
             captured_shots: Vec::new(),
             anomaly_shots: 0,
+            elapsed_sim_minutes: 0,
             written: false,
         }
     }
@@ -86,38 +88,69 @@ impl LifetimeTrackDriver {
     }
 }
 
-/// Find a clean walkable interior room tile inside the resident's building for ArchViz inspection.
+/// Find a clean walkable interior room tile inside the resident's building for ArchViz inspection
+/// (supporting both legacy grid `BuildingPlan`s and `v400 --non-grid-towns` `NonGridInteriorFixtures`).
 fn find_indoor_room_tile(
     world: &sandbox_world::Sandbox,
     anchor: StoreyPosition,
 ) -> Option<StoreyPosition> {
-    let bid = world.effective_building_id_at(anchor.point)?;
-    let plan = world
-        .buildings_in_chunk(bid.chunk())
-        .into_iter()
-        .find(|p| p.id == bid)?;
-    let storeys = worldgen::storeys::plan_building(&plan);
-    let floor = storeys.floor(anchor.level).or_else(|| storeys.floor(0))?;
-    // Prefer an open Living / Kitchen / Rest room cell away from walls for wide 2-point framing.
-    floor
-        .cells
-        .iter()
-        .filter(|c| matches!(c.kind, FloorCellKind::Room(_)))
-        .max_by_key(|c| {
-            [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                .into_iter()
-                .filter(|&(dx, dy)| {
-                    matches!(
-                        floor.cell(worldgen::Point::new(c.point.x + dx, c.point.y + dy)),
-                        Some(FloorCellKind::Room(_))
-                    )
+    if let Some(bid) = world.effective_building_id_at(anchor.point)
+        && let Some(plan) = world
+            .buildings_in_chunk(bid.chunk())
+            .into_iter()
+            .find(|p| p.id == bid)
+    {
+        let storeys = worldgen::storeys::plan_building(&plan);
+        if let Some(floor) = storeys.floor(anchor.level).or_else(|| storeys.floor(0)) {
+            // Prefer an open Living / Kitchen / Rest room cell away from walls for wide 2-point framing.
+            if let Some(cell) = floor
+                .cells
+                .iter()
+                .filter(|c| matches!(c.kind, FloorCellKind::Room(_)))
+                .max_by_key(|c| {
+                    [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .into_iter()
+                        .filter(|&(dx, dy)| {
+                            matches!(
+                                floor.cell(worldgen::Point::new(c.point.x + dx, c.point.y + dy)),
+                                Some(FloorCellKind::Room(_))
+                            )
+                        })
+                        .count()
                 })
-                .count()
-        })
-        .map(|c| StoreyPosition {
-            point: c.point,
-            level: floor.level,
-        })
+            {
+                return Some(StoreyPosition {
+                    point: cell.point,
+                    level: floor.level,
+                });
+            }
+        }
+    }
+    if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+        && region.features().non_grid_towns
+        && let Some(bldg) = region.non_grid_building_at_door_or_interior(anchor.point)
+        && let Some(fx) = region.non_grid_interior_fixtures(bldg.id)
+    {
+        let pt = fx
+            .interior_tiles
+            .iter()
+            .copied()
+            .max_by_key(|&p| {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .into_iter()
+                    .filter(|&(dx, dy)| {
+                        fx.interior_tiles
+                            .contains(&worldgen::Point::new(p.x + dx, p.y + dy))
+                    })
+                    .count()
+            })
+            .unwrap_or(fx.entry);
+        return Some(StoreyPosition {
+            point: pt,
+            level: 0,
+        });
+    }
+    None
 }
 
 pub(crate) fn drive(
@@ -164,6 +197,13 @@ pub(crate) fn drive(
                 return;
             };
             if idx >= harness.cohort.len() {
+                // Ensure a complete 24-hour (1,440-minute) circadian cycle has been simulated and
+                // sampled before writing `lifetime-track-report.json`, even when `target_count < 16`.
+                while driver.elapsed_sim_minutes < 1_440 {
+                    exp.world.step_living_world(15);
+                    driver.elapsed_sim_minutes = driver.elapsed_sim_minutes.saturating_add(15);
+                    let _ = harness.observe_world(&exp.world);
+                }
                 if !driver.written {
                     if let Err(err) = harness.write_artifacts(&exp.capture_dir) {
                         eprintln!("Lifetime-track artifact write error: {err}");
@@ -176,18 +216,22 @@ pub(crate) fn drive(
 
             let target_min = CHECKPOINT_MINUTES[idx % CHECKPOINT_MINUTES.len()];
             let cur_min = exp.world.world_clock().minute_of_day;
-            let advance_min = if target_min >= cur_min {
+            let mut advance_min = if target_min > cur_min {
                 target_min - cur_min
-            } else {
+            } else if target_min < cur_min {
                 (1_440 - cur_min) + target_min
+            } else {
+                15
             };
-            let steps = (advance_min / 15).clamp(1, 24);
-            for _ in 0..steps {
-                exp.world.step_living_world(15);
-                let _ = harness.observe_world(&exp.world);
+            let mut new_anomalies = Vec::new();
+            while advance_min > 0 {
+                let slice = advance_min.min(15);
+                exp.world.step_living_world(u64::from(slice));
+                driver.elapsed_sim_minutes =
+                    driver.elapsed_sim_minutes.saturating_add(u32::from(slice));
+                new_anomalies.extend(harness.observe_world(&exp.world));
+                advance_min -= slice;
             }
-            exp.world.set_clock_minute_of_day(target_min);
-            let new_anomalies = harness.observe_world(&exp.world);
 
             let rep = harness.cohort[idx].clone();
             let focus_pt = exp
@@ -211,7 +255,7 @@ pub(crate) fn drive(
                     let _ = exp.world.move_near_outdoor(focus_pt.point, 24);
                 }
                 exp.camera_mode = CameraMode::ArchVizPerspective;
-                exp.force_exterior = exp.world.active_building_plan().is_none();
+                exp.force_exterior = !exp.world.is_indoors();
                 exp.zoom = 1.0;
             } else {
                 // Step cleanly onto the sidewalk/street outside the resident's house so the full

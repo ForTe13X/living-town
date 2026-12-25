@@ -5,11 +5,15 @@
 //! `PCG_V3_REGION_GENERATOR_VERSION = 400`, `false` for `v215` and `v300`).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     f64::consts::{PI, TAU},
+    sync::{Arc, OnceLock},
 };
 
+use parking_lot::Mutex;
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     CHUNK_SIZE, ChunkCoord, Point,
@@ -175,6 +179,84 @@ pub enum ParcelUse {
     Commercial,
     Civic,
     PocketPark,
+    Industrial,
+}
+
+/// Functional interior program assigned deterministically to each [`NonGridBuilding`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum NonGridBuildingRole {
+    ResidentialHouse,
+    ApartmentBlock,
+    GroceryShop,
+    DinerCafe,
+    BarLounge,
+    CinemaEntertainment,
+    WorkshopIndustrial,
+    WarehouseDepot,
+    CivicHall,
+    ClinicApothecary,
+    HotelLodging,
+}
+
+/// Interactive interior fixture anchor class inside a [`NonGridBuilding`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum NonGridFixtureKind {
+    Bed,
+    Toilet,
+    Shower,
+    Vanity,
+    Stove,
+    Fridge,
+    DiningSeat,
+    Workstation,
+    RetailShelf,
+    EntertainmentSeat,
+    ArcadeCabinet,
+    BookshopShelf,
+    StageSeat,
+}
+
+/// Walkable multi-storey interior fixture anchor inside a [`NonGridBuilding`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct NonGridFixtureAnchor {
+    pub point: Point,
+    pub level: i8,
+    pub kind: NonGridFixtureKind,
+    pub facing: u8,
+}
+
+/// Deterministic walkable interior floor & role-appropriate fixture layout for a [`NonGridBuilding`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonGridInteriorFixtures {
+    pub building_id: u64,
+    pub settlement_id: u32,
+    pub role: NonGridBuildingRole,
+    pub door: Point,
+    pub approach: Point,
+    pub entry: Point,
+    pub interior_tiles: Vec<Point>,
+    pub storey_count: u8,
+    pub stair_tile: Point,
+    pub anchors: Vec<NonGridFixtureAnchor>,
+    pub beds: Vec<NonGridFixtureAnchor>,
+    pub toilets: Vec<NonGridFixtureAnchor>,
+    pub showers: Vec<NonGridFixtureAnchor>,
+    pub vanities: Vec<NonGridFixtureAnchor>,
+    pub kitchens: Vec<NonGridFixtureAnchor>,
+    pub dining_seats: Vec<NonGridFixtureAnchor>,
+    pub workstations: Vec<NonGridFixtureAnchor>,
+    pub retail_shelves: Vec<NonGridFixtureAnchor>,
+    pub entertainment_seats: Vec<NonGridFixtureAnchor>,
+}
+
+impl NonGridInteriorFixtures {
+    /// Iterator over cooking stove anchors within `kitchens`.
+    pub fn stoves(&self) -> impl Iterator<Item = NonGridFixtureAnchor> + '_ {
+        self.kitchens
+            .iter()
+            .copied()
+            .filter(|a| a.kind == NonGridFixtureKind::Stove)
+    }
 }
 
 /// Architectural massing & frontage typology assigned by the `v11a` perimeter-block grammar.
@@ -267,6 +349,53 @@ impl NonGridBuilding {
         let lx = dx * c + dz * s;
         let lz = -dx * s + dz * c;
         lx.abs() <= self.obb.half_extents[0] + pad_m && lz.abs() <= self.obb.half_extents[1] + pad_m
+    }
+
+    /// Deterministic functional interior role for this non-grid building, balancing housing,
+    /// daily-life retail/dining/entertainment, workshops/warehouses, clinics, hotels, and civic halls.
+    pub fn role(self) -> NonGridBuildingRole {
+        match self.use_kind {
+            ParcelUse::Residential => {
+                if self.storeys >= 3
+                    || matches!(
+                        self.typology,
+                        NonGridTypology::SteppedPodiumTower
+                            | NonGridTypology::CornerAnchor
+                            | NonGridTypology::PerimeterL
+                            | NonGridTypology::PerimeterU
+                    )
+                {
+                    NonGridBuildingRole::ApartmentBlock
+                } else {
+                    NonGridBuildingRole::ResidentialHouse
+                }
+            }
+            ParcelUse::Commercial => match (self.style_hash >> 4) % 16 {
+                0..=4 => NonGridBuildingRole::GroceryShop,
+                5..=8 => NonGridBuildingRole::DinerCafe,
+                9..=10 => NonGridBuildingRole::BarLounge,
+                11 => NonGridBuildingRole::CinemaEntertainment,
+                12..=13 => NonGridBuildingRole::ClinicApothecary,
+                14 => {
+                    if self.storeys >= 3 {
+                        NonGridBuildingRole::HotelLodging
+                    } else {
+                        NonGridBuildingRole::ApartmentBlock
+                    }
+                }
+                _ => NonGridBuildingRole::ApartmentBlock,
+            },
+            ParcelUse::Civic => match (self.style_hash >> 4) % 4 {
+                0..=1 => NonGridBuildingRole::CivicHall,
+                2 => NonGridBuildingRole::ClinicApothecary,
+                _ => NonGridBuildingRole::CinemaEntertainment,
+            },
+            ParcelUse::PocketPark => NonGridBuildingRole::CivicHall,
+            ParcelUse::Industrial => match (self.style_hash >> 4) % 3 {
+                0 | 1 => NonGridBuildingRole::WorkshopIndustrial,
+                _ => NonGridBuildingRole::WarehouseDepot,
+            },
+        }
     }
 }
 
@@ -361,10 +490,14 @@ pub struct NonGridTownPlan {
     pub metrics: UrbanMorphologyMetrics,
     pub urban_metrics: Option<UrbanPlanningMetrics>,
     pub polycentric_centers: Vec<Point>,
+    actual_graph_r: f64,
     edge_bins: BTreeMap<Point, Vec<usize>>,
     parcel_bins: BTreeMap<Point, Vec<usize>>,
     building_bins: BTreeMap<Point, Vec<usize>>,
     owner_chunk_buildings: BTreeMap<ChunkCoord, Vec<usize>>,
+    walkable_door_and_approach: FxHashSet<Point>,
+    door_or_interior_owner: FxHashMap<Point, usize>,
+    chunk_edges: OnceLock<FxHashMap<ChunkCoord, Box<[u32]>>>,
 }
 
 impl NonGridTownPlan {
@@ -429,7 +562,7 @@ impl NonGridTownPlan {
                 is_sliver,
                 &mut parcels,
             );
-            if urban_planning && !is_sliver && (perim > 210.0 || has_long_edge(&outer, 78.0)) {
+            if !is_sliver && (perim > 200.0 || has_long_edge(&outer, 72.0)) {
                 emit_midblock_alley(&outer, &mut nodes, &mut edges);
             }
         }
@@ -444,6 +577,7 @@ impl NonGridTownPlan {
         };
 
         let metrics = compute_metrics(&nodes, &edges);
+        let actual_graph_r = compute_actual_graph_radius_m(settlement.center, &nodes, &edges);
 
         let mut edge_bins: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
         for (idx, edge) in edges.iter().enumerate() {
@@ -492,6 +626,7 @@ impl NonGridTownPlan {
             settlement.id,
             settlement.center,
             settlement.radius,
+            actual_graph_r,
             &blocks,
             &mut parcels,
             &mut edges,
@@ -533,13 +668,23 @@ impl NonGridTownPlan {
             metrics,
             urban_metrics,
             polycentric_centers,
+            actual_graph_r,
             edge_bins,
             parcel_bins,
             building_bins: BTreeMap::new(),
             owner_chunk_buildings: BTreeMap::new(),
+            walkable_door_and_approach: FxHashSet::default(),
+            door_or_interior_owner: FxHashMap::default(),
+            chunk_edges: OnceLock::new(),
         };
         plan.rebuild_building_indices();
         plan
+    }
+
+    /// Actual built street-graph max radius in metres around `self.center`.
+    #[inline]
+    pub fn actual_graph_radius_m(&self) -> f64 {
+        self.actual_graph_r
     }
 
     /// Evaluate the automated Report 19 §4 Axiom `P7` "City Checkup" against `district_doctrine.ron`.
@@ -660,8 +805,21 @@ impl NonGridTownPlan {
     }
 
     fn rebuild_building_indices(&mut self) {
+        self.actual_graph_r = compute_actual_graph_radius_m(self.center, &self.nodes, &self.edges);
         self.building_bins.clear();
         self.owner_chunk_buildings.clear();
+        self.walkable_door_and_approach.clear();
+        self.door_or_interior_owner.clear();
+
+        let mut all_approaches = FxHashSet::default();
+        let mut all_doors = FxHashSet::default();
+        for b in &self.buildings {
+            self.walkable_door_and_approach.insert(b.door_world);
+            self.walkable_door_and_approach.insert(b.approach_world);
+            all_doors.insert(b.door_world);
+            all_approaches.insert(b.approach_world);
+        }
+
         for (idx, b) in self.buildings.iter().enumerate() {
             let r = b.obb.half_extents[0].hypot(b.obb.half_extents[1]).ceil() as i32 + 2;
             let cx = b.obb.center[0].round() as i32;
@@ -676,10 +834,32 @@ impl NonGridTownPlan {
                         .push(idx);
                 }
             }
+            for extra in [b.door_world, b.approach_world] {
+                let eb = bin_point(extra.x, extra.y);
+                let list = self.building_bins.entry(eb).or_default();
+                if !list.contains(&idx) {
+                    list.push(idx);
+                }
+            }
             self.owner_chunk_buildings
                 .entry(b.owner_chunk())
                 .or_default()
                 .push(idx);
+
+            self.door_or_interior_owner.insert(b.door_world, idx);
+            let (_, interior_tiles) = compute_walkable_interior_tiles(*b);
+            for pt in interior_tiles {
+                if !all_approaches.contains(&pt) || all_doors.contains(&pt) {
+                    self.door_or_interior_owner.entry(pt).or_insert(idx);
+                }
+            }
+        }
+        // Guarantee exterior `approach_world` tiles are never classified as indoor unless they
+        // explicitly coincide with a building's own `door_world`.
+        for ap in all_approaches {
+            if !all_doors.contains(&ap) {
+                self.door_or_interior_owner.remove(&ap);
+            }
         }
     }
 
@@ -690,11 +870,25 @@ impl NonGridTownPlan {
             .unwrap_or_default()
     }
 
+    /// O(1) lookup returning the [`NonGridBuilding`] owning `point` as its `door_world` or
+    /// walkable interior floor tile (never matches an exterior `approach_world`).
+    #[inline]
+    pub fn building_at_door_or_interior(&self, point: Point) -> Option<NonGridBuilding> {
+        self.door_or_interior_owner
+            .get(&point)
+            .and_then(|&idx| self.buildings.get(idx).copied())
+    }
+
     pub fn point_blocked_by_building(
         &self,
         point: Point,
         exclude: &mut impl FnMut(&NonGridBuilding) -> bool,
     ) -> bool {
+        if self.walkable_door_and_approach.contains(&point)
+            || self.door_or_interior_owner.contains_key(&point)
+        {
+            return false;
+        }
         let bin = bin_point(point.x, point.y);
         let Some(indices) = self.building_bins.get(&bin) else {
             return false;
@@ -703,48 +897,97 @@ impl NonGridTownPlan {
         let wz = f64::from(point.y);
         for &idx in indices {
             let b = &self.buildings[idx];
-            if point == b.door_world || point == b.approach_world || exclude(b) {
+            if point == b.door_world || point == b.approach_world {
                 continue;
             }
-            if b.contains_padded(wx, wz, 0.15) {
-                return true;
+            if !b.contains_padded(wx, wz, 0.15) {
+                continue;
             }
+            if exclude(b) {
+                continue;
+            }
+            return true;
         }
         false
     }
 
-    pub fn edges_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridRoadEdge> {
-        let o = coord.origin();
-        let b0 = bin_point(o.x - 8, o.y - 8);
-        let b1 = bin_point(o.x + CHUNK_SIZE + 8, o.y + CHUNK_SIZE + 8);
-        let mut ids = BTreeSet::new();
-        for by in b0.y..=b1.y {
-            for bx in b0.x..=b1.x {
-                if let Some(list) = self.edge_bins.get(&Point::new(bx, by)) {
-                    ids.extend(list.iter().copied());
+    fn build_chunk_edges_index(&self) -> FxHashMap<ChunkCoord, Box<[u32]>> {
+        let mut map: FxHashMap<ChunkCoord, Vec<u32>> = FxHashMap::default();
+        for (idx, edge) in self.edges.iter().enumerate() {
+            if edge.points.len() < 2 {
+                continue;
+            }
+            let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+            let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &[x, y] in &edge.points {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            let margin = f64::from(edge.tier.half_width_m()) + 4.0;
+            let eb0 = bin_point((min_x - margin) as i32, (min_y - margin) as i32);
+            let eb1 = bin_point((max_x + margin) as i32, (max_y + margin) as i32);
+
+            let c0 =
+                Point::new((min_x - 21.0).floor() as i32, (min_y - 21.0).floor() as i32).chunk();
+            let c1 = Point::new((max_x + 21.0).ceil() as i32, (max_y + 21.0).ceil() as i32).chunk();
+            for cy in c0.y..=c1.y {
+                for cx in c0.x..=c1.x {
+                    let coord = ChunkCoord::new(cx, cy);
+                    let o = coord.origin();
+                    let cb0 = bin_point(o.x - 8, o.y - 8);
+                    let cb1 = bin_point(o.x + CHUNK_SIZE + 8, o.y + CHUNK_SIZE + 8);
+                    if eb0.x > cb1.x || eb1.x < cb0.x || eb0.y > cb1.y || eb1.y < cb0.y {
+                        continue;
+                    }
+                    let pad_min_x = f64::from(o.x) - 20.0;
+                    let pad_min_y = f64::from(o.y) - 20.0;
+                    let pad_max_x = f64::from(o.x + CHUNK_SIZE) + 20.0;
+                    let pad_max_y = f64::from(o.y + CHUNK_SIZE) + 20.0;
+                    let hits = edge.points.windows(2).any(|seg| {
+                        let sx0 = seg[0][0].min(seg[1][0]);
+                        let sx1 = seg[0][0].max(seg[1][0]);
+                        let sy0 = seg[0][1].min(seg[1][1]);
+                        let sy1 = seg[0][1].max(seg[1][1]);
+                        sx1 >= pad_min_x && sx0 <= pad_max_x && sy1 >= pad_min_y && sy0 <= pad_max_y
+                    });
+                    if hits {
+                        map.entry(coord).or_default().push(idx as u32);
+                    }
                 }
             }
         }
-        let min_x = f64::from(o.x) - 8.0;
-        let min_y = f64::from(o.y) - 8.0;
-        let max_x = f64::from(o.x + CHUNK_SIZE) + 8.0;
-        let max_y = f64::from(o.y + CHUNK_SIZE) + 8.0;
-        let pad_min_x = min_x - 12.0;
-        let pad_min_y = min_y - 12.0;
-        let pad_max_x = max_x + 12.0;
-        let pad_max_y = max_y + 12.0;
-        ids.into_iter()
-            .map(|id| &self.edges[id])
-            .filter(|e| {
-                e.points.windows(2).any(|seg| {
-                    let sx0 = seg[0][0].min(seg[1][0]);
-                    let sx1 = seg[0][0].max(seg[1][0]);
-                    let sy0 = seg[0][1].min(seg[1][1]);
-                    let sy1 = seg[0][1].max(seg[1][1]);
-                    sx1 >= pad_min_x && sx0 <= pad_max_x && sy1 >= pad_min_y && sy0 <= pad_max_y
-                })
-            })
-            .cloned()
+        map.into_iter()
+            .map(|(k, v)| (k, v.into_boxed_slice()))
+            .collect()
+    }
+
+    #[inline]
+    pub fn edge_ids_in_chunk(&self, coord: ChunkCoord) -> &[u32] {
+        self.chunk_edges
+            .get_or_init(|| self.build_chunk_edges_index())
+            .get(&coord)
+            .map_or(&[], Box::as_ref)
+    }
+
+    #[inline]
+    pub fn edges_iter_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = &NonGridRoadEdge> + '_ {
+        self.edge_ids_in_chunk(coord)
+            .iter()
+            .map(|&id| &self.edges[id as usize])
+    }
+
+    pub fn edges_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridRoadEdge> {
+        let ids = self.edge_ids_in_chunk(coord);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        ids.iter()
+            .map(|&id| self.edges[id as usize].clone())
             .collect()
     }
 
@@ -777,11 +1020,82 @@ impl NonGridTownPlan {
     }
 }
 
-#[derive(Default)]
+const EDGE_ARC_CACHE_SHARDS: usize = 32;
+
+struct NearbyTownList {
+    inline: [usize; 8],
+    len: usize,
+    overflow: Option<Vec<usize>>,
+}
+
+impl NearbyTownList {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn insert_sorted(&mut self, id: usize) {
+        if let Some(vec) = &mut self.overflow {
+            if let Err(pos) = vec.binary_search(&id) {
+                vec.insert(pos, id);
+            }
+            return;
+        }
+        let slice = &self.inline[..self.len];
+        let Err(pos) = slice.binary_search(&id) else {
+            return;
+        };
+        if self.len < self.inline.len() {
+            self.inline.copy_within(pos..self.len, pos + 1);
+            self.inline[pos] = id;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.extend_from_slice(&self.inline[..pos]);
+            vec.push(id);
+            vec.extend_from_slice(&self.inline[pos..self.len]);
+            self.overflow = Some(vec);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match &self.overflow {
+            Some(vec) => vec.as_slice(),
+            None => &self.inline[..self.len],
+        }
+    }
+}
+
+type ArcEdgeShard = Mutex<FxHashMap<ChunkCoord, Arc<[NonGridRoadEdge]>>>;
+
 pub struct NonGridTownAtlas {
     towns: Vec<NonGridTownPlan>,
     by_settlement: BTreeMap<u32, usize>,
     chunk_towns: BTreeMap<Point, Vec<usize>>,
+    building_by_id: FxHashMap<u64, (usize, usize)>,
+    empty_edges_arc: Arc<[NonGridRoadEdge]>,
+    arc_edge_shards: Box<[ArcEdgeShard]>,
+}
+
+impl Default for NonGridTownAtlas {
+    fn default() -> Self {
+        Self {
+            towns: Vec::new(),
+            by_settlement: BTreeMap::new(),
+            chunk_towns: BTreeMap::new(),
+            building_by_id: FxHashMap::default(),
+            empty_edges_arc: Arc::<[NonGridRoadEdge]>::from([]),
+            arc_edge_shards: (0..EDGE_ARC_CACHE_SHARDS)
+                .map(|_| Mutex::new(FxHashMap::default()))
+                .collect(),
+        }
+    }
 }
 
 impl NonGridTownAtlas {
@@ -791,13 +1105,46 @@ impl NonGridTownAtlas {
     }
 
     #[allow(dead_code)]
-    #[allow(dead_code)]
     pub(crate) fn build_with_reserved(
         seed: u64,
         atlas: &RegionAtlas,
         reserved_obbs: &[OrientedBox],
     ) -> Self {
         Self::build_planned(seed, atlas, reserved_obbs, false)
+    }
+
+    fn from_towns(towns: Vec<NonGridTownPlan>) -> Self {
+        let mut by_settlement = BTreeMap::new();
+        let mut chunk_towns: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
+        let mut building_by_id: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
+        for (idx, town) in towns.iter().enumerate() {
+            by_settlement.insert(town.settlement_id, idx);
+            let r = town.radius_m + 32;
+            let b0 = bin_point(town.center.x - r, town.center.y - r);
+            let b1 = bin_point(town.center.x + r, town.center.y + r);
+            for by in b0.y..=b1.y {
+                for bx in b0.x..=b1.x {
+                    chunk_towns.entry(Point::new(bx, by)).or_default().push(idx);
+                }
+            }
+            for (b_idx, b) in town.buildings.iter().enumerate() {
+                building_by_id.insert(b.id, (idx, b_idx));
+                for pt in [b.door_world, b.approach_world] {
+                    let pb = bin_point(pt.x, pt.y);
+                    let list = chunk_towns.entry(pb).or_default();
+                    if !list.contains(&idx) {
+                        list.push(idx);
+                    }
+                }
+            }
+        }
+        Self {
+            towns,
+            by_settlement,
+            chunk_towns,
+            building_by_id,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn build_planned(
@@ -812,24 +1159,7 @@ impl NonGridTownAtlas {
             .par_iter()
             .map(|&s| NonGridTownPlan::build_planned(seed, atlas, s, reserved_obbs, urban_planning))
             .collect();
-        let mut by_settlement = BTreeMap::new();
-        let mut chunk_towns: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
-        for (idx, town) in towns.iter().enumerate() {
-            by_settlement.insert(town.settlement_id, idx);
-            let r = town.radius_m + 32;
-            let b0 = bin_point(town.center.x - r, town.center.y - r);
-            let b1 = bin_point(town.center.x + r, town.center.y + r);
-            for by in b0.y..=b1.y {
-                for bx in b0.x..=b1.x {
-                    chunk_towns.entry(Point::new(bx, by)).or_default().push(idx);
-                }
-            }
-        }
-        Self {
-            towns,
-            by_settlement,
-            chunk_towns,
-        }
+        Self::from_towns(towns)
     }
 
     pub fn towns(&self) -> &[NonGridTownPlan] {
@@ -842,53 +1172,209 @@ impl NonGridTownAtlas {
             .map(|&idx| &self.towns[idx])
     }
 
-    fn town_indices_near_chunk(&self, coord: ChunkCoord) -> BTreeSet<usize> {
+    #[inline]
+    fn town_indices_near_chunk(&self, coord: ChunkCoord) -> NearbyTownList {
         let origin = coord.origin();
         let b0 = bin_point(origin.x - 40, origin.y - 40);
         let b1 = bin_point(origin.x + CHUNK_SIZE + 40, origin.y + CHUNK_SIZE + 40);
-        let mut town_ids = BTreeSet::new();
+        let mut town_ids = NearbyTownList::new();
         for by in b0.y..=b1.y {
             for bx in b0.x..=b1.x {
                 if let Some(indices) = self.chunk_towns.get(&Point::new(bx, by)) {
-                    town_ids.extend(indices.iter().copied());
+                    for &id in indices {
+                        town_ids.insert_sorted(id);
+                    }
                 }
             }
         }
         town_ids
     }
 
+    /// Zero-allocation, lock-free iterator over all [`NonGridRoadEdge`]s overlapping `coord`.
+    pub fn road_edges_iter_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = &NonGridRoadEdge> + '_ {
+        let nearby = self.town_indices_near_chunk(coord);
+        let mut idx_buf = [usize::MAX; 8];
+        let overflow = nearby.overflow;
+        let inline_len = if overflow.is_some() { 0 } else { nearby.len };
+        idx_buf[..inline_len].copy_from_slice(&nearby.inline[..inline_len]);
+        let inline_iter = idx_buf
+            .into_iter()
+            .take(inline_len)
+            .flat_map(move |t_idx| self.towns[t_idx].edges_iter_in_chunk(coord));
+        let overflow_iter = overflow
+            .into_iter()
+            .flatten()
+            .flat_map(move |t_idx| self.towns[t_idx].edges_iter_in_chunk(coord));
+        inline_iter.chain(overflow_iter)
+    }
+
+    /// Cached zero-copy [`Arc`] slice of [`NonGridRoadEdge`]s overlapping `coord`.
+    pub fn road_edges_arc_in_chunk(&self, coord: ChunkCoord) -> Arc<[NonGridRoadEdge]> {
+        let nearby = self.town_indices_near_chunk(coord);
+        if nearby.as_slice().is_empty() {
+            return Arc::clone(&self.empty_edges_arc);
+        }
+        let shard_idx = ((coord.x.wrapping_mul(73_856_093)) ^ (coord.y.wrapping_mul(19_349_663)))
+            as usize
+            & (EDGE_ARC_CACHE_SHARDS - 1);
+        if let Some(hit) = self.arc_edge_shards[shard_idx].lock().get(&coord) {
+            return Arc::clone(hit);
+        }
+        let mut edges = Vec::new();
+        for &idx in nearby.as_slice() {
+            edges.extend(self.towns[idx].edges_iter_in_chunk(coord).cloned());
+        }
+        let arc: Arc<[NonGridRoadEdge]> = if edges.is_empty() {
+            Arc::clone(&self.empty_edges_arc)
+        } else {
+            Arc::from(edges.into_boxed_slice())
+        };
+        let mut guard = self.arc_edge_shards[shard_idx].lock();
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(coord, Arc::clone(&arc));
+        arc
+    }
+
+    /// Zero-allocation O(1) check whether `point` lies inside a motorized non-grid roadway lane
+    /// (excluding pedestrian `RoadTier::Alley`).
+    #[inline]
+    pub fn point_inside_vehicle_lane(&self, point: Point) -> bool {
+        let coord = point.chunk();
+        let nearby = self.town_indices_near_chunk(coord);
+        if nearby.as_slice().is_empty() {
+            return false;
+        }
+        let px = f64::from(point.x);
+        let pz = f64::from(point.y);
+        for &t_idx in nearby.as_slice() {
+            for edge in self.towns[t_idx].edges_iter_in_chunk(coord) {
+                if edge.tier == RoadTier::Alley {
+                    continue;
+                }
+                let hw = f64::from(edge.tier.half_width_m());
+                let lim2 = hw * hw;
+                if edge.points.windows(2).any(|seg| {
+                    pt_seg_dist_sq_2d(px, pz, seg[0][0], seg[0][1], seg[1][0], seg[1][1]) < lim2
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn road_edges_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridRoadEdge> {
+        let nearby = self.town_indices_near_chunk(coord);
         let mut out = Vec::new();
-        for idx in self.town_indices_near_chunk(coord) {
-            out.extend(self.towns[idx].edges_in_chunk(coord));
+        for &idx in nearby.as_slice() {
+            out.extend(self.towns[idx].edges_iter_in_chunk(coord).cloned());
         }
         out
     }
 
     pub fn parcels_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridParcel> {
+        let nearby = self.town_indices_near_chunk(coord);
         let mut out = Vec::new();
-        for idx in self.town_indices_near_chunk(coord) {
+        for &idx in nearby.as_slice() {
             out.extend(self.towns[idx].parcels_in_chunk(coord));
         }
         out
     }
 
     pub(crate) fn prune_buildings(&mut self, mut reject: impl FnMut(&NonGridBuilding) -> bool) {
+        let mut any_changed = false;
         for town in &mut self.towns {
             let before = town.buildings.len();
             town.buildings.retain(|b| !reject(b));
             if town.buildings.len() != before {
                 town.rebuild_building_indices();
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.building_by_id.clear();
+            for (t_idx, town) in self.towns.iter().enumerate() {
+                for (b_idx, b) in town.buildings.iter().enumerate() {
+                    self.building_by_id.insert(b.id, (t_idx, b_idx));
+                }
             }
         }
     }
 
+    /// Bin-backed O(1) lookup returning the [`NonGridBuilding`] whose `door_world` or walkable
+    /// interior floor occupies `point` (zero chunk-seam misses; never matches exterior `approach_world`).
+    pub fn building_at_door_or_interior(&self, point: Point) -> Option<NonGridBuilding> {
+        let bin = bin_point(point.x, point.y);
+        let indices = self.chunk_towns.get(&bin)?;
+        for &t_idx in indices {
+            if let Some(b) = self.towns[t_idx].building_at_door_or_interior(point) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// O(1) lookup of a [`NonGridBuilding`] by stable `building_id`.
+    pub fn building_by_id(&self, building_id: u64) -> Option<NonGridBuilding> {
+        let &(t_idx, b_idx) = self.building_by_id.get(&building_id)?;
+        self.towns.get(t_idx)?.buildings.get(b_idx).copied()
+    }
+
+    /// Deterministic walkable interior floor tiles & typed multi-storey fixture anchors for `building_id`.
+    pub fn interior_fixtures(&self, building_id: u64) -> Option<NonGridInteriorFixtures> {
+        let b = self.building_by_id(building_id)?;
+        Some(build_non_grid_interior_fixtures(b))
+    }
+
     pub fn buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridBuilding> {
+        let nearby = self.town_indices_near_chunk(coord);
         let mut out = Vec::new();
-        for idx in self.town_indices_near_chunk(coord) {
+        for &idx in nearby.as_slice() {
             out.extend(self.towns[idx].buildings_owned_in_chunk(coord));
         }
         out
+    }
+
+    /// Iterate every [`NonGridBuilding`] in spatial bins within `±radius_m` of `center` (O(1) local window).
+    pub(crate) fn for_each_building_near(
+        &self,
+        center: Point,
+        radius_m: i32,
+        mut f: impl FnMut(&NonGridBuilding),
+    ) {
+        let b0 = bin_point(center.x - radius_m, center.y - radius_m);
+        let b1 = bin_point(center.x + radius_m, center.y + radius_m);
+        let mut town_ids = NearbyTownList::new();
+        for by in b0.y..=b1.y {
+            for bx in b0.x..=b1.x {
+                if let Some(indices) = self.chunk_towns.get(&Point::new(bx, by)) {
+                    for &id in indices {
+                        town_ids.insert_sorted(id);
+                    }
+                }
+            }
+        }
+        let mut seen = rustc_hash::FxHashSet::default();
+        for &t_idx in town_ids.as_slice() {
+            let town = &self.towns[t_idx];
+            for by in b0.y..=b1.y {
+                for bx in b0.x..=b1.x {
+                    if let Some(b_indices) = town.building_bins.get(&Point::new(bx, by)) {
+                        for &b_idx in b_indices {
+                            let b = &town.buildings[b_idx];
+                            if seen.insert(b.id) {
+                                f(b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn point_blocked_by_building(
@@ -917,7 +1403,10 @@ impl NonGridTownAtlas {
         let pz = f64::from(point.y);
         for &idx in indices {
             let town = &self.towns[idx];
-            let r = f64::from(town.radius_m) + margin_m;
+            // Cap non-grid town core radius to `actual_graph_r + 32 m` so `is_legacy_building_suppressed`
+            // (called with `margin_m = 4.0`) caps cleanly at `actual_graph_r + 36 m` instead of erasing
+            // outer `settlement_tracts` / `housing_mix` belts out to `2.5 km` (`#597` Phase B).
+            let r = (town.actual_graph_r + 32.0).min(f64::from(town.radius_m)) + margin_m;
             let dx = px - f64::from(town.center.x);
             let dz = pz - f64::from(town.center.y);
             if dx * dx + dz * dz <= r * r {
@@ -925,6 +1414,595 @@ impl NonGridTownAtlas {
             }
         }
         false
+    }
+
+    pub(crate) fn encode_binary(&self, out: &mut Vec<u8>) {
+        use crate::design::{ArchitecturalGenre, BuiltEpoch, CultureEnclave};
+        let put_u32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+        let put_i32 = |o: &mut Vec<u8>, v: i32| o.extend_from_slice(&v.to_le_bytes());
+        let put_u64 = |o: &mut Vec<u8>, v: u64| o.extend_from_slice(&v.to_le_bytes());
+        let put_f32 = |o: &mut Vec<u8>, v: f32| o.extend_from_slice(&v.to_bits().to_le_bytes());
+        let put_f64 = |o: &mut Vec<u8>, v: f64| o.extend_from_slice(&v.to_bits().to_le_bytes());
+        let put_pt = |o: &mut Vec<u8>, p: Point| {
+            put_i32(o, p.x);
+            put_i32(o, p.y);
+        };
+        let put_obb = |o: &mut Vec<u8>, b: OrientedBox| {
+            put_f64(o, b.center[0]);
+            put_f64(o, b.center[1]);
+            put_f64(o, b.half_extents[0]);
+            put_f64(o, b.half_extents[1]);
+            put_f64(o, b.angle_rad);
+        };
+
+        put_u32(out, self.towns.len() as u32);
+        for t in &self.towns {
+            put_u32(out, t.settlement_id);
+            put_pt(out, t.center);
+            put_i32(out, t.radius_m);
+            out.push(match t.archetype {
+                TownArchetype::MetroHybrid => 0,
+                TownArchetype::RiverBendPort => 1,
+                TownArchetype::RailJunctionTown => 2,
+                TownArchetype::HistoricMarketTown => 3,
+                TownArchetype::HillsideVillage => 4,
+                TownArchetype::SuburbanPod => 5,
+            });
+            put_u32(out, t.nodes.len() as u32);
+            for n in &t.nodes {
+                put_u32(out, n.id as u32);
+                put_f64(out, n.pos[0]);
+                put_f64(out, n.pos[1]);
+                put_u32(out, n.degree as u32);
+            }
+            put_u32(out, t.edges.len() as u32);
+            for e in &t.edges {
+                put_u32(out, e.id as u32);
+                put_u32(out, e.from as u32);
+                put_u32(out, e.to as u32);
+                out.push(match e.tier {
+                    RoadTier::Arterial => 0,
+                    RoadTier::Collector => 1,
+                    RoadTier::Local => 2,
+                    RoadTier::Alley => 3,
+                });
+                out.push(u8::from(e.allow_heavy_freight) | (u8::from(e.has_bike_lane) << 1));
+                put_u32(out, e.points.len() as u32);
+                for &[x, y] in &e.points {
+                    put_f64(out, x);
+                    put_f64(out, y);
+                }
+            }
+            put_u32(out, t.blocks.len() as u32);
+            for b in &t.blocks {
+                put_u32(out, b.id as u32);
+                put_u32(out, b.vertices.len() as u32);
+                for &[x, y] in &b.vertices {
+                    put_f64(out, x);
+                    put_f64(out, y);
+                }
+                put_f64(out, b.area_m2);
+                put_f64(out, b.compactness);
+                out.push(u8::from(b.is_sliver));
+            }
+            put_u32(out, t.parcels.len() as u32);
+            for p in &t.parcels {
+                put_u32(out, p.id as u32);
+                put_u32(out, p.block_id as u32);
+                put_u32(out, p.vertices.len() as u32);
+                for &[x, y] in &p.vertices {
+                    put_f64(out, x);
+                    put_f64(out, y);
+                }
+                put_obb(out, p.obb);
+                put_f64(out, p.area_m2);
+                put_f64(out, p.frontage_m);
+                put_f64(out, p.frontage_edge.0[0]);
+                put_f64(out, p.frontage_edge.0[1]);
+                put_f64(out, p.frontage_edge.1[0]);
+                put_f64(out, p.frontage_edge.1[1]);
+                out.push(match p.use_kind {
+                    ParcelUse::Residential => 0,
+                    ParcelUse::Commercial => 1,
+                    ParcelUse::Civic => 2,
+                    ParcelUse::PocketPark => 3,
+                    ParcelUse::Industrial => 4,
+                });
+            }
+            put_u32(out, t.buildings.len() as u32);
+            for b in &t.buildings {
+                put_u64(out, b.id);
+                put_u32(out, b.settlement_id);
+                put_u32(out, b.block_id as u32);
+                put_u32(out, b.parcel_id as u32);
+                out.push(match b.use_kind {
+                    ParcelUse::Residential => 0,
+                    ParcelUse::Commercial => 1,
+                    ParcelUse::Civic => 2,
+                    ParcelUse::PocketPark => 3,
+                    ParcelUse::Industrial => 4,
+                });
+                put_obb(out, b.obb);
+                out.push(b.front_side);
+                out.push(b.storeys);
+                out.push(match b.typology {
+                    NonGridTypology::SteppedPodiumTower => 0,
+                    NonGridTypology::CornerAnchor => 1,
+                    NonGridTypology::PerimeterL => 2,
+                    NonGridTypology::PerimeterU => 3,
+                    NonGridTypology::StreetwallShop => 4,
+                    NonGridTypology::RowhouseBay => 5,
+                    NonGridTypology::CivicHall => 6,
+                    NonGridTypology::DetachedLCottage => 7,
+                });
+                out.push(b.party_sides);
+                put_u64(out, b.style_hash);
+                put_pt(out, b.door_world);
+                put_pt(out, b.approach_world);
+                out.push(match b.identity.genre {
+                    ArchitecturalGenre::ArtsAndCrafts => 0,
+                    ArchitecturalGenre::ArtDeco => 1,
+                    ArchitecturalGenre::BauhausModern => 2,
+                    ArchitecturalGenre::PrairieChicago => 3,
+                    ArchitecturalGenre::IndustrialHeritage => 4,
+                    ArchitecturalGenre::BeauxArtsHaussmann => 5,
+                    ArchitecturalGenre::NordicTimberBrick => 6,
+                    ArchitecturalGenre::MachiyaTimber => 7,
+                    ArchitecturalGenre::JapaneseMinimalConcrete => 8,
+                    ArchitecturalGenre::MassTimberContemporary => 9,
+                });
+                out.push(match b.identity.epoch {
+                    BuiltEpoch::Pre1900 => 0,
+                    BuiltEpoch::Interwar1920 => 1,
+                    BuiltEpoch::MidCentury1960 => 2,
+                    BuiltEpoch::LateModern1995 => 3,
+                    BuiltEpoch::Contemporary2020 => 4,
+                });
+                out.push(match b.identity.enclave {
+                    CultureEnclave::None => 0,
+                    CultureEnclave::EastAsianQuarter => 1,
+                    CultureEnclave::ContinentalBoulevard => 2,
+                    CultureEnclave::NordicHarbor => 3,
+                    CultureEnclave::IndustrialArts => 4,
+                });
+                out.push(u8::from(b.identity.adaptive_reuse));
+                out.push(b.identity.palette_idx);
+                out.push(b.identity.patina);
+                out.extend_from_slice(&b.identity.block_datum_cm.to_le_bytes());
+            }
+            put_u32(out, t.central_parks as u32);
+            put_u32(out, t.civic_squares as u32);
+            put_u32(out, t.reclaimed_brownfields as u32);
+            put_u32(out, t.adaptive_reuse_buildings as u32);
+            put_u32(out, t.waterfront_capped_buildings as u32);
+            put_u32(out, t.venue_slots.len() as u32);
+            for v in &t.venue_slots {
+                put_pt(out, v.center);
+                put_f64(out, v.angle_rad);
+                put_f32(out, v.width_m);
+                put_f32(out, v.depth_m);
+                out.push(u8::from(v.is_plaza));
+            }
+            put_f64(out, t.metrics.boeing_phi);
+            put_f64(out, t.metrics.entropy_unweighted);
+            put_f64(out, t.metrics.entropy_weighted);
+            put_f64(out, t.metrics.three_way_ratio);
+            put_f64(out, t.metrics.four_way_ratio);
+            put_f64(out, t.metrics.dead_end_ratio);
+            put_f64(out, t.metrics.avg_node_degree);
+            put_f64(out, t.metrics.avg_circuity);
+            if let Some(um) = t.urban_metrics {
+                out.push(1);
+                put_f64(out, um.epoch_entropy_bits);
+                put_f64(out, um.median_core_block_perimeter_m);
+                put_f64(out, um.alley_length_share);
+                put_f64(out, um.residential_core_share);
+                put_f64(out, um.park_access_400m_ratio);
+                put_f64(out, um.choice_retail_corr);
+                put_u32(out, um.polycentric_nodes as u32);
+            } else {
+                out.push(0);
+            }
+            put_u32(out, t.polycentric_centers.len() as u32);
+            for &pc in &t.polycentric_centers {
+                put_pt(out, pc);
+            }
+        }
+    }
+
+    pub(crate) fn decode_binary(cur: &mut &[u8]) -> Result<Self, String> {
+        use crate::design::{ArchitecturalGenre, BuildingIdentity, BuiltEpoch, CultureEnclave};
+        let get_u8 = |c: &mut &[u8]| -> Result<u8, String> {
+            let (&b, rest) = c
+                .split_first()
+                .ok_or_else(|| "EOF decoding NonGridTownAtlas u8".to_string())?;
+            *c = rest;
+            Ok(b)
+        };
+        let get_u16 = |c: &mut &[u8]| -> Result<u16, String> {
+            let (b, rest) = c
+                .split_first_chunk::<2>()
+                .ok_or_else(|| "EOF decoding NonGridTownAtlas u16".to_string())?;
+            *c = rest;
+            Ok(u16::from_le_bytes(*b))
+        };
+        let get_u32 = |c: &mut &[u8]| -> Result<u32, String> {
+            let (b, rest) = c
+                .split_first_chunk::<4>()
+                .ok_or_else(|| "EOF decoding NonGridTownAtlas u32".to_string())?;
+            *c = rest;
+            Ok(u32::from_le_bytes(*b))
+        };
+        let get_i32 = |c: &mut &[u8]| -> Result<i32, String> {
+            let (b, rest) = c
+                .split_first_chunk::<4>()
+                .ok_or_else(|| "EOF decoding NonGridTownAtlas i32".to_string())?;
+            *c = rest;
+            Ok(i32::from_le_bytes(*b))
+        };
+        let get_u64 = |c: &mut &[u8]| -> Result<u64, String> {
+            let (b, rest) = c
+                .split_first_chunk::<8>()
+                .ok_or_else(|| "EOF decoding NonGridTownAtlas u64".to_string())?;
+            *c = rest;
+            Ok(u64::from_le_bytes(*b))
+        };
+        let get_f32 = |c: &mut &[u8]| -> Result<f32, String> { Ok(f32::from_bits(get_u32(c)?)) };
+        let get_f64 = |c: &mut &[u8]| -> Result<f64, String> { Ok(f64::from_bits(get_u64(c)?)) };
+        let get_pt =
+            |c: &mut &[u8]| -> Result<Point, String> { Ok(Point::new(get_i32(c)?, get_i32(c)?)) };
+        let get_obb = |c: &mut &[u8]| -> Result<OrientedBox, String> {
+            Ok(OrientedBox {
+                center: [get_f64(c)?, get_f64(c)?],
+                half_extents: [get_f64(c)?, get_f64(c)?],
+                angle_rad: get_f64(c)?,
+            })
+        };
+        let decode_use = |b: u8| -> Result<ParcelUse, String> {
+            match b {
+                0 => Ok(ParcelUse::Residential),
+                1 => Ok(ParcelUse::Commercial),
+                2 => Ok(ParcelUse::Civic),
+                3 => Ok(ParcelUse::PocketPark),
+                4 => Ok(ParcelUse::Industrial),
+                other => Err(format!("unknown ParcelUse {other}")),
+            }
+        };
+
+        let town_count = get_u32(cur)? as usize;
+        if town_count > 4_096 {
+            return Err("NonGridTownAtlas town count exceeds cap".into());
+        }
+        let mut towns = Vec::with_capacity(town_count);
+        for _ in 0..town_count {
+            let settlement_id = get_u32(cur)?;
+            let center = get_pt(cur)?;
+            let radius_m = get_i32(cur)?;
+            let archetype = match get_u8(cur)? {
+                0 => TownArchetype::MetroHybrid,
+                1 => TownArchetype::RiverBendPort,
+                2 => TownArchetype::RailJunctionTown,
+                3 => TownArchetype::HistoricMarketTown,
+                4 => TownArchetype::HillsideVillage,
+                5 => TownArchetype::SuburbanPod,
+                other => return Err(format!("unknown TownArchetype {other}")),
+            };
+            let n_nodes = get_u32(cur)? as usize;
+            if n_nodes > 500_000 {
+                return Err("NonGridTownPlan nodes cap exceeded".into());
+            }
+            let mut nodes = Vec::with_capacity(n_nodes);
+            for _ in 0..n_nodes {
+                nodes.push(NonGridNode {
+                    id: get_u32(cur)? as usize,
+                    pos: [get_f64(cur)?, get_f64(cur)?],
+                    degree: get_u32(cur)? as usize,
+                });
+            }
+            let n_edges = get_u32(cur)? as usize;
+            if n_edges > 500_000 {
+                return Err("NonGridTownPlan edges cap exceeded".into());
+            }
+            let mut edges = Vec::with_capacity(n_edges);
+            for _ in 0..n_edges {
+                let id = get_u32(cur)? as usize;
+                let from = get_u32(cur)? as usize;
+                let to = get_u32(cur)? as usize;
+                let tier = match get_u8(cur)? {
+                    0 => RoadTier::Arterial,
+                    1 => RoadTier::Collector,
+                    2 => RoadTier::Local,
+                    3 => RoadTier::Alley,
+                    other => return Err(format!("unknown RoadTier {other}")),
+                };
+                let flags = get_u8(cur)?;
+                let n_pts = get_u32(cur)? as usize;
+                if n_pts > 100_000 {
+                    return Err("NonGridRoadEdge points cap exceeded".into());
+                }
+                let mut points = Vec::with_capacity(n_pts);
+                for _ in 0..n_pts {
+                    points.push([get_f64(cur)?, get_f64(cur)?]);
+                }
+                edges.push(NonGridRoadEdge {
+                    id,
+                    from,
+                    to,
+                    tier,
+                    points,
+                    allow_heavy_freight: (flags & 1) != 0,
+                    has_bike_lane: (flags & 2) != 0,
+                });
+            }
+            let n_blocks = get_u32(cur)? as usize;
+            if n_blocks > 500_000 {
+                return Err("NonGridTownPlan blocks cap exceeded".into());
+            }
+            let mut blocks = Vec::with_capacity(n_blocks);
+            for _ in 0..n_blocks {
+                let id = get_u32(cur)? as usize;
+                let n_v = get_u32(cur)? as usize;
+                if n_v > 65_536 {
+                    return Err("NonGridBlock vertices cap exceeded".into());
+                }
+                let mut vertices = Vec::with_capacity(n_v);
+                for _ in 0..n_v {
+                    vertices.push([get_f64(cur)?, get_f64(cur)?]);
+                }
+                let area_m2 = get_f64(cur)?;
+                let compactness = get_f64(cur)?;
+                let is_sliver = get_u8(cur)? != 0;
+                blocks.push(NonGridBlock {
+                    id,
+                    vertices,
+                    area_m2,
+                    compactness,
+                    is_sliver,
+                });
+            }
+            let n_parcels = get_u32(cur)? as usize;
+            if n_parcels > 1_000_000 {
+                return Err("NonGridTownPlan parcels cap exceeded".into());
+            }
+            let mut parcels = Vec::with_capacity(n_parcels);
+            for _ in 0..n_parcels {
+                let id = get_u32(cur)? as usize;
+                let block_id = get_u32(cur)? as usize;
+                let n_v = get_u32(cur)? as usize;
+                if n_v > 4_096 {
+                    return Err("NonGridParcel vertices cap exceeded".into());
+                }
+                let mut vertices = Vec::with_capacity(n_v);
+                for _ in 0..n_v {
+                    vertices.push([get_f64(cur)?, get_f64(cur)?]);
+                }
+                let obb = get_obb(cur)?;
+                let area_m2 = get_f64(cur)?;
+                let frontage_m = get_f64(cur)?;
+                let frontage_edge = (
+                    [get_f64(cur)?, get_f64(cur)?],
+                    [get_f64(cur)?, get_f64(cur)?],
+                );
+                let use_kind = decode_use(get_u8(cur)?)?;
+                parcels.push(NonGridParcel {
+                    id,
+                    block_id,
+                    vertices,
+                    obb,
+                    area_m2,
+                    frontage_m,
+                    frontage_edge,
+                    use_kind,
+                });
+            }
+            let n_buildings = get_u32(cur)? as usize;
+            if n_buildings > 1_000_000 {
+                return Err("NonGridTownPlan buildings cap exceeded".into());
+            }
+            let mut buildings = Vec::with_capacity(n_buildings);
+            for _ in 0..n_buildings {
+                let id = get_u64(cur)?;
+                let b_sid = get_u32(cur)?;
+                let block_id = get_u32(cur)? as usize;
+                let parcel_id = get_u32(cur)? as usize;
+                let use_kind = decode_use(get_u8(cur)?)?;
+                let obb = get_obb(cur)?;
+                let front_side = get_u8(cur)?;
+                let storeys = get_u8(cur)?;
+                let typology = match get_u8(cur)? {
+                    0 => NonGridTypology::SteppedPodiumTower,
+                    1 => NonGridTypology::CornerAnchor,
+                    2 => NonGridTypology::PerimeterL,
+                    3 => NonGridTypology::PerimeterU,
+                    4 => NonGridTypology::StreetwallShop,
+                    5 => NonGridTypology::RowhouseBay,
+                    6 => NonGridTypology::CivicHall,
+                    7 => NonGridTypology::DetachedLCottage,
+                    other => return Err(format!("unknown NonGridTypology {other}")),
+                };
+                let party_sides = get_u8(cur)?;
+                let style_hash = get_u64(cur)?;
+                let door_world = get_pt(cur)?;
+                let approach_world = get_pt(cur)?;
+                let genre = match get_u8(cur)? {
+                    0 => ArchitecturalGenre::ArtsAndCrafts,
+                    1 => ArchitecturalGenre::ArtDeco,
+                    2 => ArchitecturalGenre::BauhausModern,
+                    3 => ArchitecturalGenre::PrairieChicago,
+                    4 => ArchitecturalGenre::IndustrialHeritage,
+                    5 => ArchitecturalGenre::BeauxArtsHaussmann,
+                    6 => ArchitecturalGenre::NordicTimberBrick,
+                    7 => ArchitecturalGenre::MachiyaTimber,
+                    8 => ArchitecturalGenre::JapaneseMinimalConcrete,
+                    9 => ArchitecturalGenre::MassTimberContemporary,
+                    other => return Err(format!("unknown ArchitecturalGenre {other}")),
+                };
+                let epoch = match get_u8(cur)? {
+                    0 => BuiltEpoch::Pre1900,
+                    1 => BuiltEpoch::Interwar1920,
+                    2 => BuiltEpoch::MidCentury1960,
+                    3 => BuiltEpoch::LateModern1995,
+                    4 => BuiltEpoch::Contemporary2020,
+                    other => return Err(format!("unknown BuiltEpoch {other}")),
+                };
+                let enclave = match get_u8(cur)? {
+                    0 => CultureEnclave::None,
+                    1 => CultureEnclave::EastAsianQuarter,
+                    2 => CultureEnclave::ContinentalBoulevard,
+                    3 => CultureEnclave::NordicHarbor,
+                    4 => CultureEnclave::IndustrialArts,
+                    other => return Err(format!("unknown CultureEnclave {other}")),
+                };
+                let adaptive_reuse = get_u8(cur)? != 0;
+                let palette_idx = get_u8(cur)?;
+                let patina = get_u8(cur)?;
+                let block_datum_cm = get_u16(cur)?;
+                buildings.push(NonGridBuilding {
+                    id,
+                    settlement_id: b_sid,
+                    block_id,
+                    parcel_id,
+                    use_kind,
+                    obb,
+                    front_side,
+                    storeys,
+                    typology,
+                    party_sides,
+                    style_hash,
+                    door_world,
+                    approach_world,
+                    identity: BuildingIdentity {
+                        genre,
+                        epoch,
+                        enclave,
+                        adaptive_reuse,
+                        palette_idx,
+                        patina,
+                        block_datum_cm,
+                    },
+                });
+            }
+            let central_parks = get_u32(cur)? as usize;
+            let civic_squares = get_u32(cur)? as usize;
+            let reclaimed_brownfields = get_u32(cur)? as usize;
+            let adaptive_reuse_buildings = get_u32(cur)? as usize;
+            let waterfront_capped_buildings = get_u32(cur)? as usize;
+            let n_slots = get_u32(cur)? as usize;
+            if n_slots > 65_536 {
+                return Err("venue_slots cap exceeded".into());
+            }
+            let mut venue_slots = Vec::with_capacity(n_slots);
+            for _ in 0..n_slots {
+                venue_slots.push(VenueSlot {
+                    center: get_pt(cur)?,
+                    angle_rad: get_f64(cur)?,
+                    width_m: get_f32(cur)?,
+                    depth_m: get_f32(cur)?,
+                    is_plaza: get_u8(cur)? != 0,
+                });
+            }
+            let metrics = UrbanMorphologyMetrics {
+                boeing_phi: get_f64(cur)?,
+                entropy_unweighted: get_f64(cur)?,
+                entropy_weighted: get_f64(cur)?,
+                three_way_ratio: get_f64(cur)?,
+                four_way_ratio: get_f64(cur)?,
+                dead_end_ratio: get_f64(cur)?,
+                avg_node_degree: get_f64(cur)?,
+                avg_circuity: get_f64(cur)?,
+            };
+            let urban_metrics = if get_u8(cur)? != 0 {
+                Some(UrbanPlanningMetrics {
+                    epoch_entropy_bits: get_f64(cur)?,
+                    median_core_block_perimeter_m: get_f64(cur)?,
+                    alley_length_share: get_f64(cur)?,
+                    residential_core_share: get_f64(cur)?,
+                    park_access_400m_ratio: get_f64(cur)?,
+                    choice_retail_corr: get_f64(cur)?,
+                    polycentric_nodes: get_u32(cur)? as usize,
+                })
+            } else {
+                None
+            };
+            let n_poly = get_u32(cur)? as usize;
+            if n_poly > 4_096 {
+                return Err("polycentric_centers cap exceeded".into());
+            }
+            let mut polycentric_centers = Vec::with_capacity(n_poly);
+            for _ in 0..n_poly {
+                polycentric_centers.push(get_pt(cur)?);
+            }
+            towns.push(NonGridTownPlan {
+                settlement_id,
+                center,
+                radius_m,
+                archetype,
+                nodes,
+                edges,
+                blocks,
+                parcels,
+                buildings,
+                central_parks,
+                civic_squares,
+                reclaimed_brownfields,
+                adaptive_reuse_buildings,
+                waterfront_capped_buildings,
+                venue_slots,
+                metrics,
+                urban_metrics,
+                polycentric_centers,
+                actual_graph_r: f64::from(radius_m.max(120)),
+                edge_bins: BTreeMap::new(),
+                parcel_bins: BTreeMap::new(),
+                building_bins: BTreeMap::new(),
+                owner_chunk_buildings: BTreeMap::new(),
+                walkable_door_and_approach: FxHashSet::default(),
+                door_or_interior_owner: FxHashMap::default(),
+                chunk_edges: OnceLock::new(),
+            });
+        }
+        towns.par_iter_mut().for_each(|t| {
+            for (idx, edge) in t.edges.iter().enumerate() {
+                let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+                let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for &[x, y] in &edge.points {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                let margin = f64::from(edge.tier.half_width_m()) + 4.0;
+                let b0 = bin_point((min_x - margin) as i32, (min_y - margin) as i32);
+                let b1 = bin_point((max_x + margin) as i32, (max_y + margin) as i32);
+                for by in b0.y..=b1.y {
+                    for bx in b0.x..=b1.x {
+                        t.edge_bins.entry(Point::new(bx, by)).or_default().push(idx);
+                    }
+                }
+            }
+            for (idx, parcel) in t.parcels.iter().enumerate() {
+                let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+                let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for &[x, y] in &parcel.vertices {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                let b0 = bin_point(min_x as i32 - 2, min_y as i32 - 2);
+                let b1 = bin_point(max_x as i32 + 2, max_y as i32 + 2);
+                for by in b0.y..=b1.y {
+                    for bx in b0.x..=b1.x {
+                        t.parcel_bins
+                            .entry(Point::new(bx, by))
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+            }
+            t.rebuild_building_indices();
+        });
+        Ok(Self::from_towns(towns))
     }
 }
 
@@ -1093,6 +2171,514 @@ fn obb_clears_town_edges(
     true
 }
 
+fn front_outward_normal(obb: OrientedBox, front_side: u8) -> [f64; 2] {
+    let c = obb.angle_rad.cos();
+    let s = obb.angle_rad.sin();
+    match front_side % 4 {
+        0 => [c, s],
+        1 => [-c, -s],
+        2 => [-s, c],
+        _ => [s, -c],
+    }
+}
+
+fn dominant_cardinal_step(dir: [f64; 2]) -> (i32, i32) {
+    if dir[0].abs() >= dir[1].abs() {
+        if dir[0] >= 0.0 { (1, 0) } else { (-1, 0) }
+    } else if dir[1] >= 0.0 {
+        (0, 1)
+    } else {
+        (0, -1)
+    }
+}
+
+fn contains_padded_obb(obb: OrientedBox, wx: f64, wz: f64, pad_m: f64) -> bool {
+    let dx = wx - obb.center[0];
+    let dz = wz - obb.center[1];
+    let c = obb.angle_rad.cos();
+    let s = obb.angle_rad.sin();
+    let lx = dx * c + dz * s;
+    let lz = -dx * s + dz * c;
+    lx.abs() <= obb.half_extents[0] + pad_m && lz.abs() <= obb.half_extents[1] + pad_m
+}
+
+/// Compute a guaranteed cardinally linked `(door_world, approach_world)` pair on `front_side`
+/// such that:
+/// - `manhattan(approach_world, door_world) == 1`
+/// - `manhattan(door_world, interior_entry) == 1` where `interior_entry` lies strictly inside `obb`
+/// - `approach_world` lies strictly outside `obb.contains_padded(..., 0.15)` and prefers clearing
+///   all neighboring OBBs via lateral facade offsets `[0, -1, 1, -2, 2]`.
+fn compute_cardinal_door_and_approach(
+    obb: OrientedBox,
+    front_side: u8,
+    neighbor_blocks: &impl Fn(Point) -> bool,
+) -> (Point, Point) {
+    let out = front_outward_normal(obb, front_side);
+    let (dx, dy) = dominant_cardinal_step(out);
+    let lat = [-out[1], out[0]];
+    let lat_half = if front_side % 4 < 2 {
+        obb.half_extents[1]
+    } else {
+        obb.half_extents[0]
+    };
+    let max_steps = (obb.half_extents[0].hypot(obb.half_extents[1]).ceil() as i32) + 4;
+    let mut fallback: Option<(Point, Point)> = None;
+
+    for &off in &[0.0_f64, -1.0, 1.0, -2.0, 2.0] {
+        if off.abs() > (lat_half - 1.1).max(0.0) && off != 0.0 {
+            continue;
+        }
+        let sx = (obb.center[0] + lat[0] * off).round() as i32;
+        let sy = (obb.center[1] + lat[1] * off).round() as i32;
+        if !contains_padded_obb(obb, f64::from(sx), f64::from(sy), 0.15) {
+            continue;
+        }
+        let mut last_k = 0_i32;
+        for k in 1..=max_steps {
+            let px = sx + dx * k;
+            let py = sy + dy * k;
+            if contains_padded_obb(obb, f64::from(px), f64::from(py), 0.15) {
+                last_k = k;
+            } else {
+                break;
+            }
+        }
+        let door = Point::new(sx + dx * last_k, sy + dy * last_k);
+        let approach = Point::new(door.x + dx, door.y + dy);
+        if fallback.is_none() {
+            fallback = Some((door, approach));
+        }
+        if !neighbor_blocks(door) && !neighbor_blocks(approach) {
+            return (door, approach);
+        }
+    }
+
+    fallback.unwrap_or_else(|| {
+        let cx = obb.center[0].round() as i32;
+        let cy = obb.center[1].round() as i32;
+        let door = Point::new(cx, cy);
+        (door, Point::new(cx + dx, cy + dy))
+    })
+}
+
+fn interior_entry_tile(b: NonGridBuilding) -> Point {
+    let dx = b.approach_world.x - b.door_world.x;
+    let dy = b.approach_world.y - b.door_world.y;
+    if dx.abs() + dy.abs() == 1 {
+        Point::new(b.door_world.x - dx, b.door_world.y - dy)
+    } else {
+        let out = front_outward_normal(b.obb, b.front_side);
+        let (sx, sy) = dominant_cardinal_step(out);
+        Point::new(b.door_world.x - sx, b.door_world.y - sy)
+    }
+}
+
+/// Deterministically derive the connected ground-floor walkable interior tiles inside `b`
+/// reachable cardinally from `entry` (keeping outer perimeter walls solid except `door_world`).
+fn compute_walkable_interior_tiles(b: NonGridBuilding) -> (Point, Vec<Point>) {
+    let entry = interior_entry_tile(b);
+    let r = b.obb.half_extents[0].hypot(b.obb.half_extents[1]).ceil() as i32 + 1;
+    let cx = b.obb.center[0].round() as i32;
+    let cz = b.obb.center[1].round() as i32;
+
+    let collect_with_inset = |inset: f64| -> Vec<Point> {
+        let mut allowed = FxHashSet::default();
+        for z in (cz - r)..=(cz + r) {
+            for x in (cx - r)..=(cx + r) {
+                let p = Point::new(x, z);
+                if p == b.door_world || p == b.approach_world {
+                    continue;
+                }
+                if b.contains_padded(f64::from(x), f64::from(z), -inset) {
+                    allowed.insert(p);
+                }
+            }
+        }
+        allowed.insert(entry);
+        let mut visited = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        visited.insert(entry);
+        queue.push_back(entry);
+        while let Some(cur) = queue.pop_front() {
+            for (nx, ny) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let next = Point::new(cur.x + nx, cur.y + ny);
+                if allowed.contains(&next) && visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        let mut out: Vec<Point> = visited.into_iter().collect();
+        out.sort_unstable_by_key(|p| (p.y, p.x));
+        out
+    };
+
+    let tiles = collect_with_inset(0.85);
+    if tiles.len() >= 4 {
+        (entry, tiles)
+    } else {
+        (entry, collect_with_inset(0.45))
+    }
+}
+
+/// Build deterministic walkable interior fixture anchors for `b` across `0..b.storeys.max(1)`.
+pub fn build_non_grid_interior_fixtures(b: NonGridBuilding) -> NonGridInteriorFixtures {
+    let role = b.role();
+    let (entry, interior_tiles) = compute_walkable_interior_tiles(b);
+    let storey_count = b.storeys.max(1);
+    let max_sim_storeys = storey_count.min(10);
+    let hx = (b.obb.half_extents[0] - 1.0).max(0.8);
+    let hz = (b.obb.half_extents[1] - 1.0).max(0.8);
+    let out = front_outward_normal(b.obb, b.front_side);
+    let base_facing = crate::geom::facing_from_delta(
+        dominant_cardinal_step(out).0,
+        dominant_cardinal_step(out).1,
+    )
+    .unwrap_or(0);
+
+    let pick_nearest = |target_world: [f64; 2],
+                        used: &FxHashSet<(Point, i8)>,
+                        level: i8,
+                        avoid_a: Point,
+                        avoid_b: Option<Point>|
+     -> Point {
+        let score = |p: Point| {
+            let dx = f64::from(p.x) - target_world[0];
+            let dy = f64::from(p.y) - target_world[1];
+            (dx * dx + dy * dy).to_bits()
+        };
+        interior_tiles
+            .iter()
+            .copied()
+            .filter(|&p| {
+                !used.contains(&(p, level)) && p != avoid_a && avoid_b.is_none_or(|ab| p != ab)
+            })
+            .min_by_key(|&p| (score(p), p.y, p.x))
+            .or_else(|| {
+                interior_tiles
+                    .iter()
+                    .copied()
+                    .filter(|&p| !used.contains(&(p, level)))
+                    .min_by_key(|&p| (score(p), p.y, p.x))
+            })
+            .unwrap_or(entry)
+    };
+
+    let stair_target = obb_to_world(b.obb, hx * 0.55, -hz * 0.35);
+    let empty_used = FxHashSet::default();
+    let stair_tile = pick_nearest(stair_target, &empty_used, 0, entry, None);
+
+    let mut used: FxHashSet<(Point, i8)> = FxHashSet::default();
+    let mut anchors: Vec<NonGridFixtureAnchor> = Vec::new();
+    let mut beds = Vec::new();
+    let mut toilets = Vec::new();
+    let mut showers = Vec::new();
+    let mut vanities = Vec::new();
+    let mut kitchens = Vec::new();
+    let mut dining_seats = Vec::new();
+    let mut workstations = Vec::new();
+    let mut retail_shelves = Vec::new();
+    let mut entertainment_seats = Vec::new();
+
+    let mut push_anchor = |lx_frac: f64, lz_frac: f64, level: i8, kind: NonGridFixtureKind| {
+        let target = obb_to_world(b.obb, hx * lx_frac, hz * lz_frac);
+        let pt = pick_nearest(
+            target,
+            &used,
+            level,
+            entry,
+            (storey_count > 1).then_some(stair_tile),
+        );
+        used.insert((pt, level));
+        let anchor = NonGridFixtureAnchor {
+            point: pt,
+            level,
+            kind,
+            facing: base_facing,
+        };
+        anchors.push(anchor);
+        match kind {
+            NonGridFixtureKind::Bed => beds.push(anchor),
+            NonGridFixtureKind::Toilet => toilets.push(anchor),
+            NonGridFixtureKind::Shower => showers.push(anchor),
+            NonGridFixtureKind::Vanity => vanities.push(anchor),
+            NonGridFixtureKind::Stove | NonGridFixtureKind::Fridge => kitchens.push(anchor),
+            NonGridFixtureKind::DiningSeat => dining_seats.push(anchor),
+            NonGridFixtureKind::Workstation => workstations.push(anchor),
+            NonGridFixtureKind::RetailShelf => retail_shelves.push(anchor),
+            NonGridFixtureKind::EntertainmentSeat
+            | NonGridFixtureKind::ArcadeCabinet
+            | NonGridFixtureKind::BookshopShelf
+            | NonGridFixtureKind::StageSeat => entertainment_seats.push(anchor),
+        }
+    };
+
+    fn push_residential_unit(
+        push_anchor: &mut impl FnMut(f64, f64, i8, NonGridFixtureKind),
+        level: i8,
+        bed_count: usize,
+    ) {
+        push_anchor(0.75, 0.72, level, NonGridFixtureKind::Toilet);
+        push_anchor(0.45, 0.75, level, NonGridFixtureKind::Vanity);
+        push_anchor(0.78, 0.42, level, NonGridFixtureKind::Shower);
+        push_anchor(-0.72, 0.68, level, NonGridFixtureKind::Stove);
+        push_anchor(-0.42, 0.72, level, NonGridFixtureKind::Fridge);
+        push_anchor(-0.35, -0.10, level, NonGridFixtureKind::DiningSeat);
+        push_anchor(0.15, -0.10, level, NonGridFixtureKind::DiningSeat);
+        for bi in 0..bed_count {
+            let bx = -0.68 + (bi as f64) * 0.52;
+            let bz = 0.25 - (bi as f64) * 0.20;
+            push_anchor(
+                bx.clamp(-0.8, 0.8),
+                bz.clamp(-0.6, 0.7),
+                level,
+                NonGridFixtureKind::Bed,
+            );
+        }
+        push_anchor(-0.72, -0.45, level, NonGridFixtureKind::BookshopShelf);
+    }
+
+    match role {
+        NonGridBuildingRole::ResidentialHouse => {
+            let ground_beds = if max_sim_storeys == 1 { 2 } else { 1 };
+            push_residential_unit(&mut push_anchor, 0, ground_beds);
+            for lvl in 1..max_sim_storeys {
+                push_residential_unit(&mut push_anchor, lvl as i8, 2);
+            }
+        }
+        NonGridBuildingRole::ApartmentBlock => {
+            push_residential_unit(&mut push_anchor, 0, 2);
+            for lvl in 1..max_sim_storeys {
+                let l = lvl as i8;
+                push_residential_unit(&mut push_anchor, l, 3);
+                push_anchor(0.30, 0.65, l, NonGridFixtureKind::Toilet);
+                push_anchor(0.10, 0.65, l, NonGridFixtureKind::Vanity);
+            }
+        }
+        NonGridBuildingRole::GroceryShop => {
+            for sx in [-0.70, -0.30, 0.10, 0.50, -0.50] {
+                push_anchor(sx, -0.20, 0, NonGridFixtureKind::RetailShelf);
+            }
+            push_anchor(-0.60, 0.45, 0, NonGridFixtureKind::Fridge);
+            push_anchor(-0.15, -0.65, 0, NonGridFixtureKind::Workstation);
+            push_anchor(0.25, -0.65, 0, NonGridFixtureKind::Workstation);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            for lvl in 1..max_sim_storeys {
+                push_residential_unit(&mut push_anchor, lvl as i8, 2);
+            }
+        }
+        NonGridBuildingRole::DinerCafe => {
+            for (dx, dz) in [
+                (-0.60, -0.35),
+                (-0.20, -0.35),
+                (0.25, -0.35),
+                (-0.55, 0.15),
+                (0.15, 0.15),
+            ] {
+                push_anchor(dx, dz, 0, NonGridFixtureKind::DiningSeat);
+            }
+            push_anchor(-0.70, 0.70, 0, NonGridFixtureKind::Stove);
+            push_anchor(-0.40, 0.70, 0, NonGridFixtureKind::Fridge);
+            push_anchor(-0.10, 0.65, 0, NonGridFixtureKind::Workstation);
+            push_anchor(0.20, 0.65, 0, NonGridFixtureKind::Workstation);
+            push_anchor(0.65, -0.25, 0, NonGridFixtureKind::EntertainmentSeat);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            for lvl in 1..max_sim_storeys {
+                push_residential_unit(&mut push_anchor, lvl as i8, 2);
+            }
+        }
+        NonGridBuildingRole::BarLounge => {
+            for (dx, dz) in [(-0.55, -0.30), (-0.15, -0.30), (0.30, -0.30), (-0.50, 0.15)] {
+                push_anchor(dx, dz, 0, NonGridFixtureKind::DiningSeat);
+            }
+            push_anchor(-0.70, 0.65, 0, NonGridFixtureKind::Workstation);
+            push_anchor(-0.40, 0.65, 0, NonGridFixtureKind::Workstation);
+            push_anchor(-0.15, 0.70, 0, NonGridFixtureKind::Fridge);
+            push_anchor(0.10, 0.25, 0, NonGridFixtureKind::StageSeat);
+            push_anchor(0.45, 0.25, 0, NonGridFixtureKind::StageSeat);
+            push_anchor(0.65, -0.05, 0, NonGridFixtureKind::ArcadeCabinet);
+            push_anchor(0.65, -0.45, 0, NonGridFixtureKind::ArcadeCabinet);
+            push_anchor(-0.75, -0.60, 0, NonGridFixtureKind::EntertainmentSeat);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            for lvl in 1..max_sim_storeys {
+                push_residential_unit(&mut push_anchor, lvl as i8, 2);
+            }
+        }
+        NonGridBuildingRole::CinemaEntertainment => {
+            for (sx, sz) in [
+                (-0.55, 0.10),
+                (-0.15, 0.10),
+                (0.25, 0.10),
+                (-0.55, 0.45),
+                (-0.15, 0.45),
+                (0.25, 0.45),
+            ] {
+                push_anchor(sx, sz, 0, NonGridFixtureKind::StageSeat);
+            }
+            push_anchor(-0.65, -0.40, 0, NonGridFixtureKind::ArcadeCabinet);
+            push_anchor(0.65, -0.40, 0, NonGridFixtureKind::ArcadeCabinet);
+            push_anchor(-0.30, -0.55, 0, NonGridFixtureKind::EntertainmentSeat);
+            push_anchor(0.30, -0.55, 0, NonGridFixtureKind::EntertainmentSeat);
+            push_anchor(-0.75, -0.10, 0, NonGridFixtureKind::RetailShelf);
+            push_anchor(-0.10, -0.75, 0, NonGridFixtureKind::Workstation);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            for lvl in 1..max_sim_storeys {
+                let l = lvl as i8;
+                for sx in [-0.50, -0.10, 0.30] {
+                    push_anchor(sx, 0.25, l, NonGridFixtureKind::StageSeat);
+                }
+                push_anchor(0.0, -0.35, l, NonGridFixtureKind::EntertainmentSeat);
+                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
+                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
+            }
+        }
+        NonGridBuildingRole::WorkshopIndustrial => {
+            for (wx, wz) in [
+                (-0.65, -0.20),
+                (-0.20, -0.20),
+                (0.25, -0.20),
+                (-0.55, 0.35),
+                (0.05, 0.35),
+            ] {
+                push_anchor(wx, wz, 0, NonGridFixtureKind::Workstation);
+            }
+            push_anchor(-0.75, 0.72, 0, NonGridFixtureKind::RetailShelf);
+            push_anchor(-0.40, 0.72, 0, NonGridFixtureKind::RetailShelf);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Shower);
+            for lvl in 1..max_sim_storeys {
+                let l = lvl as i8;
+                for wx in [-0.55, 0.0, 0.45] {
+                    push_anchor(wx, 0.0, l, NonGridFixtureKind::Workstation);
+                }
+                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
+                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
+            }
+        }
+        NonGridBuildingRole::WarehouseDepot => {
+            for (rx, rz) in [
+                (-0.70, -0.30),
+                (-0.30, -0.30),
+                (0.15, -0.30),
+                (-0.70, 0.25),
+                (-0.30, 0.25),
+                (0.15, 0.25),
+            ] {
+                push_anchor(rx, rz, 0, NonGridFixtureKind::RetailShelf);
+            }
+            push_anchor(-0.55, 0.72, 0, NonGridFixtureKind::Workstation);
+            push_anchor(-0.10, 0.72, 0, NonGridFixtureKind::Workstation);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            for lvl in 1..max_sim_storeys {
+                let l = lvl as i8;
+                for rx in [-0.55, 0.0, 0.45] {
+                    push_anchor(rx, 0.15, l, NonGridFixtureKind::RetailShelf);
+                }
+                push_anchor(-0.40, -0.45, l, NonGridFixtureKind::Workstation);
+            }
+        }
+        NonGridBuildingRole::CivicHall => {
+            for bx in [-0.70, -0.30, 0.15] {
+                push_anchor(bx, 0.55, 0, NonGridFixtureKind::BookshopShelf);
+            }
+            for wx in [-0.55, 0.0, 0.45] {
+                push_anchor(wx, -0.45, 0, NonGridFixtureKind::Workstation);
+            }
+            push_anchor(-0.40, 0.05, 0, NonGridFixtureKind::EntertainmentSeat);
+            push_anchor(0.10, 0.05, 0, NonGridFixtureKind::EntertainmentSeat);
+            push_anchor(-0.15, 0.25, 0, NonGridFixtureKind::StageSeat);
+            push_anchor(0.35, 0.25, 0, NonGridFixtureKind::StageSeat);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            for lvl in 1..max_sim_storeys {
+                let l = lvl as i8;
+                push_anchor(-0.55, 0.35, l, NonGridFixtureKind::BookshopShelf);
+                push_anchor(0.0, 0.35, l, NonGridFixtureKind::BookshopShelf);
+                push_anchor(-0.35, -0.30, l, NonGridFixtureKind::Workstation);
+                push_anchor(0.25, -0.30, l, NonGridFixtureKind::Workstation);
+                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
+                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
+            }
+        }
+        NonGridBuildingRole::ClinicApothecary => {
+            push_anchor(-0.70, -0.35, 0, NonGridFixtureKind::RetailShelf);
+            push_anchor(-0.35, -0.35, 0, NonGridFixtureKind::RetailShelf);
+            push_anchor(-0.70, 0.45, 0, NonGridFixtureKind::Fridge);
+            push_anchor(-0.15, -0.55, 0, NonGridFixtureKind::Workstation);
+            push_anchor(0.25, -0.35, 0, NonGridFixtureKind::Workstation);
+            push_anchor(-0.35, 0.35, 0, NonGridFixtureKind::Bed);
+            push_anchor(0.15, 0.35, 0, NonGridFixtureKind::Bed);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            for lvl in 1..max_sim_storeys {
+                let l = lvl as i8;
+                push_anchor(-0.55, 0.25, l, NonGridFixtureKind::Bed);
+                push_anchor(0.0, 0.25, l, NonGridFixtureKind::Bed);
+                push_anchor(0.45, 0.25, l, NonGridFixtureKind::Bed);
+                push_anchor(-0.35, -0.45, l, NonGridFixtureKind::Workstation);
+                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
+                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
+            }
+        }
+        NonGridBuildingRole::HotelLodging => {
+            push_anchor(-0.55, -0.55, 0, NonGridFixtureKind::Workstation);
+            push_anchor(-0.15, -0.55, 0, NonGridFixtureKind::Workstation);
+            push_anchor(-0.55, 0.15, 0, NonGridFixtureKind::DiningSeat);
+            push_anchor(-0.10, 0.15, 0, NonGridFixtureKind::DiningSeat);
+            push_anchor(0.35, 0.15, 0, NonGridFixtureKind::EntertainmentSeat);
+            push_anchor(-0.70, 0.70, 0, NonGridFixtureKind::Stove);
+            push_anchor(-0.40, 0.70, 0, NonGridFixtureKind::Fridge);
+            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Toilet);
+            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
+            if max_sim_storeys == 1 {
+                push_anchor(0.25, -0.25, 0, NonGridFixtureKind::Bed);
+                push_anchor(0.50, 0.45, 0, NonGridFixtureKind::Shower);
+            }
+            for lvl in 1..max_sim_storeys {
+                let l = lvl as i8;
+                push_anchor(-0.65, 0.20, l, NonGridFixtureKind::Bed);
+                push_anchor(-0.05, 0.20, l, NonGridFixtureKind::Bed);
+                push_anchor(0.50, 0.20, l, NonGridFixtureKind::Bed);
+                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
+                push_anchor(0.15, 0.75, l, NonGridFixtureKind::Toilet);
+                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
+                push_anchor(-0.20, 0.75, l, NonGridFixtureKind::Vanity);
+                push_anchor(0.75, 0.45, l, NonGridFixtureKind::Shower);
+            }
+        }
+    }
+
+    NonGridInteriorFixtures {
+        building_id: b.id,
+        settlement_id: b.settlement_id,
+        role,
+        door: b.door_world,
+        approach: b.approach_world,
+        entry,
+        interior_tiles,
+        storey_count,
+        stair_tile,
+        anchors,
+        beds,
+        toilets,
+        showers,
+        vanities,
+        kitchens,
+        dining_seats,
+        workstations,
+        retail_shelves,
+        entertainment_seats,
+    }
+}
+
 fn front_side_and_door(parcel: &NonGridParcel, obb: OrientedBox) -> (u8, Point, Point) {
     let (a, b) = parcel.frontage_edge;
     let dx = 0.5 * (a[0] + b[0]) - obb.center[0];
@@ -1102,24 +2688,15 @@ fn front_side_and_door(parcel: &NonGridParcel, obb: OrientedBox) -> (u8, Point, 
     let lx = dx * c + dz * s;
     let lz = -dx * s + dz * c;
     let (hw, hd) = (obb.half_extents[0], obb.half_extents[1]);
-    let (side, d_loc, a_loc) = if lx.abs() / hw.max(0.1) >= lz.abs() / hd.max(0.1) {
-        if lx >= 0.0 {
-            (0u8, [hw + 0.1, 0.0], [hw + 1.4, 0.0])
-        } else {
-            (1u8, [-hw - 0.1, 0.0], [-hw - 1.4, 0.0])
-        }
+    let side = if lx.abs() / hw.max(0.1) >= lz.abs() / hd.max(0.1) {
+        if lx >= 0.0 { 0u8 } else { 1u8 }
     } else if lz >= 0.0 {
-        (2u8, [0.0, hd + 0.1], [0.0, hd + 1.4])
+        2u8
     } else {
-        (3u8, [0.0, -hd - 0.1], [0.0, -hd - 1.4])
+        3u8
     };
-    let dw = obb_to_world(obb, d_loc[0], d_loc[1]);
-    let aw = obb_to_world(obb, a_loc[0], a_loc[1]);
-    (
-        side,
-        Point::new(dw[0].round() as i32, dw[1].round() as i32),
-        Point::new(aw[0].round() as i32, aw[1].round() as i32),
-    )
+    let (door, approach) = compute_cardinal_door_and_approach(obb, side, &|_| false);
+    (side, door, approach)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1130,6 +2707,7 @@ enum BlockDistrict {
     CivicSquare,
     CentralPark,
     DetachedGarden,
+    IndustrialWorks,
 }
 
 struct FitBuildingsOutput {
@@ -1178,8 +2756,9 @@ fn coalesce_block_edges(raw: &[[f64; 2]]) -> Vec<([f64; 2], [f64; 2])> {
                     (prev.1[1] - prev.0[1]) / plen,
                 ];
                 let dot = pdir[0] * dir[0] + pdir[1] * dir[1];
-                // Merge consecutive chords turning < ~14 deg so gently curving streets stay unbroken.
-                if dot >= 0.97 && plen + len <= 125.0 {
+                // Merge consecutive chords turning < 8 deg (`cos 8° ≈ 0.9903`) and `<= 45 m` so
+                // perimeter facades hug curved streetwalls tightly with consistent setbacks (`#597`).
+                if dot >= 0.9903 && plen + len <= 45.0 {
                     prev.1 = b;
                     continue;
                 }
@@ -1199,7 +2778,7 @@ fn coalesce_block_edges(raw: &[[f64; 2]]) -> Vec<([f64; 2], [f64; 2])> {
                 (first.1[1] - first.0[1]) / fl,
             ];
             let ld = [(last.1[0] - last.0[0]) / ll, (last.1[1] - last.0[1]) / ll];
-            if fd[0] * ld[0] + fd[1] * ld[1] >= 0.97 && fl + ll <= 125.0 {
+            if fd[0] * ld[0] + fd[1] * ld[1] >= 0.9903 && fl + ll <= 45.0 {
                 out[0].0 = last.0;
                 out.pop();
             }
@@ -1313,6 +2892,7 @@ fn fit_town_buildings(
     settlement_id: u32,
     town_center: Point,
     town_radius_m: i32,
+    actual_graph_r: f64,
     blocks: &[NonGridBlock],
     parcels: &mut [NonGridParcel],
     edges: &mut [NonGridRoadEdge],
@@ -1330,7 +2910,13 @@ fn fit_town_buildings(
 
     let mut out: Vec<NonGridBuilding> = Vec::new();
     let mut spatial: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
-    let core_scale = f64::from(town_radius_m).clamp(180.0, 540.0);
+    // Normalize density rings against actual built street-graph radius (`#597` Phase B) instead of
+    // a fixed 540 m clamp so every town transitions smoothly from CBD -> mid-rise -> rowhouse -> detached.
+    let core_scale = actual_graph_r.max(120.0);
+    let town_h = sample(seed, NON_GRID_SALT ^ 0x22, town_center.x, town_center.y);
+    let town_phase = ((town_h % 360) as f64) * (PI / 180.0);
+    // Coherent peripheral downwind industrial/works sector angle per town.
+    let ind_sector_angle = town_phase + PI * 0.65;
 
     let collides_existing = |cand: OrientedBox,
                              pad_m: f64,
@@ -1462,6 +3048,9 @@ fn fit_town_buildings(
                 G::PrairieChicago,
                 G::MachiyaTimber,
             ],
+            BlockDistrict::IndustrialWorks => {
+                &[G::IndustrialHeritage, G::BauhausModern, G::PrairieChicago]
+            }
         };
         if (h & 3) != 0 {
             id.genre = pool[((h >> 2) as usize) % pool.len()];
@@ -1502,23 +3091,126 @@ fn fit_town_buildings(
     let mut waterfront_capped_buildings = 0usize;
     let mut venue_slots: Vec<VenueSlot> = Vec::new();
     let mut park_block_ids: BTreeSet<usize> = BTreeSet::new();
+    let mut industrial_block_ids: BTreeSet<usize> = BTreeSet::new();
     let tc_f = [f64::from(town_center.x), f64::from(town_center.y)];
     let mut inner_filtered_centers: Vec<([f64; 2], f64)> = Vec::new();
+    let angle_diff = |a: f64, b: f64| -> f64 {
+        let mut d = (a - b) % TAU;
+        if d > PI {
+            d -= TAU;
+        } else if d < -PI {
+            d += TAU;
+        }
+        d.abs()
+    };
+    let effective_r_frac = |bc_f: [f64; 2], hub_d: f64| -> (f64, f64, f64) {
+        let primary_d = hypot2(bc_f, tc_f);
+        let primary_frac = (primary_d / core_scale).clamp(0.0, 1.35);
+        // Attenuate satellite-hub pull as `primary_frac` nears the rural frontier so outer
+        // polycentric hearts never roll `CbdCore` skyscrapers (`#597` Phase B).
+        let sat_pull = (1.0 - ((primary_frac - 0.35) / 0.50).clamp(0.0, 1.0)) * 0.45;
+        let effective_d = primary_d * (1.0 - sat_pull) + hub_d * sat_pull;
+        let mut r_frac = (effective_d / core_scale).clamp(0.0, 1.35);
+        if primary_frac > 0.55 {
+            r_frac = r_frac.max(doctrine.cbd_radius_frac + 0.08);
+        }
+        (r_frac, effective_d, primary_frac)
+    };
     let seam_dist = |r_frac: f64| {
         (r_frac - doctrine.main_street_radius_frac)
             .abs()
             .min((r_frac - doctrine.rowhouse_radius_frac).abs())
     };
-    let has_natural_park = doctrine.green_seam_friction_weight >= 0.7
-        && block_order.iter().any(|&(block_id, block_center, hub_d)| {
-            let block = &blocks[block_id];
-            let bc_f = [f64::from(block_center.x), f64::from(block_center.y)];
-            let r_frac = (0.58 * hub_d + 0.42 * hypot2(bc_f, tc_f)) / core_scale;
-            block.id > 0
-                && seam_dist(r_frac) < 0.11
-                && block_id.is_multiple_of(doctrine.central_park_mod.max(2))
-                && (1_200.0..=9_500.0).contains(&block.area_m2)
-        });
+    let block_borders_freight_corridor = |block: &NonGridBlock| -> bool {
+        let n = block.vertices.len();
+        (0..n).any(|i| {
+            let a = block.vertices[i];
+            let b = block.vertices[(i + 1) % n];
+            let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+            nearest_edge_in_bins(mid, edges, edge_bins).is_some_and(|(ei, d)| {
+                d <= 14.0 && matches!(edges[ei].tier, RoadTier::Arterial | RoadTier::Collector)
+            })
+        })
+    };
+
+    // Pre-select dedicated peripheral downwind `IndustrialWorks` blocks along freight corridors
+    // so residential terraces stay cleanly buffered from workshops and depots (`#597` Phase B).
+    let mut industrial_centers: Vec<[f64; 2]> = Vec::new();
+    for &(block_id, block_center, hub_d) in &block_order {
+        let block = &blocks[block_id];
+        let bc_f = [f64::from(block_center.x), f64::from(block_center.y)];
+        let (r_frac, _, primary_frac) = effective_r_frac(bc_f, hub_d);
+        let bearing = (bc_f[1] - tc_f[1]).atan2(bc_f[0] - tc_f[0]);
+        let in_ind_sector = angle_diff(bearing, ind_sector_angle) <= 0.58;
+        if block.id > 0
+            && in_ind_sector
+            && primary_frac >= 0.46
+            && (doctrine.main_street_radius_frac * 0.88..=0.90).contains(&r_frac)
+            && block.area_m2 >= 900.0
+            && block_borders_freight_corridor(block)
+        {
+            industrial_block_ids.insert(block_id);
+            industrial_centers.push(bc_f);
+        }
+    }
+    if industrial_block_ids.is_empty()
+        && block_order.len() >= 10
+        && let Some(&(block_id, block_center, _)) = block_order
+            .iter()
+            .filter(|&&(bid, bc, hd)| {
+                let b = &blocks[bid];
+                let bc_f = [f64::from(bc.x), f64::from(bc.y)];
+                let (rf, _, pf) = effective_r_frac(bc_f, hd);
+                bid > 0 && pf >= 0.42 && (0.42..=0.92).contains(&rf) && b.area_m2 >= 750.0
+            })
+            .min_by(|&&(_, ca, _), &&(_, cb, _)| {
+                let ba = (f64::from(ca.y) - tc_f[1]).atan2(f64::from(ca.x) - tc_f[0]);
+                let bb = (f64::from(cb.y) - tc_f[1]).atan2(f64::from(cb.x) - tc_f[0]);
+                angle_diff(ba, ind_sector_angle).total_cmp(&angle_diff(bb, ind_sector_angle))
+            })
+    {
+        industrial_block_ids.insert(block_id);
+        industrial_centers.push([f64::from(block_center.x), f64::from(block_center.y)]);
+    }
+
+    // Green-seam buffer block separating the industrial works sector from residential/core blocks.
+    let mut industrial_buffer_block: Option<usize> = None;
+    if !industrial_centers.is_empty() && block_order.len() >= 12 {
+        industrial_buffer_block = block_order
+            .iter()
+            .filter(|&&(bid, bc, _)| {
+                if bid == 0 || industrial_block_ids.contains(&bid) {
+                    return false;
+                }
+                let b = &blocks[bid];
+                if !(900.0..=10_500.0).contains(&b.area_m2) {
+                    return false;
+                }
+                let bc_f = [f64::from(bc.x), f64::from(bc.y)];
+                industrial_centers
+                    .iter()
+                    .any(|&ic| hypot2(bc_f, ic) <= 105.0)
+            })
+            .min_by(|&&(id_a, ca, _), &&(id_b, cb, _)| {
+                let da = hypot2([f64::from(ca.x), f64::from(ca.y)], tc_f);
+                let db = hypot2([f64::from(cb.x), f64::from(cb.y)], tc_f);
+                da.total_cmp(&db).then(id_a.cmp(&id_b))
+            })
+            .map(|&(bid, _, _)| bid);
+    }
+
+    let has_natural_park = industrial_buffer_block.is_some()
+        || (doctrine.green_seam_friction_weight >= 0.7
+            && block_order.iter().any(|&(block_id, block_center, hub_d)| {
+                let block = &blocks[block_id];
+                let bc_f = [f64::from(block_center.x), f64::from(block_center.y)];
+                let (r_frac, _, _) = effective_r_frac(bc_f, hub_d);
+                block.id > 0
+                    && !industrial_block_ids.contains(&block_id)
+                    && seam_dist(r_frac) < 0.11
+                    && block_id.is_multiple_of(doctrine.central_park_mod.max(2))
+                    && (1_200.0..=9_500.0).contains(&block.area_m2)
+            }));
     // `P1` fallback (`v11c`): when modulo selection misses on a seed (e.g. seed 573114), reserve
     // the single zone-seam block closest to the ideal transition ring so every town has >= 1 park.
     let forced_park_block: Option<usize> =
@@ -1527,13 +3219,13 @@ fn fit_town_buildings(
                 .iter()
                 .filter(|&&(block_id, _, _)| {
                     let b = &blocks[block_id];
-                    b.id > 0 && (1_200.0..=11_500.0).contains(&b.area_m2)
+                    b.id > 0
+                        && !industrial_block_ids.contains(&block_id)
+                        && (1_200.0..=11_500.0).contains(&b.area_m2)
                 })
                 .min_by(|&&(id_a, ca, ha), &&(id_b, cb, hb)| {
-                    let ra = (0.58 * ha + 0.42 * hypot2([f64::from(ca.x), f64::from(ca.y)], tc_f))
-                        / core_scale;
-                    let rb = (0.58 * hb + 0.42 * hypot2([f64::from(cb.x), f64::from(cb.y)], tc_f))
-                        / core_scale;
+                    let (ra, _, _) = effective_r_frac([f64::from(ca.x), f64::from(ca.y)], ha);
+                    let (rb, _, _) = effective_r_frac([f64::from(cb.x), f64::from(cb.y)], hb);
                     seam_dist(ra)
                         .total_cmp(&seam_dist(rb))
                         .then(id_a.cmp(&id_b))
@@ -1554,11 +3246,12 @@ fn fit_town_buildings(
             continue;
         }
         let bc_f = [f64::from(block_center.x), f64::from(block_center.y)];
-        let primary_d = hypot2(bc_f, tc_f);
-        // Blend local polycentric heart distance with primary core distance so outer metro rings
-        // smoothly feather all the way into `DetachedGarden` cottages (`P6`).
-        let blended_d = 0.58 * hub_d + 0.42 * primary_d;
-        let r_frac = blended_d / core_scale;
+        let (r_frac, effective_d, _primary_frac) = effective_r_frac(bc_f, hub_d);
+        let industrial_dist_m = industrial_centers
+            .iter()
+            .map(|&ic| hypot2(bc_f, ic))
+            .fold(f64::INFINITY, f64::min)
+            .min(900.0);
         let bh = sample(
             seed,
             NON_GRID_SALT ^ 0x3b4d,
@@ -1567,19 +3260,25 @@ fn fit_town_buildings(
         );
 
         // Declarative Velora `P1`/`P2`/`P6` district classification from `district_doctrine.ron`.
+        let is_industrial_block = industrial_block_ids.contains(&block_id);
         let on_zone_seam = (r_frac - doctrine.main_street_radius_frac).abs() < 0.11
             || (r_frac - doctrine.rowhouse_radius_frac).abs() < 0.11;
-        let is_central_park = forced_park_block == Some(block_id)
-            || (block.id > 0
-                && (on_zone_seam && doctrine.green_seam_friction_weight >= 0.7)
-                && block_id.is_multiple_of(doctrine.central_park_mod.max(2))
-                && (1_200.0..=9_500.0).contains(&block.area_m2));
+        let is_central_park = !is_industrial_block
+            && (forced_park_block == Some(block_id)
+                || industrial_buffer_block == Some(block_id)
+                || (block.id > 0
+                    && (on_zone_seam && doctrine.green_seam_friction_weight >= 0.7)
+                    && block_id.is_multiple_of(doctrine.central_park_mod.max(2))
+                    && (1_200.0..=9_500.0).contains(&block.area_m2)));
         let is_civic_anchor = !is_central_park
+            && !is_industrial_block
             && r_frac < doctrine.rowhouse_radius_frac + 0.08
             && block.id > 0
             && block_id.is_multiple_of(doctrine.civic_anchor_mod.max(2))
             && (1_400.0..=10_500.0).contains(&block.area_m2);
-        let default_district = if is_central_park {
+        let default_district = if is_industrial_block {
+            BlockDistrict::IndustrialWorks
+        } else if is_central_park {
             central_parks += 1;
             park_block_ids.insert(block_id);
             inner_filtered_centers.push((bc_f, block.area_m2.sqrt() * 0.65));
@@ -1664,6 +3363,7 @@ fn fit_town_buildings(
             let district = match default_district {
                 BlockDistrict::CentralPark => continue,
                 BlockDistrict::CivicSquare => BlockDistrict::CivicSquare,
+                BlockDistrict::IndustrialWorks => BlockDistrict::IndustrialWorks,
                 BlockDistrict::CbdCore
                     if tier == RoadTier::Local && (bh + fi as u64).is_multiple_of(3) =>
                 {
@@ -1678,6 +3378,40 @@ fn fit_town_buildings(
                 other => other,
             };
 
+            // Wire Alonso-Muth-Mills `bid_rent_value` + `TransectZone` (`urban_planning.rs`) into
+            // smooth height caps so skyline steps `8-10F -> 4-6F -> 2-3F -> 1-2F`.
+            let bid_rent = super::urban_planning::bid_rent_value(
+                effective_d,
+                core_scale * 0.42,
+                hub_d,
+                seam_dist(r_frac) * core_scale,
+                choice,
+                industrial_dist_m,
+            );
+            let transect = super::urban_planning::TransectZone::from_bid_rent(bid_rent);
+            let transect_max_storeys: u8 = match (district, transect) {
+                (
+                    BlockDistrict::CbdCore,
+                    super::urban_planning::TransectZone::T6UrbanCore
+                    | super::urban_planning::TransectZone::T5UrbanCenter,
+                ) => 10,
+                (BlockDistrict::CbdCore, _) => 8,
+                (
+                    BlockDistrict::MainStreetRow,
+                    super::urban_planning::TransectZone::T6UrbanCore
+                    | super::urban_planning::TransectZone::T5UrbanCenter,
+                ) => 6,
+                (
+                    BlockDistrict::MainStreetRow,
+                    super::urban_planning::TransectZone::T4GeneralUrban,
+                ) => 5,
+                (BlockDistrict::MainStreetRow, _) => 4,
+                (BlockDistrict::CivicSquare, _) => 5,
+                (BlockDistrict::RowhouseTerrace, _) => 3,
+                (BlockDistrict::IndustrialWorks, _) => 3,
+                (BlockDistrict::DetachedGarden | BlockDistrict::CentralPark, _) => 2,
+            };
+
             let road_hw = f64::from(tier.half_width_m());
             let walk_w = road_tier_walk_width_m(tier);
             let corner_trim = (road_hw * 0.72 + walk_w + 0.55).min(edge_len * 0.22);
@@ -1685,13 +3419,47 @@ fn fit_town_buildings(
             if usable_end - corner_trim < 7.0 {
                 continue;
             }
+            // Carve at least one `>= 3.0 m` clear (`3.8 m` span) paved pedestrian breezeway on any
+            // perimeter face `> 55 m` so inner courtyards & mews are never sealed off (`#597`).
+            let breezeway_span = if edge_len > 55.0
+                && !matches!(
+                    district,
+                    BlockDistrict::DetachedGarden | BlockDistrict::IndustrialWorks
+                ) {
+                let mid_s = edge_len * 0.5;
+                Some((mid_s - 1.9, mid_s + 1.9))
+            } else {
+                None
+            };
 
             let mut cursor = corner_trim;
             let mut slot_idx = 0usize;
             let mut prev_storeys: u8 = 0;
 
             while cursor + 6.4 <= usable_end {
-                let remaining = usable_end - cursor;
+                if let Some((bw0, bw1)) = breezeway_span
+                    && cursor >= bw0 - 0.5
+                    && cursor < bw1
+                {
+                    cursor = bw1;
+                    if cursor + 6.4 > usable_end {
+                        break;
+                    }
+                }
+                let remaining = match breezeway_span {
+                    Some((bw0, _)) if cursor < bw0 => bw0 - cursor,
+                    _ => usable_end - cursor,
+                };
+                if remaining < 6.0 {
+                    if let Some((bw0, bw1)) = breezeway_span
+                        && cursor < bw1
+                        && bw0 >= cursor
+                    {
+                        cursor = bw1;
+                        continue;
+                    }
+                    break;
+                }
                 let sh = sample(
                     seed,
                     NON_GRID_SALT ^ 0x6f2a ^ ((block_id as u64) << 16),
@@ -1846,6 +3614,20 @@ fn fit_town_buildings(
                             st,
                         )
                     }
+                    BlockDistrict::IndustrialWorks => {
+                        let w = 12.2 + u01(0) * 5.4;
+                        let d = 10.8 + u01(8) * 3.8;
+                        let st = 1 + ((sh >> 20) % 2) as u8;
+                        (
+                            w,
+                            d,
+                            2.4 + u01(28) * 1.4,
+                            1.1,
+                            1.8 + u01(24) * 0.9,
+                            NonGridTypology::StreetwallShop,
+                            st,
+                        )
+                    }
                 };
 
                 // Stretch the final bay lightly so attached rows terminate neatly at the corner line.
@@ -1886,6 +3668,7 @@ fn fit_town_buildings(
                     };
                 }
 
+                storeys = storeys.min(transect_max_storeys).max(1);
                 if is_public_waterfront && storeys > doctrine.waterfront_max_storeys {
                     storeys = doctrine.waterfront_max_storeys.max(2);
                 }
@@ -1929,23 +3712,38 @@ fn fit_town_buildings(
                         if collides_existing(cand, pad, &out, &spatial) {
                             continue;
                         }
-                        let use_kind = match typology {
-                            NonGridTypology::CivicHall => ParcelUse::Civic,
-                            NonGridTypology::SteppedPodiumTower
-                            | NonGridTypology::CornerAnchor
-                            | NonGridTypology::StreetwallShop => ParcelUse::Commercial,
-                            NonGridTypology::PerimeterL | NonGridTypology::PerimeterU => {
-                                if matches!(
-                                    district,
-                                    BlockDistrict::CbdCore | BlockDistrict::MainStreetRow
-                                ) {
-                                    ParcelUse::Commercial
-                                } else {
-                                    ParcelUse::Residential
+                        let parcel_id = nearest_parcel_id(block_id, center);
+                        // Respect `apply_space_syntax_zoning` parcel assignments when enabled while
+                        // enforcing dedicated `IndustrialWorks` and `CivicSquare` districts (`#597`).
+                        let use_kind = if district == BlockDistrict::IndustrialWorks {
+                            ParcelUse::Industrial
+                        } else if district == BlockDistrict::CivicSquare {
+                            ParcelUse::Civic
+                        } else if urban_planning
+                            && let Some(su) = parcels
+                                .get(parcel_id)
+                                .map(|p| p.use_kind)
+                                .filter(|&u| u != ParcelUse::PocketPark)
+                        {
+                            su
+                        } else {
+                            match typology {
+                                NonGridTypology::CivicHall => ParcelUse::Civic,
+                                NonGridTypology::SteppedPodiumTower
+                                | NonGridTypology::CornerAnchor
+                                | NonGridTypology::StreetwallShop => ParcelUse::Commercial,
+                                NonGridTypology::PerimeterL | NonGridTypology::PerimeterU => {
+                                    if matches!(
+                                        district,
+                                        BlockDistrict::CbdCore | BlockDistrict::MainStreetRow
+                                    ) {
+                                        ParcelUse::Commercial
+                                    } else {
+                                        ParcelUse::Residential
+                                    }
                                 }
-                            }
-                            NonGridTypology::RowhouseBay | NonGridTypology::DetachedLCottage => {
-                                ParcelUse::Residential
+                                NonGridTypology::RowhouseBay
+                                | NonGridTypology::DetachedLCottage => ParcelUse::Residential,
                             }
                         };
                         // Downgrade compound L/U when depth shrunk sharply near an acute wedge corner.
@@ -1960,8 +3758,19 @@ fn fit_town_buildings(
                         } else {
                             typology
                         };
-                        let dw = obb_to_world(cand, 0.0, -td * 0.5 - 0.12);
-                        let aw = obb_to_world(cand, 0.0, -td * 0.5 - 1.35);
+                        let (door_world, approach_world) =
+                            compute_cardinal_door_and_approach(cand, 3, &|pt| {
+                                let pb = bin_point(pt.x, pt.y);
+                                spatial.get(&pb).is_some_and(|list| {
+                                    list.iter().any(|&oi| {
+                                        out[oi].contains_padded(
+                                            f64::from(pt.x),
+                                            f64::from(pt.y),
+                                            0.15,
+                                        )
+                                    })
+                                })
+                            });
                         let style_hash = sample(
                             seed,
                             NON_GRID_SALT ^ 0xa53c,
@@ -1982,7 +3791,7 @@ fn fit_town_buildings(
                                 ^ (slot_counter as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
                             settlement_id,
                             block_id,
-                            parcel_id: nearest_parcel_id(block_id, center),
+                            parcel_id,
                             use_kind,
                             obb: cand,
                             front_side: 3, // local -Z points outward along `-n` straight to the sidewalk
@@ -1990,8 +3799,8 @@ fn fit_town_buildings(
                             typology: eff_typology,
                             party_sides: 0,
                             style_hash,
-                            door_world: Point::new(dw[0].round() as i32, dw[1].round() as i32),
-                            approach_world: Point::new(aw[0].round() as i32, aw[1].round() as i32),
+                            door_world,
+                            approach_world,
                             identity,
                         });
                         if is_public_waterfront {
@@ -2038,7 +3847,12 @@ fn fit_town_buildings(
         // Deep-block interior mews: on large blocks (`>= 4,600 m²`) split by a cobblestone alley,
         // line ONE side of the alley with an intimate 2-3F attached rowhouse terrace while keeping
         // the opposite interior side open as a lush tree-brushed courtyard park grove.
-        if block.area_m2 >= 4_600.0 && default_district != BlockDistrict::CivicSquare {
+        if block.area_m2 >= 4_600.0
+            && !matches!(
+                default_district,
+                BlockDistrict::CivicSquare | BlockDistrict::IndustrialWorks
+            )
+        {
             let block_obb = compute_obb(&ccw_poly);
             let min_he = block_obb.half_extents[0].min(block_obb.half_extents[1]);
             let max_he = block_obb.half_extents[0].max(block_obb.half_extents[1]);
@@ -2094,8 +3908,19 @@ fn fit_town_buildings(
                         )
                     {
                         let storeys = 2 + (mi as u8 % 2);
-                        let dw = obb_to_world(cand, 0.0, -d * 0.5 - 0.12);
-                        let aw = obb_to_world(cand, 0.0, -d * 0.5 - 1.25);
+                        let (door_world, approach_world) =
+                            compute_cardinal_door_and_approach(cand, 3, &|pt| {
+                                let pb = bin_point(pt.x, pt.y);
+                                spatial.get(&pb).is_some_and(|list| {
+                                    list.iter().any(|&oi| {
+                                        out[oi].contains_padded(
+                                            f64::from(pt.x),
+                                            f64::from(pt.y),
+                                            0.15,
+                                        )
+                                    })
+                                })
+                            });
                         let style_hash =
                             sample(seed, NON_GRID_SALT ^ 0x77b1, block_id as i32, mi as i32);
                         let identity = make_identity(
@@ -2120,8 +3945,8 @@ fn fit_town_buildings(
                             typology: NonGridTypology::RowhouseBay,
                             party_sides: 0,
                             style_hash,
-                            door_world: Point::new(dw[0].round() as i32, dw[1].round() as i32),
-                            approach_world: Point::new(aw[0].round() as i32, aw[1].round() as i32),
+                            door_world,
+                            approach_world,
                             identity,
                         });
                         insert_spatial(idx, cand, &mut spatial);
@@ -2207,11 +4032,13 @@ fn fit_town_buildings(
         }
     }
 
-    // `P1` Green-seam stitching: mark all parcels inside `CentralPark` blocks as `PocketPark`.
-    if !park_block_ids.is_empty() {
+    // `P1` Green-seam stitching & dedicated industrial parcel labeling.
+    if !park_block_ids.is_empty() || !industrial_block_ids.is_empty() {
         for p in parcels.iter_mut() {
             if park_block_ids.contains(&p.block_id) {
                 p.use_kind = ParcelUse::PocketPark;
+            } else if industrial_block_ids.contains(&p.block_id) {
+                p.use_kind = ParcelUse::Industrial;
             }
         }
     }
@@ -2222,7 +4049,9 @@ fn fit_town_buildings(
     let mut reclaimed_blocks: BTreeSet<usize> = BTreeSet::new();
     let mut adaptive_reuse_buildings = 0usize;
     for b in &mut out {
-        if b.identity.genre != crate::design::ArchitecturalGenre::IndustrialHeritage {
+        if b.use_kind == ParcelUse::Industrial
+            || b.identity.genre != crate::design::ArchitecturalGenre::IndustrialHeritage
+        {
             continue;
         }
         let d = hypot2(b.obb.center, tc_f) / core_scale;
@@ -2279,6 +4108,111 @@ fn fit_town_buildings(
                 e.allow_heavy_freight = false;
                 e.has_bike_lane = false;
             }
+        }
+    }
+
+    // Generation-time sealed OBB door-pocket prevention (`#597` + `#659`):
+    // verify every building's `(door_world, approach_world)` clears neighbor OBBs AND reaches
+    // an open `NonGridRoadEdge` sidewalk within a bounded 24-step cardinal BFS; relocate `front_side`
+    // or prune genuinely trapped interior pocket buildings once at build time!
+    let all_obbs: Vec<OrientedBox> = out.iter().map(|b| b.obb).collect();
+    let mut keep_bldg = vec![true; out.len()];
+    for (i, b) in out.iter_mut().enumerate() {
+        let hits_other = |pt: Point| -> bool {
+            let bp = bin_point(pt.x, pt.y);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(list) = spatial.get(&Point::new(bp.x + dx, bp.y + dy))
+                        && list.iter().any(|&j| {
+                            j != i
+                                && contains_padded_obb(
+                                    all_obbs[j],
+                                    f64::from(pt.x),
+                                    f64::from(pt.y),
+                                    0.15,
+                                )
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let reaches_street = |approach: Point| -> bool {
+            if hits_other(approach)
+                || contains_padded_obb(
+                    all_obbs[i],
+                    f64::from(approach.x),
+                    f64::from(approach.y),
+                    0.15,
+                )
+            {
+                return false;
+            }
+            let mut visited: FxHashSet<Point> = FxHashSet::default();
+            let mut q: VecDeque<Point> = VecDeque::new();
+            visited.insert(approach);
+            q.push_back(approach);
+            let mut expanded = 0usize;
+            while let Some(cur) = q.pop_front() {
+                if point_near_non_grid_street(cur, edges, edge_bins) {
+                    return true;
+                }
+                expanded += 1;
+                if expanded >= 36 {
+                    break;
+                }
+                for [dx, dy] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                    let nxt = Point::new(cur.x + dx, cur.y + dy);
+                    if (nxt.x - approach.x).abs() + (nxt.y - approach.y).abs() > 24
+                        || !visited.insert(nxt)
+                    {
+                        continue;
+                    }
+                    if contains_padded_obb(all_obbs[i], f64::from(nxt.x), f64::from(nxt.y), 0.15)
+                        || hits_other(nxt)
+                    {
+                        continue;
+                    }
+                    q.push_back(nxt);
+                }
+            }
+            false
+        };
+        if hits_other(b.door_world)
+            || hits_other(b.approach_world)
+            || !reaches_street(b.approach_world)
+        {
+            let mut fixed = None;
+            for rot_i in 0..4u8 {
+                let side = (b.front_side + rot_i) % 4;
+                if let Some((dw, aw)) =
+                    find_street_connected_door(b.obb, side, &hits_other, &reaches_street)
+                {
+                    fixed = Some((side, dw, aw));
+                    break;
+                }
+            }
+            if let Some((side, dw, aw)) = fixed {
+                b.front_side = side;
+                b.door_world = dw;
+                b.approach_world = aw;
+            } else {
+                keep_bldg[i] = false;
+            }
+        }
+    }
+    if keep_bldg.iter().any(|&k| !k) {
+        let mut idx = 0usize;
+        out.retain(|_| {
+            let k = keep_bldg[idx];
+            idx += 1;
+            k
+        });
+        spatial.clear();
+        for (i, b) in out.iter().enumerate() {
+            insert_spatial(i, b.obb, &mut spatial);
         }
     }
 
@@ -2347,6 +4281,96 @@ fn fit_town_buildings(
         waterfront_capped_buildings,
         venue_slots,
     }
+}
+
+fn compute_actual_graph_radius_m(
+    center: Point,
+    nodes: &[NonGridNode],
+    edges: &[NonGridRoadEdge],
+) -> f64 {
+    let c = [f64::from(center.x), f64::from(center.y)];
+    let mut max_r = 0.0_f64;
+    for n in nodes {
+        max_r = max_r.max(hypot2(n.pos, c));
+    }
+    for e in edges {
+        for &pt in &e.points {
+            max_r = max_r.max(hypot2(pt, c));
+        }
+    }
+    max_r.max(120.0)
+}
+
+fn point_near_non_grid_street(
+    pt: Point,
+    edges: &[NonGridRoadEdge],
+    edge_bins: &BTreeMap<Point, Vec<usize>>,
+) -> bool {
+    let bp = bin_point(pt.x, pt.y);
+    let px = f64::from(pt.x);
+    let pz = f64::from(pt.y);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let Some(list) = edge_bins.get(&Point::new(bp.x + dx, bp.y + dy)) else {
+                continue;
+            };
+            for &eid in list {
+                let edge = &edges[eid];
+                let reach =
+                    f64::from(edge.tier.half_width_m()) + road_tier_walk_width_m(edge.tier) + 1.65;
+                let reach2 = reach * reach;
+                if edge.points.windows(2).any(|seg| {
+                    pt_seg_dist_sq_2d(px, pz, seg[0][0], seg[0][1], seg[1][0], seg[1][1]) <= reach2
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_street_connected_door(
+    obb: OrientedBox,
+    front_side: u8,
+    neighbor_blocks: &impl Fn(Point) -> bool,
+    reaches_street: &impl Fn(Point) -> bool,
+) -> Option<(Point, Point)> {
+    let out = front_outward_normal(obb, front_side);
+    let (dx, dy) = dominant_cardinal_step(out);
+    let lat = [-out[1], out[0]];
+    let lat_half = if front_side % 4 < 2 {
+        obb.half_extents[1]
+    } else {
+        obb.half_extents[0]
+    };
+    let max_steps = (obb.half_extents[0].hypot(obb.half_extents[1]).ceil() as i32) + 4;
+    for &off in &[0.0_f64, -1.0, 1.0, -2.0, 2.0, -3.0, 3.0] {
+        if off.abs() > (lat_half - 0.9).max(0.0) && off != 0.0 {
+            continue;
+        }
+        let sx = (obb.center[0] + lat[0] * off).round() as i32;
+        let sy = (obb.center[1] + lat[1] * off).round() as i32;
+        if !contains_padded_obb(obb, f64::from(sx), f64::from(sy), 0.15) {
+            continue;
+        }
+        let mut last_k = 0_i32;
+        for k in 1..=max_steps {
+            let px = sx + dx * k;
+            let py = sy + dy * k;
+            if contains_padded_obb(obb, f64::from(px), f64::from(py), 0.15) {
+                last_k = k;
+            } else {
+                break;
+            }
+        }
+        let door = Point::new(sx + dx * last_k, sy + dy * last_k);
+        let approach = Point::new(door.x + dx, door.y + dy);
+        if !neighbor_blocks(door) && !neighbor_blocks(approach) && reaches_street(approach) {
+            return Some((door, approach));
+        }
+    }
+    None
 }
 
 fn bin_point(x: i32, y: i32) -> Point {
@@ -2831,6 +4855,59 @@ fn build_street_graph_ext(
         );
     }
 
+    // Tier 2b (`#597` Phase B): Outer suburban local-loop belt (`ring_r .. 1.45 * ring_r`)
+    // creating organic `DetachedGarden` cottage & pocket-park blocks around the town perimeter
+    // instead of terminating abruptly at the arterial ring.
+    let sub_r = (ring_r * 1.38).min(radius * 0.94);
+    if sub_r >= ring_r + 28.0 && !ring_nodes.is_empty() {
+        let sub_count = (ring_count + 4).clamp(10, 18);
+        let mut sub_nodes: Vec<Option<usize>> = Vec::with_capacity(sub_count);
+        for i in 0..sub_count {
+            let a = phase + 0.17 + (i as f64) * TAU / (sub_count as f64);
+            let wobble =
+                1.0 + 0.08 * (2.0 * a + phase * 1.3).sin() + 0.05 * (3.0 * a - phase).cos();
+            let p = [cx + sub_r * wobble * a.cos(), cy + sub_r * wobble * a.sin()];
+            if dry(p) {
+                sub_nodes.push(Some(gb.add_or_snap_node(p, 8.0)));
+            } else {
+                sub_nodes.push(None);
+            }
+        }
+        for i in 0..sub_count {
+            if let (Some(u), Some(v)) = (sub_nodes[i], sub_nodes[(i + 1) % sub_count])
+                && u != v
+            {
+                let pa = gb.nodes[u];
+                let pb = gb.nodes[v];
+                let mid = [
+                    0.5 * (pa[0] + pb[0]) + (pa[1] - pb[1]) * 0.06,
+                    0.5 * (pa[1] + pb[1]) + (pb[0] - pa[0]) * 0.06,
+                ];
+                if dry(mid) {
+                    gb.add_edge(u, v, RoadTier::Local, vec![pa, mid, pb]);
+                } else {
+                    gb.add_edge(u, v, RoadTier::Local, vec![pa, pb]);
+                }
+            }
+        }
+        for (i, slot) in sub_nodes.iter().enumerate() {
+            if let Some(u) = *slot
+                && i.is_multiple_of(2)
+                && let Some(&rn) = ring_nodes.iter().min_by(|&&a, &&b| {
+                    hypot2(gb.nodes[a], gb.nodes[u]).total_cmp(&hypot2(gb.nodes[b], gb.nodes[u]))
+                })
+                && rn != u
+            {
+                let pa = gb.nodes[rn];
+                let pb = gb.nodes[u];
+                let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                if dry(mid) {
+                    gb.add_edge(rn, u, RoadTier::Local, vec![pa, mid, pb]);
+                }
+            }
+        }
+    }
+
     // Report 16 `v8b`: polycentric secondary neighborhood hearts (`400–650 m` walkable cells)
     // expanding `Metro` and `Regional` organic street grids beyond the legacy `ring_r <= 320 m` cap.
     let mut polycentric_centers = Vec::new();
@@ -3083,44 +5160,169 @@ fn has_long_edge(poly: &[[f64; 2]], limit_m: f64) -> bool {
     (0..n).any(|i| hypot2(poly[i], poly[(i + 1) % n]) > limit_m)
 }
 
+fn ray_hit_polygon(origin: [f64; 2], dir: [f64; 2], poly: &[[f64; 2]]) -> Option<[f64; 2]> {
+    let n = poly.len();
+    let mut best_t = f64::INFINITY;
+    for i in 0..n {
+        let p = poly[i];
+        let q = poly[(i + 1) % n];
+        let e = [q[0] - p[0], q[1] - p[1]];
+        let denom = dir[0] * e[1] - dir[1] * e[0];
+        if denom.abs() < 1e-9 {
+            continue;
+        }
+        let po = [p[0] - origin[0], p[1] - origin[1]];
+        let t = (po[0] * e[1] - po[1] * e[0]) / denom;
+        let u = (po[0] * dir[1] - po[1] * dir[0]) / denom;
+        if t > 1.0 && (-1e-4..=1.0 + 1e-4).contains(&u) && t < best_t {
+            best_t = t;
+        }
+    }
+    best_t
+        .is_finite()
+        .then_some([origin[0] + best_t * dir[0], origin[1] + best_t * dir[1]])
+}
+
+fn connect_alley_endpoint(
+    pt: [f64; 2],
+    nodes: &mut Vec<NonGridNode>,
+    edges: &mut Vec<NonGridRoadEdge>,
+) -> Option<usize> {
+    if let Some((nid, _)) = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.degree >= 2)
+        .map(|(i, n)| (i, hypot2(n.pos, pt)))
+        .filter(|&(_, d)| d <= 5.5)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    {
+        return Some(nid);
+    }
+    let mut best_seg: Option<(usize, usize, [f64; 2], f64)> = None;
+    for (ei, edge) in edges.iter().enumerate() {
+        if edge.tier == RoadTier::Alley || edge.points.len() < 2 {
+            continue;
+        }
+        for (si, w) in edge.points.windows(2).enumerate() {
+            let (_, proj, dist) = project_onto_segment(pt, w[0], w[1]);
+            if dist <= 5.0 && best_seg.is_none_or(|(_, _, _, bd)| dist < bd) {
+                best_seg = Some((ei, si, proj, dist));
+            }
+        }
+    }
+    let (ei, si, proj, _) = best_seg?;
+    let u = edges[ei].from;
+    let v = edges[ei].to;
+    if hypot2(proj, nodes[u].pos) <= 4.0 {
+        return Some(u);
+    }
+    if hypot2(proj, nodes[v].pos) <= 4.0 {
+        return Some(v);
+    }
+    let new_id = nodes.len();
+    nodes.push(NonGridNode {
+        id: new_id,
+        pos: proj,
+        degree: 2,
+    });
+    let orig_pts = edges[ei].points.clone();
+    let tier = edges[ei].tier;
+    let allow_heavy_freight = edges[ei].allow_heavy_freight;
+    let has_bike_lane = edges[ei].has_bike_lane;
+    let mut left_pts = Vec::with_capacity(si + 2);
+    for &p in &orig_pts[..=si] {
+        push_distinct_pt(&mut left_pts, p);
+    }
+    push_distinct_pt(&mut left_pts, proj);
+    let mut right_pts = vec![proj];
+    for &p in &orig_pts[si + 1..] {
+        push_distinct_pt(&mut right_pts, p);
+    }
+    if left_pts.len() < 2 || right_pts.len() < 2 {
+        nodes.pop();
+        return Some(
+            if hypot2(proj, nodes[u].pos) <= hypot2(proj, nodes[v].pos) {
+                u
+            } else {
+                v
+            },
+        );
+    }
+    edges[ei].to = new_id;
+    edges[ei].points = left_pts;
+    let new_eid = edges.len();
+    edges.push(NonGridRoadEdge {
+        id: new_eid,
+        from: new_id,
+        to: v,
+        tier,
+        points: right_pts,
+        allow_heavy_freight,
+        has_bike_lane,
+    });
+    Some(new_id)
+}
+
+/// Carve a true connected through-block pedestrian alley extending all the way to opposite
+/// perimeter street edges and splitting/snapping onto the planar street graph (`#597` Phase B).
 fn emit_midblock_alley(
     outer: &[[f64; 2]],
     nodes: &mut Vec<NonGridNode>,
     edges: &mut Vec<NonGridRoadEdge>,
 ) {
-    let inset = inset_polygon(outer, 3.2);
-    if inset.len() < 3 {
+    if outer.len() < 3 {
         return;
     }
-    let obb = compute_obb(&inset);
-    let span = obb.half_extents[0].max(obb.half_extents[1]) * 0.86;
-    if span < 10.0 {
+    let obb = compute_obb(outer);
+    let min_he = obb.half_extents[0].min(obb.half_extents[1]);
+    let max_he = obb.half_extents[0].max(obb.half_extents[1]);
+    if max_he < 16.0 || min_he < 10.0 {
         return;
     }
-    let (a, b) = if obb.half_extents[0] >= obb.half_extents[1] {
-        (obb_to_world(obb, -span, 0.0), obb_to_world(obb, span, 0.0))
+    // Cut across the shorter block span when deep enough so long blocks gain short direct
+    // street-to-street through-passages.
+    let cut_angle = if obb.half_extents[0] >= obb.half_extents[1] {
+        obb.angle_rad + PI * 0.5
     } else {
-        (obb_to_world(obb, 0.0, -span), obb_to_world(obb, 0.0, span))
+        obb.angle_rad
     };
-    let u = nodes.len();
-    nodes.push(NonGridNode {
-        id: u,
-        pos: a,
-        degree: 1,
-    });
-    let v = nodes.len();
-    nodes.push(NonGridNode {
-        id: v,
-        pos: b,
-        degree: 1,
-    });
+    let dir = [cut_angle.cos(), cut_angle.sin()];
+    let Some(hit_a) = ray_hit_polygon(obb.center, dir, outer) else {
+        return;
+    };
+    let Some(hit_b) = ray_hit_polygon(obb.center, [-dir[0], -dir[1]], outer) else {
+        return;
+    };
+    if hypot2(hit_a, hit_b) < 14.0 {
+        return;
+    }
+    let Some(u) = connect_alley_endpoint(hit_a, nodes, edges) else {
+        return;
+    };
+    let Some(v) = connect_alley_endpoint(hit_b, nodes, edges) else {
+        return;
+    };
+    if u == v
+        || edges
+            .iter()
+            .any(|e| (e.from == u && e.to == v) || (e.from == v && e.to == u))
+    {
+        return;
+    }
+    let pa = nodes[u].pos;
+    let pb = nodes[v].pos;
+    if hypot2(pa, pb) < 12.0 {
+        return;
+    }
+    nodes[u].degree += 1;
+    nodes[v].degree += 1;
     let eid = edges.len();
     edges.push(NonGridRoadEdge {
         id: eid,
         from: u,
         to: v,
         tier: RoadTier::Alley,
-        points: vec![a, b],
+        points: vec![pa, pb],
         allow_heavy_freight: false,
         has_bike_lane: false,
     });
@@ -4385,5 +6587,310 @@ mod tests {
             );
             assert!(rep.passed, "seed {seed} failed P7 city checkup: {rep:?}");
         }
+    }
+
+    #[test]
+    fn point_blocked_short_circuits_exclude_and_chunk_edge_index_matches_exact() {
+        let atlas = RegionAtlas::new(42);
+        let metro = *atlas
+            .settlements()
+            .iter()
+            .find(|s| s.kind == SettlementKind::Metro)
+            .expect("metro");
+        let plan = NonGridTownPlan::build_planned(42, &atlas, metro, &[], false);
+        assert!(
+            plan.buildings.len() >= 20,
+            "expected populated metro non-grid town"
+        );
+
+        // Pick a dense building inside the metro core:
+        let sample_b = plan.buildings[0];
+        let sample_fix = build_non_grid_interior_fixtures(sample_b);
+        // Find a solid perimeter wall tile of `sample_b` (inside OBB padding, not door/approach/interior).
+        let r = sample_b.obb.half_extents[0]
+            .hypot(sample_b.obb.half_extents[1])
+            .ceil() as i32
+            + 1;
+        let cx = sample_b.obb.center[0].round() as i32;
+        let cz = sample_b.obb.center[1].round() as i32;
+        let mut wall_pt = None;
+        'find_wall: for z in (cz - r)..=(cz + r) {
+            for x in (cx - r)..=(cx + r) {
+                let pt = Point::new(x, z);
+                if sample_b.contains_padded(f64::from(x), f64::from(z), 0.15)
+                    && !plan.walkable_door_and_approach.contains(&pt)
+                    && !plan.door_or_interior_owner.contains_key(&pt)
+                {
+                    wall_pt = Some(pt);
+                    break 'find_wall;
+                }
+            }
+        }
+        let wall_pt = wall_pt.expect("non-grid building must have a solid perimeter wall tile");
+        // 1. On a perimeter wall: `exclude` must be called at most once (only on the hit OBB!),
+        // NOT on all 40-80 buildings in the 128m spatial bin!
+        let mut inside_calls = 0usize;
+        let blocked = plan.point_blocked_by_building(wall_pt, &mut |_| {
+            inside_calls += 1;
+            false
+        });
+        assert!(blocked, "perimeter wall of building must be blocked");
+        assert!(
+            inside_calls <= 2,
+            "expected O(1) short-circuit on exclude (<= 2 calls), got {inside_calls}"
+        );
+        // Walkable door, approach, and interior entry tiles must NEVER be blocked!
+        assert!(!plan.point_blocked_by_building(sample_b.approach_world, &mut |_| false));
+        assert!(!plan.point_blocked_by_building(sample_b.door_world, &mut |_| false));
+        assert!(!plan.point_blocked_by_building(sample_fix.entry, &mut |_| false));
+
+        // 2. Outside all buildings on `approach_world`: `exclude` must be called 0 times!
+        let outside_pt = sample_b.approach_world;
+        let mut outside_calls = 0usize;
+        let _ = plan.point_blocked_by_building(outside_pt, &mut |_| {
+            outside_calls += 1;
+            false
+        });
+        assert!(
+            outside_calls <= 1,
+            "expected <= 1 exclude call on approach tile, got {outside_calls}"
+        );
+
+        // 3. Pre-indexed `edges_iter_in_chunk` & `edges_in_chunk` match exact segment-filter set.
+        let cc = sample_b.owner_chunk();
+        let o = cc.origin();
+        let b0 = bin_point(o.x - 8, o.y - 8);
+        let b1 = bin_point(o.x + CHUNK_SIZE + 8, o.y + CHUNK_SIZE + 8);
+        let mut brute_ids = BTreeSet::new();
+        for by in b0.y..=b1.y {
+            for bx in b0.x..=b1.x {
+                if let Some(list) = plan.edge_bins.get(&Point::new(bx, by)) {
+                    brute_ids.extend(list.iter().copied());
+                }
+            }
+        }
+        let pad_min_x = f64::from(o.x) - 20.0;
+        let pad_min_y = f64::from(o.y) - 20.0;
+        let pad_max_x = f64::from(o.x + CHUNK_SIZE) + 20.0;
+        let pad_max_y = f64::from(o.y + CHUNK_SIZE) + 20.0;
+        let expected: Vec<NonGridRoadEdge> = brute_ids
+            .into_iter()
+            .map(|id| &plan.edges[id])
+            .filter(|e| {
+                e.points.windows(2).any(|seg| {
+                    let sx0 = seg[0][0].min(seg[1][0]);
+                    let sx1 = seg[0][0].max(seg[1][0]);
+                    let sy0 = seg[0][1].min(seg[1][1]);
+                    let sy1 = seg[0][1].max(seg[1][1]);
+                    sx1 >= pad_min_x && sx0 <= pad_max_x && sy1 >= pad_min_y && sy0 <= pad_max_y
+                })
+            })
+            .cloned()
+            .collect();
+        let indexed: Vec<NonGridRoadEdge> = plan.edges_iter_in_chunk(cc).cloned().collect();
+        assert_eq!(indexed, expected);
+        assert_eq!(plan.edges_in_chunk(cc), expected);
+
+        // 4. Binary encode/decode roundtrip preserves town plan bit-for-bit.
+        let ng_atlas = NonGridTownAtlas::from_towns(vec![plan.clone()]);
+        let mut buf = Vec::new();
+        ng_atlas.encode_binary(&mut buf);
+        let mut slice = buf.as_slice();
+        let decoded = NonGridTownAtlas::decode_binary(&mut slice).expect("decode NonGridTownAtlas");
+        assert!(slice.is_empty());
+        assert_eq!(decoded.towns().len(), 1);
+        assert_eq!(decoded.towns()[0].buildings, plan.buildings);
+        assert_eq!(decoded.towns()[0].edges, plan.edges);
+        assert_eq!(
+            decoded.road_edges_arc_in_chunk(cc).as_ref(),
+            expected.as_slice()
+        );
+    }
+
+    #[test]
+    fn non_grid_doors_walkable_interiors_and_role_fixtures_across_all_roles() {
+        let atlas = RegionAtlas::new(42);
+        let metro = *atlas
+            .settlements()
+            .iter()
+            .find(|s| s.kind == SettlementKind::Metro)
+            .expect("metro");
+        let plan = NonGridTownPlan::build_planned(42, &atlas, metro, &[], true);
+        let ng_atlas = NonGridTownAtlas::from_towns(vec![plan.clone()]);
+        assert!(plan.buildings.len() >= 40);
+
+        let mut roles_seen = BTreeSet::new();
+        for b in &plan.buildings {
+            roles_seen.insert(b.role());
+            let fx = ng_atlas
+                .interior_fixtures(b.id)
+                .expect("interior fixtures by id");
+            assert_eq!(fx.building_id, b.id);
+            assert_eq!(fx.door, b.door_world);
+            assert_eq!(fx.approach, b.approach_world);
+            assert_eq!(fx.storey_count, b.storeys.max(1));
+            // Cardinal chain: approach -> door -> entry.
+            let ad = b.approach_world.x.abs_diff(b.door_world.x)
+                + b.approach_world.y.abs_diff(b.door_world.y);
+            let de = b.door_world.x.abs_diff(fx.entry.x) + b.door_world.y.abs_diff(fx.entry.y);
+            assert_eq!(ad, 1, "approach->door must be cardinal for {:?}", b.id);
+            assert_eq!(de, 1, "door->entry must be cardinal for {:?}", b.id);
+            // Zero neighbor-padding blocking on approach, door, entry, and all fixture tiles.
+            assert!(!ng_atlas.point_blocked_by_building(b.approach_world, |_| false));
+            assert!(!ng_atlas.point_blocked_by_building(b.door_world, |_| false));
+            assert!(!ng_atlas.point_blocked_by_building(fx.entry, |_| false));
+            // Bin-backed O(1) lookup covers door and interior entry (never chunk-seam misses).
+            assert_eq!(
+                ng_atlas
+                    .building_at_door_or_interior(b.door_world)
+                    .map(|x| x.id),
+                Some(b.id)
+            );
+            assert_eq!(
+                ng_atlas
+                    .building_at_door_or_interior(fx.entry)
+                    .map(|x| x.id),
+                Some(b.id)
+            );
+            assert!(
+                !fx.toilets.is_empty(),
+                "every building needs accessible toilets"
+            );
+            assert!(
+                !fx.vanities.is_empty(),
+                "every building needs accessible vanities"
+            );
+            for a in &fx.anchors {
+                assert!(fx.interior_tiles.contains(&a.point));
+                assert!(!ng_atlas.point_blocked_by_building(a.point, |_| false));
+            }
+            match fx.role {
+                NonGridBuildingRole::ResidentialHouse | NonGridBuildingRole::ApartmentBlock => {
+                    assert!(!fx.beds.is_empty());
+                    assert!(!fx.showers.is_empty());
+                    assert!(!fx.kitchens.is_empty());
+                    assert!(fx.stoves().next().is_some());
+                }
+                NonGridBuildingRole::GroceryShop => {
+                    assert!(!fx.retail_shelves.is_empty());
+                    assert!(!fx.workstations.is_empty());
+                }
+                NonGridBuildingRole::DinerCafe => {
+                    assert!(!fx.dining_seats.is_empty());
+                    assert!(!fx.kitchens.is_empty());
+                }
+                NonGridBuildingRole::BarLounge | NonGridBuildingRole::CinemaEntertainment => {
+                    assert!(!fx.entertainment_seats.is_empty());
+                }
+                NonGridBuildingRole::WorkshopIndustrial | NonGridBuildingRole::WarehouseDepot => {
+                    assert!(!fx.workstations.is_empty());
+                }
+                NonGridBuildingRole::CivicHall
+                | NonGridBuildingRole::ClinicApothecary
+                | NonGridBuildingRole::HotelLodging => {
+                    assert!(!fx.workstations.is_empty());
+                }
+            }
+        }
+        assert!(
+            roles_seen.len() >= 8,
+            "expected broad non-grid role diversity, got {roles_seen:?}"
+        );
+    }
+
+    #[test]
+    fn phase_b_gradient_industrial_zoning_connected_alleys_and_zero_sealed_doors() {
+        let atlas = RegionAtlas::new(42);
+        let metro = *atlas
+            .settlements()
+            .iter()
+            .find(|s| s.kind == SettlementKind::Metro)
+            .expect("metro");
+        let plan = NonGridTownPlan::build_planned(42, &atlas, metro, &[], false);
+
+        // 1. Actual built graph radius extends past primary ring via suburban outer loop.
+        assert!(
+            plan.actual_graph_radius_m() > 340.0,
+            "expected outer suburban belt beyond 320m ring, got {}",
+            plan.actual_graph_radius_m()
+        );
+
+        // 2. Smooth downtown -> suburban storey gradient & detached outer cottages present.
+        let tc = [f64::from(plan.center.x), f64::from(plan.center.y)];
+        let inner_max_storeys = plan
+            .buildings
+            .iter()
+            .filter(|b| hypot2(b.obb.center, tc) <= plan.actual_graph_radius_m() * 0.35)
+            .map(|b| b.storeys)
+            .max()
+            .unwrap_or(0);
+        let outer_detached = plan
+            .buildings
+            .iter()
+            .filter(|b| {
+                hypot2(b.obb.center, tc) >= plan.actual_graph_radius_m() * 0.72
+                    && b.typology == NonGridTypology::DetachedLCottage
+            })
+            .count();
+        assert!(
+            inner_max_storeys >= 6,
+            "expected downtown core >= 6 storeys, got {inner_max_storeys}"
+        );
+        assert!(
+            outer_detached > 0,
+            "expected outer suburban DetachedLCottage belt on default v400"
+        );
+
+        // 3. Dedicated Industrial zone separated from downtown Commercial.
+        let ind_count = plan
+            .buildings
+            .iter()
+            .filter(|b| b.use_kind == ParcelUse::Industrial)
+            .count();
+        assert!(
+            ind_count > 0,
+            "expected dedicated ParcelUse::Industrial buildings"
+        );
+        for b in &plan.buildings {
+            if b.use_kind == ParcelUse::Commercial {
+                assert!(
+                    !matches!(
+                        b.role(),
+                        NonGridBuildingRole::WorkshopIndustrial
+                            | NonGridBuildingRole::WarehouseDepot
+                    ),
+                    "downtown Commercial building {:?} must not roll industrial role",
+                    b.id
+                );
+            }
+        }
+
+        // 4. Connected through-block alleys enabled on default v400 with degree >= 2 endpoints.
+        let alleys: Vec<&NonGridRoadEdge> = plan
+            .edges
+            .iter()
+            .filter(|e| e.tier == RoadTier::Alley)
+            .collect();
+        assert!(
+            !alleys.is_empty(),
+            "expected connected through-block alleys on default v400"
+        );
+        for alley in alleys {
+            assert!(
+                plan.nodes[alley.from].degree >= 2 && plan.nodes[alley.to].degree >= 2,
+                "alley {} has disconnected degree-1 endpoint",
+                alley.id
+            );
+        }
+
+        // 5. Binary codec roundtrip preserves ParcelUse::Industrial cleanly.
+        let ng_atlas = NonGridTownAtlas::from_towns(vec![plan.clone()]);
+        let mut buf = Vec::new();
+        ng_atlas.encode_binary(&mut buf);
+        let mut slice = buf.as_slice();
+        let decoded = NonGridTownAtlas::decode_binary(&mut slice).expect("decode SLREGN04 atlas");
+        assert!(slice.is_empty());
+        assert_eq!(decoded.towns()[0].buildings, plan.buildings);
+        assert_eq!(decoded.towns()[0].parcels, plan.parcels);
     }
 }

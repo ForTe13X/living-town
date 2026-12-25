@@ -13,7 +13,7 @@ use super::{
     compound_grocery::distance,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreservesMarket {
     pub converter: Point,
     pub factory: Point,
@@ -38,7 +38,7 @@ impl PreservesMarket {
     pub const SHELF_CAPACITY: u16 = 6;
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct PreservesMarketAtlas {
     by_factory: BTreeMap<Point, PreservesMarket>,
     by_address: BTreeMap<Point, Point>,

@@ -558,12 +558,42 @@ pub const RING1_WINDOW_SPAN_M: f32 = 128.0;
 pub const RING1_CONTINUUM_GRID_N: usize = 256;
 /// Canonical `0.50 m` cell pitch covering `128 × 128 m` at `256 × 256` resolution.
 pub const RING1_CONTINUUM_PITCH_M: f32 = 0.50;
+/// High-resolution Wave 5B P16 `512 × 512` Ring-1 toroidal grid (`512 * 0.25 m = 128.0 m`).
+pub const RING1_HIGH_RES_GRID_N: usize = 512;
+/// High-resolution Wave 5B P16 `0.25 m` cell pitch covering `128 × 128 m` at `512 × 512`.
+pub const RING1_HIGH_RES_PITCH_M: f32 = 0.25;
+/// VRCS `8 × 8` micro-tile span (1:1 CPU mirror of GPU VRCS tile classifier).
+pub const VRCS_TILE_SIZE: usize = 8;
 /// Periodic 1-hour simulation clock wrap (`s`) matching `assets/shaders/ring1_continuum.wesl`.
 pub const RING1_CONTINUUM_TIME_WRAP_SECS: f32 = 3600.0;
 /// Maximum internal 2D wave PDE substep (`1/288 s`), keeping `30 / 60 / 144 Hz` within `< 0.5%`.
 pub const RING1_WAVE_MAX_SUBSTEP_DT: f32 = 1.0 / 288.0;
 
 const MACRO_TILES_PER_SIDE: usize = 16;
+
+/// Variable-Rate Continuum Simulation (VRCS) `8 × 8` tile classification (`P16`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize)]
+pub enum ContinuumTileClass {
+    /// Quiescent tile with zero active waves or granular/pore perturbations — retired (`0x0`).
+    #[default]
+    Dormant0x0 = 0,
+    /// Granular-only healing tile with zero active shallow-water wave energy — coarse `2x2` rate.
+    Healing2x2 = 1,
+    /// Active wave / wavefront-halo tile requiring full `1x1` 9-point PDE resolution.
+    Active1x1 = 2,
+}
+
+/// Diagnostic tile-retirement telemetry emitted by [`ToroidalContinuumField::step_vrcs_classified`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct VrcsStepStats {
+    pub total_tiles_8x8: usize,
+    pub dormant_0x0_tiles: usize,
+    pub healing_2x2_tiles: usize,
+    pub active_1x1_tiles: usize,
+    pub retired_tile_fraction: f32,
+    pub substeps: u32,
+}
 
 /// 16-byte per-cell continuum state shared 1:1 with `ContinuumCellGpu` in `ring1_continuum.wesl`.
 #[repr(C)]
@@ -901,6 +931,17 @@ impl ToroidalContinuumField {
     /// Construct the canonical `256 × 256` (`0.50 m` pitch = `128 × 128 m`) Ring-1 continuum field.
     pub fn new_ring1(center_xz: [f32; 2]) -> Self {
         Self::with_config(RING1_CONTINUUM_GRID_N, RING1_CONTINUUM_PITCH_M, center_xz)
+    }
+
+    /// Construct the Wave 5B `P16` high-resolution `512 × 512 @ 0.25 m` (`128 × 128 m`) Ring-1
+    /// continuum field centered at `[0.0, 0.0]` with zero heap reallocation across toroidal scroll.
+    pub fn high_res_512() -> Self {
+        Self::high_res_512_at([0.0, 0.0])
+    }
+
+    /// Construct the `512 × 512 @ 0.25 m` (`128 × 128 m`) Ring-1 continuum field at `center_xz`.
+    pub fn high_res_512_at(center_xz: [f32; 2]) -> Self {
+        Self::with_config(RING1_HIGH_RES_GRID_N, RING1_HIGH_RES_PITCH_M, center_xz)
     }
 
     /// Construct a custom toroidal continuum grid (`grid_n` rounded up to a multiple of `16`,
@@ -1766,6 +1807,426 @@ impl ToroidalContinuumField {
         }
         peak
     }
+
+    /// Classify every `8 × 8` toroidal tile into [`ContinuumTileClass`] (`Dormant0x0`,
+    /// `Healing2x2`, or `Active1x1` with a 1-tile wavefront halo so propagating wakes never stall
+    /// across tile boundaries).
+    pub fn classify_vrcs_tiles_8x8(&self) -> Vec<ContinuumTileClass> {
+        let tiles_side = self.grid_n / VRCS_TILE_SIZE;
+        let total = tiles_side * tiles_side;
+        let mut classes = vec![ContinuumTileClass::Dormant0x0; total];
+        if self.active_tiles == [0; 4] || total == 0 {
+            return classes;
+        }
+
+        let ambient = self.ambient_wetness_01;
+        let mut wave_seed = vec![false; total];
+
+        for vz in 0..tiles_side {
+            let z0 = vz * VRCS_TILE_SIZE;
+            for vx in 0..tiles_side {
+                let x0 = vx * VRCS_TILE_SIZE;
+                // Skip whole 8x8 tile immediately if its owning 16x16 macro-tile bit is clear.
+                let mtx = x0 / self.tile_span;
+                let mtz = z0 / self.tile_span;
+                let bit_idx = (mtz & 15) * MACRO_TILES_PER_SIDE + (mtx & 15);
+                if (self.active_tiles[bit_idx >> 6] & (1u64 << (bit_idx & 63))) == 0 {
+                    continue;
+                }
+
+                let mut has_wave = false;
+                let mut has_gran = false;
+                for tz in z0..(z0 + VRCS_TILE_SIZE) {
+                    let row = tz * self.grid_n;
+                    for tx in x0..(x0 + VRCS_TILE_SIZE) {
+                        let c = self.cells[row + tx];
+                        if c.wave_h_m.abs() > 1.0e-6 || c.wave_vel_mps.abs() > 1.0e-6 {
+                            has_wave = true;
+                            break;
+                        }
+                        if c.granular_h_m.abs() > 1.0e-6
+                            || (c.pore_wetness_01 - ambient).abs() > 1.0e-5
+                        {
+                            has_gran = true;
+                        }
+                    }
+                    if has_wave {
+                        break;
+                    }
+                }
+
+                let tid = vz * tiles_side + vx;
+                if has_wave {
+                    classes[tid] = ContinuumTileClass::Active1x1;
+                    wave_seed[tid] = true;
+                } else if has_gran {
+                    classes[tid] = ContinuumTileClass::Healing2x2;
+                }
+            }
+        }
+
+        // Promote a 1-tile toroidal halo around every wave-bearing tile to Active1x1.
+        for vz in 0..tiles_side {
+            for vx in 0..tiles_side {
+                if !wave_seed[vz * tiles_side + vx] {
+                    continue;
+                }
+                for dz in [-1_isize, 0, 1] {
+                    let nz = (vz as isize + dz).rem_euclid(tiles_side as isize) as usize;
+                    for dx in [-1_isize, 0, 1] {
+                        let nx = (vx as isize + dx).rem_euclid(tiles_side as isize) as usize;
+                        classes[nz * tiles_side + nx] = ContinuumTileClass::Active1x1;
+                    }
+                }
+            }
+        }
+
+        classes
+    }
+
+    /// Return `(dormant_0x0, healing_2x2, active_1x1)` counts over all `8 × 8` VRCS tiles.
+    pub fn vrcs_tile_class_counts(&self) -> (usize, usize, usize) {
+        let mut dormant = 0_usize;
+        let mut healing = 0_usize;
+        let mut active = 0_usize;
+        for c in self.classify_vrcs_tiles_8x8() {
+            match c {
+                ContinuumTileClass::Dormant0x0 => dormant += 1,
+                ContinuumTileClass::Healing2x2 => healing += 1,
+                ContinuumTileClass::Active1x1 => active += 1,
+            }
+        }
+        (dormant, healing, active)
+    }
+
+    /// Fraction of `8 × 8` VRCS tiles classified as [`ContinuumTileClass::Dormant0x0`] (`0.0..=1.0`).
+    pub fn vrcs_retired_tile_fraction(&self) -> f32 {
+        let classes = self.classify_vrcs_tiles_8x8();
+        if classes.is_empty() {
+            return 1.0;
+        }
+        let dormant = classes
+            .iter()
+            .filter(|&&c| c == ContinuumTileClass::Dormant0x0)
+            .count();
+        dormant as f32 / classes.len() as f32
+    }
+
+    /// Advance the Ring-1 continuum field using Variable-Rate Continuum Simulation (`VRCS`) `8 × 8`
+    /// tile classification:
+    /// - `Dormant0x0`: skipped completely (`0` cell reads/writes).
+    /// - `Healing2x2`: coarse `2 × 2` quad exponential granular & pore-water relaxation (skips 9-pt wave PDE).
+    /// - `Active1x1`: full `1 × 1` adaptive-substep (`<= 1/288 s`) 9-point isotropic shallow-water
+    ///   PDE + granular relaxation with dynamic wavefront tile promotion, matching uniform stepping
+    ///   within `< 1.5%` across `30 / 60 / 144 Hz` while retiring `>= 75%` of quiescent tiles.
+    pub fn step_vrcs_classified(&mut self, dt_s: f32, heal_rate_per_s: f32) -> VrcsStepStats {
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.10)
+        } else {
+            0.0
+        };
+        let eff_heal = if heal_rate_per_s.is_finite() {
+            heal_rate_per_s.max(0.0)
+        } else {
+            self.heal_rate_per_s
+        };
+
+        let mut classes = self.classify_vrcs_tiles_8x8();
+        let total_tiles = classes.len();
+        let mut dormant = 0_usize;
+        let mut healing = 0_usize;
+        let mut active = 0_usize;
+        for &c in &classes {
+            match c {
+                ContinuumTileClass::Dormant0x0 => dormant += 1,
+                ContinuumTileClass::Healing2x2 => healing += 1,
+                ContinuumTileClass::Active1x1 => active += 1,
+            }
+        }
+        let retired_frac = if total_tiles > 0 {
+            dormant as f32 / total_tiles as f32
+        } else {
+            1.0
+        };
+        if dt <= 0.0 || (healing == 0 && active == 0) {
+            return VrcsStepStats {
+                total_tiles_8x8: total_tiles,
+                dormant_0x0_tiles: dormant,
+                healing_2x2_tiles: healing,
+                active_1x1_tiles: active,
+                retired_tile_fraction: retired_frac,
+                substeps: 0,
+            };
+        }
+
+        let tiles_side = self.grid_n / VRCS_TILE_SIZE;
+        let n = self.grid_n;
+        let n_i = n as i32;
+        let ambient = self.ambient_wetness_01;
+        let retain = 1.0 - continuum_healing_alpha(eff_heal, dt);
+        let wet_alpha = continuum_healing_alpha(self.wetness_relax_rate_per_s, dt);
+
+        // 1. Apply dt-invariant exponential granular + pore-water relaxation on Healing2x2 (2x2
+        //    coarse quads) and Active1x1 (1x1 cells), skipping Dormant0x0 completely.
+        for vz in 0..tiles_side {
+            let z0 = vz * VRCS_TILE_SIZE;
+            for vx in 0..tiles_side {
+                let tid = vz * tiles_side + vx;
+                let x0 = vx * VRCS_TILE_SIZE;
+                match classes[tid] {
+                    ContinuumTileClass::Dormant0x0 => {}
+                    ContinuumTileClass::Healing2x2 => {
+                        for qz in (0..VRCS_TILE_SIZE).step_by(2) {
+                            for qx in (0..VRCS_TILE_SIZE).step_by(2) {
+                                for dz in 0..2 {
+                                    let row = (z0 + qz + dz) * n;
+                                    for dx in 0..2 {
+                                        let c = &mut self.cells[row + x0 + qx + dx];
+                                        c.granular_h_m *= retain;
+                                        c.pore_wetness_01 = (c.pore_wetness_01
+                                            + (ambient - c.pore_wetness_01) * wet_alpha)
+                                            .clamp(0.0, 1.0);
+                                        if c.granular_h_m.abs() <= 1.0e-6
+                                            && (c.pore_wetness_01 - ambient).abs() <= 1.0e-5
+                                        {
+                                            c.granular_h_m = 0.0;
+                                            c.pore_wetness_01 = ambient;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ContinuumTileClass::Active1x1 => {
+                        for tz in z0..(z0 + VRCS_TILE_SIZE) {
+                            let row = tz * n;
+                            for tx in x0..(x0 + VRCS_TILE_SIZE) {
+                                let c = &mut self.cells[row + tx];
+                                c.granular_h_m *= retain;
+                                c.pore_wetness_01 = (c.pore_wetness_01
+                                    + (ambient - c.pore_wetness_01) * wet_alpha)
+                                    .clamp(0.0, 1.0);
+                                if c.granular_h_m.abs() <= 1.0e-6
+                                    && (c.pore_wetness_01 - ambient).abs() <= 1.0e-5
+                                {
+                                    c.granular_h_m = 0.0;
+                                    c.pore_wetness_01 = ambient;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Advance 2D shallow-water wakes strictly on Active1x1 tiles using adaptive substeps.
+        let substeps = if active > 0 {
+            ((dt / RING1_WAVE_MAX_SUBSTEP_DT).ceil() as u32).clamp(1, 48)
+        } else {
+            0
+        };
+        if substeps > 0 {
+            let sub_dt = dt / substeps as f32;
+            let orig_mod_x = self.origin_cell_xz[0].rem_euclid(n_i) as usize;
+            let orig_mod_z = self.origin_cell_xz[1].rem_euclid(n_i) as usize;
+            let inv_dx2 = 1.0 / (self.cell_pitch_m * self.cell_pitch_m);
+            let c_sq = self.wave_speed_mps * self.wave_speed_mps;
+            let base_damp = self.wave_damping_per_s;
+            let mut active_wave_tiles = vec![false; total_tiles];
+            let mut next_wave_tiles = vec![false; total_tiles];
+            for (i, &cls) in classes.iter().enumerate() {
+                if cls == ContinuumTileClass::Active1x1 {
+                    active_wave_tiles[i] = true;
+                }
+            }
+
+            for _ in 0..substeps {
+                // Pass 1: Snapshot `wave_h_m` on active 8x8 wave tiles.
+                for vz in 0..tiles_side {
+                    let z0 = vz * VRCS_TILE_SIZE;
+                    for vx in 0..tiles_side {
+                        if !active_wave_tiles[vz * tiles_side + vx] {
+                            continue;
+                        }
+                        let x0 = vx * VRCS_TILE_SIZE;
+                        for tz in z0..(z0 + VRCS_TILE_SIZE) {
+                            let row = tz * n;
+                            for tx in x0..(x0 + VRCS_TILE_SIZE) {
+                                self.wave_h_scratch[row + tx] = self.cells[row + tx].wave_h_m;
+                            }
+                        }
+                    }
+                }
+
+                next_wave_tiles.fill(false);
+
+                // Pass 2: 9-point O(dx^4) isotropic Laplacian + sponge + Strang-split damping.
+                for vz in 0..tiles_side {
+                    let z0 = vz * VRCS_TILE_SIZE;
+                    for vx in 0..tiles_side {
+                        if !active_wave_tiles[vz * tiles_side + vx] {
+                            continue;
+                        }
+                        let x0 = vx * VRCS_TILE_SIZE;
+                        let mut tile_has_wave = false;
+
+                        for tz in z0..(z0 + VRCS_TILE_SIZE) {
+                            let local_z = (tz + n - orig_mod_z) % n;
+                            let tz_n = if tz == 0 { n - 1 } else { tz - 1 };
+                            let tz_s = if tz + 1 == n { 0 } else { tz + 1 };
+                            let has_n = local_z > 0;
+                            let has_s = local_z + 1 < n;
+
+                            for tx in x0..(x0 + VRCS_TILE_SIZE) {
+                                let local_x = (tx + n - orig_mod_x) % n;
+                                let tx_w = if tx == 0 { n - 1 } else { tx - 1 };
+                                let tx_e = if tx + 1 == n { 0 } else { tx + 1 };
+                                let has_w = local_x > 0;
+                                let has_e = local_x + 1 < n;
+
+                                let idx = tz * n + tx;
+                                let h_c = self.wave_h_scratch[idx];
+                                let h_w = if has_w {
+                                    self.wave_h_scratch[tz * n + tx_w]
+                                } else {
+                                    0.0
+                                };
+                                let h_e = if has_e {
+                                    self.wave_h_scratch[tz * n + tx_e]
+                                } else {
+                                    0.0
+                                };
+                                let h_n = if has_n {
+                                    self.wave_h_scratch[tz_n * n + tx]
+                                } else {
+                                    0.0
+                                };
+                                let h_s = if has_s {
+                                    self.wave_h_scratch[tz_s * n + tx]
+                                } else {
+                                    0.0
+                                };
+                                let h_nw = if has_n && has_w {
+                                    self.wave_h_scratch[tz_n * n + tx_w]
+                                } else {
+                                    0.0
+                                };
+                                let h_ne = if has_n && has_e {
+                                    self.wave_h_scratch[tz_n * n + tx_e]
+                                } else {
+                                    0.0
+                                };
+                                let h_sw = if has_s && has_w {
+                                    self.wave_h_scratch[tz_s * n + tx_w]
+                                } else {
+                                    0.0
+                                };
+                                let h_se = if has_s && has_e {
+                                    self.wave_h_scratch[tz_s * n + tx_e]
+                                } else {
+                                    0.0
+                                };
+
+                                let lap = ((2.0 / 3.0) * (h_w + h_e + h_n + h_s)
+                                    + (1.0 / 6.0) * (h_nw + h_ne + h_sw + h_se)
+                                    - (10.0 / 3.0) * h_c)
+                                    * inv_dx2;
+
+                                let edge_dist = local_x
+                                    .min(n - 1 - local_x)
+                                    .min(local_z)
+                                    .min(n - 1 - local_z);
+                                let sponge = (4usize.saturating_sub(edge_dist) as f32) * 3.5;
+                                let half_damp = (-0.5 * (base_damp + sponge) * sub_dt).exp();
+
+                                let c = &mut self.cells[idx];
+                                let accel = c_sq * lap - 0.35 * h_c;
+                                let mut v_next =
+                                    (c.wave_vel_mps * half_damp + accel * sub_dt) * half_damp;
+                                let mut h_next = (h_c + v_next * sub_dt).clamp(-0.45, 0.45);
+
+                                let wave_alive = h_next.abs() > 1.0e-6 || v_next.abs() > 1.0e-6;
+                                if !wave_alive {
+                                    h_next = 0.0;
+                                    v_next = 0.0;
+                                    self.wave_h_scratch[idx] = 0.0;
+                                } else {
+                                    tile_has_wave = true;
+                                }
+                                c.wave_h_m = h_next;
+                                c.wave_vel_mps = v_next;
+                            }
+                        }
+
+                        if tile_has_wave {
+                            for dz in [-1_isize, 0, 1] {
+                                let nz =
+                                    (vz as isize + dz).rem_euclid(tiles_side as isize) as usize;
+                                for dx in [-1_isize, 0, 1] {
+                                    let nx =
+                                        (vx as isize + dx).rem_euclid(tiles_side as isize) as usize;
+                                    next_wave_tiles[nz * tiles_side + nx] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::mem::swap(&mut active_wave_tiles, &mut next_wave_tiles);
+            }
+
+            // Record updated active tiles so macro-tile bitmask stays 100% synchronized.
+            for (i, &w_on) in active_wave_tiles.iter().enumerate() {
+                if w_on {
+                    classes[i] = ContinuumTileClass::Active1x1;
+                }
+            }
+        }
+
+        // 3. Synchronize `self.active_tiles` 16x16 macro-tile bitmask from non-dormant 8x8 tiles.
+        let mut next_macro = [0u64; 4];
+        for vz in 0..tiles_side {
+            let z0 = vz * VRCS_TILE_SIZE;
+            for vx in 0..tiles_side {
+                let tid = vz * tiles_side + vx;
+                if classes[tid] == ContinuumTileClass::Dormant0x0 {
+                    continue;
+                }
+                let x0 = vx * VRCS_TILE_SIZE;
+                for tz in z0..(z0 + VRCS_TILE_SIZE) {
+                    let row = tz * n;
+                    for tx in x0..(x0 + VRCS_TILE_SIZE) {
+                        let c = self.cells[row + tx];
+                        if c.wave_h_m.abs() > 1.0e-6 || c.wave_vel_mps.abs() > 1.0e-6 {
+                            Self::mark_toroidal_cell_and_halo(
+                                &mut next_macro,
+                                tx,
+                                tz,
+                                self.tile_span,
+                            );
+                        } else if c.granular_h_m.abs() > 1.0e-6
+                            || (c.pore_wetness_01 - ambient).abs() > 1.0e-5
+                        {
+                            Self::set_tile_bit(
+                                &mut next_macro,
+                                tx / self.tile_span,
+                                tz / self.tile_span,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.active_tiles = next_macro;
+
+        VrcsStepStats {
+            total_tiles_8x8: total_tiles,
+            dormant_0x0_tiles: dormant,
+            healing_2x2_tiles: healing,
+            active_1x1_tiles: active,
+            retired_tile_fraction: retired_frac,
+            substeps,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2078,6 +2539,138 @@ mod tests {
                 assert!(
                     y_div < 1.5 && r_div < 1.5,
                     "coupled boat+continuum dt-invariance failed ({} vs {} Hz): y_div={y_div:.3}%, roll_div={r_div:.3}%",
+                    rates[i],
+                    rates[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p16_high_res_512_zero_realloc_scroll_and_vrcs_tile_retirement() {
+        let mut field = ToroidalContinuumField::high_res_512();
+        assert_eq!(field.grid_n(), 512);
+        assert!((field.cell_pitch_m() - 0.25).abs() < 1e-6);
+        assert!((field.window_span_m() - 128.0).abs() < 1e-5);
+
+        let (ptr_init, cap_init) = field.cells_ptr_and_cap();
+        let classes_empty = field.classify_vrcs_tiles_8x8();
+        assert_eq!(classes_empty.len(), 64 * 64);
+        assert!((field.vrcs_retired_tile_fraction() - 1.0).abs() < 1e-6);
+
+        // Single-actor footprints + moored boat wake scene in 512x512 @ 0.25 m.
+        let boot = &FootwearSpecV12::CATALOG_16[4];
+        for step in 0..6 {
+            let s = GranularContactStamp::from_footwear(
+                boot,
+                [-4.0 + step as f32 * 0.72, 2.0 + (step % 2) as f32 * 0.28],
+                0.15,
+                78.0,
+                1.4,
+            );
+            let rep = field.stamp_granular_contact(&s);
+            assert!(rep.max_depression_m < 0.0);
+        }
+        field.inject_wake_impulse([3.5, -2.5], 0.85, -0.90);
+
+        let (dormant, healing, active) = field.vrcs_tile_class_counts();
+        assert_eq!(dormant + healing + active, 4_096);
+        assert!(healing > 0, "footprints must produce Healing2x2 tiles");
+        assert!(active > 0, "boat wake must produce Active1x1 tiles");
+        let retired = field.vrcs_retired_tile_fraction();
+        assert!(
+            retired >= 0.75,
+            "single-actor + boat scene must retire >= 75% of 8x8 VRCS tiles (got {:.2}%)",
+            retired * 100.0
+        );
+
+        // Scroll camera repeatedly across toroidal boundaries -> strictly 0 heap reallocs!
+        let h_sample = field.sample_granular_height(-4.0, 2.0);
+        for center in [[14.5, -9.25], [27.0, 18.75], [-16.25, 11.5], [0.0, 0.0]] {
+            let _ = field.shift_window_center(center);
+            assert_eq!(field.cells_ptr_and_cap(), (ptr_init, cap_init));
+            assert!(
+                (field.sample_granular_height(-4.0, 2.0) - h_sample).abs() < 1e-6,
+                "512x512 toroidal scroll must preserve world imprint stationary"
+            );
+        }
+    }
+
+    #[test]
+    fn p16_vrcs_classified_matches_uniform_within_1p5_pct_across_30_60_144_hz() {
+        let rates = [30_u32, 60, 144];
+        let duration_s = 1.5_f32;
+
+        let mut base = ToroidalContinuumField::high_res_512();
+        base.set_weather_and_medium(GranularMedium::WetTidalSand, 0.75, 8.0);
+        let boot = &FootwearSpecV12::CATALOG_16[3];
+        let stamp = GranularContactStamp::from_footwear(boot, [-3.0, 1.5], 0.30, 80.0, 1.5);
+        let _ = base.stamp_granular_contact(&stamp);
+        base.inject_wake_impulse([2.0, -1.0], 0.80, -0.85);
+        let init_gran_abs = base.sample_granular_height(-3.0, 1.5).abs().max(1e-4);
+        let init_wave_e = base.total_wave_energy().max(1e-5);
+        let heal_rate = base.heal_rate_per_s();
+
+        let mut vrcs_gran = [0.0_f32; 3];
+        let mut vrcs_wave_e = [0.0_f32; 3];
+        let mut vrcs_wave_probe = [0.0_f32; 3];
+
+        for (idx, &hz) in rates.iter().enumerate() {
+            let dt = 1.0 / hz as f32;
+            let steps = (duration_s * hz as f32).round() as u32;
+            let mut f_uniform = base.clone();
+            let mut f_vrcs = base.clone();
+            let mut min_retired = 1.0_f32;
+
+            for _ in 0..steps {
+                f_uniform.step_continuum(dt);
+                let stats = f_vrcs.step_vrcs_classified(dt, heal_rate);
+                min_retired = min_retired.min(stats.retired_tile_fraction);
+            }
+
+            assert!(
+                min_retired >= 0.75,
+                "VRCS retired fraction dropped below 75% at {hz} Hz: {:.2}%",
+                min_retired * 100.0
+            );
+            assert!(
+                f_vrcs.net_granular_height_sum().abs() < 1e-4,
+                "VRCS broke granular mass conservation at {hz} Hz: {}",
+                f_vrcs.net_granular_height_sum()
+            );
+
+            let g_u = f_uniform.sample_granular_height(-3.0, 1.5);
+            let g_v = f_vrcs.sample_granular_height(-3.0, 1.5);
+            let e_u = f_uniform.total_wave_energy();
+            let e_v = f_vrcs.total_wave_energy();
+            let p_u = f_uniform.sample_wave_height(4.25, -1.0);
+            let p_v = f_vrcs.sample_wave_height(4.25, -1.0);
+
+            let gran_div_pct = ((g_u - g_v).abs() / init_gran_abs) * 100.0;
+            let wave_e_div_pct = ((e_u - e_v).abs() / init_wave_e) * 100.0;
+            let wave_p_scale = p_u.abs().max(0.005);
+            let wave_p_div_pct = ((p_u - p_v).abs() / wave_p_scale) * 100.0;
+
+            assert!(
+                gran_div_pct < 1.5 && wave_e_div_pct < 1.5 && wave_p_div_pct < 1.5,
+                "VRCS vs uniform divergence >= 1.5% at {hz} Hz: gran={gran_div_pct:.4}%, wave_e={wave_e_div_pct:.4}%, wave_p={wave_p_div_pct:.4}%"
+            );
+
+            vrcs_gran[idx] = g_v;
+            vrcs_wave_e[idx] = e_v;
+            vrcs_wave_probe[idx] = p_v;
+        }
+
+        // Cross-framerate VRCS dt-invariance across 30 / 60 / 144 Hz (< 1.5%).
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let g_div = ((vrcs_gran[i] - vrcs_gran[j]).abs() / init_gran_abs) * 100.0;
+                let e_div = ((vrcs_wave_e[i] - vrcs_wave_e[j]).abs() / init_wave_e) * 100.0;
+                let p_scale = vrcs_wave_probe[2].abs().max(0.005);
+                let p_div = ((vrcs_wave_probe[i] - vrcs_wave_probe[j]).abs() / p_scale) * 100.0;
+                assert!(
+                    g_div < 1.5 && e_div < 1.5 && p_div < 1.5,
+                    "VRCS cross-Hz divergence ({} vs {} Hz): g={g_div:.4}%, e={e_div:.4}%, p={p_div:.4}%",
                     rates[i],
                     rates[j]
                 );

@@ -185,13 +185,10 @@ pub(crate) fn configure_camera(
             denoise: true,
         },
         DistanceFog {
-            color: Color::srgba(0.68, 0.77, 0.87, 1.0),
-            directional_light_color: Color::srgba(1.0, 0.92, 0.78, 0.35),
+            color: Color::srgba(0.68, 0.77, 0.87, 0.86),
+            directional_light_color: Color::srgba(1.0, 0.92, 0.78, 0.28),
             directional_light_exponent: 12.0,
-            falloff: FogFalloff::Linear {
-                start: 108.0,
-                end: 108.0 + 360.0 * 1.4,
-            },
+            falloff: FogFalloff::ExponentialSquared { density: 0.00026 },
         },
     ));
 

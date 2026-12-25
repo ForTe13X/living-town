@@ -3,7 +3,7 @@
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::{Point, region::SettlementKind, sample};
+use crate::{FixtureKind, FixtureSlot, Point, RoomKind, region::SettlementKind, sample};
 
 use super::{TractParcel, TractParcelKind, TractTile};
 
@@ -14,14 +14,16 @@ pub use planting::{ParkPlant, ParkPlantKind};
 
 const PARK_PROGRAM: u64 = 0x9e23_8194_a54d_d8b7;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum ParkKind {
     VillageGreen,
     FormalGarden,
     NeighborhoodSquare,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NeighborhoodPark {
     pub kind: ParkKind,
     /// A public walk in the center of the green.
@@ -64,6 +66,48 @@ impl std::fmt::Debug for NeighborhoodPark {
 impl NeighborhoodPark {
     pub fn pause_court(&self) -> Option<&ParkPauseCourt> {
         self.pause_court.as_ref()
+    }
+
+    /// Walkable public park comfort-station anchor situated on an accessible park path
+    /// beside the shelter pavilion or central green.
+    pub fn comfort_station(&self) -> Option<Point> {
+        let target = self.pavilion.map_or(self.center, |p| p.center);
+        self.surfaces
+            .iter()
+            .filter_map(|(&pt, &tile)| (tile == TractTile::Path).then_some(pt))
+            .min_by_key(|&pt| {
+                (
+                    pt.x.abs_diff(target.x) + pt.y.abs_diff(target.y),
+                    pt.y,
+                    pt.x,
+                )
+            })
+    }
+
+    /// Accessible public comfort-station restroom fixtures (`Toilet` + `Vanity`) for this park.
+    pub fn restroom_fixtures(&self) -> Vec<FixtureSlot> {
+        let Some(base) = self.comfort_station() else {
+            return Vec::new();
+        };
+        let vanity_pt = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .map(|(dx, dy)| Point::new(base.x + dx, base.y + dy))
+            .find(|&p| self.tile(p) == Some(TractTile::Path))
+            .unwrap_or(base);
+        vec![
+            FixtureSlot {
+                point: base,
+                kind: FixtureKind::Toilet,
+                facing: 0,
+                room: RoomKind::Bath,
+            },
+            FixtureSlot {
+                point: vanity_pt,
+                kind: FixtureKind::Vanity,
+                facing: 0,
+                room: RoomKind::Bath,
+            },
+        ]
     }
 
     pub fn tile(&self, point: Point) -> Option<TractTile> {
@@ -321,7 +365,7 @@ impl NeighborhoodPark {
 }
 
 /// A five-by-three metre open shelter. Every roof cell is owned by its ground chunk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParkPavilion {
     pub center: Point,
     pub forward: [i32; 2],

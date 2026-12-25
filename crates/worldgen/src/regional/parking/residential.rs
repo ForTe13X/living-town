@@ -1,14 +1,14 @@
 use super::{ParkingBay, ParkingUse, at};
 use crate::Point;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ResidentialDriveFinish {
     Concrete,
     Aggregate,
 }
 
 /// A six-metre private yard pad and an aligned two-metre public sidewalk crossing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResidentialDrive {
     pub bay: ParkingBay,
     pub finish: ResidentialDriveFinish,

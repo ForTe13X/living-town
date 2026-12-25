@@ -13,21 +13,23 @@ const MIN_SUITE_AREA: usize = 40;
 const MIN_POCKET_AREA: usize = 9;
 const MIN_FLEX_SUITE_AREA: usize = 80;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum ResidentialSubroomKind {
     Sleeping,
     Dressing,
     Flex,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResidentialSubroom {
     pub kind: ResidentialSubroomKind,
     /// The same-role structural floor component, excluding doorway edges.
     pub cells: Vec<Point>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResidentialSuiteDoor {
     pub from: Point,
     pub to: Point,
@@ -35,7 +37,7 @@ pub struct ResidentialSuiteDoor {
     pub anchor: Point,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResidentialSubdivision {
     pub rooms: Vec<ResidentialSubroom>,
     /// Canonical edge geometry installed in the floor, including the doors.

@@ -20,7 +20,7 @@ pub(super) const HALF: i32 = 3;
 const WALK_EDGE: i32 = 5;
 const ADDRESS: u64 = 0x2b9c_24f6_7b87_114a;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanBlock {
     pub index: usize,
     pub min: Point,
@@ -37,7 +37,7 @@ pub struct UrbanBlockCoverage {
     pub footprint_m2: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanDwellingRelocation {
     pub building: Point,
     pub entrance: StoreyPosition,
@@ -60,7 +60,7 @@ impl UrbanDwellingRelocation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Grid {
     pub origin: Point,
     pub forward: [i32; 2],
@@ -151,7 +151,7 @@ impl Grid {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrbanDistrict {
     pub id: Point,
     pub settlement: u32,

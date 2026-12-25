@@ -15,13 +15,15 @@ pub use passage::WorksPedestrianPassage;
 pub use secondary_bay::WorksReceivingRoute;
 pub use warehouse::{WorksWarehouseDock, WorksWarehouseLayout, WorksWarehouseZone};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum WorksDistrictKind {
     ArterialBlock,
     DepotEstate,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum WorksSurface {
     GravelShoulder,
     Footway,
@@ -30,7 +32,7 @@ pub enum WorksSurface {
     PedestrianPassage,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WorksAddress {
     pub tenant: WorksTenant,
     /// Road mouth through the shared public walk to the entrance.
@@ -60,7 +62,7 @@ impl WorksAddress {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WorksDistrict {
     pub mill: Point,
     pub road: Point,
@@ -69,13 +71,13 @@ pub struct WorksDistrict {
     pub passages: Vec<WorksPedestrianPassage>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct WorksAtlas {
     districts: Vec<WorksDistrict>,
     chunks: FxHashMap<ChunkCoord, WorksChunk>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct WorksChunk {
     floors: BTreeMap<Point, (usize, usize, FloorCellKind)>,
     addresses: BTreeSet<(usize, usize)>,

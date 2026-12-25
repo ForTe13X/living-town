@@ -81,8 +81,26 @@ fn vertex(
         vertex.tangent,
         vertex_no_morph.instance_index
     );
-@if(MOTION_VECTOR_PREPASS)
-    out.previous_world_position = out.world_position;
+@if(MOTION_VECTOR_PREPASS) {
+@if(SKINNED && HAS_PREVIOUS_SKIN)
+    let prev_world_from_local = skinning::skin_prev_model(
+        vertex.joint_indices,
+        vertex.joint_weights,
+        vertex_no_morph.instance_index
+    );
+@elif(SKINNED)
+    let prev_world_from_local = world_from_local;
+@else
+    let prev_world_from_local = mesh_functions::get_previous_world_from_local(
+        vertex_no_morph.instance_index
+    );
+
+    let prev_skinned_world = (prev_world_from_local * vec4<f32>(vertex.position, 1.0)).xyz;
+    let prev_sim_delta_local = sim_v.prev_pos.xyz - sim_v.rest_pos.xyz;
+    let prev_sim_delta_world = (prev_world_from_local * vec4<f32>(prev_sim_delta_local, 0.0)).xyz;
+    let prev_world_pos = prev_skinned_world + prev_sim_delta_world * pin_free;
+    out.previous_world_position = vec4<f32>(prev_world_pos, 1.0);
+}
 }
 @else {
 @if(VERTEX_NORMALS && SKINNED)

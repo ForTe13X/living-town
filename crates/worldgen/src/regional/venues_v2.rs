@@ -21,13 +21,13 @@ use super::RegionalWorld;
 
 const VENUE_SITING: u64 = 0x61b2_e8c4_992f_4401;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum VenueCategory {
     Civic(CivicArchetypeKind),
     R2(R2VenueKind),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PlacedVenueV2 {
     pub id: Point,
     pub spec_id: String,
@@ -39,7 +39,7 @@ pub struct PlacedVenueV2 {
     pub fixtures: Vec<FixtureSlot>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct VenuesV2Atlas {
     sites: Vec<PlacedVenueV2>,
     by_id: FxHashMap<Point, usize>,
@@ -380,6 +380,21 @@ impl VenuesV2Atlas {
         }
         let door = Point::new((min.x + max.x) / 2, min.y);
         let supply = Point::new(door.x + 1, door.y + 1);
+        let has_bath = rooms.contains(&RoomKind::Bath) && width_m >= 10 && depth_m >= 10;
+        let bath_min_x = max.x - 5;
+        let bath_min_y = max.y - 5;
+        let bath_door_y = max.y - 3;
+        let in_bath = |x: i32, y: i32| has_bath && x >= bath_min_x && y >= bath_min_y;
+        let main_rooms: Vec<RoomKind> = rooms
+            .iter()
+            .copied()
+            .filter(|&r| r != RoomKind::Bath)
+            .collect();
+        let non_bath_rooms: &[RoomKind] = if main_rooms.is_empty() {
+            rooms
+        } else {
+            &main_rooms
+        };
         let mut tiles = Vec::with_capacity((width_m * depth_m) as usize);
         let mut room_tiles = Vec::new();
         let mut cells = Vec::new();
@@ -391,6 +406,8 @@ impl VenuesV2Atlas {
                 tiles.push(p);
                 let kind = if p == door {
                     FloorCellKind::Door
+                } else if in_bath(x, y) {
+                    FloorCellKind::Room(RoomKind::Bath)
                 } else {
                     // Thin FloorEdge-only topology: NO FloorCellKind::Wall cells!
                     // Keep the primary public hall generous and avoid cramming the whole venue
@@ -399,9 +416,7 @@ impl VenuesV2Atlas {
                         category,
                         VenueCategory::Civic(CivicArchetypeKind::Supermarket)
                     ) {
-                        if y >= max.y - 5 && x >= max.x - 7 {
-                            RoomKind::Bath
-                        } else if x < min.x + (width_m - 7) {
+                        if x < min.x + (width_m - 7) {
                             RoomKind::Retail
                         } else {
                             RoomKind::Storage
@@ -410,11 +425,11 @@ impl VenuesV2Atlas {
                         let room_idx = if y < min.y + 2 {
                             0
                         } else if x < min.x + (width_m * 2) / 3 {
-                            1 % rooms.len()
+                            1 % non_bath_rooms.len()
                         } else {
-                            2 % rooms.len()
+                            2 % non_bath_rooms.len()
                         };
-                        rooms[room_idx]
+                        non_bath_rooms[room_idx]
                     };
                     FloorCellKind::Room(kind_room)
                 };
@@ -454,16 +469,40 @@ impl VenuesV2Atlas {
                 if x + 1 == max.x {
                     edges.push(FloorEdge::new(p, Point::new(max.x, y), FloorEdgeKind::Wall));
                 }
+                // Dedicated walled accessible restroom partition whenever the venue includes Bath.
+                if has_bath {
+                    if x + 1 == bath_min_x && y >= bath_min_y {
+                        let right = Point::new(x + 1, y);
+                        let ek = if y == bath_door_y {
+                            FloorEdgeKind::Door { anchor: right }
+                        } else {
+                            FloorEdgeKind::Wall
+                        };
+                        edges.push(FloorEdge::new(p, right, ek));
+                    }
+                    if y + 1 == bath_min_y && x >= bath_min_x {
+                        edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
+                    }
+                }
                 // Leave wide open public archways so the main floor reads as one spacious venue
                 // while preserving subtle room-edge framing along outer wing walls.
-                if x + 1 < max.x && x + 1 == min.x + (width_m * 2) / 3 && y >= min.y + 3 {
+                if x + 1 < max.x
+                    && x + 1 == min.x + (width_m * 2) / 3
+                    && y >= min.y + 3
+                    && (!has_bath || y < bath_min_y - 1 || x + 1 < bath_min_x - 1)
+                {
                     let mid_y = min.y + depth_m / 2;
                     if (y - mid_y).abs() > 2 {
                         let right = Point::new(x + 1, y);
                         edges.push(FloorEdge::new(p, right, FloorEdgeKind::Wall));
                     }
                 }
-                if y + 1 < max.y && y + 1 == min.y + 2 && (x - door.x).abs() > 3 && x > min.x + 6 {
+                if y + 1 < max.y
+                    && y + 1 == min.y + 2
+                    && (x - door.x).abs() > 3
+                    && x > min.x + 6
+                    && (!has_bath || y + 1 < bath_min_y)
+                {
                     let south = Point::new(x, y + 1);
                     edges.push(FloorEdge::new(p, south, FloorEdgeKind::Wall));
                 }
@@ -472,21 +511,31 @@ impl VenuesV2Atlas {
         edges.sort_unstable();
         edges.dedup();
 
-        // Reserve entry landing and optional stairwell strip before placing multi-row furnishings.
+        // Reserve entry landing, restroom doorway approach, and optional stairwell strip.
         let center_pt = Point::new((min.x + max.x) / 2, (min.y + max.y) / 2);
         let stair_reserved =
             |pt: Point| storeys > 1 && pt.y <= min.y + 2 && pt.x > min.x && pt.x <= min.x + 7;
-        let entry_reserved =
-            |pt: Point| (pt.x.abs_diff(door.x) <= 1 && pt.y <= min.y + 2) || pt == center_pt;
+        let entry_reserved = |pt: Point| {
+            (pt.x.abs_diff(door.x) <= 1 && pt.y <= min.y + 2)
+                || pt == center_pt
+                || (has_bath
+                    && pt.y == bath_door_y
+                    && (pt.x == bath_min_x - 1 || pt.x == bath_min_x || pt.x == bath_min_x + 1))
+        };
         let mut fixtures = Vec::new();
         let mut props = Vec::new();
         let mut push_fixture = |pt: Point, fk: FixtureKind, facing: u8| {
+            let is_bath_fixture = matches!(
+                fk,
+                FixtureKind::Toilet | FixtureKind::Vanity | FixtureKind::Shower
+            );
             if pt.x <= min.x
                 || pt.x >= max.x - 1
                 || pt.y <= min.y
                 || pt.y >= max.y - 1
                 || stair_reserved(pt)
                 || entry_reserved(pt)
+                || (has_bath && !is_bath_fixture && in_bath(pt.x, pt.y))
                 || props.iter().any(|p: &PropSlot| p.point == pt)
             {
                 return false;
@@ -514,6 +563,20 @@ impl VenuesV2Atlas {
             _ => None,
         };
         let mut placed_spec = Vec::new();
+        // Place accessible restroom fixtures inside the dedicated walled Bath corner first.
+        if has_bath {
+            if push_fixture(Point::new(max.x - 2, max.y - 2), FixtureKind::Toilet, 3) {
+                placed_spec.push(FixtureKind::Toilet);
+            }
+            if push_fixture(Point::new(max.x - 4, max.y - 2), FixtureKind::Vanity, 0) {
+                placed_spec.push(FixtureKind::Vanity);
+            }
+            if fixtures_spec.contains(&FixtureKind::Shower)
+                && push_fixture(Point::new(max.x - 2, max.y - 4), FixtureKind::Shower, 3)
+            {
+                placed_spec.push(FixtureKind::Shower);
+            }
+        }
         let mut extra_raw_props: Vec<PropSlot> = Vec::new();
         match r2_kind {
             Some(R2VenueKind::Restaurant) => {
@@ -567,8 +630,18 @@ impl VenuesV2Atlas {
                         placed_spec.push(FixtureKind::KaraokeStage);
                     }
                 }
-                for row_y in [min.y + 6, min.y + 9] {
-                    for col_x in [min.x + 3, min.x + 7, min.x + 11] {
+                for sx in [min.x + 4, min.x + 6, min.x + 10] {
+                    if push_fixture(Point::new(sx, min.y + 5), FixtureKind::StageSeat, 0) {
+                        placed_spec.push(FixtureKind::StageSeat);
+                    }
+                }
+                for ay in [min.y + 4, min.y + 7] {
+                    if push_fixture(Point::new(min.x + 2, ay), FixtureKind::ArcadeCabinet, 1) {
+                        placed_spec.push(FixtureKind::ArcadeCabinet);
+                    }
+                }
+                for row_y in [min.y + 7, min.y + 10] {
+                    for col_x in [min.x + 4, min.x + 8] {
                         if push_fixture(Point::new(col_x, row_y), FixtureKind::DiningTable, 0) {
                             placed_spec.push(FixtureKind::DiningTable);
                         }
@@ -577,7 +650,7 @@ impl VenuesV2Atlas {
                 for (i, fk) in [
                     FixtureKind::BarCounter,
                     FixtureKind::Radio,
-                    FixtureKind::BarCounter,
+                    FixtureKind::Fridge,
                 ]
                 .into_iter()
                 .enumerate()
@@ -595,8 +668,18 @@ impl VenuesV2Atlas {
                 ) {
                     placed_spec.push(FixtureKind::KaraokeStage);
                 }
-                for row_y in [min.y + 6, min.y + 9] {
-                    for col_x in [min.x + 3, min.x + 7, min.x + 11, min.x + 14] {
+                for sx in [min.x + 8, min.x + 10, min.x + 12] {
+                    if push_fixture(Point::new(sx, min.y + 5), FixtureKind::StageSeat, 0) {
+                        placed_spec.push(FixtureKind::StageSeat);
+                    }
+                }
+                for ay in [min.y + 4, min.y + 7] {
+                    if push_fixture(Point::new(min.x + 2, ay), FixtureKind::ArcadeCabinet, 1) {
+                        placed_spec.push(FixtureKind::ArcadeCabinet);
+                    }
+                }
+                for row_y in [min.y + 7, min.y + 10] {
+                    for col_x in [min.x + 4, min.x + 8, min.x + 12] {
                         if push_fixture(Point::new(col_x, row_y), FixtureKind::DiningTable, 0) {
                             placed_spec.push(FixtureKind::DiningTable);
                         }
@@ -668,14 +751,12 @@ impl VenuesV2Atlas {
                     }
                 }
                 // East-side deli / café bar & seating inside Retail (west of Storage partition at
-                // width_m - 7), plus rear-east restroom.
+                // width_m - 7); rear-east restroom Toilet + Vanity are already placed by `has_bath`.
                 for (dx, dy, fk, face) in [
                     (min.x + 28, min.y + 5, FixtureKind::BarCounter, 3),
                     (min.x + 28, min.y + 7, FixtureKind::CoffeeMachine, 3),
                     (min.x + 30, min.y + 6, FixtureKind::DiningTable, 0),
                     (min.x + 30, min.y + 9, FixtureKind::Radio, 0),
-                    (max.x - 3, max.y - 3, FixtureKind::Toilet, 0),
-                    (max.x - 5, max.y - 3, FixtureKind::Vanity, 0),
                 ] {
                     if push_fixture(Point::new(dx, dy), fk, face) {
                         placed_spec.push(fk);
@@ -926,6 +1007,21 @@ impl VenuesV2Atlas {
         };
         for &idx in list {
             let v = &self.sites[idx];
+            // Interactive fixture stand tiles (restrooms, seating, dining, entertainment,
+            // beds, gym equipment, counters, appliances) stay walkable so agents and the
+            // player can step onto and interact with them directly.
+            if v.fixtures.iter().any(|f| {
+                f.point == point
+                    && !matches!(
+                        f.kind,
+                        FixtureKind::FuelPump
+                            | FixtureKind::FireTruckBay
+                            | FixtureKind::Headstone
+                            | FixtureKind::TransformerBay
+                    )
+            }) {
+                return false;
+            }
             if v.plan.props.iter().any(|p| p.point == point) {
                 return true;
             }
@@ -944,13 +1040,17 @@ pub const fn prop_role_for_fixture(kind: FixtureKind) -> PropRole {
         | FixtureKind::Vanity
         | FixtureKind::FuelPump => PropRole::Counter,
         FixtureKind::Radio | FixtureKind::DiningTable | FixtureKind::SchoolDesk => PropRole::Table,
-        FixtureKind::Toilet | FixtureKind::Shower | FixtureKind::Headstone => PropRole::Shelf,
+        FixtureKind::Toilet
+        | FixtureKind::Shower
+        | FixtureKind::Headstone
+        | FixtureKind::BookshopShelf => PropRole::Shelf,
         FixtureKind::Bed => PropRole::Cot,
-        FixtureKind::ChurchPew => PropRole::Chair,
+        FixtureKind::ChurchPew | FixtureKind::StageSeat => PropRole::Chair,
         FixtureKind::GymEquipment
         | FixtureKind::SportsGoal
         | FixtureKind::FireTruckBay
-        | FixtureKind::TransformerBay => PropRole::MachineFrame,
+        | FixtureKind::TransformerBay
+        | FixtureKind::ArcadeCabinet => PropRole::MachineFrame,
         // Avoid PropRole::CinemaScreen so KaraokeLounge / PartyHall are never misclassified as
         // CivicVenue::Cinema or occluded by the 4.84 m rear cinema screen slab.
         FixtureKind::KaraokeStage => PropRole::Counter,
@@ -958,7 +1058,7 @@ pub const fn prop_role_for_fixture(kind: FixtureKind) -> PropRole {
 }
 
 /// Derive R2 ordinary-life `FixtureSlot`s (kitchen CoffeeMachine/Stove/Toaster/Fridge/Radio,
-/// bath Vanity/Toilet/Shower, dining tables, beds) for any `BuildingPlan`!
+/// bath Vanity/Toilet/Shower, dining tables, beds, bookshop shelves, stage seats) for any `BuildingPlan`!
 pub(crate) fn derive_fixtures_for_plan(plan: &BuildingPlan) -> Vec<FixtureSlot> {
     let mut out = Vec::new();
     let frame = LocalFrame::new(plan.door, [0, 1]);
@@ -990,6 +1090,8 @@ pub(crate) fn derive_fixtures_for_plan(plan: &BuildingPlan) -> Vec<FixtureSlot> 
             (RoomKind::Bath, PropRole::Shelf) => FixtureKind::Toilet,
             (RoomKind::Bath, PropRole::Chair) => FixtureKind::Shower,
             (RoomKind::Rest | RoomKind::Ward, PropRole::Cot) => FixtureKind::Bed,
+            (RoomKind::Reading, PropRole::Shelf) => FixtureKind::BookshopShelf,
+            (RoomKind::Meeting, PropRole::Chair) => FixtureKind::StageSeat,
             _ => continue,
         };
         out.push(FixtureSlot {
@@ -1023,6 +1125,31 @@ pub(crate) fn derive_fixtures_for_plan(plan: &BuildingPlan) -> Vec<FixtureSlot> 
             }
         }
     }
+    // Ensure any building with a `RoomKind::Bath` exposes at least `Toilet` and `Vanity` anchors.
+    let bath_tiles: Vec<Point> = plan
+        .room_tiles
+        .iter()
+        .filter_map(|&(p, r)| (r == RoomKind::Bath).then_some(p))
+        .collect();
+    if let Some(&first_bath) = bath_tiles.first() {
+        let second_bath = bath_tiles.get(1).copied().unwrap_or(first_bath);
+        if !out.iter().any(|f| f.kind == FixtureKind::Toilet) {
+            out.push(FixtureSlot {
+                point: first_bath,
+                kind: FixtureKind::Toilet,
+                facing: 0,
+                room: RoomKind::Bath,
+            });
+        }
+        if !out.iter().any(|f| f.kind == FixtureKind::Vanity) {
+            out.push(FixtureSlot {
+                point: second_bath,
+                kind: FixtureKind::Vanity,
+                facing: 0,
+                room: RoomKind::Bath,
+            });
+        }
+    }
     out
 }
 
@@ -1039,4 +1166,77 @@ pub fn civic_archetype_spec(
 
 pub fn r2_venue_spec(specs: &WorldgenSpecs, kind: R2VenueKind) -> Option<&R2VenueSpec> {
     specs.archetypes.r2_venues.iter().find(|s| s.kind == kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regional::{PCG_V2_REGION_GENERATOR_VERSION, RegionalWorld, WorldFeatures};
+
+    #[test]
+    fn venues_v2_allocate_walled_accessible_restrooms_and_walkable_fixtures() {
+        let mut features = WorldFeatures::for_version(PCG_V2_REGION_GENERATOR_VERSION);
+        features.venues_v2 = true;
+        let world = RegionalWorld::with_features(42, PCG_V2_REGION_GENERATOR_VERSION, features)
+            .expect("v300 world");
+        let venues = world.venues_v2();
+        assert!(!venues.is_empty());
+
+        let specs = WorldgenSpecs::load_embedded().expect("embedded specs");
+        let mut saw_bath_venue = 0usize;
+        for v in venues {
+            let spec_has_bath = match v.category {
+                VenueCategory::Civic(k) => civic_archetype_spec(&specs, k)
+                    .is_some_and(|s| s.rooms.iter().any(|&r| RoomKind::from(r) == RoomKind::Bath)),
+                VenueCategory::R2(k) => r2_venue_spec(&specs, k)
+                    .is_some_and(|s| s.rooms.iter().any(|&r| RoomKind::from(r) == RoomKind::Bath)),
+            };
+            if spec_has_bath {
+                saw_bath_venue += 1;
+                assert!(
+                    v.plan.room_tiles.iter().any(|&(_, r)| r == RoomKind::Bath),
+                    "venue {} missing RoomKind::Bath",
+                    v.spec_id
+                );
+                let toilet = v
+                    .fixtures
+                    .iter()
+                    .find(|f| f.kind == FixtureKind::Toilet)
+                    .expect("venue toilet");
+                let vanity = v
+                    .fixtures
+                    .iter()
+                    .find(|f| f.kind == FixtureKind::Vanity)
+                    .expect("venue vanity");
+                assert_eq!(toilet.room, RoomKind::Bath);
+                assert_eq!(vanity.room, RoomKind::Bath);
+                // Walkable fixture stand tiles must NOT be blocked in `blocks_ground`.
+                assert!(!world.venues_v2.blocks_ground(toilet.point));
+                assert!(!world.venues_v2.blocks_ground(vanity.point));
+                if matches!(
+                    v.category,
+                    VenueCategory::R2(R2VenueKind::Gym)
+                        | VenueCategory::Civic(CivicArchetypeKind::FireStation)
+                ) {
+                    assert!(
+                        v.fixtures.iter().any(|f| f.kind == FixtureKind::Shower),
+                        "gym/fire station {} missing Shower",
+                        v.spec_id
+                    );
+                }
+            }
+            if matches!(
+                v.category,
+                VenueCategory::R2(R2VenueKind::KaraokeLounge | R2VenueKind::PartyHall)
+            ) {
+                assert!(v.fixtures.iter().any(|f| f.kind == FixtureKind::StageSeat));
+                assert!(
+                    v.fixtures
+                        .iter()
+                        .any(|f| f.kind == FixtureKind::ArcadeCabinet)
+                );
+            }
+        }
+        assert!(saw_bath_venue >= 10);
+    }
 }

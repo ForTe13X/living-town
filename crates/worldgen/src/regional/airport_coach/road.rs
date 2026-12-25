@@ -49,7 +49,7 @@ const SEAM_LEAD_METRES: usize = 28;
 
 type Position = [f64; 2];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RoadFit {
     /// Submetre centerline poses in world millimetres, ordered from the gateway.
     pub positions_mm: Vec<[i32; 2]>,

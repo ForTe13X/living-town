@@ -23,7 +23,7 @@ const GATEWAY_REACH: usize = 1_152;
 const PROBE_SPACING: usize = 128;
 const FIELD_VERGE_METRES: i32 = 2;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct IndustryAtlas {
     sites: Vec<IndustrialSite>,
     /// Road centerline on the town side of corridors with an admitted works.
@@ -36,6 +36,7 @@ pub(super) struct IndustryAtlas {
 }
 
 /// The stored trunk from the town-side gateway band to an admitted site's road contact.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct FreightApproach {
     pub(super) settlement: u32,
     pub(super) industry_access: Point,
@@ -43,13 +44,13 @@ pub(super) struct FreightApproach {
     pub(super) town_contacts: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct IndustryChunk {
     sites: Vec<ChunkSite>,
     field_verges: FxHashSet<Point>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct ChunkSite {
     id: usize,
     hall: bool,

@@ -323,7 +323,7 @@ pub const fn is_stationary_atomic(kind: AtomicKind) -> bool {
 }
 
 /// Exact number of fieldless variants in `ItemKind` (kept compile-checked by `item_index`).
-pub const ITEM_KIND_COUNT: usize = 71;
+pub const ITEM_KIND_COUNT: usize = 87;
 
 /// Exhaustive table of every `ItemKind` variant for zero-allocation LUT construction.
 pub const ALL_ITEMS: [ItemKind; ITEM_KIND_COUNT] = [
@@ -398,6 +398,22 @@ pub const ALL_ITEMS: [ItemKind; ITEM_KIND_COUNT] = [
     ItemKind::Milk,
     ItemKind::Meat,
     ItemKind::Manure,
+    ItemKind::FishFillet,
+    ItemKind::PastaPack,
+    ItemKind::CraftSoda,
+    ItemKind::PastryBox,
+    ItemKind::OliveOil,
+    ItemKind::ColdMedicine,
+    ItemKind::Shampoo,
+    ItemKind::Detergent,
+    ItemKind::WinterCoat,
+    ItemKind::RainBoots,
+    ItemKind::Umbrella,
+    ItemKind::BedLinens,
+    ItemKind::LightBulb,
+    ItemKind::BatteryPack,
+    ItemKind::CastIronPan,
+    ItemKind::CutFlowers,
 ];
 
 /// Compile-checked, zero-allocation dense index (`0..ITEM_KIND_COUNT`) for `ItemKind`.
@@ -475,6 +491,22 @@ pub const fn item_index(item: ItemKind) -> usize {
         ItemKind::Milk => 68,
         ItemKind::Meat => 69,
         ItemKind::Manure => 70,
+        ItemKind::FishFillet => 71,
+        ItemKind::PastaPack => 72,
+        ItemKind::CraftSoda => 73,
+        ItemKind::PastryBox => 74,
+        ItemKind::OliveOil => 75,
+        ItemKind::ColdMedicine => 76,
+        ItemKind::Shampoo => 77,
+        ItemKind::Detergent => 78,
+        ItemKind::WinterCoat => 79,
+        ItemKind::RainBoots => 80,
+        ItemKind::Umbrella => 81,
+        ItemKind::BedLinens => 82,
+        ItemKind::LightBulb => 83,
+        ItemKind::BatteryPack => 84,
+        ItemKind::CastIronPan => 85,
+        ItemKind::CutFlowers => 86,
     }
 }
 

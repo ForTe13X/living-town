@@ -9,13 +9,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalExamPrivacy {
     /// One or two contiguous metre-long panels on signed walk crossings.
     pub edges: Vec<[StoreyPosition; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalExamConsultation {
     /// Existing patient seat when it can share the records area. Otherwise use the standing contact.
     pub chair: Option<StoreyPosition>,

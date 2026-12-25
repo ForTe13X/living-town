@@ -11,20 +11,20 @@ const WALK_LIMIT: usize = 120;
 const MIN_SAVING: usize = 12;
 const TURN_CLEARANCE: i32 = 16;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CivicCrossingMarker {
     pub point: Point,
     /// Horizontal direction of the sign's readable face.
     pub facing: [i32; 2],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CivicWalkChange {
     pub before_metres: usize,
     pub after_metres: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CivicPedestrianCrossing {
     pub crossing: UrbanCrossing,
     pub postal_branch: Point,

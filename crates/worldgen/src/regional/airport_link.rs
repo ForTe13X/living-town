@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{ChunkCoord, Point, Terrain, Tile};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AirportLinkSurface {
     Turnout,
     Walk,
@@ -32,14 +32,14 @@ impl AirportLinkSurface {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportLinkShelter {
     /// Ground centre and outward-facing direction of the fitted waiting shelter.
     pub anchor: Point,
     pub facing: [i32; 2],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportLinkStop {
     pub boarding: Point,
     pub destination: Point,
@@ -57,7 +57,7 @@ pub struct AirportLinkGeometryPose {
     pub forward: [f32; 2],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportLinkGatewayHandoff {
     /// Index into the existing shuttle circuit, on a straight county approach.
     pub lane_index: usize,
@@ -68,7 +68,7 @@ pub struct AirportLinkGatewayHandoff {
     pub forward_mm: [i32; 2],
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportLinkGatewayHandoffs {
     /// Contacts in the vehicle's driving direction from the gateway berth.
     pub departure: Vec<AirportLinkGatewayHandoff>,
@@ -76,7 +76,7 @@ pub struct AirportLinkGatewayHandoffs {
     pub arrival: Vec<AirportLinkGatewayHandoff>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportLinkLine {
     pub id: Point,
     pub airport: Point,
@@ -126,7 +126,7 @@ impl AirportLinkLine {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct AirportLinkAtlas {
     lines: BTreeMap<Point, AirportLinkLine>,
     cells: BTreeMap<ChunkCoord, BTreeMap<Point, AirportLinkSurface>>,

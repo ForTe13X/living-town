@@ -42,7 +42,7 @@ mod production;
 mod recreation;
 use crate::{Sandbox, cardinal_neighbors, library_print};
 pub(crate) use persistence::StockSnapshot;
-pub use production::Process;
+pub use production::{Process, daily_life_process_bom};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::OnceLock};
 use worldgen::{
@@ -126,6 +126,22 @@ pub enum ItemKind {
     Milk,
     Meat,
     Manure,
+    FishFillet,
+    PastaPack,
+    CraftSoda,
+    PastryBox,
+    OliveOil,
+    ColdMedicine,
+    Shampoo,
+    Detergent,
+    WinterCoat,
+    RainBoots,
+    Umbrella,
+    BedLinens,
+    LightBulb,
+    BatteryPack,
+    CastIronPan,
+    CutFlowers,
 }
 
 impl ItemKind {
@@ -169,6 +185,22 @@ impl ItemKind {
             Self::Milk => "Bottle of fresh milk",
             Self::Meat => "Cut of fresh meat",
             Self::Manure => "Bag of composted manure",
+            Self::FishFillet => "Chilled fish fillet",
+            Self::PastaPack => "Pack of dry pasta",
+            Self::CraftSoda => "Bottle of craft soda",
+            Self::PastryBox => "Box of bakery pastries",
+            Self::OliveOil => "Bottle of olive oil",
+            Self::ColdMedicine => "Cold & fever medicine",
+            Self::Shampoo => "Bottle of shampoo",
+            Self::Detergent => "Laundry detergent",
+            Self::WinterCoat => "Insulated winter coat",
+            Self::RainBoots => "Waterproof rain boots",
+            Self::Umbrella => "Folding umbrella",
+            Self::BedLinens => "Quilted bed linens",
+            Self::LightBulb => "LED light bulb",
+            Self::BatteryPack => "Dry-cell battery pack",
+            Self::CastIronPan => "Cast-iron skillet",
+            Self::CutFlowers => "Bouquet of cut flowers",
             Self::ReferenceBook => "Clothbound reference book",
             Self::StonewareMug => "Stoneware mug",
             Self::Clay => "Potter's clay",
@@ -225,6 +257,11 @@ impl ItemKind {
                 | Self::ConvenienceSandwich
                 | Self::Milk
                 | Self::Meat
+                | Self::FishFillet
+                | Self::PastaPack
+                | Self::CraftSoda
+                | Self::PastryBox
+                | Self::OliveOil
         )
     }
 
@@ -239,6 +276,8 @@ impl ItemKind {
                 | Self::GamingHandheld
                 | Self::Wrench
                 | Self::Igniter
+                | Self::Umbrella
+                | Self::CastIronPan
         )
     }
 }
@@ -354,7 +393,9 @@ pub(crate) enum RecipeVersion {
 
 impl RecipeVersion {
     pub(crate) fn for_version(generator_version: u32) -> Self {
-        if generator_version >= worldgen::regional::OPEN_WARD_REGION_GENERATOR_VERSION {
+        if generator_version >= worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION {
+            Self::DailyLife
+        } else if generator_version >= worldgen::regional::OPEN_WARD_REGION_GENERATOR_VERSION {
             Self::ClinicalStores
         } else if generator_version >= worldgen::regional::ROOM_FITOUT_REGION_GENERATOR_VERSION {
             Self::FarmSupply
@@ -404,9 +445,10 @@ pub(crate) struct Stock {
     pub(crate) changes: BTreeMap<FixtureKey, BTreeMap<ItemKind, i16>>,
     copies: BTreeMap<StockCopy, Custody>,
     pub(crate) pocket: BTreeMap<ItemKind, u16>,
+    pub(crate) other_actor_pockets: BTreeMap<crate::agents::AgentId, BTreeMap<ItemKind, u16>>,
     pub(crate) meals: u32,
     consumed: BTreeMap<ItemKind, u64>,
-    revision: u64,
+    pub(crate) revision: u64,
     pub(crate) production: BTreeMap<Process, u32>,
     pub(crate) pottery: BTreeMap<Point, crate::pottery::Ledger>,
     freight: Vec<Shipment>,
@@ -604,8 +646,12 @@ fn floor_stock(
     } else {
         BTreeMap::new()
     };
+    let version = match source {
+        crate::WorldSource::Region(region) => region.version(),
+        crate::WorldSource::Expedition(_) => worldgen::GENERATOR_VERSION,
+    };
     let tract_shop = tract_shop_kind(source, b.id);
-    let specialty = shop_goods(seed, b.id, tract_shop);
+    let specialty = shop_goods(seed, b.id, version, tract_shop);
     let compound = match (source, floor.level) {
         (crate::WorldSource::Region(region), 0) => region.compound_for_building(b.id),
         _ => None,
@@ -1382,6 +1428,20 @@ fn floor_stock(
     }
     home_pantry::fit(seed, b, floor, &mut stock);
     if recipe.has_daily_life() {
+        let push_up_to = |bin: &mut StockContainer, item: ItemKind, max_qty: u16| {
+            if bin.stacks.iter().any(|s| s.item == item) {
+                return;
+            }
+            let mut added = 0u16;
+            while added < max_qty && bin.can_hold_one(item) {
+                if let Some(stack) = bin.stacks.iter_mut().find(|s| s.item == item) {
+                    stack.quantity = stack.quantity.saturating_add(1);
+                } else {
+                    bin.stacks.push(ItemStack { item, quantity: 1 });
+                }
+                added += 1;
+            }
+        };
         for bin in stock.values_mut().filter(|c| c.room == RoomKind::Kitchen) {
             if bin.role == PropRole::Counter
                 && !bin.stacks.iter().any(|s| s.item == ItemKind::MokaPot)
@@ -1401,23 +1461,92 @@ fn floor_stock(
                     (ItemKind::SaladGreens, 1),
                     (ItemKind::Mushrooms, 1),
                     (ItemKind::ConvenienceSandwich, 1),
+                    (ItemKind::Milk, 1),
+                    (ItemKind::PastaPack, 1),
+                    (ItemKind::OliveOil, 1),
                 ] {
-                    if bin.can_hold_one(item) && !bin.stacks.iter().any(|s| s.item == item) {
-                        bin.stacks.push(ItemStack { item, quantity });
-                    }
+                    push_up_to(bin, item, quantity);
                 }
                 bin.stacks.sort_unstable_by_key(|s| s.item);
             }
         }
         for bin in stock.values_mut().filter(|c| c.room == RoomKind::Bath) {
-            if !bin.stacks.iter().any(|s| s.item == ItemKind::Toothbrush)
-                && bin.can_hold_one(ItemKind::Toothbrush)
-            {
-                bin.stacks.push(ItemStack {
-                    item: ItemKind::Toothbrush,
-                    quantity: 1,
-                });
-                bin.stacks.sort_unstable_by_key(|s| s.item);
+            for (item, quantity) in [
+                (ItemKind::Toothbrush, 1),
+                (ItemKind::Soap, 2),
+                (ItemKind::BlankPaper, 2),
+                (ItemKind::Shampoo, 1),
+            ] {
+                push_up_to(bin, item, quantity);
+            }
+            bin.stacks.sort_unstable_by_key(|s| s.item);
+        }
+        // Ordinary retail shelves in v300/v400 carry full daily-life staples across all four
+        // shop specialties (Groceries, Clothing, Hardware, Books) without disturbing signed
+        // compound-grocery or specialty display counters.
+        if compound.is_none() {
+            let extra_items: &[(ItemKind, u16)] = match specialty {
+                ShopGoods::Groceries
+                    if matches!(tract_shop, None | Some(TractShopKind::Produce)) =>
+                {
+                    &[
+                        (ItemKind::Bread, 2),
+                        (ItemKind::Milk, 2),
+                        (ItemKind::SaladGreens, 2),
+                        (ItemKind::Soap, 2),
+                        (ItemKind::BlankPaper, 2),
+                        (ItemKind::Bandage, 1),
+                        (ItemKind::FishFillet, 1),
+                        (ItemKind::PastaPack, 2),
+                        (ItemKind::CraftSoda, 2),
+                        (ItemKind::PastryBox, 1),
+                        (ItemKind::OliveOil, 1),
+                        (ItemKind::ColdMedicine, 1),
+                        (ItemKind::Shampoo, 1),
+                        (ItemKind::Detergent, 1),
+                        (ItemKind::CutFlowers, 1),
+                    ]
+                }
+                ShopGoods::Clothing if tract_shop.is_none() => &[
+                    (ItemKind::WinterCoat, 1),
+                    (ItemKind::RainBoots, 1),
+                    (ItemKind::Umbrella, 1),
+                    (ItemKind::BedLinens, 1),
+                    (ItemKind::Detergent, 1),
+                ],
+                ShopGoods::Hardware
+                    if matches!(tract_shop, None | Some(TractShopKind::Hardware)) =>
+                {
+                    &[
+                        (ItemKind::LightBulb, 2),
+                        (ItemKind::BatteryPack, 2),
+                        (ItemKind::CastIronPan, 1),
+                        (ItemKind::Umbrella, 1),
+                    ]
+                }
+                ShopGoods::Books
+                    if matches!(tract_shop, None | Some(TractShopKind::Stationery)) =>
+                {
+                    &[
+                        (ItemKind::CutFlowers, 1),
+                        (ItemKind::CraftSoda, 1),
+                        (ItemKind::PastryBox, 1),
+                        (ItemKind::BatteryPack, 1),
+                    ]
+                }
+                _ => &[],
+            };
+            if !extra_items.is_empty() {
+                for bin in stock.values_mut().filter(|c| {
+                    c.room == RoomKind::Retail
+                        && c.role == PropRole::Shelf
+                        && c.display_capacity.is_none()
+                }) {
+                    for &(item, quantity) in extra_items {
+                        push_up_to(bin, item, quantity);
+                    }
+                    bin.stacks.sort_unstable_by_key(|s| s.item);
+                }
             }
         }
     }
@@ -1576,12 +1705,12 @@ fn tract_shop_kind(source: &crate::WorldSource, building: Point) -> Option<Tract
     }
 }
 
-fn shop_goods(seed: u64, building: Point, tract: Option<TractShopKind>) -> ShopGoods {
+fn shop_goods(seed: u64, building: Point, version: u32, tract: Option<TractShopKind>) -> ShopGoods {
     match tract {
         Some(TractShopKind::Produce) => ShopGoods::Groceries,
         Some(TractShopKind::Stationery) => ShopGoods::Books,
         Some(TractShopKind::Hardware) => ShopGoods::Hardware,
-        None => ShopGoods::at(seed, building),
+        None => ShopGoods::at_version(seed, building, version),
     }
 }
 
@@ -1591,7 +1720,12 @@ impl Sandbox {
     }
 
     pub fn shop_goods_at(&self, building: Point) -> ShopGoods {
-        shop_goods(self.seed(), building, self.tract_shop_kind(building))
+        shop_goods(
+            self.seed(),
+            building,
+            self.generation_version(),
+            self.tract_shop_kind(building),
+        )
     }
 
     /// Specialty displayed by retail fixtures in the active building. Old
@@ -1730,11 +1864,237 @@ impl Sandbox {
         self.stock.meals
     }
     pub fn inventory(&self) -> Vec<ItemStack> {
-        self.stock
-            .pocket
-            .iter()
-            .map(|(&item, &quantity)| ItemStack { item, quantity })
+        let mut merged = self.stock.pocket.clone();
+        let active = self.active_protagonist_id();
+        for stack in self.agents.bag_of(active) {
+            if stack.quantity > 0 {
+                let entry = merged.entry(stack.item).or_default();
+                *entry = entry.saturating_add(stack.quantity);
+            }
+        }
+        merged
+            .into_iter()
+            .filter(|&(_, quantity)| quantity > 0)
+            .map(|(item, quantity)| ItemStack { item, quantity })
             .collect()
+    }
+
+    /// Conserved fixture-originated pocket totals across all actors for `StockSnapshot`.
+    pub(crate) fn conserved_fixture_pocket_totals(&self) -> Vec<ItemStack> {
+        let mut totals = self.stock.pocket.clone();
+        for pocket in self.stock.other_actor_pockets.values() {
+            for (&item, &qty) in pocket {
+                if qty > 0 {
+                    let entry = totals.entry(item).or_default();
+                    *entry = entry.saturating_add(qty);
+                }
+            }
+        }
+        totals
+            .into_iter()
+            .filter(|&(_, quantity)| quantity > 0)
+            .map(|(item, quantity)| ItemStack { item, quantity })
+            .collect()
+    }
+
+    /// Total carried quantity of `item` for `agent` across unified `AgentStore.bags` and any
+    /// fixture-conserved pocket owned by `agent`.
+    pub fn agent_bag_item_count(&self, agent: crate::agents::AgentId, item: ItemKind) -> u16 {
+        let bag_qty = self
+            .agents
+            .bag_of(agent)
+            .iter()
+            .find(|s| s.item == item)
+            .map_or(0, |s| s.quantity);
+        let pocket_qty = if self.is_active_protagonist(agent) {
+            self.stock.pocket.get(&item).copied().unwrap_or(0)
+        } else {
+            self.stock
+                .other_actor_pockets
+                .get(&agent)
+                .and_then(|p| p.get(&item))
+                .copied()
+                .unwrap_or(0)
+        };
+        bag_qty.saturating_add(pocket_qty)
+    }
+
+    /// Total carried quantity of `item` for the currently active protagonist.
+    pub fn protagonist_item_count(&self, item: ItemKind) -> u16 {
+        self.agent_bag_item_count(self.active_protagonist_id(), item)
+    }
+
+    /// Add `qty` units of `item` into `agent`'s unified `AgentStore` bag (mirroring revision
+    /// bumps when `agent` is the active protagonist so live HUDs refresh immediately).
+    pub(crate) fn add_agent_bag_item(
+        &mut self,
+        agent: crate::agents::AgentId,
+        item: ItemKind,
+        qty: u16,
+    ) -> bool {
+        if qty == 0 {
+            return false;
+        }
+        if self.agents.is_alive(agent) {
+            self.agents.add_bag_item(agent, item, qty);
+            if self.is_active_protagonist(agent) {
+                self.stock.revision = self.stock.revision.wrapping_add(1);
+            }
+            return true;
+        }
+        if self.is_active_protagonist(agent) {
+            let entry = self.stock.pocket.entry(item).or_default();
+            let Some(next) = entry.checked_add(qty) else {
+                return false;
+            };
+            *entry = next;
+            self.stock.revision = self.stock.revision.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Remove up to `qty` units of `item` from `agent` across `AgentStore.bags` and any
+    /// fixture-conserved pocket owned by `agent` (unifying `ShopShelf` -> `Stove` custody!).
+    pub(crate) fn remove_agent_bag_item(
+        &mut self,
+        agent: crate::agents::AgentId,
+        item: ItemKind,
+        qty: u16,
+    ) -> u16 {
+        if qty == 0 {
+            return 0;
+        }
+        let from_bag = self.agents.remove_bag_item(agent, item, qty);
+        let rem = qty.saturating_sub(from_bag);
+        let from_pocket = if rem == 0 {
+            0
+        } else if self.is_active_protagonist(agent) {
+            self.remove_pocket_qty(item, rem)
+        } else if let Some(pocket) = self.stock.other_actor_pockets.get_mut(&agent) {
+            let taken = if let Some(q) = pocket.get_mut(&item) {
+                let t = (*q).min(rem);
+                *q -= t;
+                if *q == 0 {
+                    pocket.remove(&item);
+                }
+                t
+            } else {
+                0
+            };
+            if pocket.is_empty() {
+                self.stock.other_actor_pockets.remove(&agent);
+            }
+            taken
+        } else {
+            0
+        };
+        let total = from_bag.saturating_add(from_pocket);
+        if total > 0 && self.is_active_protagonist(agent) {
+            self.stock.revision = self.stock.revision.wrapping_add(1);
+        }
+        total
+    }
+
+    /// Stash the departing protagonist's fixture-originated pocket under `agent` before
+    /// switching `active_protagonist_id` so their shelf items remain conserved & private to them.
+    pub(crate) fn flush_pocket_to_agent_bag(&mut self, agent: crate::agents::AgentId) {
+        let pocket = std::mem::take(&mut self.stock.pocket);
+        if !pocket.is_empty() {
+            let dst = self.stock.other_actor_pockets.entry(agent).or_default();
+            for (item, qty) in pocket {
+                if qty > 0 {
+                    let entry = dst.entry(item).or_default();
+                    *entry = entry.saturating_add(qty);
+                }
+            }
+        }
+    }
+
+    /// Project the newly active protagonist's fixture-originated pocket into `stock.pocket`
+    /// and bump `stock.revision` so `inventory()` reflects the possessed actor cleanly.
+    pub(crate) fn sync_pocket_from_protagonist_bag(&mut self) {
+        let active = self.active_protagonist_id();
+        self.stock.pocket = self
+            .stock
+            .other_actor_pockets
+            .remove(&active)
+            .unwrap_or_default();
+        self.stock.revision = self.stock.revision.wrapping_add(1);
+    }
+
+    /// Snapshot per-actor fixture pockets for `LivingWorldBinarySnapshot` when non-trivial.
+    pub(crate) fn saved_actor_fixture_pockets(
+        &self,
+    ) -> Vec<(crate::agents::AgentId, Vec<ItemStack>)> {
+        if self.stock.other_actor_pockets.is_empty() {
+            return Vec::new();
+        }
+        let mut all = BTreeMap::<crate::agents::AgentId, Vec<ItemStack>>::new();
+        let active = self.active_protagonist_id();
+        if !self.stock.pocket.is_empty() {
+            all.insert(
+                active,
+                self.stock
+                    .pocket
+                    .iter()
+                    .filter(|&(_, &q)| q > 0)
+                    .map(|(&item, &quantity)| ItemStack { item, quantity })
+                    .collect(),
+            );
+        }
+        for (&agent, pocket) in &self.stock.other_actor_pockets {
+            if !pocket.is_empty() {
+                all.insert(
+                    agent,
+                    pocket
+                        .iter()
+                        .filter(|&(_, &q)| q > 0)
+                        .map(|(&item, &quantity)| ItemStack { item, quantity })
+                        .collect(),
+                );
+            }
+        }
+        all.into_iter().collect()
+    }
+
+    /// Restore per-actor fixture pocket attribution after `restore_stock` has validated the
+    /// aggregate conserved `StockSnapshot.pocket`.
+    pub(crate) fn restore_actor_fixture_pockets(
+        &mut self,
+        entries: Vec<(crate::agents::AgentId, Vec<ItemStack>)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut check_totals = BTreeMap::<ItemKind, u16>::new();
+        for (_, stacks) in &entries {
+            for s in stacks {
+                let entry = check_totals.entry(s.item).or_default();
+                *entry = entry.saturating_add(s.quantity);
+            }
+        }
+        if check_totals != self.stock.pocket {
+            return;
+        }
+        let active = self.active_protagonist_id();
+        self.stock.pocket.clear();
+        self.stock.other_actor_pockets.clear();
+        for (agent, stacks) in entries {
+            let map: BTreeMap<ItemKind, u16> = stacks
+                .into_iter()
+                .filter(|s| s.quantity > 0)
+                .map(|s| (s.item, s.quantity))
+                .collect();
+            if map.is_empty() {
+                continue;
+            }
+            if agent == active {
+                self.stock.pocket = map;
+            } else {
+                self.stock.other_actor_pockets.insert(agent, map);
+            }
+        }
     }
 
     pub(crate) fn fixture_accessible(
@@ -2071,7 +2431,7 @@ impl Sandbox {
         }
         *self.stock.pocket.entry(item).or_default() += 1;
         if let Some(id) = copy {
-            self.move_copy(id, Custody::Pocket);
+            self.move_copy(id, Custody::for_actor(self.active_protagonist_id()));
         }
         true
     }
@@ -2238,10 +2598,11 @@ impl Sandbox {
     }
 
     pub(crate) fn remove_carried(&mut self, item: ItemKind) {
-        let q = self.stock.pocket.get_mut(&item).expect("carried item");
-        *q -= 1;
-        if *q == 0 {
-            self.stock.pocket.remove(&item);
+        if let Some(q) = self.stock.pocket.get_mut(&item) {
+            *q = q.saturating_sub(1);
+            if *q == 0 {
+                self.stock.pocket.remove(&item);
+            }
         }
     }
 
@@ -2276,20 +2637,59 @@ impl Sandbox {
         self.stock.revision = self.stock.revision.wrapping_add(1);
     }
 
+    /// Synchronize a retail purchase (`delta < 0`) or freight replenishment (`delta > 0`) onto a
+    /// live ground-floor retail `StockContainer` when `shop_pt` is the currently active building,
+    /// bumping `stock.revision` so visible shelves reflect live economy state 1:1.
+    pub(crate) fn adjust_active_retail_shelf(
+        &mut self,
+        shop_pt: Point,
+        item: ItemKind,
+        delta: i16,
+    ) -> bool {
+        if delta == 0 || self.active_building_plan().map(|p| p.id) != Some(shop_pt) {
+            return false;
+        }
+        let target_at = self.stock_on_floor(0).into_iter().find_map(|bin| {
+            if bin.room != RoomKind::Retail || !bin.admits(item) {
+                return None;
+            }
+            if delta < 0 {
+                let want = delta.unsigned_abs();
+                bin.stacks
+                    .iter()
+                    .any(|s| s.item == item && s.quantity >= want)
+                    .then_some(bin.at)
+            } else {
+                let add = delta as u16;
+                let occupied: u32 = bin.stacks.iter().map(|s| u32::from(s.quantity)).sum();
+                let fits_count =
+                    occupied.saturating_add(u32::from(add)) <= u32::from(bin.capacity());
+                let fits_weight = bin.weight_capacity().is_none_or(|limit| {
+                    bin.contents_weight_hundredths()
+                        .saturating_add(u32::from(add) * u32::from(item.weight_hundredths()))
+                        <= u32::from(limit) * 100
+                });
+                (fits_count && fits_weight).then_some(bin.at)
+            }
+        });
+        let Some(at) = target_at else {
+            return false;
+        };
+        self.stock.change((shop_pt, at), item, delta);
+        true
+    }
+
     pub fn eat_item(&mut self, item: ItemKind) -> bool {
+        let active = self.active_protagonist_id();
         if self.stock.meals < u32::MAX && self.take_carried_food(item) {
             self.stock.meals += 1;
             return true;
         }
-        if item.is_food()
-            && self
-                .agents
-                .remove_bag_item(crate::agents::AgentId(0), item, 1)
-                == 1
-        {
-            if let Some(w) = self.agents.get_warm_mut(crate::agents::AgentId(0)) {
+        if item.is_food() && self.agents.remove_bag_item(active, item, 1) == 1 {
+            if let Some(w) = self.agents.get_warm_mut(active) {
                 w.meals = w.meals.saturating_add(1);
             }
+            self.stock.revision = self.stock.revision.wrapping_add(1);
             return true;
         }
         false

@@ -7,7 +7,7 @@
 use crate::actions::{AgentInventoryProfile, NpcSubsystemCustody};
 use crate::agents::{
     AgentColdPath, AgentId, AgentKinematic, AgentMemory, AgentStore, AgentWarm, FLAG_ALIVE,
-    WorkOrder, item_from_u16, item_to_u16,
+    TrajectoryRing24h, WorkOrder, item_from_u16, item_to_u16,
 };
 use crate::ai::AiBrainState;
 use crate::ai::affordances::AdvertisedAffordance;
@@ -20,7 +20,7 @@ use crate::fauna::AnimalAgent;
 use crate::households::Household;
 use crate::memory::{DEFAULT_MEMORY_CAP, MemoryRing};
 use crate::nav::ParkingLedger;
-use crate::needs::{ConditionFlags, NeedsPacked};
+use crate::needs::{CharacterDrivesPacked, ConditionFlags, NeedsPacked};
 use crate::ownership::{CrimeReport, OwnershipZone, UnseenTheft};
 use crate::perception::SoundEvent;
 use crate::relations::RichRelationMap;
@@ -140,6 +140,14 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_default_drives(d: &CharacterDrivesPacked) -> bool {
+    *d == CharacterDrivesPacked::default()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SavedWorkOrder {
     pub target: StoreyPosition,
@@ -166,6 +174,14 @@ pub(crate) struct SavedAgentRecord {
     pub warm: AgentWarm,
     pub needs: NeedsPacked,
     pub conditions: ConditionFlags,
+    #[serde(default, skip_serializing_if = "is_default_drives")]
+    pub drives: CharacterDrivesPacked,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub current_atomic: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub current_desire: u8,
+    #[serde(default, skip_serializing_if = "TrajectoryRing24h::is_empty")]
+    pub trajectory: TrajectoryRing24h,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bag: Vec<ItemStack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +221,10 @@ impl AgentStoreJsonSnapshot {
             let id = AgentId(idx as u32);
             let needs = agents.needs_of(id);
             let conditions = agents.conditions_of(id);
+            let drives = agents.drives_of(id);
+            let current_atomic = agents.current_atomic_of(id);
+            let current_desire = agents.current_desire_of(id).as_u8();
+            let trajectory = agents.trajectory_of(id).cloned().unwrap_or_default();
             let bag = agents.bag_of(id).to_vec();
             let order = agents.work_order(id).map(|o| SavedWorkOrder {
                 target: o.target,
@@ -232,6 +252,10 @@ impl AgentStoreJsonSnapshot {
                 warm: w,
                 needs,
                 conditions,
+                drives,
+                current_atomic,
+                current_desire,
+                trajectory,
                 bag,
                 order,
                 rels,
@@ -284,6 +308,12 @@ impl AgentStoreJsonSnapshot {
                     rec.conditions,
                 )
                 .map_err(|e| SaveError::Binary(e.to_string()))?;
+            s.agents.restore_slot_drives(id, rec.drives);
+            s.agents.restore_slot_atomic(id, rec.current_atomic);
+            s.agents.restore_slot_desire(id, rec.current_desire);
+            if !rec.trajectory.is_empty() {
+                s.agents.restore_slot_trajectory(id, rec.trajectory);
+            }
             for stack in rec.bag {
                 s.agents.add_bag_item(id, stack.item, stack.quantity);
             }
@@ -437,6 +467,26 @@ pub(crate) struct LivingWorldBinarySnapshot {
     dining_ledger: crate::dining_v53::DiningServiceLedger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     county_shards: Option<crate::county_shards::CountyShardsSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_drives: Vec<(AgentId, CharacterDrivesPacked)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_current_atomic: Vec<(AgentId, u8)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_current_desire: Vec<(AgentId, u8)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_trajectories: Vec<(AgentId, TrajectoryRing24h)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_apparel: Vec<(u64, crate::agents::ApparelWearState)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    player_apparel: Option<crate::agents::ApparelWearState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    toiletry_stocks: Vec<(Point, crate::economy::ToiletryStock)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    routine_facility_roles: Vec<(Point, crate::economy::FacilityRole)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_protagonist_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    actor_fixture_pockets: Vec<(AgentId, Vec<crate::stock::ItemStack>)>,
 }
 
 impl LivingWorldBinarySnapshot {
@@ -444,6 +494,62 @@ impl LivingWorldBinarySnapshot {
         s: &crate::Sandbox,
         parallel: bool,
     ) -> Result<Option<Self>, SaveError> {
+        let mut agent_drives: Vec<(AgentId, CharacterDrivesPacked)> = Vec::new();
+        let mut agent_current_atomic: Vec<(AgentId, u8)> = Vec::new();
+        let mut agent_current_desire: Vec<(AgentId, u8)> = Vec::new();
+        let mut agent_trajectories: Vec<(AgentId, TrajectoryRing24h)> = Vec::new();
+        for (idx, k) in s.agents.kinematics.iter().enumerate() {
+            if k.flags & FLAG_ALIVE == 0 {
+                continue;
+            }
+            let id = AgentId(idx as u32);
+            let d = s.agents.drives_of(id);
+            if !is_default_drives(&d) {
+                agent_drives.push((id, d));
+            }
+            let a = s.agents.current_atomic_of(id);
+            if a != 0 {
+                agent_current_atomic.push((id, a));
+            }
+            let des = s.agents.current_desire_of(id).as_u8();
+            if des != 0 {
+                agent_current_desire.push((id, des));
+            }
+            if let Some(traj) = s.agents.trajectory_of(id)
+                && !traj.is_empty()
+            {
+                agent_trajectories.push((id, traj.clone()));
+            }
+        }
+        let agent_apparel = s.agents.saved_apparel();
+        let player_apparel = if s.agents.is_alive(AgentId(0))
+            && s.agents
+                .get_warm(AgentId(0))
+                .is_some_and(|w| w.stable_id == 0)
+        {
+            let ap = s.agents.apparel_of(AgentId(0));
+            (ap != crate::agents::ApparelWearState::default()).then_some(ap)
+        } else {
+            None
+        };
+        let active_protagonist_id = {
+            let active = s.active_protagonist_id();
+            (active != AgentId(0)).then_some(active)
+        };
+        let actor_fixture_pockets = s.saved_actor_fixture_pockets();
+        let toiletry_stocks: Vec<(Point, crate::economy::ToiletryStock)> = s
+            .economy
+            .toiletry_stocks
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        let mut routine_facility_roles: Vec<(Point, crate::economy::FacilityRole)> = s
+            .routines
+            .facility_roles
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        routine_facility_roles.sort_unstable_by_key(|(p, _)| (p.x, p.y));
         let is_empty = s.npc_custody.hospital_lifts.is_empty()
             && s.npc_custody.subway_lifts.is_empty()
             && s.npc_custody.escalators.is_empty()
@@ -519,7 +625,17 @@ impl LivingWorldBinarySnapshot {
                 .as_ref()
                 .is_none_or(crate::sku_custody_v52::FourTierSkuCustodyLedger::is_empty)
             && s.dining_ledger.is_empty()
-            && s.county_shards.is_none();
+            && s.county_shards.is_none()
+            && agent_drives.is_empty()
+            && agent_current_atomic.is_empty()
+            && agent_current_desire.is_empty()
+            && agent_trajectories.is_empty()
+            && agent_apparel.is_empty()
+            && player_apparel.is_none()
+            && toiletry_stocks.is_empty()
+            && routine_facility_roles.is_empty()
+            && active_protagonist_id.is_none()
+            && actor_fixture_pockets.is_empty();
         if is_empty {
             return Ok(None);
         }
@@ -892,6 +1008,16 @@ impl LivingWorldBinarySnapshot {
             sku_custody,
             dining_ledger: s.dining_ledger.clone(),
             county_shards,
+            agent_drives,
+            agent_current_atomic,
+            agent_current_desire,
+            agent_trajectories,
+            agent_apparel,
+            player_apparel,
+            toiletry_stocks,
+            routine_facility_roles,
+            active_protagonist_id,
+            actor_fixture_pockets,
         }))
     }
 
@@ -1014,6 +1140,33 @@ impl LivingWorldBinarySnapshot {
         s.sku_custody = decoded_sku_custody;
         s.dining_ledger = self.dining_ledger;
         s.county_shards = decoded_county_shards;
+        for (id, drives) in self.agent_drives {
+            s.agents.restore_slot_drives(id, drives);
+        }
+        for (id, atomic) in self.agent_current_atomic {
+            s.agents.restore_slot_atomic(id, atomic);
+        }
+        for (id, desire) in self.agent_current_desire {
+            s.agents.restore_slot_desire(id, desire);
+        }
+        for (id, ring) in self.agent_trajectories {
+            s.agents.restore_slot_trajectory(id, ring);
+        }
+        if !self.agent_apparel.is_empty() {
+            s.agents.restore_stable_apparel(self.agent_apparel);
+        }
+        if !self.toiletry_stocks.is_empty() {
+            s.economy.toiletry_stocks = self.toiletry_stocks.into_iter().collect();
+        }
+        if !self.routine_facility_roles.is_empty() {
+            s.routines.facility_roles = self.routine_facility_roles.into_iter().collect();
+        }
+        if let Some(active_id) = self.active_protagonist_id {
+            s.set_active_protagonist_id_for_restore(active_id);
+        }
+        if !self.actor_fixture_pockets.is_empty() {
+            s.restore_actor_fixture_pockets(self.actor_fixture_pockets);
+        }
         Ok(())
     }
 }
@@ -2152,6 +2305,10 @@ impl crate::Sandbox {
         sandbox
             .agents
             .reserve_dead_slots(global_owned.total_agent_slots as usize);
+        let pending_player_apparel = global_owned
+            .living_world
+            .as_ref()
+            .and_then(|lw| lw.player_apparel);
         if let Some(lw) = global_owned.living_world {
             lw.apply_to_sandbox(&mut sandbox)?;
         }
@@ -2219,6 +2376,13 @@ impl crate::Sandbox {
             sandbox.closed_curtains.insert(wall);
         }
         sandbox.lazy_chunks = lazy_chunks;
+        if let Some(pa) = pending_player_apparel {
+            sandbox.agents.set_apparel(AgentId(0), pa);
+        }
+        let active_protag = sandbox.active_protagonist_id();
+        if sandbox.agents.is_alive(active_protag) {
+            sandbox.agents.set_input_controller(active_protag);
+        }
         sandbox.agents.rebuild_spatial();
         Ok(sandbox)
     }
@@ -2242,6 +2406,7 @@ impl crate::Sandbox {
             // Restrict repair to a proven roster identity. Generic crowd slots
             // and saves with an existing input controller keep their numbering.
             if agent.slot_id == 0
+                && self.active_protagonist_id() == AgentId(0)
                 && key != 0
                 && agent.warm.flags & crate::agents::WARM_FLAG_INPUT_CONTROLLER == 0
                 && self.life.recover_site_resident(
@@ -2461,5 +2626,148 @@ impl crate::Sandbox {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::{TrajectorySample, atomic_code, venue_tag};
+    use crate::needs::DesireTag;
+
+    #[test]
+    fn slsave01_and_json_roundtrip_preserve_drives_atomic_desire_and_trajectories() {
+        let mut world = crate::Sandbox::new(42);
+        let player = world.ensure_player_agent();
+        let npc = world
+            .agents
+            .spawn(
+                AgentKinematic {
+                    pos_x: world.player().x + 2,
+                    pos_y: world.player().y + 1,
+                    ..Default::default()
+                },
+                AgentWarm {
+                    stable_id: 99_101,
+                    ..Default::default()
+                },
+            )
+            .expect("spawn npc");
+
+        let p_drives = CharacterDrivesPacked {
+            bladder: 62,
+            fun: 81,
+            social: 55,
+            novelty_trace: 24,
+            ..CharacterDrivesPacked::default()
+        };
+        world.agents.set_drives(player, p_drives);
+        world
+            .agents
+            .set_current_atomic(player, atomic_code::TAKE_SHOWER);
+        world.agents.set_current_desire(player, DesireTag::Wash);
+        world.agents.record_trajectory_point(
+            player,
+            TrajectorySample {
+                tick: 120,
+                x: world.player().x,
+                y: world.player().y,
+                level: 0,
+                atomic: atomic_code::TAKE_SHOWER,
+                desire: DesireTag::Wash.as_u8(),
+                venue_tag: venue_tag::HOME,
+            },
+        );
+
+        let n_drives = CharacterDrivesPacked {
+            bladder: 90,
+            fun: 22,
+            sleep_debt: 35,
+            drive_flags: CharacterDrivesPacked::DRIVE_FLAG_RESTROOM_URGENT,
+            ..CharacterDrivesPacked::default()
+        };
+        world.agents.set_drives(npc, n_drives);
+        world
+            .agents
+            .set_current_atomic(npc, atomic_code::USE_TOILET);
+        world.agents.set_current_desire(npc, DesireTag::Restroom);
+        world.agents.record_trajectory_point(
+            npc,
+            TrajectorySample {
+                tick: 125,
+                x: world.player().x + 2,
+                y: world.player().y + 1,
+                level: 0,
+                atomic: atomic_code::USE_TOILET,
+                desire: DesireTag::Restroom.as_u8(),
+                venue_tag: venue_tag::RESTROOM,
+            },
+        );
+
+        let bin = world.to_binary_serial().expect("to_binary_serial");
+        let bin_restored = crate::Sandbox::from_binary(&bin).expect("from_binary");
+
+        let json = world.to_json().expect("to_json");
+        let json_restored = crate::Sandbox::from_json(&json).expect("from_json");
+        assert_eq!(json_restored.to_json().expect("deterministic json"), json);
+
+        for restored in [bin_restored, json_restored] {
+            assert_eq!(restored.agents.drives_of(player).bladder, 62);
+            assert_eq!(restored.agents.drives_of(player).fun, 81);
+            assert_eq!(restored.agents.drives_of(player).novelty_trace, 24);
+            assert_eq!(
+                restored.agents.current_atomic_of(player),
+                atomic_code::TAKE_SHOWER
+            );
+            assert_eq!(restored.agents.current_desire_of(player), DesireTag::Wash);
+            assert_eq!(
+                restored
+                    .agents
+                    .trajectory_of(player)
+                    .map(TrajectoryRing24h::len),
+                Some(1)
+            );
+
+            let restored_npc = restored
+                .agents
+                .slot_for_stable_id(99_101)
+                .expect("restored npc");
+            assert_eq!(restored.agents.drives_of(restored_npc).bladder, 90);
+            assert_eq!(restored.agents.drives_of(restored_npc).fun, 22);
+            assert_eq!(
+                restored.agents.current_atomic_of(restored_npc),
+                atomic_code::USE_TOILET
+            );
+            assert_eq!(
+                restored.agents.current_desire_of(restored_npc),
+                DesireTag::Restroom
+            );
+            let traj = restored
+                .agents
+                .trajectory_of(restored_npc)
+                .expect("npc trajectory");
+            assert_eq!(traj.len(), 1);
+            assert_eq!(
+                traj.latest().map(|s| s.venue_tag),
+                Some(venue_tag::RESTROOM)
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_saved_agent_record_without_drives_or_trajectory_deserializes_with_defaults() {
+        let legacy = serde_json::json!({
+            "slot_id": 0,
+            "kinematic": AgentKinematic::default(),
+            "warm": AgentWarm::default(),
+            "needs": NeedsPacked::default(),
+            "conditions": ConditionFlags::NONE
+        });
+        let rec: SavedAgentRecord =
+            serde_json::from_value(legacy).expect("legacy SavedAgentRecord");
+        assert_eq!(rec.drives, CharacterDrivesPacked::default());
+        assert_eq!(rec.current_atomic, 0);
+        assert_eq!(rec.current_desire, 0);
+        assert!(rec.trajectory.is_empty());
     }
 }

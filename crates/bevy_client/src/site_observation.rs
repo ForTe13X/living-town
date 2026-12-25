@@ -2,10 +2,19 @@
 use super::*;
 use bevy::{
     diagnostic::DiagnosticsStore,
-    render::{diagnostic::RenderDiagnosticsPlugin, renderer::RenderAdapterInfo},
+    render::{
+        Render, RenderApp, RenderSystems,
+        diagnostic::RenderDiagnosticsPlugin,
+        render_resource::{CachedPipelineState, PipelineCache, TextureFormat},
+        renderer::RenderAdapterInfo,
+    },
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 use worldgen::storeys::StoreyPosition;
 #[path = "site_observation/daily_showcase.rs"]
 pub(crate) mod daily_showcase;
@@ -26,6 +35,721 @@ use std::time::{Instant, SystemTime};
 const ARRIVAL: &str = "01-arrival.png";
 const LATER: &str = "02-later.png";
 const PROFILE_WARMUP: Duration = Duration::from_secs(2);
+/// Consecutive post-chunk render frames with zero `Queued`/`Creating` pipelines required before
+/// declaring GPU shader compilation settled.
+const PIPELINE_SETTLE_STREAK_FRAMES: u32 = 4;
+/// Minimum post-chunk live updates before probing `01-arrival.png` so initial GLTFs & extended
+/// materials have queued their specialized pipelines.
+const POST_CHUNK_WARMUP_UPDATES: u32 = 6;
+/// Consecutive valid 3D center-viewport readback probes that must converge before `render_ready`.
+const REQUIRED_CONVERGED_PROBES: u32 = 2;
+/// Maximum valid 3D center-viewport probes before accepting a highly dynamic scene (e.g. moving
+/// traffic/rain) so convergence never deadlocks live captures.
+const MAX_DYNAMIC_VALID_PROBES: u32 = 6;
+/// Safety ceiling on waiting for `PipelineCache` idle (so an unrelated optional shader error
+/// never permanently stalls `--observe`).
+const PIPELINE_WAIT_CEILING: Duration = Duration::from_secs(25);
+const DX12_PIPELINE_WAIT_CEILING: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct PipelineReadinessCounters {
+    render_app_installed: AtomicBool,
+    total_pipelines: AtomicUsize,
+    pending_pipelines: AtomicUsize,
+    ready_pipelines: AtomicUsize,
+    render_frames: AtomicU64,
+}
+
+/// Shared `RenderApp` -> main-world snapshot of Bevy's [`PipelineCache`] compilation state.
+#[derive(Resource, Clone, Default)]
+pub(crate) struct ObservationPipelineStatus(Arc<PipelineReadinessCounters>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PipelineReadinessSnapshot {
+    pub render_app_installed: bool,
+    pub total_pipelines: usize,
+    pub pending_pipelines: usize,
+    pub ready_pipelines: usize,
+    pub render_frames: u64,
+}
+
+impl ObservationPipelineStatus {
+    pub(crate) fn snapshot(&self) -> PipelineReadinessSnapshot {
+        PipelineReadinessSnapshot {
+            render_app_installed: self.0.render_app_installed.load(Ordering::Acquire),
+            total_pipelines: self.0.total_pipelines.load(Ordering::Relaxed),
+            pending_pipelines: self.0.pending_pipelines.load(Ordering::Relaxed),
+            ready_pipelines: self.0.ready_pipelines.load(Ordering::Relaxed),
+            render_frames: self.0.render_frames.load(Ordering::Acquire),
+        }
+    }
+}
+
+fn sample_pipeline_cache_readiness(
+    cache: Option<Res<PipelineCache>>,
+    status: Res<ObservationPipelineStatus>,
+) {
+    if let Some(cache) = cache.as_deref() {
+        let mut total = 0usize;
+        let mut pending = 0usize;
+        let mut ready = 0usize;
+        for pipeline in cache.pipelines() {
+            total += 1;
+            match pipeline.state {
+                CachedPipelineState::Queued | CachedPipelineState::Creating(_) => {
+                    pending += 1;
+                }
+                CachedPipelineState::Ok(_) => {
+                    ready += 1;
+                }
+                CachedPipelineState::Err(_) => {}
+            }
+        }
+        let waiting = cache.waiting_pipelines().count();
+        status.0.total_pipelines.store(total, Ordering::Relaxed);
+        status
+            .0
+            .pending_pipelines
+            .store(pending.max(waiting), Ordering::Relaxed);
+        status.0.ready_pipelines.store(ready, Ordering::Relaxed);
+    }
+    status.0.render_frames.fetch_add(1, Ordering::Release);
+}
+
+/// Summary statistics over the non-HUD 3D scene center viewport (`x in 20%..80%, y in 22%..78%`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SceneCenterMetrics {
+    pub sample_count: usize,
+    pub mean_luma: f32,
+    pub luma_std: f32,
+    pub horiz_edge_mean: f32,
+    pub vert_edge_mean: f32,
+    pub unique_color_buckets: usize,
+}
+
+impl SceneCenterMetrics {
+    /// Rejects solid clear buffers, blank skyboxes, smooth vertical skybox gradients, and
+    /// HUD-only frames (which leave the 3D scene center uniform or horizontally featureless).
+    pub(crate) fn has_rendered_3d_scene(&self) -> bool {
+        self.sample_count >= 16
+            && self.luma_std >= 3.5
+            && self.horiz_edge_mean >= 1.5
+            && self.unique_color_buckets >= 6
+    }
+
+    /// True when two consecutive center-viewport readbacks agree within tolerance, rejecting
+    /// mid-compilation shader pop-in jumps (missing road/avatar/sky-hole silhouettes).
+    pub(crate) fn converged_with(&self, prev: &Self) -> bool {
+        let max_b = self.unique_color_buckets.max(prev.unique_color_buckets);
+        let min_b = self.unique_color_buckets.min(prev.unique_color_buckets);
+        let bucket_stable = max_b <= 12 || (max_b - min_b) * 10 <= max_b * 4;
+        (self.mean_luma - prev.mean_luma).abs() <= 6.0
+            && (self.luma_std - prev.luma_std).abs() <= 5.0
+            && (self.horiz_edge_mean - prev.horiz_edge_mean).abs() <= 4.0
+            && bucket_stable
+    }
+}
+
+/// Evaluate Rec.709 luminance variance, horizontal/vertical edge energy, and quantized chroma
+/// richness strictly inside the non-HUD 3D scene center viewport (`x in 20%..80%, y in 22%..78%`).
+pub(crate) fn evaluate_scene_center_frame(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    bgra: bool,
+) -> Option<SceneCenterMetrics> {
+    if width < 16 || height < 16 {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let expected = row_bytes.checked_mul(height as usize)?;
+    if bytes.len() < expected {
+        return None;
+    }
+    let x0 = ((width as usize) * 20) / 100;
+    let x1 = ((width as usize) * 80) / 100;
+    let y0 = ((height as usize) * 22) / 100;
+    let y1 = ((height as usize) * 78) / 100;
+    if x1 <= x0 + 2 || y1 <= y0 + 2 {
+        return None;
+    }
+    let sx = ((x1 - x0) / 48).max(1);
+    let sy = ((y1 - y0) / 32).max(1);
+
+    let sample_rgb = |x: usize, y: usize| -> (u8, u8, u8) {
+        let off = y * row_bytes + x * 4;
+        if bgra {
+            (bytes[off + 2], bytes[off + 1], bytes[off])
+        } else {
+            (bytes[off], bytes[off + 1], bytes[off + 2])
+        }
+    };
+    let rgb_luma = |r: u8, g: u8, b: u8| -> f32 {
+        0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)
+    };
+
+    let mut count = 0usize;
+    let mut sum_l = 0.0_f64;
+    let mut sum_l2 = 0.0_f64;
+    let mut horiz_sum = 0.0_f64;
+    let mut horiz_n = 0usize;
+    let mut vert_sum = 0.0_f64;
+    let mut vert_n = 0usize;
+    let mut buckets: FxHashSet<u16> = FxHashSet::default();
+    let mut prev_row: Vec<f32> = Vec::new();
+    let mut curr_row: Vec<f32> = Vec::new();
+
+    let mut y = y0;
+    while y < y1 {
+        curr_row.clear();
+        let mut prev_l: Option<f32> = None;
+        let mut col = 0usize;
+        let mut x = x0;
+        while x < x1 {
+            let (r, g, b) = sample_rgb(x, y);
+            let l = rgb_luma(r, g, b);
+            sum_l += f64::from(l);
+            sum_l2 += f64::from(l) * f64::from(l);
+            count += 1;
+            let bucket = (u16::from(r >> 4) << 8) | (u16::from(g >> 4) << 4) | u16::from(b >> 4);
+            buckets.insert(bucket);
+            if let Some(pl) = prev_l {
+                horiz_sum += f64::from((l - pl).abs());
+                horiz_n += 1;
+            }
+            if let Some(&up_l) = prev_row.get(col) {
+                vert_sum += f64::from((l - up_l).abs());
+                vert_n += 1;
+            }
+            prev_l = Some(l);
+            curr_row.push(l);
+            col += 1;
+            x += sx;
+        }
+        std::mem::swap(&mut prev_row, &mut curr_row);
+        y += sy;
+    }
+
+    if count == 0 {
+        return None;
+    }
+    let inv = 1.0 / count as f64;
+    let mean = sum_l * inv;
+    let var = (sum_l2 * inv - mean * mean).max(0.0);
+    Some(SceneCenterMetrics {
+        sample_count: count,
+        mean_luma: mean as f32,
+        luma_std: var.sqrt() as f32,
+        horiz_edge_mean: if horiz_n > 0 {
+            (horiz_sum / horiz_n as f64) as f32
+        } else {
+            0.0
+        },
+        vert_edge_mean: if vert_n > 0 {
+            (vert_sum / vert_n as f64) as f32
+        } else {
+            0.0
+        },
+        unique_color_buckets: buckets.len(),
+    })
+}
+
+/// Deterministic two-stage readiness tracker for `--observe` `01-arrival.png`:
+/// 1. Waits for `PipelineCache` to report zero `Queued`/`Creating` pipelines with stable ready
+///    count across consecutive post-chunk frames (skipped cleanly in headless/no-`RenderApp` mode).
+/// 2. Requires consecutive non-HUD 3D scene center readbacks to both contain genuine 3D geometry
+///    contrast and converge frame-to-frame (rejecting skyboxes, HUD-only frames, and mid-compile
+///    missing-pipeline silhouettes).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SceneReadinessTracker {
+    post_chunk_updates: u32,
+    last_render_frame: Option<u64>,
+    last_ready_pipelines: usize,
+    pipeline_stable_streak: u32,
+    pipelines_settled: bool,
+    last_valid_metrics: Option<SceneCenterMetrics>,
+    converged_probe_streak: u32,
+    valid_probe_count: u32,
+}
+
+impl SceneReadinessTracker {
+    pub(crate) fn update_pipeline_gate(
+        &mut self,
+        snap: PipelineReadinessSnapshot,
+        elapsed: Duration,
+        dx12: bool,
+    ) -> bool {
+        self.post_chunk_updates = self.post_chunk_updates.saturating_add(1);
+        if !snap.render_app_installed {
+            self.pipelines_settled = true;
+            return true;
+        }
+        let ceiling = if dx12 {
+            DX12_PIPELINE_WAIT_CEILING
+        } else {
+            PIPELINE_WAIT_CEILING
+        };
+        if elapsed >= ceiling {
+            self.pipelines_settled = true;
+            return true;
+        }
+        if self.post_chunk_updates < POST_CHUNK_WARMUP_UPDATES {
+            return false;
+        }
+        let advanced_render_frame = self
+            .last_render_frame
+            .is_none_or(|prev| snap.render_frames > prev);
+        if snap.total_pipelines > 0 && snap.ready_pipelines > 0 && snap.pending_pipelines == 0 {
+            if advanced_render_frame {
+                if snap.ready_pipelines == self.last_ready_pipelines {
+                    self.pipeline_stable_streak = self.pipeline_stable_streak.saturating_add(1);
+                } else {
+                    self.last_ready_pipelines = snap.ready_pipelines;
+                    self.pipeline_stable_streak = 1;
+                }
+                self.last_render_frame = Some(snap.render_frames);
+            }
+            if self.pipeline_stable_streak >= PIPELINE_SETTLE_STREAK_FRAMES {
+                self.pipelines_settled = true;
+                return true;
+            }
+        } else {
+            self.pipeline_stable_streak = 0;
+            self.last_ready_pipelines = snap.ready_pipelines;
+            self.last_render_frame = Some(snap.render_frames);
+        }
+        self.pipelines_settled
+    }
+
+    pub(crate) fn observe_probe_metrics(&mut self, metrics: Option<SceneCenterMetrics>) -> bool {
+        let Some(curr) = metrics else {
+            self.last_valid_metrics = None;
+            self.converged_probe_streak = 0;
+            return false;
+        };
+        if !curr.has_rendered_3d_scene() {
+            self.last_valid_metrics = None;
+            self.converged_probe_streak = 0;
+            return false;
+        }
+        self.valid_probe_count = self.valid_probe_count.saturating_add(1);
+        if let Some(prev) = self.last_valid_metrics {
+            if curr.converged_with(&prev) {
+                self.converged_probe_streak = self.converged_probe_streak.saturating_add(1);
+            } else {
+                // Significant jump (e.g., new chunk/material pipeline finished rendering) ->
+                // treat current frame as the new convergence baseline.
+                self.converged_probe_streak = 1;
+            }
+        } else {
+            self.converged_probe_streak = 1;
+        }
+        self.last_valid_metrics = Some(curr);
+        self.converged_probe_streak >= REQUIRED_CONVERGED_PROBES
+            || self.valid_probe_count >= MAX_DYNAMIC_VALID_PROBES
+    }
+}
+
+/// P6 (*Truth Tracks*) observer-only interest-field grid spacing (`4.0 m` cells).
+pub const INTEREST_FIELD_CELL_PITCH_M: f32 = 4.0;
+/// Horizontal ray count for the observer frustum interest scorer (`20 x 11 = 220` rays).
+pub const INTEREST_FRUSTUM_RAYS_X: usize = 20;
+/// Vertical ray count for the observer frustum interest scorer (`20 x 11 = 220` rays).
+pub const INTEREST_FRUSTUM_RAYS_Y: usize = 11;
+/// Total rays cast across the camera frustum grid (`220`).
+pub const INTEREST_FRUSTUM_TOTAL_RAYS: usize = INTEREST_FRUSTUM_RAYS_X * INTEREST_FRUSTUM_RAYS_Y;
+/// Radius (`150.0 m`) within which nocturnal street luminaires are audited.
+pub const INTEREST_NOCTURNAL_LUMINAIRE_RADIUS_M: f32 = 150.0;
+/// Minimum nocturnal street luminaire count within `150.0 m` for a legible night framing.
+pub const INTEREST_NOCTURNAL_LUMINAIRE_MIN_COUNT: usize = 4;
+
+/// Semantic category recorded inside the observer-only `4 m` interest field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InterestFeatureKind {
+    ArchitectureFacade,
+    LandmarkMonument,
+    WaterfrontShore,
+    CivicPlazaOrPark,
+    StreetLuminaire,
+    MovingTrafficOrPedestrian,
+    VegetationCanopy,
+}
+
+impl InterestFeatureKind {
+    const fn vertical_half_extent_m(self) -> f32 {
+        match self {
+            Self::LandmarkMonument | Self::ArchitectureFacade => 8.5,
+            Self::StreetLuminaire | Self::VegetationCanopy => 5.0,
+            Self::WaterfrontShore | Self::CivicPlazaOrPark | Self::MovingTrafficOrPedestrian => 3.0,
+        }
+    }
+}
+
+/// Camera frustum description passed to [`InterestFieldFrustumScorer::score_frustum`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObserverFrustumSpec {
+    pub eye_pos: Vec3,
+    pub forward: Vec3,
+    pub up: Vec3,
+    pub vertical_fov_deg: f32,
+    pub aspect_ratio: f32,
+    pub near_m: f32,
+    pub far_m: f32,
+    pub is_nocturnal: bool,
+}
+
+impl Default for ObserverFrustumSpec {
+    fn default() -> Self {
+        Self {
+            eye_pos: Vec3::new(0.0, 2.2, 0.0),
+            forward: Vec3::NEG_Z,
+            up: Vec3::Y,
+            vertical_fov_deg: 45.0,
+            aspect_ratio: 1440.0 / 900.0,
+            near_m: 2.0,
+            far_m: INTEREST_NOCTURNAL_LUMINAIRE_RADIUS_M,
+            is_nocturnal: false,
+        }
+    }
+}
+
+/// Quantitative framing & nocturnal luminaire readout produced by [`InterestFieldFrustumScorer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrustumInterestReport {
+    pub rays_cast: usize,
+    pub rays_hit_interest: usize,
+    pub frustum_coverage_01: f32,
+    pub weighted_interest_score: f32,
+    pub unique_cells_hit: usize,
+    pub nocturnal_luminaires_within_150m: usize,
+    pub nocturnal_luminaires_in_frustum: usize,
+    pub meets_nocturnal_luminaire_threshold: bool,
+    pub cell_pitch_m: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InterestCellAccumulator {
+    total_weight: f32,
+    weighted_y_sum: f32,
+    max_half_extent_m: f32,
+    luminaire_count: usize,
+}
+
+/// P6 (*Truth Tracks*) observer-only `4 m` interest-field frustum scorer (`20 x 11` frustum rays
+/// and `>= 4` nocturnal luminaire threshold within `150 m`). Strictly read-only: zero worldgen
+/// or simulation state mutation.
+#[derive(Clone, Debug)]
+pub struct InterestFieldFrustumScorer {
+    cell_pitch_m: f32,
+    rays_x: usize,
+    rays_y: usize,
+    nocturnal_luminaire_radius_m: f32,
+    nocturnal_luminaire_min_count: usize,
+    cells: BTreeMap<[i32; 2], InterestCellAccumulator>,
+    luminaire_positions: Vec<Vec3>,
+}
+
+impl Default for InterestFieldFrustumScorer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InterestFieldFrustumScorer {
+    pub fn new() -> Self {
+        Self {
+            cell_pitch_m: INTEREST_FIELD_CELL_PITCH_M,
+            rays_x: INTEREST_FRUSTUM_RAYS_X,
+            rays_y: INTEREST_FRUSTUM_RAYS_Y,
+            nocturnal_luminaire_radius_m: INTEREST_NOCTURNAL_LUMINAIRE_RADIUS_M,
+            nocturnal_luminaire_min_count: INTEREST_NOCTURNAL_LUMINAIRE_MIN_COUNT,
+            cells: BTreeMap::new(),
+            luminaire_positions: Vec::new(),
+        }
+    }
+
+    pub fn cell_pitch_m(&self) -> f32 {
+        self.cell_pitch_m
+    }
+
+    pub fn ray_grid_dims(&self) -> (usize, usize) {
+        (self.rays_x, self.rays_y)
+    }
+
+    pub fn populated_cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    #[inline]
+    pub fn world_to_cell(&self, world_xz: Vec2) -> [i32; 2] {
+        [
+            (world_xz.x / self.cell_pitch_m).floor() as i32,
+            (world_xz.y / self.cell_pitch_m).floor() as i32,
+        ]
+    }
+
+    #[inline]
+    pub fn cell_center_xz(&self, cell_xz: [i32; 2]) -> Vec2 {
+        Vec2::new(
+            (cell_xz[0] as f32 + 0.5) * self.cell_pitch_m,
+            (cell_xz[1] as f32 + 0.5) * self.cell_pitch_m,
+        )
+    }
+
+    /// Record a read-only spatial observation into the `4 m` interest cell grid.
+    pub fn add_observation(&mut self, world_pos: Vec3, kind: InterestFeatureKind, weight: f32) {
+        let w = weight.max(0.0);
+        if !w.is_finite() || w <= 0.0 {
+            return;
+        }
+        let cell = self.world_to_cell(Vec2::new(world_pos.x, world_pos.z));
+        let half_ext = kind.vertical_half_extent_m();
+        let is_lum = kind == InterestFeatureKind::StreetLuminaire;
+        if is_lum {
+            self.luminaire_positions.push(world_pos);
+        }
+        self.cells
+            .entry(cell)
+            .and_modify(|acc| {
+                acc.total_weight += w;
+                acc.weighted_y_sum += world_pos.y * w;
+                acc.max_half_extent_m = acc.max_half_extent_m.max(half_ext);
+                if is_lum {
+                    acc.luminaire_count += 1;
+                }
+            })
+            .or_insert(InterestCellAccumulator {
+                total_weight: w,
+                weighted_y_sum: world_pos.y * w,
+                max_half_extent_m: half_ext,
+                luminaire_count: usize::from(is_lum),
+            });
+    }
+
+    /// Build a strictly read-only `4 m` interest field around `center` from `&Sandbox` without
+    /// mutating any worldgen, chunk, or simulation state.
+    pub fn from_sandbox_read_only(world: &Sandbox, center: Point, radius_m: f32) -> Self {
+        let mut scorer = Self::new();
+        let r = radius_m.clamp(8.0, INTEREST_NOCTURNAL_LUMINAIRE_RADIUS_M) as i32;
+        let stride = INTEREST_FIELD_CELL_PITCH_M as i32;
+
+        let mut dy = -r;
+        while dy <= r {
+            let mut dx = -r;
+            while dx <= r {
+                if dx * dx + dy * dy <= r * r {
+                    let pt = Point::new(center.x + dx, center.y + dy);
+                    let tile = world.tile(pt);
+                    let pos = Vec3::new(pt.x as f32, f32::from(tile.elevation) * 0.25, pt.y as f32);
+                    match tile.feature {
+                        Some(Feature::Wall | Feature::Door) => {
+                            scorer.add_observation(
+                                pos + Vec3::Y * 2.4,
+                                InterestFeatureKind::ArchitectureFacade,
+                                1.4,
+                            );
+                        }
+                        Some(Feature::Relay | Feature::Supply) => {
+                            scorer.add_observation(
+                                pos + Vec3::Y * 1.8,
+                                InterestFeatureKind::LandmarkMonument,
+                                1.8,
+                            );
+                        }
+                        _ => {}
+                    }
+                    match tile.terrain {
+                        worldgen::Terrain::Water | worldgen::Terrain::Bridge => {
+                            scorer.add_observation(pos, InterestFeatureKind::WaterfrontShore, 1.25);
+                        }
+                        worldgen::Terrain::Pavement => {
+                            scorer.add_observation(
+                                pos,
+                                InterestFeatureKind::CivicPlazaOrPark,
+                                0.75,
+                            );
+                        }
+                        worldgen::Terrain::Forest => {
+                            scorer.add_observation(
+                                pos + Vec3::Y * 2.0,
+                                InterestFeatureKind::VegetationCanopy,
+                                0.60,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                dx += stride;
+            }
+            dy += stride;
+        }
+
+        if let sandbox_world::WorldSource::Region(region) = world.worldgen() {
+            let min_c = Point::new(center.x - r, center.y - r).chunk();
+            let max_c = Point::new(center.x + r, center.y + r).chunk();
+            for cy in min_c.y..=max_c.y {
+                for cx in min_c.x..=max_c.x {
+                    let coord = ChunkCoord::new(cx, cy);
+                    for util in region.utilities_in_chunk(coord) {
+                        if util.kind == worldgen::regional::UtilityKind::PowerPole {
+                            let dx = (util.point.x - center.x) as f32;
+                            let dz = (util.point.y - center.y) as f32;
+                            if dx * dx + dz * dz <= radius_m * radius_m {
+                                scorer.add_observation(
+                                    Vec3::new(util.point.x as f32, 3.3, util.point.y as f32),
+                                    InterestFeatureKind::StreetLuminaire,
+                                    1.6,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        scorer
+    }
+
+    /// Score a camera frustum over the `20 x 11` ray lattice (`220` rays) against the `4 m`
+    /// interest grid and verify the `>= 4` nocturnal luminaire threshold within `150 m`.
+    pub fn score_frustum(&self, frustum: &ObserverFrustumSpec) -> FrustumInterestReport {
+        let fwd = frustum.forward.normalize_or(Vec3::NEG_Z);
+        let up_hint = if fwd.dot(frustum.up.normalize_or(Vec3::Y)).abs() > 0.98 {
+            Vec3::X
+        } else {
+            frustum.up.normalize_or(Vec3::Y)
+        };
+        let right = fwd.cross(up_hint).normalize_or(Vec3::X);
+        let up = right.cross(fwd).normalize_or(Vec3::Y);
+
+        let tan_half_y = (frustum.vertical_fov_deg.clamp(10.0, 120.0).to_radians() * 0.5).tan();
+        let tan_half_x = tan_half_y * frustum.aspect_ratio.clamp(0.5, 4.0);
+        let near_m = frustum.near_m.max(0.5);
+        let far_m = frustum
+            .far_m
+            .max(near_m + self.cell_pitch_m)
+            .min(self.nocturnal_luminaire_radius_m);
+        let step_m = (self.cell_pitch_m * 0.5).max(1.0);
+
+        let rays_cast = self.rays_x * self.rays_y;
+        let mut rays_hit_interest = 0usize;
+        let mut weighted_interest_score = 0.0_f32;
+        let mut unique_cells = BTreeSet::new();
+        let mut luminaire_cells_in_frustum = BTreeSet::new();
+
+        for ry in 0..self.rays_y {
+            let v = 1.0 - ((ry as f32 + 0.5) / self.rays_y as f32) * 2.0;
+            for rx in 0..self.rays_x {
+                let u = ((rx as f32 + 0.5) / self.rays_x as f32) * 2.0 - 1.0;
+                let dir = (fwd + right * (u * tan_half_x) + up * (v * tan_half_y)).normalize();
+                // Gently favor center / rule-of-thirds composition over extreme corners.
+                let radial_weight = (1.0 - 0.35 * (u * u + v * v).min(1.0)).max(0.55);
+
+                let mut best_ray_score = 0.0_f32;
+                let mut best_cell: Option<[i32; 2]> = None;
+                let mut dist = near_m;
+                while dist <= far_m {
+                    let p = frustum.eye_pos + dir * dist;
+                    let cell = self.world_to_cell(Vec2::new(p.x, p.z));
+                    if let Some(acc) = self.cells.get(&cell) {
+                        let mean_y = acc.weighted_y_sum / acc.total_weight.max(1e-5);
+                        if (p.y - mean_y).abs() <= acc.max_half_extent_m {
+                            let dist_atten = 1.0 / (1.0 + dist / 48.0);
+                            let nocturnal_bonus = if frustum.is_nocturnal && acc.luminaire_count > 0
+                            {
+                                1.45
+                            } else {
+                                1.0
+                            };
+                            let sample_score =
+                                acc.total_weight * dist_atten * radial_weight * nocturnal_bonus;
+                            if sample_score > best_ray_score {
+                                best_ray_score = sample_score;
+                                best_cell = Some(cell);
+                            }
+                            if acc.luminaire_count > 0 {
+                                luminaire_cells_in_frustum.insert(cell);
+                            }
+                        }
+                    }
+                    dist += step_m;
+                }
+
+                if let Some(hit_cell) = best_cell {
+                    rays_hit_interest += 1;
+                    weighted_interest_score += best_ray_score;
+                    unique_cells.insert(hit_cell);
+                }
+            }
+        }
+
+        let rad_sq = self.nocturnal_luminaire_radius_m * self.nocturnal_luminaire_radius_m;
+        let nocturnal_luminaires_within_150m = self
+            .luminaire_positions
+            .iter()
+            .filter(|pos| {
+                let dx = pos.x - frustum.eye_pos.x;
+                let dz = pos.z - frustum.eye_pos.z;
+                dx * dx + dz * dz <= rad_sq
+            })
+            .count();
+        let nocturnal_luminaires_in_frustum: usize = luminaire_cells_in_frustum
+            .iter()
+            .filter_map(|c| self.cells.get(c).map(|acc| acc.luminaire_count))
+            .sum();
+        let meets_nocturnal_luminaire_threshold = !frustum.is_nocturnal
+            || nocturnal_luminaires_within_150m >= self.nocturnal_luminaire_min_count;
+
+        FrustumInterestReport {
+            rays_cast,
+            rays_hit_interest,
+            frustum_coverage_01: if rays_cast > 0 {
+                rays_hit_interest as f32 / rays_cast as f32
+            } else {
+                0.0
+            },
+            weighted_interest_score,
+            unique_cells_hit: unique_cells.len(),
+            nocturnal_luminaires_within_150m,
+            nocturnal_luminaires_in_frustum,
+            meets_nocturnal_luminaire_threshold,
+            cell_pitch_m: self.cell_pitch_m,
+        }
+    }
+
+    /// Pure observer-only helper selecting the highest-scoring yaw angle (`deg`) among candidates.
+    pub fn select_best_yaw_deg(
+        &self,
+        base_frustum: &ObserverFrustumSpec,
+        candidate_yaws_deg: &[f32],
+    ) -> Option<(f32, FrustumInterestReport)> {
+        let mut best: Option<(f32, FrustumInterestReport)> = None;
+        for &yaw_deg in candidate_yaws_deg {
+            let (sy, cy) = yaw_deg.to_radians().sin_cos();
+            let spec = ObserverFrustumSpec {
+                forward: Vec3::new(sy, base_frustum.forward.y, -cy).normalize_or(Vec3::NEG_Z),
+                ..*base_frustum
+            };
+            let report = self.score_frustum(&spec);
+            let better = match best {
+                None => true,
+                Some((_, prev)) => {
+                    (
+                        report.meets_nocturnal_luminaire_threshold,
+                        report.weighted_interest_score,
+                    ) > (
+                        prev.meets_nocturnal_luminaire_threshold,
+                        prev.weighted_interest_score,
+                    )
+                }
+            };
+            if better {
+                best = Some((yaw_deg, report));
+            }
+        }
+        best
+    }
+}
 
 #[derive(Default)]
 struct RouteProfile {
@@ -160,8 +884,10 @@ fn interval_percentiles(frames: &mut [u64]) -> Value {
 #[derive(Resource)]
 pub(crate) struct Observation {
     started: SystemTime,
+    first_frame_at: Option<Instant>,
     render_ready: bool,
     probe_pending: bool,
+    readiness: SceneReadinessTracker,
     start_tick: Option<u64>,
     arrival: Option<Value>,
     pending_pose_shot: Option<&'static str>,
@@ -255,12 +981,28 @@ pub(super) fn install(
             );
         }
     }
+    let pipeline_status = ObservationPipelineStatus::default();
+    if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+        pipeline_status
+            .0
+            .render_app_installed
+            .store(true, Ordering::Release);
+        render_app
+            .insert_resource(pipeline_status.clone())
+            .add_systems(
+                Render,
+                sample_pipeline_cache_readiness.in_set(RenderSystems::Cleanup),
+            );
+    }
     app.init_resource::<telemetry::ShowcaseTelemetry>()
         .init_resource::<ExplorerMotionOverride>()
+        .insert_resource(pipeline_status)
         .insert_resource(Observation {
             started: SystemTime::now(),
+            first_frame_at: None,
             render_ready: false,
             probe_pending: false,
+            readiness: SceneReadinessTracker::default(),
             start_tick: None,
             arrival: None,
             pending_pose_shot: None,
@@ -462,10 +1204,13 @@ fn surroundings(world: &Sandbox) -> Value {
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record(
     mut obs: ResMut<Observation>,
     exp: Res<Expedition>,
     dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
+    loading: Option<Res<crate::loading::LoadingState>>,
+    pipeline_status: Option<Res<ObservationPipelineStatus>>,
     walk: Option<Res<walk::Walk>>,
     itinerary: Option<Res<route::Itinerary>>,
     routine: Option<Res<daily_showcase::RoutineShowcase>>,
@@ -476,12 +1221,20 @@ fn record(
     mut exit: MessageWriter<AppExit>,
 ) {
     if !obs.render_ready {
-        let ready_timeout = if dx12_compat.as_deref().is_some_and(|c| c.0) {
+        // Start readiness and chunk-settle timers on the first live frame after `app.run()`
+        // enters `Update`, so synchronous pre-window world/asset setup never consumes the
+        // 12 s resident chunk-settle budget before streaming starts.
+        let first_frame_elapsed = obs
+            .first_frame_at
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        let dx12 = dx12_compat.as_deref().is_some_and(|c| c.0);
+        let ready_timeout = if dx12 {
             Duration::from_secs(180)
         } else {
             Duration::from_secs(90)
         };
-        if obs.started.elapsed().unwrap_or_default() > ready_timeout {
+        if first_frame_elapsed > ready_timeout {
             eprintln!("Timed out waiting for a rendered scene before starting the observation");
             exit.write(AppExit::error());
             return;
@@ -490,12 +1243,23 @@ fn record(
             obs.render_ready = profile.warmup_ready(&exp, view.wall_time.elapsed());
             return;
         }
-        // Wait for the player's chunk and resident streaming ring (bounded at 12 s) before
-        // declaring the scene ready so captures do not fire over 1-2-chunk unloaded teal voids.
-        let elapsed_wait = obs.started.elapsed().unwrap_or_default();
-        let chunks_ready = exp.views.contains_key(&exp.world.player().chunk())
+        // Wait for the loading overlay to clear and the player's chunk + resident streaming ring
+        // (bounded at 12 s from first active frame) before checking GPU pipelines or readback.
+        let overlay_cleared = loading.as_deref().is_none_or(|l| l.ready);
+        let chunks_ready = overlay_cleared
+            && exp.views.contains_key(&exp.world.player().chunk())
             && exp.views.len() >= exp.world.resident().len().max(1);
-        if !chunks_ready && elapsed_wait < Duration::from_secs(12) {
+        if !chunks_ready && first_frame_elapsed < Duration::from_secs(12) {
+            return;
+        }
+        let snap = pipeline_status
+            .as_deref()
+            .map(ObservationPipelineStatus::snapshot)
+            .unwrap_or_default();
+        if !obs
+            .readiness
+            .update_pipeline_gate(snap, first_frame_elapsed, dx12)
+        {
             return;
         }
         if !obs.probe_pending {
@@ -508,14 +1272,19 @@ fn record(
             commands.spawn(target).observe(
                 |shot: On<bevy::render::view::screenshot::ScreenshotCaptured>,
                  mut observer: ResMut<Observation>| {
-                    // The native targets are four-byte color. A clear-only cold frame
-                    // can arrive before any world geometry or its shaders are drawn.
-                    observer.render_ready = shot.image.data.as_deref().is_some_and(|bytes| {
-                        bytes
-                            .chunks_exact(4)
-                            .step_by(23)
-                            .any(|pixel| pixel != &bytes[..4])
+                    let bgra = matches!(
+                        shot.image.texture_descriptor.format,
+                        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
+                    );
+                    let metrics = shot.image.data.as_deref().and_then(|bytes| {
+                        evaluate_scene_center_frame(
+                            shot.image.width(),
+                            shot.image.height(),
+                            bytes,
+                            bgra,
+                        )
                     });
+                    observer.render_ready = observer.readiness.observe_probe_metrics(metrics);
                     observer.probe_pending = false;
                 },
             );
@@ -675,5 +1444,234 @@ mod tests {
         profile.sample_gpu_diagnostics(&store);
         let samples = profile.gpu_passes_us.get(path.as_str()).unwrap();
         assert_eq!(samples.as_slice(), &[2500]);
+    }
+
+    #[test]
+    fn observation_chunk_settle_timer_starts_on_first_frame_not_install() {
+        let mut app = App::new();
+        install(&mut app, None, false, None, None);
+        let obs = app.world().resource::<Observation>();
+        assert!(
+            obs.first_frame_at.is_none(),
+            "chunk-settle clock must stay unstarted during pre-window setup"
+        );
+    }
+
+    #[test]
+    fn interest_field_frustum_scorer_uses_4m_cells_20x11_rays_and_150m_nocturnal_luminaire_gate() {
+        let mut scorer = InterestFieldFrustumScorer::new();
+        assert!((scorer.cell_pitch_m() - 4.0).abs() < 1e-6);
+        assert_eq!(scorer.ray_grid_dims(), (20, 11));
+        assert_eq!(scorer.world_to_cell(Vec2::new(7.9, -0.1)), [1, -1]);
+
+        // Place rich architecture + waterfront landmark directly north (-Z) of the observer.
+        for x in [-8.0_f32, -4.0, 0.0, 4.0, 8.0] {
+            scorer.add_observation(
+                Vec3::new(x, 3.0, -28.0),
+                InterestFeatureKind::ArchitectureFacade,
+                2.0,
+            );
+        }
+        scorer.add_observation(
+            Vec3::new(0.0, 2.0, -20.0),
+            InterestFeatureKind::WaterfrontShore,
+            1.8,
+        );
+
+        // Place 3 luminaires inside 150 m and 1 outside 150 m (168 m) -> nocturnal gate MUST fail (< 4).
+        for &(lx, lz) in &[
+            (6.0_f32, -24.0_f32),
+            (-6.0, -24.0),
+            (14.0, -40.0),
+            (0.0, -168.0),
+        ] {
+            scorer.add_observation(
+                Vec3::new(lx, 3.3, lz),
+                InterestFeatureKind::StreetLuminaire,
+                1.5,
+            );
+        }
+
+        let north_night = ObserverFrustumSpec {
+            eye_pos: Vec3::new(0.0, 2.2, 0.0),
+            forward: Vec3::NEG_Z,
+            is_nocturnal: true,
+            ..Default::default()
+        };
+        let fail_report = scorer.score_frustum(&north_night);
+        assert_eq!(fail_report.rays_cast, 220);
+        assert!(fail_report.rays_hit_interest > 10);
+        assert!(fail_report.weighted_interest_score > 0.0);
+        assert_eq!(fail_report.nocturnal_luminaires_within_150m, 3);
+        assert!(!fail_report.meets_nocturnal_luminaire_threshold);
+
+        // Add a 4th luminaire within 150 m -> nocturnal threshold (`>= 4`) now passes!
+        scorer.add_observation(
+            Vec3::new(-18.0, 3.3, -44.0),
+            InterestFeatureKind::StreetLuminaire,
+            1.5,
+        );
+        let pass_report = scorer.score_frustum(&north_night);
+        assert_eq!(pass_report.nocturnal_luminaires_within_150m, 4);
+        assert!(pass_report.meets_nocturnal_luminaire_threshold);
+        assert!(pass_report.nocturnal_luminaires_in_frustum >= 3);
+
+        // Observer yaw selector picks north (0 deg) over empty south (180 deg) / east (90 deg).
+        let (best_yaw, best_rep) = scorer
+            .select_best_yaw_deg(&north_night, &[90.0, 180.0, 0.0, 270.0])
+            .expect("best yaw");
+        assert!((best_yaw - 0.0).abs() < 1e-4);
+        assert!(best_rep.weighted_interest_score >= pass_report.weighted_interest_score - 1e-4);
+    }
+
+    #[test]
+    fn interest_field_frustum_scorer_is_strictly_observer_only_with_zero_worldgen_mutation() {
+        let world = Sandbox::new(42);
+        let before_json = world.to_json().expect("serialize world before scoring");
+        let player = world.player();
+
+        let scorer = InterestFieldFrustumScorer::from_sandbox_read_only(&world, player, 48.0);
+        let frustum = ObserverFrustumSpec {
+            eye_pos: Vec3::new(player.x as f32, 2.5, player.y as f32),
+            forward: Vec3::NEG_Z,
+            far_m: 48.0,
+            is_nocturnal: false,
+            ..Default::default()
+        };
+        let report = scorer.score_frustum(&frustum);
+        assert_eq!(report.rays_cast, INTEREST_FRUSTUM_TOTAL_RAYS);
+        assert!((report.cell_pitch_m - 4.0).abs() < 1e-6);
+        assert!(report.meets_nocturnal_luminaire_threshold);
+
+        let after_json = world.to_json().expect("serialize world after scoring");
+        assert_eq!(
+            before_json, after_json,
+            "observer-only InterestFieldFrustumScorer must never mutate worldgen or sandbox state"
+        );
+    }
+
+    #[test]
+    fn scene_readiness_rejects_blank_skybox_hud_and_pending_pipelines_until_converged() {
+        let w = 160u32;
+        let h = 100u32;
+
+        // 1. Blank gray skybox with high-contrast top/bottom HUD bars MUST be rejected.
+        let mut sky_plus_hud = vec![145u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                sky_plus_hud[off + 3] = 255;
+                if !(14..=86).contains(&y) {
+                    // Bright HUD text/cards on top and bottom bars only.
+                    let v = if (x / 4) % 2 == 0 { 240 } else { 20 };
+                    sky_plus_hud[off] = v;
+                    sky_plus_hud[off + 1] = v;
+                    sky_plus_hud[off + 2] = v;
+                }
+            }
+        }
+        let sky_hud_metrics = evaluate_scene_center_frame(w, h, &sky_plus_hud, false).unwrap();
+        assert!(
+            !sky_hud_metrics.has_rendered_3d_scene(),
+            "HUD-only pixels over blank skybox must not satisfy 3D scene readiness: {sky_hud_metrics:?}"
+        );
+
+        // 2. Smooth vertical skybox gradient (high vertical variance, zero horizontal contrast) MUST be rejected.
+        let mut sky_grad = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let l = (80 + (y * 120) / h) as u8;
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                sky_grad[off] = l;
+                sky_grad[off + 1] = l.saturating_add(6);
+                sky_grad[off + 2] = l.saturating_add(14);
+                sky_grad[off + 3] = 255;
+            }
+        }
+        let grad_metrics = evaluate_scene_center_frame(w, h, &sky_grad, false).unwrap();
+        assert!(
+            !grad_metrics.has_rendered_3d_scene(),
+            "smooth vertical skybox gradient must be rejected: {grad_metrics:?}"
+        );
+
+        // 3. PipelineCache gate MUST block while any pipelines are Queued/Creating, then pass
+        //    once zero pending pipelines stabilize across consecutive render frames.
+        let mut tracker = SceneReadinessTracker::default();
+        for f in 1..=8u64 {
+            assert!(!tracker.update_pipeline_gate(
+                PipelineReadinessSnapshot {
+                    render_app_installed: true,
+                    total_pipelines: 42,
+                    pending_pipelines: 3,
+                    ready_pipelines: 39,
+                    render_frames: f,
+                },
+                Duration::from_secs(1),
+                false,
+            ));
+        }
+        let mut settled = false;
+        for f in 9..=13u64 {
+            settled = tracker.update_pipeline_gate(
+                PipelineReadinessSnapshot {
+                    render_app_installed: true,
+                    total_pipelines: 42,
+                    pending_pipelines: 0,
+                    ready_pipelines: 42,
+                    render_frames: f,
+                },
+                Duration::from_secs(2),
+                false,
+            );
+        }
+        assert!(
+            settled,
+            "pipeline gate must settle once pending==0 is stable across consecutive frames"
+        );
+
+        // 4. Mid-compile jump (ghost half-rendered scene -> full 3D scene -> converged 3D scene)
+        //    must wait until two consecutive full 3D probes converge.
+        let make_scene = |dark_bias: u8, stripe_amp: u8| {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let block = (((x / 5) ^ (y / 4)) % 7) as u8;
+                    buf[off] = dark_bias.saturating_add(block.saturating_mul(stripe_amp));
+                    buf[off + 1] = dark_bias.saturating_add(block.saturating_mul(stripe_amp - 2));
+                    buf[off + 2] = dark_bias
+                        .saturating_add(((x * 3 + y * 5) % 9) as u8 * (stripe_amp / 2).max(1));
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        };
+        let ghost_scene = evaluate_scene_center_frame(w, h, &make_scene(150, 8), false);
+        let full_scene_a = evaluate_scene_center_frame(w, h, &make_scene(40, 26), false);
+        let full_scene_b = evaluate_scene_center_frame(w, h, &make_scene(42, 26), false);
+        assert!(!tracker.observe_probe_metrics(Some(sky_hud_metrics)));
+        assert!(
+            !tracker.observe_probe_metrics(ghost_scene),
+            "first non-empty probe must wait for confirmation"
+        );
+        assert!(
+            !tracker.observe_probe_metrics(full_scene_a),
+            "large luma/contrast jump when shaders pop in must reset convergence baseline"
+        );
+        assert!(
+            tracker.observe_probe_metrics(full_scene_b),
+            "two consecutive converged 3D scene probes must declare render_ready"
+        );
+
+        // 5. Headless mode (no RenderApp) never stalls on PipelineCache.
+        let mut headless = SceneReadinessTracker::default();
+        assert!(headless.update_pipeline_gate(
+            PipelineReadinessSnapshot {
+                render_app_installed: false,
+                ..Default::default()
+            },
+            Duration::from_millis(16),
+            false,
+        ));
     }
 }

@@ -10,7 +10,7 @@
             max_grade_cm: 220,
             default_era: Postwar1955,
             rooms: [Reception, Circulation, Meeting, Reading, Bath, Staff],
-            fixtures: [SchoolDesk, DiningTable, Toilet, Vanity, Radio],
+            fixtures: [SchoolDesk, BookshopShelf, DiningTable, Toilet, Vanity, Radio],
         ),
         (
             id: "church",
@@ -99,8 +99,8 @@
             storeys: 1,
             max_grade_cm: 100,
             default_era: Modern1995,
-            rooms: [Circulation, Service],
-            fixtures: [SportsGoal],
+            rooms: [Circulation, Service, Bath],
+            fixtures: [SportsGoal, Toilet, Vanity],
         ),
         (
             id: "karaoke_lounge",
@@ -111,7 +111,7 @@
             max_grade_cm: 140,
             default_era: Modern1995,
             rooms: [Reception, Meeting, Service, Bath],
-            fixtures: [KaraokeStage, BarCounter, DiningTable, Fridge, Radio, Toilet, Vanity],
+            fixtures: [KaraokeStage, BarCounter, DiningTable, StageSeat, ArcadeCabinet, Fridge, Radio, Toilet, Vanity],
         ),
         (
             id: "restaurant",
@@ -133,7 +133,7 @@
             max_grade_cm: 180,
             default_era: Historic1920,
             rooms: [Reception, Meeting, Kitchen, Bath, Staff],
-            fixtures: [BarCounter, DiningTable, KaraokeStage, Fridge, Stove, Radio, Toilet, Vanity],
+            fixtures: [BarCounter, DiningTable, KaraokeStage, StageSeat, ArcadeCabinet, Fridge, Stove, Radio, Toilet, Vanity],
         ),
     ],
 )

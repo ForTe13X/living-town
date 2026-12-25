@@ -11,7 +11,9 @@ use super::{PostalBranch, PostalFixtureKind, PostalTier, program::offset};
 const DIRECTIONS: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 const FURNISHING: u64 = 0x8e9b_54cf_9bda_e471;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum PostalAmenityKind {
     WaitingBench,
     WritingDesk,
@@ -44,7 +46,7 @@ impl PostalAmenityKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PostalAmenity {
     /// Floor anchor, or the solid wall tile that supports a wall-mounted model.
     pub at: Point,

@@ -13,19 +13,23 @@ const DRAW: u64 = 0x78bc_d11e_2b64_2028;
 const MIRROR: u64 = 0x54be_04cd_f189_9387;
 const CARDINAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum VocationalProgram {
     CompactWorkshop,
     TeachingStudio,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum VocationalDisplacedUse {
     Office,
     MunicipalHall,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum VocationalRoom {
     Entry,
     Reception,
@@ -47,7 +51,7 @@ impl VocationalRoom {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrainingFixture {
     pub at: Point,
     pub contact: Point,
@@ -55,7 +59,7 @@ pub struct TrainingFixture {
     pub facing: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TeachingBoard {
     /// Wall cell centers at the two ends of an uninterrupted span.
     pub first: Point,
@@ -64,7 +68,7 @@ pub struct TeachingBoard {
     pub facing: [i32; 2],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VocationalSite {
     pub entrance: Point,
     pub approach: Point,

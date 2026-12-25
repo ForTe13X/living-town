@@ -13,7 +13,7 @@ pub use crate::district::{
     LibraryPrintLayout, PrintAmenity, PrintAmenityKind, PrintFixture, PrintFixtureKind,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LibraryPrintRoom {
     pub library: Point,
     pub entrance: Point,
@@ -33,12 +33,13 @@ impl LibraryPrintRoom {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PrintSite {
     lot: BuildingLot,
     room: LibraryPrintRoom,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct LibraryPrintAtlas(BTreeMap<Point, PrintSite>);
 
 impl LibraryPrintAtlas {

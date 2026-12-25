@@ -282,9 +282,12 @@ pub enum FixtureKind {
     FireTruckBay,
     Headstone,
     TransformerBay,
+    ArcadeCabinet,
+    BookshopShelf,
+    StageSeat,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FixtureSlot {
     pub point: crate::Point,
     pub kind: FixtureKind,

@@ -15,13 +15,13 @@ use super::{
 
 const SITE_ORDER: u64 = 0x38a7_5628_9cbc_5821;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OilseedTier {
     Compact,
     Expanded,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OilseedTile {
     Ground,
     Crop,
@@ -46,7 +46,7 @@ impl OilseedTile {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OilseedPress {
     /// Staff entrance and grade BuildingPlan key.
     pub id: Point,
@@ -82,13 +82,13 @@ pub struct OilseedPress {
     pub tier: OilseedTier,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct OilseedChunk {
     tiles: BTreeMap<Point, (usize, OilseedTile)>,
     sites: BTreeSet<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct OilseedAtlas {
     sites: Vec<OilseedPress>,
     chunks: FxHashMap<ChunkCoord, OilseedChunk>,

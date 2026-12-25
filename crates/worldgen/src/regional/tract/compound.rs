@@ -29,7 +29,7 @@ pub enum TractShopKind {
     Hardware,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TractShop {
     pub entrance: Point,
     pub receiving: Point,
@@ -40,7 +40,7 @@ pub struct TractShop {
 }
 
 /// The signed grade allocation retained for each current member of the compound.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CompoundAddress {
     pub entrance: Point,
     pub outside: Point,
@@ -50,14 +50,14 @@ pub struct CompoundAddress {
 }
 
 /// The two original land allocations and the owners projected onto that land.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HighStreetParcels {
     pub sources: [SourceFrontage; 2],
     pub addresses: [CompoundAddress; 3],
 }
 
 /// Physical street connection and donor of an ordinary compound.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HighStreetFrontage {
     pub former_yard: Point,
     pub parcels: Option<HighStreetParcels>,
@@ -65,7 +65,7 @@ pub struct HighStreetFrontage {
     pub street: Point,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TractCompound {
     /// The host address is the stable compound key.
     pub id: Point,
@@ -268,7 +268,7 @@ impl ParcelFrame {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Rect {
     x: Range<i32>,
     y: Range<i32>,

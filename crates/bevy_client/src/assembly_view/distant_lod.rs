@@ -12,9 +12,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Aabb;
 use bevy::light::NotShadowCaster;
+use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
+use bevy::render::{render_resource::ShaderType, storage::ShaderBuffer};
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sandbox_world::{Sandbox, WorldSource};
@@ -23,15 +26,655 @@ use worldgen::region::LandUse;
 use worldgen::regional::RegionalWorld;
 use worldgen::{BuildingKind, CHUNK_SIZE, ChunkCoord, Point, Terrain};
 
-use super::{Batch, Tint, color, ground, subway, visual_sample};
+use super::{Batch, Tint, color, ground_rel, subway, visual_sample};
+use crate::city_block_indirect::{HorizonFrustumHiZCuller, HorizonVisibility};
 use crate::{Expedition, SimSet, streaming::StreamingState};
 
 pub const RING2_CELL_M: i32 = CHUNK_SIZE * 4; // 96 m
 pub const RING3_CELL_M: i32 = RING2_CELL_M * 4; // 384 m
+pub const RING4_CELL_M: i32 = RING3_CELL_M * 4; // 1,536 m
+/// Live Ring 4 GPU macro-sectors group `4×4` `1,536 m` cells (`6,144 m` span) into one merged
+/// draw call so the entire `2.88–24 km` (`48 km` diameter) horizon costs `<= 64` GPU entities
+/// instead of `~760` individual draw calls in ArchViz perspective views.
+pub const RING4_SECTOR_CELLS: i32 = 4;
+pub const RING4_SECTOR_M: i32 = RING4_CELL_M * RING4_SECTOR_CELLS; // 6,144 m
 pub const RING2_OUTER_RADIUS_M: i32 = 500;
 /// `v39` Seamless Open-World Horizon: Ring 3 extends `>= 2.6 km` radius (`> 6.1 km` diameter!)
 /// around the viewer so wide panoramas never expose a small square map-box cutoff!
 pub const RING3_OUTER_RADIUS_M: i32 = 2_600;
+/// Wave 4 Macro-Horizon Ring 4 radius (`2.88–24 km`, `1,536 m` cells / `6,144 m` GPU sectors)
+/// rendering distant mountain relief, lake coasts, Downtown Skyline, Alpine Citadel, and Cable-Stayed Pylons.
+pub const RING4_OUTER_RADIUS_M: i32 = 24_000;
+/// P15 (*PlanetSmith*): Seamless `16.0 km` packed GPU horizon arena draw radius (`8 B/vertex`).
+pub const PACKED_HORIZON_RADIUS_M: f32 = 16_000.0;
+/// Default pre-allocated slot count in [`PackedHorizonArena`] covering Ring 3/4 tiles up to `16 km`.
+pub const DEFAULT_HORIZON_ARENA_SLOTS: usize = 256;
+/// Fixed vertex stride per packed horizon slot (`9×9 = 81` grid verts + skirt headroom <= `128` verts = `1,024 B/slot`).
+pub const HORIZON_SLOT_MAX_VERTICES: usize = 128;
+
+/// P15 (*PlanetSmith*): Exact `8 B/vertex` GPU-packed horizon vertex (`#[repr(C)]`, zero padding,
+/// little-endian POD + Bevy `ShaderType`, compile-time `size_of == 8` assertion).
+///
+/// Bit layout:
+/// - `pos_xz_height: u32`:
+///   - bits `0..8`: quantized cell-local `X` (`0..=255` -> `[0.0, cell_span_m]`, exact borders)
+///   - bits `8..16`: quantized cell-local `Z` (`0..=255` -> `[0.0, cell_span_m]`, exact borders)
+///   - bits `16..32`: quantized elevation in decimetres offset by `+2048` (`-204.8 m .. +6,348.7 m`)
+/// - `normal_mat_ao: u32`:
+///   - bits `0..10`: `5+5`-bit octahedral unit normal (`0..=30`, exact `Vec3::Y` round-trip)
+///   - bits `10..16`: biome / Ring 1–3 chrominance palette ID (`0..63`)
+///   - bits `16..22`: baked ambient occlusion (`0..63`)
+///   - bits `22..32`: macro-chrominance luma scale (`0..1023`)
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackedHorizonVertex {
+    pub pos_xz_height: u32,
+    pub normal_mat_ao: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PackedHorizonVertex>() == 8);
+const _: () = assert!(std::mem::align_of::<PackedHorizonVertex>() == 4);
+
+const PACKED_HEIGHT_OFFSET_DM: f32 = 2_048.0;
+
+#[inline]
+fn encode_oct_10(normal: Vec3) -> u32 {
+    let n = normal.normalize_or(Vec3::Y);
+    let inv_l1 = 1.0 / (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-6);
+    let mut ox = n.x * inv_l1;
+    let mut oz = n.z * inv_l1;
+    if n.y < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sz = if oz >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - oz.abs()) * sx;
+        let nz = (1.0 - ox.abs()) * sz;
+        ox = nx;
+        oz = nz;
+    }
+    let qx = (((ox * 0.5 + 0.5).clamp(0.0, 1.0) * 30.0).round() as u32) & 0x1F;
+    let qz = (((oz * 0.5 + 0.5).clamp(0.0, 1.0) * 30.0).round() as u32) & 0x1F;
+    qx | (qz << 5)
+}
+
+#[inline]
+fn decode_oct_10(bits: u32) -> Vec3 {
+    let ox = ((bits & 0x1F).min(30) as f32 / 30.0) * 2.0 - 1.0;
+    let oz = (((bits >> 5) & 0x1F).min(30) as f32 / 30.0) * 2.0 - 1.0;
+    let oy = 1.0 - ox.abs() - oz.abs();
+    let (x, z) = if oy < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sz = if oz >= 0.0 { 1.0 } else { -1.0 };
+        ((1.0 - oz.abs()) * sx, (1.0 - ox.abs()) * sz)
+    } else {
+        (ox, oz)
+    };
+    Vec3::new(x, oy, z).normalize_or(Vec3::Y)
+}
+
+impl PackedHorizonVertex {
+    pub const fn zeroed() -> Self {
+        Self {
+            pos_xz_height: 0,
+            normal_mat_ao: 0,
+        }
+    }
+
+    /// Pack a cell-local horizon terrain vertex into 8 bytes.
+    pub fn pack(
+        local_xz: Vec2,
+        cell_span_m: f32,
+        height_m: f32,
+        normal: Vec3,
+        biome_id: u8,
+        ao_01: f32,
+        chroma_luma_01: f32,
+    ) -> Self {
+        let inv_span = 1.0 / cell_span_m.max(1.0);
+        let qx = ((local_xz.x * inv_span).clamp(0.0, 1.0) * 255.0).round() as u32 & 0xFF;
+        let qz = ((local_xz.y * inv_span).clamp(0.0, 1.0) * 255.0).round() as u32 & 0xFF;
+        let qh = ((height_m * 10.0 + PACKED_HEIGHT_OFFSET_DM)
+            .round()
+            .clamp(0.0, 65_535.0) as u32)
+            & 0xFFFF;
+        let pos_xz_height = qx | (qz << 8) | (qh << 16);
+
+        let oct = encode_oct_10(normal);
+        let biome = (u32::from(biome_id) & 0x3F) << 10;
+        let ao = (((ao_01.clamp(0.0, 1.0) * 63.0).round() as u32) & 0x3F) << 16;
+        let luma = (((chroma_luma_01.clamp(0.0, 1.0) * 1023.0).round() as u32) & 0x3FF) << 22;
+        Self {
+            pos_xz_height,
+            normal_mat_ao: oct | biome | ao | luma,
+        }
+    }
+
+    pub fn unpack_position(self, cell_span_m: f32) -> Vec3 {
+        let qx = (self.pos_xz_height & 0xFF) as f32 / 255.0;
+        let qz = ((self.pos_xz_height >> 8) & 0xFF) as f32 / 255.0;
+        let qh = ((self.pos_xz_height >> 16) & 0xFFFF) as f32;
+        Vec3::new(
+            qx * cell_span_m,
+            (qh - PACKED_HEIGHT_OFFSET_DM) * 0.1,
+            qz * cell_span_m,
+        )
+    }
+
+    pub fn unpack_normal(self) -> Vec3 {
+        decode_oct_10(self.normal_mat_ao & 0x3FF)
+    }
+
+    pub const fn biome_id(self) -> u8 {
+        ((self.normal_mat_ao >> 10) & 0x3F) as u8
+    }
+
+    pub fn ao_01(self) -> f32 {
+        ((self.normal_mat_ao >> 16) & 0x3F) as f32 / 63.0
+    }
+
+    pub fn chroma_luma_01(self) -> f32 {
+        ((self.normal_mat_ao >> 22) & 0x3FF) as f32 / 1023.0
+    }
+
+    pub const fn to_le_bytes(self) -> [u8; 8] {
+        let a = self.pos_xz_height.to_le_bytes();
+        let b = self.normal_mat_ao.to_le_bytes();
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    }
+
+    pub const fn from_le_bytes(bytes: [u8; 8]) -> Self {
+        Self {
+            pos_xz_height: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            normal_mat_ao: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        }
+    }
+}
+
+/// Stable Ring 3 / Ring 4 tile identifier inside [`PackedHorizonArena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HorizonArenaTileId {
+    pub ring: u8,
+    pub cell: Point,
+}
+
+/// Metadata for one pre-allocated Ring 3 / Ring 4 vertex slot in [`PackedHorizonArena`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HorizonArenaSlotMeta {
+    pub tile_id: Option<HorizonArenaTileId>,
+    pub world_origin: Point,
+    pub cell_span_m: f32,
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+    pub local_aabb_min: Vec3,
+    pub local_aabb_max: Vec3,
+    pub last_used_frame: u64,
+    pub occupied: bool,
+}
+
+impl Default for HorizonArenaSlotMeta {
+    fn default() -> Self {
+        Self {
+            tile_id: None,
+            world_origin: Point::new(0, 0),
+            cell_span_m: 0.0,
+            vertex_offset: 0,
+            vertex_count: 0,
+            local_aabb_min: Vec3::ZERO,
+            local_aabb_max: Vec3::ZERO,
+            last_used_frame: 0,
+            occupied: false,
+        }
+    }
+}
+
+/// P15 (*PlanetSmith*): Pre-allocated GPU storage slot ring storing `8 B/vertex`
+/// [`PackedHorizonVertex`] geometry across Ring 3 & Ring 4 horizon tiles up to `16.0 km`
+/// with zero steady-state `Assets<Mesh>` or heap churn.
+#[derive(Resource, Clone, Debug)]
+pub struct PackedHorizonArena {
+    max_slots: usize,
+    verts_per_slot: usize,
+    vertices: Vec<PackedHorizonVertex>,
+    gpu_bytes: Vec<u8>,
+    slots: Vec<HorizonArenaSlotMeta>,
+    slot_lookup: FxHashMap<HorizonArenaTileId, usize>,
+    next_ring_cursor: usize,
+    frame_counter: u64,
+    initial_vertex_cap: usize,
+    initial_bytes_cap: usize,
+    visible_slot_scratch: Vec<usize>,
+    pub horizon_radius_m: f32,
+    pub total_uploads: u64,
+    pub slot_reuses: u64,
+    pub steady_state_allocations: u64,
+    pub last_visible_slots: usize,
+    pub last_frustum_culled_slots: usize,
+    pub last_hiz_culled_slots: usize,
+    pub total_radius_evictions: u64,
+    pub gpu_sync_count: u64,
+    gpu_dirty: bool,
+    pub gpu_buffer_handle: Option<Handle<ShaderBuffer>>,
+}
+
+impl Default for PackedHorizonArena {
+    fn default() -> Self {
+        Self::new(DEFAULT_HORIZON_ARENA_SLOTS, HORIZON_SLOT_MAX_VERTICES)
+    }
+}
+
+impl PackedHorizonArena {
+    /// Allocate a fixed-capacity ring of `max_slots` × `verts_per_slot` packed 8-byte vertices.
+    pub fn new(max_slots: usize, verts_per_slot: usize) -> Self {
+        let max_slots = max_slots.max(1);
+        let verts_per_slot = verts_per_slot.clamp(1, HORIZON_SLOT_MAX_VERTICES);
+        let total_verts = max_slots.saturating_mul(verts_per_slot);
+        let vertices = vec![PackedHorizonVertex::zeroed(); total_verts];
+        let gpu_bytes = vec![0_u8; total_verts.saturating_mul(8)];
+        let initial_vertex_cap = vertices.capacity();
+        let initial_bytes_cap = gpu_bytes.capacity();
+        let slots = (0..max_slots)
+            .map(|i| HorizonArenaSlotMeta {
+                vertex_offset: (i * verts_per_slot) as u32,
+                ..Default::default()
+            })
+            .collect();
+        let slot_lookup =
+            FxHashMap::with_capacity_and_hasher(max_slots.saturating_mul(2), Default::default());
+
+        Self {
+            max_slots,
+            verts_per_slot,
+            vertices,
+            gpu_bytes,
+            slots,
+            slot_lookup,
+            next_ring_cursor: 0,
+            frame_counter: 0,
+            initial_vertex_cap,
+            initial_bytes_cap,
+            visible_slot_scratch: Vec::with_capacity(max_slots),
+            horizon_radius_m: PACKED_HORIZON_RADIUS_M,
+            total_uploads: 0,
+            slot_reuses: 0,
+            steady_state_allocations: 0,
+            last_visible_slots: 0,
+            last_frustum_culled_slots: 0,
+            last_hiz_culled_slots: 0,
+            total_radius_evictions: 0,
+            gpu_sync_count: 0,
+            gpu_dirty: false,
+            gpu_buffer_handle: None,
+        }
+    }
+
+    pub fn is_gpu_dirty(&self) -> bool {
+        self.gpu_dirty
+    }
+
+    pub fn capacity_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    pub fn occupied_slots(&self) -> usize {
+        self.slot_lookup.len()
+    }
+
+    pub fn vertex_buffer_bytes(&self) -> usize {
+        self.gpu_bytes.len()
+    }
+
+    pub fn vertex_capacity(&self) -> usize {
+        self.vertices.capacity()
+    }
+
+    pub fn contains_tile(&self, tile_id: HorizonArenaTileId) -> bool {
+        self.slot_lookup.contains_key(&tile_id)
+    }
+
+    pub fn slot_meta(&self, slot_idx: usize) -> Option<&HorizonArenaSlotMeta> {
+        self.slots.get(slot_idx)
+    }
+
+    pub fn slot_vertices(&self, slot_idx: usize) -> &[PackedHorizonVertex] {
+        let Some(meta) = self.slots.get(slot_idx) else {
+            return &[];
+        };
+        let start = meta.vertex_offset as usize;
+        let end = start
+            .saturating_add(meta.vertex_count as usize)
+            .min(self.vertices.len());
+        &self.vertices[start..end]
+    }
+
+    pub fn gpu_bytes(&self) -> &[u8] {
+        &self.gpu_bytes
+    }
+
+    /// Upload packed vertices for `tile_id` into a reused or ring-allocated slot with zero heap churn.
+    pub fn upload_tile(
+        &mut self,
+        tile_id: HorizonArenaTileId,
+        world_origin: Point,
+        cell_span_m: f32,
+        verts: &[PackedHorizonVertex],
+        local_aabb_min: Vec3,
+        local_aabb_max: Vec3,
+    ) -> usize {
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        let slot_idx = if let Some(&existing) = self.slot_lookup.get(&tile_id) {
+            self.slot_reuses = self.slot_reuses.saturating_add(1);
+            existing
+        } else {
+            // Find an unoccupied slot starting from cursor; otherwise evict the LRU slot.
+            let mut chosen = None;
+            for step in 0..self.max_slots {
+                let idx = (self.next_ring_cursor + step) % self.max_slots;
+                if !self.slots[idx].occupied {
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+            let idx = chosen.unwrap_or_else(|| {
+                let mut lru_idx = self.next_ring_cursor;
+                let mut lru_frame = u64::MAX;
+                for (i, slot) in self.slots.iter().enumerate() {
+                    if slot.last_used_frame < lru_frame {
+                        lru_frame = slot.last_used_frame;
+                        lru_idx = i;
+                    }
+                }
+                lru_idx
+            });
+            if let Some(old_tile) = self.slots[idx].tile_id.take() {
+                self.slot_lookup.remove(&old_tile);
+                self.slot_reuses = self.slot_reuses.saturating_add(1);
+            }
+            self.next_ring_cursor = (idx + 1) % self.max_slots;
+            idx
+        };
+
+        let base = slot_idx * self.verts_per_slot;
+        let count = verts.len().min(self.verts_per_slot);
+        for (i, &v) in verts.iter().take(count).enumerate() {
+            let vi = base + i;
+            self.vertices[vi] = v;
+            let byte_off = vi * 8;
+            self.gpu_bytes[byte_off..byte_off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let meta = &mut self.slots[slot_idx];
+        meta.tile_id = Some(tile_id);
+        meta.world_origin = world_origin;
+        meta.cell_span_m = cell_span_m;
+        meta.vertex_offset = base as u32;
+        meta.vertex_count = count as u32;
+        meta.local_aabb_min = local_aabb_min;
+        meta.local_aabb_max = local_aabb_max;
+        meta.last_used_frame = self.frame_counter;
+        meta.occupied = true;
+
+        self.slot_lookup.insert(tile_id, slot_idx);
+        self.total_uploads = self.total_uploads.saturating_add(1);
+        self.gpu_dirty = true;
+        if self.vertices.capacity() != self.initial_vertex_cap
+            || self.gpu_bytes.capacity() != self.initial_bytes_cap
+        {
+            self.steady_state_allocations = self.steady_state_allocations.saturating_add(1);
+        }
+        slot_idx
+    }
+
+    /// Pack a `(subdiv + 1) × (subdiv + 1)` DEM height grid directly into a horizon slot without allocating.
+    pub fn pack_height_grid_into_slot(
+        &mut self,
+        tile_id: HorizonArenaTileId,
+        world_origin: Point,
+        cell_span_m: f32,
+        subdiv: usize,
+        heights_m: &[f32],
+        biome_ids: &[u8],
+    ) -> usize {
+        let stride = subdiv + 1;
+        let step_m = cell_span_m / subdiv.max(1) as f32;
+        let mut scratch = [PackedHorizonVertex::zeroed(); HORIZON_SLOT_MAX_VERTICES];
+        let mut count = 0usize;
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+
+        for gz in 0..stride {
+            for gx in 0..stride {
+                if count >= self.verts_per_slot {
+                    break;
+                }
+                let idx = gz * stride + gx;
+                let h = heights_m.get(idx).copied().unwrap_or(0.0);
+                let hx0 = if gx > 0 {
+                    heights_m.get(idx - 1).copied().unwrap_or(h)
+                } else {
+                    h
+                };
+                let hx1 = if gx + 1 < stride {
+                    heights_m.get(idx + 1).copied().unwrap_or(h)
+                } else {
+                    h
+                };
+                let hz0 = if gz > 0 {
+                    heights_m.get(idx - stride).copied().unwrap_or(h)
+                } else {
+                    h
+                };
+                let hz1 = if gz + 1 < stride {
+                    heights_m.get(idx + stride).copied().unwrap_or(h)
+                } else {
+                    h
+                };
+                let dx = if gx > 0 && gx + 1 < stride { 2.0 } else { 1.0 } * step_m;
+                let dz = if gz > 0 && gz + 1 < stride { 2.0 } else { 1.0 } * step_m;
+                let nrm =
+                    Vec3::new(-(hx1 - hx0) / dx, 1.0, -(hz1 - hz0) / dz).normalize_or(Vec3::Y);
+                let lx = gx as f32 * step_m;
+                let lz = gz as f32 * step_m;
+                let biome = biome_ids.get(idx).copied().unwrap_or(0);
+                let ao = (0.55 + 0.45 * nrm.y.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                scratch[count] = PackedHorizonVertex::pack(
+                    Vec2::new(lx, lz),
+                    cell_span_m,
+                    h,
+                    nrm,
+                    biome,
+                    ao,
+                    0.5,
+                );
+                let pos = Vec3::new(lx, h, lz);
+                aabb_min = aabb_min.min(pos);
+                aabb_max = aabb_max.max(pos);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            aabb_min = Vec3::ZERO;
+            aabb_max = Vec3::new(cell_span_m, 1.0, cell_span_m);
+        }
+        self.upload_tile(
+            tile_id,
+            world_origin,
+            cell_span_m,
+            &scratch[..count],
+            aabb_min,
+            aabb_max,
+        )
+    }
+
+    /// Pack vertices from a built Ring 3 / Ring 4 Bevy `Mesh` into a pre-allocated slot (`0` heap allocs).
+    pub fn pack_mesh_into_slot(
+        &mut self,
+        tile_id: HorizonArenaTileId,
+        world_origin: Point,
+        cell_span_m: f32,
+        mesh: &Mesh,
+    ) -> usize {
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return self.upload_tile(
+                tile_id,
+                world_origin,
+                cell_span_m,
+                &[],
+                Vec3::ZERO,
+                Vec3::new(cell_span_m, 1.0, cell_span_m),
+            );
+        };
+        let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+            Some(VertexAttributeValues::Float32x3(n)) => Some(n.as_slice()),
+            _ => None,
+        };
+        let colors = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(VertexAttributeValues::Float32x4(c)) => Some(c.as_slice()),
+            _ => None,
+        };
+
+        let mut scratch = [PackedHorizonVertex::zeroed(); HORIZON_SLOT_MAX_VERTICES];
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        let total = positions.len();
+        let stride = (total / self.verts_per_slot.max(1)).max(1);
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < total && count < self.verts_per_slot {
+            let p = positions[i];
+            let n = normals
+                .and_then(|ns| ns.get(i))
+                .map_or(Vec3::Y, |v| Vec3::from_array(*v));
+            let c = colors
+                .and_then(|cs| cs.get(i))
+                .copied()
+                .unwrap_or([0.35, 0.45, 0.25, 1.0]);
+            let luma = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).clamp(0.0, 1.0);
+            let biome = if c[2] > c[1] && c[2] > c[0] {
+                1 // water
+            } else if c[0] > 0.78 && c[1] > 0.80 && c[2] > 0.84 {
+                2 // alpine snow
+            } else if c[1] >= c[0] {
+                3 // vegetation/pasture
+            } else {
+                4 // arid/urban/rock
+            };
+            scratch[count] = PackedHorizonVertex::pack(
+                Vec2::new(p[0], p[2]),
+                cell_span_m,
+                p[1],
+                n,
+                biome,
+                (0.5 + 0.5 * n.y.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                luma,
+            );
+            let v3 = Vec3::from_array(p);
+            aabb_min = aabb_min.min(v3);
+            aabb_max = aabb_max.max(v3);
+            count += 1;
+            i += stride;
+        }
+        if count == 0 {
+            aabb_min = Vec3::ZERO;
+            aabb_max = Vec3::new(cell_span_m, 1.0, cell_span_m);
+        }
+        self.upload_tile(
+            tile_id,
+            world_origin,
+            cell_span_m,
+            &scratch[..count],
+            aabb_min,
+            aabb_max,
+        )
+    }
+
+    /// Evict occupied slots beyond `max_radius_m` from `center` so rings stay tightly packed.
+    pub fn evict_outside_radius(&mut self, center: Point, max_radius_m: f32) -> usize {
+        let max_r2 = f64::from(max_radius_m) * f64::from(max_radius_m);
+        let mut evicted = 0usize;
+        for slot in &mut self.slots {
+            if !slot.occupied {
+                continue;
+            }
+            let half = f64::from(slot.cell_span_m) * 0.5;
+            let cx = f64::from(slot.world_origin.x) + half - f64::from(center.x);
+            let cz = f64::from(slot.world_origin.y) + half - f64::from(center.y);
+            if cx * cx + cz * cz > max_r2 {
+                if let Some(tid) = slot.tile_id.take() {
+                    self.slot_lookup.remove(&tid);
+                }
+                slot.occupied = false;
+                slot.vertex_count = 0;
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            self.total_radius_evictions =
+                self.total_radius_evictions.saturating_add(evicted as u64);
+            self.gpu_dirty = true;
+        }
+        evicted
+    }
+
+    /// Frustum + Hi-Z cull all occupied Ring 3/4 horizon slots within `horizon_radius_m`,
+    /// writing visible slot indices into `out_slots` and returning `(visible, frustum_culled, hiz_culled)`.
+    pub fn cull_visible_slots(
+        &self,
+        culler: &HorizonFrustumHiZCuller,
+        render_origin: Point,
+        out_slots: &mut Vec<usize>,
+    ) -> (usize, usize, usize) {
+        out_slots.clear();
+        let mut frustum_culled = 0usize;
+        let mut hiz_culled = 0usize;
+        let max_r2 = self.horizon_radius_m * self.horizon_radius_m;
+
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !slot.occupied || slot.vertex_count == 0 {
+                continue;
+            }
+            let base = ground_rel(slot.world_origin, render_origin);
+            let rmin = base + slot.local_aabb_min;
+            let rmax = base + slot.local_aabb_max;
+            let mid = (rmin + rmax) * 0.5;
+            if (mid - culler.camera_pos).length_squared() > max_r2 {
+                frustum_culled += 1;
+                continue;
+            }
+            match culler.test_aabb(rmin, rmax) {
+                HorizonVisibility::Visible => out_slots.push(idx),
+                HorizonVisibility::FrustumCulled => frustum_culled += 1,
+                HorizonVisibility::HiZOccluded => hiz_culled += 1,
+            }
+        }
+        (out_slots.len(), frustum_culled, hiz_culled)
+    }
+
+    /// Run internal frustum/Hi-Z culling using the arena's pre-allocated scratch buffer (`0` allocs).
+    pub fn update_visibility(&mut self, culler: &HorizonFrustumHiZCuller, render_origin: Point) {
+        let mut scratch = std::mem::take(&mut self.visible_slot_scratch);
+        let (vis, frus, hiz) = self.cull_visible_slots(culler, render_origin, &mut scratch);
+        self.visible_slot_scratch = scratch;
+        self.last_visible_slots = vis;
+        self.last_frustum_culled_slots = frus;
+        self.last_hiz_culled_slots = hiz;
+    }
+
+    /// Create or update the persistent GPU `ShaderBuffer` backing the `8 B/vertex` arena.
+    pub fn sync_to_shader_buffer(&mut self, shader_buffers: &mut Assets<ShaderBuffer>) {
+        let mut buf = ShaderBuffer::new(
+            self.gpu_bytes.clone(),
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        );
+        buf.label = "packed_horizon_vertex_arena_8b".into();
+        if let Some(ref handle) = self.gpu_buffer_handle {
+            let _ = shader_buffers.insert(handle.id(), buf);
+        } else {
+            self.gpu_buffer_handle = Some(shader_buffers.add(buf));
+        }
+        self.gpu_sync_count = self.gpu_sync_count.saturating_add(1);
+        self.gpu_dirty = false;
+    }
+}
 pub const MAX_INFLIGHT_LOD_TASKS: usize = 12;
 pub const MAX_LOD_COMMITS_PER_FRAME: usize = 10;
 pub const LOD_COMMIT_BUDGET: Duration = Duration::from_micros(600);
@@ -44,6 +687,8 @@ pub const DISTANT_LOD_UNLOAD_MARGIN_CELLS: i32 = 1;
 
 const RING2_SUBDIV: usize = 8; // 12 m step inside 96 m cell
 const RING3_SUBDIV: usize = 8; // 48 m step inside 384 m cell
+const RING4_SUBDIV: usize = 8; // 192 m step inside 1,536 m cell
+const RING4_SECTOR_SUBDIV: usize = 16; // 384 m step inside 6,144 m macro-sector
 const TERRAIN_Y_BIAS: f32 = -0.16;
 const ROAD_Y_BIAS: f32 = -0.09;
 
@@ -96,6 +741,115 @@ pub const fn cell_world_bounds(ring: LodRing, cell: Point) -> (Point, Point) {
     (min, max)
 }
 
+/// Key for one Ring 4 (`2.88–24 km`, `1,536 m`) macro-horizon cell.
+/// Carries the active Ring 3 cutout window (`r3_min_c3..r3_max_c3` in Ring-3 cell units)
+/// so inner Ring-4 sub-quads overlapping Ring 3 are omitted cleanly with zero Z-fighting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ring4CellKey {
+    pub cell: Point,
+    pub r3_min_c3: Point,
+    pub r3_max_c3: Point,
+    pub request_epoch: u64,
+}
+
+impl Ring4CellKey {
+    pub const fn world_origin(self) -> Point {
+        Point::new(
+            self.cell.x.saturating_mul(RING4_CELL_M),
+            self.cell.y.saturating_mul(RING4_CELL_M),
+        )
+    }
+}
+
+/// Returns `(min, max)` world-metre bounds of a Ring 4 (`1,536 m`) macro-horizon cell.
+pub const fn ring4_cell_world_bounds(cell: Point) -> (Point, Point) {
+    let min = Point::new(
+        cell.x.saturating_mul(RING4_CELL_M),
+        cell.y.saturating_mul(RING4_CELL_M),
+    );
+    let max = Point::new(
+        min.x.saturating_add(RING4_CELL_M),
+        min.y.saturating_add(RING4_CELL_M),
+    );
+    (min, max)
+}
+
+#[derive(Clone, Debug)]
+pub struct BuiltRing4Cell {
+    pub key: Ring4CellKey,
+    pub world_origin: Point,
+    pub mesh: Option<Mesh>,
+    pub landmark_mesh: Option<Mesh>,
+    pub bounds: Option<Aabb>,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub landmark_count: usize,
+}
+
+/// Key for one batched Ring 4 (`6,144 m` = `4×4` `1,536 m` cells) GPU macro-horizon sector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ring4SectorKey {
+    pub sector: Point,
+    pub r3_min_c3: Point,
+    pub r3_max_c3: Point,
+    pub request_epoch: u64,
+}
+
+impl Ring4SectorKey {
+    pub const fn world_origin(self) -> Point {
+        Point::new(
+            self.sector.x.saturating_mul(RING4_SECTOR_M),
+            self.sector.y.saturating_mul(RING4_SECTOR_M),
+        )
+    }
+}
+
+/// Returns `(min, max)` world-metre bounds of a Ring 4 (`6,144 m`) macro-horizon sector.
+pub const fn ring4_sector_world_bounds(sector: Point) -> (Point, Point) {
+    let min = Point::new(
+        sector.x.saturating_mul(RING4_SECTOR_M),
+        sector.y.saturating_mul(RING4_SECTOR_M),
+    );
+    let max = Point::new(
+        min.x.saturating_add(RING4_SECTOR_M),
+        min.y.saturating_add(RING4_SECTOR_M),
+    );
+    (min, max)
+}
+
+#[derive(Clone, Debug)]
+pub struct BuiltRing4Sector {
+    pub key: Ring4SectorKey,
+    pub world_origin: Point,
+    pub mesh: Option<Mesh>,
+    pub bounds: Option<Aabb>,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub landmark_count: usize,
+}
+
+/// Returns `true` only on explicit teleport or save/restore transitions — never during
+/// continuous high-speed driving or vehicle playback deltas.
+pub fn is_distant_lod_teleport(
+    prev_cell: Option<Point>,
+    next_cell: Point,
+    restore_changed: bool,
+    camera_snap: bool,
+    visited_chunks: usize,
+) -> bool {
+    if restore_changed {
+        return true;
+    }
+    prev_cell.is_some_and(|prev| {
+        let jump = (prev.x - next_cell.x)
+            .abs()
+            .max((prev.y - next_cell.y).abs());
+        // `[M]` Atlas fast-travel clears `visited` (`<= 2` chunks) and sets `camera_snap = true`;
+        // a jump > 32 Ring-2 cells (> 3,072 m in one tick) is also strictly an explicit teleport.
+        (jump > 6 && camera_snap && visited_chunks <= 2) || jump > 32
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct BuiltDistantCell {
     pub key: DistantCellKey,
@@ -118,10 +872,15 @@ pub struct DistantLodState {
     last_player_cell: Option<Point>,
     last_render_origin: Option<Point>,
     last_resident_sig: u64,
+    cells_settled: bool,
     desired: FxHashMap<(LodRing, Point), u8>,
     spawned: FxHashMap<(LodRing, Point), (DistantCellKey, Entity)>,
     inflight: FxHashMap<DistantCellKey, Task<BuiltDistantCell>>,
     ready: VecDeque<BuiltDistantCell>,
+    ring4_desired: FxHashMap<Point, (Point, Point)>,
+    ring4_spawned: FxHashMap<Point, (Ring4SectorKey, Entity)>,
+    ring4_inflight: FxHashMap<Ring4SectorKey, Task<BuiltRing4Sector>>,
+    ring4_ready: VecDeque<BuiltRing4Sector>,
     root: Option<Entity>,
     material: Option<Handle<StandardMaterial>>,
     #[allow(dead_code)]
@@ -143,15 +902,19 @@ impl DistantLodState {
     }
 
     pub fn inflight_len(&self) -> usize {
-        self.inflight.len()
+        self.inflight.len() + self.ring4_inflight.len()
     }
 
     pub fn spawned_len(&self) -> usize {
         self.spawned.len()
     }
 
+    pub fn spawned_ring4_len(&self) -> usize {
+        self.ring4_spawned.len()
+    }
+
     pub fn ready_len(&self) -> usize {
-        self.ready.len()
+        self.ready.len() + self.ring4_ready.len()
     }
 
     pub fn dropped_stale_tasks(&self) -> u64 {
@@ -186,14 +949,25 @@ impl DistantLodState {
         self.spawned.values().map(|(k, _)| *k)
     }
 
+    pub fn spawned_ring4_keys(&self) -> impl Iterator<Item = Ring4SectorKey> + '_ {
+        self.ring4_spawned.values().map(|(k, _)| *k)
+    }
+
     pub fn advance_epoch(&mut self, commands: &mut Commands, epoch: u64) {
         self.request_epoch = epoch;
         self.anchor_c3 = None;
         self.last_player_cell = None;
+        self.cells_settled = false;
         self.desired.clear();
         self.inflight.clear();
         self.ready.clear();
         for (_, (_, entity)) in self.spawned.drain() {
+            commands.entity(entity).try_despawn();
+        }
+        self.ring4_desired.clear();
+        self.ring4_inflight.clear();
+        self.ring4_ready.clear();
+        for (_, (_, entity)) in self.ring4_spawned.drain() {
             commands.entity(entity).try_despawn();
         }
     }
@@ -225,19 +999,24 @@ impl DistantLodState {
         (r3_min_x..r3_max_x).contains(&cell.x) && (r3_min_z..r3_max_z).contains(&cell.y)
     }
 
-    /// Update the Ring 2 / Ring 3 macro-grid anchor and `desired` table using hysteresis around
-    /// `self.anchor_c3`. Returns spawned cell IDs that exited the retention band (empty whenever
-    /// the player remains inside the anchor hysteresis deadband).
+    /// Update the Ring 2 / Ring 3 / Ring 4 macro-grid anchor and `desired` tables using hysteresis
+    /// around `self.anchor_c3`. Returns Ring 2/3 spawned cell IDs that exited the retention band.
     pub fn update_desired_with_hysteresis(&mut self, player: Point) -> Vec<(LodRing, Point)> {
         let next_anchor = distant_lod_anchor(player, self.anchor_c3);
         if self.anchor_c3 == Some(next_anchor) && !self.desired.is_empty() {
             return Vec::new();
         }
         self.anchor_c3 = Some(next_anchor);
+        self.cells_settled = false;
         let next_cells = desired_ring_cells_for_anchor(next_anchor);
         self.desired.clear();
         for &(ring, cell, border_mask) in &next_cells {
             self.desired.insert((ring, cell), border_mask);
+        }
+        self.ring4_desired.clear();
+        for r4 in desired_ring4_sectors_for_anchor(next_anchor) {
+            self.ring4_desired
+                .insert(r4.sector, (r4.r3_min_c3, r4.r3_max_c3));
         }
         self.spawned
             .keys()
@@ -246,13 +1025,28 @@ impl DistantLodState {
             .collect()
     }
 
+    fn evict_stale_ring4(&mut self, commands: &mut Commands) {
+        let stale_r4: Vec<Point> = self
+            .ring4_spawned
+            .keys()
+            .copied()
+            .filter(|cell| !self.ring4_desired.contains_key(cell))
+            .collect();
+        for cell in stale_r4 {
+            if let Some((_, entity)) = self.ring4_spawned.remove(&cell) {
+                commands.entity(entity).try_despawn();
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+    }
+
     /// Bounded async task launcher (capped at `MAX_INFLIGHT_LOD_TASKS`), exposed for unit/integration tests.
     pub fn try_spawn_cell_future(
         &mut self,
         key: DistantCellKey,
         task: Task<BuiltDistantCell>,
     ) -> bool {
-        if self.inflight.len() >= crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS)
+        if self.inflight_len() >= crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS)
             || self.inflight.contains_key(&key)
         {
             return false;
@@ -260,6 +1054,77 @@ impl DistantLodState {
         self.desired.insert((key.ring, key.cell), key.border_mask);
         self.inflight.insert(key, task);
         true
+    }
+
+    /// Bounded async task launcher for Ring 4 (`6,144 m` batched `4×4` cell) macro-horizon sectors.
+    pub fn try_spawn_ring4_future(
+        &mut self,
+        key: Ring4SectorKey,
+        task: Task<BuiltRing4Sector>,
+    ) -> bool {
+        if self.inflight_len() >= crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS)
+            || self.ring4_inflight.contains_key(&key)
+        {
+            return false;
+        }
+        self.ring4_desired
+            .insert(key.sector, (key.r3_min_c3, key.r3_max_c3));
+        self.ring4_inflight.insert(key, task);
+        true
+    }
+
+    /// Poll completed `AsyncComputeTaskPool` Ring 4 sector tasks within `LOD_COMMIT_BUDGET`.
+    pub fn poll_completed_ring4(
+        &mut self,
+        started: Instant,
+        budget_remaining: usize,
+    ) -> Vec<BuiltRing4Sector> {
+        let mut completed = Vec::new();
+        let mut stale = Vec::new();
+        for (&key, task) in &mut self.ring4_inflight {
+            if let Some(built) = block_on(future::poll_once(task)) {
+                let is_desired = self
+                    .ring4_desired
+                    .get(&key.sector)
+                    .is_some_and(|&(rmin, rmax)| rmin == key.r3_min_c3 && rmax == key.r3_max_c3);
+                if key.request_epoch == self.request_epoch && is_desired {
+                    completed.push((key, built));
+                } else {
+                    stale.push(key);
+                    self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
+                }
+            }
+        }
+        for key in stale {
+            self.ring4_inflight.remove(&key);
+        }
+        for (key, built) in completed {
+            self.ring4_inflight.remove(&key);
+            self.ring4_ready.push_back(built);
+        }
+
+        let mut committed = Vec::new();
+        while committed.len() < budget_remaining {
+            if !committed.is_empty() && started.elapsed() >= LOD_COMMIT_BUDGET {
+                break;
+            }
+            let Some(next) = self.ring4_ready.pop_front() else {
+                break;
+            };
+            let is_desired =
+                self.ring4_desired
+                    .get(&next.key.sector)
+                    .is_some_and(|&(rmin, rmax)| {
+                        rmin == next.key.r3_min_c3 && rmax == next.key.r3_max_c3
+                    });
+            if next.key.request_epoch != self.request_epoch || !is_desired {
+                self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
+                continue;
+            }
+            self.total_committed_cells = self.total_committed_cells.saturating_add(1);
+            committed.push(next);
+        }
+        committed
     }
 
     /// Poll completed `AsyncComputeTaskPool` Ring 2/3 tasks and drain up to `MAX_LOD_COMMITS_PER_FRAME`
@@ -316,14 +1181,22 @@ pub(crate) struct DistantLodPlugin;
 
 impl Plugin for DistantLodPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DistantLodState>().add_systems(
-            Update,
-            sync_distant_lod
-                .in_set(SimSet::Stream)
-                .after(crate::streaming::stream_view)
-                .run_if(resource_exists::<Expedition>)
-                .run_if(crate::native_movie::fixed::gameplay_step),
-        );
+        if app.is_plugin_added::<AssetPlugin>()
+            && !app.world().contains_resource::<Assets<ShaderBuffer>>()
+        {
+            app.init_asset::<ShaderBuffer>();
+            app.allow_ambiguous_resource::<Assets<ShaderBuffer>>();
+        }
+        app.init_resource::<DistantLodState>()
+            .init_resource::<PackedHorizonArena>()
+            .add_systems(
+                Update,
+                sync_distant_lod
+                    .in_set(SimSet::Stream)
+                    .after(crate::streaming::stream_view)
+                    .run_if(resource_exists::<Expedition>)
+                    .run_if(crate::native_movie::fixed::gameplay_step),
+            );
     }
 }
 
@@ -402,7 +1275,119 @@ pub fn desired_ring_cells_for_anchor(anchor: Point) -> Vec<(LodRing, Point, u8)>
             if (r2_min_x3..r2_max_x3).contains(&nx) && (r2_min_z3..r2_max_z3).contains(&nz) {
                 continue;
             }
-            out.push((LodRing::Ring3, Point::new(nx, nz), 0));
+            let mut border_mask = 0u8;
+            if nz == r3_min_z3 {
+                border_mask |= 1 << 0; // North outer Ring 3 -> Ring 4 seam
+            }
+            if nx == r3_max_x3 - 1 {
+                border_mask |= 1 << 1; // East outer Ring 3 -> Ring 4 seam
+            }
+            if nz == r3_max_z3 - 1 {
+                border_mask |= 1 << 2; // South outer Ring 3 -> Ring 4 seam
+            }
+            if nx == r3_min_x3 {
+                border_mask |= 1 << 3; // West outer Ring 3 -> Ring 4 seam
+            }
+            out.push((LodRing::Ring3, Point::new(nx, nz), border_mask));
+        }
+    }
+    out
+}
+
+/// Compute the deterministic Ring 4 (`2.88–24 km`, `1,536 m` cells) macro-horizon cell set
+/// surrounding the active Ring 3 window `[anchor_c3 - 8 .. anchor_c3 + 8)`.
+pub fn desired_ring4_cells_for_anchor(anchor_c3: Point) -> Vec<Ring4CellKey> {
+    let r3_min_c3 = Point::new(anchor_c3.x - 8, anchor_c3.y - 8);
+    let r3_max_c3 = Point::new(anchor_c3.x + 8, anchor_c3.y + 8);
+    let anchor_c4 = Point::new(anchor_c3.x.div_euclid(4), anchor_c3.y.div_euclid(4));
+    let anchor_wx = i64::from(anchor_c3.x) * i64::from(RING3_CELL_M);
+    let anchor_wz = i64::from(anchor_c3.y) * i64::from(RING3_CELL_M);
+    let max_r = i64::from(RING4_OUTER_RADIUS_M + RING4_CELL_M);
+    let max_r2 = max_r * max_r;
+
+    let span = (RING4_OUTER_RADIUS_M / RING4_CELL_M) + 1; // 16 cells = 24.576 km
+    let mut out = Vec::with_capacity(800);
+    for cz in (anchor_c4.y - span)..=(anchor_c4.y + span) {
+        for cx in (anchor_c4.x - span)..=(anchor_c4.x + span) {
+            let c3_min_x = cx * 4;
+            let c3_max_x = c3_min_x + 4;
+            let c3_min_z = cz * 4;
+            let c3_max_z = c3_min_z + 4;
+            // Skip Ring-4 cells 100% covered by Ring 2 + Ring 3.
+            if c3_min_x >= r3_min_c3.x
+                && c3_max_x <= r3_max_c3.x
+                && c3_min_z >= r3_min_c3.y
+                && c3_max_z <= r3_max_c3.y
+            {
+                continue;
+            }
+            let mid_x = i64::from(cx) * i64::from(RING4_CELL_M) + i64::from(RING4_CELL_M / 2);
+            let mid_z = i64::from(cz) * i64::from(RING4_CELL_M) + i64::from(RING4_CELL_M / 2);
+            let dx = mid_x - anchor_wx;
+            let dz = mid_z - anchor_wz;
+            if dx * dx + dz * dz > max_r2 {
+                continue;
+            }
+            out.push(Ring4CellKey {
+                cell: Point::new(cx, cz),
+                r3_min_c3,
+                r3_max_c3,
+                request_epoch: 0,
+            });
+        }
+    }
+    out
+}
+
+/// Compute the deterministic Ring 4 (`2.88–24 km`, `1,536 m` cells) macro-horizon cell set for `player`.
+pub fn desired_ring4_cells(player: Point) -> Vec<Ring4CellKey> {
+    desired_ring4_cells_for_anchor(distant_lod_anchor(player, None))
+}
+
+/// Compute the batched Ring 4 (`2.88–24 km`, `6,144 m` = `4×4` cell sectors) GPU macro-horizon
+/// sector set surrounding `[anchor_c3 - 8 .. anchor_c3 + 8)`. Produces `<= 64` merged GPU entities
+/// covering the full `48 km × 48 km` horizon instead of `~760` individual draw calls.
+pub fn desired_ring4_sectors_for_anchor(anchor_c3: Point) -> Vec<Ring4SectorKey> {
+    let r3_min_c3 = Point::new(anchor_c3.x - 8, anchor_c3.y - 8);
+    let r3_max_c3 = Point::new(anchor_c3.x + 8, anchor_c3.y + 8);
+    let c3_per_sector = 4 * RING4_SECTOR_CELLS; // 16 Ring-3 cells = 6,144 m
+    let anchor_sec = Point::new(
+        anchor_c3.x.div_euclid(c3_per_sector),
+        anchor_c3.y.div_euclid(c3_per_sector),
+    );
+    let anchor_wx = i64::from(anchor_c3.x) * i64::from(RING3_CELL_M);
+    let anchor_wz = i64::from(anchor_c3.y) * i64::from(RING3_CELL_M);
+    let max_r = i64::from(RING4_OUTER_RADIUS_M + RING4_SECTOR_M / 2);
+    let max_r2 = max_r * max_r;
+
+    let span = (RING4_OUTER_RADIUS_M / RING4_SECTOR_M) + 1; // 4..5 sectors = 24.5–30.7 km
+    let mut out = Vec::with_capacity(68);
+    for sz in (anchor_sec.y - span)..=(anchor_sec.y + span) {
+        for sx in (anchor_sec.x - span)..=(anchor_sec.x + span) {
+            let c3_min_x = sx * c3_per_sector;
+            let c3_max_x = c3_min_x + c3_per_sector;
+            let c3_min_z = sz * c3_per_sector;
+            let c3_max_z = c3_min_z + c3_per_sector;
+            if c3_min_x >= r3_min_c3.x
+                && c3_max_x <= r3_max_c3.x
+                && c3_min_z >= r3_min_c3.y
+                && c3_max_z <= r3_max_c3.y
+            {
+                continue;
+            }
+            let mid_x = i64::from(sx) * i64::from(RING4_SECTOR_M) + i64::from(RING4_SECTOR_M / 2);
+            let mid_z = i64::from(sz) * i64::from(RING4_SECTOR_M) + i64::from(RING4_SECTOR_M / 2);
+            let dx = mid_x - anchor_wx;
+            let dz = mid_z - anchor_wz;
+            if dx * dx + dz * dz > max_r2 {
+                continue;
+            }
+            out.push(Ring4SectorKey {
+                sector: Point::new(sx, sz),
+                r3_min_c3,
+                r3_max_c3,
+                request_epoch: 0,
+            });
         }
     }
     out
@@ -455,11 +1440,11 @@ pub fn build_distant_cell_cpu(
         }
     }
 
-    // Snap intermediate 12 m vertices on Ring 2 outer borders to Ring 3's 48 m endpoints
-    // so Ring 2 <-> Ring 3 boundaries are 100% watertight with zero T-junction cracks.
-    if key.ring == LodRing::Ring2 && key.border_mask != 0 {
+    // Snap intermediate vertices on outer ring borders (Ring 2 -> Ring 3 48 m corners, and
+    // Ring 3 -> Ring 4 192 m corners) so adjacent macro-ring boundaries are 100% watertight.
+    if key.border_mask != 0 {
         let snap_line = |heights: &mut [f32], indices: &[usize]| {
-            // Endpoints at 0, 4, 8 match Ring 3's 48 m vertices; interpolate 1..=3 and 5..=7.
+            // Endpoints at 0, 4, 8 match the coarser outer ring's vertices; interpolate 1..=3 and 5..=7.
             for seg_start in [0usize, 4usize] {
                 let h0 = heights[indices[seg_start]];
                 let h1 = heights[indices[seg_start + 4]];
@@ -708,7 +1693,14 @@ pub fn build_distant_cell_cpu(
     let cell_end = Point::new(cell_origin.x + size, cell_origin.y + size);
     match key.ring {
         LodRing::Ring2 => {
-            emit_ring2_airports(&mut batch, region, cell_origin, cell_end, &sample_grid_y);
+            emit_ring2_airports(
+                &mut batch,
+                region,
+                cell_origin,
+                cell_end,
+                &excluded_set,
+                &sample_grid_y,
+            );
             emit_ring2_urban_paving(
                 &mut batch,
                 region,
@@ -717,7 +1709,14 @@ pub fn build_distant_cell_cpu(
                 &excluded_set,
                 &sample_grid_y,
             );
-            emit_ring2_roads(&mut batch, region, cell_origin, size, &sample_grid_y);
+            emit_ring2_roads(
+                &mut batch,
+                region,
+                cell_origin,
+                size,
+                &excluded_set,
+                &sample_grid_y,
+            );
             if region.features().non_grid_towns {
                 emit_ring2_non_grid_roads(
                     &mut batch,
@@ -737,36 +1736,15 @@ pub fn build_distant_cell_cpu(
                 excluded_chunks,
                 &sample_grid_y,
             );
-            // Distant silhouette of the Alpine Peak Castle Citadel when visible outside Ring-0/1.
-            if geology_v3 {
-                let citadel = worldgen::citadel::peak_castle_for_seed(seed);
-                if citadel.anchor.x >= cell_origin.x
-                    && citadel.anchor.x < cell_end.x
-                    && citadel.anchor.y >= cell_origin.y
-                    && citadel.anchor.y < cell_end.y
-                    && !excluded_set.contains(&citadel.owner_chunk)
-                {
-                    let lx = (citadel.anchor.x - cell_origin.x) as f32;
-                    let lz = (citadel.anchor.y - cell_origin.y) as f32;
-                    let by = citadel.base_elevation_m;
-                    let stone = color([0.56, 0.57, 0.59], 1.0);
-                    let spire = color([0.24, 0.28, 0.34], 1.0);
-                    ring2_buildings.box_at(
-                        Vec3::new(lx, by + 6.0, lz),
-                        Vec3::new(30.0, 16.0, 44.0),
-                        stone,
-                    );
-                    ring2_buildings.box_at(
-                        Vec3::new(lx, by + 18.0, lz - 26.0),
-                        Vec3::new(18.0, 28.0, 14.0),
-                        stone,
-                    );
-                    ring2_buildings.box_at(
-                        Vec3::new(lx, by + 35.0, lz - 26.0),
-                        Vec3::new(7.5, 16.0, 7.5),
-                        spire,
-                    );
-                }
+            // Proportional Gothic Alpine Peak Castle Citadel drum/spire + viaduct silhouette in Ring 2.
+            if let Some(citadel) = region.citadel()
+                && citadel.anchor.x >= cell_origin.x
+                && citadel.anchor.x < cell_end.x
+                && citadel.anchor.y >= cell_origin.y
+                && citadel.anchor.y < cell_end.y
+                && !excluded_set.contains(&citadel.owner_chunk)
+            {
+                emit_distant_citadel_silhouette(&mut ring2_buildings, citadel, cell_origin, 2);
             }
             bldg_batch = ring2_buildings;
             super::megaprojects::emit_distant_megaprojects(
@@ -787,6 +1765,23 @@ pub fn build_distant_cell_cpu(
                 &heights_m,
                 stride,
             );
+            emit_ring3_roads_and_bridges(&mut batch, region, cell_origin, size, &sample_grid_y);
+            emit_ring3_buildings_and_skyline(
+                &mut batch,
+                &mut bldg_batch,
+                region,
+                cell_origin,
+                cell_end,
+                &sample_grid_y,
+            );
+            if let Some(citadel) = region.citadel()
+                && citadel.anchor.x >= cell_origin.x
+                && citadel.anchor.x < cell_end.x
+                && citadel.anchor.y >= cell_origin.y
+                && citadel.anchor.y < cell_end.y
+            {
+                emit_distant_citadel_silhouette(&mut bldg_batch, citadel, cell_origin, 3);
+            }
             super::megaprojects::emit_distant_megaprojects(
                 &mut batch,
                 region,
@@ -818,6 +1813,7 @@ fn emit_ring2_airports(
     region: &RegionalWorld,
     cell_origin: Point,
     cell_end: Point,
+    excluded_set: &FxHashSet<ChunkCoord>,
     sample_grid_y: &impl Fn(f32, f32) -> f32,
 ) {
     let ox = cell_origin.x as f32;
@@ -834,20 +1830,46 @@ fn emit_ring2_airports(
         if x1 <= x0 || z1 <= z0 {
             return;
         }
-        let lx0 = x0 as f32 - ox - 0.5;
-        let lz0 = z0 as f32 - oz - 0.5;
-        let lx1 = x1 as f32 - ox - 0.5;
-        let lz1 = z1 as f32 - oz - 0.5;
-        let y = sample_grid_y(0.5 * (lx0 + lx1), 0.5 * (lz0 + lz1)) + TERRAIN_Y_BIAS + lift;
-        batch.face(
-            [
-                Vec3::new(lx0, y, lz0),
-                Vec3::new(lx0, y, lz1),
-                Vec3::new(lx1, y, lz1),
-                Vec3::new(lx1, y, lz0),
-            ],
-            tint,
-        );
+        const SUB_STEP: i32 = 12;
+        let mut sz = z0;
+        while sz < z1 {
+            let nz = (sz + SUB_STEP).min(z1);
+            let mut sx = x0;
+            while sx < x1 {
+                let nx = (sx + SUB_STEP).min(x1);
+                if !excluded_set.is_empty() {
+                    let c_mid = Point::new((sx + nx) / 2, (sz + nz) / 2).chunk();
+                    let c_min = Point::new(sx, sz).chunk();
+                    let c_max = Point::new(nx - 1, nz - 1).chunk();
+                    if excluded_set.contains(&c_mid)
+                        || excluded_set.contains(&c_min)
+                        || excluded_set.contains(&c_max)
+                    {
+                        sx = nx;
+                        continue;
+                    }
+                }
+                let lx0 = sx as f32 - ox - 0.5;
+                let lz0 = sz as f32 - oz - 0.5;
+                let lx1 = nx as f32 - ox - 0.5;
+                let lz1 = nz as f32 - oz - 0.5;
+                let y00 = sample_grid_y(lx0, lz0) + TERRAIN_Y_BIAS + lift;
+                let y01 = sample_grid_y(lx0, lz1) + TERRAIN_Y_BIAS + lift;
+                let y11 = sample_grid_y(lx1, lz1) + TERRAIN_Y_BIAS + lift;
+                let y10 = sample_grid_y(lx1, lz0) + TERRAIN_Y_BIAS + lift;
+                batch.face(
+                    [
+                        Vec3::new(lx0, y00, lz0),
+                        Vec3::new(lx0, y01, lz1),
+                        Vec3::new(lx1, y11, lz1),
+                        Vec3::new(lx1, y10, lz0),
+                    ],
+                    tint,
+                );
+                sx = nx;
+            }
+            sz = nz;
+        }
     };
     for airport in region.airports() {
         let rw = airport.runway.bounds;
@@ -943,20 +1965,29 @@ fn emit_ring2_urban_paving(
         } else {
             (0.036_f32, pave_tint)
         };
-        let lx0 = x0 as f32 - 0.5;
-        let lx1 = x1 as f32 - 0.5;
+        const MAX_RUN_STEP: i32 = 6;
         let lz0 = lz as f32 - 0.5;
         let lz1 = (lz + STRIDE) as f32 - 0.5;
-        let y = sample_grid_y(0.5 * (lx0 + lx1), 0.5 * (lz0 + lz1)) + TERRAIN_Y_BIAS + lift;
-        batch.face(
-            [
-                Vec3::new(lx0, y, lz0),
-                Vec3::new(lx0, y, lz1),
-                Vec3::new(lx1, y, lz1),
-                Vec3::new(lx1, y, lz0),
-            ],
-            tint,
-        );
+        let mut sx = x0;
+        while sx < x1 {
+            let nx = (sx + MAX_RUN_STEP).min(x1);
+            let lx0 = sx as f32 - 0.5;
+            let lx1 = nx as f32 - 0.5;
+            let y00 = sample_grid_y(lx0, lz0) + TERRAIN_Y_BIAS + lift;
+            let y01 = sample_grid_y(lx0, lz1) + TERRAIN_Y_BIAS + lift;
+            let y11 = sample_grid_y(lx1, lz1) + TERRAIN_Y_BIAS + lift;
+            let y10 = sample_grid_y(lx1, lz0) + TERRAIN_Y_BIAS + lift;
+            batch.face(
+                [
+                    Vec3::new(lx0, y00, lz0),
+                    Vec3::new(lx0, y01, lz1),
+                    Vec3::new(lx1, y11, lz1),
+                    Vec3::new(lx1, y10, lz0),
+                ],
+                tint,
+            );
+            sx = nx;
+        }
     };
 
     let mut dz = 0;
@@ -968,7 +1999,9 @@ fn emit_ring2_urban_paving(
         while dx < size_x {
             let wx = cell_origin.x + dx;
             let p = Point::new(wx, wz);
-            let kind = if (!excluded_set.is_empty() && excluded_set.contains(&p.chunk()))
+            let p_far = Point::new(wx + STRIDE - 1, wz + STRIDE - 1);
+            let kind = if (!excluded_set.is_empty()
+                && (excluded_set.contains(&p.chunk()) || excluded_set.contains(&p_far.chunk())))
                 || (non_grid && region.point_inside_non_grid_town_core(p))
             {
                 0
@@ -996,6 +2029,23 @@ fn emit_ring2_urban_paving(
     let _ = (ox, oz);
 }
 
+#[inline]
+fn ring2_local_point_excluded(
+    cell_origin: Point,
+    excluded_set: &FxHashSet<ChunkCoord>,
+    lx: f32,
+    lz: f32,
+) -> bool {
+    if excluded_set.is_empty() {
+        return false;
+    }
+    let pt = Point::new(
+        cell_origin.x + (lx + 0.5).floor() as i32,
+        cell_origin.y + (lz + 0.5).floor() as i32,
+    );
+    excluded_set.contains(&pt.chunk())
+}
+
 fn emit_ring2_non_grid_roads(
     batch: &mut Batch,
     region: &RegionalWorld,
@@ -1011,6 +2061,8 @@ fn emit_ring2_non_grid_roads(
     let tint = color([0.35, 0.36, 0.38], 1.0);
     let stripe_tint = color([0.78, 0.72, 0.44], 1.0);
     let size = (cell_end.x - cell_origin.x) as f32;
+    let lo = -0.5_f32;
+    let hi = size - 0.5;
     let c0 = cell_origin.chunk();
     let c1 = Point::new(cell_end.x - 1, cell_end.y - 1).chunk();
     for cy in c0.y..=c1.y {
@@ -1019,17 +2071,13 @@ fn emit_ring2_non_grid_roads(
             if !excluded_set.is_empty() && excluded_set.contains(&cc) {
                 continue;
             }
-            for edge in region.non_grid_road_edges_in_chunk(cc) {
+            for edge in region.non_grid_road_edges_iter_in_chunk(cc) {
                 if !seen.insert(edge.id) {
                     continue;
                 }
                 let is_alley = edge.tier == worldgen::regional::RoadTier::Alley;
                 let hw = edge.tier.half_width_m();
-                let walk_w = if is_alley {
-                    hw * 2.15
-                } else {
-                    (hw + 1.45) * 2.0
-                };
+                let walk_hw = if is_alley { hw * 1.075 } else { hw + 1.45 };
                 let surface_tint = if is_alley {
                     color([0.55, 0.53, 0.49], 1.0)
                 } else {
@@ -1040,42 +2088,86 @@ fn emit_ring2_non_grid_roads(
                     let az = (seg[0][1] - oz) as f32;
                     let bx = (seg[1][0] - ox) as f32;
                     let bz = (seg[1][1] - oz) as f32;
-                    if ax.max(bx) < -16.0
-                        || ax.min(bx) > size + 16.0
-                        || az.max(bz) < -16.0
-                        || az.min(bz) > size + 16.0
+                    let margin = walk_hw + 2.0;
+                    if ax.max(bx) < lo - margin
+                        || ax.min(bx) > hi + margin
+                        || az.max(bz) < lo - margin
+                        || az.min(bz) > hi + margin
                     {
                         continue;
                     }
-                    let mx = 0.5 * (ax + bx);
-                    let mz = 0.5 * (az + bz);
                     let dx = bx - ax;
                     let dz = bz - az;
                     let len = dx.hypot(dz);
                     if len < 0.4 {
                         continue;
                     }
-                    let base_y = sample_grid_y(mx, mz) + TERRAIN_Y_BIAS;
-                    let rot = Quat::from_rotation_y(dx.atan2(dz));
-                    batch.oriented_box(
-                        Vec3::new(mx, base_y + 0.036, mz),
-                        Vec3::new(walk_w, 0.018, len + hw * 0.9),
-                        rot,
-                        walk_tint,
-                    );
-                    batch.oriented_box(
-                        Vec3::new(mx, base_y + 0.052, mz),
-                        Vec3::new(hw * 2.0, 0.022, len + hw * 0.72),
-                        rot,
-                        surface_tint,
-                    );
-                    if hw >= 4.0 {
-                        batch.oriented_box(
-                            Vec3::new(mx, base_y + 0.066, mz),
-                            Vec3::new(0.24, 0.010, len),
-                            rot,
-                            stripe_tint,
+                    let dir_x = dx / len;
+                    let dir_z = dz / len;
+                    let mut t0 = 0.0_f32;
+                    let mut t1 = len;
+                    for (o, d) in [(ax, dir_x), (az, dir_z)] {
+                        if d.abs() < 1e-6 {
+                            if o < lo || o > hi {
+                                t1 = t0;
+                                break;
+                            }
+                        } else {
+                            let s0 = (lo - o) / d;
+                            let s1 = (hi - o) / d;
+                            t0 = t0.max(s0.min(s1));
+                            t1 = t1.min(s0.max(s1));
+                        }
+                    }
+                    if t1 <= t0 + 0.35 {
+                        continue;
+                    }
+                    let unit_perp = Vec2::new(-dir_z, dir_x);
+                    let pieces = (((t1 - t0) / 6.0).ceil() as usize).clamp(1, 32);
+                    let mut emit_ribbon = |p0: Vec2, p1: Vec2, half_w: f32, lift: f32, c: Tint| {
+                        let perp = unit_perp * half_w;
+                        let q0 = p0 - perp;
+                        let q1 = p0 + perp;
+                        let q2 = p1 + perp;
+                        let q3 = p1 - perp;
+                        let y0 = sample_grid_y(q0.x, q0.y) + TERRAIN_Y_BIAS + lift;
+                        let y1 = sample_grid_y(q1.x, q1.y) + TERRAIN_Y_BIAS + lift;
+                        let y2 = sample_grid_y(q2.x, q2.y) + TERRAIN_Y_BIAS + lift;
+                        let y3 = sample_grid_y(q3.x, q3.y) + TERRAIN_Y_BIAS + lift;
+                        batch.face(
+                            [
+                                Vec3::new(q0.x, y0, q0.y),
+                                Vec3::new(q1.x, y1, q1.y),
+                                Vec3::new(q2.x, y2, q2.y),
+                                Vec3::new(q3.x, y3, q3.y),
+                            ],
+                            c,
                         );
+                    };
+                    for i in 0..pieces {
+                        let s0 = t0 + (t1 - t0) * (i as f32 / pieces as f32);
+                        let s1 = t0 + (t1 - t0) * ((i + 1) as f32 / pieces as f32);
+                        let p0 = Vec2::new(ax + dir_x * s0, az + dir_z * s0);
+                        let p1 = Vec2::new(ax + dir_x * s1, az + dir_z * s1);
+                        let pm = 0.5 * (p0 + p1);
+                        let w_perp = unit_perp * walk_hw;
+                        let c0 = p0 - w_perp;
+                        let c1 = p0 + w_perp;
+                        let c2 = p1 + w_perp;
+                        let c3 = p1 - w_perp;
+                        if ring2_local_point_excluded(cell_origin, excluded_set, pm.x, pm.y)
+                            || ring2_local_point_excluded(cell_origin, excluded_set, c0.x, c0.y)
+                            || ring2_local_point_excluded(cell_origin, excluded_set, c1.x, c1.y)
+                            || ring2_local_point_excluded(cell_origin, excluded_set, c2.x, c2.y)
+                            || ring2_local_point_excluded(cell_origin, excluded_set, c3.x, c3.y)
+                        {
+                            continue;
+                        }
+                        emit_ribbon(p0, p1, walk_hw, 0.036, walk_tint);
+                        emit_ribbon(p0, p1, hw, 0.052, surface_tint);
+                        if hw >= 4.0 {
+                            emit_ribbon(p0, p1, 0.12, 0.066, stripe_tint);
+                        }
                     }
                 }
             }
@@ -1088,6 +2180,7 @@ fn emit_ring2_roads(
     region: &RegionalWorld,
     cell_origin: Point,
     size: i32,
+    excluded_set: &FxHashSet<ChunkCoord>,
     sample_grid_y: &impl Fn(f32, f32) -> f32,
 ) {
     let road_tint = color([0.27, 0.28, 0.29], 1.0);
@@ -1135,24 +2228,35 @@ fn emit_ring2_roads(
             return;
         }
         let perp = Vec2::new(-dir_z, dir_x) * hw;
-        let pieces = (((t1 - t0) / 24.0).ceil() as usize).clamp(1, 8);
+        let pieces = (((t1 - t0) / 6.0).ceil() as usize).clamp(1, 32);
         for i in 0..pieces {
             let s0 = t0 + (t1 - t0) * (i as f32 / pieces as f32);
             let s1 = t0 + (t1 - t0) * ((i + 1) as f32 / pieces as f32);
             let p0 = Vec2::new(ax + dir_x * s0, az + dir_z * s0);
             let p1 = Vec2::new(ax + dir_x * s1, az + dir_z * s1);
-            let y0 = sample_grid_y(p0.x, p0.y) + ROAD_Y_BIAS;
-            let y1 = sample_grid_y(p1.x, p1.y) + ROAD_Y_BIAS;
+            let pm = 0.5 * (p0 + p1);
             let c0 = p0 - perp;
             let c1 = p0 + perp;
             let c2 = p1 + perp;
             let c3 = p1 - perp;
+            if ring2_local_point_excluded(cell_origin, excluded_set, pm.x, pm.y)
+                || ring2_local_point_excluded(cell_origin, excluded_set, c0.x, c0.y)
+                || ring2_local_point_excluded(cell_origin, excluded_set, c1.x, c1.y)
+                || ring2_local_point_excluded(cell_origin, excluded_set, c2.x, c2.y)
+                || ring2_local_point_excluded(cell_origin, excluded_set, c3.x, c3.y)
+            {
+                continue;
+            }
+            let y0 = sample_grid_y(c0.x, c0.y) + ROAD_Y_BIAS;
+            let y1 = sample_grid_y(c1.x, c1.y) + ROAD_Y_BIAS;
+            let y2 = sample_grid_y(c2.x, c2.y) + ROAD_Y_BIAS;
+            let y3 = sample_grid_y(c3.x, c3.y) + ROAD_Y_BIAS;
             batch.face(
                 [
                     Vec3::new(c0.x, y0, c0.y),
-                    Vec3::new(c1.x, y0, c1.y),
-                    Vec3::new(c2.x, y1, c2.y),
-                    Vec3::new(c3.x, y1, c3.y),
+                    Vec3::new(c1.x, y1, c1.y),
+                    Vec3::new(c2.x, y2, c2.y),
+                    Vec3::new(c3.x, y3, c3.y),
                 ],
                 tint,
             );
@@ -1174,6 +2278,168 @@ fn emit_ring2_roads(
             }
         }
     }
+    let citadel_road = region.citadel_approach_road();
+    if citadel_road.len() >= 2 {
+        let alpine_road_tint = color([0.34, 0.35, 0.37], 1.0);
+        for seg in citadel_road.windows(2) {
+            emit_segment(seg[0], seg[1], 4.0, alpine_road_tint);
+        }
+    }
+}
+
+/// Proportional Gothic Alpine Peak Castle Citadel silhouette matching `assembly_view/citadel.rs`
+/// (battered granite crag escarpment, 10/8/6-sided cylindrical drum towers with bell-cast conical
+/// slate spires, Great Hall gabled nave, central Keep + Bell Spire crown, and gorge viaduct).
+fn emit_distant_citadel_silhouette(
+    batch: &mut Batch,
+    citadel: &worldgen::citadel::CitadelPlan,
+    cell_origin: Point,
+    ring_level: u8,
+) {
+    let lx = (citadel.anchor.x - cell_origin.x) as f32;
+    let lz = (citadel.anchor.y - cell_origin.y) as f32;
+    let by = citadel.base_elevation_m;
+    let spire_crown_rel = (citadel.keep_crown_elevation_m - by).clamp(32.0, 56.0);
+    let p = |x: f32, y: f32, z: f32| Vec3::new(lx + x, by + y, lz + z);
+
+    let bedrock = color([0.28, 0.29, 0.32], 1.0);
+    let stone_damp = color([0.39, 0.40, 0.42], 1.0);
+    let stone_mid = color([0.52, 0.52, 0.50], 1.0);
+    let stone_warm = color([0.58, 0.56, 0.52], 1.0);
+    let slate = color([0.19, 0.22, 0.28], 1.0);
+    let copper = color([0.34, 0.48, 0.44], 1.0);
+    let segs: usize = match ring_level {
+        2 => 10,
+        3 => 8,
+        _ => 6,
+    };
+
+    let add_frustum =
+        |batch: &mut Batch, base_center: Vec3, r_bot: f32, r_top: f32, height: f32, tint: Tint| {
+            let da = std::f32::consts::TAU / segs as f32;
+            let top_center = base_center + Vec3::Y * height;
+            for i in 0..segs {
+                let a0 = -(i as f32) * da;
+                let a1 = -((i + 1) as f32) * da;
+                let (s0, c0) = a0.sin_cos();
+                let (s1, c1) = a1.sin_cos();
+                let p0b = base_center + Vec3::new(r_bot * c0, 0.0, r_bot * s0);
+                let p1b = base_center + Vec3::new(r_bot * c1, 0.0, r_bot * s1);
+                let p1t = top_center + Vec3::new(r_top * c1, 0.0, r_top * s1);
+                let p0t = top_center + Vec3::new(r_top * c0, 0.0, r_top * s0);
+                let shade = 0.90 + 0.14 * (a0.cos() * 0.6 + a0.sin() * 0.4);
+                let t = [
+                    (tint[0] * shade).clamp(0.0, 1.0),
+                    (tint[1] * shade).clamp(0.0, 1.0),
+                    (tint[2] * shade).clamp(0.0, 1.0),
+                    tint[3],
+                ];
+                batch.face([p0b, p1b, p1t, p0t], t);
+            }
+        };
+
+    // 1. Battered mountain crag escarpment rooting the fortress cleanly into the summit ridge.
+    batch.prism(
+        [
+            p(-24.0, -28.0, -40.0),
+            p(-24.0, -28.0, 26.0),
+            p(24.0, -28.0, 26.0),
+            p(24.0, -28.0, -40.0),
+        ],
+        [
+            p(-17.0, 2.0, -34.0),
+            p(-17.0, 2.0, 21.0),
+            p(17.0, 2.0, 21.0),
+            p(17.0, 2.0, -34.0),
+        ],
+        bedrock,
+    );
+
+    // 2. Crenellated curtain bailey enclosure & double-height Great Hall gabled nave.
+    batch.box_at(p(0.0, 6.5, -5.0), Vec3::new(31.0, 9.5, 48.0), stone_damp);
+    batch.box_at(p(0.0, 13.5, -8.0), Vec3::new(19.0, 11.0, 24.0), stone_mid);
+    batch.prism(
+        [
+            p(-10.0, 19.0, -20.5),
+            p(-10.0, 19.0, 4.5),
+            p(10.0, 19.0, 4.5),
+            p(10.0, 19.0, -20.5),
+        ],
+        [
+            p(-1.2, 24.5, -19.5),
+            p(-1.2, 24.5, 3.5),
+            p(1.2, 24.5, 3.5),
+            p(1.2, 24.5, -19.5),
+        ],
+        slate,
+    );
+
+    // 3. Central Keep + Tall Cylindrical Gothic Bell Spire rising to `keep_crown_elevation_m`.
+    let keep_h = (spire_crown_rel * 0.52).max(18.0);
+    batch.box_at(
+        p(0.0, 2.0 + keep_h * 0.5, -24.5),
+        Vec3::new(18.0, keep_h, 15.0),
+        stone_warm,
+    );
+    let drum_base_y = 2.0 + keep_h;
+    let drum_h = (spire_crown_rel * 0.24).max(7.5);
+    let cone_h = (spire_crown_rel - drum_base_y - drum_h).max(9.0);
+    add_frustum(
+        batch,
+        p(0.0, drum_base_y, -24.5),
+        5.6,
+        5.1,
+        drum_h,
+        stone_mid,
+    );
+    add_frustum(
+        batch,
+        p(0.0, drum_base_y + drum_h, -24.5),
+        6.1,
+        0.18,
+        cone_h,
+        slate,
+    );
+    add_frustum(
+        batch,
+        p(0.0, drum_base_y + drum_h + cone_h - 0.2, -24.5),
+        0.38,
+        0.08,
+        3.6,
+        copper,
+    );
+
+    // 4. Flanking Cylindrical Corner Drum Towers & Barbican Twin Spires.
+    let towers: &[(f32, f32, f32, f32, f32)] = if ring_level <= 3 {
+        &[
+            (-16.0, -32.0, 3.8, 22.0, 11.0),
+            (16.0, -32.0, 3.8, 22.0, 11.0),
+            (-16.0, 18.0, 3.4, 17.0, 9.0),
+            (16.0, 18.0, 3.4, 17.0, 9.0),
+            (-6.5, 19.5, 3.0, 15.5, 8.2),
+            (6.5, 19.5, 3.0, 15.5, 8.2),
+        ]
+    } else {
+        &[
+            (-16.0, -32.0, 4.4, 23.0, 12.0),
+            (16.0, -32.0, 4.4, 23.0, 12.0),
+            (-15.5, 18.0, 3.8, 18.0, 9.5),
+            (15.5, 18.0, 3.8, 18.0, 9.5),
+        ]
+    };
+    for &(tx, tz, rad, th, sh) in towers {
+        add_frustum(batch, p(tx, 1.0, tz), rad * 1.12, rad * 0.94, th, stone_mid);
+        add_frustum(batch, p(tx, 1.0 + th, tz), rad * 1.18, 0.14, sh, slate);
+    }
+
+    // 5. Gorge Viaduct Bridge & Porte-Cochère Motor Court apron (Ring 2 & Ring 3).
+    if ring_level <= 3 {
+        batch.box_at(p(0.0, 1.4, 34.5), Vec3::new(9.2, 1.4, 28.0), stone_damp);
+        for pz in [24.0_f32, 34.0, 44.0] {
+            batch.box_at(p(0.0, -14.0, pz), Vec3::new(8.2, 30.0, 2.8), bedrock);
+        }
+        batch.box_at(p(0.0, 0.8, 50.5), Vec3::new(23.6, 2.4, 14.2), stone_damp);
+    }
 }
 
 fn emit_ring2_buildings(
@@ -1184,20 +2450,83 @@ fn emit_ring2_buildings(
     excluded_chunks: &[ChunkCoord],
     sample_grid_y: &impl Fn(f32, f32) -> f32,
 ) {
-    let has_settlement = region.atlas().settlements().iter().any(|s| {
-        s.center.x + s.radius >= cell_origin.x
-            && s.center.x - s.radius <= cell_end.x
-            && s.center.y + s.radius >= cell_origin.y
-            && s.center.y - s.radius <= cell_end.y
-    });
-    if !has_settlement {
-        return;
-    }
     let min_c = cell_origin.chunk();
     let max_c = Point::new(cell_end.x - 1, cell_end.y - 1).chunk();
     let mut seen_ids = FxHashSet::default();
     let ox = cell_origin.x as f32;
     let oz = cell_origin.y as f32;
+
+    // Emit out-of-radius airfield terminals & control towers overlapping this cell.
+    for airport in region.airports() {
+        let Some((tmin, tmax)) = bounds(airport.terminal.tiles.iter().copied()) else {
+            continue;
+        };
+        let cx_w = ((tmin.x + tmax.x) as f32) * 0.5;
+        let cz_w = ((tmin.y + tmax.y) as f32) * 0.5;
+        if cx_w < ox
+            || cx_w >= cell_end.x as f32
+            || cz_w < oz
+            || cz_w >= cell_end.y as f32
+            || excluded_chunks.contains(&airport.id.chunk())
+        {
+            continue;
+        }
+        let cx_local = cx_w - ox;
+        let cz_local = cz_w - oz;
+        let sx = ((tmax.x - tmin.x + 1).max(16)) as f32;
+        let sz = ((tmax.y - tmin.y + 1).max(12)) as f32;
+        let base_y = if region.features().pcg_v2 {
+            region.height_cm(airport.id) as f32 * 0.01 - 0.12
+        } else {
+            sample_grid_y(cx_local, cz_local) - 0.12
+        };
+        let term_h = 9.5_f32;
+        batch.box_at(
+            Vec3::new(cx_local, base_y + term_h * 0.5, cz_local),
+            Vec3::new(sx, term_h, sz),
+            color([0.74, 0.75, 0.76], 1.0),
+        );
+        batch.box_at(
+            Vec3::new(cx_local, base_y + term_h + 0.4, cz_local),
+            Vec3::new(sx + 1.2, 0.8, sz + 1.2),
+            color([0.31, 0.34, 0.38], 1.0),
+        );
+        // Airport ATC control tower silhouette flanking the terminal.
+        let tower_h = 22.0_f32;
+        batch.box_at(
+            Vec3::new(cx_local + sx * 0.35, base_y + tower_h * 0.5, cz_local),
+            Vec3::new(4.8, tower_h, 4.8),
+            color([0.78, 0.77, 0.74], 1.0),
+        );
+        batch.box_at(
+            Vec3::new(cx_local + sx * 0.35, base_y + tower_h + 1.8, cz_local),
+            Vec3::new(7.2, 3.2, 7.2),
+            color([0.22, 0.30, 0.38], 1.0),
+        );
+    }
+
+    let pad = 64;
+    let pt_in_cell = |p: Point| {
+        p.x + pad >= cell_origin.x
+            && p.x - pad <= cell_end.x
+            && p.y + pad >= cell_origin.y
+            && p.y - pad <= cell_end.y
+    };
+    let has_grid_sites = region.atlas().settlements().iter().any(|s| {
+        let r = s.radius + 96;
+        s.center.x + r >= cell_origin.x
+            && s.center.x - r <= cell_end.x
+            && s.center.y + r >= cell_origin.y
+            && s.center.y - r <= cell_end.y
+    }) || region.farmsteads().iter().any(|f| pt_in_cell(f.id))
+        || region.grain_elevators().iter().any(|g| pt_in_cell(g.id))
+        || region.feed_mills().iter().any(|m| pt_in_cell(m.id))
+        || region.livestock_farms().iter().any(|l| pt_in_cell(l.id))
+        || region.oilseed_presses().iter().any(|o| pt_in_cell(o.id))
+        || region
+            .construction_pairs()
+            .iter()
+            .any(|c| pt_in_cell(c.reclamation.id));
 
     for cy in min_c.y..=max_c.y {
         for cx in min_c.x..=max_c.x {
@@ -1205,137 +2534,144 @@ fn emit_ring2_buildings(
             if excluded_chunks.contains(&cc) {
                 continue;
             }
-            for plan in region.buildings_in_chunk(cc) {
-                if !seen_ids.insert(plan.id) || region.is_legacy_building_suppressed(plan.id, None)
-                {
-                    continue;
-                }
-                if region.features().megaprojects
-                    && plan.tiles.iter().any(|&t| {
-                        super::chunk::point_inside_megaproject_or_nts_region(region, t, 5.0, 0)
-                    })
-                {
-                    continue;
-                }
-                if plan.id.x < cell_origin.x
-                    || plan.id.x >= cell_end.x
-                    || plan.id.y < cell_origin.y
-                    || plan.id.y >= cell_end.y
-                {
-                    continue;
-                }
-                let Some((bmin, bmax)) = bounds(plan.tiles.iter().copied()) else {
-                    continue;
-                };
-                let cx_local = ((bmin.x + bmax.x) as f32) * 0.5 - ox;
-                let cz_local = ((bmin.y + bmax.y) as f32) * 0.5 - oz;
-                let sx = ((bmax.x - bmin.x + 1).max(2)) as f32;
-                let sz = ((bmax.y - bmin.y + 1).max(2)) as f32;
-                let storeys = plan.storeys.max(1) as f32;
-                let h = match plan.kind {
-                    BuildingKind::Workshop => storeys * 3.2 + 0.8,
-                    BuildingKind::Civic | BuildingKind::Hospital | BuildingKind::Hotel => {
-                        storeys * 3.1 + 0.9
+            if has_grid_sites {
+                for plan in region.buildings_in_chunk(cc) {
+                    if !seen_ids.insert(plan.id)
+                        || region.is_legacy_building_suppressed(plan.id, None)
+                    {
+                        continue;
                     }
-                    _ => storeys * 2.65 + 0.7,
-                };
-                let base_y = if region.features().pcg_v2 {
-                    region.height_cm(plan.id) as f32 * 0.01 - 0.12
-                } else {
-                    sample_grid_y(cx_local, cz_local) - 0.12
-                };
-                let key = visual_sample(region.seed(), plan.id);
-                let wall_tint = match plan.kind {
-                    BuildingKind::Workshop => color([0.52, 0.54, 0.55], 1.0),
-                    BuildingKind::Civic | BuildingKind::Hospital => color([0.66, 0.63, 0.57], 1.0),
-                    BuildingKind::Shop | BuildingKind::Apartment => {
-                        color([0.62, 0.44, 0.36], 0.96 + 0.06 * (key & 1) as f32)
+                    if region.features().megaprojects
+                        && plan.tiles.iter().any(|&t| {
+                            super::chunk::point_inside_megaproject_or_nts_region(region, t, 5.0, 0)
+                        })
+                    {
+                        continue;
                     }
-                    _ => color([0.65, 0.60, 0.50], 0.94 + 0.08 * ((key >> 2) & 1) as f32),
-                };
-                let roof_tint = color([0.34, 0.30, 0.28], 1.0);
-                if plan.storeys >= 4 && sx >= 5.0 && sz >= 5.0 {
-                    let bid = ((plan.id.x as u32 as u64) << 32) | (plan.id.y as u32 as u64);
-                    let hr = worldgen::HighRiseMassingProfile::for_footprint(
-                        bid,
-                        plan.storeys,
-                        sx,
-                        sz,
-                        key,
-                    );
-                    let podium_h = hr.glazed_podium_height_m.min(h * 0.55).max(4.4);
-                    let shaft_h = (h - podium_h).max(2.6);
-                    let setback = hr.cornice_setback_m.clamp(0.55, 1.8);
-                    let podium_tint = color(
-                        [
-                            (wall_tint[0] * 1.10).min(0.92),
-                            (wall_tint[1] * 1.08).min(0.90),
-                            (wall_tint[2] * 1.06).min(0.86),
-                        ],
-                        1.0,
-                    );
-                    batch.box_at(
-                        Vec3::new(cx_local, base_y + podium_h * 0.5, cz_local),
-                        Vec3::new(sx, podium_h, sz),
-                        podium_tint,
-                    );
-                    batch.box_at(
-                        Vec3::new(cx_local, base_y + podium_h + 0.14, cz_local),
-                        Vec3::new(sx + 0.28, hr.cornice_height_m.clamp(0.26, 0.55), sz + 0.28),
-                        roof_tint,
-                    );
-                    let shaft_sx = (sx - 2.0 * setback).clamp(sx * 0.62, sx - 0.8).max(3.6);
-                    let shaft_sz = (sz - 2.0 * setback).clamp(sz * 0.62, sz - 0.8).max(3.6);
-                    batch.box_at(
-                        Vec3::new(cx_local, base_y + podium_h + shaft_h * 0.5, cz_local),
-                        Vec3::new(shaft_sx, shaft_h, shaft_sz),
-                        wall_tint,
-                    );
-                    let cornice_h = hr.cornice_height_m.clamp(0.42, 0.90);
-                    batch.box_at(
-                        Vec3::new(cx_local, base_y + h + cornice_h * 0.5, cz_local),
-                        Vec3::new(shaft_sx + 0.34, cornice_h, shaft_sz + 0.34),
-                        roof_tint,
-                    );
-                    let mut top_y = base_y + h + cornice_h;
-                    let mut top_sx = shaft_sx;
-                    let mut top_sz = shaft_sz;
-                    if hr.crown_storeys > 0 && shaft_sx >= 6.0 && shaft_sz >= 5.4 {
-                        let crown_sx = (shaft_sx - setback).max(3.2);
-                        let crown_sz = (shaft_sz - setback).max(3.0);
-                        let crown_h = 2.6_f32;
+                    if plan.id.x < cell_origin.x
+                        || plan.id.x >= cell_end.x
+                        || plan.id.y < cell_origin.y
+                        || plan.id.y >= cell_end.y
+                    {
+                        continue;
+                    }
+                    let Some((bmin, bmax)) = bounds(plan.tiles.iter().copied()) else {
+                        continue;
+                    };
+                    let cx_local = ((bmin.x + bmax.x) as f32) * 0.5 - ox;
+                    let cz_local = ((bmin.y + bmax.y) as f32) * 0.5 - oz;
+                    let sx = ((bmax.x - bmin.x + 1).max(2)) as f32;
+                    let sz = ((bmax.y - bmin.y + 1).max(2)) as f32;
+                    let storeys = plan.storeys.max(1) as f32;
+                    let h = match plan.kind {
+                        BuildingKind::Workshop => storeys * 3.2 + 0.8,
+                        BuildingKind::Civic | BuildingKind::Hospital | BuildingKind::Hotel => {
+                            storeys * 3.1 + 0.9
+                        }
+                        _ => storeys * 2.65 + 0.7,
+                    };
+                    let base_y = if region.features().pcg_v2 {
+                        region.height_cm(plan.id) as f32 * 0.01 - 0.12
+                    } else {
+                        sample_grid_y(cx_local, cz_local) - 0.12
+                    };
+                    let key = visual_sample(region.seed(), plan.id);
+                    let wall_tint = match plan.kind {
+                        BuildingKind::Workshop => color([0.52, 0.54, 0.55], 1.0),
+                        BuildingKind::Civic | BuildingKind::Hospital => {
+                            color([0.66, 0.63, 0.57], 1.0)
+                        }
+                        BuildingKind::Shop | BuildingKind::Apartment => {
+                            color([0.62, 0.44, 0.36], 0.96 + 0.06 * (key & 1) as f32)
+                        }
+                        _ => color([0.65, 0.60, 0.50], 0.94 + 0.08 * ((key >> 2) & 1) as f32),
+                    };
+                    let roof_tint = color([0.34, 0.30, 0.28], 1.0);
+                    if plan.storeys >= 4 && sx >= 5.0 && sz >= 5.0 {
+                        let bid = ((plan.id.x as u32 as u64) << 32) | (plan.id.y as u32 as u64);
+                        let hr = worldgen::HighRiseMassingProfile::for_footprint(
+                            bid,
+                            plan.storeys,
+                            sx,
+                            sz,
+                            key,
+                        );
+                        let podium_h = hr.glazed_podium_height_m.min(h * 0.55).max(4.4);
+                        let shaft_h = (h - podium_h).max(2.6);
+                        let setback = hr.cornice_setback_m.clamp(0.55, 1.8);
+                        let podium_tint = color(
+                            [
+                                (wall_tint[0] * 1.10).min(0.92),
+                                (wall_tint[1] * 1.08).min(0.90),
+                                (wall_tint[2] * 1.06).min(0.86),
+                            ],
+                            1.0,
+                        );
                         batch.box_at(
-                            Vec3::new(cx_local, top_y + crown_h * 0.5, cz_local),
-                            Vec3::new(crown_sx, crown_h, crown_sz),
+                            Vec3::new(cx_local, base_y + podium_h * 0.5, cz_local),
+                            Vec3::new(sx, podium_h, sz),
                             podium_tint,
                         );
-                        top_y += crown_h;
-                        top_sx = crown_sx;
-                        top_sz = crown_sz;
+                        batch.box_at(
+                            Vec3::new(cx_local, base_y + podium_h + 0.14, cz_local),
+                            Vec3::new(sx + 0.28, hr.cornice_height_m.clamp(0.26, 0.55), sz + 0.28),
+                            roof_tint,
+                        );
+                        let shaft_sx = (sx - 2.0 * setback).clamp(sx * 0.62, sx - 0.8).max(3.6);
+                        let shaft_sz = (sz - 2.0 * setback).clamp(sz * 0.62, sz - 0.8).max(3.6);
+                        batch.box_at(
+                            Vec3::new(cx_local, base_y + podium_h + shaft_h * 0.5, cz_local),
+                            Vec3::new(shaft_sx, shaft_h, shaft_sz),
+                            wall_tint,
+                        );
+                        let cornice_h = hr.cornice_height_m.clamp(0.42, 0.90);
+                        batch.box_at(
+                            Vec3::new(cx_local, base_y + h + cornice_h * 0.5, cz_local),
+                            Vec3::new(shaft_sx + 0.34, cornice_h, shaft_sz + 0.34),
+                            roof_tint,
+                        );
+                        let mut top_y = base_y + h + cornice_h;
+                        let mut top_sx = shaft_sx;
+                        let mut top_sz = shaft_sz;
+                        if hr.crown_storeys > 0 && shaft_sx >= 6.0 && shaft_sz >= 5.4 {
+                            let crown_sx = (shaft_sx - setback).max(3.2);
+                            let crown_sz = (shaft_sz - setback).max(3.0);
+                            let crown_h = 2.6_f32;
+                            batch.box_at(
+                                Vec3::new(cx_local, top_y + crown_h * 0.5, cz_local),
+                                Vec3::new(crown_sx, crown_h, crown_sz),
+                                podium_tint,
+                            );
+                            top_y += crown_h;
+                            top_sx = crown_sx;
+                            top_sz = crown_sz;
+                        }
+                        let pent_w =
+                            hr.penthouse_footprint_m[0].clamp(1.8, (top_sx * 0.65).max(1.8));
+                        let pent_d =
+                            hr.penthouse_footprint_m[1].clamp(1.8, (top_sz * 0.60).max(1.8));
+                        let pent_h = hr.penthouse_height_m.clamp(1.1, 3.2);
+                        let max_px = ((top_sx - pent_w) * 0.45).max(0.0);
+                        let max_pz = ((top_sz - pent_d) * 0.45).max(0.0);
+                        let px = hr.penthouse_anchor_local_xz[0].clamp(-max_px, max_px);
+                        let pz = hr.penthouse_anchor_local_xz[1].clamp(-max_pz, max_pz);
+                        batch.box_at(
+                            Vec3::new(cx_local + px, top_y + pent_h * 0.5, cz_local + pz),
+                            Vec3::new(pent_w, pent_h, pent_d),
+                            podium_tint,
+                        );
+                    } else {
+                        batch.box_at(
+                            Vec3::new(cx_local, base_y + h * 0.5, cz_local),
+                            Vec3::new(sx, h, sz),
+                            wall_tint,
+                        );
+                        batch.box_at(
+                            Vec3::new(cx_local, base_y + h + 0.22, cz_local),
+                            Vec3::new(sx + 0.25, 0.44, sz + 0.25),
+                            roof_tint,
+                        );
                     }
-                    let pent_w = hr.penthouse_footprint_m[0].clamp(1.8, (top_sx * 0.65).max(1.8));
-                    let pent_d = hr.penthouse_footprint_m[1].clamp(1.8, (top_sz * 0.60).max(1.8));
-                    let pent_h = hr.penthouse_height_m.clamp(1.1, 3.2);
-                    let max_px = ((top_sx - pent_w) * 0.45).max(0.0);
-                    let max_pz = ((top_sz - pent_d) * 0.45).max(0.0);
-                    let px = hr.penthouse_anchor_local_xz[0].clamp(-max_px, max_px);
-                    let pz = hr.penthouse_anchor_local_xz[1].clamp(-max_pz, max_pz);
-                    batch.box_at(
-                        Vec3::new(cx_local + px, top_y + pent_h * 0.5, cz_local + pz),
-                        Vec3::new(pent_w, pent_h, pent_d),
-                        podium_tint,
-                    );
-                } else {
-                    batch.box_at(
-                        Vec3::new(cx_local, base_y + h * 0.5, cz_local),
-                        Vec3::new(sx, h, sz),
-                        wall_tint,
-                    );
-                    batch.box_at(
-                        Vec3::new(cx_local, base_y + h + 0.22, cz_local),
-                        Vec3::new(sx + 0.25, 0.44, sz + 0.25),
-                        roof_tint,
-                    );
                 }
             }
             if region.features().non_grid_towns {
@@ -1797,6 +3133,975 @@ fn emit_ring2_buildings(
     }
 }
 
+fn emit_ring3_roads_and_bridges(
+    batch: &mut Batch,
+    region: &RegionalWorld,
+    cell_origin: Point,
+    size: i32,
+    sample_grid_y: &impl Fn(f32, f32) -> f32,
+) {
+    let atlas = region.atlas();
+    let highway_tint = color([0.26, 0.27, 0.29], 1.0);
+    let collector_tint = color([0.31, 0.32, 0.34], 1.0);
+    let bridge_deck_tint = color([0.62, 0.62, 0.60], 1.0);
+    let ox = cell_origin.x as f32;
+    let oz = cell_origin.y as f32;
+    let lo = -0.5_f32;
+    let hi = size as f32 - 0.5;
+    let margin = 16.0_f32;
+
+    let mut emit_segment = |a: Point, b: Point, hw: f32, tint: Tint| {
+        let ax = a.x as f32 - ox;
+        let az = a.y as f32 - oz;
+        let bx = b.x as f32 - ox;
+        let bz = b.y as f32 - oz;
+        if ax.max(bx) < lo - margin
+            || ax.min(bx) > hi + margin
+            || az.max(bz) < lo - margin
+            || az.min(bz) > hi + margin
+        {
+            return;
+        }
+        let dx = bx - ax;
+        let dz = bz - az;
+        let len = dx.hypot(dz);
+        if len < 2.0 {
+            return;
+        }
+        let dir_x = dx / len;
+        let dir_z = dz / len;
+        let mut t0 = 0.0_f32;
+        let mut t1 = len;
+        for (o, d) in [(ax, dir_x), (az, dir_z)] {
+            if d.abs() < 1e-6 {
+                if o < lo || o > hi {
+                    return;
+                }
+            } else {
+                let s0 = (lo - o) / d;
+                let s1 = (hi - o) / d;
+                t0 = t0.max(s0.min(s1));
+                t1 = t1.min(s0.max(s1));
+            }
+        }
+        if t1 <= t0 + 1.0 {
+            return;
+        }
+        let pieces = (((t1 - t0) / 48.0).ceil() as usize).clamp(1, 8);
+        for i in 0..pieces {
+            let s0 = t0 + (t1 - t0) * (i as f32 / pieces as f32);
+            let s1 = t0 + (t1 - t0) * ((i + 1) as f32 / pieces as f32);
+            let p0 = Vec2::new(ax + dir_x * s0, az + dir_z * s0);
+            let p1 = Vec2::new(ax + dir_x * s1, az + dir_z * s1);
+            let mid_w = Point::new(
+                cell_origin.x + (0.5 * (p0.x + p1.x)).round() as i32,
+                cell_origin.y + (0.5 * (p0.y + p1.y)).round() as i32,
+            );
+            let over_water = atlas
+                .sample(mid_w)
+                .is_some_and(|s| s.water || s.land_use == LandUse::Water);
+            let lift = if over_water { 1.45 } else { 0.14 };
+            let deck_hw = if over_water { hw + 1.5 } else { hw };
+            let seg_tint = if over_water { bridge_deck_tint } else { tint };
+            let perp = Vec2::new(-dir_z, dir_x) * deck_hw;
+            let y0 = sample_grid_y(p0.x, p0.y) + lift;
+            let y1 = sample_grid_y(p1.x, p1.y) + lift;
+            let c0 = p0 - perp;
+            let c1 = p0 + perp;
+            let c2 = p1 + perp;
+            let c3 = p1 - perp;
+            batch.face(
+                [
+                    Vec3::new(c0.x, y0, c0.y),
+                    Vec3::new(c1.x, y0, c1.y),
+                    Vec3::new(c2.x, y1, c2.y),
+                    Vec3::new(c3.x, y1, c3.y),
+                ],
+                seg_tint,
+            );
+        }
+    };
+
+    for link in atlas.roads() {
+        let hw = (link.class.half_width_metres().max(4) as f32) * 1.15;
+        let tint = if link.class == worldgen::region::RoadClass::Highway {
+            highway_tint
+        } else {
+            collector_tint
+        };
+        for seg in link.points.windows(2) {
+            emit_segment(seg[0], seg[1], hw, tint);
+        }
+    }
+    if region.features().urban_planning_v1 {
+        for chord in region.gravity_road_links() {
+            let hw = (chord.class.half_width_metres().max(3) as f32) * 1.1;
+            for seg in chord.polyline().windows(2) {
+                emit_segment(seg[0], seg[1], hw, collector_tint);
+            }
+        }
+    }
+    let citadel_road = region.citadel_approach_road();
+    if citadel_road.len() >= 2 {
+        for seg in citadel_road.windows(2) {
+            emit_segment(seg[0], seg[1], 4.5, collector_tint);
+        }
+    }
+    // Emit airport runways in Ring 3 so major airfields read cleanly across 0.58–2.88 km.
+    let cell_end = Point::new(cell_origin.x + size, cell_origin.y + size);
+    let no_excluded = FxHashSet::default();
+    emit_ring2_airports(
+        batch,
+        region,
+        cell_origin,
+        cell_end,
+        &no_excluded,
+        sample_grid_y,
+    );
+}
+
+fn emit_highrise_silhouette(
+    batch: &mut Batch,
+    center_xz: Vec2,
+    base_y: f32,
+    sx: f32,
+    sz: f32,
+    total_h: f32,
+    rot: Quat,
+    hr: worldgen::HighRiseMassingProfile,
+    wall_tint: Tint,
+    roof_tint: Tint,
+    compact_ring4: bool,
+) {
+    let podium_h = hr.glazed_podium_height_m.min(total_h * 0.52).max(4.6);
+    let shaft_h = (total_h - podium_h).max(3.0);
+    let setback = hr.cornice_setback_m.clamp(0.55, 2.0);
+    let shaft_sx = (sx - 2.0 * setback).clamp(sx * 0.62, sx - 0.8).max(3.6);
+    let shaft_sz = (sz - 2.0 * setback).clamp(sz * 0.62, sz - 0.8).max(3.6);
+    let podium_tint = color(
+        [
+            (wall_tint[0] * 1.08).min(0.90),
+            (wall_tint[1] * 1.06).min(0.88),
+            (wall_tint[2] * 1.04).min(0.86),
+        ],
+        1.0,
+    );
+    batch.oriented_box(
+        Vec3::new(center_xz.x, base_y + podium_h * 0.5, center_xz.y),
+        Vec3::new(sx, podium_h, sz),
+        rot,
+        podium_tint,
+    );
+    batch.oriented_box(
+        Vec3::new(center_xz.x, base_y + podium_h + shaft_h * 0.5, center_xz.y),
+        Vec3::new(shaft_sx, shaft_h, shaft_sz),
+        rot,
+        wall_tint,
+    );
+    let mut top_y = base_y + total_h;
+    if !compact_ring4 && hr.crown_storeys > 0 && shaft_sx >= 5.4 && shaft_sz >= 5.0 {
+        let crown_sx = (shaft_sx - setback).max(3.2);
+        let crown_sz = (shaft_sz - setback).max(3.0);
+        let crown_h = 2.8_f32;
+        batch.oriented_box(
+            Vec3::new(center_xz.x, top_y + crown_h * 0.5, center_xz.y),
+            Vec3::new(crown_sx, crown_h, crown_sz),
+            rot,
+            podium_tint,
+        );
+        top_y += crown_h;
+    }
+    let pent_w = hr.penthouse_footprint_m[0].clamp(2.2, (shaft_sx * 0.60).max(2.2));
+    let pent_d = hr.penthouse_footprint_m[1].clamp(2.2, (shaft_sz * 0.58).max(2.2));
+    let pent_h = hr.penthouse_height_m.clamp(1.4, 3.8);
+    batch.oriented_box(
+        Vec3::new(center_xz.x, top_y + pent_h * 0.5, center_xz.y),
+        Vec3::new(pent_w, pent_h, pent_d),
+        rot,
+        roof_tint,
+    );
+}
+
+fn emit_ring3_buildings_and_skyline(
+    terrain_batch: &mut Batch,
+    bldg_batch: &mut Batch,
+    region: &RegionalWorld,
+    cell_origin: Point,
+    cell_end: Point,
+    sample_grid_y: &impl Fn(f32, f32) -> f32,
+) {
+    let min_c = cell_origin.chunk();
+    let max_c = Point::new(cell_end.x - 1, cell_end.y - 1).chunk();
+    let ox = cell_origin.x as f32;
+    let oz = cell_origin.y as f32;
+    let atlas = region.atlas();
+    let seed = region.seed();
+    let use_relief = region.features().pcg_v2 || region.features().geology_v3;
+    let non_grid = region.features().non_grid_towns;
+    let roof_tint = color([0.32, 0.30, 0.29], 1.0);
+
+    // 1. O(1) airport terminals & ATC towers overlapping this Ring-3 cell.
+    for airport in region.airports() {
+        let Some((tmin, tmax)) = bounds(airport.terminal.tiles.iter().copied()) else {
+            continue;
+        };
+        let cx_w = ((tmin.x + tmax.x) as f32) * 0.5;
+        let cz_w = ((tmin.y + tmax.y) as f32) * 0.5;
+        if cx_w < ox || cx_w >= cell_end.x as f32 || cz_w < oz || cz_w >= cell_end.y as f32 {
+            continue;
+        }
+        let cx_local = cx_w - ox;
+        let cz_local = cz_w - oz;
+        let sx = ((tmax.x - tmin.x + 1).max(18)) as f32;
+        let sz = ((tmax.y - tmin.y + 1).max(14)) as f32;
+        let base_y = if use_relief {
+            region.height_cm(airport.id) as f32 * 0.01 - 0.15
+        } else {
+            sample_grid_y(cx_local, cz_local) - 0.15
+        };
+        bldg_batch.box_at(
+            Vec3::new(cx_local, base_y + 5.0, cz_local),
+            Vec3::new(sx, 10.0, sz),
+            color([0.74, 0.75, 0.76], 1.0),
+        );
+        bldg_batch.box_at(
+            Vec3::new(cx_local + sx * 0.35, base_y + 12.0, cz_local),
+            Vec3::new(5.5, 24.0, 5.5),
+            color([0.76, 0.76, 0.74], 1.0),
+        );
+    }
+
+    // 2. O(1) low-poly urban/suburban/town/village silhouette blocks merged into `terrain_batch`
+    // (0 `buildings_in_chunk` calls and 0 extra GPU draw calls outside downtown cores!).
+    let step = RING3_CELL_M / RING3_SUBDIV as i32; // 48 m
+    for gz in 0..RING3_SUBDIV {
+        let wz = cell_origin.y + gz as i32 * step + step / 2;
+        let lz = (gz as i32 * step + step / 2) as f32 - 0.5;
+        for gx in 0..RING3_SUBDIV {
+            let wx = cell_origin.x + gx as i32 * step + step / 2;
+            let lx = (gx as i32 * step + step / 2) as f32 - 0.5;
+            let p = Point::new(wx, wz);
+            let Some(s) = atlas.sample(p) else {
+                continue;
+            };
+            if s.water
+                || s.road.is_some()
+                || !matches!(
+                    s.land_use,
+                    LandUse::Urban | LandUse::Suburban | LandUse::Town | LandUse::Village
+                )
+                || (non_grid && region.point_inside_non_grid_town_core(p))
+            {
+                continue;
+            }
+            let h_hash = visual_sample(seed, p);
+            let base_y = sample_grid_y(lx, lz) - 0.18;
+            let (blocks, h_base, h_span, w_span) = match s.settlement.map(|st| st.kind) {
+                Some(worldgen::region::SettlementKind::Metro) => match s.land_use {
+                    LandUse::Urban => (2usize, 11.5_f32, 11.0_f32, 16.0_f32),
+                    _ => (1usize, 6.2_f32, 5.5_f32, 13.0_f32),
+                },
+                Some(worldgen::region::SettlementKind::Regional) => (1, 7.5, 6.5, 14.0),
+                Some(worldgen::region::SettlementKind::Town) => (1, 5.8, 4.2, 12.0),
+                _ => {
+                    if !h_hash.is_multiple_of(2) {
+                        continue;
+                    }
+                    (1, 4.6, 3.0, 10.0)
+                }
+            };
+            for b_idx in 0..blocks {
+                let bh = h_hash.rotate_left((b_idx as u32) * 19 + 7);
+                let jx = (((bh & 0xff) as f32 / 255.0) - 0.5) * 20.0;
+                let jz = ((((bh >> 8) & 0xff) as f32 / 255.0) - 0.5) * 20.0;
+                let sx = w_span * (0.72 + ((bh >> 16) & 15) as f32 / 15.0 * 0.50);
+                let sz = w_span * (0.70 + ((bh >> 20) & 15) as f32 / 15.0 * 0.48);
+                let h = h_base + ((bh >> 24) & 31) as f32 / 31.0 * h_span;
+                let wall_tint = match (bh >> 29) & 3 {
+                    0 => color([0.64, 0.60, 0.52], 1.0),
+                    1 => color([0.60, 0.47, 0.40], 1.0),
+                    2 => color([0.55, 0.56, 0.58], 1.0),
+                    _ => color([0.66, 0.64, 0.58], 1.0),
+                };
+                terrain_batch.box_at(
+                    Vec3::new(lx + jx, base_y + h * 0.5, lz + jz),
+                    Vec3::new(sx, h, sz),
+                    wall_tint,
+                );
+                terrain_batch.box_at(
+                    Vec3::new(lx + jx, base_y + h + 0.30, lz + jz),
+                    Vec3::new(sx + 0.3, 0.60, sz + 0.3),
+                    roof_tint,
+                );
+            }
+        }
+    }
+
+    // 3. Real `HighRiseMassingProfile` downtown skyline towers (`storeys >= 4`): ONLY scan chunks
+    // inside `DOWNTOWN_RADIUS_METRES` of a Metro/Regional hub (`<= ~16` Ring-3 cells globally,
+    // `2×2` chunk stride, capped at `<= 40` towers/cell — avoids 61,440 suburban `buildings_in_chunk` calls!).
+    let dt_r = worldgen::regional::DOWNTOWN_RADIUS_METRES;
+    let dt_r2 = i64::from(dt_r) * i64::from(dt_r);
+    let dt_centers: Vec<Point> = atlas
+        .settlements()
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                worldgen::region::SettlementKind::Metro
+                    | worldgen::region::SettlementKind::Regional
+            ) && s.center.x + dt_r >= cell_origin.x
+                && s.center.x - dt_r <= cell_end.x
+                && s.center.y + dt_r >= cell_origin.y
+                && s.center.y - dt_r <= cell_end.y
+        })
+        .map(|s| s.center)
+        .collect();
+
+    if !dt_centers.is_empty() {
+        let mut seen_ids = FxHashSet::default();
+        let mut emitted_towers = 0usize;
+        let mut cy = min_c.y;
+        while cy <= max_c.y && emitted_towers < 40 {
+            let mut cx = min_c.x;
+            while cx <= max_c.x && emitted_towers < 40 {
+                let cc = ChunkCoord::new(cx, cy);
+                let co = cc.origin();
+                let c_mid = Point::new(co.x + CHUNK_SIZE / 2, co.y + CHUNK_SIZE / 2);
+                let in_core = dt_centers.iter().any(|&center| {
+                    let dx = i64::from(c_mid.x - center.x);
+                    let dz = i64::from(c_mid.y - center.y);
+                    dx * dx + dz * dz <= dt_r2
+                });
+                if in_core {
+                    for plan in region.buildings_in_chunk(cc) {
+                        if plan.storeys < 4
+                            || !seen_ids.insert(plan.id)
+                            || region.is_legacy_building_suppressed(plan.id, None)
+                            || plan.id.x < cell_origin.x
+                            || plan.id.x >= cell_end.x
+                            || plan.id.y < cell_origin.y
+                            || plan.id.y >= cell_end.y
+                        {
+                            continue;
+                        }
+                        let Some((bmin, bmax)) = bounds(plan.tiles.iter().copied()) else {
+                            continue;
+                        };
+                        let sx = ((bmax.x - bmin.x + 1).max(5)) as f32;
+                        let sz = ((bmax.y - bmin.y + 1).max(5)) as f32;
+                        let cx_local = ((bmin.x + bmax.x) as f32) * 0.5 - ox;
+                        let cz_local = ((bmin.y + bmax.y) as f32) * 0.5 - oz;
+                        let base_y = if use_relief {
+                            region.height_cm(plan.id) as f32 * 0.01 - 0.18
+                        } else {
+                            sample_grid_y(cx_local, cz_local) - 0.18
+                        };
+                        let key = visual_sample(seed, plan.id);
+                        let bid = ((plan.id.x as u32 as u64) << 32) | (plan.id.y as u32 as u64);
+                        let hr = worldgen::HighRiseMassingProfile::for_footprint(
+                            bid,
+                            plan.storeys,
+                            sx,
+                            sz,
+                            key,
+                        );
+                        let wall_tint = match plan.kind {
+                            BuildingKind::Civic | BuildingKind::Hospital => {
+                                color([0.66, 0.63, 0.57], 1.0)
+                            }
+                            BuildingKind::Hotel | BuildingKind::Apartment => {
+                                color([0.60, 0.52, 0.46], 0.96 + 0.06 * (key & 1) as f32)
+                            }
+                            _ => color([0.56, 0.58, 0.62], 1.0),
+                        };
+                        emit_highrise_silhouette(
+                            bldg_batch,
+                            Vec2::new(cx_local, cz_local),
+                            base_y,
+                            sx,
+                            sz,
+                            hr.total_height_m.max(f32::from(plan.storeys) * 3.1),
+                            Quat::IDENTITY,
+                            hr,
+                            wall_tint,
+                            roof_tint,
+                            false,
+                        );
+                        emitted_towers += 1;
+                        if emitted_towers >= 40 {
+                            break;
+                        }
+                    }
+                }
+                cx += 2;
+            }
+            cy += 2;
+        }
+    }
+
+    // 4. O(1) non-grid town high-rise/tall silhouettes & `pcg_v2` outer rural barns/silos.
+    if non_grid {
+        let mut emitted_ng = 0usize;
+        for cy in min_c.y..=max_c.y {
+            for cx in min_c.x..=max_c.x {
+                if emitted_ng >= 48 {
+                    break;
+                }
+                let cc = ChunkCoord::new(cx, cy);
+                if !region.chunk_inside_non_grid_town_core(cc) {
+                    continue;
+                }
+                for b in region.non_grid_buildings_in_chunk(cc) {
+                    let bx = b.obb.center[0] as f32;
+                    let bz = b.obb.center[1] as f32;
+                    if bx < ox || bx >= cell_end.x as f32 || bz < oz || bz >= cell_end.y as f32 {
+                        continue;
+                    }
+                    let spec = super::non_grid::building_massing_spec(&b);
+                    if spec.eave_h <= 0.1 || (spec.storeys < 3 && spec.highrise.is_none()) {
+                        continue;
+                    }
+                    let cx_local = bx - ox;
+                    let cz_local = bz - oz;
+                    let bp = Point::new(bx.round() as i32, bz.round() as i32);
+                    let base_y = if use_relief {
+                        region.height_cm(bp) as f32 * 0.01 - 0.55
+                    } else {
+                        sample_grid_y(cx_local, cz_local) - 0.20
+                    };
+                    let sx = (b.obb.half_extents[0] as f32) * 2.0;
+                    let sz = (b.obb.half_extents[1] as f32) * 2.0;
+                    let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
+                    if let Some(hr) = spec.highrise {
+                        emit_highrise_silhouette(
+                            bldg_batch,
+                            Vec2::new(cx_local, cz_local),
+                            base_y,
+                            sx,
+                            sz,
+                            spec.eave_h.max(hr.total_height_m),
+                            rot,
+                            hr,
+                            spec.wall_tint,
+                            spec.roof_tint,
+                            false,
+                        );
+                    } else {
+                        terrain_batch.oriented_box(
+                            Vec3::new(cx_local, base_y + spec.eave_h * 0.5, cz_local),
+                            Vec3::new(sx, spec.eave_h, sz),
+                            rot,
+                            spec.wall_tint,
+                        );
+                        terrain_batch.oriented_box(
+                            Vec3::new(cx_local, base_y + spec.eave_h + 0.4, cz_local),
+                            Vec3::new(sx + 0.3, 0.8, sz + 0.3),
+                            rot,
+                            spec.roof_tint,
+                        );
+                    }
+                    emitted_ng += 1;
+                    if emitted_ng >= 48 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if region.features().pcg_v2 {
+        for cy in min_c.y..=max_c.y {
+            for cx in min_c.x..=max_c.x {
+                let cc = ChunkCoord::new(cx, cy);
+                for rplan in region.outer_rural_interiors_in_chunk(cc) {
+                    if rplan.owner_chunk() != cc {
+                        continue;
+                    }
+                    let bx = rplan.frame.obb.center[0] as f32;
+                    let bz = rplan.frame.obb.center[1] as f32;
+                    if bx < ox || bx >= cell_end.x as f32 || bz < oz || bz >= cell_end.y as f32 {
+                        continue;
+                    }
+                    let cx_local = bx - ox;
+                    let cz_local = bz - oz;
+                    let base_y = rplan.elevation_m - 0.18;
+                    let sx = (rplan.frame.obb.half_extents[0] as f32) * 2.0;
+                    let sz = (rplan.frame.obb.half_extents[1] as f32) * 2.0;
+                    let h = f32::from(rplan.storeys.max(1)) * 3.0;
+                    let rot = Quat::from_rotation_y(-(rplan.frame.obb.angle_rad as f32));
+                    let (wall_c, roof_c) = match rplan.archetype {
+                        worldgen::OuterRuralArchetype::FarmlandHomestead => (
+                            color([0.78, 0.74, 0.64], 1.0),
+                            color([0.30, 0.27, 0.25], 1.0),
+                        ),
+                        worldgen::OuterRuralArchetype::TimberBarn => (
+                            color([0.56, 0.20, 0.17], 1.0),
+                            color([0.24, 0.22, 0.21], 1.0),
+                        ),
+                        worldgen::OuterRuralArchetype::GrainSiloGranary => (
+                            color([0.64, 0.59, 0.50], 1.0),
+                            color([0.38, 0.41, 0.44], 1.0),
+                        ),
+                        worldgen::OuterRuralArchetype::RuralGeneralStore => (
+                            color([0.74, 0.64, 0.46], 1.0),
+                            color([0.28, 0.31, 0.27], 1.0),
+                        ),
+                    };
+                    terrain_batch.oriented_box(
+                        Vec3::new(cx_local, base_y + h * 0.5, cz_local),
+                        Vec3::new(sx, h, sz),
+                        rot,
+                        wall_c,
+                    );
+                    terrain_batch.oriented_box(
+                        Vec3::new(cx_local, base_y + h + 0.55, cz_local),
+                        Vec3::new(sx + 0.5, 1.1, sz + 0.5),
+                        rot,
+                        roof_c,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Emit a deterministic 14-tower `HighRiseMassingProfile` downtown skyline cluster anchored on a
+/// `RegionalLandmark` (`0` `buildings_in_chunk` calls -> `< 0.02 ms` on worker threads!).
+fn emit_ring4_downtown_skyline_cluster(
+    batch: &mut Batch,
+    seed: u64,
+    lm: &worldgen::RegionalLandmark,
+    local_xz: Vec2,
+    tower_wall: Tint,
+    tower_roof: Tint,
+) {
+    let spire_h = lm.silhouette_height_m.clamp(42.0, 128.0);
+    let base_y = lm.elevation_m - 0.35;
+    let anchor = lm.anchor;
+    let lx = local_xz.x;
+    let lz = local_xz.y;
+    let offsets: &[(f32, f32, f32, f32, f32)] = &[
+        (0.0, 0.0, 26.0, 26.0, 1.00),
+        (-44.0, 18.0, 22.0, 20.0, 0.84),
+        (46.0, -24.0, 24.0, 22.0, 0.88),
+        (-24.0, -48.0, 20.0, 22.0, 0.76),
+        (32.0, 42.0, 22.0, 18.0, 0.78),
+        (-86.0, -14.0, 20.0, 18.0, 0.66),
+        (92.0, 28.0, 20.0, 20.0, 0.68),
+        (16.0, -96.0, 18.0, 20.0, 0.64),
+        (-36.0, 88.0, 20.0, 18.0, 0.62),
+        (82.0, -76.0, 18.0, 18.0, 0.58),
+        (-78.0, 68.0, 18.0, 18.0, 0.55),
+        (134.0, -18.0, 16.0, 16.0, 0.50),
+        (-128.0, -52.0, 16.0, 16.0, 0.48),
+        (12.0, 126.0, 16.0, 16.0, 0.46),
+    ];
+    for (idx, &(dx, dz, w, d, frac)) in offsets.iter().enumerate() {
+        let key = visual_sample(seed ^ (idx as u64).wrapping_mul(0x9e37_79b9), anchor);
+        let h = (spire_h * frac).max(20.0);
+        let storeys = (h / 3.4).round().clamp(6.0, 36.0) as u8;
+        let bid = ((anchor.x as u32 as u64) << 32) ^ (anchor.y as u32 as u64) ^ (idx as u64);
+        let hr = worldgen::HighRiseMassingProfile::for_footprint(bid, storeys, w, d, key);
+        let shade = 0.92 + ((key & 7) as f32 / 7.0) * 0.14;
+        let wall = color(
+            [
+                (tower_wall[0] * shade).min(0.86),
+                (tower_wall[1] * shade).min(0.86),
+                (tower_wall[2] * shade).min(0.88),
+            ],
+            1.0,
+        );
+        emit_highrise_silhouette(
+            batch,
+            Vec2::new(lx + dx, lz + dz),
+            base_y,
+            w,
+            d,
+            h,
+            Quat::IDENTITY,
+            hr,
+            wall,
+            tower_roof,
+            true,
+        );
+    }
+}
+
+struct Ring4BuiltGeometry {
+    terrain: Batch,
+    landmarks: Batch,
+    landmark_count: usize,
+}
+
+fn build_ring4_region_cpu(
+    region: &RegionalWorld,
+    cell_origin: Point,
+    span_m: i32,
+    subdiv: usize,
+    r3_min_c3: Point,
+    r3_max_c3: Point,
+    merge_landmarks_into_terrain: bool,
+) -> Ring4BuiltGeometry {
+    let cell_end = Point::new(cell_origin.x + span_m, cell_origin.y + span_m);
+    let step = span_m / subdiv as i32;
+    let n = subdiv;
+    let stride = n + 1;
+
+    let r3_min_w = Point::new(
+        r3_min_c3.x.saturating_mul(RING3_CELL_M),
+        r3_min_c3.y.saturating_mul(RING3_CELL_M),
+    );
+    let r3_max_w = Point::new(
+        r3_max_c3.x.saturating_mul(RING3_CELL_M),
+        r3_max_c3.y.saturating_mul(RING3_CELL_M),
+    );
+
+    let atlas = region.atlas();
+    let geology_v3 = region.features().geology_v3;
+    let use_relief = region.features().pcg_v2 || geology_v3;
+    let seed = region.seed();
+    let mut heights_m = vec![0.0_f32; stride * stride];
+    for gz in 0..stride {
+        let wz = cell_origin.y + gz as i32 * step;
+        for gx in 0..stride {
+            let wx = cell_origin.x + gx as i32 * step;
+            let h_cm = if use_relief {
+                region.height_cm(Point::new(wx, wz))
+            } else {
+                0
+            };
+            heights_m[gz * stride + gx] = h_cm as f32 * 0.01;
+        }
+    }
+
+    let mut batch = Batch::default();
+    let mut landmark_batch = Batch::default();
+    let base_idx = batch.positions.len() as u32;
+    for gz in 0..stride {
+        let lz = (gz as i32 * step) as f32 - 0.5;
+        let wz = cell_origin.y + gz as i32 * step;
+        for gx in 0..stride {
+            let lx = (gx as i32 * step) as f32 - 0.5;
+            let wx = cell_origin.x + gx as i32 * step;
+            let idx = gz * stride + gx;
+            batch
+                .positions
+                .push([lx, heights_m[idx] + TERRAIN_Y_BIAS - 0.08, lz]);
+            let hx0 = if gx > 0 {
+                heights_m[idx - 1]
+            } else {
+                heights_m[idx]
+            };
+            let hx1 = if gx + 1 < stride {
+                heights_m[idx + 1]
+            } else {
+                heights_m[idx]
+            };
+            let hz0 = if gz > 0 {
+                heights_m[idx - stride]
+            } else {
+                heights_m[idx]
+            };
+            let hz1 = if gz + 1 < stride {
+                heights_m[idx + stride]
+            } else {
+                heights_m[idx]
+            };
+            let dx = if gx > 0 && gx + 1 < stride { 2.0 } else { 1.0 } * step as f32;
+            let dz = if gz > 0 && gz + 1 < stride { 2.0 } else { 1.0 } * step as f32;
+            let nrm = Vec3::new(-(hx1 - hx0) / dx, 1.0, -(hz1 - hz0) / dz).normalize_or_zero();
+            batch.normals.push(nrm.to_array());
+
+            let p = Point::new(wx, wz);
+            let h_m = heights_m[idx];
+            let tint = match atlas.sample(p) {
+                None => color([0.22, 0.29, 0.18], 1.0),
+                Some(s) if s.water || s.land_use == LandUse::Water => {
+                    if geology_v3 {
+                        color([0.16, 0.44, 0.48], 1.0)
+                    } else {
+                        color([0.27, 0.42, 0.43], 1.0)
+                    }
+                }
+                Some(s) if geology_v3 && s.settlement.is_none() => {
+                    use worldgen::region::geology::{WhittakerBiome, sample_geology};
+                    let g = sample_geology(seed, p);
+                    if h_m >= 1_440.0 {
+                        let snow_w = ((h_m - 1_420.0) / 280.0).clamp(0.0, 1.0)
+                            * ((nrm.y - 0.54) / 0.24).clamp(0.0, 1.0);
+                        color(
+                            [
+                                0.38 + (0.90 - 0.38) * snow_w,
+                                0.40 + (0.93 - 0.40) * snow_w,
+                                0.44 + (0.97 - 0.44) * snow_w,
+                            ],
+                            1.0,
+                        )
+                    } else if nrm.y < 0.72 {
+                        match g.biome {
+                            WhittakerBiome::RedrockBadlands | WhittakerBiome::SandDesert => {
+                                color([0.66, 0.49, 0.35], 1.0)
+                            }
+                            _ => color([0.44, 0.43, 0.41], 1.0),
+                        }
+                    } else {
+                        match g.biome {
+                            WhittakerBiome::AlpineGlacier => color([0.84, 0.88, 0.94], 1.0),
+                            WhittakerBiome::SubalpineConifer => color([0.14, 0.26, 0.19], 1.0),
+                            WhittakerBiome::MontanePine => color([0.18, 0.31, 0.20], 1.0),
+                            WhittakerBiome::SandDesert => color([0.74, 0.65, 0.48], 1.0),
+                            WhittakerBiome::RedrockBadlands => color([0.69, 0.54, 0.39], 1.0),
+                            WhittakerBiome::AridSteppe => color([0.56, 0.50, 0.33], 1.0),
+                            _ => color([0.24, 0.36, 0.20], 1.0),
+                        }
+                    }
+                }
+                Some(s) => match s.land_use {
+                    LandUse::Woodland => color([0.21, 0.32, 0.18], 1.0),
+                    LandUse::Cropland => color([0.44, 0.50, 0.29], 1.0),
+                    LandUse::Wetland => color([0.34, 0.42, 0.27], 1.0),
+                    LandUse::Urban | LandUse::Suburban => color([0.44, 0.45, 0.42], 1.0),
+                    LandUse::Town | LandUse::Village => color([0.46, 0.51, 0.34], 1.0),
+                    LandUse::Pasture => color([0.46, 0.53, 0.30], 1.0),
+                    LandUse::Water => color([0.27, 0.42, 0.43], 1.0),
+                },
+            };
+            batch.colors.push(tint);
+        }
+    }
+
+    let water_tint = if geology_v3 {
+        color([0.16, 0.44, 0.48], 1.0)
+    } else {
+        color([0.27, 0.42, 0.43], 1.0)
+    };
+    let inside_ring3 = |pt: Point| {
+        pt.x >= r3_min_w.x && pt.x < r3_max_w.x && pt.y >= r3_min_w.y && pt.y < r3_max_w.y
+    };
+
+    for gz in 0..n {
+        let qz = cell_origin.y + gz as i32 * step + step / 2;
+        for gx in 0..n {
+            let qx = cell_origin.x + gx as i32 * step + step / 2;
+            let qp = Point::new(qx, qz);
+            if inside_ring3(qp) {
+                continue;
+            }
+            let i00 = base_idx + (gz * stride + gx) as u32;
+            let i10 = i00 + 1;
+            let i01 = i00 + stride as u32;
+            let i11 = i01 + 1;
+            batch.indices.extend([i00, i01, i11, i00, i11, i10]);
+
+            // Lake & Great Lake coast flat water horizon planes.
+            if let Some(sample) = atlas.sample(qp)
+                && (sample.water || sample.land_use == LandUse::Water)
+            {
+                let h_avg = (heights_m[gz * stride + gx]
+                    + heights_m[gz * stride + gx + 1]
+                    + heights_m[(gz + 1) * stride + gx]
+                    + heights_m[(gz + 1) * stride + gx + 1])
+                    * 0.25;
+                let water_y = if use_relief {
+                    f32::from(sample.elevation_m).max(h_avg + 0.12)
+                } else {
+                    h_avg + 0.12
+                };
+                let lx = (gx as i32 * step) as f32 + step as f32 * 0.5 - 0.5;
+                let lz = (gz as i32 * step) as f32 + step as f32 * 0.5 - 0.5;
+                batch.horizontal(
+                    Vec3::new(lx, water_y, lz),
+                    Vec2::splat(step as f32),
+                    water_tint,
+                );
+            }
+        }
+    }
+
+    // Emit major horizon landmarks from `RegionalLandmarkCatalog` outside the Ring-3 cutout window.
+    let mut landmark_count = 0usize;
+    let mut emitted_citadel = false;
+    let mut emitted_megaprojects = false;
+    let tower_wall = color([0.56, 0.58, 0.62], 1.0);
+    let tower_roof = color([0.28, 0.30, 0.34], 1.0);
+    let lm_target = if merge_landmarks_into_terrain {
+        &mut batch
+    } else {
+        &mut landmark_batch
+    };
+
+    for lm in region.landmarks().all() {
+        if lm.anchor.x < cell_origin.x
+            || lm.anchor.x >= cell_end.x
+            || lm.anchor.y < cell_origin.y
+            || lm.anchor.y >= cell_end.y
+            || inside_ring3(lm.anchor)
+        {
+            continue;
+        }
+        let lx = (lm.anchor.x - cell_origin.x) as f32;
+        let lz = (lm.anchor.y - cell_origin.y) as f32;
+        match lm.kind {
+            worldgen::LandmarkKind::AlpineCitadel => {
+                if let Some(citadel) = region.citadel() {
+                    emit_distant_citadel_silhouette(lm_target, citadel, cell_origin, 4);
+                    emitted_citadel = true;
+                    landmark_count += 1;
+                }
+            }
+            worldgen::LandmarkKind::CableStayedCrossing
+            | worldgen::LandmarkKind::GrandCentralStation => {
+                if !emitted_megaprojects {
+                    super::megaprojects::emit_distant_megaprojects(
+                        lm_target,
+                        region,
+                        cell_origin,
+                        cell_end,
+                        &[],
+                    );
+                    emitted_megaprojects = true;
+                }
+                landmark_count += 1;
+            }
+            worldgen::LandmarkKind::DowntownSkyline => {
+                emit_ring4_downtown_skyline_cluster(
+                    lm_target,
+                    seed,
+                    lm,
+                    Vec2::new(lx, lz),
+                    tower_wall,
+                    tower_roof,
+                );
+                landmark_count += 1;
+            }
+            worldgen::LandmarkKind::AirTerminal => {
+                let by = lm.elevation_m - 0.25;
+                let h = lm.silhouette_height_m.clamp(16.0, 36.0);
+                lm_target.box_at(
+                    Vec3::new(lx, by + 5.5, lz),
+                    Vec3::new(56.0, 11.0, 28.0),
+                    color([0.72, 0.73, 0.75], 1.0),
+                );
+                lm_target.box_at(
+                    Vec3::new(lx + 24.0, by + h * 0.5, lz),
+                    Vec3::new(8.0, h, 8.0),
+                    tower_wall,
+                );
+                landmark_count += 1;
+            }
+            worldgen::LandmarkKind::SettlementCenter if lm.silhouette_height_m >= 18.0 => {
+                let by = lm.elevation_m - 0.25;
+                let h = lm.silhouette_height_m.clamp(18.0, 48.0);
+                lm_target.box_at(
+                    Vec3::new(lx, by + h * 0.5, lz),
+                    Vec3::new(22.0, h, 22.0),
+                    color([0.62, 0.59, 0.54], 1.0),
+                );
+                lm_target.box_at(
+                    Vec3::new(lx + 28.0, by + h * 0.35, lz - 18.0),
+                    Vec3::new(18.0, h * 0.7, 18.0),
+                    color([0.58, 0.54, 0.49], 1.0),
+                );
+                landmark_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    // Ensure Alpine Citadel & Megaprojects still render in Ring 4 even if anchor falls outside catalog filter.
+    if !emitted_citadel
+        && let Some(citadel) = region.citadel()
+        && citadel.anchor.x >= cell_origin.x
+        && citadel.anchor.x < cell_end.x
+        && citadel.anchor.y >= cell_origin.y
+        && citadel.anchor.y < cell_end.y
+        && !inside_ring3(citadel.anchor)
+    {
+        emit_distant_citadel_silhouette(lm_target, citadel, cell_origin, 4);
+        landmark_count += 1;
+    }
+    if !emitted_megaprojects && region.features().megaprojects {
+        let before = lm_target.indices.len();
+        super::megaprojects::emit_distant_megaprojects(
+            lm_target,
+            region,
+            cell_origin,
+            cell_end,
+            &[],
+        );
+        if lm_target.indices.len() > before {
+            landmark_count += 1;
+        }
+    }
+
+    Ring4BuiltGeometry {
+        terrain: batch,
+        landmarks: landmark_batch,
+        landmark_count,
+    }
+}
+
+/// Pure CPU builder for one Ring 4 (`2.88–24 km`, `1,536 m` cell, `192 m` DEM step) macro-horizon
+/// cell rendering coarse relief, lake coasts, and major horizon landmarks coordinated via
+/// `RegionalWorld::landmarks()`.
+pub fn build_ring4_cell_cpu(region: &RegionalWorld, key: Ring4CellKey) -> BuiltRing4Cell {
+    let cell_origin = key.world_origin();
+    let built = build_ring4_region_cpu(
+        region,
+        cell_origin,
+        RING4_CELL_M,
+        RING4_SUBDIV,
+        key.r3_min_c3,
+        key.r3_max_c3,
+        false,
+    );
+    let vertex_count = built.terrain.positions.len() + built.landmarks.positions.len();
+    let triangle_count = (built.terrain.indices.len() + built.landmarks.indices.len()) / 3;
+    let bounds = built.terrain.bounds().or_else(|| built.landmarks.bounds());
+    let mesh = (!built.terrain.indices.is_empty()).then(|| built.terrain.into_mesh());
+    let landmark_mesh = (!built.landmarks.indices.is_empty()).then(|| built.landmarks.into_mesh());
+    BuiltRing4Cell {
+        key,
+        world_origin: cell_origin,
+        mesh,
+        landmark_mesh,
+        bounds,
+        vertex_count,
+        triangle_count,
+        landmark_count: built.landmark_count,
+    }
+}
+
+/// Pure CPU builder for one batched Ring 4 (`6,144 m` = `4×4` `1,536 m` cells) GPU macro-sector,
+/// merging relief, lake coasts, Downtown Skyline, Alpine Citadel, and Cable-Stayed Crossing pylons
+/// into ONE single `Mesh3d` draw call (`<= 64` GPU entities for the entire `48 km × 48 km` horizon).
+pub fn build_ring4_sector_cpu(region: &RegionalWorld, key: Ring4SectorKey) -> BuiltRing4Sector {
+    let sector_origin = key.world_origin();
+    let built = build_ring4_region_cpu(
+        region,
+        sector_origin,
+        RING4_SECTOR_M,
+        RING4_SECTOR_SUBDIV,
+        key.r3_min_c3,
+        key.r3_max_c3,
+        true,
+    );
+    let vertex_count = built.terrain.positions.len();
+    let triangle_count = built.terrain.indices.len() / 3;
+    let bounds = built.terrain.bounds();
+    let mesh = (!built.terrain.indices.is_empty()).then(|| built.terrain.into_mesh());
+    BuiltRing4Sector {
+        key,
+        world_origin: sector_origin,
+        mesh,
+        bounds,
+        vertex_count,
+        triangle_count,
+        landmark_count: built.landmark_count,
+    }
+}
+
 fn emit_ring3_water_and_canopy(
     batch: &mut Batch,
     region: &RegionalWorld,
@@ -1908,6 +4213,7 @@ fn ensure_distant_root_and_material(
     (root, material)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_distant_lod(
     mut commands: Commands,
     expedition: Res<Expedition>,
@@ -1915,9 +4221,13 @@ pub(crate) fn sync_distant_lod(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     streaming: Option<Res<StreamingState>>,
+    mut horizon_arena: Option<ResMut<PackedHorizonArena>>,
+    mut shader_buffers: Option<ResMut<Assets<ShaderBuffer>>>,
+    cameras: Query<(&Transform, Option<&Projection>, Option<&Camera>), With<Camera3d>>,
 ) {
     let started = Instant::now();
-    if lod_state.last_restore_epoch != expedition.view_restore_epoch {
+    let restore_changed = lod_state.last_restore_epoch != expedition.view_restore_epoch;
+    if restore_changed {
         lod_state.last_restore_epoch = expedition.view_restore_epoch;
         let next_epoch = lod_state
             .request_epoch
@@ -1927,7 +4237,7 @@ pub(crate) fn sync_distant_lod(
     }
 
     if expedition.world.atlas().is_none() {
-        if !lod_state.spawned.is_empty() {
+        if !lod_state.spawned.is_empty() || !lod_state.ring4_spawned.is_empty() {
             let epoch = lod_state.request_epoch;
             lod_state.advance_epoch(&mut commands, epoch);
         }
@@ -1944,15 +4254,26 @@ pub(crate) fn sync_distant_lod(
     };
     commands.entity(root).insert(visible);
 
-    // Rebase existing macro-cell entities using exact `i32` origin subtraction.
+    // Rebase existing Ring 2, Ring 3, and Ring 4 macro-cell entities using exact `i32` `ground_rel`.
     if lod_state.last_render_origin != Some(expedition.render_origin) {
-        let render_offset = ground(expedition.render_origin);
         for (&(ring, cell), &(_, entity)) in &lod_state.spawned {
             let size = ring.cell_size_m();
             let world_origin = Point::new(cell.x * size, cell.y * size);
-            commands.entity(entity).insert(Transform::from_translation(
-                ground(world_origin) - render_offset,
-            ));
+            commands
+                .entity(entity)
+                .insert(Transform::from_translation(ground_rel(
+                    world_origin,
+                    expedition.render_origin,
+                )));
+        }
+        for (&sector, &(_, entity)) in &lod_state.ring4_spawned {
+            let world_origin = Point::new(sector.x * RING4_SECTOR_M, sector.y * RING4_SECTOR_M);
+            commands
+                .entity(entity)
+                .insert(Transform::from_translation(ground_rel(
+                    world_origin,
+                    expedition.render_origin,
+                )));
         }
         lod_state.last_render_origin = Some(expedition.render_origin);
     }
@@ -1963,15 +4284,20 @@ pub(crate) fn sync_distant_lod(
         player.x.div_euclid(RING2_CELL_M),
         player.y.div_euclid(RING2_CELL_M),
     );
-    // Clean fast-travel reset: a teleport across towns (> 6 Ring-2 cells = > 576 m) advances
-    // DistantLodState's request_epoch so stale macro-cells and inflight worker tasks are purged immediately.
-    let fast_traveled = lod_state.last_player_cell.is_some_and(|prev| {
-        (prev.x - player_cell.x).abs() > 6 || (prev.y - player_cell.y).abs() > 6
-    });
+    // Key fast-travel purge off explicit teleport/restore epochs rather than continuous fast driving.
+    let fast_traveled = is_distant_lod_teleport(
+        lod_state.last_player_cell,
+        player_cell,
+        restore_changed,
+        expedition.camera_snap,
+        expedition.visited.len(),
+    );
     if fast_traveled {
         lod_state.fast_travel_resets = lod_state.fast_travel_resets.saturating_add(1);
-        let next_epoch = lod_state.request_epoch.wrapping_add(1);
-        lod_state.advance_epoch(&mut commands, next_epoch);
+        if !restore_changed {
+            let next_epoch = lod_state.request_epoch.wrapping_add(1);
+            lod_state.advance_epoch(&mut commands, next_epoch);
+        }
         lod_state.last_render_origin = Some(expedition.render_origin);
     }
     if let WorldSource::Region(region) = expedition.world.worldgen()
@@ -1994,30 +4320,105 @@ pub(crate) fn sync_distant_lod(
     }
     if resident_changed {
         lod_state.last_resident_sig = res_sig;
+        lod_state.cells_settled = false;
     }
     let stale_spawned = lod_state.update_desired_with_hysteresis(player);
+    let evicted_any = !stale_spawned.is_empty();
     for id in stale_spawned {
         if let Some((_, entity)) = lod_state.spawned.remove(&id) {
             commands.entity(entity).try_despawn();
             lod_state.evictions = lod_state.evictions.saturating_add(1);
         }
     }
+    lod_state.evict_stale_ring4(&mut commands);
 
-    // Commit completed Ring 2 / Ring 3 meshes within frame budget.
-    let render_offset = ground(expedition.render_origin);
+    // Keep the Ring 3/4 `PackedHorizonArena` tightly pruned around the active player position.
+    if let Some(arena) = horizon_arena.as_deref_mut()
+        && arena.occupied_slots() > 0
+        && (fast_traveled || restore_changed || evicted_any)
+    {
+        let evict_radius = if fast_traveled || restore_changed {
+            arena.horizon_radius_m
+        } else {
+            arena.horizon_radius_m + RING4_SECTOR_M as f32 * 0.5
+        };
+        arena.evict_outside_radius(player, evict_radius);
+    }
+
+    let active_camera = cameras.iter().next();
+    let sync_arena_gpu_and_visibility =
+        |arena: &mut PackedHorizonArena,
+         shader_buffers: &mut Option<ResMut<Assets<ShaderBuffer>>>| {
+            if (arena.is_gpu_dirty()
+                || (arena.gpu_buffer_handle.is_none() && arena.occupied_slots() > 0))
+                && let Some(buffers) = shader_buffers.as_deref_mut()
+            {
+                arena.sync_to_shader_buffer(buffers);
+            }
+            if let Some((cam_tf, proj, cam)) = active_camera
+                && arena.occupied_slots() > 0
+            {
+                let (fov_y_rad, aspect, near_m, far_m) =
+                    crate::city_block_indirect::extract_camera_frustum_params(proj, cam);
+                let culler = HorizonFrustumHiZCuller::from_camera_view(
+                    cam_tf.translation,
+                    cam_tf.forward().as_vec3(),
+                    cam_tf.up().as_vec3(),
+                    fov_y_rad,
+                    aspect,
+                    near_m,
+                    far_m.min(arena.horizon_radius_m).max(near_m + 1.0),
+                );
+                arena.update_visibility(&culler, expedition.render_origin);
+            }
+        };
+
+    // Steady-state O(1) fast path: once all Ring 2/3 cells and Ring 4 sectors are spawned and
+    // idle for the current anchor & resident window, update lightweight Hi-Z slot culling and
+    // sync any pending packed arena changes only.
+    if lod_state.cells_settled
+        && !resident_changed
+        && !restore_changed
+        && !fast_traveled
+        && lod_state.inflight_len() == 0
+        && lod_state.ready_len() == 0
+    {
+        if let Some(arena) = horizon_arena.as_deref_mut() {
+            sync_arena_gpu_and_visibility(arena, &mut shader_buffers);
+        }
+        return;
+    }
+
+    // Commit completed Ring 2 / Ring 3 / Ring 4 meshes within frame budget using exact `ground_rel`.
+    let render_origin = expedition.render_origin;
     let commit_cell = |commands: &mut Commands,
                        lod_state: &mut DistantLodState,
                        meshes: &mut Assets<Mesh>,
+                       arena: &mut Option<&mut PackedHorizonArena>,
                        built: BuiltDistantCell| {
         let id = (built.key.ring, built.key.cell);
         if let Some((_, prev_entity)) = lod_state.spawned.remove(&id) {
             commands.entity(prev_entity).try_despawn();
         }
+        if built.key.ring == LodRing::Ring3
+            && let (Some(arena), Some(mesh)) = (arena.as_deref_mut(), built.mesh.as_ref())
+        {
+            arena.pack_mesh_into_slot(
+                HorizonArenaTileId {
+                    ring: 3,
+                    cell: built.key.cell,
+                },
+                built.world_origin,
+                RING3_CELL_M as f32,
+                mesh,
+            );
+        }
+        let translation = ground_rel(built.world_origin, render_origin);
         let entity = if let Some(mesh) = built.mesh {
             let mut entity_cmd = commands.spawn((
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(material.clone()),
-                Transform::from_translation(ground(built.world_origin) - render_offset),
+                Transform::from_translation(translation),
                 Visibility::Inherited,
                 NotShadowCaster,
                 ChildOf(root),
@@ -2027,29 +4428,34 @@ pub(crate) fn sync_distant_lod(
             }
             let parent_id = entity_cmd.id();
             if let Some(bmesh) = built.building_mesh {
-                commands.spawn((
+                let mut b_cmd = commands.spawn((
                     Mesh3d(meshes.add(bmesh)),
                     MeshMaterial3d(material.clone()),
                     Transform::IDENTITY,
                     Visibility::Inherited,
                     ChildOf(parent_id),
                 ));
+                if built.key.ring == LodRing::Ring3 {
+                    b_cmd.insert(NotShadowCaster);
+                }
             }
             parent_id
         } else if let Some(bmesh) = built.building_mesh {
-            commands
-                .spawn((
-                    Mesh3d(meshes.add(bmesh)),
-                    MeshMaterial3d(material.clone()),
-                    Transform::from_translation(ground(built.world_origin) - render_offset),
-                    Visibility::Inherited,
-                    ChildOf(root),
-                ))
-                .id()
+            let mut b_cmd = commands.spawn((
+                Mesh3d(meshes.add(bmesh)),
+                MeshMaterial3d(material.clone()),
+                Transform::from_translation(translation),
+                Visibility::Inherited,
+                ChildOf(root),
+            ));
+            if built.key.ring == LodRing::Ring3 {
+                b_cmd.insert(NotShadowCaster);
+            }
+            b_cmd.id()
         } else {
             commands
                 .spawn((
-                    Transform::from_translation(ground(built.world_origin) - render_offset),
+                    Transform::from_translation(translation),
                     Visibility::Hidden,
                     ChildOf(root),
                 ))
@@ -2058,9 +4464,80 @@ pub(crate) fn sync_distant_lod(
         lod_state.spawned.insert(id, (built.key, entity));
     };
 
-    // Commit completed Ring 2 / Ring 3 meshes within frame budget.
-    for built in lod_state.poll_completed(started) {
-        commit_cell(&mut commands, &mut lod_state, &mut meshes, built);
+    let commit_ring4_sector = |commands: &mut Commands,
+                               lod_state: &mut DistantLodState,
+                               meshes: &mut Assets<Mesh>,
+                               arena: &mut Option<&mut PackedHorizonArena>,
+                               built: BuiltRing4Sector| {
+        let sector = built.key.sector;
+        if let Some((_, prev_entity)) = lod_state.ring4_spawned.remove(&sector) {
+            commands.entity(prev_entity).try_despawn();
+        }
+        if let (Some(arena), Some(mesh)) = (arena.as_deref_mut(), built.mesh.as_ref()) {
+            let half = RING4_SECTOR_M as f32 * 0.5;
+            let dx = (built.world_origin.x as f32 + half) - player.x as f32;
+            let dz = (built.world_origin.y as f32 + half) - player.y as f32;
+            let reach = arena.horizon_radius_m + half;
+            if dx * dx + dz * dz <= reach * reach {
+                arena.pack_mesh_into_slot(
+                    HorizonArenaTileId {
+                        ring: 4,
+                        cell: sector,
+                    },
+                    built.world_origin,
+                    RING4_SECTOR_M as f32,
+                    mesh,
+                );
+            }
+        }
+        let translation = ground_rel(built.world_origin, render_origin);
+        let entity = if let Some(mesh) = built.mesh {
+            let mut entity_cmd = commands.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(material.clone()),
+                Transform::from_translation(translation),
+                Visibility::Inherited,
+                NotShadowCaster,
+                ChildOf(root),
+            ));
+            if let Some(bounds) = built.bounds {
+                entity_cmd.insert(bounds);
+            }
+            entity_cmd.id()
+        } else {
+            commands
+                .spawn((
+                    Transform::from_translation(translation),
+                    Visibility::Hidden,
+                    ChildOf(root),
+                ))
+                .id()
+        };
+        lod_state.ring4_spawned.insert(sector, (built.key, entity));
+    };
+
+    // Commit completed Ring 2 / Ring 3 meshes and batched Ring 4 macro-horizon sectors within budget.
+    let mut arena_ref = horizon_arena.as_deref_mut();
+    let committed_r23 = lod_state.poll_completed(started);
+    let r23_count = committed_r23.len();
+    for built in committed_r23 {
+        commit_cell(
+            &mut commands,
+            &mut lod_state,
+            &mut meshes,
+            &mut arena_ref,
+            built,
+        );
+    }
+    let r4_budget = MAX_LOD_COMMITS_PER_FRAME.saturating_sub(r23_count).max(1);
+    for built_r4 in lod_state.poll_completed_ring4(started, r4_budget) {
+        commit_ring4_sector(
+            &mut commands,
+            &mut lod_state,
+            &mut meshes,
+            &mut arena_ref,
+            built_r4,
+        );
     }
 
     // Share the live immutable `Arc<WorldSource>` directly (zero duplicate regional world rebuild,
@@ -2135,18 +4612,72 @@ pub(crate) fn sync_distant_lod(
             };
             let built = build_distant_cell_cpu(region, key, excluded);
             lod_state.total_committed_cells += 1;
-            commit_cell(&mut commands, &mut lod_state, &mut meshes, built);
+            commit_cell(
+                &mut commands,
+                &mut lod_state,
+                &mut meshes,
+                &mut arena_ref,
+                built,
+            );
+        }
+        // Seed batched Ring-4 sectors containing major horizon landmarks (Downtown Skyline, Alpine
+        // Citadel, Cable-Stayed Crossings within 24 km) on initial seed so frame 1 frames 3D landmarks.
+        if !only_resident {
+            let mut landmark_r4_sectors: FxHashSet<Point> = FxHashSet::default();
+            for lm in region.landmarks().horizon_majors() {
+                let sec = Point::new(
+                    lm.anchor.x.div_euclid(RING4_SECTOR_M),
+                    lm.anchor.y.div_euclid(RING4_SECTOR_M),
+                );
+                if lod_state.ring4_desired.contains_key(&sec) {
+                    landmark_r4_sectors.insert(sec);
+                }
+            }
+            for sec in landmark_r4_sectors {
+                if let Some(&(r3_min_c3, r3_max_c3)) = lod_state.ring4_desired.get(&sec) {
+                    let up_to_date = lod_state.ring4_spawned.get(&sec).is_some_and(|(k, _)| {
+                        k.r3_min_c3 == r3_min_c3
+                            && k.r3_max_c3 == r3_max_c3
+                            && k.request_epoch == lod_state.request_epoch
+                    });
+                    if !up_to_date {
+                        let key = Ring4SectorKey {
+                            sector: sec,
+                            r3_min_c3,
+                            r3_max_c3,
+                            request_epoch: lod_state.request_epoch,
+                        };
+                        let built_r4 = build_ring4_sector_cpu(region, key);
+                        lod_state.total_committed_cells += 1;
+                        commit_ring4_sector(
+                            &mut commands,
+                            &mut lod_state,
+                            &mut meshes,
+                            &mut arena_ref,
+                            built_r4,
+                        );
+                    }
+                }
+            }
         }
         if sync_mode {
+            if let Some(arena) = arena_ref {
+                sync_arena_gpu_and_visibility(arena, &mut shader_buffers);
+            }
             return;
         }
     }
 
-    // Enqueue missing or border-updated Ring 2 / Ring 3 cells nearest-first onto `AsyncComputeTaskPool`.
-    // Interleave Ring 2 (terrain + roads + building massing) and Ring 3 (distant DEM + water + canopy)
-    // so the >= 1.5 km horizon streams in immediately alongside Ring 2.
+    if let Some(arena) = arena_ref {
+        sync_arena_gpu_and_visibility(arena, &mut shader_buffers);
+    }
+
+    // Enqueue missing or border-updated Ring 2 / Ring 3 / Ring 4 cells nearest-first onto
+    // `AsyncComputeTaskPool`, interleaving Ring 2, Ring 3, and Ring 4 so the full 24 km horizon
+    // streams in smoothly within `MAX_INFLIGHT_LOD_TASKS`.
     let mut missing_r2: Vec<(i64, Point, u8)> = Vec::new();
     let mut missing_r3: Vec<(i64, Point, u8)> = Vec::new();
+    let mut missing_r4: Vec<(i64, Point, Point, Point)> = Vec::new();
     for (&(ring, cell), &border_mask) in &lod_state.desired {
         let up_to_date = lod_state.spawned.get(&(ring, cell)).is_some_and(|(k, _)| {
             k.border_mask == border_mask && k.request_epoch == lod_state.request_epoch
@@ -2174,68 +4705,138 @@ pub(crate) fn sync_distant_lod(
             LodRing::Ring3 => missing_r3.push((dist_sq, cell, border_mask)),
         }
     }
+    for (&sector, &(r3_min_c3, r3_max_c3)) in &lod_state.ring4_desired {
+        let up_to_date = lod_state.ring4_spawned.get(&sector).is_some_and(|(k, _)| {
+            k.r3_min_c3 == r3_min_c3
+                && k.r3_max_c3 == r3_max_c3
+                && k.request_epoch == lod_state.request_epoch
+        });
+        if up_to_date {
+            continue;
+        }
+        let key = Ring4SectorKey {
+            sector,
+            r3_min_c3,
+            r3_max_c3,
+            request_epoch: lod_state.request_epoch,
+        };
+        if lod_state.ring4_inflight.contains_key(&key)
+            || lod_state.ring4_ready.iter().any(|b| b.key == key)
+        {
+            continue;
+        }
+        let (min, max) = ring4_sector_world_bounds(sector);
+        let cx = (min.x + max.x) / 2;
+        let cz = (min.y + max.y) / 2;
+        let dx = i64::from(cx - player.x);
+        let dz = i64::from(cz - player.y);
+        missing_r4.push((dx * dx + dz * dz, sector, r3_min_c3, r3_max_c3));
+    }
+    if missing_r2.is_empty() && missing_r3.is_empty() && missing_r4.is_empty() {
+        if lod_state.inflight_len() == 0 && lod_state.ready_len() == 0 {
+            lod_state.cells_settled = true;
+        }
+        return;
+    }
     missing_r2.sort_unstable_by_key(|a| (a.0, a.1.x, a.1.y));
     missing_r3.sort_unstable_by_key(|a| (a.0, a.1.x, a.1.y));
+    missing_r4.sort_unstable_by_key(|a| (a.0, a.1.x, a.1.y));
 
-    let mut missing: Vec<(LodRing, Point, u8)> =
-        Vec::with_capacity(missing_r2.len() + missing_r3.len());
-    let mut i2 = 0;
-    let mut i3 = 0;
-    while i2 < missing_r2.len() || i3 < missing_r3.len() {
+    enum QueuedLod {
+        R23(LodRing, Point, u8),
+        R4(Point, Point, Point),
+    }
+
+    let mut missing: Vec<QueuedLod> =
+        Vec::with_capacity(missing_r2.len() + missing_r3.len() + missing_r4.len());
+    let (mut i2, mut i3, mut i4) = (0, 0, 0);
+    while i2 < missing_r2.len() || i3 < missing_r3.len() || i4 < missing_r4.len() {
         for _ in 0..2 {
             if i2 < missing_r2.len() {
                 let (_, cell, mask) = missing_r2[i2];
-                missing.push((LodRing::Ring2, cell, mask));
+                missing.push(QueuedLod::R23(LodRing::Ring2, cell, mask));
                 i2 += 1;
             }
         }
         if i3 < missing_r3.len() {
             let (_, cell, mask) = missing_r3[i3];
-            missing.push((LodRing::Ring3, cell, mask));
+            missing.push(QueuedLod::R23(LodRing::Ring3, cell, mask));
             i3 += 1;
+        }
+        if i4 < missing_r4.len() {
+            let (_, cell, r3_min_c3, r3_max_c3) = missing_r4[i4];
+            missing.push(QueuedLod::R4(cell, r3_min_c3, r3_max_c3));
+            i4 += 1;
         }
     }
 
     let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
-    for (ring, cell, border_mask) in missing {
-        if lod_state.inflight.len() >= crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS)
-        {
+    let task_limit = crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS);
+    for item in missing {
+        if lod_state.inflight_len() >= task_limit {
             break;
         }
-        let key = DistantCellKey {
-            ring,
-            cell,
-            border_mask,
-            request_epoch: lod_state.request_epoch,
-        };
-        let source_ref = Arc::clone(&worker_source);
-        let excluded = if ring == LodRing::Ring2 {
-            excluded_chunks.clone()
-        } else {
-            Vec::new()
-        };
-        let task = pool.spawn(async move {
-            let WorldSource::Region(region) = source_ref.as_ref() else {
-                return BuiltDistantCell {
-                    key,
-                    world_origin: key.world_origin(),
-                    mesh: None,
-                    building_mesh: None,
-                    bounds: None,
-                    vertex_count: 0,
-                    triangle_count: 0,
+        match item {
+            QueuedLod::R23(ring, cell, border_mask) => {
+                let key = DistantCellKey {
+                    ring,
+                    cell,
+                    border_mask,
+                    request_epoch: lod_state.request_epoch,
                 };
-            };
-            build_distant_cell_cpu(region, key, &excluded)
-        });
-        let _ = lod_state.try_spawn_cell_future(key, task);
+                let source_ref = Arc::clone(&worker_source);
+                let excluded = if ring == LodRing::Ring2 {
+                    excluded_chunks.clone()
+                } else {
+                    Vec::new()
+                };
+                let task = pool.spawn(async move {
+                    let WorldSource::Region(region) = source_ref.as_ref() else {
+                        return BuiltDistantCell {
+                            key,
+                            world_origin: key.world_origin(),
+                            mesh: None,
+                            building_mesh: None,
+                            bounds: None,
+                            vertex_count: 0,
+                            triangle_count: 0,
+                        };
+                    };
+                    build_distant_cell_cpu(region, key, &excluded)
+                });
+                let _ = lod_state.try_spawn_cell_future(key, task);
+            }
+            QueuedLod::R4(sector, r3_min_c3, r3_max_c3) => {
+                let key = Ring4SectorKey {
+                    sector,
+                    r3_min_c3,
+                    r3_max_c3,
+                    request_epoch: lod_state.request_epoch,
+                };
+                let source_ref = Arc::clone(&worker_source);
+                let task = pool.spawn(async move {
+                    let WorldSource::Region(region) = source_ref.as_ref() else {
+                        return BuiltRing4Sector {
+                            key,
+                            world_origin: key.world_origin(),
+                            mesh: None,
+                            bounds: None,
+                            vertex_count: 0,
+                            triangle_count: 0,
+                            landmark_count: 0,
+                        };
+                    };
+                    build_ring4_sector_cpu(region, key)
+                });
+                let _ = lod_state.try_spawn_ring4_future(key, task);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::mesh::VertexAttributeValues;
 
     #[test]
     fn ring2_and_ring3_cover_500m_to_1500m_with_shared_border_vertices() {
@@ -2527,6 +5128,369 @@ mod tests {
                     .is_empty()
             );
             assert_eq!(state.anchor_c3(), Some(Point::new(1, 0)));
+        }
+    }
+
+    #[test]
+    fn ring3_and_ring4_emit_downtown_skyline_and_alpine_citadel_up_to_24km() {
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION,
+        );
+        features.geology_v3 = true;
+        features.megaprojects = true;
+        let region = RegionalWorld::with_features(
+            42,
+            worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("geology_v3 regional world");
+
+        // 1. Ring 3 at the Metro downtown core emits real HighRiseMassingProfile skyline geometry.
+        let metro = region
+            .atlas()
+            .settlements()
+            .iter()
+            .find(|s| s.kind == worldgen::region::SettlementKind::Metro)
+            .expect("metro settlement");
+        let r3_metro_cell = Point::new(
+            metro.center.x.div_euclid(RING3_CELL_M),
+            metro.center.y.div_euclid(RING3_CELL_M),
+        );
+        let built_r3_metro = build_distant_cell_cpu(
+            &region,
+            DistantCellKey {
+                ring: LodRing::Ring3,
+                cell: r3_metro_cell,
+                border_mask: 0,
+                request_epoch: 0,
+            },
+            &[],
+        );
+        assert!(
+            built_r3_metro.building_mesh.is_some(),
+            "Ring 3 over Metro downtown core must emit merged skyline building massing"
+        );
+
+        // 2. Ring 4 covers 2.88–24 km around player without overlapping the inner Ring 3 cutout.
+        let r4_cells = desired_ring4_cells(metro.center);
+        assert!(
+            !r4_cells.is_empty(),
+            "Ring 4 must populate 1,536 m macro-horizon cells"
+        );
+        let max_r4_dist = r4_cells
+            .iter()
+            .map(|k| {
+                let (bmin, bmax) = ring4_cell_world_bounds(k.cell);
+                (bmin.x - metro.center.x)
+                    .abs()
+                    .max((bmax.x - metro.center.x).abs())
+                    .max((bmin.y - metro.center.y).abs())
+                    .max((bmax.y - metro.center.y).abs())
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_r4_dist >= RING4_OUTER_RADIUS_M,
+            "Ring 4 horizon reach {max_r4_dist} m must reach >= {RING4_OUTER_RADIUS_M} m"
+        );
+        // Batched GPU macro-sectors (`6,144 m` = `4×4` cells) keep draw calls compact (`<= 80`)
+        // across the entire `48 km × 48 km` horizon!
+        let r4_sectors = desired_ring4_sectors_for_anchor(distant_lod_anchor(metro.center, None));
+        assert!(
+            !r4_sectors.is_empty() && r4_sectors.len() <= 80,
+            "Ring 4 GPU sector count must stay compact (<= 80), got {}",
+            r4_sectors.len()
+        );
+
+        // 3. Ring 4 emits proportional Gothic Alpine Citadel drum/spire massing when outside Ring 3.
+        let citadel = region.citadel().expect("geology_v3 citadel");
+        let c4_citadel = Point::new(
+            citadel.anchor.x.div_euclid(RING4_CELL_M),
+            citadel.anchor.y.div_euclid(RING4_CELL_M),
+        );
+        let far_r3_min = Point::new(c4_citadel.x * 4 + 40, c4_citadel.y * 4 + 40);
+        let far_r3_max = Point::new(far_r3_min.x + 16, far_r3_min.y + 16);
+        let built_r4_citadel = build_ring4_cell_cpu(
+            &region,
+            Ring4CellKey {
+                cell: c4_citadel,
+                r3_min_c3: far_r3_min,
+                r3_max_c3: far_r3_max,
+                request_epoch: 0,
+            },
+        );
+        assert!(
+            built_r4_citadel.landmark_mesh.is_some() && built_r4_citadel.landmark_count >= 1,
+            "Ring 4 over Alpine Citadel must emit proportional Gothic drum/spire landmark mesh"
+        );
+        let citadel_mesh = built_r4_citadel
+            .landmark_mesh
+            .as_ref()
+            .expect("citadel landmark mesh");
+        let Some(VertexAttributeValues::Float32x3(pos)) =
+            citadel_mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing citadel landmark positions");
+        };
+        let max_y = pos.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_y >= citadel.base_elevation_m + 30.0,
+            "Ring 4 Gothic Citadel Bell Spire must rise >= 30 m above base elevation (max_y={max_y}, base={})",
+            citadel.base_elevation_m
+        );
+    }
+
+    #[test]
+    fn fast_traveled_keys_off_teleport_and_restore_never_fast_driving() {
+        let start = Point::new(10, 10);
+        // High-speed driving across 8 Ring-2 cells (> 768 m) with active visited trail & no camera_snap
+        // must NOT trigger a full distant-LOD epoch purge.
+        assert!(!is_distant_lod_teleport(
+            Some(start),
+            Point::new(18, 10),
+            false,
+            false,
+            24
+        ));
+        // Save/restore epoch bump always triggers a clean reset.
+        assert!(is_distant_lod_teleport(
+            Some(start),
+            Point::new(10, 10),
+            true,
+            false,
+            24
+        ));
+        // `[M]` Atlas fast-travel clears visited (`<= 2`) and sets `camera_snap = true` -> resets cleanly.
+        assert!(is_distant_lod_teleport(
+            Some(start),
+            Point::new(22, 10),
+            false,
+            true,
+            1
+        ));
+        // Massive single-frame teleport (> 3 km) also triggers clean reset.
+        assert!(is_distant_lod_teleport(
+            Some(start),
+            Point::new(60, 10),
+            false,
+            false,
+            12
+        ));
+    }
+
+    #[test]
+    fn p15_packed_horizon_vertex_8b_layout_and_16km_zero_churn_arena_reuse() {
+        assert_eq!(std::mem::size_of::<PackedHorizonVertex>(), 8);
+        assert_eq!(std::mem::align_of::<PackedHorizonVertex>(), 4);
+
+        // Verify exact border stitching + octahedral normal + biome/AO round-trip.
+        let v_origin = PackedHorizonVertex::pack(
+            Vec2::new(0.0, 0.0),
+            RING3_CELL_M as f32,
+            1_420.5,
+            Vec3::Y,
+            17,
+            0.85,
+            0.62,
+        );
+        let v_corner = PackedHorizonVertex::pack(
+            Vec2::new(RING3_CELL_M as f32, RING3_CELL_M as f32),
+            RING3_CELL_M as f32,
+            -42.0,
+            Vec3::new(0.35, 0.88, -0.32).normalize(),
+            3,
+            0.40,
+            0.25,
+        );
+        let rt_origin = PackedHorizonVertex::from_le_bytes(v_origin.to_le_bytes());
+        assert_eq!(rt_origin, v_origin);
+        let p0 = rt_origin.unpack_position(RING3_CELL_M as f32);
+        assert!(p0.x.abs() < 1e-4 && p0.z.abs() < 1e-4);
+        assert!((p0.y - 1_420.5).abs() <= 0.11);
+        assert!((rt_origin.unpack_normal().dot(Vec3::Y) - 1.0).abs() < 1e-4);
+        assert_eq!(rt_origin.biome_id(), 17);
+        assert!((rt_origin.ao_01() - 0.85).abs() < 0.03);
+
+        let p1 = v_corner.unpack_position(RING3_CELL_M as f32);
+        assert!((p1.x - RING3_CELL_M as f32).abs() < 1e-3);
+        assert!((p1.z - RING3_CELL_M as f32).abs() < 1e-3);
+        assert!((p1.y - (-42.0)).abs() <= 0.11);
+        assert!(
+            v_corner
+                .unpack_normal()
+                .dot(Vec3::new(0.35, 0.88, -0.32).normalize())
+                > 0.98
+        );
+
+        // Pre-allocate 64-slot arena covering tiles out to 16.0 km and stream 160 tiles ->
+        // 0 steady-state reallocations and deterministic slot ring reuse!
+        let mut arena = PackedHorizonArena::new(64, HORIZON_SLOT_MAX_VERTICES);
+        assert_eq!(arena.horizon_radius_m, PACKED_HORIZON_RADIUS_M);
+        assert_eq!(
+            arena.vertex_buffer_bytes(),
+            64 * HORIZON_SLOT_MAX_VERTICES * 8
+        );
+        let initial_cap = arena.vertex_capacity();
+        let heights = vec![125.0_f32; 81];
+        let biomes = vec![3_u8; 81];
+
+        for i in 0..160_i32 {
+            let tile_id = HorizonArenaTileId {
+                ring: if i < 96 { 3 } else { 4 },
+                cell: Point::new(i % 16, i / 16),
+            };
+            let span = if tile_id.ring == 3 {
+                RING3_CELL_M as f32
+            } else {
+                RING4_CELL_M as f32
+            };
+            let origin = Point::new(tile_id.cell.x * span as i32, tile_id.cell.y * span as i32);
+            let slot =
+                arena.pack_height_grid_into_slot(tile_id, origin, span, 8, &heights, &biomes);
+            assert!(slot < 64);
+            assert_eq!(arena.slot_vertices(slot).len(), 81);
+        }
+
+        assert_eq!(arena.vertex_capacity(), initial_cap);
+        assert_eq!(arena.steady_state_allocations, 0);
+        assert_eq!(arena.total_uploads, 160);
+        assert_eq!(arena.occupied_slots(), 64);
+        assert!(
+            arena.slot_reuses >= 96,
+            "expected >= 96 zero-churn ring slot reuses across 160 uploads, got {}",
+            arena.slot_reuses
+        );
+
+        // Verify HorizonFrustumHiZCuller integrates cleanly with 16 km PackedHorizonArena.
+        let mut culler = HorizonFrustumHiZCuller::from_camera_view(
+            Vec3::new(0.0, 200.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0).normalize(),
+            Vec3::Y,
+            60_f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+            PACKED_HORIZON_RADIUS_M,
+        );
+        culler.rebuild_hiz_pyramid();
+        let mut visible = Vec::new();
+        let (vis_n, frus_n, _hiz_n) =
+            arena.cull_visible_slots(&culler, Point::new(0, 0), &mut visible);
+        assert!(
+            vis_n > 0,
+            "16 km arena must expose visible tiles in camera frustum"
+        );
+        assert!(
+            vis_n + frus_n <= arena.occupied_slots(),
+            "culled + visible counts must stay bounded by occupied slots"
+        );
+
+        // Verify live `evict_outside_radius` + `sync_to_shader_buffer` GPU ShaderBuffer round-trip.
+        let mut buffers = Assets::<ShaderBuffer>::default();
+        assert!(arena.is_gpu_dirty());
+        arena.sync_to_shader_buffer(&mut buffers);
+        assert!(!arena.is_gpu_dirty());
+        assert_eq!(arena.gpu_sync_count, 1);
+        let gpu_handle = arena
+            .gpu_buffer_handle
+            .as_ref()
+            .expect("gpu_buffer_handle populated");
+        let gpu_buf = buffers.get(gpu_handle).expect("ShaderBuffer asset present");
+        let raw_len = match &gpu_buf.data {
+            bevy::render::storage::ShaderBufferData::Initialized { data, .. } => data.len(),
+            _ => 0,
+        };
+        assert_eq!(raw_len, arena.vertex_buffer_bytes());
+
+        // Teleport far away -> evict_outside_radius clears stale distant tiles and re-marks GPU dirty.
+        let evicted =
+            arena.evict_outside_radius(Point::new(250_000, 250_000), PACKED_HORIZON_RADIUS_M);
+        assert_eq!(evicted, 64);
+        assert_eq!(arena.occupied_slots(), 0);
+        assert!(arena.is_gpu_dirty());
+        arena.sync_to_shader_buffer(&mut buffers);
+        assert!(!arena.is_gpu_dirty());
+        assert_eq!(arena.gpu_sync_count, 2);
+    }
+
+    #[test]
+    fn ring2_roads_and_paving_clip_excluded_chunks_and_conform_to_terrain() {
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION,
+        );
+        features.geology_v3 = true;
+        features.non_grid_towns = true;
+        let region = RegionalWorld::with_features(
+            42,
+            worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("v400 non-grid regional world");
+
+        let center = region.spawn();
+        let cell = Point::new(
+            center.x.div_euclid(RING2_CELL_M),
+            center.y.div_euclid(RING2_CELL_M),
+        );
+        let cell_origin = Point::new(cell.x * RING2_CELL_M, cell.y * RING2_CELL_M);
+        let cell_end = Point::new(cell_origin.x + RING2_CELL_M, cell_origin.y + RING2_CELL_M);
+        let excluded_chunk = center.chunk();
+        let mut excluded_set = FxHashSet::default();
+        excluded_set.insert(excluded_chunk);
+
+        let sample_y = |lx: f32, lz: f32| -> f32 {
+            // Steep synthetic coastal hill slope (12 m rise across cell) to catch any flat cantilevered slab!
+            10.0 + 0.125 * lx + 0.08 * lz
+        };
+        let mut batch = Batch::default();
+        emit_ring2_urban_paving(
+            &mut batch,
+            &region,
+            cell_origin,
+            cell_end,
+            &excluded_set,
+            &sample_y,
+        );
+        emit_ring2_roads(
+            &mut batch,
+            &region,
+            cell_origin,
+            RING2_CELL_M,
+            &excluded_set,
+            &sample_y,
+        );
+        emit_ring2_non_grid_roads(
+            &mut batch,
+            &region,
+            cell_origin,
+            cell_end,
+            &excluded_set,
+            &sample_y,
+        );
+
+        let ex_min = excluded_chunk.origin();
+        let ex_max = Point::new(ex_min.x + CHUNK_SIZE, ex_min.y + CHUNK_SIZE);
+        for pos in &batch.positions {
+            let wx = cell_origin.x as f32 + pos[0] + 0.5;
+            let wz = cell_origin.y as f32 + pos[2] + 0.5;
+            // Zero Ring-2 road/paving vertices may protrude into an excluded Ring-1 chunk!
+            assert!(
+                !(wx >= ex_min.x as f32
+                    && wx < ex_max.x as f32
+                    && wz >= ex_min.y as f32
+                    && wz < ex_max.y as f32),
+                "Ring-2 road/paving vertex ({wx:.1}, {:.2}, {wz:.1}) intruded into excluded Ring-1 chunk {excluded_chunk:?}",
+                pos[1]
+            );
+            // Every Ring-2 road/paving vertex must hug the local hill surface tightly (no floating sky slabs!).
+            let expected_y = sample_y(pos[0], pos[2]);
+            let dy = (pos[1] - expected_y).abs();
+            assert!(
+                dy <= 0.35,
+                "Ring-2 road/paving vertex at ({:.1}, {:.1}) floated by {dy:.2} m above terrain (y={:.2}, ground={expected_y:.2})",
+                pos[0],
+                pos[2],
+                pos[1]
+            );
         }
     }
 }

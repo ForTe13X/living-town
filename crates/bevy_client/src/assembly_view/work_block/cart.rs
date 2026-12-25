@@ -1,9 +1,17 @@
 //! The moving load is a projection of a persisted waybill and its route.
 use super::*;
+use crate::{
+    assembly_view::compound_grocery::grocery_clerk,
+    character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
+};
+use sandbox_world::site_cast_sim::{ActorHeldProp, ActorPosture};
 use std::collections::BTreeMap;
+use worldgen::furnishing::InteriorUse;
 use worldgen::regional::WORKS_RECEIVING_SKIDS_REGION_GENERATOR_VERSION;
 
 type Waybill = (Point, Point, u64);
+
+const WORKS_CART_PORTER_LOCAL: Vec3 = Vec3::new(0.0, 0.0, -1.14);
 
 #[derive(Default)]
 pub(crate) struct Carts {
@@ -15,16 +23,51 @@ struct DrawnCart {
     root: Entity,
     staging: Option<Entity>,
     quantity: u16,
-    hips: [Entity; 2],
-    knees: [Entity; 2],
+    porter_id: u64,
+    porter: Option<Entity>,
 }
 
 impl DrawnCart {
+    fn spawn_porter(
+        commands: &mut Commands,
+        registry: Option<&CharacterAssetRegistry>,
+        porter_id: u64,
+        pose: Transform,
+        forward: [i32; 2],
+        walking: bool,
+    ) -> Option<Entity> {
+        let reg = registry?;
+        let world_pos = pose.transform_point(WORKS_CART_PORTER_LOCAL);
+        let yaw_rad = grocery_clerk::forward_yaw_rad([forward[0] as f32, forward[1] as f32]);
+        let (posture, speed) = if walking {
+            (ActorPosture::WalkNatural, 1.10)
+        } else {
+            (ActorPosture::WorkTending, 0.0)
+        };
+        let dna = grocery_clerk::role_dna(porter_id, "Works Porter", InteriorUse::Woodworking);
+        Some(grocery_clerk::spawn_transit_cc0_actor(
+            commands,
+            reg,
+            format!("WorksCartPorterCC0_{porter_id}"),
+            format!("works_cart_porter_{porter_id}"),
+            porter_id,
+            dna,
+            world_pos,
+            yaw_rad,
+            posture,
+            Cc0PoseHint::PushCart,
+            ActorHeldProp::None,
+            true,
+            (porter_id & 31) as f32 * 0.13,
+            speed,
+            Visibility::Inherited,
+        ))
+    }
+
     fn spawn(
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
         assets: &ViewAssets,
-        pool: &mut inhabited::CharacterAssetPool,
+        registry: Option<&CharacterAssetRegistry>,
         cart_mesh: Handle<Mesh>,
         cart: &sandbox_world::stock::WorksFreightCart,
         pose: Transform,
@@ -34,99 +77,74 @@ impl DrawnCart {
                 Mesh3d(cart_mesh),
                 MeshMaterial3d(assets.material.clone()),
                 pose,
+                Visibility::Inherited,
             ))
             .id();
-        let parts = pool.get_or_build_porter_parts(
+        let porter = Self::spawn_porter(
+            commands,
+            registry,
             cart.porter_id,
-            worldgen::furnishing::InteriorUse::Woodworking,
-            meshes,
+            pose,
+            cart.direction,
+            cart.walking,
         );
-        let cloth = assets
-            .live
-            .as_ref()
-            .map_or(&assets.material, |live| &live.linen);
-        let mut part = |parent: Entity,
-                        mesh: Handle<Mesh>,
-                        material: &Handle<StandardMaterial>,
-                        transform: Transform| {
-            commands
-                .spawn((
-                    ChildOf(parent),
-                    Mesh3d(mesh),
-                    MeshMaterial3d(material.clone()),
-                    transform,
-                ))
-                .id()
-        };
-        // With these joint angles the palm centres fall at y=1.05, z=-0.71,
-        // directly on the bar. The feet move independently of the fixed grip.
-        let body = part(root, parts.torso, cloth, Transform::from_xyz(0., 0., -1.14));
-        part(body, parts.trim, &assets.material, Transform::IDENTITY);
-        part(body, parts.head, &assets.material, Transform::IDENTITY);
-        let sleeve = parts.sleeve;
-        let forearm = parts.forearm;
-        let thigh = parts.thigh;
-        let shin = parts.shin;
-        let legs: [(Entity, Entity); 2] = [-1., 1.].map(|side| {
-            let shoulder = part(
-                body,
-                sleeve.clone(),
-                cloth,
-                Transform::from_xyz(side * 0.211, 1.19, 0.)
-                    .with_rotation(Quat::from_rotation_x(-0.88)),
-            );
-            part(
-                shoulder,
-                forearm.clone(),
-                &assets.material,
-                Transform::from_xyz(0., -0.244, 0.).with_rotation(Quat::from_rotation_x(-0.80)),
-            );
-            let hip = part(
-                body,
-                thigh.clone(),
-                cloth,
-                Transform::from_xyz(side * 0.094, 0.72, 0.),
-            );
-            let knee = part(
-                hip,
-                shin.clone(),
-                &assets.material,
-                Transform::from_xyz(0., -0.346, 0.),
-            );
-            (hip, knee)
-        });
         Self {
             root,
             staging: None,
             quantity: cart.quantity,
-            hips: legs.map(|(hip, _)| hip),
-            knees: legs.map(|(_, knee)| knee),
+            porter_id: cart.porter_id,
+            porter,
         }
     }
 
-    fn stride(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn project_porter(
+        &mut self,
+        commands: &mut Commands,
+        registry: Option<&CharacterAssetRegistry>,
+        sim_actors: &mut Query<(&mut SimCastActor, &mut Transform)>,
         cart: &sandbox_world::stock::WorksFreightCart,
-        transforms: &mut Query<&mut Transform>,
+        pose: Transform,
+        dt: f32,
+        elapsed_s: f32,
     ) {
-        let phase = cart.walk_phase * std::f32::consts::TAU;
-        for ((hip, knee), side) in self.hips.into_iter().zip(self.knees).zip([-1., 1.]) {
-            let swing = if cart.walking {
-                side * phase.sin() * 0.39
+        if self.porter.is_none() && registry.is_some() {
+            self.porter = Self::spawn_porter(
+                commands,
+                registry,
+                self.porter_id,
+                pose,
+                cart.direction,
+                cart.walking,
+            );
+            return;
+        }
+        let Some(porter_ent) = self.porter else {
+            return;
+        };
+        if let Ok((mut actor, mut tf)) = sim_actors.get_mut(porter_ent) {
+            let world_pos = pose.transform_point(WORKS_CART_PORTER_LOCAL);
+            let yaw_rad = grocery_clerk::forward_yaw_rad([
+                cart.direction[0] as f32,
+                cart.direction[1] as f32,
+            ]);
+            let (posture, speed) = if cart.walking {
+                (ActorPosture::WalkNatural, 1.10)
             } else {
-                0.
+                (ActorPosture::WorkTending, 0.0)
             };
-            let bend = if cart.walking {
-                (side * phase.cos()).max(0.) * 0.54
-            } else {
-                0.
-            };
-            if let Ok(mut pose) = transforms.get_mut(hip) {
-                pose.rotation = Quat::from_rotation_x(swing);
-            }
-            if let Ok(mut pose) = transforms.get_mut(knee) {
-                pose.rotation = Quat::from_rotation_x(bend);
-            }
+            grocery_clerk::update_transit_cc0_actor(
+                &mut actor,
+                &mut tf,
+                world_pos,
+                yaw_rad,
+                posture,
+                Cc0PoseHint::PushCart,
+                speed,
+                ActorHeldProp::None,
+                dt,
+                elapsed_s,
+            );
         }
     }
 
@@ -134,7 +152,7 @@ impl DrawnCart {
         &mut self,
         commands: &mut Commands,
         assets: &ViewAssets,
-        transforms: &mut Query<&mut Transform>,
+        transforms: &mut Query<&mut Transform, Without<SimCastActor>>,
         placement: Option<(Transform, [f32; 2])>,
     ) {
         let Some((pose, offsets)) = placement else {
@@ -162,18 +180,33 @@ impl DrawnCart {
         }
         self.staging = Some(root);
     }
+
+    fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.root).despawn();
+        if let Some(porter) = self.porter {
+            commands.entity(porter).despawn();
+        }
+        if let Some(root) = self.staging {
+            commands.entity(root).despawn();
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     expedition: Res<crate::Expedition>,
     assets: Res<ViewAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut pool: ResMut<inhabited::CharacterAssetPool>,
-    mut transforms: Query<&mut Transform>,
+    registry: Option<Res<CharacterAssetRegistry>>,
+    time: Res<Time>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     mut scene: Local<Carts>,
 ) {
     let world = &expedition.world;
+    let dt = time.delta_secs();
+    let elapsed_s = time.elapsed_secs();
     let mut previous = std::mem::take(&mut scene.entities);
     let show_skids = assets.live.is_some()
         && world.generation_version() >= WORKS_RECEIVING_SKIDS_REGION_GENERATOR_VERSION;
@@ -201,9 +234,11 @@ pub(crate) fn sync(
                 PAVEMENT_HEIGHT,
                 z - expedition.render_origin.y as f32,
             );
-            let pose = Transform::from_translation(at).with_rotation(Quat::from_rotation_y(
-                (cart.direction[0] as f32).atan2(cart.direction[1] as f32),
-            ));
+            let yaw = grocery_clerk::forward_yaw_rad([
+                cart.direction[0] as f32,
+                cart.direction[1] as f32,
+            ]);
+            let pose = Transform::from_translation(at).with_rotation(Quat::from_rotation_y(yaw));
             let key = (cart.origin, cart.receiver, cart.departed);
             let mesh = scene
                 .meshes
@@ -222,15 +257,22 @@ pub(crate) fn sync(
             } else {
                 DrawnCart::spawn(
                     &mut commands,
-                    &mut meshes,
                     &assets,
-                    &mut pool,
+                    registry.as_deref(),
                     mesh,
                     &cart,
                     pose,
                 )
             };
-            rig.stride(&cart, &mut transforms);
+            rig.project_porter(
+                &mut commands,
+                registry.as_deref(),
+                &mut sim_actors,
+                &cart,
+                pose,
+                dt,
+                elapsed_s,
+            );
             let staging = if show_skids && cart.at_receiving {
                 bay.and_then(|bay| loading::fit_skids(bay, expedition.render_origin))
             } else {
@@ -241,10 +283,7 @@ pub(crate) fn sync(
         }
     }
     for (_, rig) in previous {
-        commands.entity(rig.root).despawn();
-        if let Some(root) = rig.staging {
-            commands.entity(root).despawn();
-        }
+        rig.despawn(&mut commands);
     }
 }
 
@@ -348,6 +387,24 @@ fn wheel(b: &mut Batch, center: Vec3) {
                 cap.reverse();
             }
             b.face(cap, hub);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn works_cart_porter_stands_behind_push_bar_with_canonical_yaw() {
+        let offset = std::hint::black_box(WORKS_CART_PORTER_LOCAL);
+        assert_eq!(offset.y, 0.0);
+        assert!(offset.z < -0.71);
+        for dir in [[0, 1], [1, 0], [0, -1], [-1, 0]] {
+            let yaw = grocery_clerk::forward_yaw_rad([dir[0] as f32, dir[1] as f32]);
+            let fwd = Quat::from_rotation_y(yaw) * Vec3::Z;
+            assert!((fwd.x - dir[0] as f32).abs() < 1e-5);
+            assert!((fwd.z - dir[1] as f32).abs() < 1e-5);
         }
     }
 }

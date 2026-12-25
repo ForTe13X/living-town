@@ -1,9 +1,10 @@
 use super::{Joint, Quat, Transform, Vec3};
-use sandbox_world::{Sandbox, stock::StockContainer};
+use sandbox_world::{Sandbox, agents::AgentId, stock::StockContainer};
 use worldgen::storeys::StoreyPosition;
 
 /// A transient reach toward the specific unit that changed custody.
 pub(crate) struct ShelfReach {
+    actor: AgentId,
     stand: StoreyPosition,
     tick: u64,
     phase: f32,
@@ -20,6 +21,7 @@ pub(crate) struct ShelfReach {
 impl ShelfReach {
     pub(crate) fn new(world: &Sandbox, grip: Vec3, before: &StockContainer) -> Self {
         Self {
+            actor: world.active_protagonist_id(),
             stand: StoreyPosition {
                 point: world.player(),
                 level: world.player_level(),
@@ -74,6 +76,7 @@ impl ShelfReach {
         let roll = self.roll?;
         let t = self.pickup_seconds? / Self::PICKUP_DURATION;
         if t >= 1.38
+            || self.actor != world.active_protagonist_id()
             || self.stand.point != world.player()
             || self.stand.level != world.player_level()
         {
@@ -97,7 +100,10 @@ impl ShelfReach {
     }
 
     fn fraction(&self, world: &Sandbox) -> Option<f32> {
-        if self.stand.point != world.player() || self.stand.level != world.player_level() {
+        if self.actor != world.active_protagonist_id()
+            || self.stand.point != world.player()
+            || self.stand.level != world.player_level()
+        {
             return None;
         }
         if let Some(age) = self.pickup_seconds {

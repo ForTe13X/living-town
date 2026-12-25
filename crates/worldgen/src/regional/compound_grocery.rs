@@ -23,7 +23,7 @@ pub enum CompoundGroceryKind {
     Extended,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CompoundGroceryFixture {
     pub point: Point,
     pub stand: Point,

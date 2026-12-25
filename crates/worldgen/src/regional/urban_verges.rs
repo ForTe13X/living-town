@@ -13,7 +13,7 @@ const CLUMP: u64 = 0x8591_fdc7_fcb2_46a0;
 const FORM: u64 = 0x2a46_ba11_a176_67e3;
 const SIGHT_RADIUS: u32 = 6;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct UrbanVergeAtlas {
     chunks: BTreeMap<ChunkCoord, Vec<ParkPlant>>,
 }

@@ -14,13 +14,14 @@ use super::{
 
 const HEADING_SCALE: f64 = 1_000_000.;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportCoachStop {
     pub boarding: Point,
     pub distance_mm: u32,
     pub forward: [i32; 2],
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct AirportCoachCircuit {
     pub airport: Point,
     pub bus: Point,
@@ -36,7 +37,7 @@ pub struct AirportCoachCircuit {
     samples: Vec<Sample>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Sample {
     center: [i32; 2],
     heading: [i32; 2],

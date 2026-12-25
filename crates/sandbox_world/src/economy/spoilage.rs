@@ -16,11 +16,12 @@ pub const TICKS_PER_DAY: u64 = 1_440;
 pub const fn room_temp_shelf_life_days(item: ItemKind) -> Option<u32> {
     use ItemKind::*;
     match item {
-        Milk | PreparedBreakfast | ConvenienceSandwich | OrangeJuice => Some(2),
-        Meat | Ham | Bacon | SaladGreens | Mushrooms | BrewedCoffee => Some(3),
+        Milk | PreparedBreakfast | ConvenienceSandwich | OrangeJuice | FishFillet => Some(2),
+        Meat | Ham | Bacon | SaladGreens | Mushrooms | BrewedCoffee | PastryBox => Some(3),
+        CutFlowers => Some(4),
         Bread | Egg => Some(5),
         Apple | Orange => Some(7),
-        _ => None, // Beans, Preserves, Tea, CoffeeGrounds are shelf-stable
+        _ => None, // Beans, Preserves, Tea, CoffeeGrounds, PastaPack, OliveOil, CraftSoda are shelf-stable
     }
 }
 

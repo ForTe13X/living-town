@@ -295,7 +295,7 @@ impl Sandbox {
         agent: crate::agents::AgentId,
         line: Point,
     ) -> BusAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.board_airport_coach(line);
         }
         if self.npc_custody.airport_coaches.contains_key(&agent) {
@@ -339,7 +339,7 @@ impl Sandbox {
     }
 
     pub fn alight_airport_coach_for(&mut self, agent: crate::agents::AgentId) -> BusAction {
-        if agent == crate::agents::AgentId(0) {
+        if self.is_active_protagonist(agent) {
             return self.alight_airport_coach();
         }
         let Some(&ride) = self.npc_custody.airport_coaches.get(&agent) else {
@@ -461,6 +461,21 @@ impl Sandbox {
 
     fn coach_yields(&self, run: Circuit<'_>, phase: u64, before: u64, after: u64) -> bool {
         if self.coach_ground_pedestrian() && run.yields_to(phase, self.player) {
+            return true;
+        }
+        let anchor = run.anchor(phase);
+        let any_npc_ped = self.agents.kinematics().iter().enumerate().any(|(idx, k)| {
+            if idx == self.active_protagonist_id.0 as usize
+                || (k.flags & crate::agents::FLAG_ALIVE) == 0
+                || k.level != 0
+                || (k.flags & (crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING)) != 0
+            {
+                return false;
+            }
+            let pt = Point::new(k.pos_x, k.pos_y);
+            near(anchor, pt) && run.yields_to(phase, pt)
+        });
+        if any_npc_ped {
             return true;
         }
         // The street bus advances first and holds when it is already at a

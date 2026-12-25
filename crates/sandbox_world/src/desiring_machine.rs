@@ -867,6 +867,95 @@ pub fn apply_conjunctive_synthesis(
     psyche.conatus_01 = (psyche.conatus_01 + drag).clamp(0.10, 0.98);
 }
 
+/// Zero-heap real-time desiring profile derived from an agent's live `NeedsPacked`,
+/// `CharacterDrivesPacked`, and 6-axis `Traits` for per-tick `ai/mod.rs` venue & activity selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveDesirePulses {
+    /// Foucault Care-of-the-Self restorative pull (quiet reading, park walk, bath/rest).
+    pub care_of_self: i32,
+    /// Hegel Mutual Recognition pull (socializing, dining with others, lively cafes/bars).
+    pub recognition_social: i32,
+    /// Sontag Sensory & Camp novelty pull (cinema, arcade, live bars, restaurants).
+    pub sensory_camp: i32,
+    /// Freud Sublimation / Matter-Shaping pull (work craft, gym training, productive errands).
+    pub sublimation_craft: i32,
+    /// Derridean `différance` repetition penalty derived from `drives.novelty_trace`.
+    pub novelty_penalty: i32,
+    /// Dominant psychoanalytic/philosophical driver label for live HUD inspection.
+    pub dominant_driver: &'static str,
+}
+
+/// Compute zero-allocation live desiring pulses directly from an agent's real `NeedsPacked`,
+/// `CharacterDrivesPacked`, and `Traits` (bridging the 13-thinker kernel into tick-rate AI!).
+pub fn evaluate_live_desire_pulses(
+    needs: crate::needs::NeedsPacked,
+    drives: crate::needs::CharacterDrivesPacked,
+    traits: crate::ai::traits::Traits,
+    hour: u8,
+) -> LiveDesirePulses {
+    let boredom = i32::from(100u8.saturating_sub(drives.fun));
+    let loneliness = i32::from(100u8.saturating_sub(drives.social));
+    let discomfort = i32::from(100u8.saturating_sub(drives.comfort));
+    let stress = i32::from(needs.stress);
+    let fatigue = i32::from(needs.fatigue);
+    let evening_boost = if (17..=22).contains(&hour) { 90 } else { 0 };
+
+    // Foucault Care of the Self: fatigue + stress + sleep debt + discomfort + acute stress relief.
+    let stress_surge = if stress >= 68 || drives.comfort <= 30 {
+        220
+    } else {
+        0
+    };
+    let care_of_self =
+        stress * 4 + fatigue * 3 + discomfort * 3 + i32::from(drives.sleep_debt) * 2 + stress_surge
+            - crate::ai::traits::Traits::bonus(traits.sociability, 90)
+            + crate::ai::traits::Traits::bonus(traits.frugality, 80);
+
+    // Hegel Mutual Recognition: loneliness + sociability + evening conviviality.
+    let recognition_social = loneliness * 6
+        + evening_boost
+        + crate::ai::traits::Traits::bonus(traits.sociability, 180)
+        + i32::from(100u8.saturating_sub(needs.morale)) * 2;
+
+    // Sontag Sensory/Camp + Lacan objet a restlessness: boredom + curiosity + night_owl.
+    let sensory_camp = boredom * 6
+        + evening_boost
+        + crate::ai::traits::Traits::bonus(traits.curiosity, 160)
+        + crate::ai::traits::Traits::bonus(traits.night_owl, 110)
+        - crate::ai::traits::Traits::bonus(traits.frugality, 70);
+
+    // Freud Sublimation / Spinoza active Conatus: industriousness + health_conscious.
+    let sublimation_craft = i32::from(needs.morale) * 2
+        + stress * 2
+        + crate::ai::traits::Traits::bonus(traits.industriousness, 150)
+        + crate::ai::traits::Traits::bonus(traits.health_conscious, 140)
+        - fatigue * 2;
+
+    // Derridean différance penalty proportional to `novelty_trace` and curiosity.
+    let novelty_scale = 4 + (i32::from(traits.curiosity) + 100) / 50;
+    let novelty_penalty = i32::from(drives.novelty_trace) * novelty_scale;
+
+    let drivers = [
+        ("Foucault_CareOfSelf", care_of_self),
+        ("Hegel_MutualRecognition", recognition_social),
+        ("SontagLacan_SensoryNovelty", sensory_camp),
+        ("FreudSpinoza_Sublimation", sublimation_craft),
+    ];
+    let dominant_driver = drivers
+        .into_iter()
+        .max_by_key(|&(_, s)| s)
+        .map_or("Deleuze_ConnectiveFlow", |(label, _)| label);
+
+    LiveDesirePulses {
+        care_of_self,
+        recognition_social,
+        sensory_camp,
+        sublimation_craft,
+        novelty_penalty,
+        dominant_driver,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

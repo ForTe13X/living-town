@@ -16,6 +16,9 @@ use worldgen::storeys::StoreyPosition;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ObserveWorld;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SimClockTailSet;
+
 #[derive(Resource, Default)]
 pub(super) struct ObservedPerson(pub Option<u64>);
 
@@ -39,11 +42,16 @@ impl Plugin for GameplayPlugin {
         .init_resource::<crate::IsoCameraFeelState>()
         .configure_sets(
             Update,
-            ObserveWorld
-                .in_set(crate::SimSet::SimClock)
-                .after(controls)
-                .before(update_panel)
-                .run_if(native_movie::fixed::gameplay_step),
+            (
+                ObserveWorld
+                    .in_set(crate::SimSet::SimClock)
+                    .after(controls)
+                    .before(update_panel)
+                    .run_if(native_movie::fixed::gameplay_step),
+                SimClockTailSet
+                    .in_set(crate::SimSet::SimClock)
+                    .after(update_location),
+            ),
         )
         .add_systems(Startup, setup_panel)
         .add_systems(
@@ -56,8 +64,7 @@ impl Plugin for GameplayPlugin {
             Update,
             (
                 assembly_view::surfaces::wind_on_water
-                    .in_set(crate::SimSet::SimClock)
-                    .after(update_location)
+                    .in_set(SimClockTailSet)
                     .run_if(native_movie::fixed::gameplay_step),
                 (
                     crate::move_explorer,
@@ -94,6 +101,53 @@ type LocationReadout = (
     u64,
     Option<sandbox_world::VehicleCutawayKind>,
 );
+
+pub(crate) fn non_grid_role_label(role: worldgen::regional::NonGridBuildingRole) -> &'static str {
+    use worldgen::regional::NonGridBuildingRole as R;
+    match role {
+        R::ResidentialHouse => "House",
+        R::ApartmentBlock => "Apartment",
+        R::GroceryShop => "Grocery",
+        R::DinerCafe => "Bakery & Cafe",
+        R::BarLounge => "Neighborhood Lounge",
+        R::CinemaEntertainment => "Cinema & Lounge",
+        R::WorkshopIndustrial => "Workshop",
+        R::WarehouseDepot => "Warehouse",
+        R::CivicHall => "Civic Hall",
+        R::ClinicApothecary => "Clinic",
+        R::HotelLodging => "Hotel",
+    }
+}
+
+pub(crate) fn non_grid_room_heading(world: &Sandbox, point: Point, level: i8) -> String {
+    use worldgen::regional::NonGridFixtureKind as K;
+    let floor_num = i32::from(level.max(0)) + 1;
+    let nearest_zone = world.active_non_grid_fixtures().and_then(|fix| {
+        fix.anchors
+            .iter()
+            .filter(|a| a.level == level)
+            .filter_map(|a| {
+                let d = a.point.x.abs_diff(point.x) + a.point.y.abs_diff(point.y);
+                (d <= 6).then_some((d, a.kind))
+            })
+            .min_by_key(|&(d, _)| d)
+            .map(|(_, kind)| match kind {
+                K::Bed => "Bedroom",
+                K::Toilet | K::Shower | K::Vanity => "Bathroom",
+                K::Stove | K::Fridge => "Kitchen",
+                K::DiningSeat => "Dining area",
+                K::Workstation => "Workroom",
+                K::RetailShelf => "Sales floor",
+                K::BookshopShelf => "Reading & books",
+                K::EntertainmentSeat | K::ArcadeCabinet | K::StageSeat => "Lounge",
+            })
+    });
+    match nearest_zone {
+        Some(zone) if level > 0 => format!("{zone} · Floor {floor_num}"),
+        Some(zone) => zone.to_owned(),
+        None => format!("Floor {floor_num}"),
+    }
+}
 
 pub(crate) fn update_location(
     expedition: Res<Expedition>,
@@ -152,6 +206,19 @@ pub(crate) fn update_location(
         return;
     }
     let Some(building) = world.active_building_plan() else {
+        if let Some(ng) = world.active_non_grid_building() {
+            let site = non_grid_role_label(ng.role());
+            let room = non_grid_room_heading(world, point, level);
+            if let Ok(mut field) = rooms.single_mut() {
+                field.0 = room;
+                if heading.0 != site {
+                    heading.0 = site.into();
+                }
+            } else {
+                **heading = format!("{site}  /  {room}");
+            }
+            return;
+        }
         **heading = if let Some(plot) = world.nearby_plots(point, 1).first() {
             format!(
                 "{}  /  {} units on plot",
@@ -357,11 +424,12 @@ pub(crate) fn update_location(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InventoryViewKey {
+pub(crate) struct InventoryViewKey {
     at: StoreyPosition,
     seed: u64,
     generation_version: u32,
     view_restore_epoch: u64,
+    protagonist_id: u32,
     stock_revision: u64,
     plant_revision: u64,
     inhabitant_tick: u64,
@@ -369,13 +437,22 @@ struct InventoryViewKey {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct InventoryPanel {
-    pub(super) open: bool,
+pub(crate) struct InventoryPanel {
+    pub(crate) open: bool,
     fixture: Option<StoreyPosition>,
     shelf_row: usize,
     pocket_row: usize,
-    last_view: Option<InventoryViewKey>,
+    pub(crate) last_view: Option<InventoryViewKey>,
     pub(super) access: BagAccess,
+}
+
+impl InventoryPanel {
+    /// Invalidate cached `[I]` bag/shelf panel rows (used on `[P]` live protagonist switch).
+    pub(crate) fn invalidate_view(&mut self) {
+        self.last_view = None;
+        self.shelf_row = 0;
+        self.pocket_row = 0;
+    }
 }
 
 const MAX_FRAME_DELTA: std::time::Duration = std::time::Duration::from_millis(250);
@@ -635,6 +712,90 @@ fn buy_loaf(
     Ok(format!("Bought bread for ${:.2}", cost as f64 / 100.0))
 }
 
+/// Purchase any stocked item from a retail fixture (or non-grid retail site) through the
+/// closed-loop economy (`buy_displayed_item` on an active shelf or `purchase_retail_item_for_agent`
+/// for non-grid/off-shelf retail).
+fn buy_retail_shelf_item(
+    expedition: &mut Expedition,
+    fixture: StoreyPosition,
+    shop_pt: Option<Point>,
+    item: ItemKind,
+) -> Result<String, String> {
+    if expedition.bread.busy() {
+        return Err("Finish the handoff first.".into());
+    }
+    if expedition.wall_transfer.is_some()
+        || expedition.shelf_reach.as_ref().is_some_and(|r| {
+            r.pickup(&expedition.world).is_some() || r.before_contact(&expedition.world).is_some()
+        })
+    {
+        return Err("Finish reaching for the shelf first.".into());
+    }
+    if expedition.world.active_building_plan().is_some() {
+        let (bin, cost) = expedition
+            .world
+            .buy_displayed_item(Some(fixture), item)
+            .map_err(str::to_owned)?;
+        if bin.display_capacity.is_some() {
+            expedition.shelf_reach = assembly_view::shelf_grip(&expedition.world, &bin, item)
+                .map(|grip| explorer_figure::ShelfReach::new(&expedition.world, grip, &bin));
+        }
+        let actor = expedition.world.active_protagonist_id();
+        let tick = expedition.world.inhabitant_tick();
+        expedition
+            .world
+            .push_interaction_fx(sandbox_world::interaction_fx::SkuInteractionEvent {
+                tick,
+                actor,
+                target_actor: None,
+                pos: fixture,
+                verb: sandbox_world::interaction_fx::InteractionVerb::Purchase,
+                item: Some(item),
+                hs_family: None,
+                cents_delta: -(cost as i32),
+            });
+        return Ok(format!(
+            "Bought {} for ${:.2}",
+            item.label().to_lowercase(),
+            cost as f64 / 100.0
+        ));
+    }
+    let Some(shop) = shop_pt else {
+        return Err("Enter a shop to buy retail goods.".into());
+    };
+    let econ_actor_id = expedition.world.protagonist_economy_id();
+    match expedition
+        .world
+        .purchase_retail_item_for_agent(shop, econ_actor_id, item, 1)
+    {
+        Ok(cost) => {
+            let actor = expedition.world.active_protagonist_id();
+            let tick = expedition.world.inhabitant_tick();
+            expedition.world.push_interaction_fx(
+                sandbox_world::interaction_fx::SkuInteractionEvent {
+                    tick,
+                    actor,
+                    target_actor: None,
+                    pos: fixture,
+                    verb: sandbox_world::interaction_fx::InteractionVerb::Purchase,
+                    item: Some(item),
+                    hs_family: None,
+                    cents_delta: -(cost as i32),
+                },
+            );
+            Ok(format!(
+                "Bought {} for ${:.2}",
+                item.label().to_lowercase(),
+                cost as f64 / 100.0
+            ))
+        }
+        Err(sandbox_world::economy::accounts::EconomyError::InsufficientFunds) => {
+            Err("Insufficient funds.".into())
+        }
+        Err(_) => Err("Item is out of stock.".into()),
+    }
+}
+
 pub(super) fn counter_action(
     expedition: &mut Expedition,
     action: Shortcut,
@@ -818,15 +979,24 @@ fn controls(
             Some((s, row))
                 if expedition.ordinary_play
                     && expedition.proc_interior.is_none()
-                    && s.room == worldgen::RoomKind::Retail
-                    && row.item == ItemKind::Bread =>
+                    && s.room == worldgen::RoomKind::Retail =>
             {
-                match buy_loaf(&mut expedition, Some(s.at), &shelves) {
+                let res = if row.item == ItemKind::Bread {
+                    buy_loaf(&mut expedition, Some(s.at), &shelves).map_err(str::to_owned)
+                } else {
+                    let shop_pt = expedition
+                        .world
+                        .active_building_plan()
+                        .map(|b| b.id)
+                        .or(Some(s.at.point));
+                    buy_retail_shelf_item(&mut expedition, s.at, shop_pt, row.item)
+                };
+                match res {
                     Ok(msg) => {
                         succeeded = true;
                         msg
                     }
-                    Err(msg) => msg.to_owned(),
+                    Err(msg) => msg,
                 }
             }
             Some((s, row)) if StockTransfer::Take.apply(&mut expedition, s, row.item) => {
@@ -867,6 +1037,37 @@ fn controls(
     } else if command == BagCommand::Eat {
         expedition.status = match selected {
             Some(item) if expedition.world.eat_item(item) => {
+                let actor = expedition.world.active_protagonist_id();
+                let tick = expedition.world.inhabitant_tick();
+                let pos = StoreyPosition {
+                    point: expedition.world.player(),
+                    level: expedition.world.player_level(),
+                };
+                let verb = if matches!(
+                    item,
+                    ItemKind::Tea
+                        | ItemKind::WaterMeasure
+                        | ItemKind::OrangeJuice
+                        | ItemKind::Milk
+                        | ItemKind::BrewedCoffee
+                        | ItemKind::CraftSoda
+                ) {
+                    sandbox_world::interaction_fx::InteractionVerb::ConsumeDrink
+                } else {
+                    sandbox_world::interaction_fx::InteractionVerb::ConsumeEat
+                };
+                expedition.world.push_interaction_fx(
+                    sandbox_world::interaction_fx::SkuInteractionEvent {
+                        tick,
+                        actor,
+                        target_actor: None,
+                        pos,
+                        verb,
+                        item: Some(item),
+                        hs_family: None,
+                        cents_delta: 0,
+                    },
+                );
                 format!("Ate one {}.", item.label().to_lowercase())
             }
             _ => "Select food in your bag to eat.".into(),
@@ -910,6 +1111,15 @@ fn controls(
 }
 
 fn stack_list(rows: &[ItemStack], selected: usize, empty: &str) -> String {
+    stack_list_with_prices(rows, selected, empty, None)
+}
+
+fn stack_list_with_prices(
+    rows: &[ItemStack],
+    selected: usize,
+    empty: &str,
+    retail_pricing: Option<(&Sandbox, Point)>,
+) -> String {
     if rows.is_empty() {
         return empty.into();
     }
@@ -927,7 +1137,19 @@ fn stack_list(rows: &[ItemStack], selected: usize, empty: &str) -> String {
             } else {
                 String::new()
             };
-            format!("{marker}  {}   × {}{count}", row.item.label(), row.quantity)
+            if let Some((world, shop_id)) = retail_pricing {
+                let cat = crate::sku_interaction_fx::item_category_badge(row.item);
+                let cents = world.economy().prices.price_cents(shop_id, row.item);
+                format!(
+                    "{marker}  [{}] {}  × {}  ${:.2}{count}",
+                    cat,
+                    row.item.label(),
+                    row.quantity,
+                    cents as f64 / 100.0
+                )
+            } else {
+                format!("{marker}  {}   × {}{count}", row.item.label(), row.quantity)
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -990,6 +1212,7 @@ fn update_panel(
         seed: world.seed(),
         generation_version: world.generation_version(),
         view_restore_epoch: expedition.view_restore_epoch,
+        protagonist_id: world.active_protagonist_id().0,
         stock_revision: world.stock_revision(),
         plant_revision: world.plant_revision(),
         inhabitant_tick: world.inhabitant_tick(),
@@ -1031,7 +1254,7 @@ fn update_panel(
         .map(|r| r.item);
     let buy = expedition.ordinary_play
         && expedition.proc_interior.is_none()
-        && take == Some(ItemKind::Bread)
+        && take.is_some()
         && shelf.is_some_and(|s| s.room == worldgen::RoomKind::Retail);
     state.access = BagAccess {
         fixtures: bins.len(),
@@ -1082,7 +1305,15 @@ fn update_panel(
                 }
             }),
             Field::Shelf => {
-                let mut items = stack_list(
+                let retail_pricing = shelf
+                    .filter(|s| s.room == worldgen::RoomKind::Retail)
+                    .and_then(|s| {
+                        world
+                            .active_building_plan()
+                            .map(|b| (world, b.id))
+                            .or(Some((world, s.at.point)))
+                    });
+                let mut items = stack_list_with_prices(
                     rows,
                     state.shelf_row,
                     if shelf.is_some() {
@@ -1090,10 +1321,22 @@ fn update_panel(
                     } else {
                         "Move closer to a shelf or counter."
                     },
+                    retail_pricing,
                 );
-                if buy && let Some(shop) = world.active_building_plan() {
-                    let cents = world.economy().prices.price_cents(shop.id, ItemKind::Bread);
-                    items.push_str(&format!("\nOne loaf    ${:.2}", cents as f64 / 100.0));
+                if buy
+                    && let Some(item) = take
+                    && let Some(shop) = world.active_building_plan()
+                {
+                    let cents = world.economy().prices.price_cents(shop.id, item);
+                    if item == ItemKind::Bread {
+                        items.push_str(&format!("\nOne loaf    ${:.2}", cents as f64 / 100.0));
+                    } else {
+                        items.push_str(&format!(
+                            "\nBuy {}    ${:.2}",
+                            item.label().to_lowercase(),
+                            cents as f64 / 100.0
+                        ));
+                    }
                 }
                 items
             }
@@ -1230,6 +1473,7 @@ mod tests {
             seed: exp.world.seed(),
             generation_version: exp.world.generation_version(),
             view_restore_epoch: exp.view_restore_epoch,
+            protagonist_id: exp.world.active_protagonist_id().0,
             stock_revision: exp.world.stock_revision(),
             plant_revision: exp.world.plant_revision(),
             inhabitant_tick: exp.world.inhabitant_tick(),
@@ -1297,5 +1541,140 @@ mod tests {
                 .has_pending(crate::BufferedAction::BagTake, 0.0),
             "unexpired buffered BagTake must be consumed when returning to FreeRoam"
         );
+    }
+
+    #[test]
+    fn generalized_retail_buy_handles_non_bread_goods_with_cent_conservation() {
+        let mut world = Sandbox::new(42);
+        let shop = world.ensure_playable_town_loop_seeded();
+        world.seed_expanded_market_stock(shop);
+        world
+            .economy_mut()
+            .spoilage
+            .record_produced(shop, ItemKind::BlankPaper, 8, false);
+        let mut exp = Expedition::test_instance(world);
+        let start_cents = exp.world.player_cents();
+        let fixture = StoreyPosition {
+            point: shop,
+            level: 0,
+        };
+
+        for item in [
+            ItemKind::Milk,
+            ItemKind::Soap,
+            ItemKind::BlankPaper,
+            ItemKind::Bandage,
+            ItemKind::Tea,
+        ] {
+            let msg = buy_retail_shelf_item(&mut exp, fixture, Some(shop), item)
+                .expect("non-bread retail purchase must succeed");
+            assert!(msg.starts_with("Bought "), "{msg}");
+            assert!(
+                exp.world
+                    .inventory()
+                    .iter()
+                    .any(|s| s.item == item && s.quantity >= 1),
+                "bought item {item:?} must be deposited in player inventory"
+            );
+        }
+        assert!(
+            exp.world.player_cents() < start_cents,
+            "player wallet must decrease after generalized retail purchases"
+        );
+        assert_eq!(
+            exp.world.economy().accounts.sum_all_balances(),
+            exp.world.economy().accounts.total_cents_issued,
+            "generalized retail purchases must preserve exact integer-cent conservation"
+        );
+    }
+
+    #[test]
+    fn non_grid_building_updates_location_and_room_headings_instead_of_regional_exploration() {
+        use worldgen::regional::NonGridBuildingRole as R;
+        assert_eq!(non_grid_role_label(R::ResidentialHouse), "House");
+        assert_eq!(non_grid_role_label(R::ApartmentBlock), "Apartment");
+        assert_eq!(non_grid_role_label(R::DinerCafe), "Bakery & Cafe");
+        assert_eq!(non_grid_role_label(R::ClinicApothecary), "Clinic");
+        assert_eq!(non_grid_role_label(R::WorkshopIndustrial), "Workshop");
+
+        let mut world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            worldgen::regional::WorldFeatures::for_version(
+                worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            ),
+        )
+        .expect("v400 regional sandbox");
+        let target_bldg = match world.worldgen() {
+            sandbox_world::WorldSource::Region(region) => region
+                .non_grid_towns()
+                .iter()
+                .flat_map(|t| t.buildings.iter().copied())
+                .find_map(|b| {
+                    let fix = region.non_grid_interior_fixtures(b.id)?;
+                    let interior = fix.anchors.first().map(|a| a.point).unwrap_or(fix.entry);
+                    Some((b, interior))
+                }),
+            _ => None,
+        };
+        let (bldg, interior_pt) = target_bldg.expect("v400 seed 42 has non-grid building");
+        assert!(world.teleport_to_storey(StoreyPosition {
+            point: interior_pt,
+            level: 0,
+        }));
+        assert!(
+            world.active_non_grid_building().is_some() && world.is_indoors(),
+            "player inside v400 non-grid building must resolve active_non_grid_building()"
+        );
+
+        let mut app = App::new();
+        app.insert_resource(Expedition::test_instance(world))
+            .add_systems(Update, update_location);
+        app.world_mut().spawn((Text::new(""), LocationHeading));
+        app.world_mut().spawn((Text::new(""), RoomHeading));
+        app.update();
+
+        let loc = app
+            .world_mut()
+            .query_filtered::<&Text, With<LocationHeading>>()
+            .single(app.world())
+            .expect("LocationHeading")
+            .0
+            .clone();
+        let room = app
+            .world_mut()
+            .query_filtered::<&Text, With<RoomHeading>>()
+            .single(app.world())
+            .expect("RoomHeading")
+            .0
+            .clone();
+        assert_eq!(loc, non_grid_role_label(bldg.role()));
+        assert_ne!(loc, "REGIONAL EXPLORATION");
+        assert!(
+            !room.is_empty(),
+            "RoomHeading must reflect nearest fixture zone or Floor N"
+        );
+    }
+
+    #[test]
+    fn gameplay_schedule_has_zero_redundant_sim_clock_tail_hierarchy_edges() {
+        use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        crate::ensure_headless_primitives(&mut app);
+        crate::configure_sim_sets(&mut app);
+        app.edit_schedule(Update, |schedule| {
+            schedule.set_build_settings(ScheduleBuildSettings {
+                hierarchy_detection: LogLevel::Error,
+                ..default()
+            });
+        });
+        app.add_plugins(GameplayPlugin::default());
+
+        let world = app.world_mut();
+        world
+            .schedule_scope(Update, |world, schedule| schedule.initialize(world))
+            .expect("GameplayPlugin Update schedule must have zero redundant hierarchy edges");
     }
 }

@@ -422,3 +422,88 @@ fn window_stock_matches_occupied_shelf_after_a_take_and_cold_restore() {
         [occupied]
     );
 }
+
+#[test]
+fn recipe_version_enables_daily_life_for_v300_and_v400_preserving_legacy_versions() {
+    assert_eq!(
+        RecipeVersion::for_version(worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION),
+        RecipeVersion::DailyLife
+    );
+    assert_eq!(
+        RecipeVersion::for_version(worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION),
+        RecipeVersion::DailyLife
+    );
+    assert_eq!(
+        RecipeVersion::for_version(worldgen::regional::OPEN_WARD_REGION_GENERATOR_VERSION),
+        RecipeVersion::ClinicalStores
+    );
+}
+
+#[test]
+fn v400_bookshop_shop_goods_matches_at_version_and_preserves_v215() {
+    use worldgen::regional::{
+        PCG_V3_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION, RegionalWorld, ShopGoods,
+    };
+
+    // 1. v215 preserves legacy `ShopGoods::at` identically when `tract_shop_kind` is None.
+    let v215_region = RegionalWorld::with_version(42, REGION_GENERATOR_VERSION).unwrap();
+    let v215_spawn = v215_region.spawn();
+    let v215_world = Sandbox::from_region_at(v215_region, v215_spawn).unwrap();
+    let probe = Point::new(-120, 480);
+    if v215_world.tract_shop_kind(probe).is_none() {
+        assert_eq!(v215_world.shop_goods_at(probe), ShopGoods::at(42, probe));
+        assert_eq!(
+            v215_world.shop_goods_at(probe),
+            ShopGoods::at_version(42, probe, REGION_GENERATOR_VERSION)
+        );
+    }
+
+    // 2. v400 unifies `Sandbox::shop_goods_at` and `floor_stock` with `ShopGoods::at_version`
+    //    and `RegionalWorld::retail_sales_shelves` (eliminating Bookshop "FRESH" shelf mismatch!).
+    let seed = 42u64;
+    let v400_region = RegionalWorld::with_version(seed, PCG_V3_REGION_GENERATOR_VERSION).unwrap();
+    let center = v400_region.spawn().chunk();
+    let bookshop = (-10..=10)
+        .flat_map(|y| {
+            (-10..=10).map(move |x| worldgen::ChunkCoord::new(center.x + x, center.y + y))
+        })
+        .flat_map(|c| v400_region.buildings_in_chunk(c))
+        .find(|b| {
+            b.kind == BuildingKind::Shop
+                && v400_region.tract_shop_kind(b.id).is_none()
+                && ShopGoods::at_version(seed, b.id, PCG_V3_REGION_GENERATOR_VERSION)
+                    == ShopGoods::Books
+        });
+    let spawn = v400_region.spawn();
+    let v400_world = Sandbox::from_region_at(v400_region, spawn).unwrap();
+
+    // Direct coordinate check on negative coordinates where legacy `at` and `at_version` differ.
+    let mut diverged_checked = false;
+    for x in -200..200 {
+        let pt = Point::new(x * 13, -x * 7 - 5);
+        if v400_world.tract_shop_kind(pt).is_none() {
+            let expected = ShopGoods::at_version(seed, pt, PCG_V3_REGION_GENERATOR_VERSION);
+            assert_eq!(v400_world.shop_goods_at(pt), expected);
+            if expected != ShopGoods::at(seed, pt) {
+                diverged_checked = true;
+            }
+        }
+    }
+    assert!(
+        diverged_checked,
+        "must verify at least one building where v400 `at_version` differs from legacy `at`"
+    );
+
+    // If a v400 Bookshop exists near spawn, verify retail shelves match `ShopGoods::Books` 1:1.
+    if let Some(plan) = bookshop {
+        assert_eq!(v400_world.shop_goods_at(plan.id), ShopGoods::Books);
+        let storeys = worldgen::storeys::plan_building(&plan);
+        if let crate::WorldSource::Region(r) = v400_world.worldgen()
+            && let Some(grade) = storeys.floor(0)
+            && let Some(sales) = r.retail_sales_shelves(&plan, grade)
+        {
+            assert_eq!(sales.goods, ShopGoods::Books);
+            assert_eq!(v400_world.shop_goods_at(plan.id), sales.goods);
+        }
+    }
+}

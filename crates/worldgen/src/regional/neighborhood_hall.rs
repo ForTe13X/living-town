@@ -22,7 +22,9 @@ use super::{
 const HANDEDNESS: u64 = 0x3f21_c08e_ac52_47d9;
 const CARDINAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum NeighborhoodHallProgram {
     Local,
     District,
@@ -40,7 +42,7 @@ impl NeighborhoodHallProgram {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NeighborhoodHall {
     pub entrance: Point,
     pub approach: Point,

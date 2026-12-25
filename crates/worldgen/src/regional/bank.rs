@@ -11,14 +11,16 @@ mod trade;
 pub use hall::{BankHall, BankHallZone};
 pub(super) use parking::branch_parking;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum BankProgram {
     Compact,
     OfficeBonsai,
     TellerTerminal,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BankOffice {
     /// Joined desk sections, ordered from the planted end to the clear writing position.
     pub desk: [PropSlot; 2],
@@ -36,14 +38,14 @@ pub struct BankOffice {
     pub door: Point,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BankWallArt {
     pub wall: Point,
     /// The face of the opaque wall pointing into the lobby.
     pub facing: u8,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BankBranch {
     pub building: Point,
     pub level: i8,

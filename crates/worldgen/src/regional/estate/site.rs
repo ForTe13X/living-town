@@ -14,7 +14,9 @@ const NEIGHBORS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 const YARD_FRONT: i32 = 10;
 pub(super) const DRIVE_WIDTH: i32 = 2;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum EstateBuildingKind {
     Warehouse,
     Workshop,
@@ -35,7 +37,7 @@ pub enum EstateTile {
 }
 
 /// A detached workplace with an independently usable personnel entrance.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EstateBuilding {
     pub id: Point,
     pub kind: EstateBuildingKind,
@@ -309,7 +311,7 @@ impl EstateBuilding {
 }
 
 /// A group of workplaces sharing one publicly connected yard and parking area.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EmploymentEstate {
     pub id: Point,
     pub junction: Point,

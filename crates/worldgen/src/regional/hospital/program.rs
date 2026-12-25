@@ -414,7 +414,7 @@ fn furnish_bay(f: Frame, bay: Bay, twin: bool, visitor_aisle: bool, props: &mut 
     let parts: &[PropRole] = match bay.kind {
         Reception => &[Counter, Chair, Chair],
         Nursing => &[Counter, Shelf, Chair],
-        Bath => &[Counter],
+        Bath => &[Counter, Shelf],
         Storage => &[Shelf, Shelf],
         Staff => &[Table, Chair, Shelf],
         _ => unreachable!(),
