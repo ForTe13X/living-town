@@ -17,7 +17,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 24 towns and 404 shops, 56.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,124 Rust tests" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 24 towns and 404 shops, 56.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,127 Rust tests" width="100%" />
   </picture>
 </p>
 
@@ -99,7 +99,7 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — dual-mode w
 - **Single-Seed Regional Scale &amp; Horizons:** Generates a **`144,000 km²`** region in **`8.57 s`** via parallel `StageDag` waves and `BLAKE3`-signed elevation datums — `24` towns, `404` walk-in shops, `48` vaulted cellars, `3,840` procedural facade variants, cable-stayed bridges, and a `16 km` GPU-culled packed horizon arena.
 - **Dual-Mode Interiors &amp; No-Rabbithole Transit:** Toggle seamlessly between isometric cutaways and fully enclosed street-level rooms (wainscoting, mullioned windows, warm brass pendants, `32 B` adaptive night lighting); drive grounded vehicles or ride walkable cutaway trains, shuttle buses, and ferries.
 - **Variable-Rate Continuum, Cloth &amp; 3D Acoustics:** `512 × 512` GPU VRCS granular tracks &amp; Beer–Lambert spectral water wakes (`>= 75%` tile retirement), `36` 2D-pattern garments &amp; `48` sculpted hairstyles, `0.852 µs` inertia-bounded melee, OpenPBR wet-porosity &amp; umbrella crowds, and `6`-room coupled 3D HRTF + Doppler audio.
-- **Verified Performance &amp; Open Asset Craft:** **`56.8 FPS`** with `4,000` active citizens on RTX 4090, `< 1.5%` frame-rate drift (`30/60/144 Hz`), `102.4k` Merkle-sharded saves, **`613`** `100%` CC0 full-PBR models (`0` paid assets), and **`2,124`** Rust tests across Vulkan &amp; DirectX 12.
+- **Verified Performance &amp; Open Asset Craft:** **`56.8 FPS`** with `4,000` active citizens on RTX 4090, `< 1.5%` frame-rate drift (`30/60/144 Hz`), `102.4k` Merkle-sharded saves, **`613`** `100%` CC0 full-PBR models (`0` paid assets), and **`2,127`** Rust tests across Vulkan &amp; DirectX 12.
 
 ---
 
@@ -122,7 +122,7 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — dual-mode w
 | **World Scale** | **`144,000 km²`** (`8.57 s` generation · 24 towns · `16 km` horizon) | Small neighborhoods | Exterior shells | Single map tile |
 | **Interiors &amp; Transit** | **Cutaway ↔ enclosed rooms + drivable cars &amp; walkable rail/bus/ferry** | Lot loading screens | Non-playable shells | Top-down tiles |
 | **Audio &amp; Physics** | **6-room 3D HRTF &amp; Doppler · `512²` VRCS tracks, wakes &amp; cloth** | Preset loops | Ambient beds | Minimal |
-| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,124` tests) · `613` 100% CC0 models** | Closed | Closed | Closed |
+| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,127` tests) · `613` 100% CC0 models** | Closed | Closed | Closed |
 
 ---
 
@@ -138,7 +138,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit train-cutaway
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit sku-shop
 
-# Run formatting, Clippy, and all 2,124 workspace tests
+# Run formatting, Clippy, and all 2,127 workspace tests
 ./tools/dev.ps1 -Action Verify
 ```
 
@@ -155,7 +155,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 
 ![Living Town 9-panel proof sheet showing bookshop interior, brick streetscape, rainy umbrella plaza, Prairie Loop bus cutaway, enclosed Oak and Brass Tavern dining, Surface Railcar cutaway, downtown articulated blocks, slim-wall cutaway shop, and winter season streetscape](docs/media/showcase-sheet.jpg)
 
-- **Latest ([`showcase-2026-12-24`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-24)):** Synced to `2,124`-test build with enclosed ArchViz tavern dining, rainy umbrella plaza, `512²` VRCS spectral water, `16 km` horizon arena, `1440×900` gameplay reels, stills, 9-panel proof sheet &amp; checksums
+- **Latest ([`showcase-2026-12-24`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-24)):** Synced to `2,127`-test build with enclosed ArchViz tavern dining, rainy umbrella plaza, `512²` VRCS spectral water, `16 km` horizon arena, `1440×900` gameplay reels, stills, 9-panel proof sheet &amp; checksums
 - **Previous Releases:**
   [`2026-12-23`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-23) ·
   [`2026-12-22`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-22-v54-w3) ·

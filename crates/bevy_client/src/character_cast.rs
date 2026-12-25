@@ -1573,6 +1573,98 @@ pub(crate) fn actor_should_raise_umbrella_in_rain(
     }
 }
 
+/// Umbrella canopy dome radius (`m`).
+pub(crate) const UMBRELLA_CANOPY_RADIUS_M: f32 = 0.48;
+/// Umbrella canopy dome height (`m`, rim to apex).
+pub(crate) const UMBRELLA_CANOPY_HEIGHT_M: f32 = 0.16;
+/// Lifted umbrella shaft length (`m`) connecting handle cleanly up to the overhead dome hub.
+pub(crate) const UMBRELLA_SHAFT_LENGTH_M: f32 = 1.00;
+/// Umbrella shaft vertical center offset (`m`) above the gripped handle origin.
+pub(crate) const UMBRELLA_SHAFT_CENTER_OFFSET_Y_M: f32 = 0.49;
+/// Umbrella canopy rim vertical offset (`m`) above the gripped handle origin (`+0.21 m` lift
+/// over legacy `0.66 m` so the canopy clears hair crowns with zero face/shoulder clipping).
+pub(crate) const UMBRELLA_CANOPY_RIM_OFFSET_Y_M: f32 = 0.87;
+/// Gentle natural forward rain tilt (`6.5° <= 12°`) around actor `+X`.
+pub(crate) const UMBRELLA_UPRIGHT_FORWARD_TILT_RAD: f32 = 6.5_f32.to_radians();
+/// Subtle inward crown-centering tilt (`4.0°`) toward actor `+X` (left / body centerline).
+pub(crate) const UMBRELLA_INWARD_CENTER_TILT_RAD: f32 = 4.0_f32.to_radians();
+/// Maximum allowed upright tilt angle (`deg`) for held rain umbrellas.
+#[cfg(test)]
+pub(crate) const UMBRELLA_MAX_UPRIGHT_TILT_DEG: f32 = 12.0;
+/// Representative standing/walking `R_Hand` palm grip height (`m`) during `HoldUmbrella`.
+#[cfg(test)]
+pub(crate) const UMBRELLA_HELD_HAND_GRIP_Y_M: f32 = 1.24;
+/// Standing CC0 avatar head/hair-crown top (`m`) (`1.718 m` scalp, `1.775 m` tallest hairstyle).
+#[cfg(test)]
+pub(crate) const STANDING_AVATAR_HEAD_TOP_Y_M: f32 = 1.78;
+
+/// Desired actor-space orientation for a held rain umbrella: cleanly upright (`~7.6° <= 12°`)
+/// with gentle forward tilt into rain and slight inward centering above the walker's hair crown.
+#[inline]
+pub(crate) fn desired_umbrella_actor_rotation() -> Quat {
+    (Quat::from_rotation_x(UMBRELLA_UPRIGHT_FORWARD_TILT_RAD)
+        * Quat::from_rotation_z(-UMBRELLA_INWARD_CENTER_TILT_RAD))
+    .normalize()
+}
+
+/// Convert the live actor-space orientation of `R_Hand` into the exact `R_Hand`-local rotation
+/// keeping the gripped umbrella handle aligned in the palm while holding the shaft & canopy
+/// cleanly upright (`<= 12°`) above the walker's head across Protagonist, NPC, and all LODs.
+#[inline]
+pub(crate) fn compute_upright_umbrella_hand_local_rot(hand_actor_rot: Quat) -> Quat {
+    (hand_actor_rot.inverse() * desired_umbrella_actor_rotation()).normalize()
+}
+
+/// Exact lowest vertical rim height (`m`, actor-local at `height_scale = 1.0`) across the entire
+/// circular canopy rim of radius [`UMBRELLA_CANOPY_RADIUS_M`] for a given gripped hand elevation.
+#[cfg(test)]
+#[inline]
+pub(crate) fn held_umbrella_min_canopy_rim_y_m(hand_grip_y_m: f32) -> f32 {
+    let rot = desired_umbrella_actor_rotation();
+    let up = rot * Vec3::Y;
+    let rx = rot * Vec3::X;
+    let rz = rot * Vec3::Z;
+    let rim_dip = UMBRELLA_CANOPY_RADIUS_M * rx.y.hypot(rz.y);
+    hand_grip_y_m + UMBRELLA_CANOPY_RIM_OFFSET_Y_M * up.y - rim_dip
+}
+
+/// Resolve outdoor citizen/walker shoe-sole `Y` (`m`) cleanly flush onto Civic Plaza masonry
+/// slabs, octagon aprons, non-grid sidewalks, parcel pads, and DEM terrain (matching `crowd.rs`
+/// `resolve_plaza_aware_surface_y` so wet-plaza walkers never sink into elevated cobblestones).
+pub(crate) fn resolve_outdoor_actor_grounded_y(
+    world: &Sandbox,
+    render_origin: Point,
+    wx: f32,
+    wz: f32,
+    fallback_y: f32,
+) -> f32 {
+    let local_x = wx - render_origin.x as f32;
+    let local_z = wz - render_origin.y as f32;
+    let surf_y = crate::rendered_walkable_surface_y(world, render_origin, local_x, local_z);
+    let raw_ty = crate::assembly_view::terrain_y(world, render_origin, local_x, local_z);
+    let (mut y, walkable) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
+        world,
+        [wx, wz],
+        fallback_y.max(surf_y),
+        0.0,
+    );
+    let plaza = world.sample_plaza_or_terrace_surface([wx, wz]);
+    if plaza.kind != worldgen::PlazaSurfaceKind::FlatTerrain && plaza.base_y == 0.0 {
+        let apron_pad = if plaza.kind == worldgen::PlazaSurfaceKind::PlazaOctagonApron {
+            0.012
+        } else {
+            0.002
+        };
+        y = y.max(raw_ty + plaza.slab_raise_m + apron_pad);
+    }
+    if !walkable {
+        y = y
+            .max(raw_ty + sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
+            .max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y);
+    }
+    y
+}
+
 /// Cached procedural meshes for Wave 6 labor props + Wave 7 `#660` zero-VRAM per-SKU CGI props
 /// (`UmbrellaCanopy`, `BeverageBottle`, `FlowerBouquet`, `MedicinePackBottle`) reusing existing
 /// `HeldPropAssets` PBR `StandardMaterial` handles cleanly (`0 B` extra texture VRAM for `G6`!).
@@ -1623,8 +1715,11 @@ impl LaborPropMeshes {
             crate_body: meshes.add(Cuboid::new(0.24, 0.20, 0.26)),
             crate_band: meshes.add(Cuboid::new(0.25, 0.024, 0.27)),
             crate_label: meshes.add(Cuboid::new(0.11, 0.006, 0.08)),
-            umbrella_canopy: meshes.add(build_umbrella_canopy_dome_mesh(0.48, 0.16)),
-            umbrella_shaft: meshes.add(Cylinder::new(0.009, 0.78)),
+            umbrella_canopy: meshes.add(build_umbrella_canopy_dome_mesh(
+                UMBRELLA_CANOPY_RADIUS_M,
+                UMBRELLA_CANOPY_HEIGHT_M,
+            )),
+            umbrella_shaft: meshes.add(Cylinder::new(0.009, UMBRELLA_SHAFT_LENGTH_M)),
             umbrella_handle: meshes.add(Cuboid::new(0.024, 0.090, 0.026)),
             umbrella_canopy_mats: None,
             bottle_body: meshes.add(Cylinder::new(0.036, 0.160)),
@@ -2837,11 +2932,12 @@ fn step_group_social_circles(
         let ro = ground(exp.render_origin);
         let center_wx = plaza.spawn_point.x as f32 - 0.45;
         let center_wz = plaza.spawn_point.y as f32 + 0.35;
-        let (center_gy, _) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
+        let center_gy = resolve_outdoor_actor_grounded_y(
             &exp.world,
-            [center_wx, center_wz],
+            exp.render_origin,
+            center_wx,
+            center_wz,
             sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y,
-            0.0,
         );
         let center_local = Vec3::new(center_wx - ro.x, center_gy, center_wz - ro.z);
 
@@ -3053,7 +3149,7 @@ fn step_group_social_circles(
 
     let outdoor_ctx = expedition.as_deref().and_then(|e| {
         (e.world.active_building_plan().is_none() && e.world.player_level() == 0)
-            .then(|| (&e.world, ground(e.render_origin)))
+            .then(|| (&e.world, e.render_origin, ground(e.render_origin)))
     });
 
     for (_, mut actor, mut tf, res, sc_tag, _) in &mut actors {
@@ -3065,27 +3161,15 @@ fn step_group_social_circles(
             continue;
         };
         let mut target_pos = Vec3::from_array(pose.world_pos);
-        if let Some((world, ro)) = outdoor_ctx {
+        if let Some((world, ro_pt, ro)) = outdoor_ctx {
             let (wx, wz) = crate::assembly_view::crowd::nudge_off_raised_plaza_obstacle(
                 world,
                 ro.x + target_pos.x,
                 ro.z + target_pos.z,
             );
-            let (gy, walkable) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
-                world,
-                [wx, wz],
-                target_pos.y,
-                0.0,
-            );
             target_pos.x = wx - ro.x;
             target_pos.z = wz - ro.z;
-            target_pos.y = if walkable {
-                gy
-            } else {
-                target_pos
-                    .y
-                    .max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
-            };
+            target_pos.y = resolve_outdoor_actor_grounded_y(world, ro_pt, wx, wz, target_pos.y);
         }
         if sc_tag.is_some() {
             tf.translation = target_pos;
@@ -5392,7 +5476,7 @@ fn sync_living_resident_actors(
 
     let outdoor_grounding_ctx = expedition.as_deref().and_then(|e| {
         (e.world.active_building_plan().is_none() && e.world.player_level() == 0)
-            .then(|| (&e.world, ground(e.render_origin)))
+            .then(|| (&e.world, e.render_origin, ground(e.render_origin)))
     });
     for (idx, obs) in bridge.residents.iter().enumerate() {
         let is_supine = obs.sleeping || obs.posture == ActorPosture::SupineBed;
@@ -5401,27 +5485,16 @@ fn sync_living_resident_actors(
                 .then(|| clinical_patient_wardrobe_spec(obs.dna))
         });
         let mut obs_world_pos = obs.world_pos;
-        if !is_supine && let Some((world, ro)) = outdoor_grounding_ctx {
+        if !is_supine && let Some((world, ro_pt, ro)) = outdoor_grounding_ctx {
             let (wx, wz) = crate::assembly_view::crowd::nudge_off_raised_plaza_obstacle(
                 world,
                 ro.x + obs_world_pos.x,
                 ro.z + obs_world_pos.z,
             );
-            let (gy, walkable) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
-                world,
-                [wx, wz],
-                obs_world_pos.y,
-                0.0,
-            );
             obs_world_pos.x = wx - ro.x;
             obs_world_pos.z = wz - ro.z;
-            obs_world_pos.y = if walkable {
-                gy
-            } else {
-                obs_world_pos
-                    .y
-                    .max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
-            };
+            obs_world_pos.y =
+                resolve_outdoor_actor_grounded_y(world, ro_pt, wx, wz, obs_world_pos.y);
         }
         let vis = if obs.visible {
             Visibility::Visible
@@ -10721,12 +10794,12 @@ fn spawn_umbrella_canopy_prop(
         (
             labor.umbrella_shaft.clone(),
             p.mat_aluminum.clone(),
-            Vec3::new(0.0, 0.38, 0.0),
+            Vec3::new(0.0, UMBRELLA_SHAFT_CENTER_OFFSET_Y_M, 0.0),
         ),
         (
             labor.umbrella_canopy.clone(),
             canopy_mat,
-            Vec3::new(0.0, 0.66, 0.0),
+            Vec3::new(0.0, UMBRELLA_CANOPY_RIM_OFFSET_Y_M, 0.0),
         ),
     ] {
         commands.spawn((
@@ -10980,7 +11053,13 @@ fn sync_actor_hand_props(
         ),
     >,
     mut lazy_hands: Query<(Entity, &mut Cc0HandSocketCandidate)>,
-    mut sockets: Query<(&mut ActorHandPropSocket, &mut Transform, &mut Visibility)>,
+    bone_transforms: Query<&Transform, Without<ActorHandPropSocket>>,
+    mut sockets: Query<(
+        &mut ActorHandPropSocket,
+        &mut Transform,
+        &mut Visibility,
+        &ChildOf,
+    )>,
 ) {
     let Some(assets) = assets.as_deref() else {
         return;
@@ -11131,7 +11210,7 @@ fn sync_actor_hand_props(
 
     let dt = time.delta_secs().clamp(1.0 / 240.0, 0.05);
     let t = time.elapsed_secs();
-    for (mut socket, mut tf, mut vis) in &mut sockets {
+    for (mut socket, mut tf, mut vis, socket_parent) in &mut sockets {
         let actor_entry = actors.get(socket.actor_ent).ok();
         let actor_opt = actor_entry.map(|(a, _, _, _, _)| a);
         let desired = actor_entry.and_then(|(a, _, ctx, gesture_opt, is_player)| {
@@ -11150,6 +11229,33 @@ fn sync_actor_hand_props(
                 let u = socket.open_ease;
                 let smooth = u * u * (3.0 - 2.0 * u);
                 tf.scale = Vec3::splat(0.001 + 0.999 * smooth);
+
+                // Keep held umbrella cleanly upright (`<= 12°` natural forward tilt) in actor space
+                // by compensating the live `R_Hand` bone chain rotation each frame so the handle
+                // stays locked in the palm while the canopy floats clear above the hair crown.
+                let mut chain = [Quat::IDENTITY; 16];
+                let mut len = 0usize;
+                let mut cur = socket_parent.parent();
+                let mut reached_actor = false;
+                while len < chain.len() {
+                    if cur == socket.actor_ent {
+                        reached_actor = true;
+                        break;
+                    }
+                    if let Ok(btf) = bone_transforms.get(cur) {
+                        chain[len] = btf.rotation;
+                        len += 1;
+                    }
+                    let Ok(co) = parents.get(cur) else { break };
+                    cur = co.parent();
+                }
+                if reached_actor {
+                    let mut hand_actor_rot = Quat::IDENTITY;
+                    for r in chain[..len].iter().rev() {
+                        hand_actor_rot = (hand_actor_rot * *r).normalize();
+                    }
+                    tf.rotation = compute_upright_umbrella_hand_local_rot(hand_actor_rot);
+                }
             } else {
                 socket.open_ease = 0.0;
                 tf.scale = Vec3::splat(0.001);
@@ -13652,5 +13758,62 @@ mod tests {
                 "umbrella canopy tints must use 0 B extra texture VRAM"
             );
         }
+    }
+
+    #[test]
+    fn held_umbrella_upright_tilt_and_canopy_rim_clears_standing_avatar_head_top() {
+        // 1. Desired actor-space umbrella shaft stays cleanly upright (`<= 12°` natural forward tilt).
+        let desired_rot = desired_umbrella_actor_rotation();
+        let shaft_axis = desired_rot * Vec3::Y;
+        let tilt_deg = shaft_axis.y.clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            tilt_deg <= UMBRELLA_MAX_UPRIGHT_TILT_DEG && tilt_deg >= 2.0,
+            "held umbrella must sit cleanly upright with natural gentle tilt (<= {UMBRELLA_MAX_UPRIGHT_TILT_DEG}°), got {tilt_deg:.2}°"
+        );
+        assert!(
+            shaft_axis.z > 0.0 && shaft_axis.x > 0.0,
+            "shaft should tilt gently forward (+Z) into rain and subtly inward (+X) over crown, got {shaft_axis:?}"
+        );
+
+        // 2. Dynamic `R_Hand` compensation produces the exact upright shaft across arbitrary hand
+        //    poses (eliminating 45° sideways face/shoulder slashing on both Protagonist and NPCs).
+        for sample_hand_rot in [
+            Quat::IDENTITY,
+            Quat::from_euler(EulerRot::YXZ, 0.55, -0.78, 0.42),
+            Quat::from_euler(EulerRot::YXZ, -1.10, 0.65, -0.88),
+            hand_socket_rotation(
+                Vec3::new(0.253, -0.447, 0.858),
+                Vec3::new(-0.028, 0.883, 0.468),
+            ),
+        ] {
+            let local_rot = compute_upright_umbrella_hand_local_rot(sample_hand_rot);
+            let actual_axis = (sample_hand_rot * local_rot) * Vec3::Y;
+            assert!(
+                actual_axis.distance(shaft_axis) < 1e-4,
+                "compensated hand-local umbrella rotation must keep shaft strictly upright: expected {shaft_axis:?}, got {actual_axis:?}"
+            );
+        }
+
+        // 3. Lowest point of the tilted canopy rim sits strictly >= 0.10 m above standing avatar
+        //    head/hair crown top (both at typical grip 1.24 m and conservative low grip 1.12 m).
+        let rim_y_typical = held_umbrella_min_canopy_rim_y_m(UMBRELLA_HELD_HAND_GRIP_Y_M);
+        let clearance_typical = rim_y_typical - STANDING_AVATAR_HEAD_TOP_Y_M;
+        assert!(
+            clearance_typical >= 0.10,
+            "held umbrella canopy rim ({rim_y_typical:.3} m) must clear standing avatar head top ({STANDING_AVATAR_HEAD_TOP_Y_M:.3} m) by >= 0.10 m, got {clearance_typical:.3} m"
+        );
+        let rim_y_low_grip = held_umbrella_min_canopy_rim_y_m(1.12);
+        let clearance_low_grip = rim_y_low_grip - STANDING_AVATAR_HEAD_TOP_Y_M;
+        assert!(
+            clearance_low_grip >= 0.10,
+            "even at low walking hand grip (1.12 m), canopy rim ({rim_y_low_grip:.3} m) must clear head top by >= 0.10 m, got {clearance_low_grip:.3} m"
+        );
+
+        // 4. Lifted shaft (`1.00 m`) + canopy rim (`0.87 m`) verify `+0.18..0.24 m` lift over legacy `0.66 m`.
+        let lift_m = UMBRELLA_CANOPY_RIM_OFFSET_Y_M - 0.66;
+        assert!(
+            (0.18..=0.24).contains(&lift_m),
+            "umbrella canopy lift must stay within +0.18..+0.24 m, got +{lift_m:.3} m"
+        );
     }
 }

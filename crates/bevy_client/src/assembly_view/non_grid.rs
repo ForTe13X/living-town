@@ -7385,13 +7385,25 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     dz_d,
                     dw,
                     dd,
-                    drift_h * 0.72,
-                    false,
+                    drift_h * 0.52,
+                    true,
+                    snow_tint,
+                    Surface::UpperLimewash,
+                );
+                emit_grounded_patch(
+                    &mut geom.foundation,
+                    dx_d,
+                    dz_d,
+                    (dw - 0.34).max(0.45),
+                    (dd - 0.30).max(0.45),
+                    drift_h * 0.78,
+                    true,
                     snow_tint,
                     Surface::UpperLimewash,
                 );
             }
-            // Cleared `1.20 m` stone footpath trench from front portal (`-hd`) out `+5.4 m` flanked by twin snow berms.
+            // Cleared `1.20 m` stone footpath trench from front portal (`-hd`) out `+5.4 m`
+            // flanked by organically beveled, wind-sculpted winter snowbank berms.
             let trench_w = snow_yard.footpath_trench_cleared_width_m.clamp(1.10, 1.40);
             let berm_h = snow_yard.footpath_trench_berm_height_m.clamp(0.20, 0.42);
             let trench_len = 5.4_f32;
@@ -7409,21 +7421,27 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
             );
             let sheet_d = snow_yard.ground_snow_depth_m.clamp(0.08, 0.20);
             for side_s in [-1.0_f32, 1.0] {
-                emit_grounded_patch(
+                emit_beveled_snowbank_berm(
                     &mut geom.foundation,
-                    side_s * (trench_w * 0.5 + 0.52),
+                    center,
+                    rot,
+                    side_s,
+                    trench_w,
                     trench_z,
-                    1.04,
                     trench_len + 0.5,
-                    berm_h * 0.75,
-                    false,
+                    berm_h * 0.82,
+                    sheet_d,
                     snow_tint,
-                    Surface::UpperLimewash,
+                    |lx, lz| {
+                        let w_off = rot * Vec3::new(lx, 0.0, lz);
+                        sample_terrain_y(ox + f64::from(cx + w_off.x), oz + f64::from(cz + w_off.z))
+                    },
                 );
-                // Surrounding snowfield blanket sheets feathered smoothly onto sloped ground.
+                // Surrounding snowfield blanket sheets feathered smoothly onto sloped ground,
+                // tucked beneath the outer beveled snowbank toe (`+1.20 m`) with zero box ridge.
                 emit_grounded_patch(
                     &mut geom.foundation,
-                    side_s * (trench_w * 0.5 + 3.45),
+                    side_s * (trench_w * 0.5 + 3.60),
                     trench_z + 0.5,
                     5.0,
                     trench_len + 2.8,
@@ -7883,6 +7901,200 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 }
             }
         }
+    }
+}
+
+/// Sculpt an organic, wind-beveled trapezoidal winter snowbank drift ridge flanking one side
+/// (`side_s` ∈ `{-1.0, +1.0}`) of the cleared `1.10..1.40 m` homestead footpath trench.
+///
+/// Uses a 5-station crowned lateral cross-section (soft inner trench toe -> beveled inner bank ->
+/// gently crowned wind-sculpted crest -> elongated outer leeward shoulder -> snowfield blend toe)
+/// with longitudinally tapered nose/tail end-caps and terrain-grounded `-0.35 m` perimeter skirts
+/// reusing `Surface::UpperLimewash` (`0` new untextured `StandardMaterial`s).
+#[allow(clippy::too_many_arguments)]
+fn emit_beveled_snowbank_berm(
+    batch: &mut Batch,
+    center: Vec3,
+    rot: Quat,
+    side_s: f32,
+    trench_w: f32,
+    trench_z: f32,
+    berm_len: f32,
+    berm_peak_h: f32,
+    outer_sheet_d: f32,
+    snow_tint: Tint,
+    sample_local_terrain_y: impl Fn(f32, f32) -> f32,
+) {
+    const NX: usize = 5;
+    const NZ: usize = 6;
+    // Lateral profile ordered from inner footpath trench edge outward:
+    // (offset_from_trench_edge_m, height_fraction, vertex_shade_mul, is_inner_toe)
+    const PROFILE: [(f32, f32, f32, bool); NX] = [
+        (0.02, 0.16, 0.89, true),
+        (0.28, 0.84, 0.96, false),
+        (0.52, 1.00, 1.00, false),
+        (0.84, 0.72, 0.96, false),
+        (1.20, 0.00, 0.90, false),
+    ];
+
+    let half_trench = trench_w * 0.5;
+    let rx = rot * Vec3::X;
+    let rz = rot * Vec3::Z;
+    let positive_side = side_s >= 0.0;
+    let phase = if positive_side { 0.45_f32 } else { 1.85_f32 };
+
+    // Order lateral stations in strictly ascending local `x` so surface quads always wind +Y CCW.
+    let stations: [(f32, f32, f32, bool); NX] = std::array::from_fn(|ix| {
+        let (d, h_frac, shade, is_in) = if positive_side {
+            PROFILE[ix]
+        } else {
+            PROFILE[NX - 1 - ix]
+        };
+        let lx = if positive_side {
+            half_trench + d
+        } else {
+            -(half_trench + d)
+        };
+        (lx, h_frac, shade, is_in)
+    });
+
+    let mut top_pts = [[Vec3::ZERO; NZ + 1]; NX];
+    let mut bot_pts = [[Vec3::ZERO; NZ + 1]; NX];
+    let mut top_cols = [[snow_tint; NZ + 1]; NX];
+    let skirt_bot_col = mul_tint(snow_tint, 0.80);
+
+    for jz in 0..=NZ {
+        let v = jz as f32 / NZ as f32;
+        let lz = trench_z - berm_len * 0.5 + v * berm_len;
+        let end_taper = if jz == 0 || jz == NZ {
+            0.24_f32
+        } else if jz == 1 || jz == NZ - 1 {
+            0.86_f32
+        } else {
+            1.0_f32
+        };
+        let undul = 1.0 + 0.10 * (v * std::f32::consts::PI * 2.5 + phase).sin();
+        for (ix, &(lx, h_frac, shade, is_in)) in stations.iter().enumerate() {
+            let ty = sample_local_terrain_y(lx, lz);
+            let min_h = if is_in {
+                0.045_f32
+            } else {
+                outer_sheet_d.max(0.06)
+            };
+            let h = (berm_peak_h * h_frac * end_taper * undul).max(min_h);
+            top_pts[ix][jz] = center + rot * Vec3::new(lx, ty + h, lz);
+            bot_pts[ix][jz] = center + rot * Vec3::new(lx, ty - 0.35, lz);
+            top_cols[ix][jz] = mul_tint(snow_tint, shade * (0.94 + 0.06 * end_taper));
+        }
+    }
+
+    // Upper wind-sculpted crowned & beveled slope facets (`+Y` outward CCW winding).
+    for ix in 0..(NX - 1) {
+        for jz in 0..NZ {
+            let p0 = top_pts[ix][jz + 1];
+            let p1 = top_pts[ix + 1][jz + 1];
+            let p2 = top_pts[ix + 1][jz];
+            let p3 = top_pts[ix][jz];
+            batch.projected_surface_face_colors(
+                [p0, p1, p2, p3],
+                [
+                    top_cols[ix][jz + 1],
+                    top_cols[ix + 1][jz + 1],
+                    top_cols[ix + 1][jz],
+                    top_cols[ix][jz],
+                ],
+                Surface::UpperLimewash,
+                SurfaceProjection {
+                    origin: p0,
+                    u: rx,
+                    v: rz,
+                },
+            );
+        }
+    }
+
+    // Terrain-grounded perimeter skirts (`-0.35 m` below local DEM) on all 4 boundary edges.
+    for jz in 0..NZ {
+        // Left edge (`-rx` outward)
+        let p0 = bot_pts[0][jz];
+        batch.projected_surface_face_colors(
+            [p0, bot_pts[0][jz + 1], top_pts[0][jz + 1], top_pts[0][jz]],
+            [
+                skirt_bot_col,
+                skirt_bot_col,
+                top_cols[0][jz + 1],
+                top_cols[0][jz],
+            ],
+            Surface::UpperLimewash,
+            SurfaceProjection {
+                origin: p0,
+                u: rz,
+                v: Vec3::NEG_Y,
+            },
+        );
+        // Right edge (`+rx` outward)
+        let r0 = bot_pts[NX - 1][jz + 1];
+        batch.projected_surface_face_colors(
+            [
+                r0,
+                bot_pts[NX - 1][jz],
+                top_pts[NX - 1][jz],
+                top_pts[NX - 1][jz + 1],
+            ],
+            [
+                skirt_bot_col,
+                skirt_bot_col,
+                top_cols[NX - 1][jz],
+                top_cols[NX - 1][jz + 1],
+            ],
+            Surface::UpperLimewash,
+            SurfaceProjection {
+                origin: r0,
+                u: -rz,
+                v: Vec3::NEG_Y,
+            },
+        );
+    }
+    for ix in 0..(NX - 1) {
+        // Near tapered end cap (`-rz` outward)
+        let n0 = bot_pts[ix + 1][0];
+        batch.projected_surface_face_colors(
+            [n0, bot_pts[ix][0], top_pts[ix][0], top_pts[ix + 1][0]],
+            [
+                skirt_bot_col,
+                skirt_bot_col,
+                top_cols[ix][0],
+                top_cols[ix + 1][0],
+            ],
+            Surface::UpperLimewash,
+            SurfaceProjection {
+                origin: n0,
+                u: -rx,
+                v: Vec3::NEG_Y,
+            },
+        );
+        // Far tapered end cap (`+rz` outward)
+        let f0 = bot_pts[ix][NZ];
+        batch.projected_surface_face_colors(
+            [
+                f0,
+                bot_pts[ix + 1][NZ],
+                top_pts[ix + 1][NZ],
+                top_pts[ix][NZ],
+            ],
+            [
+                skirt_bot_col,
+                skirt_bot_col,
+                top_cols[ix + 1][NZ],
+                top_cols[ix][NZ],
+            ],
+            Surface::UpperLimewash,
+            SurfaceProjection {
+                origin: f0,
+                u: rx,
+                v: Vec3::NEG_Y,
+            },
+        );
     }
 }
 
@@ -10165,5 +10377,90 @@ mod tests {
             Visibility::Inherited
         );
         assert_eq!(app.world().resource::<Assets<StandardMaterial>>().len(), 0);
+    }
+
+    #[test]
+    fn beveled_winter_snowbank_berms_stay_terrain_grounded_and_clear_footpath_trench() {
+        let snow_tint = color([0.94, 0.96, 0.99], 1.0);
+        // Sloped winter yard (`18%` cross-slope, `12%` longitudinal grade).
+        let sample_ty = |lx: f32, lz: f32| 8.0 + 0.18 * lx - 0.12 * lz;
+
+        for trench_w in [1.10_f32, 1.25, 1.40] {
+            let half_trench = trench_w * 0.5;
+            let mut batch = Batch::default();
+            for side_s in [-1.0_f32, 1.0] {
+                emit_beveled_snowbank_berm(
+                    &mut batch,
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    side_s,
+                    trench_w,
+                    -6.0,
+                    5.9,
+                    0.30,
+                    0.12,
+                    snow_tint,
+                    sample_ty,
+                );
+            }
+            assert!(
+                !batch.positions.is_empty(),
+                "beveled snowbank berms must emit geometry"
+            );
+            assert!(
+                batch
+                    .surface_quads
+                    .iter()
+                    .all(|&(_, s)| s == Surface::UpperLimewash),
+                "snowbank berms must reuse existing PBR Surface::UpperLimewash handle only"
+            );
+
+            // 1. Zero vertices may intrude into the central cleared `1.10..1.40 m` footpath trench.
+            for p in &batch.positions {
+                assert!(
+                    p[0].abs() >= half_trench + 0.015,
+                    "berm vertex x={:.3} intruded into cleared footpath trench [-{half_trench:.3}, +{half_trench:.3}]",
+                    p[0]
+                );
+            }
+
+            // 2. Grounded skirts extend strictly below sloped terrain (`<= ty - 0.30 m`).
+            let min_rel_y = batch
+                .positions
+                .iter()
+                .map(|p| p[1] - sample_ty(p[0], p[2]))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_rel_y <= -0.30,
+                "beveled snowbank skirt must ground cleanly into sloped terrain (<= -0.30 m), got {min_rel_y:.3} m"
+            );
+
+            // 3. Crowned trapezoidal profile: mid-width crest rises well above inner & outer toes.
+            let mid_z_pts: Vec<[f32; 3]> = batch
+                .positions
+                .iter()
+                .copied()
+                .filter(|p| p[0] > 0.0 && (p[2] - (-6.0)).abs() < 0.15)
+                .collect();
+            let inner_toe_h = mid_z_pts
+                .iter()
+                .filter(|p| p[0] < half_trench + 0.08)
+                .map(|p| p[1] - sample_ty(p[0], p[2]))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let crest_h = mid_z_pts
+                .iter()
+                .filter(|p| (half_trench + 0.35..=half_trench + 0.70).contains(&p[0]))
+                .map(|p| p[1] - sample_ty(p[0], p[2]))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let outer_toe_h = mid_z_pts
+                .iter()
+                .filter(|p| p[0] > half_trench + 1.12)
+                .map(|p| p[1] - sample_ty(p[0], p[2]))
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                crest_h > inner_toe_h + 0.14 && crest_h > outer_toe_h + 0.10,
+                "snowbank must form a crowned beveled ridge (inner={inner_toe_h:.3}, crest={crest_h:.3}, outer={outer_toe_h:.3})"
+            );
+        }
     }
 }

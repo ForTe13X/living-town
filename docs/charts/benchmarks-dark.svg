@@ -63,5 +63,5 @@
   <line x1="506" y1="287" x2="928" y2="287" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="304" r="3.5" fill="#d29922"/>
   <text x="524" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Cross-GPU &amp; Tests</text>
-  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">2,124 Rust tests · Vulkan/DX12</text>
+  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">2,127 Rust tests · Vulkan/DX12</text>
 </svg>

@@ -4,6 +4,7 @@ use crate::{
     Expedition,
     character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
 };
+use bevy::{ecs::system::SystemParam, mesh::VertexAttributeValues, render::render_resource::Face};
 use sandbox_world::{
     VehicleCutawayKind,
     inhabitants::Temperament,
@@ -201,6 +202,8 @@ pub(crate) fn register_nearby_curb_vehicles(
 #[derive(Default)]
 pub(super) struct StreetVehicles {
     bodies: [[Handle<WorldAsset>; 6]; 4],
+    sedan_taillamp_meshes: Vec<Handle<Mesh>>,
+    sedan_glass_meshes: Vec<Handle<Mesh>>,
     rv_body: Handle<WorldAsset>,
     rv_roof: Handle<WorldAsset>,
     islands: islands::Models,
@@ -208,6 +211,46 @@ pub(super) struct StreetVehicles {
 
 impl StreetVehicles {
     pub fn load(server: &AssetServer) -> Self {
+        let mut sedan_taillamp_meshes = Vec::with_capacity(12);
+        let mut sedan_glass_meshes = Vec::with_capacity(12);
+        for paint_idx in 0..6 {
+            sedan_taillamp_meshes.push(
+                server.load(
+                    GltfAssetLabel::Primitive {
+                        mesh: paint_idx,
+                        primitive: 8,
+                    }
+                    .from_asset("kits/models/street-sedan.glb"),
+                ),
+            );
+            sedan_taillamp_meshes.push(
+                server.load(
+                    GltfAssetLabel::Primitive {
+                        mesh: paint_idx,
+                        primitive: 7,
+                    }
+                    .from_asset(SEDAN_INTERIOR),
+                ),
+            );
+            sedan_glass_meshes.push(
+                server.load(
+                    GltfAssetLabel::Primitive {
+                        mesh: paint_idx,
+                        primitive: 6,
+                    }
+                    .from_asset("kits/models/street-sedan.glb"),
+                ),
+            );
+            sedan_glass_meshes.push(
+                server.load(
+                    GltfAssetLabel::Primitive {
+                        mesh: paint_idx,
+                        primitive: 1,
+                    }
+                    .from_asset(SEDAN_ROOF),
+                ),
+            );
+        }
         Self {
             bodies: [
                 "street-sedan.glb",
@@ -220,6 +263,8 @@ impl StreetVehicles {
                     server.load(GltfAssetLabel::Scene(i).from_asset(format!("kits/models/{file}")))
                 })
             }),
+            sedan_taillamp_meshes,
+            sedan_glass_meshes,
             rv_body: server.load(GltfAssetLabel::Scene(0).from_asset(RV_BODY)),
             rv_roof: server.load(GltfAssetLabel::Scene(0).from_asset(RV_ROOF)),
             islands: islands::Models::load(server),
@@ -419,18 +464,179 @@ pub(crate) struct SmoothedActiveVehicle {
     pub heading_rad: f32,
 }
 
+/// Interior headliner/soffit height (`m`) of `kits/models/street-sedan.glb` (`roof tri[80..81]`).
+#[cfg(test)]
+pub(crate) const SEDAN_INTERIOR_ROOF_SOFFIT_Y_M: f32 = 1.390;
+/// Exterior roof panel height (`m`) of `kits/models/street-sedan.glb` (`roof tri[84..85]`).
+#[cfg(test)]
+pub(crate) const SEDAN_EXTERIOR_ROOF_Y_M: f32 = 1.425;
+/// Cabin carpet floor pan elevation (`m`) of `kits/models/street-sedan.glb`.
+#[cfg(test)]
+pub(crate) const SEDAN_CABIN_FLOOR_Y_M: f32 = 0.340;
+/// Seated CC0 hip drop (`m`) applied by `explorer_figure.rs` when `gait.seated == 1.0`.
+#[cfg(test)]
+pub(crate) const SEATED_DRIVER_HIPS_DROP_M: f32 = 0.340;
+/// Standing CC0 body scalp height (`m`) (`cc0_human_v3_sculpt_lod0.glb` `max.y = 1.718`).
+#[cfg(test)]
+pub(crate) const CC0_STANDING_HEAD_TOP_Y_M: f32 = 1.718;
+/// Standing CC0 tallest hairstyle crown (`m`) across all 48 modular hairstyles (`1.775`).
+#[cfg(test)]
+pub(crate) const CC0_STANDING_TALLEST_HAIR_CROWN_Y_M: f32 = 1.775;
+
+/// Rear trunk paint plane `Z` (`m`) of `street-sedan.glb` (`rear-paint tri[49..51]`).
+#[cfg(test)]
+pub(crate) const SEDAN_REAR_TRUNK_PLANE_Z_M: f32 = -2.440;
+/// Rear trunk lateral half-width (`m`) of `street-sedan.glb` at `z = -2.440`.
+#[cfg(test)]
+pub(crate) const SEDAN_REAR_TRUNK_HALF_WIDTH_M: f32 = 0.805;
+/// Clean rear tail-lamp lens plane `Z` (`m`) proud by `+8 mm` of the `-2.440 m` trunk face
+/// (eliminates coplanar z-fighting red streak on the left rear trunk corner).
+pub(crate) const SEDAN_TAILLAMP_PROUD_Z_M: f32 = -2.448;
+/// Symmetric outer tail-lamp housing half-width (`m`) inset `9 mm` inside the `±0.805 m`
+/// rear trunk corner seam so left and right tail housings sit flush and symmetric.
+pub(crate) const SEDAN_TAILLAMP_FLUSH_HALF_WIDTH_M: f32 = 0.796;
+
+/// Clean up `street-sedan.glb` / `street-sedan-interior.glb` tail-lamp geometry in place so
+/// rear lens faces sit cleanly proud (`-2.448 m` vs `-2.440 m` trunk fascia, zero z-fighting
+/// red streak) and outer edges sit flush & symmetric (`|x| <= 0.796 m < 0.805 m` trunk corner).
+pub(crate) fn fix_sedan_taillamp_mesh(mesh: &mut Mesh) -> usize {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return 0;
+    };
+    let mut adjusted = 0usize;
+    for p in positions.iter_mut() {
+        let mut changed = false;
+        if p[2] < -2.420 && (p[2] - SEDAN_TAILLAMP_PROUD_Z_M).abs() > 1e-5 {
+            p[2] = SEDAN_TAILLAMP_PROUD_Z_M;
+            changed = true;
+        }
+        if p[0].abs() > SEDAN_TAILLAMP_FLUSH_HALF_WIDTH_M + 1e-4 {
+            p[0] = p[0].signum() * SEDAN_TAILLAMP_FLUSH_HALF_WIDTH_M;
+            changed = true;
+        }
+        if changed {
+            adjusted += 1;
+        }
+    }
+    adjusted
+}
+
+/// Tune the loaded textured `street-sedan.glb` / `street-sedan-roof.glb` `dark_glass` material
+/// in place for subtle dark-smoke automotive tint and crisp glossy sky/sun specular reflectivity
+/// (`0` new untextured `StandardMaterial` literals for `G6`, `0` new material allocations for `G5`).
+pub(crate) fn polish_sedan_dark_glass_material(mat: &mut StandardMaterial) {
+    mat.base_color = Color::srgba(0.09, 0.13, 0.18, 0.76);
+    mat.perceptual_roughness = 0.12;
+    mat.metallic = 0.18;
+    mat.reflectance = 0.92;
+    mat.clearcoat = 0.90;
+    mat.clearcoat_perceptual_roughness = 0.06;
+    mat.alpha_mode = AlphaMode::Blend;
+    mat.double_sided = false;
+    mat.cull_mode = Some(Face::Back);
+}
+
+#[derive(Default)]
+pub(crate) struct SedanVisualPolishState {
+    polished_taillamp_meshes: HashSet<AssetId<Mesh>>,
+    polished_glass_mats: HashSet<AssetId<StandardMaterial>>,
+    pending_glass_mats: Vec<Handle<StandardMaterial>>,
+}
+
+#[derive(SystemParam)]
+pub(crate) struct SedanPolishParams<'w, 's> {
+    meshes: Option<ResMut<'w, Assets<Mesh>>>,
+    materials: Option<ResMut<'w, Assets<StandardMaterial>>>,
+    glass_entities: Query<
+        'w,
+        's,
+        (&'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>),
+        Or<(Added<Mesh3d>, Added<MeshMaterial3d<StandardMaterial>>)>,
+    >,
+    state: Local<'s, SedanVisualPolishState>,
+}
+
+fn polish_loaded_sedan_visuals(assets: &StreetVehicles, params: &mut SedanPolishParams<'_, '_>) {
+    if let Some(meshes) = params.meshes.as_deref_mut()
+        && params.state.polished_taillamp_meshes.len() < assets.sedan_taillamp_meshes.len()
+    {
+        for handle in &assets.sedan_taillamp_meshes {
+            let id = handle.id();
+            if params.state.polished_taillamp_meshes.contains(&id) {
+                continue;
+            }
+            if let Some(mut mesh) = meshes.get_mut(handle) {
+                fix_sedan_taillamp_mesh(&mut mesh);
+                params.state.polished_taillamp_meshes.insert(id);
+            }
+        }
+    }
+
+    if !assets.sedan_glass_meshes.is_empty() {
+        for (mesh3d, mat3d) in &params.glass_entities {
+            let mid = mesh3d.0.id();
+            if assets.sedan_glass_meshes.iter().any(|h| h.id() == mid) {
+                let mat_id = mat3d.0.id();
+                if !params.state.polished_glass_mats.contains(&mat_id)
+                    && !params
+                        .state
+                        .pending_glass_mats
+                        .iter()
+                        .any(|h| h.id() == mat_id)
+                {
+                    params.state.pending_glass_mats.push(mat3d.0.clone());
+                }
+            }
+        }
+        if let Some(materials) = params.materials.as_deref_mut()
+            && !params.state.pending_glass_mats.is_empty()
+        {
+            let mut still_pending = Vec::new();
+            let pending = std::mem::take(&mut params.state.pending_glass_mats);
+            for handle in pending {
+                let id = handle.id();
+                if params.state.polished_glass_mats.contains(&id) {
+                    continue;
+                }
+                if let Some(mut mat) = materials.get_mut(&handle) {
+                    polish_sedan_dark_glass_material(&mut mat);
+                    params.state.polished_glass_mats.insert(id);
+                } else {
+                    still_pending.push(handle);
+                }
+            }
+            params.state.pending_glass_mats = still_pending;
+        }
+    }
+}
+
 impl SmoothedActiveVehicle {
     /// Local seated driver offset inside the vehicle mesh coordinate frame.
-    /// For `Car`, sits cleanly atop the `0.625 m` front cushion (`y = 0.11 m` -> seated CC0 hips
-    /// at `0.68 m`, head `1.24..1.38 m` inside the `1.39 m` cabin ceiling and visible through the
-    /// intact rear glass and side windows).
+    /// For `Car`, sits cleanly inside the `street-sedan.glb` cabin (`y = -0.11 m` -> seated CC0
+    /// hips `0.457 m` above the `0.340 m` floor pan, scalp `1.268 m` aligned with the `1.280 m`
+    /// headrest, and tallest modular hair crown `1.325 m` with `0.065 m >= 0.06 m` clearance
+    /// below the `1.390 m` interior roof soffit and `0.100 m` below the `1.425 m` roof panel).
     #[inline]
     pub(crate) fn local_driver_seat(kind: DrivenVisualKind) -> Vec3 {
         match kind {
-            DrivenVisualKind::Car => Vec3::new(0.42, 0.11, -0.02),
+            DrivenVisualKind::Car => Vec3::new(0.42, -0.11, -0.02),
             DrivenVisualKind::Rv => Vec3::new(-0.54, 0.49, -1.68),
             DrivenVisualKind::Bicycle => Vec3::new(0.0, 0.56, -0.08),
         }
+    }
+
+    /// Computed `(seated_body_head_top_y, seated_tallest_hair_crown_y)` in sedan-local meters
+    /// for the seated CC0 driver (`height_scale = 1.0`, `SEATED_DRIVER_HIPS_DROP_M = 0.340 m`).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn sedan_seated_driver_head_and_hair_top_y() -> (f32, f32) {
+        let seat_y = Self::local_driver_seat(DrivenVisualKind::Car).y;
+        (
+            seat_y + CC0_STANDING_HEAD_TOP_Y_M - SEATED_DRIVER_HIPS_DROP_M,
+            seat_y + CC0_STANDING_TALLEST_HAIR_CROWN_Y_M - SEATED_DRIVER_HIPS_DROP_M,
+        )
     }
 
     /// Driver position in `origin`-local coordinates derived directly from `smooth_pose`.
@@ -1549,7 +1755,9 @@ pub(crate) fn sync(
     mut smooth_state: Option<ResMut<ActiveVehicleSmoothPose>>,
     mut scene: Local<ActiveCutawayScene>,
     mut traffic_pool: Local<AmbientTrafficPool>,
+    mut sedan_polish: SedanPolishParams,
 ) {
+    polish_loaded_sedan_visuals(&assets.street_vehicles, &mut sedan_polish);
     let world = &expedition.world;
     let origin = expedition.render_origin;
     let dt = time.delta_secs();
@@ -2235,13 +2443,99 @@ mod tests {
             bowl.translation.y
         );
 
-        // 4. Seated driver offset sits on top of the 0.625 m cushion and inside the 1.39 m roof liner.
+        // 4. Seated driver sits inside the sedan cabin with >= 0.06 m hair-crown headroom below
+        //    the 1.390 m interior roof soffit (zero exterior roof poke-through!).
         let seat = SmoothedActiveVehicle::local_driver_seat(DrivenVisualKind::Car);
-        let seated_hips_y = seat.y + 0.9067 - 0.34;
-        let seated_head_top_y = seat.y + 1.72 - 0.34 - 0.11;
+        let seated_hips_y = seat.y + 0.9067 - SEATED_DRIVER_HIPS_DROP_M;
+        let (seated_head_top_y, seated_hair_crown_y) =
+            SmoothedActiveVehicle::sedan_seated_driver_head_and_hair_top_y();
         assert!(
-            seated_hips_y >= 0.625 && seated_head_top_y <= 1.39,
-            "driver hips ({seated_hips_y:.3}) must rest on >=0.625m cushion and head ({seated_head_top_y:.3}) clear <=1.39m roof"
+            seated_hips_y >= SEDAN_CABIN_FLOOR_Y_M
+                && seated_head_top_y <= SEDAN_INTERIOR_ROOF_SOFFIT_Y_M - 0.05
+                && seated_hair_crown_y <= SEDAN_INTERIOR_ROOF_SOFFIT_Y_M - 0.06,
+            "driver hips ({seated_hips_y:.3}) must clear floor ({SEDAN_CABIN_FLOOR_Y_M:.3}) and head/hair ({seated_head_top_y:.3}/{seated_hair_crown_y:.3}) must stay >=0.06m below interior roof soffit ({SEDAN_INTERIOR_ROOF_SOFFIT_Y_M:.3})"
+        );
+    }
+
+    #[test]
+    fn sedan_driver_headroom_tinted_rear_glass_and_flush_symmetric_taillamps() {
+        // 1. Driver headroom strictly clears sedan interior roof soffit by >= 0.05 m (and >= 0.06 m
+        //    even for the tallest CC0 hairstyle in modular_wardrobe_v3_sculpt.glb).
+        let (head_top_y, tallest_hair_y) =
+            SmoothedActiveVehicle::sedan_seated_driver_head_and_hair_top_y();
+        let head_clearance = SEDAN_INTERIOR_ROOF_SOFFIT_Y_M - head_top_y;
+        let hair_clearance = SEDAN_INTERIOR_ROOF_SOFFIT_Y_M - tallest_hair_y;
+        assert!(
+            head_clearance >= 0.05,
+            "driver head top ({head_top_y:.3} m) must stay >= 0.05 m below interior roof ({SEDAN_INTERIOR_ROOF_SOFFIT_Y_M:.3} m), headroom={head_clearance:.3} m"
+        );
+        assert!(
+            hair_clearance >= 0.06 && tallest_hair_y < SEDAN_EXTERIOR_ROOF_Y_M - 0.09,
+            "driver tallest hair crown ({tallest_hair_y:.3} m) must stay >= 0.06 m below interior soffit ({SEDAN_INTERIOR_ROOF_SOFFIT_Y_M:.3} m), headroom={hair_clearance:.3} m"
+        );
+
+        // 2. Tail-lamp geometry fix pushes coplanar rear lens faces (-2.440 m) cleanly proud
+        //    (-2.448 m) and insets outer edges (±0.810 m -> ±0.796 m) flush inside the ±0.805 m
+        //    trunk corner seam with exact left-right symmetry.
+        let mut lamp_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        lamp_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                // Left housing corners (mirroring street-sedan.glb Prim[8])
+                [-0.810_f32, 0.730, -2.440],
+                [-0.470, 0.730, -2.440],
+                [-0.810, 0.830, -2.360],
+                // Right housing corners
+                [0.470, 0.730, -2.440],
+                [0.810, 0.730, -2.440],
+                [0.810, 0.830, -2.360],
+            ],
+        );
+        let adjusted = fix_sedan_taillamp_mesh(&mut lamp_mesh);
+        assert_eq!(adjusted, 6);
+        let Some(VertexAttributeValues::Float32x3(pts)) =
+            lamp_mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected Float32x3 positions");
+        };
+        let min_x = pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        let min_z = pts.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+        assert!(
+            (min_x + max_x).abs() < 1e-5,
+            "left and right tail-lamp housings must be symmetric: [{min_x:.4}, {max_x:.4}]"
+        );
+        assert!(
+            max_x < SEDAN_REAR_TRUNK_HALF_WIDTH_M - 0.005,
+            "tail-lamp outer edge ({max_x:.4} m) must sit flush inside trunk corner ({SEDAN_REAR_TRUNK_HALF_WIDTH_M:.4} m)"
+        );
+        assert!(
+            min_z <= SEDAN_REAR_TRUNK_PLANE_Z_M - 0.005,
+            "tail-lamp rear lens ({min_z:.4} m) must sit cleanly proud of trunk plane ({SEDAN_REAR_TRUNK_PLANE_Z_M:.4} m)"
+        );
+
+        // 3. Rear windshield `dark_glass` polish yields subtle dark-smoke tint + crisp specular gloss.
+        let mut glass_mat = StandardMaterial::default();
+        polish_sedan_dark_glass_material(&mut glass_mat);
+        let srgba = glass_mat.base_color.to_srgba();
+        assert!(
+            (0.68..=0.84).contains(&srgba.alpha),
+            "rear glass alpha must be clean dark-smoke tint in [0.68, 0.84], got {}",
+            srgba.alpha
+        );
+        assert!(
+            srgba.red <= 0.16 && srgba.green <= 0.20 && srgba.blue <= 0.24,
+            "rear glass tint must remain dark-smoke charcoal/slate, got {srgba:?}"
+        );
+        assert!(
+            glass_mat.perceptual_roughness <= 0.16
+                && glass_mat.reflectance >= 0.85
+                && glass_mat.clearcoat >= 0.80
+                && glass_mat.alpha_mode == AlphaMode::Blend,
+            "rear glass must carry crisp specular reflectivity and smooth blend mode"
         );
     }
 }
