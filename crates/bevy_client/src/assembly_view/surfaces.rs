@@ -110,6 +110,10 @@ impl MaterialExtension for PatchyWetnessExt {
     fn fragment_shader() -> ShaderRef {
         "shaders/patchy_wetness.wesl".into()
     }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        "shaders/patchy_wetness.wesl".into()
+    }
 }
 
 pub(crate) type PatchyWetnessMaterial = ExtendedMaterial<StandardMaterial, PatchyWetnessExt>;
@@ -133,6 +137,10 @@ pub(crate) struct ContinuumPatchyWetnessExt {
 
 impl MaterialExtension for ContinuumPatchyWetnessExt {
     fn fragment_shader() -> ShaderRef {
+        "shaders/patchy_wetness.wesl".into()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
         "shaders/patchy_wetness.wesl".into()
     }
 
@@ -754,17 +762,19 @@ impl Materials {
                 water_normal_map: water_normal.clone(),
             },
         });
-        // Dedicated architectural fountain & reflecting pool water (`water.wesl` Snell Beer-Lambert
-        // absorption, dual counter-scrolling capillary ripples, caustics, and mirror sky Fresnel
+        // Dedicated architectural fountain & reflecting pool water (`water.wesl` deep charcoal-teal
+        // Beer-Lambert depth, delicate capillary ripples, and crisp grazing sky/tree Fresnel
         // reflection — strictly zero artificial neon emissive!).
         let pool_water = water_materials.add(ExtendedMaterial {
             base: StandardMaterial {
-                base_color: Color::srgba(0.16, 0.38, 0.44, 0.88),
+                base_color: Color::srgba(0.03, 0.09, 0.11, 0.86),
                 emissive: LinearRgba::BLACK,
                 alpha_mode: AlphaMode::Blend,
                 normal_map_texture: None,
-                perceptual_roughness: 0.04,
-                reflectance: 0.58,
+                perceptual_roughness: 0.018,
+                reflectance: 0.84,
+                clearcoat: 1.0,
+                clearcoat_perceptual_roughness: 0.018,
                 ior: 1.333,
                 ..default()
             },
@@ -772,10 +782,10 @@ impl Materials {
                 water: WaterParams {
                     // `deep_color.a` = Beer-Lambert absorption scale; `shallow_color.a` in
                     // `(0.005, 0.05)` activates architectural pool caustics without river foam.
-                    deep_color: Vec4::new(0.025, 0.13, 0.17, 3.4),
-                    shallow_color: Vec4::new(0.09, 0.30, 0.34, 0.018),
-                    flow_params: Vec4::new(0.55, 0.35, 0.26, 0.92),
-                    wave_params: Vec4::new(0.58, 0.042, 0.02, 0.05),
+                    deep_color: Vec4::new(0.007, 0.028, 0.040, 4.8),
+                    shallow_color: Vec4::new(0.022, 0.072, 0.086, 0.018),
+                    flow_params: Vec4::new(0.55, 0.35, 0.20, 0.92),
+                    wave_params: Vec4::new(0.54, 0.042, 0.022, 0.05),
                 },
                 water_normal_map: water_normal,
             },
@@ -937,6 +947,7 @@ fn build_extended_surface_base(
     server: &AssetServer,
     surface: Surface,
     reflectance: f32,
+    opaque_render_method: bevy::material::OpaqueRendererMethod,
 ) -> StandardMaterial {
     let arm = load_surface_channel(server, surface, "arm");
     StandardMaterial {
@@ -948,7 +959,7 @@ fn build_extended_surface_base(
         metallic: 1.0,
         perceptual_roughness: 1.0,
         reflectance,
-        opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
+        opaque_render_method,
         ..default()
     }
 }
@@ -978,11 +989,17 @@ pub(crate) fn ensure_extended_materials(
     let pitch = continuum.field.cell_pitch_m();
     let cells_buf = continuum.cells_buffer.clone();
     let paved_wet = Surface::OUTDOOR_PAVED_WET.map(|surface| {
-        let base = build_extended_surface_base(server, surface, 0.5);
+        // Route patchy-wetness paved surfaces through Auto (Deferred + SSR on Vulkan, Forward on DX12).
+        let base = build_extended_surface_base(
+            server,
+            surface,
+            0.5,
+            bevy::material::OpaqueRendererMethod::Auto,
+        );
         let thresh = match surface {
-            Asphalt => 0.50,
-            ParkSetts | CornerClaySetts => 0.52,
-            _ => 0.55,
+            Asphalt => 0.56,
+            ParkSetts | CornerClaySetts => 0.57,
+            _ => 0.58,
         };
         let noise_freq = match surface {
             Asphalt => 0.28,
@@ -993,9 +1010,9 @@ pub(crate) fn ensure_extended_materials(
             base,
             extension: ContinuumPatchyWetnessExt {
                 wet: PatchyWetnessParams {
-                    wet_params: Vec4::new(0.0, thresh, noise_freq, 0.38),
-                    specular_params: Vec4::new(0.022, 0.28, 0.42, 0.018),
-                    reflect_tint: Vec4::new(0.48, 0.56, 0.68, 0.44),
+                    wet_params: Vec4::new(0.0, thresh, noise_freq, 0.20),
+                    specular_params: Vec4::new(0.018, 0.50, 0.36, 0.018),
+                    reflect_tint: Vec4::new(0.46, 0.58, 0.74, 0.46),
                 },
                 depth_tex: load_puddle_depth_map(server, surface),
                 continuum_cells: cells_buf.clone(),
@@ -1008,7 +1025,12 @@ pub(crate) fn ensure_extended_materials(
         (surface, handle)
     });
     let facade_weathered = Surface::WEATHERED_EXTERIOR_WALLS.map(|surface| {
-        let base = build_extended_surface_base(server, surface, 0.5);
+        let base = build_extended_surface_base(
+            server,
+            surface,
+            0.5,
+            bevy::material::OpaqueRendererMethod::Forward,
+        );
         let handle = weath_mats.add(ExtendedMaterial {
             base,
             extension: FacadeWeatheringExt {
@@ -1028,16 +1050,16 @@ pub(crate) fn ensure_extended_materials(
             metallic: 1.0,
             perceptual_roughness: 1.0,
             reflectance: 0.5,
-            opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
+            opaque_render_method: bevy::material::OpaqueRendererMethod::Auto,
             ..default()
         };
         wet_mats.add(ExtendedMaterial {
             base,
             extension: ContinuumPatchyWetnessExt {
                 wet: PatchyWetnessParams {
-                    wet_params: Vec4::new(0.0, 0.50, freq, 0.36),
-                    specular_params: Vec4::new(0.020, 0.26, 0.44, 0.018),
-                    reflect_tint: Vec4::new(0.48, 0.56, 0.68, 0.46),
+                    wet_params: Vec4::new(0.0, 0.57, freq, 0.20),
+                    specular_params: Vec4::new(0.018, 0.50, 0.38, 0.018),
+                    reflect_tint: Vec4::new(0.46, 0.58, 0.74, 0.48),
                 },
                 depth_tex: load_depth_map_path(server, depth_path),
                 continuum_cells: cells_buf.clone(),
@@ -1094,9 +1116,9 @@ pub(crate) fn sync_extended_weather_materials(
     let cov = puddle_coverage_01.clamp(0.0, 1.0);
     let precip = precip_01.clamp(0.0, 1.0);
     let day = daylight_01.clamp(0.0, 1.0);
-    // Overcast steel-blue sky reflection by day blending smoothly to warm streetlamp amber at night.
-    let reflect_rgb = Vec3::new(0.76, 0.58, 0.36).lerp(Vec3::new(0.46, 0.55, 0.68), day);
-    let fresnel_boost = 0.34 + 0.32 * wet + 0.10 * cov;
+    // Crisp overcast steel-blue sky reflection by day blending smoothly to warm streetlamp amber at night.
+    let reflect_rgb = Vec3::new(0.84, 0.56, 0.28).lerp(Vec3::new(0.46, 0.58, 0.74), day);
+    let fresnel_boost = 0.30 + 0.26 * wet + 0.10 * cov;
     let ripple_amp = if precip > 0.05 {
         0.012 + 0.020 * precip
     } else {
@@ -1111,33 +1133,34 @@ pub(crate) fn sync_extended_weather_materials(
         for (surface, handle) in &ext.paved_wet {
             if let Some(mut mat) = wet_mats.get_mut(handle) {
                 let base_thresh = match *surface {
-                    Asphalt => 0.48,
-                    ParkSetts | CornerClaySetts => 0.49,
-                    _ => 0.50,
+                    Asphalt => 0.56,
+                    ParkSetts | CornerClaySetts => 0.57,
+                    _ => 0.58,
                 };
-                // Heavy rain/puddle coverage lowers threshold so organic puddles pool across ~28-46%.
-                let thresh = (base_thresh - 0.10 * cov).clamp(0.38, 0.56);
+                // Heavy rain/puddle coverage forms bold organic ~30-42% mirror pools framed by
+                // deep porous wet stone rather than washing out the entire plaza in uniform sheen.
+                let thresh = (base_thresh - 0.08 * cov).clamp(0.49, 0.62);
                 let freq = mat.extension.wet.wet_params.z;
-                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.36);
+                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.20);
                 mat.extension.wet.specular_params =
-                    Vec4::new(0.020, 0.26, fresnel_boost, ripple_amp);
+                    Vec4::new(0.018, 0.50, fresnel_boost, ripple_amp);
                 mat.extension.wet.reflect_tint =
                     Vec4::new(reflect_rgb.x, reflect_rgb.y, reflect_rgb.z, 0.46);
                 mat.extension.continuum_meta = next_meta;
             }
         }
         for (handle, base_thresh) in [
-            (&ext.flagstone_2k_wet, 0.49_f32),
-            (&ext.cobble_2k_wet, 0.48_f32),
+            (&ext.flagstone_2k_wet, 0.57_f32),
+            (&ext.cobble_2k_wet, 0.56_f32),
         ] {
             if let Some(mut mat) = wet_mats.get_mut(handle) {
-                let thresh = (base_thresh - 0.10 * cov).clamp(0.38, 0.56);
+                let thresh = (base_thresh - 0.08 * cov).clamp(0.49, 0.62);
                 let freq = mat.extension.wet.wet_params.z;
-                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.36);
+                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.20);
                 mat.extension.wet.specular_params =
-                    Vec4::new(0.020, 0.26, fresnel_boost, ripple_amp);
+                    Vec4::new(0.018, 0.50, fresnel_boost, ripple_amp);
                 mat.extension.wet.reflect_tint =
-                    Vec4::new(reflect_rgb.x, reflect_rgb.y, reflect_rgb.z, 0.46);
+                    Vec4::new(reflect_rgb.x, reflect_rgb.y, reflect_rgb.z, 0.48);
                 mat.extension.continuum_meta = next_meta;
             }
         }
@@ -1280,24 +1303,24 @@ pub(crate) fn apply_weather_wetness(
     };
     let (asphalt_r, asphalt_c, walk_r, walk_c, roof_r, roof_c, brick_r, brick_c) = match weather {
         sandbox_world::WeatherKind::Storm => (
-            0.22,
-            Color::srgb(0.60, 0.64, 0.70),
-            0.36,
-            Color::srgb(0.76, 0.79, 0.84),
-            0.26,
-            Color::srgb(0.72, 0.75, 0.80),
-            0.48,
-            Color::srgb(0.80, 0.81, 0.84),
+            0.20,
+            Color::srgb(0.36, 0.39, 0.45),
+            0.44,
+            Color::srgb(0.44, 0.47, 0.53),
+            0.24,
+            Color::srgb(0.48, 0.51, 0.57),
+            0.46,
+            Color::srgb(0.56, 0.58, 0.62),
         ),
         sandbox_world::WeatherKind::Rain => (
-            0.30,
-            Color::srgb(0.70, 0.73, 0.78),
-            0.46,
-            Color::srgb(0.84, 0.86, 0.90),
-            0.36,
-            Color::srgb(0.82, 0.84, 0.88),
-            0.58,
-            Color::srgb(0.88, 0.89, 0.91),
+            0.26,
+            Color::srgb(0.40, 0.43, 0.49),
+            0.50,
+            Color::srgb(0.48, 0.51, 0.57),
+            0.34,
+            Color::srgb(0.54, 0.57, 0.63),
+            0.54,
+            Color::srgb(0.60, 0.62, 0.66),
         ),
         sandbox_world::WeatherKind::Fog => (
             0.66,

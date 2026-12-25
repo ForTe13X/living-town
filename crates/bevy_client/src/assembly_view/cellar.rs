@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
-use sandbox_world::{Sandbox, WorldSource};
+use sandbox_world::Sandbox;
 use worldgen::{
     BuildingPlan, CHUNK_SIZE, ChunkCoord, ExteriorAccessKind, FoundationKind, ParcelPad, Point,
     regional::{RegionalWorld, TerrainSurface},
@@ -17,16 +17,10 @@ use super::{
 use crate::CELLAR_CAMERA_OFFSET;
 
 /// Pad elevation in metres for `building_id` under PCG v2 (`0.0` in legacy worlds).
+/// Falls back to local hillside `terrain_y` for kept/active legacy buildings omitted from
+/// `parcel_pads_in_chunk` (`non_grid_towns` core, matching `chunk::grounded_legacy_pad_y`).
 pub(crate) fn parcel_pad_y(world: &Sandbox, building_id: Point) -> f32 {
-    let WorldSource::Region(region) = world.worldgen() else {
-        return 0.0;
-    };
-    if !region.features().pcg_v2 {
-        return 0.0;
-    }
-    region
-        .parcel_pad_at(building_id)
-        .map_or(0.0, |pad| pad.pad_cm as f32 * 0.01)
+    super::chunk::grounded_legacy_pad_y(world, building_id)
 }
 
 /// Emit `ParcelPad` stepped foundation skirts, retaining walls, and exterior access stairs/ramps

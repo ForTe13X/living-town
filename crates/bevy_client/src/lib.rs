@@ -508,9 +508,408 @@ impl Plugin for ClientPlugins {
                         .after(life_sim_hud::LifeSimHudSet)
                         .run_if(resource_exists::<Expedition>)
                         .run_if(native_movie::fixed::gameplay_step),
+                    sync_editorial_sunlight_hook
+                        .in_set(SimSet::Hud)
+                        .after(region_map_ui::RegionMapHudSet)
+                        .after(hud::update_hud)
+                        .before(hud::sync_editorial_hud)
+                        .run_if(resource_exists::<Expedition>)
+                        .run_if(native_movie::fixed::gameplay_step),
                 ),
             );
     }
+}
+
+/// Pure physical sunlight-hours & active interior area root glue (`P22`): feeds
+/// [`camera_lens::compute_direct_sunlight_hours_day`] into [`hud::EditorialViewHudHook`] for the
+/// compact LINDEN interior readout while keeping outdoors cleanly hidden.
+fn sync_editorial_sunlight_hook(
+    expedition: Option<Res<Expedition>>,
+    mut hook: ResMut<hud::EditorialViewHudHook>,
+    mut cache: Local<Option<(Point, i8, u16, bool, bool)>>,
+) {
+    let Some(expedition) = expedition else {
+        return;
+    };
+    if expedition.is_archviz() && hook.plan_mode_active {
+        hook.plan_mode_active = false;
+    }
+    let player_tile = expedition.world.player();
+    let level = expedition.world.player_level();
+    let day_of_year = (expedition.world.world_clock().day_of_year % 365).max(1);
+    let key = (
+        player_tile,
+        level,
+        day_of_year,
+        expedition.force_exterior,
+        expedition.world.is_indoors(),
+    );
+    if *cache == Some(key) {
+        return;
+    }
+    *cache = Some(key);
+
+    if let Some((report, area_m2)) = compute_active_interior_sunlight_report(&expedition) {
+        hook.direct_sun_hours = Some(report.hours_day);
+        hook.direct_sun_label = Some(report.label);
+        hook.unit_area_m2 = Some(area_m2);
+    } else {
+        hook.direct_sun_hours = None;
+        hook.direct_sun_label = None;
+        hook.unit_area_m2 = None;
+    }
+}
+
+/// Evaluate horizon-occluded [`camera_lens::DirectSunReport`] and real interior floor area (`m²`)
+/// for the active inspected building or nearby showcase rotated interior (`None` strictly outdoors).
+pub(crate) fn compute_active_interior_sunlight_report(
+    expedition: &Expedition,
+) -> Option<(camera_lens::DirectSunReport, f32)> {
+    const SITE_LATITUDE_DEG: f32 = 46.5;
+    let level = expedition.world.player_level();
+    let day_of_year = (expedition.world.world_clock().day_of_year % 365).max(1);
+    let player_tile = expedition.world.player();
+
+    let sample_canyon_obstacle =
+        |origin_x: f64, origin_z: f64, sill_h_m: f32, az_deg: f32| -> (f32, f32) {
+            let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen() else {
+                return (0.0, f32::INFINITY);
+            };
+            let az = az_deg.to_radians();
+            let dx = f64::from(az.sin());
+            let dz = f64::from(-az.cos());
+            let mut best_angle = 0.0_f32;
+            let mut best_h = 0.0_f32;
+            let mut best_d = f32::INFINITY;
+            let center_chunk = Point::new(origin_x.round() as i32, origin_z.round() as i32).chunk();
+            for cdz in -1..=1 {
+                for cdx in -1..=1 {
+                    for b in region.non_grid_buildings_in_chunk(ChunkCoord::new(
+                        center_chunk.x + cdx,
+                        center_chunk.y + cdz,
+                    )) {
+                        let rx = b.obb.center[0] - origin_x;
+                        let rz = b.obb.center[1] - origin_z;
+                        let along = rx * dx + rz * dz;
+                        if along <= 3.0 || along > 48.0 {
+                            continue;
+                        }
+                        let cross = (rx * -dz + rz * dx).abs();
+                        let radius = b.obb.half_extents[0].hypot(b.obb.half_extents[1]);
+                        if cross > radius + 3.0 {
+                            continue;
+                        }
+                        let gap = (along - radius).max(3.5) as f32;
+                        let roof_h = f32::from(b.storeys.max(1)) * 3.15;
+                        let rel_h = (roof_h - sill_h_m).max(0.0);
+                        let elev = rel_h / gap;
+                        if elev > best_angle {
+                            best_angle = elev;
+                            best_h = rel_h;
+                            best_d = gap;
+                        }
+                    }
+                }
+            }
+            (best_h, best_d)
+        };
+
+    if !expedition.force_exterior
+        && let Some(plan) = expedition.world.active_building_plan()
+        && let Some(storeys) = expedition.world.active_interior()
+        && let Some(floor) = storeys.floor(level)
+    {
+        let room_cells = floor
+            .cells
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    worldgen::storeys::FloorCellKind::Room(_)
+                        | worldgen::storeys::FloorCellKind::Door
+                )
+            })
+            .count();
+        let area_m2 = (room_cells.max(12)) as f32;
+        if level < 0 {
+            return Some((
+                camera_lens::compute_direct_sunlight_hours_day(
+                    &[],
+                    &[],
+                    &[],
+                    SITE_LATITUDE_DEG,
+                    day_of_year,
+                ),
+                area_m2,
+            ));
+        }
+        let cx = floor
+            .cells
+            .iter()
+            .map(|c| f64::from(c.point.x))
+            .sum::<f64>()
+            / floor.cells.len().max(1) as f64;
+        let cz = floor
+            .cells
+            .iter()
+            .map(|c| f64::from(c.point.y))
+            .sum::<f64>()
+            / floor.cells.len().max(1) as f64;
+        let sill_h = assembly_view::storey_elevation(plan.kind, level) + 1.1;
+        let aspects = [
+            camera_lens::ASPECT_SOUTH_DEG,
+            camera_lens::ASPECT_EAST_DEG,
+            camera_lens::ASPECT_WEST_DEG,
+        ];
+        let mut nh = [0.0_f32; 3];
+        let mut nd = [f32::INFINITY; 3];
+        for (i, &az) in aspects.iter().enumerate() {
+            let (h, d) = sample_canyon_obstacle(cx, cz, sill_h, az);
+            nh[i] = h;
+            nd[i] = d;
+        }
+        let report = camera_lens::compute_direct_sunlight_hours_day(
+            &aspects,
+            &nh,
+            &nd,
+            SITE_LATITUDE_DEG,
+            day_of_year,
+        );
+        return Some((report, area_m2));
+    }
+
+    if !expedition.force_exterior
+        && let Some(ng) = expedition.world.active_non_grid_building()
+    {
+        let w = (ng.obb.half_extents[0] * 2.0 - 0.36).max(3.0) as f32;
+        let d = (ng.obb.half_extents[1] * 2.0 - 0.36).max(3.0) as f32;
+        let area_m2 = (w * d).clamp(12.0, 2400.0);
+        if level < 0 {
+            return Some((
+                camera_lens::compute_direct_sunlight_hours_day(
+                    &[],
+                    &[],
+                    &[],
+                    SITE_LATITUDE_DEG,
+                    day_of_year,
+                ),
+                area_m2,
+            ));
+        }
+        let ang_deg = (ng.obb.angle_rad as f32).to_degrees();
+        let aspects = [
+            (180.0 - ang_deg).rem_euclid(360.0),
+            (90.0 - ang_deg).rem_euclid(360.0),
+        ];
+        let sill_h =
+            f32::from(level.max(0) as u8) * assembly_view::non_grid_storey_height(&ng) + 1.1;
+        let mut nh = [0.0_f32; 2];
+        let mut nd = [f32::INFINITY; 2];
+        for (i, &az) in aspects.iter().enumerate() {
+            let (h, d) = sample_canyon_obstacle(ng.obb.center[0], ng.obb.center[1], sill_h, az);
+            nh[i] = h;
+            nd[i] = d;
+        }
+        let report = camera_lens::compute_direct_sunlight_hours_day(
+            &aspects,
+            &nh,
+            &nd,
+            SITE_LATITUDE_DEG,
+            day_of_year,
+        );
+        return Some((report, area_m2));
+    }
+
+    if !expedition.force_exterior
+        && let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+        && region.features().pcg_v2
+        && let Some(urb) = region
+            .urban_ribbon_atlas()
+            .interiors()
+            .iter()
+            .filter_map(|u| {
+                let d = (f64::from(player_tile.x) - u.frame.obb.center[0])
+                    .hypot(f64::from(player_tile.y) - u.frame.obb.center[1]);
+                (d <= 18.0).then_some((d, u))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, u)| u)
+    {
+        let w = (urb.frame.obb.half_extents[0] * 2.0 - 0.36).max(4.0) as f32;
+        let d = (urb.frame.obb.half_extents[1] * 2.0 - 0.36).max(4.0) as f32;
+        let area_m2 = (w * d).clamp(16.0, 1200.0);
+        let front_pt = urb.frame.local_to_world([0.0, -1.0]);
+        let fdx = (front_pt[0] - urb.frame.obb.center[0]) as f32;
+        let fdz = (front_pt[1] - urb.frame.obb.center[1]) as f32;
+        let front_az = fdx.atan2(-fdz).to_degrees().rem_euclid(360.0);
+        let side_az = (front_az + 90.0).rem_euclid(360.0);
+        let aspects = [front_az, side_az];
+        let mut nh = [0.0_f32; 2];
+        let mut nd = [f32::INFINITY; 2];
+        for (i, &az) in aspects.iter().enumerate() {
+            let (h, dist) =
+                sample_canyon_obstacle(urb.frame.obb.center[0], urb.frame.obb.center[1], 1.35, az);
+            nh[i] = h;
+            nd[i] = dist;
+        }
+        let report = camera_lens::compute_direct_sunlight_hours_day(
+            &aspects,
+            &nh,
+            &nd,
+            SITE_LATITUDE_DEG,
+            day_of_year,
+        );
+        return Some((report, area_m2));
+    }
+
+    None
+}
+
+/// Compute the active top-down orthographic architectural `Plan` camera pose (`P22`) for
+/// `--camera-mode plan`, automatically framing the active interior or nearby showcase footprint
+/// horizontally aligned to the building's primary axes.
+pub(crate) fn compute_active_plan_camera_pose(
+    expedition: &Expedition,
+    subject: Vec3,
+    viewport_aspect: f32,
+) -> camera_lens::PlanCameraPose {
+    let render_offset = ground(expedition.render_origin);
+    let level = expedition.world.player_level();
+    let (plan_focus, footprint_m, yaw_rad) = if !expedition.force_exterior
+        && let Some(storeys) = expedition.world.active_interior()
+        && let Some(floor) = storeys.floor(level)
+        && !floor.cells.is_empty()
+    {
+        let min_x = floor.cells.iter().map(|c| c.point.x).min().unwrap_or(0) as f32;
+        let max_x = floor.cells.iter().map(|c| c.point.x).max().unwrap_or(0) as f32;
+        let min_z = floor.cells.iter().map(|c| c.point.y).min().unwrap_or(0) as f32;
+        let max_z = floor.cells.iter().map(|c| c.point.y).max().unwrap_or(0) as f32;
+        let cx = 0.5 * (min_x + max_x) - render_offset.x;
+        let cz = 0.5 * (min_z + max_z) - render_offset.z;
+        (
+            Vec3::new(cx, subject.y, cz),
+            Vec2::new(
+                (max_x - min_x + 4.0).max(10.0),
+                (max_z - min_z + 4.0).max(10.0),
+            ),
+            0.0,
+        )
+    } else if !expedition.force_exterior
+        && let Some(ng) = expedition.world.active_non_grid_building()
+    {
+        let cx = ng.obb.center[0] as f32 - render_offset.x;
+        let cz = ng.obb.center[1] as f32 - render_offset.z;
+        (
+            Vec3::new(cx, subject.y, cz),
+            Vec2::new(
+                (ng.obb.half_extents[0] * 2.0 + 4.0).max(10.0) as f32,
+                (ng.obb.half_extents[1] * 2.0 + 4.0).max(10.0) as f32,
+            ),
+            -(ng.obb.angle_rad as f32),
+        )
+    } else if !expedition.force_exterior
+        && let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+        && region.features().pcg_v2
+        && let Some(urb) = {
+            let p0 = expedition.world.player();
+            region
+                .urban_ribbon_atlas()
+                .interiors()
+                .iter()
+                .filter_map(|u| {
+                    let d = (f64::from(p0.x) - u.frame.obb.center[0])
+                        .hypot(f64::from(p0.y) - u.frame.obb.center[1]);
+                    (d <= 18.0).then_some((d, u))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, u)| u)
+        }
+    {
+        let cx = urb.frame.obb.center[0] as f32 - render_offset.x;
+        let cz = urb.frame.obb.center[1] as f32 - render_offset.z;
+        (
+            Vec3::new(cx, subject.y, cz),
+            Vec2::new(
+                (urb.frame.obb.half_extents[0] * 2.0 + 4.0).max(10.0) as f32,
+                (urb.frame.obb.half_extents[1] * 2.0 + 4.0).max(10.0) as f32,
+            ),
+            -(urb.frame.obb.angle_rad as f32),
+        )
+    } else {
+        (subject, Vec2::new(22.0, 18.0), 0.0)
+    };
+
+    let zoom_scale = (expedition.zoom / STANDARD_ZOOM).clamp(0.45, 3.0);
+    camera_lens::compute_plan_camera_pose(camera_lens::PlanCameraSpec {
+        focus: plan_focus,
+        footprint_m,
+        viewport_aspect,
+        yaw_rad,
+        padding_factor: 1.42,
+        altitude_m: 64.0,
+        zoom_scale,
+    })
+}
+
+/// Unobstructed architectural courtyard vantage for `--visit civic-group-circle --camera-mode archviz`
+/// (`Plate B`): frames the reflecting water basin, twin dark-rimmed tree-island planters, cedar
+/// pergola, limestone clock stele, and all 5 shoe-flush `PlazaCouncilHuddle` citizens cleanly
+/// clear of foreground torso or corner-planter occlusion.
+pub(crate) fn civic_group_circle_archviz_pose(expedition: &Expedition) -> Option<Transform> {
+    if expedition.force_exterior {
+        return None;
+    }
+    let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen() else {
+        return None;
+    };
+    let plaza = region.first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)?;
+    let base_wx = plaza.min.x as f32 - 0.5;
+    let base_wz = plaza.min.y as f32 - 0.5;
+    let p0 = expedition.world.player();
+    let dist_center = (p0.x as f32 - (base_wx + 8.0)).hypot(p0.y as f32 - (base_wz + 8.0));
+    if dist_center > 24.0 {
+        return None;
+    }
+
+    let render_offset = ground(expedition.render_origin);
+    // Open SW promenade apron (`local (5.85, 14.15)`): `>= 1.7 m` east of SW corner planter and
+    // `~7.6 m` SW of `PlazaCouncilHuddle` (`local (11.75, 9.35)`), with elevated architectural
+    // sightline looking down across the reflecting basin (`local (8.0, 8.0)`).
+    let eye_lx = base_wx + 5.85 - render_offset.x;
+    let eye_lz = base_wz + 14.15 - render_offset.z;
+    let eye_ground_y =
+        rendered_walkable_surface_y(&expedition.world, expedition.render_origin, eye_lx, eye_lz);
+    let eye = Vec3::new(
+        eye_lx,
+        eye_ground_y + (expedition.archviz_eye_height_m + 0.42).clamp(1.65, 2.55),
+        eye_lz,
+    );
+    let target = Vec3::new(
+        base_wx + 9.35 - render_offset.x,
+        eye_ground_y + 0.92,
+        base_wz + 8.05 - render_offset.z,
+    );
+    let delta = target - eye;
+    let orbit_rad = if expedition.camera_orbit_deg.abs() > 0.01 {
+        let t = (expedition.camera_orbit_elapsed / 12.0).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        smooth * expedition.camera_orbit_deg.to_radians()
+    } else {
+        0.0
+    };
+    let auto_yaw = (-delta.x).atan2(-delta.z);
+    let auto_pitch = (delta.y / Vec2::new(delta.x, delta.z).length().max(0.25)).atan();
+    let yaw = expedition
+        .archviz_yaw_deg
+        .map_or(auto_yaw, |d| d.to_radians())
+        + orbit_rad;
+    let pitch = if expedition.archviz_pitch_deg.abs() > 0.01 {
+        expedition.archviz_pitch_deg.clamp(-45.0, 45.0).to_radians()
+    } else {
+        auto_pitch
+    };
+    let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    Some(Transform::from_translation(eye).with_rotation(rot))
 }
 
 /// Active primary 3D camera projection & framing mode.
@@ -3694,6 +4093,7 @@ pub struct Options {
     pub camera_zoom: Option<f32>,
     pub camera_orbit: f32,
     pub camera_mode: CameraMode,
+    pub plan_mode: bool,
     pub archviz_fov: f32,
     pub archviz_eye_height: f32,
     pub archviz_yaw: Option<f32>,
@@ -3850,6 +4250,7 @@ impl Options {
             camera_zoom: None,
             camera_orbit: 0.0,
             camera_mode: CameraMode::Orthographic,
+            plan_mode: false,
             archviz_fov: 46.0,
             archviz_eye_height: 1.55,
             archviz_yaw: None,
@@ -4089,21 +4490,27 @@ impl Options {
                 }
                 "--camera-mode" | "--view-mode" => {
                     let raw = iter.next().ok_or(
-                        "--view-mode/--camera-mode expects iso|ortho or archviz|dev|showcase",
+                        "--view-mode/--camera-mode expects iso|ortho, plan|topdown, or archviz|dev|showcase",
                     )?;
-                    options.camera_mode = match raw.to_ascii_lowercase().as_str() {
+                    match raw.to_ascii_lowercase().as_str() {
                         "iso" | "isometric" | "zomboid" | "pz" | "ortho" | "orthographic" => {
-                            CameraMode::Orthographic
+                            options.camera_mode = CameraMode::Orthographic;
+                            options.plan_mode = false;
+                        }
+                        "plan" | "topdown" | "top-down" | "floorplan" => {
+                            options.camera_mode = CameraMode::Orthographic;
+                            options.plan_mode = true;
                         }
                         "archviz" | "dev" | "showcase" | "perspective" | "realestate" => {
-                            CameraMode::ArchVizPerspective
+                            options.camera_mode = CameraMode::ArchVizPerspective;
+                            options.plan_mode = false;
                         }
                         _ => {
                             return Err(format!(
-                                "Invalid --view-mode/--camera-mode {raw}; expected iso or archviz"
+                                "Invalid --view-mode/--camera-mode {raw}; expected iso, plan, or archviz"
                             ));
                         }
-                    };
+                    }
                 }
                 "--fov" => {
                     let raw = iter.next().ok_or("--fov expects degrees in 20..=90")?;
@@ -5666,6 +6073,12 @@ pub fn run_sandbox(options: Options) -> AppExit {
         hide_hud: options.hide_hud,
         enable_sound_bank: !options.offscreen_capture(),
     });
+    if options.plan_mode {
+        app.insert_resource(hud::EditorialViewHudHook {
+            plan_mode_active: true,
+            ..default()
+        });
+    }
     if let Some(target) = options.crowd {
         app.insert_resource(assembly_view::crowd::CrowdTargetCount(target));
     }
@@ -6286,32 +6699,58 @@ pub fn setup(
     visuals: Option<Res<LaunchVisuals>>,
     quality: Option<Res<QualityTier>>,
     dx12_compat: Option<Res<assembly_view::quality::Dx12ForwardCompat>>,
+    editorial_hook: Option<Res<hud::EditorialViewHudHook>>,
+    civic_circle: Option<Res<character_cast::CivicGroupCircleLaunch>>,
 ) {
     let quality = quality.as_deref().copied().unwrap_or_default();
     let dx12_forward = dx12_compat.is_some_and(|c| c.0);
     let visuals = visuals.as_deref().copied().unwrap_or_default();
     let studio_camera = expedition.studio_camera_offset.is_some();
+    let plan_active = !expedition.is_archviz()
+        && editorial_hook
+            .as_deref()
+            .is_some_and(|h| h.plan_mode_active);
+    let civic_circle_active = civic_circle.as_deref().is_some_and(|c| c.0);
     let render_offset = ground(expedition.render_origin);
     let player = vehicle_rider_position(&expedition.world, expedition.render_origin)
         .unwrap_or_else(|| explorer_position(&expedition.world) - render_offset);
     commands.insert_resource(ViewAssets::new(&kit.0, &mut materials, &asset_server));
-    let init_pose = if expedition.is_archviz() {
-        archviz_camera_pose(&expedition, player)
-    } else {
-        camera_pose(
-            camera_subject(&expedition, player),
-            expedition.world.player_level(),
-            expedition.view_offset(),
-        )
-    };
-    let init_projection = if expedition.is_archviz() {
-        Projection::Perspective(PerspectiveProjection {
+    let (init_pose, init_projection) = if expedition.is_archviz() {
+        let pose = if civic_circle_active {
+            civic_group_circle_archviz_pose(&expedition)
+                .unwrap_or_else(|| archviz_camera_pose(&expedition, player))
+        } else {
+            archviz_camera_pose(&expedition, player)
+        };
+        let proj = Projection::Perspective(PerspectiveProjection {
             fov: expedition.archviz_fov_deg.clamp(20.0, 90.0).to_radians(),
             near: 0.10,
             far: 16_000.0,
             ..default()
-        })
+        });
+        (pose, proj)
+    } else if plan_active {
+        let plan_pose = compute_active_plan_camera_pose(
+            &expedition,
+            camera_subject(&expedition, player),
+            16.0 / 10.0,
+        );
+        let proj = Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: VIEW_HEIGHT,
+            },
+            scale: plan_pose.ortho_scale,
+            near: plan_pose.near,
+            far: plan_pose.far,
+            ..OrthographicProjection::default_3d()
+        });
+        (plan_pose.transform, proj)
     } else {
+        let pose = camera_pose(
+            camera_subject(&expedition, player),
+            expedition.world.player_level(),
+            expedition.view_offset(),
+        );
         let geo_ortho = matches!(
             expedition.world.worldgen(),
             sandbox_world::WorldSource::Region(r) if r.features().geology_v3
@@ -6321,9 +6760,9 @@ pub fn setup(
         } else {
             STANDARD_ZOOM
         };
-        let init_dist = (init_pose.translation - camera_subject(&expedition, player)).length();
+        let init_dist = (pose.translation - camera_subject(&expedition, player)).length();
         let (near, far) = ortho_near_far(geo_ortho, init_dist, init_scale);
-        Projection::Orthographic(OrthographicProjection {
+        let proj = Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::FixedVertical {
                 viewport_height: VIEW_HEIGHT,
             },
@@ -6331,7 +6770,8 @@ pub fn setup(
             near,
             far,
             ..OrthographicProjection::default_3d()
-        })
+        });
+        (pose, proj)
     };
     let camera = commands
         .spawn((
@@ -7168,6 +7608,8 @@ pub struct CameraFeelParams<'w> {
     trauma: Option<ResMut<'w, CameraTrauma>>,
     iso_feel: Option<ResMut<'w, IsoCameraFeelState>>,
     active_vehicle: Option<ResMut<'w, assembly_view::parking::ActiveVehicleSmoothPose>>,
+    editorial_hook: Option<Res<'w, hud::EditorialViewHudHook>>,
+    civic_circle: Option<Res<'w, character_cast::CivicGroupCircleLaunch>>,
 }
 
 #[derive(SystemParam)]
@@ -8642,17 +9084,7 @@ pub fn explorer_position(world: &Sandbox) -> Vec3 {
         && let sandbox_world::WorldSource::Region(region) = world.worldgen()
         && region.features().pcg_v2
     {
-        if let Some(pad) = region.parcel_pad_at(plan.id) {
-            at.y += pad.pad_cm as f32 * 0.01;
-        } else if world.player_level() == 0 {
-            let raw_ty = terrain_y(world, world.player(), 0., 0.);
-            let surf_y = rendered_walkable_surface_y(world, world.player(), 0., 0.);
-            if surf_y > raw_ty + 1e-4 && assembly_view::subway::elevation(world).is_none() {
-                at.y = (at.y + raw_ty).max(surf_y);
-            } else {
-                at.y += raw_ty;
-            }
-        }
+        at.y += assembly_view::parcel_pad_y(world, plan.id);
     } else if world.player_level() == 0 {
         let raw_ty = terrain_y(world, world.player(), 0., 0.);
         let surf_y = rendered_walkable_surface_y(world, world.player(), 0., 0.);
@@ -10420,7 +10852,13 @@ pub fn follow_explorer(
             } else {
                 None
             };
-            let mut pose = aisle.unwrap_or_else(|| {
+            let civic_pose = if aisle.is_none() && feel.civic_circle.as_deref().is_some_and(|c| c.0)
+            {
+                civic_group_circle_archviz_pose(&expedition)
+            } else {
+                None
+            };
+            let mut pose = aisle.or(civic_pose).unwrap_or_else(|| {
                 archviz_camera_pose_with_vehicle_heading(
                     &expedition,
                     cam_anchor,
@@ -10430,6 +10868,7 @@ pub fn follow_explorer(
             // Pull ArchViz lens forward or slide laterally (±12°) around walls, trees & planters.
             if !fixed_photo
                 && aisle.is_none()
+                && civic_pose.is_none()
                 && !expedition.force_exterior
                 && expedition.proc_interior.is_none()
                 && expedition.castle_focus.is_none()
@@ -10527,6 +10966,59 @@ pub fn follow_explorer(
                 let d_xz = (ptf.translation.xz() - transform.translation.xz()).length();
                 if d_xz < hide_radius {
                     pvis.set_if_neq(Visibility::Hidden);
+                }
+            }
+        } else if feel
+            .editorial_hook
+            .as_deref()
+            .is_some_and(|h| h.plan_mode_active)
+        {
+            if expedition.proc_interior.is_some()
+                && let Ok((_, Some(mut pvis))) = player.single_mut()
+            {
+                pvis.set_if_neq(Visibility::Hidden);
+            }
+            let subject = camera_subject(&expedition, cam_anchor);
+            let aspect = window
+                .single()
+                .map_or(1.6, |window| window.width() / window.height().max(1.0));
+            let plan_pose = compute_active_plan_camera_pose(&expedition, subject, aspect);
+            if let Some(iso) = feel.iso_feel.as_deref_mut() {
+                iso.snap(subject.xz());
+            }
+            let shake_world = plan_pose.transform.rotation * shake_local_offset;
+            transform.translation = plan_pose.transform.translation + shake_world;
+            transform.rotation = if shake_roll.abs() > 1e-6 {
+                plan_pose.transform.rotation * Quat::from_rotation_z(shake_roll)
+            } else {
+                plan_pose.transform.rotation
+            };
+            *prev_shake = (shake_world, shake_roll);
+            expedition.camera_scale = plan_pose.ortho_scale;
+            match &mut *projection {
+                Projection::Orthographic(ortho) => {
+                    ortho.scale = plan_pose.ortho_scale;
+                    ortho.near = plan_pose.near;
+                    ortho.far = plan_pose.far;
+                }
+                other => {
+                    *other = Projection::Orthographic(OrthographicProjection {
+                        scaling_mode: ScalingMode::FixedVertical {
+                            viewport_height: VIEW_HEIGHT,
+                        },
+                        scale: plan_pose.ortho_scale,
+                        near: plan_pose.near,
+                        far: plan_pose.far,
+                        ..OrthographicProjection::default_3d()
+                    });
+                }
+            }
+            let next_cascades = shadow_cascade_config(plan_pose.ortho_scale);
+            for mut cascades in &mut shadow_cascades {
+                if cascades.bounds != next_cascades.bounds
+                    || (cascades.minimum_distance - next_cascades.minimum_distance).abs() > 1e-4
+                {
+                    *cascades = next_cascades.clone();
                 }
             }
         } else {
@@ -12271,5 +12763,77 @@ mod tests {
             legacy_exp.world.generation_version(),
             worldgen::regional::REGION_GENERATOR_VERSION
         );
+    }
+
+    #[test]
+    fn wave12_root_glue_plan_camera_civic_framing_and_sunlight_hud_hook() {
+        let parse = |s: &str| {
+            Options::parse_args(s.split_whitespace().map(String::from)).expect("valid CLI")
+        };
+
+        // 1. `--camera-mode plan` sets `plan_mode` on `Orthographic` and computes nadir `PlanCameraPose`.
+        let plan_opts = parse("--seed 42 --visit seated-dining --camera-mode plan");
+        assert_eq!(plan_opts.camera_mode, CameraMode::Orthographic);
+        assert!(plan_opts.plan_mode);
+        let mut plan_exp = build_ordinary_expedition(&plan_opts).expect("seated-dining plan exp");
+        let player = explorer_position(&plan_exp.world) - ground(plan_exp.render_origin);
+        let plan_pose = compute_active_plan_camera_pose(&plan_exp, player, 1440.0 / 900.0);
+        assert!(
+            plan_pose.transform.forward().y < -0.999,
+            "plan camera must look strictly nadir (-Y), got {:?}",
+            plan_pose.transform.forward()
+        );
+        assert!(
+            plan_pose.ortho_scale >= 0.45 && plan_pose.ortho_scale <= 3.0,
+            "plan ortho scale must frame tavern footprint cleanly, got {}",
+            plan_pose.ortho_scale
+        );
+
+        // 2. Physical `compute_direct_sunlight_hours_day` populates interior sunlight & area readout.
+        let (sun_report, area_m2) = compute_active_interior_sunlight_report(&plan_exp)
+            .expect("seated-dining must produce physical direct-sunlight report");
+        assert!(
+            sun_report.hours_day > 0.5 && sun_report.hours_day <= 16.0,
+            "expected realistic direct sunlight hours, got {sun_report:?}"
+        );
+        assert!(
+            area_m2 >= 16.0,
+            "expected realistic tavern area m², got {area_m2}"
+        );
+        plan_exp.force_exterior = true;
+        assert!(
+            compute_active_interior_sunlight_report(&plan_exp).is_none(),
+            "forced exterior must clear interior sunlight hook"
+        );
+
+        // 3. `CivicGroupCircle` ArchViz pose frames the reflecting basin & huddle clear of foreground occlusion.
+        let civic_opts =
+            parse("--seed 42 --visit civic-group-circle --camera-mode archviz --hour 16.5");
+        let civic_exp = build_ordinary_expedition(&civic_opts).expect("civic-group-circle exp");
+        let civic_pose =
+            civic_group_circle_archviz_pose(&civic_exp).expect("civic-group-circle archviz pose");
+        if let sandbox_world::WorldSource::Region(region) = civic_exp.world.worldgen()
+            && let Some(plaza) =
+                region.first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+        {
+            let ro = ground(civic_exp.render_origin);
+            let huddle_local = Vec2::new(
+                plaza.spawn_point.x as f32 + 3.25 - ro.x,
+                plaza.spawn_point.y as f32 - 3.15 - ro.z,
+            );
+            let eye_xz = civic_pose.translation.xz();
+            let dist_huddle = eye_xz.distance(huddle_local);
+            assert!(
+                dist_huddle >= 5.5,
+                "civic-group-circle lens must stay >= 5.5 m from huddle to avoid foreground torso occlusion, got {dist_huddle:.2} m"
+            );
+            let fwd_xz = civic_pose.forward().xz().normalize_or_zero();
+            let to_huddle = (huddle_local - eye_xz).normalize_or_zero();
+            assert!(
+                fwd_xz.dot(to_huddle) >= 0.85,
+                "civic-group-circle lens must keep PlazaCouncilHuddle well inside horizontal FOV, dot={:.3}",
+                fwd_xz.dot(to_huddle)
+            );
+        }
     }
 }

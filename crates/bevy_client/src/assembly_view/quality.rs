@@ -11,9 +11,9 @@ use bevy::{
         tonemapping::Tonemapping,
     },
     light::{
-        Atmosphere, AtmosphereEnvironmentMapLight, DirectionalLightShadowMap,
-        ShadowFilteringMethod, SunDisk, VolumetricFog, VolumetricLight,
-        atmosphere::ScatteringMedium,
+        Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfig, CascadeShadowConfigBuilder,
+        DirectionalLightShadowMap, PointLightShadowMap, ShadowFilteringMethod, SunDisk,
+        VolumetricFog, VolumetricLight, atmosphere::ScatteringMedium,
     },
     pbr::{
         ContactShadows, DefaultOpaqueRendererMethod, DistanceFog, FogFalloff,
@@ -139,6 +139,37 @@ impl Plugin for QualityPlugin {
         } else {
             app.insert_resource(DefaultOpaqueRendererMethod::forward());
         }
+        app.add_systems(PostUpdate, tighten_near_shadow_cascade);
+    }
+}
+
+/// Tighten perspective near-cascade frustum bounds (`14.0 -> 9.5 m`) so architectural cornices,
+/// courtyard trees, and foreground furniture receive crisp high-density near-field shadows.
+fn tighten_near_shadow_cascade(
+    tier: Res<QualityTier>,
+    mut cascades: Query<&mut CascadeShadowConfig, With<DirectionalLight>>,
+) {
+    if *tier == QualityTier::PathTraced {
+        return;
+    }
+    let desired = CascadeShadowConfigBuilder {
+        num_cascades: 4,
+        minimum_distance: 0.10,
+        first_cascade_far_bound: 9.5,
+        maximum_distance: 195.0,
+        ..default()
+    }
+    .build();
+    for mut cfg in &mut cascades {
+        // Perspective cascades have minimum_distance <= 0.25 (ISO ortho uses >= 1.5).
+        if cfg.minimum_distance <= 0.25
+            && cfg
+                .bounds
+                .first()
+                .is_some_and(|&far| (far - 9.5).abs() > 0.1)
+        {
+            *cfg = desired.clone();
+        }
     }
 }
 
@@ -181,7 +212,7 @@ pub(crate) fn configure_camera(
         },
         ContrastAdaptiveSharpening {
             enabled: true,
-            sharpening_strength: 0.14,
+            sharpening_strength: 0.28,
             denoise: true,
         },
         DistanceFog {
@@ -228,10 +259,10 @@ pub(crate) fn configure_camera(
                     },
                     DeferredPrepass,
                     ScreenSpaceReflections {
-                        min_perceptual_roughness: 0.04..0.12,
-                        max_perceptual_roughness: 0.24..0.34,
-                        linear_steps: 8,
-                        bisection_steps: 3,
+                        min_perceptual_roughness: 0.0..0.0,
+                        max_perceptual_roughness: 0.16..0.26,
+                        linear_steps: 12,
+                        bisection_steps: 4,
                         use_secant: true,
                         thickness: 0.25,
                         linear_march_exponent: 1.0,
@@ -266,10 +297,10 @@ pub(crate) fn configure_camera(
                     },
                     DeferredPrepass,
                     ScreenSpaceReflections {
-                        min_perceptual_roughness: 0.02..0.08,
-                        max_perceptual_roughness: 0.16..0.24,
-                        linear_steps: 14,
-                        bisection_steps: 5,
+                        min_perceptual_roughness: 0.0..0.0,
+                        max_perceptual_roughness: 0.14..0.22,
+                        linear_steps: 20,
+                        bisection_steps: 6,
                         use_secant: true,
                         thickness: 0.25,
                         linear_march_exponent: 1.0,
@@ -301,16 +332,17 @@ pub(crate) fn configure_sun(
 ) {
     let shadow_size = match tier {
         QualityTier::High => 4096,
-        QualityTier::Balanced => 2048,
+        QualityTier::Balanced => 4096,
         QualityTier::PathTraced => 2048,
     };
     commands.insert_resource(DirectionalLightShadowMap { size: shadow_size });
+    commands.insert_resource(PointLightShadowMap { size: 1024 });
     let light = DirectionalLight {
         color: Color::srgb(1.0, 0.95, 0.88),
         illuminance: tier.sun_illuminance(),
         shadow_maps_enabled: tier != QualityTier::PathTraced,
         shadow_depth_bias: 0.022,
-        shadow_normal_bias: 1.15,
+        shadow_normal_bias: 0.76,
         contact_shadows_enabled: true,
         soft_shadow_size: tier.uses_pcss().then_some(0.032),
         ..default()
@@ -349,5 +381,51 @@ mod tests {
         assert_eq!(QualityTier::High.decal_cap(), 512);
         assert!((35_000.0..=80_000.0).contains(&QualityTier::Balanced.sun_illuminance()));
         assert!((35_000.0..=80_000.0).contains(&QualityTier::High.sun_illuminance()));
+    }
+
+    #[test]
+    fn configure_sun_and_camera_apply_w12_shadow_ssr_and_cas_crispness() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.init_resource::<Assets<ScatteringMedium>>();
+
+        let cam = app.world_mut().spawn(Camera3d::default()).id();
+        let sun = app.world_mut().spawn(DirectionalLight::default()).id();
+        {
+            let world = app.world_mut();
+            let mut mediums = world
+                .remove_resource::<Assets<ScatteringMedium>>()
+                .expect("ScatteringMedium asset store");
+            let mut cmds = world.commands();
+            configure_camera(&mut cmds, cam, QualityTier::High, &mut mediums, true, false);
+            configure_sun(&mut cmds, sun, QualityTier::High, true);
+            world.insert_resource(mediums);
+            world.flush();
+        }
+
+        let shadow_map = app.world().resource::<DirectionalLightShadowMap>();
+        assert_eq!(shadow_map.size, 4096);
+        let dir = app.world().get::<DirectionalLight>(sun).expect("sun light");
+        assert!(
+            (0.72..=0.80).contains(&dir.shadow_normal_bias),
+            "anti-moire shadow_normal_bias must be in 0.72..=0.80, got {}",
+            dir.shadow_normal_bias
+        );
+        assert!(
+            (dir.shadow_depth_bias - 0.022).abs() < 1e-4,
+            "anti-moire shadow_depth_bias must be 0.022, got {}",
+            dir.shadow_depth_bias
+        );
+
+        let cas = app
+            .world()
+            .get::<ContrastAdaptiveSharpening>(cam)
+            .expect("CAS");
+        assert!(cas.enabled && (cas.sharpening_strength - 0.28).abs() < 1e-4);
+        let ssr = app.world().get::<ScreenSpaceReflections>(cam).expect("SSR");
+        assert!(
+            ssr.min_perceptual_roughness.end <= 0.01,
+            "mirror puddles (roughness ~0.02) must receive full Deferred SSR"
+        );
     }
 }

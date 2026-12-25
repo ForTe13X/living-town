@@ -200,6 +200,10 @@ pub use nav_topology::{
     non_grid_curb_car_slots_in_chunk, non_grid_static_obstacles_in_chunk,
     non_grid_street_fixtures_in_chunk,
 };
+pub mod survey_facilities;
+pub use survey_facilities::{
+    PlacedSurveyFacility, SurveyCalibratedFacilityAtlas, SurveyFacilityKind,
+};
 pub mod utilities;
 pub use utilities::{StreetUtility, UtilitiesPass, UtilityKind};
 pub mod venues_v2;
@@ -1035,6 +1039,24 @@ pub struct SettlementSurveyDensityBudget {
     pub target_retail_sites: usize,
     pub target_workplace_sites: usize,
     pub target_civic_clinic_sites: usize,
+    /// Target community clinics/dispensaries scaled from WHO catchment demand.
+    #[serde(default)]
+    pub target_clinic_sites: usize,
+    /// Target neighborhood primary schools & community reading rooms scaled from UNESCO demand.
+    #[serde(default)]
+    pub target_school_library_sites: usize,
+    /// Target local taverns, cafes & village inns scaled from Oldenburg/ISIC I demand.
+    #[serde(default)]
+    pub target_tavern_cafe_sites: usize,
+    /// Target regional transit stops & freight depots scaled from ISIC H demand.
+    #[serde(default)]
+    pub target_transit_freight_sites: usize,
+    /// Target mid-rise town/regional walk-up apartment blocks scaled from urban household density.
+    #[serde(default)]
+    pub target_apartment_blocks: usize,
+    /// Target light-industrial & artisan craft workshops scaled from ISIC C/F workforce demand.
+    #[serde(default)]
+    pub target_workshop_sites: usize,
     /// Fraction of retail storefronts allocated to daily food/grocery versus specialty retail.
     pub grocery_store_share_01: f32,
     /// Target working-age adult employment ratio derived from the settlement's survey hint.
@@ -1154,6 +1176,7 @@ pub struct RegionalWorld {
     default_urban_ribbons: OnceLock<UrbanRibbonAtlas>,
     default_outer_rural_villages: OnceLock<OuterRuralVillageAtlas>,
     default_town_sku_interiors: OnceLock<DefaultTownSkuAtlas>,
+    survey_facilities: OnceLock<SurveyCalibratedFacilityAtlas>,
     plaza_elevation_index: OnceLock<plaza_elevation::PlazaElevationIndex>,
     citadel_state: Option<
         Box<(
@@ -1561,6 +1584,7 @@ impl RegionalWorld {
             default_urban_ribbons: OnceLock::new(),
             default_outer_rural_villages: OnceLock::new(),
             default_town_sku_interiors: OnceLock::new(),
+            survey_facilities: OnceLock::new(),
             plaza_elevation_index: OnceLock::new(),
             citadel_state: None,
             landmarks_catalog: OnceLock::new(),
@@ -2264,6 +2288,7 @@ impl RegionalWorld {
             default_urban_ribbons: OnceLock::new(),
             default_outer_rural_villages: OnceLock::new(),
             default_town_sku_interiors: OnceLock::new(),
+            survey_facilities: OnceLock::new(),
             plaza_elevation_index: OnceLock::new(),
             citadel_state: None,
             landmarks_catalog: OnceLock::new(),
@@ -3461,29 +3486,27 @@ impl RegionalWorld {
                     SettlementKind::Village => 260,
                 });
 
-        // Sample a compact 5x5 local land-use ring around the settlement without building chunks.
+        // Sample a fast 5-point compass cross around the settlement without building chunks.
         let step_m = (settlement.radius.max(120) / 2).clamp(60, 480);
         let mut arable_hits = 0_u32;
         let mut road_hits = 0_u32;
         let mut water_hits = 0_u32;
         let mut valid = 0_u32;
-        for dy in -2..=2 {
-            for dx in -2..=2 {
-                let pt = Point::new(
-                    settlement.center.x.saturating_add(dx * step_m),
-                    settlement.center.y.saturating_add(dy * step_m),
-                );
-                if let Some(s) = self.atlas.sample(pt) {
-                    valid += 1;
-                    if matches!(s.land_use, LandUse::Cropland | LandUse::Pasture) {
-                        arable_hits += 1;
-                    }
-                    if s.road.is_some() {
-                        road_hits += 1;
-                    }
-                    if s.water || matches!(s.land_use, LandUse::Water | LandUse::Wetland) {
-                        water_hits += 1;
-                    }
+        for (dx, dy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let pt = Point::new(
+                settlement.center.x.saturating_add(dx * step_m),
+                settlement.center.y.saturating_add(dy * step_m),
+            );
+            if let Some(s) = self.atlas.sample(pt) {
+                valid += 1;
+                if matches!(s.land_use, LandUse::Cropland | LandUse::Pasture) {
+                    arable_hits += 1;
+                }
+                if s.road.is_some() {
+                    road_hits += 1;
+                }
+                if s.water || matches!(s.land_use, LandUse::Water | LandUse::Wetland) {
+                    water_hits += 1;
                 }
             }
         }
@@ -3494,16 +3517,17 @@ impl RegionalWorld {
 
         let catchment_sq = i64::from(settlement.radius.max(360)) * 4;
         let catchment_sq = catchment_sq.saturating_mul(catchment_sq);
-        let has_nearby_rail = self.rail_stations().iter().any(|st| {
-            let dx = i64::from(st.id.x) - i64::from(settlement.center.x);
-            let dy = i64::from(st.id.y) - i64::from(settlement.center.y);
-            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= catchment_sq
-        }) || self.surface_rail_stops().iter().any(|st| {
+        let rail_list = if !self.rail_stations().is_empty() {
+            self.rail_stations()
+        } else {
+            self.surface_rail_stops()
+        };
+        let has_nearby_rail = rail_list.iter().any(|st| {
             let dx = i64::from(st.id.x) - i64::from(settlement.center.x);
             let dy = i64::from(st.id.y) - i64::from(settlement.center.y);
             dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= catchment_sq
         });
-        let ferry_bonus = if !self.ferry_routes().is_empty() && water_ratio > 0.08 {
+        let ferry_bonus = if water_ratio > 0.08 && !self.ferry_routes().is_empty() {
             0.18_f32
         } else {
             0.0_f32
@@ -3630,6 +3654,120 @@ impl RegionalWorld {
         let target_civic_clinic_sites =
             ((f64::from(hint.target_civic_clinic_sites) * pop_scale).ceil() as usize).clamp(1, 16);
 
+        // UN/WHO/UNESCO/Oldenburg/ISIC full-settlement facility targets for upstream siting.
+        let full_clinics = match hint.kind {
+            SettlementKind::Metro => 1,
+            SettlementKind::Regional => 1,
+            SettlementKind::Town | SettlementKind::Village => 0,
+        };
+        let full_schools = match hint.kind {
+            SettlementKind::Metro => {
+                ((f64::from(hint.estimated_population) / 2_600.0).ceil() as usize).clamp(5, 8)
+            }
+            SettlementKind::Regional => 2,
+            SettlementKind::Town => 1,
+            SettlementKind::Village => 0,
+        };
+        let full_taverns = match hint.kind {
+            SettlementKind::Metro => ((f64::from(hint.estimated_population)
+                * (0.80 + 0.35 * f64::from(hint.tertiary_retail_share_01))
+                / 820.0)
+                .round() as usize)
+                .clamp(14, 22),
+            SettlementKind::Regional => ((f64::from(hint.estimated_population)
+                * (0.80 + 0.35 * f64::from(hint.tertiary_retail_share_01))
+                / 820.0)
+                .round() as usize)
+                .clamp(5, 7),
+            SettlementKind::Town => {
+                if hint.tertiary_retail_share_01 >= 0.36 && hint.radius_m >= 360 {
+                    2
+                } else {
+                    1
+                }
+            }
+            SettlementKind::Village => {
+                if hint.transit_access_01 >= 0.34 || hint.settlement_id.is_multiple_of(5) {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        let full_transit = match hint.kind {
+            SettlementKind::Metro => 6,
+            SettlementKind::Regional => 1,
+            SettlementKind::Town => {
+                if hint.transit_access_01 >= 0.28
+                    || matches!(
+                        hint.economic_base,
+                        EconomicBase::RailLogistics
+                            | EconomicBase::RiverPort
+                            | EconomicBase::IndustrialManufacturing
+                    )
+                {
+                    1
+                } else {
+                    0
+                }
+            }
+            SettlementKind::Village => 0,
+        };
+        let urban_apt_factor = (1.0 - f64::from(hint.arable_context_01)).clamp(0.15, 0.90);
+        let full_apartments = match hint.kind {
+            SettlementKind::Metro => {
+                ((f64::from(hint.target_households) * 0.24 / 18.0).round() as usize).clamp(20, 120)
+            }
+            SettlementKind::Regional => {
+                ((f64::from(hint.target_households) * (0.10 + 0.14 * urban_apt_factor) / 18.0)
+                    .round() as usize)
+                    .clamp(4, 18)
+            }
+            SettlementKind::Town => {
+                if matches!(
+                    hint.economic_base,
+                    EconomicBase::IndustrialManufacturing | EconomicBase::RailLogistics
+                ) && urban_apt_factor >= 0.45
+                {
+                    2
+                } else {
+                    1
+                }
+            }
+            SettlementKind::Village => 0,
+        };
+        let full_workshops = match hint.kind {
+            SettlementKind::Metro => 10,
+            SettlementKind::Regional => 4,
+            SettlementKind::Town => {
+                if matches!(
+                    hint.economic_base,
+                    EconomicBase::IndustrialManufacturing | EconomicBase::RailLogistics
+                ) || hint.secondary_sector_share_01 >= 0.25
+                {
+                    3
+                } else {
+                    2
+                }
+            }
+            SettlementKind::Village => 0,
+        };
+        let scale_target = |full: usize| -> usize {
+            if full == 0 {
+                0
+            } else if pop_scale >= 0.99 {
+                full
+            } else {
+                ((full as f64 * pop_scale).ceil() as usize).max(1)
+            }
+        };
+        let target_clinic_sites = scale_target(full_clinics);
+        let target_school_library_sites = scale_target(full_schools);
+        let target_tavern_cafe_sites = scale_target(full_taverns);
+        let target_transit_freight_sites = scale_target(full_transit);
+        let target_apartment_blocks = scale_target(full_apartments);
+        let target_workshop_sites = scale_target(full_workshops);
+
         // Convert total-population workforce fraction (~0.47) to working-age adult participation
         // (~0.74..0.84) modulated by transit connectivity and economic base.
         let raw_work_share =
@@ -3649,6 +3787,12 @@ impl RegionalWorld {
             target_retail_sites,
             target_workplace_sites,
             target_civic_clinic_sites,
+            target_clinic_sites,
+            target_school_library_sites,
+            target_tavern_cafe_sites,
+            target_transit_freight_sites,
+            target_apartment_blocks,
+            target_workshop_sites,
             grocery_store_share_01,
             target_labor_participation_01,
             retail_stock_scale,
@@ -3657,9 +3801,9 @@ impl RegionalWorld {
     }
 
     /// Lightweight, read-only building-kind count `[houses, apartments, shops, workshops]` for
-    /// lots whose door belongs to `coord`, avoiding full interior furnishing, cellar fitting, and
-    /// cold 64-block lazy side-street/ward cascades so `P19` stratified survey evaluation runs in
-    /// `< 50 ms` across entire regions.
+    /// lots whose door belongs to `coord`, honoring live `Zoning::effective_building_kind` and
+    /// fast `v2` street-pattern door clearance while avoiding slow interior furnishing or lazy
+    /// `OnceLock` cascades so `P19` stratified survey evaluation stays `< 40 ms`.
     pub fn survey_chunk_building_counts(&self, coord: ChunkCoord) -> [u32; 4] {
         let min = coord.origin();
         let max = end_of_chunk(min);
@@ -3668,6 +3812,10 @@ impl RegionalWorld {
         for anchor in self.atlas.settlements_in_rect(min, max) {
             let district = self.district(anchor);
             for block in district.blocks_in_chunk(coord) {
+                let block_v2 = self
+                    .features
+                    .pcg_v2
+                    .then(|| self.block_v2_ground_info(district, anchor, block));
                 let lots = self
                     .downtown_landmarks
                     .get(&(anchor.id, block.key))
@@ -3677,13 +3825,16 @@ impl RegionalWorld {
                     if lot.door.chunk() != coord || !seen.insert(lot.door) {
                         continue;
                     }
+                    if let Some(info) = block_v2
+                        && district.ground_v2_with_info(block, lot.door, info) != Ground::Yard
+                    {
+                        continue;
+                    }
                     if !lot.is_downtown_landmark() {
                         let rect = lot.rect();
                         let probes = [
                             lot.door,
                             rect.min,
-                            Point::new(rect.max.x - 1, rect.min.y),
-                            Point::new(rect.min.x, rect.max.y - 1),
                             Point::new(rect.max.x - 1, rect.max.y - 1),
                         ];
                         let ok = probes.into_iter().all(|pt| {
@@ -3702,7 +3853,11 @@ impl RegionalWorld {
                     {
                         continue;
                     }
-                    match lot.frontage_kind() {
+                    let base_kind = lot.frontage_kind();
+                    let kind = self.zoning.as_ref().map_or(base_kind, |z| {
+                        z.effective_building_kind(self, district, anchor, block, lot, base_kind)
+                    });
+                    match kind {
                         BuildingKind::House => counts[0] += 1,
                         BuildingKind::Apartment | BuildingKind::Hotel | BuildingKind::Motel => {
                             counts[1] += 1
@@ -5300,6 +5455,32 @@ impl RegionalWorld {
         self.venues_v2.all()
     }
 
+    /// Lazy-evaluated `P19` survey-calibrated facility atlas across all regional settlements
+    /// (`v300+` / `v400+`; empty on frozen `v215`, `0.000 ms` added to cold `new_v2` boot).
+    pub fn survey_facility_atlas(&self) -> &SurveyCalibratedFacilityAtlas {
+        self.survey_facilities
+            .get_or_init(|| SurveyCalibratedFacilityAtlas::build(self))
+    }
+
+    pub fn survey_facilities(&self) -> &[PlacedSurveyFacility] {
+        self.survey_facility_atlas().all()
+    }
+
+    pub fn survey_facilities_in_chunk(&self, coord: ChunkCoord) -> Vec<&PlacedSurveyFacility> {
+        self.survey_facility_atlas().in_chunk(coord)
+    }
+
+    pub fn survey_facilities_for_settlement(
+        &self,
+        settlement_id: u32,
+    ) -> Vec<&PlacedSurveyFacility> {
+        self.survey_facility_atlas().for_settlement(settlement_id)
+    }
+
+    pub fn survey_facility_at_building(&self, id: Point) -> Option<&PlacedSurveyFacility> {
+        self.survey_facility_atlas().by_id(id)
+    }
+
     pub fn building_r2_venue(&self, building_id: Point) -> Option<R2VenueKind> {
         match &self.venues_v2.by_id(building_id)?.category {
             VenueCategory::R2(k) => Some(*k),
@@ -5327,6 +5508,12 @@ impl RegionalWorld {
             && !mv.fixtures.is_empty()
         {
             return mv.fixtures.clone();
+        }
+        if let Some(sf) = self.survey_facilities.get().and_then(|a| a.by_id(plan.id)) {
+            let fxs = sf.fixtures();
+            if !fxs.is_empty() {
+                return fxs.to_vec();
+            }
         }
         venues_v2::derive_fixtures_for_plan(plan)
     }

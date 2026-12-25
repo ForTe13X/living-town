@@ -1122,9 +1122,12 @@ fn is_settled_scene_frame_with_stride(rgba: &[u8], width: u32, height: u32, stri
     let span = (max_r.saturating_sub(min_r))
         .max(max_g.saturating_sub(min_g))
         .max(max_b.saturating_sub(min_b));
+    // Allow rich D8 nocturnal scenes (up to 68% deep building/avatar shadow inside the center
+    // ROI) as long as >= 25% of sampled interior pixels are non-trivial (`luma >= 8`) with vivid
+    // tonal span (`>= 18`), while still rejecting pitch-black or mostly-unrendered viewports.
     max_luma >= 12
         && span >= 18
-        && dead_black * 100 <= total * 35
+        && dead_black * 100 <= total * 68
         && non_trivial * 100 >= total * 25
 }
 
@@ -2865,6 +2868,33 @@ mod tests {
         assert!(
             is_settled_scene_frame(&live_scene, w, h),
             "lit 3D scene viewport should pass settled-frame check"
+        );
+
+        // 4. Calibrated D8 dark-twilight night street (~56% deep shadow silhouettes + ~44%
+        // twilight sky, snow, and warm doorway sconces): MUST PASS.
+        let mut night_scene = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let base = ((y * w + x) * 4) as usize;
+                let px = if y < h * 56 / 100 {
+                    // Deep nocturnal building/avatar silhouette with a warm glowing sconce cluster.
+                    if (w * 38 / 100..w * 46 / 100).contains(&x)
+                        && (h * 35 / 100..h * 48 / 100).contains(&y)
+                    {
+                        [245, 215, 145, 255]
+                    } else {
+                        [1, 1, 2, 255]
+                    }
+                } else {
+                    // Moonlit twilight snow/cobblestone street.
+                    [42, 58, 92, 255]
+                };
+                night_scene[base..base + 4].copy_from_slice(&px);
+            }
+        }
+        assert!(
+            is_settled_scene_frame(&night_scene, w, h),
+            "calibrated D8 dark-night scene with lit sconces and twilight ground must pass settled-frame check"
         );
     }
 

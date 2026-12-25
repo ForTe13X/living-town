@@ -739,16 +739,22 @@ fn meadow_carpet_mesh(
             let season = world.season();
             match terrain {
                 Terrain::Grass => {
-                    // Check borders next to hardscape/trees/water for taller natural unmown edging.
-                    let border_adj =
+                    // Check borders next to hardscape/pavers/trees/water for crisp natural edging.
+                    let paver_adj =
                         [(-1, 0), (1, 0), (0, -1), (0, 1)]
                             .into_iter()
                             .any(|(dx, dz)| {
-                                let (nt, nf) = at_grid(lx + dx, lz + dz);
-                                nf || matches!(
-                                    nt,
-                                    Terrain::Road | Terrain::Floor | Terrain::Water | Terrain::Sand
+                                matches!(
+                                    at_grid(lx + dx, lz + dz).0,
+                                    Terrain::Pavement | Terrain::Road | Terrain::Floor
                                 )
+                            });
+                    let border_adj = paver_adj
+                        || [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                            .into_iter()
+                            .any(|(dx, dz)| {
+                                let (nt, nf) = at_grid(lx + dx, lz + dz);
+                                nf || matches!(nt, Terrain::Water | Terrain::Sand)
                             });
                     // Shared seasonal turf palette synced 1:1 with `natural_soil.wesl`
                     // (warm dormant olive/sage-ochre in Winter — zero neutral concrete grey!).
@@ -850,6 +856,61 @@ fn meadow_carpet_mesh(
                                         1.15,
                                         root_rgb,
                                         spire_tip,
+                                    );
+                                }
+                            }
+                        }
+                        // Layer 2b: Crisp natural lawn-to-paver edge tufts & seasonal fallen leaf
+                        // accents strictly pulled back on the dry turf side (`clamp_dry`).
+                        if paver_adj {
+                            let tuft_n = 2 + usize::from(drift_n > 0.45);
+                            for t in 0..tuft_n {
+                                let th = h.rotate_left((t as u32) * 17 + 29);
+                                let ox = ((th & 0x7f) as f32 / 127.0 - 0.5) * 0.62;
+                                let oz = (((th >> 7) & 0x7f) as f32 / 127.0 - 0.5) * 0.62;
+                                let mut base = clamp_dry(tile_center, ox, oz);
+                                base.y -= 0.008;
+                                let base_yaw = (((th >> 14) & 0xff) as f32 / 255.0) * TAU;
+                                let tuft_h = 0.17 + (((th >> 22) & 15) as f32 / 15.0) * 0.14;
+                                for b in 0..4 {
+                                    let byaw = base_yaw + b as f32 * (TAU * 0.25) + 0.18;
+                                    push_blade(
+                                        &mut batch,
+                                        &mut uv_b,
+                                        base,
+                                        byaw,
+                                        0.028,
+                                        tuft_h * (0.82 + 0.12 * (b & 1) as f32),
+                                        tuft_h * 0.72,
+                                        0.85,
+                                        root_rgb,
+                                        lerp3(tip_rgb, spire_ref, 0.28),
+                                    );
+                                }
+                            }
+                            if season != sandbox_world::Season::Spring && !h.is_multiple_of(3) {
+                                let leaf_colors =
+                                    [[0.86, 0.64, 0.24], [0.76, 0.44, 0.18], [0.68, 0.34, 0.16]];
+                                for f in 0..2 {
+                                    let lh = h.rotate_right((f as u32) * 23 + 11);
+                                    let ox = ((lh & 0x7f) as f32 / 127.0 - 0.5) * 0.58;
+                                    let oz = (((lh >> 7) & 0x7f) as f32 / 127.0 - 0.5) * 0.58;
+                                    let mut base = clamp_dry(tile_center, ox, oz);
+                                    base.y += 0.004;
+                                    let lyaw = (((lh >> 14) & 0xff) as f32 / 255.0) * TAU;
+                                    let lcol =
+                                        leaf_colors[((lh >> 22) as usize) % leaf_colors.len()];
+                                    push_blade(
+                                        &mut batch,
+                                        &mut uv_b,
+                                        base,
+                                        lyaw,
+                                        0.052,
+                                        0.028,
+                                        0.068,
+                                        0.10,
+                                        lerp3(lcol, root_rgb, 0.22),
+                                        lcol,
                                     );
                                 }
                             }
@@ -1581,6 +1642,10 @@ struct OutdoorPrepKey {
 struct NonGridCanopyPlan {
     trees: Vec<(ParkPlant, bool)>,
     flower_poses: Vec<Transform>,
+    courtyard_flora: Option<Batch>,
+    /// Warm amber recessed diffuser sleeves for CivicPlaza path bollards & globe lamps
+    /// rendered on the existing `ViewAssets::lamp_bulb` handle (`0` new `StandardMaterial`s).
+    bollard_lamp_bulbs: Option<Batch>,
 }
 
 /// Complete CPU-side outdoor chunk payload computed off-thread on `AsyncComputeTaskPool`:
@@ -1841,7 +1906,7 @@ fn build_outdoor_prep_cpu(
         && region.features().non_grid_towns
         && lod != Lod::Far
     {
-        plan_non_grid_urban_canopy(region, coord, relief.as_deref())
+        plan_non_grid_urban_canopy(region, coord, relief.as_deref(), lod, season)
     } else {
         NonGridCanopyPlan::default()
     };
@@ -2110,10 +2175,15 @@ fn sync(
                 trees.plant_managed(&mut commands, plant, coord, parent_entity, lod);
             }
         }
-        if !prep.non_grid_canopy.trees.is_empty() || !prep.non_grid_canopy.flower_poses.is_empty() {
+        if !prep.non_grid_canopy.trees.is_empty()
+            || !prep.non_grid_canopy.flower_poses.is_empty()
+            || prep.non_grid_canopy.courtyard_flora.is_some()
+        {
             spawn_non_grid_urban_canopy_plan(
                 &mut commands,
-                &prep.non_grid_canopy,
+                &mut meshes,
+                &view_assets,
+                &mut prep.non_grid_canopy,
                 coord,
                 parent_entity,
                 lod,
@@ -2188,12 +2258,8 @@ fn sync(
             }
         }
         if !shrubs.positions.is_empty() {
-            commands.spawn((
-                Mesh3d(meshes.add(shrubs.into_mesh())),
-                MeshMaterial3d(view_assets.material.clone()),
-                Transform::IDENTITY,
-                ChildOf(parent_entity),
-            ));
+            shrubs.prebuild(view_assets.live.is_some(), chunk_origin);
+            shrubs.spawn(&mut commands, &mut meshes, &view_assets, parent_entity);
         }
         let relief = match world.worldgen() {
             WorldSource::Region(region) => region.terrain_surface(coord),
@@ -2408,16 +2474,219 @@ fn poses(
     (body, wake)
 }
 
+/// Emit lush Green Microdistrict multi-height flowering hydrangea/lavender/cream-blush borders,
+/// emerald ornamental sedge tufts, and golden fallen leaf scatter on the 4 corner grass aprons
+/// surrounding a `CivicPlaza` courtyard while keeping all 4 wide cardinal entrance corridors
+/// (`[5.0..11.0]` around mid-axis) 100% open.
+#[allow(clippy::too_many_arguments)]
+fn emit_courtyard_verge_flora(
+    batch: &mut Batch,
+    site_min: Point,
+    site_w: i32,
+    site_d: i32,
+    coord: ChunkCoord,
+    lod: Lod,
+    season: sandbox_world::Season,
+    mut terrain_y: impl FnMut(f32, f32) -> f32,
+    mut blocked: impl FnMut(f64, f64) -> bool,
+) {
+    use super::civic::{
+        BloomPalette, emit_fallen_leaf_scatter, emit_hydrangea_cluster, emit_ornamental_grass_tuft,
+    };
+
+    let origin = coord.origin();
+    let ox = f64::from(site_min.x) - 0.5;
+    let oz = f64::from(site_min.y) - 0.5;
+    let w = site_w as f64;
+    let d = site_d as f64;
+    // Calibrated emerald green for `Surface::CutTurf`'s dark-green texture albedo.
+    let sedge_tint = color([0.50, 0.76, 0.44], 1.0);
+
+    // 28 staggered multi-height corner-apron perennial border positions (tight lush bands on all 4
+    // sides, keeping the entire `[5.0..=11.0]` cardinal entrance corridors 100% clear!).
+    let verge_spots: [(f64, f64, f32, f32, BloomPalette); 28] = [
+        // North-west & North-east lawn verges (front + taller rear ribbon framing courtyard backdrop)
+        (0.9, -1.55, 0.52, 0.58, BloomPalette::HydrangeaBlue),
+        (2.1, -1.45, 0.54, 0.68, BloomPalette::HydrangeaViolet),
+        (3.3, -1.55, 0.50, 0.60, BloomPalette::BlushBlossom),
+        (1.6, -2.30, 0.56, 0.76, BloomPalette::HydrangeaBlue),
+        (w - 3.3, -1.55, 0.50, 0.62, BloomPalette::HydrangeaBlue),
+        (w - 2.1, -1.45, 0.54, 0.72, BloomPalette::BlushBlossom),
+        (w - 0.9, -1.55, 0.52, 0.60, BloomPalette::HydrangeaViolet),
+        (w - 1.6, -2.30, 0.56, 0.76, BloomPalette::Lavender),
+        // East lawn verge (directly visible behind the bronze clock stele)
+        (w + 1.55, 0.9, 0.52, 0.60, BloomPalette::HydrangeaViolet),
+        (w + 1.45, 2.2, 0.54, 0.70, BloomPalette::HydrangeaBlue),
+        (w + 1.55, 3.4, 0.50, 0.58, BloomPalette::BlushBlossom),
+        (w + 2.25, 1.8, 0.56, 0.76, BloomPalette::HydrangeaBlue),
+        (w + 1.55, d - 3.4, 0.50, 0.60, BloomPalette::Lavender),
+        (w + 1.45, d - 2.2, 0.54, 0.72, BloomPalette::HydrangeaBlue),
+        (w + 1.55, d - 0.9, 0.52, 0.62, BloomPalette::HydrangeaViolet),
+        // West lawn verge
+        (-1.55, 0.9, 0.52, 0.60, BloomPalette::HydrangeaBlue),
+        (-1.45, 2.2, 0.54, 0.70, BloomPalette::Lavender),
+        (-1.55, 3.4, 0.50, 0.58, BloomPalette::BlushBlossom),
+        (-1.55, d - 3.4, 0.50, 0.62, BloomPalette::HydrangeaViolet),
+        (-1.45, d - 2.2, 0.54, 0.72, BloomPalette::HydrangeaBlue),
+        (-1.55, d - 0.9, 0.52, 0.60, BloomPalette::BlushBlossom),
+        // South-west & South-east lawn verges
+        (0.9, d + 1.55, 0.52, 0.60, BloomPalette::HydrangeaViolet),
+        (2.1, d + 1.45, 0.54, 0.70, BloomPalette::HydrangeaBlue),
+        (3.3, d + 1.55, 0.50, 0.58, BloomPalette::BlushBlossom),
+        (w - 3.3, d + 1.55, 0.50, 0.60, BloomPalette::Lavender),
+        (w - 2.1, d + 1.45, 0.54, 0.72, BloomPalette::HydrangeaBlue),
+        (w - 0.9, d + 1.55, 0.52, 0.62, BloomPalette::HydrangeaViolet),
+        (w - 1.6, d + 2.25, 0.56, 0.76, BloomPalette::BlushBlossom),
+    ];
+
+    for (idx, &(lx, lz, radius, height, pal)) in verge_spots.iter().enumerate() {
+        let wx = ox + lx;
+        let wz = oz + lz;
+        let pt = Point::new(wx.round() as i32, wz.round() as i32);
+        if pt.chunk() != coord || blocked(wx, wz) {
+            continue;
+        }
+        let fx = (wx - f64::from(origin.x)) as f32;
+        let fz = (wz - f64::from(origin.y)) as f32;
+        let fy = terrain_y(fx, fz);
+        let key = 0xC1F1_F000_u64
+            ^ (site_min.x as u64).wrapping_mul(0x9e37_79b9)
+            ^ (idx as u64).wrapping_mul(131);
+        emit_hydrangea_cluster(batch, Vec3::new(fx, fy, fz), radius, height, pal, lod, key);
+        // Companion ornamental sedge grass tuft softening the lawn-to-plaza edge transition
+        // (offset strictly away from the `[5.0..=11.0]` cardinal entrance corridors).
+        let gx = fx
+            + if lx < 0.0 {
+                0.36
+            } else if lx > w {
+                -0.36
+            } else if lx < w * 0.5 {
+                -0.28
+            } else {
+                0.28
+            };
+        let gz = fz
+            + if lz < 0.0 {
+                0.36
+            } else if lz > d {
+                -0.36
+            } else if lz < d * 0.5 {
+                -0.28
+            } else {
+                0.28
+            };
+        emit_ornamental_grass_tuft(
+            batch,
+            Vec3::new(gx, fy, gz),
+            0.34,
+            0.40,
+            sedge_tint,
+            lod,
+            key ^ 0x5E6E,
+        );
+        if season != sandbox_world::Season::Spring && idx % 3 == 0 {
+            // Keep leaf scatter radius compact (`0.95 m`) so no leaf drifts into `[5.0..=11.0]`.
+            emit_fallen_leaf_scatter(
+                batch,
+                Vec3::new(fx, fy + 0.014, fz),
+                0.95,
+                0.95,
+                if lod == Lod::Near { 10 } else { 4 },
+                false,
+                super::Surface::ClinicalPlaster,
+                key ^ 0x1EAF,
+            );
+        }
+    }
+}
+
+/// Emit recessed 8-sided warm-amber emissive diffuser cylinder sleeves (`ViewAssets::lamp_bulb`)
+/// aligned 1:1 with [`super::third_places::civic_plaza_bollard_anchors`] and globe lamps.
+fn emit_courtyard_bollard_lamp_sleeves(
+    bulbs: &mut Batch,
+    site_min: Point,
+    site_w: i32,
+    site_d: i32,
+    coord: ChunkCoord,
+    mut terrain_y: impl FnMut(f32, f32) -> f32,
+) {
+    let origin = coord.origin();
+    let ox = f64::from(site_min.x) - 0.5;
+    let oz = f64::from(site_min.y) - 0.5;
+    let amber = color([1.0, 0.84, 0.42], 1.0);
+    let warm_globe = color([1.0, 0.90, 0.60], 1.0);
+
+    let mut push_oct_sleeve = |cx: f32, cz: f32, y0: f32, y1: f32, r: f32, tint: [f32; 4]| {
+        const SIDES: usize = 8;
+        for k in 0..SIDES {
+            let a0 = (k as f32) * TAU / SIDES as f32;
+            let a1 = ((k + 1) % SIDES) as f32 * TAU / SIDES as f32;
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            let b0 = Vec3::new(cx + c0 * r, y0, cz + s0 * r);
+            let b1 = Vec3::new(cx + c1 * r, y0, cz + s1 * r);
+            let t0 = Vec3::new(cx + c0 * r, y1, cz + s0 * r);
+            let t1 = Vec3::new(cx + c1 * r, y1, cz + s1 * r);
+            bulbs.face([b0, t0, t1, b1], tint);
+        }
+    };
+
+    for &(bx, bz, by0, bh) in
+        &super::third_places::civic_plaza_bollard_anchors(site_w as f32, site_d as f32)
+    {
+        let wx = ox + f64::from(bx);
+        let wz = oz + f64::from(bz);
+        let pt = Point::new(wx.floor() as i32, wz.floor() as i32);
+        if pt.chunk() != coord {
+            continue;
+        }
+        let fx = (wx - f64::from(origin.x)) as f32;
+        let fz = (wz - f64::from(origin.y)) as f32;
+        let ground_y = terrain_y(fx, fz) + super::FLOOR;
+        let shaft_h = (bh - 0.235).max(0.32);
+        let diff_y0 = ground_y + by0 + 0.044 + shaft_h + 0.017;
+        let diff_y1 = ground_y + by0 + 0.044 + shaft_h + 0.131;
+        // Radius `0.055 m` sits cleanly proud of the `0.052 m` base core and strictly recessed
+        // inside the `0.060 m` blackened-steel louver fins.
+        push_oct_sleeve(fx, fz, diff_y0, diff_y1, 0.055, amber);
+    }
+
+    for &(lx, lz, gy0, gy1) in
+        &super::third_places::civic_plaza_globe_lamp_anchors(site_w as f32, site_d as f32)
+    {
+        let wx = ox + f64::from(lx);
+        let wz = oz + f64::from(lz);
+        let pt = Point::new(wx.floor() as i32, wz.floor() as i32);
+        if pt.chunk() != coord {
+            continue;
+        }
+        let fx = (wx - f64::from(origin.x)) as f32;
+        let fz = (wz - f64::from(origin.y)) as f32;
+        let ground_y = terrain_y(fx, fz) + super::FLOOR;
+        bulbs.box_at(
+            Vec3::new(fx, ground_y + 0.5 * (gy0 + gy1), fz),
+            Vec3::new(0.392, (gy1 - gy0) - 0.01, 0.392),
+            warm_globe,
+        );
+    }
+}
+
 /// Pure off-thread planner for `v11b` non-grid avenue street elms (aligned 1:1 with
 /// `worldgen::regional::nav_topology::StreetFixtureKind2D::TreePit`), pocket-park groves,
-/// terrain-graded courtyard flowering clumps, and `PerimeterL`/`PerimeterU` compact silver birches.
+/// terrain-graded courtyard flowering clumps, massed Green Microdistrict hydrangea borders,
+/// and `PerimeterL`/`PerimeterU` compact silver birches.
 fn plan_non_grid_urban_canopy(
     region: &worldgen::regional::RegionalWorld,
     coord: ChunkCoord,
     relief: Option<&worldgen::regional::TerrainSurface>,
+    lod: Lod,
+    season: sandbox_world::Season,
 ) -> NonGridCanopyPlan {
+    use super::civic::{
+        BloomPalette, emit_fallen_leaf_scatter, emit_hydrangea_cluster, emit_ornamental_grass_tuft,
+    };
     use worldgen::regional::{
-        NonGridTypology, ParcelUse, ParkPlant, ParkPlantKind,
+        NonGridTypology, ParcelUse, ParkPlant, ParkPlantKind, ThirdPlaceKind,
         nav_topology::{StreetFixtureKind2D, non_grid_street_fixtures_in_chunk},
     };
 
@@ -2499,6 +2768,14 @@ fn plan_non_grid_urban_canopy(
     };
     let mut planted_pts: Vec<Point> = Vec::new();
     let mut plan = NonGridCanopyPlan::default();
+    let mut flora_batch = Batch::default();
+    let mut bollard_bulbs = Batch::default();
+    let sedge_tint = color([0.50, 0.76, 0.44], 1.0);
+    let sample_fy = |fx_local: f32, fz_local: f32| {
+        relief.map_or(0.0, |surface| {
+            super::terrain_surface_y(surface, fx_local, fz_local)
+        })
+    };
     let mut try_plant = |wx: f64, wz: f64, hash: usize, is_elm: bool, compact: bool| {
         let pt = Point::new(wx.round() as i32, wz.round() as i32);
         if pt.chunk() != coord {
@@ -2662,10 +2939,38 @@ fn plan_non_grid_urban_canopy(
                     .with_rotation(Quat::from_rotation_y(yaw))
                     .with_scale(Vec3::new(sx, sy, sz)),
             );
+            // Pair courtyard flowering clumps with layered blue-violet, blush & lavender borders!
+            let pal = match (parcel.id + fi) % 5 {
+                0 | 2 => BloomPalette::HydrangeaBlue,
+                1 => BloomPalette::HydrangeaViolet,
+                3 => BloomPalette::BlushBlossom,
+                _ => BloomPalette::Lavender,
+            };
+            emit_hydrangea_cluster(
+                &mut flora_batch,
+                Vec3::new(fx_local, fy - 0.02, fz_local),
+                0.50,
+                0.62,
+                pal,
+                lod,
+                (h as u64) ^ 0x4859_0000,
+            );
+            if season != sandbox_world::Season::Spring && lod == Lod::Near {
+                emit_fallen_leaf_scatter(
+                    &mut flora_batch,
+                    Vec3::new(fx_local, fy + 0.008, fz_local),
+                    1.15,
+                    1.15,
+                    10,
+                    false,
+                    super::Surface::ClinicalPlaster,
+                    (h as u64) ^ 0x1EAF_4400,
+                );
+            }
         }
     }
 
-    // 3. Graceful compact silver birch inside sheltered `PerimeterL` & `PerimeterU` private courts.
+    // 3. Graceful compact silver birch + sheltered hydrangea garden beds inside `PerimeterL`/`PerimeterU` courts.
     for b in region.non_grid_buildings_in_chunk(coord) {
         let (lx, lz) = match b.typology {
             NonGridTypology::PerimeterU if b.front_side == 3 && b.obb.half_extents[0] >= 5.8 => {
@@ -2690,7 +2995,104 @@ fn plan_non_grid_urban_canopy(
         let wz = b.obb.center[1] + lx * sa + lz * ca;
         if !hits_any_road(wx, wz, 2.0) && !hits_site(wx, wz, 2.2) {
             try_plant(wx, wz, (b.style_hash & 0xffff) as usize, false, true);
+            let pt = Point::new(wx.round() as i32, wz.round() as i32);
+            if pt.chunk() == coord {
+                let fx = (wx - f64::from(origin.x)) as f32;
+                let fz = (wz - f64::from(origin.y)) as f32;
+                let fy = sample_fy(fx, fz);
+                for (ci, &(ox, oz, h_m, pal)) in [
+                    (-0.98_f32, 0.55_f32, 0.56_f32, BloomPalette::HydrangeaBlue),
+                    (0.98, 0.55, 0.62, BloomPalette::HydrangeaViolet),
+                    (0.0, 0.92, 0.48, BloomPalette::BlushBlossom),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    emit_hydrangea_cluster(
+                        &mut flora_batch,
+                        Vec3::new(fx + ox, fy, fz + oz),
+                        0.46,
+                        h_m,
+                        pal,
+                        lod,
+                        b.style_hash ^ (ci as u64 * 97),
+                    );
+                }
+                emit_ornamental_grass_tuft(
+                    &mut flora_batch,
+                    Vec3::new(fx, fy, fz + 0.72),
+                    0.36,
+                    0.38,
+                    sedge_tint,
+                    lod,
+                    b.style_hash ^ 0x7711,
+                );
+                if season != sandbox_world::Season::Spring {
+                    emit_fallen_leaf_scatter(
+                        &mut flora_batch,
+                        Vec3::new(fx, fy + 0.012, fz),
+                        1.65,
+                        1.65,
+                        if lod == Lod::Near { 14 } else { 5 },
+                        false,
+                        super::Surface::ClinicalPlaster,
+                        b.style_hash ^ 0x1EAF_7700,
+                    );
+                }
+            }
         }
+    }
+
+    // 4. Outer grass-verge flowering hydrangea & ornamental grass borders framing nearby `CivicPlaza`s.
+    if f.urban_planning_v1 {
+        for s in region.third_places() {
+            if s.kind != ThirdPlaceKind::CivicPlaza {
+                continue;
+            }
+            if s.max.x < origin.x - 4
+                || s.min.x > origin.x + worldgen::CHUNK_SIZE + 4
+                || s.max.y < origin.y - 4
+                || s.min.y > origin.y + worldgen::CHUNK_SIZE + 4
+            {
+                continue;
+            }
+            let (sw, sd) = s.kind.footprint_m();
+            emit_courtyard_verge_flora(
+                &mut flora_batch,
+                s.min,
+                sw,
+                sd,
+                coord,
+                lod,
+                season,
+                sample_fy,
+                |wx, wz| {
+                    nearby_buildings
+                        .iter()
+                        .any(|b| b.contains_padded(wx, wz, 1.35))
+                        || hits_any_road(wx, wz, 1.65)
+                },
+            );
+            if lod != Lod::Far {
+                emit_courtyard_bollard_lamp_sleeves(
+                    &mut bollard_bulbs,
+                    s.min,
+                    sw,
+                    sd,
+                    coord,
+                    sample_fy,
+                );
+            }
+        }
+    }
+
+    if flora_batch.has_any_content() {
+        flora_batch.prebuild(true, origin);
+        plan.courtyard_flora = Some(flora_batch);
+    }
+    if bollard_bulbs.has_geometry() {
+        bollard_bulbs.prebuild(false, origin);
+        plan.bollard_lamp_bulbs = Some(bollard_bulbs);
     }
     plan
 }
@@ -2698,7 +3100,9 @@ fn plan_non_grid_urban_canopy(
 #[allow(clippy::too_many_arguments)]
 fn spawn_non_grid_urban_canopy_plan(
     commands: &mut Commands,
-    plan: &NonGridCanopyPlan,
+    meshes: &mut Assets<Mesh>,
+    view_assets: &ViewAssets,
+    plan: &mut NonGridCanopyPlan,
     coord: ChunkCoord,
     parent: Entity,
     lod: Lod,
@@ -2721,6 +3125,21 @@ fn spawn_non_grid_urban_canopy_plan(
             pose,
             Visibility::Inherited,
             ChildOf(parent),
+        ));
+    }
+    if let Some(flora) = plan.courtyard_flora.take() {
+        flora.spawn(commands, meshes, view_assets, parent);
+    }
+    if let Some(bulbs) = plan.bollard_lamp_bulbs.take()
+        && bulbs.has_geometry()
+    {
+        commands.spawn((
+            Mesh3d(meshes.add(bulbs.into_mesh())),
+            MeshMaterial3d(view_assets.lamp_bulb.clone()),
+            Transform::IDENTITY,
+            Visibility::Inherited,
+            ChildOf(parent),
+            NotShadowCaster,
         ));
     }
 }
@@ -2944,6 +3363,72 @@ mod tests {
         assert!(
             non_uniform >= 12,
             "expected varied X/Y/Z foliage silhouettes"
+        );
+    }
+
+    #[test]
+    fn courtyard_verge_flora_frames_plaza_corners_and_clears_cardinal_walkways() {
+        let site_min = Point::new(4, 4);
+        let coord = site_min.chunk();
+        let mut batch = Batch::default();
+        emit_courtyard_verge_flora(
+            &mut batch,
+            site_min,
+            16,
+            16,
+            coord,
+            Lod::Near,
+            sandbox_world::Season::Autumn,
+            |_, _| 0.0,
+            |_, _| false,
+        );
+        assert!(
+            batch.surface_quads.len() >= 400,
+            "expected rich textured courtyard verge flora clusters, got {} quads",
+            batch.surface_quads.len()
+        );
+        assert!(
+            batch.surface_quads.iter().all(|&(_, s)| matches!(
+                s,
+                super::super::Surface::CutTurf | super::super::Surface::ClinicalPlaster
+            )),
+            "courtyard verge flora must use existing PBR CutTurf/ClinicalPlaster surface handles (0 untextured)"
+        );
+        assert!(
+            batch
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == super::super::Surface::CutTurf)
+                && batch
+                    .surface_quads
+                    .iter()
+                    .any(|&(_, s)| s == super::super::Surface::ClinicalPlaster),
+            "courtyard verge flora must pair emerald CutTurf foliage with luminous ClinicalPlaster flower domes"
+        );
+        // Verify all 4 wide cardinal entrance corridors (`[5.0..=11.0]` around the plaza mid-axis)
+        // stay 100% clear of verge flora vertices.
+        let ox = site_min.x as f32 - 0.5;
+        let oz = site_min.y as f32 - 0.5;
+        let origin = coord.origin();
+        for p in &batch.positions {
+            let wx = origin.x as f32 + p[0];
+            let wz = origin.y as f32 + p[2];
+            let lx = wx - ox;
+            let lz = wz - oz;
+            let in_ns_corridor = (5.0..=11.0).contains(&lx);
+            let in_ew_corridor = (5.0..=11.0).contains(&lz);
+            assert!(
+                !(in_ns_corridor || in_ew_corridor),
+                "courtyard verge flora vertex ({lx:.2}, {lz:.2}) intruded into cardinal entrance corridor"
+            );
+        }
+
+        // Verify live emissive bollard & globe lamp sleeves emit cleanly without allocating materials.
+        let mut bulbs = Batch::default();
+        emit_courtyard_bollard_lamp_sleeves(&mut bulbs, site_min, 16, 16, coord, |_, _| 0.0);
+        assert!(
+            bulbs.has_geometry(),
+            "CivicPlaza bollard lamp sleeves must emit recessed amber diffuser geometry"
         );
     }
 }

@@ -62,6 +62,161 @@ pub const FOCUS_RING_COLOR: Color = Color::srgb(0.99, 0.86, 0.44);
 /// High-contrast keyboard focus ring color on light cartographic cards (`> 9:1` vs white).
 pub const FOCUS_RING_LIGHT_SURFACE_COLOR: Color = Color::srgb(0.05, 0.24, 0.62);
 
+/// Sleek translucent dark-glass editorial LINDEN chrome tokens (`< 12–15%` viewport footprint,
+/// crisp `1 px` hairline borders, preserving `> 8:1` WCAG AAA contrast against `INK`/`IVORY`/`SUN`).
+pub(crate) const EDITORIAL_GLASS_BG: Color = Color::srgba(0.042, 0.052, 0.064, 0.66);
+pub(crate) const EDITORIAL_GLASS_ELEVATED: Color = Color::srgba(0.064, 0.078, 0.094, 0.56);
+pub(crate) const EDITORIAL_HAIRLINE: Color = Color::srgba(0.92, 0.90, 0.84, 0.18);
+pub(crate) const EDITORIAL_HAIRLINE_SUBTLE: Color = Color::srgba(0.92, 0.90, 0.84, 0.11);
+pub(crate) const EDITORIAL_SHADOW: Color = Color::srgba(0.0, 0.008, 0.014, 0.30);
+
+/// Active architectural presentation mode reflected in the compact `Plan | 3D | ArchViz` HUD pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorialViewMode {
+    Plan,
+    Iso3d,
+    ArchViz,
+}
+
+impl EditorialViewMode {
+    pub const ALL: [Self; 3] = [Self::Plan, Self::Iso3d, Self::ArchViz];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "Plan",
+            Self::Iso3d => "3D",
+            Self::ArchViz => "ArchViz",
+        }
+    }
+}
+
+/// Optional editorial HUD hook allowing camera/solar modules (e.g., `camera_lens.rs` top-down
+/// `Plan` camera & `compute_direct_sunlight_hours_day`) to drive the compact `Plan | 3D | ArchViz`
+/// pill and interior sunlight-hours / unit-area readout cleanly across disjoint modules.
+#[derive(Resource, Default, Clone, Debug, PartialEq)]
+pub struct EditorialViewHudHook {
+    /// Highlights the `Plan` segment of the compact `Plan | 3D | ArchViz` indicator when active.
+    pub plan_mode_active: bool,
+    /// Optional physical direct-sunlight hours/day computed by `camera_lens`.
+    pub direct_sun_hours: Option<f32>,
+    /// Optional formatted solar exposure window (e.g., `"7.3 h · morning & afternoon"`).
+    pub direct_sun_label: Option<String>,
+    /// Optional explicit inspected room/unit floor area in `m²`.
+    pub unit_area_m2: Option<f32>,
+}
+
+/// Resolved live architectural room/unit area & sunlight-hours readout when inspecting interiors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InteriorUnitReadout {
+    pub area_m2: f32,
+    pub floor_label: String,
+    pub sunlight_hours: f32,
+    pub sunlight_label: String,
+}
+
+/// Resolve the active [`EditorialViewMode`] from [`Expedition`] camera mode and optional hook.
+pub fn resolve_editorial_view_mode(
+    expedition: &Expedition,
+    hook: Option<&EditorialViewHudHook>,
+) -> EditorialViewMode {
+    if hook.is_some_and(|h| h.plan_mode_active) {
+        EditorialViewMode::Plan
+    } else if expedition.is_archviz() {
+        EditorialViewMode::ArchViz
+    } else {
+        EditorialViewMode::Iso3d
+    }
+}
+
+/// Compute honest live interior unit/room floor area (`m²`) and physical solar-exposure hours/day
+/// for the active inspected interior (returning `None` outdoors unless explicitly provided via
+/// [`EditorialViewHudHook`]).
+pub fn resolve_interior_unit_readout(
+    world: &sandbox_world::Sandbox,
+    hook: Option<&EditorialViewHudHook>,
+) -> Option<InteriorUnitReadout> {
+    let explicit_sun = hook.and_then(|h| h.direct_sun_hours);
+    let explicit_area = hook.and_then(|h| h.unit_area_m2);
+    let indoors = world.is_indoors()
+        || world.active_building_plan().is_some()
+        || world.active_non_grid_building().is_some();
+    if !indoors && explicit_sun.is_none() && explicit_area.is_none() {
+        return None;
+    }
+
+    let level = world.player_level();
+    let floor_label = if level < 0 {
+        "Cellar".to_owned()
+    } else {
+        format!("Floor {}", level + 1)
+    };
+
+    // Derive real floor area in m² directly from the active interior grid or non-grid OBB.
+    let measured_area = if let Some(area) = explicit_area.filter(|a| a.is_finite() && *a > 0.0) {
+        area
+    } else if let Some(storeys) = world.active_interior()
+        && let Some(floor) = storeys.floor(level)
+    {
+        let room_cells = floor
+            .cells
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    worldgen::storeys::FloorCellKind::Room(_)
+                        | worldgen::storeys::FloorCellKind::Door
+                )
+            })
+            .count();
+        (room_cells.max(12)) as f32
+    } else if let Some(ng) = world.active_non_grid_building() {
+        let w = (ng.obb.half_extents[0] * 2.0 - 0.36).max(3.0) as f32;
+        let d = (ng.obb.half_extents[1] * 2.0 - 0.36).max(3.0) as f32;
+        (w * d).clamp(12.0, 2400.0)
+    } else {
+        36.0
+    };
+
+    // Physical seasonal day-length baseline (~46° N mid-latitude) scaled by storey elevation &
+    // sky exposure when no explicit horizon-occluded `camera_lens` report is attached yet.
+    let sun_hours = if let Some(h) = explicit_sun.filter(|h| h.is_finite() && *h >= 0.0) {
+        h.clamp(0.0, 18.0)
+    } else if level < 0 {
+        0.0
+    } else {
+        let day = f32::from(world.world_clock().day_of_year % 365);
+        let season_rad = std::f32::consts::TAU * (day - 80.0) / 365.0;
+        let astro_daylight_h = 12.1 + 3.4 * season_rad.sin();
+        let storey_gain = (0.42 + (level.max(0) as f32) * 0.06).min(0.66);
+        let weather_atten = match world.weather().kind {
+            sandbox_world::WeatherKind::Clear => 1.0,
+            sandbox_world::WeatherKind::ColdSnap => 0.88,
+            sandbox_world::WeatherKind::Overcast | sandbox_world::WeatherKind::Fog => 0.62,
+            sandbox_world::WeatherKind::Rain => 0.45,
+            sandbox_world::WeatherKind::Storm => 0.28,
+        };
+        (astro_daylight_h * storey_gain * weather_atten).clamp(0.0, 14.0)
+    };
+
+    let sunlight_label = hook
+        .and_then(|h| h.direct_sun_label.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if sun_hours <= 0.05 {
+                "0.0 h · below grade".to_owned()
+            } else {
+                format!("{sun_hours:.1} h · direct sun")
+            }
+        });
+
+    Some(InteriorUnitReadout {
+        area_m2: measured_area,
+        floor_label,
+        sunlight_hours: sun_hours,
+        sunlight_label,
+    })
+}
+
 /// Wrapped regional-atlas controls bar (`<= 80` chars per line, preserving every keybind label).
 pub const ATLAS_CONTROLS_BAR: &str = "WASD  Move     E  Use     I  Bag     K  Talk     J  Rest\n\
 M  Map     F12  Journal     V  View     P  Possess     F5 / F9  Save & load";
@@ -293,6 +448,25 @@ pub(crate) struct HudHeaderRoot;
 #[derive(Component)]
 pub(crate) struct HudFooterRoot;
 
+#[derive(Component)]
+pub(crate) struct HudRightAnchorRoot;
+
+#[derive(Component)]
+pub(crate) struct EditorialModeSegment(EditorialViewMode);
+
+#[derive(Component)]
+pub(crate) struct EditorialModeLabel(EditorialViewMode);
+
+#[derive(Component)]
+pub(crate) struct EditorialInteriorReadoutRoot;
+
+#[derive(Component)]
+pub(crate) enum EditorialInteriorField {
+    AreaFloor,
+    SunlightText,
+    SunlightBarFill,
+}
+
 #[derive(Resource)]
 pub struct HudVisibility(pub Visibility);
 
@@ -336,6 +510,7 @@ impl Plugin for HudPlugin {
                 Visibility::Inherited
             }))
             .init_resource::<TourHudOverride>()
+            .init_resource::<EditorialViewHudHook>()
             .add_systems(Startup, setup_hud.run_if(resource_exists::<Expedition>))
             .add_systems(
                 Update,
@@ -350,7 +525,11 @@ impl Plugin for HudPlugin {
             )
             .add_systems(
                 Update,
-                (guide::update, crate::shop_encounter::sync_caption)
+                (
+                    guide::update,
+                    crate::shop_encounter::sync_caption,
+                    sync_editorial_hud,
+                )
                     .chain()
                     .in_set(SimSet::Hud)
                     .after(crate::region_map_ui::RegionMapHudSet)
@@ -391,11 +570,48 @@ pub fn card_shadow() -> BoxShadow {
     BoxShadow::new(PANEL_SHADOW, px(0), px(10), px(0), px(22))
 }
 
+pub(crate) fn editorial_card_shadow() -> BoxShadow {
+    BoxShadow::new(EDITORIAL_SHADOW, px(0), px(4), px(0), px(12))
+}
+
+/// Soft translucent obsidian edge vignette derived from `print::shade` (`<= 42%` peak alpha)
+/// so architectural views stay bright and open while edge typography stays crisp.
+fn editorial_edge_fade(top: bool) -> BackgroundGradient {
+    let mut grad = print::shade(top);
+    for g in &mut grad.0 {
+        if let Gradient::Linear(lg) = g {
+            for stop in &mut lg.stops {
+                stop.color = Color::srgba(0.028, 0.036, 0.046, stop.color.alpha() * 0.46);
+            }
+        }
+    }
+    grad
+}
+
+/// Sleek translucent LINDEN dark-glass gradient panel derived from `print::panel` (`66%` alpha)
+/// replacing heavy `97%`-opaque cards so architectural surfaces breathe behind HUD chrome.
+pub(crate) fn editorial_glass_panel() -> BackgroundGradient {
+    let mut grad = print::panel();
+    for g in &mut grad.0 {
+        if let Gradient::Linear(lg) = g {
+            for (idx, stop) in lg.stops.iter_mut().enumerate() {
+                stop.color = if idx == 0 {
+                    EDITORIAL_GLASS_BG
+                } else {
+                    Color::srgba(0.032, 0.040, 0.052, 0.70)
+                };
+            }
+        }
+    }
+    grad
+}
+
 pub(crate) fn setup_hud(
     mut commands: Commands,
     expedition: Res<Expedition>,
     visibility: Res<HudVisibility>,
     tour_hud: Option<Res<TourHudOverride>>,
+    editorial_hook: Option<Res<EditorialViewHudHook>>,
     ink: Res<print::Print>,
     // The bag is a HudPanel too and already exists after asynchronous loading.
     existing: Query<(), With<gameplay::LocationHeading>>,
@@ -404,7 +620,8 @@ pub(crate) fn setup_hud(
         return;
     }
     let is_tour = tour_hud.as_ref().is_some_and(|t| t.active);
-    // A shallow fade keeps the middle clear on bright interiors and night streets.
+    let active_mode = resolve_editorial_view_mode(&expedition, editorial_hook.as_deref());
+    // Whisper-light top edge fade (`64 px`) keeps architectural sky & facades unobstructed.
     commands.spawn((
         HudPanel,
         visibility.0,
@@ -413,10 +630,10 @@ pub(crate) fn setup_hud(
             left: px(0),
             right: px(0),
             top: px(0),
-            height: px(136),
+            height: px(64),
             ..default()
         },
-        print::shade(true),
+        editorial_edge_fade(true),
         GlobalZIndex(layers::Z_HUD_TOP_SHADE),
     ));
     commands
@@ -427,19 +644,19 @@ pub(crate) fn setup_hud(
             GlobalZIndex(layers::Z_HUD_BASE),
             Node {
                 position_type: PositionType::Absolute,
-                left: px(24),
-                top: px(18),
-                max_width: percent(54),
-                column_gap: px(13),
+                left: px(18),
+                top: px(11),
+                max_width: percent(40),
+                column_gap: px(9),
                 align_items: AlignItems::FlexStart,
                 ..default()
             },
         ))
         .with_children(|bar| {
-            bar.spawn(ink.mark(print::Mark::Place, 42., print::SUN));
+            bar.spawn(ink.mark(print::Mark::Place, 28., print::SUN));
             bar.spawn(Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: px(2),
+                row_gap: px(1),
                 ..default()
             })
             .with_children(|panel| {
@@ -450,7 +667,7 @@ pub(crate) fn setup_hud(
                         } else {
                             "Living world"
                         },
-                        21.,
+                        16.,
                         print::IVORY,
                     ),
                     print::shadow(),
@@ -459,29 +676,169 @@ pub(crate) fn setup_hud(
                 panel
                     .spawn(Node {
                         flex_direction: FlexDirection::Row,
-                        column_gap: px(9),
+                        column_gap: px(7),
                         flex_wrap: FlexWrap::Wrap,
                         ..default()
                     })
                     .with_children(|meta| {
                         meta.spawn((
-                            ink.label("", 13., print::SUN),
+                            ink.label("", 11.5, print::SUN),
                             print::shadow(),
                             gameplay::RoomHeading,
                         ));
                         meta.spawn((
-                            ink.label("", 13., print::HAZE),
+                            ink.label("", 11.5, print::HAZE),
                             print::shadow(),
                             HudField::Objective,
                         ));
                     });
                 panel.spawn((
-                    ink.label("", 11.5, print::HAZE),
+                    ink.label("", 10.2, print::HAZE),
                     print::shadow(),
                     HudField::Details,
                 ));
             });
         });
+
+    // Compact LINDEN-style `Plan | 3D | ArchViz` segmented mode indicator pill (top-right, below
+    // clock strip, strictly clear of top-center compass & telemetry badges).
+    if !is_tour {
+        commands
+            .spawn((
+                HudPanel,
+                HudRightAnchorRoot,
+                visibility.0,
+                GlobalZIndex(layers::Z_HUD_BASE),
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(18),
+                    top: px(54),
+                    padding: UiRect::all(px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(999)),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(2),
+                    ..default()
+                },
+                BackgroundColor(EDITORIAL_GLASS_BG),
+                BorderColor::all(EDITORIAL_HAIRLINE),
+                editorial_card_shadow(),
+            ))
+            .with_children(|pill| {
+                for mode in EditorialViewMode::ALL {
+                    let selected = mode == active_mode;
+                    pill.spawn((
+                        Node {
+                            padding: UiRect {
+                                left: px(9),
+                                right: px(9),
+                                top: px(2),
+                                bottom: px(2),
+                            },
+                            border_radius: BorderRadius::all(px(999)),
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        },
+                        BackgroundColor(if selected { print::SUN } else { Color::NONE }),
+                        EditorialModeSegment(mode),
+                    ))
+                    .with_children(|seg| {
+                        seg.spawn((
+                            ink.label(
+                                mode.label(),
+                                10.0,
+                                if selected { print::DARK } else { print::HAZE },
+                            ),
+                            EditorialModeLabel(mode),
+                        ));
+                    });
+                }
+            });
+
+        // Sleek bottom-right LINDEN architectural interior sunlight-hours & unit-area glass card
+        // (hidden outdoors so exterior views stay clean; visible when inspecting interiors).
+        let init_interior =
+            resolve_interior_unit_readout(&expedition.world, editorial_hook.as_deref());
+        commands
+            .spawn((
+                HudPanel,
+                HudRightAnchorRoot,
+                EditorialInteriorReadoutRoot,
+                visibility.0,
+                GlobalZIndex(layers::Z_HUD_BASE),
+                Node {
+                    display: if init_interior.is_some() {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                    position_type: PositionType::Absolute,
+                    right: px(18),
+                    bottom: px(54),
+                    width: px(214),
+                    padding: UiRect::axes(px(10), px(7)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(3),
+                    ..default()
+                },
+                BackgroundColor(EDITORIAL_GLASS_BG),
+                BorderColor::all(EDITORIAL_HAIRLINE),
+                editorial_card_shadow(),
+            ))
+            .with_children(|card| {
+                card.spawn((
+                    ink.label(
+                        &init_interior.as_ref().map_or_else(
+                            || "AREA  -- m²".to_owned(),
+                            |r| format!("{:.1} m²  ·  {}", r.area_m2, r.floor_label),
+                        ),
+                        10.5,
+                        print::IVORY,
+                    ),
+                    EditorialInteriorField::AreaFloor,
+                ));
+                card.spawn((
+                    ink.label(
+                        &init_interior
+                            .as_ref()
+                            .map_or_else(String::new, |r| r.sunlight_label.clone()),
+                        9.8,
+                        print::SUN,
+                    ),
+                    EditorialInteriorField::SunlightText,
+                ));
+                card.spawn((
+                    Node {
+                        width: percent(100),
+                        height: px(3),
+                        border_radius: BorderRadius::all(px(999)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BackgroundColor(EDITORIAL_HAIRLINE_SUBTLE),
+                ))
+                .with_children(|track| {
+                    let pct = init_interior
+                        .as_ref()
+                        .map_or(0.0, |r| (r.sunlight_hours / 12.0 * 100.0).clamp(0.0, 100.0));
+                    track.spawn((
+                        Node {
+                            width: percent(pct),
+                            height: percent(100),
+                            border_radius: BorderRadius::all(px(999)),
+                            ..default()
+                        },
+                        BackgroundColor(print::SUN),
+                        EditorialInteriorField::SunlightBarFill,
+                    ));
+                });
+            });
+    }
+
     let studio_walk = expedition.studio_camera_offset.is_some();
     commands
         .spawn((
@@ -494,7 +851,7 @@ pub(crate) fn setup_hud(
                 left: px(0),
                 right: px(0),
                 bottom: px(0),
-                min_height: px(112),
+                min_height: px(52),
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::FlexEnd,
                 align_items: if studio_walk {
@@ -503,19 +860,19 @@ pub(crate) fn setup_hud(
                     AlignItems::Center
                 },
                 padding: UiRect {
-                    left: px(26),
-                    right: px(26),
-                    bottom: px(18),
-                    top: px(28),
+                    left: px(20),
+                    right: px(20),
+                    bottom: px(9),
+                    top: px(12),
                 },
-                row_gap: px(10),
+                row_gap: px(4),
                 ..default()
             },
-            print::shade(false),
+            editorial_edge_fade(false),
         ))
         .with_children(|panel| {
             panel.spawn((
-                ink.label("", 15., print::IVORY),
+                ink.label("", 12.5, print::IVORY),
                 print::shadow(),
                 TextLayout::justify(Justify::Center),
                 HudField::Status,
@@ -527,7 +884,7 @@ pub(crate) fn setup_hud(
                     SIMPLE_CONTROLS_BAR
                 };
                 panel.spawn((
-                    ink.label(controls, 13., print::HAZE),
+                    ink.label(controls, 11.0, print::HAZE),
                     print::shadow(),
                     TextLayout::justify(Justify::Center),
                     HudField::Controls(controls),
@@ -597,8 +954,30 @@ fn apply_hud_layout(
     accessibility: Option<&AccessibilitySettings>,
     hud_layout: &mut HudLayout,
     scale: Option<&mut UiScale>,
-    headers: &mut Query<&mut Node, (With<HudHeaderRoot>, Without<HudFooterRoot>)>,
-    footers: &mut Query<&mut Node, (With<HudFooterRoot>, Without<HudHeaderRoot>)>,
+    headers: &mut Query<
+        &mut Node,
+        (
+            With<HudHeaderRoot>,
+            Without<HudFooterRoot>,
+            Without<HudRightAnchorRoot>,
+        ),
+    >,
+    footers: &mut Query<
+        &mut Node,
+        (
+            With<HudFooterRoot>,
+            Without<HudHeaderRoot>,
+            Without<HudRightAnchorRoot>,
+        ),
+    >,
+    right_anchors: &mut Query<
+        &mut Node,
+        (
+            With<HudRightAnchorRoot>,
+            Without<HudHeaderRoot>,
+            Without<HudFooterRoot>,
+        ),
+    >,
 ) {
     let (pw, ph, dpi) = viewport.unwrap_or((
         hud_layout.spec.physical_px[0],
@@ -647,19 +1026,28 @@ fn apply_hud_layout(
     }
 
     let safe_x = hud_layout.safe_column_ui[0];
-    let desired_left = px(safe_x + 24.0);
+    let safe_right = (hud_layout.viewport_ui[0]
+        - (hud_layout.safe_column_ui[0] + hud_layout.safe_column_ui[2]))
+        .max(0.0);
+    let desired_left = px(safe_x + 18.0);
     for mut node in headers.iter_mut() {
         if node.left != desired_left {
             node.left = desired_left;
         }
     }
-    let desired_pad = px(safe_x + 26.0);
+    let desired_pad = px(safe_x + 20.0);
     for mut node in footers.iter_mut() {
         if node.padding.left != desired_pad {
             node.padding.left = desired_pad;
         }
         if node.padding.right != desired_pad {
             node.padding.right = desired_pad;
+        }
+    }
+    let desired_right = px(safe_right + 18.0);
+    for mut node in right_anchors.iter_mut() {
+        if node.right != desired_right {
+            node.right = desired_right;
         }
     }
 }
@@ -672,8 +1060,30 @@ pub(crate) fn sync_hud_layout(
     accessibility: Option<Res<AccessibilitySettings>>,
     mut hud_layout: ResMut<HudLayout>,
     mut scale: Option<ResMut<UiScale>>,
-    mut headers: Query<&mut Node, (With<HudHeaderRoot>, Without<HudFooterRoot>)>,
-    mut footers: Query<&mut Node, (With<HudFooterRoot>, Without<HudHeaderRoot>)>,
+    mut headers: Query<
+        &mut Node,
+        (
+            With<HudHeaderRoot>,
+            Without<HudFooterRoot>,
+            Without<HudRightAnchorRoot>,
+        ),
+    >,
+    mut footers: Query<
+        &mut Node,
+        (
+            With<HudFooterRoot>,
+            Without<HudHeaderRoot>,
+            Without<HudRightAnchorRoot>,
+        ),
+    >,
+    mut right_anchors: Query<
+        &mut Node,
+        (
+            With<HudRightAnchorRoot>,
+            Without<HudHeaderRoot>,
+            Without<HudFooterRoot>,
+        ),
+    >,
 ) {
     let viewport = resolve_viewport_metrics(&windows, &cameras);
     let map_open = crate::region_map_ui::is_open(map.as_deref());
@@ -685,6 +1095,7 @@ pub(crate) fn sync_hud_layout(
         scale.as_deref_mut(),
         &mut headers,
         &mut footers,
+        &mut right_anchors,
     );
 }
 
@@ -696,8 +1107,30 @@ pub(crate) fn fit_hud(
     accessibility: Option<Res<AccessibilitySettings>>,
     mut hud_layout: ResMut<HudLayout>,
     mut scale: Option<ResMut<UiScale>>,
-    mut headers: Query<&mut Node, (With<HudHeaderRoot>, Without<HudFooterRoot>)>,
-    mut footers: Query<&mut Node, (With<HudFooterRoot>, Without<HudHeaderRoot>)>,
+    mut headers: Query<
+        &mut Node,
+        (
+            With<HudHeaderRoot>,
+            Without<HudFooterRoot>,
+            Without<HudRightAnchorRoot>,
+        ),
+    >,
+    mut footers: Query<
+        &mut Node,
+        (
+            With<HudFooterRoot>,
+            Without<HudHeaderRoot>,
+            Without<HudRightAnchorRoot>,
+        ),
+    >,
+    mut right_anchors: Query<
+        &mut Node,
+        (
+            With<HudRightAnchorRoot>,
+            Without<HudHeaderRoot>,
+            Without<HudFooterRoot>,
+        ),
+    >,
 ) {
     let viewport = resolve_viewport_metrics(&windows, &cameras);
     let map_open = crate::region_map_ui::is_open(map.as_deref());
@@ -709,6 +1142,7 @@ pub(crate) fn fit_hud(
         scale.as_deref_mut(),
         &mut headers,
         &mut footers,
+        &mut right_anchors,
     );
 }
 
@@ -1310,6 +1744,91 @@ pub fn update_hud(
     }
 }
 
+/// Synchronize the compact LINDEN `Plan | 3D | ArchViz` mode indicator pill and bottom-right
+/// interior sunlight-hours / unit-area readout cleanly each frame.
+#[allow(clippy::type_complexity)]
+pub(crate) fn sync_editorial_hud(
+    expedition: Option<Res<Expedition>>,
+    editorial_hook: Option<Res<EditorialViewHudHook>>,
+    mut mode_segs: Query<(&EditorialModeSegment, &mut BackgroundColor)>,
+    mut mode_labels: Query<(&EditorialModeLabel, &mut TextColor), Without<EditorialInteriorField>>,
+    mut interior_root: Query<
+        &mut Node,
+        (
+            With<EditorialInteriorReadoutRoot>,
+            Without<EditorialInteriorField>,
+        ),
+    >,
+    mut interior_fields: Query<
+        (&EditorialInteriorField, Option<&mut Text>, &mut Node),
+        Without<EditorialInteriorReadoutRoot>,
+    >,
+) {
+    let Some(expedition) = expedition.as_deref() else {
+        return;
+    };
+    let active_mode = resolve_editorial_view_mode(expedition, editorial_hook.as_deref());
+    for (seg, mut bg) in &mut mode_segs {
+        let want = if seg.0 == active_mode {
+            print::SUN
+        } else {
+            Color::NONE
+        };
+        if bg.0 != want {
+            bg.0 = want;
+        }
+    }
+    for (lbl, mut color) in &mut mode_labels {
+        let want = if lbl.0 == active_mode {
+            print::DARK
+        } else {
+            print::HAZE
+        };
+        if color.0 != want {
+            color.0 = want;
+        }
+    }
+
+    let readout = resolve_interior_unit_readout(&expedition.world, editorial_hook.as_deref());
+    let shop_quiet = crate::shop_encounter::in_shop(expedition) && !expedition.visit.details;
+    let show = readout.is_some() && !shop_quiet;
+    for mut node in &mut interior_root {
+        let want = if show { Display::Flex } else { Display::None };
+        if node.display != want {
+            node.display = want;
+        }
+    }
+    let Some(r) = readout else {
+        return;
+    };
+    let area_str = format!("{:.1} m²  ·  {}", r.area_m2, r.floor_label);
+    let bar_pct = (r.sunlight_hours / 12.0 * 100.0).clamp(0.0, 100.0);
+    for (field, text_opt, mut node) in &mut interior_fields {
+        match field {
+            EditorialInteriorField::AreaFloor => {
+                if let Some(mut t) = text_opt
+                    && t.0 != area_str
+                {
+                    t.0.clone_from(&area_str);
+                }
+            }
+            EditorialInteriorField::SunlightText => {
+                if let Some(mut t) = text_opt
+                    && t.0 != r.sunlight_label
+                {
+                    t.0.clone_from(&r.sunlight_label);
+                }
+            }
+            EditorialInteriorField::SunlightBarFill => {
+                let want = percent(bar_pct);
+                if node.width != want {
+                    node.width = want;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1732,6 +2251,112 @@ mod tests {
         assert!(
             !obj.contains("District"),
             "HUD objective indoors in v400 building must not fall back to District: {obj}"
+        );
+    }
+
+    #[test]
+    fn wave12_g_w12_6_editorial_linden_mode_pill_and_interior_sunlight_readout_hook() {
+        // 1. Editorial dark-glass palette maintains >= 8:1 WCAG AAA contrast for IVORY/SUN/INK/HAZE
+        //    while staying sleek translucent glass (alpha <= 0.72).
+        assert!(EDITORIAL_GLASS_BG.alpha() <= 0.72);
+        let glass_srgb = EDITORIAL_GLASS_BG.to_srgba();
+        let glass_rgb = [glass_srgb.red, glass_srgb.green, glass_srgb.blue];
+        for (name, fg) in [
+            ("IVORY", print::IVORY),
+            ("SUN", print::SUN),
+            ("HAZE", print::HAZE),
+            ("INK", crate::INK),
+        ] {
+            let fg_s = fg.to_srgba();
+            let ratio = sandbox_world::frontier_critic_engine::wcag_contrast_ratio_srgb(
+                [fg_s.red, fg_s.green, fg_s.blue],
+                glass_rgb,
+            );
+            assert!(
+                ratio >= 8.0,
+                "Editorial glass contrast for {name} must exceed 8.0:1 AAA, got {ratio:.2}:1"
+            );
+        }
+
+        // 2. Plan | 3D | ArchViz mode indicator switches cleanly across camera modes & hook.
+        let mut world =
+            sandbox_world::Sandbox::new_site_visit(42, worldgen::regional::SiteKind::Home)
+                .expect("home visit");
+        world.set_clock_minute_of_day(14 * 60);
+        let mut exp = Expedition::test_instance(world);
+        exp.camera_mode = crate::CameraMode::Orthographic;
+        assert_eq!(
+            resolve_editorial_view_mode(&exp, None),
+            EditorialViewMode::Iso3d
+        );
+        exp.camera_mode = crate::CameraMode::ArchVizPerspective;
+        assert_eq!(
+            resolve_editorial_view_mode(&exp, None),
+            EditorialViewMode::ArchViz
+        );
+        let plan_hook = EditorialViewHudHook {
+            plan_mode_active: true,
+            direct_sun_hours: Some(7.3),
+            direct_sun_label: Some("7.3 h · morning & afternoon".into()),
+            unit_area_m2: Some(126.0),
+        };
+        assert_eq!(
+            resolve_editorial_view_mode(&exp, Some(&plan_hook)),
+            EditorialViewMode::Plan
+        );
+
+        // 3. Live ECS test: setup_hud + sync_editorial_hud spawns all 3 mode segments and updates
+        //    the bottom-right interior sunlight-hours & unit-area readout cleanly.
+        let mut app = App::new();
+        app.init_resource::<HudVisibility>()
+            .init_resource::<print::Print>()
+            .insert_resource(exp)
+            .insert_resource(plan_hook)
+            .add_systems(Startup, setup_hud)
+            .add_systems(Update, sync_editorial_hud);
+        app.update();
+
+        let w = app.world_mut();
+        let seg_count = w.query::<&EditorialModeSegment>().iter(w).count();
+        assert_eq!(
+            seg_count, 3,
+            "Plan | 3D | ArchViz pill must have 3 segments"
+        );
+
+        let plan_active = w
+            .query::<(&EditorialModeSegment, &BackgroundColor)>()
+            .iter(w)
+            .any(|(s, bg)| s.0 == EditorialViewMode::Plan && bg.0 == print::SUN);
+        assert!(plan_active, "Plan segment must highlight with print::SUN");
+
+        let readout_visible = w
+            .query::<(&EditorialInteriorReadoutRoot, &Node)>()
+            .iter(w)
+            .any(|(_, n)| n.display == Display::Flex);
+        assert!(
+            readout_visible,
+            "Interior sunlight & area readout must display when inspecting an interior"
+        );
+
+        let area_text = w
+            .query::<(&EditorialInteriorField, &Text)>()
+            .iter(w)
+            .find_map(|(f, t)| matches!(f, EditorialInteriorField::AreaFloor).then(|| t.0.clone()))
+            .expect("AreaFloor text");
+        assert!(
+            area_text.contains("126.0 m²"),
+            "expected unit area hook in readout, got '{area_text}'"
+        );
+        let sun_text = w
+            .query::<(&EditorialInteriorField, &Text)>()
+            .iter(w)
+            .find_map(|(f, t)| {
+                matches!(f, EditorialInteriorField::SunlightText).then(|| t.0.clone())
+            })
+            .expect("SunlightText");
+        assert!(
+            sun_text.contains("7.3 h"),
+            "expected direct sun hours hook in readout, got '{sun_text}'"
         );
     }
 }

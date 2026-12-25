@@ -45,8 +45,14 @@ pub(crate) struct RotatedInteriorArchVizPiece;
 
 /// Interior perimeter wall thickness (metres) shared with ArchViz camera framing.
 pub const NON_GRID_WALL_THICKNESS_M: f32 = 0.18;
-/// Cutaway perimeter wall height (metres) in orthographic ISO interior views.
-pub(crate) const NON_GRID_ISO_CUTAWAY_WALL_H: f32 = 0.95;
+/// Matte charcoal-black LINDEN architectural wall-poché section cap albedo (`0` new materials).
+const LINDEN_POCHE_RGB: [f32; 3] = [0.022, 0.024, 0.028];
+/// Ultra-matte non-wet, non-snow PBR surface for LINDEN charcoal poché wall section caps (`G6` safe).
+const LINDEN_POCHE_SURFACE: Surface = Surface::CinemaCloth;
+/// Stepped camera-facing cutaway perimeter wall height (metres) in orthographic ISO interior views.
+pub(crate) const NON_GRID_ISO_CUTAWAY_WALL_H: f32 = 0.96;
+/// Raised back/side cutaway perimeter wall height (metres) in orthographic ISO interior views.
+pub(crate) const NON_GRID_ISO_BACK_WALL_H: f32 = 1.46;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NonGridInteriorKey {
@@ -273,6 +279,7 @@ pub(super) fn kept_legacy_ids(world: &Sandbox, region: &RegionalWorld) -> Vec<Po
         .into_iter()
         .flatten()
         .chain(world.pinned_legacy_building())
+        .chain(world.active_building_plan().map(|plan| plan.id))
     {
         if !ids.contains(&id) {
             ids.push(id);
@@ -2729,11 +2736,25 @@ pub(super) fn emit_non_grid_buildings(
             }
         }
 
-        // For `Lod::Near` ONLY (~4-12 buildings around the player), isolate the above-plinth
-        // exterior shell into `BuiltPiece::NonGridShell` for instant `0.002 ms` visibility toggle.
-        // `Lod::Mid` and `Lod::Far` stay 100% merged in `geom.foundation` (`0` extra entities).
-        let mut shell_batch = (lod == Lod::Near).then(Batch::default);
-        let mut shell_bulbs = (lod == Lod::Near).then(Batch::default);
+        // For `Lod::Near` (~4-12 buildings around the player), OR `Lod::Mid`/`Lod::Far` chunks
+        // strictly inside the SE ISO foreground corridor (`dx, dz in -1..=3`) while the player is
+        // inside an active building (`pinned_legacy`, `active_building_plan`, or
+        // `active_non_grid_building`), isolate the above-plinth exterior shell into
+        // `BuiltPiece::NonGridShell` for instant `0.002 ms` visibility toggle and ray-cutaway
+        // occlusion. Outdoor `Lod::Mid` and `Lod::Far` chunks stay 100% merged in `geom.foundation`
+        // (`0` extra entities).
+        let isolate_shell = lod == Lod::Near
+            || ((pinned_legacy.is_some()
+                || world.active_building_plan().is_some()
+                || world.active_non_grid_building().is_some())
+                && {
+                    let pc = player.chunk();
+                    let dcx = coord.x - pc.x;
+                    let dcz = coord.y - pc.y;
+                    (-1..=3).contains(&dcx) && (-1..=3).contains(&dcz)
+                });
+        let mut shell_batch = isolate_shell.then(Batch::default);
+        let mut shell_bulbs = isolate_shell.then(Batch::default);
         let mut shell_imports: Vec<ImportedFixture> = Vec::new();
         let mut snow_top_y = base_y + 0.18 + storeys as f32 * storey_h + 0.22;
         let mut snow_cap_center = center;
@@ -4564,7 +4585,7 @@ fn emit_slim_rotated_cutaway_cell(
 
     let ext_t = spec.exterior_wall_thickness_m.clamp(0.18, 0.22);
     let part_t = spec.interior_partition_thickness_m.clamp(0.10, 0.12);
-    let poche_cap = color([0.17, 0.18, 0.20], 1.0);
+    let poche_cap = color(LINDEN_POCHE_RGB, 1.0);
     let skirt_oak = color([0.52, 0.37, 0.23], 1.0);
     let inner_plaster = color([0.89, 0.86, 0.80], 1.0);
     let base_y = floor_y + 0.05;
@@ -4620,7 +4641,7 @@ fn emit_slim_rotated_cutaway_cell(
                 rot,
                 Vec3::new(ext_t + 0.018, cap_h, span_z),
                 poche_cap,
-                Surface::Concrete,
+                LINDEN_POCHE_SURFACE,
             );
             let in_dx = if sign < 0.0 { 1 } else { -1 };
             let nx = lx + in_dx;
@@ -4650,7 +4671,7 @@ fn emit_slim_rotated_cutaway_cell(
                     rot,
                     Vec3::new(arm_len, cap_h, part_t + 0.014),
                     poche_cap,
-                    Surface::Concrete,
+                    LINDEN_POCHE_SURFACE,
                 );
             }
         }
@@ -4701,7 +4722,7 @@ fn emit_slim_rotated_cutaway_cell(
                 rot,
                 Vec3::new(ns_span_x, cap_h, ext_t + 0.018),
                 poche_cap,
-                Surface::Concrete,
+                LINDEN_POCHE_SURFACE,
             );
             let in_dz = if sign < 0.0 { 1 } else { -1 };
             let nz = lz + in_dz;
@@ -4731,7 +4752,7 @@ fn emit_slim_rotated_cutaway_cell(
                     rot,
                     Vec3::new(part_t + 0.014, cap_h, arm_len),
                     poche_cap,
-                    Surface::Concrete,
+                    LINDEN_POCHE_SURFACE,
                 );
             }
         }
@@ -4764,7 +4785,7 @@ fn emit_slim_rotated_cutaway_cell(
         rot,
         Vec3::new(part_t + 0.014, cap_h, part_t + 0.014),
         poche_cap,
-        Surface::Concrete,
+        LINDEN_POCHE_SURFACE,
     );
     for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
         if !solid_at(lx + dx, lz + dz) {
@@ -4811,7 +4832,7 @@ fn emit_slim_rotated_cutaway_cell(
             rot,
             cp_sz,
             poche_cap,
-            Surface::Concrete,
+            LINDEN_POCHE_SURFACE,
         );
     }
 }
@@ -4860,11 +4881,14 @@ fn emit_rotated_interior_cell_dual_mode(
 
     let ext_t = spec.exterior_wall_thickness_m.clamp(0.18, 0.22);
     let part_t = spec.interior_partition_thickness_m.clamp(0.10, 0.12);
-    let poche_cap = color([0.17, 0.18, 0.20], 1.0);
+    let poche_cap = color(LINDEN_POCHE_RGB, 1.0);
     let timber_oak = color([0.46, 0.30, 0.18], 1.0);
-    let dark_walnut = color([0.34, 0.21, 0.13], 1.0);
-    let inner_plaster = color([0.90, 0.85, 0.76], 1.0);
+    let honey_oak = color([0.58, 0.39, 0.23], 1.0);
+    let dark_walnut = color([0.30, 0.18, 0.11], 1.0);
+    let brass_trim = color([0.84, 0.68, 0.32], 1.0);
+    let inner_plaster = color([0.92, 0.88, 0.80], 1.0);
     let glass_tint = color([0.20, 0.28, 0.36], 1.0);
+    let iso_cam_xz = Vec3::new(36.0, 0.0, 40.0).normalize();
     let base_y = floor_y + 0.05;
     let full_h = ROTATED_ARCHVIZ_WALL_H;
     let on_w = local_x == 0;
@@ -4999,12 +5023,29 @@ fn emit_rotated_interior_cell_dual_mode(
                 Vec3::new(s_along, sy, s_perp)
             }
         };
-        // Oak wainscot chair-rail (`y = 0.92 m`) and oak crown cornice (`y = full_h - 0.06 m`).
+        // Moulded oak wainscoting cap rail (`y = 0.905 m`) with antique-brass beading,
+        // upper walnut picture rail (`y = 2.66 m`), and stepped crown cornice (`y = full_h - 0.07 m`).
         draw_box_projected(
             batch,
-            mk_pos(offset_along, base_y + 0.91, in_off - in_sign * 0.014),
+            mk_pos(offset_along, base_y + 0.905, in_off - in_sign * 0.022),
             rot,
-            mk_sz(span * 0.99, 0.065, 0.026),
+            mk_sz(span * 0.995, 0.068, 0.044),
+            honey_oak,
+            Surface::LibraryReadingOak,
+        );
+        draw_box_projected(
+            batch,
+            mk_pos(offset_along, base_y + 0.946, in_off - in_sign * 0.016),
+            rot,
+            mk_sz(span * 0.99, 0.014, 0.024),
+            brass_trim,
+            Surface::Sheet,
+        );
+        draw_box_projected(
+            batch,
+            mk_pos(offset_along, base_y + 2.66, in_off - in_sign * 0.014),
+            rot,
+            mk_sz(span * 0.99, 0.048, 0.028),
             timber_oak,
             Surface::DoorTimber,
         );
@@ -5012,13 +5053,25 @@ fn emit_rotated_interior_cell_dual_mode(
             batch,
             mk_pos(
                 offset_along,
-                base_y + full_h - 0.06,
-                in_off - in_sign * 0.018,
+                base_y + full_h - 0.065,
+                in_off - in_sign * 0.024,
             ),
             rot,
-            mk_sz(span * 0.99, 0.11, 0.036),
+            mk_sz(span * 0.995, 0.13, 0.048),
             dark_walnut,
             Surface::DoorTimber,
+        );
+        draw_box_projected(
+            batch,
+            mk_pos(
+                offset_along,
+                base_y + full_h - 0.142,
+                in_off - in_sign * 0.015,
+            ),
+            rot,
+            mk_sz(span * 0.99, 0.032, 0.028),
+            honey_oak,
+            Surface::LibraryReadingOak,
         );
         if windowed && span >= 0.85 {
             let sill_y = base_y + 1.06;
@@ -5067,24 +5120,50 @@ fn emit_rotated_interior_cell_dual_mode(
                     inner_plaster,
                     Surface::UpperLimewash,
                 );
+                // Sculpted walnut interior window architrave jamb casing.
+                let jamb_along = offset_along + ps * (win_w * 0.5 + 0.042);
+                draw_box_projected(
+                    batch,
+                    mk_pos(jamb_along, mid_y, in_off - in_sign * 0.016),
+                    rot,
+                    mk_sz(0.084, win_h + 0.14, 0.032),
+                    dark_walnut,
+                    Surface::DoorTimber,
+                );
             }
-            // Timber window sill, lintel casing, cross-mullions, and recessed `Surface::FacadeGlass`.
+            // Timber window sill, apron corbel, lintel casing, brass curtain rod & recessed glass.
             let mid_y = 0.5 * (sill_y + head_y);
             draw_box_projected(
                 batch,
-                mk_pos(offset_along, sill_y, offset_perp),
+                mk_pos(offset_along, sill_y, offset_perp - in_sign * 0.018),
                 rot,
-                mk_sz(win_w + 0.14, 0.07, ext_t + 0.09),
+                mk_sz(win_w + 0.22, 0.075, ext_t + 0.13),
+                honey_oak,
+                Surface::LibraryReadingOak,
+            );
+            draw_box_projected(
+                batch,
+                mk_pos(offset_along, sill_y - 0.062, in_off - in_sign * 0.016),
+                rot,
+                mk_sz(win_w + 0.14, 0.052, 0.028),
                 dark_walnut,
                 Surface::DoorTimber,
             );
             draw_box_projected(
                 batch,
-                mk_pos(offset_along, head_y, offset_perp),
+                mk_pos(offset_along, head_y + 0.03, offset_perp - in_sign * 0.014),
                 rot,
-                mk_sz(win_w + 0.14, 0.08, ext_t + 0.07),
+                mk_sz(win_w + 0.22, 0.095, ext_t + 0.10),
                 dark_walnut,
                 Surface::DoorTimber,
+            );
+            draw_box_projected(
+                batch,
+                mk_pos(offset_along, head_y + 0.12, in_off - in_sign * 0.034),
+                rot,
+                mk_sz(win_w + 0.26, 0.026, 0.026),
+                brass_trim,
+                Surface::Sheet,
             );
             // Vertical & horizontal timber muntins.
             draw_box_projected(
@@ -5131,13 +5210,79 @@ fn emit_rotated_interior_cell_dual_mode(
                 inner_plaster,
                 Surface::UpperLimewash,
             );
+            // Warm framed wall art & antique-brass tavern mirrors mounted on solid ArchViz bays.
+            if !is_corner && span >= 0.88 {
+                let art_w = (span * 0.62).clamp(0.56, 0.92);
+                let art_h = 0.72_f32;
+                let art_y = base_y + 1.84;
+                let frame_off = in_off - in_sign * 0.022;
+                let is_mirror = (lx.wrapping_mul(3) + lz.wrapping_mul(5)).rem_euclid(3) == 0;
+                // Outer carved walnut frame + antique-brass inner fillet.
+                draw_box_projected(
+                    batch,
+                    mk_pos(offset_along, art_y, frame_off),
+                    rot,
+                    mk_sz(art_w + 0.11, art_h + 0.11, 0.034),
+                    dark_walnut,
+                    Surface::DoorTimber,
+                );
+                draw_box_projected(
+                    batch,
+                    mk_pos(offset_along, art_y, frame_off - in_sign * 0.014),
+                    rot,
+                    mk_sz(art_w + 0.045, art_h + 0.045, 0.018),
+                    brass_trim,
+                    Surface::Sheet,
+                );
+                if is_mirror {
+                    // Bevelled antique tavern wall mirror (`Surface::FacadeGlass`).
+                    draw_box_projected(
+                        batch,
+                        mk_pos(offset_along, art_y, frame_off - in_sign * 0.022),
+                        rot,
+                        mk_sz(art_w - 0.02, art_h - 0.02, 0.014),
+                        color([0.36, 0.42, 0.46], 1.0),
+                        Surface::FacadeGlass,
+                    );
+                } else {
+                    // Warm oil-painted canvas in amber-ochre / maritime-slate / burgundy-gold tones.
+                    let canvas_palette = [
+                        color([0.62, 0.36, 0.20], 1.0),
+                        color([0.24, 0.36, 0.42], 1.0),
+                        color([0.52, 0.24, 0.22], 1.0),
+                        color([0.46, 0.48, 0.30], 1.0),
+                    ];
+                    let c_idx = ((lx.abs() + lz.abs() * 3) as usize) % canvas_palette.len();
+                    draw_box_projected(
+                        batch,
+                        mk_pos(offset_along, art_y, frame_off - in_sign * 0.022),
+                        rot,
+                        mk_sz(art_w - 0.02, art_h - 0.02, 0.014),
+                        canvas_palette[c_idx],
+                        Surface::CinemaCloth,
+                    );
+                }
+                // Slim antique-brass gallery picture-light bar crowning the frame.
+                draw_box_projected(
+                    batch,
+                    mk_pos(
+                        offset_along,
+                        art_y + art_h * 0.5 + 0.10,
+                        frame_off - in_sign * 0.046,
+                    ),
+                    rot,
+                    mk_sz(art_w * 0.46, 0.028, 0.052),
+                    brass_trim,
+                    Surface::Sheet,
+                );
+            }
         }
     };
 
     if is_outer {
         let wh = 0.88_f32;
-        let cap_h = 0.044_f32;
-        let skirt_h = 0.12_f32;
+        let cap_h = 0.056_f32;
+        let skirt_h = 0.135_f32;
         for (active, sign) in [(on_w, -1.0_f32), (on_e, 1.0_f32)] {
             if !active {
                 continue;
@@ -5145,6 +5290,12 @@ fn emit_rotated_interior_cell_dual_mode(
             let x_off = sign * (cell_w * 0.5 - ext_t * 0.5);
             let in_off = x_off - sign * (ext_t * 0.5 + 0.011);
             let span_z = cell_d;
+            let outward_world = rot * Vec3::new(sign, 0.0, 0.0);
+            let iso_wall_h = if outward_world.dot(iso_cam_xz) < 0.12 {
+                1.48_f32
+            } else {
+                0.94_f32
+            };
             draw_box_projected(
                 base_batch,
                 cell_c + rot * Vec3::new(x_off, base_y + wh * 0.5, 0.0),
@@ -5153,34 +5304,77 @@ fn emit_rotated_interior_cell_dual_mode(
                 wall_tint,
                 wall_surf,
             );
-            // Warm oak wainscoting panels on lower interior wall (`0..0.88 m`).
+            // Warm oak wainscoting panels + vertical recessed-panel stiles + stepped walnut plinth.
             draw_box_projected(
                 base_batch,
                 cell_c + rot * Vec3::new(in_off, base_y + wh * 0.5 - 0.004, 0.0),
                 rot,
-                Vec3::new(0.016, wh - 0.008, span_z * 0.98),
+                Vec3::new(0.016, wh - 0.008, span_z * 0.985),
                 timber_oak,
+                Surface::DoorTimber,
+            );
+            for stile_z in [-span_z * 0.32, 0.0, span_z * 0.32] {
+                draw_box_projected(
+                    base_batch,
+                    cell_c + rot * Vec3::new(in_off - sign * 0.011, base_y + wh * 0.52, stile_z),
+                    rot,
+                    Vec3::new(0.016, wh - 0.16, 0.068),
+                    honey_oak,
+                    Surface::LibraryReadingOak,
+                );
+            }
+            draw_box_projected(
+                base_batch,
+                cell_c
+                    + rot * Vec3::new(in_off - sign * 0.013, base_y + skirt_h * 0.5 + 0.001, 0.0),
+                rot,
+                Vec3::new(0.024, skirt_h, span_z * 0.99),
+                dark_walnut,
                 Surface::DoorTimber,
             );
             draw_box_projected(
                 base_batch,
-                cell_c
-                    + rot * Vec3::new(in_off - sign * 0.011, base_y + skirt_h * 0.5 + 0.001, 0.0),
+                cell_c + rot * Vec3::new(in_off - sign * 0.018, base_y + skirt_h + 0.010, 0.0),
                 rot,
-                Vec3::new(0.016, skirt_h, span_z * 0.98),
-                dark_walnut,
-                Surface::DoorTimber,
+                Vec3::new(0.018, 0.020, span_z * 0.99),
+                honey_oak,
+                Surface::LibraryReadingOak,
             );
-            // ISO cutaway poché cap ONLY.
+            // ISO-only raised architectural-model cutaway extension + matte charcoal-black poché cap.
+            let iso_ext_h = (iso_wall_h - wh).max(0.04);
             draw_box_projected(
                 cutaway_batch,
-                cell_c + rot * Vec3::new(x_off, base_y + wh + cap_h * 0.5 + 0.003, 0.0),
+                cell_c + rot * Vec3::new(x_off, base_y + wh + iso_ext_h * 0.5, 0.0),
                 rot,
-                Vec3::new(ext_t + 0.018, cap_h, span_z),
-                poche_cap,
-                Surface::Concrete,
+                Vec3::new(ext_t, iso_ext_h, span_z),
+                wall_tint,
+                wall_surf,
             );
-            // ArchViz full-height upper wall + glazed window.
+            draw_box_projected(
+                cutaway_batch,
+                cell_c + rot * Vec3::new(in_off, base_y + wh + iso_ext_h * 0.5, 0.0),
+                rot,
+                Vec3::new(0.016, iso_ext_h, span_z * 0.98),
+                inner_plaster,
+                Surface::UpperLimewash,
+            );
+            draw_box_projected(
+                cutaway_batch,
+                cell_c + rot * Vec3::new(in_off - sign * 0.020, base_y + 0.905, 0.0),
+                rot,
+                Vec3::new(0.038, 0.060, span_z * 0.99),
+                honey_oak,
+                Surface::LibraryReadingOak,
+            );
+            draw_box_projected(
+                cutaway_batch,
+                cell_c + rot * Vec3::new(x_off, base_y + iso_wall_h + cap_h * 0.5 + 0.003, 0.0),
+                rot,
+                Vec3::new(ext_t + 0.026, cap_h, span_z),
+                poche_cap,
+                LINDEN_POCHE_SURFACE,
+            );
+            // ArchViz full-height upper wall + glazed window / framed artwork.
             emit_upper_ext_segment(
                 archviz_batch,
                 true,
@@ -5197,29 +5391,47 @@ fn emit_rotated_interior_cell_dual_mode(
                 let arm_len = (cell_w - ext_t - 0.004).max(0.08);
                 let arm_x = x_off - sign * (ext_t * 0.5 + 0.004 + arm_len * 0.5);
                 let ph = 0.82_f32;
+                let iso_ph = 1.30_f32;
                 draw_box_projected(
                     base_batch,
                     cell_c + rot * Vec3::new(arm_x, base_y + ph * 0.5, 0.0),
                     rot,
                     Vec3::new(arm_len, ph, part_t),
-                    part_tint,
-                    Surface::UpperLimewash,
+                    timber_oak,
+                    Surface::DoorTimber,
                 );
                 draw_box_projected(
                     base_batch,
                     cell_c + rot * Vec3::new(arm_x, base_y + skirt_h * 0.5 + 0.001, 0.0),
                     rot,
-                    Vec3::new(arm_len, skirt_h, part_t + 0.020),
+                    Vec3::new(arm_len, skirt_h, part_t + 0.026),
                     dark_walnut,
                     Surface::DoorTimber,
                 );
+                let iso_ext_ph = iso_ph - ph;
                 draw_box_projected(
                     cutaway_batch,
-                    cell_c + rot * Vec3::new(arm_x, base_y + ph + cap_h * 0.5 + 0.003, 0.0),
+                    cell_c + rot * Vec3::new(arm_x, base_y + ph + iso_ext_ph * 0.5, 0.0),
                     rot,
-                    Vec3::new(arm_len, cap_h, part_t + 0.014),
+                    Vec3::new(arm_len, iso_ext_ph, part_t),
+                    part_tint,
+                    Surface::UpperLimewash,
+                );
+                draw_box_projected(
+                    cutaway_batch,
+                    cell_c + rot * Vec3::new(arm_x, base_y + 0.84, 0.0),
+                    rot,
+                    Vec3::new(arm_len, 0.056, part_t + 0.036),
+                    honey_oak,
+                    Surface::LibraryReadingOak,
+                );
+                draw_box_projected(
+                    cutaway_batch,
+                    cell_c + rot * Vec3::new(arm_x, base_y + iso_ph + cap_h * 0.5 + 0.003, 0.0),
+                    rot,
+                    Vec3::new(arm_len, cap_h, part_t + 0.024),
                     poche_cap,
-                    Surface::Concrete,
+                    LINDEN_POCHE_SURFACE,
                 );
                 let up_h = full_h - ph + 0.04;
                 draw_box_projected(
@@ -5229,6 +5441,14 @@ fn emit_rotated_interior_cell_dual_mode(
                     Vec3::new(arm_len, up_h, part_t),
                     part_tint,
                     Surface::UpperLimewash,
+                );
+                draw_box_projected(
+                    archviz_batch,
+                    cell_c + rot * Vec3::new(arm_x, base_y + 0.85, 0.0),
+                    rot,
+                    Vec3::new(arm_len, 0.064, part_t + 0.040),
+                    honey_oak,
+                    Surface::LibraryReadingOak,
                 );
             }
         }
@@ -5242,6 +5462,12 @@ fn emit_rotated_interior_cell_dual_mode(
             }
             let z_off = sign * (cell_d * 0.5 - ext_t * 0.5);
             let in_off = z_off - sign * (ext_t * 0.5 + 0.011);
+            let outward_world = rot * Vec3::new(0.0, 0.0, sign);
+            let iso_wall_h = if outward_world.dot(iso_cam_xz) < 0.12 {
+                1.48_f32
+            } else {
+                0.94_f32
+            };
             draw_box_projected(
                 base_batch,
                 cell_c + rot * Vec3::new(ns_x_off, base_y + wh * 0.5, z_off),
@@ -5254,10 +5480,26 @@ fn emit_rotated_interior_cell_dual_mode(
                 base_batch,
                 cell_c + rot * Vec3::new(ns_x_off, base_y + wh * 0.5 - 0.004, in_off),
                 rot,
-                Vec3::new(ns_span_x * 0.98, wh - 0.008, 0.016),
+                Vec3::new(ns_span_x * 0.985, wh - 0.008, 0.016),
                 timber_oak,
                 Surface::DoorTimber,
             );
+            for stile_x in [-ns_span_x * 0.32, 0.0, ns_span_x * 0.32] {
+                draw_box_projected(
+                    base_batch,
+                    cell_c
+                        + rot
+                            * Vec3::new(
+                                ns_x_off + stile_x,
+                                base_y + wh * 0.52,
+                                in_off - sign * 0.011,
+                            ),
+                    rot,
+                    Vec3::new(0.068, wh - 0.16, 0.016),
+                    honey_oak,
+                    Surface::LibraryReadingOak,
+                );
+            }
             draw_box_projected(
                 base_batch,
                 cell_c
@@ -5265,20 +5507,54 @@ fn emit_rotated_interior_cell_dual_mode(
                         * Vec3::new(
                             ns_x_off,
                             base_y + skirt_h * 0.5 + 0.001,
-                            in_off - sign * 0.011,
+                            in_off - sign * 0.013,
                         ),
                 rot,
-                Vec3::new(ns_span_x * 0.98, skirt_h, 0.016),
+                Vec3::new(ns_span_x * 0.99, skirt_h, 0.024),
                 dark_walnut,
                 Surface::DoorTimber,
             );
             draw_box_projected(
-                cutaway_batch,
-                cell_c + rot * Vec3::new(ns_x_off, base_y + wh + cap_h * 0.5 + 0.003, z_off),
+                base_batch,
+                cell_c + rot * Vec3::new(ns_x_off, base_y + skirt_h + 0.010, in_off - sign * 0.018),
                 rot,
-                Vec3::new(ns_span_x, cap_h, ext_t + 0.018),
+                Vec3::new(ns_span_x * 0.99, 0.020, 0.018),
+                honey_oak,
+                Surface::LibraryReadingOak,
+            );
+            let iso_ext_h = (iso_wall_h - wh).max(0.04);
+            draw_box_projected(
+                cutaway_batch,
+                cell_c + rot * Vec3::new(ns_x_off, base_y + wh + iso_ext_h * 0.5, z_off),
+                rot,
+                Vec3::new(ns_span_x, iso_ext_h, ext_t),
+                wall_tint,
+                wall_surf,
+            );
+            draw_box_projected(
+                cutaway_batch,
+                cell_c + rot * Vec3::new(ns_x_off, base_y + wh + iso_ext_h * 0.5, in_off),
+                rot,
+                Vec3::new(ns_span_x * 0.98, iso_ext_h, 0.016),
+                inner_plaster,
+                Surface::UpperLimewash,
+            );
+            draw_box_projected(
+                cutaway_batch,
+                cell_c + rot * Vec3::new(ns_x_off, base_y + 0.905, in_off - sign * 0.020),
+                rot,
+                Vec3::new(ns_span_x * 0.99, 0.060, 0.038),
+                honey_oak,
+                Surface::LibraryReadingOak,
+            );
+            draw_box_projected(
+                cutaway_batch,
+                cell_c
+                    + rot * Vec3::new(ns_x_off, base_y + iso_wall_h + cap_h * 0.5 + 0.003, z_off),
+                rot,
+                Vec3::new(ns_span_x, cap_h, ext_t + 0.026),
                 poche_cap,
-                Surface::Concrete,
+                LINDEN_POCHE_SURFACE,
             );
             emit_upper_ext_segment(
                 archviz_batch,
@@ -5296,29 +5572,47 @@ fn emit_rotated_interior_cell_dual_mode(
                 let arm_len = (cell_d - ext_t - 0.004).max(0.08);
                 let arm_z = z_off - sign * (ext_t * 0.5 + 0.004 + arm_len * 0.5);
                 let ph = 0.82_f32;
+                let iso_ph = 1.30_f32;
                 draw_box_projected(
                     base_batch,
                     cell_c + rot * Vec3::new(0.0, base_y + ph * 0.5, arm_z),
                     rot,
                     Vec3::new(part_t, ph, arm_len),
-                    part_tint,
-                    Surface::UpperLimewash,
+                    timber_oak,
+                    Surface::DoorTimber,
                 );
                 draw_box_projected(
                     base_batch,
                     cell_c + rot * Vec3::new(0.0, base_y + skirt_h * 0.5 + 0.001, arm_z),
                     rot,
-                    Vec3::new(part_t + 0.020, skirt_h, arm_len),
+                    Vec3::new(part_t + 0.026, skirt_h, arm_len),
                     dark_walnut,
                     Surface::DoorTimber,
                 );
+                let iso_ext_ph = iso_ph - ph;
                 draw_box_projected(
                     cutaway_batch,
-                    cell_c + rot * Vec3::new(0.0, base_y + ph + cap_h * 0.5 + 0.003, arm_z),
+                    cell_c + rot * Vec3::new(0.0, base_y + ph + iso_ext_ph * 0.5, arm_z),
                     rot,
-                    Vec3::new(part_t + 0.014, cap_h, arm_len),
+                    Vec3::new(part_t, iso_ext_ph, arm_len),
+                    part_tint,
+                    Surface::UpperLimewash,
+                );
+                draw_box_projected(
+                    cutaway_batch,
+                    cell_c + rot * Vec3::new(0.0, base_y + 0.84, arm_z),
+                    rot,
+                    Vec3::new(part_t + 0.036, 0.056, arm_len),
+                    honey_oak,
+                    Surface::LibraryReadingOak,
+                );
+                draw_box_projected(
+                    cutaway_batch,
+                    cell_c + rot * Vec3::new(0.0, base_y + iso_ph + cap_h * 0.5 + 0.003, arm_z),
+                    rot,
+                    Vec3::new(part_t + 0.024, cap_h, arm_len),
                     poche_cap,
-                    Surface::Concrete,
+                    LINDEN_POCHE_SURFACE,
                 );
                 let up_h = full_h - ph + 0.04;
                 draw_box_projected(
@@ -5329,40 +5623,58 @@ fn emit_rotated_interior_cell_dual_mode(
                     part_tint,
                     Surface::UpperLimewash,
                 );
+                draw_box_projected(
+                    archviz_batch,
+                    cell_c + rot * Vec3::new(0.0, base_y + 0.85, arm_z),
+                    rot,
+                    Vec3::new(part_t + 0.040, 0.064, arm_len),
+                    honey_oak,
+                    Surface::LibraryReadingOak,
+                );
             }
         }
         return;
     }
 
-    // Pure interior partition (`0.10..0.12 m`): low base in shared batch, poché cap in ISO batch,
-    // full-height plastered upper partition in ArchViz batch.
+    // Pure interior partition (`0.10..0.12 m`): wainscoted oak base in shared batch, raised
+    // plaster + pitch-black poché cap in ISO batch, full-height trimmed partition in ArchViz batch.
     let ph = 0.82_f32;
-    let cap_h = 0.042_f32;
-    let skirt_h = 0.115_f32;
+    let iso_ph = 1.30_f32;
+    let iso_ext_ph = iso_ph - ph;
+    let cap_h = 0.052_f32;
+    let skirt_h = 0.130_f32;
     let up_h = full_h - ph + 0.04;
     draw_box_projected(
         base_batch,
         cell_c + Vec3::Y * (base_y + ph * 0.5),
         rot,
         Vec3::new(part_t, ph, part_t),
-        part_tint,
-        Surface::UpperLimewash,
+        timber_oak,
+        Surface::DoorTimber,
     );
     draw_box_projected(
         base_batch,
         cell_c + Vec3::Y * (base_y + skirt_h * 0.5 + 0.001),
         rot,
-        Vec3::new(part_t + 0.020, skirt_h, part_t + 0.020),
+        Vec3::new(part_t + 0.026, skirt_h, part_t + 0.026),
         dark_walnut,
         Surface::DoorTimber,
     );
     draw_box_projected(
         cutaway_batch,
-        cell_c + Vec3::Y * (base_y + ph + cap_h * 0.5 + 0.003),
+        cell_c + Vec3::Y * (base_y + ph + iso_ext_ph * 0.5),
         rot,
-        Vec3::new(part_t + 0.014, cap_h, part_t + 0.014),
+        Vec3::new(part_t, iso_ext_ph, part_t),
+        part_tint,
+        Surface::UpperLimewash,
+    );
+    draw_box_projected(
+        cutaway_batch,
+        cell_c + Vec3::Y * (base_y + iso_ph + cap_h * 0.5 + 0.003),
+        rot,
+        Vec3::new(part_t + 0.024, cap_h, part_t + 0.024),
         poche_cap,
-        Surface::Concrete,
+        LINDEN_POCHE_SURFACE,
     );
     draw_box_projected(
         archviz_batch,
@@ -5372,6 +5684,14 @@ fn emit_rotated_interior_cell_dual_mode(
         part_tint,
         Surface::UpperLimewash,
     );
+    draw_box_projected(
+        archviz_batch,
+        cell_c + Vec3::Y * (base_y + 0.85),
+        rot,
+        Vec3::new(part_t + 0.040, 0.064, part_t + 0.040),
+        honey_oak,
+        Surface::LibraryReadingOak,
+    );
     for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
         if !solid_at(lx + dx, lz + dz) {
             continue;
@@ -5380,18 +5700,22 @@ fn emit_rotated_interior_cell_dual_mode(
         let span = (half_cell - part_t * 0.5 - 0.002).max(0.04);
         let center_dist = part_t * 0.5 + 0.002 + span * 0.5;
         let off = Vec3::new(dx as f32 * center_dist, 0.0, dz as f32 * center_dist);
-        let (sz, sk_sz, cp_sz, up_sz) = if dx != 0 {
+        let (sz, sk_sz, rail_sz, ext_sz, cp_sz, up_sz) = if dx != 0 {
             (
                 Vec3::new(span, ph, part_t),
-                Vec3::new(span, skirt_h, part_t + 0.020),
-                Vec3::new(span, cap_h, part_t + 0.014),
+                Vec3::new(span, skirt_h, part_t + 0.026),
+                Vec3::new(span, 0.064, part_t + 0.040),
+                Vec3::new(span, iso_ext_ph, part_t),
+                Vec3::new(span, cap_h, part_t + 0.024),
                 Vec3::new(span, up_h, part_t),
             )
         } else {
             (
                 Vec3::new(part_t, ph, span),
-                Vec3::new(part_t + 0.020, skirt_h, span),
-                Vec3::new(part_t + 0.014, cap_h, span),
+                Vec3::new(part_t + 0.026, skirt_h, span),
+                Vec3::new(part_t + 0.040, 0.064, span),
+                Vec3::new(part_t, iso_ext_ph, span),
+                Vec3::new(part_t + 0.024, cap_h, span),
                 Vec3::new(part_t, up_h, span),
             )
         };
@@ -5400,8 +5724,8 @@ fn emit_rotated_interior_cell_dual_mode(
             cell_c + rot * (off + Vec3::Y * (base_y + ph * 0.5)),
             rot,
             sz,
-            part_tint,
-            Surface::UpperLimewash,
+            timber_oak,
+            Surface::DoorTimber,
         );
         draw_box_projected(
             base_batch,
@@ -5413,11 +5737,27 @@ fn emit_rotated_interior_cell_dual_mode(
         );
         draw_box_projected(
             cutaway_batch,
-            cell_c + rot * (off + Vec3::Y * (base_y + ph + cap_h * 0.5 + 0.003)),
+            cell_c + rot * (off + Vec3::Y * (base_y + ph + iso_ext_ph * 0.5)),
+            rot,
+            ext_sz,
+            part_tint,
+            Surface::UpperLimewash,
+        );
+        draw_box_projected(
+            cutaway_batch,
+            cell_c + rot * (off + Vec3::Y * (base_y + 0.85)),
+            rot,
+            rail_sz,
+            honey_oak,
+            Surface::LibraryReadingOak,
+        );
+        draw_box_projected(
+            cutaway_batch,
+            cell_c + rot * (off + Vec3::Y * (base_y + iso_ph + cap_h * 0.5 + 0.003)),
             rot,
             cp_sz,
             poche_cap,
-            Surface::Concrete,
+            LINDEN_POCHE_SURFACE,
         );
         draw_box_projected(
             archviz_batch,
@@ -5426,6 +5766,14 @@ fn emit_rotated_interior_cell_dual_mode(
             up_sz,
             part_tint,
             Surface::UpperLimewash,
+        );
+        draw_box_projected(
+            archviz_batch,
+            cell_c + rot * (off + Vec3::Y * (base_y + 0.85)),
+            rot,
+            rail_sz,
+            honey_oak,
+            Surface::LibraryReadingOak,
         );
     }
 }
@@ -5450,10 +5798,12 @@ fn emit_rotated_interior_archviz_roof_and_lights(
     style_hash: u64,
 ) {
     let ceil_y = floor_y + 0.05 + ROTATED_ARCHVIZ_WALL_H;
-    let ceil_wood = color([0.56, 0.39, 0.24], 1.0);
-    let beam_walnut = color([0.36, 0.22, 0.13], 1.0);
-    let brass = color([0.86, 0.70, 0.34], 1.0);
-    let warm_glow = color([1.0, 0.85, 0.52], 1.35);
+    let ceil_wood = color([0.52, 0.35, 0.21], 1.0);
+    let beam_walnut = color([0.30, 0.18, 0.10], 1.0);
+    let brass = color([0.88, 0.72, 0.34], 1.0);
+    let aged_brass = color([0.66, 0.52, 0.24], 1.0);
+    let dark_iron = color([0.16, 0.17, 0.20], 1.0);
+    let warm_glow = color([1.0, 0.80, 0.44], 1.15);
 
     // 1. Continuous warm timber-planked interior ceiling deck sealing the room overhead.
     draw_box_projected(
@@ -5464,7 +5814,7 @@ fn emit_rotated_interior_archviz_roof_and_lights(
         ceil_wood,
         Surface::UpperBoards,
     );
-    // 2. Exposed dark-walnut ceiling rafters running across the shorter span.
+    // 2. Exposed dark-walnut ceiling rafters + wall corbel knee-braces running across the span.
     let beam_count = ((hw * 2.0) / 2.25).round().clamp(3.0, 7.0) as i32;
     for bi in 0..beam_count {
         let frac = (bi as f32 + 0.5) / beam_count as f32;
@@ -5477,6 +5827,16 @@ fn emit_rotated_interior_archviz_roof_and_lights(
             beam_walnut,
             Surface::DoorTimber,
         );
+        for sz in [-1.0_f32, 1.0] {
+            draw_box_projected(
+                archviz_batch,
+                center + rot * Vec3::new(bx, ceil_y - 0.28, sz * (hd - 0.34)),
+                rot,
+                Vec3::new(0.14, 0.24, 0.22),
+                beam_walnut,
+                Surface::DoorTimber,
+            );
+        }
     }
     // 3. Complete exterior pitched gable roof crowning the ArchViz building shell.
     let ridge_h = (hw.min(hd) * 0.46).clamp(1.45, 2.55);
@@ -5494,63 +5854,316 @@ fn emit_rotated_interior_archviz_roof_and_lights(
         roof_surf,
         style_hash,
     );
-    // 4. Hanging brass pendant chandeliers + glowing warm diffuser globes & interior PointLights.
+    // 4. Sculpted tiered antique-brass pendant shades hung gracefully at `y = floor_y + 2.42 m`
+    //    so warm brass shades & frosted amber globes frame the upper ArchViz dining composition.
     let pendant_xs: &[f32] = if hw >= 4.2 {
-        &[-hw * 0.42, 0.0, hw * 0.42]
+        &[-hw * 0.40, 0.0, hw * 0.40]
     } else {
         &[-hw * 0.34, hw * 0.34]
     };
-    let stem_len = 0.54_f32;
-    let lamp_y = ceil_y - stem_len;
+    let lamp_y = (floor_y + 2.44).min(ceil_y - 0.62);
+    let stem_len = (ceil_y - lamp_y).max(0.45);
     for &px in pendant_xs {
-        // Brass ceiling canopy + vertical stem + flared shade.
+        // Brass ceiling rosette canopy + slim dark-iron suspension rod + tiered flared brass dome shade.
         draw_box_projected(
             archviz_batch,
             center + rot * Vec3::new(px, ceil_y - 0.03, 0.0),
             rot,
-            Vec3::new(0.20, 0.06, 0.20),
-            brass,
+            Vec3::new(0.22, 0.06, 0.22),
+            aged_brass,
             Surface::Sheet,
         );
         draw_box_projected(
             archviz_batch,
             center + rot * Vec3::new(px, ceil_y - stem_len * 0.5, 0.0),
             rot,
-            Vec3::new(0.036, stem_len, 0.036),
+            Vec3::new(0.030, stem_len, 0.030),
+            dark_iron,
+            Surface::Sheet,
+        );
+        draw_box_projected(
+            archviz_batch,
+            center + rot * Vec3::new(px, lamp_y + 0.18, 0.0),
+            rot,
+            Vec3::new(0.18, 0.08, 0.18),
+            aged_brass,
+            Surface::Sheet,
+        );
+        draw_box_projected(
+            archviz_batch,
+            center + rot * Vec3::new(px, lamp_y + 0.11, 0.0),
+            rot,
+            Vec3::new(0.34, 0.08, 0.34),
             brass,
             Surface::Sheet,
         );
         draw_box_projected(
             archviz_batch,
-            center + rot * Vec3::new(px, lamp_y + 0.06, 0.0),
+            center + rot * Vec3::new(px, lamp_y + 0.04, 0.0),
             rot,
-            Vec3::new(0.42, 0.09, 0.42),
+            Vec3::new(0.50, 0.075, 0.50),
             brass,
             Surface::Sheet,
         );
-        let bulb_pos = center + rot * Vec3::new(px, lamp_y - 0.06, 0.0);
-        archviz_bulbs.oriented_box(bulb_pos, Vec3::new(0.22, 0.16, 0.22), rot, warm_glow);
+        draw_box_projected(
+            archviz_batch,
+            center + rot * Vec3::new(px, lamp_y - 0.005, 0.0),
+            rot,
+            Vec3::new(0.54, 0.022, 0.54),
+            aged_brass,
+            Surface::Sheet,
+        );
+        let bulb_pos = center + rot * Vec3::new(px, lamp_y - 0.07, 0.0);
+        archviz_bulbs.oriented_box(bulb_pos, Vec3::new(0.19, 0.14, 0.19), rot, warm_glow);
         light_positions.push(bulb_pos - Vec3::Y * 0.18);
     }
-    // 5. Warm brass wall sconces mounted along the interior perimeter walls (`y = floor_y + 2.18 m`).
-    let sconce_y = floor_y + 2.18;
+    // 5. Sculpted antique-brass tavern wall sconce lanterns (`y = floor_y + 2.02 m`).
+    let sconce_y = floor_y + 2.02;
     for side_z in [-1.0_f32, 1.0] {
-        let wz = side_z * (hd - 0.28);
-        for sx in [-hw * 0.46, hw * 0.46] {
+        let wz = side_z * (hd - 0.25);
+        for sx in [-hw * 0.46, 0.0, hw * 0.46] {
+            // Walnut backplate + projecting brass arm + lantern cap/base + amber candle globe.
             draw_box_projected(
                 archviz_batch,
                 center + rot * Vec3::new(sx, sconce_y, wz),
                 rot,
-                Vec3::new(0.14, 0.22, 0.06),
+                Vec3::new(0.16, 0.28, 0.036),
+                beam_walnut,
+                Surface::DoorTimber,
+            );
+            draw_box_projected(
+                archviz_batch,
+                center + rot * Vec3::new(sx, sconce_y - 0.04, wz - side_z * 0.065),
+                rot,
+                Vec3::new(0.036, 0.036, 0.12),
+                aged_brass,
+                Surface::Sheet,
+            );
+            draw_box_projected(
+                archviz_batch,
+                center + rot * Vec3::new(sx, sconce_y + 0.14, wz - side_z * 0.10),
+                rot,
+                Vec3::new(0.16, 0.036, 0.16),
                 brass,
                 Surface::Sheet,
             );
+            draw_box_projected(
+                archviz_batch,
+                center + rot * Vec3::new(sx, sconce_y - 0.04, wz - side_z * 0.10),
+                rot,
+                Vec3::new(0.15, 0.032, 0.15),
+                aged_brass,
+                Surface::Sheet,
+            );
             archviz_bulbs.oriented_box(
-                center + rot * Vec3::new(sx, sconce_y + 0.05, wz - side_z * 0.08),
-                Vec3::new(0.12, 0.16, 0.12),
+                center + rot * Vec3::new(sx, sconce_y + 0.05, wz - side_z * 0.10),
+                Vec3::new(0.10, 0.14, 0.10),
                 rot,
                 warm_glow,
             );
+        }
+    }
+}
+
+/// Render a dressed-limestone & granite-cobble exterior terrace apron for rotated urban interiors
+/// (`OakAndBrassTavern` & peers) using existing startup-core full-PBR stone/sett materials
+/// (`Surface::TowerDressedStone`, `Surface::ResidentialLimestone`, `Surface::ParkSetts`, `0` new
+/// untextured `StandardMaterial`s for `G6`) with crisp perimeter kerb coping, corner keystones,
+/// inset cobble border band, modular limestone ashlar bays, and building threshold sill step.
+#[allow(clippy::too_many_arguments)]
+fn emit_rotated_patio_apron(
+    batch: &mut Batch,
+    p_obb: worldgen::OrientedBox,
+    building_center_world: [f64; 2],
+    ox: f64,
+    oz: f64,
+    p_min_ty: f32,
+    p_max_ty: f32,
+    is_tavern: bool,
+    lod: Lod,
+) {
+    let px = (p_obb.center[0] - ox) as f32;
+    let pz = (p_obb.center[1] - oz) as f32;
+    let p_top_y = p_max_ty + 0.10;
+    let p_bot_y = (p_min_ty - 0.38).min(p_top_y - 0.18);
+    let p_thick = (p_top_y - p_bot_y).clamp(0.18, 5.0);
+    let prot = Quat::from_rotation_y(-(p_obb.angle_rad as f32));
+    let phx = (p_obb.half_extents[0] as f32).max(0.8);
+    let phz = (p_obb.half_extents[1] as f32).max(0.6);
+    let base_c = Vec3::new(px, p_top_y, pz);
+
+    // Determine which local Z side abuts the building facade (`+1.0` or `-1.0`).
+    let dx_b = building_center_world[0] - p_obb.center[0];
+    let dz_b = building_center_world[1] - p_obb.center[1];
+    let local_bz = -dx_b * p_obb.angle_rad.sin() + dz_b * p_obb.angle_rad.cos();
+    let bldg_sign: f32 = if local_bz >= 0.0 { 1.0 } else { -1.0 };
+    let outer_sign: f32 = -bldg_sign;
+
+    let field_base = if is_tavern {
+        color([0.63, 0.59, 0.53], 1.0)
+    } else {
+        color([0.59, 0.58, 0.54], 1.0)
+    };
+    let kerb_limestone = if is_tavern {
+        color([0.76, 0.72, 0.64], 1.0)
+    } else {
+        color([0.72, 0.70, 0.65], 1.0)
+    };
+    let sill_limestone = color([0.80, 0.76, 0.68], 1.0);
+    let cobble_band = color([0.44, 0.45, 0.48], 1.0);
+    let keystone_granite = color([0.38, 0.40, 0.44], 1.0);
+
+    // 1. Grounded dressed-stone plinth deck descending cleanly into hillside terrain.
+    draw_box_projected(
+        batch,
+        Vec3::new(px, p_top_y - p_thick * 0.5, pz),
+        prot,
+        Vec3::new(phx * 2.0, p_thick, phz * 2.0),
+        field_base,
+        Surface::TowerDressedStone,
+    );
+
+    if lod == Lod::Far {
+        return;
+    }
+
+    // 2. Crisp perimeter dressed-limestone kerb coping (`0.22 m` wide, `+0.016 m` proud reveal)
+    //    on the 3 exposed garden/street edges + square granite corner keystones.
+    let kerb_w = 0.22_f32.min(phz * 0.22);
+    let kerb_h = 0.032_f32;
+    let kerb_y = 0.008_f32;
+    draw_box_projected(
+        batch,
+        base_c + prot * Vec3::new(0.0, kerb_y, outer_sign * (phz - kerb_w * 0.5)),
+        prot,
+        Vec3::new((phx * 2.0 - kerb_w * 2.0).max(0.4), kerb_h, kerb_w),
+        kerb_limestone,
+        Surface::ResidentialLimestone,
+    );
+    for sx in [-1.0_f32, 1.0] {
+        draw_box_projected(
+            batch,
+            base_c + prot * Vec3::new(sx * (phx - kerb_w * 0.5), kerb_y, 0.0),
+            prot,
+            Vec3::new(kerb_w, kerb_h, (phz * 2.0 - kerb_w * 2.0).max(0.4)),
+            kerb_limestone,
+            Surface::ResidentialLimestone,
+        );
+        for sz in [-1.0_f32, 1.0] {
+            draw_box_projected(
+                batch,
+                base_c
+                    + prot
+                        * Vec3::new(
+                            sx * (phx - kerb_w * 0.5),
+                            kerb_y + 0.003,
+                            sz * (phz - kerb_w * 0.5),
+                        ),
+                prot,
+                Vec3::new(kerb_w + 0.03, kerb_h + 0.006, kerb_w + 0.03),
+                keystone_granite,
+                Surface::ParkSetts,
+            );
+        }
+    }
+
+    // 3. Raised dressed-limestone entrance threshold sill running along the building wall base.
+    let sill_d = 0.34_f32.min(phz * 0.30);
+    draw_box_projected(
+        batch,
+        base_c + prot * Vec3::new(0.0, 0.012, bldg_sign * (phz - sill_d * 0.5)),
+        prot,
+        Vec3::new((phx * 2.0 - kerb_w * 2.0).max(0.6), 0.036, sill_d),
+        sill_limestone,
+        Surface::ResidentialLimestone,
+    );
+
+    if lod != Lod::Near {
+        return;
+    }
+
+    // 4. Inset granite cobble-sett border band (`Surface::ParkSetts`) framing the stone terrace.
+    let cobble_w = 0.30_f32.min(phz * 0.24);
+    let inner_hx = (phx - kerb_w - cobble_w).max(0.4);
+    let inner_z_outer = outer_sign * (phz - kerb_w - cobble_w * 0.5);
+    let inner_z_lo = -phz + kerb_w;
+    let inner_z_hi = phz - sill_d;
+    let side_span_z = (inner_z_hi - inner_z_lo).max(0.3);
+    let side_mid_z = 0.5 * (inner_z_lo + inner_z_hi);
+    draw_box_projected(
+        batch,
+        base_c + prot * Vec3::new(0.0, 0.004, inner_z_outer),
+        prot,
+        Vec3::new((phx * 2.0 - kerb_w * 2.0).max(0.4), 0.010, cobble_w),
+        cobble_band,
+        Surface::ParkSetts,
+    );
+    for sx in [-1.0_f32, 1.0] {
+        draw_box_projected(
+            batch,
+            base_c + prot * Vec3::new(sx * (phx - kerb_w - cobble_w * 0.5), 0.004, side_mid_z),
+            prot,
+            Vec3::new(cobble_w, 0.010, side_span_z),
+            cobble_band,
+            Surface::ParkSetts,
+        );
+    }
+
+    // 5. Modular dressed-limestone flagstone paving bays with subtle natural stone variation and
+    //    crisp cobble-sett accent runner (zero flat broom-concrete slap-on look).
+    let field_z0 = if bldg_sign > 0.0 {
+        -phz + kerb_w + cobble_w
+    } else {
+        -phz + sill_d
+    };
+    let field_z1 = if bldg_sign > 0.0 {
+        phz - sill_d
+    } else {
+        phz - kerb_w - cobble_w
+    };
+    let field_d = field_z1 - field_z0;
+    let field_w = inner_hx * 2.0;
+    if field_w > 0.6 && field_d > 0.45 {
+        let cols = (field_w / 1.45).round().clamp(3.0, 10.0) as usize;
+        let rows = (field_d / 1.15).round().clamp(2.0, 4.0) as usize;
+        let gap = 0.032_f32;
+        let bay_w = (field_w - gap * (cols as f32 + 1.0)) / cols as f32;
+        let bay_d = (field_d - gap * (rows as f32 + 1.0)) / rows as f32;
+        let stone_a = if is_tavern {
+            color([0.68, 0.64, 0.57], 1.0)
+        } else {
+            color([0.64, 0.63, 0.59], 1.0)
+        };
+        let stone_b = if is_tavern {
+            color([0.61, 0.57, 0.51], 1.0)
+        } else {
+            color([0.58, 0.57, 0.53], 1.0)
+        };
+        if bay_w > 0.25 && bay_d > 0.22 {
+            // Recessed mortar bed in dark granite setts beneath modular stone flagstones.
+            draw_box_projected(
+                batch,
+                base_c + prot * Vec3::new(0.0, 0.002, 0.5 * (field_z0 + field_z1)),
+                prot,
+                Vec3::new(field_w, 0.006, field_d),
+                keystone_granite,
+                Surface::ParkSetts,
+            );
+            for r in 0..rows {
+                let cz = field_z0 + gap + bay_d * (r as f32 + 0.5) + gap * r as f32;
+                for c in 0..cols {
+                    let cx = -inner_hx + gap + bay_w * (c as f32 + 0.5) + gap * c as f32;
+                    let alt = ((r + c) & 1) == 0;
+                    draw_box_projected(
+                        batch,
+                        base_c + prot * Vec3::new(cx, 0.007, cz),
+                        prot,
+                        Vec3::new(bay_w, 0.010, bay_d),
+                        if alt { stone_a } else { stone_b },
+                        Surface::TowerDressedStone,
+                    );
+                }
+            }
         }
     }
 }
@@ -5765,61 +6378,19 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
             continue;
         }
         if let Some(p_obb) = urb.patio_obb {
-            let px = (p_obb.center[0] - ox) as f32;
-            let pz = (p_obb.center[1] - oz) as f32;
             let (p_min_ty, p_max_ty) = sample_obb_relief(p_obb);
-            let p_top_y = p_max_ty + 0.10;
-            let p_bot_y = (p_min_ty - 0.38).min(p_top_y - 0.18);
-            let p_thick = (p_top_y - p_bot_y).clamp(0.18, 5.0);
-            let joint = region
-                .urban_ribbon_atlas()
-                .sample_paving_joint_mod90(p_obb.center);
-            let slab_angle = if joint.covered {
-                joint.angle_mod_90_rad
-            } else {
-                p_obb.angle_rad as f32
-            };
-            let prot = Quat::from_rotation_y(-(p_obb.angle_rad as f32));
-            draw_box_projected(
+            let is_tavern = urb.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern;
+            emit_rotated_patio_apron(
                 &mut geom.foundation,
-                Vec3::new(px, p_top_y - p_thick * 0.5, pz),
-                prot,
-                Vec3::new(
-                    p_obb.half_extents[0] as f32 * 2.0,
-                    p_thick,
-                    p_obb.half_extents[1] as f32 * 2.0,
-                ),
-                color([0.78, 0.74, 0.67], 1.0),
-                Surface::FrontageBroomConcrete,
+                p_obb,
+                urb.frame.obb.center,
+                ox,
+                oz,
+                p_min_ty,
+                p_max_ty,
+                is_tavern,
+                lod,
             );
-            if lod == Lod::Near && joint.covered {
-                // C4-symmetric (`mod 90 deg`) kerb/facade-aligned cast-concrete control joint grid.
-                let jrot = Quat::from_rotation_y(-slab_angle);
-                let span_u = (p_obb.half_extents[0] as f32 * 1.88).max(1.2);
-                let span_v = (p_obb.half_extents[1] as f32 * 1.88).max(1.2);
-                for off in [-0.95_f32, 0.0, 0.95] {
-                    if off.abs() < p_obb.half_extents[1] as f32 * 0.85 {
-                        draw_box_projected(
-                            &mut geom.foundation,
-                            Vec3::new(px, p_top_y + 0.002, pz) + jrot * Vec3::new(0.0, 0.0, off),
-                            jrot,
-                            Vec3::new(span_u, 0.005, 0.042),
-                            color([0.26, 0.25, 0.23], 1.0),
-                            Surface::Concrete,
-                        );
-                    }
-                    if off.abs() < p_obb.half_extents[0] as f32 * 0.85 {
-                        draw_box_projected(
-                            &mut geom.foundation,
-                            Vec3::new(px, p_top_y + 0.002, pz) + jrot * Vec3::new(off, 0.0, 0.0),
-                            jrot,
-                            Vec3::new(0.042, 0.005, span_v),
-                            color([0.26, 0.25, 0.23], 1.0),
-                            Surface::Concrete,
-                        );
-                    }
-                }
-            }
         }
         if urb_cutaway {
             let cx = (urb.frame.obb.center[0] - ox) as f32;
@@ -5834,7 +6405,7 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 center + Vec3::Y * (floor_y - plinth_h * 0.5),
                 rot,
                 Vec3::new(hw * 2.0 + 0.28, plinth_h, hd * 2.0 + 0.28),
-                color([0.62, 0.59, 0.54], 1.0),
+                color([0.24, 0.26, 0.29], 1.0),
                 Surface::ResidentialLimestone,
             );
             let (wall_tint, wall_surf, roof_tint, roof_surf) = match urb.archetype {
@@ -5888,23 +6459,46 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
             let mut rot_archviz_batch = Batch::default();
             let mut rot_archviz_bulbs = Batch::default();
             let mut rot_light_positions: Vec<Vec3> = Vec::with_capacity(4);
+            let is_tavern = urb.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern;
             for cell in &urb.cells {
                 let cell_c = Vec3::new(
                     (cell.world_center[0] - ox) as f32,
                     0.0,
                     (cell.world_center[1] - oz) as f32,
                 );
-                let (fl_tint, fl_surf) = match cell.room {
-                    worldgen::RoomKind::Retail => {
-                        (color([0.62, 0.44, 0.27], 1.0), Surface::LivingParquet)
+                let checker = ((cell.local_x + cell.local_z) & 1) == 0;
+                let (fl_tint, fl_surf) = if is_tavern {
+                    match cell.room {
+                        worldgen::RoomKind::Living | worldgen::RoomKind::Retail => {
+                            // Crisp alternating warm honey-oak & toasted-amber herringbone parquet.
+                            if checker {
+                                (color([0.70, 0.50, 0.29], 1.0), Surface::LivingParquet)
+                            } else {
+                                (color([0.58, 0.40, 0.22], 1.0), Surface::LibraryReadingOak)
+                            }
+                        }
+                        worldgen::RoomKind::Circulation => {
+                            // Warm oiled-walnut aisle runner contrasting against parquet bays.
+                            (color([0.46, 0.31, 0.18], 1.0), Surface::UpperBoards)
+                        }
+                        worldgen::RoomKind::Kitchen => {
+                            (color([0.56, 0.38, 0.29], 1.0), Surface::KitchenQuarry)
+                        }
+                        _ => (color([0.50, 0.46, 0.41], 1.0), Surface::Terrazzo),
                     }
-                    worldgen::RoomKind::Living | worldgen::RoomKind::Rest => {
-                        (color([0.66, 0.49, 0.32], 1.0), Surface::UpperBoards)
+                } else {
+                    match cell.room {
+                        worldgen::RoomKind::Retail => {
+                            (color([0.62, 0.44, 0.27], 1.0), Surface::LivingParquet)
+                        }
+                        worldgen::RoomKind::Living | worldgen::RoomKind::Rest => {
+                            (color([0.66, 0.49, 0.32], 1.0), Surface::UpperBoards)
+                        }
+                        worldgen::RoomKind::Kitchen => {
+                            (color([0.66, 0.44, 0.34], 1.0), Surface::KitchenQuarry)
+                        }
+                        _ => (color([0.78, 0.73, 0.64], 1.0), Surface::Terrazzo),
                     }
-                    worldgen::RoomKind::Kitchen => {
-                        (color([0.66, 0.44, 0.34], 1.0), Surface::KitchenQuarry)
-                    }
-                    _ => (color([0.78, 0.73, 0.64], 1.0), Surface::Terrazzo),
                 };
                 emit_rotated_interior_cell_dual_mode(
                     &mut geom.foundation,
@@ -5962,25 +6556,13 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 });
             }
             let fy = floor_y + 0.05;
-            for fix in &urb.fixtures {
-                let fc = Vec3::new(
-                    (fix.world_pos[0] - ox) as f32,
-                    fy,
-                    (fix.world_pos[1] - oz) as f32,
-                );
-                let frot = Quat::from_rotation_y(-(fix.world_yaw_rad as f32));
-                emit_q011_rural_fixture(&mut geom.foundation, fc, frot, fix.role);
-            }
-            // `v53` Priority `2` (`T3`) + `D4`: Bespoke 4-course CC0 dining tableware GLBs atop a
-            // varnished walnut tavern table with open 4-legged upholstered dining chairs giving full
-            // calf/knee legroom and flared skirt/coat backrest clearance around diners at `±0.66 m`!
-            if matches!(
+            let hero_dining_cell = matches!(
                 urb.archetype,
                 worldgen::RotatedInteriorArchetype::OakAndBrassTavern
                     | worldgen::RotatedInteriorArchetype::CourtyardTownhouse
-            ) {
-                let dining_cell = urb
-                    .cells
+            )
+            .then(|| {
+                urb.cells
                     .iter()
                     .filter(|c| {
                         c.passable
@@ -5999,184 +6581,232 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                         let db = (b.local_x as f32 - cols as f32 * 0.5).powi(2)
                             + (b.local_z as f32 - rows as f32 * 0.5).powi(2);
                         da.total_cmp(&db)
-                    });
-                if let Some(dc) = dining_cell {
-                    let t_center = Vec3::new(
-                        (dc.world_center[0] - ox) as f32,
-                        fy,
-                        (dc.world_center[1] - oz) as f32,
-                    );
-                    let walnut_top = color([0.52, 0.32, 0.19], 1.0);
-                    let walnut_frame = color([0.42, 0.25, 0.14], 1.0);
-                    let seat_pad = color([0.58, 0.20, 0.17], 1.0);
-                    let brass = color([0.86, 0.70, 0.34], 1.0);
-                    // Rich varnished oak/walnut tabletop + recessed apron rails (full under-table legroom).
+                    })
+            })
+            .flatten();
+            let hero_table_xz = hero_dining_cell.map(|dc| {
+                Vec2::new(
+                    (dc.world_center[0] - ox) as f32,
+                    (dc.world_center[1] - oz) as f32,
+                )
+            });
+            for fix in &urb.fixtures {
+                // Keep the exterior sidewalk/patio apron clear of stray display counter boxes!
+                if should_skip_rotated_exterior_fixture(fix.role) {
+                    continue;
+                }
+                let fc = Vec3::new(
+                    (fix.world_pos[0] - ox) as f32,
+                    fy,
+                    (fix.world_pos[1] - oz) as f32,
+                );
+                if fix.role.starts_with("tavern_dining_table")
+                    && hero_table_xz
+                        .is_some_and(|ht| Vec2::new(fc.x, fc.z).distance_squared(ht) < 1.85 * 1.85)
+                {
+                    continue;
+                }
+                let frot = Quat::from_rotation_y(-(fix.world_yaw_rad as f32));
+                emit_q011_rural_fixture(&mut geom.foundation, fc, frot, fix.role);
+            }
+            // `v53` Priority `2` (`T3`) + `D4`: Bespoke 4-course CC0 dining tableware GLBs atop a
+            // varnished walnut tavern table with open 4-legged upholstered dining chairs giving full
+            // calf/knee legroom and flared skirt/coat backrest clearance around diners at `±0.66 m`!
+            if let Some(dc) = hero_dining_cell {
+                let t_center = Vec3::new(
+                    (dc.world_center[0] - ox) as f32,
+                    fy,
+                    (dc.world_center[1] - oz) as f32,
+                );
+                let walnut_top = color([0.48, 0.29, 0.16], 1.0);
+                let walnut_frame = color([0.36, 0.21, 0.12], 1.0);
+                let seat_pad = color([0.58, 0.20, 0.17], 1.0);
+                let brass = color([0.86, 0.70, 0.34], 1.0);
+                // Woven burgundy-and-ochre heritage wool area rug grounding the dining group.
+                if is_tavern {
                     draw_box_projected(
                         &mut geom.foundation,
-                        t_center + Vec3::Y * 0.765,
+                        t_center + Vec3::Y * 0.004,
                         rot,
-                        Vec3::new(1.88, 0.058, 1.02),
+                        Vec3::new(3.05, 0.008, 2.55),
+                        color([0.38, 0.15, 0.14], 1.0),
+                        Surface::CinemaCloth,
+                    );
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        t_center + Vec3::Y * 0.006,
+                        rot,
+                        Vec3::new(2.72, 0.006, 2.22),
+                        color([0.50, 0.23, 0.16], 1.0),
+                        Surface::CinemaCloth,
+                    );
+                }
+                // Rich varnished oak/walnut tabletop + recessed apron rails (full under-table legroom).
+                draw_box_projected(
+                    &mut geom.foundation,
+                    t_center + Vec3::Y * 0.765,
+                    rot,
+                    Vec3::new(1.88, 0.058, 1.02),
+                    walnut_top,
+                    Surface::LibraryReadingOak,
+                );
+                draw_box_projected(
+                    &mut geom.foundation,
+                    t_center + Vec3::Y * 0.705,
+                    rot,
+                    Vec3::new(1.62, 0.062, 0.80),
+                    walnut_frame,
+                    Surface::DoorTimber,
+                );
+                for (lx, lz) in [
+                    (-0.82_f32, -0.42_f32),
+                    (0.82, -0.42),
+                    (-0.82, 0.42),
+                    (0.82, 0.42),
+                ] {
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        t_center + rot * Vec3::new(lx, 0.365, lz),
+                        rot,
+                        Vec3::new(0.068, 0.73, 0.068),
+                        walnut_frame,
+                        Surface::DoorTimber,
+                    );
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        t_center + rot * Vec3::new(lx, 0.045, lz),
+                        rot,
+                        Vec3::new(0.074, 0.07, 0.074),
+                        brass,
+                        Surface::Sheet,
+                    );
+                }
+                // Open 4-legged walnut tavern chairs with burgundy leather cushions & slatted
+                // backs shifted to `cz_s = ±0.76`, `back_z = ±0.96` so diners seated at `±0.66`
+                // have zero calf/leg/skirt clipping through chair bases or backrests.
+                for (cx_s, cz_s, back_z) in [
+                    (-0.48_f32, -0.76_f32, -0.96_f32),
+                    (0.48, -0.76, -0.96),
+                    (-0.48, 0.76, 0.96),
+                    (0.48, 0.76, 0.96),
+                ] {
+                    // Upholstered leather/velvet seat cushion (`top = 0.443 m` under thighs).
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        t_center + rot * Vec3::new(cx_s, 0.415, cz_s),
+                        rot,
+                        Vec3::new(0.42, 0.056, 0.40),
+                        seat_pad,
+                        Surface::CinemaCloth,
+                    );
+                    // Thin walnut seat apron rail underneath cushion (open air below `y = 0.356`).
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        t_center + rot * Vec3::new(cx_s, 0.372, cz_s),
+                        rot,
+                        Vec3::new(0.40, 0.032, 0.38),
+                        walnut_frame,
+                        Surface::DoorTimber,
+                    );
+                    // 4 slender corner chair legs + side stretchers (zero central solid cube!).
+                    for (dlx, dlz) in [
+                        (-0.175_f32, -0.165_f32),
+                        (0.175, -0.165),
+                        (-0.175, 0.165),
+                        (0.175, 0.165),
+                    ] {
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            t_center + rot * Vec3::new(cx_s + dlx, 0.19, cz_s + dlz),
+                            rot,
+                            Vec3::new(0.044, 0.38, 0.044),
+                            walnut_frame,
+                            Surface::DoorTimber,
+                        );
+                    }
+                    for side_x in [-0.175_f32, 0.175] {
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            t_center + rot * Vec3::new(cx_s + side_x, 0.14, cz_s),
+                            rot,
+                            Vec3::new(0.028, 0.028, 0.32),
+                            walnut_frame,
+                            Surface::DoorTimber,
+                        );
+                    }
+                    // Open slatted walnut backrest at `back_z = ±0.96` (`+12 cm` extra coat clearance).
+                    for sx in [-0.175_f32, 0.175] {
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            t_center + rot * Vec3::new(cx_s + sx, 0.67, back_z),
+                            rot,
+                            Vec3::new(0.046, 0.56, 0.046),
+                            walnut_frame,
+                            Surface::DoorTimber,
+                        );
+                    }
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        t_center + rot * Vec3::new(cx_s, 0.92, back_z),
+                        rot,
+                        Vec3::new(0.42, 0.085, 0.048),
                         walnut_top,
                         Surface::LibraryReadingOak,
                     );
                     draw_box_projected(
                         &mut geom.foundation,
-                        t_center + Vec3::Y * 0.705,
+                        t_center + rot * Vec3::new(cx_s, 0.965, back_z),
                         rot,
-                        Vec3::new(1.62, 0.062, 0.80),
-                        walnut_frame,
-                        Surface::DoorTimber,
+                        Vec3::new(0.32, 0.016, 0.022),
+                        brass,
+                        Surface::Sheet,
                     );
-                    for (lx, lz) in [
-                        (-0.82_f32, -0.42_f32),
-                        (0.82, -0.42),
-                        (-0.82, 0.42),
-                        (0.82, 0.42),
-                    ] {
+                    for spx in [-0.10_f32, 0.0, 0.10] {
                         draw_box_projected(
                             &mut geom.foundation,
-                            t_center + rot * Vec3::new(lx, 0.365, lz),
+                            t_center + rot * Vec3::new(cx_s + spx, 0.66, back_z),
                             rot,
-                            Vec3::new(0.068, 0.73, 0.068),
+                            Vec3::new(0.036, 0.42, 0.028),
                             walnut_frame,
                             Surface::DoorTimber,
                         );
-                        draw_box_projected(
-                            &mut geom.foundation,
-                            t_center + rot * Vec3::new(lx, 0.045, lz),
-                            rot,
-                            Vec3::new(0.074, 0.07, 0.074),
-                            brass,
-                            Surface::Sheet,
-                        );
                     }
-                    // Open 4-legged walnut tavern chairs with burgundy leather cushions & slatted
-                    // backs shifted to `cz_s = ±0.76`, `back_z = ±0.96` so diners seated at `±0.66`
-                    // have zero calf/leg/skirt clipping through chair bases or backrests.
-                    for (cx_s, cz_s, back_z) in [
-                        (-0.48_f32, -0.76_f32, -0.96_f32),
-                        (0.48, -0.76, -0.96),
-                        (-0.48, 0.76, 0.96),
-                        (0.48, 0.76, 0.96),
-                    ] {
-                        // Upholstered leather/velvet seat cushion (`top = 0.443 m` under thighs).
-                        draw_box_projected(
-                            &mut geom.foundation,
-                            t_center + rot * Vec3::new(cx_s, 0.415, cz_s),
-                            rot,
-                            Vec3::new(0.42, 0.056, 0.40),
-                            seat_pad,
-                            Surface::CinemaCloth,
-                        );
-                        // Thin walnut seat apron rail underneath cushion (open air below `y = 0.356`).
-                        draw_box_projected(
-                            &mut geom.foundation,
-                            t_center + rot * Vec3::new(cx_s, 0.372, cz_s),
-                            rot,
-                            Vec3::new(0.40, 0.032, 0.38),
-                            walnut_frame,
-                            Surface::DoorTimber,
-                        );
-                        // 4 slender corner chair legs + side stretchers (zero central solid cube!).
-                        for (dlx, dlz) in [
-                            (-0.175_f32, -0.165_f32),
-                            (0.175, -0.165),
-                            (-0.175, 0.165),
-                            (0.175, 0.165),
-                        ] {
-                            draw_box_projected(
-                                &mut geom.foundation,
-                                t_center + rot * Vec3::new(cx_s + dlx, 0.19, cz_s + dlz),
-                                rot,
-                                Vec3::new(0.044, 0.38, 0.044),
-                                walnut_frame,
-                                Surface::DoorTimber,
-                            );
-                        }
-                        for side_x in [-0.175_f32, 0.175] {
-                            draw_box_projected(
-                                &mut geom.foundation,
-                                t_center + rot * Vec3::new(cx_s + side_x, 0.14, cz_s),
-                                rot,
-                                Vec3::new(0.028, 0.028, 0.32),
-                                walnut_frame,
-                                Surface::DoorTimber,
-                            );
-                        }
-                        // Open slatted walnut backrest at `back_z = ±0.96` (`+12 cm` extra coat clearance).
-                        for sx in [-0.175_f32, 0.175] {
-                            draw_box_projected(
-                                &mut geom.foundation,
-                                t_center + rot * Vec3::new(cx_s + sx, 0.67, back_z),
-                                rot,
-                                Vec3::new(0.046, 0.56, 0.046),
-                                walnut_frame,
-                                Surface::DoorTimber,
-                            );
-                        }
-                        draw_box_projected(
-                            &mut geom.foundation,
-                            t_center + rot * Vec3::new(cx_s, 0.92, back_z),
-                            rot,
-                            Vec3::new(0.42, 0.085, 0.048),
-                            walnut_top,
-                            Surface::LibraryReadingOak,
-                        );
-                        draw_box_projected(
-                            &mut geom.foundation,
-                            t_center + rot * Vec3::new(cx_s, 0.965, back_z),
-                            rot,
-                            Vec3::new(0.32, 0.016, 0.022),
-                            brass,
-                            Surface::Sheet,
-                        );
-                        for spx in [-0.10_f32, 0.0, 0.10] {
-                            draw_box_projected(
-                                &mut geom.foundation,
-                                t_center + rot * Vec3::new(cx_s + spx, 0.66, back_z),
-                                rot,
-                                Vec3::new(0.036, 0.42, 0.028),
-                                walnut_frame,
-                                Surface::DoorTimber,
-                            );
-                        }
-                    }
-                    let top_y = fy + 0.794;
-                    let center_glb =
-                        if urb.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern {
-                            "kits/models/dining_copper_soup_tureen.glb"
-                        } else {
-                            "kits/models/dining_artisan_pastry_stand.glb"
-                        };
+                }
+                let top_y = fy + 0.794;
+                let center_glb =
+                    if urb.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern {
+                        "kits/models/dining_copper_soup_tureen.glb"
+                    } else {
+                        "kits/models/dining_artisan_pastry_stand.glb"
+                    };
+                geom.outdoor_imports.push(ImportedFixture {
+                    path: center_glb,
+                    pose: Transform::from_translation(
+                        t_center + rot * Vec3::new(-0.14, 0.794, 0.0),
+                    )
+                    .with_rotation(rot),
+                });
+                geom.outdoor_imports.push(ImportedFixture {
+                    path: "kits/models/dining_carafe_and_teacups.glb",
+                    pose: Transform::from_translation(
+                        t_center + rot * Vec3::new(0.26, 0.794, 0.02),
+                    )
+                    .with_rotation(rot),
+                });
+                for (px_s, pz_s, pyaw) in [
+                    (-0.48_f32, -0.32_f32, 0.0_f32),
+                    (0.48, -0.32, 0.0),
+                    (-0.48, 0.32, std::f32::consts::PI),
+                    (0.48, 0.32, std::f32::consts::PI),
+                ] {
                     geom.outdoor_imports.push(ImportedFixture {
-                        path: center_glb,
+                        path: "kits/models/dining_porcelain_place_setting.glb",
                         pose: Transform::from_translation(
-                            t_center + rot * Vec3::new(-0.14, 0.794, 0.0),
+                            Vec3::new(t_center.x, top_y, t_center.z)
+                                + rot * Vec3::new(px_s, 0.0, pz_s),
                         )
-                        .with_rotation(rot),
+                        .with_rotation(rot * Quat::from_rotation_y(pyaw)),
                     });
-                    geom.outdoor_imports.push(ImportedFixture {
-                        path: "kits/models/dining_carafe_and_teacups.glb",
-                        pose: Transform::from_translation(
-                            t_center + rot * Vec3::new(0.26, 0.794, 0.02),
-                        )
-                        .with_rotation(rot),
-                    });
-                    for (px_s, pz_s, pyaw) in [
-                        (-0.48_f32, -0.32_f32, 0.0_f32),
-                        (0.48, -0.32, 0.0),
-                        (-0.48, 0.32, std::f32::consts::PI),
-                        (0.48, 0.32, std::f32::consts::PI),
-                    ] {
-                        geom.outdoor_imports.push(ImportedFixture {
-                            path: "kits/models/dining_porcelain_place_setting.glb",
-                            pose: Transform::from_translation(
-                                Vec3::new(t_center.x, top_y, t_center.z)
-                                    + rot * Vec3::new(px_s, 0.0, pz_s),
-                            )
-                            .with_rotation(rot * Quat::from_rotation_y(pyaw)),
-                        });
-                    }
                 }
             }
         }
@@ -6223,30 +6853,46 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     color([0.82, 0.78, 0.70], 1.0),
                     Surface::Terrazzo,
                 );
-                // Slim `0.22 m` perimeter dressed-stone walls: charcoal poché caps in ISO, full
-                // walls + glazed windows + timber ceiling/roof + warm sconces in ArchViz.
+                // Slim `0.22 m` perimeter dressed-stone walls: charcoal-black LINDEN poché caps
+                // with stepped back/front heights in ISO, full enclosure in ArchViz.
                 let wt = color([0.85, 0.81, 0.72], 1.0);
-                let cp = color([0.17, 0.18, 0.20], 1.0);
-                let sk = color([0.46, 0.30, 0.18], 1.0);
+                let cp = color(LINDEN_POCHE_RGB, 1.0);
+                let sk = color([0.36, 0.23, 0.14], 1.0);
                 let civ_t = sb.wall_spec().exterior_wall_thickness_m.clamp(0.18, 0.22);
                 let mut civ_cut = Batch::default();
                 let mut civ_av = Batch::default();
                 let mut civ_bulbs = Batch::default();
                 let mut civ_lights: Vec<Vec3> = Vec::with_capacity(4);
                 let up_h = ROTATED_ARCHVIZ_WALL_H - 0.86 + 0.04;
-                for (wpos, wsz) in [
-                    (Vec3::new(0.0, 0.50, 4.89), Vec3::new(13.9, 0.88, civ_t)),
+                for (wpos, wsz, is_back) in [
+                    (
+                        Vec3::new(0.0, 0.50, 4.89),
+                        Vec3::new(13.9, 0.88, civ_t),
+                        false,
+                    ),
                     (
                         Vec3::new(-6.89, 0.50, 0.0),
                         Vec3::new(civ_t, 0.88, 9.9 - civ_t * 2.0 - 0.04),
+                        true,
                     ),
                     (
                         Vec3::new(6.89, 0.50, 0.0),
                         Vec3::new(civ_t, 0.88, 9.9 - civ_t * 2.0 - 0.04),
+                        false,
                     ),
-                    (Vec3::new(-4.45, 0.50, -4.89), Vec3::new(4.9, 0.88, civ_t)),
-                    (Vec3::new(4.45, 0.50, -4.89), Vec3::new(4.9, 0.88, civ_t)),
+                    (
+                        Vec3::new(-4.45, 0.50, -4.89),
+                        Vec3::new(4.9, 0.88, civ_t),
+                        true,
+                    ),
+                    (
+                        Vec3::new(4.45, 0.50, -4.89),
+                        Vec3::new(4.9, 0.88, civ_t),
+                        true,
+                    ),
                 ] {
+                    let iso_h = if is_back { 1.44_f32 } else { 0.94_f32 };
+                    let iso_ext = (iso_h - 0.88).max(0.04);
                     draw_box_projected(
                         &mut geom.foundation,
                         center + Vec3::Y * floor_y + wpos,
@@ -6267,11 +6913,23 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     );
                     draw_box_projected(
                         &mut civ_cut,
-                        center + Vec3::Y * (floor_y + 0.965) + Vec3::new(wpos.x, 0.0, wpos.z),
+                        center
+                            + Vec3::Y * (floor_y + 0.06 + 0.88 + iso_ext * 0.5)
+                            + Vec3::new(wpos.x, 0.0, wpos.z),
                         Quat::IDENTITY,
-                        Vec3::new(wsz.x + 0.018, 0.044, wsz.z + 0.018),
+                        Vec3::new(wsz.x, iso_ext, wsz.z),
+                        wt,
+                        Surface::TowerDressedStone,
+                    );
+                    draw_box_projected(
+                        &mut civ_cut,
+                        center
+                            + Vec3::Y * (floor_y + 0.06 + iso_h + 0.028)
+                            + Vec3::new(wpos.x, 0.0, wpos.z),
+                        Quat::IDENTITY,
+                        Vec3::new(wsz.x + 0.024, 0.056, wsz.z + 0.024),
                         cp,
-                        Surface::Concrete,
+                        LINDEN_POCHE_SURFACE,
                     );
                     draw_box_projected(
                         &mut civ_av,
@@ -8098,17 +8756,25 @@ fn emit_beveled_snowbank_berm(
     }
 }
 
+/// Filter out stray exterior patio counter anchors that sat on the concrete sidewalk apron of
+/// `OakAndBrassTavern` (`G-W12-5` Part 3).
+fn should_skip_rotated_exterior_fixture(role: &str) -> bool {
+    role.starts_with("patio_bistro_table")
+}
+
 fn emit_q011_rural_fixture(batch: &mut Batch, base: Vec3, rot: Quat, role: &str) {
     let oak = color([0.52, 0.34, 0.20], 1.0);
+    let walnut = color([0.34, 0.21, 0.12], 1.0);
     let pine = color([0.68, 0.50, 0.31], 1.0);
     let iron = color([0.23, 0.24, 0.27], 1.0);
     let brass = color([0.85, 0.69, 0.34], 1.0);
     let linen = color([0.89, 0.86, 0.79], 1.0);
+    let porcelain = color([0.92, 0.92, 0.90], 1.0);
     let quilt = color([0.32, 0.46, 0.56], 1.0);
     let grain = color([0.74, 0.56, 0.32], 1.0);
 
     match role {
-        "hearth_cookstove" => {
+        "hearth_cookstove" | "brass_hearth_stove" => {
             draw_box_projected(
                 batch,
                 base + Vec3::Y * 0.44,
@@ -8132,6 +8798,113 @@ fn emit_q011_rural_fixture(batch: &mut Batch, base: Vec3, rot: Quat, role: &str)
                 Vec3::new(0.22, 0.92, 0.22),
                 iron,
                 Surface::Sheet,
+            );
+        }
+        "oak_bar_counter" | "espresso_counter" => {
+            // Panelled walnut tavern bar counter with brass footrail, polished oak bar top & tap font.
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.48,
+                rot,
+                Vec3::new(1.92, 0.96, 0.66),
+                walnut,
+                Surface::DoorTimber,
+            );
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.99,
+                rot,
+                Vec3::new(2.04, 0.075, 0.78),
+                oak,
+                Surface::LibraryReadingOak,
+            );
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.0, 0.16, -0.40),
+                rot,
+                Vec3::new(1.86, 0.04, 0.04),
+                brass,
+                Surface::Sheet,
+            );
+            for tx in [-0.36_f32, 0.36] {
+                draw_box_projected(
+                    batch,
+                    base + rot * Vec3::new(tx, 1.18, 0.0),
+                    rot,
+                    Vec3::new(0.10, 0.32, 0.10),
+                    brass,
+                    Surface::Sheet,
+                );
+            }
+        }
+        "tavern_dining_table_a" | "tavern_dining_table_b" | "cafe_table" => {
+            // Open 4-legged walnut bistro/tavern table with brass foot ferrules.
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.75,
+                rot,
+                Vec3::new(1.22, 0.055, 0.84),
+                oak,
+                Surface::LibraryReadingOak,
+            );
+            for (lx, lz) in [
+                (-0.50_f32, -0.32_f32),
+                (0.50, -0.32),
+                (-0.50, 0.32),
+                (0.50, 0.32),
+            ] {
+                draw_box_projected(
+                    batch,
+                    base + rot * Vec3::new(lx, 0.36, lz),
+                    rot,
+                    Vec3::new(0.056, 0.72, 0.056),
+                    walnut,
+                    Surface::DoorTimber,
+                );
+                draw_box_projected(
+                    batch,
+                    base + rot * Vec3::new(lx, 0.04, lz),
+                    rot,
+                    Vec3::new(0.064, 0.06, 0.064),
+                    brass,
+                    Surface::Sheet,
+                );
+            }
+        }
+        "restroom_toilet" => {
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.0, 0.20, 0.08),
+                rot,
+                Vec3::new(0.38, 0.40, 0.48),
+                porcelain,
+                Surface::ResidentialLimestone,
+            );
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.0, 0.56, -0.20),
+                rot,
+                Vec3::new(0.42, 0.46, 0.20),
+                porcelain,
+                Surface::ResidentialLimestone,
+            );
+        }
+        "restroom_vanity" => {
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.40,
+                rot,
+                Vec3::new(0.76, 0.80, 0.48),
+                walnut,
+                Surface::DoorTimber,
+            );
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.82,
+                rot,
+                Vec3::new(0.80, 0.06, 0.52),
+                porcelain,
+                Surface::ResidentialLimestone,
             );
         }
         "farmhouse_trestle_table" | "moisture_scale_desk" | "dry_goods_counter" => {
@@ -8703,13 +9476,13 @@ fn emit_non_grid_interior_wall(
     if span < 0.12 {
         return;
     }
-    let oak_trim = color([0.48, 0.34, 0.22], 1.0);
-    let door_jamb = color([0.40, 0.28, 0.18], 1.0);
-    let poche_cap = color([0.19, 0.20, 0.22], 1.0);
+    let oak_trim = color([0.44, 0.30, 0.18], 1.0);
+    let door_jamb = color([0.36, 0.24, 0.15], 1.0);
+    let poche_cap = color(LINDEN_POCHE_RGB, 1.0);
     let crown_tint = color([0.95, 0.94, 0.90], 1.0);
-    let baseboard_h = 0.12_f32;
+    let baseboard_h = 0.125_f32;
     let crown_h = 0.085_f32;
-    let cap_h = 0.045_f32;
+    let cap_h = 0.056_f32;
 
     let emit_box = |batch: &mut Batch,
                     lo: f32,
@@ -8830,7 +9603,7 @@ fn emit_non_grid_interior_wall(
                     0.0,
                     wall_t + 0.02,
                     poche_cap,
-                    Surface::Concrete,
+                    LINDEN_POCHE_SURFACE,
                 );
             }
         }
@@ -9024,7 +9797,7 @@ fn emit_non_grid_interior_wall(
                 0.0,
                 wall_t + 0.02,
                 poche_cap,
-                Surface::Concrete,
+                LINDEN_POCHE_SURFACE,
             );
         }
     }
@@ -9698,8 +10471,18 @@ pub(super) fn build_active_non_grid_interior_batch(
         );
     }
 
-    // 2. Perimeter walls (`0.18 m` thick): low `0.95 m` charcoal-poché cutaway in ISO;
-    //    full-height plastered walls with daylight windows & bright warm ceiling in ArchViz.
+    // 2. Perimeter walls (`0.18 m` thick): stepped back (`1.46 m`) vs front (`0.96 m`) matte
+    //    charcoal-black poché cutaway in ISO; full-height windowed enclosure in ArchViz.
+    let iso_cam_xz = Vec3::new(36.0, 0.0, 40.0).normalize();
+    let wall_h_for = |outward_local: Vec3| -> f32 {
+        if archviz {
+            (storey_h - 0.08).clamp(2.50, 3.22)
+        } else if (rot * outward_local).dot(iso_cam_xz) < 0.12 {
+            NON_GRID_ISO_BACK_WALL_H
+        } else {
+            NON_GRID_ISO_CUTAWAY_WALL_H
+        }
+    };
     let wall_h = if archviz {
         (storey_h - 0.08).clamp(2.50, 3.22)
     } else {
@@ -9723,7 +10506,7 @@ pub(super) fn build_active_non_grid_interior_batch(
         -hd,
         hd,
         floor_top_y,
-        wall_h,
+        wall_h_for(Vec3::X),
         wall_t,
         wall_tint,
         wall_surf,
@@ -9741,7 +10524,7 @@ pub(super) fn build_active_non_grid_interior_batch(
         -hd,
         hd,
         floor_top_y,
-        wall_h,
+        wall_h_for(Vec3::NEG_X),
         wall_t,
         wall_tint,
         wall_surf,
@@ -9762,7 +10545,7 @@ pub(super) fn build_active_non_grid_interior_batch(
         z_lo,
         z_hi,
         floor_top_y,
-        wall_h,
+        wall_h_for(Vec3::Z),
         wall_t,
         wall_tint,
         wall_surf,
@@ -9780,7 +10563,7 @@ pub(super) fn build_active_non_grid_interior_batch(
         z_lo,
         z_hi,
         floor_top_y,
-        wall_h,
+        wall_h_for(Vec3::NEG_Z),
         wall_t,
         wall_tint,
         wall_surf,
@@ -10280,6 +11063,38 @@ mod tests {
         );
 
         assert!(cutaway.has_any_content(), "ISO cutaway poché cap must emit");
+        let expected_poche = color(LINDEN_POCHE_RGB, 1.0);
+        assert!(
+            cutaway.colors.iter().any(|c| {
+                (c[0] - expected_poche[0]).abs() < 1e-4
+                    && (c[1] - expected_poche[1]).abs() < 1e-4
+                    && (c[2] - expected_poche[2]).abs() < 1e-4
+            }),
+            "ISO cutaway poché cap must emit crisp matte charcoal-black LINDEN tint"
+        );
+        let max_cutaway_y = cutaway
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_cutaway_y >= floor_y + 1.48,
+            "raised back ISO cutaway walls must reach architectural model height (>= 1.48 m), got {:.3}",
+            max_cutaway_y - floor_y
+        );
+        assert!(
+            archviz
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::CinemaCloth),
+            "ArchViz tavern walls must include framed canvas artwork trim"
+        );
+        assert!(
+            should_skip_rotated_exterior_fixture("patio_bistro_table_west")
+                && should_skip_rotated_exterior_fixture("patio_bistro_table_east")
+                && !should_skip_rotated_exterior_fixture("oak_bar_counter"),
+            "stray exterior patio sidewalk counter anchors must be skipped while interior bar remains"
+        );
         assert!(
             archviz
                 .surface_quads
@@ -10462,5 +11277,97 @@ mod tests {
                 "snowbank must form a crowned beveled ridge (inner={inner_toe_h:.3}, crest={crest_h:.3}, outer={outer_toe_h:.3})"
             );
         }
+    }
+
+    #[test]
+    fn tavern_exterior_apron_uses_dressed_limestone_and_cobble_with_matte_poche_caps() {
+        let patio_obb = worldgen::OrientedBox {
+            center: [55358.69, -270028.18],
+            half_extents: [5.95, 1.6],
+            angle_rad: 1.1238,
+        };
+        let bldg_center = [55352.74, -270025.33];
+        let mut apron_batch = Batch::default();
+        emit_rotated_patio_apron(
+            &mut apron_batch,
+            patio_obb,
+            bldg_center,
+            55344.0,
+            -270048.0,
+            10.0,
+            10.2,
+            true,
+            Lod::Near,
+        );
+        assert!(apron_batch.has_any_content());
+        assert!(
+            apron_batch
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::ResidentialLimestone),
+            "tavern apron must include dressed limestone kerb coping & threshold sill"
+        );
+        assert!(
+            apron_batch
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::TowerDressedStone),
+            "tavern apron must include dressed limestone ashlar paving bays"
+        );
+        assert!(
+            apron_batch
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::ParkSetts),
+            "tavern apron must include granite cobble-sett border & corner keystones"
+        );
+        assert!(
+            !apron_batch
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::FrontageBroomConcrete),
+            "tavern apron must not regress to flat grey FrontageBroomConcrete slap-on slab"
+        );
+
+        // Verify charcoal poché caps use ultra-matte non-wet `LINDEN_POCHE_SURFACE` (never wet Concrete).
+        let mut base = Batch::default();
+        let mut cutaway = Batch::default();
+        let mut archviz = Batch::default();
+        emit_rotated_interior_cell_dual_mode(
+            &mut base,
+            &mut cutaway,
+            &mut archviz,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            10.0,
+            2.0,
+            2.0,
+            0,
+            0,
+            4,
+            4,
+            false,
+            color([0.62, 0.44, 0.27], 1.0),
+            Surface::LivingParquet,
+            color([0.66, 0.42, 0.31], 1.0),
+            Surface::StripBrick,
+            color([0.90, 0.86, 0.78], 1.0),
+            worldgen::ArchitecturalWallSpec::SLIM_DEFAULT,
+            |x, z| x == 0 || z == 0,
+        );
+        assert!(
+            cutaway
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == LINDEN_POCHE_SURFACE),
+            "ISO cutaway charcoal poché top caps must use matte non-wet LINDEN_POCHE_SURFACE"
+        );
+        assert!(
+            !cutaway
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::Concrete),
+            "ISO cutaway charcoal poché top caps must not use wet-puddle Surface::Concrete"
+        );
     }
 }

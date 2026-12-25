@@ -10,7 +10,10 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::Exposure,
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
-    light::{AtmosphereEnvironmentMapLight, EnvironmentMapLight, GeneratedEnvironmentMapLight},
+    light::{
+        AtmosphereEnvironmentMapLight, EnvironmentMapLight, GeneratedEnvironmentMapLight,
+        VolumetricFog,
+    },
     pbr::{DistanceFog, FogFalloff},
     post_process::bloom::Bloom,
     prelude::*,
@@ -46,8 +49,8 @@ pub const DEFAULT_SHADOWED_STREET_LAMP_BUDGET: usize = 4;
 pub const MAX_LOGICAL_LIGHT_TREE_LIGHTS: usize = 4_096;
 const LIGHT_TREE_LEAF_CAPACITY: usize = 4;
 const STREET_LAMP_HEIGHT: f32 = 3.30;
-const STREET_LAMP_LUMENS: f32 = 46_000.0;
-const STREET_LAMP_RANGE: f32 = 19.5;
+const STREET_LAMP_LUMENS: f32 = 52_000.0;
+const STREET_LAMP_RANGE: f32 = 24.0;
 const NIGHT_LAMP_INTENSITY_CAP_LUMENS: f32 = 60_000.0;
 const ECS_WINDOW_LAMP_ID_TAG: u64 = 0x4000_0000_0000_0000;
 
@@ -108,7 +111,7 @@ impl LogicalLight {
             world_point,
             position,
             direction: Vec3::NEG_Y,
-            color: Color::srgb(1.0, 0.82, 0.56),
+            color: Color::srgb(1.0, 0.76, 0.40),
             flux_lumens: STREET_LAMP_LUMENS,
             range_m: STREET_LAMP_RANGE,
             cos_theta_o: -1.0,
@@ -1095,6 +1098,7 @@ struct StreetLampPool {
     last_shadow_budget: usize,
     traffic_refresh_counter: u32,
     applied_nee_bounce: bool,
+    last_enclosed_indoor: bool,
     pending_pool_apply: bool,
     entities: Vec<Entity>,
 }
@@ -1284,7 +1288,13 @@ pub fn compute_aerial_perspective_fog(
     indoors: bool,
 ) -> (FogFalloff, f32) {
     if archviz && indoors {
-        return (FogFalloff::ExponentialSquared { density: 0.00002 }, 0.20);
+        return (
+            FogFalloff::Linear {
+                start: 100_000.0,
+                end: 200_000.0,
+            },
+            0.0,
+        );
     }
     let day = daylight_factor.clamp(0.0, 1.0);
     let (base_density, max_alpha) = match weather {
@@ -1302,7 +1312,7 @@ pub fn compute_aerial_perspective_fog(
                 (0.00044, 0.90)
             }
         }
-        WeatherKind::Rain => (if geology_v3 { 0.00062 } else { 0.00086 }, 0.93),
+        WeatherKind::Rain => (if geology_v3 { 0.00038 } else { 0.00054 }, 0.86),
         WeatherKind::Storm => (if geology_v3 { 0.00115 } else { 0.00155 }, 0.95),
         WeatherKind::Fog => (if geology_v3 { 0.00220 } else { 0.00310 }, 0.97),
     };
@@ -1552,9 +1562,9 @@ pub fn compute_circadian_lighting(
         .powf(0.62);
     let day_lux = tier.sun_illuminance() * elev_lux_curve * weather_scale;
     let base_moonlight_lux = match weather.kind {
-        WeatherKind::Clear | WeatherKind::ColdSnap => 78.0,
-        WeatherKind::Overcast | WeatherKind::Fog => 44.0,
-        WeatherKind::Rain | WeatherKind::Storm => 34.0,
+        WeatherKind::Clear | WeatherKind::ColdSnap => 34.0,
+        WeatherKind::Overcast | WeatherKind::Fog => 28.0,
+        WeatherKind::Rain | WeatherKind::Storm => 26.0,
     };
     let moonlight_lux = if sun_elevation_deg < 0.0 {
         base_moonlight_lux
@@ -1573,10 +1583,12 @@ pub fn compute_circadian_lighting(
         day_lux.max(moonlight_lux)
     };
 
-    // Kelvin color temperature ramp: warm dawn/dusk amber -> daylight 5600K -> cool moonlight/storm.
+    // Kelvin color temperature ramp: warm dawn/dusk amber -> daylight 5600K -> deep midnight indigo.
+    // Deep nocturnal moonlight chromaticity keeps `Atmosphere::earth` a rich midnight indigo sky
+    // while giving subtle moonlit cornice modeling across rooflines.
     let noon_rgb = [1.0, 0.95, 0.88];
     let golden_rgb = [1.0, 0.69, 0.42];
-    let night_rgb = [0.46, 0.56, 0.78];
+    let night_rgb = [0.08, 0.12, 0.22];
     let storm_tint = [0.80, 0.86, 0.95];
 
     let day_rgb = lerp_rgb(noon_rgb, golden_rgb, horizon_warmth * 0.88);
@@ -1590,59 +1602,65 @@ pub fn compute_circadian_lighting(
     }
     let sun_color = Color::srgb(sun_rgb[0], sun_rgb[1], sun_rgb[2]);
 
-    // Rich cool-sky shadow bounce contrasts warm sunlight on clear days while nocturnal ambient
-    // stays genuinely dark twilight (exposing ~0.015..0.04 linear on unlit stone at EV100 ~7.45)
-    // so warm streetlamps, doorway sconces, and glowing windows pop vividly without shadow crush
-    // (`vp_p10_luma > 8.0`, neutral-cool CIE Lab b*).
+    // Rich cool-sky shadow bounce contrasts warm sunlight on clear days; deep indigo nocturnal
+    // ambient (`42..56`) keeps dark masonry & streets rich without flat grey twilight washout
+    // while Rain trims diffuse overcast haze so dark wet stone & glossy puddles pop crisply.
     let ambient_rgb = match weather.kind {
         WeatherKind::Overcast | WeatherKind::Fog => {
-            lerp_rgb([0.36, 0.42, 0.54], [0.84, 0.89, 0.96], night_to_dawn_fill)
+            lerp_rgb([0.22, 0.28, 0.42], [0.82, 0.87, 0.95], night_to_dawn_fill)
         }
         WeatherKind::Rain | WeatherKind::Storm => {
-            lerp_rgb([0.32, 0.38, 0.50], [0.76, 0.83, 0.93], night_to_dawn_fill)
+            lerp_rgb([0.20, 0.26, 0.40], [0.64, 0.72, 0.86], night_to_dawn_fill)
         }
-        _ => lerp_rgb([0.34, 0.43, 0.58], [0.74, 0.86, 1.00], night_to_dawn_fill),
+        _ => lerp_rgb([0.24, 0.30, 0.46], [0.74, 0.86, 1.00], night_to_dawn_fill),
     };
     let ambient_color = Color::srgb(ambient_rgb[0], ambient_rgb[1], ambient_rgb[2]);
-    let ambient_brightness = lerp(86.0, 1_080.0, night_to_dawn_fill)
+    let ambient_brightness = lerp(74.0, 1_080.0, night_to_dawn_fill)
         * match weather.kind {
-            WeatherKind::Storm => lerp(1.06, 1.52, night_to_dawn_fill),
-            WeatherKind::Rain | WeatherKind::Fog | WeatherKind::Overcast => {
-                lerp(1.04, 1.56, night_to_dawn_fill)
-            }
-            _ => lerp(1.08, 1.20, night_to_dawn_fill),
+            WeatherKind::Storm => lerp(0.80, 0.62, night_to_dawn_fill),
+            WeatherKind::Rain => lerp(0.92, 0.68, night_to_dawn_fill),
+            WeatherKind::Fog => lerp(0.82, 1.04, night_to_dawn_fill),
+            WeatherKind::Overcast => lerp(1.12, 1.18, night_to_dawn_fill),
+            _ => lerp(1.04, 1.18, night_to_dawn_fill),
         };
 
     let ibl_cloud_boost = match weather.kind {
-        WeatherKind::Overcast | WeatherKind::Fog => lerp(1.0, 1.28, night_to_dawn_fill),
-        WeatherKind::Rain => lerp(1.0, 1.25, night_to_dawn_fill),
-        WeatherKind::Storm => lerp(1.0, 1.18, night_to_dawn_fill),
+        WeatherKind::Overcast | WeatherKind::Fog => lerp(0.96, 1.12, night_to_dawn_fill),
+        WeatherKind::Rain => lerp(0.90, 0.64, night_to_dawn_fill),
+        WeatherKind::Storm => lerp(0.84, 0.60, night_to_dawn_fill),
         _ => 1.0,
     };
-    let atmosphere_ibl_intensity = lerp(0.20, 1.62, night_to_dawn_fill) * ibl_cloud_boost;
+    let atmosphere_ibl_intensity = lerp(0.21, 1.62, night_to_dawn_fill) * ibl_cloud_boost;
 
     // Couple EV100 smoothly to effective scene luminance so overcast dawn/midday lift cleanly
-    // while clear noon preserves texture relief on bright sunlit limestone and concrete.
+    // while clear noon preserves texture relief and Rain retains rich wet-stone dynamic range.
     let peak_lux = tier.sun_illuminance().max(1.0);
     let effective_lux = (day_lux + ambient_brightness * 2.15).max(160.0);
     let lux_ev_offset = (effective_lux / (peak_lux + 840.0 * 1.20 * 2.15))
         .clamp(0.05, 1.0)
         .log2()
         * 0.56;
-    let clear_noon_ev = tier.sun_exposure_ev100() - 0.24;
-    // Urban overcast cloud decks scatter ambient skyglow back down (`7.65 >= 7.55` EV100),
-    // whereas clear/fog/storm nights sit at `7.45 <= 7.50` EV100 for moody contrast without black crush.
-    let night_ev = match weather.kind {
-        WeatherKind::Overcast => 7.65,
-        _ => 7.45,
+    let rain_ev_guard = if matches!(weather.kind, WeatherKind::Rain | WeatherKind::Storm) {
+        0.48 * solar_presence
+    } else {
+        0.0
     };
-    let target_day_ev = (clear_noon_ev + lux_ev_offset).clamp(night_ev + 0.85, clear_noon_ev);
+    let clear_noon_ev = tier.sun_exposure_ev100() - 0.24;
+    // Urban overcast cloud decks scatter ambient skyglow back down (`7.60 >= 7.55` EV100),
+    // whereas clear/fog/storm nights sit at the RTX 4090 calibrated nocturnal sweet spot (`7.05`
+    // EV100) so warm amber streetlamp pools pop against midnight indigo without crushing foreground actors.
+    let night_ev = match weather.kind {
+        WeatherKind::Overcast => 7.60,
+        _ => 7.05,
+    };
+    let target_day_ev =
+        (clear_noon_ev + lux_ev_offset + rain_ev_guard).clamp(night_ev + 0.85, clear_noon_ev);
     let exposure_ev100 = lerp(night_ev, target_day_ev, solar_presence.powf(0.45));
 
     let night_fog = match weather.kind {
-        WeatherKind::Clear | WeatherKind::ColdSnap => [0.042, 0.056, 0.095],
+        WeatherKind::Clear | WeatherKind::ColdSnap => [0.022, 0.032, 0.062],
         WeatherKind::Overcast | WeatherKind::Fog | WeatherKind::Rain | WeatherKind::Storm => {
-            [0.038, 0.048, 0.076]
+            [0.020, 0.028, 0.052]
         }
     };
     let dawn_fog = [0.84, 0.67, 0.56];
@@ -1711,7 +1729,7 @@ pub fn compute_circadian_lighting(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync(
     expedition: Res<Expedition>,
     visuals: Option<Res<LaunchVisuals>>,
@@ -1732,8 +1750,13 @@ pub(crate) fn sync(
             Option<&mut AtmosphereEnvironmentMapLight>,
             Option<&mut ColorGrading>,
             Option<&mut Bloom>,
+            Option<&Transform>,
+            Option<&mut VolumetricFog>,
         ),
-        With<Camera3d>,
+        (
+            With<Camera3d>,
+            Without<crate::assembly_view::subway::StreetSun>,
+        ),
     >,
     mut ambient: Option<ResMut<GlobalAmbientLight>>,
     dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
@@ -1753,8 +1776,26 @@ pub(crate) fn sync(
     let tier = quality.as_deref().copied().unwrap_or_default();
     let studio_sunlight = visuals.as_deref().and_then(|v| v.studio_sunlight);
     let below_street = subway::below_street(world);
-    let indoors = world.active_building_plan().is_some();
+    let legacy_indoors = world.active_building_plan().is_some();
     let archviz = expedition.is_archviz();
+    let cam_world_xz = archviz
+        .then(|| {
+            camera_query.iter().find_map(|(_, _, _, _, _, tf_opt, _)| {
+                tf_opt.map(|tf| {
+                    [
+                        f64::from(expedition.render_origin.x) + f64::from(tf.translation.x),
+                        f64::from(expedition.render_origin.y) + f64::from(tf.translation.z),
+                    ]
+                })
+            })
+        })
+        .flatten();
+    let indoors = crate::assembly_view::interior_light::is_viewer_or_camera_indoors(
+        world,
+        cam_world_xz,
+        expedition.force_exterior,
+    );
+    let enclosed_archviz_indoor = indoors && archviz && !below_street;
     let power_on = world.district_utilities_at(world.player()).power_on;
     let minute = world.world_clock().minute_of_day % 1440;
 
@@ -1812,12 +1853,22 @@ pub(crate) fn sync(
         } else {
             1.0
         };
-        let target_brightness = next.ambient_brightness * dx12_boost;
+        let (target_brightness, target_ambient_color) = if enclosed_archviz_indoor {
+            // Keep enclosed roofed ArchViz rooms free of outdoor fog haze while providing soft
+            // warm-neutral bounce (`95..135`) so walnut chairs, oak wainscot, parquet, art, and
+            // seated diners stay richly legible around shadowed ~2700K pendant pools (0% crush).
+            (
+                (next.ambient_brightness * 0.13).clamp(95.0, 135.0) * dx12_boost,
+                Color::srgb(0.68, 0.72, 0.80),
+            )
+        } else {
+            (next.ambient_brightness * dx12_boost, next.ambient_color)
+        };
         if (global_ambient.brightness - target_brightness).abs() > 0.5 {
             global_ambient.brightness = target_brightness;
         }
-        if global_ambient.color != next.ambient_color {
-            global_ambient.color = next.ambient_color;
+        if global_ambient.color != target_ambient_color {
+            global_ambient.color = target_ambient_color;
         }
     }
 
@@ -1826,7 +1877,9 @@ pub(crate) fn sync(
             next.sun_color.to_srgba().red,
             next.sun_color.to_srgba().green,
             next.sun_color.to_srgba().blue,
-            if next.daylight_factor > 0.1 {
+            if enclosed_archviz_indoor {
+                0.0
+            } else if next.daylight_factor > 0.1 {
                 0.32
             } else {
                 0.02
@@ -1852,30 +1905,63 @@ pub(crate) fn sync(
         let dusk = (1.0 - next.daylight_factor).clamp(0.0, 1.0);
         let golden = (1.0 - ((next.sun_elevation_deg - 10.0).abs() / 12.0)).clamp(0.0, 1.0)
             * (1.0 - dusk * 0.45);
-        let wet_overcast = matches!(
-            next.weather_kind,
-            WeatherKind::Overcast | WeatherKind::Rain | WeatherKind::Storm | WeatherKind::Fog
-        );
-        // Gentle indoor cutaway midday exposure lift (-0.32 EV) keeps timber, terrazzo, and
-        // domestic furniture rich and luminous without washing out sunlit exterior masonry.
-        let target_ev = if indoors && !below_street {
+        let wet_rain = matches!(next.weather_kind, WeatherKind::Rain | WeatherKind::Storm);
+        let misty = matches!(next.weather_kind, WeatherKind::Overcast | WeatherKind::Fog);
+        let target_vol_ambient = if enclosed_archviz_indoor {
+            0.0
+        } else if wet_rain {
+            0.03
+        } else {
+            0.08
+        };
+        let target_ibl = if enclosed_archviz_indoor {
+            (next.atmosphere_ibl_intensity * 0.16).clamp(0.18, 0.26)
+        } else {
+            next.atmosphere_ibl_intensity
+        };
+        // Enclosed ArchViz interiors calibrate exposure (`7.70..8.05`) cleanly for ~2700K shadowed
+        // hero pendants with zero fog veil and zero dark-wood black crush; legacy ISO cutaways keep
+        // their gentle midday lift.
+        let target_ev = if enclosed_archviz_indoor {
+            (next.exposure_ev100 - 0.20).clamp(7.70, 8.05)
+        } else if legacy_indoors && !below_street {
             next.exposure_ev100 - 0.32 * next.daylight_factor
         } else {
             next.exposure_ev100
         };
-        let target_temp =
-            0.012 + 0.030 * golden + if indoors { 0.018 * dusk } else { -0.022 * dusk }
-                - if wet_overcast { 0.010 } else { 0.0 };
-        let target_sat = 1.09 + 0.04 * golden
-            - if wet_overcast { 0.04 } else { 0.0 }
-            - if indoors { 0.0 } else { 0.03 * dusk };
-        let target_mid_contrast =
-            1.12 + 0.03 * golden + 0.04 * dusk - if wet_overcast { 0.03 } else { 0.0 };
-        let target_shadow_contrast = lerp(1.02, 1.06, dusk);
-        let target_shadow_gain = lerp(1.01, 0.96, dusk) + 0.04 * golden;
-        let target_shadow_sat = 1.03 + 0.04 * dusk;
-        let target_bloom = 0.10 + 0.020 * golden + 0.060 * dusk;
-        for (exposure, fog, ibl, grading, bloom) in &mut camera_query {
+        let (
+            target_temp,
+            target_sat,
+            target_mid_contrast,
+            target_shadow_contrast,
+            target_shadow_gain,
+            target_shadow_sat,
+            target_bloom,
+        ) = if enclosed_archviz_indoor {
+            (0.014, 1.08, 1.08, 1.03, 1.02, 1.04, 0.11)
+        } else {
+            let temp = 0.012 + 0.030 * golden + if indoors { 0.018 * dusk } else { -0.022 * dusk }
+                - if misty { 0.010 } else { 0.0 };
+            let sat = 1.09 + 0.04 * golden + if wet_rain { 0.05 } else { 0.0 }
+                - if misty { 0.03 } else { 0.0 }
+                - if indoors { 0.0 } else { 0.02 * dusk };
+            let mid_c = 1.10 + 0.03 * golden + 0.03 * dusk + if wet_rain { 0.04 } else { 0.0 }
+                - if misty { 0.02 } else { 0.0 };
+            let sh_c = if wet_rain && dusk < 0.35 {
+                1.05
+            } else {
+                lerp(1.03, 1.06, dusk)
+            };
+            let sh_g = if wet_rain && dusk < 0.35 {
+                1.00
+            } else {
+                lerp(1.00, 1.00, dusk) + 0.02 * golden
+            };
+            let sh_s = 1.03 + 0.03 * dusk + if wet_rain { 0.03 } else { 0.0 };
+            let bloom = 0.09 + 0.020 * golden + 0.055 * dusk;
+            (temp, sat, mid_c, sh_c, sh_g, sh_s, bloom)
+        };
+        for (exposure, fog, ibl, grading, bloom, _, vol_fog) in &mut camera_query {
             if let Some(mut exp) = exposure
                 && (exp.ev100 - target_ev).abs() > 1e-3
             {
@@ -1886,10 +1972,15 @@ pub(crate) fn sync(
                 fog.directional_light_color = dir_color;
                 fog.falloff = next_falloff.clone();
             }
-            if let Some(mut env_ibl) = ibl
-                && (env_ibl.intensity - next.atmosphere_ibl_intensity).abs() > 1e-3
+            if let Some(mut vf) = vol_fog
+                && (vf.ambient_intensity - target_vol_ambient).abs() > 1e-4
             {
-                env_ibl.intensity = next.atmosphere_ibl_intensity;
+                vf.ambient_intensity = target_vol_ambient;
+            }
+            if let Some(mut env_ibl) = ibl
+                && (env_ibl.intensity - target_ibl).abs() > 1e-3
+            {
+                env_ibl.intensity = target_ibl;
             }
             if let Some(mut grade) = grading {
                 grade.global.temperature = target_temp;
@@ -1911,10 +2002,10 @@ pub(crate) fn sync(
     if let (Some(assets), Some(mats)) = (view_assets.as_deref(), materials.as_deref_mut()) {
         crate::assembly_view::surfaces::apply_weather_wetness(assets, mats, next.weather_kind);
         if let Some(mut bulb_mat) = mats.get_mut(&assets.lamp_bulb) {
-            // Scale luminaire emissive relative to active camera EV100 so dawn/overcast bulbs remain
-            // visibly warm-amber against brighter overcast skies without blowing out deep night frames.
+            // Warm 2400K incandescent amber filament chromaticity scaled gently with EV100 so
+            // sconce/lantern globes glow rich golden-amber instead of blowing into white cubes.
             let glow = desired_bulb_gain;
-            bulb_mat.emissive = LinearRgba::rgb(34.0 * glow, 22.0 * glow, 8.5 * glow);
+            bulb_mat.emissive = LinearRgba::rgb(16.0 * glow, 7.0 * glow, 1.5 * glow);
             *applied_bulb_gain = Some(desired_bulb_gain);
         }
     }
@@ -2081,6 +2172,18 @@ fn sync_street_lamp_pool(
             )
         },
     );
+    let cam_world_xz = expedition.is_archviz().then(|| {
+        [
+            f64::from(origin.x) + f64::from(cam_pos.x),
+            f64::from(origin.y) + f64::from(cam_pos.z),
+        ]
+    });
+    let enclosed_archviz_indoor = crate::assembly_view::interior_light::is_viewer_or_camera_indoors(
+        world,
+        cam_world_xz,
+        expedition.force_exterior,
+    ) && expedition.is_archviz()
+        && !subway::below_street(world);
 
     let util_epoch = compute_utility_epoch(world, player);
     let curbside_count = curbside_lamps.iter().count();
@@ -2105,7 +2208,8 @@ fn sync_street_lamp_pool(
         || pool
             .last_cam_fwd
             .is_none_or(|prev| prev.dot(cam_fwd) < 0.985)
-        || pool.last_shadow_budget != max_shadowed_budget;
+        || pool.last_shadow_budget != max_shadowed_budget
+        || pool.last_enclosed_indoor != enclosed_archviz_indoor;
     let needs_reselect =
         needs_rebuild || cam_shifted || pool.entities.is_empty() || pool.pending_pool_apply;
 
@@ -2179,20 +2283,22 @@ fn sync_street_lamp_pool(
                             let nx = out_x / len;
                             let nz = out_z / len;
 
-                            // Warm amber doorway sconce pair flanking non-grid building entries.
+                            // Tempered warm amber doorway sconce flanking non-grid building entries
+                            // (offset 0.95 m off facade plaster so it bathes the stoop warmly without
+                            // burning a circular white hotspot onto the wall).
                             let sconce_pos = Vec3::new(
-                                door_rel.x + nx * 0.55,
-                                base_y + 1.92,
-                                door_rel.z + nz * 0.55,
+                                door_rel.x + nx * 0.95,
+                                base_y + 2.08,
+                                door_rel.z + nz * 0.95,
                             );
                             logical_lights.push(LogicalLight {
                                 id: 0x2000_0000_0000_0000_u64 ^ b.id,
                                 world_point: b.door_world,
                                 position: sconce_pos,
                                 direction: Vec3::new(nx * 0.65, -0.76, nz * 0.65).normalize(),
-                                color: Color::srgb(1.0, 0.79, 0.46),
-                                flux_lumens: 18_000.0,
-                                range_m: 12.0,
+                                color: Color::srgb(1.0, 0.72, 0.34),
+                                flux_lumens: 12_000.0,
+                                range_m: 14.5,
                                 cos_theta_o: 0.0,
                                 cos_theta_e: -0.25,
                                 kind: AdaptiveLightKind::Sconce,
@@ -2220,14 +2326,202 @@ fn sync_street_lamp_pool(
                                     position: win_pos,
                                     direction: Vec3::new(nx * 0.85, -0.52, nz * 0.85).normalize(),
                                     color: Color::srgb(1.0, 0.84, 0.56),
-                                    flux_lumens: 12_500.0,
-                                    range_m: 11.0,
+                                    flux_lumens: 16_000.0,
+                                    range_m: 12.0,
                                     cos_theta_o: 0.1,
                                     cos_theta_e: -0.2,
                                     kind: AdaptiveLightKind::LitWindow,
                                     shadow_eligible: false,
                                     powered: powered && state.interior_lamps_on,
                                 });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2b. Curbside `P17` NEE-AT streetlamp pools along ALL nearby `v400` town road tiers
+            //     (arterial, collector, local, AND residential brick-sett alleys) plus outer rural
+            //     village lanes so warm amber streetlamp pools illuminate down-block facades and
+            //     sidewalks across both boulevards and residential streets!
+            if region.features().non_grid_towns {
+                let mut existing_street_xz: Vec<[f32; 2]> = logical_lights
+                    .iter()
+                    .filter(|l| l.kind == AdaptiveLightKind::StreetLamp)
+                    .map(|l| [l.position.x, l.position.z])
+                    .collect();
+                let player_wx = f64::from(player.x);
+                let player_wz = f64::from(player.y);
+                for town in region.non_grid_towns() {
+                    let tdx = f64::from(town.center.x) - player_wx;
+                    let tdz = f64::from(town.center.y) - player_wz;
+                    let max_r = f64::from(town.radius_m) + 120.0;
+                    if tdx * tdx + tdz * tdz > max_r * max_r {
+                        continue;
+                    }
+                    for (ei, edge) in town.edges.iter().enumerate() {
+                        if edge.points.len() < 2 {
+                            continue;
+                        }
+                        let hw = f64::from(edge.tier.half_width_m());
+                        let (stride, curb_pad, pole_h, flux_lm, range_m, color) = match edge.tier {
+                            worldgen::regional::RoadTier::Arterial
+                            | worldgen::regional::RoadTier::Collector => (
+                                14.5_f64,
+                                0.55_f64,
+                                4.30_f32,
+                                56_000.0_f32,
+                                STREET_LAMP_RANGE,
+                                Color::srgb(1.0, 0.72, 0.34),
+                            ),
+                            worldgen::regional::RoadTier::Local => (
+                                14.0_f64,
+                                0.50_f64,
+                                3.95_f32,
+                                54_000.0_f32,
+                                22.0_f32,
+                                Color::srgb(1.0, 0.72, 0.34),
+                            ),
+                            worldgen::regional::RoadTier::Alley => (
+                                13.5_f64,
+                                0.42_f64,
+                                3.65_f32,
+                                52_000.0_f32,
+                                19.5_f32,
+                                Color::srgb(1.0, 0.70, 0.32),
+                            ),
+                        };
+                        let mut acc = 0.0_f64;
+                        let mut next_s = 3.5_f64;
+                        let mut lamp_idx = 0_u64;
+                        for seg in edge.points.windows(2) {
+                            let dx = seg[1][0] - seg[0][0];
+                            let dz = seg[1][1] - seg[0][1];
+                            let seg_len = dx.hypot(dz);
+                            if seg_len < 1e-3 {
+                                continue;
+                            }
+                            let tx = dx / seg_len;
+                            let tz = dz / seg_len;
+                            let nx = tz;
+                            let nz = -tx;
+                            while next_s <= acc + seg_len {
+                                let u = (next_s - acc) / seg_len;
+                                let bx = seg[0][0] + dx * u;
+                                let bz = seg[0][1] + dz * u;
+                                if (bx - player_wx).hypot(bz - player_wz) <= 95.0 {
+                                    let side = if (lamp_idx as usize + ei).is_multiple_of(2) {
+                                        1.0_f64
+                                    } else {
+                                        -1.0_f64
+                                    };
+                                    let lwx = bx + nx * side * (hw + curb_pad);
+                                    let lwz = bz + nz * side * (hw + curb_pad);
+                                    let pt = Point::new(lwx.round() as i32, lwz.round() as i32);
+                                    let rel = ground_rel(pt, origin);
+                                    let rx = rel.x + (lwx - f64::from(pt.x)) as f32;
+                                    let rz = rel.z + (lwz - f64::from(pt.y)) as f32;
+                                    let too_close = existing_street_xz.iter().any(|&[ex, ez]| {
+                                        let ddx = ex - rx;
+                                        let ddz = ez - rz;
+                                        ddx * ddx + ddz * ddz < 8.5 * 8.5
+                                    });
+                                    if !too_close {
+                                        let y = terrain_y(world, origin, rx, rz) + pole_h;
+                                        let id = 0x6000_0000_0000_0000_u64
+                                            ^ ((u64::from(town.settlement_id) & 0xFFF) << 40)
+                                            ^ ((edge.id as u64 & 0xFFFF) << 16)
+                                            ^ (lamp_idx & 0xFFFF);
+                                        let mut lamp = LogicalLight::street_lamp(
+                                            id,
+                                            pt,
+                                            Vec3::new(rx, y, rz),
+                                            world.district_utilities_at(pt).power_on,
+                                        );
+                                        lamp.color = color;
+                                        lamp.flux_lumens = flux_lm;
+                                        lamp.range_m = range_m;
+                                        logical_lights.push(lamp);
+                                        existing_street_xz.push([rx, rz]);
+                                    }
+                                }
+                                next_s += stride;
+                                lamp_idx += 1;
+                            }
+                            acc += seg_len;
+                        }
+                    }
+                }
+
+                // 2c. Rural village spline lanes in the nearby 3x3 chunk ring.
+                let mut seen_rural_lanes = std::collections::HashSet::new();
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let c = worldgen::ChunkCoord::new(coord.x + dx, coord.y + dy);
+                        let view = region.chunk_streaming_batch_view(c);
+                        for lane in view.rural_lanes {
+                            if !seen_rural_lanes.insert(lane.id) || lane.samples.len() < 2 {
+                                continue;
+                            }
+                            let hw = f64::from(lane.curb.half_width_m.max(1.6));
+                            let mut acc = 0.0_f64;
+                            let mut next_s = 5.0_f64;
+                            let mut lamp_idx = 0_u64;
+                            for seg in lane.samples.windows(2) {
+                                let ddx = seg[1].pos[0] - seg[0].pos[0];
+                                let ddz = seg[1].pos[2] - seg[0].pos[2];
+                                let seg_len = ddx.hypot(ddz);
+                                if seg_len < 1e-3 {
+                                    continue;
+                                }
+                                let tx = ddx / seg_len;
+                                let tz = ddz / seg_len;
+                                let nx = tz;
+                                let nz = -tx;
+                                while next_s <= acc + seg_len {
+                                    let u = (next_s - acc) / seg_len;
+                                    let bx = seg[0].pos[0] + ddx * u;
+                                    let bz = seg[0].pos[2] + ddz * u;
+                                    if (bx - player_wx).hypot(bz - player_wz) <= 85.0 {
+                                        let side = if (lamp_idx as usize).is_multiple_of(2) {
+                                            1.0_f64
+                                        } else {
+                                            -1.0_f64
+                                        };
+                                        let lwx = bx + nx * side * (hw + 0.45);
+                                        let lwz = bz + nz * side * (hw + 0.45);
+                                        let pt = Point::new(lwx.round() as i32, lwz.round() as i32);
+                                        let rel = ground_rel(pt, origin);
+                                        let rx = rel.x + (lwx - f64::from(pt.x)) as f32;
+                                        let rz = rel.z + (lwz - f64::from(pt.y)) as f32;
+                                        let too_close =
+                                            existing_street_xz.iter().any(|&[ex, ez]| {
+                                                let ex_d = ex - rx;
+                                                let ez_d = ez - rz;
+                                                ex_d * ex_d + ez_d * ez_d < 10.0 * 10.0
+                                            });
+                                        if !too_close {
+                                            let y = terrain_y(world, origin, rx, rz) + 3.70;
+                                            let id = 0x7000_0000_0000_0000_u64
+                                                ^ ((lane.id & 0xFFFF_FFFF) << 16)
+                                                ^ (lamp_idx & 0xFFFF);
+                                            let mut lamp = LogicalLight::street_lamp(
+                                                id,
+                                                pt,
+                                                Vec3::new(rx, y, rz),
+                                                world.district_utilities_at(pt).power_on,
+                                            );
+                                            lamp.color = Color::srgb(1.0, 0.72, 0.34);
+                                            lamp.flux_lumens = 42_000.0;
+                                            lamp.range_m = 19.0;
+                                            logical_lights.push(lamp);
+                                            existing_street_xz.push([rx, rz]);
+                                        }
+                                    }
+                                    next_s += 18.0;
+                                    lamp_idx += 1;
+                                }
+                                acc += seg_len;
                             }
                         }
                     }
@@ -2340,6 +2634,7 @@ fn sync_street_lamp_pool(
         pool.last_cam_pos = Some(cam_pos);
         pool.last_cam_fwd = Some(cam_fwd);
         pool.last_shadow_budget = max_shadowed_budget;
+        pool.last_enclosed_indoor = enclosed_archviz_indoor;
 
         let request_cap = pool_capacity.saturating_add(window_lamp_count);
         let selected = light_tree.select_nee_at_active_lights_with_cap(
@@ -2358,6 +2653,16 @@ fn sync_street_lamp_pool(
                 })
         });
 
+        // Prevent unshadowed outdoor streetlamps/sconces from bleeding flat light straight
+        // through solid masonry walls when the ArchViz camera is inside an enclosed room.
+        let outdoor_bleed_guard = |casts_shadow: bool| -> f32 {
+            if enclosed_archviz_indoor && !casts_shadow {
+                0.08
+            } else {
+                1.0
+            }
+        };
+
         // Spawn the pool already populated on frame 1 so active streetlamps, sconces, windows,
         // and shadowed hero lights engage immediately without a deferred-command miss frame!
         if pool.entities.is_empty() {
@@ -2367,7 +2672,11 @@ fn sync_street_lamp_pool(
                 {
                     let flux_scale = (src.flux_lumens / STREET_LAMP_LUMENS).clamp(0.15, 1.30);
                     let target_intensity = if src.powered {
-                        (base_intensity * flux_scale * choice.smooth_gain).min(night_cap)
+                        (base_intensity
+                            * flux_scale
+                            * choice.smooth_gain
+                            * outdoor_bleed_guard(choice.casts_shadow))
+                        .min(night_cap)
                     } else {
                         0.0
                     };
@@ -2384,9 +2693,12 @@ fn sync_street_lamp_pool(
                             color: src.color,
                             intensity: target_intensity,
                             range: src.range_m,
+                            radius: 0.24,
                             shadow_maps_enabled: choice.casts_shadow
                                 && src.powered
                                 && target_intensity > 0.0,
+                            shadow_depth_bias: 0.022,
+                            shadow_normal_bias: 0.14,
                             ..default()
                         },
                         Visibility::Inherited,
@@ -2446,8 +2758,15 @@ fn sync_street_lamp_pool(
                     *transform = Transform::from_translation(src.position);
                     light.color = src.color;
                     light.range = src.range_m;
+                    light.radius = 0.24;
+                    light.shadow_depth_bias = 0.022;
+                    light.shadow_normal_bias = 0.14;
                     let target_intensity = if src.powered {
-                        (base_intensity * flux_scale * choice.smooth_gain).min(night_cap)
+                        (base_intensity
+                            * flux_scale
+                            * choice.smooth_gain
+                            * outdoor_bleed_guard(choice.casts_shadow))
+                        .min(night_cap)
                     } else {
                         0.0
                     };
@@ -2474,8 +2793,14 @@ fn sync_street_lamp_pool(
             {
                 let powered =
                     managed.powered && world.district_utilities_at(managed.point).power_on;
+                let indoor_bleed_scale = if enclosed_archviz_indoor && !managed.casts_shadow {
+                    0.08
+                } else {
+                    1.0
+                };
                 let target = if powered {
-                    (base_intensity * managed.flux_scale * managed.smooth_gain).min(night_cap)
+                    (base_intensity * managed.flux_scale * managed.smooth_gain * indoor_bleed_scale)
+                        .min(night_cap)
                 } else {
                     0.0
                 };
@@ -2490,8 +2815,9 @@ fn sync_street_lamp_pool(
         }
     }
 
-    // Live stochastic NEE-AT nocturnal indirect bounce via `sample_nee_at_light()` feeding a subtle
-    // bounded warm urban bounce lift into `GlobalAmbientLight` at night (and resetting cleanly on
+    // Live stochastic NEE-AT nocturnal indirect bounce via `sample_nee_at_light()` feeding a
+    // subtle, bounded warm urban bounce into `GlobalAmbientLight` at night (skipped inside enclosed
+    // ArchViz interiors so outdoor skyglow never leaks through roofed rooms, and reset cleanly on
     // daytime or district blackout).
     let dx12_boost = if dx12_compat.as_deref().is_some_and(|c| c.0) {
         1.45
@@ -2503,11 +2829,12 @@ fn sync_street_lamp_pool(
         let (bounce_rgb, bounce_lux) =
             light_tree.evaluate_live_nocturnal_nee_at_bounce(cam_pos, Vec3::Y, 4, phase);
         if let Some(ref mut global_ambient) = ambient
+            && !enclosed_archviz_indoor
             && state.daylight_factor < 0.35
         {
             let night_weight = (1.0 - state.daylight_factor / 0.35).clamp(0.0, 1.0);
-            let bounce_lift = (bounce_lux * 0.045).clamp(0.0, 18.0) * night_weight;
-            let warm_mix = (bounce_lux / 240.0).clamp(0.0, 0.25) * night_weight;
+            let bounce_lift = (bounce_lux * 0.14).clamp(0.0, 14.0) * night_weight;
+            let warm_mix = (bounce_lux / 180.0).clamp(0.0, 0.36) * night_weight;
             let base_lin = state.ambient_color.to_linear();
             let mixed = Color::linear_rgb(
                 lerp(base_lin.red, bounce_rgb.x, warm_mix),
@@ -2530,6 +2857,7 @@ fn sync_street_lamp_pool(
         if pool.applied_nee_bounce {
             if let Some(ref mut global_ambient) = ambient
                 && !state.studio_override
+                && !enclosed_archviz_indoor
             {
                 global_ambient.brightness = state.ambient_brightness * dx12_boost;
                 global_ambient.color = state.ambient_color;
@@ -2965,12 +3293,12 @@ mod tests {
             true,
         );
         assert!(
-            (70.0..=160.0).contains(&storm_2131.ambient_brightness),
-            "21:31 night storm ambient must stay rich dark twilight (70..160) without washing out or black-crushing (got {})",
+            (38.0..=64.0).contains(&storm_2131.ambient_brightness),
+            "21:31 night storm ambient must stay deep nocturnal twilight (38..64) without grey washout (got {})",
             storm_2131.ambient_brightness
         );
         assert!(
-            (0.15..=0.35).contains(&storm_2131.atmosphere_ibl_intensity),
+            (0.10..=0.20).contains(&storm_2131.atmosphere_ibl_intensity),
             "21:31 night storm IBL must stay moody dark twilight (got {})",
             storm_2131.atmosphere_ibl_intensity
         );
@@ -3002,7 +3330,7 @@ mod tests {
             "21:14 night fog must be dark nocturnal mist (sRGB luma < 0.08), got {fog_luma:.4}"
         );
         assert!(
-            (70.0..=140.0).contains(&fog_2114.ambient_brightness),
+            (38.0..=64.0).contains(&fog_2114.ambient_brightness),
             "21:14 night fog ambient must allow warm streetlamps & sconces to pop (got {})",
             fog_2114.ambient_brightness
         );
@@ -3479,6 +3807,220 @@ mod tests {
         assert!(
             pool_res.last_cam_fwd.is_some_and(|f| f.dot(Vec3::Z) > 0.99),
             "camera rotation within same chunk must update NEE-AT selection"
+        );
+    }
+
+    #[test]
+    fn w12_night_2114_rebalance_rain_washout_trim_and_enclosed_archviz_ambient_isolation() {
+        let clear = sample_weather(WeatherKind::Clear, 850);
+        let clear_2114 = compute_circadian_lighting(
+            WorldClock::new(21 * 60 + 14, 1),
+            clear,
+            QualityTier::Balanced,
+            None,
+            false,
+            true,
+        );
+        // RTX 4090 calibrated nocturnal sweet spot: deep indigo sky & warm streetlamp pools
+        // without crushing foreground pedestrian coats or street masonry.
+        assert!(
+            (6.95..=7.15).contains(&clear_2114.exposure_ev100),
+            "21:14 Clear night EV100 must sit in 6.95..=7.15 sweet spot, got {}",
+            clear_2114.exposure_ev100
+        );
+        assert!(
+            (68.0..=86.0).contains(&clear_2114.ambient_brightness),
+            "21:14 Clear night ambient must sit in 68..=86 without washout or crush, got {}",
+            clear_2114.ambient_brightness
+        );
+        assert!(
+            (0.18..=0.25).contains(&clear_2114.atmosphere_ibl_intensity),
+            "21:14 Clear night IBL must stay ~0.21, got {}",
+            clear_2114.atmosphere_ibl_intensity
+        );
+        let sky_rgb = clear_2114.sun_color.to_srgba();
+        assert!(
+            sky_rgb.red <= 0.12
+                && sky_rgb.green <= 0.16
+                && sky_rgb.blue <= 0.26
+                && clear_2114.sun_illuminance <= 45.0,
+            "21:14 nocturnal moonlight must keep Atmosphere::earth sky deep midnight indigo, got rgb=({},{},{}) lux={}",
+            sky_rgb.red,
+            sky_rgb.green,
+            sky_rgb.blue,
+            clear_2114.sun_illuminance
+        );
+
+        // Rain daytime trims overcast ambient/IBL washout so wet flagstones read dark and glossy.
+        let rain = sample_weather(WeatherKind::Rain, 320);
+        let rain_0714 = compute_circadian_lighting(
+            WorldClock::new(7 * 60 + 14, 197),
+            rain,
+            QualityTier::Balanced,
+            None,
+            false,
+            true,
+        );
+        assert!(
+            rain_0714.ambient_brightness < 780.0,
+            "Rain ambient must stay below 780 to prevent milky wet plaza washout, got {}",
+            rain_0714.ambient_brightness
+        );
+        assert!(
+            rain_0714.atmosphere_ibl_intensity <= 1.05,
+            "Rain IBL must stay restrained so wet porous stone reads deep, got {}",
+            rain_0714.atmosphere_ibl_intensity
+        );
+
+        // Enclosed ArchViz interior (`OakAndBrassTavern`) kills outdoor Fog & VolumetricFog even
+        // when the player spawns 6m outside on the exterior apron while the camera is inside!
+        let region = worldgen::regional::RegionalWorld::with_version(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        )
+        .expect("v400 regional world");
+        let tavern = region
+            .urban_ribbon_atlas()
+            .interiors()
+            .iter()
+            .find(|u| u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern)
+            .expect("OakAndBrassTavern");
+        let apron = tavern
+            .frame
+            .local_to_world([0.0, -(tavern.frame.obb.half_extents[1] + 5.5)]);
+        let apron_pt = Point::new(apron[0].round() as i32, apron[1].round() as i32);
+        let tavern_center = tavern.frame.obb.center;
+        let mut world =
+            sandbox_world::Sandbox::from_region_at(region, apron_pt).expect("tavern apron");
+        world.set_clock_minute_of_day(7 * 60 + 14);
+        world.set_weather_override(Some(WeatherKind::Fog));
+        let mut exp = Expedition::test_instance(world);
+        exp.render_origin = apron_pt;
+        exp.camera_mode = crate::CameraMode::ArchVizPerspective;
+        let cam_inside = Vec3::new(
+            (tavern_center[0] - f64::from(apron_pt.x)) as f32,
+            2.0,
+            (tavern_center[1] - f64::from(apron_pt.y)) as f32,
+        );
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(GlobalAmbientLight::default());
+        app.insert_resource(QualityTier::High);
+        app.insert_resource(exp);
+        app.add_plugins(CircadianLightingPlugin);
+        let cam = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Transform::from_translation(cam_inside),
+                Exposure { ev100: 11.7 },
+                DistanceFog::default(),
+                AtmosphereEnvironmentMapLight {
+                    intensity: 1.5,
+                    ..default()
+                },
+                VolumetricFog {
+                    ambient_intensity: 0.08,
+                    ..default()
+                },
+                ColorGrading::default(),
+            ))
+            .id();
+        app.update();
+
+        let amb = app.world().resource::<GlobalAmbientLight>();
+        assert!(
+            (95.0..=135.0).contains(&amb.brightness),
+            "enclosed ArchViz tavern ambient must sit in 95..=135 for zero dark-wood crush, got {}",
+            amb.brightness
+        );
+        let fog = app.world().get::<DistanceFog>(cam).expect("camera fog");
+        assert_eq!(
+            fog.color.alpha(),
+            0.0,
+            "enclosed ArchViz tavern must force DistanceFog color alpha to 0.0"
+        );
+        assert_eq!(
+            evaluate_fog_factor_at(&fog.falloff, fog.color.alpha(), 40.0),
+            0.0,
+            "enclosed ArchViz tavern must have literally zero fog extinction"
+        );
+        let vol_fog = app.world().get::<VolumetricFog>(cam).expect("vol fog");
+        assert_eq!(
+            vol_fog.ambient_intensity, 0.0,
+            "enclosed ArchViz tavern must zero VolumetricFog ambient_intensity"
+        );
+        let exp_comp = app.world().get::<Exposure>(cam).expect("exposure");
+        assert!(
+            (7.70..=8.05).contains(&exp_comp.ev100),
+            "enclosed ArchViz tavern target_ev must sit in 7.70..=8.05, got {}",
+            exp_comp.ev100
+        );
+        let ibl = app
+            .world()
+            .get::<AtmosphereEnvironmentMapLight>(cam)
+            .expect("ibl");
+        assert!(
+            (0.18..=0.26).contains(&ibl.intensity),
+            "enclosed ArchViz tavern IBL must sit in 0.18..=0.26, got {}",
+            ibl.intensity
+        );
+
+        // Residential/alley curbside P17 NEE-AT streetlamps must populate Plate D (-113462, -296462)
+        // on Seed 42 v400 so warm amber streetlamp pools illuminate residential streets at 21:14!
+        let night_region = worldgen::regional::RegionalWorld::with_version(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        )
+        .expect("v400 regional world");
+        let night_pt = Point::new(-113_462, -296_462);
+        let mut night_world = sandbox_world::Sandbox::from_region_at(night_region, night_pt)
+            .expect("Plate D night world");
+        night_world.set_clock_minute_of_day(21 * 60 + 14);
+        night_world.set_weather_override(Some(WeatherKind::Clear));
+        let mut night_exp = Expedition::test_instance(night_world);
+        night_exp.render_origin = night_pt;
+        night_exp.camera_mode = crate::CameraMode::ArchVizPerspective;
+
+        let mut night_app = App::new();
+        night_app.add_plugins(MinimalPlugins);
+        night_app.init_resource::<Assets<ShaderBuffer>>();
+        night_app.insert_resource(GlobalAmbientLight::default());
+        night_app.insert_resource(QualityTier::High);
+        night_app.insert_resource(night_exp);
+        night_app.add_plugins(CircadianLightingPlugin);
+        let night_cam = night_app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Transform::from_xyz(0.0, 2.0, 0.0),
+                Exposure { ev100: 11.7 },
+                ColorGrading::default(),
+            ))
+            .id();
+        night_app.update();
+
+        let tree = night_app.world().resource::<AdaptiveLightTree>();
+        let nearby_streetlamps = tree
+            .lights()
+            .iter()
+            .filter(|l| l.kind == AdaptiveLightKind::StreetLamp && l.position.xz().length() <= 40.0)
+            .count();
+        assert!(
+            nearby_streetlamps >= 2,
+            "Plate D residential/alley street must have >= 2 curbside P17 streetlamp pools within 40m, got {nearby_streetlamps}"
+        );
+        let night_grade = night_app
+            .world()
+            .get::<ColorGrading>(night_cam)
+            .expect("night grading");
+        assert!(
+            (night_grade.shadows.contrast - 1.06).abs() < 0.02
+                && (night_grade.shadows.gain - 1.00).abs() < 0.02,
+            "21:14 night grading must apply shadow_contrast=1.06 / shadow_gain=1.00, got ({}, {})",
+            night_grade.shadows.contrast,
+            night_grade.shadows.gain
         );
     }
 }

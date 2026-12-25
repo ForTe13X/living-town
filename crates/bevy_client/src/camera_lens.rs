@@ -1,8 +1,337 @@
 //! Camera-space measurements shared by the follow planner and the final lens pass.
-use bevy::prelude::{Resource, Vec2, Vec3, Vec3Swizzles};
+use bevy::prelude::{Resource, Transform, Vec2, Vec3, Vec3Swizzles};
 use worldgen::Point;
 
 use crate::{VIEW_HEIGHT, manhattan, render_cell};
+
+/// Cardinal outward facade azimuth constants (degrees clockwise from North `0°`).
+pub const ASPECT_NORTH_DEG: f32 = 0.0;
+pub const ASPECT_EAST_DEG: f32 = 90.0;
+pub const ASPECT_SOUTH_DEG: f32 = 180.0;
+pub const ASPECT_WEST_DEG: f32 = 270.0;
+
+/// Deterministic top-down orthographic architectural `Plan` view specification (`P22`).
+///
+/// Supports seamless `Plan ↔ ISO 3D ↔ ArchViz` switching with North-up or building-aligned
+/// orientation, automatic footprint-fit orthographic scale, and tight reverse-Z clip planes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanCameraSpec {
+    /// Focus center in render-local world coordinates `(x, floor_y, z)`.
+    pub focus: Vec3,
+    /// Active floorplan `(width_m, depth_m)` in plan-aligned axes to frame cleanly.
+    pub footprint_m: Vec2,
+    /// Viewport aspect ratio (`width / height`, e.g., `1440.0 / 900.0 = 1.6`).
+    pub viewport_aspect: f32,
+    /// Plan rotation angle in radians around `+Y` (`0.0` = North `-Z` up, East `+X` right).
+    pub yaw_rad: f32,
+    /// Context margin multiplier around `footprint_m` (default `1.35`).
+    pub padding_factor: f32,
+    /// Camera altitude above `focus.y` in metres (`>= 24.0`, default `64.0`).
+    pub altitude_m: f32,
+    /// Manual zoom multiplier (`1.0` = exact footprint fit).
+    pub zoom_scale: f32,
+}
+
+impl Default for PlanCameraSpec {
+    fn default() -> Self {
+        Self {
+            focus: Vec3::ZERO,
+            footprint_m: Vec2::new(14.0, 12.0),
+            viewport_aspect: 16.0 / 10.0,
+            yaw_rad: 0.0,
+            padding_factor: 1.35,
+            altitude_m: 64.0,
+            zoom_scale: 1.0,
+        }
+    }
+}
+
+impl PlanCameraSpec {
+    /// Construct a deterministic `PlanCameraSpec` centered on an active building footprint.
+    pub fn for_footprint(
+        focus: Vec3,
+        footprint_m: Vec2,
+        viewport_aspect: f32,
+        yaw_rad: f32,
+    ) -> Self {
+        Self {
+            focus,
+            footprint_m,
+            viewport_aspect,
+            yaw_rad,
+            ..Self::default()
+        }
+    }
+}
+
+/// Resolved top-down orthographic `Plan` camera pose and projection parameters (`P22`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanCameraPose {
+    /// Exact nadir orthographic camera transform (looking straight down `-Y`, zero gimbal lock).
+    pub transform: Transform,
+    /// Orthographic `scale` relative to `crate::VIEW_HEIGHT` (`16.0 m`).
+    pub ortho_scale: f32,
+    /// Tight `(near, far)` clip planes preserving reverse-Z depth precision.
+    pub near: f32,
+    pub far: f32,
+    /// World-space screen-right unit vector in the XZ plane.
+    pub screen_right: Vec3,
+    /// World-space screen-up unit vector in the XZ plane.
+    pub screen_up: Vec3,
+}
+
+/// Compute the deterministic top-down orthographic [`PlanCameraPose`] for `spec`.
+///
+/// Uses the rotated horizontal North/building-up axis `(-sin(yaw), 0, -cos(yaw))` as the
+/// camera's up vector so `looking_at` along `-Y` is strictly orthonormal with zero gimbal lock.
+pub fn compute_plan_camera_pose(spec: PlanCameraSpec) -> PlanCameraPose {
+    let focus = if spec.focus.is_finite() {
+        spec.focus
+    } else {
+        Vec3::ZERO
+    };
+    let footprint_x = if spec.footprint_m.x.is_finite() {
+        spec.footprint_m.x.clamp(4.0, 180.0)
+    } else {
+        14.0
+    };
+    let footprint_z = if spec.footprint_m.y.is_finite() {
+        spec.footprint_m.y.clamp(4.0, 180.0)
+    } else {
+        12.0
+    };
+    let aspect = if spec.viewport_aspect.is_finite() && spec.viewport_aspect > 0.0 {
+        spec.viewport_aspect.clamp(0.5, 4.0)
+    } else {
+        16.0 / 10.0
+    };
+    let yaw = if spec.yaw_rad.is_finite() {
+        spec.yaw_rad
+    } else {
+        0.0
+    };
+    let padding = if spec.padding_factor.is_finite() && spec.padding_factor > 0.0 {
+        spec.padding_factor.clamp(1.05, 3.0)
+    } else {
+        1.35
+    };
+    let altitude = if spec.altitude_m.is_finite() && spec.altitude_m > 0.0 {
+        spec.altitude_m.clamp(24.0, 240.0)
+    } else {
+        64.0
+    };
+    let zoom = if spec.zoom_scale.is_finite() && spec.zoom_scale > 0.0 {
+        spec.zoom_scale.clamp(0.35, 4.0)
+    } else {
+        1.0
+    };
+
+    let (sin_y, cos_y) = yaw.sin_cos();
+    let screen_up = Vec3::new(-sin_y, 0.0, -cos_y).normalize();
+    let screen_right = Vec3::new(cos_y, 0.0, -sin_y).normalize();
+    let eye = focus + Vec3::Y * altitude;
+    let transform = Transform::from_translation(eye).looking_at(focus, screen_up);
+
+    let needed_height = (footprint_z * padding).max((footprint_x * padding) / aspect);
+    let ortho_scale = ((needed_height / VIEW_HEIGHT) * zoom).clamp(0.45, 8.0);
+    let near = 0.10_f32;
+    let far = (altitude + 120.0).max(256.0);
+
+    PlanCameraPose {
+        transform,
+        ortho_scale,
+        near,
+        far,
+        screen_right,
+        screen_up,
+    }
+}
+
+/// Compute the deterministic top-down orthographic `Plan` camera [`Transform`] for `spec` (`P22`).
+pub fn compute_plan_camera_transform(spec: PlanCameraSpec) -> Transform {
+    compute_plan_camera_pose(spec).transform
+}
+
+/// Smoothly blend between an isometric `ISO 3D` transform and a top-down `Plan` transform
+/// using spherical quaternion interpolation (`plan_t` clamped to `[0.0, 1.0]`).
+pub fn blend_plan_iso_transform(iso: Transform, plan: Transform, plan_t: f32) -> Transform {
+    let t = if plan_t.is_finite() {
+        plan_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Transform {
+        translation: iso.translation.lerp(plan.translation, t),
+        rotation: iso.rotation.slerp(plan.rotation, t),
+        scale: iso.scale.lerp(plan.scale, t),
+    }
+}
+
+/// Horizon-occluded physical direct sunlight report for a room or dwelling unit (`P22`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectSunReport {
+    /// Total hours per day with unobstructed direct sun reaching at least one window.
+    pub hours_day: f32,
+    /// Morning (before solar noon) direct sunlight hours.
+    pub morning_h: f32,
+    /// Afternoon (after solar noon) direct sunlight hours.
+    pub afternoon_h: f32,
+    /// Human-readable architectural readout, e.g. `"7.3 h · morning & afternoon"`.
+    pub label: String,
+}
+
+/// Compute pure physical horizon-occluded direct sunlight hours across one solar day (`P22`).
+///
+/// - `window_aspects`: outward window facade azimuths in degrees clockwise from North
+///   (`0°` = North, `90°` = East, `180°` = South, `270°` = West).
+/// - `neighbor_heights_m`: opposing neighbor parapet height above the window sill (metres)
+///   for each window (missing entries default to `0.0 m`, i.e., unobstructed horizon).
+/// - `neighbor_dists_m`: horizontal street/courtyard canyon distance (metres) to the
+///   opposing neighbor for each window (missing entries default to unobstructed).
+/// - `latitude_deg`: site latitude in degrees (`+` North, `-` South, clamped to `[-66.5, 66.5]`).
+/// - `day_of_year`: ordinal day of year in `1..=365` (`81` ≈ equinox, `172` ≈ June solstice,
+///   `355` ≈ December solstice).
+///
+/// Integrates exact NOAA/Spencer solar altitude & azimuth over 720 midpoint steps (`2 min`
+/// resolution, strictly symmetric around solar noon) with urban-canyon elevation masking
+/// `atan2(h * cos(delta_az), d)` and recessed-reveal grazing cutoff (`±82°`, min altitude `2°`).
+pub fn compute_direct_sunlight_hours_day(
+    window_aspects: &[f32],
+    neighbor_heights_m: &[f32],
+    neighbor_dists_m: &[f32],
+    latitude_deg: f32,
+    day_of_year: u16,
+) -> DirectSunReport {
+    if window_aspects.is_empty() {
+        return DirectSunReport {
+            hours_day: 0.0,
+            morning_h: 0.0,
+            afternoon_h: 0.0,
+            label: "0.0 h · indirect light".to_string(),
+        };
+    }
+
+    let lat_deg = if latitude_deg.is_finite() {
+        latitude_deg.clamp(-66.5, 66.5) as f64
+    } else {
+        45.0_f64
+    };
+    let lat = lat_deg.to_radians();
+    let sin_lat = lat.sin();
+    let cos_lat = lat.cos();
+
+    let doy = i32::from(day_of_year.clamp(1, 365));
+    let decl_deg = 23.44_f64 * (std::f64::consts::TAU * (doy - 81) as f64 / 365.0).sin();
+    let decl = decl_deg.to_radians();
+    let sin_decl = decl.sin();
+    let cos_decl = decl.cos();
+
+    // Precompute sanitized `(sin_az, cos_az, height_m, dist_m)` for every window.
+    let mut windows = Vec::with_capacity(window_aspects.len());
+    for (idx, &az_deg) in window_aspects.iter().enumerate() {
+        if !az_deg.is_finite() {
+            continue;
+        }
+        let az = (az_deg as f64).rem_euclid(360.0).to_radians();
+        let h_raw = neighbor_heights_m.get(idx).copied().unwrap_or(0.0);
+        let h = if h_raw.is_finite() {
+            (h_raw as f64).max(0.0)
+        } else {
+            0.0
+        };
+        let d_raw = neighbor_dists_m.get(idx).copied().unwrap_or(f32::INFINITY);
+        let d = if d_raw.is_finite() {
+            (d_raw as f64).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        windows.push((az.sin(), az.cos(), h, d));
+    }
+
+    if windows.is_empty() {
+        return DirectSunReport {
+            hours_day: 0.0,
+            morning_h: 0.0,
+            afternoon_h: 0.0,
+            label: "0.0 h · indirect light".to_string(),
+        };
+    }
+
+    const STEPS: usize = 720;
+    const DT_H: f64 = 24.0 / STEPS as f64;
+    let min_alt_rad = 2.0_f64.to_radians();
+    // Recessed `0.20 m` window reveal blocks extreme grazing angles beyond `±82°`.
+    let min_cos_incidence = 82.0_f64.to_radians().cos();
+
+    let mut morning_steps = 0_u32;
+    let mut afternoon_steps = 0_u32;
+
+    for step in 0..STEPS {
+        let solar_hour = (step as f64 + 0.5) * DT_H;
+        let hour_angle = ((solar_hour - 12.0) * 15.0).to_radians();
+        let sin_h = hour_angle.sin();
+        let cos_h = hour_angle.cos();
+
+        let sin_alt = (sin_lat * sin_decl + cos_lat * cos_decl * cos_h).clamp(-1.0, 1.0);
+        let alt = sin_alt.asin();
+        if alt < min_alt_rad {
+            continue;
+        }
+        // Exact local ENU horizontal solar components (`+east`, `+north`).
+        let east = -cos_decl * sin_h;
+        let north = cos_lat * sin_decl - sin_lat * cos_decl * cos_h;
+        let horiz_len = east.hypot(north);
+        if horiz_len <= 1e-6 {
+            continue;
+        }
+        let inv_horiz = 1.0 / horiz_len;
+        let sun_e = east * inv_horiz;
+        let sun_n = north * inv_horiz;
+
+        let lit = windows.iter().any(|&(win_e, win_n, h, d)| {
+            let cos_daz = sun_e * win_e + sun_n * win_n;
+            if cos_daz <= min_cos_incidence {
+                return false;
+            }
+            if h <= 0.0 {
+                return true;
+            }
+            if d <= 1e-4 {
+                return false;
+            }
+            let canyon_obst_rad = (h * cos_daz).atan2(d);
+            alt > canyon_obst_rad
+        });
+
+        if lit {
+            if step < STEPS / 2 {
+                morning_steps += 1;
+            } else {
+                afternoon_steps += 1;
+            }
+        }
+    }
+
+    let morning_h = (f64::from(morning_steps) * DT_H) as f32;
+    let afternoon_h = (f64::from(afternoon_steps) * DT_H) as f32;
+    let hours_day = morning_h + afternoon_h;
+    let label = if hours_day < 0.05 {
+        "0.0 h · indirect light".to_string()
+    } else if morning_h >= 0.5 && afternoon_h >= 0.5 {
+        format!("{hours_day:.1} h · morning & afternoon")
+    } else if morning_h >= afternoon_h {
+        format!("{hours_day:.1} h · morning")
+    } else {
+        format!("{hours_day:.1} h · afternoon")
+    };
+
+    DirectSunReport {
+        hours_day,
+        morning_h,
+        afternoon_h,
+        label,
+    }
+}
 
 pub(crate) const SENSOR_HEIGHT_M: f32 = 0.024;
 
@@ -744,5 +1073,189 @@ mod tests {
         let reduced = feel.step(Vec3::new(10.0, 0.0, 2.0), right, up, 1.0, 1.0 / 60.0, true);
         assert_eq!(reduced, Vec3::new(10.0, 0.0, 2.0));
         assert_eq!(feel.lookahead_xz, Vec2::ZERO);
+    }
+
+    #[test]
+    fn plan_camera_pose_is_nadir_orthonormal_and_fits_rotated_footprints() {
+        let focus = Vec3::new(12.0, 7.86, -8.0);
+        for yaw in [0.0_f32, 0.42, std::f32::consts::FRAC_PI_2, -1.1] {
+            let spec = PlanCameraSpec::for_footprint(focus, Vec2::new(18.0, 11.0), 1.6, yaw);
+            let pose = compute_plan_camera_pose(spec);
+            let tf = compute_plan_camera_transform(spec);
+            assert_eq!(pose.transform, tf);
+            assert!(tf.translation.is_finite() && tf.rotation.is_finite());
+            assert!((tf.translation.x - focus.x).abs() < 1e-4);
+            assert!((tf.translation.z - focus.z).abs() < 1e-4);
+            assert!(tf.translation.y >= focus.y + 24.0);
+            // Camera looks straight down (-Y) with screen_up matching rotated North (-Z).
+            assert!(
+                tf.forward().as_vec3().abs_diff_eq(Vec3::NEG_Y, 1e-4),
+                "plan forward must be -Y, got {:?}",
+                tf.forward()
+            );
+            assert!(
+                tf.up().as_vec3().abs_diff_eq(pose.screen_up, 1e-4),
+                "plan up must match rotated screen_up"
+            );
+            assert!(
+                tf.right().as_vec3().abs_diff_eq(pose.screen_right, 1e-4),
+                "plan right must match rotated screen_right"
+            );
+            assert!(pose.near > 0.0 && pose.near <= 0.10);
+            assert!(pose.far > spec.altitude_m + 60.0);
+            // Orthographic vertical & horizontal spans must cover padded footprint.
+            let visible_h = pose.ortho_scale * VIEW_HEIGHT;
+            let visible_w = visible_h * spec.viewport_aspect;
+            assert!(visible_h >= spec.footprint_m.y * spec.padding_factor - 1e-3);
+            assert!(visible_w >= spec.footprint_m.x * spec.padding_factor - 1e-3);
+        }
+
+        // North-up (`yaw = 0`) places World +X on screen right and World -Z on screen up.
+        let north_up = compute_plan_camera_pose(PlanCameraSpec::default());
+        assert!(north_up.screen_right.abs_diff_eq(Vec3::X, 1e-5));
+        assert!(north_up.screen_up.abs_diff_eq(Vec3::NEG_Z, 1e-5));
+
+        // Seamless ISO <-> Plan blend matches endpoints cleanly.
+        let iso = Transform::from_translation(focus + Vec3::new(36.0, 43.0, 40.0))
+            .looking_at(focus, Vec3::Y);
+        let plan = compute_plan_camera_transform(PlanCameraSpec::for_footprint(
+            focus,
+            Vec2::new(14.0, 12.0),
+            1.6,
+            0.0,
+        ));
+        let start = blend_plan_iso_transform(iso, plan, 0.0);
+        let mid = blend_plan_iso_transform(iso, plan, 0.5);
+        let end = blend_plan_iso_transform(iso, plan, 1.0);
+        assert!(start.translation.abs_diff_eq(iso.translation, 1e-4));
+        assert!(end.translation.abs_diff_eq(plan.translation, 1e-4));
+        assert!(mid.forward().as_vec3().y < iso.forward().as_vec3().y);
+        assert!(mid.forward().as_vec3().y > plan.forward().as_vec3().y);
+    }
+
+    #[test]
+    fn direct_sunlight_hours_obeys_cardinal_symmetry_and_neighbor_obstruction_drop() {
+        let lat = 48.0_f32;
+        let equinox = 81_u16;
+        let summer = 172_u16;
+        let winter = 355_u16;
+
+        // 1. Exact East vs. West mirror symmetry around solar noon.
+        let east =
+            compute_direct_sunlight_hours_day(&[ASPECT_EAST_DEG], &[6.0], &[18.0], lat, equinox);
+        let west =
+            compute_direct_sunlight_hours_day(&[ASPECT_WEST_DEG], &[6.0], &[18.0], lat, equinox);
+        assert!(
+            (east.hours_day - west.hours_day).abs() < 1e-4,
+            "East ({:.3} h) and West ({:.3} h) must be symmetric",
+            east.hours_day,
+            west.hours_day
+        );
+        assert!((east.morning_h - west.afternoon_h).abs() < 1e-4);
+        assert!((east.afternoon_h - west.morning_h).abs() < 1e-4);
+        assert!(east.morning_h > 3.0 && east.afternoon_h < 0.05);
+        assert!(west.afternoon_h > 3.0 && west.morning_h < 0.05);
+        assert!(east.label.contains("morning") && !east.label.contains("afternoon"));
+        assert!(west.label.contains("afternoon") && !west.label.contains("morning"));
+
+        // 2. South vs. North contrast in Northern hemisphere (South symmetric, North minimal).
+        let south_eq =
+            compute_direct_sunlight_hours_day(&[ASPECT_SOUTH_DEG], &[0.0], &[50.0], lat, equinox);
+        let north_eq =
+            compute_direct_sunlight_hours_day(&[ASPECT_NORTH_DEG], &[0.0], &[50.0], lat, equinox);
+        assert!(
+            (south_eq.morning_h - south_eq.afternoon_h).abs() < 1e-4,
+            "South facade must have equal morning ({}) and afternoon ({}) sun",
+            south_eq.morning_h,
+            south_eq.afternoon_h
+        );
+        assert!(south_eq.hours_day > 9.0);
+        assert_eq!(north_eq.hours_day, 0.0);
+        assert!(south_eq.label.contains("morning & afternoon"));
+        assert!(north_eq.label.contains("indirect light"));
+
+        // Summer solstice gives grazing morning/evening sun on North, winter gives 0.0 h.
+        let north_summer =
+            compute_direct_sunlight_hours_day(&[ASPECT_NORTH_DEG], &[0.0], &[50.0], lat, summer);
+        let north_winter =
+            compute_direct_sunlight_hours_day(&[ASPECT_NORTH_DEG], &[0.0], &[50.0], lat, winter);
+        assert!(north_summer.hours_day > 1.5);
+        assert_eq!(north_winter.hours_day, 0.0);
+
+        // 3. Dual-aspect East + West unit (LINDEN style) combines morning & afternoon cleanly.
+        let dual = compute_direct_sunlight_hours_day(
+            &[ASPECT_EAST_DEG, ASPECT_WEST_DEG],
+            &[10.0, 10.0],
+            &[22.0, 22.0],
+            52.0,
+            summer,
+        );
+        assert!(dual.morning_h > 2.5 && dual.afternoon_h > 2.5);
+        assert!((dual.hours_day - (dual.morning_h + dual.afternoon_h)).abs() < 1e-4);
+        assert!(
+            dual.label.contains("h · morning & afternoon"),
+            "unexpected dual-aspect label: {}",
+            dual.label
+        );
+
+        // 4. Tall neighboring obstruction strictly drops direct sunlight hours.
+        // On a South facade in winter (solar profile angle rises from 0 deg at sunrise/sunset
+        // to 18.6 deg at noon at lat 48), progressively taller opposite streetwalls at 12 m cut
+        // direct sun step-by-step:
+        let open_winter =
+            compute_direct_sunlight_hours_day(&[ASPECT_SOUTH_DEG], &[0.0], &[12.0], lat, winter);
+        let mid_winter =
+            compute_direct_sunlight_hours_day(&[ASPECT_SOUTH_DEG], &[3.0], &[12.0], lat, winter);
+        let tall_winter =
+            compute_direct_sunlight_hours_day(&[ASPECT_SOUTH_DEG], &[8.0], &[12.0], lat, winter);
+        assert!(
+            open_winter.hours_day > mid_winter.hours_day + 1.0,
+            "3m neighbor at 12m must reduce winter South sun: open={:.2}, mid={:.2}",
+            open_winter.hours_day,
+            mid_winter.hours_day
+        );
+        assert!(
+            mid_winter.hours_day > tall_winter.hours_day + 1.0,
+            "8m neighbor at 12m must block winter South sun: mid={:.2}, tall={:.2}",
+            mid_winter.hours_day,
+            tall_winter.hours_day
+        );
+        assert_eq!(tall_winter.hours_day, 0.0);
+
+        // On an East facade at equinox, solar altitude ramps 0..42 deg while facing East, so
+        // an 8 m neighbor and 24 m tower at 12 m progressively clip low-morning direct sun:
+        let east_open =
+            compute_direct_sunlight_hours_day(&[ASPECT_EAST_DEG], &[0.0], &[12.0], lat, equinox);
+        let east_mid =
+            compute_direct_sunlight_hours_day(&[ASPECT_EAST_DEG], &[8.0], &[12.0], lat, equinox);
+        let east_tall =
+            compute_direct_sunlight_hours_day(&[ASPECT_EAST_DEG], &[24.0], &[12.0], lat, equinox);
+        assert!(
+            east_open.hours_day > east_mid.hours_day + 1.0,
+            "8m neighbor at 12m must reduce equinox East sun: open={:.2}, mid={:.2}",
+            east_open.hours_day,
+            east_mid.hours_day
+        );
+        assert!(
+            east_mid.hours_day > east_tall.hours_day + 0.5,
+            "24m tower at 12m must further cut equinox East sun: mid={:.2}, tall={:.2}",
+            east_mid.hours_day,
+            east_tall.hours_day
+        );
+
+        // Exact equinox South-plane theorem: at lat 48, equinox sun moves in a 42.0 deg plane
+        // (cot 48 = 0.9004), so an 8 m streetwall at 12 m (33.7 deg) never crosses it, whereas
+        // a 12 m streetwall at 12 m (45.0 deg > 42.0 deg) blocks the entire equinox plane:
+        let eq_below_plane =
+            compute_direct_sunlight_hours_day(&[ASPECT_SOUTH_DEG], &[8.0], &[12.0], lat, equinox);
+        let eq_above_plane =
+            compute_direct_sunlight_hours_day(&[ASPECT_SOUTH_DEG], &[12.0], &[12.0], lat, equinox);
+        assert!((eq_below_plane.hours_day - south_eq.hours_day).abs() < 1e-4);
+        assert_eq!(eq_above_plane.hours_day, 0.0);
+
+        // 5. Empty window slice returns clean indirect-light report.
+        let windowless = compute_direct_sunlight_hours_day(&[], &[], &[], lat, equinox);
+        assert_eq!(windowless.hours_day, 0.0);
+        assert_eq!(windowless.label, "0.0 h · indirect light");
     }
 }

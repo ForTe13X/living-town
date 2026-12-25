@@ -279,17 +279,114 @@ pub(crate) const fn non_grid_lamp_intensity_scale(
     }
 }
 
+const INTERIOR_SHADOW_DEPTH_BIAS: f32 = 0.018;
+const INTERIOR_SHADOW_NORMAL_BIAS: f32 = 0.08;
+const INTERIOR_SHADOW_NEAR_Z: f32 = 0.10;
+
+#[inline]
+fn obb_contains_padded(obb: worldgen::OrientedBox, wx: f64, wz: f64, pad_m: f64) -> bool {
+    let dx = wx - obb.center[0];
+    let dz = wz - obb.center[1];
+    let c = obb.angle_rad.cos();
+    let s = obb.angle_rad.sin();
+    let lx = dx * c + dz * s;
+    let lz = -dx * s + dz * c;
+    lx.abs() <= obb.half_extents[0] + pad_m && lz.abs() <= obb.half_extents[1] + pad_m
+}
+
+/// Returns `true` when world horizontal coordinates `(wx, wz)` lie inside any enclosed `v400`
+/// rotated interior (`OakAndBrassTavern` & peers), rural interior, or `NonGridBuilding` footprint.
+pub(crate) fn is_world_xz_indoors(
+    world: &sandbox_world::Sandbox,
+    wx: f64,
+    wz: f64,
+    force_exterior: bool,
+    pad_m: f64,
+) -> bool {
+    if force_exterior {
+        return false;
+    }
+    let WorldSource::Region(region) = world.worldgen() else {
+        return false;
+    };
+    let pt = Point::new(wx.floor() as i32, wz.floor() as i32);
+    let pc = pt.chunk();
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let c = worldgen::ChunkCoord::new(pc.x + dx, pc.y + dz);
+            for urb in region.urban_ribbon_atlas().interiors_in_chunk(c) {
+                if obb_contains_padded(urb.frame.obb, wx, wz, pad_m) {
+                    return true;
+                }
+            }
+            let view = region.chunk_streaming_batch_view(c);
+            for rural in view.rural_interiors {
+                if obb_contains_padded(rural.frame.obb, wx, wz, pad_m) {
+                    return true;
+                }
+            }
+            if region.features().non_grid_towns {
+                for b in region.non_grid_buildings_in_chunk(c) {
+                    if b.use_kind != worldgen::regional::ParcelUse::PocketPark
+                        && obb_contains_padded(b.obb, wx, wz, -0.15)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` whenever the player occupies ANY enclosed interior:
+/// legacy grid `BuildingPlan`, `v400` `NonGridBuilding`, `RotatedInteriorPlan` (`OakAndBrassTavern`
+/// & peers), or `OuterRuralInteriorPlan`.
+pub(crate) fn is_viewer_indoors(world: &sandbox_world::Sandbox, force_exterior: bool) -> bool {
+    if force_exterior {
+        return false;
+    }
+    if world.is_indoors() {
+        return true;
+    }
+    let p = world.player();
+    is_world_xz_indoors(
+        world,
+        f64::from(p.x) + 0.5,
+        f64::from(p.y) + 0.5,
+        force_exterior,
+        0.10,
+    )
+}
+
+/// Returns `true` whenever EITHER the player OR the active ArchViz camera world position
+/// occupies an enclosed interior (critical when a showcase/entry places the player on an exterior
+/// apron while framing the ArchViz lens inside an enclosed room such as `OakAndBrassTavern`).
+pub(crate) fn is_viewer_or_camera_indoors(
+    world: &sandbox_world::Sandbox,
+    cam_world_xz: Option<[f64; 2]>,
+    force_exterior: bool,
+) -> bool {
+    if is_viewer_indoors(world, force_exterior) {
+        return true;
+    }
+    if let Some([wx, wz]) = cam_world_xz {
+        return is_world_xz_indoors(world, wx, wz, force_exterior, 0.10);
+    }
+    false
+}
+
 fn non_grid_role_lamp_spec(role: worldgen::regional::NonGridBuildingRole) -> (Color, f32, f32) {
     use worldgen::regional::NonGridBuildingRole as R;
     match role {
         R::ClinicApothecary => (Color::srgb(0.98, 0.99, 1.0), 56_000.0, 12.0),
         R::GroceryShop | R::CivicHall | R::WorkshopIndustrial | R::WarehouseDepot => {
-            (Color::srgb(1.0, 0.94, 0.84), 55_000.0, 12.0)
+            (Color::srgb(1.0, 0.92, 0.78), 55_000.0, 12.0)
         }
         R::DinerCafe | R::BarLounge | R::HotelLodging | R::CinemaEntertainment => {
-            (Color::srgb(1.0, 0.89, 0.72), 48_000.0, 11.5)
+            (Color::srgb(1.0, 0.72, 0.36), 56_000.0, 11.5)
         }
-        R::ResidentialHouse | R::ApartmentBlock => (Color::srgb(1.0, 0.91, 0.78), 46_000.0, 11.0),
+        R::ResidentialHouse | R::ApartmentBlock => (Color::srgb(1.0, 0.84, 0.58), 48_000.0, 10.5),
     }
 }
 
@@ -299,11 +396,15 @@ pub(crate) fn sync_non_grid_lights(
     expedition: &crate::Expedition,
     ng_state: &mut NonGridLightState,
     time: &Time,
-    live: &mut Query<&mut PointLight, Without<TransientInteractionLight>>,
+    live: &mut Query<
+        (&mut PointLight, Option<&GlobalTransform>, Option<&ChildOf>),
+        Without<TransientInteractionLight>,
+    >,
     live_rects: &mut Query<&mut bevy::light::RectLight>,
     live_probes: &mut Query<&mut bevy::light::EnvironmentMapLight>,
     images: &mut Assets<Image>,
     occupied_legacy: bool,
+    tier: super::quality::QualityTier,
 ) {
     let world = &expedition.world;
     let ng_building = (!expedition.force_exterior && !occupied_legacy)
@@ -337,13 +438,15 @@ pub(crate) fn sync_non_grid_lights(
         let scale = non_grid_lamp_intensity_scale(role, power_on, venue_open, sleeping);
         let domestic = !non_grid_role_is_commercial_or_civic(role);
         let target_probe = if !power_on {
-            55.0
+            28.0
         } else if sleeping && domestic {
-            80.0
+            42.0
         } else if !domestic && !venue_open {
-            135.0
+            68.0
+        } else if archviz {
+            48.0
         } else {
-            440.0
+            380.0
         };
         (power_on, venue_open, sleeping, scale, target_probe)
     };
@@ -395,21 +498,36 @@ pub(crate) fn sync_non_grid_lights(
             } else {
                 Visibility::Hidden
             };
-            for &frac in offsets {
+            let shadow_budget = tier.max_shadowed_interior_lamps().min(3);
+            let mut ranked_offsets: Vec<(usize, f32)> =
+                offsets.iter().copied().enumerate().collect();
+            // Prioritize center hero ceiling lamps for shadow casting first.
+            ranked_offsets.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+            let mut shadowed_slots = vec![false; offsets.len()];
+            for &(slot_idx, _) in ranked_offsets.iter().take(shadow_budget) {
+                shadowed_slots[slot_idx] = true;
+            }
+            for (slot_idx, &frac) in offsets.iter().enumerate() {
                 let local_xz = if hw >= hd {
                     Vec3::new(frac * hw, lamp_y, 0.0)
                 } else {
                     Vec3::new(0.0, lamp_y, frac * hd)
                 };
                 let pos = center + rot * local_xz;
+                let cast_shadow = shadowed_slots[slot_idx] && scale > 0.0;
                 let lamp_entity = commands
                     .spawn((
                         PointLight {
                             color: lamp_color,
                             intensity: capped_lumens * scale,
                             range: lamp_range,
-                            radius: 0.35,
-                            shadow_maps_enabled: false,
+                            radius: 0.16,
+                            shadow_maps_enabled: cast_shadow,
+                            contact_shadows_enabled: scale > 0.0,
+                            soft_shadows_enabled: cast_shadow && tier.uses_pcss(),
+                            shadow_depth_bias: INTERIOR_SHADOW_DEPTH_BIAS,
+                            shadow_normal_bias: INTERIOR_SHADOW_NORMAL_BIAS,
+                            shadow_map_near_z: INTERIOR_SHADOW_NEAR_Z,
                             ..default()
                         },
                         Transform::from_translation(pos),
@@ -418,15 +536,17 @@ pub(crate) fn sync_non_grid_lights(
                     ))
                     .id();
                 let (rect_entity, rect_lumens) = if archviz {
-                    let rl = capped_lumens * 0.42;
+                    // Subtle overhead ceiling bounce only so shadowed PointLight carves crisp
+                    // chair, table, and wall shadows instead of being washed flat by RectLight.
+                    let rl = capped_lumens * 0.12;
                     let rect = commands
                         .spawn((
                             bevy::light::RectLight {
                                 color: lamp_color,
                                 intensity: rl * scale,
                                 range: lamp_range,
-                                width: 1.10,
-                                height: 0.45,
+                                width: 0.90,
+                                height: 0.36,
                             },
                             Transform::IDENTITY.looking_at(Vec3::NEG_Y, Vec3::Z),
                             ChildOf(lamp_entity),
@@ -444,12 +564,22 @@ pub(crate) fn sync_non_grid_lights(
                 });
             }
 
-            let probe_map = bevy::light::EnvironmentMapLight::hemispherical_gradient(
-                images,
-                Color::srgb(0.92, 0.89, 0.83),
-                Color::srgb(0.72, 0.68, 0.61),
-                Color::srgb(0.42, 0.38, 0.33),
-            );
+            let probe_map = if archviz {
+                // Cool-neutral indirect bounce contrasts against warm amber pendant pools.
+                bevy::light::EnvironmentMapLight::hemispherical_gradient(
+                    images,
+                    Color::srgb(0.60, 0.69, 0.84),
+                    Color::srgb(0.38, 0.41, 0.47),
+                    Color::srgb(0.20, 0.18, 0.16),
+                )
+            } else {
+                bevy::light::EnvironmentMapLight::hemispherical_gradient(
+                    images,
+                    Color::srgb(0.92, 0.89, 0.83),
+                    Color::srgb(0.72, 0.68, 0.61),
+                    Color::srgb(0.42, 0.38, 0.33),
+                )
+            };
             let probe_entity = commands
                 .spawn((
                     bevy::light::LightProbe::default(),
@@ -504,10 +634,13 @@ pub(crate) fn sync_non_grid_lights(
         1.0 - (-dt * 8.0).exp()
     };
     for lamp in &ng_state.lamps {
-        if let Ok(mut light) = live.get_mut(lamp.entity) {
+        if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
             let target = lamp.lumens * scale;
             if (light.intensity - target).abs() > 0.2 {
                 light.intensity += (target - light.intensity) * blend;
+            }
+            if scale <= 0.0 && light.shadow_maps_enabled {
+                light.shadow_maps_enabled = false;
             }
         }
         if let Some(rect_entity) = lamp.rect_entity
@@ -743,23 +876,31 @@ fn room_lamp(building: BuildingKind, kind: RoomKind, cinema: bool) -> (PointLigh
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn update(
     mut commands: Commands,
     expedition: Res<crate::Expedition>,
     view: Res<ViewAssets>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
     mut state: Local<Interior>,
+    mut rotated_focal_mask: Local<visibility::RotatedFocalMask>,
     time: Res<Time>,
-    mut live: Query<&mut PointLight, Without<TransientInteractionLight>>,
-    mut live_rects: Query<&mut bevy::light::RectLight>,
-    mut live_probes: Query<&mut bevy::light::EnvironmentMapLight>,
-    mut shades: ResMut<Assets<RoomShade>>,
-    mut exterior_shades: ResMut<Assets<exterior::ExteriorShade>>,
+    mut live: Query<
+        (&mut PointLight, Option<&GlobalTransform>, Option<&ChildOf>),
+        Without<TransientInteractionLight>,
+    >,
+    rot_archviz_pieces: Query<&Visibility, With<super::non_grid::RotatedInteriorArchVizPiece>>,
+    (mut live_rects, mut live_probes): (
+        Query<&mut bevy::light::RectLight>,
+        Query<&mut bevy::light::EnvironmentMapLight>,
+    ),
+    (mut shades, mut exterior_shades): (
+        ResMut<Assets<RoomShade>>,
+        ResMut<Assets<exterior::ExteriorShade>>,
+    ),
     mut images: ResMut<Assets<Image>>,
     server: Res<AssetServer>,
-    cameras: Query<(Entity, Option<&Camera>), With<Camera3d>>,
+    cameras: Query<(Entity, Option<&Camera>, Option<&Transform>), With<Camera3d>>,
     quality: Option<Res<super::quality::QualityTier>>,
 ) {
     let world = &expedition.world;
@@ -1294,7 +1435,7 @@ pub(crate) fn update(
             }
         }
         if had_mask != state.mask.is_some() && state.mask.is_some() {
-            for (camera_entity, cam) in &cameras {
+            for (camera_entity, cam, _) in &cameras {
                 if cam.is_none_or(|c| c.is_active) {
                     commands
                         .entity(camera_entity)
@@ -1305,6 +1446,7 @@ pub(crate) fn update(
     }
     // An outdoor restore consumes the epoch too, so a later doorway still fades normally.
     state.restore_epoch = expedition.view_restore_epoch;
+    let tier = quality.as_deref().copied().unwrap_or_default();
     sync_non_grid_lights(
         &mut commands,
         &expedition,
@@ -1315,7 +1457,91 @@ pub(crate) fn update(
         &mut live_probes,
         &mut images,
         occupied.is_some(),
+        tier,
     );
+    rotated_focal_mask.sync_active_cameras(
+        &expedition,
+        occupied.is_some(),
+        &mut commands,
+        &mut meshes,
+        &mut images,
+        &mut shades,
+        cameras
+            .iter()
+            .filter_map(|(e, cam, _)| cam.is_none_or(|c| c.is_active).then_some(e)),
+    );
+    // Upgrade visible ArchViz rotated-interior hero pendant lights (`OakAndBrassTavern` & peers)
+    // to crisp shadow-casting ~2700K warm amber pools ranked around the active ArchViz lens so
+    // tables, chairs, diners, and wall wainscoting cast rich grounded shadows.
+    if archviz && !rot_archviz_pieces.is_empty() {
+        let viewer_rel = cameras
+            .iter()
+            .find_map(|(_, cam, tf)| {
+                cam.is_none_or(|c| c.is_active)
+                    .then(|| tf.map(|t| t.translation))
+                    .flatten()
+            })
+            .unwrap_or_else(|| super::ground_rel(world.player(), origin));
+        let power_on = world.district_utilities_at(world.player()).power_on;
+        let rot_budget = tier.max_shadowed_interior_lamps().min(3);
+        let mut ranked_rot: Vec<(f32, usize)> = Vec::new();
+        for (idx, (_, gtf, child_of)) in live.iter().enumerate() {
+            let Some(parent) = child_of.map(ChildOf::parent) else {
+                continue;
+            };
+            let Ok(parent_vis) = rot_archviz_pieces.get(parent) else {
+                continue;
+            };
+            if *parent_vis == Visibility::Hidden {
+                continue;
+            }
+            let pos = gtf.map_or(Vec3::ZERO, GlobalTransform::translation);
+            let dist_sq = pos.distance_squared(viewer_rel);
+            ranked_rot.push((dist_sq, idx));
+        }
+        ranked_rot.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let shadow_cutoff = ranked_rot
+            .get(rot_budget.saturating_sub(1))
+            .map_or(-1.0, |&(d, _)| d);
+        let mut shadowed_used = 0usize;
+        for (mut light, gtf, child_of) in &mut live {
+            let Some(parent) = child_of.map(ChildOf::parent) else {
+                continue;
+            };
+            let Ok(parent_vis) = rot_archviz_pieces.get(parent) else {
+                continue;
+            };
+            if *parent_vis == Visibility::Hidden {
+                if light.shadow_maps_enabled {
+                    light.shadow_maps_enabled = false;
+                }
+                continue;
+            }
+            let pos = gtf.map_or(Vec3::ZERO, GlobalTransform::translation);
+            let dist_sq = pos.distance_squared(viewer_rel);
+            let near_hero = power_on
+                && shadowed_used < rot_budget
+                && dist_sq <= shadow_cutoff + 1e-3
+                && dist_sq <= 28.0 * 28.0;
+            if near_hero {
+                shadowed_used += 1;
+            }
+            light.color = Color::srgb(1.0, 0.72, 0.36);
+            light.intensity = if power_on {
+                58_000.0_f32.min(MAX_CEILING_LAMP_LUMENS)
+            } else {
+                0.0
+            };
+            light.range = 11.5;
+            light.radius = 0.10;
+            light.shadow_maps_enabled = near_hero;
+            light.contact_shadows_enabled = power_on && dist_sq <= 28.0 * 28.0;
+            light.soft_shadows_enabled = near_hero && tier.uses_pcss();
+            light.shadow_depth_bias = INTERIOR_SHADOW_DEPTH_BIAS;
+            light.shadow_normal_bias = INTERIOR_SHADOW_NORMAL_BIAS;
+            light.shadow_map_near_z = INTERIOR_SHADOW_NEAR_Z;
+        }
+    }
     let Some((building, floor)) = occupied else {
         return;
     };
@@ -1416,10 +1642,13 @@ pub(crate) fn update(
         }
         for (idx, lamp) in state.lamps.iter().enumerate() {
             let cast = shadowed[idx] || lamp.base_shadow;
-            if let Ok(mut light) = live.get_mut(lamp.entity) {
+            if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
                 light.shadow_maps_enabled = cast;
                 light.contact_shadows_enabled = lamp.gain > 0.;
                 light.soft_shadows_enabled = cast && tier.uses_pcss();
+                light.shadow_depth_bias = INTERIOR_SHADOW_DEPTH_BIAS;
+                light.shadow_normal_bias = INTERIOR_SHADOW_NORMAL_BIAS;
+                light.shadow_map_near_z = INTERIOR_SHADOW_NEAR_Z;
             }
             if cast {
                 commands.entity(lamp.entity).insert(light_layers());
@@ -1444,7 +1673,7 @@ pub(crate) fn update(
     }
     let blend = 1. - (-time.delta_secs() * 8.).exp();
     for lamp in &state.lamps {
-        if let Ok(mut light) = live.get_mut(lamp.entity) {
+        if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
             let target = lamp.lumens * lamp.gain;
             if (light.intensity - target).abs() > 0.2 {
                 let old = light.intensity;
@@ -1718,7 +1947,10 @@ mod tests {
                  expedition: Res<crate::Expedition>,
                  mut ng_state: Local<NonGridLightState>,
                  time: Res<Time>,
-                 mut live: Query<&mut PointLight, Without<TransientInteractionLight>>,
+                 mut live: Query<
+                    (&mut PointLight, Option<&GlobalTransform>, Option<&ChildOf>),
+                    Without<TransientInteractionLight>,
+                >,
                  mut live_rects: Query<&mut bevy::light::RectLight>,
                  mut live_probes: Query<&mut bevy::light::EnvironmentMapLight>,
                  mut images: ResMut<Assets<Image>>| {
@@ -1732,6 +1964,7 @@ mod tests {
                         &mut live_probes,
                         &mut images,
                         false,
+                        super::quality::QualityTier::Balanced,
                     );
                 },
             );
@@ -1763,14 +1996,31 @@ mod tests {
                 .count(),
             1
         );
-        let lit_intensities: Vec<f32> = app
+        let lit_lights: Vec<(f32, bool, f32, f32)> = app
             .world_mut()
             .query::<&PointLight>()
             .iter(app.world())
-            .map(|l| l.intensity)
+            .map(|l| {
+                (
+                    l.intensity,
+                    l.shadow_maps_enabled,
+                    l.shadow_depth_bias,
+                    l.shadow_normal_bias,
+                )
+            })
             .collect();
-        assert!(!lit_intensities.is_empty());
-        assert!(lit_intensities.iter().all(|&i| i > 1_000.0));
+        assert!(!lit_lights.is_empty());
+        assert!(
+            lit_lights
+                .iter()
+                .all(|&(i, _, _, _)| i > 1_000.0 && i <= MAX_CEILING_LAMP_LUMENS)
+        );
+        assert!(
+            lit_lights
+                .iter()
+                .any(|&(_, sh, db, nb)| sh && db <= 0.03 && nb <= 0.20),
+            "primary non-grid interior ceiling light must enable clean shadow maps, got {lit_lights:?}"
+        );
 
         // District power outage cuts non-grid interior PointLight intensity to 0.0.
         app.world_mut()
@@ -1811,5 +2061,51 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn is_viewer_indoors_detects_oak_and_brass_tavern_and_respects_force_exterior() {
+        let region =
+            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
+                .expect("v400 regional world");
+        let tavern = region
+            .urban_ribbon_atlas()
+            .interiors()
+            .iter()
+            .find(|u| u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern)
+            .expect("OakAndBrassTavern interior");
+        let center_xz = tavern.frame.obb.center;
+
+        // Exact Plate E (`SeatedDining`) setup: player spawns on an outdoor apron tile outside
+        // `OakAndBrassTavern` while the ArchViz camera frames inside the dining room.
+        let apron = tavern
+            .frame
+            .local_to_world([0.0, -(tavern.frame.obb.half_extents[1] + 2.0)]);
+        let apron_pt = Point::new(apron[0].round() as i32, apron[1].round() as i32);
+        let apron_world = Sandbox::from_region_near_outdoor(region, apron_pt, 10)
+            .expect("outdoor apron near tavern");
+        assert!(
+            !is_viewer_indoors(&apron_world, false),
+            "player standing on outdoor apron ({:?}) should not self-report indoors",
+            apron_world.player()
+        );
+        assert!(
+            is_viewer_or_camera_indoors(&apron_world, Some(center_xz), false),
+            "ArchViz camera inside OakAndBrassTavern must be detected as indoors even when player is on apron"
+        );
+        assert!(
+            !is_viewer_or_camera_indoors(&apron_world, Some(center_xz), true),
+            "force_exterior must override camera indoor detection"
+        );
+        assert!(
+            is_world_xz_indoors(&apron_world, center_xz[0], center_xz[1], false, 0.10),
+            "OakAndBrassTavern center must register as enclosed interior"
+        );
+        assert!(
+            !is_world_xz_indoors(&apron_world, center_xz[0], center_xz[1], true, 0.10),
+            "force_exterior must override world_xz indoor detection"
+        );
+        assert!((INTERIOR_SHADOW_DEPTH_BIAS - 0.018).abs() < 1e-5);
+        assert!((INTERIOR_SHADOW_NORMAL_BIAS - 0.08).abs() < 1e-5);
     }
 }

@@ -127,6 +127,45 @@ pub fn draw_chunk(
     commit_built_chunk(commands, meshes, assets, world, built)
 }
 
+/// Legacy grid building ID currently occupied or explicitly pinned by the player/observer.
+/// Never suppressed by `non_grid_towns`, `megaprojects`, or `pcg_v2` chunk filters so active
+/// multi-storey interiors (e.g. Seed 42 `--visit apartment` Floor +3) always build cleanly.
+pub(crate) fn preserved_active_legacy_id(world: &Sandbox, active: Option<Point>) -> Option<Point> {
+    if let Some(plan) = world.active_building_plan() {
+        return Some(plan.id);
+    }
+    if let Some(id) = active {
+        let is_non_grid_door = matches!(
+            world.worldgen(),
+            WorldSource::Region(region)
+                if region.features().non_grid_towns
+                    && region
+                        .non_grid_building_at_door_or_interior(world.player())
+                        .is_some()
+        );
+        if !is_non_grid_door && world.worldgen().building_id_at(id) == Some(id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Authoritative terrain-grounded pad elevation for a kept/active legacy building under `pcg_v2`.
+/// Falls back to local hillside `terrain_y` when `region.parcel_pad_at(building_id)` omits a
+/// pinned/active building inside a `non_grid_towns` core (`extra_kept = None` in worldgen).
+pub(crate) fn grounded_legacy_pad_y(world: &Sandbox, building_id: Point) -> f32 {
+    let WorldSource::Region(region) = world.worldgen() else {
+        return 0.0;
+    };
+    if !region.features().pcg_v2 {
+        return 0.0;
+    }
+    if let Some(pad) = region.parcel_pad_at(building_id) {
+        return pad.pad_cm as f32 * 0.01;
+    }
+    super::terrain_y(world, building_id, 0.0, 0.0)
+}
+
 pub(crate) fn build_chunk_cpu(
     world: &Sandbox,
     coord: ChunkCoord,
@@ -163,11 +202,16 @@ pub(crate) fn build_chunk_cpu(
     let mut plans = world.buildings_in_chunk(coord);
     let mut ng_kept_ids = Vec::new();
     let mut ng_suppressed_ids = std::collections::HashSet::new();
-    let ng_pinned = world.pinned_legacy_building();
+    let active_legacy_id = preserved_active_legacy_id(world, active);
+    let ng_pinned = world.pinned_legacy_building().or(active_legacy_id);
+    let is_protected_plan = |id: Point| ng_pinned == Some(id) || active_legacy_id == Some(id);
     if let WorldSource::Region(region) = world.worldgen() {
         plans.retain(|plan| region.airport(plan.id).is_none());
         if region.features().megaprojects {
             plans.retain(|plan| {
+                if is_protected_plan(plan.id) {
+                    return true;
+                }
                 if plan
                     .tiles
                     .iter()
@@ -182,7 +226,15 @@ pub(crate) fn build_chunk_cpu(
         }
         if region.features().non_grid_towns {
             ng_kept_ids = super::non_grid::kept_legacy_ids(world, region);
+            if let Some(id) = active_legacy_id
+                && !ng_kept_ids.contains(&id)
+            {
+                ng_kept_ids.push(id);
+            }
             plans.retain(|plan| {
+                if is_protected_plan(plan.id) {
+                    return true;
+                }
                 if region.is_legacy_building_suppressed(plan.id, ng_pinned) {
                     ng_suppressed_ids.insert(plan.id);
                     false
@@ -193,7 +245,7 @@ pub(crate) fn build_chunk_cpu(
         }
         if region.features().pcg_v2 {
             plans.retain(|plan| {
-                if ng_pinned == Some(plan.id) {
+                if is_protected_plan(plan.id) {
                     return true;
                 }
                 let overlaps_q011 = plan.tiles.iter().any(|&t| {
@@ -319,6 +371,19 @@ pub(crate) fn build_chunk_cpu(
                     geom.relief.as_deref(),
                     kit,
                 );
+            }
+        }
+        // Kept/active legacy buildings inside a `non_grid_towns` core are omitted from
+        // `region.parcel_pads_in_chunk(coord)` (`extra_kept = None`). Ground them onto local
+        // terrain elevation so multi-storey cutaways (e.g. Seed 42 Apartments) never sink to 0 m.
+        for plan in &plans {
+            if pad_heights.contains_key(&plan.id) || !is_protected_plan(plan.id) {
+                continue;
+            }
+            let pad_y = grounded_legacy_pad_y(world, plan.id);
+            if pad_y.abs() > 1e-4 {
+                pad_heights.insert(plan.id, pad_y);
+                geom.record_floor(plan, coord, pad_y);
             }
         }
     }
@@ -5487,6 +5552,112 @@ mod tests {
         assert!(
             found_archviz && found_lights >= 2,
             "Oak & Brass Tavern must build full ArchViz enclosure piece with warm interior lights"
+        );
+    }
+
+    #[test]
+    fn active_seed42_apartments_building_plan_is_never_suppressed_and_grounds_on_terrain() {
+        use crate::{Options, build_ordinary_expedition};
+
+        let opts = Options::parse_args(
+            [
+                "--seed",
+                "42",
+                "--visit",
+                "apartment",
+                "--camera-mode",
+                "iso",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("parse v400 apartment visit options");
+        let exp = build_ordinary_expedition(&opts).expect("build v400 apartment expedition");
+        let world = &exp.world;
+        let plan = world
+            .active_building_plan()
+            .expect("Seed 42 --visit apartment must have active Apartments BuildingPlan");
+        assert_eq!(plan.kind, BuildingKind::Apartment);
+        assert!(
+            world.player_level() > 0,
+            "Seed 42 --visit apartment must start on an upper storey"
+        );
+        let WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+        assert!(
+            region.is_legacy_building_suppressed(plan.id, None),
+            "Seed 42 Apartments sits inside a v400 non-grid town core and requires active protection"
+        );
+
+        let cfg = ChunkBuildConfig {
+            kit: Kit::default(),
+            live: true,
+            uses_native_canopy: false,
+            dressing_index: Arc::new(dressing::Index::default()),
+        };
+        let coord = plan.id.chunk();
+        let expected_ty = super::terrain_y(world, plan.id, 0.0, 0.0);
+
+        // 1. Live world with `active_building_plan()` (even if `active` arg is `None`).
+        let built_live = build_chunk_cpu(world, coord, Lod::Near, &cfg, None);
+        assert!(
+            built_live.pieces.iter().any(|p| matches!(
+                p,
+                BuiltPiece::Building { building, .. } if *building == plan.id
+            )),
+            "active Apartments BuildingPlan must emit BuiltPiece::Building"
+        );
+        assert!(
+            built_live.pieces.iter().any(|p| matches!(
+                p,
+                BuiltPiece::Floors { building, .. } if *building == plan.id
+            )),
+            "active Apartments BuildingPlan must emit BuiltPiece::Floors"
+        );
+        let built_pad = built_live.pad_heights.get(&plan.id).copied().unwrap_or(0.0);
+        assert!(
+            (built_pad - expected_ty).abs() < 0.05,
+            "active Apartments pad_y ({built_pad:.3}) must ground onto hillside terrain ({expected_ty:.3})"
+        );
+
+        // 2. Async `scenery_snapshot()` worker (`interior: None`, active ID passed via `active`).
+        let snap = world.scenery_snapshot();
+        let built_snap = build_chunk_cpu(&snap, coord, Lod::Near, &cfg, Some(plan.id));
+        assert!(
+            built_snap.pieces.iter().any(|p| matches!(
+                p,
+                BuiltPiece::Building { building, .. } if *building == plan.id
+            )),
+            "async scenery_snapshot chunk rebuild must keep active Apartments BuildingPlan"
+        );
+
+        // 3. Unpinned world where ONLY `active = Some(plan.id)` identifies the active apartment:
+        //    proves `chunk.rs` never suppresses `active_building_plan()` even without `ng_pinned`.
+        let outdoor_region =
+            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
+                .expect("v400 regional world");
+        let spawn = outdoor_region.spawn();
+        let unpinned_world =
+            Sandbox::from_region_at(outdoor_region, spawn).expect("unpinned outdoor sandbox");
+        assert_eq!(unpinned_world.pinned_legacy_building(), None);
+        let built_unpinned =
+            build_chunk_cpu(&unpinned_world, coord, Lod::Near, &cfg, Some(plan.id));
+        assert!(
+            built_unpinned.pieces.iter().any(|p| matches!(
+                p,
+                BuiltPiece::Building { building, .. } if *building == plan.id
+            )),
+            "unpinned chunk build with active = Some(plan.id) must never suppress Apartments"
+        );
+        let unpinned_pad = built_unpinned
+            .pad_heights
+            .get(&plan.id)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            (unpinned_pad - expected_ty).abs() < 0.05,
+            "unpinned active Apartments pad_y ({unpinned_pad:.3}) must ground onto terrain ({expected_ty:.3})"
         );
     }
 }

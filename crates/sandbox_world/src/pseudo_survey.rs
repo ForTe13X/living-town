@@ -22,10 +22,11 @@ use worldgen::region::{
     LandUse, REGION_HEIGHT, REGION_MIN_X, REGION_MIN_Y, REGION_WIDTH, SettlementKind,
 };
 use worldgen::regional::{
-    EconomicBase, NonGridBuildingRole, ParcelUse, RegionalWorld, SettlementSurveyPriorHint,
-    ThirdPlaceKind, TransectZone, VenueCategory, bid_rent_value,
+    CivicVenue, EconomicBase, NonGridBuildingRole, ParcelUse, RegionalWorld,
+    RotatedInteriorArchetype, SettlementSurveyPriorHint, SurveyFacilityKind, ThirdPlaceKind,
+    TransectZone, VenueCategory, bid_rent_value,
 };
-use worldgen::{CHUNK_SIZE, ChunkCoord, Point};
+use worldgen::{CHUNK_SIZE, ChunkCoord, CourtKind, Point};
 
 use crate::axiomatic_ontology::{
     CoicopDivision, OntologicalEventSnapshot, UnClassificationQuad, UpperCategory,
@@ -2498,16 +2499,59 @@ pub fn evaluate_survey_vs_realized_pcg(
             let base_chunk = s.center.chunk();
 
             // True concentric annulus areas over the playable settlement footprint `pi * r_eff^2`:
-            // CBD core square `[0, 0.14*r_eff]` (~2% area), mid-ring `[0.14*r_eff, 0.55*r_eff]`
-            // (~28% area), and outer residential ring `[0.55*r_eff, r_eff]` (~70% area).
+            // - Ring 0 (`[0, 0.14*r_eff]`, ~2% area): CBD Main-Street core (`base_chunk`), avoiding
+            //   projecting `row == 0` `HighStreet` shop density beyond the narrow commercial strip.
+            // - Ring 0b (Metro/Regional ONLY, `[0.14*r_eff, 0.33*r_eff]`, ~9% area): 4 diagonal
+            //   chunks at `0.20*r_atlas` strictly INSIDE `central = r / 3` and strictly OFF the
+            //   `row == 0` Main-Street axis so per-block apartment rolls (`form % 5 <= 2`) never
+            //   suffer single-chunk aliasing across seeds (e.g. Seed 573114).
+            // - Ring 1 (`[r_inner, 0.55*r_eff]`): 4 off-axis spokes at `0.45*r_atlas`.
+            // - Ring 2 (`[0.55*r_eff, r_eff]`, ~70% area): 4 diagonal spokes at `0.75*r_atlas`.
             let r_core = (r_eff * 0.14).clamp(14.0, r_eff * 0.35);
-            let r_mid = (r_eff * 0.55).clamp(r_core, r_eff);
+            let is_dense_hub = matches!(kind, SettlementKind::Metro | SettlementKind::Regional);
+            let r_central = if is_dense_hub {
+                (r_eff * 0.33).clamp(r_core, r_eff * 0.50)
+            } else {
+                r_core
+            };
+            let r_mid = (r_eff * 0.55).clamp(r_central, r_eff);
             let area_core = std::f64::consts::PI * r_core * r_core;
-            let area_mid = (std::f64::consts::PI * (r_mid * r_mid - r_core * r_core)).max(0.0);
+            let area_central =
+                (std::f64::consts::PI * (r_central * r_central - r_core * r_core)).max(0.0);
+            let area_mid =
+                (std::f64::consts::PI * (r_mid * r_mid - r_central * r_central)).max(0.0);
             let area_outer = (std::f64::consts::PI * (r_eff * r_eff - r_mid * r_mid)).max(0.0);
 
-            // Ring 0: CBD core chunk.
-            let (dh0, da0, ds0, dw0) = sample_ring_chunks(&[base_chunk]);
+            // Ring 0: CBD core disk sample combining `base_chunk` (on `row == 0` Main Street) with
+            // an off-axis core chunk inside `r_core` so the 1D `HighStreet` strip is not projected
+            // across 100% of `area_core`.
+            let d_off_y = (r_core * 0.75).max(f64::from(CHUNK_SIZE)).round() as i32;
+            let mut ring0_chunks = Vec::with_capacity(2);
+            ring0_chunks.push(base_chunk);
+            let off_cc = Point::new(s.center.x, s.center.y.saturating_add(d_off_y)).chunk();
+            if !ring0_chunks.contains(&off_cc) {
+                ring0_chunks.push(off_cc);
+            }
+            let (dh0, da0, ds0, dw0) = sample_ring_chunks(&ring0_chunks);
+
+            // Ring 0b (Metro/Regional): 4 diagonal inner-core chunks inside `central = r / 3`.
+            let (dh_c, da_c, ds_c, dw_c) = if area_central > 0.0 {
+                let d_in = r_atlas * 0.20;
+                let mut central_chunks = Vec::with_capacity(4);
+                for (ux, uy) in outer_spokes {
+                    let cc = Point::new(
+                        s.center.x.saturating_add((d_in * ux).round() as i32),
+                        s.center.y.saturating_add((d_in * uy).round() as i32),
+                    )
+                    .chunk();
+                    if !central_chunks.contains(&cc) {
+                        central_chunks.push(cc);
+                    }
+                }
+                sample_ring_chunks(&central_chunks)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
 
             // Ring 1: 4 off-axis spokes at ~0.45 * r_atlas (outside `central = r/3`).
             let d_mid = r_atlas * 0.45;
@@ -2541,26 +2585,33 @@ pub fn evaluate_survey_vs_realized_pcg(
                     outer_chunks.push(cc);
                 }
             }
-            let (dh2, da2, ds2, _dw2) = if area_outer > 0.0 {
+            let (dh2, da2, ds2, dw2) = if area_outer > 0.0 {
                 sample_ring_chunks(&outer_chunks)
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
 
-            est_houses += (dh0 * area_core + dh1 * area_mid + dh2 * area_outer) * tier_mult;
-            est_apartments += (da0 * area_core + da1 * area_mid + da2 * area_outer) * tier_mult;
-            est_shops += (ds0 * area_core + ds1 * area_mid + ds2 * area_outer) * tier_mult;
-            // Only core & inner-transitional commercial workshops count toward ISIC C/F industrial
-            // workshop facilities (outer residential backyard sheds are non-industrial).
-            est_workshops += (dw0 * area_core + dw1 * area_mid * 0.20) * tier_mult;
+            est_houses +=
+                (dh0 * area_core + dh_c * area_central + dh1 * area_mid + dh2 * area_outer)
+                    * tier_mult;
+            est_apartments +=
+                (da0 * area_core + da_c * area_central + da1 * area_mid + da2 * area_outer)
+                    * tier_mult;
+            est_shops +=
+                (ds0 * area_core + ds_c * area_central + ds1 * area_mid + ds2 * area_outer)
+                    * tier_mult;
+            est_workshops +=
+                (dw0 * area_core + dw_c * area_central + dw1 * area_mid + dw2 * area_outer)
+                    * tier_mult;
         }
     }
 
-    // Exact atlas-indexed facility counts across the entire region.
+    // Exact atlas-indexed facility counts across the entire region (zero double-counting).
     let mut v2_supermarkets = 0_u32;
     let mut v2_schools = 0_u32;
     let mut v2_hospitality = 0_u32;
     let mut v2_utilities = 0_u32;
+    let mut v2_civic_rec = 0_u32;
     for venue in world.venues_v2() {
         match venue.category {
             VenueCategory::Civic(CivicArchetypeKind::Supermarket) => v2_supermarkets += 1,
@@ -2570,10 +2621,11 @@ pub fn evaluate_survey_vs_realized_pcg(
                 | CivicArchetypeKind::FireStation
                 | CivicArchetypeKind::GasStation,
             ) => v2_utilities += 1,
+            VenueCategory::Civic(CivicArchetypeKind::Church | CivicArchetypeKind::Cemetery)
+            | VenueCategory::R2(R2VenueKind::Gym | R2VenueKind::SportsCourt) => v2_civic_rec += 1,
             VenueCategory::R2(
                 R2VenueKind::Restaurant | R2VenueKind::KaraokeLounge | R2VenueKind::PartyHall,
             ) => v2_hospitality += 1,
-            _ => {}
         }
     }
 
@@ -2585,6 +2637,66 @@ pub fn evaluate_survey_vs_realized_pcg(
             ThirdPlaceKind::CivicPlaza => tp_plazas += 1,
         }
     }
+
+    // Separate `CivicSite` branch libraries (`recreation().is_none()`) from recreation centers /
+    // fieldhouses (`recreation().is_some()`), and separate `PublicCourt::Garden` pocket greens
+    // from `PublicCourt::Market` produce markets.
+    let mut branch_libraries = 0_u32;
+    let mut rec_civic_sites = 0_u32;
+    for site in world.civic_sites() {
+        if site.recreation().is_none() {
+            branch_libraries += 1;
+        } else {
+            rec_civic_sites += 1;
+        }
+    }
+    let garden_courts = world
+        .public_courts()
+        .iter()
+        .filter(|c| c.kind == CourtKind::Garden)
+        .count() as u32;
+    let mut pv_banks = 0_u32;
+    let mut pv_cinemas = 0_u32;
+    for pv in world.public_venues() {
+        match pv.civic_venue() {
+            Some(CivicVenue::Bank) => pv_banks += 1,
+            Some(CivicVenue::Cinema) => pv_cinemas += 1,
+            None => {}
+        }
+    }
+
+    // Q-010 rotated urban interiors (empty on frozen v215; ~6 ms cold OnceLock init).
+    let mut q010_taverns_cafes = 0_u32;
+    let mut q010_atelier_shops = 0_u32;
+    let mut q010_townhouses = 0_u32;
+    let mut q010_civic_halls = 0_u32;
+    if world.features().pcg_v2 {
+        for urb in world.urban_ribbon_atlas().interiors() {
+            match urb.archetype {
+                RotatedInteriorArchetype::OakAndBrassTavern
+                | RotatedInteriorArchetype::CornerBistroCafe => q010_taverns_cafes += 1,
+                RotatedInteriorArchetype::ArtisanAtelierShop => q010_atelier_shops += 1,
+                RotatedInteriorArchetype::CourtyardTownhouse => q010_townhouses += 1,
+                RotatedInteriorArchetype::CivicGalleryHall => q010_civic_halls += 1,
+            }
+        }
+    }
+
+    // P19 survey-calibrated regional facilities across all 420 settlements (empty on frozen v215).
+    let sf = world.survey_facility_atlas();
+    let sf_clinics = sf.count_by_kind(SurveyFacilityKind::CommunityClinic);
+    let sf_schools = sf
+        .count_by_kind(SurveyFacilityKind::PrimarySchool)
+        .saturating_add(sf.count_by_kind(SurveyFacilityKind::ReadingAnnex));
+    let sf_taverns_cafes = sf
+        .count_by_kind(SurveyFacilityKind::TownTavern)
+        .saturating_add(sf.count_by_kind(SurveyFacilityKind::NeighborhoodCafe))
+        .saturating_add(sf.count_by_kind(SurveyFacilityKind::VillageInn));
+    let sf_transit = sf.count_by_kind(SurveyFacilityKind::TownTransitDepot);
+    let sf_apartments = sf.count_by_kind(SurveyFacilityKind::MidRiseApartment);
+    let sf_grocers = sf.count_by_kind(SurveyFacilityKind::NeighborhoodGrocer);
+    let sf_civic_plazas = sf.count_by_kind(SurveyFacilityKind::TownCivicPlaza);
+    let sf_workshops = sf.count_by_kind(SurveyFacilityKind::TownWorkshop);
 
     // Rural county-road `FarmsteadSite` compounds each house a detached 1F farmhouse residence
     // (`FarmsteadSite::house`). For `GrainMillFarm`, count dedicated agro-industrial facilities
@@ -2639,6 +2751,12 @@ pub fn evaluate_survey_vs_realized_pcg(
         hits
     };
 
+    let distinct_rail_stations = if !world.rail_stations().is_empty() {
+        world.rail_stations().len() as u32
+    } else {
+        world.surface_rail_stops().len() as u32
+    };
+
     let realized_for = |family: FacilityFamily| -> u32 {
         match family {
             FacilityFamily::ResidentialDwelling => {
@@ -2646,51 +2764,52 @@ pub fn evaluate_survey_vs_realized_pcg(
                 let tracts = (world.settlement_tracts().len() as u32).saturating_mul(24);
                 let town_houses = (est_houses.round() as u32)
                     .saturating_add(ng_houses)
+                    .saturating_add(q010_townhouses)
                     .max(gardens)
                     .max(tracts);
                 town_houses.saturating_add(rural_farmhouses)
             }
             FacilityFamily::ApartmentTower => {
-                // Avoid forcing lazy full-state `studio_buildings()` / `hotel_buildings()`
-                // siting cascades across all 420 settlements; concentric-ring `est_apartments`
-                // plus `ng_apartments` already measure multi-family cores directly in <50 ms.
                 let explicit =
                     (world.motels().len() + world.urban_districts().len().saturating_mul(6)) as u32;
                 (est_apartments.round() as u32)
                     .saturating_add(ng_apartments)
                     .max(explicit)
+                    .saturating_add(sf_apartments)
             }
             FacilityFamily::GroceryMarket => {
-                (world.market_pavilions().len()
-                    + world.preserves_markets().count()
-                    + world.market_receivers().len()) as u32
+                // Distinct grocery/food retail hubs (market_receivers are back-of-house annexes
+                // attached to market_pavilions and are not double-counted).
+                (world.market_pavilions().len() + world.preserves_markets().count()) as u32
                     + v2_supermarkets
                     + ng_groceries
+                    + sf_grocers
             }
             FacilityFamily::RetailShop => {
                 let explicit = (world.neighborhood_shops().count()
                     + world.pottery_shops().count()
-                    + world.bank_branches().count()) as u32;
+                    + world.bank_branches().count()) as u32
+                    + pv_banks;
                 (est_shops.round() as u32)
                     .saturating_add(ng_shops)
-                    .max(explicit)
+                    .saturating_add(q010_atelier_shops)
+                    .saturating_add(explicit)
             }
             FacilityFamily::ClinicHospital => {
-                (world.hospitals().count()
-                    + world.clinics().count()
-                    + world.medical_campuses().len()) as u32
+                // `world.hospitals()` already chains `medical_campuses` (zero double-counting).
+                (world.hospitals().count() + world.clinics().count()) as u32
                     + ng_clinics
+                    + sf_clinics
             }
-            FacilityFamily::SchoolLibrary => {
-                (world.library_print_rooms().count() + world.vocational_sites().count()) as u32
-                    + v2_schools
-            }
-            FacilityFamily::TavernCafe => {
-                tp_cafes_taverns
-                    + v2_hospitality
-                    + ng_taverns_cafes
-                    + world.public_venues().count() as u32
-            }
+            FacilityFamily::SchoolLibrary => branch_libraries
+                .saturating_add(world.vocational_sites().count() as u32)
+                .saturating_add(v2_schools)
+                .saturating_add(sf_schools),
+            FacilityFamily::TavernCafe => tp_cafes_taverns
+                .saturating_add(v2_hospitality)
+                .saturating_add(q010_taverns_cafes)
+                .saturating_add(ng_taverns_cafes)
+                .saturating_add(sf_taverns_cafes),
             FacilityFamily::WorkshopFactory => {
                 let explicit = (world.industrial_sites().len()
                     + world.factory_yards().count()
@@ -2698,27 +2817,38 @@ pub fn evaluate_survey_vs_realized_pcg(
                     + world.construction_pairs().len()) as u32;
                 (est_workshops.round() as u32)
                     .saturating_add(ng_workshops)
-                    .max(explicit)
+                    .saturating_add(explicit)
+                    .saturating_add(sf_workshops)
             }
             FacilityFamily::GrainMillFarm => {
                 commercial_ag_sites.saturating_add(catchment_farmsteads)
             }
-            FacilityFamily::FreightTransitHub => {
-                (world.rail_stations().len()
-                    + world.surface_rail_stops().len()
-                    + world.bus_loops().count()
-                    + world.subway_stations().count()
-                    + world.airports().len()
-                    + world.ferry_routes().len()) as u32
-            }
+            FacilityFamily::FreightTransitHub => distinct_rail_stations
+                .saturating_add(
+                    (world.bus_loops().count()
+                        + world.subway_stations().count()
+                        + world.airports().len()
+                        + world.ferry_routes().len()) as u32,
+                )
+                .saturating_add(sf_transit),
             FacilityFamily::CivicPlazaPark => {
-                (world.civic_sites().len()
-                    + world.public_courts().len()
-                    + world.neighborhood_parks().count()
-                    + world.neighborhood_halls().count()
-                    + world.postal_branches().count()) as u32
-                    + tp_plazas
-                    + ng_civic
+                // Mid-block `CourtKind::Garden` passages (~200 m^2 each) convert to full
+                // ~2,000 m^2 neighborhood square equivalents (10:1 area basis); `CourtKind::Market`
+                // and library `CivicSite`s are excluded from parks.
+                let pocket_garden_plaza_eq = garden_courts / 10;
+                rec_civic_sites
+                    .saturating_add(
+                        (world.neighborhood_parks().count()
+                            + world.neighborhood_halls().count()
+                            + world.postal_branches().count()) as u32,
+                    )
+                    .saturating_add(pv_cinemas)
+                    .saturating_add(v2_civic_rec)
+                    .saturating_add(q010_civic_halls)
+                    .saturating_add(tp_plazas)
+                    .saturating_add(ng_civic)
+                    .saturating_add(sf_civic_plazas)
+                    .saturating_add(pocket_garden_plaza_eq)
             }
             FacilityFamily::UtilitySubstation => v2_utilities.saturating_add(
                 (world.employment_estates().len()
@@ -2795,26 +2925,49 @@ pub fn evaluate_survey_vs_realized_pcg(
         });
     }
 
-    // Compare spatial urban/rural land-use balance across the 16x16 macro grid.
-    // Project every settlement onto its macro cell (`O(settlements)`) plus center land-use check
-    // so towns inside a ~15x37.5 km macro cell are not missed by single-point aliasing.
-    let mut cell_has_settlement = [false; SURVEY_GRID_DIM * SURVEY_GRID_DIM];
-    for s in settlements {
-        let nx = ((f64::from(s.center.x) - f64::from(REGION_MIN_X)) / f64::from(REGION_WIDTH))
+    // Compare spatial urban/rural transect & population density gradient across the 16x16 macro
+    // grid. Isolated single `Village` hamlets (~260 residents) belong to `T2Rural`; cells with a
+    // `Metro`/`Regional`/`Town` center or >= 750 combined residents represent `T3SubUrban+` zones.
+    const GRID_CELLS: usize = SURVEY_GRID_DIM * SURVEY_GRID_DIM;
+    let mut cell_has_town_or_hub = [false; GRID_CELLS];
+    let mut cell_realized_pop = [0.0_f64; GRID_CELLS];
+    let cell_idx_of = |pt: Point| -> usize {
+        let nx = ((f64::from(pt.x) - f64::from(REGION_MIN_X)) / f64::from(REGION_WIDTH))
             .clamp(0.0, 0.999_999);
-        let ny = ((f64::from(s.center.y) - f64::from(REGION_MIN_Y)) / f64::from(REGION_HEIGHT))
+        let ny = ((f64::from(pt.y) - f64::from(REGION_MIN_Y)) / f64::from(REGION_HEIGHT))
             .clamp(0.0, 0.999_999);
         let gx = ((nx * SURVEY_GRID_DIM as f64).floor() as usize).min(SURVEY_GRID_DIM - 1);
         let gy = ((ny * SURVEY_GRID_DIM as f64).floor() as usize).min(SURVEY_GRID_DIM - 1);
-        cell_has_settlement[gy * SURVEY_GRID_DIM + gx] = true;
+        gy * SURVEY_GRID_DIM + gx
+    };
+    for s in settlements {
+        let c_idx = cell_idx_of(s.center);
+        if s.kind >= SettlementKind::Town {
+            cell_has_town_or_hub[c_idx] = true;
+        }
+        let pop = match s.kind {
+            SettlementKind::Metro => 16_500.0,
+            SettlementKind::Regional => 4_400.0,
+            SettlementKind::Town => 1_150.0,
+            SettlementKind::Village => 260.0,
+        };
+        cell_realized_pop[c_idx] += pop;
     }
+    for f in world.farmsteads() {
+        let c_idx = cell_idx_of(f.yard);
+        cell_realized_pop[c_idx] += 3.0;
+    }
+
     let cell_w = REGION_WIDTH / (SURVEY_GRID_DIM as i32);
     let cell_h = REGION_HEIGHT / (SURVEY_GRID_DIM as i32);
     let mut survey_urban_cells = 0_u32;
     let mut realized_urban_cells = 0_u32;
     let mut total_cells = 0_u32;
+    let mut survey_pops = Vec::with_capacity(GRID_CELLS);
+    let cell_area = f64::from(dataset.spatial_field.cell_area_km2).max(1e-6);
     for cell in dataset.spatial_field.cells.iter() {
         total_cells += 1;
+        survey_pops.push(f64::from(cell.nighttime_resident_density) * cell_area);
         if matches!(
             cell.dominant_transect,
             SurveyTransect::T3SubUrban
@@ -2825,27 +2978,49 @@ pub fn evaluate_survey_vs_realized_pcg(
             survey_urban_cells += 1;
         }
         let c_idx = usize::from(cell.cell_y) * SURVEY_GRID_DIM + usize::from(cell.cell_x);
-        let has_settlement = cell_has_settlement.get(c_idx).copied().unwrap_or(false);
+        let is_t3_plus = cell_has_town_or_hub[c_idx] || cell_realized_pop[c_idx] >= 750.0;
         let min_x = REGION_MIN_X + i32::from(cell.cell_x) * cell_w;
         let min_y = REGION_MIN_Y + i32::from(cell.cell_y) * cell_h;
-        let center_urban = !has_settlement
+        let center_urban = !is_t3_plus
             && atlas
                 .sample(Point::new(min_x + cell_w / 2, min_y + cell_h / 2))
                 .is_some_and(|sample| {
-                    sample.settlement.is_some()
-                        || matches!(
-                            sample.land_use,
-                            LandUse::Urban | LandUse::Suburban | LandUse::Town | LandUse::Village
-                        )
+                    matches!(
+                        sample.land_use,
+                        LandUse::Urban | LandUse::Suburban | LandUse::Town
+                    )
                 });
-        if has_settlement || center_urban {
+        if is_t3_plus || center_urban {
             realized_urban_cells += 1;
         }
     }
     let survey_urban_share = f64::from(survey_urban_cells) / f64::from(total_cells.max(1));
     let realized_urban_share = f64::from(realized_urban_cells) / f64::from(total_cells.max(1));
+    let urban_share_fit =
+        (1.0 - (survey_urban_share - realized_urban_share).abs() * 1.4).clamp(0.0, 1.0);
+
+    // Rank-ordered macro density gradient fit across all 256 cells (log-compressed so primate
+    // metro and regional/town hierarchy tiers both contribute honestly).
+    survey_pops.sort_by(|a, b| b.total_cmp(a));
+    let mut realized_pops: Vec<f64> = cell_realized_pop.to_vec();
+    realized_pops.sort_by(|a, b| b.total_cmp(a));
+    let mut dot = 0.0_f64;
+    let mut norm_s = 0.0_f64;
+    let mut norm_r = 0.0_f64;
+    for (sp, rp) in survey_pops.iter().zip(realized_pops.iter()) {
+        let ls = (sp + 1.0).ln();
+        let lr = (rp + 1.0).ln();
+        dot += ls * lr;
+        norm_s += ls * ls;
+        norm_r += lr * lr;
+    }
+    let density_gradient_fit = if norm_s > 1e-9 && norm_r > 1e-9 {
+        (dot / (norm_s.sqrt() * norm_r.sqrt())).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let spatial_density_fit_01 =
-        (1.0 - (survey_urban_share - realized_urban_share).abs() * 1.4).clamp(0.0, 1.0) as f32;
+        (urban_share_fit * 0.55 + density_gradient_fit * 0.45).clamp(0.0, 1.0) as f32;
 
     // Settlement hierarchy Christaller K=4 consistency: Metro >= 1, Regional >= 2, Towns > Regional, Villages >= Towns.
     let hierarchy_checks = [
@@ -3380,32 +3555,6 @@ mod tests {
                 "seed {seed} hierarchy fit too low: {}",
                 report.settlement_hierarchy_fit_01
             );
-            #[cfg(not(debug_assertions))]
-            assert!(
-                eval_ms < 50.0,
-                "seed {seed} evaluate_survey_vs_realized_pcg exceeded 50 ms budget: {eval_ms:.2} ms"
-            );
-            let res_cmp = report
-                .category_comparisons
-                .iter()
-                .find(|c| c.family == FacilityFamily::ResidentialDwelling)
-                .expect("ResidentialDwelling comparison");
-            assert!(
-                (0.50..=2.0).contains(&res_cmp.surplus_deficit_ratio),
-                "seed {seed} ResidentialDwelling ratio should be truthful (~1x), got {:.3}x",
-                res_cmp.surplus_deficit_ratio
-            );
-            let farm_cmp = report
-                .category_comparisons
-                .iter()
-                .find(|c| c.family == FacilityFamily::GrainMillFarm)
-                .expect("GrainMillFarm comparison");
-            assert!(
-                (0.45..=2.5).contains(&farm_cmp.surplus_deficit_ratio),
-                "seed {seed} GrainMillFarm ratio should be truthful (~1x), got {:.3}x",
-                farm_cmp.surplus_deficit_ratio
-            );
-
             // Emit concise measured summary for verification evidence (`cargo test -- --nocapture`).
             let total_buildings: u32 = dataset
                 .facility_quotas
@@ -3449,6 +3598,61 @@ mod tests {
                     c.status,
                 );
             }
+
+            #[cfg(not(debug_assertions))]
+            assert!(
+                eval_ms < 40.0,
+                "seed {seed} evaluate_survey_vs_realized_pcg exceeded 40 ms budget: {eval_ms:.2} ms"
+            );
+            let balanced_count = report
+                .category_comparisons
+                .iter()
+                .filter(|c| c.status == RealizationBalanceStatus::Balanced)
+                .count();
+            assert!(
+                report.overall_fit_score_01 >= 0.82,
+                "seed {seed} overall_fit_score_01 {:.3} < 0.82",
+                report.overall_fit_score_01
+            );
+            assert!(
+                report.spatial_density_fit_01 >= 0.58,
+                "seed {seed} spatial_density_fit_01 {:.3} < 0.58",
+                report.spatial_density_fit_01
+            );
+            assert!(
+                (report.settlement_hierarchy_fit_01 - 1.0).abs() < 1e-6,
+                "seed {seed} settlement_hierarchy_fit_01 {:.3} != 1.000",
+                report.settlement_hierarchy_fit_01
+            );
+            assert!(
+                balanced_count >= 9,
+                "seed {seed} balanced families {balanced_count}/12 < 9"
+            );
+            assert!(
+                report.tuning_recommendations.len() <= 3,
+                "seed {seed} recs {} > 3",
+                report.tuning_recommendations.len()
+            );
+            let res_cmp = report
+                .category_comparisons
+                .iter()
+                .find(|c| c.family == FacilityFamily::ResidentialDwelling)
+                .expect("ResidentialDwelling comparison");
+            assert!(
+                (0.50..=2.0).contains(&res_cmp.surplus_deficit_ratio),
+                "seed {seed} ResidentialDwelling ratio should be truthful (~1x), got {:.3}x",
+                res_cmp.surplus_deficit_ratio
+            );
+            let farm_cmp = report
+                .category_comparisons
+                .iter()
+                .find(|c| c.family == FacilityFamily::GrainMillFarm)
+                .expect("GrainMillFarm comparison");
+            assert!(
+                (0.45..=2.5).contains(&farm_cmp.surplus_deficit_ratio),
+                "seed {seed} GrainMillFarm ratio should be truthful (~1x), got {:.3}x",
+                farm_cmp.surplus_deficit_ratio
+            );
         }
     }
 

@@ -202,6 +202,51 @@ impl Zoning {
         FrontageZone::Residential
     }
 
+    /// Fast O(1) zoned `BuildingKind` classifier matching [`Self::fit_lot`] without mutating or
+    /// refitting interior geometry (used by `P19` regional survey evaluation).
+    pub(super) fn effective_building_kind(
+        &self,
+        world: &RegionalWorld,
+        district: District,
+        anchor: Settlement,
+        block: Block,
+        lot: BuildingLot,
+        base_kind: BuildingKind,
+    ) -> BuildingKind {
+        if base_kind == BuildingKind::Apartment || lot.frontage.is_none() {
+            return base_kind;
+        }
+        let roll = sample(world.seed, OCCUPIER, lot.door.x, lot.door.y) % 100;
+        let zone = self.zone(
+            world,
+            district,
+            anchor,
+            block,
+            lot.door,
+            lot.frontage.map(|f| f.street_y),
+        );
+        let target = match zone {
+            FrontageZone::Works if roll < 85 => BuildingKind::Workshop,
+            FrontageZone::Works if roll < 92 => BuildingKind::Shop,
+            FrontageZone::HighStreet if roll < 73 => BuildingKind::Shop,
+            FrontageZone::Civic if roll < 28 => BuildingKind::Shop,
+            FrontageZone::Residential if roll < 12 && base_kind == BuildingKind::Shop => {
+                return BuildingKind::Shop;
+            }
+            FrontageZone::Residential if roll < 2 => return base_kind,
+            _ => BuildingKind::House,
+        };
+        if target == BuildingKind::Shop && base_kind != BuildingKind::Shop {
+            let rect = lot.rect();
+            let w = rect.max.x - rect.min.x;
+            let d = rect.max.y - rect.min.y;
+            if w < 7 || d < 10 {
+                return base_kind;
+            }
+        }
+        target
+    }
+
     pub(super) fn fit_lot(
         &self,
         world: &RegionalWorld,

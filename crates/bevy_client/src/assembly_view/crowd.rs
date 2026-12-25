@@ -2896,9 +2896,8 @@ pub(crate) fn focus_for_with_grounding(
     if let WorldSource::Region(region) = world.worldgen() {
         let base_y = if let Some(plan) = world.active_building_plan()
             && region.features().pcg_v2
-            && let Some(pad) = region.parcel_pad_at(plan.id)
         {
-            pad.pad_cm as f32 * 0.01 + crate::explorer_elevation(world)
+            super::cellar::parcel_pad_y(world, plan.id) + crate::explorer_elevation(world)
         } else if world.player_level() == 0 {
             let (surf_y, walkable, _) =
                 resolve_plaza_aware_surface_y(world, grounding, player.x as f32, player.y as f32);

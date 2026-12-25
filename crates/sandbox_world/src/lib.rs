@@ -4838,6 +4838,75 @@ impl Sandbox {
                     }
                 }
             }
+            for sf in region.survey_facilities() {
+                public_restrooms.push(sf.id);
+                match sf.kind {
+                    worldgen::regional::SurveyFacilityKind::CommunityClinic => {
+                        clinics.push(sf.id);
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::Clinic));
+                    }
+                    worldgen::regional::SurveyFacilityKind::PrimarySchool => {
+                        schools.push(sf.id);
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::School));
+                    }
+                    worldgen::regional::SurveyFacilityKind::ReadingAnnex => {
+                        schools.push(sf.id);
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::Library));
+                    }
+                    worldgen::regional::SurveyFacilityKind::TownTavern
+                    | worldgen::regional::SurveyFacilityKind::VillageInn => {
+                        diners.push(sf.id);
+                        third_places.push(sf.id);
+                        entertainment_venues.push(sf.id);
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::Diner));
+                    }
+                    worldgen::regional::SurveyFacilityKind::NeighborhoodCafe => {
+                        diners.push(sf.id);
+                        third_places.push(sf.id);
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::Cafe));
+                    }
+                    worldgen::regional::SurveyFacilityKind::TownTransitDepot => {
+                        warehouses.push(sf.id);
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::Warehouse));
+                    }
+                    worldgen::regional::SurveyFacilityKind::NeighborhoodGrocer => {
+                        groceries.push(sf.id);
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::Grocery));
+                    }
+                    worldgen::regional::SurveyFacilityKind::TownCivicPlaza => {
+                        parks.push(sf.id);
+                        third_places.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::PublicRestroom));
+                    }
+                    worldgen::regional::SurveyFacilityKind::TownWorkshop => {
+                        workplaces.push(sf.id);
+                        typed_facilities.push((sf.id, economy::FacilityRole::Factory));
+                    }
+                    worldgen::regional::SurveyFacilityKind::MidRiseApartment => {
+                        let anchor = StoreyPosition {
+                            point: sf.id,
+                            level: 0,
+                        };
+                        let slots =
+                            households::extract_household_member_slots(sf.plan(), anchor, 4);
+                        let home = slots.first().copied().unwrap_or(anchor);
+                        dwellings.push(DwellingLot {
+                            building: sf.id,
+                            home,
+                            slots,
+                            district: sf.id,
+                            beds: 2,
+                        });
+                    }
+                }
+            }
             if urban_planning {
                 for s in region.atlas().settlements() {
                     let base = region

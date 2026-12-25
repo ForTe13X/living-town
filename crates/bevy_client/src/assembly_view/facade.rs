@@ -1,6 +1,16 @@
 //! Building geometry, exterior level shells, regional facades, and interior/doorway tiles.
 use super::*;
 
+/// Crisp matte charcoal-black architectural poché cut-plane albedo (LINDEN style, rendered via
+/// existing PBR `Surface::Concrete` handle with `0` new untextured `StandardMaterial`s).
+pub(super) const LINDEN_POCHE_RGB: [f32; 3] = [0.025, 0.028, 0.032];
+/// Raised back/side cutaway wall height (`m`) for crisp architectural-model room legibility.
+pub(super) const CUTAWAY_BACK_WALL_H: f32 = 1.48;
+/// Stepped camera-facing front cutaway wall height (`m`) keeping foreground furniture clear.
+pub(super) const CUTAWAY_FRONT_WALL_H: f32 = 0.96;
+/// Interior partition cutaway wall height (`m`) matching architectural model proportions.
+pub(super) const CUTAWAY_PARTITION_H: f32 = 1.28;
+
 #[derive(Default)]
 pub(super) struct BuildingGeometry {
     pub(super) retail_sign: Option<retail_front::Front>,
@@ -1211,7 +1221,12 @@ impl BuildingGeometry {
                     } else if kitchen_side.is_some() {
                         compact::kitchen_entry(&opening, &mut output.cutaway, 0.25, lod);
                     } else if let Some((portal, (_, skin))) = resident {
-                        opening.draw_with_skin(&mut output.cutaway, 0.78, lod, skin);
+                        opening.draw_with_skin(
+                            &mut output.cutaway,
+                            CUTAWAY_FRONT_WALL_H,
+                            lod,
+                            skin,
+                        );
                         portal.threshold(&mut output.cutaway, base);
                     } else if let Some(school) = collection_door {
                         commercial_entry::collection_slice(
@@ -1232,7 +1247,12 @@ impl BuildingGeometry {
                             plan.kind,
                         );
                     } else {
-                        opening.draw(&mut output.cutaway, 0.78, lod);
+                        let door_cut_h = if opening.exterior {
+                            CUTAWAY_FRONT_WALL_H
+                        } else {
+                            CUTAWAY_PARTITION_H
+                        };
+                        opening.draw(&mut output.cutaway, door_cut_h, lod);
                     }
                 }
                 Some(Feature::Supply) if facade.is_some() => {
@@ -1824,19 +1844,19 @@ pub(in crate::assembly_view) fn cutaway_partition(
     outer: [bool; 4],
     facade: &RegionalFacade,
 ) {
-    // Waist-height (0.785 m) architectural half-wall with warm neutral interior plaster,
-    // painted baseboard skirting, and a crisp darker cut-plane rim for clear room framing.
-    const HALF_WALL_H: f32 = 0.74;
-    const CAP_H: f32 = 0.045;
-    const SKIRT_H: f32 = 0.105;
+    // Architectural model interior partition (`1.28 m`) with crisp bright warm plaster,
+    // dark-oak baseboard plinth, and matte charcoal-black LINDEN poché section cap.
+    const HALF_WALL_H: f32 = CUTAWAY_PARTITION_H;
+    const CAP_H: f32 = 0.056;
+    const SKIRT_H: f32 = 0.115;
     let plaster_rgb = [
-        facade.skin[0] * 0.38 + 0.52,
-        facade.skin[1] * 0.38 + 0.50,
-        facade.skin[2] * 0.38 + 0.46,
+        facade.skin[0] * 0.24 + 0.68,
+        facade.skin[1] * 0.24 + 0.66,
+        facade.skin[2] * 0.24 + 0.61,
     ];
-    let tint = color(plaster_rgb, 0.94);
-    let skirt = color([0.87, 0.84, 0.79], 0.98);
-    let cap = color([0.17, 0.18, 0.20], 0.98);
+    let tint = color(plaster_rgb, 0.98);
+    let skirt = color([0.36, 0.24, 0.16], 1.0);
+    let cap = color(LINDEN_POCHE_RGB, 1.0);
     let center = base + Vec3::Y * (HALF_WALL_H * 0.5);
     let skirt_center = base + Vec3::Y * (SKIRT_H * 0.5 + 0.001);
     let cap_center = base + Vec3::Y * (HALF_WALL_H + CAP_H * 0.5 + 0.003);
@@ -1847,11 +1867,16 @@ pub(in crate::assembly_view) fn cutaway_partition(
             for (index, (dx, dy)) in SIDES.into_iter().enumerate() {
                 if outer[index] && neighbor(-dx, -dy) == Some(FloorCellKind::Wall) {
                     let axis = Vec3::new(dx as f32, 0.0, dy as f32);
-                    let size = Vec3::new(0.11, HALF_WALL_H, 0.11) + axis.abs() * 0.79;
-                    let skirt_size = Vec3::new(0.130, SKIRT_H, 0.130) + axis.abs() * 0.79;
-                    let cap_size = Vec3::new(0.124, CAP_H, 0.124) + axis.abs() * 0.79;
+                    let size = Vec3::new(0.115, HALF_WALL_H, 0.115) + axis.abs() * 0.785;
+                    let skirt_size = Vec3::new(0.136, SKIRT_H, 0.136) + axis.abs() * 0.785;
+                    let cap_size = Vec3::new(0.140, CAP_H, 0.140) + axis.abs() * 0.785;
                     batch.surface_box(center - axis * 0.04, size, tint, Surface::UpperLimewash);
-                    batch.surface_box(skirt_center - axis * 0.04, skirt_size, skirt, Surface::Oak);
+                    batch.surface_box(
+                        skirt_center - axis * 0.04,
+                        skirt_size,
+                        skirt,
+                        Surface::DoorTimber,
+                    );
                     batch.surface_box(cap_center - axis * 0.04, cap_size, cap, Surface::Concrete);
                 }
             }
@@ -1861,19 +1886,19 @@ pub(in crate::assembly_view) fn cutaway_partition(
 
     batch.surface_box(
         center,
-        Vec3::new(0.11, HALF_WALL_H, 0.11),
+        Vec3::new(0.115, HALF_WALL_H, 0.115),
         tint,
         Surface::UpperLimewash,
     );
     batch.surface_box(
         skirt_center,
-        Vec3::new(0.130, SKIRT_H, 0.130),
+        Vec3::new(0.136, SKIRT_H, 0.136),
         skirt,
-        Surface::Oak,
+        Surface::DoorTimber,
     );
     batch.surface_box(
         cap_center,
-        Vec3::new(0.124, CAP_H, 0.124),
+        Vec3::new(0.140, CAP_H, 0.140),
         cap,
         Surface::Concrete,
     );
@@ -1883,11 +1908,16 @@ pub(in crate::assembly_view) fn cutaway_partition(
             Some(FloorCellKind::Wall | FloorCellKind::Door)
         ) {
             let axis = Vec3::new(dx as f32, 0.0, dy as f32);
-            let size = Vec3::new(0.11, HALF_WALL_H, 0.11) + axis.abs() * 0.39;
-            let skirt_size = Vec3::new(0.130, SKIRT_H, 0.130) + axis.abs() * 0.39;
-            let cap_size = Vec3::new(0.124, CAP_H, 0.124) + axis.abs() * 0.39;
+            let size = Vec3::new(0.115, HALF_WALL_H, 0.115) + axis.abs() * 0.385;
+            let skirt_size = Vec3::new(0.136, SKIRT_H, 0.136) + axis.abs() * 0.385;
+            let cap_size = Vec3::new(0.140, CAP_H, 0.140) + axis.abs() * 0.385;
             batch.surface_box(center + axis * 0.25, size, tint, Surface::UpperLimewash);
-            batch.surface_box(skirt_center + axis * 0.25, skirt_size, skirt, Surface::Oak);
+            batch.surface_box(
+                skirt_center + axis * 0.25,
+                skirt_size,
+                skirt,
+                Surface::DoorTimber,
+            );
             batch.surface_box(cap_center + axis * 0.25, cap_size, cap, Surface::Concrete);
         }
     }
@@ -2484,36 +2514,36 @@ impl RegionalFacade {
     }
 
     pub(super) fn cutaway_wall(&self, batch: &mut Batch, base: Vec3, outer: [bool; 4]) {
-        const EXT_WALL_H: f32 = 0.76;
-        const CAP_H: f32 = 0.045;
-        const SKIRT_H: f32 = 0.105;
+        const CAP_H: f32 = 0.056;
+        const SKIRT_H: f32 = 0.115;
         let tint = color(self.skin, 0.88);
         let plaster = color(
             [
-                self.skin[0] * 0.38 + 0.52,
-                self.skin[1] * 0.38 + 0.50,
-                self.skin[2] * 0.38 + 0.46,
+                self.skin[0] * 0.24 + 0.68,
+                self.skin[1] * 0.24 + 0.66,
+                self.skin[2] * 0.24 + 0.61,
             ],
-            0.94,
+            0.98,
         );
-        let skirt = color([0.87, 0.84, 0.79], 0.98);
-        let cap = color([0.17, 0.18, 0.20], 0.98);
+        let skirt = color([0.36, 0.24, 0.16], 1.0);
+        let cap = color(LINDEN_POCHE_RGB, 1.0);
         if !outer.into_iter().any(|edge| edge) {
+            let h = CUTAWAY_PARTITION_H;
             batch.surface_box(
-                base + Vec3::Y * (EXT_WALL_H * 0.5),
-                Vec3::new(1.0, EXT_WALL_H, 0.11),
+                base + Vec3::Y * (h * 0.5),
+                Vec3::new(1.0, h, 0.115),
                 plaster,
                 Surface::UpperLimewash,
             );
             batch.surface_box(
                 base + Vec3::Y * (SKIRT_H * 0.5 + 0.001),
-                Vec3::new(1.0, SKIRT_H, 0.130),
+                Vec3::new(1.0, SKIRT_H, 0.136),
                 skirt,
-                Surface::Oak,
+                Surface::DoorTimber,
             );
             batch.surface_box(
-                base + Vec3::Y * (EXT_WALL_H + CAP_H * 0.5 + 0.003),
-                Vec3::new(1.0, CAP_H, 0.124),
+                base + Vec3::Y * (h + CAP_H * 0.5 + 0.003),
+                Vec3::new(1.0, CAP_H, 0.140),
                 cap,
                 Surface::Concrete,
             );
@@ -2521,6 +2551,15 @@ impl RegionalFacade {
         const EXT_WALL_T: f32 = 0.19;
         for (side, edge) in outer.into_iter().enumerate() {
             if edge {
+                // Default ISO camera views from SE (`+X, +Z`), so North (`side 0`) and West
+                // (`side 3`) back walls rise cleanly to architectural-model height (`1.48 m`)
+                // while camera-facing East (`side 1`) and South (`side 2`) front walls step to
+                // `0.96 m` with matching pitch-black poché top caps.
+                let wall_h = if side == 0 || side == 3 {
+                    CUTAWAY_BACK_WALL_H
+                } else {
+                    CUTAWAY_FRONT_WALL_H
+                };
                 let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
                 // Trim East/West (`side 1/3`) runs cleanly inside any perpendicular North/South
                 // (`side 0/2`) exterior wall on the same corner tile so corner faces never overlap.
@@ -2537,37 +2576,37 @@ impl RegionalFacade {
                 };
                 let width = (1.0 - trim_neg - trim_pos).max(0.08);
                 let x_shift = (trim_neg - trim_pos) * 0.5;
-                let position = base + rotation * Vec3::new(x_shift, EXT_WALL_H * 0.5, -0.405);
-                // Separate interior plaster & oak skirt cleanly inward from wall inner face (-0.310).
-                let inner_pos = base + rotation * Vec3::new(x_shift, EXT_WALL_H * 0.5, -0.298);
+                let position = base + rotation * Vec3::new(x_shift, wall_h * 0.5, -0.405);
+                // Separate interior plaster & walnut skirt cleanly inward from wall inner face (-0.310).
+                let inner_pos = base + rotation * Vec3::new(x_shift, wall_h * 0.5, -0.298);
                 let skirt_pos = base + rotation * Vec3::new(x_shift, SKIRT_H * 0.5 + 0.001, -0.281);
                 // Lift poché cap bottom 3 mm above wall top so wall top & cap bottom never Z-fight.
                 let cap_pos =
-                    base + rotation * Vec3::new(x_shift, EXT_WALL_H + CAP_H * 0.5 + 0.003, -0.405);
+                    base + rotation * Vec3::new(x_shift, wall_h + CAP_H * 0.5 + 0.003, -0.405);
                 batch.surface_oriented_box(
                     position,
-                    Vec3::new(width, EXT_WALL_H, EXT_WALL_T),
+                    Vec3::new(width, wall_h, EXT_WALL_T),
                     rotation,
                     tint,
                     Surface::ResidentialLimestone,
                 );
                 batch.surface_oriented_box(
                     inner_pos,
-                    Vec3::new(width, EXT_WALL_H - 0.008, 0.016),
+                    Vec3::new(width, wall_h - 0.008, 0.016),
                     rotation,
                     plaster,
                     Surface::UpperLimewash,
                 );
                 batch.surface_oriented_box(
                     skirt_pos,
-                    Vec3::new(width, SKIRT_H, 0.014),
+                    Vec3::new(width, SKIRT_H, 0.016),
                     rotation,
                     skirt,
-                    Surface::Oak,
+                    Surface::DoorTimber,
                 );
                 batch.surface_oriented_box(
                     cap_pos,
-                    Vec3::new(width, CAP_H, 0.212),
+                    Vec3::new(width, CAP_H, 0.224),
                     rotation,
                     cap,
                     Surface::Concrete,
@@ -2598,11 +2637,46 @@ pub(super) struct FacadeFace {
 #[require(Visibility)]
 pub(crate) struct ExteriorDetailFacing(pub(in crate::assembly_view) Vec3);
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn face_exterior_detail(
     cameras: Query<(&Transform, Option<&Camera>), With<Camera3d>>,
     expedition: Option<Res<crate::Expedition>>,
+    foreground: Option<Res<ForegroundCutaway>>,
+    mut cutaway_epoch: Option<ResMut<CutawayEpoch>>,
     mut details: Query<(&ExteriorDetailFacing, &mut Visibility)>,
+    mut non_grid_shells: Query<
+        (&NonGridShellPiece, &mut Visibility),
+        Without<ExteriorDetailFacing>,
+    >,
 ) {
+    // Runs right after `update_cutaway` and before `update_occlusion_cue`: apply ray-tested
+    // `ForegroundCutaway` cuts to `v400` `NonGridShellPiece` roofs/shells in ISO mode so active
+    // multi-storey apartments and homes are never buried by neighboring `v400` buildings.
+    if let (Some(exp), Some(fg)) = (expedition.as_deref(), foreground.as_deref()) {
+        let archviz = exp.is_archviz();
+        let active_ng = if exp.force_exterior {
+            None
+        } else {
+            exp.world.active_non_grid_building().map(|b| b.id)
+        };
+        let mut ng_changed = false;
+        for (shell, mut vis) in &mut non_grid_shells {
+            let hide = active_ng == Some(shell.0)
+                || (!archviz && !exp.force_exterior && fg.hidden_non_grid(shell.0));
+            let next = if hide {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+            if vis.set_if_neq(next) {
+                ng_changed = true;
+            }
+        }
+        if ng_changed && let Some(epoch) = cutaway_epoch.as_deref_mut() {
+            epoch.bump();
+        }
+    }
+
     if expedition.is_some_and(|e| e.is_archviz()) {
         for (_, mut visible) in &mut details {
             visible.set_if_neq(Visibility::Inherited);
@@ -2783,9 +2857,9 @@ impl Entry<'_> {
         let base = self.base;
         let frame = color(self.wall.accent, 0.90);
         let casing = color(self.wall.accent, 1.06);
-        let cut_cap = color(self.wall.accent, 0.44);
+        let cut_cap = color(LINDEN_POCHE_RGB, 1.0);
         let recess = if self.exterior { -0.28 } else { 0.0 };
-        let jamb_depth = if self.exterior || height > 1.45 {
+        let jamb_depth = if self.exterior || height > 1.55 {
             0.43
         } else {
             0.22
@@ -2807,13 +2881,13 @@ impl Entry<'_> {
                 casing,
                 Surface::ResidentialLimestone,
             );
-            if height <= 1.45 {
+            if height <= 1.55 {
                 batch.surface_oriented_box(
-                    base + rotation * Vec3::new(x, height + 0.022, recess),
-                    Vec3::new(0.128, 0.044, jamb_depth + 0.038),
+                    base + rotation * Vec3::new(x, height + 0.026, recess),
+                    Vec3::new(0.136, 0.052, jamb_depth + 0.044),
                     rotation,
                     cut_cap,
-                    Surface::ResidentialLimestone,
+                    Surface::Concrete,
                 );
             }
         }
@@ -2827,7 +2901,7 @@ impl Entry<'_> {
         );
         // Only cap full-height portals with an overhead lintel; sliced cutaway doorways stay open
         // above with clean waist-height jambs and a slender hinged leaf panel.
-        if height > 1.45 {
+        if height > 1.55 {
             batch.surface_oriented_box(
                 base + rotation * Vec3::new(0.0, height - 0.08, recess),
                 Vec3::new(0.83, 0.16, jamb_depth),
@@ -2844,7 +2918,7 @@ impl Entry<'_> {
             );
         }
 
-        let leaf_height = if height > 1.45 {
+        let leaf_height = if height > 1.55 {
             height - 0.17
         } else {
             (height - 0.04).max(0.18)
@@ -2854,7 +2928,7 @@ impl Entry<'_> {
         } else {
             rotation
         };
-        let hinge_z = if self.exterior || height > 1.45 {
+        let hinge_z = if self.exterior || height > 1.55 {
             recess - 0.16
         } else {
             recess - 0.04
@@ -2868,13 +2942,13 @@ impl Entry<'_> {
             skin,
             Surface::ResidentialLimestone,
         );
-        if height <= 1.45 {
+        if height <= 1.55 {
             batch.surface_oriented_box(
-                hinge + leaf_rotation * Vec3::new(0.39, leaf_height + 0.016, 0.0),
-                Vec3::new(0.785, 0.032, thickness + 0.010),
+                hinge + leaf_rotation * Vec3::new(0.39, leaf_height + 0.020, 0.0),
+                Vec3::new(0.790, 0.040, thickness + 0.014),
                 leaf_rotation,
                 cut_cap,
-                Surface::ResidentialLimestone,
+                Surface::Concrete,
             );
         }
         if lod != Lod::Far {
@@ -3008,6 +3082,146 @@ pub(super) fn supply(batch: &mut Batch, base: Vec3, style: &Style, lod: Lod) {
             Vec3::new(size.x * 0.20, size.y * 0.27, 0.04),
             trim,
             Surface::ResidentialLimestone,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutaway_walls_use_charcoal_black_poche_and_stepped_back_front_heights() {
+        let kit = Kit::default();
+        let door = Point::new(0, 0);
+        let tiles = vec![door, Point::new(1, 0), Point::new(0, 1), Point::new(1, 1)];
+        let footprint: HashSet<Point> = tiles.iter().copied().collect();
+        let plan = BuildingPlan {
+            id: door,
+            kind: BuildingKind::Apartment,
+            storeys: 4,
+            door,
+            supply: door,
+            tiles,
+            room_tiles: Vec::new(),
+            props: Vec::new(),
+            resolved_storeys: None,
+            dwellings: Vec::new(),
+            detached_family: None,
+            storefront: None,
+        };
+        let facade = RegionalFacade::new(
+            &plan,
+            &footprint,
+            kit.style(Role::Wall),
+            kit.style(Role::Door),
+            42,
+        )
+        .expect("regional facade");
+
+        // Back wall (North, side 0) rises cleanly to architectural-model height (`>= 1.48 m`).
+        let mut back = Batch::default();
+        facade.cutaway_wall(&mut back, Vec3::ZERO, [true, false, false, false]);
+        let back_max_y = back
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            back_max_y >= CUTAWAY_BACK_WALL_H + 0.04,
+            "back wall must reach >= {:.2} m with poché cap, got {back_max_y:.3}",
+            CUTAWAY_BACK_WALL_H + 0.04
+        );
+
+        // Front camera-facing wall (South, side 2) steps lower than back wall while staying above curb height.
+        let mut front = Batch::default();
+        facade.cutaway_wall(&mut front, Vec3::ZERO, [false, false, true, false]);
+        let front_max_y = front
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            front_max_y < back_max_y - 0.35 && front_max_y >= CUTAWAY_FRONT_WALL_H,
+            "front wall must step cleanly below back wall: front={front_max_y:.3}, back={back_max_y:.3}"
+        );
+
+        // Verify pitch-black charcoal poché cap color (`<= 0.04` linear RGB) on Concrete surface.
+        let expected_poche = color(LINDEN_POCHE_RGB, 1.0);
+        let has_poche = back.colors.iter().any(|c| {
+            (c[0] - expected_poche[0]).abs() < 1e-4
+                && (c[1] - expected_poche[1]).abs() < 1e-4
+                && (c[2] - expected_poche[2]).abs() < 1e-4
+        });
+        assert!(has_poche, "cutaway wall cap must emit charcoal-black poché");
+        assert!(
+            back.surface_quads
+                .iter()
+                .any(|&(_, surf)| surf == Surface::Concrete),
+            "poché cap must reuse existing PBR Surface::Concrete handle"
+        );
+    }
+
+    #[test]
+    fn face_exterior_detail_syncs_foreground_cut_non_grid_shells_and_restores_in_archviz() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<ForegroundCutaway>()
+            .init_resource::<CutawayEpoch>()
+            .insert_resource(crate::Expedition::test_instance(Sandbox::new(42)))
+            .add_systems(
+                Update,
+                (super::super::solve_foreground, face_exterior_detail).chain(),
+            );
+
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::from_xyz(0.0, 2.0, 12.0)));
+        let chunk_root = app
+            .world_mut()
+            .spawn(Transform::from_xyz(0.0, 0.0, 5.0))
+            .id();
+        let mut batch = Batch::default();
+        batch.box_at(Vec3::Y * 3.0, Vec3::new(3.0, 6.0, 3.0), [1.0; 4]);
+        let bounds =
+            Aabb::enclosing(batch.positions.iter().copied().map(Vec3::from_array)).unwrap();
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(batch.into_mesh());
+        let shell_ent = app
+            .world_mut()
+            .spawn((
+                NonGridShellPiece(777),
+                Transform::IDENTITY,
+                Visibility::Inherited,
+                ChildOf(chunk_root),
+            ))
+            .id();
+        app.world_mut().spawn((
+            Mesh3d(mesh),
+            bounds,
+            Transform::IDENTITY,
+            ChildOf(shell_ent),
+        ));
+
+        // ISO mode with probe behind shell -> shell hides cleanly.
+        app.world_mut()
+            .resource_mut::<ForegroundCutaway>()
+            .replace_subject(Some(Point::new(10, 10)), &[Vec3::new(0.0, 2.0, 0.0)]);
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(shell_ent).unwrap(),
+            Visibility::Hidden
+        );
+
+        // Switching to ArchViz immediately restores neighbor shell visibility.
+        app.world_mut()
+            .resource_mut::<crate::Expedition>()
+            .camera_mode = crate::CameraMode::ArchVizPerspective;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(shell_ent).unwrap(),
+            Visibility::Inherited
         );
     }
 }

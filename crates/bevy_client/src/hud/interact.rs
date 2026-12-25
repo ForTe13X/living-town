@@ -22,9 +22,12 @@ use sandbox_world::{
 use worldgen::storeys::StoreyPosition;
 
 use crate::{
-    ACCENT, ACCENT_COOL, ACCENT_WARM, Expedition, INK, MUTED, PANEL_BORDER, PANEL_DIVIDER,
-    PANEL_ELEVATED, SimSet,
-    hud::{HudPanel, HudVisibility, TourHudOverride, card_border, card_shadow},
+    ACCENT, ACCENT_COOL, ACCENT_WARM, Expedition, INK, MUTED, PANEL_BORDER, PANEL_DIVIDER, SimSet,
+    hud::{
+        EDITORIAL_GLASS_BG, EDITORIAL_GLASS_ELEVATED, EDITORIAL_HAIRLINE,
+        EDITORIAL_HAIRLINE_SUBTLE, HudHeaderRoot, HudPanel, HudRightAnchorRoot, HudVisibility,
+        TourHudOverride, card_border, editorial_card_shadow, editorial_glass_panel,
+    },
     native_movie,
 };
 
@@ -36,11 +39,11 @@ const OK_COLOR: Color = Color::srgb(0.32, 0.87, 0.62);
 const WARN_COLOR: Color = Color::srgb(0.96, 0.72, 0.28);
 const CRIT_COLOR: Color = Color::srgb(0.95, 0.36, 0.36);
 const COOL_BADGE_COLOR: Color = Color::srgb(0.42, 0.78, 0.96);
-const TRACK_BG: Color = Color::srgba(0.03, 0.055, 0.068, 0.92);
-const ROW_IDLE_BG: Color = Color::srgba(0.065, 0.105, 0.118, 0.72);
-const ROW_ACTIVE_BG: Color = Color::srgba(0.21, 0.29, 0.26, 0.95);
-const CHIP_BG: Color = Color::srgba(0.10, 0.16, 0.18, 0.94);
-const CHIP_MEDIA_ON: Color = Color::srgba(0.11, 0.28, 0.31, 0.96);
+const TRACK_BG: Color = Color::srgba(0.03, 0.045, 0.056, 0.72);
+const ROW_IDLE_BG: Color = Color::srgba(0.058, 0.076, 0.092, 0.54);
+const ROW_ACTIVE_BG: Color = Color::srgba(0.18, 0.24, 0.22, 0.82);
+const CHIP_BG: Color = Color::srgba(0.075, 0.096, 0.114, 0.68);
+const CHIP_MEDIA_ON: Color = Color::srgba(0.10, 0.24, 0.27, 0.78);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConditionBadgeSlot {
@@ -1144,47 +1147,48 @@ fn setup_interact_hud(
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                right: px(25),
-                top: px(18),
-                max_width: percent(39),
+                right: px(18),
+                top: px(10),
+                max_width: percent(36),
                 align_items: AlignItems::FlexEnd,
                 flex_direction: FlexDirection::Column,
-                row_gap: px(5),
+                row_gap: px(2),
                 ..default()
             },
             HudPanel,
+            HudRightAnchorRoot,
             visibility.0,
         ))
         .with_children(|p| {
             p.spawn(Node {
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::FlexEnd,
-                column_gap: px(9),
+                column_gap: px(7),
                 ..default()
             })
             .with_children(|row| {
-                row.spawn(ink.mark(Mark::Clock, 22., IVORY));
+                row.spawn(ink.mark(Mark::Clock, 16., IVORY));
                 row.spawn((
-                    ink.title("07:00", 20., IVORY),
+                    ink.title("07:00", 15.5, IVORY),
                     print::shadow(),
                     VisualText::ClockTime,
                 ));
-                let speed = spawn_pill(row, CHIP_BG, PANEL_BORDER, VisualStyle::SpeedPill);
+                let speed = spawn_pill(row, CHIP_BG, EDITORIAL_HAIRLINE, VisualStyle::SpeedPill);
                 row.commands_mut()
                     .entity(speed)
-                    .with_child((label("1x", 12., SUN), VisualText::SpeedChip));
+                    .with_child((label("1x", 10.5, SUN), VisualText::SpeedChip));
                 row.spawn((
                     Node {
-                        height: px(18),
+                        height: px(13),
                         width: px(1),
-                        margin: UiRect::horizontal(px(8)),
+                        margin: UiRect::horizontal(px(5)),
                         ..default()
                     },
-                    BackgroundColor(print::RULE),
+                    BackgroundColor(EDITORIAL_HAIRLINE),
                 ));
-                row.spawn(ink.mark(Mark::Purse, 22., SUN));
+                row.spawn(ink.mark(Mark::Purse, 16., SUN));
                 row.spawn((
-                    ink.title("", 20., SUN),
+                    ink.title("", 15.5, SUN),
                     print::shadow(),
                     VisualText::CashChip,
                 ));
@@ -1192,16 +1196,16 @@ fn setup_interact_hud(
             p.spawn(Node {
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::FlexEnd,
-                column_gap: px(9),
-                row_gap: px(2),
+                column_gap: px(6),
+                row_gap: px(1),
                 flex_wrap: FlexWrap::Wrap,
                 ..default()
             })
             .with_children(|row| {
                 row.spawn((
                     Node {
-                        height: px(6),
-                        width: px(6),
+                        height: px(5),
+                        width: px(5),
                         border_radius: BorderRadius::all(px(4)),
                         ..default()
                     },
@@ -1209,49 +1213,51 @@ fn setup_interact_hud(
                     VisualStyle::ClockDot,
                 ));
                 row.spawn((
-                    label("", 13., IVORY),
+                    label("", 10.8, IVORY),
                     print::shadow(),
                     VisualText::ClockMeta,
                 ));
-                row.spawn((label("", 13., HAZE), print::shadow(), VisualText::ZoneChip));
+                row.spawn((label("", 10.5, HAZE), print::shadow(), VisualText::ZoneChip));
             });
             p.spawn(Node {
                 align_items: AlignItems::Center,
-                column_gap: px(8),
+                column_gap: px(6),
                 ..default()
             })
             .with_children(|row| {
-                let power = spawn_pill(row, CHIP_BG, PANEL_BORDER, VisualStyle::PowerPill);
+                let power = spawn_pill(row, CHIP_BG, EDITORIAL_HAIRLINE, VisualStyle::PowerPill);
                 row.commands_mut()
                     .entity(power)
-                    .with_child((label("", 11., SEA), VisualText::PowerChip));
-                let water = spawn_pill(row, CHIP_BG, PANEL_BORDER, VisualStyle::WaterPill);
+                    .with_child((label("", 9.8, SEA), VisualText::PowerChip));
+                let water = spawn_pill(row, CHIP_BG, EDITORIAL_HAIRLINE, VisualStyle::WaterPill);
                 row.commands_mut()
                     .entity(water)
-                    .with_child((label("", 11., SEA), VisualText::WaterChip));
+                    .with_child((label("", 9.8, SEA), VisualText::WaterChip));
             });
         });
 
-    // 2. Left-Side Visual Needs, Daily Routine & Resident Interaction card.
+    // 2. Compact Translucent Editorial Dark-Glass Daily Life & Resident Interaction card
+    //    (`236 px` wide, `1 px` hairline border, `< 4%` viewport area at `1440×900`).
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: px(24),
-                top: px(97),
-                width: px(325),
-                max_width: percent(43),
-                padding: UiRect::axes(px(14), px(12)),
+                left: px(18),
+                top: px(72),
+                width: px(236),
+                max_width: percent(28),
+                padding: UiRect::axes(px(10), px(8)),
                 border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(10)),
+                border_radius: BorderRadius::all(px(6)),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(7),
+                row_gap: px(4),
                 ..default()
             },
-            print::panel(),
-            BorderColor::all(print::RULE),
-            card_shadow(),
+            editorial_glass_panel(),
+            BorderColor::all(EDITORIAL_HAIRLINE),
+            editorial_card_shadow(),
             HudPanel,
+            HudHeaderRoot,
             InteractHudPanel,
             visibility.0,
         ))
@@ -1275,24 +1281,24 @@ fn setup_interact_hud(
                     ..default()
                 })
                 .with_children(|row| {
-                    row.spawn(ink.title("Daily life", 17., IVORY));
+                    row.spawn(ink.title("Daily life", 13., IVORY));
                     row.spawn((
                         Node {
                             padding: UiRect {
-                                left: px(6),
-                                right: px(6),
-                                top: px(2),
-                                bottom: px(2),
+                                left: px(5),
+                                right: px(5),
+                                top: px(1),
+                                bottom: px(1),
                             },
                             border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(5)),
+                            border_radius: BorderRadius::all(px(4)),
                             ..default()
                         },
                         BackgroundColor(CHIP_BG),
-                        BorderColor::all(PANEL_BORDER),
+                        BorderColor::all(EDITORIAL_HAIRLINE),
                     ))
                     .with_children(|chip| {
-                        chip.spawn((label("EVERYDAY", 10.5, SEA), VisualText::ClothingChip));
+                        chip.spawn((label("EVERYDAY", 8.8, SEA), VisualText::ClothingChip));
                     });
                 });
 
@@ -1302,7 +1308,7 @@ fn setup_interact_hud(
                     .spawn(Node {
                         width: percent(100),
                         flex_direction: FlexDirection::Row,
-                        column_gap: px(10),
+                        column_gap: px(8),
                         ..default()
                     })
                     .with_children(|row| {
@@ -1311,7 +1317,7 @@ fn setup_interact_hud(
                                 flex_grow: 1.0,
                                 flex_basis: percent(50),
                                 flex_direction: FlexDirection::Column,
-                                row_gap: px(2),
+                                row_gap: px(1),
                                 ..default()
                             })
                             .with_children(|col| {
@@ -1321,13 +1327,13 @@ fn setup_interact_hud(
                                     ..default()
                                 })
                                 .with_children(|hdr| {
-                                    hdr.spawn(label(slot.title(), 9.5, MUTED));
-                                    hdr.spawn((label("50", 9.5, INK), VisualText::NeedVal(slot)));
+                                    hdr.spawn(label(slot.title(), 8.5, MUTED));
+                                    hdr.spawn((label("50", 8.5, INK), VisualText::NeedVal(slot)));
                                 });
                                 col.spawn((
                                     Node {
                                         width: percent(100),
-                                        height: px(6),
+                                        height: px(3.5),
                                         border_radius: BorderRadius::all(px(999)),
                                         overflow: Overflow::clip(),
                                         ..default()
@@ -1353,7 +1359,7 @@ fn setup_interact_hud(
 
             // Compact WARMTH / MORALE line completing the 10-need daily life readout
             panel.spawn((
-                label("WARMTH 50  ·  MORALE 75", 9.8, MUTED),
+                label("WARMTH 50  ·  MORALE 75", 8.6, MUTED),
                 VisualText::WarmthMoraleLine,
             ));
 
@@ -1366,7 +1372,7 @@ fn setup_interact_hud(
                         flex_direction: FlexDirection::Row,
                         flex_wrap: FlexWrap::Wrap,
                         column_gap: px(4),
-                        row_gap: px(4),
+                        row_gap: px(3),
                         ..default()
                     },
                     BackgroundColor(Color::NONE),
@@ -1379,13 +1385,13 @@ fn setup_interact_hud(
                             Node {
                                 display: Display::None,
                                 padding: UiRect {
-                                    left: px(6),
-                                    right: px(6),
-                                    top: px(2),
-                                    bottom: px(2),
+                                    left: px(5),
+                                    right: px(5),
+                                    top: px(1),
+                                    bottom: px(1),
                                 },
                                 border: UiRect::all(px(1)),
-                                border_radius: BorderRadius::all(px(5)),
+                                border_radius: BorderRadius::all(px(4)),
                                 align_items: AlignItems::Center,
                                 ..default()
                             },
@@ -1395,32 +1401,32 @@ fn setup_interact_hud(
                         ))
                         .with_children(|pill| {
                             pill.spawn((
-                                label(slot.label(), 9.5, text_col),
+                                label(slot.label(), 8.5, text_col),
                                 VisualText::ConditionBadgeText(slot),
                             ));
                         });
                     }
                 });
 
-            // Elevated Daily Routine inner card
+            // Elevated Daily Routine inner glass card
             panel
                 .spawn((
                     Node {
                         width: percent(100),
                         padding: UiRect {
-                            left: px(10),
-                            right: px(10),
-                            top: px(8),
-                            bottom: px(8),
+                            left: px(7),
+                            right: px(7),
+                            top: px(5),
+                            bottom: px(5),
                         },
                         border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(8)),
+                        border_radius: BorderRadius::all(px(5)),
                         flex_direction: FlexDirection::Column,
-                        row_gap: px(5),
+                        row_gap: px(3),
                         ..default()
                     },
-                    BackgroundColor(PANEL_ELEVATED),
-                    BorderColor::all(PANEL_DIVIDER),
+                    BackgroundColor(EDITORIAL_GLASS_ELEVATED),
+                    BorderColor::all(EDITORIAL_HAIRLINE_SUBTLE),
                 ))
                 .with_children(|rc| {
                     rc.spawn(Node {
@@ -1431,21 +1437,25 @@ fn setup_interact_hud(
                     })
                     .with_children(|hdr| {
                         hdr.spawn((
-                            label("ROUTINE | FREE", 10.0, ACCENT),
+                            label("ROUTINE | FREE", 8.8, ACCENT),
                             VisualText::RoutineStage,
                         ));
-                        let media_id =
-                            spawn_pill(hdr, CHIP_BG, PANEL_DIVIDER, VisualStyle::MediaPill);
+                        let media_id = spawn_pill(
+                            hdr,
+                            CHIP_BG,
+                            EDITORIAL_HAIRLINE_SUBTLE,
+                            VisualStyle::MediaPill,
+                        );
                         hdr.commands_mut().entity(media_id).with_children(|p| {
-                            p.spawn((label("MEDIA: OFF", 9.5, MUTED), VisualText::MediaChip));
+                            p.spawn((label("MEDIA: OFF", 8.5, MUTED), VisualText::MediaChip));
                         });
                     });
-                    rc.spawn((label("Idle", 12.5, INK), VisualText::RoutineStep));
+                    rc.spawn((label("Idle", 10.5, INK), VisualText::RoutineStep));
                     // Step progress bar
                     rc.spawn((
                         Node {
                             width: percent(100),
-                            height: px(4),
+                            height: px(2.5),
                             border_radius: BorderRadius::all(px(999)),
                             overflow: Overflow::clip(),
                             ..default()
@@ -1468,8 +1478,8 @@ fn setup_interact_hud(
                     rc.spawn(Node {
                         width: percent(100),
                         flex_direction: FlexDirection::Row,
-                        column_gap: px(4),
-                        margin: UiRect::top(px(2)),
+                        column_gap: px(3),
+                        margin: UiRect::top(px(1)),
                         ..default()
                     })
                     .with_children(|arc| {
@@ -1481,26 +1491,26 @@ fn setup_interact_hud(
                                 flex_grow: 1.0,
                                 flex_direction: FlexDirection::Column,
                                 align_items: AlignItems::Center,
-                                row_gap: px(2),
+                                row_gap: px(1),
                                 ..default()
                             })
                             .with_children(|seg| {
                                 seg.spawn((
                                     Node {
                                         width: percent(100),
-                                        height: px(4),
+                                        height: px(2.5),
                                         border_radius: BorderRadius::all(px(999)),
                                         ..default()
                                     },
                                     BackgroundColor(PANEL_DIVIDER),
                                     VisualStyle::StageSeg(i),
                                 ));
-                                seg.spawn(label(caption, 9.0, MUTED));
+                                seg.spawn(label(caption, 7.8, MUTED));
                             });
                         }
                     });
                     // Compact commonsense verification badge (clean "CS: OK", warns only on violation)
-                    rc.spawn((label("CS: OK", 9.5, OK_COLOR), VisualText::CommonsenseTrace));
+                    rc.spawn((label("CS: OK", 8.5, OK_COLOR), VisualText::CommonsenseTrace));
                 });
 
             // Contextual [E] player-usable world fixture prompt pill (shown only when in reach)
@@ -1510,10 +1520,10 @@ fn setup_interact_hud(
                         display: Display::None,
                         width: percent(100),
                         padding: UiRect {
-                            left: px(9),
-                            right: px(9),
-                            top: px(5),
-                            bottom: px(5),
+                            left: px(8),
+                            right: px(8),
+                            top: px(4),
+                            bottom: px(4),
                         },
                         border: UiRect {
                             left: px(2),
@@ -1521,20 +1531,20 @@ fn setup_interact_hud(
                             top: px(1),
                             bottom: px(1),
                         },
-                        border_radius: BorderRadius::all(px(6)),
+                        border_radius: BorderRadius::all(px(5)),
                         ..default()
                     },
-                    BackgroundColor(Color::srgba(0.11, 0.22, 0.20, 0.92)),
+                    BackgroundColor(Color::srgba(0.08, 0.16, 0.15, 0.78)),
                     BorderColor {
                         left: print::SUN,
-                        top: PANEL_DIVIDER,
-                        right: PANEL_DIVIDER,
-                        bottom: PANEL_DIVIDER,
+                        top: EDITORIAL_HAIRLINE_SUBTLE,
+                        right: EDITORIAL_HAIRLINE_SUBTLE,
+                        bottom: EDITORIAL_HAIRLINE_SUBTLE,
                     },
                     VisualStyle::FixturePromptWrap,
                 ))
                 .with_children(|fp| {
-                    fp.spawn((label("", 11.5, print::SUN), VisualText::FixturePrompt));
+                    fp.spawn((label("", 10.5, print::SUN), VisualText::FixturePrompt));
                 });
 
             // Idle NPC hint (hidden by default so card remains airy & uncluttered when solo)
@@ -1550,11 +1560,7 @@ fn setup_interact_hud(
                 ))
                 .with_children(|h| {
                     h.spawn((
-                        label(
-                            "Move within 4 m of a resident to talk or trade",
-                            10.5,
-                            MUTED,
-                        ),
+                        label("Move within 4 m of a resident to talk or trade", 9.5, MUTED),
                         VisualText::NpcHint,
                     ));
                 });
@@ -1566,10 +1572,10 @@ fn setup_interact_hud(
                         display: Display::None,
                         width: percent(100),
                         padding: UiRect {
-                            left: px(10),
-                            right: px(10),
-                            top: px(8),
-                            bottom: px(8),
+                            left: px(8),
+                            right: px(8),
+                            top: px(6),
+                            bottom: px(6),
                         },
                         border: UiRect {
                             left: px(2),
@@ -1577,17 +1583,17 @@ fn setup_interact_hud(
                             top: px(1),
                             bottom: px(1),
                         },
-                        border_radius: BorderRadius::all(px(8)),
+                        border_radius: BorderRadius::all(px(6)),
                         flex_direction: FlexDirection::Column,
-                        row_gap: px(5),
+                        row_gap: px(4),
                         ..default()
                     },
-                    BackgroundColor(PANEL_ELEVATED),
+                    BackgroundColor(EDITORIAL_GLASS_ELEVATED),
                     BorderColor {
                         left: ACCENT,
-                        top: PANEL_DIVIDER,
-                        right: PANEL_DIVIDER,
-                        bottom: PANEL_DIVIDER,
+                        top: EDITORIAL_HAIRLINE_SUBTLE,
+                        right: EDITORIAL_HAIRLINE_SUBTLE,
+                        bottom: EDITORIAL_HAIRLINE_SUBTLE,
                     },
                     VisualStyle::NpcCard,
                 ))
@@ -1734,7 +1740,7 @@ fn setup_interact_hud(
                 position_type: PositionType::Absolute,
                 left: px(0),
                 right: px(0),
-                bottom: px(84),
+                bottom: px(60),
                 justify_content: JustifyContent::Center,
                 padding: UiRect::horizontal(px(40)),
                 ..default()
@@ -1746,32 +1752,32 @@ fn setup_interact_hud(
             wrap.spawn((
                 Node {
                     display: Display::None,
-                    max_width: px(680),
+                    max_width: px(560),
                     padding: UiRect {
-                        left: px(16),
-                        right: px(18),
-                        top: px(9),
-                        bottom: px(9),
+                        left: px(13),
+                        right: px(15),
+                        top: px(7),
+                        bottom: px(7),
                     },
                     border: UiRect {
-                        left: px(3),
+                        left: px(2),
                         right: px(1),
                         top: px(1),
                         bottom: px(1),
                     },
-                    border_radius: BorderRadius::all(px(12)),
+                    border_radius: BorderRadius::all(px(8)),
                     flex_direction: FlexDirection::Column,
                     row_gap: px(2),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.068, 0.094, 0.118, 0.92)),
+                BackgroundColor(EDITORIAL_GLASS_BG.with_alpha(0.78)),
                 card_border(ACCENT_WARM),
-                card_shadow(),
+                editorial_card_shadow(),
                 VisualStyle::SpeechBanner,
             ))
             .with_children(|b| {
-                b.spawn((label("", 10.5, ACCENT_WARM), VisualText::BannerSpeaker));
-                b.spawn((label("", 13.5, INK), VisualText::BannerBody));
+                b.spawn((label("", 9.8, ACCENT_WARM), VisualText::BannerSpeaker));
+                b.spawn((label("", 12.2, INK), VisualText::BannerBody));
             });
         });
 }

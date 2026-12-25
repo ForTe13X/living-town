@@ -42,6 +42,7 @@ mod campus_shell;
 mod canopy;
 pub(crate) mod carton_works;
 mod cellar;
+pub(crate) use cellar::parcel_pad_y;
 mod chunk;
 mod citadel;
 mod civic;

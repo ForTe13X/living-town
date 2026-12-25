@@ -1,6 +1,6 @@
 # Survival Lab Reports & Verification Index
 
-Canonical repository index of execution plans, engineering evidence dossiers, automated quality gates, and wave milestones (`v215` baseline through `v55+` Living World Waves 1–10).
+Canonical repository index of execution plans, engineering evidence dossiers, automated quality gates, and wave milestones (`v215` baseline through `v55+` Living World Waves 1–12).
 
 ## 1. Authoritative Anchors
 
@@ -15,7 +15,7 @@ Canonical repository index of execution plans, engineering evidence dossiers, au
 | [`docs/building-generation.md`](../docs/building-generation.md) | Architectural grammar, design schools, and room/fixture siting specification |
 | [`docs/illinois-district-patterns.md`](../docs/illinois-district-patterns.md) | Measured Midwest block proportions, freight corridors, and commercial frontage studies |
 
-## 2. Living-World Wave Milestones (Waves 1–10)
+## 2. Living-World Wave Milestones (Waves 1–12)
 
 | Wave | Milestone Scope | Key Verified Artifacts & Code Paths |
 | --- | --- | --- |
@@ -29,6 +29,8 @@ Canonical repository index of execution plans, engineering evidence dossiers, au
 | **Wave 5C** | `P19` UN-guided ontological pseudo-survey (`SLSURV01` `ISIC`/`ICATUS`/`COICOP`/`WCO HS`) & `P20` BSC `Xar<T>` zero-realloc slab arrays + Rattle-style executable contracts | `crates/sandbox_world/src/pseudo_survey.rs`, `crates/sandbox_world/src/xar_contracts.rs` |
 | **Wave 7–8** | Daily-life verb/restroom/SKU parity (`wave7_parity_nav_sku_fx`), `P14b` 16-seed `v300`/`v400` seam & `nav_topology` fuzz critic, `P15` `16 km` `PackedHorizonArena` & `HorizonFrustumHiZCuller`, `P17` `32 B` NEE-AT `AdaptiveLightTree`, `P21` *Farcamp* reversible wilderness wave ecology | `crates/sandbox_world/src/farcamp_wave.rs`, `crates/sandbox_world/tests/wave7_parity_nav_sku_fx.rs`, `crates/sandbox_world/tests/wave8_sota_gaps.rs`, `crates/bevy_client/src/lighting_cycle.rs`, `crates/bevy_client/src/assembly_view/distant_lod.rs` |
 | **Wave 9–10** | Systemic visual/terrain/vehicle/weather remediation, stratified `P19` survey realization & active upstream prior steering, live runtime `P21` *Farcamp* fold/unfold/migration wiring with zero double-counting & walkable spawns, thread-safe atlas cache atomic temp-file writes, and `G3` Wave 10 orphan-wiring closure | `crates/sandbox_world/src/pseudo_survey.rs`, `crates/sandbox_world/src/farcamp_wave.rs`, `crates/sandbox_world/src/lib.rs`, `crates/sandbox_world/src/frontier_critic_engine.rs`, `crates/worldgen/src/region.rs`, `crates/worldgen/src/regional.rs` |
+| **Wave 11** | `P2` visual polish (sedan headroom/tinted glass/flush tail-lamps, upright lifted rain umbrellas & plaza grounding, beveled winter snowbanks, `D8` dark-night movie gate), honest closed-loop `P19` calibration across `420` settlements (`12/12` Balanced on Seeds `42` & `573114`, `overall_fit 0.940 / 0.921`, `recs=0`), and RTX 4090 `30 fps` H.264/ALAC walkthrough reels | `crates/worldgen/src/regional/survey_facilities.rs`, `crates/worldgen/src/regional/zoning.rs`, `crates/sandbox_world/src/pseudo_survey.rs`, `crates/bevy_client/src/assembly_view/parking.rs`, `crates/bevy_client/src/character_cast.rs`, `crates/bevy_client/src/assembly_view/non_grid.rs`, `crates/bevy_client/src/native_movie.rs` |
+| **Wave 12** | Recursive SOTA Visual Challenge (`Iter 0 -> 1 -> 2`, composite `3.18 -> 3.89 -> 7.06 / 10.0`): `--camera-mode plan` + solar HUD readout, LINDEN `RotatedFocalMask` cool-slate surround & matte poché, unburied `v400` Floor +3 Apartments, subdivided DEM-draped reflecting water basin with slender multi-stemmed tree islands, hydrangeas & bollards, shoe-flush/zero-clip actors, fog-free shadowed tavern ArchViz, residential `21:14` `P17` streetlamps, anti-moiré SSR puddles, and RTX 4090 showcase reels (`0` GPU errors, `0` black frames) | `crates/bevy_client/src/lighting_cycle.rs`, `crates/bevy_client/src/assembly_view/{third_places.rs,civic.rs,outdoors.rs,chunk.rs,non_grid.rs,quality.rs,interior_light.rs,surfaces.rs,cellar.rs}`, `crates/bevy_client/src/character_cast.rs`, `assets/shaders/{interior_visibility.wesl,patchy_wetness.wesl,water.wesl}` |
 
 ## 3. Executable Quality & Truth Gates
 
@@ -44,7 +46,6 @@ Canonical repository index of execution plans, engineering evidence dossiers, au
 ## 4. Open Engineering Debt (Honest Ledger Tracking)
 
 In line with anti-gap-blindness reporting (`crates/sandbox_world/src/completion_metrics.rs`), the following items remain tracked outside static unit tests:
-- Post-Wave-10 RTX 4090 live visual & long playthrough re-verification across all `--visit` presets.
 - Multi-hour interactive human playtesting and `>8 h` desktop soak telemetry.
-- Branch integration (`feat/p0-p5-living-world`) and public release synchronization once Wave 10 verification signs off.
+- Branch integration (`feat/p0-p5-living-world`) and public release synchronization once Wave 11 verification signs off.
 - Private local recordings, traces, and reference artifacts remain strictly under ignored `local/` (`CRATE_LOCAL_DIRS=0`, `PAID_OUTSIDE_LOCAL=0`).

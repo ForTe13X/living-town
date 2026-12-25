@@ -122,6 +122,33 @@ pub const HAIR_ALPHA_MASK_CUTOFF: f32 = 0.52;
 /// `!has_closed_outer` so trouser/jean waistbands form a crisp sawtooth-free horizontal seam.
 pub const WAISTBAND_TUCK_CULL_Y_M: f32 = 1.012;
 
+/// Apothem (`m`) of the central `CivicPlaza` reflecting water basin octagon omitted from
+/// `CivicPlazaFlagstones2K` (matching `CIVIC_BASIN_LAYOUT.rim_mid_apothem = 2.74 m` plus `+2 cm`
+/// rim clearance so the 2K flagstone overlay never covers or Z-fights with the dark slate basin
+/// floor (`0.226`), reflecting water (`0.455`), or brushed-graphite coping (`0.510`)).
+pub const CIVIC_PLAZA_BASIN_CUTOUT_APOTHEM_M: f32 = 2.76;
+
+/// Vertex-inclusive lower-bottom cull floor (`m`) beneath knee-length closed outer coats &
+/// rain slickers (`24` trench, `25` wool overcoat, `30` rain slicker, `32` lab coat, whose hems
+/// terminate at `0.539 m` LOD0 / `0.534 m` LOD1), eliminating skirt, shorts, and straddling
+/// trouser triangles from bleeding through walking or wind-swept rain slickers.
+pub const LONG_COAT_BOTTOM_CULL_Y_M: f32 = 0.38;
+
+/// Vertex-inclusive lower-pelvis/lumbar bottom cull floor (`m`) beneath hip-length closed outer
+/// sweaters, cardigans, blazers, parkas, and jackets (`26..=29, 31, 33`, whose hems terminate at
+/// `0.797 m` LOD0 / `0.795 m` LOD1), eliminating straddling trouser/skirt glute triangles from
+/// slicing through seated sweaters & parkas during `SitTable` hip flexion.
+pub const CLOSED_OUTER_BOTTOM_CULL_Y_M: f32 = 0.68;
+
+/// Expanded seated pelvis/lumbar/glute outward shell offset (`m`) applied to closed outer sweaters,
+/// jackets, parkas, and coats (`24..=33`) in `y = [0.52..1.04 m]` during `SitTable`/`SitReading`
+/// (`+24 mm` clearance over flexed hips & glutes).
+pub const SEATED_OUTER_LUMBAR_INFLATE_M: f32 = 0.024;
+
+/// Upper vertical bound (`m`) for occluded bottom culling beneath closed outer coats/sweaters,
+/// covering both standard waistbands (`1.031 m`) and carpenter overalls bibs (`1.306 m`).
+pub const BOTTOM_UPPER_CULL_MAX_Y_M: f32 = 1.35;
+
 /// Ankle/shoe collar clearance ceiling (`m`) culling long-trouser lower hems below `0.085 m`
 /// so sneaker and boot collars never Z-fight with trouser cuffs.
 pub const ANKLE_SHOE_CLEARANCE_Y_M: f32 = 0.085;
@@ -318,12 +345,15 @@ pub(crate) fn compute_body_occlusion_mask(spec: &AssembledWardrobeSpec) -> u8 {
     if matches!(spec.bottom_mesh_idx, 12 | 14 | 15 | 17 | 19 | 20 | 21 | 23) {
         mask |= 0x04;
     }
-    // Bit 3: knee/upper-calf skin covered by midi skirt (`13`).
-    if spec.bottom_mesh_idx == 13 {
+    let has_long_coat = spec.outer_layer_mesh_idx.is_some_and(is_long_coat_mesh_idx);
+    // Bit 3: knee/upper-calf skin covered by midi skirt (`13`) — skipped when a long coat culls
+    // the skirt at `LONG_COAT_BOTTOM_CULL_Y_M` (`0.38 m`) so lower knees/calves stay 100% solid!
+    if spec.bottom_mesh_idx == 13 && !has_long_coat {
         mask |= 0x08;
     }
-    // Bit 4: lower-calf skin covered by flowing A-line skirt (`22`).
-    if spec.bottom_mesh_idx == 22 {
+    // Bit 4: lower-calf skin covered by flowing A-line skirt (`22`) — skipped under long coats
+    // where the skirt is omitted beneath the coat silhouette so legs below `0.539 m` stay solid!
+    if spec.bottom_mesh_idx == 22 && !has_long_coat {
         mask |= 0x10;
     }
     // Bit 5: full torso + upper-arm skin covered by long-sleeve shirt or closed outer coat (`24..=33`).
@@ -342,6 +372,11 @@ pub(crate) fn compute_body_occlusion_mask(spec: &AssembledWardrobeSpec) -> u8 {
             .is_some_and(is_closed_outer_torso_mesh_idx)
     {
         mask |= 0x40;
+    }
+    // Bit 7: upper/mid-thigh skin covered by knee-length long coats & rain slickers (`24, 25, 30, 32`)
+    // even when wearing short bottoms or pencil skirts (`16, 18`).
+    if spec.outer_layer_mesh_idx.is_some_and(is_long_coat_mesh_idx) {
+        mask |= 0x80;
     }
     mask
 }
@@ -378,17 +413,35 @@ pub(crate) fn build_occluded_cc0_body_mesh_for_lod(
         // Cull pelvis & upper-thigh skin inside bottoms waistband/hip shell.
         let _ = cull_mesh_triangles_in_y_band(&mut out, 0.59, 0.995, Some(0.22));
     }
+    if (mask & 0x01) != 0 && (mask & 0x02) != 0 {
+        // Continuous torso+pelvis cull removes waist-straddling skin triangles (`y ≈ 0.97..1.01`).
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 0.59, 1.40, Some(0.19));
+    }
     if (mask & 0x04) != 0 {
         // Cull full covered leg skin beneath long trousers (leaving ankle/foot above 0.085 clean).
         let _ = cull_mesh_triangles_in_y_band(&mut out, 0.11, 0.61, Some(0.22));
+        if (mask & 0x02) != 0 {
+            // Continuous pelvis+leg cull removes thigh-straddling skin triangles (`y ≈ 0.58..0.62`).
+            let _ = cull_mesh_triangles_in_y_band(&mut out, 0.11, 0.995, Some(0.22));
+        }
     }
     if (mask & 0x08) != 0 {
         // Cull mid-thigh & knee skin occluded inside pleated midi skirt (`y = [0.339, 1.016]`).
         let _ = cull_mesh_triangles_in_y_band(&mut out, 0.39, 0.61, Some(0.22));
+        if (mask & 0x02) != 0 {
+            let _ = cull_mesh_triangles_in_y_band(&mut out, 0.39, 0.995, Some(0.22));
+        }
     }
     if (mask & 0x10) != 0 {
         // Cull calf skin occluded inside flowing A-line skirt (`y = [0.161, 1.016]`).
         let _ = cull_mesh_triangles_in_y_band(&mut out, 0.22, 0.61, Some(0.22));
+        if (mask & 0x02) != 0 {
+            let _ = cull_mesh_triangles_in_y_band(&mut out, 0.22, 0.995, Some(0.22));
+        }
+    }
+    if (mask & 0x80) != 0 {
+        // Cull upper/mid-thigh skin occluded beneath knee-length coats & rain slickers (`y >= 0.55`).
+        let _ = cull_mesh_triangles_in_y_band(&mut out, 0.55, 0.995, Some(0.22));
     }
     if (mask & 0x20) != 0 {
         // Cull mid/upper-arm skin inside long-sleeve shirt/coat sleeves (`y <= 1.44`, stopping short of wrists).
@@ -450,38 +503,49 @@ fn prepare_clean_wardrobe_mesh(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_clean_wardrobe_mesh_ext(
-    base: &Mesh,
+/// Resolve occluded `WardrobeBottom` upper-culling specification `(bucket, y_range, any_vertex)`
+/// for a given active outer layer (`outer_opt`). Uses vertex-inclusive (`any_vertex = true`)
+/// culling whenever a closed outer sweater, jacket, parka, coat, or rain slicker (`24..=33`) is
+/// active so straddling trouser/skirt triangles never pierce outer backs or slicker skirts.
+#[inline]
+pub(crate) fn bottom_cull_spec_for_outer(
+    outer_opt: Option<usize>,
+) -> (u8, Option<(f32, f32)>, bool) {
+    if outer_opt.is_some_and(is_long_coat_mesh_idx) {
+        (
+            1,
+            Some((LONG_COAT_BOTTOM_CULL_Y_M, BOTTOM_UPPER_CULL_MAX_Y_M)),
+            true,
+        )
+    } else if outer_opt.is_some_and(is_closed_outer_torso_mesh_idx) {
+        (
+            2,
+            Some((CLOSED_OUTER_BOTTOM_CULL_Y_M, BOTTOM_UPPER_CULL_MAX_Y_M)),
+            true,
+        )
+    } else {
+        (0, None, false)
+    }
+}
+
+/// Apply outward shell inflation (`inflate_m`), optional seated pelvis/lumbar/glute shell expansion
+/// (`seated_lumbar_inflate_m`, smoothly overriding the `y = [0.52..1.04 m]` glute/lumbar band up
+/// to `+24 mm` with smooth fade across `1.04..1.16 m`), and optional lower-hair collar push
+/// in-place on a wardrobe mesh's `POSITION` attribute without disturbing `COLOR_0` OGC pins.
+pub(crate) fn inflate_wardrobe_mesh_positions_ext(
+    mesh: &mut Mesh,
     inflate_m: f32,
     y_range: (f32, f32),
-    cull_y_range: Option<(f32, f32)>,
-    cull_any_vertex: bool,
-    extra_any_cull_y_range: Option<(f32, f32)>,
     hair_collar_clearance_m: f32,
-    remap_to_lod1: bool,
-) -> Mesh {
-    let mut out = base.clone();
-    let _ = out.remove_attribute(Mesh::ATTRIBUTE_COLOR);
-
-    if let Some((cy_min, cy_max)) = cull_y_range {
-        if cull_any_vertex {
-            let _ = cull_mesh_triangles_in_y_band_any_vertex(&mut out, cy_min, cy_max, None, None);
-        } else {
-            let _ = cull_mesh_triangles_in_y_band(&mut out, cy_min, cy_max, None);
-        }
-    }
-    if let Some((ey_min, ey_max)) = extra_any_cull_y_range {
-        let _ = cull_mesh_triangles_in_y_band_any_vertex(&mut out, ey_min, ey_max, None, None);
-    }
-
-    if (inflate_m > 0.0 || hair_collar_clearance_m > 0.0)
+    seated_lumbar_inflate_m: f32,
+) {
+    if (inflate_m > 0.0 || seated_lumbar_inflate_m > 0.0 || hair_collar_clearance_m > 0.0)
         && let Some(VertexAttributeValues::Float32x3(norms)) =
-            out.attribute(Mesh::ATTRIBUTE_NORMAL).cloned()
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned()
         && let Some(VertexAttributeValues::Float32x3(pos)) =
-            out.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
     {
-        if inflate_m > 0.0 {
+        if inflate_m > 0.0 || seated_lumbar_inflate_m > 0.0 {
             let (y_bot, y_top) = y_range;
             let fade_band = 0.08_f32;
             for (p, n) in pos.iter_mut().zip(norms.iter()) {
@@ -496,16 +560,39 @@ fn prepare_clean_wardrobe_mesh_ext(
                     ((y - y_bot) / fade_band).clamp(0.0, 1.0)
                 };
                 let fade = fade_top.min(fade_bot);
+                // Seated pelvis/lumbar/glute boost (`+22..24 mm` total across `y = [0.52..1.04 m]`,
+                // smoothly tapering back to `inflate_m` across `1.04..1.16 m`).
+                let seated_lumbar_w =
+                    if seated_lumbar_inflate_m > inflate_m && (0.50..=1.16).contains(&y) {
+                        if y <= 1.04 {
+                            1.0
+                        } else {
+                            ((1.16 - y) / 0.12).clamp(0.0, 1.0)
+                        }
+                    } else {
+                        0.0
+                    };
+                let eff_inflate =
+                    inflate_m + (seated_lumbar_inflate_m - inflate_m).max(0.0) * seated_lumbar_w;
                 if y >= 1.34 {
                     // Upper-shoulder zone (`y >= 1.34`): remove `n[1].abs() >= 0.78` skip and
                     // inflate along the full 3D normal so `LOD1` shoulders retain `+6–8 mm` clearance.
                     let n3 = Vec3::from_array(*n);
                     let len = n3.length();
                     if len > 1e-4 {
-                        let d = (n3 / len) * (inflate_m * fade);
+                        let d = (n3 / len) * (eff_inflate * fade);
                         p[0] += d.x;
                         p[1] += d.y;
                         p[2] += d.z;
+                    }
+                } else if seated_lumbar_w > 0.0 && n[1].abs() >= 0.78 {
+                    // Downward-curving seated glute/hem edge: push outward along radial XZ (or
+                    // full 3D normal) so flexed glutes never slice through the underside of the hem.
+                    let radial = Vec2::new(p[0], p[2]);
+                    if radial.length_squared() > 1e-6 {
+                        let dir = radial.normalize() * (eff_inflate * fade);
+                        p[0] += dir.x;
+                        p[2] += dir.y;
                     }
                 } else {
                     if n[1].abs() >= 0.78 {
@@ -514,7 +601,7 @@ fn prepare_clean_wardrobe_mesh_ext(
                     let h = Vec2::new(n[0], n[2]);
                     let len = h.length();
                     if len > 1e-4 {
-                        let d = (h / len) * (inflate_m * fade);
+                        let d = (h / len) * (eff_inflate * fade);
                         p[0] += d.x;
                         p[2] += d.y;
                     }
@@ -544,6 +631,331 @@ fn prepare_clean_wardrobe_mesh_ext(
             }
         }
     }
+}
+
+/// Apply outward shell inflation (`inflate_m`) and optional lower-hair collar push in-place on a
+/// wardrobe mesh's `POSITION` attribute without disturbing `COLOR_0` OGC cloth pin weights.
+pub(crate) fn inflate_wardrobe_mesh_positions(
+    mesh: &mut Mesh,
+    inflate_m: f32,
+    y_range: (f32, f32),
+    hair_collar_clearance_m: f32,
+) {
+    inflate_wardrobe_mesh_positions_ext(mesh, inflate_m, y_range, hair_collar_clearance_m, 0.0);
+}
+
+/// Sanitize stray `COLOR_0.r == 1.0` pinned vertices on the bottom hem (`y < 0.65 m`) of long
+/// coats & rain slickers (`24, 25, 30, 32`) so GPU OGC cloth wind doesn't snag & crease the
+/// outer hem corner into an inverted dark fold.
+pub(crate) fn sanitize_ogc_long_coat_hem_pins(mesh: &mut Mesh) {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).cloned()
+    else {
+        return;
+    };
+    let Some(colors) = mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR) else {
+        return;
+    };
+    match colors {
+        VertexAttributeValues::Float32x4(cols) => {
+            for (p, c) in positions.iter().zip(cols.iter_mut()) {
+                if p[1] < 0.65 && c[0] > 0.85 {
+                    c[0] = 0.28;
+                }
+            }
+        }
+        VertexAttributeValues::Uint8x4(cols) => {
+            for (p, c) in positions.iter().zip(cols.iter_mut()) {
+                if p[1] < 0.65 && c[0] > 216 {
+                    c[0] = 71;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Plane-clip a non-morphing `WardrobeBottom` mesh strictly at `y <= clip_y` (splitting
+/// straddling triangles cleanly with interpolated `POSITION`, `NORMAL`, `UV_0`, `JOINTS_0`, and
+/// `WEIGHTS_0`) and smoothly tuck surviving vertices in `[tuck_start_y, clip_y]` radially inward
+/// by `inward_tuck_m` so trousers continue seamlessly beneath coat/sweater hems with `0` gaps
+/// while preserving deep radial clearance beneath outer garments.
+///
+/// When `back_cull_y` is `Some(y_back)` (e.g. seated `CLOSED_OUTER_BOTTOM_CULL_Y_M = 0.68 m`),
+/// any rear/glute/hip triangle (`centroid.z <= 0.035`) touching `y >= y_back` is additionally
+/// vertex-inclusively culled so `SitTable` hip flexion never pushes back-pelvis geometry through
+/// seated sweaters or coats.
+pub(crate) fn clip_and_tuck_wardrobe_bottom_mesh(
+    mesh: &mut Mesh,
+    clip_y: f32,
+    tuck_start_y: f32,
+    inward_tuck_m: f32,
+    back_cull_y: Option<f32>,
+    is_trouser_legs: bool,
+) {
+    let Some(VertexAttributeValues::Float32x3(mut positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).cloned()
+    else {
+        return;
+    };
+    let Some(VertexAttributeValues::Float32x3(mut normals)) =
+        mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned()
+    else {
+        return;
+    };
+    let mut uvs = match mesh.attribute(Mesh::ATTRIBUTE_UV_0).cloned() {
+        Some(VertexAttributeValues::Float32x2(v)) if v.len() == positions.len() => Some(v),
+        _ => None,
+    };
+    let mut joints_u16 = match mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).cloned() {
+        Some(VertexAttributeValues::Uint16x4(v)) if v.len() == positions.len() => Some(v),
+        _ => None,
+    };
+    let mut joints_u8 = match mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).cloned() {
+        Some(VertexAttributeValues::Uint8x4(v)) if v.len() == positions.len() => Some(v),
+        _ => None,
+    };
+    let mut weights = match mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT).cloned() {
+        Some(VertexAttributeValues::Float32x4(v)) if v.len() == positions.len() => Some(v),
+        _ => None,
+    };
+    let raw_indices: Vec<u32> = match mesh.indices() {
+        Some(Indices::U16(v)) => v.iter().map(|&i| u32::from(i)).collect(),
+        Some(Indices::U32(v)) => v.clone(),
+        None => return,
+    };
+
+    let mut new_indices: Vec<u32> = Vec::with_capacity(raw_indices.len());
+    #[allow(clippy::too_many_arguments)]
+    fn push_lerp_vert(
+        positions: &mut Vec<[f32; 3]>,
+        normals: &mut Vec<[f32; 3]>,
+        uvs: &mut Option<Vec<[f32; 2]>>,
+        joints_u16: &mut Option<Vec<[u16; 4]>>,
+        joints_u8: &mut Option<Vec<[u8; 4]>>,
+        weights: &mut Option<Vec<[f32; 4]>>,
+        ia: usize,
+        ib: usize,
+        t: f32,
+        clip_y: f32,
+    ) -> u32 {
+        let pa = positions[ia];
+        let pb = positions[ib];
+        let p = [
+            pa[0] + (pb[0] - pa[0]) * t,
+            clip_y,
+            pa[2] + (pb[2] - pa[2]) * t,
+        ];
+        let na = Vec3::from_array(normals[ia]);
+        let nb = Vec3::from_array(normals[ib]);
+        let n = na.lerp(nb, t).normalize_or(Vec3::Z).to_array();
+        let idx = positions.len() as u32;
+        positions.push(p);
+        normals.push(n);
+        if let Some(uv_vec) = uvs.as_mut() {
+            let ua = uv_vec[ia];
+            let ub = uv_vec[ib];
+            uv_vec.push([ua[0] + (ub[0] - ua[0]) * t, ua[1] + (ub[1] - ua[1]) * t]);
+        }
+        let near = if t < 0.5 { ia } else { ib };
+        if let Some(j_vec) = joints_u16.as_mut() {
+            j_vec.push(j_vec[near]);
+        }
+        if let Some(j_vec) = joints_u8.as_mut() {
+            j_vec.push(j_vec[near]);
+        }
+        if let Some(w_vec) = weights.as_mut() {
+            w_vec.push(w_vec[near]);
+        }
+        idx
+    }
+
+    let orig_len = positions.len();
+    for tri in raw_indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 >= orig_len || i1 >= orig_len || i2 >= orig_len {
+            continue;
+        }
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+        if let Some(yb) = back_cull_y {
+            let cz = (p0[2] + p1[2] + p2[2]) / 3.0;
+            let any_above = p0[1] >= yb || p1[1] >= yb || p2[1] >= yb;
+            if cz <= 0.05 && any_above {
+                continue;
+            }
+        }
+        let in0 = p0[1] <= clip_y;
+        let in1 = p1[1] <= clip_y;
+        let in2 = p2[1] <= clip_y;
+        let inside_count = usize::from(in0) + usize::from(in1) + usize::from(in2);
+        match inside_count {
+            0 => {}
+            3 => new_indices.extend_from_slice(&[tri[0], tri[1], tri[2]]),
+            1 => {
+                // Rotate so `a` is the single vertex inside `y <= clip_y`, preserving CCW winding.
+                let (a, b, c) = if in0 {
+                    (i0, i1, i2)
+                } else if in1 {
+                    (i1, i2, i0)
+                } else {
+                    (i2, i0, i1)
+                };
+                let ya = positions[a][1];
+                let yb = positions[b][1];
+                let yc = positions[c][1];
+                let tab = ((clip_y - ya) / (yb - ya).max(1e-6)).clamp(0.0, 1.0);
+                let tac = ((clip_y - ya) / (yc - ya).max(1e-6)).clamp(0.0, 1.0);
+                let mab = push_lerp_vert(
+                    &mut positions,
+                    &mut normals,
+                    &mut uvs,
+                    &mut joints_u16,
+                    &mut joints_u8,
+                    &mut weights,
+                    a,
+                    b,
+                    tab,
+                    clip_y,
+                );
+                let mac = push_lerp_vert(
+                    &mut positions,
+                    &mut normals,
+                    &mut uvs,
+                    &mut joints_u16,
+                    &mut joints_u8,
+                    &mut weights,
+                    a,
+                    c,
+                    tac,
+                    clip_y,
+                );
+                new_indices.extend_from_slice(&[a as u32, mab, mac]);
+            }
+            2 => {
+                // Rotate so `c` is the single vertex outside `y > clip_y`, preserving CCW winding.
+                let (a, b, c) = if !in0 {
+                    (i1, i2, i0)
+                } else if !in1 {
+                    (i2, i0, i1)
+                } else {
+                    (i0, i1, i2)
+                };
+                let ya = positions[a][1];
+                let yb = positions[b][1];
+                let yc = positions[c][1];
+                let tac = ((clip_y - ya) / (yc - ya).max(1e-6)).clamp(0.0, 1.0);
+                let tbc = ((clip_y - yb) / (yc - yb).max(1e-6)).clamp(0.0, 1.0);
+                let mac = push_lerp_vert(
+                    &mut positions,
+                    &mut normals,
+                    &mut uvs,
+                    &mut joints_u16,
+                    &mut joints_u8,
+                    &mut weights,
+                    a,
+                    c,
+                    tac,
+                    clip_y,
+                );
+                let mbc = push_lerp_vert(
+                    &mut positions,
+                    &mut normals,
+                    &mut uvs,
+                    &mut joints_u16,
+                    &mut joints_u8,
+                    &mut weights,
+                    b,
+                    c,
+                    tbc,
+                    clip_y,
+                );
+                new_indices.extend_from_slice(&[a as u32, b as u32, mbc, a as u32, mbc, mac]);
+            }
+            _ => {}
+        }
+    }
+
+    // Smoothly tuck surviving upper overlap vertices radially inward so they stay deeply nested
+    // inside the outer coat/sweater hem without exposing any gap below the hem.
+    if inward_tuck_m > 0.0 && clip_y > tuck_start_y + 1e-3 {
+        let span = clip_y - tuck_start_y;
+        for p in &mut positions {
+            let y = p[1];
+            if y <= tuck_start_y || y > clip_y + 1e-4 {
+                continue;
+            }
+            let t = ((y - tuck_start_y) / span).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let axis_x = if is_trouser_legs && p[0].abs() > 0.02 {
+                p[0].signum() * 0.095
+            } else {
+                0.0
+            };
+            let radial = Vec2::new(p[0] - axis_x, p[2]);
+            let rlen = radial.length();
+            if rlen > 0.025 {
+                let step = (inward_tuck_m * smooth).min(rlen * 0.22);
+                let dir = radial / rlen;
+                p[0] -= dir.x * step;
+                p[2] -= dir.y * step;
+            }
+        }
+    }
+
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    if let Some(uv_vec) = uvs {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv_vec);
+    }
+    if let Some(j_vec) = joints_u16 {
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(j_vec),
+        );
+    } else if let Some(j_vec) = joints_u8 {
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint8x4(j_vec),
+        );
+    }
+    if let Some(w_vec) = weights {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, w_vec);
+    }
+    let _ = mesh.remove_attribute(Mesh::ATTRIBUTE_TANGENT);
+    mesh.insert_indices(Indices::U32(new_indices));
+    let _ = ensure_character_tangents(mesh);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_clean_wardrobe_mesh_ext(
+    base: &Mesh,
+    inflate_m: f32,
+    y_range: (f32, f32),
+    cull_y_range: Option<(f32, f32)>,
+    cull_any_vertex: bool,
+    extra_any_cull_y_range: Option<(f32, f32)>,
+    hair_collar_clearance_m: f32,
+    remap_to_lod1: bool,
+) -> Mesh {
+    let mut out = base.clone();
+    let _ = out.remove_attribute(Mesh::ATTRIBUTE_COLOR);
+
+    if let Some((cy_min, cy_max)) = cull_y_range {
+        if cull_any_vertex {
+            let _ = cull_mesh_triangles_in_y_band_any_vertex(&mut out, cy_min, cy_max, None, None);
+        } else {
+            let _ = cull_mesh_triangles_in_y_band(&mut out, cy_min, cy_max, None);
+        }
+    }
+    if let Some((ey_min, ey_max)) = extra_any_cull_y_range {
+        let _ = cull_mesh_triangles_in_y_band_any_vertex(&mut out, ey_min, ey_max, None, None);
+    }
+
+    inflate_wardrobe_mesh_positions(&mut out, inflate_m, y_range, hair_collar_clearance_m);
 
     if remap_to_lod1 && let Some(attr) = out.attribute_mut(Mesh::ATTRIBUTE_JOINT_INDEX) {
         match attr {
@@ -1023,7 +1435,7 @@ pub struct ActiveGroupSocialCircles {
 struct PeakCastleCastAnchor;
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-struct ThirdPlace2KAnchor(worldgen::Point);
+struct ThirdPlace2KAnchor(worldgen::Point, u64);
 
 #[derive(Component)]
 struct ActorFootwearAttached {
@@ -1628,9 +2040,49 @@ pub(crate) fn held_umbrella_min_canopy_rim_y_m(hand_grip_y_m: f32) -> f32 {
     hand_grip_y_m + UMBRELLA_CANOPY_RIM_OFFSET_Y_M * up.y - rim_dip
 }
 
+/// Pure elevation combiner grounding outdoor shoes flush on BOTH terrain-relative plazas
+/// (`plaza.base_y == 0.0`, e.g. `CivicPlaza` lifted onto DEM terrain in `chunk.rs` — including
+/// negative coastal DEM elevations such as `raw_ty ≈ -0.35 m` on Seed 42!) AND elevated-DEM /
+/// parcel-pad anchored terraces & plazas (`plaza.base_y != 0.0`), matching the draped
+/// `CivicPlazaFlagstones2K` surface (`raw_ty + FLOOR + 0.202`) with zero shin slicing & zero float.
+#[inline]
+pub(crate) fn resolve_plaza_grounded_y_from_sample(
+    plaza: worldgen::PlazaSurfaceSample,
+    raw_ty: f32,
+    base_surface_y: f32,
+) -> f32 {
+    if plaza.kind == worldgen::PlazaSurfaceKind::FlatTerrain {
+        return base_surface_y;
+    }
+    if plaza.base_y == 0.0 {
+        if plaza.walkable {
+            let apron_pad = if plaza.kind == worldgen::PlazaSurfaceKind::PlazaOctagonApron {
+                0.012
+            } else {
+                0.002
+            };
+            return raw_ty + plaza.slab_raise_m + apron_pad;
+        }
+        return raw_ty + sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y;
+    }
+    let slab_base = plaza.base_y.max(raw_ty);
+    if plaza.walkable {
+        let apron_pad = if plaza.kind == worldgen::PlazaSurfaceKind::PlazaOctagonApron {
+            0.012
+        } else {
+            0.002
+        };
+        let slab_top =
+            (slab_base + plaza.slab_raise_m + apron_pad).max(plaza.surface_y + apron_pad);
+        base_surface_y.max(slab_top)
+    } else {
+        base_surface_y.max(slab_base + sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
+    }
+}
+
 /// Resolve outdoor citizen/walker shoe-sole `Y` (`m`) cleanly flush onto Civic Plaza masonry
-/// slabs, octagon aprons, non-grid sidewalks, parcel pads, and DEM terrain (matching `crowd.rs`
-/// `resolve_plaza_aware_surface_y` so wet-plaza walkers never sink into elevated cobblestones).
+/// slabs, octagon aprons, non-grid sidewalks, parcel pads, and DEM terrain so pedestrians never
+/// sink into or hover above draped flagstones across negative, zero, and positive DEM elevations.
 pub(crate) fn resolve_outdoor_actor_grounded_y(
     world: &Sandbox,
     render_origin: Point,
@@ -1642,27 +2094,13 @@ pub(crate) fn resolve_outdoor_actor_grounded_y(
     let local_z = wz - render_origin.y as f32;
     let surf_y = crate::rendered_walkable_surface_y(world, render_origin, local_x, local_z);
     let raw_ty = crate::assembly_view::terrain_y(world, render_origin, local_x, local_z);
-    let (mut y, walkable) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
-        world,
-        [wx, wz],
-        fallback_y.max(surf_y),
-        0.0,
-    );
     let plaza = world.sample_plaza_or_terrace_surface([wx, wz]);
-    if plaza.kind != worldgen::PlazaSurfaceKind::FlatTerrain && plaza.base_y == 0.0 {
-        let apron_pad = if plaza.kind == worldgen::PlazaSurfaceKind::PlazaOctagonApron {
-            0.012
-        } else {
-            0.002
-        };
-        y = y.max(raw_ty + plaza.slab_raise_m + apron_pad);
-    }
-    if !walkable {
-        y = y
-            .max(raw_ty + sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
-            .max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y);
-    }
-    y
+    let base_surface_y = if plaza.kind != worldgen::PlazaSurfaceKind::FlatTerrain {
+        surf_y
+    } else {
+        fallback_y.max(surf_y)
+    };
+    resolve_plaza_grounded_y_from_sample(plaza, raw_ty, base_surface_y)
 }
 
 /// Cached procedural meshes for Wave 6 labor props + Wave 7 `#660` zero-VRAM per-SKU CGI props
@@ -2640,7 +3078,7 @@ fn step_unified_actor_locomotion_and_gestures(
         (
             Entity,
             &SimCastActor,
-            &Transform,
+            &mut Transform,
             Option<&ActorSimLink>,
             Option<&LivingResidentActorRoot>,
             Option<&PickableResidentId>,
@@ -2706,10 +3144,14 @@ fn step_unified_actor_locomotion_and_gestures(
     }
 
     // Step dt-invariant integrated stride phase & gesture envelopes for every visible CC0 rig!
+    let outdoor_plaza_reconcile = exp_ref.and_then(|e| {
+        (e.world.active_building_plan().is_none() && e.world.player_level() == 0)
+            .then(|| (&e.world, e.render_origin, ground(e.render_origin)))
+    });
     for (
         _,
         actor,
-        tf,
+        mut tf,
         link_opt,
         res_opt,
         pick_opt,
@@ -2722,6 +3164,20 @@ fn step_unified_actor_locomotion_and_gestures(
     {
         if vis_opt == Some(&Visibility::Hidden) {
             continue;
+        }
+        // Keep outdoor `CrowdCC0` walkers flush on draped terrain-relative plazas (`base_y == 0.0`,
+        // including negative coastal DEM elevations where `crowd.rs` clamped at `0.0 + slab_y`).
+        if is_crowd
+            && tf.translation.is_finite()
+            && let Some((world, ro_pt, ro)) = outdoor_plaza_reconcile
+        {
+            let wx = ro.x + tf.translation.x;
+            let wz = ro.z + tf.translation.z;
+            let plaza = world.sample_plaza_or_terrace_surface([wx, wz]);
+            if plaza.kind != worldgen::PlazaSurfaceKind::FlatTerrain && plaza.base_y == 0.0 {
+                tf.translation.y =
+                    resolve_outdoor_actor_grounded_y(world, ro_pt, wx, wz, tf.translation.y);
+            }
         }
         if let Some(mut loco) = loco_opt {
             let fw = actor.dna.footwear_spec();
@@ -2930,8 +3386,11 @@ fn step_group_social_circles(
             region.first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
     {
         let ro = ground(exp.render_origin);
-        let center_wx = plaza.spawn_point.x as f32 - 0.45;
-        let center_wz = plaza.spawn_point.y as f32 + 0.35;
+        // Place the 5-actor `PlazaCouncilHuddle` on the open sunlit mid-ground flagstones east of
+        // the fountain basin (`>= 5.8 m` ahead of the ArchViz camera eye, `>= 1.9 m` clear of lamps,
+        // stele, and planters) so zero foreground torsos occlude the lens and all shoes read flush!
+        let center_wx = plaza.spawn_point.x as f32 + 3.25;
+        let center_wz = plaza.spawn_point.y as f32 - 3.15;
         let center_gy = resolve_outdoor_actor_grounded_y(
             &exp.world,
             exp.render_origin,
@@ -4943,6 +5402,133 @@ fn sync_peak_castle_cast_anchor(
     }
 }
 
+/// Returns `true` when `(dx, dz)` relative to a `CivicPlaza` center lies inside the central
+/// octagonal reflecting water basin cutout (`oct_proj <= apothem_m`, matching `CIVIC_BASIN_LAYOUT`
+/// in `third_places.rs` and `plaza_elevation.rs`).
+#[inline]
+pub(crate) fn civic_plaza_point_in_basin_cutout(dx: f32, dz: f32, apothem_m: f32) -> bool {
+    const OCT_COS_22_5: f32 = 0.923_879_5;
+    const OCT_SIN_22_5: f32 = 0.382_683_4;
+    let adx = dx.abs();
+    let adz = dz.abs();
+    let oct_proj = adx.max(adz) * OCT_COS_22_5 + adx.min(adz) * OCT_SIN_22_5;
+    oct_proj <= apothem_m
+}
+
+/// Resolve the base terrain or parcel-pad elevation (`m`) for a third-place 2K overlay anchor so
+/// `CivicPlazaFlagstones2K` tracks DEM `terrain_y` (`chunk.rs:1400`) and `CafePatioFlagstones2K` /
+/// `TavernTerraceCobble2K` track their building parcel `pad_y` (`chunk.rs:1556`) to `0.000 mm`.
+pub(crate) fn third_place_2k_anchor_base_y(
+    world: &Sandbox,
+    site: &worldgen::regional::ThirdPlaceSite,
+) -> f32 {
+    let (wi, di) = site.kind.footprint_m();
+    match site.kind {
+        worldgen::regional::ThirdPlaceKind::CivicPlaza => {
+            let cx = wi as f32 * 0.5 - 0.5;
+            let cz = di as f32 * 0.5 - 0.5;
+            crate::assembly_view::terrain_y(world, site.min, cx, cz)
+        }
+        worldgen::regional::ThirdPlaceKind::Cafe
+        | worldgen::regional::ThirdPlaceKind::TavernPub => {
+            let sandbox_world::WorldSource::Region(region) = world.worldgen() else {
+                return 0.0;
+            };
+            region
+                .parcel_pad_at(site.id)
+                .map_or(0.0, |pad| pad.pad_cm as f32 * 0.01)
+        }
+    }
+}
+
+/// Build the per-vertex DEM-draped `CivicPlazaFlagstones2K` mesh at `terrain_y + slab_local_y`
+/// (stored relative to `anchor_base_y` on the `ThirdPlace2K_CivicPlaza` root) while omitting all
+/// triangles inside the central octagonal reflecting water basin (`r <= 2.76 m`, matching
+/// `CIVIC_BASIN_LAYOUT` in `third_places.rs`) so the 2K flagstones never submerge or Z-fight with
+/// the dark slate floor (`0.226`), reflecting water (`0.455`), or graphite coping (`0.510`).
+pub(crate) fn build_draped_civic_plaza_flagstone_mesh(
+    w: f32,
+    d: f32,
+    slab_local_y: f32,
+    uv_tile_m: f32,
+    anchor_base_y: f32,
+    sample_terrain_y: impl Fn(f32, f32) -> f32,
+) -> Mesh {
+    let nx = 48usize;
+    let nz = 48usize;
+    let width_x = (w - 0.44).max(4.0);
+    let depth_z = (d - 0.44).max(4.0);
+    let cx = w * 0.5;
+    let cz = d * 0.5;
+    let tile = uv_tile_m.max(0.25);
+
+    let mut positions = Vec::with_capacity((nx + 1) * (nz + 1));
+    let mut normals = Vec::with_capacity((nx + 1) * (nz + 1));
+    let mut uvs = Vec::with_capacity((nx + 1) * (nz + 1));
+    let mut in_basin = Vec::with_capacity((nx + 1) * (nz + 1));
+
+    for iz in 0..=nz {
+        let vz = iz as f32 / nz as f32;
+        let lz = cz + (vz - 0.5) * depth_z;
+        for ix in 0..=nx {
+            let ux = ix as f32 / nx as f32;
+            let lx = cx + (ux - 0.5) * width_x;
+            let ty = sample_terrain_y(lx, lz);
+            let along_x = sample_terrain_y(lx + 0.5, lz) - sample_terrain_y(lx - 0.5, lz);
+            let along_z = sample_terrain_y(lx, lz + 0.5) - sample_terrain_y(lx, lz - 0.5);
+            let normal = Vec3::new(-along_x, 1.0, -along_z)
+                .normalize_or(Vec3::Y)
+                .to_array();
+            positions.push([lx, slab_local_y + (ty - anchor_base_y), lz]);
+            normals.push(normal);
+            uvs.push([(ux * width_x) / tile, (vz * depth_z) / tile]);
+            in_basin.push(civic_plaza_point_in_basin_cutout(
+                lx - cx,
+                lz - cz,
+                CIVIC_PLAZA_BASIN_CUTOUT_APOTHEM_M,
+            ));
+        }
+    }
+
+    let mut indices = Vec::with_capacity(nx * nz * 6);
+    let stride = (nx + 1) as u32;
+    let emit_if_outside_basin = |indices: &mut Vec<u32>, i0: u32, i1: u32, i2: u32| {
+        let a = i0 as usize;
+        let b = i1 as usize;
+        let c = i2 as usize;
+        if in_basin[a] || in_basin[b] || in_basin[c] {
+            return;
+        }
+        let mx = (positions[a][0] + positions[b][0] + positions[c][0]) / 3.0 - cx;
+        let mz = (positions[a][2] + positions[b][2] + positions[c][2]) / 3.0 - cz;
+        if civic_plaza_point_in_basin_cutout(mx, mz, CIVIC_PLAZA_BASIN_CUTOUT_APOTHEM_M) {
+            return;
+        }
+        indices.extend_from_slice(&[i0, i1, i2]);
+    };
+    for iz in 0..nz as u32 {
+        for ix in 0..nx as u32 {
+            let a = iz * stride + ix;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            emit_if_outside_basin(&mut indices, a, c, b);
+            emit_if_outside_basin(&mut indices, b, c, d);
+        }
+    }
+
+    let mut mesh = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    let _ = mesh.generate_tangents();
+    mesh
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_third_place_2k_anchors(
     mut commands: Commands,
@@ -4952,10 +5538,12 @@ fn sync_third_place_2k_anchors(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut anchors: Query<(Entity, &ThirdPlace2KAnchor, &mut Transform)>,
 ) {
+    let world_seed = expedition.as_deref().map_or(0, |e| e.world.seed());
     let targets: Vec<(
         worldgen::Point,
         worldgen::regional::ThirdPlaceKind,
         Vec3,
+        f32,
         f32,
         f32,
     )> = expedition
@@ -4978,9 +5566,17 @@ fn sync_third_place_2k_anchors(
                     let cz = site.min.y + di / 2;
                     let dist = (p.x - cx).abs().max((p.y - cz).abs());
                     if dist <= 96 {
+                        let anchor_base_y = third_place_2k_anchor_base_y(&exp.world, site);
                         let base = ground(site.min) - ro
-                            + Vec3::new(-0.5, crate::assembly_view::FLOOR, -0.5);
-                        Some((site.min, site.kind, base, wi as f32, di as f32))
+                            + Vec3::new(-0.5, crate::assembly_view::FLOOR + anchor_base_y, -0.5);
+                        Some((
+                            site.min,
+                            site.kind,
+                            base,
+                            wi as f32,
+                            di as f32,
+                            anchor_base_y,
+                        ))
                     } else {
                         None
                     }
@@ -4989,9 +5585,9 @@ fn sync_third_place_2k_anchors(
         })
         .unwrap_or_default();
 
-    let mut existing: HashMap<worldgen::Point, Entity> = HashMap::new();
+    let mut existing: HashMap<(worldgen::Point, u64), Entity> = HashMap::new();
     for (ent, tag, _) in &anchors {
-        existing.insert(tag.0, ent);
+        existing.insert((tag.0, tag.1), ent);
     }
 
     if !targets.is_empty() {
@@ -5001,8 +5597,8 @@ fn sync_third_place_2k_anchors(
         let mut flagstone_mat: Option<Handle<StandardMaterial>> = None;
         let mut cobble_mat: Option<Handle<StandardMaterial>> = None;
 
-        for (site_min, kind, base, w, d) in targets {
-            if let Some(ent) = existing.remove(&site_min) {
+        for (site_min, kind, base, w, d, anchor_base_y) in targets {
+            if let Some(ent) = existing.remove(&(site_min, world_seed)) {
                 if let Ok((_, _, mut tf)) = anchors.get_mut(ent) {
                     tf.translation = base;
                 }
@@ -5011,7 +5607,7 @@ fn sync_third_place_2k_anchors(
             let root = commands
                 .spawn((
                     Name::new(format!("ThirdPlace2K_{kind:?}")),
-                    ThirdPlace2KAnchor(site_min),
+                    ThirdPlace2KAnchor(site_min, world_seed),
                     Transform::from_translation(base),
                     Visibility::Visible,
                 ))
@@ -5029,14 +5625,35 @@ fn sync_third_place_2k_anchors(
                             )
                         })
                         .clone();
+                    let draped_mesh = if let Some(exp) = expedition.as_deref() {
+                        build_draped_civic_plaza_flagstone_mesh(
+                            w,
+                            d,
+                            0.202,
+                            2.05,
+                            anchor_base_y,
+                            |lx, lz| {
+                                crate::assembly_view::terrain_y(
+                                    &exp.world,
+                                    site_min,
+                                    lx - 0.5,
+                                    lz - 0.5,
+                                )
+                            },
+                        )
+                    } else {
+                        build_draped_civic_plaza_flagstone_mesh(
+                            w,
+                            d,
+                            0.202,
+                            2.05,
+                            anchor_base_y,
+                            |_, _| anchor_base_y,
+                        )
+                    };
                     commands.spawn((
                         Name::new("CivicPlazaFlagstones2K"),
-                        Mesh3d(meshes.add(build_tiled_ground_mesh(
-                            Vec3::new(w * 0.5, 0.202, d * 0.5),
-                            (w - 0.44).max(4.0),
-                            (d - 0.44).max(4.0),
-                            2.05,
-                        ))),
+                        Mesh3d(meshes.add(draped_mesh)),
                         MeshMaterial3d(mat),
                         Transform::IDENTITY,
                         ChildOf(root),
@@ -6078,28 +6695,36 @@ fn assemble_resident_wardrobe_meshes(
         let bottom_is_skirt = is_skirt_mesh_idx(spec.bottom_mesh_idx);
         let bottom_is_overalls = spec.bottom_mesh_idx == 23;
         let bottom_needs_ankle_clearance = !bottom_is_skirt && spec.bottom_mesh_idx != 18;
+        let actor_is_seated = matches!(
+            actor.desired_posture,
+            ActorPosture::SitTable | ActorPosture::SitReading | ActorPosture::UseToilet
+        );
 
-        // Determine occluded inner-garment culling bands so trousers/shirts NEVER punch through
-        // closed outer coats or jackets during walking or sitting! When a closed full-torso outer
-        // coat (`24..=33`) is worn, omit `WardrobeInnerTop` completely so zero upper-chest shirt
-        // band pokes through the coat yoke AND cut skinned draw count. When `!has_closed_outer`,
-        // cleanly tuck `WardrobeInnerTop` at `WAISTBAND_TUCK_CULL_Y_M` (`1.012 m`) so jeans/trouser
-        // waistbands form a crisp sawtooth-free horizontal seam, and clear long-trouser ankle hems
-        // against shoe collars at `y <= 0.085 m`.
-        let (bottom_base_bucket, bottom_upper_cull): (u8, Option<(f32, f32)>) = if has_long_coat {
-            (1, Some((0.575, 1.05)))
-        } else if has_closed_outer {
-            (2, Some((0.84, 1.05)))
-        } else {
-            (0, None)
-        };
-        let bottom_bucket = bottom_base_bucket | (u8::from(bottom_needs_ankle_clearance) << 4);
+        // Determine occluded inner-garment culling bands so trousers/shirts/skirts NEVER punch
+        // through closed outer coats, sweaters, parkas, or rain slickers during walking or sitting!
+        // When a closed full-torso outer layer (`24..=33`) is worn, omit `WardrobeInnerTop`
+        // completely, expand seated outer-sweater pelvis/lumbar shells to `+24 mm`, and apply
+        // vertex-inclusive bottom culling (`0.68 m` closed sweaters / `0.38 m` long rain coats)
+        // paired with exact hem plane-clipping + inward tuck on long trousers so legs/ankles stay
+        // 100% solid below hems with `0` gaps!
+        let (bottom_base_bucket, bottom_upper_cull, bottom_cull_any) =
+            bottom_cull_spec_for_outer(outer_opt);
+        let omit_skirt_under_long_coat = has_long_coat && bottom_is_skirt;
+        let use_hem_clip_for_bottom = has_closed_outer
+            && !omit_skirt_under_long_coat
+            && !(has_long_coat && spec.bottom_mesh_idx == 18);
+        let bottom_bucket = bottom_base_bucket
+            | (u8::from(bottom_needs_ankle_clearance) << 4)
+            | (u8::from(actor_is_seated) << 5)
+            | (u8::from(use_hem_clip_for_bottom) << 6);
         let bottom_ankle_cull =
             bottom_needs_ankle_clearance.then_some((0.0_f32, ANKLE_SHOE_CLEARANCE_Y_M));
 
         // Layered shell clearances (`inflate_m`) across BOTH LOD0 & LOD1/2:
-        // Body < InnerTop (+4.5/7.0mm up to y=1.52m) <= Bottom (+5.5/7.5mm, overalls +9.5/11.5mm)
-        // < OuterLayer (+12.0/14.5mm up to y=1.54m), plus Hair (+8/16mm collar clearance < 1.49m).
+        // Body < InnerTop (+4.5/7.0mm up to y=1.52m) <= Bottom (+2.0..7.5mm, tucked tightly under
+        // closed coats/sweaters) < OuterLayer (+16.0/18.5mm standing, +24.0mm seated lumbar/glute
+        // up to y=1.54m), plus Hair collar push.
+        #[allow(clippy::type_complexity)]
         let mut slots: Vec<(
             &'static str,
             usize,
@@ -6109,11 +6734,19 @@ fn assemble_resident_wardrobe_meshes(
             bool,
             f32,
             (f32, f32),
-            (u8, Option<(f32, f32)>, bool, Option<(f32, f32)>, f32),
+            (
+                u8,
+                Option<(f32, f32)>,
+                bool,
+                Option<(f32, f32)>,
+                f32,
+                f32,
+                Option<(f32, f32, f32, Option<f32>, bool)>,
+            ),
         )> = Vec::with_capacity(5);
         if !has_closed_outer {
-            let tuck_any = !bottom_is_skirt;
-            let tuck_bucket = if tuck_any { 1_u8 } else { 2_u8 };
+            let tuck_any = true;
+            let tuck_bucket = 1_u8;
             slots.push((
                 "WardrobeInnerTop",
                 spec.inner_top_mesh_idx,
@@ -6129,38 +6762,84 @@ fn assemble_resident_wardrobe_meshes(
                     tuck_any,
                     None,
                     0.0,
+                    0.0,
+                    None,
                 ),
             ));
         }
-        slots.push((
-            "WardrobeBottom",
-            spec.bottom_mesh_idx,
-            spec.bottom_color,
-            &assets.fabric_tex,
-            1.0,
-            actor.is_lod0 && is_flowing_ogc_mesh_idx(spec.bottom_mesh_idx),
-            if bottom_is_overalls {
-                if actor.is_lod0 { 0.0095 } else { 0.0115 }
-            } else if bottom_is_skirt {
-                if actor.is_lod0 { 0.0065 } else { 0.0085 }
-            } else if actor.is_lod0 {
-                0.0055
+        let bottom_inflate_m = if has_long_coat {
+            if actor.is_lod0 { 0.0020 } else { 0.0030 }
+        } else if has_closed_outer {
+            if actor.is_lod0 { 0.0035 } else { 0.0055 }
+        } else if bottom_is_overalls {
+            if actor.is_lod0 { 0.0095 } else { 0.0115 }
+        } else if bottom_is_skirt {
+            if actor.is_lod0 { 0.0065 } else { 0.0085 }
+        } else if actor.is_lod0 {
+            0.0055
+        } else {
+            0.0075
+        };
+        if !omit_skirt_under_long_coat {
+            let bottom_hem_clip = if use_hem_clip_for_bottom {
+                if has_long_coat {
+                    // Long trousers beneath long coats/rain slickers (`hem = 0.539 m`): plane-clip
+                    // strictly at `0.542 m` and tuck `[0.38..0.542 m]` inward `-10 mm` (`0` gaps,
+                    // `0` knee bleed even in wind!).
+                    Some((
+                        0.542_f32,
+                        LONG_COAT_BOTTOM_CULL_Y_M,
+                        0.010_f32,
+                        actor_is_seated.then_some(LONG_COAT_BOTTOM_CULL_Y_M),
+                        !bottom_is_skirt,
+                    ))
+                } else {
+                    // Bottoms beneath hip-length closed sweaters/coats (`hem = 0.797 m`): plane-clip
+                    // cleanly at `0.788 m`, tuck `[0.68..0.788 m]` inward `-10 mm`, and when seated
+                    // vertex-inclusively cull all rear/glute/hip triangles touching `>= 0.68 m`!
+                    Some((
+                        0.788_f32,
+                        CLOSED_OUTER_BOTTOM_CULL_Y_M,
+                        0.010_f32,
+                        actor_is_seated.then_some(CLOSED_OUTER_BOTTOM_CULL_Y_M),
+                        !bottom_is_skirt,
+                    ))
+                }
             } else {
-                0.0075
-            },
-            if bottom_is_overalls {
-                (0.06, 1.34)
+                None
+            };
+            let effective_upper_cull = if bottom_hem_clip.is_some() {
+                None
             } else {
-                (0.06, 1.03)
-            },
-            (
-                bottom_bucket,
-                bottom_upper_cull,
-                false,
-                bottom_ankle_cull,
-                0.0,
-            ),
-        ));
+                bottom_upper_cull
+            };
+            slots.push((
+                "WardrobeBottom",
+                spec.bottom_mesh_idx,
+                spec.bottom_color,
+                &assets.fabric_tex,
+                1.0,
+                actor.is_lod0
+                    && is_flowing_ogc_mesh_idx(spec.bottom_mesh_idx)
+                    && !has_long_coat
+                    && !actor_is_seated,
+                bottom_inflate_m,
+                if bottom_is_overalls {
+                    (0.06, 1.34)
+                } else {
+                    (0.06, 1.03)
+                },
+                (
+                    bottom_bucket,
+                    effective_upper_cull,
+                    bottom_cull_any,
+                    bottom_ankle_cull,
+                    0.0,
+                    0.0,
+                    bottom_hem_clip,
+                ),
+            ));
+        }
         slots.push((
             "WardrobeHair",
             spec.hair_mesh_idx,
@@ -6176,6 +6855,8 @@ fn assemble_resident_wardrobe_meshes(
                 false,
                 None,
                 if has_closed_outer { 0.016 } else { 0.008 },
+                0.0,
+                None,
             ),
         ));
         slots.push((
@@ -6187,19 +6868,32 @@ fn assemble_resident_wardrobe_meshes(
             false,
             0.0,
             (0.0, 0.35),
-            (0, None, false, None, 0.0),
+            (0, None, false, None, 0.0, 0.0, None),
         ));
         if let Some(outer_idx) = outer_opt {
+            let seated_lumbar_m = if actor_is_seated && is_closed_outer_torso_mesh_idx(outer_idx) {
+                SEATED_OUTER_LUMBAR_INFLATE_M
+            } else {
+                0.0
+            };
             slots.push((
                 "WardrobeOuterLayer",
                 outer_idx,
                 spec.outer_color,
                 &assets.fabric_tex,
                 1.0,
-                actor.is_lod0 && is_flowing_ogc_mesh_idx(outer_idx),
-                if actor.is_lod0 { 0.0120 } else { 0.0145 },
+                actor.is_lod0 && is_flowing_ogc_mesh_idx(outer_idx) && !actor_is_seated,
+                if actor.is_lod0 { 0.0160 } else { 0.0185 },
                 (0.44, 1.54),
-                (0, None, false, None, 0.0),
+                (
+                    u8::from(seated_lumbar_m > 0.0),
+                    None,
+                    false,
+                    None,
+                    0.0,
+                    seated_lumbar_m,
+                    None,
+                ),
             ));
         }
 
@@ -6212,7 +6906,15 @@ fn assemble_resident_wardrobe_meshes(
             allow_ogc,
             inflate_m,
             y_range,
-            (cull_bucket, cull_y_range, cull_any_vertex, extra_any_cull, hair_collar_clearance_m),
+            (
+                cull_bucket,
+                cull_y_range,
+                cull_any_vertex,
+                extra_any_cull,
+                hair_collar_clearance_m,
+                seated_lumbar_inflate_m,
+                bottom_hem_clip,
+            ),
         ) in slots
         {
             let Some(raw_handle) = if actor.is_lod0 {
@@ -6227,25 +6929,42 @@ fn assemble_resident_wardrobe_meshes(
                 continue;
             };
 
-            // Extract OGC cloth metadata from raw `COLOR_0` BEFORE stripping vertex colors!
-            if allow_ogc
-                && actor.is_lod0
-                && !assets.ogc_cloth_cache.contains_key(&mesh_idx)
-                && let Some(data) =
-                    build_ogc_cloth_data_from_mesh(&raw_mesh, (actor.dna.seed & 0xffff) as u32)
-            {
-                assets.ogc_cloth_cache.insert(mesh_idx, data);
+            // Extract OGC cloth metadata from inflated positions while retaining raw `COLOR_0`
+            // pin weights (sanitizing stray `pin = 1.0` hem corner vertices on long coats so wind
+            // never snags & creases the outer hem into an inverted dark blotch!).
+            if allow_ogc && actor.is_lod0 && !assets.ogc_cloth_cache.contains_key(&mesh_idx) {
+                let mut ogc_src = raw_mesh.clone();
+                if is_long_coat_mesh_idx(mesh_idx) {
+                    sanitize_ogc_long_coat_hem_pins(&mut ogc_src);
+                }
+                inflate_wardrobe_mesh_positions_ext(
+                    &mut ogc_src,
+                    inflate_m,
+                    y_range,
+                    hair_collar_clearance_m,
+                    seated_lumbar_inflate_m,
+                );
+                if let Some(data) =
+                    build_ogc_cloth_data_from_mesh(&ogc_src, (actor.dna.seed & 0xffff) as u32)
+                {
+                    assets.ogc_cloth_cache.insert(mesh_idx, data);
+                }
             }
 
             // Build or fetch cached clean mesh (COLOR_0 stripped, occluded inner triangles culled,
-            // calibrated shell clearance + hair collar push applied; `modular_wardrobe_v3_lod1.glb` is natively 38j!).
+            // calibrated shell clearance + seated lumbar expansion + hem clip/tuck + hair collar
+            // push applied; `modular_wardrobe_v3_lod1.glb` is natively 38j!).
             let cache_key = (mesh_idx, actor.is_lod0, cull_bucket);
             let clean_handle = if let Some(h) = assets.wardrobe_clean_cache.get(&cache_key) {
                 h.clone()
             } else {
-                let clean = prepare_clean_wardrobe_mesh_ext(
+                let mut clean = prepare_clean_wardrobe_mesh_ext(
                     &raw_mesh,
-                    inflate_m,
+                    if seated_lumbar_inflate_m > 0.0 {
+                        0.0
+                    } else {
+                        inflate_m
+                    },
                     y_range,
                     cull_y_range,
                     cull_any_vertex,
@@ -6253,6 +6972,27 @@ fn assemble_resident_wardrobe_meshes(
                     hair_collar_clearance_m,
                     false,
                 );
+                if seated_lumbar_inflate_m > 0.0 {
+                    inflate_wardrobe_mesh_positions_ext(
+                        &mut clean,
+                        inflate_m,
+                        y_range,
+                        0.0,
+                        seated_lumbar_inflate_m,
+                    );
+                }
+                if let Some((clip_y, tuck_start_y, inward_tuck_m, back_cull_y, is_legs)) =
+                    bottom_hem_clip
+                {
+                    clip_and_tuck_wardrobe_bottom_mesh(
+                        &mut clean,
+                        clip_y,
+                        tuck_start_y,
+                        inward_tuck_m,
+                        back_cull_y,
+                        is_legs,
+                    );
+                }
                 let h = meshes.add(clean);
                 assets.wardrobe_clean_cache.insert(cache_key, h.clone());
                 h
@@ -6310,8 +7050,8 @@ fn assemble_resident_wardrobe_meshes(
                 let (job, ogc_mat) = create_ogc_garment_resources(
                     data,
                     actor_ent,
-                    Vec3::new(0.25, 0.0, 0.95),
-                    2.2,
+                    Vec3::new(0.12, 0.0, 0.99),
+                    1.45,
                     (actor.dna.seed & 0xffff_ffff) as u32,
                     base_mat.clone(),
                     [lin.red, lin.green, lin.blue],
@@ -9127,22 +9867,40 @@ fn sample_dual_foot_ground_deltas(
     let wx = ro.x + actor_pos.x;
     let wz = ro.z + actor_pos.z;
 
+    let resolve_plaza_foot_y =
+        |grounding: &mut sandbox_world::site_cast_sim::CrowdGroundingScratch,
+         fx: f32,
+         fz: f32|
+         -> (f32, bool) {
+            let (base_y, walkable) = grounding.resolve_world_surface_y(&exp.world, [fx, fz]);
+            let plaza = exp.world.sample_plaza_or_terrace_surface([fx, fz]);
+            if plaza.kind == worldgen::PlazaSurfaceKind::FlatTerrain {
+                (base_y, walkable)
+            } else if !plaza.walkable {
+                (base_y, false)
+            } else {
+                let raw_ty = grounding.sample_cached_terrain_y(&exp.world, fx, fz);
+                (
+                    resolve_plaza_grounded_y_from_sample(plaza, raw_ty, base_y),
+                    true,
+                )
+            }
+        };
+
     let sample_foot = |grounding: &mut sandbox_world::site_cast_sim::CrowdGroundingScratch,
                        lat_s: f32,
                        fwd_off: f32|
      -> (f32, f32) {
         let fx = wx + left_x * (lat_s * 0.105) + fwd_x * fwd_off;
         let fz = wz + left_z * (lat_s * 0.105) + fwd_z * fwd_off;
-        let (y_mid, w_mid) = grounding.resolve_world_surface_y(&exp.world, [fx, fz]);
+        let (y_mid, w_mid) = resolve_plaza_foot_y(grounding, fx, fz);
         if !w_mid {
             return (0.0, 0.0);
         }
         let dy = (y_mid - actor_pos.y).clamp(-0.24, 0.28);
         // Sample toe vs heel longitudinally (`±0.11 m`) to match slope pitch cleanly!
-        let (y_toe, wt) =
-            grounding.resolve_world_surface_y(&exp.world, [fx + fwd_x * 0.11, fz + fwd_z * 0.11]);
-        let (y_heel, wh) =
-            grounding.resolve_world_surface_y(&exp.world, [fx - fwd_x * 0.11, fz - fwd_z * 0.11]);
+        let (y_toe, wt) = resolve_plaza_foot_y(grounding, fx + fwd_x * 0.11, fz + fwd_z * 0.11);
+        let (y_heel, wh) = resolve_plaza_foot_y(grounding, fx - fwd_x * 0.11, fz - fwd_z * 0.11);
         let pitch = if wt && wh {
             ((y_toe - y_heel) / 0.22).atan().clamp(-0.34, 0.34)
         } else {
@@ -13767,7 +14525,7 @@ mod tests {
         let shaft_axis = desired_rot * Vec3::Y;
         let tilt_deg = shaft_axis.y.clamp(-1.0, 1.0).acos().to_degrees();
         assert!(
-            tilt_deg <= UMBRELLA_MAX_UPRIGHT_TILT_DEG && tilt_deg >= 2.0,
+            (2.0..=UMBRELLA_MAX_UPRIGHT_TILT_DEG).contains(&tilt_deg),
             "held umbrella must sit cleanly upright with natural gentle tilt (<= {UMBRELLA_MAX_UPRIGHT_TILT_DEG}°), got {tilt_deg:.2}°"
         );
         assert!(
@@ -13815,5 +14573,622 @@ mod tests {
             (0.18..=0.24).contains(&lift_m),
             "umbrella canopy lift must stay within +0.18..+0.24 m, got +{lift_m:.3} m"
         );
+    }
+
+    #[test]
+    fn wave12_g_w12_2_nonzero_dem_plaza_base_y_and_slab_raise_ground_shoes_flush() {
+        use sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y;
+        use worldgen::{PlazaSurfaceKind, PlazaSurfaceSample};
+
+        // 1. Non-zero DEM `plaza.base_y` + `slab_raise_m` MUST NEVER be skipped!
+        let dem_slab = PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PlazaMasonrySlab,
+            surface_y: 18.40 + CIVIC_PLAZA_MASONRY_SLAB_Y,
+            slab_raise_m: CIVIC_PLAZA_MASONRY_SLAB_Y,
+            base_y: 18.40,
+            walkable: true,
+        };
+        let grounded_dem = resolve_plaza_grounded_y_from_sample(dem_slab, 18.40, 18.40);
+        assert!(
+            (grounded_dem - (18.40 + CIVIC_PLAZA_MASONRY_SLAB_Y + 0.002)).abs() < 1e-4,
+            "non-zero DEM plaza.base_y + slab_raise_m must sit flush on slab top, got {grounded_dem}"
+        );
+
+        // 2. Non-zero DEM `PlazaOctagonApron` gets the +12 mm bevel clearance over `base_y + slab_raise_m`.
+        let dem_apron = PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PlazaOctagonApron,
+            surface_y: 14.25 + 0.255,
+            slab_raise_m: 0.255,
+            base_y: 14.25,
+            walkable: true,
+        };
+        let grounded_apron = resolve_plaza_grounded_y_from_sample(dem_apron, 14.20, 14.20);
+        assert!(
+            (grounded_apron - (14.25 + 0.255 + 0.012)).abs() < 1e-4,
+            "non-zero DEM octagon apron must clear 0.255 m + 12 mm, got {grounded_apron}"
+        );
+
+        // 3. Relative-to-DEM `CivicPlaza` (`base_y == 0.0`) on elevated DEM `raw_ty = 12.8 m`
+        //    lifts flush onto `raw_ty + slab_raise_m + 0.002` (never sinking -24.7 cm!).
+        let rel_plaza = PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PlazaMasonrySlab,
+            surface_y: CIVIC_PLAZA_MASONRY_SLAB_Y,
+            slab_raise_m: CIVIC_PLAZA_MASONRY_SLAB_Y,
+            base_y: 0.0,
+            walkable: true,
+        };
+        let grounded_rel = resolve_plaza_grounded_y_from_sample(rel_plaza, 12.80, 12.80);
+        assert!(
+            (grounded_rel - (12.80 + CIVIC_PLAZA_MASONRY_SLAB_Y + 0.002)).abs() < 1e-4,
+            "relative CivicPlaza on elevated DEM must add raw_ty + slab_raise_m, got {grounded_rel}"
+        );
+
+        // 4. Non-walkable plaza obstacle falls back to `slab_base + CIVIC_PLAZA_MASONRY_SLAB_Y`
+        //    (never sinking below slab AND never catapulting actors onto 3 m clock steles!).
+        let stele = PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::FountainOrParapetObstacle,
+            surface_y: 12.80 + 2.96,
+            slab_raise_m: 2.96,
+            base_y: 12.80,
+            walkable: false,
+        };
+        let grounded_obs = resolve_plaza_grounded_y_from_sample(stele, 12.80, 12.80);
+        assert!(
+            (grounded_obs - (12.80 + CIVIC_PLAZA_MASONRY_SLAB_Y)).abs() < 1e-4,
+            "non-walkable plaza obstacle must ground at slab level without sinking or catapulting, got {grounded_obs}"
+        );
+
+        // 5. Flat terrain preserves exact street slope / walkable surface Y untouched.
+        let flat = PlazaSurfaceSample::flat_terrain(9.35);
+        assert!((resolve_plaza_grounded_y_from_sample(flat, 9.35, 9.45) - 9.45).abs() < 1e-5);
+
+        // 6. Live v400 Civic Commons Plaza (`seed 42`): root grounding & dual-foot ground delta
+        //    sampling agree to < 1.5 cm (`0` -24 cm shin/knee drop!).
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        );
+        features.urban_planning_v1 = true;
+        let world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("v400 regional world");
+        if let WorldSource::Region(region) = world.worldgen()
+            && let Some(plaza_site) =
+                region.first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+        {
+            let wx = plaza_site.spawn_point.x as f32 + 3.25;
+            let wz = plaza_site.spawn_point.y as f32 - 3.15;
+            let ro_pt = plaza_site.spawn_point.chunk().origin();
+            let ro = ground(ro_pt);
+            let raw_ty = crate::assembly_view::terrain_y(
+                &world,
+                ro_pt,
+                wx - ro_pt.x as f32,
+                wz - ro_pt.y as f32,
+            );
+            let grounded_y = resolve_outdoor_actor_grounded_y(&world, ro_pt, wx, wz, 0.0);
+            assert!(
+                grounded_y >= raw_ty + CIVIC_PLAZA_MASONRY_SLAB_Y - 1e-3,
+                "live v400 CivicPlaza actor must ground >= raw_ty ({raw_ty}) + slab ({CIVIC_PLAZA_MASONRY_SLAB_Y}), got {grounded_y}"
+            );
+            let mut exp = Expedition::test_instance(world);
+            exp.render_origin = ro_pt;
+            let actor_local = Vec3::new(wx - ro.x, grounded_y, wz - ro.z);
+            let mut scratch = sandbox_world::site_cast_sim::CrowdGroundingScratch::default();
+            let (dy_l, dy_r, _, _) = sample_dual_foot_ground_deltas(
+                Some(&exp),
+                &mut scratch,
+                actor_local,
+                0.0,
+                ActorPosture::IdleRelaxed,
+                0.0,
+                0.0,
+            );
+            assert!(
+                dy_l > -0.04 && dy_r > -0.04,
+                "dual-foot ground deltas on v400 CivicPlaza must not sink knees/ankles: dy_l={dy_l:.3}, dy_r={dy_r:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave12_g_w12_3_seated_sweater_and_rain_slicker_cull_straddling_inner_triangles() {
+        // 1. Closed hip-length outer layers (26..=29, 31, 33) and long coats/rain slickers
+        //    (24, 25, 30, 32) BOTH enforce vertex-inclusive (`any_vertex = true`) bottom culling
+        //    covering up to `1.35 m` (including carpenter overalls bibs).
+        for coat in [24usize, 25, 30, 32] {
+            let (bucket, range, any_v) = bottom_cull_spec_for_outer(Some(coat));
+            assert_eq!(bucket, 1);
+            assert_eq!(
+                range,
+                Some((LONG_COAT_BOTTOM_CULL_Y_M, BOTTOM_UPPER_CULL_MAX_Y_M))
+            );
+            assert!(
+                any_v,
+                "long coat/rain slicker {coat} must use vertex-inclusive bottom cull"
+            );
+        }
+        for jacket in [26usize, 27, 28, 29, 31, 33] {
+            let (bucket, range, any_v) = bottom_cull_spec_for_outer(Some(jacket));
+            assert_eq!(bucket, 2);
+            assert_eq!(
+                range,
+                Some((CLOSED_OUTER_BOTTOM_CULL_Y_M, BOTTOM_UPPER_CULL_MAX_Y_M))
+            );
+            assert!(
+                any_v,
+                "closed outer sweater/parka {jacket} must use vertex-inclusive bottom cull"
+            );
+        }
+        assert_eq!(bottom_cull_spec_for_outer(None), (0, None, false));
+        assert_eq!(bottom_cull_spec_for_outer(Some(35)), (0, None, false));
+
+        // 2. Seated sweater/parka & rain-slicker regression: straddling glute/lumbar triangle
+        //    (`y = 0.69..0.88`) MUST be culled under closed sweaters (`0.68 m` floor), straddling
+        //    mid-thigh/knee triangle (`y = 0.42..0.60`) MUST be culled under rain slickers
+        //    (`0.38 m` floor), while lower calf/ankle trouser triangles below `0.38 m` stay intact!
+        assert!((CLOSED_OUTER_BOTTOM_CULL_Y_M - 0.68).abs() < 1e-4);
+        assert!((LONG_COAT_BOTTOM_CULL_Y_M - 0.38).abs() < 1e-4);
+        let mut trouser_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        trouser_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                // Tri 0: straddling seated glute/lumbar triangle (0.69..0.88) -> CULLED under jacket & slicker!
+                [0.00, 0.69, -0.116],
+                [0.08, 0.78, -0.121],
+                [-0.08, 0.88, -0.118],
+                // Tri 1: straddling rain-slicker knee/thigh triangle (0.42..0.60) -> CULLED under slicker, KEPT under jacket!
+                [0.10, 0.42, -0.050],
+                [0.14, 0.52, -0.048],
+                [0.08, 0.60, -0.045],
+                // Tri 2: visible lower calf/ankle trouser below 0.38 m -> KEPT under both!
+                [0.10, 0.16, -0.040],
+                [0.14, 0.26, -0.040],
+                [0.08, 0.35, -0.040],
+            ],
+        );
+        trouser_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, -1.0]; 9]);
+        trouser_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 9]);
+        trouser_mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5, 6, 7, 8]));
+
+        let (_, jacket_range, jacket_any) = bottom_cull_spec_for_outer(Some(31));
+        let under_jacket = prepare_clean_wardrobe_mesh_ext(
+            &trouser_mesh,
+            0.0035,
+            (0.06, 1.03),
+            jacket_range,
+            jacket_any,
+            None,
+            0.0,
+            false,
+        );
+        let Some(Indices::U32(kept_jacket)) = under_jacket.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(
+            kept_jacket.as_slice(),
+            &[3, 4, 5, 6, 7, 8],
+            "seated sweater/parka (`0.68 m` floor) must cull straddling lumbar/glute triangle [0,1,2]"
+        );
+
+        let (_, slicker_range, slicker_any) = bottom_cull_spec_for_outer(Some(30));
+        let under_slicker = prepare_clean_wardrobe_mesh_ext(
+            &trouser_mesh,
+            0.0020,
+            (0.06, 1.03),
+            slicker_range,
+            slicker_any,
+            None,
+            0.0,
+            false,
+        );
+        let Some(Indices::U32(kept_slicker)) = under_slicker.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(
+            kept_slicker.as_slice(),
+            &[6, 7, 8],
+            "rain slicker (`0.38 m` floor) must cull both glute [0,1,2] and knee/thigh [3,4,5] triangles while keeping lower calf [6,7,8]"
+        );
+
+        // 2b. Seated outer-sweater lumbar/glute shell expansion pushes lumbar/glute vertices by
+        //     +24 mm (`>= +22 mm`) while tapering smoothly back to +16 mm on the upper torso.
+        let mut sweater_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        sweater_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.0, 0.85, -0.140], // Seated lumbar/glute zone -> +24 mm!
+                [0.0, 0.80, -0.145], // Downward-curving glute hem (n.y = -0.90) -> still pushed +24 mm!
+                [0.0, 1.24, -0.130], // Upper back above lumbar fade -> standard +16 mm!
+            ],
+        );
+        sweater_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_NORMAL,
+            vec![[0.0, 0.0, -1.0], [0.0, -0.90, -0.435], [0.0, 0.0, -1.0]],
+        );
+        sweater_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 3]);
+        sweater_mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
+        inflate_wardrobe_mesh_positions_ext(
+            &mut sweater_mesh,
+            0.0160,
+            (0.44, 1.54),
+            0.0,
+            SEATED_OUTER_LUMBAR_INFLATE_M,
+        );
+        let Some(VertexAttributeValues::Float32x3(sw_pos)) =
+            sweater_mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected positions");
+        };
+        assert!(
+            (-0.140 - sw_pos[0][2]) >= 0.022 && (-0.140 - sw_pos[0][2]) <= 0.025,
+            "seated lumbar shell offset must be +22..24 mm, got {:.1} mm",
+            (-0.140 - sw_pos[0][2]) * 1000.0
+        );
+        assert!(
+            (-0.145 - sw_pos[1][2]) >= 0.022,
+            "downward-facing glute hem must also expand >= +22 mm when seated, got {:.1} mm",
+            (-0.145 - sw_pos[1][2]) * 1000.0
+        );
+        assert!(
+            ((-0.130 - sw_pos[2][2]) - 0.016).abs() < 1e-3,
+            "upper torso above lumbar fade must stay at tailored +16 mm, got {:.1} mm",
+            (-0.130 - sw_pos[2][2]) * 1000.0
+        );
+
+        // 2c. Exact hem plane-clipping + seated rear-lumbar cull preserves full front-thigh &
+        //     below-hem leg continuity (`0` gaps) while leaving `0` vertices above clip plane
+        //     and `0` rear lumbar/glute triangles touching `>= 0.68 m` when seated!
+        let mut tall_trouser = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        tall_trouser.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                // Rear glute/thigh triangle spanning 0.50..0.84 (z = -0.11) -> CULLED when seated!
+                [0.08, 0.50, -0.11],
+                [0.14, 0.50, -0.11],
+                [0.10, 0.84, -0.11],
+                // Front thigh triangle spanning 0.48..0.84 (z = +0.11) -> CLIPPED cleanly at y = 0.788 (0 gap!)
+                [0.08, 0.48, 0.11],
+                [0.14, 0.48, 0.11],
+                [0.10, 0.84, 0.11],
+            ],
+        );
+        tall_trouser.insert_attribute(
+            Mesh::ATTRIBUTE_NORMAL,
+            vec![
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+            ],
+        );
+        tall_trouser.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 6]);
+        tall_trouser.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
+        clip_and_tuck_wardrobe_bottom_mesh(
+            &mut tall_trouser,
+            0.788,
+            CLOSED_OUTER_BOTTOM_CULL_Y_M,
+            0.010,
+            Some(CLOSED_OUTER_BOTTOM_CULL_Y_M),
+            true,
+        );
+        let Some(VertexAttributeValues::Float32x3(ct_pos)) =
+            tall_trouser.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected positions");
+        };
+        let Some(Indices::U32(ct_idx)) = tall_trouser.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert!(
+            !ct_idx.is_empty(),
+            "front thigh below hem must stay visible with 0 gap"
+        );
+        let mut max_front_y = 0.0_f32;
+        for tri in ct_idx.chunks_exact(3) {
+            let cz = (ct_pos[tri[0] as usize][2]
+                + ct_pos[tri[1] as usize][2]
+                + ct_pos[tri[2] as usize][2])
+                / 3.0;
+            assert!(
+                cz > 0.05,
+                "seated back-lumbar/side-hip triangle (z={cz:.3}) touching >= 0.68 m must be fully culled"
+            );
+            for &vi in tri {
+                let y = ct_pos[vi as usize][1];
+                assert!(
+                    y <= 0.788 + 1e-4,
+                    "clipped trouser vertex must stay <= 0.788 m, got {y:.4}"
+                );
+                max_front_y = max_front_y.max(y);
+            }
+        }
+        assert!(
+            (max_front_y - 0.788).abs() < 1e-3,
+            "clipped front thigh must meet sweater hem at 0.788 m with 0 gap, got {max_front_y:.3}"
+        );
+
+        // 3. Body skin occlusion continuously culls waist-straddling (0.97..1.01) & thigh-straddling
+        //    (0.57..0.63) body triangles while keeping vertex count bit-exact for LOD0 morph targets!
+        let mut body_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        body_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                // Waist-straddling skin tri (0.96..1.02)
+                [0.0, 0.96, -0.10],
+                [0.06, 0.99, -0.10],
+                [-0.06, 1.02, -0.10],
+                // Thigh-straddling skin tri (0.56..0.63)
+                [0.10, 0.56, -0.05],
+                [0.14, 0.60, -0.05],
+                [0.08, 0.63, -0.05],
+                // Exposed head/neck skin above 1.48 m (MUST be kept!)
+                [0.0, 1.50, 0.05],
+                [0.04, 1.54, 0.05],
+                [-0.04, 1.54, 0.05],
+            ],
+        );
+        body_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, -1.0]; 9]);
+        body_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 9]);
+        body_mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5, 6, 7, 8]));
+
+        let culled_body = build_occluded_cc0_body_mesh_for_lod(&body_mesh, 0x07 | 0x80, false);
+        assert_eq!(culled_body.count_vertices(), 9);
+        let Some(Indices::U32(kept_body)) = culled_body.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(
+            kept_body.as_slice(),
+            &[6, 7, 8],
+            "continuous torso+pelvis+leg body occlusion must remove waist & thigh straddling skin tris"
+        );
+
+        // 4. OGC rain-slicker pin sanitizer + inflation preserves valid upper pins while repairing
+        //    stray `pin = 1.0` hem-corner vertices (`y < 0.65`) and keeping +16 mm clearance!
+        let mut slicker_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        slicker_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [-0.25, 0.539, 0.02], // Stray pin=1.0 hem corner -> sanitized to 0.28!
+                [-0.20, 0.65, -0.12],
+                [-0.18, 1.00, -0.14], // Valid upper waist pin=1.0 -> preserved!
+            ],
+        );
+        slicker_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[-0.8, 0.0, -0.6]; 3]);
+        slicker_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 3]);
+        slicker_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_COLOR,
+            vec![
+                [1.0_f32, 0.66, 0.50, 0.20],
+                [0.35_f32, 0.66, 0.50, 0.20],
+                [1.0_f32, 0.66, 0.50, 0.20],
+            ],
+        );
+        slicker_mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
+        sanitize_ogc_long_coat_hem_pins(&mut slicker_mesh);
+        inflate_wardrobe_mesh_positions(&mut slicker_mesh, 0.0160, (0.44, 1.54), 0.0);
+        let ogc_data = build_ogc_cloth_data_from_mesh(&slicker_mesh, 7)
+            .expect("inflated slicker mesh must retain COLOR_0 for OGC extraction");
+        assert!(ogc_data.has_free_cloth);
+        assert!(
+            ogc_data.vertices[0].pos[3] > 0.65,
+            "sanitized hem vertex must be free cloth (inv_mass ~0.72), got {}",
+            ogc_data.vertices[0].pos[3]
+        );
+        assert!(
+            ogc_data.vertices[2].pos[3] <= 1e-5,
+            "upper waist pin=1.0 must remain rigidly pinned, got {}",
+            ogc_data.vertices[2].pos[3]
+        );
+        assert!(
+            ogc_data.vertices[1].rest_pos[0] <= -0.212,
+            "OGC rest_pos must preserve +16 mm outward shell clearance, got x={}",
+            ogc_data.vertices[1].rest_pos[0]
+        );
+    }
+
+    #[test]
+    fn wave12_iter2_sg1_civic_plaza_flagstones_drape_terrain_omit_basin_and_align_grounding() {
+        use crate::assembly_view::FLOOR;
+        use sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y;
+        use worldgen::{PlazaSurfaceKind, PlazaSurfaceSample};
+
+        // 1. Synthetic negative coastal DEM (`terrain_y ≈ -0.35 m` with subtle slope) AND positive
+        //    hillside DEM (`+12.80 m`): `CivicPlazaFlagstones2K` tracks per-vertex `terrain_y + FLOOR + 0.202`,
+        //    omits EVERY triangle inside the `r = 2.74 m` central basin octagon, and aligns within
+        //    `< 1 cm` of `resolve_plaza_grounded_y_from_sample`!
+        let w = 16.0_f32;
+        let d = 16.0_f32;
+        let cx = w * 0.5;
+        let cz = d * 0.5;
+        for base_dem in [-0.35_f32, 0.0_f32, 12.80_f32] {
+            let slope_fn = |lx: f32, lz: f32| base_dem + (lx - cx) * 0.012 - (lz - cz) * 0.008;
+            let anchor_y = slope_fn(cx, cz);
+            let mesh =
+                build_draped_civic_plaza_flagstone_mesh(w, d, 0.202, 2.05, anchor_y, slope_fn);
+            let Some(VertexAttributeValues::Float32x3(pos)) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("expected flagstone positions");
+            };
+            let Some(Indices::U32(indices)) = mesh.indices() else {
+                panic!("expected U32 indices");
+            };
+            assert!(
+                !indices.is_empty(),
+                "draped flagstone mesh must emit perimeter/quadrant triangles"
+            );
+
+            // Verify zero triangles enter the central r = 2.74 m reflecting water basin octagon,
+            // AND every emitted vertex sits at exact `terrain_y(lx, lz) + FLOOR + 0.202`.
+            for tri in indices.chunks_exact(3) {
+                let p0 = pos[tri[0] as usize];
+                let p1 = pos[tri[1] as usize];
+                let p2 = pos[tri[2] as usize];
+                for p in [p0, p1, p2] {
+                    assert!(
+                        !civic_plaza_point_in_basin_cutout(p[0] - cx, p[2] - cz, 2.74),
+                        "flagstone vertex ({:.3}, {:.3}) intrudes inside r=2.74 m reflecting basin!",
+                        p[0] - cx,
+                        p[2] - cz
+                    );
+                    let world_y = FLOOR + anchor_y + p[1];
+                    let expected_y = slope_fn(p[0], p[2]) + FLOOR + 0.202;
+                    assert!(
+                        (world_y - expected_y).abs() < 1e-4,
+                        "flagstone vertex world_y ({world_y:.4}) must match terrain_y+FLOOR+0.202 ({expected_y:.4})"
+                    );
+                }
+                let mx = (p0[0] + p1[0] + p2[0]) / 3.0 - cx;
+                let mz = (p0[2] + p1[2] + p2[2]) / 3.0 - cz;
+                assert!(
+                    !civic_plaza_point_in_basin_cutout(mx, mz, 2.74),
+                    "flagstone triangle centroid ({mx:.3}, {mz:.3}) intrudes inside r=2.74 m basin!"
+                );
+            }
+
+            // Grounded actor Y on this terrain-relative CivicPlaza aligns within < 1 cm of draped flagstone top!
+            let test_lx = 11.75_f32;
+            let test_lz = 9.35_f32;
+            let raw_ty = slope_fn(test_lx, test_lz);
+            let flagstone_top_y = raw_ty + FLOOR + 0.202;
+            let rel_sample = PlazaSurfaceSample {
+                kind: PlazaSurfaceKind::PlazaMasonrySlab,
+                surface_y: CIVIC_PLAZA_MASONRY_SLAB_Y,
+                slab_raise_m: CIVIC_PLAZA_MASONRY_SLAB_Y,
+                base_y: 0.0,
+                walkable: true,
+            };
+            let grounded_y = resolve_plaza_grounded_y_from_sample(rel_sample, raw_ty, raw_ty);
+            let delta_cm = (grounded_y - flagstone_top_y).abs() * 100.0;
+            assert!(
+                delta_cm < 1.0 && grounded_y >= flagstone_top_y,
+                "grounded actor Y ({grounded_y:.4}) must align within <1 cm above draped flagstones ({flagstone_top_y:.4}) at DEM {base_dem:.2}, delta={delta_cm:.2} cm"
+            );
+        }
+
+        // 2. Live Seed 42 v400 Civic Commons Plaza: verify draped `CivicPlazaFlagstones2K` tracks
+        //    live Seed 42 `terrain_y`, omits central r = 2.74 m basin triangles, and aligns within
+        //    `< 1 cm` of `resolve_outdoor_actor_grounded_y` & `sample_dual_foot_ground_deltas`!
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        );
+        features.urban_planning_v1 = true;
+        let world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("v400 Seed 42 regional world");
+        let (plaza_min, plaza_spawn, pw, pd, anchor_y) = {
+            let WorldSource::Region(region) = world.worldgen() else {
+                panic!("expected regional world");
+            };
+            let plaza_site = region
+                .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+                .expect("Seed 42 CivicPlaza");
+            let (wi, di) = plaza_site.kind.footprint_m();
+            let ay = third_place_2k_anchor_base_y(&world, plaza_site);
+            (
+                plaza_site.min,
+                plaza_site.spawn_point,
+                wi as f32,
+                di as f32,
+                ay,
+            )
+        };
+        let live_mesh =
+            build_draped_civic_plaza_flagstone_mesh(pw, pd, 0.202, 2.05, anchor_y, |lx, lz| {
+                crate::assembly_view::terrain_y(&world, plaza_min, lx - 0.5, lz - 0.5)
+            });
+        let Some(VertexAttributeValues::Float32x3(lpos)) =
+            live_mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected live positions");
+        };
+        let Some(Indices::U32(lidx)) = live_mesh.indices() else {
+            panic!("expected live U32 indices");
+        };
+        assert!(!lidx.is_empty());
+        for tri in lidx.chunks_exact(3) {
+            for &vi in tri {
+                let p = lpos[vi as usize];
+                assert!(
+                    !civic_plaza_point_in_basin_cutout(p[0] - pw * 0.5, p[2] - pd * 0.5, 2.74),
+                    "Seed 42 flagstone vertex intrudes inside r=2.74 m central basin"
+                );
+            }
+        }
+
+        let ro_pt = plaza_spawn.chunk().origin();
+        let ro = ground(ro_pt);
+        let mut exp = Expedition::test_instance(world);
+        exp.render_origin = ro_pt;
+        let mut scratch = sandbox_world::site_cast_sim::CrowdGroundingScratch::default();
+
+        // Check multiple walkable flagstone coordinates across Seed 42 CivicPlaza (including
+        // the Plate B PlazaCouncilHuddle center).
+        let sample_points = [
+            (plaza_spawn.x as f32 + 3.25, plaza_spawn.y as f32 - 3.15),
+            (
+                plaza_min.x as f32 - 0.5 + 12.2,
+                plaza_min.y as f32 - 0.5 + 5.2,
+            ),
+            (
+                plaza_min.x as f32 - 0.5 + 4.0,
+                plaza_min.y as f32 - 0.5 + 12.0,
+            ),
+        ];
+        for (wx, wz) in sample_points {
+            let lx = wx - (plaza_min.x as f32 - 0.5);
+            let lz = wz - (plaza_min.y as f32 - 0.5);
+            let ty = crate::assembly_view::terrain_y(&exp.world, plaza_min, lx - 0.5, lz - 0.5);
+            let draped_top_y = ty + FLOOR + 0.202;
+            let grounded_y = resolve_outdoor_actor_grounded_y(
+                &exp.world,
+                ro_pt,
+                wx,
+                wz,
+                CIVIC_PLAZA_MASONRY_SLAB_Y,
+            );
+            let diff = (grounded_y - draped_top_y).abs();
+            assert!(
+                diff < 0.01 && grounded_y >= draped_top_y - 1e-4,
+                "Seed 42 CivicPlaza actor ({wx:.2}, {wz:.2}) grounded_y={grounded_y:.4} must align within <1 cm of draped flagstones ({draped_top_y:.4}, ty={ty:.4}), diff={diff:.4}"
+            );
+            let actor_local = Vec3::new(wx - ro.x, grounded_y, wz - ro.z);
+            let (dy_l, dy_r, _, _) = sample_dual_foot_ground_deltas(
+                Some(&exp),
+                &mut scratch,
+                actor_local,
+                0.0,
+                ActorPosture::IdleRelaxed,
+                0.0,
+                0.0,
+            );
+            assert!(
+                dy_l.abs() < 0.025 && dy_r.abs() < 0.025,
+                "Seed 42 dual-foot ground deltas must stay within 2.5 cm of draped flagstones: dy_l={dy_l:.4}, dy_r={dy_r:.4}"
+            );
+        }
     }
 }

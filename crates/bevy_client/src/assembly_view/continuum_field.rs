@@ -1470,6 +1470,7 @@ impl Plugin for Ring1ContinuumPlugin {
                 Update,
                 prepare_extended_surface_materials
                     .in_set(crate::SimSet::Stream)
+                    .after(super::substrate::prepare)
                     .before(crate::streaming::stream_view)
                     .run_if(resource_exists::<ViewAssets>),
             )

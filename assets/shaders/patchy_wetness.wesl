@@ -10,13 +10,18 @@
 //     * Mirror water meniscus roughness (0.022..0.032)
 //     * Flattened upward water normal + subtle animated raindrop concentric micro-ripples
 //     * Crisp Schlick Fresnel reflection of sky, 2400K marquee bulbs, streetlamps & dawn sun!
+import bevy_pbr::render::pbr_fragment::pbr_input_from_standard_material;
+
+@if(PREPASS_PIPELINE)
 import bevy_pbr::{
-    render::{
-        forward_io::{VertexOutput, FragmentOutput},
-        pbr_fragment::pbr_input_from_standard_material,
-        pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
-        mesh_view_bindings::globals,
-    },
+    prepass::io::{VertexOutput, FragmentOutput},
+    deferred::functions::deferred_output,
+};
+@else
+import bevy_pbr::render::{
+    forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::globals,
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 };
 
 struct PatchyWetnessParams {
@@ -162,20 +167,36 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
         }
 
-        let puddle_field = macro_n * 0.64 + crevice_depth * crevice_w;
+        let puddle_field = macro_n * 0.68 + crevice_depth * crevice_w;
         let thresh = u_wet.wet_params.y;
-        puddle_mask = smoothstep(thresh, thresh + 0.14, puddle_field) * wetness * upward;
-        let damp_mask = clamp(max(wetness * (0.46 + 0.54 * macro_n), continuum_pore_wet * 0.85), 0.0, 1.0);
+        // Crisp water-meniscus puddle boundary + narrow dark capillary moisture halo.
+        puddle_mask = smoothstep(thresh, thresh + 0.036, puddle_field) * wetness * upward;
+        let capillary_rim =
+            smoothstep(thresh - 0.085, thresh + 0.012, puddle_field) * wetness * upward;
+        let damp_mask =
+            clamp(max(wetness * (0.76 + 0.24 * macro_n), continuum_pore_wet * 0.94), 0.0, 1.0);
 
-        // 1. Porous dark water absorption (deepens stone/concrete rich contrast without crushing blacks)
-        let puddle_dark = clamp(u_wet.wet_params.w, 0.25, 0.85);
-        let dark_mult = mix(1.0, mix(0.72, puddle_dark, puddle_mask), damp_mask);
-        pbr.material.base_color = vec4(pbr.material.base_color.rgb * dark_mult, pbr.material.base_color.a);
+        // 1. Physical Angström porous wet darkening + chroma deepening (wet porous masonry
+        //    darkens to 0.30..0.46 outside puddles; puddle beds darken deepest so SSR pops).
+        let puddle_dark = clamp(u_wet.wet_params.w, 0.16, 0.72);
+        let stone_dark = mix(0.45, 0.30, capillary_rim * 0.68 + crevice_depth * 0.32);
+        let dark_mult = mix(1.0, mix(stone_dark, puddle_dark, puddle_mask), damp_mask);
+        let deepened_rgb = mix(
+            pbr.material.base_color.rgb,
+            pow(max(pbr.material.base_color.rgb, vec3(0.0001)), vec3(1.18)),
+            damp_mask * 0.90,
+        );
+        pbr.material.base_color = vec4(deepened_rgb * dark_mult, pbr.material.base_color.a);
 
-        // 2. Bimodal roughness: damp porous stone outside vs mirror meniscus inside puddles
-        let damp_rough = max(pbr.material.perceptual_roughness * mix(1.0, 0.62, damp_mask), u_wet.specular_params.y);
+        // 2. Crisp bimodal roughness: tactile matte damp stone outside (>= 0.50, zero milky SSR
+        //    sheen) vs mirror-smooth water meniscus inside puddles (~0.018, full Deferred SSR).
+        let damp_rough = clamp(
+            pbr.material.perceptual_roughness * mix(1.0, 0.90, damp_mask) - capillary_rim * 0.05,
+            u_wet.specular_params.y,
+            0.95,
+        );
         pbr.material.perceptual_roughness = mix(damp_rough, u_wet.specular_params.x, puddle_mask);
-        pbr.material.reflectance = mix(pbr.material.reflectance, vec3(0.84), puddle_mask);
+        pbr.material.reflectance = mix(vec3(0.28), vec3(0.98), puddle_mask);
 
         // 3. Flattened water meniscus normal + animated raindrop concentric ripples + live Ring-1 footfall wakes!
         let ripple_amp = u_wet.specular_params.w * puddle_mask;
@@ -183,6 +204,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         if ripple_amp > 0.0005 || length(continuum_wake_grad) > 0.0005 {
             var delta_xz = -continuum_wake_grad * puddle_mask;
             if ripple_amp > 0.0005 {
+                // `mesh_view_bindings::globals` (`@binding(11)`) is only bound in forward passes,
+                // never in `pbr_prepass_pipeline`; deferred prepass gets live wave wakes from
+                // `continuum_cells` plus crisp micro-ripple facets without binding 11.
+                @if(PREPASS_PIPELINE)
+                let t = 1.35;
+                @else
                 let t = (globals.time % 3600.0) * 2.4;
                 let cell = floor(world_xz * 1.45);
                 let local = fract(world_xz * 1.45) - vec2(0.5, 0.5);
@@ -194,21 +221,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
             meniscus_n = normalize(up_n + vec3(delta_xz.x, 0.0, delta_xz.y));
         }
-        pbr.N = normalize(mix(pbr.N, meniscus_n, puddle_mask * 0.96));
+        pbr.N = normalize(mix(pbr.N, meniscus_n, smoothstep(0.12, 0.88, puddle_mask) * 0.98));
     }
 
-    var out: FragmentOutput;
-    out.color = apply_pbr_lighting(pbr);
+    @if(PREPASS_PIPELINE) {
+        return deferred_output(in, pbr);
+    } @else {
+        var out: FragmentOutput;
+        out.color = apply_pbr_lighting(pbr);
 
-    // Crisp Schlick Fresnel sky & streetlamp mirror reflection inside rain puddles (+ active ripple gleam).
-    if puddle_mask > 0.005 {
-        let ndotv = max(dot(pbr.N, pbr.V), 0.001);
-        let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
-        let mirror_weight = (0.20 + 0.80 * fresnel) * (1.0 + continuum_ripple_energy * 0.45);
-        let glint = u_wet.reflect_tint.rgb * (mirror_weight * puddle_mask * u_wet.specular_params.z);
-        out.color = vec4(out.color.rgb + glint, out.color.a);
+        // Forward DX12 fallback: crisp Schlick Fresnel grazing sky/streetlamp reflection strictly
+        // inside actual puddle pools (zero flat constant milky glare on non-puddle stone).
+        let mirror_mask = smoothstep(0.18, 0.85, puddle_mask);
+        if mirror_mask > 0.005 {
+            let ndotv = max(dot(pbr.N, pbr.V), 0.001);
+            let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+            let mirror_weight = fresnel * (1.0 + continuum_ripple_energy * 0.45);
+            let glint =
+                u_wet.reflect_tint.rgb * (mirror_weight * mirror_mask * u_wet.specular_params.z);
+            out.color = vec4(out.color.rgb + glint, out.color.a);
+        }
+
+        out.color = main_pass_post_lighting_processing(pbr, out.color);
+        return out;
     }
-
-    out.color = main_pass_post_lighting_processing(pbr, out.color);
-    return out;
 }

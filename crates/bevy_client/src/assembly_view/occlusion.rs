@@ -16,8 +16,52 @@ impl Cutaway {
         self.visibility_at(active, 0)
     }
 
+    /// Compute cutaway visibility for an active building at storey `level`:
+    /// - Inactive buildings always show their exterior shell (`!inside`) and hide interiors.
+    /// - Active buildings always hide their full exterior shell (`!inside`) across ground,
+    ///   upper storeys (`level > 0`), and below-grade cellars (`level < 0`).
+    /// - Active interiors (`inside`) remain visible on ground and upper multi-storey cutaways
+    ///   (`level >= 0`) and hide strictly on below-grade cellars (`level < 0`) so grade slabs
+    ///   never roof over an excavated cellar.
     pub fn visibility_at(&self, active: Option<Point>, level: i8) -> Visibility {
-        if (active == Some(self.building)) == self.inside && (!self.inside || level == 0) {
+        let is_active = active == Some(self.building);
+        if self.inside {
+            if is_active && level >= 0 {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            }
+        } else if is_active {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        }
+    }
+
+    /// Per-storey cutaway visibility for multi-storey buildings (`level >= 0`) and below-grade
+    /// cellars (`level < 0`): slices away the active storey's exterior walls, upper floors, and
+    /// roof while retaining supporting exterior walls strictly below `active_level`.
+    pub fn visibility_for_storey(
+        &self,
+        active: Option<Point>,
+        active_level: i8,
+        piece_level: i8,
+    ) -> Visibility {
+        let is_active = active == Some(self.building);
+        if !is_active {
+            return if self.inside {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+        }
+        if self.inside {
+            if piece_level == active_level || (active_level >= 0 && piece_level == 0) {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            }
+        } else if active_level > 0 && piece_level >= 0 && piece_level < active_level {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -160,7 +204,10 @@ pub(crate) fn update_occlusion_cue(
     let hide_for_exterior = std::env::var_os("HIDE_ARCHVIZ_PLAYER").is_some()
         || hud_vis.as_ref().is_some_and(|h| h.0 == Visibility::Hidden)
         || expedition.as_ref().is_some_and(|e| {
-            e.is_archviz() || (e.force_exterior && e.world.active_building_plan().is_some())
+            e.is_archviz()
+                || (e.force_exterior
+                    && (e.world.active_building_plan().is_some()
+                        || e.world.active_non_grid_building().is_some()))
         });
     let (ray, distance, transform) = orthographic_occlusion_view(viewer_pos, camera);
     let blocked = !hide_for_exterior
@@ -270,4 +317,106 @@ fn occlusion_cue_mesh() -> Mesh {
         );
     }
     batch.into_mesh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutaway_visibility_supports_multi_storey_and_below_grade_cellars() {
+        let active_id = Point::new(42, -18);
+        let neighbor_id = Point::new(50, -18);
+        let ext = Cutaway {
+            building: active_id,
+            inside: false,
+        };
+        let inside = Cutaway {
+            building: active_id,
+            inside: true,
+        };
+        let neighbor_ext = Cutaway {
+            building: neighbor_id,
+            inside: false,
+        };
+        let neighbor_in = Cutaway {
+            building: neighbor_id,
+            inside: true,
+        };
+
+        // Ground floor (level 0): active exterior hides, active inside shows.
+        assert_eq!(ext.visibility_at(Some(active_id), 0), Visibility::Hidden);
+        assert_eq!(
+            inside.visibility_at(Some(active_id), 0),
+            Visibility::Inherited
+        );
+
+        // Multi-storey upper floors (Floor +1 and Floor +3): active exterior stays hidden and
+        // active interior remains enabled (`level >= 0`) instead of hiding when `level != 0`.
+        for level in [1_i8, 3] {
+            assert_eq!(
+                ext.visibility_at(Some(active_id), level),
+                Visibility::Hidden
+            );
+            assert_eq!(
+                inside.visibility_at(Some(active_id), level),
+                Visibility::Inherited
+            );
+        }
+
+        // Below-grade cellar (level -1): both above-grade exterior and grade interior hide
+        // so the excavated cellar cutaway is completely unobstructed.
+        assert_eq!(ext.visibility_at(Some(active_id), -1), Visibility::Hidden);
+        assert_eq!(
+            inside.visibility_at(Some(active_id), -1),
+            Visibility::Hidden
+        );
+
+        // Neighbors remain closed shells regardless of active building storey level.
+        for level in [-1_i8, 0, 1, 3] {
+            assert_eq!(
+                neighbor_ext.visibility_at(Some(active_id), level),
+                Visibility::Inherited
+            );
+            assert_eq!(
+                neighbor_in.visibility_at(Some(active_id), level),
+                Visibility::Hidden
+            );
+        }
+
+        // Per-storey slicing keeps supporting walls strictly below active Floor +3 while
+        // cutting Floor +3 walls, upper storeys, and roof cleanly.
+        assert_eq!(
+            ext.visibility_for_storey(Some(active_id), 3, 0),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            ext.visibility_for_storey(Some(active_id), 3, 2),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            ext.visibility_for_storey(Some(active_id), 3, 3),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            ext.visibility_for_storey(Some(active_id), 3, 4),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            inside.visibility_for_storey(Some(active_id), 3, 3),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            inside.visibility_for_storey(Some(active_id), -1, -1),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            inside.visibility_for_storey(Some(active_id), -1, 0),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            ext.visibility_for_storey(Some(active_id), -1, 0),
+            Visibility::Hidden
+        );
+    }
 }
