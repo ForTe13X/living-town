@@ -61,6 +61,8 @@ pub mod scene_kit;
 pub mod shop_lighting;
 pub mod site_observation;
 pub mod sku_interaction_fx;
+pub mod smooth_gi_tt;
+pub(crate) mod smooth_gi_tt_simd;
 pub mod streaming;
 pub mod stretcher;
 pub mod television;
@@ -141,6 +143,10 @@ pub use save::{
     save_expedition, save_world,
 };
 pub use sku_interaction_fx::SkuInteractionFxPlugin;
+pub use smooth_gi_tt::{
+    SmoothGiLightingModulation, SmoothGiMetrics, SmoothGiTemporalSlice, SmoothGiTensorTrain,
+    SmoothGiTensorTrainResource,
+};
 pub use streaming::{
     ChunkTaskKey, MAIN_COMMIT_BUDGET, MAX_INFLIGHT_CHUNK_TASKS, MAX_INFLIGHT_MESH_TASKS,
     MAX_MAIN_COMMITS_PER_FRAME, MAX_VISITED_CHUNKS, StreamTelemetry, StreamingPlugin,

@@ -2,6 +2,7 @@
 #![allow(deprecated)]
 
 pub mod acoustics_3d;
+pub mod acoustics_simd;
 pub use acoustics_3d::{
     AcousticAudioFrame, ApertureLink, CoupledApertureReverbBus, CoupledReverbRender,
     CoupledRoomSpec, HRTF_PINNA_ELEVATION_RANGE_DEG, HRTF_PINNA_NOTCH_RANGE_HZ,
@@ -81,6 +82,15 @@ pub use farcamp_wave::{
     closed_form_exponential_decay, closed_form_flow_relaxation, closed_form_verhulst,
     next_poisson_event_dt, species_biomass_kg, species_slot_index,
 };
+pub mod tensor_network;
+pub mod ttn_simd;
+pub use tensor_network::{
+    CHRISTALLER_DEFAULT_NODES, CHRISTALLER_DEFAULT_REGIONAL_HUBS,
+    CHRISTALLER_LOG_COUPLING_TEMPLATE, ChristallerTtn, ECOLOGICAL_ARRIVAL_RATE_MULTIPLIERS,
+    ECOLOGICAL_REGIME_COUNT, EcologicalRegime, HybridRingTtn, RING_TRADE_LOG_COUPLING_TEMPLATE,
+    TTN_MAGIC, TTN_MAX_MEMORY_BUDGET_BYTES, TTN_SCHEMA_VERSION, TtnCollapseStats, TtnEdgeCoupling,
+    TtnNodeId, TtnObservationEvidence, TtnPosteriorSummary,
+};
 pub mod pseudo_survey;
 pub use pseudo_survey::{
     CentralPlaceNode, ClimateBiome, CoicopSpendSlice, CommuteMode, CommuteOdFlow,
@@ -94,6 +104,32 @@ pub use pseudo_survey::{
     SurveyRealizationReport, SurveyTransect, WcoHsCommodityFlow, evaluate_survey_vs_realized_pcg,
     settlement_survey_priors, settlement_survey_priors_with_dataset,
     verify_regional_demographic_quotas,
+};
+pub mod policy_simd;
+pub use policy_simd::{
+    PolicySimdTier, detected_policy_simd_tier, eval_bilinear_policy_one_scalar,
+    eval_bilinear_policy_scalar, eval_bilinear_policy_soa, eval_bilinear_policy_with_tier,
+    policy_simd_isa,
+};
+pub mod survival_lisp;
+pub use axiomatic_ontology::{
+    BuildingProgramGraph, CausalFailureCode, CausalPlanFailureReceipt, DomainKnowledgeAuditReport,
+    MIN_CORRIDOR_CLEAR_WIDTH_M, MIN_DOORWAY_CLEAR_WIDTH_M, RoomNodeSpec, RoomPassageEdge,
+    audit_commonsense_decision, audit_program_adjacencies,
+};
+pub use survival_lisp::{
+    ALLOWED_BUILDING_FAMILIES, ALLOWED_COMMONSENSE_TRIGGERS, ALLOWED_TOP_FORMS,
+    CANONICAL_LINDEN_DISTRICT_SLISP, COMMONSENSE_UTILITY_BIAS_RANGE, CommonSenseActionBias,
+    CommonSenseContext, CommonSenseEvaluation, CommonSenseRule, CommonSenseTriggerKind,
+    CompiledPolicy, CompiledSlispBundle, CompiledWorldBundle, ConservationTransferSpec,
+    CourtyardBayWing, DistrictSpec, MAX_COMMONSENSE_ACTION_BIASES, MAX_COMMONSENSE_ACTIVE_RULES,
+    MAX_SLISP_INLINE_TAG_BYTES, MAX_SLISP_MACRO_DEPTH, MAX_SLISP_MACRO_EXPANSIONS,
+    MAX_SLISP_NESTING_DEPTH, MAX_SLISP_SOURCE_BYTES, POLICY_VM_MAX_REGS,
+    PROGRAM_ADJACENCY_DIST_RANGE_M, PbrMaterialSpec, PolicyExecPath, PolicyExpr, PolicyOp,
+    PolicyVar, ProgramAdjacencyRule, SExpr, SLISP_MAGIC, SLISP_SCHEMA_VERSION, SlispError,
+    SlispInlineTag, SurveyQuotaOverride, TransferLeg, TtnCouplingSpec, TtnCouplingTopology,
+    TtnRegimePriorSpec, compile_canonical_linden_bundle, compile_survival_lisp,
+    extract_bilinear_poly, parse_slisp_sexprs,
 };
 pub mod xar_contracts;
 pub use xar_contracts::{
@@ -6283,8 +6319,16 @@ impl Sandbox {
         self.farcamp_wave = field;
     }
 
+    /// Read-only access to the attached `P23` live regional [`tensor_network::HybridRingTtn`]
+    /// governing entangled regional ecological regimes inside `self.farcamp_wave`.
+    pub fn regional_ecology_ttn(&self) -> Option<&tensor_network::HybridRingTtn> {
+        self.farcamp_wave.as_ref().map(|f| f.ecology_ttn())
+    }
+
     /// Idempotently initialize the `P21` *Farcamp* wave-ecology field anchored to this sandbox's
-    /// regional `P19` `Xar<SurveyMacroCell>` prior (or deterministic seed prior for expeditions).
+    /// regional `P19` `Xar<SurveyMacroCell>` prior and `P23` [`tensor_network::HybridRingTtn`]
+    /// built directly from `region.atlas().settlements()` (or deterministic seed prior for
+    /// expeditions).
     pub fn ensure_farcamp_wave(&mut self) -> &mut farcamp_wave::FarcampWaveField {
         let seed = self.seed();
         if self.farcamp_wave.is_none() {
@@ -6293,7 +6337,7 @@ impl Sandbox {
                     let params =
                         pseudo_survey::PseudoSurveyParams::inferred_from_regional_world(region);
                     let dataset = pseudo_survey::OntologicalSurveySynthesizer::synthesize(&params);
-                    farcamp_wave::FarcampWaveField::from_survey(&dataset)
+                    farcamp_wave::FarcampWaveField::from_regional_world(region, &dataset)
                 }
                 WorldSource::Expedition(_) => farcamp_wave::FarcampWaveField::new(seed),
             };

@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use worldgen::region::{REGION_HEIGHT, REGION_MIN_X, REGION_MIN_Y, REGION_WIDTH};
+use worldgen::regional::RegionalWorld;
 use worldgen::{CHUNK_SIZE, ChunkCoord, Point};
 
 use crate::fauna::{AnimalActivity, AnimalAgent, AnimalNeeds, AnimalSpecies};
@@ -25,6 +26,7 @@ use crate::pseudo_survey::{
     OntologicalSurveySynthesizer, PseudoSurveyDataset, PseudoSurveyParams, SURVEY_GRID_DIM,
     SurveyMacroCell, SurveyTransect,
 };
+use crate::tensor_network::{EcologicalRegime, HybridRingTtn, TtnNodeId, TtnObservationEvidence};
 use crate::xar_contracts::{
     ContractAuditReport, ContractKind, ContractViolation, Xar, checked_conservation_balance,
     verify_ensures, verify_finite_range, verify_requires, wrapping_hash_combine64,
@@ -391,6 +393,13 @@ pub struct WaveCellSummary {
     pub pre_entry_flow_units: f64,
     pub pre_entry_flow_equilibrium: f64,
     pub poisson_rate_per_sec: f64,
+    /// Unmodulated macro-habitat Poisson rate prior to `P23` [`HybridRingTtn`] posterior hazard
+    /// modulation.
+    #[serde(default)]
+    pub base_poisson_rate_per_sec: f64,
+    /// Nearest settlement [`TtnNodeId`] in [`FarcampWaveField::ecology_ttn`] governing this cell.
+    #[serde(default)]
+    pub ttn_node_id: u32,
     pub next_event_seq: u64,
     pub next_event_time_secs: f64,
     pub fold_count: u32,
@@ -590,13 +599,17 @@ pub struct FarcampWaveField {
     /// and monotonic `fold_count` / `next_event_seq` continuity upon subsequent re-fold.
     #[serde(skip)]
     unfolded_slots: BTreeMap<(i32, i32), usize>,
+    /// `P23` Proven Win #1: Exact Christaller Tree Tensor Network + 16-Hub Regional Trade Ring
+    /// propagating live ecological regime posteriors across entangled settlements.
+    ecology_ttn: HybridRingTtn,
     pub cumulative_events_processed: u64,
     pub cumulative_migrations_applied: u64,
+    pub cumulative_ttn_collapses: u64,
 }
 
 impl FarcampWaveField {
     /// Construct a deterministic wave-ecology field for `seed` backed by a synthesized
-    /// `16 x 16` [`Xar<SurveyMacroCell>`] regional prior.
+    /// `16 x 16` [`Xar<SurveyMacroCell>`] regional prior and a deterministic [`HybridRingTtn`].
     pub fn new(seed: u64) -> Self {
         let dataset = OntologicalSurveySynthesizer::synthesize(&PseudoSurveyParams::for_seed(seed));
         Self::from_survey(&dataset)
@@ -604,17 +617,48 @@ impl FarcampWaveField {
 
     /// Construct a wave-ecology field anchored directly to a `P19` [`PseudoSurveyDataset`].
     pub fn from_survey(dataset: &PseudoSurveyDataset) -> Self {
+        let grid_dim = dataset.spatial_field.width.max(1);
+        let ecology_ttn =
+            build_fallback_hybrid_ttn(dataset.params.seed, &dataset.spatial_field.cells, grid_dim);
         Self {
             magic: FARCAMP_WAVE_MAGIC,
             schema_version: FARCAMP_WAVE_SCHEMA_VERSION,
             seed: dataset.params.seed,
-            grid_dim: dataset.spatial_field.width.max(1),
+            grid_dim,
             macro_priors: dataset.spatial_field.cells.clone(),
             summaries: Xar::with_preallocated_slabs(64),
             chunk_index: BTreeMap::new(),
             unfolded_slots: BTreeMap::new(),
+            ecology_ttn,
             cumulative_events_processed: 0,
             cumulative_migrations_applied: 0,
+            cumulative_ttn_collapses: 0,
+        }
+    }
+
+    /// Construct a live regional wave-ecology field whose [`HybridRingTtn`] is built directly from
+    /// `region.atlas().settlements()` (the real `1 Metro -> 16 Regional -> 108 Town -> 295 Village`
+    /// Christaller hierarchy + 16-hub regional trade ring) and `dataset`'s `P19` macro priors.
+    pub fn from_regional_world(region: &RegionalWorld, dataset: &PseudoSurveyDataset) -> Self {
+        let grid_dim = dataset.spatial_field.width.max(1);
+        let ecology_ttn =
+            HybridRingTtn::from_regional_world(region, &dataset.spatial_field.cells, grid_dim)
+                .unwrap_or_else(|_| {
+                    build_fallback_hybrid_ttn(region.seed(), &dataset.spatial_field.cells, grid_dim)
+                });
+        Self {
+            magic: FARCAMP_WAVE_MAGIC,
+            schema_version: FARCAMP_WAVE_SCHEMA_VERSION,
+            seed: dataset.params.seed,
+            grid_dim,
+            macro_priors: dataset.spatial_field.cells.clone(),
+            summaries: Xar::with_preallocated_slabs(64),
+            chunk_index: BTreeMap::new(),
+            unfolded_slots: BTreeMap::new(),
+            ecology_ttn,
+            cumulative_events_processed: 0,
+            cumulative_migrations_applied: 0,
+            cumulative_ttn_collapses: 0,
         }
     }
 
@@ -629,6 +673,7 @@ impl FarcampWaveField {
             grid_dim >= 1 && !macro_priors.is_empty(),
             "FarcampWaveField requires non-empty Xar<SurveyMacroCell> priors",
         )?;
+        let ecology_ttn = build_fallback_hybrid_ttn(seed, &macro_priors, grid_dim);
         Ok(Self {
             magic: FARCAMP_WAVE_MAGIC,
             schema_version: FARCAMP_WAVE_SCHEMA_VERSION,
@@ -638,8 +683,10 @@ impl FarcampWaveField {
             summaries: Xar::with_preallocated_slabs(64),
             chunk_index: BTreeMap::new(),
             unfolded_slots: BTreeMap::new(),
+            ecology_ttn,
             cumulative_events_processed: 0,
             cumulative_migrations_applied: 0,
+            cumulative_ttn_collapses: 0,
         })
     }
 
@@ -676,6 +723,105 @@ impl FarcampWaveField {
     pub fn summary_for(&self, coord: ChunkCoord) -> Option<&WaveCellSummary> {
         let &slot = self.chunk_index.get(&(coord.x, coord.y))?;
         self.summaries.get(slot)
+    }
+
+    /// Read-only access to the live `P23` regional [`HybridRingTtn`] attached to this wave field.
+    #[inline]
+    pub fn ecology_ttn(&self) -> &HybridRingTtn {
+        &self.ecology_ttn
+    }
+
+    /// Mutable access to the live `P23` regional [`HybridRingTtn`] attached to this wave field.
+    #[inline]
+    pub fn ecology_ttn_mut(&mut self) -> &mut HybridRingTtn {
+        &mut self.ecology_ttn
+    }
+
+    /// Resolve the nearest settlement [`TtnNodeId`] in `self.ecology_ttn` to `coord`'s world center.
+    pub fn nearest_ttn_node_for_chunk(&self, coord: ChunkCoord) -> Option<TtnNodeId> {
+        let origin = coord.origin();
+        let center = Point::new(
+            origin.x.saturating_add(CHUNK_SIZE / 2),
+            origin.y.saturating_add(CHUNK_SIZE / 2),
+        );
+        self.ecology_ttn.nearest_node_for_point(center)
+    }
+
+    /// Query the exact conditional `P21` arrival hazard multiplier at `coord`'s nearest settlement.
+    pub fn ttn_arrival_rate_multiplier_for_chunk(&self, coord: ChunkCoord) -> f64 {
+        let Some(node) = self.nearest_ttn_node_for_chunk(coord) else {
+            return 1.0;
+        };
+        self.ecology_ttn
+            .arrival_rate_multiplier(node)
+            .unwrap_or(1.0)
+    }
+
+    /// Inject an observed chunk's ecological state into the nearest settlement node of
+    /// `self.ecology_ttn`, propagate exact conditional posteriors to entangled regional neighbors,
+    /// and return `(node_id, arrival_rate_multiplier)`.
+    fn observe_chunk_ecology_in_ttn(
+        &mut self,
+        coord: ChunkCoord,
+        forage_biomass_kg: f64,
+        forage_cap_kg: f64,
+        fauna_biomass_kg: f64,
+        species_cap: &[f64; FARCAMP_SPECIES_SLOTS],
+        forensic_scar_energy: f64,
+    ) -> Result<(TtnNodeId, f64), ContractViolation> {
+        let Some(node) = self.nearest_ttn_node_for_chunk(coord) else {
+            return Ok((TtnNodeId(0), 1.0));
+        };
+        let fauna_cap_kg: f64 = AnimalSpecies::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &sp)| species_cap[i].max(0.0) * species_biomass_kg(sp))
+            .sum::<f64>()
+            .max(1.0);
+        let forage_ratio = (forage_biomass_kg / forage_cap_kg.max(1.0)).clamp(0.0, 1.5);
+        let fauna_ratio = (fauna_biomass_kg / fauna_cap_kg).clamp(0.0, 1.5);
+        let scar_stress = (forensic_scar_energy / 40.0).clamp(0.0, 1.5);
+        let (_regime, likelihood) =
+            EcologicalRegime::infer_from_chunk_ratios(forage_ratio, fauna_ratio, scar_stress);
+        let evidence = TtnObservationEvidence::soft(likelihood)?;
+        let _stats = self.ecology_ttn.observe_and_collapse_path(node, evidence)?;
+        self.cumulative_ttn_collapses = self.cumulative_ttn_collapses.saturating_add(1);
+        let arrival_mult = self.ecology_ttn.arrival_rate_multiplier(node)?;
+        Ok((node, arrival_mult))
+    }
+
+    /// Propagate updated exact conditional arrival hazard multipliers from `self.ecology_ttn` to
+    /// all currently folded neighbor cells without allocating.
+    fn refresh_folded_poisson_rates_from_ttn(&mut self) {
+        let seed = self.seed;
+        for &slot in self.chunk_index.values() {
+            if let Some(summary) = self.summaries.get_mut(slot)
+                && summary.is_folded
+            {
+                let base = if summary.base_poisson_rate_per_sec > 0.0 {
+                    summary.base_poisson_rate_per_sec
+                } else {
+                    summary.poisson_rate_per_sec
+                };
+                let mult = self
+                    .ecology_ttn
+                    .arrival_rate_multiplier(TtnNodeId(summary.ttn_node_id))
+                    .unwrap_or(1.0);
+                let modulated = (base * mult).clamp(1.0 / (24.0 * 3_600.0), 1.0 / 900.0);
+                if (summary.poisson_rate_per_sec - modulated).abs() > 1e-15 {
+                    summary.poisson_rate_per_sec = modulated;
+                    if let Ok(dt_next) = next_poisson_event_dt(
+                        seed,
+                        summary.coord,
+                        summary.next_event_seq,
+                        modulated,
+                    ) {
+                        summary.next_event_time_secs = summary.last_updated_secs + dt_next;
+                    }
+                    summary.blake3_digest64 = summary.compute_digest64(seed);
+                }
+            }
+        }
     }
 
     /// Deterministic mapping from a world chunk coordinate into the regional
@@ -739,8 +885,22 @@ impl FarcampWaveField {
 
         let macro_idx = self.macro_cell_index_for_chunk(snapshot.coord);
         let macro_cell = self.macro_priors.get(macro_idx);
-        let (species_cap, forage_cap_kg, flow_eq, poisson_rate) =
+        let (species_cap, forage_cap_kg, flow_eq, base_poisson_rate) =
             habitat_parameters_from_macro(macro_cell);
+
+        // Inject observed wilderness chunk ecology into nearest settlement's HybridRingTtn node,
+        // propagate exact posteriors to entangled regional neighbors, and modulate P21's arrival
+        // hazard rate from the exact conditional posterior.
+        let (ttn_node, arrival_mult) = self.observe_chunk_ecology_in_ttn(
+            snapshot.coord,
+            snapshot.forage_biomass_kg,
+            forage_cap_kg,
+            snapshot.total_fauna_biomass_kg(),
+            &species_cap,
+            snapshot.forensic_scar_energy,
+        )?;
+        let poisson_rate =
+            (base_poisson_rate * arrival_mult).clamp(1.0 / (24.0 * 3_600.0), 1.0 / 900.0);
 
         let mut species_density = [0.0_f64; FARCAMP_SPECIES_SLOTS];
         for animal in &snapshot.animals {
@@ -785,6 +945,8 @@ impl FarcampWaveField {
             pre_entry_flow_units: snapshot.pre_entry_flow_units,
             pre_entry_flow_equilibrium: flow_eq,
             poisson_rate_per_sec: poisson_rate,
+            base_poisson_rate_per_sec: base_poisson_rate,
+            ttn_node_id: ttn_node.0,
             next_event_seq,
             next_event_time_secs: snapshot.epoch_secs + first_dt,
             fold_count: prev_fold_count.saturating_add(1),
@@ -815,6 +977,7 @@ impl FarcampWaveField {
             let slot = self.summaries.try_push(summary.clone())?;
             self.chunk_index.insert(key, slot);
         }
+        self.refresh_folded_poisson_rates_from_ttn();
 
         Ok(summary)
     }
@@ -1095,6 +1258,8 @@ impl FarcampWaveField {
             next_animal_id,
             is_tile_allowed,
         )?;
+        let species_cap = updated_summary.species_carrying_capacity;
+        let forage_cap_kg = updated_summary.forage_carrying_capacity_kg;
         updated_summary.is_folded = false;
         updated_summary.blake3_digest64 = updated_summary.compute_digest64(self.seed);
 
@@ -1106,6 +1271,19 @@ impl FarcampWaveField {
         self.cumulative_events_processed = self
             .cumulative_events_processed
             .saturating_add(unfolded.triggered_events.len() as u64);
+
+        // Inject the newly unfolded chunk's observed ecological state into the nearest settlement's
+        // HybridRingTtn node, propagate exact conditional posteriors to entangled regional
+        // neighbors, and refresh folded neighbor Poisson arrival clocks.
+        let _ = self.observe_chunk_ecology_in_ttn(
+            coord,
+            unfolded.snapshot.forage_biomass_kg,
+            forage_cap_kg,
+            unfolded.snapshot.total_fauna_biomass_kg(),
+            &species_cap,
+            unfolded.snapshot.forensic_scar_energy,
+        )?;
+        self.refresh_folded_poisson_rates_from_ttn();
 
         Ok(unfolded)
     }
@@ -1403,6 +1581,7 @@ impl FarcampWaveField {
             &[after.pre_entry_flow_units, delta.flow_outflow],
             tolerance,
         ));
+        audit.record_value(self.ecology_ttn.verify_marginal_conservation(1e-11));
         audit.record(verify_ensures(
             "ens_p21_non_citizen_domain_boundary",
             FARCAMP_NON_CITIZEN_ONLY && self.magic == FARCAMP_WAVE_MAGIC,
@@ -1413,7 +1592,7 @@ impl FarcampWaveField {
 
     fn habitat_attraction_score(&self, coord: ChunkCoord) -> f64 {
         let idx = self.macro_cell_index_for_chunk(coord);
-        self.macro_priors.get(idx).map_or(0.5, |cell| {
+        let static_score = self.macro_priors.get(idx).map_or(0.5, |cell| {
             let wildness = match cell.dominant_transect {
                 SurveyTransect::T1Natural => 1.0,
                 SurveyTransect::T2Rural => 0.85,
@@ -1423,8 +1602,25 @@ impl FarcampWaveField {
                 SurveyTransect::T6UrbanCore => 0.12,
             };
             (f64::from(cell.arable_suitability_01) * 0.45 + wildness * 0.55).clamp(0.05, 1.0)
-        })
+        });
+        let ttn_prosperity = self
+            .nearest_ttn_node_for_chunk(coord)
+            .and_then(|node| self.ecology_ttn.posterior_summary(node).ok())
+            .map_or(0.60, |s| s.prosperity_score_01);
+        (static_score * 0.70 + ttn_prosperity * 0.30).clamp(0.05, 1.0)
     }
+}
+
+fn build_fallback_hybrid_ttn(
+    seed: u64,
+    macro_priors: &Xar<SurveyMacroCell>,
+    grid_dim: usize,
+) -> HybridRingTtn {
+    HybridRingTtn::from_survey_fallback(seed, macro_priors, grid_dim).unwrap_or_else(|_| {
+        // Unreachable for valid non-empty inputs; fallback to minimal 2-node exact network.
+        HybridRingTtn::build_synthetic_christaller_ring(seed, 10, &[0.5, 0.3], 0.75)
+            .unwrap_or_else(|_| unreachable!("synthetic 10-node HybridRingTtn is always valid"))
+    })
 }
 
 fn habitat_parameters_from_macro(
@@ -1972,10 +2168,21 @@ mod tests {
         let spawn = region.spawn();
         let mut world = Sandbox::from_region_at(region, spawn).expect("regional sandbox");
 
-        // Live regional Sandbox creation auto-initializes P21 FarcampWaveField.
+        // Live regional Sandbox creation auto-initializes P21 FarcampWaveField with real
+        // 420-settlement HybridRingTtn built directly from RegionalWorld::atlas().settlements().
         assert!(
             world.farcamp_wave().is_some(),
             "regional Sandbox must auto-initialize farcamp_wave"
+        );
+        let ttn = world
+            .regional_ecology_ttn()
+            .expect("live regional HybridRingTtn must be attached");
+        assert!(ttn.node_count() >= 17);
+        assert_eq!(ttn.ring_nodes().len(), 16);
+        assert!(
+            ttn.memory_bytes() < crate::tensor_network::TTN_MAX_MEMORY_BUDGET_BYTES,
+            "live regional HybridRingTtn RAM {} B exceeded 128 KB",
+            ttn.memory_bytes()
         );
 
         // Stream chunks, fold two adjacent wilderness chunks, and advance periodic regional cadence.
@@ -1986,6 +2193,10 @@ mod tests {
         let o1 = c1.origin();
         world.spawn_animal(AnimalSpecies::Deer, Point::new(o0.x + 6, o0.y + 6));
         world.spawn_animal(AnimalSpecies::Deer, Point::new(o1.x + 6, o1.y + 6));
+        let collapses_before = world
+            .farcamp_wave()
+            .expect("field")
+            .cumulative_ttn_collapses;
         world
             .fold_wilderness_chunk(c0, 8.0, 50.0, 6.0)
             .expect("fold c0");
@@ -1993,6 +2204,14 @@ mod tests {
             .fold_wilderness_chunk(c1, 8.0, 50.0, 6.0)
             .expect("fold c1");
         assert_eq!(world.farcamp_wave().expect("field").folded_chunk_count(), 2);
+        assert!(
+            world
+                .farcamp_wave()
+                .expect("field")
+                .cumulative_ttn_collapses
+                >= collapses_before + 2,
+            "folding wilderness chunks must inject ecological observations into live HybridRingTtn"
+        );
 
         let before_migs = world
             .farcamp_wave()
@@ -2023,5 +2242,100 @@ mod tests {
             after_migs > before_migs,
             "periodic cadence must resolve entangled border migrations across adjacent folded chunks"
         );
+    }
+
+    #[test]
+    fn live_ttn_fold_unfold_modulates_p21_arrival_clock_and_propagates_to_neighbors() {
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::LEGACY_REGION_GENERATOR_VERSION,
+        );
+        features.pcg_v2 = true;
+        features.urban_planning_v1 = true;
+        let region = worldgen::regional::RegionalWorld::with_features(
+            573_114,
+            worldgen::regional::LEGACY_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("regional world");
+        let params = PseudoSurveyParams::inferred_from_regional_world(&region);
+        let dataset = OntologicalSurveySynthesizer::synthesize(&params);
+
+        let mut boom_field = FarcampWaveField::from_regional_world(&region, &dataset);
+        let mut stress_field = FarcampWaveField::from_regional_world(&region, &dataset);
+        assert_eq!(
+            boom_field.ecology_ttn().node_count(),
+            region.atlas().settlements().len()
+        );
+
+        // Pick a chunk near Regional hub #1 and a second chunk near neighboring Regional hub #2.
+        let hub1 = boom_field.ecology_ttn().ring_nodes()[0] as usize;
+        let hub2 = boom_field.ecology_ttn().ring_nodes()[1] as usize;
+        let p1 = boom_field.ecology_ttn().node_coords()[hub1];
+        let p2 = boom_field.ecology_ttn().node_coords()[hub2];
+        let c1 = Point::new(p1[0], p1[1]).chunk();
+        let c2 = Point::new(p2[0], p2[1]).chunk();
+
+        // Fold healthy baseline chunk at neighbor hub #2 first in both fields.
+        let base_c2 = sample_wilderness_snapshot(c2, 0.0);
+        let _ = boom_field
+            .fold_chunk_to_wave_summary(&base_c2)
+            .expect("fold c2 boom");
+        let _ = stress_field
+            .fold_chunk_to_wave_summary(&base_c2)
+            .expect("fold c2 stress");
+
+        // Now fold a lush booming chunk at hub #1 in `boom_field` vs a heavily scarred depleted
+        // chunk at hub #1 in `stress_field`.
+        let mut lush_c1 = sample_wilderness_snapshot(c1, 0.0);
+        lush_c1.forage_biomass_kg = 320.0;
+        lush_c1.forensic_scar_energy = 0.2;
+
+        let mut scarred_c1 = WildernessChunkSnapshot {
+            coord: c1,
+            animals: Vec::new(),
+            fauna_biomass_residual_kg: 0.0,
+            forage_biomass_kg: 2.0,
+            forensic_scar_energy: 65.0,
+            pre_entry_flow_units: 2.0,
+            epoch_secs: 0.0,
+        };
+
+        let sum_boom = boom_field
+            .fold_chunk_to_wave_summary(&lush_c1)
+            .expect("fold lush c1");
+        let sum_stress = stress_field
+            .fold_chunk_to_wave_summary(&scarred_c1)
+            .expect("fold scarred c1");
+
+        // Local P21 arrival clock at hub #1 is strictly faster in Boom than Stressed!
+        assert!(
+            sum_boom.poisson_rate_per_sec > sum_stress.poisson_rate_per_sec,
+            "local TTN posterior must modulate P21 Poisson arrival rate ({:.3e} vs {:.3e})",
+            sum_boom.poisson_rate_per_sec,
+            sum_stress.poisson_rate_per_sec
+        );
+
+        // Entangled regional ring neighbor hub #2 ALSO reflects the updated conditional hazard!
+        let neighbor_boom = boom_field.summary_for(c2).expect("c2 in boom");
+        let neighbor_stress = stress_field.summary_for(c2).expect("c2 in stress");
+        assert!(
+            neighbor_boom.poisson_rate_per_sec > neighbor_stress.poisson_rate_per_sec,
+            "entangled regional ring neighbor must inherit TTN arrival clock shift ({:.3e} vs {:.3e})",
+            neighbor_boom.poisson_rate_per_sec,
+            neighbor_stress.poisson_rate_per_sec
+        );
+
+        // Consuming unfold also injects observation back into TTN cleanly & conserves mass.
+        let before_unfold_collapses = boom_field.cumulative_ttn_collapses;
+        let unfolded = boom_field
+            .unfold_wilderness_chunk(c1, 3_600.0, 500)
+            .expect("unfold c1");
+        assert!(unfolded.conservation_residual.abs() < 1e-7);
+        assert_eq!(
+            boom_field.cumulative_ttn_collapses,
+            before_unfold_collapses + 1
+        );
+        scarred_c1.forage_biomass_kg = 2.0;
+        let _ = scarred_c1;
     }
 }

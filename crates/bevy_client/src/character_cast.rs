@@ -90,9 +90,9 @@ use crate::{
 pub use crate::character_registry::{
     CC0_LOD0_ASSET_PATH, CC0_LOD1_ASSET_PATH, CC0_LOD2_ASSET_PATH, Cc0BodyLod,
     CharacterAssetRegistry, CharacterCastPostSet, CharacterPbrTextures, CharacterRegistryPlugin,
-    CharacterRegistryStartupSet, CharacterVatAssets, HeldPropAssets,
+    CharacterRegistryStartupSet, CharacterVatAssets, FabricWeaveKind, HeldPropAssets,
     MODULAR_WARDROBE_LOD0_ASSET_PATH, MODULAR_WARDROBE_LOD1_ASSET_PATH,
-    resolve_wardrobe_lod_handles,
+    fabric_weave_for_garment_slot, resolve_wardrobe_lod_handles,
 };
 pub use crate::unified_motion::{
     ActorLocomotionState, ActorPostureInertializer, ActorSimLink, Cc0UnifiedActorRig,
@@ -470,7 +470,211 @@ pub(crate) fn build_occluded_cc0_body_mesh_for_lod(
             let _ = cull_mesh_triangles_in_y_band(&mut out, 1.32, 1.445, Some(0.215));
         }
     }
+    apply_skin_anatomical_micro_shading(&mut out);
     out
+}
+
+/// Apply subtle anatomical facial, brow, eye-socket, nasolabial, under-chin, neck, and clavicle
+/// micro-shading variation (`Mesh::ATTRIBUTE_COLOR`) to a CC0 body mesh WITHOUT mutating vertex
+/// count or triangle indices (preserving all 42 `LOD0` PCA/soma/FACS morph targets bit-exact!).
+pub(crate) fn apply_skin_anatomical_micro_shading(mesh: &mut Mesh) {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).cloned()
+    else {
+        return;
+    };
+    let normals_opt = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+        Some(VertexAttributeValues::Float32x3(n)) if n.len() == positions.len() => Some(n.clone()),
+        _ => None,
+    };
+    let mut colors = Vec::with_capacity(positions.len());
+    for (idx, &p) in positions.iter().enumerate() {
+        let [x, y, z] = p;
+        let ax = x.abs();
+        let n = normals_opt.as_ref().map_or(Vec3::Y, |ns| {
+            Vec3::from_array(ns[idx]).normalize_or(Vec3::Y)
+        });
+
+        let mut r = 1.0_f32;
+        let mut g = 1.0_f32;
+        let mut b = 1.0_f32;
+
+        // 1. Orbital eye-socket & upper lid crease AO (`y ∈ [1.572, 1.622], |x| ∈ [0.016, 0.056]`).
+        if (1.570..=1.625).contains(&y) && z > 0.045 {
+            let dx = (ax - 0.034) / 0.022;
+            let dy = (y - 1.595) / 0.019;
+            let eye_w = (1.0 - (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let socket_ao = 1.0 - 0.14 * eye_w * eye_w;
+            r *= socket_ao;
+            g *= socket_ao * (1.0 - 0.02 * eye_w);
+            b *= socket_ao * (1.0 - 0.01 * eye_w);
+        }
+
+        // 2. Brow ridge & cheekbone sunlit plane highlight + subtle cheek hemoglobin warmth.
+        if (1.540..=1.640).contains(&y) && z > 0.040 {
+            let brow_dy = (y - 1.622) / 0.016;
+            let brow_dx = (ax - 0.032) / 0.034;
+            let brow_w = (1.0 - (brow_dx * brow_dx + brow_dy * brow_dy)).clamp(0.0, 1.0);
+            let lift = 1.0 + 0.045 * brow_w * n.y.max(0.0);
+            r *= lift;
+            g *= lift;
+            b *= lift;
+
+            let cheek_dx = (ax - 0.048) / 0.028;
+            let cheek_dy = (y - 1.564) / 0.024;
+            let cheek_w = (1.0 - (cheek_dx * cheek_dx + cheek_dy * cheek_dy)).clamp(0.0, 1.0);
+            r *= 1.0 + 0.038 * cheek_w;
+            g *= 1.0 - 0.008 * cheek_w;
+            b *= 1.0 - 0.014 * cheek_w;
+        }
+
+        // 3. Under-nose philtrum & lip-corner crease shadow.
+        if (1.522..=1.568).contains(&y) && ax < 0.028 && z > 0.062 && n.y < 0.15 {
+            let under_w = ((0.15 - n.y) / 0.75).clamp(0.0, 1.0) * (1.0 - ax / 0.028);
+            let k = 1.0 - 0.12 * under_w;
+            r *= k;
+            g *= k * 0.985;
+            b *= k * 0.98;
+        }
+
+        // 4. Submental under-chin jawline & neck/collar shadow breaking the smooth-tube look.
+        if (1.410..=1.525).contains(&y) && ax < 0.105 {
+            let neck_band = (1.0 - ((y - 1.468).abs() / 0.058)).clamp(0.0, 1.0);
+            let jaw_shadow = ((-n.y).clamp(0.0, 1.0) * 0.16 + neck_band * 0.085).clamp(0.0, 0.22);
+            let k = 1.0 - jaw_shadow;
+            r *= k;
+            g *= k * 0.99;
+            b *= k * 0.985;
+        }
+
+        // 5. Ear & side-head hollow micro-AO (`|x| > 0.068, y ∈ [1.54, 1.63]`).
+        if (1.540..=1.630).contains(&y) && ax > 0.068 {
+            let ear_w = ((ax - 0.068) / 0.035).clamp(0.0, 1.0);
+            let k = 1.0 - 0.08 * ear_w;
+            r *= k * 1.015;
+            g *= k;
+            b *= k * 0.99;
+        }
+
+        // 6. Gentle ambient skylight directionality on exposed neck/arms/hands (`0.93..1.04`).
+        let hemi = 0.96 + 0.04 * n.y.clamp(-1.0, 1.0);
+        colors.push([
+            (r * hemi).clamp(0.76, 1.06),
+            (g * hemi).clamp(0.75, 1.06),
+            (b * hemi).clamp(0.74, 1.06),
+            1.0,
+        ]);
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+}
+
+/// Bake playable-distance tailoring seam, collar/neckline, shoulder-yoke, front-placket,
+/// waistband, cuff/hem double-stitch shadow creases, and subtle drape fold AO onto a cleaned
+/// wardrobe garment mesh (`Mesh::ATTRIBUTE_COLOR`), preserving exact vertex count & indices.
+pub(crate) fn bake_garment_tailoring_ao_colors(mesh: &mut Mesh, mesh_idx: usize) {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).cloned()
+    else {
+        return;
+    };
+    if positions.is_empty() {
+        return;
+    }
+    let normals_opt = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+        Some(VertexAttributeValues::Float32x3(n)) if n.len() == positions.len() => Some(n.clone()),
+        _ => None,
+    };
+
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &p in &positions {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let span_y = (max_y - min_y).max(0.10);
+    let is_bottom = (12..=23).contains(&mesh_idx);
+    let is_skirt = is_skirt_mesh_idx(mesh_idx);
+    let has_front_placket = matches!(mesh_idx, 2 | 3 | 7 | 9 | 11 | 24..=33);
+
+    let mut colors = Vec::with_capacity(positions.len());
+    for (idx, &p) in positions.iter().enumerate() {
+        let [x, y, z] = p;
+        let ax = x.abs();
+        let n = normals_opt.as_ref().map_or(Vec3::Y, |ns| {
+            Vec3::from_array(ns[idx]).normalize_or(Vec3::Y)
+        });
+
+        let mut shade = 1.0_f32;
+
+        // 1. Collar / neckline stitched rim shadow (tops & outer coats) or waistband belt crease (bottoms).
+        let dist_top = max_y - y;
+        if is_bottom {
+            // Crisp waistband & hip-yoke tailoring band near top of trousers/skirts (`dist_top <= 0.075 m`).
+            if dist_top < 0.072 {
+                let wb_line = (1.0 - ((dist_top - 0.044).abs() / 0.016)).clamp(0.0, 1.0);
+                let top_rim = (1.0 - (dist_top / 0.022)).clamp(0.0, 1.0);
+                shade *= 1.0 - 0.14 * wb_line - 0.08 * top_rim;
+            }
+            // Trousers inseam/outseam vertical stitched line & knee drape crease.
+            if !is_skirt {
+                let outseam = (1.0 - ((ax - 0.155).abs() / 0.020)).clamp(0.0, 1.0)
+                    * (1.0 - (z.abs() / 0.055)).clamp(0.0, 1.0);
+                let fly_seam = (1.0 - (ax / 0.018)).clamp(0.0, 1.0)
+                    * ((y - 0.80) / 0.18).clamp(0.0, 1.0)
+                    * if z > 0.05 { 1.0_f32 } else { 0.0 };
+                let knee_crease = (1.0 - ((y - 0.48).abs() / 0.085)).clamp(0.0, 1.0)
+                    * (0.5 + 0.5 * ((y * 54.0 + x * 18.0).sin()));
+                shade *= 1.0 - 0.085 * outseam - 0.11 * fly_seam - 0.055 * knee_crease;
+            } else {
+                // Soft vertical box/knife pleat shading around flowing skirts.
+                let az = z.atan2(x);
+                let pleat = (az * 14.0).sin();
+                shade *= 0.93 + 0.09 * pleat;
+            }
+        } else {
+            // Collar/neckline shadow & stitched collar stand.
+            if dist_top < 0.068 && ax < 0.135 {
+                let collar_groove = (1.0 - ((dist_top - 0.032).abs() / 0.018)).clamp(0.0, 1.0);
+                shade *= 1.0 - 0.14 * collar_groove;
+            }
+            // Shoulder-yoke & armhole seam ring + under-armpit crease AO.
+            if (1.20..=1.47).contains(&y) && (0.145..=0.235).contains(&ax) {
+                let armhole_seam = (1.0 - ((ax - 0.185).abs() / 0.022)).clamp(0.0, 1.0);
+                let armpit_ao = (1.0 - ((y - 1.265).abs() / 0.065)).clamp(0.0, 1.0)
+                    * ((-n.y).clamp(0.0, 1.0) * 0.8 + 0.2);
+                shade *= 1.0 - 0.09 * armhole_seam - 0.13 * armpit_ao;
+            }
+            // Center front button placket / lapel fold / zipper shadow on shirts, jackets & coats.
+            if has_front_placket && z > 0.045 && ax < 0.036 {
+                let placket = (1.0 - ((ax - 0.012).abs() / 0.012)).clamp(0.0, 1.0);
+                shade *= 1.0 - 0.12 * placket;
+            }
+            // Sleeve wrist cuff stitched band (`|x| > 0.37`).
+            if ax > 0.37 {
+                let cuff = (1.0 - ((ax - 0.415).abs() / 0.024)).clamp(0.0, 1.0);
+                shade *= 1.0 - 0.12 * cuff;
+            }
+            // Subtle natural torso drape & elbow bend fold shading.
+            let fold = ((y * 28.0 + x * 14.0).sin() * (z * 18.0).cos()).clamp(-1.0, 1.0);
+            let waist_fold = (1.0 - ((y - 1.06).abs() / 0.12)).clamp(0.0, 1.0);
+            shade *= 1.0 + 0.032 * fold * (0.45 + 0.55 * waist_fold);
+        }
+
+        // 2. Bottom hem stitched double-line shadow (all tops, coats, skirts & trouser cuffs).
+        let dist_bot = y - min_y;
+        if dist_bot < 0.042 {
+            let hem_stitch = (1.0 - ((dist_bot - 0.024).abs() / 0.012)).clamp(0.0, 1.0);
+            let hem_edge = (1.0 - (dist_bot / 0.014)).clamp(0.0, 1.0);
+            shade *= 1.0 - 0.10 * hem_stitch - 0.07 * hem_edge;
+        }
+
+        // 3. Soft vertical garment lighting gradient & underside occlusion (`0.78..1.05`).
+        let v_frac = ((y - min_y) / span_y).clamp(0.0, 1.0);
+        let hemi = (0.91 + 0.08 * v_frac) * (0.95 + 0.06 * n.y.clamp(-1.0, 1.0));
+        let final_k = (shade * hemi).clamp(0.74, 1.06);
+        colors.push([final_k, final_k, final_k, 1.0]);
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
 }
 
 /// Clone a raw `modular_wardrobe_v3_sculpt.glb` mesh for clean PBR rendering:
@@ -2834,17 +3038,155 @@ pub struct CharacterCastAssets {
     pub wardrobe_lod1_meshes: Vec<Handle<Mesh>>,
     wardrobe_clean_cache: HashMap<(usize, bool, u8), Handle<Mesh>>,
     body_occluded_cache: HashMap<(AssetId<Mesh>, u8, bool), Handle<Mesh>>,
-    wardrobe_material_cache: HashMap<(u8, [u8; 3]), Handle<StandardMaterial>>,
+    wardrobe_material_cache: HashMap<(u8, u8, [u8; 3]), Handle<StandardMaterial>>,
     #[allow(dead_code)]
     prewarmed_pso_materials: Vec<Handle<StandardMaterial>>,
     ogc_cloth_cache: HashMap<usize, OgcClothMeshData>,
     skin_tex: CharacterPbrTextures,
     eye_tex: CharacterPbrTextures,
     fabric_tex: CharacterPbrTextures,
+    fabric_weaves: [CharacterPbrTextures; 5],
     hair_tex: CharacterPbrTextures,
+    hair_anisotropy_tex: Option<Handle<Image>>,
     footwear_tex: CharacterPbrTextures,
     props: HeldPropAssets,
     labor_props: Option<LaborPropMeshes>,
+}
+
+/// Lift dark hair pigment gently (`>= 0.024` linear) so dark brunette/jet-black hair retains
+/// readable root-to-tip depth and anisotropic specular highlight bands instead of dead-black caps.
+#[inline]
+pub(crate) fn lift_hair_albedo_floor(color: Color) -> Color {
+    let lin = color.to_linear();
+    Color::linear_rgba(
+        lin.red.max(0.024),
+        lin.green.max(0.022),
+        lin.blue.max(0.020),
+        lin.alpha,
+    )
+}
+
+/// Soft warm-desaturated cloth sheen specular tint mimicking OpenPBR grazing microfiber velvet/wool.
+#[inline]
+fn cloth_sheen_specular_tint(base: Color) -> Color {
+    let lin = base.to_linear();
+    Color::linear_rgba(
+        (lin.red * 0.52 + 0.48).clamp(0.50, 1.0),
+        (lin.green * 0.52 + 0.48).clamp(0.50, 1.0),
+        (lin.blue * 0.52 + 0.48).clamp(0.50, 1.0),
+        1.0,
+    )
+}
+
+/// Subtle warm keratin secondary specular tint for layered anisotropic hair highlights.
+#[inline]
+fn hair_anisotropic_specular_tint(base: Color) -> Color {
+    let lin = base.to_linear();
+    Color::linear_rgba(
+        (lin.red * 0.45 + 0.55).clamp(0.55, 1.0),
+        (lin.green * 0.42 + 0.54).clamp(0.52, 0.98),
+        (lin.blue * 0.38 + 0.49).clamp(0.46, 0.94),
+        1.0,
+    )
+}
+
+/// Build a physically calibrated OpenPBR garment `StandardMaterial` tailored to `weave`,
+/// keeping `GARMENT_DARK_ALBEDO_LINEAR_FLOOR >= 0.048` linear and `0` untextured materials (`G6`).
+pub(crate) fn build_openpbr_garment_material(
+    color: Color,
+    weave: FabricWeaveKind,
+    tex_set: &CharacterPbrTextures,
+) -> StandardMaterial {
+    let safe_color = enforce_garment_albedo_floor(color);
+    let sheen_tint = cloth_sheen_specular_tint(safe_color);
+    let (rough, refl, clearcoat, cc_rough, aniso_str, aniso_rot, uv_scale) = match weave {
+        FabricWeaveKind::Twill => (
+            0.94,
+            0.28,
+            0.06,
+            0.78,
+            0.16,
+            std::f32::consts::FRAC_PI_4,
+            Vec2::splat(1.35),
+        ),
+        FabricWeaveKind::Herringbone => (0.96, 0.26, 0.08, 0.80, 0.22, 0.0, Vec2::splat(1.25)),
+        FabricWeaveKind::RibKnit => (0.98, 0.22, 0.10, 0.86, 0.14, 0.0, Vec2::new(1.55, 1.35)),
+        FabricWeaveKind::WoolFelt => (0.98, 0.24, 0.11, 0.84, 0.08, 0.0, Vec2::splat(1.15)),
+        FabricWeaveKind::CoatedTech => (0.88, 0.42, 0.20, 0.44, 0.06, 0.0, Vec2::splat(1.60)),
+    };
+    StandardMaterial {
+        base_color: safe_color,
+        base_color_texture: Some(tex_set.diffuse.clone()),
+        normal_map_texture: Some(tex_set.normal.clone()),
+        metallic_roughness_texture: Some(tex_set.arm.clone()),
+        occlusion_texture: Some(tex_set.arm.clone()),
+        perceptual_roughness: rough,
+        metallic: 0.0,
+        reflectance: refl,
+        specular_tint: sheen_tint,
+        clearcoat,
+        clearcoat_perceptual_roughness: cc_rough,
+        anisotropy_strength: aniso_str,
+        anisotropy_rotation: aniso_rot,
+        uv_transform: bevy::math::Affine2::from_scale(uv_scale),
+        alpha_mode: AlphaMode::Opaque,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    }
+}
+
+/// Build an anisotropic layered hair-strand `StandardMaterial` preserving `HAIR_ALPHA_MASK_CUTOFF = 0.52`.
+pub(crate) fn build_openpbr_hair_material(
+    color: Color,
+    hair_tex: &CharacterPbrTextures,
+    hair_anisotropy_tex: Option<&Handle<Image>>,
+) -> StandardMaterial {
+    let safe_color = lift_hair_albedo_floor(color);
+    StandardMaterial {
+        base_color: safe_color,
+        base_color_texture: Some(hair_tex.diffuse.clone()),
+        normal_map_texture: Some(hair_tex.normal.clone()),
+        metallic_roughness_texture: Some(hair_tex.arm.clone()),
+        occlusion_texture: Some(hair_tex.arm.clone()),
+        perceptual_roughness: 0.92,
+        metallic: 0.0,
+        reflectance: 0.42,
+        specular_tint: hair_anisotropic_specular_tint(safe_color),
+        clearcoat: 0.14,
+        clearcoat_perceptual_roughness: 0.36,
+        anisotropy_strength: 0.72,
+        anisotropy_rotation: 0.0,
+        anisotropy_texture: hair_anisotropy_tex.cloned(),
+        alpha_mode: AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF),
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    }
+}
+
+/// Build a crisp semi-gloss pebbled leather footwear `StandardMaterial` contrasting cleanly
+/// against matte woven cotton/wool garments.
+pub(crate) fn build_openpbr_footwear_material(
+    color: Color,
+    footwear_tex: &CharacterPbrTextures,
+) -> StandardMaterial {
+    StandardMaterial {
+        base_color: enforce_garment_albedo_floor(color),
+        base_color_texture: Some(footwear_tex.diffuse.clone()),
+        normal_map_texture: Some(footwear_tex.normal.clone()),
+        metallic_roughness_texture: Some(footwear_tex.arm.clone()),
+        occlusion_texture: Some(footwear_tex.arm.clone()),
+        perceptual_roughness: 0.86,
+        metallic: 0.03,
+        reflectance: 0.48,
+        clearcoat: 0.24,
+        clearcoat_perceptual_roughness: 0.26,
+        alpha_mode: AlphaMode::Opaque,
+        double_sided: false,
+        cull_mode: Some(bevy::render::render_resource::Face::Back),
+        ..default()
+    }
 }
 
 impl CharacterCastAssets {
@@ -2863,6 +3205,10 @@ impl CharacterCastAssets {
         }
     }
 
+    pub fn fabric_tex_for_weave(&self, weave: FabricWeaveKind) -> &CharacterPbrTextures {
+        &self.fabric_weaves[weave.as_index()]
+    }
+
     /// Build [`CharacterCastAssets`] directly from the single canonical [`CharacterAssetRegistry`]
     /// without issuing any duplicate asset loads or legacy HM08 loads.
     pub fn from_registry(
@@ -2872,12 +3218,14 @@ impl CharacterCastAssets {
         let skin_tex = registry.skin_tex.clone();
         let eye_tex = registry.eye_tex.clone();
         let fabric_tex = registry.fabric_tex.clone();
+        let fabric_weaves = registry.fabric_weaves.clone();
         let hair_tex = registry.hair_tex.clone();
+        let hair_anisotropy_tex = registry.hair_anisotropy_tex.clone();
         let footwear_tex = registry.footwear_tex.clone();
 
         // Startup cold PSO material pre-warming: keep all 5 canonical textured StandardMaterial
-        // bind-group layouts (skin SSS, double-sided fabric, AlphaMode::Mask(0.52) hair,
-        // clearcoat leather footwear, and specular textured eye) registered from frame 0.
+        // bind-group layouts (skin SSS, double-sided OpenPBR fabric, anisotropic AlphaMode::Mask(0.52)
+        // hair, semi-gloss clearcoat leather footwear, and specular textured eye) registered from frame 0.
         let prewarmed_pso_materials = vec![
             materials.add(StandardMaterial {
                 base_color: Color::srgb(0.84, 0.68, 0.58),
@@ -2885,53 +3233,28 @@ impl CharacterCastAssets {
                 normal_map_texture: Some(skin_tex.normal.clone()),
                 metallic_roughness_texture: Some(skin_tex.arm.clone()),
                 occlusion_texture: Some(skin_tex.arm.clone()),
-                perceptual_roughness: 1.0,
-                reflectance: 0.36,
-                diffuse_transmission: 0.16,
-                thickness: 0.016,
-                clearcoat: 0.06,
-                clearcoat_perceptual_roughness: 0.34,
+                perceptual_roughness: 0.96,
+                reflectance: 0.38,
+                diffuse_transmission: 0.20,
+                thickness: 0.018,
+                clearcoat: 0.05,
+                clearcoat_perceptual_roughness: 0.38,
                 ..default()
             }),
-            materials.add(StandardMaterial {
-                base_color: Color::srgb(0.36, 0.42, 0.50),
-                base_color_texture: Some(fabric_tex.diffuse.clone()),
-                normal_map_texture: Some(fabric_tex.normal.clone()),
-                metallic_roughness_texture: Some(fabric_tex.arm.clone()),
-                occlusion_texture: Some(fabric_tex.arm.clone()),
-                perceptual_roughness: 1.0,
-                reflectance: 0.24,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            materials.add(StandardMaterial {
-                base_color: Color::srgb(0.22, 0.16, 0.12),
-                base_color_texture: Some(hair_tex.diffuse.clone()),
-                normal_map_texture: Some(hair_tex.normal.clone()),
-                metallic_roughness_texture: Some(hair_tex.arm.clone()),
-                occlusion_texture: Some(hair_tex.arm.clone()),
-                perceptual_roughness: 1.0,
-                reflectance: 0.14,
-                alpha_mode: AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF),
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            materials.add(StandardMaterial {
-                base_color: Color::srgb(0.24, 0.18, 0.14),
-                base_color_texture: Some(footwear_tex.diffuse.clone()),
-                normal_map_texture: Some(footwear_tex.normal.clone()),
-                metallic_roughness_texture: Some(footwear_tex.arm.clone()),
-                occlusion_texture: Some(footwear_tex.arm.clone()),
-                perceptual_roughness: 1.0,
-                metallic: 0.02,
-                reflectance: 0.34,
-                clearcoat: 0.12,
-                clearcoat_perceptual_roughness: 0.30,
-                cull_mode: Some(bevy::render::render_resource::Face::Back),
-                ..default()
-            }),
+            materials.add(build_openpbr_garment_material(
+                Color::srgb(0.36, 0.42, 0.50),
+                FabricWeaveKind::Twill,
+                &fabric_weaves[FabricWeaveKind::Twill.as_index()],
+            )),
+            materials.add(build_openpbr_hair_material(
+                Color::srgb(0.22, 0.16, 0.12),
+                &hair_tex,
+                hair_anisotropy_tex.as_ref(),
+            )),
+            materials.add(build_openpbr_footwear_material(
+                Color::srgb(0.24, 0.18, 0.14),
+                &footwear_tex,
+            )),
             materials.add(StandardMaterial {
                 base_color: Color::WHITE,
                 base_color_texture: Some(eye_tex.diffuse.clone()),
@@ -2966,7 +3289,9 @@ impl CharacterCastAssets {
             skin_tex,
             eye_tex,
             fabric_tex,
+            fabric_weaves,
             hair_tex,
+            hair_anisotropy_tex,
             footwear_tex,
             props: registry.props.clone(),
             labor_props: None,
@@ -4958,6 +5283,7 @@ fn init_character_cast_assets(
     graphs: Option<ResMut<Assets<AnimationGraph>>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
+    mut images: Option<ResMut<Assets<Image>>>,
 ) {
     if existing_cast.is_some() {
         return;
@@ -4976,7 +5302,13 @@ fn init_character_cast_assets(
         commands.insert_resource(bundle);
     } else if let (Some(server), Some(mut graphs), Some(mut meshes)) = (server, graphs, meshes) {
         // Headless/isolated test fallback when `CharacterCastPlugin` runs without `CharacterRegistryPlugin`.
-        let reg = CharacterAssetRegistry::load(&server, &mut graphs, &mut meshes, &mut materials);
+        let reg = CharacterAssetRegistry::load_with_images(
+            &server,
+            &mut graphs,
+            &mut meshes,
+            &mut materials,
+            images.as_deref_mut(),
+        );
         let mut bundle = CharacterCastAssets::from_registry(&reg, &mut materials);
         bundle.labor_props = Some(LaborPropMeshes::build_with_materials(
             &mut meshes,
@@ -6660,9 +6992,7 @@ fn assemble_resident_wardrobe_meshes(
             .unwrap_or_else(|| body_mesh_h.0.clone());
         let body_occ_mask = compute_body_occlusion_mask(&spec);
         let vertex_inclusive_shoulders = !actor.is_lod0;
-        if body_occ_mask != 0
-            && let Some(orig_body_mesh) = meshes.get(&base_body_handle).cloned()
-        {
+        if let Some(orig_body_mesh) = meshes.get(&base_body_handle).cloned() {
             let body_cache_key = (
                 base_body_handle.id(),
                 body_occ_mask,
@@ -6951,9 +7281,12 @@ fn assemble_resident_wardrobe_meshes(
                 }
             }
 
+            let is_hair = slot_name == "WardrobeHair";
+            let is_shoe = slot_name == "WardrobeFootwear";
+
             // Build or fetch cached clean mesh (COLOR_0 stripped, occluded inner triangles culled,
             // calibrated shell clearance + seated lumbar expansion + hem clip/tuck + hair collar
-            // push applied; `modular_wardrobe_v3_lod1.glb` is natively 38j!).
+            // push + garment tailoring/fold AO applied; `modular_wardrobe_v3_lod1.glb` is natively 38j!).
             let cache_key = (mesh_idx, actor.is_lod0, cull_bucket);
             let clean_handle = if let Some(h) = assets.wardrobe_clean_cache.get(&cache_key) {
                 h.clone()
@@ -6993,48 +7326,28 @@ fn assemble_resident_wardrobe_meshes(
                         is_legs,
                     );
                 }
+                if !is_hair && !is_shoe {
+                    bake_garment_tailoring_ao_colors(&mut clean, mesh_idx);
+                }
                 let h = meshes.add(clean);
                 assets.wardrobe_clean_cache.insert(cache_key, h.clone());
                 h
             };
 
-            let is_hair = slot_name == "WardrobeHair";
-            let is_shoe = slot_name == "WardrobeFootwear";
-            let safe_color = if is_hair {
-                color
+            let _ = (tex_set, roughness);
+            let weave = fabric_weave_for_garment_slot(mesh_idx);
+            let base_mat = if is_hair {
+                build_openpbr_hair_material(
+                    color,
+                    &assets.hair_tex,
+                    assets.hair_anisotropy_tex.as_ref(),
+                )
+            } else if is_shoe {
+                build_openpbr_footwear_material(color, &assets.footwear_tex)
             } else {
-                enforce_garment_albedo_floor(color)
+                build_openpbr_garment_material(color, weave, assets.fabric_tex_for_weave(weave))
             };
-            let base_mat = StandardMaterial {
-                base_color: safe_color,
-                base_color_texture: Some(tex_set.diffuse.clone()),
-                normal_map_texture: Some(tex_set.normal.clone()),
-                metallic_roughness_texture: Some(tex_set.arm.clone()),
-                occlusion_texture: Some(tex_set.arm.clone()),
-                perceptual_roughness: roughness,
-                metallic: if is_shoe { 0.02 } else { 0.0 },
-                reflectance: if is_hair {
-                    0.14
-                } else if is_shoe {
-                    0.34
-                } else {
-                    0.24
-                },
-                clearcoat: if is_shoe { 0.12 } else { 0.0 },
-                clearcoat_perceptual_roughness: 0.30,
-                alpha_mode: if is_hair {
-                    AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF)
-                } else {
-                    AlphaMode::Opaque
-                },
-                double_sided: !is_shoe,
-                cull_mode: if is_shoe {
-                    Some(bevy::render::render_resource::Face::Back)
-                } else {
-                    None
-                },
-                ..default()
-            };
+            let safe_color = base_mat.base_color;
 
             let is_player_actor = player_roots.contains(actor_ent);
             let mut use_ogc = false;
@@ -7076,14 +7389,14 @@ fn assemble_resident_wardrobe_meshes(
             }
 
             if !use_ogc {
-                let slot_kind = if is_hair {
-                    1_u8
+                let (slot_kind, weave_tag) = if is_hair {
+                    (1_u8, 0_u8)
                 } else if is_shoe {
-                    2_u8
+                    (2_u8, 0_u8)
                 } else {
-                    0_u8
+                    (0_u8, weave.as_index() as u8)
                 };
-                let mat_key = (slot_kind, quantize_color_key(safe_color));
+                let mat_key = (slot_kind, weave_tag, quantize_color_key(safe_color));
                 let mat_handle = if let Some(cached) = assets.wardrobe_material_cache.get(&mat_key)
                 {
                     cached.clone()
@@ -7178,20 +7491,20 @@ fn polish_v35_character_materials(
                         polished.metallic_roughness_texture = Some(ca.skin_tex.arm.clone());
                         polished.occlusion_texture = Some(ca.skin_tex.arm.clone());
                     }
-                    polished.perceptual_roughness = 1.0;
+                    polished.perceptual_roughness = 0.96;
                     polished.metallic = 0.0;
-                    polished.reflectance = 0.36;
-                    polished.diffuse_transmission = 0.16;
-                    polished.thickness = 0.016;
-                    polished.clearcoat = 0.06;
-                    polished.clearcoat_perceptual_roughness = 0.34;
+                    polished.reflectance = 0.38;
+                    polished.diffuse_transmission = 0.20;
+                    polished.thickness = 0.018;
+                    polished.clearcoat = 0.05;
+                    polished.clearcoat_perceptual_roughness = 0.38;
                 } else {
                     polished.perceptual_roughness = (0.52 + pcg_micro * 0.5).clamp(0.46, 0.58);
-                    polished.reflectance = 0.36;
-                    polished.diffuse_transmission = 0.18;
+                    polished.reflectance = 0.38;
+                    polished.diffuse_transmission = 0.20;
                     polished.thickness = 0.018;
-                    polished.clearcoat = 0.08;
-                    polished.clearcoat_perceptual_roughness = 0.36;
+                    polished.clearcoat = 0.06;
+                    polished.clearcoat_perceptual_roughness = 0.38;
                 }
             }
             V35MaterialSlot::Eye => {
@@ -7210,17 +7523,28 @@ fn polish_v35_character_materials(
                 polished.clearcoat_perceptual_roughness = 0.025;
             }
             V35MaterialSlot::HairCards => {
+                polished.base_color = lift_hair_albedo_floor(polished.base_color);
                 polished.alpha_mode = AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF);
                 polished.double_sided = true;
                 polished.cull_mode = None;
-                polished.perceptual_roughness = (0.53 + pcg_micro).clamp(0.48, 0.60);
-                polished.reflectance = 0.36;
-                polished.clearcoat = 0.04;
-                polished.clearcoat_perceptual_roughness = 0.48;
+                if let Some(ref ca) = assets {
+                    polished.base_color_texture = Some(ca.hair_tex.diffuse.clone());
+                    polished.normal_map_texture = Some(ca.hair_tex.normal.clone());
+                    polished.metallic_roughness_texture = Some(ca.hair_tex.arm.clone());
+                    polished.occlusion_texture = Some(ca.hair_tex.arm.clone());
+                    polished.anisotropy_texture = ca.hair_anisotropy_tex.clone();
+                }
+                polished.perceptual_roughness = (0.90 + pcg_micro * 0.5).clamp(0.84, 0.96);
+                polished.reflectance = 0.42;
+                polished.specular_tint = hair_anisotropic_specular_tint(polished.base_color);
+                polished.anisotropy_strength = 0.72;
+                polished.anisotropy_rotation = 0.0;
+                polished.clearcoat = 0.14;
+                polished.clearcoat_perceptual_roughness = 0.36;
             }
             V35MaterialSlot::ScalpCap => {
-                polished.perceptual_roughness = 0.92;
-                polished.reflectance = 0.12;
+                polished.perceptual_roughness = 0.88;
+                polished.reflectance = 0.18;
             }
             V35MaterialSlot::Boots => {
                 let (tint, rough, coat) = footwear_pbr_finish(footwear, pcg_micro);
@@ -7236,10 +7560,10 @@ fn polish_v35_character_materials(
                     base_lin.alpha,
                 );
                 polished.perceptual_roughness = (rough + sobel.roughness_delta).clamp(0.31, 0.90);
-                polished.reflectance = (0.48 - sobel.roughness_delta * 0.4).clamp(0.32, 0.56);
-                polished.clearcoat = coat.min(0.28);
-                polished.clearcoat_perceptual_roughness = 0.32;
-                polished.metallic = 0.04;
+                polished.reflectance = (0.48 - sobel.roughness_delta * 0.4).clamp(0.34, 0.56);
+                polished.clearcoat = coat.clamp(0.20, 0.28);
+                polished.clearcoat_perceptual_roughness = 0.28;
+                polished.metallic = 0.03;
             }
             V35MaterialSlot::Garment => {
                 let base_lin = polished.base_color.to_linear();
@@ -7249,8 +7573,21 @@ fn polish_v35_character_materials(
                     (base_lin.blue * actor.wardrobe_tint[2]).max(0.052),
                     base_lin.alpha,
                 );
-                polished.perceptual_roughness = (0.78 + pcg_micro).clamp(0.70, 0.88);
-                polished.reflectance = 0.28;
+                if let Some(ref ca) = assets {
+                    let weave =
+                        FabricWeaveKind::ALL[(actor_seed as usize) % FabricWeaveKind::ALL.len()];
+                    let tex = ca.fabric_tex_for_weave(weave);
+                    polished.base_color_texture = Some(tex.diffuse.clone());
+                    polished.normal_map_texture = Some(tex.normal.clone());
+                    polished.metallic_roughness_texture = Some(tex.arm.clone());
+                    polished.occlusion_texture = Some(tex.arm.clone());
+                }
+                polished.perceptual_roughness = (0.94 + pcg_micro * 0.5).clamp(0.86, 0.99);
+                polished.reflectance = 0.26;
+                polished.specular_tint = cloth_sheen_specular_tint(polished.base_color);
+                polished.clearcoat = 0.08;
+                polished.clearcoat_perceptual_roughness = 0.82;
+                polished.anisotropy_strength = 0.16;
                 polished.metallic = 0.0;
             }
         }
@@ -15190,5 +15527,149 @@ mod tests {
                 "Seed 42 dual-foot ground deltas must stay within 2.5 cm of draped flagstones: dy_l={dy_l:.4}, dy_r={dy_r:.4}"
             );
         }
+    }
+
+    #[test]
+    fn openpbr_wardrobe_hair_and_skin_materials_preserve_floors_anisotropy_and_tailoring_ao() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+
+        let dummy = CharacterPbrTextures {
+            diffuse: Handle::default(),
+            normal: Handle::default(),
+            arm: Handle::default(),
+        };
+
+        // 1. Dark garments honor GARMENT_DARK_ALBEDO_LINEAR_FLOOR >= 0.048 & bind all PBR textures.
+        let wool_mat = build_openpbr_garment_material(
+            Color::srgb(0.02, 0.02, 0.03),
+            FabricWeaveKind::WoolFelt,
+            &dummy,
+        );
+        let wool_lin = wool_mat.base_color.to_linear();
+        assert!(
+            wool_lin.red >= GARMENT_DARK_ALBEDO_LINEAR_FLOOR - 1e-5
+                && wool_lin.green >= GARMENT_DARK_ALBEDO_LINEAR_FLOOR - 1e-5
+                && wool_lin.blue >= GARMENT_DARK_ALBEDO_LINEAR_FLOOR - 1e-5,
+            "dark wool garment must stay >= GARMENT_DARK_ALBEDO_LINEAR_FLOOR"
+        );
+        assert!(wool_mat.base_color_texture.is_some());
+        assert!(wool_mat.normal_map_texture.is_some());
+        assert!(wool_mat.metallic_roughness_texture.is_some());
+        assert!(wool_mat.occlusion_texture.is_some());
+        assert_eq!(wool_mat.metallic, 0.0);
+
+        // Leather footwear retains crisper semi-gloss clearcoat & lower roughness multiplier than matte wool.
+        let leather_mat = build_openpbr_footwear_material(Color::srgb(0.10, 0.07, 0.06), &dummy);
+        assert!(
+            leather_mat.clearcoat > wool_mat.clearcoat + 0.08
+                && leather_mat.clearcoat_perceptual_roughness
+                    < wool_mat.clearcoat_perceptual_roughness - 0.40
+                && leather_mat.perceptual_roughness < wool_mat.perceptual_roughness,
+            "leather footwear must retain semi-gloss specular contrast against matte woven fabrics"
+        );
+
+        // Hair preserves HAIR_ALPHA_MASK_CUTOFF = 0.52 and enables strong strand anisotropy.
+        let aniso_h = Handle::default();
+        let hair_mat =
+            build_openpbr_hair_material(Color::srgb(0.05, 0.04, 0.04), &dummy, Some(&aniso_h));
+        assert_eq!(hair_mat.alpha_mode, AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF));
+        assert!(
+            hair_mat.anisotropy_strength >= 0.60 && hair_mat.anisotropy_texture.is_some(),
+            "hair material must bind KHR strand anisotropy"
+        );
+        assert!(
+            hair_mat.reflectance >= 0.35 && hair_mat.clearcoat >= 0.10,
+            "hair material must retain layered cuticle highlight breakup instead of flat matte clay"
+        );
+
+        // 2. Tailoring seam & fold AO produces non-flat vertex-color contrast between collar/waist/hem
+        //    and chest center while preserving exact vertex count.
+        let mut shirt = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        shirt.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.012, 1.44, 0.09], // Collar + placket seam
+                [0.10, 1.32, 0.10],  // Mid chest
+                [0.185, 1.26, 0.02], // Under-armpit / armhole seam
+                [0.05, 1.01, 0.09],  // Bottom hem stitch
+            ],
+        );
+        shirt.insert_attribute(
+            Mesh::ATTRIBUTE_NORMAL,
+            vec![
+                [0.0, 0.2, 0.98],
+                [0.0, 0.3, 0.95],
+                [0.4, -0.8, 0.4],
+                [0.0, -0.1, 0.99],
+            ],
+        );
+        bake_garment_tailoring_ao_colors(&mut shirt, 2); // garment_02_oxford_shirt
+        let Some(VertexAttributeValues::Float32x4(garment_cols)) =
+            shirt.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("bake_garment_tailoring_ao_colors must populate COLOR_0");
+        };
+        assert_eq!(garment_cols.len(), 4);
+        assert!(
+            garment_cols[2][0] < garment_cols[1][0] - 0.08,
+            "armpit/armhole seam must shade darker than mid-chest (armpit={:.3}, chest={:.3})",
+            garment_cols[2][0],
+            garment_cols[1][0]
+        );
+        assert!(
+            garment_cols[3][0] < garment_cols[1][0] - 0.06,
+            "hem stitch must shade darker than mid-chest (hem={:.3}, chest={:.3})",
+            garment_cols[3][0],
+            garment_cols[1][0]
+        );
+
+        // 3. Skin anatomical micro-shading modulates eye-socket, cheek warmth, and neck shadow
+        //    without mutating vertex count or indices.
+        let mut body = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        body.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.034, 1.595, 0.085], // Orbital eye socket
+                [0.048, 1.564, 0.082], // Upper cheek
+                [0.0, 1.468, 0.052],   // Submental neck shadow
+            ],
+        );
+        body.insert_attribute(
+            Mesh::ATTRIBUTE_NORMAL,
+            vec![[0.0, 0.0, 1.0], [0.2, 0.2, 0.96], [0.0, -0.55, 0.83]],
+        );
+        body.insert_indices(Indices::U32(vec![0, 1, 2]));
+        apply_skin_anatomical_micro_shading(&mut body);
+        assert_eq!(body.count_vertices(), 3);
+        let Some(VertexAttributeValues::Float32x4(skin_cols)) =
+            body.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("apply_skin_anatomical_micro_shading must populate COLOR_0");
+        };
+        assert!(
+            skin_cols[0][0] < skin_cols[1][0] - 0.08,
+            "orbital eye socket must shade deeper than upper cheek (socket={:.3}, cheek={:.3})",
+            skin_cols[0][0],
+            skin_cols[1][0]
+        );
+        assert!(
+            skin_cols[2][0] < skin_cols[1][0] - 0.10,
+            "under-chin neck hollow must shade deeper than cheek (neck={:.3}, cheek={:.3})",
+            skin_cols[2][0],
+            skin_cols[1][0]
+        );
+        assert!(
+            skin_cols[1][0] > skin_cols[1][2] + 0.02,
+            "upper cheek must carry subtle warm hemoglobin tint (r={:.3}, b={:.3})",
+            skin_cols[1][0],
+            skin_cols[1][2]
+        );
     }
 }

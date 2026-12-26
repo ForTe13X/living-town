@@ -1,5 +1,6 @@
 param(
-    [ValidateSet('Verify','Sandbox','SandboxDemo','Market','MarketDemo','RoadTour','MetroTour','DowntownTour','Journey','StoreyDemo','WorkshopDemo','CellarDemo','CourtDemo','IndustryDemo','EstateDemo','TractDemo','TractPairDemo','UrbanBlockDemo','DenseBlockDemo','HousingMixDemo','HousingDistrictDemo','AttachedHomesDemo','AttachedJogDemo','CompactRowDemo','CompactRowJogDemo','StudioDemo','StudioHallDemo','StudioTransferDemo','MotelDemo','HotelDemo','HallHotelDemo','CivicDemo','FringeDemo','CompactDemo','FarmDemo','ShoreDemo','ApartmentDemo','ShopDemo','ShopFlatDemo','RetailStackDemo','SetbackDemo','TowerDemo','InfillDemo','HouseDemo','WalkupDemo','VerifyReference','Client','Oracle','Coverage','Build')][string]$Action='Sandbox',
+    [ValidateSet('Verify','Pipeline','Sandbox','SandboxDemo','Market','MarketDemo','RoadTour','MetroTour','DowntownTour','Journey','StoreyDemo','WorkshopDemo','CellarDemo','CourtDemo','IndustryDemo','EstateDemo','TractDemo','TractPairDemo','UrbanBlockDemo','DenseBlockDemo','HousingMixDemo','HousingDistrictDemo','AttachedHomesDemo','AttachedJogDemo','CompactRowDemo','CompactRowJogDemo','StudioDemo','StudioHallDemo','StudioTransferDemo','MotelDemo','HotelDemo','HallHotelDemo','CivicDemo','FringeDemo','CompactDemo','FarmDemo','ShoreDemo','ApartmentDemo','ShopDemo','ShopFlatDemo','RetailStackDemo','SetbackDemo','TowerDemo','InfillDemo','HouseDemo','WalkupDemo','VerifyReference','Client','Oracle','Coverage','Build')][string]$Action='Sandbox',
+    [string[]]$PipelineArgs=@(),
     [string]$ReferenceImage='',
     [UInt64]$Seed=573114,
     [string]$Kit='coastal',
@@ -88,7 +89,7 @@ if($PlanOnly){
         Lock=$pzLockPath
         Limits=[pscustomobject]$pzLimits
         WholeWorkspace=($Action -in @('Verify','Build'))
-        StartsGame=($Action -notin @('Oracle','VerifyReference','Verify','Build','Coverage'))
+        StartsGame=($Action -notin @('Oracle','VerifyReference','Verify','Build','Coverage','Pipeline'))
         ExternalReference=($Action -in @('Oracle','VerifyReference','Coverage','Client'))
     }
     return
@@ -157,6 +158,11 @@ try{
         Assert-Exit 'Clippy'
         cargo test --workspace @pzReleaseArgs --locked
         Assert-Exit 'Workspace tests'
+    }
+    if($Action -eq 'Pipeline'){
+        $pzPy=if(Get-Command python -ErrorAction SilentlyContinue){'python'}else{'py'}
+        & $pzPy tools/sl_pipeline.py @PipelineArgs
+        Assert-Exit 'Consolidated workflow pipeline'
     }
     if($Action -eq 'VerifyReference'){
         cargo run -p diff_runner --locked -- self-test local/reference/combined-vectors.jsonl --report local/reports/differential-debug.json

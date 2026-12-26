@@ -61,6 +61,548 @@ pub const TIER2_SHARD_CADENCE_TICKS: u64 = 8;
 pub const MAX_COHORT_BYTES_PER_RESIDENT: usize = 304;
 /// Magic header for the sharded `SLSAVE01` county manifest (`SLSHRD01`).
 pub const SHARDED_MANIFEST_MAGIC: [u8; 8] = *b"SLSHRD01";
+/// Domain tag for deterministic `WireCostShardPlan` BLAKE3 digests (`SLWIRE01`).
+pub const WIRE_COST_PLAN_MAGIC: [u8; 8] = *b"SLWIRE01";
+
+/// Default dimensionless compactness weight balancing 2D Cauchy convex-hull mean-width
+/// against cross-shard commute cut fraction inside `Compact-KL`.
+const DEFAULT_WIRE_COST_COMPACTNESS_WEIGHT: f64 = 1.25;
+/// Hard compactness ceiling during `Compact-KL` swaps (`<= 1.10 × isoperimetric_floor`),
+/// keeping every shard compact & contiguous while guaranteeing margin below the `1.12×` gate.
+const WIRE_COST_MAX_COMPACTNESS_RATIO: f64 = 1.10;
+/// Maximum outer `Compact-KL` balanced-swap passes before convergence.
+const WIRE_COST_MAX_KL_PASSES: usize = 24;
+
+/// Deterministic `P23` Euclidean Wire-Cost (`Compact-KL`) commute-aware shard partition plan
+/// for `P7` county sharding.
+///
+/// Cut metrics (`row_major_cut_pct`, `morton_cut_pct`, `wire_cost_cut_pct`) are normalized
+/// fractions in `[0.0, 1.0]` representing cross-shard commute flow divided by total commute flow
+/// (for example `0.122` = `12.2%` cross-shard traffic).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireCostShardPlan {
+    pub grid_dim: usize,
+    pub num_shards: usize,
+    pub cells_per_shard: usize,
+    pub row_major_cut_pct: f64,
+    pub morton_cut_pct: f64,
+    pub wire_cost_cut_pct: f64,
+    pub cut_reduction_vs_morton: f64,
+    pub row_major_mean_width_total: f64,
+    pub morton_mean_width_total: f64,
+    pub cauchy_mean_width_total: f64,
+    pub isoperimetric_floor: f64,
+    pub kl_swaps_accepted: usize,
+    pub kl_passes: usize,
+    pub cell_to_shard: Vec<u16>,
+    pub plan_blake3: [u8; 32],
+}
+
+impl WireCostShardPlan {
+    /// Compute the deterministic `BLAKE3` digest committing to the plan dimensions and exact
+    /// balanced `cell_to_shard` partition table.
+    pub fn compute_plan_blake3(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(&WIRE_COST_PLAN_MAGIC);
+        h.update(&(self.grid_dim as u64).to_le_bytes());
+        h.update(&(self.num_shards as u64).to_le_bytes());
+        h.update(&(self.cells_per_shard as u64).to_le_bytes());
+        for &shard in &self.cell_to_shard {
+            h.update(&shard.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+
+    /// Verify that the partition is balanced and its `plan_blake3` digest matches.
+    pub fn verify_integrity(&self) -> bool {
+        let expected_cells = self.grid_dim.saturating_mul(self.grid_dim);
+        if self.grid_dim == 0
+            || self.num_shards == 0
+            || self.cell_to_shard.len() != expected_cells
+            || self.plan_blake3 != self.compute_plan_blake3()
+        {
+            return false;
+        }
+        let mut counts = vec![0_usize; self.num_shards];
+        for &sid in &self.cell_to_shard {
+            let idx = usize::from(sid);
+            if idx >= self.num_shards {
+                return false;
+            }
+            counts[idx] += 1;
+        }
+        counts.iter().all(|&c| c == self.cells_per_shard)
+    }
+}
+
+/// Exact deterministic 2D Cauchy Convex-Hull Mean-Width (`Perimeter(conv(P)) / π`) computed via
+/// Andrew's monotone chain.
+///
+/// By Cauchy's projection formula in $\mathbb{R}^2$, the average width of a compact convex body
+/// over all unit directions equals its perimeter divided by $\pi$. Degenerate point sets return
+/// `0.0` (0 or 1 unique points) and `2 * length / π` (2 collinear endpoints).
+pub fn convex_hull_mean_width_2d(points: &[(f64, f64)]) -> f64 {
+    let mut pts: Vec<(f64, f64)> = points
+        .iter()
+        .copied()
+        .filter(|&(x, y)| x.is_finite() && y.is_finite())
+        .map(|(x, y)| {
+            (
+                if x == 0.0 { 0.0 } else { x },
+                if y == 0.0 { 0.0 } else { y },
+            )
+        })
+        .collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    pts.dedup_by(|a, b| a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits());
+
+    if pts.len() <= 1 {
+        return 0.0;
+    }
+    if pts.len() == 2 {
+        let dx = pts[1].0 - pts[0].0;
+        let dy = pts[1].1 - pts[0].1;
+        return 2.0 * dx.hypot(dy) / std::f64::consts::PI;
+    }
+
+    let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+
+    let mut lower: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+
+    let mut upper: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+
+    let _ = lower.pop();
+    let _ = upper.pop();
+    let mut hull = lower;
+    hull.extend_from_slice(&upper);
+    if hull.len() <= 1 {
+        return 0.0;
+    }
+
+    let mut perimeter = 0.0_f64;
+    for i in 0..hull.len() {
+        let a = hull[i];
+        let b = hull[(i + 1) % hull.len()];
+        perimeter += (b.0 - a.0).hypot(b.1 - a.1);
+    }
+    perimeter / std::f64::consts::PI
+}
+
+#[inline]
+const fn morton_encode_2d(x: usize, y: usize) -> u64 {
+    let mut z = 0_u64;
+    let mut bit = 0_u32;
+    while bit < 16 {
+        z |= (((x as u64) >> bit) & 1) << (2 * bit);
+        z |= (((y as u64) >> bit) & 1) << (2 * bit + 1);
+        bit += 1;
+    }
+    z
+}
+
+fn evaluate_cut_fraction(
+    cell_to_shard: &[u16],
+    od_edges: &[(usize, usize, f64)],
+    n_cells: usize,
+) -> f64 {
+    let mut total_flow = 0.0_f64;
+    let mut cut_flow = 0.0_f64;
+    for &(u, v, w) in od_edges {
+        if u >= n_cells || v >= n_cells || !w.is_finite() || w <= 0.0 {
+            continue;
+        }
+        total_flow += w;
+        if cell_to_shard[u] != cell_to_shard[v] {
+            cut_flow += w;
+        }
+    }
+    if total_flow > 1e-12 {
+        (cut_flow / total_flow).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn total_shards_cauchy_mean_width(shards: &[Vec<usize>], coords: &[(f64, f64)]) -> f64 {
+    let mut scratch = Vec::new();
+    let mut total = 0.0_f64;
+    for sh in shards {
+        scratch.clear();
+        scratch.extend(sh.iter().map(|&idx| coords[idx]));
+        total += convex_hull_mean_width_2d(&scratch);
+    }
+    total
+}
+
+fn shard_centroid(shard_cells: &[usize], coords: &[(f64, f64)]) -> (f64, f64) {
+    if shard_cells.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    for &idx in shard_cells {
+        sx += coords[idx].0;
+        sy += coords[idx].1;
+    }
+    let inv = 1.0 / (shard_cells.len() as f64);
+    (sx * inv, sy * inv)
+}
+
+/// Optimize `P7` county shard boundaries using the empirically proven **Euclidean Wire-Cost
+/// (`Compact-KL`)** partitioner:
+/// 1. Starts from compact Morton Z-Order balanced blocks (`4×4` = 16 cells/shard on a `16×16` grid).
+/// 2. Runs deterministic balanced Kernighan–Lin (`Compact-KL`) pairwise boundary swaps minimizing
+///    `commute_cut_fraction + compactness_weight * (cauchy_mean_width_total / isoperimetric_floor)`
+///    while preserving exact per-shard cell capacity (`grid_dim * grid_dim / num_shards`).
+/// 3. Emits exact Row-Major vs. Morton vs. Wire-Cost cut fractions, 2D Cauchy convex-hull
+///    mean-width vs. the compact isoperimetric floor, `cell_to_shard`, and `plan_blake3`.
+pub fn optimize_commute_wire_cost_shards(
+    grid_dim: usize,
+    num_shards: usize,
+    od_edges: &[(usize, usize, f64)],
+    cell_coords: &[(f64, f64)],
+) -> WireCostShardPlan {
+    let n_cells = grid_dim.saturating_mul(grid_dim);
+    if grid_dim == 0
+        || num_shards == 0
+        || n_cells == 0
+        || num_shards > usize::from(u16::MAX)
+        || !n_cells.is_multiple_of(num_shards)
+    {
+        let mut plan = WireCostShardPlan {
+            grid_dim,
+            num_shards,
+            cells_per_shard: 0,
+            row_major_cut_pct: 0.0,
+            morton_cut_pct: 0.0,
+            wire_cost_cut_pct: 0.0,
+            cut_reduction_vs_morton: 1.0,
+            row_major_mean_width_total: 0.0,
+            morton_mean_width_total: 0.0,
+            cauchy_mean_width_total: 0.0,
+            isoperimetric_floor: 0.0,
+            kl_swaps_accepted: 0,
+            kl_passes: 0,
+            cell_to_shard: Vec::new(),
+            plan_blake3: [0_u8; 32],
+        };
+        plan.plan_blake3 = plan.compute_plan_blake3();
+        return plan;
+    }
+
+    let cells_per_shard = n_cells / num_shards;
+    let coords: Vec<(f64, f64)> = (0..n_cells)
+        .map(|idx| {
+            cell_coords
+                .get(idx)
+                .copied()
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .unwrap_or(((idx % grid_dim) as f64, (idx / grid_dim) as f64))
+        })
+        .collect();
+
+    // 1. Row-Major baseline partition.
+    let mut row_major_shards: Vec<Vec<usize>> =
+        vec![Vec::with_capacity(cells_per_shard); num_shards];
+    let mut row_major_map = vec![0_u16; n_cells];
+    for (idx, slot) in row_major_map.iter_mut().enumerate() {
+        let s = idx / cells_per_shard;
+        *slot = s as u16;
+        row_major_shards[s].push(idx);
+    }
+    let row_major_cut_pct = evaluate_cut_fraction(&row_major_map, od_edges, n_cells);
+    let row_major_mean_width_total = total_shards_cauchy_mean_width(&row_major_shards, &coords);
+
+    // 2. Compact Morton Z-Order balanced block baseline (`4×4` blocks on `16×16` with 16 shards).
+    let mut morton_order: Vec<usize> = (0..n_cells).collect();
+    morton_order.sort_by_key(|&idx| (morton_encode_2d(idx % grid_dim, idx / grid_dim), idx));
+
+    let mut shards: Vec<Vec<usize>> = Vec::with_capacity(num_shards);
+    let mut cell_to_shard = vec![0_u16; n_cells];
+    for (s_idx, chunk) in morton_order.chunks_exact(cells_per_shard).enumerate() {
+        let mut block = chunk.to_vec();
+        block.sort_unstable();
+        for &cell_idx in &block {
+            cell_to_shard[cell_idx] = s_idx as u16;
+        }
+        shards.push(block);
+    }
+    let morton_cut_pct = evaluate_cut_fraction(&cell_to_shard, od_edges, n_cells);
+    let morton_mean_width_total = total_shards_cauchy_mean_width(&shards, &coords);
+    let isoperimetric_floor = morton_mean_width_total;
+
+    // 3. Build deterministic symmetric normalized off-diagonal adjacency lists.
+    let mut total_flow = 0.0_f64;
+    let mut sym_edges: Vec<(usize, usize, f64)> = Vec::with_capacity(od_edges.len() * 2);
+    for &(u, v, w) in od_edges {
+        if u >= n_cells || v >= n_cells || !w.is_finite() || w <= 0.0 {
+            continue;
+        }
+        total_flow += w;
+        if u != v {
+            sym_edges.push((u, v, w));
+            sym_edges.push((v, u, w));
+        }
+    }
+
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_cells];
+    if total_flow > 1e-12 && !sym_edges.is_empty() {
+        sym_edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
+        let inv_total = 1.0 / total_flow;
+        let mut i = 0_usize;
+        while i < sym_edges.len() {
+            let (u, v, mut acc) = sym_edges[i];
+            i += 1;
+            while i < sym_edges.len() && sym_edges[i].0 == u && sym_edges[i].1 == v {
+                acc += sym_edges[i].2;
+                i += 1;
+            }
+            adj[u].push((v, acc * inv_total));
+        }
+    }
+
+    // 4. Deterministic balanced Compact-KL pairwise boundary swap optimization.
+    let mut mw_cache: Vec<f64> = Vec::with_capacity(num_shards);
+    let mut centroids: Vec<(f64, f64)> = Vec::with_capacity(num_shards);
+    let mut scratch_pts: Vec<(f64, f64)> = Vec::with_capacity(cells_per_shard);
+    for sh in &shards {
+        scratch_pts.clear();
+        scratch_pts.extend(sh.iter().map(|&idx| coords[idx]));
+        mw_cache.push(convex_hull_mean_width_2d(&scratch_pts));
+        centroids.push(shard_centroid(sh, &coords));
+    }
+    let mut current_mw_total: f64 = mw_cache.iter().sum();
+
+    let effective_mw_weight = if isoperimetric_floor > 1e-12 {
+        DEFAULT_WIRE_COST_COMPACTNESS_WEIGHT / isoperimetric_floor
+    } else {
+        0.0
+    };
+    let max_allowed_mw = if isoperimetric_floor > 1e-12 {
+        isoperimetric_floor * WIRE_COST_MAX_COMPACTNESS_RATIO
+    } else {
+        f64::INFINITY
+    };
+
+    // Scale-invariant nearby shard centroid proximity cutoff (~2.25 × block pitch, = 9.0 on 16×16).
+    let block_side = (cells_per_shard as f64).sqrt();
+    let lattice_step = if isoperimetric_floor > 1e-12 && block_side > 1.0 {
+        let mean_perim = (isoperimetric_floor / num_shards as f64) * std::f64::consts::PI;
+        (mean_perim / (4.0 * (block_side - 1.0))).max(1e-6)
+    } else {
+        1.0
+    };
+    let max_pair_dist = (2.25 * block_side * lattice_step).max(2.0 * lattice_step);
+
+    let mut kl_swaps_accepted = 0_usize;
+    let mut kl_passes = 0_usize;
+    let mut cand_pts_1: Vec<(f64, f64)> = Vec::with_capacity(cells_per_shard);
+    let mut cand_pts_2: Vec<(f64, f64)> = Vec::with_capacity(cells_per_shard);
+
+    if total_flow > 1e-12 && num_shards > 1 && cells_per_shard > 0 {
+        for pass in 0..WIRE_COST_MAX_KL_PASSES {
+            kl_passes = pass + 1;
+            let mut improved_this_pass = false;
+
+            for k1 in 0..num_shards {
+                for k2 in (k1 + 1)..num_shards {
+                    let c1 = centroids[k1];
+                    let c2 = centroids[k2];
+                    if (c1.0 - c2.0).hypot(c1.1 - c2.1) > max_pair_dist {
+                        continue;
+                    }
+
+                    let s1_id = k1 as u16;
+                    let s2_id = k2 as u16;
+                    let mut best_delta = -1e-9_f64;
+                    let mut best_swap: Option<(usize, usize, f64, f64)> = None;
+
+                    for (i1, &u) in shards[k1].iter().enumerate() {
+                        let mut in1_u = 0.0_f64;
+                        let mut in2_u = 0.0_f64;
+                        for &(nbr, w) in &adj[u] {
+                            let ns = cell_to_shard[nbr];
+                            if ns == s1_id {
+                                in1_u += w;
+                            } else if ns == s2_id {
+                                in2_u += w;
+                            }
+                        }
+                        let cu = coords[u];
+                        let d_u_c1_sq = (cu.0 - c1.0).powi(2) + (cu.1 - c1.1).powi(2);
+                        let d_u_c2_sq = (cu.0 - c2.0).powi(2) + (cu.1 - c2.1).powi(2);
+
+                        for (i2, &v) in shards[k2].iter().enumerate() {
+                            let mut in2_v = 0.0_f64;
+                            let mut in1_v = 0.0_f64;
+                            let mut w_uv = 0.0_f64;
+                            for &(nbr, w) in &adj[v] {
+                                if nbr == u {
+                                    w_uv = w;
+                                }
+                                let ns = cell_to_shard[nbr];
+                                if ns == s2_id {
+                                    in2_v += w;
+                                } else if ns == s1_id {
+                                    in1_v += w;
+                                }
+                            }
+
+                            // Exact change in cross-shard commute cut fraction for swapping (u, v).
+                            let d_cut = (in1_u - in2_u) + (in2_v - in1_v) + 2.0 * w_uv;
+                            if d_cut > 1e-12 {
+                                continue;
+                            }
+
+                            // Fast geometric pre-filter for zero-cut smoothing swaps: only evaluate
+                            // convex hull if the swap brings cells closer to the swapped centroids.
+                            if d_cut >= -1e-12 {
+                                let cv = coords[v];
+                                let d_v_c2_sq = (cv.0 - c2.0).powi(2) + (cv.1 - c2.1).powi(2);
+                                let d_v_c1_sq = (cv.0 - c1.0).powi(2) + (cv.1 - c1.1).powi(2);
+                                if d_u_c2_sq + d_v_c1_sq >= d_u_c1_sq + d_v_c2_sq - 1e-9 {
+                                    continue;
+                                }
+                            }
+
+                            cand_pts_1.clear();
+                            for (idx_pos, &cell_idx) in shards[k1].iter().enumerate() {
+                                cand_pts_1.push(if idx_pos == i1 {
+                                    coords[v]
+                                } else {
+                                    coords[cell_idx]
+                                });
+                            }
+                            let mw1_new = convex_hull_mean_width_2d(&cand_pts_1);
+
+                            cand_pts_2.clear();
+                            for (idx_pos, &cell_idx) in shards[k2].iter().enumerate() {
+                                cand_pts_2.push(if idx_pos == i2 {
+                                    coords[u]
+                                } else {
+                                    coords[cell_idx]
+                                });
+                            }
+                            let mw2_new = convex_hull_mean_width_2d(&cand_pts_2);
+
+                            let d_mw = (mw1_new + mw2_new) - (mw_cache[k1] + mw_cache[k2]);
+                            if current_mw_total + d_mw > max_allowed_mw + 1e-9 {
+                                continue;
+                            }
+
+                            let d_obj = d_cut + effective_mw_weight * d_mw;
+                            if d_obj < best_delta {
+                                best_delta = d_obj;
+                                best_swap = Some((i1, i2, mw1_new, mw2_new));
+                            }
+                        }
+                    }
+
+                    if let Some((i1, i2, mw1_new, mw2_new)) = best_swap {
+                        let u = shards[k1][i1];
+                        let v = shards[k2][i2];
+                        shards[k1][i1] = v;
+                        shards[k2][i2] = u;
+                        shards[k1].sort_unstable();
+                        shards[k2].sort_unstable();
+                        cell_to_shard[u] = s2_id;
+                        cell_to_shard[v] = s1_id;
+                        current_mw_total += (mw1_new + mw2_new) - (mw_cache[k1] + mw_cache[k2]);
+                        mw_cache[k1] = mw1_new;
+                        mw_cache[k2] = mw2_new;
+                        centroids[k1] = shard_centroid(&shards[k1], &coords);
+                        centroids[k2] = shard_centroid(&shards[k2], &coords);
+                        kl_swaps_accepted += 1;
+                        improved_this_pass = true;
+                    }
+                }
+            }
+
+            if !improved_this_pass {
+                break;
+            }
+        }
+    }
+
+    // Recompute exact final metrics directly from the finished balanced partition.
+    let wire_cost_cut_pct = evaluate_cut_fraction(&cell_to_shard, od_edges, n_cells);
+    let cauchy_mean_width_total = total_shards_cauchy_mean_width(&shards, &coords);
+    let cut_reduction_vs_morton = if wire_cost_cut_pct > 1e-12 {
+        morton_cut_pct / wire_cost_cut_pct
+    } else if morton_cut_pct > 1e-12 {
+        morton_cut_pct / 1e-6
+    } else {
+        1.0
+    };
+
+    let mut plan = WireCostShardPlan {
+        grid_dim,
+        num_shards,
+        cells_per_shard,
+        row_major_cut_pct,
+        morton_cut_pct,
+        wire_cost_cut_pct,
+        cut_reduction_vs_morton,
+        row_major_mean_width_total,
+        morton_mean_width_total,
+        cauchy_mean_width_total,
+        isoperimetric_floor,
+        kl_swaps_accepted,
+        kl_passes,
+        cell_to_shard,
+        plan_blake3: [0_u8; 32],
+    };
+    plan.plan_blake3 = plan.compute_plan_blake3();
+    plan
+}
+
+/// Deterministic county grid layout `(shards_x, shards_y)` for `shard_count` shards.
+fn factor_shard_grid(shard_count: usize) -> (usize, usize) {
+    let mut sx = (shard_count as f64).sqrt().floor() as usize;
+    while sx > 1 && !shard_count.is_multiple_of(sx) {
+        sx -= 1;
+    }
+    let sx = sx.max(1);
+    (sx, shard_count / sx)
+}
+
+/// Map a world-space county [`Point`] deterministically onto a `grid_dim × grid_dim` macro cell
+/// index (`0..grid_dim*grid_dim`) over the `(shards_x × shards_y)` county sector span.
+pub fn macro_cell_index_for_county_point(
+    pos: Point,
+    grid_dim: usize,
+    shards_x: usize,
+    shards_y: usize,
+) -> usize {
+    if grid_dim == 0 {
+        return 0;
+    }
+    let half_gx = (shards_x as i32) / 2;
+    let half_gy = (shards_y as i32) / 2;
+    let min_x = f64::from(-half_gx * COUNTY_SECTOR_SPAN_M);
+    let min_y = f64::from(-half_gy * COUNTY_SECTOR_SPAN_M);
+    let span_x = f64::from((shards_x.max(1) as i32) * COUNTY_SECTOR_SPAN_M).max(1.0);
+    let span_y = f64::from((shards_y.max(1) as i32) * COUNTY_SECTOR_SPAN_M).max(1.0);
+    let nx = ((f64::from(pos.x) - min_x) / span_x).clamp(0.0, 0.999_999);
+    let ny = ((f64::from(pos.y) - min_y) / span_y).clamp(0.0, 0.999_999);
+    let cx = ((nx * grid_dim as f64).floor() as usize).min(grid_dim - 1);
+    let cy = ((ny * grid_dim as f64).floor() as usize).min(grid_dim - 1);
+    cy * grid_dim + cx
+}
 
 const _: () = assert!(std::mem::size_of::<CompactLifeAgent>() <= MAX_COHORT_BYTES_PER_RESIDENT);
 
@@ -722,6 +1264,264 @@ impl CountyShardedAgentStore {
             }
         }
         None
+    }
+
+    /// Deterministically resolve the owning [`CountyShardId`] for a `grid_dim × grid_dim`
+    /// macro cell index using a precomputed [`WireCostShardPlan`].
+    #[inline]
+    pub fn assign_shard_via_wire_cost_plan(
+        plan: &WireCostShardPlan,
+        macro_cell_idx: usize,
+    ) -> CountyShardId {
+        let shard_id = plan.cell_to_shard.get(macro_cell_idx).copied().unwrap_or(0);
+        CountyShardId(shard_id)
+    }
+
+    /// Deterministically populate `total_residents` (e.g. `102,400`) across `plan.num_shards`
+    /// shards directly following a verified [`WireCostShardPlan`] so every macro cell's residents
+    /// spawn in their commute-optimized shard with full `SLSHRD01` Merkle & funds integrity.
+    pub fn new_seeded_with_wire_cost_plan(
+        seed: u64,
+        generator_version: u32,
+        total_residents: usize,
+        plan: &WireCostShardPlan,
+    ) -> Result<Self, SaveError> {
+        if !plan.verify_integrity() || plan.num_shards == 0 || plan.num_shards > 64 {
+            return Err(SaveError::Binary(
+                "invalid or corrupt WireCostShardPlan for county seeding".into(),
+            ));
+        }
+        let max_total = plan.num_shards.saturating_mul(MAX_SIM_AGENTS);
+        if total_residents == 0 || total_residents > max_total {
+            return Err(SaveError::Binary(
+                "total county residents outside supported wire-cost shard capacity".into(),
+            ));
+        }
+
+        let grid_dim = plan.grid_dim;
+        let n_cells = grid_dim * grid_dim;
+        let (shards_x, shards_y) = factor_shard_grid(plan.num_shards);
+        let half_gx = (shards_x as i32) / 2;
+        let half_gy = (shards_y as i32) / 2;
+        let min_x = -half_gx * COUNTY_SECTOR_SPAN_M;
+        let min_y = -half_gy * COUNTY_SECTOR_SPAN_M;
+        let county_span_x = (shards_x as i32) * COUNTY_SECTOR_SPAN_M;
+        let county_span_y = (shards_y as i32) * COUNTY_SECTOR_SPAN_M;
+        let cell_span_x = (county_span_x / (grid_dim as i32)).max(64);
+        let cell_span_y = (county_span_y / (grid_dim as i32)).max(64);
+
+        let mut shard_cells: Vec<Vec<usize>> =
+            vec![Vec::with_capacity(plan.cells_per_shard); plan.num_shards];
+        for cell_idx in 0..n_cells {
+            let sid = Self::assign_shard_via_wire_cost_plan(plan, cell_idx);
+            shard_cells[usize::from(sid.0)].push(cell_idx);
+        }
+
+        let base_per_cell = total_residents / n_cells;
+        let rem_cells = total_residents % n_cells;
+
+        struct WireCostShardSpec {
+            id: u16,
+            grid_coord: (i32, i32),
+            center: Point,
+            cells: Vec<(usize, usize, usize)>, // (macro_cell_idx, count, global_start)
+            total_count: usize,
+        }
+
+        let mut cell_starts = vec![0_usize; n_cells];
+        let mut cursor = 0_usize;
+        for (cell_idx, start_slot) in cell_starts.iter_mut().enumerate() {
+            *start_slot = cursor;
+            cursor += base_per_cell + usize::from(cell_idx < rem_cells);
+        }
+
+        let mut specs = Vec::with_capacity(plan.num_shards);
+        for (s_idx, cells) in shard_cells.into_iter().enumerate() {
+            let gx = (s_idx % shards_x) as i32 - half_gx;
+            let gy = (s_idx / shards_x) as i32 - half_gy;
+            let mut sum_x = 0_i64;
+            let mut sum_y = 0_i64;
+            let mut cell_specs = Vec::with_capacity(cells.len());
+            let mut total_count = 0_usize;
+            for &c_idx in &cells {
+                let cx = (c_idx % grid_dim) as i32;
+                let cy = (c_idx / grid_dim) as i32;
+                sum_x += i64::from(min_x + cx * cell_span_x + cell_span_x / 2);
+                sum_y += i64::from(min_y + cy * cell_span_y + cell_span_y / 2);
+                let cnt = base_per_cell + usize::from(c_idx < rem_cells);
+                cell_specs.push((c_idx, cnt, cell_starts[c_idx]));
+                total_count += cnt;
+            }
+            if total_count > MAX_SIM_AGENTS {
+                return Err(SaveError::Binary(
+                    "wire-cost shard exceeds MAX_SIM_AGENTS".into(),
+                ));
+            }
+            let denom = cells.len().max(1) as i64;
+            let center = Point::new((sum_x / denom) as i32, (sum_y / denom) as i32);
+            specs.push(WireCostShardSpec {
+                id: s_idx as u16,
+                grid_coord: (gx, gy),
+                center,
+                cells: cell_specs,
+                total_count,
+            });
+        }
+
+        let shards: Result<Vec<CountyAgentShard>, SaveError> = specs
+            .into_par_iter()
+            .map(|spec| {
+                let mut shard = CountyAgentShard::with_capacity(
+                    CountyShardId(spec.id),
+                    spec.grid_coord,
+                    spec.center,
+                    spec.total_count,
+                );
+                let mut local_spawned = 0_usize;
+                for (c_idx, cnt, global_start) in spec.cells {
+                    let cx = (c_idx % grid_dim) as i32;
+                    let cy = (c_idx / grid_dim) as i32;
+                    let cell_cx = min_x + cx * cell_span_x + cell_span_x / 2;
+                    let cell_cy = min_y + cy * cell_span_y + cell_span_y / 2;
+                    let half_box = (cell_span_x.min(cell_span_y) / 4).clamp(32, 192);
+                    let span_u = (half_box * 2) as u64;
+
+                    for local_i in 0..cnt {
+                        let global_id = (global_start + local_i) as u64 + 1;
+                        let h0 = splitmix64(seed ^ global_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let h1 = splitmix64(h0 ^ 0xBF58_476D_1CE4_E5B9);
+
+                        let px = cell_cx - half_box + (((h0 >> 8) % span_u) as i32);
+                        let py = cell_cy - half_box + (((h0 >> 22) % span_u) as i32);
+                        let dx = (((h1 % 161) as i32) - 80).clamp(-120, 120);
+                        let dy = ((((h1 >> 12) % 161) as i32) - 80).clamp(-120, 120);
+                        let wx = px + dx;
+                        let wy = py + dy;
+
+                        let tier = if spec.id == 0 && local_spawned < 4_096 {
+                            SimTier::Tier0 as u8
+                        } else if spec.id == 0 {
+                            SimTier::Tier1 as u8
+                        } else {
+                            SimTier::Tier2 as u8
+                        };
+                        let hunger = (10 + (h0 >> 40) % 35) as u8;
+                        let fatigue = (8 + (h0 >> 48) % 30) as u8;
+                        let age_years = (18 + (h1 >> 32) % 62) as u8;
+                        let temperament = ((h1 >> 40) & 0xFF) as u8;
+
+                        let aid = shard
+                            .agents
+                            .spawn(
+                                AgentKinematic {
+                                    pos_x: px,
+                                    pos_y: py,
+                                    sub_x: 0,
+                                    sub_y: 0,
+                                    vel_x: 0,
+                                    vel_y: 0,
+                                    goal_x: wx,
+                                    goal_y: wy,
+                                    level: 0,
+                                    facing: ((h0 >> 36) & 3) as u8,
+                                    tier,
+                                    activity: ((h1 >> 28) & 7) as u8,
+                                    blocked_ticks: 0,
+                                    hold: 0,
+                                    flags: FLAG_ALIVE | FLAG_HOUSEHOLD,
+                                },
+                                AgentWarm {
+                                    stable_id: global_id,
+                                    hunger,
+                                    fatigue,
+                                    temperament,
+                                    age_years,
+                                    carrying: 0,
+                                    flags: 0,
+                                    meals: ((h1 >> 48) & 7) as u32,
+                                    jobs: ((h1 >> 52) & 15) as u32,
+                                },
+                            )
+                            .map_err(|e| SaveError::Binary(e.to_string()))?;
+
+                        let mut needs = shard.agents.needs_of(aid);
+                        needs.thirst = (12 + ((h1 >> 20) % 24)) as u8;
+                        needs.warmth = 50;
+                        needs.hygiene = (82 + ((h0 >> 56) % 18)) as u8;
+                        needs.health = 96;
+                        needs.stress = (8 + ((h1 >> 56) % 20)) as u8;
+                        needs.morale = (68 + ((h0 >> 32) % 26)) as u8;
+                        shard.agents.set_needs(aid, needs);
+
+                        shard.profiles.push(CompactShardResidentProfile {
+                            dna_seed: h0 ^ h1.rotate_left(17),
+                            home_x: px,
+                            home_y: py,
+                            work_x: wx,
+                            work_y: wy,
+                            savings_cents: 45_000 + ((h1 & 0xFFFF) as i32) * 5,
+                            conatus_q15: (19_000 + ((h0 >> 16) & 0x1FFF) as u16).min(32_767),
+                            sleep_debt_q8: ((h1 >> 16) & 0x01FF) as u16,
+                        });
+                        local_spawned += 1;
+                    }
+                }
+                Ok(shard)
+            })
+            .collect();
+
+        Ok(Self {
+            seed,
+            generator_version,
+            tick: 0,
+            shards: shards?,
+        })
+    }
+
+    /// Deterministically rebalance an existing [`CountyShardedAgentStore`] across shards according
+    /// to a verified [`WireCostShardPlan`], transferring every misplaced resident atomically via
+    /// [`Self::migrate_resident_between_shards`] while conserving exact population, funds, and
+    /// `SLSHRD01` Merkle integrity.
+    pub fn rebalance_via_wire_cost_plan(
+        &mut self,
+        plan: &WireCostShardPlan,
+    ) -> Result<Vec<ResidentMigrationReceipt>, SaveError> {
+        if !plan.verify_integrity() || plan.num_shards != self.shards.len() {
+            return Err(SaveError::Binary(
+                "WireCostShardPlan shard count mismatch or invalid integrity".into(),
+            ));
+        }
+        let (shards_x, shards_y) = factor_shard_grid(self.shards.len());
+        let mut pending: Vec<(u64, CountyShardId, CountyShardId, Point)> = Vec::new();
+        for shard in &self.shards {
+            for (idx, k) in shard.agents.kinematics.iter().enumerate() {
+                if (k.flags & FLAG_ALIVE) == 0 {
+                    continue;
+                }
+                let stable_id = shard.agents.warm[idx].stable_id;
+                if stable_id == 0 {
+                    continue;
+                }
+                let home_pos = shard
+                    .profiles
+                    .get(idx)
+                    .map(|p| Point::new(p.home_x, p.home_y))
+                    .unwrap_or_else(|| Point::new(k.pos_x, k.pos_y));
+                let macro_idx =
+                    macro_cell_index_for_county_point(home_pos, plan.grid_dim, shards_x, shards_y);
+                let target_shard = Self::assign_shard_via_wire_cost_plan(plan, macro_idx);
+                if target_shard != shard.shard_id {
+                    let pos = Point::new(k.pos_x, k.pos_y);
+                    pending.push((stable_id, shard.shard_id, target_shard, pos));
+                }
+            }
+        }
+        pending.sort_unstable_by_key(|&(sid, _, _, _)| sid);
+        let mut receipts = Vec::with_capacity(pending.len());
+        for (sid, from_s, to_s, pos) in pending {
+            receipts.push(self.migrate_resident_between_shards(sid, from_s, to_s, pos)?);
+        }
+        Ok(receipts)
     }
 
     /// Deterministically resolve the owning spatial [`CountyShardId`] nearest to world `pos`.
@@ -2527,5 +3327,165 @@ mod tests {
         assert_eq!(moved[0].to_shard, CountyShardId(3));
         assert_eq!(county.total_active_residents(), 64);
         assert_eq!(county.total_county_savings_cents(), funds_before);
+    }
+
+    #[test]
+    fn p23_cauchy_mean_width_2d_exact_analytic_and_4x4_isoperimetric_floor() {
+        // Degenerate point sets: 0, 1, and 2 points (segment mean width = 2L / π).
+        assert_eq!(convex_hull_mean_width_2d(&[]), 0.0);
+        assert_eq!(convex_hull_mean_width_2d(&[(3.0, 4.0)]), 0.0);
+        assert_eq!(convex_hull_mean_width_2d(&[(3.0, 4.0), (3.0, 4.0)]), 0.0);
+        let seg_mw = convex_hull_mean_width_2d(&[(0.0, 0.0), (5.0, 0.0), (2.5, 0.0)]);
+        assert!((seg_mw - 10.0 / std::f64::consts::PI).abs() < 1e-12);
+
+        // Unit square [0, 3] x [0, 3] (4x4 integer lattice block): perimeter = 12, MW = 12 / π.
+        let mut block_4x4 = Vec::with_capacity(16);
+        for y in 0..4 {
+            for x in 0..4 {
+                block_4x4.push((f64::from(x), f64::from(y)));
+            }
+        }
+        let block_mw = convex_hull_mean_width_2d(&block_4x4);
+        assert!((block_mw - 12.0 / std::f64::consts::PI).abs() < 1e-12);
+        // 16 compact 4x4 blocks match the exact 61.11549814728781 isoperimetric floor.
+        let total_floor = 16.0 * block_mw;
+        assert!((total_floor - 192.0 / std::f64::consts::PI).abs() < 1e-11);
+        assert!((total_floor - 61.115_498_147_287_81).abs() < 1e-11);
+    }
+
+    #[test]
+    fn p23_wire_cost_shard_plan_102k_merkle_funds_and_rebalance_continuity() {
+        // Construct a 16x16 grid with a strong primate CBD straddling the 4-way Morton seam
+        // around (3..5, 3..5) so Morton Z-Order splits the CBD across 4 shards, whereas
+        // Compact-KL consolidates the CBD into one compact shard.
+        let grid_dim = 16_usize;
+        let num_shards = 16_usize;
+        let coords: Vec<(f64, f64)> = (0..grid_dim * grid_dim)
+            .map(|i| ((i % grid_dim) as f64, (i / grid_dim) as f64))
+            .collect();
+        let cbd_cells: Vec<usize> = [
+            (3, 3),
+            (4, 3),
+            (5, 3),
+            (3, 4),
+            (4, 4),
+            (5, 4),
+            (3, 5),
+            (4, 5),
+            (5, 5),
+        ]
+        .iter()
+        .map(|&(x, y)| y * grid_dim + x)
+        .collect();
+        let mut od_edges = Vec::new();
+        for &u in &cbd_cells {
+            for &v in &cbd_cells {
+                od_edges.push((u, v, if u == v { 120.0 } else { 85.0 }));
+            }
+        }
+
+        let plan = optimize_commute_wire_cost_shards(grid_dim, num_shards, &od_edges, &coords);
+        let plan_repeat =
+            optimize_commute_wire_cost_shards(grid_dim, num_shards, &od_edges, &coords);
+        assert!(plan.verify_integrity());
+        assert_eq!(plan.plan_blake3, plan_repeat.plan_blake3);
+        assert_eq!(plan.cell_to_shard, plan_repeat.cell_to_shard);
+        assert!(
+            plan.morton_cut_pct > 0.50,
+            "Morton 4x4 seam should split the straddling CBD: {:.3}",
+            plan.morton_cut_pct
+        );
+        assert!(
+            plan.wire_cost_cut_pct <= 0.10,
+            "Compact-KL should consolidate the straddling CBD: {:.3}",
+            plan.wire_cost_cut_pct
+        );
+        assert!(
+            plan.cut_reduction_vs_morton >= 5.0,
+            "expected >= 5x reduction on straddling CBD, got {:.2}x",
+            plan.cut_reduction_vs_morton
+        );
+        assert!(
+            plan.cauchy_mean_width_total <= plan.isoperimetric_floor * 1.12,
+            "Cauchy mean-width {:.3} exceeded 1.12x floor {:.3}",
+            plan.cauchy_mean_width_total,
+            plan.isoperimetric_floor * 1.12
+        );
+
+        // 1. Direct 102,400-resident wire-cost seeded store: Merkle SLSHRD01 + funds + migrations.
+        let mut seeded = CountyShardedAgentStore::new_seeded_with_wire_cost_plan(
+            42,
+            300,
+            DEFAULT_SOAK_RESIDENTS,
+            &plan,
+        )
+        .expect("seed 102,400 residents via WireCostShardPlan");
+        assert_eq!(seeded.shard_count(), DEFAULT_COUNTY_SHARD_COUNT);
+        assert_eq!(seeded.total_active_residents(), DEFAULT_SOAK_RESIDENTS);
+        let seeded_funds = seeded.total_county_savings_cents();
+        assert!(seeded_funds > 0);
+        for (idx, shard) in seeded.shards().iter().enumerate() {
+            assert_eq!(
+                shard.agents.len(),
+                DEFAULT_SOAK_RESIDENTS / DEFAULT_COUNTY_SHARD_COUNT,
+                "shard {idx} balanced resident count"
+            );
+        }
+
+        let (seeded_bundle, _, _) = seeded
+            .serialize_dirty_shards_slsave01()
+            .expect("serialize wire-cost seeded 102,400-resident SLSHRD01 bundle");
+        let seeded_merkle = verify_sharded_merkle_integrity(&seeded_bundle)
+            .expect("Merkle verification on wire-cost seeded 102k county");
+        assert_eq!(seeded_merkle.total_residents, DEFAULT_SOAK_RESIDENTS as u32);
+        let seeded_digest = seeded.state_blake3_digest();
+        let reloaded = CountyShardedAgentStore::from_sharded_slsave01(&seeded_bundle)
+            .expect("cold reload wire-cost seeded 102k county");
+        assert_eq!(reloaded.total_active_residents(), DEFAULT_SOAK_RESIDENTS);
+        assert_eq!(reloaded.total_county_savings_cents(), seeded_funds);
+        assert_eq!(reloaded.state_blake3_digest(), seeded_digest);
+
+        // 2. Rebalance an existing 102,400-resident standard county onto the wire-cost plan:
+        // verifies migration receipts, exact population & funds conservation, and SLSHRD01 Merkle.
+        let mut county =
+            CountyShardedAgentStore::new_seeded_county(42, 300, DEFAULT_SOAK_RESIDENTS)
+                .expect("seed baseline 102,400-resident county");
+        let funds_before = county.total_county_savings_cents();
+        let receipts = county
+            .rebalance_via_wire_cost_plan(&plan)
+            .expect("rebalance 102k county via WireCostShardPlan");
+        assert!(
+            !receipts.is_empty(),
+            "rebalancing from row-major sectors to wire-cost plan must emit migration receipts"
+        );
+        assert_eq!(county.total_active_residents(), DEFAULT_SOAK_RESIDENTS);
+        assert_eq!(county.total_county_savings_cents(), funds_before);
+
+        // Verify every migrated resident is discoverable in its new shard with exact funds.
+        for r in receipts.iter().take(64) {
+            let (sh, aid) = county
+                .find_resident_by_stable_id(r.stable_id)
+                .expect("rebalanced resident present");
+            assert_eq!(sh, r.to_shard);
+            assert_eq!(aid, r.to_agent_id);
+            let prof = county.shard(sh).expect("shard present").profiles[aid.0 as usize];
+            assert_eq!(prof.savings_cents, r.savings_cents);
+        }
+
+        let rebal_digest = county.state_blake3_digest();
+        let (rebal_bundle, _, _) = county
+            .serialize_dirty_shards_slsave01()
+            .expect("serialize rebalanced 102k SLSHRD01 bundle");
+        let rebal_merkle = verify_sharded_merkle_integrity(&rebal_bundle)
+            .expect("Merkle integrity after 102k wire-cost rebalance");
+        assert_eq!(rebal_merkle.total_residents, DEFAULT_SOAK_RESIDENTS as u32);
+        let rebal_reloaded = CountyShardedAgentStore::from_sharded_slsave01(&rebal_bundle)
+            .expect("reload rebalanced 102k county");
+        assert_eq!(
+            rebal_reloaded.total_active_residents(),
+            DEFAULT_SOAK_RESIDENTS
+        );
+        assert_eq!(rebal_reloaded.total_county_savings_cents(), funds_before);
+        assert_eq!(rebal_reloaded.state_blake3_digest(), rebal_digest);
     }
 }

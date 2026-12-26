@@ -804,6 +804,38 @@ impl PseudoSurveyDataset {
     pub fn quota_for(&self, family: FacilityFamily) -> Option<&FacilityQuotaSpec> {
         self.facility_quotas.iter().find(|q| q.family == family)
     }
+
+    /// Read-only `P23` bridge optimizing `P7` county shard boundaries from this survey's
+    /// `16×16` spatial field (`self.spatial_field`) and commute OD flows (`self.commute_od_flows`)
+    /// via the empirically proven Euclidean Wire-Cost (`Compact-KL`) partitioner.
+    pub fn optimize_p7_commute_shards(
+        &self,
+        num_shards: usize,
+    ) -> crate::county_shards::WireCostShardPlan {
+        let grid_dim = self.spatial_field.width.min(self.spatial_field.height);
+        let n_cells = grid_dim.saturating_mul(grid_dim);
+        let mut cell_coords = Vec::with_capacity(n_cells);
+        for cell in self.spatial_field.cells.iter().take(n_cells) {
+            cell_coords.push((f64::from(cell.cell_x), f64::from(cell.cell_y)));
+        }
+        let od_edges: Vec<(usize, usize, f64)> = self
+            .commute_od_flows
+            .iter()
+            .map(|flow| {
+                (
+                    usize::from(flow.origin_cell),
+                    usize::from(flow.destination_cell),
+                    flow.daily_commuters,
+                )
+            })
+            .collect();
+        crate::county_shards::optimize_commute_wire_cost_shards(
+            grid_dim,
+            num_shards,
+            &od_edges,
+            &cell_coords,
+        )
+    }
 }
 
 /// Macro-equilibrium UN-guided pseudo-survey synthesizer.
@@ -3438,9 +3470,12 @@ fn hypot_km(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use super::*;
+
+    static V300_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn pseudo_survey_contracts_conservation_signature_and_json_roundtrip() {
@@ -3519,6 +3554,7 @@ mod tests {
 
     #[test]
     fn closed_loop_real_pcg_evaluation_on_v300_seed_42_and_seed_573114() {
+        let _serial = V300_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _ = crate::commonsense::default_diagram();
 
         let cache_dir = std::env::temp_dir().join("sl_v300_atlas_cache");
@@ -3658,6 +3694,7 @@ mod tests {
 
     #[test]
     fn upstream_settlement_survey_priors_and_demographic_quota_verification() {
+        let _serial = V300_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _ = crate::commonsense::default_diagram();
         let cache_dir = std::env::temp_dir().join("sl_v300_atlas_cache");
         let world = RegionalWorld::load_or_build_cached_in(
@@ -3712,5 +3749,103 @@ mod tests {
                 .settlement_survey_prior_hint_for_point(world.spawn())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn p23_wire_cost_commute_shards_seed_42_and_573114_preserve_signatures_and_beat_morton() {
+        let _serial = V300_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::commonsense::default_diagram();
+        let cache_dir = std::env::temp_dir().join("sl_v300_atlas_cache");
+
+        let expected_seeds: [(u64, u64, f64); 2] = [
+            (42_u64, 0xf67a_477a_8b0b_a43b_u64, 3.0),
+            (573_114_u64, 0x96bf_0b74_6f31_49b9_u64, 1.5),
+        ];
+
+        for (seed, expected_sig, min_reduction_vs_morton) in expected_seeds {
+            let world = RegionalWorld::load_or_build_cached_in(
+                seed,
+                worldgen::PCG_V2_REGION_GENERATOR_VERSION,
+                &cache_dir,
+            )
+            .expect("v300 RegionalWorld");
+            let params = PseudoSurveyParams::inferred_from_regional_world(&world);
+            let dataset = OntologicalSurveySynthesizer::synthesize(&params);
+
+            // Preserve bit-identical UN/WHO quota signatures & 12/12 Balanced calibration!
+            assert_eq!(
+                dataset.signature_blake3_64, expected_sig,
+                "seed {seed} SLSURV01 signature drifted: got 0x{:016x}, expected 0x{:016x}",
+                dataset.signature_blake3_64, expected_sig
+            );
+            let report = evaluate_survey_vs_realized_pcg(&dataset, &world);
+            let balanced = report
+                .category_comparisons
+                .iter()
+                .filter(|c| c.status == RealizationBalanceStatus::Balanced)
+                .count();
+            assert_eq!(
+                balanced, 12,
+                "seed {seed} closed-loop calibration must remain 12/12 Balanced"
+            );
+
+            let t0 = Instant::now();
+            let plan = dataset.optimize_p7_commute_shards(16);
+            let opt_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let plan_repeat = dataset.optimize_p7_commute_shards(16);
+
+            assert!(plan.verify_integrity());
+            assert_eq!(
+                plan.plan_blake3, plan_repeat.plan_blake3,
+                "seed {seed} plan_blake3 must be bit-identical across repeated runs"
+            );
+            assert_eq!(plan.cell_to_shard, plan_repeat.cell_to_shard);
+            assert_eq!(plan.grid_dim, SURVEY_GRID_DIM);
+            assert_eq!(plan.num_shards, 16);
+            assert_eq!(plan.cells_per_shard, 16);
+
+            // Verify read-only bridge did not mutate dataset signature.
+            assert_eq!(dataset.compute_signature_blake3_64(), expected_sig);
+
+            println!(
+                "[P23-WIRECOST seed={seed}] opt={opt_ms:.3}ms row_cut={:.2}% morton_cut={:.2}% wire_cut={:.2}% \
+                 reduction_vs_morton={:.2}x row_mw={:.2} morton_mw={:.2} wire_mw={:.2} floor={:.2} \
+                 swaps={} passes={} blake3={:02x}{:02x}{:02x}{:02x}",
+                plan.row_major_cut_pct * 100.0,
+                plan.morton_cut_pct * 100.0,
+                plan.wire_cost_cut_pct * 100.0,
+                plan.cut_reduction_vs_morton,
+                plan.row_major_mean_width_total,
+                plan.morton_mean_width_total,
+                plan.cauchy_mean_width_total,
+                plan.isoperimetric_floor,
+                plan.kl_swaps_accepted,
+                plan.kl_passes,
+                plan.plan_blake3[0],
+                plan.plan_blake3[1],
+                plan.plan_blake3[2],
+                plan.plan_blake3[3],
+            );
+
+            assert!(
+                plan.wire_cost_cut_pct <= 0.25,
+                "seed {seed} wire_cost_cut_pct {:.4} > 0.25",
+                plan.wire_cost_cut_pct
+            );
+            assert!(
+                plan.cut_reduction_vs_morton >= min_reduction_vs_morton,
+                "seed {seed} cut_reduction_vs_morton {:.2}x < {:.1}x (morton={:.4}, wire={:.4})",
+                plan.cut_reduction_vs_morton,
+                min_reduction_vs_morton,
+                plan.morton_cut_pct,
+                plan.wire_cost_cut_pct
+            );
+            assert!(
+                plan.cauchy_mean_width_total <= plan.isoperimetric_floor * 1.12,
+                "seed {seed} cauchy_mean_width_total {:.3} > 1.12x floor {:.3}",
+                plan.cauchy_mean_width_total,
+                plan.isoperimetric_floor * 1.12
+            );
+        }
     }
 }

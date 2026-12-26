@@ -1,6 +1,6 @@
 # Survival Lab Reports & Verification Index
 
-Canonical repository index of execution plans, engineering evidence dossiers, automated quality gates, and wave milestones (`v215` baseline through `v55+` Living World Waves 1–12).
+Canonical repository index of execution plans, engineering evidence dossiers, automated quality gates, and wave milestones (`v215` baseline through `v55+` Living World Waves 1–13).
 
 ## 1. Authoritative Anchors
 
@@ -15,7 +15,7 @@ Canonical repository index of execution plans, engineering evidence dossiers, au
 | [`docs/building-generation.md`](../docs/building-generation.md) | Architectural grammar, design schools, and room/fixture siting specification |
 | [`docs/illinois-district-patterns.md`](../docs/illinois-district-patterns.md) | Measured Midwest block proportions, freight corridors, and commercial frontage studies |
 
-## 2. Living-World Wave Milestones (Waves 1–12)
+## 2. Living-World Wave Milestones (Waves 1–13)
 
 | Wave | Milestone Scope | Key Verified Artifacts & Code Paths |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ Canonical repository index of execution plans, engineering evidence dossiers, au
 | **Wave 9–10** | Systemic visual/terrain/vehicle/weather remediation, stratified `P19` survey realization & active upstream prior steering, live runtime `P21` *Farcamp* fold/unfold/migration wiring with zero double-counting & walkable spawns, thread-safe atlas cache atomic temp-file writes, and `G3` Wave 10 orphan-wiring closure | `crates/sandbox_world/src/pseudo_survey.rs`, `crates/sandbox_world/src/farcamp_wave.rs`, `crates/sandbox_world/src/lib.rs`, `crates/sandbox_world/src/frontier_critic_engine.rs`, `crates/worldgen/src/region.rs`, `crates/worldgen/src/regional.rs` |
 | **Wave 11** | `P2` visual polish (sedan headroom/tinted glass/flush tail-lamps, upright lifted rain umbrellas & plaza grounding, beveled winter snowbanks, `D8` dark-night movie gate), honest closed-loop `P19` calibration across `420` settlements (`12/12` Balanced on Seeds `42` & `573114`, `overall_fit 0.940 / 0.921`, `recs=0`), and RTX 4090 `30 fps` H.264/ALAC walkthrough reels | `crates/worldgen/src/regional/survey_facilities.rs`, `crates/worldgen/src/regional/zoning.rs`, `crates/sandbox_world/src/pseudo_survey.rs`, `crates/bevy_client/src/assembly_view/parking.rs`, `crates/bevy_client/src/character_cast.rs`, `crates/bevy_client/src/assembly_view/non_grid.rs`, `crates/bevy_client/src/native_movie.rs` |
 | **Wave 12** | Recursive SOTA Visual Challenge (`Iter 0 -> 1 -> 2`, composite `3.18 -> 3.89 -> 7.06 / 10.0`): `--camera-mode plan` + solar HUD readout, LINDEN `RotatedFocalMask` cool-slate surround & matte poché, unburied `v400` Floor +3 Apartments, subdivided DEM-draped reflecting water basin with slender multi-stemmed tree islands, hydrangeas & bollards, shoe-flush/zero-clip actors, fog-free shadowed tavern ArchViz, residential `21:14` `P17` streetlamps, anti-moiré SSR puddles, and RTX 4090 showcase reels (`0` GPU errors, `0` black frames) | `crates/bevy_client/src/lighting_cycle.rs`, `crates/bevy_client/src/assembly_view/{third_places.rs,civic.rs,outdoors.rs,chunk.rs,non_grid.rs,quality.rs,interior_light.rs,surfaces.rs,cellar.rs}`, `crates/bevy_client/src/character_cast.rs`, `assets/shaders/{interior_visibility.wesl,patchy_wetness.wesl,water.wesl}` |
+| **Wave 13** | `P23` Empirically Proven Tensor-Network & Wire-Cost Integration (`3/3` live wired in `audit_wave13_p23_live_wiring`): exact `ChristallerTtn` + `HybridRingTtn` (`N=420` `111.9/115.0 KB`, `26.6–41.9 µs`, `<=5.8e-16` L1, live in `FarcampWaveField`), `TT-SVD` ($\chi = 6$) `SmoothGiTensorTrain` (`2,596 B` `SLGI01`, `18.93×`, `0.21–0.24%` RMSE / `52.5–53.8 dB`, `42` FMAs, live RTX 4090 Plate B/D GI gain with `0` GPU errors), and `P7` Euclidean Wire-Cost (`Compact-KL`) commute shards (`12.18% / 13.07%` cut, `4.19× / 2.73×` vs Morton, `1.04–1.06×` Cauchy floor, `102.4k` `SLSHRD01` Merkle & `12/12` `SLSURV01` preserved) | `crates/sandbox_world/src/{tensor_network.rs,farcamp_wave.rs,county_shards.rs,pseudo_survey.rs,frontier_critic_engine.rs,lib.rs}`, `crates/art_baker/src/{tensor_field.rs,lib.rs}`, `crates/bevy_client/src/{smooth_gi_tt.rs,lighting_cycle.rs,lib.rs}` |
 
 ## 3. Executable Quality & Truth Gates
 

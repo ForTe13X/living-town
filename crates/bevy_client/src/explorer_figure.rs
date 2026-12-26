@@ -110,8 +110,8 @@ type Rgb = [u8; 3];
 const PARKA: Rgb = [190, 108, 52];
 const SEAM: Rgb = [126, 68, 40];
 const DENIM: Rgb = [68, 86, 96];
-const BOOT: Rgb = [78, 65, 60];
-const SOLE: Rgb = [64, 64, 62];
+const BOOT: Rgb = [82, 68, 64];
+const SOLE: Rgb = [68, 68, 66];
 const CANVAS: Rgb = [92, 111, 90];
 const TRIM: Rgb = [177, 157, 114];
 const SKIN: Rgb = [182, 128, 92];
@@ -121,17 +121,43 @@ const HAIR: Rgb = [76, 64, 60];
 struct Surface {
     pos: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
 }
 
 impl Surface {
     fn tri(&mut self, a: Vec3, b: Vec3, c: Vec3, color: Rgb) {
-        let normal = (b - a).cross(c - a).normalize().to_array();
+        let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
         let [r, g, b8] = color;
-        let rgba = Color::srgb_u8(r, g, b8).to_linear().to_f32_array();
-        self.pos.extend([a.to_array(), b.to_array(), c.to_array()]);
-        self.normals.extend([normal; 3]);
-        self.colors.extend([rgba; 3]);
+        let base_lin = Color::srgb_u8(r, g, b8).to_linear().to_f32_array();
+        let is_skin = color == SKIN;
+        for v in [a, b, c] {
+            // Cylindrical / triplanar world-meter UV mapping so woven fabric PBR maps project cleanly.
+            let uv = if normal.y.abs() > 0.75 {
+                [v.x * 4.5 + 0.5, v.z * 4.5 + 0.5]
+            } else {
+                let az = v.z.atan2(v.x) / std::f32::consts::TAU + 0.5;
+                [az * 3.0, v.y * 4.5]
+            };
+            // Subtle playable-distance seam/fold & facial/neck micro-shading tonal variation.
+            let fold = 0.032 * (v.y * 34.0 + v.x * 22.0).sin() * (v.z * 19.0).cos();
+            let hemi = 0.96 + 0.05 * normal.y.clamp(-1.0, 1.0);
+            let neck_ao = if is_skin && (0.0..=0.085).contains(&v.y) {
+                0.91
+            } else {
+                1.0
+            };
+            let k = ((1.0 + fold) * hemi * neck_ao).clamp(0.84, 1.07);
+            self.pos.push(v.to_array());
+            self.normals.push(normal.to_array());
+            self.uvs.push(uv);
+            self.colors.push([
+                (base_lin[0] * k).clamp(0.048, 1.0),
+                (base_lin[1] * k).clamp(0.048, 1.0),
+                (base_lin[2] * k).clamp(0.048, 1.0),
+                1.0,
+            ]);
+        }
     }
 
     /// Stack clipped elliptical cross-sections. Each row is height, half-width,
@@ -169,13 +195,16 @@ impl Surface {
     }
 
     fn mesh(self) -> Mesh {
-        Mesh::new(
+        let mut m = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
         )
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        let _ = crate::character_cast::ensure_character_tangents(&mut m);
+        m
     }
 }
 
@@ -2395,8 +2424,44 @@ pub(super) fn spawn(
     articulated_boots: bool,
     skin_assets: Option<&AssetServer>,
 ) {
+    let fabric_nrm = skin_assets.map(|server| {
+        server
+            .load_builder()
+            .with_settings(|s: &mut bevy::image::ImageLoaderSettings| {
+                s.is_srgb = false;
+                s.sampler =
+                    bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+                        address_mode_u: bevy::image::ImageAddressMode::Repeat,
+                        address_mode_v: bevy::image::ImageAddressMode::Repeat,
+                        anisotropy_clamp: 8,
+                        ..bevy::image::ImageSamplerDescriptor::linear()
+                    });
+            })
+            .load("kits/characters/textures/wardrobe_fabrics-nor_gl.ktx2")
+    });
+    let fabric_arm = skin_assets.map(|server| {
+        server
+            .load_builder()
+            .with_settings(|s: &mut bevy::image::ImageLoaderSettings| {
+                s.is_srgb = false;
+                s.sampler =
+                    bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+                        address_mode_u: bevy::image::ImageAddressMode::Repeat,
+                        address_mode_v: bevy::image::ImageAddressMode::Repeat,
+                        anisotropy_clamp: 8,
+                        ..bevy::image::ImageSamplerDescriptor::linear()
+                    });
+            })
+            .load("kits/characters/textures/wardrobe_fabrics-arm.ktx2")
+    });
     let paint = materials.add(StandardMaterial {
-        perceptual_roughness: 0.89,
+        normal_map_texture: fabric_nrm,
+        metallic_roughness_texture: fabric_arm.clone(),
+        occlusion_texture: fabric_arm,
+        perceptual_roughness: 0.92,
+        reflectance: 0.26,
+        clearcoat: 0.06,
+        clearcoat_perceptual_roughness: 0.82,
         ..default()
     });
     let mut mesh = |surface: Surface| {
@@ -5600,5 +5665,30 @@ mod tests {
                 "cuff radius ({c_r:.4}) must integrate cleanly with sleeve ({s_r:.4})"
             );
         }
+    }
+
+    #[test]
+    fn procedural_explorer_surface_meshes_emit_uvs_tangents_and_non_flat_garment_shading() {
+        use bevy::mesh::VertexAttributeValues;
+
+        let torso = body().mesh();
+        assert!(
+            torso.attribute(Mesh::ATTRIBUTE_UV_0).is_some(),
+            "explorer body surface must emit UV_0 for woven fabric normal/ARM binding"
+        );
+        let Some(VertexAttributeValues::Float32x4(cols)) = torso.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("missing vertex colors on explorer body");
+        };
+        let min_r = cols.iter().map(|c| c[0]).fold(f32::INFINITY, f32::min);
+        let max_r = cols.iter().map(|c| c[0]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_r >= 0.048 - 1e-4,
+            "explorer garment linear vertex albedo must stay >= 0.048 floor, got {min_r:.4}"
+        );
+        assert!(
+            max_r - min_r > 0.10,
+            "explorer parka/denim torso must carry rich non-flat tonal variation"
+        );
     }
 }

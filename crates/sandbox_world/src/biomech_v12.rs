@@ -2556,6 +2556,999 @@ pub fn step_inertia_bounded_tool_swing(
     }
 }
 
+// ============================================================================
+// Wave 15 Phase B3 (`P26`): Embodied Terrain/Curb/Stair Foot-Plant IK,
+// Narrow-Passage Shoulder Turn-In, Crosswalk Curb-Pause Saccade,
+// Locomotion Dynamics / Wind-Angled Umbrella Overlay & Quintic Jerk Audit
+// ============================================================================
+
+/// Quintic `C^2` smoothstep (`t^3 * (10 - 15t + 6t^2)`) with zero 1st & 2nd derivatives at endpoints.
+#[inline]
+fn quintic_01(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+}
+
+/// Physical walking surface profile coupled to 2-bone knee-pole IK in [`evaluate_terrain_foot_plant`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum TerrainSurfaceProfile {
+    /// Flat level walkway (`0.0%` grade).
+    #[default]
+    Level,
+    /// Parabolic crowned carriageway (standard `2.0%` cross-slope crown height & lateral roll).
+    RoadParabolicCrown {
+        /// Road half-width from crown centerline to gutter (`m`, e.g. `3.5`).
+        half_width_m: f32,
+        /// Design cross-slope grade percentage (standard `2.0%`).
+        crown_grade_pct: f32,
+        /// Actor root lateral distance from crown centerline (`m`, `+` left / `-` right).
+        lateral_offset_m: f32,
+    },
+    /// Discrete urban sidewalk curb (standard `15 cm` = `0.15 m` vertical riser).
+    CurbStep {
+        /// Curb height (`m`, e.g. `0.15`).
+        curb_height_m: f32,
+        /// Foot traversal progress across the curb step (`0.0` gutter .. `1.0` top of curb).
+        step_progress_01: f32,
+    },
+    /// ADA-compliant curb-cut ramp (`<= 8.33%` 1:12 longitudinal slope).
+    AdaCurbCut {
+        /// Longitudinal slope percentage (`+` uphill, `-` downhill; ADA max `8.33%`).
+        slope_grade_pct: f32,
+        /// Foot forward offset relative to actor root along ramp axis (`m`).
+        forward_offset_m: f32,
+    },
+    /// Architectural staircase riser/tread (standard `17.5 cm` riser, `28–30 cm` tread).
+    StairRiser {
+        /// Individual stair riser height (`m`, e.g. `0.175`).
+        riser_height_m: f32,
+        /// Individual stair tread depth (`m`, e.g. `0.29`).
+        tread_depth_m: f32,
+        /// Relative step index delta under this foot (`+1` climbing onto next riser, `0` current tread, `-1` descending).
+        step_index_delta: i8,
+    },
+    /// Pre-sampled world surface height delta, pitch, and lateral cross-slope roll from live ECS terrain.
+    CustomSample {
+        ground_dy_m: f32,
+        slope_pitch_rad: f32,
+        cross_slope_roll_rad: f32,
+    },
+}
+
+/// Input parameters for [`evaluate_terrain_foot_plant`], coupling `solve_leg_3rocker_v12`
+/// against road crown, curbs, ADA curb-cuts, and stair risers.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TerrainFootPlantInput {
+    pub surface: TerrainSurfaceProfile,
+    /// Previous frame integrated stride phase `[0.0, 1.0)` for sub-frame contact edge detection.
+    pub prev_stride_phase: f32,
+    /// Current frame integrated stride phase `[0.0, 1.0)`.
+    pub stride_phase: f32,
+    /// Active full-cycle stride length (`m`, 2 steps).
+    pub stride_len_m: f32,
+    /// Horizontal ground speed (`m/s`).
+    pub ground_speed_mps: f32,
+    /// Frame step delta time (`s`).
+    pub dt_s: f32,
+    /// `true` for left foot, `false` for right foot.
+    pub is_left: bool,
+    /// Character height scale (`1.0` = canonical `1.72 m`).
+    pub rig_scale: f32,
+    /// Active footwear profile (all 16 `FootwearSpecV12` archetypes supported).
+    pub footwear: FootwearSpecV12,
+    /// Lateral foot offset from actor centerline (`m`, `+` left / `-` right).
+    pub foot_lateral_offset_m: f32,
+    /// Neutral hip height above root ground (`m`, e.g. `0.8983 * rig_scale`).
+    pub root_hip_height_m: f32,
+    /// Thigh segment length (`m`).
+    pub thigh_len_m: f32,
+    /// Shin segment length (`m`).
+    pub shin_len_m: f32,
+    /// Swing arc vertical foot lift above local surface (`m`, `0.0` during stance).
+    pub swing_lift_m: f32,
+    /// Optional synthetic uncoupled slip drift (`m/s`; `0.0` under stride-locked production gait).
+    pub uncoupled_slip_bias_mps: f32,
+}
+
+impl Default for TerrainFootPlantInput {
+    fn default() -> Self {
+        Self {
+            surface: TerrainSurfaceProfile::Level,
+            prev_stride_phase: 0.0,
+            stride_phase: 0.0,
+            stride_len_m: 1.30,
+            ground_speed_mps: 1.35,
+            dt_s: 1.0 / 60.0,
+            is_left: true,
+            rig_scale: 1.0,
+            footwear: FootwearSpecV12::FLAT_DEFAULT,
+            foot_lateral_offset_m: 0.105,
+            root_hip_height_m: 0.8983,
+            thigh_len_m: 0.4112,
+            shin_len_m: 0.4179,
+            swing_lift_m: 0.0,
+            uncoupled_slip_bias_mps: 0.0,
+        }
+    }
+}
+
+/// Output of [`evaluate_terrain_foot_plant`], reporting exact surface grounding, 2-bone knee-pole
+/// IK clearance, zero hyperextension, sub-frame heel-strike / toe-off contact flags, and stance slip.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TerrainFootPlantOutput {
+    /// Local terrain surface elevation delta relative to actor root ground (`m`).
+    pub foot_ground_dy: f32,
+    /// Local longitudinal surface slope pitch (`rad`, `+` uphill, `-` downhill).
+    pub foot_ground_pitch: f32,
+    /// Footwear-stabilized lateral ankle roll (`rad`, via `compute_foot_bank_rad`).
+    pub foot_ground_roll: f32,
+    /// Minimum sole probe height above local surface (`mm`, guaranteed `>= 0.0`, `0 mm` ankle sink).
+    pub sole_clearance_mm: f32,
+    /// Ankle sink depth beneath local surface (`mm`, `0.0` when cleanly grounded).
+    pub ankle_sink_mm: f32,
+    /// Knee hyperextension angle past anatomical `0°` (`deg`, strictly `0.0` with anterior knee pole).
+    pub knee_hyperextension_deg: f32,
+    /// Solved 2-bone knee flexion (`deg`).
+    pub knee_flex_deg: f32,
+    /// Solved 3-rocker ankle pitch (`deg`).
+    pub ankle_pitch_deg: f32,
+    /// Solved MTP toe roll (`deg`).
+    pub mtp_toe_deg: f32,
+    /// Sub-frame heel-strike contact trigger flag (for `footfall_audio` & `Ring-1` continuum stamps).
+    pub heel_strike_event: bool,
+    /// Sub-frame toe-off contact trigger flag.
+    pub toe_off_event: bool,
+    /// Sub-frame fractional interpolation time `[0.0, 1.0]` within `dt_s` of the contact trigger.
+    pub contact_subframe_t: f32,
+    /// Measured stance foot slip percentage (`%`, `< 2.0%` under stride-locked gait).
+    pub stance_slip_pct: f32,
+    /// Measured stance foot slip distance per step (`mm/step`, `< 8.0 mm/step` under stride-locked gait).
+    pub stance_slip_mm_per_step: f32,
+    /// Full underlying `solve_leg_3rocker_v12` output in the local surface frame.
+    pub leg_ik: LegIkOutputV12,
+}
+
+/// Evaluate terrain-coupled 2-bone knee-pole IK (`solve_leg_3rocker_v12`) across level ground,
+/// `2.0%` parabolic road crowns, `15 cm` curbs, `<= 8.33%` ADA curb-cuts, and `17.5 cm` stair risers.
+pub fn evaluate_terrain_foot_plant(inp: &TerrainFootPlantInput) -> TerrainFootPlantOutput {
+    let scale = if inp.rig_scale.is_finite() {
+        inp.rig_scale.clamp(0.72, 1.18)
+    } else {
+        1.0
+    };
+    let dt = if inp.dt_s.is_finite() && inp.dt_s > 1e-5 {
+        inp.dt_s.clamp(1.0 / 480.0, 0.10)
+    } else {
+        1.0 / 60.0
+    };
+    let stride_len = if inp.stride_len_m.is_finite() {
+        inp.stride_len_m.clamp(0.45, 2.40)
+    } else {
+        1.30
+    };
+    let speed = if inp.ground_speed_mps.is_finite() {
+        inp.ground_speed_mps.clamp(0.0, 8.0)
+    } else {
+        0.0
+    };
+    let leg_offset = if inp.is_left { 0.0_f32 } else { 0.5_f32 };
+    let prev_leg_ph = (if inp.prev_stride_phase.is_finite() {
+        inp.prev_stride_phase
+    } else {
+        0.0
+    } + leg_offset)
+        .rem_euclid(1.0);
+    let curr_leg_ph = (if inp.stride_phase.is_finite() {
+        inp.stride_phase
+    } else {
+        0.0
+    } + leg_offset)
+        .rem_euclid(1.0);
+    let d_ph = (curr_leg_ph - prev_leg_ph).rem_euclid(1.0);
+
+    // 1. Sub-frame heel-strike (leg phase crossing 0.0) & toe-off (crossing 0.50) detection.
+    let moving = speed > 0.06;
+    let mut heel_strike_event = false;
+    let mut toe_off_event = false;
+    let mut contact_subframe_t = 0.0_f32;
+    if moving && d_ph > 1e-6 && d_ph < 0.45 {
+        if prev_leg_ph + d_ph >= 1.0 && prev_leg_ph > 0.50 {
+            heel_strike_event = true;
+            contact_subframe_t = ((1.0 - prev_leg_ph) / d_ph).clamp(0.0, 1.0);
+        } else if prev_leg_ph < 0.50 && prev_leg_ph + d_ph >= 0.50 {
+            toe_off_event = true;
+            contact_subframe_t = ((0.50 - prev_leg_ph) / d_ph).clamp(0.0, 1.0);
+        }
+    }
+
+    // 2. Compute foot forward offset in current gait phase (true stance/swing polarity).
+    let in_stance = curr_leg_ph < 0.50;
+    let reach = stride_len * 0.25;
+    let foot_fwd_m = if !moving {
+        0.0
+    } else if in_stance {
+        reach - stride_len * curr_leg_ph
+    } else {
+        let t = (curr_leg_ph - 0.50) * 2.0;
+        -reach + (2.0 * reach) * quintic_01(t)
+    };
+    let stance_weight = if !moving || in_stance { 0.94 } else { 0.15 };
+
+    // 3. Evaluate local terrain elevation delta, longitudinal pitch & cross-slope roll.
+    let (foot_ground_dy, foot_ground_pitch, raw_cross_slope_rad) = match inp.surface {
+        TerrainSurfaceProfile::Level => (0.0, 0.0, 0.0),
+        TerrainSurfaceProfile::RoadParabolicCrown {
+            half_width_m,
+            crown_grade_pct,
+            lateral_offset_m,
+        } => {
+            let w = if half_width_m.is_finite() {
+                half_width_m.max(0.5)
+            } else {
+                3.5
+            };
+            let g = if crown_grade_pct.is_finite() {
+                (crown_grade_pct * 0.01).clamp(-0.15, 0.15)
+            } else {
+                0.02
+            };
+            let h_crown = g * w;
+            let x_root = if lateral_offset_m.is_finite() {
+                lateral_offset_m.clamp(-w, w)
+            } else {
+                0.0
+            };
+            let x_foot = (x_root
+                + if inp.foot_lateral_offset_m.is_finite() {
+                    inp.foot_lateral_offset_m
+                } else {
+                    0.0
+                })
+            .clamp(-w, w);
+            let z_root = h_crown * (1.0 - (x_root / w).powi(2));
+            let z_foot = h_crown * (1.0 - (x_foot / w).powi(2));
+            let dz_dx = -2.0 * h_crown * x_foot / (w * w);
+            (z_foot - z_root, 0.0, dz_dx.atan())
+        }
+        TerrainSurfaceProfile::CurbStep {
+            curb_height_m,
+            step_progress_01,
+        } => {
+            let h = if curb_height_m.is_finite() {
+                curb_height_m.clamp(-0.35, 0.35)
+            } else {
+                0.15
+            };
+            let t = if step_progress_01.is_finite() {
+                step_progress_01.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let blend = quintic_01(((t - 0.40) / 0.20).clamp(0.0, 1.0));
+            let dy = h * blend;
+            // Mild nose accommodation only while transitioning directly over the curb bevel.
+            let bevel_bell = (1.0 - (2.0 * (t - 0.50)).abs() * 5.0).clamp(0.0, 1.0);
+            let pitch = (h * 0.55 * bevel_bell).atan().clamp(-0.22, 0.22);
+            (dy, pitch, 0.0)
+        }
+        TerrainSurfaceProfile::AdaCurbCut {
+            slope_grade_pct,
+            forward_offset_m,
+        } => {
+            let g = if slope_grade_pct.is_finite() {
+                (slope_grade_pct * 0.01).clamp(-0.45, 0.45)
+            } else {
+                0.0
+            };
+            let fwd = if forward_offset_m.is_finite() {
+                forward_offset_m.clamp(-0.55, 0.55)
+            } else {
+                foot_fwd_m
+            };
+            (g * fwd, g.atan(), 0.0)
+        }
+        TerrainSurfaceProfile::StairRiser {
+            riser_height_m,
+            tread_depth_m: _,
+            step_index_delta,
+        } => {
+            let riser = if riser_height_m.is_finite() {
+                riser_height_m.clamp(0.0, 0.30)
+            } else {
+                0.175
+            };
+            let delta = f32::from(step_index_delta.clamp(-2, 2));
+            (riser * delta, 0.0, 0.0)
+        }
+        TerrainSurfaceProfile::CustomSample {
+            ground_dy_m,
+            slope_pitch_rad,
+            cross_slope_roll_rad,
+        } => (
+            if ground_dy_m.is_finite() {
+                ground_dy_m.clamp(-0.35, 0.35)
+            } else {
+                0.0
+            },
+            if slope_pitch_rad.is_finite() {
+                slope_pitch_rad.clamp(-0.45, 0.45)
+            } else {
+                0.0
+            },
+            if cross_slope_roll_rad.is_finite() {
+                cross_slope_roll_rad.clamp(-0.35, 0.35)
+            } else {
+                0.0
+            },
+        ),
+    };
+
+    let foot_ground_roll = compute_foot_bank_rad(raw_cross_slope_rad, 0.0, inp.footwear);
+
+    // 4. Solve 2-bone knee-pole IK in the local terrain surface frame (`z_surface = 0.0`).
+    let sole_guard = evaluate_sole_ground_guard_v47(inp.footwear, scale);
+    let ankle_z = sole_guard.guarded_ankle_z_m;
+    let thigh_len = inp.thigh_len_m.clamp(0.28, 0.56);
+    let shin_len = inp.shin_len_m.clamp(0.28, 0.56);
+    let full_leg = thigh_len + shin_len;
+
+    // Pelvis terrain accommodation: drops on step-down to prevent floating, lifts slightly on step-up.
+    let pelvis_adjust = if foot_ground_dy < 0.0 {
+        foot_ground_dy
+    } else {
+        (foot_ground_dy * 0.32).min(0.08)
+    };
+    let hip_z_local = ((inp.root_hip_height_m + pelvis_adjust) - foot_ground_dy)
+        .clamp(ankle_z + 0.18, ankle_z + full_leg - 0.008);
+
+    // Account for any footwear-clamped cross-slope roll residual (e.g., high heels on banked road)
+    // so the downhill sole edge never dips beneath the local surface plane.
+    let residual_roll = (raw_cross_slope_rad + foot_ground_roll).abs();
+    let roll_clearance_lift = 0.044 * scale * residual_roll.sin();
+    let swing_lift = if in_stance || !moving {
+        0.0
+    } else if inp.swing_lift_m.is_finite() {
+        inp.swing_lift_m.max(0.0)
+    } else {
+        0.0
+    };
+
+    let out_s = if inp.is_left { 1.0_f32 } else { -1.0_f32 };
+    let hip_x = out_s * 0.105 * scale;
+    let pelvis_fwd = Vec3f::new(0.0, -1.0, 0.0);
+    let leg_ik = solve_leg_3rocker_v12(&LegIkInputV12 {
+        hip_world: Vec3f::new(hip_x, 0.0, hip_z_local),
+        thigh_len,
+        shin_len,
+        target_ankle: Vec3f::new(
+            hip_x,
+            -foot_fwd_m,
+            ankle_z + roll_clearance_lift + swing_lift,
+        ),
+        pelvis_fwd,
+        pelvis_left: Vec3f::X,
+        is_left: inp.is_left,
+        is_walk: moving,
+        stance_weight,
+        ankle_to_sole: ankle_z,
+        sole_probes_local: standard_sole_probes(ankle_z),
+        footwear: inp.footwear,
+    });
+
+    // Verify anterior knee pole (zero posterior hyperextension).
+    let hip_w = Vec3f::new(hip_x, 0.0, hip_z_local);
+    let hip_to_ankle = leg_ik.ankle_world.sub(hip_w);
+    let u_leg = hip_to_ankle.normalized();
+    let hip_to_knee = leg_ik.knee_world.sub(hip_w);
+    let knee_perp = hip_to_knee.sub(u_leg.scale(hip_to_knee.dot(u_leg)));
+    let anterior_proj = knee_perp.dot(pelvis_fwd);
+    let knee_hyperextension_deg = if anterior_proj >= -1e-5 && leg_ik.knee_flex_deg >= 0.0 {
+        0.0
+    } else {
+        leg_ik.knee_flex_deg.abs()
+    };
+
+    let sole_clearance_mm = leg_ik.min_sole_z_mm.max(0.0);
+    let ankle_sink_mm = (-leg_ik.min_sole_z_mm).max(0.0);
+
+    // 5. Measure stance foot slip (% and mm/step) from actual phase sweep vs horizontal ground speed.
+    let (stance_slip_pct, stance_slip_mm_per_step) = if moving && in_stance {
+        let foot_sweep_v = (d_ph / dt) * stride_len;
+        let slip_bias = if inp.uncoupled_slip_bias_mps.is_finite() {
+            inp.uncoupled_slip_bias_mps
+        } else {
+            0.0
+        };
+        let v_slip = (speed - foot_sweep_v + slip_bias).abs();
+        let slip_pct = (v_slip / speed.max(0.05)) * 100.0;
+        let step_dur_s = (0.5 * stride_len / speed.max(0.05)).clamp(0.15, 2.0);
+        let slip_mm = v_slip * step_dur_s * 1000.0;
+        (slip_pct, slip_mm)
+    } else {
+        (0.0, 0.0)
+    };
+
+    TerrainFootPlantOutput {
+        foot_ground_dy,
+        foot_ground_pitch,
+        foot_ground_roll,
+        sole_clearance_mm,
+        ankle_sink_mm,
+        knee_hyperextension_deg,
+        knee_flex_deg: leg_ik.knee_flex_deg,
+        ankle_pitch_deg: leg_ik.ankle_pitch_deg,
+        mtp_toe_deg: leg_ik.mtp_toe_deg,
+        heel_strike_event,
+        toe_off_event,
+        contact_subframe_t,
+        stance_slip_pct,
+        stance_slip_mm_per_step,
+        leg_ik,
+    }
+}
+
+/// Compute smooth `C^2`-quintic anticipatory shoulder turn-in yaw (`±14–22°`, i.e., `±0.244–0.384 rad`)
+/// when passing another resident or traversing a narrow corridor (`<= 1.45 m`).
+///
+/// - `passage_width_m`: clear corridor / sidewalk / doorway width (`m`).
+/// - `passing_lateral_gap_m`: center-to-center lateral distance to the passing resident (`m`).
+/// - `actor_side_sign`: `+1.0` (left turn-in) or `-1.0` (right turn-in).
+/// - `approach_t_01`: normalized approach envelope `[0.0, 1.0]` (`0.0` far, `1.0` peak pass).
+pub fn compute_narrow_passage_shoulder_yaw(
+    passage_width_m: f32,
+    passing_lateral_gap_m: f32,
+    actor_side_sign: f32,
+    approach_t_01: f32,
+) -> f32 {
+    if !passage_width_m.is_finite()
+        || !passing_lateral_gap_m.is_finite()
+        || !approach_t_01.is_finite()
+    {
+        return 0.0;
+    }
+    let sign = if actor_side_sign < 0.0 { -1.0 } else { 1.0 };
+    let env = quintic_01(approach_t_01);
+    if env <= 1e-6 {
+        return 0.0;
+    }
+
+    const NARROW_CORRIDOR_MAX_M: f32 = 1.45;
+    const NARROW_CORRIDOR_TAPER_M: f32 = 1.65;
+    const PASSING_GAP_ACTIVE_M: f32 = 0.72;
+    const PASSING_GAP_TAPER_M: f32 = 0.90;
+
+    let corridor_active = passage_width_m <= NARROW_CORRIDOR_MAX_M;
+    let passing_active = passing_lateral_gap_m <= PASSING_GAP_ACTIVE_M;
+
+    if corridor_active || passing_active {
+        let u_corridor = if corridor_active {
+            ((NARROW_CORRIDOR_MAX_M - passage_width_m) / 0.55).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let u_pass = if passing_active {
+            ((PASSING_GAP_ACTIVE_M - passing_lateral_gap_m) / 0.26).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tightness = u_corridor.max(u_pass);
+        let peak_deg = 14.0 + 8.0 * tightness; // strictly [14.0, 22.0] deg
+        return sign * peak_deg.to_radians() * env;
+    }
+
+    // Smooth C^2 taper to 0 outside the trigger boundary so there is no step discontinuity.
+    let w_corr = quintic_01(
+        (NARROW_CORRIDOR_TAPER_M - passage_width_m)
+            / (NARROW_CORRIDOR_TAPER_M - NARROW_CORRIDOR_MAX_M),
+    );
+    let w_pass = quintic_01(
+        (PASSING_GAP_TAPER_M - passing_lateral_gap_m)
+            / (PASSING_GAP_TAPER_M - PASSING_GAP_ACTIVE_M),
+    );
+    let taper = w_corr.max(w_pass);
+    sign * (14.0_f32.to_radians()) * taper * env
+}
+
+/// Measure exact geometric shoulder-to-shoulder clearance (`mm`) between two passing residents whose
+/// shoulder envelopes have semi-axes `(shoulder_half_width_m, shoulder_depth_half_m)` rotated by
+/// `(yaw_a_rad, yaw_b_rad)` at center-to-center lateral separation `passing_lateral_gap_m`.
+#[inline]
+pub fn compute_passing_shoulder_clearance_mm(
+    passing_lateral_gap_m: f32,
+    shoulder_half_width_m: f32,
+    shoulder_depth_half_m: f32,
+    yaw_a_rad: f32,
+    yaw_b_rad: f32,
+) -> f32 {
+    let a = shoulder_half_width_m.max(0.05);
+    let b = shoulder_depth_half_m.max(0.04);
+    let proj = |yaw: f32| -> f32 {
+        let (s, c) = yaw.sin_cos();
+        (a * c).hypot(b * s)
+    };
+    let clear_m = passing_lateral_gap_m - (proj(yaw_a_rad) + proj(yaw_b_rad));
+    clear_m * 1000.0
+}
+
+/// Active phase of the deterministic crosswalk curb-pause look-left-right scan.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CurbScanPhase {
+    #[default]
+    Inactive,
+    ApproachDecel,
+    LookNearTraffic,
+    LookFarTraffic,
+    LookNearRecheck,
+    ClearToCross,
+}
+
+/// Output of [`evaluate_crosswalk_curb_scan`] driving deterministic eye-lead-head curb traffic checks
+/// (`±38–52°` eye-lead yaw, `±24–34°` head yaw, `speed_scale < 0.25` during active scan).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CrosswalkCurbScan {
+    pub active: bool,
+    pub phase: CurbScanPhase,
+    /// Total eye-lead-head gaze yaw (`rad`, `+` left / `-` right in `+X=left, +Z=fwd` actor space).
+    pub eye_lead_yaw_rad: f32,
+    /// Cervical head yaw (`rad`), trailing the ocular saccade (`±24–34°` at peak hold).
+    pub head_yaw_rad: f32,
+    /// Ocular local saccade offset relative to head (`rad`, `eye_lead_yaw_rad - head_yaw_rad`).
+    pub eye_local_yaw_rad: f32,
+    /// Subtle downward curb-edge glance pitch (`rad`, negative = looking slightly downward).
+    pub gaze_pitch_rad: f32,
+    /// Smooth deceleration multiplier `[0.0, 1.0]` (`< 0.25` during active curb-pause scan).
+    pub speed_scale: f32,
+}
+
+impl Default for CrosswalkCurbScan {
+    fn default() -> Self {
+        Self {
+            active: false,
+            phase: CurbScanPhase::Inactive,
+            eye_lead_yaw_rad: 0.0,
+            head_yaw_rad: 0.0,
+            eye_local_yaw_rad: 0.0,
+            gaze_pitch_rad: 0.0,
+            speed_scale: 1.0,
+        }
+    }
+}
+
+/// Evaluate deterministic crosswalk curb-pause look-left-right eye-lead-head saccade schedule.
+///
+/// - `dist_to_curb_m`: forward distance to curb edge (`m`); decelerates inside `2.20 m`, activates
+///   full look-left-right pause scan inside `0.75 m`.
+/// - `dwell_s`: elapsed dwell time (`s`) since arriving in the curb-pause zone.
+/// - `drive_on_right`: `true` checks left-near -> right-far -> left-recheck; `false` mirrors right -> left -> right.
+pub fn evaluate_crosswalk_curb_scan(
+    dist_to_curb_m: f32,
+    dwell_s: f32,
+    drive_on_right: bool,
+) -> CrosswalkCurbScan {
+    if !dist_to_curb_m.is_finite() || !(-0.15..=2.20).contains(&dist_to_curb_m) {
+        return CrosswalkCurbScan::default();
+    }
+
+    // Approach deceleration zone (`0.75..=2.20 m`): smooth quintic braking + subtle curb glance.
+    if dist_to_curb_m > 0.75 {
+        let u = quintic_01((2.20 - dist_to_curb_m) / (2.20 - 0.75));
+        let speed_scale = 1.0 - 0.78 * u; // smoothly 1.0 -> 0.22
+        return CrosswalkCurbScan {
+            active: false,
+            phase: CurbScanPhase::ApproachDecel,
+            eye_lead_yaw_rad: 0.0,
+            head_yaw_rad: 0.0,
+            eye_local_yaw_rad: 0.0,
+            gaze_pitch_rad: -0.07 * u,
+            speed_scale,
+        };
+    }
+
+    let t = if dwell_s.is_finite() {
+        dwell_s.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    let near_s = if drive_on_right { 1.0_f32 } else { -1.0_f32 };
+    let far_s = -near_s;
+
+    let near_eye = near_s * 46.0_f32.to_radians();
+    let near_head = near_s * 29.5_f32.to_radians();
+    let far_eye = far_s * 48.0_f32.to_radians();
+    let far_head = far_s * 31.0_f32.to_radians();
+    let recheck_eye = near_s * 42.0_f32.to_radians();
+    let recheck_head = near_s * 26.5_f32.to_radians();
+
+    let lerp = |a: f32, b: f32, u: f32| a + (b - a) * u;
+
+    let (phase, active, eye_yaw, head_yaw, gaze_pitch, speed_scale) = if t < 0.70 {
+        // Stage 1: Look toward near oncoming traffic (eyes lead head by ~60 ms).
+        let ue = quintic_01(t / 0.14);
+        let uh = quintic_01((t - 0.06) / 0.28);
+        (
+            CurbScanPhase::LookNearTraffic,
+            true,
+            lerp(0.0, near_eye, ue),
+            lerp(0.0, near_head, uh),
+            -0.06,
+            0.12,
+        )
+    } else if t < 1.45 {
+        // Stage 2: Sweep across to far oncoming traffic (eyes cross center before head!).
+        let lt = t - 0.70;
+        let ue = quintic_01(lt / 0.18);
+        let uh = quintic_01((lt - 0.06) / 0.32);
+        (
+            CurbScanPhase::LookFarTraffic,
+            true,
+            lerp(near_eye, far_eye, ue),
+            lerp(near_head, far_head, uh),
+            -0.05,
+            0.08,
+        )
+    } else if t < 1.95 {
+        // Stage 3: Quick safety recheck toward near lane before stepping off the curb.
+        let lt = t - 1.45;
+        let ue = quintic_01(lt / 0.14);
+        let uh = quintic_01((lt - 0.05) / 0.26);
+        (
+            CurbScanPhase::LookNearRecheck,
+            true,
+            lerp(far_eye, recheck_eye, ue),
+            lerp(far_head, recheck_head, uh),
+            -0.05,
+            0.16,
+        )
+    } else {
+        // Stage 4: Clear to cross — recenter gaze smoothly and ramp walking speed back to 1.0.
+        let lt = t - 1.95;
+        let ue = quintic_01(lt / 0.20);
+        let uh = quintic_01((lt - 0.04) / 0.30);
+        let us = quintic_01(lt / 0.45);
+        (
+            CurbScanPhase::ClearToCross,
+            lt < 0.34,
+            lerp(recheck_eye, 0.0, ue),
+            lerp(recheck_head, 0.0, uh),
+            lerp(-0.05, 0.0, uh),
+            lerp(0.16, 1.0, us),
+        )
+    };
+
+    CrosswalkCurbScan {
+        active,
+        phase,
+        eye_lead_yaw_rad: eye_yaw,
+        head_yaw_rad: head_yaw,
+        eye_local_yaw_rad: eye_yaw - head_yaw,
+        gaze_pitch_rad: gaze_pitch,
+        speed_scale,
+    }
+}
+
+/// Acceleration-driven trunk lean, damped stop-settle torso rebound, and wind-angled umbrella tilt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LocomotionDynamicsOverlay {
+    /// Combined trunk pitch (`rad`, `+` forward lean on accel/stride, subtle `-` rebound on braking/stop).
+    pub pitch_rad: f32,
+    /// Acceleration & speed-driven forward trunk lean (`rad`).
+    pub accel_lean_pitch_rad: f32,
+    /// Damped stop-settle torso rebound component (`rad`, decays cleanly to `0.0`).
+    pub stop_settle_pitch_rad: f32,
+    /// Subtle torso lateral roll braced into oncoming crosswind (`rad`).
+    pub wind_trunk_roll_rad: f32,
+    /// Wind-angled umbrella canopy pitch tilt (`rad`, `+` tilts canopy forward into headwind).
+    pub umbrella_pitch_rad: f32,
+    /// Wind-angled umbrella canopy roll tilt (`rad`, `+` tilts canopy toward `+X` into wind from `+X`).
+    pub umbrella_roll_rad: f32,
+    /// Apparent wind speed experienced by the moving actor (`m/s`).
+    pub apparent_wind_mps: f32,
+}
+
+/// Compute dynamic trunk pitch lean, damped stop-settle torso rebound, and wind-angled umbrella
+/// canopy tilt (`umbrella_pitch_rad`, `umbrella_roll_rad`) leaning cleanly into oncoming wind & rain.
+///
+/// `wind_local_xz` is the ambient wind velocity vector `[wx, wz]` (`m/s`) in actor-local horizontal
+/// coordinates (`+X = left`, `+Z = forward`; headwind blowing into the actor's face has `wz < 0`).
+pub fn compute_locomotion_dynamics_overlay(
+    accel_fwd_mps2: f32,
+    speed_mps: f32,
+    stop_settle_t_s: f32,
+    wind_local_xz: [f32; 2],
+    holding_umbrella: bool,
+) -> LocomotionDynamicsOverlay {
+    let accel = if accel_fwd_mps2.is_finite() {
+        accel_fwd_mps2.clamp(-6.0, 6.0)
+    } else {
+        0.0
+    };
+    let speed = if speed_mps.is_finite() {
+        speed_mps.clamp(0.0, 6.0)
+    } else {
+        0.0
+    };
+    let wx = if wind_local_xz[0].is_finite() {
+        wind_local_xz[0].clamp(-25.0, 25.0)
+    } else {
+        0.0
+    };
+    let wz = if wind_local_xz[1].is_finite() {
+        wind_local_xz[1].clamp(-25.0, 25.0)
+    } else {
+        0.0
+    };
+
+    // 1. Acceleration + steady locomotion forward trunk lean (`[-0.10, +0.21] rad`).
+    let speed_lean = (speed * 0.024).clamp(0.0, 0.11);
+    let accel_lean = (accel * 0.036).clamp(-0.10, 0.14);
+    let accel_lean_pitch_rad = (speed_lean + accel_lean).clamp(-0.10, 0.21);
+
+    // 2. Subtle damped stop-settle torso rebound (active when `stop_settle_t_s >= 0.0` at low speed).
+    let stop_settle_pitch_rad = if stop_settle_t_s.is_finite() && stop_settle_t_s >= 0.0 {
+        let t = stop_settle_t_s.min(3.0);
+        let stop_weight = 1.0 - smoothstep(0.10, 0.35, speed);
+        0.052 * (-4.6 * t).exp() * (9.2 * t).sin() * stop_weight
+    } else {
+        0.0
+    };
+
+    let pitch_rad = (accel_lean_pitch_rad + stop_settle_pitch_rad).clamp(-0.14, 0.24);
+
+    // 3. Apparent air velocity (`wind - actor_vel`) and oncoming wind source direction `(-air_x, -air_z)`.
+    let air_x = wx;
+    let air_z = wz - speed;
+    let apparent_wind_mps = air_x.hypot(air_z);
+    let from_x = -air_x;
+    let from_z = -air_z;
+
+    let wind_trunk_roll_rad = if holding_umbrella {
+        (from_x / 12.0).tanh() * 0.055
+    } else {
+        (from_x / 14.0).tanh() * 0.045
+    };
+
+    let (umbrella_pitch_rad, umbrella_roll_rad) = if holding_umbrella && apparent_wind_mps > 1e-4 {
+        let max_tilt_rad = 24.0_f32.to_radians();
+        let gain = (apparent_wind_mps / 9.5).tanh() * max_tilt_rad;
+        (
+            (from_z / apparent_wind_mps) * gain,
+            (from_x / apparent_wind_mps) * gain,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    LocomotionDynamicsOverlay {
+        pitch_rad,
+        accel_lean_pitch_rad,
+        stop_settle_pitch_rad,
+        wind_trunk_roll_rad,
+        umbrella_pitch_rad,
+        umbrella_roll_rad,
+        apparent_wind_mps,
+    }
+}
+
+/// Smoothness & `C^1`/`C^2` endpoint continuity audit report for a posture transition curve.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct QuinticTransitionAudit {
+    pub steps: usize,
+    pub duration_s: f32,
+    /// Peak dimensionless step-to-step acceleration jump across the full transition including joins.
+    pub max_step_accel_jump: f32,
+    /// Peak dimensionless jerk normalized by the ideal `C^2` minimum-jerk quintic bound (`~1.0` ideal).
+    pub max_jerk_norm: f32,
+    /// Residual offset magnitude at `t = duration_s`.
+    pub end_pos_err: f32,
+    /// Dimensionless residual velocity magnitude at `t = duration_s`.
+    pub end_vel_err: f32,
+    /// Dimensionless residual acceleration magnitude at `t = duration_s`.
+    pub end_accel_err: f32,
+    pub c1_continuous: bool,
+    pub c2_continuous: bool,
+    pub passed: bool,
+}
+
+/// Audit any uniformly sampled transition curve `samples[0..=steps]` (with pre-start velocity
+/// `start_vel` and settled post-end target `0.0`) for `C^1`/`C^2` continuity and normalized jerk.
+pub fn audit_sampled_transition_jerk(
+    samples: &[f32],
+    start_vel: f32,
+    duration_s: f32,
+) -> QuinticTransitionAudit {
+    let steps = samples.len().saturating_sub(1);
+    let dur = if duration_s.is_finite() {
+        duration_s.clamp(0.08, 2.0)
+    } else {
+        0.30
+    };
+    if steps < 4 {
+        return QuinticTransitionAudit {
+            steps,
+            duration_s: dur,
+            max_step_accel_jump: f32::INFINITY,
+            max_jerk_norm: f32::INFINITY,
+            end_pos_err: f32::INFINITY,
+            end_vel_err: f32::INFINITY,
+            end_accel_err: f32::INFINITY,
+            c1_continuous: false,
+            c2_continuous: false,
+            passed: false,
+        };
+    }
+
+    let dt = dur / steps as f32;
+    let x0 = samples[0];
+    let v0 = if start_vel.is_finite() {
+        start_vel
+    } else {
+        0.0
+    };
+    let scale = (x0.abs() + v0.abs() * dur).max(1e-3);
+
+    // Build padded buffer with 2 pre-start constant-velocity samples and 2 post-settle zero samples
+    // so C1/C2 discontinuities at t=0 and t=T are caught honestly.
+    let mut padded = Vec::with_capacity(samples.len() + 4);
+    padded.push(x0 - 2.0 * v0 * dt);
+    padded.push(x0 - v0 * dt);
+    padded.extend_from_slice(samples);
+    padded.push(0.0);
+    padded.push(0.0);
+
+    let vel_norm_scale = dur / scale;
+    let acc_norm_scale = (dur * dur) / scale;
+    let jerk_norm_scale = (dur * dur * dur) / (60.0 * scale);
+
+    let mut vels = Vec::with_capacity(padded.len() - 1);
+    for i in 0..(padded.len() - 1) {
+        vels.push((padded[i + 1] - padded[i]) / dt);
+    }
+    let mut accs = Vec::with_capacity(vels.len() - 1);
+    for i in 0..(vels.len() - 1) {
+        accs.push((vels[i + 1] - vels[i]) / dt);
+    }
+
+    let mut max_step_accel_jump = 0.0_f32;
+    let mut max_jerk_norm = 0.0_f32;
+    for i in 0..(accs.len() - 1) {
+        let da = (accs[i + 1] - accs[i]).abs();
+        let da_norm = da * acc_norm_scale;
+        let j_norm = (da / dt) * jerk_norm_scale;
+        max_step_accel_jump = max_step_accel_jump.max(da_norm);
+        max_jerk_norm = max_jerk_norm.max(j_norm);
+    }
+
+    let end_pos_err = samples[steps].abs();
+    let end_vel_err = (vels[steps + 1].abs()).max(vels[steps + 2].abs()) * vel_norm_scale;
+    let end_accel_err = (accs[steps].abs()).max(accs[steps + 1].abs()) * acc_norm_scale;
+
+    let c1_continuous = end_pos_err < 1e-4 && end_vel_err < 0.35;
+    let c2_continuous = c1_continuous && end_accel_err < 2.2 && max_step_accel_jump <= 6.5;
+    let passed = c1_continuous && c2_continuous && max_jerk_norm <= 2.5;
+
+    QuinticTransitionAudit {
+        steps,
+        duration_s: dur,
+        max_step_accel_jump,
+        max_jerk_norm,
+        end_pos_err,
+        end_vel_err,
+        end_accel_err,
+        c1_continuous,
+        c2_continuous,
+        passed,
+    }
+}
+
+/// Step [`InertialSpring1D`] (Bollo-2018 `C^2` quintic inertialization) across `steps` uniform
+/// frames and audit peak normalized jerk & `C^1`/`C^2` endpoint continuity.
+pub fn evaluate_quintic_transition_jerk(
+    start_val: f32,
+    start_vel: f32,
+    duration_s: f32,
+    steps: usize,
+) -> QuinticTransitionAudit {
+    let n = steps.clamp(16, 4_096);
+    let mut spring = InertialSpring1D::start(start_val, start_vel, duration_s);
+    let dur = spring.duration_s;
+    let dt = dur / n as f32;
+    let mut samples = Vec::with_capacity(n + 1);
+    samples.push(spring.value());
+    for _ in 0..n {
+        samples.push(spring.step(dt));
+    }
+    audit_sampled_transition_jerk(&samples, start_vel, dur)
+}
+
+/// Multi-stage posture transition audit stepping [`PostureInertializer`] through
+/// `Walk -> CurbPause -> StairClimb -> SitToStand` and returning the worst-case [`QuinticTransitionAudit`].
+pub fn evaluate_posture_inertializer_chain_audit(steps_per_stage: usize) -> QuinticTransitionAudit {
+    struct ChainStage {
+        posture_id: u16,
+        prev_hips: [f32; 3],
+        target_hips: [f32; 3],
+        dur: f32,
+        knee_angle: f32,
+    }
+    let n = steps_per_stage.clamp(24, 512);
+    let stages = [
+        // 1. Walk -> CurbPause
+        ChainStage {
+            posture_id: 1,
+            prev_hips: [0.0, 0.90, 0.0],
+            target_hips: [0.0, 0.895, 0.0],
+            dur: 0.24,
+            knee_angle: 0.35,
+        },
+        // 2. CurbPause -> StairClimb
+        ChainStage {
+            posture_id: 2,
+            prev_hips: [0.0, 0.895, 0.0],
+            target_hips: [0.0, 0.955, 0.04],
+            dur: 0.28,
+            knee_angle: 0.82,
+        },
+        // 3. StairClimb -> SitTable
+        ChainStage {
+            posture_id: 3,
+            prev_hips: [0.0, 0.955, 0.04],
+            target_hips: [0.0, 0.555, -0.02],
+            dur: 0.34,
+            knee_angle: 1.38,
+        },
+        // 4. SitTable -> Stand
+        ChainStage {
+            posture_id: 4,
+            prev_hips: [0.0, 0.555, -0.02],
+            target_hips: [0.0, 0.90, 0.0],
+            dur: 0.34,
+            knee_angle: 0.05,
+        },
+    ];
+
+    let mut inertializer = PostureInertializer::new(0);
+    let mut worst = evaluate_quintic_transition_jerk(0.45, 0.0, 0.30, n);
+    let mut prev_bones = [Quatf::IDENTITY; POSTURE_INERTIAL_BONE_COUNT];
+
+    for stage in stages {
+        let mut target_bones = [Quatf::IDENTITY; POSTURE_INERTIAL_BONE_COUNT];
+        target_bones[8] = Quatf::from_axis_angle(Vec3f::X, stage.knee_angle);
+        target_bones[10] = Quatf::from_axis_angle(Vec3f::X, stage.knee_angle * 1.15);
+
+        inertializer.trigger_transition(
+            stage.posture_id,
+            stage.prev_hips,
+            stage.target_hips,
+            &prev_bones,
+            &target_bones,
+            stage.dur,
+        );
+        let dt = stage.dur / n as f32;
+        let mut hip_y_err = Vec::with_capacity(n + 1);
+        hip_y_err.push(inertializer.hips_pos_offset[1]);
+        for _ in 0..n {
+            inertializer.step(dt);
+            hip_y_err.push(inertializer.hips_pos_offset[1]);
+        }
+        let stage_audit = audit_sampled_transition_jerk(&hip_y_err, 0.0, stage.dur);
+        if stage_audit.max_jerk_norm > worst.max_jerk_norm || !stage_audit.passed {
+            worst.max_jerk_norm = worst.max_jerk_norm.max(stage_audit.max_jerk_norm);
+            worst.max_step_accel_jump = worst
+                .max_step_accel_jump
+                .max(stage_audit.max_step_accel_jump);
+            worst.end_pos_err = worst.end_pos_err.max(stage_audit.end_pos_err);
+            worst.end_vel_err = worst.end_vel_err.max(stage_audit.end_vel_err);
+            worst.end_accel_err = worst.end_accel_err.max(stage_audit.end_accel_err);
+            worst.c1_continuous &= stage_audit.c1_continuous;
+            worst.c2_continuous &= stage_audit.c2_continuous;
+            worst.passed &= stage_audit.passed;
+        }
+        prev_bones = target_bones;
+    }
+
+    worst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3129,6 +4122,194 @@ mod tests {
             wiggle.stamina_01 < 0.98,
             "wiggle-spam must still drain metabolic muscle stamina, got {}",
             wiggle.stamina_01
+        );
+    }
+
+    #[test]
+    fn p26_terrain_foot_plant_handles_crown_curb_ada_ramp_and_stairs_with_zero_sink_or_hyperext() {
+        // 1. Level + 2.0% parabolic road crown cadence & < 2% / < 8mm stance slip across 4 s at 60 Hz.
+        let dt = 1.0 / 60.0_f32;
+        let speed = 1.35_f32;
+        let stride = 1.30_f32;
+        let mut phase = 0.0_f32;
+        let mut max_slip_pct = 0.0_f32;
+        let mut max_slip_mm = 0.0_f32;
+        let mut hs_left = 0_u32;
+        let mut hs_right = 0_u32;
+        let mut to_left = 0_u32;
+        let mut to_right = 0_u32;
+        let mut max_crown_roll = 0.0_f32;
+
+        for step in 0..240 {
+            let prev = phase;
+            phase = (phase + (speed / stride) * dt).rem_euclid(1.0);
+            let surface = if step < 120 {
+                TerrainSurfaceProfile::Level
+            } else {
+                TerrainSurfaceProfile::RoadParabolicCrown {
+                    half_width_m: 3.5,
+                    crown_grade_pct: 2.0,
+                    lateral_offset_m: 1.75,
+                }
+            };
+            for is_left in [true, false] {
+                let out = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                    surface,
+                    prev_stride_phase: prev,
+                    stride_phase: phase,
+                    stride_len_m: stride,
+                    ground_speed_mps: speed,
+                    dt_s: dt,
+                    is_left,
+                    foot_lateral_offset_m: if is_left { 0.105 } else { -0.105 },
+                    ..TerrainFootPlantInput::default()
+                });
+                assert!(out.sole_clearance_mm >= 0.45);
+                assert_eq!(out.ankle_sink_mm, 0.0);
+                assert_eq!(out.knee_hyperextension_deg, 0.0);
+                max_slip_pct = max_slip_pct.max(out.stance_slip_pct);
+                max_slip_mm = max_slip_mm.max(out.stance_slip_mm_per_step);
+                if step >= 120 {
+                    max_crown_roll = max_crown_roll.max(out.foot_ground_roll.abs());
+                }
+                if out.heel_strike_event {
+                    if is_left {
+                        hs_left += 1;
+                    } else {
+                        hs_right += 1;
+                    }
+                }
+                if out.toe_off_event {
+                    if is_left {
+                        to_left += 1;
+                    } else {
+                        to_right += 1;
+                    }
+                }
+            }
+        }
+        assert!(max_slip_pct < 2.0, "stance slip pct {max_slip_pct} >= 2%");
+        assert!(max_slip_mm < 8.0, "stance slip mm {max_slip_mm} >= 8mm");
+        assert!((3..=5).contains(&hs_left) && (3..=5).contains(&hs_right));
+        assert!((3..=5).contains(&to_left) && (3..=5).contains(&to_right));
+        assert!(
+            max_crown_roll > 0.008,
+            "2.0% road crown must drive measurable ankle roll, got {max_crown_roll}"
+        );
+
+        // 2. 15 cm curb, 8.33% ADA curb-cut, and 17.5 cm stair riser across footwear archetypes.
+        let test_surfaces = [
+            TerrainSurfaceProfile::CurbStep {
+                curb_height_m: 0.15,
+                step_progress_01: 1.0,
+            },
+            TerrainSurfaceProfile::AdaCurbCut {
+                slope_grade_pct: 8.33,
+                forward_offset_m: 0.20,
+            },
+            TerrainSurfaceProfile::StairRiser {
+                riser_height_m: 0.175,
+                tread_depth_m: 0.29,
+                step_index_delta: 1,
+            },
+            TerrainSurfaceProfile::StairRiser {
+                riser_height_m: 0.175,
+                tread_depth_m: 0.29,
+                step_index_delta: -1,
+            },
+        ];
+        for fw in [
+            FootwearSpecV12::FLAT_DEFAULT,
+            FootwearSpecV12::CATALOG_16[0],
+            FootwearSpecV12::CATALOG_16[4],
+            FootwearSpecV12::CATALOG_16[7],
+        ] {
+            for surface in test_surfaces {
+                let out = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                    surface,
+                    prev_stride_phase: 0.10,
+                    stride_phase: 0.12,
+                    footwear: fw,
+                    ..TerrainFootPlantInput::default()
+                });
+                assert!(
+                    out.sole_clearance_mm >= 0.45,
+                    "{} on {:?}: sole clearance {:.3} mm",
+                    fw.label,
+                    surface,
+                    out.sole_clearance_mm
+                );
+                assert_eq!(out.ankle_sink_mm, 0.0);
+                assert_eq!(out.knee_hyperextension_deg, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn p26_narrow_passage_shoulder_yaw_curb_scan_dynamics_and_quintic_jerk_pass() {
+        // 1. Narrow passage shoulder turn-in (14..=22 deg) guarantees >= 45 mm passing clearance.
+        let yaw_a = compute_narrow_passage_shoulder_yaw(1.18, 0.50, 1.0, 1.0);
+        let yaw_b = compute_narrow_passage_shoulder_yaw(1.18, 0.50, -1.0, 1.0);
+        let deg_a = yaw_a.abs().to_degrees();
+        assert!((14.0..=22.0).contains(&deg_a), "got {deg_a:.2} deg");
+        assert!((yaw_a + yaw_b).abs() < 1e-5);
+        let clr_turned = compute_passing_shoulder_clearance_mm(0.50, 0.23, 0.13, yaw_a, yaw_b);
+        let clr_flat = compute_passing_shoulder_clearance_mm(0.50, 0.23, 0.13, 0.0, 0.0);
+        assert!(
+            clr_turned >= 45.0,
+            "turned shoulder clearance {clr_turned:.1} mm < 45 mm"
+        );
+        assert!(clr_flat < 45.0, "unturned baseline should violate 45 mm");
+        assert_eq!(compute_narrow_passage_shoulder_yaw(3.5, 2.5, 1.0, 1.0), 0.0);
+
+        // 2. Crosswalk curb-pause look-left-right saccade schedule.
+        let near_r = evaluate_crosswalk_curb_scan(0.35, 0.40, true);
+        let far_r = evaluate_crosswalk_curb_scan(0.35, 1.15, true);
+        let near_l = evaluate_crosswalk_curb_scan(0.35, 0.40, false);
+        assert!(near_r.active && far_r.active);
+        assert!(near_r.speed_scale < 0.25 && far_r.speed_scale < 0.25);
+        assert!((38.0..=52.0).contains(&near_r.eye_lead_yaw_rad.to_degrees()));
+        assert!((24.0..=34.0).contains(&near_r.head_yaw_rad.to_degrees()));
+        assert!((38.0..=52.0).contains(&(-far_r.eye_lead_yaw_rad.to_degrees())));
+        assert!((24.0..=34.0).contains(&(-far_r.head_yaw_rad.to_degrees())));
+        assert!(
+            (near_r.eye_lead_yaw_rad + near_l.eye_lead_yaw_rad).abs() < 1e-5,
+            "left-hand traffic must mirror look-right first"
+        );
+        // Eye-lead verification at onset (t = 0.12 s): eyes lead head markedly.
+        let onset = evaluate_crosswalk_curb_scan(0.35, 0.12, true);
+        assert!(onset.eye_lead_yaw_rad.abs() > onset.head_yaw_rad.abs() + 0.25);
+
+        // 3. Locomotion dynamics overlay: accel lean, stop-settle rebound, wind-angled umbrella tilt.
+        let accel_ov = compute_locomotion_dynamics_overlay(2.4, 1.2, -1.0, [0.0, 0.0], false);
+        assert!(accel_ov.pitch_rad > 0.06 && accel_ov.pitch_rad <= 0.24);
+        assert_eq!(accel_ov.umbrella_pitch_rad, 0.0);
+        assert_eq!(accel_ov.umbrella_roll_rad, 0.0);
+
+        let settle_peak = compute_locomotion_dynamics_overlay(0.0, 0.0, 0.14, [0.0, 0.0], false);
+        let settle_done = compute_locomotion_dynamics_overlay(0.0, 0.0, 1.60, [0.0, 0.0], false);
+        assert!(settle_peak.stop_settle_pitch_rad.abs() > 0.01);
+        assert!(settle_done.stop_settle_pitch_rad.abs() < 0.001);
+
+        let storm_ov = compute_locomotion_dynamics_overlay(0.2, 1.3, -1.0, [-6.0, -8.0], true);
+        assert!(storm_ov.umbrella_pitch_rad > 0.18 && storm_ov.umbrella_pitch_rad <= 0.43);
+        assert!(storm_ov.umbrella_roll_rad > 0.12 && storm_ov.umbrella_roll_rad <= 0.43);
+
+        // 4. Quintic C2 smoothness audit passes Bollo spring & rejects linear snap!
+        let good = evaluate_quintic_transition_jerk(0.60, 0.20, 0.30, 60);
+        assert!(good.passed, "Bollo quintic must pass jerk audit: {good:#?}");
+        assert!(good.c1_continuous && good.c2_continuous);
+        let chain = evaluate_posture_inertializer_chain_audit(48);
+        assert!(
+            chain.passed,
+            "Multi-stage PostureInertializer chain must pass: {chain:#?}"
+        );
+
+        let linear_samples: Vec<f32> = (0..=60).map(|i| 0.60 * (1.0 - i as f32 / 60.0)).collect();
+        let bad = audit_sampled_transition_jerk(&linear_samples, 0.0, 0.30);
+        assert!(
+            !bad.passed,
+            "Jagged linear ramp MUST fail C2 jerk audit: {bad:#?}"
         );
     }
 }

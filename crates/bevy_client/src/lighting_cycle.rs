@@ -37,6 +37,7 @@ use crate::{
         subway, terrain_y,
     },
     native_movie,
+    smooth_gi_tt::{SmoothGiLightingModulation, SmoothGiTensorTrainResource},
 };
 
 const MAX_STREET_LAMPS: usize = 32;
@@ -1453,6 +1454,7 @@ impl Plugin for CircadianLightingPlugin {
         }
         app.init_resource::<CircadianLightingState>()
             .init_resource::<HdrDisplayCalibration>()
+            .init_resource::<SmoothGiTensorTrainResource>()
             .init_resource::<AdaptiveLightTree>()
             .init_resource::<StreetLampPool>()
             .init_resource::<AtmosphereProbeThrottle>()
@@ -1729,6 +1731,27 @@ pub fn compute_circadian_lighting(
     }
 }
 
+#[inline]
+fn apply_outdoor_smooth_gi_ambient(
+    base_brightness: f32,
+    base_color: Color,
+    dx12_boost: f32,
+    gi: SmoothGiLightingModulation,
+) -> (f32, Color) {
+    if !gi.active {
+        return (base_brightness * dx12_boost, base_color);
+    }
+    let brightness = (base_brightness * gi.ambient_scale + gi.nocturnal_ambient_lift) * dx12_boost;
+    let srgb = base_color.to_srgba();
+    let m = gi.bounce_tint_mix.clamp(0.0, 0.20);
+    let color = Color::srgb(
+        lerp(srgb.red, gi.bounce_tint_srgb[0], m),
+        lerp(srgb.green, gi.bounce_tint_srgb[1], m),
+        lerp(srgb.blue, gi.bounce_tint_srgb[2], m),
+    );
+    (brightness, color)
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync(
     expedition: Res<Expedition>,
@@ -1736,8 +1759,14 @@ pub(crate) fn sync(
     tier_and_hdr: (Option<Res<QualityTier>>, Option<Res<HdrDisplayCalibration>>),
     view_assets: Option<Res<crate::ViewAssets>>,
     mut materials: Option<ResMut<Assets<StandardMaterial>>>,
-    mut state: ResMut<CircadianLightingState>,
-    mut applied: Local<Option<(CircadianLightingState, bool, bool)>>,
+    mut lighting_and_gi: (
+        ResMut<CircadianLightingState>,
+        ResMut<SmoothGiTensorTrainResource>,
+    ),
+    mut applied_cache: (
+        Local<Option<(CircadianLightingState, bool, bool)>>,
+        Local<Option<SmoothGiLightingModulation>>,
+    ),
     mut applied_bulb_gain: Local<Option<f32>>,
     mut sun_query: Query<
         (&mut DirectionalLight, &mut Transform),
@@ -1773,23 +1802,24 @@ pub(crate) fn sync(
 ) {
     let world = &expedition.world;
     let (quality, hdr_calibration) = tier_and_hdr;
+    let (ref mut state, ref mut smooth_gi) = lighting_and_gi;
+    let (ref mut applied, ref mut applied_gi) = applied_cache;
     let tier = quality.as_deref().copied().unwrap_or_default();
     let studio_sunlight = visuals.as_deref().and_then(|v| v.studio_sunlight);
     let below_street = subway::below_street(world);
     let legacy_indoors = world.active_building_plan().is_some();
     let archviz = expedition.is_archviz();
-    let cam_world_xz = archviz
-        .then(|| {
-            camera_query.iter().find_map(|(_, _, _, _, _, tf_opt, _)| {
-                tf_opt.map(|tf| {
-                    [
-                        f64::from(expedition.render_origin.x) + f64::from(tf.translation.x),
-                        f64::from(expedition.render_origin.y) + f64::from(tf.translation.z),
-                    ]
-                })
-            })
+    let any_cam_world_xz = camera_query.iter().find_map(|(_, _, _, _, _, tf_opt, _)| {
+        tf_opt.map(|tf| {
+            [
+                f64::from(expedition.render_origin.x) + f64::from(tf.translation.x),
+                f64::from(expedition.render_origin.y) + f64::from(tf.translation.z),
+            ]
         })
-        .flatten();
+    });
+    let cam_world_xz = archviz.then_some(any_cam_world_xz).flatten();
+    let viewer_world_xz =
+        any_cam_world_xz.unwrap_or([f64::from(world.player().x), f64::from(world.player().y)]);
     let indoors = crate::assembly_view::interior_light::is_viewer_or_camera_indoors(
         world,
         cam_world_xz,
@@ -1807,6 +1837,19 @@ pub(crate) fn sync(
         below_street,
         power_on,
     );
+    let allow_outdoor_gi = !enclosed_archviz_indoor && !below_street && !next.studio_override;
+    let gi_mod = smooth_gi.update_and_evaluate(
+        world,
+        viewer_world_xz,
+        minute,
+        next.season,
+        next.weather_kind,
+        next.sun_elevation_deg,
+        allow_outdoor_gi,
+    );
+    let gi_unchanged = applied_gi
+        .as_ref()
+        .is_some_and(|prev| prev.approx_eq(&gi_mod, 1e-3));
     let street_ev_scale = 2.0_f32.powf(next.exposure_ev100 - 5.5).clamp(1.0, 48.0);
     let hdr_eval = hdr_calibration
         .as_deref()
@@ -1816,14 +1859,16 @@ pub(crate) fn sync(
     let desired_bulb_gain =
         next.street_lamp_factor * street_ev_scale * hdr_eval.nocturnal_lantern_headroom_gain;
     if applied.as_ref() == Some(&(next, indoors, archviz))
+        && gi_unchanged
         && applied_bulb_gain.is_some_and(|prev| (prev - desired_bulb_gain).abs() < 1e-2)
         && added_street_lamps.is_empty()
         && added_window_lamps.is_empty()
     {
         return;
     }
-    *applied = Some((next, indoors, archviz));
-    *state = next;
+    **applied = Some((next, indoors, archviz));
+    **applied_gi = Some(gi_mod);
+    **state = next;
 
     if let Ok((mut light, mut transform)) = sun_query.single_mut()
         && !below_street
@@ -1862,7 +1907,12 @@ pub(crate) fn sync(
                 Color::srgb(0.68, 0.72, 0.80),
             )
         } else {
-            (next.ambient_brightness * dx12_boost, next.ambient_color)
+            apply_outdoor_smooth_gi_ambient(
+                next.ambient_brightness,
+                next.ambient_color,
+                dx12_boost,
+                gi_mod,
+            )
         };
         if (global_ambient.brightness - target_brightness).abs() > 0.5 {
             global_ambient.brightness = target_brightness;
@@ -1916,6 +1966,8 @@ pub(crate) fn sync(
         };
         let target_ibl = if enclosed_archviz_indoor {
             (next.atmosphere_ibl_intensity * 0.16).clamp(0.18, 0.26)
+        } else if gi_mod.active {
+            next.atmosphere_ibl_intensity * gi_mod.ibl_scale + gi_mod.nocturnal_ibl_lift
         } else {
             next.atmosphere_ibl_intensity
         };
@@ -2113,7 +2165,10 @@ fn throttle_atmosphere_ibl_probes(
 fn sync_street_lamp_pool(
     mut commands: Commands,
     expedition: Res<Expedition>,
-    state: Res<CircadianLightingState>,
+    lighting_state: (
+        Res<CircadianLightingState>,
+        Option<Res<SmoothGiTensorTrainResource>>,
+    ),
     quality: Option<Res<QualityTier>>,
     dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
     active_vehicle: Option<Res<ActiveVehicleSmoothPose>>,
@@ -2136,6 +2191,10 @@ fn sync_street_lamp_pool(
         &mut Visibility,
     )>,
 ) {
+    let (state, smooth_gi) = lighting_state;
+    let gi_mod = smooth_gi
+        .as_deref()
+        .map_or(SmoothGiLightingModulation::NEUTRAL, |r| r.last_modulation());
     let world = &expedition.world;
     let player = world.player();
     let coord = player.chunk();
@@ -2835,13 +2894,19 @@ fn sync_street_lamp_pool(
             let night_weight = (1.0 - state.daylight_factor / 0.35).clamp(0.0, 1.0);
             let bounce_lift = (bounce_lux * 0.14).clamp(0.0, 14.0) * night_weight;
             let warm_mix = (bounce_lux / 180.0).clamp(0.0, 0.36) * night_weight;
-            let base_lin = state.ambient_color.to_linear();
+            let (gi_ambient_brightness, gi_ambient_color) = apply_outdoor_smooth_gi_ambient(
+                state.ambient_brightness,
+                state.ambient_color,
+                dx12_boost,
+                gi_mod,
+            );
+            let base_lin = gi_ambient_color.to_linear();
             let mixed = Color::linear_rgb(
                 lerp(base_lin.red, bounce_rgb.x, warm_mix),
                 lerp(base_lin.green, bounce_rgb.y, warm_mix),
                 lerp(base_lin.blue, bounce_rgb.z, warm_mix),
             );
-            let target_brightness = state.ambient_brightness * dx12_boost + bounce_lift;
+            let target_brightness = gi_ambient_brightness + bounce_lift;
             if (global_ambient.brightness - target_brightness).abs() > 0.25 {
                 global_ambient.brightness = target_brightness;
             }
@@ -2859,8 +2924,14 @@ fn sync_street_lamp_pool(
                 && !state.studio_override
                 && !enclosed_archviz_indoor
             {
-                global_ambient.brightness = state.ambient_brightness * dx12_boost;
-                global_ambient.color = state.ambient_color;
+                let (gi_ambient_brightness, gi_ambient_color) = apply_outdoor_smooth_gi_ambient(
+                    state.ambient_brightness,
+                    state.ambient_color,
+                    dx12_boost,
+                    gi_mod,
+                );
+                global_ambient.brightness = gi_ambient_brightness;
+                global_ambient.color = gi_ambient_color;
             }
             pool.applied_nee_bounce = false;
         }
@@ -4021,6 +4092,106 @@ mod tests {
             "21:14 night grading must apply shadow_contrast=1.06 / shadow_gain=1.00, got ({}, {})",
             night_grade.shadows.contrast,
             night_grade.shadows.gain
+        );
+
+        // Verify live SmoothGiTensorTrainResource populated lazily once on Plate D (21:14) and
+        // applied subtle urban canyon twilight bounce without altering enclosed Plate E!
+        let gi_res = night_app.world().resource::<SmoothGiTensorTrainResource>();
+        assert_eq!(gi_res.build_count(), 1);
+        let gi_mod = gi_res.last_modulation();
+        assert!(gi_mod.active);
+        assert!(
+            (3.5..=10.5).contains(&gi_mod.nocturnal_ambient_lift),
+            "Plate D 21:14 SmoothGiTensorTrainResource must apply subtle urban canyon bounce (3.5..=10.5), got {}",
+            gi_mod.nocturnal_ambient_lift
+        );
+        let enclosed_gi = app.world().resource::<SmoothGiTensorTrainResource>();
+        assert!(
+            !enclosed_gi.last_modulation().active,
+            "enclosed ArchViz tavern (Plate E) must leave SmoothGiTensorTrain modulation strictly neutral"
+        );
+    }
+
+    #[test]
+    fn p23_live_smooth_gi_courtyard_daytime_fill_and_zero_steady_state_rebuilds() {
+        let region = worldgen::regional::RegionalWorld::with_version(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        )
+        .expect("v400 regional world");
+        let town_center = region.non_grid_towns().first().expect("v400 town").center;
+        let mut world = sandbox_world::Sandbox::from_region_at(region, town_center)
+            .expect("Plate B courtyard sandbox");
+        world.set_clock_minute_of_day(13 * 60);
+        world.set_weather_override(Some(WeatherKind::Clear));
+        let mut exp = Expedition::test_instance(world);
+        exp.render_origin = town_center;
+        exp.force_exterior = true;
+        exp.camera_mode = crate::CameraMode::ArchVizPerspective;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.init_resource::<Assets<ShaderBuffer>>();
+        app.insert_resource(GlobalAmbientLight::default());
+        app.insert_resource(QualityTier::High);
+        app.insert_resource(exp);
+        app.add_plugins(CircadianLightingPlugin);
+
+        let cam = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Transform::from_xyz(0.0, 4.0, 0.0),
+                Exposure { ev100: 11.9 },
+                AtmosphereEnvironmentMapLight {
+                    intensity: 1.5,
+                    ..default()
+                },
+            ))
+            .id();
+
+        app.update();
+        let state = *app.world().resource::<CircadianLightingState>();
+        let gi_res = app.world().resource::<SmoothGiTensorTrainResource>();
+        assert_eq!(gi_res.build_count(), 1);
+        let gi_mod = gi_res.last_modulation();
+        assert!(gi_mod.active);
+        assert!(gi_mod.ambient_scale > 1.02 && gi_mod.ambient_scale <= 1.14);
+        let amb = app.world().resource::<GlobalAmbientLight>();
+        assert!(
+            amb.brightness > state.ambient_brightness * 1.02
+                && amb.brightness <= state.ambient_brightness * 1.15,
+            "daytime outdoor courtyard ambient ({}) must reflect gentle Smooth GI bounce over base ({})",
+            amb.brightness,
+            state.ambient_brightness
+        );
+        let ibl = app
+            .world()
+            .get::<AtmosphereEnvironmentMapLight>(cam)
+            .expect("camera ibl");
+        assert!(
+            ibl.intensity > state.atmosphere_ibl_intensity
+                && ibl.intensity <= state.atmosphere_ibl_intensity * 1.08,
+            "daytime outdoor courtyard IBL ({}) must reflect gentle Smooth GI bounce over base ({})",
+            ibl.intensity,
+            state.atmosphere_ibl_intensity
+        );
+
+        // Steady-state camera pan inside the same district must NOT rebuild the TT-SVD cores.
+        for step in 1..=6 {
+            app.world_mut().entity_mut(cam).insert(Transform::from_xyz(
+                step as f32 * 5.0,
+                4.0,
+                -3.0,
+            ));
+            app.update();
+        }
+        assert_eq!(
+            app.world()
+                .resource::<SmoothGiTensorTrainResource>()
+                .build_count(),
+            1,
+            "steady-state frames inside the same urban district must never rebuild SmoothGiTensorTrain"
         );
     }
 }

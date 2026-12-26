@@ -7,6 +7,8 @@ use sandbox_world::biomech_v12::{
 };
 #[path = "native_movie/fixed.rs"]
 pub(crate) mod fixed;
+#[path = "native_movie/simd.rs"]
+pub(crate) mod simd;
 #[path = "native_movie/trace.rs"]
 mod trace;
 #[cfg(test)]
@@ -19,103 +21,41 @@ use std::{
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-static AVX2_DETECT_CACHE: AtomicU8 = AtomicU8::new(0);
-
-#[cfg(all(target_arch = "x86_64", has_avx2_asm))]
-unsafe extern "C" {
-    fn whiteout_avx2_rgba_to_rgb24(src: *const u8, dst: *mut u8, num_pixels: u64);
-    #[cfg(test)]
-    fn whiteout_avx2_version() -> i32;
-}
-
 /// Returns `true` when the CPU supports AVX2, cached in an `AtomicU8` after first probe.
+#[allow(dead_code)]
 pub(crate) fn avx2_supported() -> bool {
-    match AVX2_DETECT_CACHE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            #[cfg(target_arch = "x86_64")]
-            let supported = std::arch::is_x86_feature_detected!("avx2");
-            #[cfg(not(target_arch = "x86_64"))]
-            let supported = false;
-            AVX2_DETECT_CACHE.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
-            supported
-        }
-    }
+    simd::avx2_supported()
 }
 
+/// Returns the active runtime ISA selected for `RGBA8 -> RGB24` compaction
+/// (`"avx512vbmi"`, `"avx2"`, or `"scalar"`).
+#[allow(dead_code)]
+pub(crate) fn compact_rgba8_to_rgb24_isa() -> &'static str {
+    simd::compact_rgba8_to_rgb24_isa()
+}
+
+/// Returns the legacy compactor ABI version stamp (`20261214`).
+#[allow(dead_code)]
+pub(crate) fn whiteout_avx2_version() -> i32 {
+    simd::whiteout_avx2_version()
+}
+
+#[cfg(test)]
 fn compact_rgba8_to_rgb24_scalar(rgba: &[u8], rgb: &mut [u8]) {
-    for (src, dst) in rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-    }
+    simd::compact_rgba8_to_rgb24_scalar(rgba, rgb);
 }
 
-/// Compacts `RGBA8` pixels into packed `RGB24`, using the AVX2 assembly kernel when supported
-/// (with `core::arch::x86_64` / scalar fallback when the host lacks AVX2 or `w64devkit`).
+/// Compacts `RGBA8` pixels into packed `RGB24`, dispatching at runtime to in-crate
+/// `AVX-512VBMI` (`vpermb` + exact 48-byte `{k1}` opmask store), `AVX2`, or scalar fallback.
 pub(crate) fn compact_rgba8_to_rgb24(rgba: &[u8], rgb: &mut Vec<u8>) {
-    let num_pixels = rgba.len() / 4;
-    rgb.resize(num_pixels * 3, 0);
-    if num_pixels == 0 {
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", has_avx2_asm))]
-    if avx2_supported() {
-        // SAFETY: `rgba` has at least `num_pixels * 4` readable bytes and `rgb` has exact
-        // `num_pixels * 3` writable bytes; the Windows x64 ABI ASM loop guards the tail (`n - 4`).
-        unsafe {
-            whiteout_avx2_rgba_to_rgb24(rgba.as_ptr(), rgb.as_mut_ptr(), num_pixels as u64);
-        }
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(has_avx2_asm)))]
-    if avx2_supported() {
-        // SAFETY: `avx2_supported()` verified AVX2 feature bit.
-        unsafe {
-            compact_rgba8_to_rgb24_avx2_intrinsics(rgba, rgb, num_pixels);
-        }
-        return;
-    }
-    compact_rgba8_to_rgb24_scalar(rgba, rgb);
-}
-
-#[cfg(all(target_arch = "x86_64", not(has_avx2_asm)))]
-#[target_feature(enable = "avx2")]
-unsafe fn compact_rgba8_to_rgb24_avx2_intrinsics(rgba: &[u8], rgb: &mut [u8], num_pixels: usize) {
-    use core::arch::x86_64::*;
-    if num_pixels < 12 {
-        compact_rgba8_to_rgb24_scalar(rgba, rgb);
-        return;
-    }
-    #[rustfmt::skip]
-    let shuf = _mm256_setr_epi8(
-        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
-        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
-    );
-    let mut i = 0usize;
-    let safe_limit = num_pixels - 4;
-    while i + 8 <= safe_limit {
-        unsafe {
-            let v = _mm256_loadu_si256(rgba.as_ptr().add(i * 4).cast::<__m256i>());
-            let packed = _mm256_shuffle_epi8(v, shuf);
-            let lo = _mm256_castsi256_si128(packed);
-            let hi = _mm256_extracti128_si256::<1>(packed);
-            _mm_storeu_si128(rgb.as_mut_ptr().add(i * 3).cast::<__m128i>(), lo);
-            _mm_storeu_si128(rgb.as_mut_ptr().add(i * 3 + 12).cast::<__m128i>(), hi);
-        }
-        i += 8;
-    }
-    if i < num_pixels {
-        compact_rgba8_to_rgb24_scalar(&rgba[i * 4..], &mut rgb[i * 3..]);
-    }
+    simd::compact_rgba8_to_rgb24(rgba, rgb);
 }
 pub(crate) use trace::CaptureTracePlugin;
 use trace::{FrameTiming, RequestTrace};
@@ -2547,10 +2487,7 @@ mod tests {
                 );
             }
         }
-        #[cfg(all(target_arch = "x86_64", has_avx2_asm))]
-        unsafe {
-            assert_eq!(whiteout_avx2_version(), 20261214);
-        }
+        assert_eq!(whiteout_avx2_version(), 20261214);
     }
 
     #[test]

@@ -153,16 +153,26 @@ pub use plaza_elevation::{
     PlazaSurfaceKind, PlazaSurfaceSample, TAVERN_STONE_PLINTH_RAISE_M, TAVERN_TERRACE_SLAB_RAISE_M,
     sample_civic_plaza_local_surface,
 };
+pub mod passage_audit;
 mod urban_link;
+pub use passage_audit::{
+    AuditedBuildingFamily, PASSAGE_ADA_MAX_CURB_SLOPE_PCT, PASSAGE_ADA_MIN_CURB_WIDTH_M,
+    PASSAGE_MAX_ENTRY_ELEV_DELTA_M, PASSAGE_MIN_CORRIDOR_WIDTH_M, PASSAGE_MIN_ENTRY_CLEAR_WIDTH_M,
+    PassageAuditCase, PassageTopologyAudit, PassageTopologyReport, PassageViolation,
+    PassageViolationKind, VerticalConnector,
+};
 pub mod urban_v3_ribbons;
 pub use urban_v3_ribbons::{
+    ADA_MAX_CURB_CUT_SLOPE_PCT, ADA_MIN_CURB_CUT_WIDTH_M, BusBayPullout, CivilFurnitureKind,
+    CivilStreetFurnitureItem, CivilStreetFurnitureReport, GUTTER_PAN_CROSS_SLOPE_GRADE,
     JunctionFillet, MOD90_PAVING_MAX_SEARCH_M, MOD90_PAVING_MIN_SEG_M, PavingJointSample,
     Q010_MAX_RING3_DRAWS, Q010_MAX_SOCKET_ERROR_MM, Q010_MAX_SPLINE_GRADE_PCT,
     Q010_MIN_ROAD_CLEARANCE_M, Q010DrawBudgetReport, Q010TownSummary, RING3_HORIZON_SPAN_M,
     RigidInteriorFrame, RoadRibbonCurbSpec, RotatedFixtureAnchor, RotatedInteriorArchetype,
-    RotatedInteriorPlan, RotatedInteriorPortal, RotatedRoomCell, SPLINE_LANE_DRIP_WIDTH_M,
-    SplineRoadRibbon, SplineRoadSample, SplineRoadWearSample, UrbanRibbonAtlas, obb_overlaps_sat,
-    quantize_paving_angle_mod90,
+    RotatedInteriorPlan, RotatedInteriorPortal, RotatedRoomCell, SIDEWALK_CROSS_SLOPE_GRADE,
+    SPLINE_LANE_DRIP_WIDTH_M, SplineRoadRibbon, SplineRoadSample, SplineRoadWearSample,
+    StormDrainGrate, TactileCurbCut, UrbanRibbonAtlas, count_ped_through_zone_intrusions,
+    obb_overlaps_sat, quantize_paving_angle_mod90,
 };
 pub mod rural_village_v3;
 pub use rural_village_v3::{

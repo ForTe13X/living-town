@@ -1,5 +1,5 @@
 //! 3-Tier Simulation LOD with hysteresis rings, deterministic `rayon` Tier 1
-//! staggered stepping, and zero-per-tick `BinaryHeap<Reverse<SimEvent>>` Tier 2
+//! staggered stepping, and O(1) hashed timing wheel (`SimEventWheel`) Tier 2
 //! analytical catch-up with exact `ItemKind` conservation.
 
 #![warn(clippy::unwrap_used)]
@@ -18,9 +18,8 @@ use crate::needs::NeedDeltas;
 use crate::needs_simd::NeedsSoaBatch;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use worldgen::ChunkCoord;
 use worldgen::Point;
 use worldgen::regional::RegionalWorld;
@@ -110,6 +109,283 @@ pub struct SimEvent {
     pub seq: u64,
     pub agent: AgentId,
     pub kind: SimEventKind,
+}
+
+/// Number of hashed timing-wheel buckets (power of two for bitmask indexing).
+pub const WHEEL_SLOTS: usize = 4_096;
+/// Bitmask for `ev.tick as usize & WHEEL_MASK`.
+pub const WHEEL_MASK: usize = WHEEL_SLOTS - 1;
+const WHEEL_WORDS: usize = WHEEL_SLOTS / 64;
+
+/// Deterministic O(1) 4,096-slot Hashed Timing Wheel for Tier-2 discrete events.
+///
+/// Drop-in API and `serde` replacement for `BinaryHeap<Reverse<SimEvent>>`:
+/// - `push`: O(1) bucket append with 512-byte occupancy bitset update
+/// - `drain_due_sorted`: O(1) per-tick drain returning due events strictly sorted by
+///   `(ev.tick, ev.seq, ev.agent, ev.kind)` (100% bit-identical to `BinaryHeap`)
+/// - Long-horizon events (`>= 4,096` ticks ahead) stay in their masked slot and are filtered
+///   by full `ev.tick` on drain, preserving exact ordering across arbitrary epochs.
+#[derive(Clone, Debug)]
+pub struct SimEventWheel {
+    slots: Vec<Vec<SimEvent>>,
+    occupied: [u64; WHEEL_WORDS],
+    len: usize,
+    /// Guaranteed lower bound on `ev.tick` for every event currently in the wheel (`u64::MAX` when empty).
+    min_tick_lb: u64,
+}
+
+impl Default for SimEventWheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SimEventWheel {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            occupied: [0u64; WHEEL_WORDS],
+            len: 0,
+            min_tick_lb: u64::MAX,
+        }
+    }
+
+    #[inline]
+    fn ensure_slots(&mut self) {
+        if self.slots.is_empty() {
+            self.slots = vec![Vec::new(); WHEEL_SLOTS];
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Push a wrapped event in O(1) time.
+    #[inline]
+    pub fn push(&mut self, Reverse(ev): Reverse<SimEvent>) {
+        self.ensure_slots();
+        let slot = (ev.tick as usize) & WHEEL_MASK;
+        self.slots[slot].push(ev);
+        self.occupied[slot >> 6] |= 1u64 << (slot & 63);
+        if self.len == 0 || ev.tick < self.min_tick_lb {
+            self.min_tick_lb = ev.tick;
+        }
+        self.len += 1;
+    }
+
+    fn find_min_slot_and_tick(&self) -> Option<(usize, u64)> {
+        if self.len == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let base = self.min_tick_lb;
+        let base_slot = (base as usize) & WHEEL_MASK;
+        let base_word = base_slot >> 6;
+        let base_bit = base_slot & 63;
+
+        let mut best: Option<(usize, u64)> = None;
+
+        for step in 0..=WHEEL_WORDS {
+            let (w, mut mask) = if step == 0 {
+                (base_word, self.occupied[base_word] & (!0u64 << base_bit))
+            } else if step < WHEEL_WORDS {
+                let w = (base_word + step) & (WHEEL_WORDS - 1);
+                (w, self.occupied[w])
+            } else {
+                if base_bit == 0 {
+                    break;
+                }
+                (
+                    base_word,
+                    self.occupied[base_word] & ((1u64 << base_bit) - 1),
+                )
+            };
+
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let slot = (w << 6) | bit;
+                let d = slot.wrapping_sub(base_slot) & WHEEL_MASK;
+                let target_tick = base.checked_add(d as u64);
+
+                let mut slot_min = u64::MAX;
+                for ev in &self.slots[slot] {
+                    if ev.tick < slot_min {
+                        slot_min = ev.tick;
+                    }
+                }
+                if Some(slot_min) == target_tick {
+                    return Some((slot, slot_min));
+                }
+                if best.is_none_or(|(_, bt)| slot_min < bt) {
+                    best = Some((slot, slot_min));
+                }
+            }
+        }
+        best
+    }
+
+    /// Peek at the globally smallest `(tick, seq, agent, kind)` event without removing it.
+    #[inline]
+    pub fn peek(&self) -> Option<Reverse<SimEvent>> {
+        let (slot, _) = self.find_min_slot_and_tick()?;
+        self.slots[slot].iter().copied().min().map(Reverse)
+    }
+
+    /// Pop the globally smallest `(tick, seq, agent, kind)` event identically to
+    /// `BinaryHeap<Reverse<SimEvent>>`.
+    #[inline]
+    pub fn pop(&mut self) -> Option<Reverse<SimEvent>> {
+        let (slot, min_tick) = self.find_min_slot_and_tick()?;
+        let bucket = &mut self.slots[slot];
+        let mut best_idx = 0usize;
+        let mut best_ev = bucket[0];
+        for (i, &ev) in bucket.iter().enumerate().skip(1) {
+            if ev < best_ev {
+                best_ev = ev;
+                best_idx = i;
+            }
+        }
+        bucket.swap_remove(best_idx);
+        self.len -= 1;
+        if bucket.is_empty() {
+            self.occupied[slot >> 6] &= !(1u64 << (slot & 63));
+        }
+        self.min_tick_lb = if self.len == 0 { u64::MAX } else { min_tick };
+        Some(Reverse(best_ev))
+    }
+
+    #[inline]
+    fn drain_slot_due(&mut self, slot: usize, current_tick: u64, out: &mut Vec<SimEvent>) {
+        let bucket = &mut self.slots[slot];
+        let mut i = 0usize;
+        let mut removed = 0usize;
+        while i < bucket.len() {
+            if bucket[i].tick <= current_tick {
+                out.push(bucket.swap_remove(i));
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        self.len -= removed;
+        if bucket.is_empty() {
+            self.occupied[slot >> 6] &= !(1u64 << (slot & 63));
+        }
+    }
+
+    fn drain_slot_range(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        current_tick: u64,
+        out: &mut Vec<SimEvent>,
+    ) {
+        let first_word = lo >> 6;
+        let last_word = hi >> 6;
+        for w in first_word..=last_word {
+            let mut mask = self.occupied[w];
+            if mask == 0 {
+                continue;
+            }
+            if w == first_word {
+                mask &= !0u64 << (lo & 63);
+            }
+            if w == last_word {
+                let hi_bit = hi & 63;
+                mask &= if hi_bit == 63 {
+                    !0u64
+                } else {
+                    (1u64 << (hi_bit + 1)) - 1
+                };
+            }
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let slot = (w << 6) | bit;
+                self.drain_slot_due(slot, current_tick, out);
+            }
+        }
+    }
+
+    /// Fast O(1) per-tick drain popping ONLY events with `ev.tick <= current_tick` into `out`,
+    /// sorted strictly by `(ev.tick, ev.seq, ev.agent, ev.kind)` so firing order is 100%
+    /// bit-identical to `BinaryHeap<Reverse<SimEvent>>`.
+    #[inline]
+    pub fn drain_due_sorted(&mut self, current_tick: u64, out: &mut Vec<SimEvent>) {
+        out.clear();
+        if self.len == 0 || current_tick < self.min_tick_lb || self.slots.is_empty() {
+            return;
+        }
+        let span = current_tick - self.min_tick_lb;
+        if span == 0 {
+            let slot = (current_tick as usize) & WHEEL_MASK;
+            if (self.occupied[slot >> 6] & (1u64 << (slot & 63))) != 0 {
+                self.drain_slot_due(slot, current_tick, out);
+            }
+        } else if span < WHEEL_SLOTS as u64 {
+            let start_slot = (self.min_tick_lb as usize) & WHEEL_MASK;
+            let end_unwrapped = start_slot + span as usize;
+            if end_unwrapped < WHEEL_SLOTS {
+                self.drain_slot_range(start_slot, end_unwrapped, current_tick, out);
+            } else {
+                self.drain_slot_range(start_slot, WHEEL_MASK, current_tick, out);
+                self.drain_slot_range(0, end_unwrapped & WHEEL_MASK, current_tick, out);
+            }
+        } else {
+            self.drain_slot_range(0, WHEEL_MASK, current_tick, out);
+        }
+
+        if self.len == 0 {
+            self.min_tick_lb = u64::MAX;
+        } else {
+            self.min_tick_lb = current_tick.saturating_add(1);
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
+        }
+    }
+
+    /// Iterate over all scheduled events wrapped in `Reverse<SimEvent>` (drop-in compatible with
+    /// `BinaryHeap<Reverse<SimEvent>>::iter`).
+    pub fn iter(&self) -> impl Iterator<Item = Reverse<SimEvent>> + '_ {
+        self.slots
+            .iter()
+            .flat_map(|bucket| bucket.iter().copied().map(Reverse))
+    }
+}
+
+impl FromIterator<Reverse<SimEvent>> for SimEventWheel {
+    fn from_iter<T: IntoIterator<Item = Reverse<SimEvent>>>(iter: T) -> Self {
+        let mut wheel = Self::new();
+        for ev in iter {
+            wheel.push(ev);
+        }
+        wheel
+    }
+}
+
+impl Serialize for SimEventWheel {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut events: Vec<SimEvent> = self.iter().map(|r| r.0).collect();
+        events.sort_unstable();
+        let wrapped: Vec<Reverse<SimEvent>> = events.into_iter().map(Reverse).collect();
+        wrapped.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SimEventWheel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wrapped = Vec::<Reverse<SimEvent>>::deserialize(deserializer)?;
+        Ok(wrapped.into_iter().collect())
+    }
 }
 
 /// Deterministic delta emitted by Tier 1 parallel graph evaluation and sorted by
@@ -208,7 +484,7 @@ where
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TierSim {
-    pub heap: BinaryHeap<Reverse<SimEvent>>,
+    pub heap: SimEventWheel,
     pub tier2_since: FxHashMap<AgentId, u64>,
     pub next_seq: u64,
     #[serde(skip)]
@@ -269,6 +545,8 @@ pub struct TierSim {
     hpa_steps_scratch: Vec<PortalStep>,
     #[serde(skip)]
     guided_slots_scratch: Vec<(usize, AgentId, Point, bool)>,
+    #[serde(skip)]
+    tier2_due_scratch: Vec<SimEvent>,
     /// When `true`, `RoutineWorldState::step_circadian_routines` is the single authority for
     /// physiological needs across Tier 0, Tier 1, and Tier 2 so `TierSim` never double-charges them.
     #[serde(skip)]
@@ -278,7 +556,7 @@ pub struct TierSim {
 impl Default for TierSim {
     fn default() -> Self {
         Self {
-            heap: BinaryHeap::new(),
+            heap: SimEventWheel::new(),
             tier2_since: FxHashMap::default(),
             next_seq: 0,
             doors: DoorwayQueueManager::default(),
@@ -310,6 +588,7 @@ impl Default for TierSim {
             orca_inputs_scratch: Vec::new(),
             hpa_steps_scratch: Vec::new(),
             guided_slots_scratch: Vec::new(),
+            tier2_due_scratch: Vec::new(),
             routines_manage_needs: false,
         }
     }
@@ -1912,13 +2191,11 @@ impl TierSim {
             self.deltas_scratch = deltas;
         }
 
-        // Tier 2: zero-per-tick event-driven min-heap pop.
+        // Tier 2: O(1) hashed timing wheel drain (bit-exact firing order with BinaryHeap).
         let mut tier2_events_fired = 0usize;
-        while let Some(Reverse(ev)) = self.heap.peek().copied() {
-            if ev.tick > tick {
-                break;
-            }
-            self.heap.pop();
+        let mut due_events = std::mem::take(&mut self.tier2_due_scratch);
+        self.heap.drain_due_sorted(tick, &mut due_events);
+        for ev in due_events.drain(..) {
             let slot = ev.agent.0 as usize;
             if !agents.is_alive(ev.agent)
                 || SimTier::from_u8(agents.kinematics[slot].tier) != SimTier::Tier2
@@ -1986,6 +2263,7 @@ impl TierSim {
                 }
             }
         }
+        self.tier2_due_scratch = due_events;
 
         // Rebuild Tier 0/1 spatial hash only (skipping far Tier 2 agents via O(active) slot list!).
         if !active_spatial.is_empty() && (tier0_count > 0 || tier1_stepped > 0) {
@@ -2009,11 +2287,9 @@ impl TierSim {
     /// Fast-forward analytical jump across `ticks` for Tier 2 when no Tier 0/1 work runs.
     pub fn fast_forward_tier2(&mut self, agents: &mut AgentStore, target_tick: u64) -> usize {
         let mut fired = 0usize;
-        while let Some(Reverse(ev)) = self.heap.peek().copied() {
-            if ev.tick > target_tick {
-                break;
-            }
-            self.heap.pop();
+        let mut due_events = std::mem::take(&mut self.tier2_due_scratch);
+        self.heap.drain_due_sorted(target_tick, &mut due_events);
+        for ev in due_events.drain(..) {
             let slot = ev.agent.0 as usize;
             if !agents.is_alive(ev.agent)
                 || SimTier::from_u8(agents.kinematics[slot].tier) != SimTier::Tier2
@@ -2081,6 +2357,7 @@ impl TierSim {
                 }
             }
         }
+        self.tier2_due_scratch = due_events;
         fired
     }
 }
@@ -2644,6 +2921,253 @@ mod crowd4000_tests {
             closed_count.get(),
             1,
             "wired doorway callback must politely close door after NPC clears threshold"
+        );
+    }
+
+    #[test]
+    fn p24_4b_sim_event_wheel_matches_binary_heap_across_10000_events_and_epochs() {
+        use std::collections::BinaryHeap;
+
+        let mut rng = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next_u64 = || -> u64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+
+        // 1. Pop & peek exact sequence parity across 10,000 events including >4096-tick delays,
+        //    same-tick seq tie-breakers, interleaved pushes/pops, and u64::MAX edge tick.
+        let mut wheel = SimEventWheel::new();
+        let mut heap: BinaryHeap<Reverse<SimEvent>> = BinaryHeap::new();
+        let mut events = Vec::with_capacity(10_000);
+        for seq in 0..10_000_u64 {
+            let r = next_u64();
+            let tick = match seq % 10 {
+                0..=5 => r % 3_000,                   // same epoch with heavy collisions
+                6..=7 => (r % 5) * 4_096 + (r % 256), // exact slot wrap collisions across epochs!
+                8 => (r % 25_000) + 4_096,            // long horizon > 4096
+                _ => r % 64,                          // dense same-tick tie-breaking
+            };
+            let kind = match r % 3 {
+                0 => SimEventKind::PeriodicNeedsUpdate,
+                1 => SimEventKind::CompleteWorkOrder,
+                _ => SimEventKind::ArriveWaypoint {
+                    dest_x: (r & 0xFF) as i32,
+                    dest_y: ((r >> 8) & 0xFF) as i32,
+                    level: 0,
+                },
+            };
+            let ev = SimEvent {
+                tick,
+                seq,
+                agent: AgentId((r % 4_000) as u32),
+                kind,
+            };
+            events.push(ev);
+            wheel.push(Reverse(ev));
+            heap.push(Reverse(ev));
+        }
+        // Extreme u64::MAX tick edge test
+        let max_ev = SimEvent {
+            tick: u64::MAX,
+            seq: 99_999,
+            agent: AgentId(1),
+            kind: SimEventKind::PeriodicNeedsUpdate,
+        };
+        wheel.push(Reverse(max_ev));
+        heap.push(Reverse(max_ev));
+
+        assert_eq!(wheel.len(), heap.len());
+        assert_eq!(wheel.peek(), heap.peek().copied());
+        let mut popped = 0usize;
+        while let Some(expected) = heap.pop() {
+            assert_eq!(wheel.peek(), Some(expected));
+            let actual = wheel.pop();
+            assert_eq!(actual, Some(expected), "pop mismatch at step {popped}");
+            popped += 1;
+            if popped == 2_500 {
+                // Mid-stream re-push into earlier and later ticks!
+                for extra in 0..200_u64 {
+                    let ev = SimEvent {
+                        tick: extra * 37,
+                        seq: 20_000 + extra,
+                        agent: AgentId(extra as u32),
+                        kind: SimEventKind::CompleteWorkOrder,
+                    };
+                    wheel.push(Reverse(ev));
+                    heap.push(Reverse(ev));
+                }
+            }
+        }
+        assert!(wheel.is_empty());
+        assert_eq!(wheel.pop(), None);
+        assert_eq!(wheel.peek(), None);
+
+        // 2. Tick-by-tick + multi-tick jump `drain_due_sorted` exact sequence parity.
+        let mut wheel_d = SimEventWheel::new();
+        let mut heap_d: BinaryHeap<Reverse<SimEvent>> = BinaryHeap::new();
+        for &ev in &events {
+            wheel_d.push(Reverse(ev));
+            heap_d.push(Reverse(ev));
+        }
+        let mut wheel_out = Vec::new();
+        let mut heap_out = Vec::new();
+        let mut tick = 0_u64;
+        while !heap_d.is_empty() {
+            wheel_d.drain_due_sorted(tick, &mut wheel_out);
+            heap_out.clear();
+            while let Some(&Reverse(ev)) = heap_d.peek() {
+                if ev.tick > tick {
+                    break;
+                }
+                heap_d.pop();
+                heap_out.push(ev);
+            }
+            assert_eq!(
+                wheel_out, heap_out,
+                "drain_due_sorted mismatch at tick {tick}"
+            );
+            // Exercise single-tick steps, medium jumps, and >4096 jumps.
+            tick = if tick < 1_000 {
+                tick + 1
+            } else if tick < 5_000 {
+                tick + 17
+            } else if tick < 15_000 {
+                tick + 503
+            } else {
+                tick + 5_000
+            };
+        }
+        assert!(wheel_d.is_empty());
+    }
+
+    #[test]
+    fn p24_4b_sim_event_wheel_serde_json_and_save_binary_roundtrip_parity() {
+        use std::collections::BinaryHeap;
+
+        let sample = [
+            SimEvent {
+                tick: 5_100,
+                seq: 3,
+                agent: AgentId(12),
+                kind: SimEventKind::CompleteWorkOrder,
+            },
+            SimEvent {
+                tick: 42,
+                seq: 1,
+                agent: AgentId(4),
+                kind: SimEventKind::PeriodicNeedsUpdate,
+            },
+            SimEvent {
+                tick: 42,
+                seq: 0,
+                agent: AgentId(9),
+                kind: SimEventKind::ArriveWaypoint {
+                    dest_x: 11,
+                    dest_y: -3,
+                    level: 1,
+                },
+            },
+        ];
+
+        // Legacy `BinaryHeap<Reverse<SimEvent>>` JSON deserializes seamlessly into `SimEventWheel`.
+        let legacy_heap: BinaryHeap<Reverse<SimEvent>> =
+            sample.iter().copied().map(Reverse).collect();
+        let legacy_json = serde_json::to_string(&legacy_heap).expect("serialize legacy heap");
+        let wheel_from_legacy: SimEventWheel =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy heap into wheel");
+        assert_eq!(wheel_from_legacy.len(), sample.len());
+
+        // `SimEventWheel` JSON round-trips deterministically and also loads back into `BinaryHeap`.
+        let wheel_json = serde_json::to_string(&wheel_from_legacy).expect("serialize wheel");
+        let wheel_again: SimEventWheel =
+            serde_json::from_str(&wheel_json).expect("deserialize wheel");
+        let wheel_json_again = serde_json::to_string(&wheel_again).expect("re-serialize wheel");
+        assert_eq!(wheel_json, wheel_json_again);
+        let heap_from_wheel: BinaryHeap<Reverse<SimEvent>> =
+            serde_json::from_str(&wheel_json).expect("wheel JSON compatible with BinaryHeap");
+        assert_eq!(heap_from_wheel.len(), sample.len());
+
+        // `TierSimSnapshot` (`save_binary.rs`) roundtrip parity.
+        let mut tiers = TierSim::new();
+        for ev in sample {
+            tiers.heap.push(Reverse(ev));
+        }
+        tiers.tier2_since.insert(AgentId(4), 10);
+        tiers.next_seq = 4;
+        let snap = crate::save_binary::TierSimSnapshot::from_tiers(&tiers)
+            .expect("non-empty TierSimSnapshot");
+        let mut restored = snap.into_tiers();
+        assert_eq!(restored.heap.len(), tiers.heap.len());
+        assert_eq!(restored.next_seq, tiers.next_seq);
+        assert_eq!(restored.tier2_since, tiers.tier2_since);
+        while let Some(ev) = tiers.heap.pop() {
+            assert_eq!(restored.heap.pop(), Some(ev));
+        }
+        assert!(restored.heap.is_empty());
+    }
+
+    #[test]
+    fn p24_4b_sim_event_wheel_tick_loop_benchmark_vs_binary_heap() {
+        use std::collections::BinaryHeap;
+
+        let n_events = 20_000_u64;
+        let total_ticks = 4_000_u64;
+        let build_events = || -> Vec<SimEvent> {
+            let mut rng = 0x517C_C1B7_2722_0A95_u64;
+            (0..n_events)
+                .map(|seq| {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let tick = rng % total_ticks;
+                    SimEvent {
+                        tick,
+                        seq,
+                        agent: AgentId((seq % 4_000) as u32),
+                        kind: SimEventKind::PeriodicNeedsUpdate,
+                    }
+                })
+                .collect()
+        };
+        let events = build_events();
+
+        let t0 = Instant::now();
+        let mut wheel = SimEventWheel::new();
+        for &ev in &events {
+            wheel.push(Reverse(ev));
+        }
+        let mut due = Vec::with_capacity(64);
+        let mut wheel_fired = 0usize;
+        for tick in 0..total_ticks {
+            wheel.drain_due_sorted(tick, &mut due);
+            wheel_fired += due.len();
+        }
+        let wheel_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let t1 = Instant::now();
+        let mut heap: BinaryHeap<Reverse<SimEvent>> = BinaryHeap::new();
+        for &ev in &events {
+            heap.push(Reverse(ev));
+        }
+        let mut heap_fired = 0usize;
+        for tick in 0..total_ticks {
+            due.clear();
+            while let Some(&Reverse(ev)) = heap.peek() {
+                if ev.tick > tick {
+                    break;
+                }
+                heap.pop();
+                due.push(ev);
+            }
+            heap_fired += due.len();
+        }
+        let heap_us = t1.elapsed().as_secs_f64() * 1e6;
+
+        assert_eq!(wheel_fired, n_events as usize);
+        assert_eq!(heap_fired, n_events as usize);
+        let speedup = heap_us / wheel_us.max(1e-9);
+        eprintln!(
+            "SIM_EVENT_WHEEL_BENCH n={n_events} wheel_us={wheel_us:.1} heap_us={heap_us:.1} speedup={speedup:.2}x"
         );
     }
 }

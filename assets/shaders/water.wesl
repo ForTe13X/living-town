@@ -176,16 +176,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
     }
 
-    // Map tangent-space wave normal + shallow-water wake slope + delicate analytical capillary
+    // Map tangent-space wave normal + shallow-water wake slope + crisp analytical capillary
     // micro-ripples onto horizontal water plane (+Y up) with zero extra texture taps.
-    let cap_a = sin(world_xz.x * 8.2 + world_xz.y * 5.6 + t * 2.1);
-    let cap_b = cos(world_xz.x * 6.4 - world_xz.y * 9.1 - t * 1.7);
-    let cap_slope = select(vec2(0.0), vec2(cap_a * 0.032, cap_b * 0.032), is_pool);
+    // Architectural pools damp coarse river waves (`0.22x`) so the basin reads as a taut
+    // architectural mirror with fine multi-frequency capillary shimmer rather than lumpy waves.
+    let cap_a = sin(world_xz.x * 9.6 + world_xz.y * 6.2 + t * 1.85);
+    let cap_b = cos(world_xz.x * 7.1 - world_xz.y * 11.4 - t * 1.45);
+    let cap_c = sin(world_xz.x * 16.4 - world_xz.y * 13.8 + t * 2.40);
+    let cap_slope = select(
+        vec2(0.0),
+        vec2(cap_a * 0.022 + cap_c * 0.011, cap_b * 0.022 - cap_c * 0.011),
+        is_pool,
+    );
+    let wave_xy = n_ts.xy * select(1.0, 0.22, is_pool);
+    let wave_z = select(n_ts.z, mix(1.0, n_ts.z, 0.22), is_pool);
     let base_n = normalize(pbr.world_normal);
     let world_n = normalize(vec3(
-        base_n.x + n_ts.x - continuum_wake_grad.x + cap_slope.x,
-        max(base_n.y * n_ts.z, 0.25),
-        base_n.z - n_ts.y - continuum_wake_grad.y + cap_slope.y,
+        base_n.x + wave_xy.x - continuum_wake_grad.x + cap_slope.x,
+        max(base_n.y * wave_z, 0.25),
+        base_n.z - wave_xy.y - continuum_wake_grad.y + cap_slope.y,
     ));
     pbr.N = world_n;
 
@@ -209,7 +218,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let cos_refract = sqrt(max(1.0 - sin2_refract, 0.20));
     let absorb_scale = select(1.0, water.deep_color.a, water.deep_color.a > 0.01);
     let optical_depth = water_depth * (absorb_scale / max(cos_refract, 0.45));
-    let extinction_rgb = select(vec3(0.42, 0.14, 0.065), vec3(0.58, 0.22, 0.11), is_pool);
+    let extinction_rgb = select(vec3(0.42, 0.14, 0.065), vec3(0.72, 0.34, 0.22), is_pool);
     let transmittance = exp(-extinction_rgb * optical_depth);
 
     let light_down = normalize(vec3(-0.32, -0.84, -0.44) - world_n * 0.22);
@@ -259,10 +268,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     let caustic_raw = pow(clamp(1.0 - abs(n_ts.x - n_ts.y) * 2.4, 0.0, 1.0), 5.0)
                     * (0.55 + 0.45 * foam_noise(world_xz * 2.4 + flow_dir * (t * 0.42)));
-    let pool_tint = mix(water.shallow_color.rgb, water.deep_color.rgb, clamp(water_depth * 1.25, 0.28, 0.88));
-    // Low opaque tint weight (0.24 <= 0.28) preserves deep charcoal-teal Beer-Lambert absorption
-    // and submerged dark stone masonry while crisp Fresnel mirrors sky & courtyard canopy.
-    let pool_albedo = mix(water_body, pool_tint, 0.24) + vec3(0.016, 0.056, 0.068) * caustic_raw;
+    // Deep dark architectural charcoal-slate/teal diffuse base (`luminance ~0.02-0.048`) so bright
+    // sky diffuse never washes reflecting basins pale grey, while preserving crisp submerged
+    // dark-stone Beer-Lambert visibility at steep viewing angles (`ndotv` high).
+    let pool_deep_base = vec3(0.008, 0.020, 0.026);
+    let pool_shallow_base = vec3(0.018, 0.044, 0.052);
+    let pool_tint = mix(pool_shallow_base, pool_deep_base, clamp(1.0 - transmittance.g, 0.15, 0.92));
+    let pool_caustic = vec3(0.006, 0.018, 0.022) * caustic_raw * smoothstep(0.08, 0.58, ndotv) * transmittance.g;
+    let pool_albedo = clamp(
+        mix(water_body * 0.42, pool_tint, 0.62) + pool_caustic,
+        vec3(0.004, 0.010, 0.014),
+        vec3(0.032, 0.054, 0.062),
+    );
 
     let foam_albedo = vec3(0.84, 0.86, 0.85);
     let final_albedo = select(mix(water_body, foam_albedo, foam * 0.78), pool_albedo, is_pool);
@@ -271,36 +288,58 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let vertex_feather = smoothstep(0.06, 0.94, clamp(raw_vertex_feather + shore_warp * 1.35, 0.0, 1.0));
     let edge_feather = smoothstep(0.0, 0.18, organic_depth) * vertex_feather;
     let natural_alpha = clamp(base_alpha * mix(0.08 * vertex_feather, 1.0, edge_feather) + foam * 0.24 * edge_feather, 0.0, 0.98);
-    let alpha = select(natural_alpha, clamp(mix(0.62, 0.97, fresnel * 0.90), 0.60, 0.97), is_pool);
+    // Steep viewing angles stay semi-translucent (`~0.56-0.66`) to reveal submerged dark stone bed
+    // via Beer-Lambert absorption; grazing angles rise smoothly toward an opaque dark mirror (`0.96`).
+    let pool_alpha = clamp(
+        mix(0.54 + 0.22 * (1.0 - transmittance.r), 0.96, clamp(fresnel * 1.45, 0.0, 1.0)),
+        0.54,
+        0.97,
+    );
+    let alpha = select(natural_alpha, pool_alpha, is_pool);
 
     pbr.material.base_color = vec4(final_albedo, alpha);
-    pbr.material.perceptual_roughness = select(mix(0.06, 0.72, foam), 0.018, is_pool);
+    pbr.material.perceptual_roughness = select(mix(0.06, 0.72, foam), 0.026, is_pool);
+    // Calibrated dielectric water reflectance (`F0 ~ 0.021` at normal incidence, rising cleanly
+    // at grazing angles) so ambient IBL never paints a flat milky veil over the dark basin.
     pbr.material.reflectance = select(
         vec3(clamp(0.48 + fresnel * 0.52, 0.0, 1.0)),
-        vec3(clamp(0.66 + fresnel * 0.34, 0.0, 1.0)),
+        vec3(clamp(0.36 + fresnel * 0.28, 0.0, 0.68)),
         is_pool,
     );
-    pbr.material.clearcoat = select(0.0, 1.0, is_pool);
-    pbr.material.clearcoat_perceptual_roughness = select(0.1, 0.018, is_pool);
+    pbr.material.clearcoat = select(0.0, 0.45, is_pool);
+    pbr.material.clearcoat_perceptual_roughness = select(0.1, 0.020, is_pool);
 
     var lit_color = apply_pbr_lighting(pbr);
     if is_pool {
-        // Physical grazing Fresnel sky/courtyard tree reflection & delicate capillary shimmer
-        // scaled strictly by live PBR radiance (dark at night, mirror-crisp sky & canopy by day; 0 extra taps).
+        // Grazing Fresnel architectural mirror: high-contrast reflection of surrounding courtyard
+        // tree canopies, warm stone facades, and clear sky pockets + delicate capillary sparkle,
+        // scaled strictly by live PBR radiance so dusk/night stays dark and physically grounded (0 extra taps).
         let refl = reflect(-pbr.V, world_n);
-        let sky_band = smoothstep(0.04, 0.46, refl.y);
-        let canopy_var = foam_noise(world_xz * 0.82 + refl.xz * 2.8);
-        let courtyard_refl = mix(
-            mix(vec3(0.032, 0.068, 0.056), vec3(0.19, 0.15, 0.12), smoothstep(0.46, 0.76, canopy_var)),
-            vec3(0.58, 0.70, 0.86),
-            sky_band,
+        let refl_xz = world_xz + refl.xz * (3.8 / max(refl.y, 0.16));
+        let canopy_coarse = foam_noise(refl_xz * 0.34);
+        let canopy_detail = foam_noise(refl_xz * 0.92 + vec2(3.7, -2.1));
+        let canopy_mask = smoothstep(0.26, 0.70, canopy_coarse * 0.68 + canopy_detail * 0.32);
+        let sky_opening = smoothstep(0.18, 0.56, refl.y) * smoothstep(0.42, 0.78, canopy_mask);
+        let foliage_refl = mix(
+            vec3(0.016, 0.044, 0.036),
+            vec3(0.095, 0.118, 0.072),
+            smoothstep(0.35, 0.78, canopy_detail),
         );
-        let ripple_sparkle = pow(clamp(1.0 - abs(cap_a - cap_b) * 0.52, 0.0, 1.0), 12.0)
-            * smoothstep(0.05, 0.38, fresnel);
-        let live_energy = clamp(max(lit_color.r, max(lit_color.g, lit_color.b)) * 1.55, 0.0, 2.4);
-        let fresnel_boost = smoothstep(0.015, 0.52, fresnel);
-        let mirror_rgb = mix(lit_color.rgb, courtyard_refl * live_energy, fresnel_boost * 0.62)
-            + vec3(0.86, 0.91, 0.96) * (ripple_sparkle * live_energy * 0.24);
+        let sky_refl = mix(vec3(0.18, 0.28, 0.42), vec3(0.36, 0.54, 0.78), smoothstep(0.28, 0.72, refl.y));
+        let courtyard_refl = mix(foliage_refl, sky_refl, sky_opening);
+
+        let cap_ridge = pow(clamp(1.0 - abs(cap_a - cap_b) * 0.58, 0.0, 1.0), 16.0)
+            * (0.55 + 0.45 * smoothstep(0.20, 0.90, cap_c));
+        let ripple_sparkle = cap_ridge * smoothstep(0.03, 0.34, fresnel) * (0.30 + 0.70 * sky_opening);
+
+        let lit_luma = dot(lit_color.rgb, vec3(0.2126, 0.7152, 0.0722));
+        let live_energy = clamp(lit_luma * 4.2, 0.0, 1.35);
+        let mirror_w = clamp(smoothstep(0.02, 0.42, fresnel) * 0.78 + (1.0 - ndotv) * 0.14, 0.04, 0.86);
+        let deep_floor = lit_color.rgb * mix(0.68, 0.40, fresnel);
+        let spec_glint = max(lit_color.rgb - vec3(0.24), vec3(0.0));
+        let mirror_rgb = mix(deep_floor, courtyard_refl * live_energy, mirror_w)
+            + spec_glint
+            + vec3(0.92, 0.96, 1.00) * (ripple_sparkle * live_energy * 0.38);
         lit_color = vec4(mirror_rgb, lit_color.a);
     }
 

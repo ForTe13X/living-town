@@ -1109,6 +1109,48 @@ fn emit_folded_leaf(
 }
 
 #[inline]
+fn emit_ovate_foliage_sprig(
+    batch: &mut Batch,
+    root: Vec3,
+    tip: Vec3,
+    side_vec: Vec3,
+    camber_lift: f32,
+    tint_left: Tint,
+    tint_right: Tint,
+    surface: Surface,
+) {
+    // Broad rounded-ovate foliage/blossom cluster blade (blunt rounded shoulder & tip instead of
+    // spiky origami diamond points) so canopies billow organically at 3-15 m playable distance.
+    let axis = tip - root;
+    let base_l = root - side_vec * 0.24;
+    let base_r = root + side_vec * 0.24;
+    let shoulder = root + axis * 0.48 + Vec3::Y * camber_lift;
+    let tip_mid = tip + Vec3::Y * (camber_lift * 0.42);
+    let sh_l = shoulder - side_vec * 1.04 - Vec3::Y * (camber_lift * 0.35);
+    let sh_r = shoulder + side_vec * 1.04 - Vec3::Y * (camber_lift * 0.35);
+    let tip_l = root + axis * 0.88 - side_vec * 0.56 + Vec3::Y * (camber_lift * 0.12);
+    let tip_r = root + axis * 0.88 + side_vec * 0.56 + Vec3::Y * (camber_lift * 0.12);
+    // Left half-blade (base->outer shoulder->outer rounded tip->center ridge)
+    batch.surface_face([base_l, sh_l, tip_l, shoulder], tint_left, surface);
+    // Right half-blade
+    batch.surface_face([base_r, shoulder, tip_r, sh_r], tint_right, surface);
+    // Crown rounded cap closing the broad ovate tip cleanly
+    batch.surface_face(
+        [shoulder, tip_l, tip_mid, tip_r],
+        shade(tint_right, 1.04),
+        surface,
+    );
+}
+
+#[inline]
+fn eval_cubic_bezier(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let u = 1.0 - t;
+    p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+}
+
+/// Emit a ruffled, organically-lobed multi-floret hydrangea umbel on neutral matte
+/// `Surface::ClinicalPlaster` (keeping strictly outward normals on every quad).
+#[inline]
 fn emit_floret_dome(
     batch: &mut Batch,
     center: Vec3,
@@ -1125,16 +1167,63 @@ fn emit_floret_dome(
     // so periwinkle-blue, violet-lilac, and cream-blush hydrangea globes keep crisp botanical hue
     // instead of multiplying against dark-green turf albedo.
     let surf = Surface::ClinicalPlaster;
-    let r_lo = radius * 0.72;
-    let y_lo = -height * 0.10;
-    let r0 = radius * 0.98;
-    let y0 = height * 0.16;
-    let r1 = radius * 0.80;
-    let y1 = height * 0.60;
-    let r2 = radius * 0.40;
-    let y2 = height * 0.90;
-    let r3 = radius * 0.08;
-    let y3 = height * 1.02;
+    let r_lo = radius * 0.70;
+    let y_lo = -height * 0.08;
+    let r0 = radius * 0.96;
+    let y0 = height * 0.18;
+    let r1 = radius * 0.82;
+    let y1 = height * 0.58;
+    let r2 = radius * 0.44;
+    let y2 = height * 0.88;
+    let r3 = radius * 0.10;
+    let y3 = height * 1.00;
+
+    let emit_cruciform_floret = |batch: &mut Batch,
+                                 floret_center: Vec3,
+                                 n_out: Vec3,
+                                 size: f32,
+                                 twist: f32,
+                                 tint_a: Tint,
+                                 tint_b: Tint| {
+        let up_ref = if n_out.y.abs() > 0.92 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let t_u0 = up_ref.cross(n_out).normalize_or(Vec3::X);
+        let t_v0 = n_out.cross(t_u0).normalize_or(Vec3::Z);
+        let (st, ct) = twist.sin_cos();
+        let u = t_u0 * ct + t_v0 * st;
+        let v = -t_u0 * st + t_v0 * ct;
+        // Verify `(q1 - q0) x (q2 - q0)` points strictly along `+n_out` (`v x u = -n_out`, so `u x v = +n_out`).
+        // With `q0 = c - u*hw - v*hl`, `q1 = c + u*hw - v*hl`, `q2 = c + u*hw + v*hl`, `q3 = c - u*hw + v*hl`:
+        // `(q1 - q0) x (q2 - q0) = (+u) x (+v) = +n_out`!
+        let hw = size * 0.42;
+        let hl = size * 0.96;
+        // First petal pair (along `v`)
+        batch.surface_face(
+            [
+                floret_center - u * hw - v * hl,
+                floret_center + u * hw - v * hl,
+                floret_center + u * hw + v * hl,
+                floret_center - u * hw + v * hl,
+            ],
+            tint_a,
+            surf,
+        );
+        // Orthogonal second petal pair (along `u`, stepped 2 mm proud so zero coplanar Z-fighting!)
+        let c2 = floret_center + n_out * (size * 0.08).max(0.002);
+        batch.surface_face(
+            [
+                c2 - u * hl - v * hw,
+                c2 + u * hl - v * hw,
+                c2 + u * hl + v * hw,
+                c2 - u * hl + v * hw,
+            ],
+            tint_b,
+            surf,
+        );
+    };
 
     for p in 0..petals {
         let a0 = phase + (p as f32) * TAU / petals as f32;
@@ -1144,9 +1233,13 @@ fn emit_floret_dome(
         let (s1, c1) = a1.sin_cos();
         let (sm, cm) = am.sin_cos();
 
-        // Organic per-floret radial jitter breaks geometric polyhedron regularity into soft mopheads.
-        let r_j0 = 0.94 + 0.12 * (0.5 + 0.5 * (a0 * 3.0 + phase).sin());
-        let r_j1 = 0.94 + 0.12 * (0.5 + 0.5 * (a1 * 3.0 + phase).sin());
+        // Dual-harmonic organic lobing breaks smooth sphere regularity into ruffled mophead buds.
+        let r_j0 = 0.90
+            + 0.14 * (0.5 + 0.5 * (a0 * 3.0 + phase).sin())
+            + 0.08 * (0.5 + 0.5 * (a0 * 5.0 - phase * 1.7).cos());
+        let r_j1 = 0.90
+            + 0.14 * (0.5 + 0.5 * (a1 * 3.0 + phase).sin())
+            + 0.08 * (0.5 + 0.5 * (a1 * 5.0 - phase * 1.7).cos());
 
         let lo0 = center + Vec3::new(c0 * r_lo * r_j0, y_lo, s0 * r_lo * r_j0);
         let lo1 = center + Vec3::new(c1 * r_lo * r_j1, y_lo, s1 * r_lo * r_j1);
@@ -1159,56 +1252,87 @@ fn emit_floret_dome(
         let a_pt0 = center + Vec3::new(c0 * r3, y3, s0 * r3);
         let a_pt1 = center + Vec3::new(c1 * r3, y3, s1 * r3);
 
-        let sun_bias = 0.86 + 0.24 * (0.5 + 0.5 * (am - 0.65).cos());
-        let floret_var = 0.93 + 0.14 * (0.5 + 0.5 * (p as f32 * 2.17 + phase).cos());
+        let sun_bias = 0.84 + 0.26 * (0.5 + 0.5 * (am - 0.65).cos());
+        let floret_var = 0.88 + 0.22 * (0.5 + 0.5 * (p as f32 * 2.37 + phase).cos());
 
-        // Lower cupped sepal ring catching shaded foliage bounce.
+        // Shaded inner sepal core catching deep foliage bounce.
         batch.surface_face(
             [p0, p1, lo1, lo0],
-            shade(core_tint, 0.88 * floret_var),
+            shade(core_tint, 0.78 * floret_var),
             surf,
         );
-        // Lower-to-mid rounded mophead wall (outward normal).
         batch.surface_face(
             [p0, m0, m1, p1],
-            shade(mid_tint, sun_bias * 0.94 * floret_var),
+            shade(mid_tint, sun_bias * 0.88 * floret_var),
             surf,
         );
-        // Mid-to-upper sunlit shoulder facets.
         batch.surface_face(
             [m0, u0, u1, m1],
-            shade(tip_tint, sun_bias * 0.98 * floret_var),
+            shade(mid_tint, sun_bias * 0.96 * floret_var),
             surf,
         );
-        // Crown cap facets closing the hydrangea globe smoothly for both eye-level & plan views.
         batch.surface_face(
             [u0, a_pt0, a_pt1, u1],
-            shade(tip_tint, (sun_bias * 1.04).min(1.16)),
+            shade(tip_tint, (sun_bias * 1.02).min(1.14)),
             surf,
         );
 
-        // Raised micro-floret bract accent tucked on alternating petals for crisp botanical LapV.
+        // Multi-floret 4-sepal botanical rosettes protruding organically across shoulder & crown.
+        let rad = Vec3::new(cm, 0.0, sm);
+        let shoulder_dir = (rad * 0.86 + Vec3::Y * 0.51).normalize();
+        let shoulder_pos = center
+            + Vec3::new(
+                cm * radius * (0.94 + 0.08 * (p as f32 * 1.9).sin()),
+                height * (0.44 + 0.10 * (p as f32 * 2.7 + phase).cos()),
+                sm * radius * (0.94 + 0.08 * (p as f32 * 1.9).sin()),
+            );
+        let chroma_shift = 0.90 + 0.22 * (0.5 + 0.5 * (p as f32 * 3.1 + phase).sin());
+        let fl_tint_a = if p % 3 == 0 {
+            shade(tip_tint, (sun_bias * chroma_shift).min(1.18))
+        } else {
+            shade(mid_tint, sun_bias * chroma_shift)
+        };
+        let fl_tint_b = if p % 2 == 0 {
+            shade(tip_tint, (sun_bias * 1.04).min(1.18))
+        } else {
+            shade(core_tint, sun_bias * 1.12)
+        };
+        emit_cruciform_floret(
+            batch,
+            shoulder_pos,
+            shoulder_dir,
+            (radius * 0.34).clamp(0.020, 0.056),
+            phase + p as f32 * 0.72,
+            fl_tint_a,
+            fl_tint_b,
+        );
+
+        // Upper-crown staggered floret rosettes breaking the dome silhouette into true umbel clusters.
         if p % 2 == 0 {
-            let rad = Vec3::new(cm, 0.0, sm);
-            let tan = Vec3::new(-sm, 0.0, cm);
-            let bract_c = center + rad * (radius * 0.86) + Vec3::Y * (height * 0.56);
-            let bw = radius * 0.24;
-            let bh = height * 0.22;
-            let b0 = bract_c - tan * bw - Vec3::Y * (bh * 0.45);
-            let b1 = bract_c + tan * bw - Vec3::Y * (bh * 0.45);
-            let b2 = bract_c + tan * (bw * 0.72) + Vec3::Y * (bh * 0.55) + rad * (radius * 0.07);
-            let b3 = bract_c - tan * (bw * 0.72) + Vec3::Y * (bh * 0.55) + rad * (radius * 0.07);
-            batch.surface_face(
-                [b0, b3, b2, b1],
-                shade(tip_tint, (sun_bias * 1.06).min(1.18)),
-                surf,
+            let crown_a = am + 0.32;
+            let (cs, cc) = crown_a.sin_cos();
+            let crown_dir = (Vec3::new(cc, 0.0, cs) * 0.44 + Vec3::Y * 0.90).normalize();
+            let crown_pos = center
+                + Vec3::new(
+                    cc * radius * 0.48,
+                    height * (0.92 + 0.08 * (p as f32 * 1.7).cos()),
+                    cs * radius * 0.48,
+                );
+            emit_cruciform_floret(
+                batch,
+                crown_pos,
+                crown_dir,
+                (radius * 0.31).clamp(0.018, 0.050),
+                phase + p as f32 * 1.15 + 0.4,
+                shade(tip_tint, (sun_bias * 1.06).min(1.20)),
+                shade(mid_tint, (sun_bias * 1.02).min(1.14)),
             );
         }
     }
 }
 
 /// Emit a smooth `sides`-sided tapered curved cylindrical branch chain with parallel-transported
-/// orthonormal rings (zero square elbows or flat chopped ends) on a textured PBR surface.
+/// orthonormal rings and subtle bark-furrow shading modulation (zero square elbows or chopped ends).
 #[allow(clippy::too_many_arguments)]
 fn emit_tapered_branch_chain(
     batch: &mut Batch,
@@ -1273,11 +1397,14 @@ fn emit_tapered_branch_chain(
             let next = (k + 1) % sides;
             let am = (k as f32 + 0.5) * TAU / sides as f32;
             let rad = prev_u * am.cos() + prev_v * am.sin();
-            let sun = 0.84 + 0.28 * (0.5 + 0.5 * (rad.x * 0.62 + rad.y * 0.42 + rad.z * 0.66));
+            let sun = 0.78 + 0.34 * (0.5 + 0.5 * (rad.x * 0.62 + rad.y * 0.42 + rad.z * 0.66));
+            // Subtle longitudinal bark furrow tonal variation strongest near the lower trunk.
+            let furrow =
+                1.0 - (1.0 - t * 0.65) * 0.12 * (0.5 + 0.5 * (am * 3.0 + seg as f32 * 0.55).sin());
             // Outward CCW winding: (bot[next]-bot[k]) x (top[next]-bot[k]) = (+tangent) x (+axis) = +radial.
             batch.surface_face(
                 [prev_ring[k], prev_ring[next], next_ring[next], next_ring[k]],
-                shade(seg_tint, sun),
+                shade(seg_tint, sun * furrow),
                 surface,
             );
         }
@@ -1301,8 +1428,67 @@ fn emit_tapered_branch_chain(
     }
 }
 
-/// Emit a delicate 3D-tilted rounded botanical foliage/blossom micro-tuft cluster anchored around
-/// a twig tip (replacing chunky flat horizontal canopy plates with airy dappled clusters).
+/// Emit a softly lobed, shaded volumetric inner canopy massing puff so courtyard trees carry
+/// lush architectural canopy depth & self-shadowing rather than hollow twig gaps.
+#[allow(clippy::too_many_arguments)]
+fn emit_billowing_canopy_cloud(
+    batch: &mut Batch,
+    center: Vec3,
+    radius_xz: f32,
+    radius_y: f32,
+    tint_under: Tint,
+    tint_mid: Tint,
+    tint_top: Tint,
+    sectors: u32,
+    surface: Surface,
+    key: u64,
+) {
+    use std::f32::consts::TAU;
+    let phase = unit(key) * TAU;
+    let ring_pt = |a: f32, r_scale: f32, y_scale: f32| -> Vec3 {
+        let lobe = 0.86
+            + 0.16 * (0.5 + 0.5 * (a * 3.0 + phase).sin())
+            + 0.10 * (0.5 + 0.5 * (a * 5.0 - phase * 1.4).cos());
+        let (sa, ca) = a.sin_cos();
+        center
+            + Vec3::new(
+                ca * radius_xz * r_scale * lobe,
+                radius_y * y_scale,
+                sa * radius_xz * r_scale * lobe,
+            )
+    };
+    for p in 0..sectors {
+        let a0 = phase + (p as f32) * TAU / sectors as f32;
+        let a1 = phase + (p as f32 + 1.0) * TAU / sectors as f32;
+        let am = 0.5 * (a0 + a1);
+        let sun = 0.82 + 0.28 * (0.5 + 0.5 * (am - 0.65).cos());
+        let b0 = ring_pt(a0, 0.54, -0.74);
+        let b1 = ring_pt(a1, 0.54, -0.74);
+        let lo0 = ring_pt(a0, 0.96, -0.18);
+        let lo1 = ring_pt(a1, 0.96, -0.18);
+        let hi0 = ring_pt(a0, 0.88, 0.44);
+        let hi1 = ring_pt(a1, 0.88, 0.44);
+        let cr0 = ring_pt(a0, 0.36, 0.88);
+        let cr1 = ring_pt(a1, 0.36, 0.88);
+        let ap0 = ring_pt(a0, 0.08, 0.98);
+        let ap1 = ring_pt(a1, 0.08, 0.98);
+
+        // Deeply shaded under-canopy belly catching ground bounce.
+        batch.surface_face([lo0, lo1, b1, b0], shade(tint_under, 0.78 * sun), surface);
+        // Equatorial billowing bough wall.
+        batch.surface_face([lo0, hi0, hi1, lo1], shade(tint_mid, 0.92 * sun), surface);
+        // Upper sunlit canopy shoulder & rounded crown cap.
+        batch.surface_face([hi0, cr0, cr1, hi1], shade(tint_top, 0.98 * sun), surface);
+        batch.surface_face(
+            [cr0, ap0, ap1, cr1],
+            shade(tint_top, (1.06 * sun).min(1.18)),
+            surface,
+        );
+    }
+}
+
+/// Emit a lush billowing 3D-tilted rounded botanical foliage/blossom cluster anchored around
+/// a bough or twig tip using broad rounded-ovate leaf fans (zero spiky origami diamond shards).
 #[allow(clippy::too_many_arguments)]
 fn emit_canopy_tuft_cluster(
     batch: &mut Batch,
@@ -1321,29 +1507,29 @@ fn emit_canopy_tuft_cluster(
     for i in 0..sprigs {
         let h = key.wrapping_add(u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let az = (i as f32) * 2.399_963 + unit(h) * TAU;
-        let elev = -0.32 + 0.92 * unit(h >> 8);
+        let elev = -0.36 + 1.06 * unit(h >> 8);
         let (se, ce) = elev.sin_cos();
         let (sa, ca) = az.sin_cos();
-        let dir = (Vec3::new(ca * ce, se, sa * ce) * 0.78 + out_dir * 0.22).normalize_or(Vec3::Y);
-        let root_off = dir * (tuft_r * (0.06 + 0.30 * unit(h >> 16)));
-        let leaf_len = tuft_r * (0.72 + 0.42 * unit(h >> 24));
+        let dir = (Vec3::new(ca * ce, se, sa * ce) * 0.80 + out_dir * 0.20).normalize_or(Vec3::Y);
+        let root_off = dir * (tuft_r * (0.04 + 0.34 * unit(h >> 16)));
+        let leaf_len = tuft_r * (0.78 + 0.44 * unit(h >> 24));
         let root = center + root_off;
         let tip = root + dir * leaf_len;
-        let roll = (unit(h >> 32) - 0.5) * 1.15;
+        let roll = (unit(h >> 32) - 0.5) * 1.05;
         let up_ref = if dir.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
         let base_side = dir.cross(up_ref).normalize_or(Vec3::X);
         let side = (Quat::from_axis_angle(dir, roll) * base_side)
-            * (leaf_len * (0.44 + 0.16 * unit(h >> 40)));
+            * (leaf_len * (0.52 + 0.18 * unit(h >> 40)));
         let sun = 0.5 + 0.5 * (dir.x * 0.55 + dir.y * 0.65 + dir.z * 0.52);
-        let (c_left, c_right) = if elev < 0.05 {
+        let (c_left, c_right) = if elev < 0.04 {
             (
-                shade(tint_shadow, 0.90 + 0.18 * sun),
-                shade(tint_mid, 0.94 + 0.14 * sun),
+                shade(tint_shadow, 0.86 + 0.18 * sun),
+                shade(tint_mid, 0.92 + 0.14 * sun),
             )
-        } else if sun > 0.56 {
+        } else if sun > 0.54 {
             (
                 shade(tint_mid, 0.96 + 0.14 * sun),
-                shade(tint_lit, 0.98 + 0.12 * unit(h >> 48)),
+                shade(tint_lit, 0.98 + 0.14 * unit(h >> 48)),
             )
         } else {
             (
@@ -1351,12 +1537,12 @@ fn emit_canopy_tuft_cluster(
                 shade(tint_mid, 1.04 + 0.14 * sun),
             )
         };
-        emit_folded_leaf(
+        emit_ovate_foliage_sprig(
             batch,
             root,
             tip,
             side,
-            (leaf_len * 0.12).clamp(0.010, 0.022),
+            (leaf_len * 0.14).clamp(0.012, 0.028),
             c_left,
             c_right,
             surface,
@@ -1582,46 +1768,61 @@ pub(super) fn emit_hydrangea_cluster(
         }
     };
 
-    // 1. Lush broad-leaf emerald mound framing the vivid hydrangea flower globes.
+    // 1. Lush broad-leaf glossy emerald mound & scalloped collar framing the hydrangea umbels.
     let leaves: u32 = match lod {
-        Lod::Near => 54,
-        Lod::Mid => 28,
-        Lod::Far => 14,
+        Lod::Near => 68,
+        Lod::Mid => 34,
+        Lod::Far => 16,
     };
     for i in 0..leaves {
         let h = key.wrapping_add(u64::from(i).wrapping_mul(0x6a09_e667_f3bc_c909));
         let ang = yaw + i as f32 * 2.399_963;
         let radial = Vec3::new(ang.cos(), 0.0, ang.sin());
-        let tier = i % 4;
-        let tf = tier as f32 / 3.0;
-        let r_reach = radius * (0.24 + 0.68 * unit(h >> 9)) * (1.0 - 0.28 * tf);
-        let rise = height * (0.06 + 0.18 * tier as f32 + 0.06 * unit(h >> 17));
+        let tier = i % 5;
+        let tf = tier as f32 / 4.0;
+        let r_reach = radius * (0.20 + 0.72 * unit(h >> 9)) * (1.0 - 0.24 * tf);
+        let rise = height * (0.05 + 0.17 * tier as f32 + 0.06 * unit(h >> 17));
         let root = base + radial * r_reach + Vec3::Y * rise;
-        let tip = root + radial * (radius * 0.30) + Vec3::Y * (height * (0.06 + 0.11 * tf));
+        let out_span = radius * (0.28 + 0.10 * unit(h >> 21));
+        let tip = root + radial * out_span + Vec3::Y * (height * (0.05 + 0.12 * tf));
         let side = Vec3::Y.cross(radial)
             * (radius
                 * if palette == BloomPalette::Lavender {
                     0.075
                 } else {
-                    0.185
+                    0.225
                 });
-        let mix_t = 0.25 + 0.65 * tf * unit(h >> 25);
+        let mix_t = 0.22 + 0.68 * tf * unit(h >> 25);
         let leaf_c = [
             foliage_base[0] + (foliage_hi[0] - foliage_base[0]) * mix_t,
             foliage_base[1] + (foliage_hi[1] - foliage_base[1]) * mix_t,
             foliage_base[2] + (foliage_hi[2] - foliage_base[2]) * mix_t,
             1.0,
         ];
-        emit_folded_leaf(
-            batch,
-            root,
-            tip,
-            side,
-            0.016,
-            shade(leaf_c, 0.84 + 0.20 * tf),
-            shade(leaf_c, 1.06 + 0.18 * tf),
-            Surface::CutTurf,
-        );
+        if palette == BloomPalette::Lavender {
+            emit_folded_leaf(
+                batch,
+                root,
+                tip,
+                side,
+                0.014,
+                shade(leaf_c, 0.84 + 0.20 * tf),
+                shade(leaf_c, 1.06 + 0.18 * tf),
+                Surface::CutTurf,
+            );
+        } else {
+            // Broad ovate hydrangea collar leaves cradle the flowering umbels naturally.
+            emit_ovate_foliage_sprig(
+                batch,
+                root,
+                tip,
+                side,
+                0.018,
+                shade(leaf_c, 0.80 + 0.22 * tf),
+                shade(leaf_c, 1.06 + 0.18 * tf),
+                Surface::CutTurf,
+            );
+        }
     }
 
     // 2. Sculpted floral umbels (dense multi-height hydrangea mopheads) or aromatic lavender spikes.
@@ -1681,50 +1882,60 @@ pub(super) fn emit_hydrangea_cluster(
     }
 
     let blue_set = (
-        color([0.24, 0.30, 0.76], 1.0),
-        color([0.42, 0.52, 0.96], 1.0),
-        color([0.74, 0.80, 1.00], 1.0),
+        color([0.20, 0.28, 0.74], 1.0),
+        color([0.38, 0.50, 0.96], 1.0),
+        color([0.74, 0.82, 1.00], 1.0),
+    );
+    let cobalt_set = (
+        color([0.16, 0.24, 0.68], 1.0),
+        color([0.32, 0.44, 0.90], 1.0),
+        color([0.64, 0.76, 0.98], 1.0),
     );
     let violet_set = (
-        color([0.34, 0.24, 0.74], 1.0),
-        color([0.58, 0.44, 0.95], 1.0),
-        color([0.82, 0.74, 1.00], 1.0),
+        color([0.32, 0.22, 0.72], 1.0),
+        color([0.56, 0.42, 0.94], 1.0),
+        color([0.84, 0.74, 1.00], 1.0),
     );
     let blush_set = (
-        color([0.78, 0.56, 0.64], 1.0),
-        color([0.96, 0.82, 0.85], 1.0),
-        color([1.00, 0.95, 0.92], 1.0),
+        color([0.74, 0.50, 0.60], 1.0),
+        color([0.95, 0.78, 0.84], 1.0),
+        color([1.00, 0.94, 0.92], 1.0),
     );
-    let (primary_set, accent_set) = match palette {
-        BloomPalette::HydrangeaBlue => (blue_set, violet_set),
-        BloomPalette::HydrangeaViolet => (violet_set, blue_set),
-        BloomPalette::BlushBlossom => (blush_set, blue_set),
+    let (primary_set, secondary_set, accent_set) = match palette {
+        BloomPalette::HydrangeaBlue => (blue_set, cobalt_set, violet_set),
+        BloomPalette::HydrangeaViolet => (violet_set, blue_set, blush_set),
+        BloomPalette::BlushBlossom => (blush_set, violet_set, blue_set),
         BloomPalette::Lavender => unreachable!(),
     };
 
-    // Tight, cascading 3-tier multi-height flowering domes (`low skirt`, `mid mass`, `tall crown`).
+    // Dense interlocking multi-scale botanical umbel clusters (`hero crown`, `mid mass`, `cascading skirt`
+    // + smaller tucked satellite buds) with organic soil-pH chromatic variation.
     let domes: u32 = match lod {
-        Lod::Near => 13,
-        Lod::Mid => 7,
-        Lod::Far => 4,
+        Lod::Near => 17,
+        Lod::Mid => 9,
+        Lod::Far => 5,
     };
     let petals: u32 = if lod == Lod::Near { 6 } else { 5 };
     for d in 0..domes {
         let dh = key.wrapping_add(u64::from(d).wrapping_mul(0xbf58_476d_1ce4_e5b9));
-        let ang = yaw + d as f32 * 2.399_963;
-        let (ring, y_frac, size_bias) = if d < 2 {
-            (0.08 + 0.14 * d as f32, 0.84 + 0.14 * unit(dh >> 14), 1.06)
-        } else if d < 7 {
+        let ang = yaw + d as f32 * 2.399_963 + (unit(dh >> 3) - 0.5) * 0.28;
+        let (ring, y_frac, size_bias) = if d < 3 {
             (
-                0.28 + 0.30 * unit(dh >> 6),
-                0.62 + 0.22 * unit(dh >> 14),
-                0.96,
+                0.06 + 0.16 * unit(dh >> 6),
+                0.80 + 0.16 * unit(dh >> 14),
+                1.04,
+            )
+        } else if d < 10 {
+            (
+                0.26 + 0.34 * unit(dh >> 6),
+                0.56 + 0.24 * unit(dh >> 14),
+                0.92,
             )
         } else {
             (
-                0.48 + 0.34 * unit(dh >> 6),
-                0.42 + 0.20 * unit(dh >> 14),
-                0.86,
+                0.44 + 0.38 * unit(dh >> 6),
+                0.38 + 0.22 * unit(dh >> 14),
+                0.76,
             )
         };
         let center = base
@@ -1733,16 +1944,15 @@ pub(super) fn emit_hydrangea_cluster(
                 height * y_frac,
                 ang.sin() * (radius * ring),
             );
-        let dome_r = (radius * (0.21 + 0.09 * unit(dh >> 22)) * size_bias).clamp(0.080, 0.185);
-        let dome_h = dome_r * (0.80 + 0.22 * unit(dh >> 30));
-        let hue_var = 0.92 + 0.16 * unit(dh >> 38);
-        // Subtle natural hydrangea soil-pH blend across neighboring mopheads.
-        let (core, mid, tip_c) = if d % 4 == 3 {
-            accent_set
-        } else if d % 5 == 4 && palette != BloomPalette::BlushBlossom {
-            blush_set
-        } else {
-            primary_set
+        let dome_r = (radius * (0.19 + 0.09 * unit(dh >> 22)) * size_bias).clamp(0.064, 0.170);
+        let dome_h = dome_r * (0.76 + 0.24 * unit(dh >> 30));
+        let hue_var = 0.88 + 0.22 * unit(dh >> 38);
+        // Natural hydrangea soil-pH chroma variation across neighboring mopheads.
+        let (core, mid, tip_c) = match d % 6 {
+            0 | 1 => primary_set,
+            2 | 3 => secondary_set,
+            4 => accent_set,
+            _ => blush_set,
         };
         emit_floret_dome(
             batch,
@@ -1816,9 +2026,10 @@ pub(super) fn emit_ornamental_grass_tuft(
 }
 
 /// Sculpted multi-stemmed courtyard ornamental tree (for reflecting-basin circular tree islands
-/// and blossoming microdistrict accent canopies). Uses smooth `8–10` sided tapered curved
-/// `Surface::GroundedBark` trunks, forks & twigs topped with airy twig-anchored rounded foliage
-/// and blossom micro-tuft clusters (`Surface::CutTurf` + `Surface::ClinicalPlaster`, `0` untextured).
+/// and blossoming microdistrict accent canopies). Uses smooth multi-segment cubic-Bezier curved
+/// `Surface::GroundedBark` trunks (with root flare and darker furrowed bark gradient), gracefully
+/// arching forked boughs & twigs, deep shaded inner canopy massing, and lush billowing multi-scale
+/// rounded-ovate foliage & cherry-blossom clusters (`Surface::CutTurf` + `Surface::ClinicalPlaster`).
 pub(super) fn emit_blossom_canopy_tree(
     batch: &mut Batch,
     base: Vec3,
@@ -1830,21 +2041,24 @@ pub(super) fn emit_blossom_canopy_tree(
 ) {
     use std::f32::consts::TAU;
 
-    // Warm natural bark calibrated for `Surface::GroundedBark` (linear ~0.45, 0.41, 0.35).
-    let (bark_base, bark_upper) = match mode {
+    // Rich dark furrowed bark tonal gradient calibrated for `Surface::GroundedBark` (linear ~0.45):
+    // deep charcoal-umber / dark mahogany-cherry at root collar transitioning to warmer weathered twigs.
+    let (bark_base, bark_mid, bark_upper) = match mode {
         BlossomTreeMode::LindenCanopy => (
-            color([0.45, 0.39, 0.33], 1.0),
-            color([0.62, 0.55, 0.47], 1.0),
+            color([0.19, 0.15, 0.12], 1.0),
+            color([0.28, 0.23, 0.19], 1.0),
+            color([0.38, 0.32, 0.26], 1.0),
         ),
         BlossomTreeMode::PinkCherry => (
-            color([0.52, 0.44, 0.40], 1.0),
-            color([0.68, 0.60, 0.55], 1.0),
+            color([0.22, 0.14, 0.14], 1.0),
+            color([0.33, 0.22, 0.21], 1.0),
+            color([0.44, 0.32, 0.30], 1.0),
         ),
     };
     let yaw = ((key & 0xff) as f32) * TAU / 256.0;
     let trunk_sides: usize = match lod {
-        Lod::Near => 10,
-        Lod::Mid => 8,
+        Lod::Near => 12,
+        Lod::Mid => 9,
         Lod::Far => 6,
     };
     let limb_sides: usize = match lod {
@@ -1852,12 +2066,23 @@ pub(super) fn emit_blossom_canopy_tree(
         Lod::Mid => 6,
         Lod::Far => 5,
     };
+    let trunk_steps: usize = match lod {
+        Lod::Near => 6,
+        Lod::Mid => 4,
+        Lod::Far => 3,
+    };
+    let limb_steps: usize = match lod {
+        Lod::Near => 4,
+        Lod::Mid => 3,
+        Lod::Far => 2,
+    };
 
-    // Collect twig-tip & mid-bough anchors so canopy tufts hug real branches with airy sky gaps.
+    // Collect deep inner-canopy volume anchors & outer billowing twig-cluster anchors.
+    let mut inner_clouds: Vec<(Vec3, f32, f32, u64)> = Vec::new();
     let mut tuft_anchors: Vec<(Vec3, Vec3, f32, u64)> = Vec::new();
 
-    // 1. Graceful slender multi-stemmed birch/linden/cherry trunks (`r = 0.088 -> 0.042 m`)
-    //    curving organically into scaffold forks and delicate secondary twigs.
+    // 1. Organic gently curving multi-stemmed trunks with subtle root buttress flare,
+    //    forking smoothly into arching scaffold boughs and fine secondary twigs.
     let stems: u32 = match lod {
         Lod::Near => 3,
         Lod::Mid => 2,
@@ -1868,162 +2093,241 @@ pub(super) fn emit_blossom_canopy_tree(
         let ang = yaw + s as f32 * 2.12 + (unit(sh >> 3) - 0.5) * 0.28;
         let radial = Vec3::new(ang.cos(), 0.0, ang.sin());
         let side_t = Vec3::new(-ang.sin(), 0.0, ang.cos());
-        let (r0, r1, r2, r3, h_mul, lean_mul) = match s {
-            0 => (0.088_f32, 0.068, 0.052, 0.042, 1.00, 0.14),
-            1 => (0.068, 0.051, 0.038, 0.030, 0.86, 0.24),
-            _ => (0.054, 0.040, 0.029, 0.022, 0.72, 0.28),
+        let (r0, r_top, h_mul, lean_mul) = match s {
+            0 => (0.092_f32, 0.040, 1.00, 0.19),
+            1 => (0.072, 0.030, 0.88, 0.28),
+            _ => (0.058, 0.023, 0.74, 0.34),
         };
         let stem_h = trunk_h * h_mul;
-        let s_curve = (unit(sh >> 9) - 0.5) * 0.10;
-        let p0 = base + radial * (0.04 + 0.05 * s as f32);
-        let p1 = p0 + radial * (lean_mul * 0.42) + side_t * s_curve + Vec3::Y * (stem_h * 0.34);
-        let p2 =
-            p0 + radial * (lean_mul * 0.88) - side_t * (s_curve * 0.5) + Vec3::Y * (stem_h * 0.68);
-        let fork = p0 + radial * (lean_mul * 1.18) + Vec3::Y * (stem_h * 0.92);
+        let s_curve = (unit(sh >> 9) - 0.5) * 0.18;
+        let c0 = base + radial * (0.035 + 0.045 * s as f32);
+        let c1 =
+            c0 + radial * (lean_mul * 0.32) + side_t * (s_curve * 1.15) + Vec3::Y * (stem_h * 0.34);
+        let c2 =
+            c0 + radial * (lean_mul * 0.92) - side_t * (s_curve * 0.65) + Vec3::Y * (stem_h * 0.68);
+        let fork = c0 + radial * (lean_mul * 1.26) + Vec3::Y * (stem_h * 0.94);
+
+        let mut trunk_pts = Vec::with_capacity(trunk_steps + 1);
+        let mut trunk_rads = Vec::with_capacity(trunk_steps + 1);
+        for step in 0..=trunk_steps {
+            let t = step as f32 / trunk_steps as f32;
+            trunk_pts.push(eval_cubic_bezier(c0, c1, c2, fork, t));
+            // Smooth root buttress flare over bottom 18% of trunk height.
+            let flare = 1.0 + 0.40 * (1.0 - (t / 0.22).min(1.0)).powi(2);
+            let r_lin = r0 + (r_top - r0) * t.powf(0.86);
+            trunk_rads.push(r_lin * flare);
+        }
 
         emit_tapered_branch_chain(
             batch,
-            &[p0, p1, p2, fork],
-            &[r0, r1, r2, r3],
+            &trunk_pts,
+            &trunk_rads,
             trunk_sides,
             bark_base,
-            bark_upper,
+            bark_mid,
             Surface::GroundedBark,
             false,
         );
 
-        // Primary forked scaffold limbs emerging gracefully from `fork` (and lower `p2` on hero stem).
+        let mid_fork = trunk_pts[(trunk_steps * 2) / 3];
+        inner_clouds.push((
+            fork + Vec3::Y * (crown_r * 0.22),
+            crown_r * 0.34,
+            crown_r * 0.25,
+            sh ^ 0xA001,
+        ));
+
+        // Primary organically arching forked scaffold boughs.
         let limbs: u32 = match lod {
             Lod::Near => {
                 if s == 0 {
-                    4
+                    5
                 } else {
-                    3
+                    4
                 }
             }
-            Lod::Mid => 2,
+            Lod::Mid => 3,
             Lod::Far => 2,
         };
         for l in 0..limbs {
             let lh = sh.wrapping_add(u64::from(l).wrapping_mul(0x6a09_e667_f3bc_c909));
             let lang = ang
-                + (l as f32 - (limbs as f32 - 1.0) * 0.5) * (TAU / limbs as f32 * 0.82)
-                + (unit(lh >> 6) - 0.5) * 0.38;
+                + (l as f32 - (limbs as f32 - 1.0) * 0.5) * (TAU / limbs as f32 * 0.88)
+                + (unit(lh >> 6) - 0.5) * 0.34;
             let lrad = Vec3::new(lang.cos(), 0.0, lang.sin());
-            let limb_start = if s == 0 && l == 0 { p2 } else { fork };
-            let reach = crown_r * (0.56 + 0.34 * unit(lh >> 12)) * if s == 2 { 0.82 } else { 1.0 };
+            let lside = Vec3::new(-lang.sin(), 0.0, lang.cos());
+            let limb_start = if s == 0 && l == 0 { mid_fork } else { fork };
+            let reach = crown_r * (0.58 + 0.36 * unit(lh >> 12)) * if s == 2 { 0.84 } else { 1.0 };
             let rise = crown_r
-                * (0.42 + 0.44 * unit(lh >> 20))
+                * (0.38 + 0.44 * unit(lh >> 20))
                 * if l == 0 && s == 0 { 0.72 } else { 1.0 };
-            let limb_mid = limb_start + lrad * (reach * 0.54) + Vec3::Y * (rise * 0.62);
-            let limb_tip = limb_start + lrad * reach + Vec3::Y * rise;
-            let lr0 = (r3 * 0.74).clamp(0.018, 0.036);
-            let lr1 = (lr0 * 0.64).max(0.012);
-            let lr2 = (lr0 * 0.36).max(0.008);
+            let arch_sway = (unit(lh >> 28) - 0.5) * crown_r * 0.18;
+            let b1 = limb_start
+                + lrad * (reach * 0.30)
+                + lside * (arch_sway * 0.5)
+                + Vec3::Y * (rise * 0.54);
+            let b2 =
+                limb_start + lrad * (reach * 0.72) + lside * arch_sway + Vec3::Y * (rise * 0.94);
+            // Slight graceful spread / gentle gravity ease at outer bough tips.
+            let limb_tip =
+                limb_start + lrad * reach + lside * (arch_sway * 0.7) + Vec3::Y * (rise * 0.92);
+            let lr0 = (r_top * 0.76).clamp(0.017, 0.036);
+            let lr_end = (lr0 * 0.28).max(0.007);
+
+            let mut limb_pts = Vec::with_capacity(limb_steps + 1);
+            let mut limb_rads = Vec::with_capacity(limb_steps + 1);
+            for step in 0..=limb_steps {
+                let t = step as f32 / limb_steps as f32;
+                limb_pts.push(eval_cubic_bezier(limb_start, b1, b2, limb_tip, t));
+                limb_rads.push(lr0 + (lr_end - lr0) * t);
+            }
 
             emit_tapered_branch_chain(
                 batch,
-                &[limb_start, limb_mid, limb_tip],
-                &[lr0, lr1, lr2],
+                &limb_pts,
+                &limb_rads,
                 limb_sides,
+                bark_mid,
                 bark_upper,
-                shade(bark_upper, 1.06),
                 Surface::GroundedBark,
                 true,
             );
 
+            let limb_mid = limb_pts[limb_steps / 2];
             let out_v = (limb_tip - limb_start).normalize_or(Vec3::Y);
-            tuft_anchors.push((limb_tip, out_v, crown_r * 0.20, lh ^ 0x1111));
+            // Layered shaded inner foliage pocket hugging the mid-bough + lush outer cluster at tip.
+            inner_clouds.push((
+                limb_mid.lerp(limb_tip, 0.42) + Vec3::Y * (crown_r * 0.06),
+                crown_r * (0.24 + 0.06 * unit(lh >> 34)),
+                crown_r * (0.18 + 0.05 * unit(lh >> 40)),
+                lh ^ 0xB002,
+            ));
+            tuft_anchors.push((limb_tip, out_v, crown_r * 0.24, lh ^ 0x1111));
             tuft_anchors.push((
-                limb_mid.lerp(limb_tip, 0.45),
-                (out_v + Vec3::Y * 0.45).normalize_or(Vec3::Y),
-                crown_r * 0.17,
+                limb_mid.lerp(limb_tip, 0.48),
+                (out_v + Vec3::Y * 0.48).normalize_or(Vec3::Y),
+                crown_r * 0.21,
                 lh ^ 0x2222,
             ));
 
-            // Fine secondary twigs forking outward & upward from each scaffold limb (`Lod::Near`).
-            if lod == Lod::Near {
-                for tw in 0..2_u32 {
-                    let th = lh.wrapping_add(u64::from(tw).wrapping_mul(0x94d0_49bb_1331_11eb));
-                    let tang =
-                        lang + if tw == 0 { -0.62 } else { 0.62 } + (unit(th >> 5) - 0.5) * 0.26;
-                    let trad = Vec3::new(tang.cos(), 0.0, tang.sin());
-                    let tw_root = if tw == 0 {
-                        limb_mid
-                    } else {
-                        limb_mid.lerp(limb_tip, 0.52)
-                    };
-                    let tw_len = crown_r * (0.28 + 0.16 * unit(th >> 13));
-                    let tw_rise = crown_r * (0.14 + 0.22 * unit(th >> 21));
-                    let tw_mid = tw_root + trad * (tw_len * 0.52) + Vec3::Y * (tw_rise * 0.64);
-                    let tw_tip = tw_root + trad * tw_len + Vec3::Y * tw_rise;
-                    emit_tapered_branch_chain(
-                        batch,
-                        &[tw_root, tw_mid, tw_tip],
-                        &[(lr1 * 0.72).max(0.010), 0.009, 0.005],
-                        6,
-                        bark_upper,
-                        shade(bark_upper, 1.10),
-                        Surface::GroundedBark,
-                        true,
-                    );
-                    let tw_out = (tw_tip - tw_root).normalize_or(Vec3::Y);
-                    tuft_anchors.push((tw_tip, tw_out, crown_r * 0.165, th ^ 0x3333));
-                }
+            // Fine forked secondary twigs arching outward & upward from each scaffold bough (`Near`/`Mid`).
+            let twig_count: u32 = match lod {
+                Lod::Near => 3,
+                Lod::Mid => 1,
+                Lod::Far => 0,
+            };
+            for tw in 0..twig_count {
+                let th = lh.wrapping_add(u64::from(tw).wrapping_mul(0x94d0_49bb_1331_11eb));
+                let tang =
+                    lang + match tw {
+                        0 => -0.68,
+                        1 => 0.68,
+                        _ => (unit(th >> 2) - 0.5) * 0.52,
+                    } + (unit(th >> 5) - 0.5) * 0.22;
+                let trad = Vec3::new(tang.cos(), 0.0, tang.sin());
+                let tw_root = match tw {
+                    0 => limb_mid,
+                    1 => limb_mid.lerp(limb_tip, 0.48),
+                    _ => limb_mid.lerp(limb_tip, 0.72),
+                };
+                let tw_len = crown_r * (0.26 + 0.18 * unit(th >> 13));
+                let tw_rise = crown_r * (0.12 + 0.22 * unit(th >> 21));
+                let tw_mid = tw_root + trad * (tw_len * 0.52) + Vec3::Y * (tw_rise * 0.72);
+                let tw_tip = tw_root + trad * tw_len + Vec3::Y * tw_rise;
+                emit_tapered_branch_chain(
+                    batch,
+                    &[tw_root, tw_mid, tw_tip],
+                    &[(lr0 * 0.48).max(0.009), 0.007, 0.004],
+                    6,
+                    bark_mid,
+                    bark_upper,
+                    Surface::GroundedBark,
+                    true,
+                );
+                let tw_out = (tw_tip - tw_root).normalize_or(Vec3::Y);
+                tuft_anchors.push((tw_tip, tw_out, crown_r * 0.205, th ^ 0x3333));
             }
         }
     }
 
-    // Add a handful of airy upper-crown terminal shoot anchors to crown the silhouette gently.
+    // Add layered crown-dome volume & sunlit terminal shoot anchors to build full architectural silhouette.
     let crown_extras: u32 = match lod {
-        Lod::Near => 10,
-        Lod::Mid => 6,
-        Lod::Far => 4,
+        Lod::Near => 14,
+        Lod::Mid => 8,
+        Lod::Far => 5,
     };
-    let crown_y0 = base.y + trunk_h * 0.94;
+    let crown_y0 = base.y + trunk_h * 0.90;
     for e in 0..crown_extras {
         let eh = key.wrapping_add(u64::from(e).wrapping_mul(0xbf58_476d_1ce4_e5b9));
         let ang = yaw + e as f32 * 2.399_963;
-        let rr = crown_r * (0.16 + 0.58 * unit(eh >> 6));
-        let ey = crown_y0 + crown_r * (0.42 + 0.68 * unit(eh >> 14));
+        let rr = crown_r * (0.14 + 0.64 * unit(eh >> 6));
+        let ey = crown_y0 + crown_r * (0.28 + 0.72 * unit(eh >> 14));
         let pos = Vec3::new(base.x + ang.cos() * rr, ey, base.z + ang.sin() * rr);
-        let out = Vec3::new(ang.cos() * 0.6, 0.8, ang.sin() * 0.6).normalize();
+        let out = Vec3::new(ang.cos() * 0.62, 0.78, ang.sin() * 0.62).normalize();
         tuft_anchors.push((
             pos,
             out,
-            crown_r * (0.16 + 0.05 * unit(eh >> 22)),
+            crown_r * (0.20 + 0.06 * unit(eh >> 22)),
             eh ^ 0x4444,
         ));
+        if e % 2 == 0 {
+            inner_clouds.push((
+                pos - Vec3::Y * (crown_r * 0.06),
+                crown_r * (0.23 + 0.06 * unit(eh >> 30)),
+                crown_r * (0.17 + 0.04 * unit(eh >> 36)),
+                eh ^ 0xC003,
+            ));
+        }
     }
 
-    // 2. Airy high-frequency overlapping rounded leaf/blossom cluster tufts anchored on twigs.
+    // 2. Deep shaded inner canopy massing + lush billowing multi-scale outer foliage/blossom sprays.
+    let cloud_sectors: u32 = match lod {
+        Lod::Near => 6,
+        Lod::Mid => 5,
+        Lod::Far => 4,
+    };
     let sprigs_per_tuft: u32 = match lod {
-        Lod::Near => 8,
-        Lod::Mid => 6,
+        Lod::Near => 10,
+        Lod::Mid => 7,
         Lod::Far => 5,
     };
     match mode {
         BlossomTreeMode::LindenCanopy => {
-            // Deep emerald understory on `CutTurf` (calibrated above dark-green turf albedo)
-            // + sunlit lime-green linden crown tips on neutral matte `ClinicalPlaster`.
-            let turf_dark = color([0.52, 0.76, 0.44], 1.0);
-            let turf_mid = color([0.74, 0.94, 0.56], 1.0);
-            let turf_lit = color([0.88, 1.00, 0.68], 1.0);
-            let lime_shadow = color([0.34, 0.54, 0.22], 1.0);
-            let lime_mid = color([0.48, 0.70, 0.28], 1.0);
-            let lime_lit = color([0.66, 0.84, 0.36], 1.0);
-            let blossom_cream = color([0.92, 0.92, 0.74], 1.0);
+            // Deep shaded emerald understory clouds (`CutTurf`) + layered sunlit linden leaf fans
+            // (`CutTurf` & `ClinicalPlaster`) + subtle sunlit cream-gold linden flower bracts.
+            let turf_deep = color([0.34, 0.56, 0.28], 1.0);
+            let turf_mid = color([0.56, 0.80, 0.40], 1.0);
+            let turf_lit = color([0.78, 0.96, 0.54], 1.0);
+            let lime_shadow = color([0.24, 0.44, 0.16], 1.0);
+            let lime_mid = color([0.40, 0.64, 0.22], 1.0);
+            let lime_lit = color([0.62, 0.82, 0.30], 1.0);
+            let blossom_cream = color([0.92, 0.91, 0.70], 1.0);
+
+            for &(c_pos, rx, ry, ch) in &inner_clouds {
+                emit_billowing_canopy_cloud(
+                    batch,
+                    c_pos,
+                    rx,
+                    ry,
+                    turf_deep,
+                    turf_mid,
+                    turf_lit,
+                    cloud_sectors,
+                    Surface::CutTurf,
+                    ch,
+                );
+            }
 
             for (ti, &(pos, out, tuft_r, th)) in tuft_anchors.iter().enumerate() {
-                let high_sun = pos.y > base.y + trunk_h * 1.05;
+                let high_sun = pos.y > base.y + trunk_h * 1.02;
                 if ti % 3 == 0 {
                     emit_canopy_tuft_cluster(
                         batch,
                         pos,
                         out,
-                        tuft_r,
+                        tuft_r * 1.04,
                         sprigs_per_tuft,
-                        turf_dark,
+                        turf_deep,
                         turf_mid,
                         turf_lit,
                         Surface::CutTurf,
@@ -2034,7 +2338,7 @@ pub(super) fn emit_blossom_canopy_tree(
                         batch,
                         pos,
                         out,
-                        tuft_r * 0.94,
+                        tuft_r * 0.96,
                         sprigs_per_tuft,
                         lime_shadow,
                         lime_mid,
@@ -2050,24 +2354,54 @@ pub(super) fn emit_blossom_canopy_tree(
             }
         }
         BlossomTreeMode::PinkCherry => {
-            // Luminous sakura-pink / magnolia blossom tufts on neutral matte `ClinicalPlaster`
-            // intermixed with fresh sunlit spring lime-green shoots (`0` brown hexagonal slabs!).
-            let pink_shadow = color([0.78, 0.50, 0.62], 1.0);
-            let pink_mid = color([0.95, 0.74, 0.83], 1.0);
-            let pink_lit = color([1.00, 0.91, 0.95], 1.0);
-            let shoot_dark = color([0.46, 0.68, 0.38], 1.0);
-            let shoot_mid = color([0.68, 0.88, 0.48], 1.0);
-            let shoot_lit = color([0.84, 0.96, 0.58], 1.0);
+            // Deep shaded rose-mauve inner sakura clouds + billowing shell-pink & sunlit blush
+            // petal clusters (`ClinicalPlaster`) interwoven with fresh emerald spring shoots (`CutTurf`).
+            let rose_deep = color([0.56, 0.32, 0.44], 1.0);
+            let pink_shadow = color([0.74, 0.46, 0.58], 1.0);
+            let pink_mid = color([0.95, 0.72, 0.82], 1.0);
+            let pink_lit = color([1.00, 0.90, 0.95], 1.0);
+            let shoot_dark = color([0.40, 0.64, 0.32], 1.0);
+            let shoot_mid = color([0.62, 0.84, 0.44], 1.0);
+            let shoot_lit = color([0.82, 0.95, 0.54], 1.0);
+
+            for (ci, &(c_pos, rx, ry, ch)) in inner_clouds.iter().enumerate() {
+                if ci % 5 == 4 {
+                    emit_billowing_canopy_cloud(
+                        batch,
+                        c_pos,
+                        rx * 0.84,
+                        ry * 0.82,
+                        shoot_dark,
+                        shoot_mid,
+                        shoot_lit,
+                        cloud_sectors,
+                        Surface::CutTurf,
+                        ch,
+                    );
+                } else {
+                    emit_billowing_canopy_cloud(
+                        batch,
+                        c_pos,
+                        rx,
+                        ry,
+                        rose_deep,
+                        pink_shadow,
+                        pink_mid,
+                        cloud_sectors,
+                        Surface::ClinicalPlaster,
+                        ch,
+                    );
+                }
+            }
 
             for (ti, &(pos, out, tuft_r, th)) in tuft_anchors.iter().enumerate() {
-                if ti % 4 == 3 {
-                    // Fresh spring green leaf shoots woven through the pink flowering boughs.
+                if ti % 5 == 4 {
                     emit_canopy_tuft_cluster(
                         batch,
                         pos,
                         out,
-                        tuft_r * 0.86,
-                        sprigs_per_tuft.saturating_sub(1).max(4),
+                        tuft_r * 0.88,
+                        sprigs_per_tuft.saturating_sub(2).max(4),
                         shoot_dark,
                         shoot_mid,
                         shoot_lit,
@@ -2079,7 +2413,7 @@ pub(super) fn emit_blossom_canopy_tree(
                         batch,
                         pos,
                         out,
-                        tuft_r * 0.95,
+                        tuft_r * 0.98,
                         sprigs_per_tuft,
                         pink_shadow,
                         pink_mid,
@@ -2088,15 +2422,15 @@ pub(super) fn emit_blossom_canopy_tree(
                         th,
                     );
                 }
-                // Delicate small ruffled blossom bud cluster (`r = 0.055..0.085 m`, never big slabs).
-                if lod == Lod::Near && ti % 3 == 0 {
-                    let bud_r = (tuft_r * 0.34).clamp(0.052, 0.084);
+                // Ruffled cherry-blossom rosette clusters nestled through the flowering boughs.
+                if lod == Lod::Near && ti % 2 == 0 {
+                    let bud_r = (tuft_r * 0.36).clamp(0.055, 0.095);
                     emit_floret_dome(
                         batch,
-                        pos + out * (tuft_r * 0.25),
+                        pos + out * (tuft_r * 0.22),
                         bud_r,
                         bud_r * 0.78,
-                        pink_shadow,
+                        rose_deep,
                         pink_mid,
                         pink_lit,
                         5,

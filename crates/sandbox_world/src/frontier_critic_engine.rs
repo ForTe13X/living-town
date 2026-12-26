@@ -5592,6 +5592,119 @@ pub struct Wave10LiveWiringAudit {
     pub passed: bool,
 }
 
+/// Wave 13 `P23` Proven-Win Live-Wiring Audit across all 3 empirically validated tensor-network
+/// & Euclidean wire-cost components:
+/// 1. `HybridRingTtn` / `ChristallerTtn` live in `sandbox_world/src/farcamp_wave.rs` & `lib.rs`
+/// 2. `optimize_commute_wire_cost_shards` live in `sandbox_world/src/pseudo_survey.rs` &
+///    `county_shards.rs`
+/// 3. `SmoothGiTensorTrain` live in `bevy_client/src/lighting_cycle.rs`
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Wave13P23LiveWiringAudit {
+    pub ttn_ecology_live_wired: bool,
+    pub wire_cost_live_wired: bool,
+    pub smooth_gi_tt_live_wired: bool,
+    pub wired_count: usize,
+    pub total_components: usize,
+    pub findings: Vec<String>,
+    pub passed: bool,
+}
+
+/// Audit live (non-test) callers for all 3 empirically proven Wave 13 `P23` components:
+/// 1. `HybridRingTtn` / `ChristallerTtn` in `sandbox_world/src/{tensor_network,farcamp_wave,lib}.rs`
+/// 2. `optimize_commute_wire_cost_shards` in `sandbox_world/src/{county_shards,pseudo_survey}.rs`
+/// 3. `SmoothGiTensorTrain` in `bevy_client/src/{smooth_gi_tt,lighting_cycle}.rs`
+pub fn audit_wave13_p23_live_wiring(repo_root: &std::path::Path) -> Wave13P23LiveWiringAudit {
+    // 1. ChristallerTtn / HybridRingTtn live in farcamp_wave.rs & sandbox_world/src/lib.rs.
+    let tensor_net_src = strip_rust_test_items(
+        &read_scan_text(&repo_root.join("crates/sandbox_world/src/tensor_network.rs"))
+            .unwrap_or_default(),
+    );
+    let farcamp_src = strip_rust_test_items(
+        &read_scan_text(&repo_root.join("crates/sandbox_world/src/farcamp_wave.rs"))
+            .unwrap_or_default(),
+    );
+    let sandbox_lib_src = strip_rust_test_items(
+        &read_scan_text(&repo_root.join("crates/sandbox_world/src/lib.rs")).unwrap_or_default(),
+    );
+    let ttn_defined = tensor_net_src.contains("struct ChristallerTtn")
+        && tensor_net_src.contains("struct HybridRingTtn");
+    let ttn_in_farcamp =
+        farcamp_src.contains("HybridRingTtn") || farcamp_src.contains("ChristallerTtn");
+    let ttn_in_lib = sandbox_lib_src.contains("mod tensor_network")
+        && (sandbox_lib_src.contains("HybridRingTtn")
+            || sandbox_lib_src.contains("ChristallerTtn")
+            || check_farcamp_wave_live_wiring(&sandbox_lib_src));
+    let ttn_ecology_live_wired = ttn_defined && ttn_in_farcamp && ttn_in_lib;
+
+    // 2. optimize_commute_wire_cost_shards live in county_shards.rs & pseudo_survey.rs.
+    let county_shards_src = strip_rust_test_items(
+        &read_scan_text(&repo_root.join("crates/sandbox_world/src/county_shards.rs"))
+            .unwrap_or_default(),
+    );
+    let pseudo_survey_src = strip_rust_test_items(
+        &read_scan_text(&repo_root.join("crates/sandbox_world/src/pseudo_survey.rs"))
+            .unwrap_or_default(),
+    );
+    let wire_cost_defined = county_shards_src.contains("fn optimize_commute_wire_cost_shards(")
+        && county_shards_src.contains("fn convex_hull_mean_width_2d(")
+        && county_shards_src.contains("fn assign_shard_via_wire_cost_plan(");
+    let wire_cost_live_caller =
+        has_non_def_call(&pseudo_survey_src, "optimize_commute_wire_cost_shards(")
+            && pseudo_survey_src.contains("fn optimize_p7_commute_shards(");
+    let wire_cost_live_wired = wire_cost_defined && wire_cost_live_caller;
+
+    // 3. SmoothGiTensorTrain live in smooth_gi_tt.rs & bevy_client/src/lighting_cycle.rs.
+    let smooth_gi_src = strip_rust_test_items(
+        &read_scan_text(&repo_root.join("crates/bevy_client/src/smooth_gi_tt.rs"))
+            .unwrap_or_default(),
+    );
+    let lighting_src = strip_rust_test_items(
+        &read_scan_text(&repo_root.join("crates/bevy_client/src/lighting_cycle.rs"))
+            .unwrap_or_default(),
+    );
+    let smooth_gi_defined = smooth_gi_src.contains("struct SmoothGiTensorTrain");
+    let smooth_gi_in_lighting = lighting_src.contains("SmoothGiTensorTrain")
+        && (lighting_src.matches("SmoothGiTensorTrain").count() >= 2
+            || lighting_src.contains("SmoothGiTensorTrainResource"));
+    let smooth_gi_tt_live_wired = smooth_gi_defined && smooth_gi_in_lighting;
+
+    let mut findings = Vec::new();
+    if !ttn_ecology_live_wired {
+        findings.push(
+            "P23 #1: HybridRingTtn / ChristallerTtn lacks live non-test wiring in tensor_network.rs, farcamp_wave.rs, and sandbox_world/src/lib.rs"
+                .into(),
+        );
+    }
+    if !wire_cost_live_wired {
+        findings.push(
+            "P23 #2: optimize_commute_wire_cost_shards lacks live non-test wiring in county_shards.rs and pseudo_survey.rs"
+                .into(),
+        );
+    }
+    if !smooth_gi_tt_live_wired {
+        findings.push(
+            "P23 #3: SmoothGiTensorTrain lacks live non-test wiring in smooth_gi_tt.rs and bevy_client/src/lighting_cycle.rs"
+                .into(),
+        );
+    }
+
+    let wired_count = usize::from(ttn_ecology_live_wired)
+        + usize::from(wire_cost_live_wired)
+        + usize::from(smooth_gi_tt_live_wired);
+    let total_components = 3;
+    let passed = findings.is_empty();
+
+    Wave13P23LiveWiringAudit {
+        ttn_ecology_live_wired,
+        wire_cost_live_wired,
+        smooth_gi_tt_live_wired,
+        wired_count,
+        total_components,
+        findings,
+        passed,
+    }
+}
+
 /// Returns `true` if `call_token` (e.g. `"build_culled_gpu_instance_shader_buffer("` or
 /// `".sync_to_shader_buffer("`) appears at least once in non-test Rust source outside of a
 /// `fn <name>(` definition header.
@@ -7145,8 +7258,8 @@ mod tests {
                 .find(|c| c.id == "S68")
                 .map(|c| &c.evidence),
         );
-        assert_eq!(verdict.total_gates, 144);
-        assert_eq!(verdict.total_passed, 144);
+        assert_eq!(verdict.total_gates, 148);
+        assert_eq!(verdict.total_passed, 148);
         for id in ["S69", "S70", "S71", "S72"] {
             println!(
                 "V53_CRITIC_{id} {:?}",
@@ -7326,5 +7439,48 @@ fn fragment() -> vec4<f32> {
             "Wave 10 P15/P17/P21 live wiring audit must confirm all 4 callers (PackedHorizonArena, AdaptiveLightTree, build_culled_gpu_instance_shader_buffer, FarcampWaveField): {:?}",
             w10.findings
         );
+    }
+
+    #[test]
+    fn wave13_p23_wire_cost_live_wiring_audit_passes_and_catches_missing_components() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let audit = audit_wave13_p23_live_wiring(&repo_root);
+        assert_eq!(audit.total_components, 3);
+        assert!(
+            audit.ttn_ecology_live_wired,
+            "Wave 13 P23 audit must confirm HybridRingTtn/ChristallerTtn live wiring: {:?}",
+            audit.findings
+        );
+        assert!(
+            audit.wire_cost_live_wired,
+            "Wave 13 P23 audit must confirm optimize_commute_wire_cost_shards live wiring: {:?}",
+            audit.findings
+        );
+        assert!(
+            audit.smooth_gi_tt_live_wired,
+            "Wave 13 P23 audit must confirm SmoothGiTensorTrain live wiring: {:?}",
+            audit.findings
+        );
+        assert_eq!(
+            audit.wired_count, 3,
+            "Wave 13 P23 audit must confirm 3/3 live callers: {:?}",
+            audit.findings
+        );
+        assert!(
+            audit.passed,
+            "Wave 13 P23 live wiring audit must pass all 3/3 components (HybridRingTtn/ChristallerTtn, optimize_commute_wire_cost_shards, SmoothGiTensorTrain): {:?}",
+            audit.findings
+        );
+
+        // Passing an empty/nonexistent directory must fail all 3 P23 wiring checks honestly.
+        let missing = audit_wave13_p23_live_wiring(std::path::Path::new(
+            "nonexistent_wave13_audit_root_sentinel",
+        ));
+        assert!(!missing.passed);
+        assert_eq!(missing.wired_count, 0);
+        assert!(!missing.ttn_ecology_live_wired);
+        assert!(!missing.wire_cost_live_wired);
+        assert!(!missing.smooth_gi_tt_live_wired);
+        assert_eq!(missing.findings.len(), 3);
     }
 }

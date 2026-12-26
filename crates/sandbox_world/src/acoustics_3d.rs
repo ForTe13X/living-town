@@ -480,8 +480,13 @@ fn safe_inv_dir(dir: Vec3) -> Vec3 {
 pub struct AcousticObvh {
     nodes: Vec<BvhNode>,
     panels: Vec<AcousticPanel>,
+    panel_boxes_soa: crate::acoustics_simd::AcousticBoxSoa,
+    all_panels_aabb: bool,
     fib_dirs: [Vec3; FIB_RAY_COUNT],
     fib_inv_dirs: [Vec3; FIB_RAY_COUNT],
+    fib_inv_x: [f32; FIB_RAY_COUNT],
+    fib_inv_y: [f32; FIB_RAY_COUNT],
+    fib_inv_z: [f32; FIB_RAY_COUNT],
 }
 
 impl AcousticObvh {
@@ -498,13 +503,30 @@ impl AcousticObvh {
             });
             Self::subdivide(&mut nodes, &mut panels, 0);
         }
+        let mut panel_boxes_soa =
+            crate::acoustics_simd::AcousticBoxSoa::with_capacity(panels.len());
+        let mut all_panels_aabb = true;
+        for panel in &panels {
+            panel_boxes_soa.push(panel.world_min.to_array(), panel.world_max.to_array());
+            if panel.sin_yaw != 0.0 {
+                all_panels_aabb = false;
+            }
+        }
         let fib_dirs = generate_fibonacci_sphere_dirs();
         let fib_inv_dirs = std::array::from_fn(|i| safe_inv_dir(fib_dirs[i]));
+        let fib_inv_x = std::array::from_fn(|i| fib_inv_dirs[i].x);
+        let fib_inv_y = std::array::from_fn(|i| fib_inv_dirs[i].y);
+        let fib_inv_z = std::array::from_fn(|i| fib_inv_dirs[i].z);
         Self {
             nodes,
             panels,
+            panel_boxes_soa,
+            all_panels_aabb,
             fib_dirs,
             fib_inv_dirs,
+            fib_inv_x,
+            fib_inv_y,
+            fib_inv_z,
         }
     }
 
@@ -966,6 +988,26 @@ impl AcousticObvh {
         }
     }
 
+    /// Batch-intersect all `64` Fibonacci-sphere probe rays from `origin` against all panel AABBs
+    /// in 4 runtime-dispatched 16-ray `AVX-512F` (or 8-ray `AVX2+FMA` / scalar) SoA packets.
+    ///
+    /// Returns per-ray tight AABB hit lower bounds (`t_max` when a ray misses every panel).
+    #[inline]
+    pub fn trace_aabb_packet_64(&self, origin: Vec3, t_max: f32) -> [f32; FIB_RAY_COUNT] {
+        let mut out_min_t = [t_max; FIB_RAY_COUNT];
+        crate::acoustics_simd::intersect_ray_packet_aabb_soa(
+            origin.to_array(),
+            &self.fib_inv_x,
+            &self.fib_inv_y,
+            &self.fib_inv_z,
+            &self.panel_boxes_soa,
+            1e-4,
+            t_max,
+            &mut out_min_t,
+        );
+        out_min_t
+    }
+
     fn probe_listener_room(&self, listener: ListenerPose) -> ListenerRoomProbe {
         let probe_origin = Vec3::new(
             listener.position.x,
@@ -982,16 +1024,39 @@ impl AcousticObvh {
         let mut material_hit_counts = [0u16; 4];
 
         const MAX_RAY_DIST_M: f32 = 34.0;
-        for ((&dir, &inv_dir), hit_slot) in self
+        let aabb_hit_t = self.trace_aabb_packet_64(probe_origin, MAX_RAY_DIST_M);
+        for (i, ((&dir, &inv_dir), hit_slot)) in self
             .fib_dirs
             .iter()
             .zip(self.fib_inv_dirs.iter())
             .zip(hits.iter_mut())
+            .enumerate()
         {
             if dir.y > 0.0 {
                 upward_rays += 1;
             }
-            if let Some(hit) = self.trace_closest_inv(probe_origin, dir, inv_dir, MAX_RAY_DIST_M) {
+            let aabb_t = aabb_hit_t[i];
+            if aabb_t >= MAX_RAY_DIST_M {
+                if dir.y > 0.0 {
+                    escaped_rays += 1;
+                }
+                continue;
+            }
+            let tight_t_max = if self.all_panels_aabb && aabb_t > 2e-4 {
+                (aabb_t + 1e-3).min(MAX_RAY_DIST_M)
+            } else {
+                MAX_RAY_DIST_M
+            };
+            let hit_opt = self
+                .trace_closest_inv(probe_origin, dir, inv_dir, tight_t_max)
+                .or_else(|| {
+                    if tight_t_max < MAX_RAY_DIST_M {
+                        self.trace_closest_inv(probe_origin, dir, inv_dir, MAX_RAY_DIST_M)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(hit) = hit_opt {
                 hit_rays += 1;
                 material_hit_counts[hit.material.index()] += 1;
                 let props = hit.material.props();
@@ -6456,5 +6521,85 @@ mod tests {
             assert_eq!(consumer.join().expect("consumer thread ok"), total_frames);
         });
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn p24_2_trace_aabb_packet_64_matches_scalar_soa_and_preserves_room_probe_parity() {
+        let plaza_tavern = build_plaza_to_tavern_scene();
+        let aabb_room = build_interior_room_obvh(
+            [0.0, 4.0],
+            0.0,
+            4.5,
+            3.6,
+            5.0,
+            AcousticMaterial::Stone,
+            AcousticMaterial::Wood,
+            true,
+        );
+        let poses = [
+            ListenerPose::looking_along(Vec3::new(0.0, 1.65, -6.0), Vec3::new(0.0, 0.0, 1.0)),
+            ListenerPose::looking_along(Vec3::new(0.0, 1.65, 0.2), Vec3::new(0.0, 0.0, 1.0)),
+            ListenerPose::looking_along(Vec3::new(-3.2, 1.65, 6.0), Vec3::new(0.0, 0.0, 1.0)),
+            ListenerPose::looking_along(Vec3::new(4.2, 1.65, 5.2), Vec3::new(0.0, 0.0, 1.0)),
+            ListenerPose::looking_along(Vec3::new(0.5, 1.65, 4.0), Vec3::new(0.0, 0.0, 1.0)),
+        ];
+        let sources = [
+            AcousticSourceInput {
+                source_id: 1,
+                position: Vec3::new(-2.0, 1.5, -3.0),
+                gain: 0.9,
+            },
+            AcousticSourceInput {
+                source_id: 2,
+                position: Vec3::new(3.5, 1.5, 6.5),
+                gain: 0.75,
+            },
+        ];
+
+        for scene in [&plaza_tavern, &aabb_room] {
+            for pose in poses {
+                let probe_origin =
+                    Vec3::new(pose.position.x, pose.position.y.max(0.45), pose.position.z);
+                let packet_t = scene.trace_aabb_packet_64(probe_origin, 34.0);
+                let mut scalar_t = [34.0_f32; FIB_RAY_COUNT];
+                crate::acoustics_simd::intersect_ray_packet_aabb_scalar(
+                    probe_origin.to_array(),
+                    &scene.fib_inv_x,
+                    &scene.fib_inv_y,
+                    &scene.fib_inv_z,
+                    &scene.panel_boxes_soa,
+                    1e-4,
+                    34.0,
+                    &mut scalar_t,
+                );
+                for i in 0..FIB_RAY_COUNT {
+                    let diff = (packet_t[i] - scalar_t[i]).abs();
+                    assert!(
+                        diff < 2e-6,
+                        "trace_aabb_packet_64 vs scalar SoA diff={diff} on ray {i} (simd={}, scalar={})",
+                        packet_t[i],
+                        scalar_t[i]
+                    );
+                }
+
+                // Batch (which uses `probe_listener_room` + AVX-512F `trace_aabb_packet_64`)
+                // MUST match `evaluate_sources_independent` bit-for-bit on RT60, enclosure,
+                // material hit counts, and early reflections.
+                let mut batch_out = [SourceAcousticState::default(); 2];
+                let mut indep_out = [SourceAcousticState::default(); 2];
+                scene.evaluate_sources_batch(pose, &sources, &mut batch_out);
+                scene.evaluate_sources_independent(pose, &sources, &mut indep_out);
+                for s in 0..2 {
+                    assert_eq!(batch_out[s].rt60_sabine_s, indep_out[s].rt60_sabine_s);
+                    assert_eq!(batch_out[s].rt60_eyring_s, indep_out[s].rt60_eyring_s);
+                    assert_eq!(batch_out[s].enclosure_factor, indep_out[s].enclosure_factor);
+                    assert_eq!(
+                        batch_out[s].material_hit_counts,
+                        indep_out[s].material_hit_counts
+                    );
+                    assert_eq!(batch_out[s], indep_out[s]);
+                }
+            }
+        }
     }
 }

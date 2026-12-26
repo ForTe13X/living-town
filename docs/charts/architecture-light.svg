@@ -18,9 +18,9 @@
     <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#8250df">02 · SIMULATION</text>
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#1f2328">sandbox_world</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#d8dee4" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Routines, surveys &amp; far-ecology</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Driving, rail, bus &amp; ferry trips</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">512² VRCS tracks &amp; Merkle shards</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">34 µs TTN ecology &amp; SLISP01</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">12.2%-cut Merkle shards &amp; IK</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">512² VRCS tracks &amp; transit</text>
   </g>
   <line x1="470" y1="75" x2="483" y2="75" stroke="#d0d7de" stroke-width="1.6"/>
   <polygon points="487,75 481,71 481,79" fill="#57606a"/>
@@ -31,8 +31,8 @@
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#1f2328">bevy_client</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#d8dee4" stroke-width="1"/>
     <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Plan · ISO cutaway · ArchViz</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Deferred SSR, 16 km &amp; light tree</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Spectral water &amp; 6-room HRTF</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">SLGI01 4D GI · SSR · light tree</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Mirror Fresnel &amp; 6-room HRTF</text>
   </g>
   <line x1="710" y1="75" x2="723" y2="75" stroke="#d0d7de" stroke-width="1.6"/>
   <polygon points="727,75 721,71 721,79" fill="#57606a"/>

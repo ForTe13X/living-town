@@ -17,7 +17,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 24 towns and 404 shops, 56.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,154 Rust tests" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 24 towns and 404 shops, 56.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,226 Rust tests" width="100%" />
   </picture>
 </p>
 
@@ -25,13 +25,13 @@
   <img src="docs/media/showcase-hero.gif" alt="Living Town live gameplay reel: browsing shelves inside a bookshop and stepping onto a brick street, strolling through a rain-slicked plaza with umbrella crowds, riding a walkable cutaway surface railcar, and commuting on the Prairie Loop cutaway bus" width="880" />
 </p>
 
-> **Public Mirror:** Active development syncs here from the primary repository (early prototype preserved on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Full `1440×900` RTX 4090 gameplay reels, architectural plates, and proof sheet are published on [**Release `showcase-2026-12-25`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-25).
+> **Public Mirror:** Active development syncs here from the primary repository (early prototype preserved on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Full `1440×900` RTX 4090 gameplay reels, architectural plates, and benchmark figures are published on [**Release `showcase-2026-12-26`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-26).
 
 ---
 
 ## Gallery
 
-Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D | ArchViz` camera modes, Deferred SSR rain puddles, reflecting-basin courtyards, shadowed interiors, walkable cutaway transit, and **`613`** procedural `100%` CC0 PBR models.
+Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D | ArchViz` camera modes, tensor-network 4D sky/canyon GI, Deferred SSR rain puddles, reflecting-basin courtyards, walkable cutaway transit, and **`613`** procedural `100%` CC0 PBR models.
 
 <table>
   <tr>
@@ -96,10 +96,10 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
   </picture>
 </p>
 
-- **Single-Seed Regional Scale &amp; Equilibrium:** Generates a **`144,000 km²`** region in **`8.57 s`** via parallel `StageDag` waves, `BLAKE3`-signed elevation datums, and `12/12` balanced facility calibration across `420` settlements — `24` towns, `404` walk-in shops, `48` vaulted cellars, `3,840` facades, and a `16 km` packed horizon arena.
-- **Three-Mode Architectural Views &amp; Cutaway Transit:** Switch seamlessly across orthographic **`Plan`** (with floor area &amp; daily sunlight readouts), matte-poché **`3D`** isometric cutaways, and fog-free shadowed **`ArchViz`** rooms; drive grounded vehicles or ride walkable cutaway trains, shuttle buses, and ferries.
-- **Deferred SSR Wetness, `512²` Continuum &amp; 3D Audio:** Vulkan Deferred SSR puddle mirrors, unburied reflecting-basin courtyards with blossom trees &amp; hydrangeas, `512 × 512` GPU VRCS granular tracks &amp; Beer–Lambert spectral water, `32 B` adaptive night lighting, `36` pattern garments &amp; `48` hairstyles, and `6`-room 3D HRTF + Doppler audio.
-- **Verified Performance &amp; Open Asset Craft:** **`56.8 FPS`** with `4,000` active citizens on RTX 4090, `< 1.5%` frame-rate drift (`30/60/144 Hz`), `102.4k` Merkle-sharded saves, **`613`** `100%` CC0 full-PBR models (`0` paid assets), and **`2,154`** Rust tests across Vulkan &amp; DirectX 12.
+- **Tensor-Network GI, Exact Ecology &amp; Wire-Cost Shards:** `SLGI01` compresses 4D sky-diffuse and urban-canyon bounce GI `18.9×` (`53.8 dB` PSNR, `0` extra GPU taps); exact `ChristallerTtn`/`HybridRingTtn` resolves `420` settlements in **`34–40 µs`** (`+2.97×` AVX2+FMA); Euclidean wire-cost partitioning cuts cross-shard commutes from `70.5%` to **`12.2%`** across `102.4k` Merkle-sharded residents.
+- **In-Crate Polyglot SIMD &amp; Declarative Rules:** Zero-external-compiler Rust `AVX-512VBMI` / `AVX2` frame compaction, `AVX-512F` 16-ray acoustic packets, `4,096`-slot `SimEventWheel`, `F16C` decompression, optional Fortran 2018 radiosity, and homoiconic `SLISP01` adjacency/policy compilation.
+- **Three-Mode Architectural Views, Mirror Water &amp; Embodied IK:** Switch across orthographic **`Plan`** (floor area &amp; solar hours), matte-poché **`3D`** cutaways, and fog-free shadowed **`ArchViz`** rooms with deep recessed facade reveals, mirror-Fresnel reflecting basins, Deferred SSR rain puddles, `512²` GPU VRCS tracks, and real-time terrain/curb/stair IK with shoulder turn-in and curb-gaze.
+- **Verified Performance &amp; Open Asset Craft:** **`56.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, `6`-room 3D HRTF + Doppler audio, **`613`** `100%` CC0 full-PBR models (`0` paid assets), and **`2,226`** Rust tests across Vulkan &amp; DirectX 12.
 
 ---
 
@@ -119,10 +119,10 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
 
 | Dimension | **Living Town** | Life Sims | City Builders | Colony Sims |
 | :--- | :--- | :--- | :--- | :--- |
-| **World Scale** | **`144,000 km²`** (`8.57 s` · `420` calibrated settlements · `16 km` horizon) | Small neighborhoods | Exterior shells | Single map tile |
+| **World Scale** | **`144,000 km²`** (`8.57 s` · `34 µs` TTN ecology · `16 km` horizon) | Small neighborhoods | Exterior shells | Single map tile |
 | **Interiors &amp; Transit** | **`Plan` / `3D` / `ArchViz` rooms + drivable cars &amp; walkable rail/bus/ferry** | Lot loading screens | Non-playable shells | Top-down tiles |
-| **Visuals &amp; Audio** | **Deferred SSR puddles · `512²` VRCS water · `6`-room 3D HRTF &amp; Doppler** | Preset loops | Ambient beds | Minimal |
-| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,154` tests) · `613` 100% CC0 models** | Closed | Closed | Closed |
+| **Visuals &amp; Audio** | **SLGI01 4D GI · Deferred SSR · `512²` VRCS · `6`-room 3D HRTF &amp; IK** | Preset loops | Ambient beds | Minimal |
+| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,226` tests) · in-crate AVX-512 · `613` CC0 models** | Closed | Closed | Closed |
 
 ---
 
@@ -138,7 +138,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit train-cutaway
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit sku-shop
 
-# Run formatting, Clippy, and all 2,154 workspace tests
+# Run formatting, Clippy, and all 2,226 workspace tests
 ./tools/dev.ps1 -Action Verify
 ```
 
@@ -153,16 +153,16 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 
 <br />
 
-![Living Town 9-panel proof sheet showing 4th-floor apartment cutaway, top-down architectural Plan view, reflecting-basin courtyard with blossom trees and hydrangeas, rain-slicked SSR plaza with umbrellas, shadowed Oak and Brass Tavern interior, calibrated midnight street, Prairie Loop bus cutaway, Surface Railcar cutaway, and downtown articulated high-rises](docs/media/showcase-sheet.jpg)
+![Living Town 9-panel proof sheet showing 4th-floor apartment cutaway, top-down architectural Plan view, reflecting-basin courtyard with SLGI01 bounce GI, rain-slicked SSR plaza with umbrellas, shadowed Oak and Brass Tavern interior, calibrated midnight street with SLGI01, Prairie Loop bus cutaway, Surface Railcar cutaway, and downtown articulated high-rises](docs/media/showcase-sheet.jpg)
 
-- **Latest ([`showcase-2026-12-25`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-25)):** Synced to `2,154`-test build with Deferred SSR rain puddles, reflecting-basin courtyards, orthographic `Plan` view, shadowed ArchViz interiors, calibrated midnight streetlamps, `1440×900` RTX 4090 reels &amp; plates, 9-panel proof sheet &amp; checksums
+- **Latest ([`showcase-2026-12-26`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-26)):** Synced to `2,226`-test build with `SLGI01` 4D tensor-network GI, `34 µs` exact TTN ecology, in-crate AVX-512 SIMD, `SLISP01` rules, terrain/curb/stair IK, `1440×900` RTX 4090 plates &amp; benchmark figure, 9-panel proof sheet &amp; checksums
 - **Previous Releases:**
+  [`2026-12-25`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-25) ·
   [`2026-12-24`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-24) ·
   [`2026-12-23`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-23) ·
   [`2026-12-22`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-22-v54-w3) ·
   [`2026-12-18`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v53) ·
-  [`2026-12-14`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-14-v46) ·
-  [`2026-12-13`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-13-v37)
+  [`2026-12-14`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-14-v46)
 - **Workspace Crates:** `crates/worldgen` · `crates/sandbox_world` · `crates/bevy_client` · `crates/art_baker` · `assets/kits` · `assets/shaders`
 - **Design Notes:** [Building generation](docs/building-generation.md) · [Terrain &amp; climate](docs/terrain-climate-plan.md) · [Changelog](docs/CHANGELOG.md)
 

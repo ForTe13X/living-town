@@ -188,8 +188,107 @@ impl Builder<'_> {
         }
     }
 
-    /// Build a smooth 20-sided circular blackened-steel tree-island planter drum
-    /// rising cleanly out of a reflecting water basin (exact *Green Microdistrict* motif).
+    /// Emit a mitered 8-sided octagonal masonry ring prism between apothems `[a_in, a_out]`
+    /// and elevations `[y0, y1]` with crisp 45-degree architectural corner miters (zero box
+    /// overlap Z-fighting at corners).
+    #[allow(clippy::too_many_arguments)]
+    fn octagonal_mitered_ring_prism(
+        &mut self,
+        cx: f32,
+        cz: f32,
+        a_in: f32,
+        a_out: f32,
+        y0: f32,
+        y1: f32,
+        tint: Tint,
+        surface: Surface,
+        emit_top: bool,
+        emit_bottom: bool,
+    ) {
+        const COS_PI_8: f32 = 0.923_879_5;
+        let r_in = a_in / COS_PI_8;
+        let r_out = a_out / COS_PI_8;
+        let ring = |r: f32, y: f32| -> [Vec3; 8] {
+            std::array::from_fn(|k| {
+                let a = (k as f32) * TAU / 8.0;
+                self.base + Vec3::new(cx + a.sin() * r, y, cz + a.cos() * r)
+            })
+        };
+        let in_b = ring(r_in, y0);
+        let in_t = ring(r_in, y1);
+        let out_b = ring(r_out, y0);
+        let out_t = ring(r_out, y1);
+        for k in 0..8 {
+            let n = (k + 1) % 8;
+            // Outer vertical wall (+radial normal)
+            self.mesh
+                .surface_face([out_b[k], out_b[n], out_t[n], out_t[k]], tint, surface);
+            // Inner vertical wall (-radial normal)
+            self.mesh
+                .surface_face([in_b[k], in_t[k], in_t[n], in_b[n]], tint, surface);
+            if emit_top {
+                // Top horizontal ring (+Y normal)
+                self.mesh
+                    .surface_face([in_t[k], out_t[k], out_t[n], in_t[n]], tint, surface);
+            }
+            if emit_bottom {
+                // Underside soffit (-Y normal)
+                self.mesh
+                    .surface_face([in_b[k], in_b[n], out_b[n], out_b[k]], tint, surface);
+            }
+        }
+    }
+
+    /// Emit a mitered 8-sided chamfered octagonal coping crown sloping cleanly from bottom
+    /// apothems `[a_in_bot, a_out_bot]` at `y0` to narrower top crown `[a_in_top, a_out_top]`
+    /// at `y1` with crisp sky-catching outer/inner bevel facets.
+    #[allow(clippy::too_many_arguments)]
+    fn octagonal_chamfered_coping_crown(
+        &mut self,
+        cx: f32,
+        cz: f32,
+        a_in_bot: f32,
+        a_out_bot: f32,
+        a_in_top: f32,
+        a_out_top: f32,
+        y0: f32,
+        y1: f32,
+        bevel_tint: Tint,
+        top_tint: Tint,
+        surface: Surface,
+    ) {
+        const COS_PI_8: f32 = 0.923_879_5;
+        let ring = |a: f32, y: f32| -> [Vec3; 8] {
+            let r = a / COS_PI_8;
+            std::array::from_fn(|k| {
+                let ang = (k as f32) * TAU / 8.0;
+                self.base + Vec3::new(cx + ang.sin() * r, y, cz + ang.cos() * r)
+            })
+        };
+        let in_b = ring(a_in_bot, y0);
+        let out_b = ring(a_out_bot, y0);
+        let in_t = ring(a_in_top, y1);
+        let out_t = ring(a_out_top, y1);
+        for k in 0..8 {
+            let n = (k + 1) % 8;
+            // Outer 45-degree chamfer bevel (+radial, +Y)
+            self.mesh.surface_face(
+                [out_b[k], out_b[n], out_t[n], out_t[k]],
+                bevel_tint,
+                surface,
+            );
+            // Inner 45-degree chamfer bevel (-radial, +Y)
+            self.mesh
+                .surface_face([in_b[k], in_t[k], in_t[n], in_b[n]], bevel_tint, surface);
+            // Flat coping top crown (+Y)
+            self.mesh
+                .surface_face([in_t[k], out_t[k], out_t[n], in_t[n]], top_tint, surface);
+        }
+    }
+
+    /// Build a smooth 20-sided circular blackened-steel tree-island planter drum rising cleanly
+    /// out of a reflecting water basin with a `0.18 m` capillary wet-stone darkening collar above
+    /// `water_y` and a crisp stepped overhanging coping lip.
     #[allow(clippy::too_many_arguments)]
     fn circular_dark_planter_drum(
         &mut self,
@@ -197,6 +296,7 @@ impl Builder<'_> {
         cz: f32,
         radius: f32,
         y_bot: f32,
+        water_y: f32,
         y_top: f32,
         wall_tint: Tint,
         rim_tint: Tint,
@@ -206,10 +306,22 @@ impl Builder<'_> {
         let wall_h = (y_top - y_bot).max(0.08);
         let wall_cy = 0.5 * (y_bot + y_top);
         let seg_len = 2.0 * radius * (std::f32::consts::PI / SIDES as f32).tan() + 0.016;
+        let wet_stone = color([0.045, 0.052, 0.062], 1.0);
+        let damp_stone = color([0.082, 0.092, 0.108], 1.0);
+        let crown_tint = color([0.33, 0.36, 0.41], 1.0);
+        // `0.18 m` capillary wet-stone darkening collar spanning cleanly across & above `water_y`
+        // (two stacked disjoint bands proud by 5 mm outside the drum wall for zero Z-fighting).
+        let wet_y0 = (y_top - 0.182).max(y_bot + 0.006);
+        let wet_mid = (water_y + 0.048).clamp(wet_y0 + 0.04, y_top - 0.032);
+        let wet_y1 = (wet_y0 + 0.180).min(y_top - 0.004);
+        let r_wet = radius + 0.032;
+        let wet_seg_len = 2.0 * r_wet * (std::f32::consts::PI / SIDES as f32).tan() + 0.012;
         for i in 0..SIDES {
             let ang = (i as f32 + 0.5) * TAU / SIDES as f32;
             let px = cx + ang.sin() * radius;
             let pz = cz + ang.cos() * radius;
+            let wx = cx + ang.sin() * r_wet;
+            let wz = cz + ang.cos() * r_wet;
             let rot = Quat::from_rotation_y(ang);
             self.mesh.surface_oriented_box(
                 self.base + Vec3::new(px, wall_cy, pz),
@@ -218,12 +330,37 @@ impl Builder<'_> {
                 wall_tint,
                 Surface::TowerDressedStone,
             );
-            // Crisp rolled blackened-steel overhanging top coping rim catching afternoon sky highlights.
+            // Lower saturated wet-stone meniscus band hugging the waterline.
             self.mesh.surface_oriented_box(
-                self.base + Vec3::new(px, y_top + 0.014, pz),
-                Vec3::new(seg_len + 0.010, 0.032, 0.088),
+                self.base + Vec3::new(wx, 0.5 * (wet_y0 + wet_mid), wz),
+                Vec3::new(wet_seg_len, (wet_mid - wet_y0).max(0.02), 0.008),
+                rot,
+                wet_stone,
+                Surface::TowerDressedStone,
+            );
+            // Upper capillary wicking damp-stone band rising toward the rolled rim.
+            if wet_y1 > wet_mid + 0.006 {
+                self.mesh.surface_oriented_box(
+                    self.base + Vec3::new(wx, 0.5 * (wet_mid + wet_y1), wz),
+                    Vec3::new(wet_seg_len, wet_y1 - wet_mid, 0.007),
+                    rot,
+                    damp_stone,
+                    Surface::TowerDressedStone,
+                );
+            }
+            // Stepped overhanging blackened-steel rolled coping rim + upper bevel cap.
+            self.mesh.surface_oriented_box(
+                self.base + Vec3::new(px, y_top + 0.009, pz),
+                Vec3::new(seg_len + 0.012, 0.022, 0.092),
                 rot,
                 rim_tint,
+                Surface::TowerDressedStone,
+            );
+            self.mesh.surface_oriented_box(
+                self.base + Vec3::new(px, y_top + 0.025, pz),
+                Vec3::new(seg_len + 0.006, 0.010, 0.072),
+                rot,
+                crown_tint,
                 Surface::TowerDressedStone,
             );
         }
@@ -265,9 +402,9 @@ impl Builder<'_> {
         }
     }
 
-    /// Emit a low architectural blackened-steel courtyard path bollard with brushed-bronze
-    /// reflector collar, recessed warm-amber diffuser band (`Surface::ClinicalPlaster`),
-    /// 4 anti-glare steel louver fins, and overhanging rain hood (`0` untextured materials).
+    /// Emit a low architectural blackened-steel courtyard path bollard with recessed dark
+    /// contact AO plinth skirt, brushed-bronze reflector collar, recessed warm-amber diffuser
+    /// band (`Surface::ClinicalPlaster`), 4 anti-glare steel louver fins, and overhanging rain hood.
     #[allow(clippy::too_many_arguments)]
     fn courtyard_path_bollard(
         &mut self,
@@ -275,18 +412,27 @@ impl Builder<'_> {
         bz: f32,
         y0: f32,
         total_h: f32,
+        coping_collar_y: Option<f32>,
         steel: Tint,
         steel_rim: Tint,
         bronze: Tint,
         diffuser_tint: Tint,
     ) {
+        let contact_ao = color([0.055, 0.060, 0.070], 1.0);
         let shaft_h = (total_h - 0.235).max(0.32);
         let diff_y0 = y0 + 0.044 + shaft_h;
         let diff_y1 = diff_y0 + 0.132;
-        // Heavy dark-steel anchor footplate.
+        // Subtle dark recessed contact AO shadow plinth skirt grounding the bollard onto stone.
         self.mesh.surface_box(
-            self.base + Vec3::new(bx, y0 + 0.022, bz),
-            Vec3::new(0.174, 0.044, 0.174),
+            self.base + Vec3::new(bx, y0 + 0.007, bz),
+            Vec3::new(0.204, 0.014, 0.204),
+            contact_ao,
+            Surface::TowerDressedStone,
+        );
+        // Heavy dark-steel anchor footplate cleanly above the contact AO skirt.
+        self.mesh.surface_box(
+            self.base + Vec3::new(bx, y0 + 0.029, bz),
+            Vec3::new(0.172, 0.030, 0.172),
             steel,
             Surface::TowerDressedStone,
         );
@@ -294,13 +440,29 @@ impl Builder<'_> {
         self.octagonal_cylinder(
             bx,
             bz,
-            y0 + 0.042,
+            y0 + 0.044,
             diff_y0,
             0.068,
             0.062,
             steel,
             Surface::TowerDressedStone,
         );
+        // When anchored on the elevated basin coping crown, add a recessed dark contact AO skirt
+        // & bolted mounting collar flush at the coping top so the post reads firmly seated.
+        if let Some(cy) = coping_collar_y {
+            self.mesh.surface_box(
+                self.base + Vec3::new(bx, cy + 0.006, bz),
+                Vec3::new(0.174, 0.012, 0.174),
+                contact_ao,
+                Surface::TowerDressedStone,
+            );
+            self.mesh.surface_box(
+                self.base + Vec3::new(bx, cy + 0.020, bz),
+                Vec3::new(0.152, 0.016, 0.152),
+                steel,
+                Surface::TowerDressedStone,
+            );
+        }
         // Brushed-bronze lower optical reflector collar.
         self.mesh.surface_box(
             self.base + Vec3::new(bx, diff_y0 + 0.008, bz),
@@ -2157,72 +2319,111 @@ fn build_civic_plaza(
     }
 
     // 2. High-frequency flush walkable promenade border bands & kerb edging stones
-    //    positioned cleanly at `y = 0.206..0.212` above `CivicPlazaFlagstones2K` (`y = 0.202`)
-    //    so crisp stone/brick articulation stays 100% visible while leaving broad 2K wet-flagstone
-    //    quadrants open for rainy puddle reflections.
-    // 2a. Central octagonal pale-limestone promenade apron RING (`r = 2.86..3.72 m`, top `y = 0.210`),
-    //     explicitly open across `r < 2.86 m` so it NEVER crosses or buries the reflecting basin!
-    let apron_r_in = 2.86_f32 / (std::f32::consts::PI / 8.0).cos();
-    let apron_r_out = 3.72_f32 / (std::f32::consts::PI / 8.0).cos();
-    let apron_in: [Vec3; 8] = std::array::from_fn(|k| {
-        let a = (k as f32) * TAU / 8.0;
-        base + Vec3::new(cx + a.sin() * apron_r_in, 0.208, cz + a.cos() * apron_r_in)
-    });
-    let apron_out: [Vec3; 8] = std::array::from_fn(|k| {
-        let a = (k as f32) * TAU / 8.0;
-        base + Vec3::new(
-            cx + a.sin() * apron_r_out,
-            0.208,
-            cz + a.cos() * apron_r_out,
-        )
-    });
-    for k in 0..8 {
+    //    positioned cleanly at `y = 0.208..0.211` above `CivicPlazaFlagstones2K` (`y = 0.202`)
+    //    with mathematically disjoint footprints (ZERO overlapping/coplanar faces!).
+    // 2a. Central octagonal promenade apron partitioned into 4 strictly disjoint concentric
+    //     masonry rings + 8 clean radial basalt expansion joints sharing exact boundary vertices
+    //     (subdivided 4 segments/side so per-vertex DEM draping stays 100% watertight & Z-fight free!).
+    const COS_PI_8: f32 = 0.923_879_5;
+    const APRON_JOINT_HALF_W: f32 = 0.016;
+    const APRON_SUB_SEGS: usize = 4;
+    let s_trim = APRON_JOINT_HALF_W / COS_PI_8;
+    let oct_corners = |apothem: f32, y: f32| -> [Vec3; 8] {
+        let r = apothem / COS_PI_8;
+        std::array::from_fn(|k| {
+            let a = (k as f32) * TAU / 8.0;
+            base + Vec3::new(cx + a.sin() * r, y, cz + a.cos() * r)
+        })
+    };
+    let unit_corners = oct_corners(1.0, 0.0);
+    let side_tangents: [Vec3; 8] = std::array::from_fn(|k| {
         let n = (k + 1) % 8;
-        pb.mesh.surface_face(
-            [apron_in[k], apron_out[k], apron_out[n], apron_in[n]],
-            limestone,
-            Surface::Terrazzo,
-        );
+        let d = unit_corners[n] - unit_corners[k];
+        Vec3::new(d.x, 0.0, d.z).normalize()
+    });
+    // Disjoint concentric apothem bands:
+    //   Ring 0: Inner pale-limestone kerb collar    [2.870, 3.040] at y = 0.211 (ParkSetts)
+    //   Ring 1: Inner pale-limestone apron ring     [3.040, 3.230] at y = 0.209 (Terrazzo)
+    //   Ring 2: Inset terracotta clay-sett ring     [3.230, 3.490] at y = 0.2085 (CornerClaySetts)
+    //   Ring 3: Outer pale-limestone border ring    [3.490, 3.740] at y = 0.209 (Terrazzo)
+    let apron_rings: [(f32, f32, f32, Surface, bool); 4] = [
+        (2.870, 3.040, 0.2110, Surface::ParkSetts, false),
+        (3.040, 3.230, 0.2090, Surface::Terrazzo, false),
+        (3.230, 3.490, 0.2085, Surface::CornerClaySetts, true),
+        (3.490, 3.740, 0.2090, Surface::Terrazzo, false),
+    ];
+    for (ring_idx, &(a_in, a_out, y, surf, is_terracotta)) in apron_rings.iter().enumerate() {
+        let v_in = oct_corners(a_in, y);
+        let v_out = oct_corners(a_out, y);
+        let y_joint = y - 0.0005;
+        let j_in = oct_corners(a_in, y_joint);
+        let j_out = oct_corners(a_out, y_joint);
+
+        for k in 0..8 {
+            let n = (k + 1) % 8;
+            let prev = (k + 7) % 8;
+            let tk = side_tangents[k];
+            let t_prev = side_tangents[prev];
+
+            // Trimmed masonry trapezoid along side `k` strictly between corner joints `k` and `n`.
+            let in_s = v_in[k] + tk * s_trim;
+            let in_e = v_in[n] - tk * s_trim;
+            let out_s = v_out[k] + tk * s_trim;
+            let out_e = v_out[n] - tk * s_trim;
+            for seg in 0..APRON_SUB_SEGS {
+                let u0 = seg as f32 / APRON_SUB_SEGS as f32;
+                let u1 = (seg + 1) as f32 / APRON_SUB_SEGS as f32;
+                let p_in0 = in_s.lerp(in_e, u0);
+                let p_in1 = in_s.lerp(in_e, u1);
+                let p_out0 = out_s.lerp(out_e, u0);
+                let p_out1 = out_s.lerp(out_e, u1);
+                let tint = if is_terracotta {
+                    if (k + seg).is_multiple_of(2) {
+                        terracotta
+                    } else {
+                        terracotta_alt
+                    }
+                } else if ring_idx == 0 {
+                    limestone
+                } else if ring_idx == 3 && (k + seg).is_multiple_of(3) {
+                    limestone_warm
+                } else {
+                    limestone
+                };
+                pb.mesh
+                    .surface_face([p_in0, p_out0, p_out1, p_in1], tint, surf);
+                // Crisp vertical step riser at inner kerb edge & outer perimeter down to flagstones.
+                if ring_idx == 0 {
+                    let drop = Vec3::Y * (0.2090 - y);
+                    pb.mesh.surface_face(
+                        [p_out0 + drop, p_out1 + drop, p_out1, p_out0],
+                        limestone_warm,
+                        Surface::ParkSetts,
+                    );
+                } else if ring_idx == 3 {
+                    let drop = Vec3::Y * (0.2020 - y);
+                    pb.mesh.surface_face(
+                        [p_out0 + drop, p_out1 + drop, p_out1, p_out0],
+                        curb,
+                        Surface::ParkSetts,
+                    );
+                }
+            }
+
+            // Disjoint radial basalt expansion joint strip centered on corner ray `k` for this ring.
+            let jl_in = j_in[k] - t_prev * s_trim;
+            let jl_out = j_out[k] - t_prev * s_trim;
+            let jr_in = j_in[k] + tk * s_trim;
+            let jr_out = j_out[k] + tk * s_trim;
+            pb.mesh.surface_face(
+                [jl_in, jl_out, jr_out, jr_in],
+                basalt_joint,
+                Surface::ParkSetts,
+            );
+        }
     }
-    // Crisp terracotta-sand promenade inlay ring & dark basalt radial joint lines around the basin.
-    for i in 0..8 {
-        let ang = (i as f32 + 0.5) * TAU / 8.0;
-        let rot = Quat::from_rotation_y(ang);
-        let r_band = 3.36_f32;
-        let seg_l = 2.0 * r_band * (std::f32::consts::PI / 8.0).tan() - 0.04;
-        pb.mesh.surface_oriented_box(
-            base + Vec3::new(cx + ang.sin() * r_band, 0.209, cz + ang.cos() * r_band),
-            Vec3::new(seg_l, 0.008, 0.24),
-            rot,
-            if i % 2 == 0 {
-                terracotta
-            } else {
-                terracotta_alt
-            },
-            Surface::CornerClaySetts,
-        );
-        // Inner flush pale-limestone kerb collar hugging the dark basin coping rim.
-        let r_kerb = 2.96_f32;
-        let kerb_l = 2.0 * r_kerb * (std::f32::consts::PI / 8.0).tan() + 0.04;
-        pb.mesh.surface_oriented_box(
-            base + Vec3::new(cx + ang.sin() * r_kerb, 0.211, cz + ang.cos() * r_kerb),
-            Vec3::new(kerb_l, 0.010, 0.15),
-            rot,
-            limestone,
-            Surface::ParkSetts,
-        );
-        // Radial stone expansion joint reveal at each octagon vertex.
-        let vj = (i as f32) * TAU / 8.0;
-        let jr = 3.42_f32;
-        pb.mesh.surface_oriented_box(
-            base + Vec3::new(cx + vj.sin() * jr, 0.211, cz + vj.cos() * jr),
-            Vec3::new(0.032, 0.006, 0.72),
-            Quat::from_rotation_y(vj),
-            basalt_joint,
-            Surface::ParkSetts,
-        );
-    }
-    // 2b. Staggered warm terracotta & limestone promenade runner bands flanking all 4 cardinal axes.
+    // 2b. Staggered warm terracotta & limestone promenade runner bands flanking all 4 cardinal axes
+    //     (cleanly `+6..8 mm` proud of `CivicPlazaFlagstones2K` at `y = 0.202`, disjoint from apron).
     let emit_paver_runner =
         |pb: &mut Builder<'_>, x0: f32, z0: f32, len: f32, along_z: bool, seed_idx: usize| {
             let steps = (len / 0.56).floor().max(1.0) as usize;
@@ -2244,7 +2445,7 @@ fn build_civic_plaza(
                     pb.up_quad(
                         x0 + 0.12,
                         x0 + 0.44,
-                        0.207,
+                        0.208,
                         z0 + t0,
                         z0 + t1,
                         warm_c,
@@ -2253,7 +2454,7 @@ fn build_civic_plaza(
                     pb.up_quad(
                         x0,
                         x0 + 0.105,
-                        0.209,
+                        0.210,
                         z0 + t0,
                         z0 + t1,
                         kerb_c,
@@ -2262,7 +2463,7 @@ fn build_civic_plaza(
                     pb.up_quad(
                         x0 + 0.455,
                         x0 + 0.56,
-                        0.209,
+                        0.210,
                         z0 + t0,
                         z0 + t1,
                         kerb_c,
@@ -2272,7 +2473,7 @@ fn build_civic_plaza(
                     pb.up_quad(
                         x0 + t0,
                         x0 + t1,
-                        0.207,
+                        0.208,
                         z0 + 0.12,
                         z0 + 0.44,
                         warm_c,
@@ -2281,7 +2482,7 @@ fn build_civic_plaza(
                     pb.up_quad(
                         x0 + t0,
                         x0 + t1,
-                        0.209,
+                        0.210,
                         z0,
                         z0 + 0.105,
                         kerb_c,
@@ -2290,7 +2491,7 @@ fn build_civic_plaza(
                     pb.up_quad(
                         x0 + t0,
                         x0 + t1,
-                        0.209,
+                        0.210,
                         z0 + 0.455,
                         z0 + 0.56,
                         kerb_c,
@@ -2307,8 +2508,10 @@ fn build_civic_plaza(
         emit_paver_runner(&mut pb, 0.34, rz, 4.02, false, ri + 4);
         emit_paver_runner(&mut pb, 11.64, rz, 4.02, false, ri + 6);
     }
-    // 2c. Outer perimeter staggered kerb border stones framing the wet flagstone quadrants.
-    for (ei, &(s0, s1)) in [(0.26_f32, 5.44_f32), (10.56_f32, w - 0.26)]
+    // 2c. Outer perimeter staggered kerb border stones framing the wet flagstone quadrants
+    //     (North/South span full corner `[0.24..5.44]`, West/East trimmed to `[0.60..5.44]` so
+    //     all 4 corners stay strictly disjoint with zero coplanar overlap at `y = 0.209`!).
+    for (ei, &(s0, s1)) in [(0.24_f32, 5.44_f32), (10.56_f32, w - 0.24)]
         .iter()
         .enumerate()
     {
@@ -2323,50 +2526,129 @@ fn build_civic_plaza(
             } else {
                 limestone_warm
             };
-            // North & South inner kerb headers (flush at y = 0.208).
-            pb.up_quad(a0, a1, 0.208, 0.24, 0.58, c_st, Surface::ParkSetts);
-            pb.up_quad(a0, a1, 0.208, d - 0.58, d - 0.24, c_st, Surface::ParkSetts);
-            // West & East inner kerb headers.
-            pb.up_quad(0.24, 0.58, 0.208, a0, a1, c_st, Surface::ParkSetts);
-            pb.up_quad(w - 0.58, w - 0.24, 0.208, a0, a1, c_st, Surface::ParkSetts);
+            pb.up_quad(a0, a1, 0.209, 0.24, 0.58, c_st, Surface::ParkSetts);
+            pb.up_quad(a0, a1, 0.209, d - 0.58, d - 0.24, c_st, Surface::ParkSetts);
+        }
+    }
+    for (ei, &(s0, s1)) in [(0.60_f32, 5.44_f32), (10.56_f32, d - 0.60)]
+        .iter()
+        .enumerate()
+    {
+        let span = s1 - s0;
+        let segs = (span / 0.62).floor().max(1.0) as usize;
+        let step = span / segs as f32;
+        for k in 0..segs {
+            let a0 = s0 + k as f32 * step;
+            let a1 = a0 + step - 0.022;
+            let c_st = if (k + ei).is_multiple_of(2) {
+                limestone
+            } else {
+                limestone_warm
+            };
+            pb.up_quad(0.24, 0.58, 0.209, a0, a1, c_st, Surface::ParkSetts);
+            pb.up_quad(w - 0.58, w - 0.24, 0.209, a0, a1, c_st, Surface::ParkSetts);
         }
     }
 
     // 3. Architectural Dark-Rimmed Reflecting Water Basin & Circular Tree-Island Planters
     //    (Danis Ziyakaev *Green Microdistrict / LINDEN* signature water courtyard motif).
-    let sides = 8usize;
+    let contact_ao = color([0.055, 0.060, 0.070], 1.0);
+    let wet_stone = color([0.045, 0.052, 0.062], 1.0);
+    let damp_stone = color([0.082, 0.092, 0.108], 1.0);
+    let coping_crown = color([0.35, 0.38, 0.43], 1.0);
     let r_mid = basin.rim_mid_apothem;
-    let seg_len = 2.0 * r_mid * (std::f32::consts::PI / sides as f32).tan() + 0.14;
-    for i in 0..sides {
-        let ang = (i as f32 + 0.5) * TAU / sides as f32;
-        let px = cx + ang.sin() * r_mid;
-        let pz = cz + ang.cos() * r_mid;
-        let rot = Quat::from_rotation_y(ang);
-        // Dark charcoal-slate architectural low basin wall (`y = 0.202..0.478`).
-        pb.mesh.surface_oriented_box(
-            base + Vec3::new(px, 0.340, pz),
-            Vec3::new(seg_len, 0.276, 0.25),
-            rot,
-            steel,
-            Surface::TowerDressedStone,
-        );
-        // Crisp recessed toe-kick shadow strip at the outer base of the basin rim.
-        pb.mesh.surface_oriented_box(
-            base + Vec3::new(px, 0.222, pz),
-            Vec3::new(seg_len + 0.02, 0.036, 0.29),
-            rot,
-            basin_bed,
-            Surface::TowerDressedStone,
-        );
-        // Sleek overhanging brushed-graphite coping cap (`y = 0.474..0.510`, 5.5 cm above water).
-        pb.mesh.surface_oriented_box(
-            base + Vec3::new(px, basin.coping_top_y - 0.018, pz),
-            Vec3::new(seg_len + 0.04, 0.038, 0.33),
-            rot,
-            steel_rim,
-            Surface::TowerDressedStone,
-        );
-    }
+    // Recessed outer contact AO toe-kick plinth skirt anchoring the basin wall onto the kerb collar.
+    pb.octagonal_mitered_ring_prism(
+        cx,
+        cz,
+        r_mid + 0.125,
+        r_mid + 0.155,
+        0.211,
+        0.236,
+        contact_ao,
+        Surface::TowerDressedStone,
+        true,
+        false,
+    );
+    // Main mitered dark charcoal-slate architectural basin wall (`y = 0.211..0.474`).
+    pb.octagonal_mitered_ring_prism(
+        cx,
+        cz,
+        r_mid - 0.125,
+        r_mid + 0.125,
+        0.211,
+        0.474,
+        steel,
+        Surface::TowerDressedStone,
+        false,
+        false,
+    );
+    // Inner `0.18 m` capillary wet-stone darkening collar hugging the inner octagonal basin wall
+    // across & cleanly above `basin.water_y = 0.455` (proud by 12 mm so zero Z-fighting!).
+    pb.octagonal_mitered_ring_prism(
+        cx,
+        cz,
+        r_mid - 0.137,
+        r_mid - 0.125,
+        0.294,
+        basin.water_y + 0.011,
+        wet_stone,
+        Surface::TowerDressedStone,
+        false,
+        false,
+    );
+    pb.octagonal_mitered_ring_prism(
+        cx,
+        cz,
+        r_mid - 0.136,
+        r_mid - 0.125,
+        basin.water_y + 0.011,
+        0.474,
+        damp_stone,
+        Surface::TowerDressedStone,
+        true,
+        false,
+    );
+    // Crisp dark recessed under-coping drip-kerf shadow reveal (`y = 0.474..0.484`).
+    pb.octagonal_mitered_ring_prism(
+        cx,
+        cz,
+        r_mid - 0.145,
+        r_mid + 0.145,
+        0.474,
+        0.484,
+        contact_ao,
+        Surface::TowerDressedStone,
+        false,
+        true,
+    );
+    // Stepped overhanging brushed-graphite coping slab (`y = 0.484..0.500`, clean mitered corners).
+    pb.octagonal_mitered_ring_prism(
+        cx,
+        cz,
+        r_mid - 0.175,
+        r_mid + 0.175,
+        0.484,
+        0.500,
+        steel_rim,
+        Surface::TowerDressedStone,
+        false,
+        true,
+    );
+    // Chamfered upper coping bevel crown (`y = 0.500..0.510 = basin.coping_top_y`) catching sky light.
+    pb.octagonal_chamfered_coping_crown(
+        cx,
+        cz,
+        r_mid - 0.175,
+        r_mid + 0.175,
+        r_mid - 0.153,
+        r_mid + 0.153,
+        0.500,
+        basin.coping_top_y,
+        coping_crown,
+        steel_rim,
+        Surface::TowerDressedStone,
+    );
     // Deep dark slate-stone reflecting basin floor (`y = 0.226`) + subtle submerged ashlar grid.
     pb.octagonal_up_disc(
         cx,
@@ -2420,6 +2702,7 @@ fn build_civic_plaza(
             iz,
             island_r,
             basin.bed_y,
+            basin.water_y,
             island_top_y,
             steel,
             steel_rim,
@@ -2461,11 +2744,18 @@ fn build_civic_plaza(
                 lod,
                 0xC1F1_7001,
             );
-            // Foreground periwinkle & cream-blush hydrangea pockets tucked along the SE rim.
+            // Multi-height periwinkle, violet & cream-blush hydrangea pockets tucked around the trunk.
             if lod != Lod::Far {
-                for (hi, &(ox, oz, pal)) in [
-                    (0.36_f32, 0.30_f32, BloomPalette::HydrangeaBlue),
-                    (-0.18, 0.44, BloomPalette::BlushBlossom),
+                for (hi, &(ox, oz, rad, ht, pal)) in [
+                    (
+                        0.36_f32,
+                        0.30_f32,
+                        0.32_f32,
+                        0.42_f32,
+                        BloomPalette::HydrangeaBlue,
+                    ),
+                    (-0.18, 0.44, 0.30, 0.38, BloomPalette::BlushBlossom),
+                    (-0.42, 0.14, 0.28, 0.35, BloomPalette::HydrangeaViolet),
                 ]
                 .iter()
                 .enumerate()
@@ -2473,8 +2763,8 @@ fn build_civic_plaza(
                     emit_hydrangea_cluster(
                         pb.mesh,
                         base + Vec3::new(ix + ox, island_top_y - 0.01, iz + oz),
-                        0.30,
-                        0.38,
+                        rad,
+                        ht,
                         pal,
                         lod,
                         0xC1F1_8001 + hi as u64 * 19,
@@ -2482,7 +2772,7 @@ fn build_civic_plaza(
                 }
             }
         } else {
-            // Accent SE Island: airy soft-pink ornamental cherry/magnolia + vivid hydrangea collar!
+            // Accent SE Island: lush soft-pink ornamental cherry/magnolia + vivid hydrangea collar!
             emit_blossom_canopy_tree(
                 pb.mesh,
                 base + Vec3::new(ix, island_top_y - 0.02, iz),
@@ -2493,10 +2783,16 @@ fn build_civic_plaza(
                 0xC1F1_7002,
             );
             if lod != Lod::Far {
-                for (hi, &(ox, oz, pal)) in [
-                    (-0.26_f32, 0.22_f32, BloomPalette::HydrangeaBlue),
-                    (0.24, 0.24, BloomPalette::HydrangeaViolet),
-                    (-0.04, -0.30, BloomPalette::BlushBlossom),
+                for (hi, &(ox, oz, rad, ht, pal)) in [
+                    (
+                        -0.26_f32,
+                        0.22_f32,
+                        0.30_f32,
+                        0.40_f32,
+                        BloomPalette::HydrangeaBlue,
+                    ),
+                    (0.24, 0.24, 0.28, 0.36, BloomPalette::HydrangeaViolet),
+                    (-0.04, -0.30, 0.27, 0.33, BloomPalette::BlushBlossom),
                 ]
                 .iter()
                 .enumerate()
@@ -2504,8 +2800,8 @@ fn build_civic_plaza(
                     emit_hydrangea_cluster(
                         pb.mesh,
                         base + Vec3::new(ix + ox, island_top_y - 0.01, iz + oz),
-                        0.28,
-                        0.36,
+                        rad,
+                        ht,
                         pal,
                         lod,
                         0xC1F1_8002 + hi as u64 * 23,
@@ -2704,20 +3000,53 @@ fn build_civic_plaza(
     .iter()
     .enumerate()
     {
-        // Flush limestone collar frame around each corner planter (`y = 0.208`).
+        // Disjoint flush limestone collar border strips around each corner planter (`y = 0.208`).
         pb.up_quad(
             px - 1.50,
             px + 1.50,
-            0.207,
+            0.208,
             pz - 1.50,
+            pz - 1.29,
+            limestone_warm,
+            Surface::ParkSetts,
+        );
+        pb.up_quad(
+            px - 1.50,
+            px + 1.50,
+            0.208,
+            pz + 1.29,
             pz + 1.50,
             limestone_warm,
             Surface::ParkSetts,
         );
-        // Dark shadow plinth + crisp warm-limestone ashlar planter body + dark steel coping reveal.
+        pb.up_quad(
+            px - 1.50,
+            px - 1.29,
+            0.208,
+            pz - 1.29,
+            pz + 1.29,
+            limestone_warm,
+            Surface::ParkSetts,
+        );
+        pb.up_quad(
+            px + 1.29,
+            px + 1.50,
+            0.208,
+            pz - 1.29,
+            pz + 1.29,
+            limestone_warm,
+            Surface::ParkSetts,
+        );
+        // Dark recessed contact AO shadow skirt + dark shadow plinth + warm-limestone ashlar body.
         pb.mesh.surface_box(
-            base + Vec3::new(px, 0.245, pz),
-            Vec3::new(2.58, 0.09, 2.58),
+            base + Vec3::new(px, 0.219, pz),
+            Vec3::new(2.64, 0.022, 2.64),
+            contact_ao,
+            Surface::TowerDressedStone,
+        );
+        pb.mesh.surface_box(
+            base + Vec3::new(px, 0.260, pz),
+            Vec3::new(2.58, 0.060, 2.58),
             steel,
             Surface::TowerDressedStone,
         );
@@ -2844,16 +3173,16 @@ fn build_civic_plaza(
         } else {
             pb.shade_tree_fallback(px, 0.62, pz, 2.35, 1.72, idx);
         }
-        // Seasonal fallen autumn/summer leaf drift around the corner planter kerbs (`y = 0.209`).
+        // Seasonal fallen autumn/summer leaf drift around the corner planter kerbs (`y = 0.213`).
         if !snow.active && lod != Lod::Far {
             emit_fallen_leaf_scatter(
                 pb.mesh,
-                base + Vec3::new(px, 0.209, pz),
+                base + Vec3::new(px, 0.213, pz),
                 2.25,
                 2.25,
                 if lod == Lod::Near { 16 } else { 7 },
                 false,
-                Surface::Terrazzo,
+                Surface::ClinicalPlaster,
                 0x1EAF_C000 + idx as u64 * 101,
             );
         }
@@ -2868,11 +3197,17 @@ fn build_civic_plaza(
     .iter()
     .enumerate()
     {
-        // Cantilevered blackened-steel U-frames (3 legs with ground footplates).
+        // Cantilevered blackened-steel U-frames (3 legs with recessed contact AO skirts & footplates).
         for &lx in &[-1.02_f32, 0.0, 1.02] {
             pb.mesh.surface_box(
-                base + Vec3::new(bx + lx, 0.214, bz),
-                Vec3::new(0.11, 0.024, 0.62),
+                base + Vec3::new(bx + lx, 0.208, bz),
+                Vec3::new(0.146, 0.010, 0.66),
+                contact_ao,
+                Surface::TowerDressedStone,
+            );
+            pb.mesh.surface_box(
+                base + Vec3::new(bx + lx, 0.223, bz),
+                Vec3::new(0.11, 0.020, 0.62),
                 steel,
                 Surface::TowerDressedStone,
             );
@@ -2935,10 +3270,16 @@ fn build_civic_plaza(
         (5.63, 2.53),
         (10.37, 2.53),
     ] {
-        // Stepped cast-bronze base shoe + slender blackened-steel vertical column.
+        // Recessed dark contact AO plinth skirt + stepped cast-bronze base shoe + steel column.
         pb.mesh.surface_box(
-            base + Vec3::new(px, 0.27, pz),
-            Vec3::new(0.24, 0.14, 0.24),
+            base + Vec3::new(px, 0.217, pz),
+            Vec3::new(0.29, 0.016, 0.29),
+            contact_ao,
+            Surface::TowerDressedStone,
+        );
+        pb.mesh.surface_box(
+            base + Vec3::new(px, 0.290, pz),
+            Vec3::new(0.24, 0.130, 0.24),
             bronze,
             Surface::TowerDressedStone,
         );
@@ -3007,9 +3348,22 @@ fn build_civic_plaza(
     // 8. 4 Classic Black Cast-Iron Architectural Globe Lamps around the reflecting basin apron
     //    + 16 Low Blackened-Steel Courtyard Path Bollards with Warm Amber Recessed Diffuser Bands!
     for &(lx, lz, _, _) in &civic_plaza_globe_lamp_anchors(w, d) {
+        // Recessed dark contact AO skirt + stepped cast-iron plinth pad grounding the lamp post.
+        pb.mesh.surface_box(
+            base + Vec3::new(lx, 0.216, lz),
+            Vec3::new(0.38, 0.016, 0.38),
+            contact_ao,
+            Surface::TowerDressedStone,
+        );
+        pb.mesh.surface_box(
+            base + Vec3::new(lx, 0.236, lz),
+            Vec3::new(0.35, 0.024, 0.35),
+            steel,
+            Surface::TowerDressedStone,
+        );
         pb.surface_tapered(
-            base + Vec3::new(lx, 0.20, lz),
-            Vec3::new(0.32, 0.52, 0.32),
+            base + Vec3::new(lx, 0.248, lz),
+            Vec3::new(0.32, 0.472, 0.32),
             0.52,
             steel,
             Surface::TowerDressedStone,
@@ -3047,8 +3401,20 @@ fn build_civic_plaza(
         );
     }
     if lod != Lod::Far {
-        for &(bx, bz, by0, bh) in &civic_plaza_bollard_anchors(w, d) {
-            pb.courtyard_path_bollard(bx, bz, by0, bh, steel, steel_rim, bronze, bollard_amber);
+        for (bi, &(bx, bz, by0, bh)) in civic_plaza_bollard_anchors(w, d).iter().enumerate() {
+            // First 4 bollards sit on the elevated diagonal reflecting-basin coping rim.
+            let coping_collar_y = (bi < 4).then_some(basin.coping_top_y);
+            pb.courtyard_path_bollard(
+                bx,
+                bz,
+                by0,
+                bh,
+                coping_collar_y,
+                steel,
+                steel_rim,
+                bronze,
+                bollard_amber,
+            );
         }
     }
 
@@ -3057,11 +3423,18 @@ fn build_civic_plaza(
     let clx = 13.65_f32;
     let clz = cz - 2.35;
     let dial_ivory = color([0.98, 0.96, 0.90], 1.0);
-    // Stepped dark-bronze shadow plinth + bright warm-limestone ashlar base (`Surface::ParkSetts`
-    // avoids lower-wall dirt-skirt muddying so the monument reads crisp & luminous!).
+    // Recessed dark contact AO plinth skirt + stepped dark-bronze plinth + bright limestone base
+    // (`Surface::ParkSetts` avoids lower-wall dirt-skirt muddying so the monument reads luminous!).
     pb.mesh.surface_oriented_box(
-        base + Vec3::new(clx, 0.28, clz),
-        Vec3::new(1.40, 0.18, 0.84),
+        base + Vec3::new(clx, 0.213, clz),
+        Vec3::new(1.46, 0.018, 0.90),
+        Quat::IDENTITY,
+        contact_ao,
+        Surface::TowerDressedStone,
+    );
+    pb.mesh.surface_oriented_box(
+        base + Vec3::new(clx, 0.297, clz),
+        Vec3::new(1.40, 0.150, 0.84),
         Quat::IDENTITY,
         steel,
         Surface::TowerDressedStone,
@@ -3577,6 +3950,154 @@ mod tests {
                 .iter()
                 .any(|&(_, s)| s == Surface::ClinicalPlaster),
             "courtyard bollards, globe diffusers, and floral domes must emit textured ClinicalPlaster quads"
+        );
+    }
+
+    #[test]
+    fn civic_plaza_concentric_apron_rings_and_promenade_pavers_have_zero_coplanar_z_overlap() {
+        let mut batch = Batch::default();
+        let w = 16.0_f32;
+        let d = 16.0_f32;
+        build_civic_plaza(
+            &mut batch,
+            None,
+            Vec3::ZERO,
+            w,
+            d,
+            false,
+            16 * 60 + 30,
+            calm_winter_no_snow(),
+            Lod::Near,
+        );
+
+        // Extract every upward-facing promenade paver quad (`y in [0.205, 0.213]`) emitted across
+        // the octagonal apron rings, radial basalt joints, terracotta inlays, cardinal runners,
+        // perimeter kerb headers, and corner planter borders.
+        let mut promenade_quads: Vec<([Vec2; 4], f32, Surface)> = Vec::new();
+        for &(index_start, surf) in &batch.surface_quads {
+            if !matches!(
+                surf,
+                Surface::Terrazzo | Surface::ParkSetts | Surface::CornerClaySetts
+            ) {
+                continue;
+            }
+            let base_v = batch.indices[index_start] as usize;
+            let n = Vec3::from_array(batch.normals[base_v]);
+            if n.y < 0.95 {
+                continue;
+            }
+            let pts: [Vec3; 4] =
+                std::array::from_fn(|k| Vec3::from_array(batch.positions[base_v + k]));
+            let y_avg = pts.iter().map(|p| p.y).sum::<f32>() * 0.25;
+            if !(0.205..=0.213).contains(&y_avg) {
+                continue;
+            }
+            // All promenade paving quads must sit cleanly +5..+9 mm proud of CivicPlazaFlagstones2K (0.202).
+            assert!(
+                (0.207..=0.212).contains(&y_avg),
+                "promenade paver quad at index {index_start} ({surf:?}) y={y_avg:.4} outside clean relief band above 0.202"
+            );
+            promenade_quads.push((pts.map(|p| Vec2::new(p.x, p.z)), y_avg, surf));
+        }
+
+        // Verify all 4 concentric octagonal apron rings (inner kerb, inner limestone, terracotta
+        // clay-sett inlay, outer limestone border) + 8 radial joints are present around center.
+        let cx = w * 0.5;
+        let cz = d * 0.5;
+        let oct_apothem = |p: Vec2| -> f32 {
+            const OCT_COS: f32 = 0.923_879_5;
+            const OCT_SIN: f32 = 0.382_683_4;
+            let adx = (p.x - cx).abs();
+            let adz = (p.y - cz).abs();
+            adx.max(adz) * OCT_COS + adx.min(adz) * OCT_SIN
+        };
+        let apron_terracotta = promenade_quads
+            .iter()
+            .filter(|(q, _, s)| {
+                let c = (q[0] + q[1] + q[2] + q[3]) * 0.25;
+                *s == Surface::CornerClaySetts && (3.20..=3.52).contains(&oct_apothem(c))
+            })
+            .count();
+        let apron_terrazzo = promenade_quads
+            .iter()
+            .filter(|(q, _, s)| {
+                let c = (q[0] + q[1] + q[2] + q[3]) * 0.25;
+                *s == Surface::Terrazzo && (3.00..=3.78).contains(&oct_apothem(c))
+            })
+            .count();
+        assert_eq!(
+            apron_terracotta, 32,
+            "expected 8 sides x 4 subdivided terracotta inlay quads in octagonal apron"
+        );
+        assert_eq!(
+            apron_terrazzo, 64,
+            "expected inner + outer pale-limestone octagonal apron rings (2 x 32 quads)"
+        );
+
+        // Exact 2D convex-polygon Separating Axis Theorem overlap check (with 0.5 mm tolerance for
+        // watertight shared edges). Zero pairs of promenade paver quads may have overlapping interior area!
+        let quads_overlap_2d = |a: &[Vec2; 4], b: &[Vec2; 4]| -> bool {
+            const EPS: f32 = 5e-4;
+            for poly in [a, b] {
+                for i in 0..4 {
+                    let edge = poly[(i + 1) % 4] - poly[i];
+                    let len = edge.length();
+                    if len < 1e-6 {
+                        continue;
+                    }
+                    let axis = Vec2::new(-edge.y / len, edge.x / len);
+                    let (mut min_a, mut max_a) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for p in a {
+                        let proj = p.dot(axis);
+                        min_a = min_a.min(proj);
+                        max_a = max_a.max(proj);
+                    }
+                    let (mut min_b, mut max_b) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for p in b {
+                        let proj = p.dot(axis);
+                        min_b = min_b.min(proj);
+                        max_b = max_b.max(proj);
+                    }
+                    if max_a <= min_b + EPS || max_b <= min_a + EPS {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        for i in 0..promenade_quads.len() {
+            for j in (i + 1)..promenade_quads.len() {
+                assert!(
+                    !quads_overlap_2d(&promenade_quads[i].0, &promenade_quads[j].0),
+                    "coplanar Z-fighting detected between promenade quad {i} ({:?} y={:.4} {:?}) and quad {j} ({:?} y={:.4} {:?})",
+                    promenade_quads[i].2,
+                    promenade_quads[i].1,
+                    promenade_quads[i].0,
+                    promenade_quads[j].2,
+                    promenade_quads[j].1,
+                    promenade_quads[j].0,
+                );
+            }
+        }
+
+        // Also confirm the chamfered octagonal basin coping emits angled sky-catching bevel quads.
+        let bevel_quads = batch
+            .surface_quads
+            .iter()
+            .filter(|&&(index_start, surf)| {
+                if surf != Surface::TowerDressedStone {
+                    return false;
+                }
+                let base_v = batch.indices[index_start] as usize;
+                let n = Vec3::from_array(batch.normals[base_v]);
+                let y_avg = (0..4).map(|k| batch.positions[base_v + k][1]).sum::<f32>() * 0.25;
+                (0.498..=0.512).contains(&y_avg) && n.y > 0.25 && n.y < 0.96
+            })
+            .count();
+        assert_eq!(
+            bevel_quads, 16,
+            "octagonal basin coping must emit 8 outer + 8 inner chamfered bevel quads"
         );
     }
 }

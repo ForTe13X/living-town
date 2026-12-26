@@ -10,15 +10,18 @@
 //! loaded here.
 #![warn(clippy::unwrap_used)]
 
+use std::f32::consts::TAU;
 use std::path::Path;
 
 use bevy::{
+    asset::RenderAssetUsages,
     gltf::GltfAssetLabel,
     image::{
         ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler,
         ImageSamplerDescriptor,
     },
     prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use serde::Deserialize;
 
@@ -869,9 +872,653 @@ fn load_vat_assets(server: &AssetServer, entry: &ManifestVat) -> CharacterVatAss
     }
 }
 
+/// Playable-distance OpenPBR textile weave family assigned deterministically per modular garment slot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum FabricWeaveKind {
+    /// Diagonal 2/2 twill ribs (denim jeans, chinos, work trousers, Parisian trench, trucker jacket).
+    #[default]
+    Twill = 0,
+    /// Chevron-alternating tailored wool herringbone (blazer, tweed sportcoat, tailored trousers/slacks).
+    Herringbone = 1,
+    /// Pronounced vertical rib-knit wales & cross-loop stitches (cardigan, turtleneck, henley, tees, joggers).
+    RibKnit = 2,
+    /// Soft brushed wool felt & heather melange slub (overcoat, flannel, skirts, tunic, lab coat, apron).
+    WoolFelt = 3,
+    /// Matte micro-ripstop weatherproof shell (rain slicker, alpine parka, workshop PPE jacket).
+    CoatedTech = 4,
+}
+
+impl FabricWeaveKind {
+    pub const ALL: [Self; 5] = [
+        Self::Twill,
+        Self::Herringbone,
+        Self::RibKnit,
+        Self::WoolFelt,
+        Self::CoatedTech,
+    ];
+
+    #[inline]
+    pub const fn as_index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Map a canonical modular wardrobe garment slot (`0..36`) onto its tailored [`FabricWeaveKind`].
+#[inline]
+pub const fn fabric_weave_for_garment_slot(mesh_idx: usize) -> FabricWeaveKind {
+    match mesh_idx {
+        // Knit tees, turtleneck, jersey, polo, thermal henley, athletic joggers, chunky cardigan.
+        0 | 1 | 4 | 6 | 7 | 9 | 10 | 21 | 29 => FabricWeaveKind::RibKnit,
+        // Tailored herringbone suiting, trousers, dress slacks, blazer, tweed sportcoat, waistcoat.
+        12 | 19 | 26 | 28 | 35 => FabricWeaveKind::Herringbone,
+        // Twill workwear, oxford/poplin shirting, denim, chinos, cargo, shorts, overalls, trench, trucker.
+        2 | 3 | 8 | 14 | 15 | 17 | 18 | 20 | 23 | 24 | 27 => FabricWeaveKind::Twill,
+        // Coated weatherproof technical outer shells (rain slicker, alpine parka, workshop PPE).
+        30 | 31 | 33 => FabricWeaveKind::CoatedTech,
+        // Soft wool felt / brushed flannel / draping skirts / linen tunic / wool overcoat / lab coat / apron.
+        _ => FabricWeaveKind::WoolFelt,
+    }
+}
+
+/// Resolution (`px`) of startup-synthesized procedural OpenPBR character texture maps (full mipmaps).
+pub const CHARACTER_PROCEDURAL_PBR_RES: u32 = 256;
+
+#[inline]
+fn tex_hash_u32(mut v: u32) -> u32 {
+    v = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let shift = ((v >> 28) + 4) & 31;
+    let word = ((v >> shift) ^ v).wrapping_mul(277_803_737);
+    (word >> 22) ^ word
+}
+
+#[inline]
+fn tex_hash_2d(ix: i32, iy: i32, period_x: i32, period_y: i32, seed: u32) -> f32 {
+    let wx = ix.rem_euclid(period_x.max(1)) as u32;
+    let wy = iy.rem_euclid(period_y.max(1)) as u32;
+    let h = tex_hash_u32(wx ^ tex_hash_u32(wy ^ seed.wrapping_mul(0x9E37_79B9)));
+    (h & 0x00ff_ffff) as f32 * (1.0 / 16_777_216.0)
+}
+
+fn periodic_value_noise(u: f32, v: f32, freq_x: i32, freq_y: i32, seed: u32) -> f32 {
+    let fx = u * freq_x as f32;
+    let fy = v * freq_y as f32;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let n00 = tex_hash_2d(x0, y0, freq_x, freq_y, seed);
+    let n10 = tex_hash_2d(x0 + 1, y0, freq_x, freq_y, seed);
+    let n01 = tex_hash_2d(x0, y0 + 1, freq_x, freq_y, seed);
+    let n11 = tex_hash_2d(x0 + 1, y0 + 1, freq_x, freq_y, seed);
+    let a = n00 + (n10 - n00) * sx;
+    let b = n01 + (n11 - n01) * sx;
+    a + (b - a) * sy
+}
+
+#[derive(Clone, Copy)]
+enum MipFilterKind {
+    Color,
+    ColorPreserveAlpha { cutoff: f32 },
+    Normal,
+}
+
+fn build_mipmapped_rgba8_image(
+    size: u32,
+    mip0: Vec<u8>,
+    format: TextureFormat,
+    v_mode: ImageAddressMode,
+    filter: MipFilterKind,
+) -> Image {
+    let mip_levels = size.trailing_zeros() + 1;
+    let mut all_data = Vec::with_capacity((size as usize * size as usize * 4 * 4) / 3 + 16);
+    let ref_cov = match filter {
+        MipFilterKind::ColorPreserveAlpha { cutoff } => {
+            let thr = cutoff * 255.0;
+            let count = mip0
+                .chunks_exact(4)
+                .filter(|px| f32::from(px[3]) >= thr)
+                .count();
+            count as f32 / (size as f32 * size as f32).max(1.0)
+        }
+        _ => 1.0,
+    };
+
+    all_data.extend_from_slice(&mip0);
+    let mut cur_w = size as usize;
+    let mut cur_h = size as usize;
+    let mut cur_f: Vec<[f32; 4]> = mip0
+        .chunks_exact(4)
+        .map(|px| {
+            [
+                f32::from(px[0]),
+                f32::from(px[1]),
+                f32::from(px[2]),
+                f32::from(px[3]),
+            ]
+        })
+        .collect();
+
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next_f = vec![[0.0_f32; 4]; next_w * next_h];
+        for y in 0..next_h {
+            let y0 = (y * 2).min(cur_h - 1);
+            let y1 = (y * 2 + 1).min(cur_h - 1);
+            for x in 0..next_w {
+                let x0 = (x * 2).min(cur_w - 1);
+                let x1 = (x * 2 + 1).min(cur_w - 1);
+                let p00 = cur_f[y0 * cur_w + x0];
+                let p10 = cur_f[y0 * cur_w + x1];
+                let p01 = cur_f[y1 * cur_w + x0];
+                let p11 = cur_f[y1 * cur_w + x1];
+                let mut avg = [
+                    0.25 * (p00[0] + p10[0] + p01[0] + p11[0]),
+                    0.25 * (p00[1] + p10[1] + p01[1] + p11[1]),
+                    0.25 * (p00[2] + p10[2] + p01[2] + p11[2]),
+                    0.25 * (p00[3] + p10[3] + p01[3] + p11[3]),
+                ];
+                if matches!(filter, MipFilterKind::Normal) {
+                    let nx = avg[0] / 127.5 - 1.0;
+                    let ny = avg[1] / 127.5 - 1.0;
+                    let nz = avg[2] / 127.5 - 1.0;
+                    let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+                    avg[0] = (nx * inv * 0.5 + 0.5) * 255.0;
+                    avg[1] = (ny * inv * 0.5 + 0.5) * 255.0;
+                    avg[2] = (nz * inv * 0.5 + 0.5) * 255.0;
+                    avg[3] = 255.0;
+                }
+                next_f[y * next_w + x] = avg;
+            }
+        }
+        if let MipFilterKind::ColorPreserveAlpha { cutoff } = filter
+            && next_h >= 4
+        {
+            let thr = cutoff * 255.0;
+            let mut lo = 0.72_f32;
+            let mut hi = 2.05_f32;
+            for _ in 0..8 {
+                let mid = 0.5 * (lo + hi);
+                let cov = next_f
+                    .iter()
+                    .filter(|px| (px[3] * mid).min(255.0) >= thr)
+                    .count() as f32
+                    / next_f.len().max(1) as f32;
+                if cov < ref_cov {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let scale = 0.5 * (lo + hi);
+            for px in &mut next_f {
+                px[3] = (px[3] * scale).clamp(0.0, 255.0);
+            }
+        }
+        for px in &next_f {
+            all_data.push(px[0].clamp(0.0, 255.0).round() as u8);
+            all_data.push(px[1].clamp(0.0, 255.0).round() as u8);
+            all_data.push(px[2].clamp(0.0, 255.0).round() as u8);
+            all_data.push(px[3].clamp(0.0, 255.0).round() as u8);
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_f = next_f;
+    }
+
+    let mut img = Image::new_uninit(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        format,
+        RenderAssetUsages::default(),
+    );
+    img.texture_descriptor.mip_level_count = mip_levels;
+    img.data = Some(all_data);
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: v_mode,
+        anisotropy_clamp: 8,
+        ..ImageSamplerDescriptor::linear()
+    });
+    img
+}
+
+fn height_to_opengl_normal_rgba8(
+    height: &[f32],
+    size: usize,
+    strength: f32,
+    wrap_y: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size * size * 4);
+    let sample = |x: isize, y: isize| -> f32 {
+        let sx = x.rem_euclid(size as isize) as usize;
+        let sy = if wrap_y {
+            y.rem_euclid(size as isize) as usize
+        } else {
+            y.clamp(0, (size as isize) - 1) as usize
+        };
+        height[sy * size + sx]
+    };
+    for y in 0..size {
+        let yi = y as isize;
+        for x in 0..size {
+            let xi = x as isize;
+            // 3x3 Sobel kernel gives crisp, aliasing-resistant OpenGL (+G = up) normals.
+            let dx = ((sample(xi + 1, yi - 1) + 2.0 * sample(xi + 1, yi) + sample(xi + 1, yi + 1))
+                - (sample(xi - 1, yi - 1) + 2.0 * sample(xi - 1, yi) + sample(xi - 1, yi + 1)))
+                * (0.125 * strength);
+            let dy = ((sample(xi - 1, yi + 1) + 2.0 * sample(xi, yi + 1) + sample(xi + 1, yi + 1))
+                - (sample(xi - 1, yi - 1) + 2.0 * sample(xi, yi - 1) + sample(xi + 1, yi - 1)))
+                * (0.125 * strength);
+            let nx = -dx;
+            let ny = dy;
+            let nz = 1.0_f32;
+            let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            out.push(((nx * inv * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0).round() as u8);
+            out.push(((ny * inv * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0).round() as u8);
+            out.push(((nz * inv * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0).round() as u8);
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// Synthesize a playable-distance multi-scale OpenPBR woven textile triplet
+/// `(diffuse_srgb, normal_opengl, arm_linear)` with full mipmap chains so garments carry
+/// readable diagonal twill, chevron herringbone, rib-knit wales, wool melange, or micro-ripstop
+/// relief & tonal weave variance at 3–12 m camera distance.
+pub fn generate_woven_fabric_pbr_images(
+    weave: FabricWeaveKind,
+    size: u32,
+) -> (Image, Image, Image) {
+    let n = size.max(16) as usize;
+    let inv_n = 1.0 / n as f32;
+    let mut height = vec![0.5_f32; n * n];
+    let mut diff0 = Vec::with_capacity(n * n * 4);
+    let mut arm0 = Vec::with_capacity(n * n * 4);
+    let seed = 0x517C_C1B7_u32.wrapping_add((weave.as_index() as u32) * 7919);
+
+    for y in 0..n {
+        let v = y as f32 * inv_n;
+        for x in 0..n {
+            let u = x as f32 * inv_n;
+            // Macro slub & organic dye/yarn mottling (readable even at 8–12 m playable distance).
+            let macro_var = periodic_value_noise(u, v, 4, 4, seed ^ 0x11);
+            let slub_x = periodic_value_noise(u, v, 8, 28, seed ^ 0x22);
+            let slub_y = periodic_value_noise(u, v, 28, 8, seed ^ 0x33);
+            let fine = periodic_value_noise(u, v, 32, 32, seed ^ 0x44);
+
+            let (h, ao, rough, warmth, bump_tonal) = match weave {
+                FabricWeaveKind::Twill => {
+                    // Crisp 2/2 diagonal twill wales at playable meso scale + fine yarn crossover.
+                    let diag_meso = ((u * 14.0 + v * 14.0) * TAU).sin();
+                    let diag_fine = ((u * 42.0 + v * 42.0) * TAU).sin();
+                    let cross = ((u * 42.0 - v * 42.0) * TAU).cos();
+                    let warp_weft = 0.5 + 0.5 * (0.58 * diag_meso + 0.28 * diag_fine * cross);
+                    let h_val =
+                        (0.64 * warp_weft + 0.20 * slub_x + 0.16 * macro_var).clamp(0.0, 1.0);
+                    let ao_val = (0.68 + 0.30 * h_val).clamp(0.62, 0.99);
+                    let rough_val =
+                        (0.88 - 0.14 * warp_weft + 0.04 * (fine - 0.5)).clamp(0.70, 0.94);
+                    let warm = 0.022 * diag_meso; // Subtle warp/weft two-tone yarn contrast
+                    let tonal = 0.78 + 0.20 * h_val + 0.05 * (macro_var - 0.5);
+                    (h_val, ao_val, rough_val, warm, tonal)
+                }
+                FabricWeaveKind::Herringbone => {
+                    // Alternating chevron columns (6 paired columns across tile -> crisp at 4–10 m).
+                    let col_phase = (u * 6.0).fract();
+                    let dir = if col_phase < 0.5 { 1.0_f32 } else { -1.0 };
+                    let seam_notch = ((col_phase - 0.5).abs() * 2.0)
+                        .min((col_phase * 2.0).min((1.0 - col_phase) * 2.0));
+                    let chevron_rib = ((u * 24.0 * dir + v * 18.0) * TAU).sin();
+                    let fine_yarn = ((u * 48.0 - v * 48.0 * dir) * TAU).cos();
+                    let pat = 0.5 + 0.5 * (0.68 * chevron_rib + 0.20 * fine_yarn);
+                    let seam_dip = (seam_notch * 6.0).clamp(0.0, 1.0);
+                    let h_val =
+                        (0.68 * pat * (0.78 + 0.22 * seam_dip) + 0.18 * slub_y + 0.14 * macro_var)
+                            .clamp(0.0, 1.0);
+                    let ao_val = (0.64 + 0.34 * h_val).clamp(0.58, 0.99);
+                    let rough_val = (0.91 - 0.13 * pat + 0.04 * (fine - 0.5)).clamp(0.74, 0.96);
+                    let warm = 0.026 * dir * chevron_rib;
+                    let tonal = 0.76 + 0.22 * h_val + 0.04 * dir * 0.5 + 0.04 * (macro_var - 0.5);
+                    (h_val, ao_val, rough_val, warm, tonal)
+                }
+                FabricWeaveKind::RibKnit => {
+                    // Pronounced vertical knit wales + interlocking horizontal stitch loops.
+                    let wale = (u * 16.0 * TAU).cos();
+                    let wale_peak = (0.5 + 0.5 * wale).powf(0.85);
+                    let loop_v = ((v * 28.0 + 0.35 * (u * 16.0 * TAU).sin()) * TAU).sin();
+                    let stitch = 0.5 + 0.5 * loop_v;
+                    let h_val = (0.62 * wale_peak + 0.22 * stitch * wale_peak + 0.16 * macro_var)
+                        .clamp(0.0, 1.0);
+                    let ao_val =
+                        (0.58 + 0.40 * wale_peak * (0.78 + 0.22 * stitch)).clamp(0.52, 0.99);
+                    let rough_val =
+                        (0.95 - 0.12 * wale_peak + 0.03 * (fine - 0.5)).clamp(0.78, 0.98);
+                    let warm = 0.015 * (macro_var - 0.5);
+                    let tonal = 0.74 + 0.24 * h_val + 0.05 * (slub_y - 0.5);
+                    (h_val, ao_val, rough_val, warm, tonal)
+                }
+                FabricWeaveKind::WoolFelt => {
+                    // Brushed melange wool nap with subtle woven under-grid & organic heather flecks.
+                    let heather = periodic_value_noise(u, v, 14, 14, seed ^ 0x55);
+                    let nap = 0.55 * slub_y + 0.45 * slub_x;
+                    let under = 0.5 + 0.25 * (u * 24.0 * TAU).sin() + 0.25 * (v * 24.0 * TAU).cos();
+                    let h_val = (0.38 * nap + 0.32 * heather + 0.16 * under + 0.14 * macro_var)
+                        .clamp(0.0, 1.0);
+                    let ao_val = (0.68 + 0.30 * h_val).clamp(0.64, 0.99);
+                    let rough_val = (0.94 - 0.10 * h_val + 0.04 * (fine - 0.5)).clamp(0.80, 0.98);
+                    let warm = 0.024 * (heather - 0.5);
+                    let tonal = 0.76 + 0.22 * h_val + 0.06 * (heather - 0.5);
+                    (h_val, ao_val, rough_val, warm, tonal)
+                }
+                FabricWeaveKind::CoatedTech => {
+                    // Matte weatherproof micro-ripstop grid with subtle tension sheen variation.
+                    let gx = (u * 12.0).fract();
+                    let gy = (v * 12.0).fract();
+                    let rib_x = if !(0.14..=0.86).contains(&gx) {
+                        1.0_f32
+                    } else {
+                        0.0
+                    };
+                    let rib_y = if !(0.14..=0.86).contains(&gy) {
+                        1.0_f32
+                    } else {
+                        0.0
+                    };
+                    let grid = (rib_x + rib_y).min(1.0);
+                    let micro_w = 0.5 + 0.5 * (u * 48.0 * TAU).sin() * (v * 48.0 * TAU).cos();
+                    let h_val = (0.48 * grid + 0.26 * micro_w + 0.26 * macro_var).clamp(0.0, 1.0);
+                    let ao_val = (0.78 + 0.20 * (1.0 - 0.35 * grid) * (0.85 + 0.15 * macro_var))
+                        .clamp(0.72, 0.99);
+                    let rough_val =
+                        (0.56 - 0.10 * grid + 0.06 * (macro_var - 0.5)).clamp(0.42, 0.66);
+                    let warm = 0.008 * (macro_var - 0.5);
+                    let tonal = 0.82 + 0.14 * h_val;
+                    (h_val, ao_val, rough_val, warm, tonal)
+                }
+            };
+
+            height[y * n + x] = h;
+            let r = (bump_tonal + warmth).clamp(0.62, 0.99);
+            let g = bump_tonal.clamp(0.62, 0.99);
+            let b = (bump_tonal - warmth * 0.85).clamp(0.62, 0.99);
+            diff0.push((r * 255.0).round() as u8);
+            diff0.push((g * 255.0).round() as u8);
+            diff0.push((b * 255.0).round() as u8);
+            diff0.push(255);
+
+            arm0.push((ao * 255.0).round() as u8);
+            arm0.push((rough * 255.0).round() as u8);
+            arm0.push(0); // strictly dielectric textile
+            arm0.push(255);
+        }
+    }
+
+    let bump_strength = match weave {
+        FabricWeaveKind::RibKnit => 7.2,
+        FabricWeaveKind::Herringbone => 6.4,
+        FabricWeaveKind::Twill => 5.6,
+        FabricWeaveKind::WoolFelt => 4.8,
+        FabricWeaveKind::CoatedTech => 4.2,
+    };
+    let nrm0 = height_to_opengl_normal_rgba8(&height, n, bump_strength, true);
+
+    (
+        build_mipmapped_rgba8_image(
+            size,
+            diff0,
+            TextureFormat::Rgba8UnormSrgb,
+            ImageAddressMode::Repeat,
+            MipFilterKind::Color,
+        ),
+        build_mipmapped_rgba8_image(
+            size,
+            nrm0,
+            TextureFormat::Rgba8Unorm,
+            ImageAddressMode::Repeat,
+            MipFilterKind::Normal,
+        ),
+        build_mipmapped_rgba8_image(
+            size,
+            arm0,
+            TextureFormat::Rgba8Unorm,
+            ImageAddressMode::Repeat,
+            MipFilterKind::Color,
+        ),
+    )
+}
+
+/// Synthesize a layered anisotropic hair-strand PBR texture set
+/// `(diffuse_rgba_cutout, normal_opengl, arm_linear, khr_anisotropy_linear)`:
+/// - `v = 0`: dense root scalp darkening (solid alpha `>= 0.92` so crowns/partings never leak)
+/// - `v = 0.2..0.75`: layered cylindrical locks with tonal strand breakup & specular highlight band
+/// - `v = 0.72..1.0`: organic multi-lock wispy tips cleanly cut by `HAIR_ALPHA_MASK_CUTOFF = 0.52`
+/// - KHR anisotropy map encoding lock-wobbled horizontal tangent vector (`perpendicular to strands`)
+///   so specular highlights stretch naturally across the crown and break up into individual locks!
+pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, Image) {
+    let n = size.max(16) as usize;
+    let inv_n = 1.0 / n as f32;
+    let mut height = vec![0.5_f32; n * n];
+    let mut diff0 = Vec::with_capacity(n * n * 4);
+    let mut arm0 = Vec::with_capacity(n * n * 4);
+    let mut aniso0 = Vec::with_capacity(n * n * 4);
+
+    for y in 0..n {
+        let v = y as f32 * inv_n;
+        for x in 0..n {
+            let u = x as f32 * inv_n;
+            // Gentle natural wave sway along the hair lock (`v`: 0 = root -> 1 = tip).
+            let sway = 0.022 * (v * TAU * 1.5 + (u * TAU * 3.0).cos() * 0.6).sin();
+            let uw = (u + sway).rem_euclid(1.0);
+
+            // Multi-scale cylindrical hair locks: macro clumps + meso strands + fine hairs.
+            let macro_lock = 0.5 + 0.5 * (uw * 9.0 * TAU).sin();
+            let meso_strand = periodic_value_noise(uw, v, 36, 3, 0xA11C_0001);
+            let fine_strand = periodic_value_noise(uw, v, 96, 5, 0xA11C_0002);
+            let lock_tone = periodic_value_noise(uw, v, 14, 2, 0xA11C_0003);
+
+            // Height represents overlapping cylindrical hair locks (steep cross-strand X gradients!).
+            let h_val =
+                (0.44 * macro_lock + 0.34 * meso_strand + 0.22 * fine_strand).clamp(0.0, 1.0);
+            height[y * n + x] = h_val;
+
+            // Root-to-tip tonal depth gradient: deeper root AO -> rich mid-shaft -> sun-kissed tips.
+            let root_depth = 0.58 + 0.42 * (v / 0.26).clamp(0.0, 1.0);
+            let tip_lift = 1.0 + 0.10 * ((v - 0.68) / 0.32).clamp(0.0, 1.0);
+            let strand_shade = (0.64 + 0.36 * h_val) * (0.86 + 0.28 * lock_tone);
+            let lum = (strand_shade * root_depth * tip_lift).clamp(0.36, 0.99);
+            let warm_shift = (lock_tone - 0.5) * 0.055;
+
+            // Alpha cutout matching `HAIR_ALPHA_MASK_CUTOFF = 0.52` (~22-27% wispy tip cutout):
+            // Solid dense root band (`v < 0.14`) so buzz-crops & crowns never show bald holes.
+            let tip_cut = 0.70
+                + 0.13 * (uw * 7.0 * TAU + 0.5).sin()
+                + 0.14 * meso_strand
+                + 0.07 * fine_strand;
+            let root_solid = (1.0 - (v / 0.14)).clamp(0.0, 1.0);
+            let mid_strand_alpha = ((h_val - 0.11) / 0.22).clamp(0.0, 1.0);
+            let tip_fade = ((tip_cut - v) / 0.11).clamp(0.0, 1.0);
+            let alpha = root_solid.max(mid_strand_alpha * tip_fade).clamp(0.0, 1.0);
+
+            diff0.push(((lum + warm_shift).clamp(0.30, 0.99) * 255.0).round() as u8);
+            diff0.push((lum.clamp(0.30, 0.99) * 255.0).round() as u8);
+            diff0.push(((lum - warm_shift * 0.8).clamp(0.28, 0.99) * 255.0).round() as u8);
+            diff0.push((alpha * 255.0).round() as u8);
+
+            // Crevice AO deepens at root and between locks; roughness drops on sunlit lock crests
+            // (`0.34..0.58`) for organic specular halo breakup instead of flat matte helmet hair.
+            let ao = ((0.54 + 0.45 * h_val) * (0.72 + 0.28 * (v / 0.22).clamp(0.0, 1.0)))
+                .clamp(0.46, 0.99);
+            let spec_band_mod = 0.06 * ((v - 0.42) * 3.2).abs().clamp(0.0, 1.0);
+            let rough = (0.56 - 0.22 * (0.6 * fine_strand + 0.4 * macro_lock) + spec_band_mod)
+                .clamp(0.32, 0.62);
+            arm0.push((ao * 255.0).round() as u8);
+            arm0.push((rough * 255.0).round() as u8);
+            arm0.push(0); // dielectric keratin
+            arm0.push(255);
+
+            // KHR_materials_anisotropy texture: R/G = tangent dir in [-1, 1] perpendicular to
+            // strands (+X with subtle lock-wave deflection), B = strength modulated on lock crests.
+            let angle = 0.22 * (v * TAU * 1.5 + (u * TAU * 3.0).cos() * 0.6).cos()
+                + (lock_tone - 0.5) * 0.16;
+            let ax = angle.cos();
+            let ay = angle.sin();
+            let astr = (0.58 + 0.42 * h_val).clamp(0.45, 1.0);
+            aniso0.push(((ax * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0).round() as u8);
+            aniso0.push(((ay * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0).round() as u8);
+            aniso0.push((astr * 255.0).clamp(0.0, 255.0).round() as u8);
+            aniso0.push(255);
+        }
+    }
+
+    let nrm0 = height_to_opengl_normal_rgba8(&height, n, 8.8, false);
+
+    (
+        build_mipmapped_rgba8_image(
+            size,
+            diff0,
+            TextureFormat::Rgba8UnormSrgb,
+            ImageAddressMode::ClampToEdge,
+            MipFilterKind::ColorPreserveAlpha {
+                cutoff: crate::character_cast::HAIR_ALPHA_MASK_CUTOFF,
+            },
+        ),
+        build_mipmapped_rgba8_image(
+            size,
+            nrm0,
+            TextureFormat::Rgba8Unorm,
+            ImageAddressMode::ClampToEdge,
+            MipFilterKind::Normal,
+        ),
+        build_mipmapped_rgba8_image(
+            size,
+            arm0,
+            TextureFormat::Rgba8Unorm,
+            ImageAddressMode::ClampToEdge,
+            MipFilterKind::Color,
+        ),
+        build_mipmapped_rgba8_image(
+            size,
+            aniso0,
+            TextureFormat::Rgba8Unorm,
+            ImageAddressMode::ClampToEdge,
+            MipFilterKind::Color,
+        ),
+    )
+}
+
+/// Synthesize a fine pebbled semi-gloss footwear/belt leather PBR triplet (`diffuse`, `normal`, `arm`)
+/// retaining crisp specular contrast (`roughness 0.30..0.48`) against matte woven garments.
+pub fn generate_leather_pbr_images(size: u32) -> (Image, Image, Image) {
+    let n = size.max(16) as usize;
+    let inv_n = 1.0 / n as f32;
+    let mut height = vec![0.5_f32; n * n];
+    let mut diff0 = Vec::with_capacity(n * n * 4);
+    let mut arm0 = Vec::with_capacity(n * n * 4);
+
+    for y in 0..n {
+        let v = y as f32 * inv_n;
+        for x in 0..n {
+            let u = x as f32 * inv_n;
+            let pebble = periodic_value_noise(u, v, 36, 36, 0xB007_0001);
+            let grain = periodic_value_noise(u, v, 16, 16, 0xB007_0002);
+            let crease = periodic_value_noise(u, v, 4, 14, 0xB007_0003);
+            let h_val = (0.54 * pebble + 0.28 * grain + 0.18 * crease).clamp(0.0, 1.0);
+            height[y * n + x] = h_val;
+
+            let tone = (0.80 + 0.18 * h_val).clamp(0.74, 0.99);
+            diff0.push((tone * 255.0).round() as u8);
+            diff0.push(((tone * 0.992) * 255.0).round() as u8);
+            diff0.push(((tone * 0.982) * 255.0).round() as u8);
+            diff0.push(255);
+
+            let ao = (0.74 + 0.24 * h_val).clamp(0.68, 0.99);
+            let rough = (0.46 - 0.15 * pebble + 0.05 * (1.0 - crease)).clamp(0.28, 0.52);
+            arm0.push((ao * 255.0).round() as u8);
+            arm0.push((rough * 255.0).round() as u8);
+            arm0.push(0);
+            arm0.push(255);
+        }
+    }
+
+    let nrm0 = height_to_opengl_normal_rgba8(&height, n, 4.6, true);
+    (
+        build_mipmapped_rgba8_image(
+            size,
+            diff0,
+            TextureFormat::Rgba8UnormSrgb,
+            ImageAddressMode::Repeat,
+            MipFilterKind::Color,
+        ),
+        build_mipmapped_rgba8_image(
+            size,
+            nrm0,
+            TextureFormat::Rgba8Unorm,
+            ImageAddressMode::Repeat,
+            MipFilterKind::Normal,
+        ),
+        build_mipmapped_rgba8_image(
+            size,
+            arm0,
+            TextureFormat::Rgba8Unorm,
+            ImageAddressMode::Repeat,
+            MipFilterKind::Color,
+        ),
+    )
+}
+
+/// Measure tangent-space normal-map `(std_x, std_y)` across mip-0 of an `Rgba8Unorm` normal image
+/// (in `[-1, 1]` normal component units) for unit-testing non-flat micro-relief.
+pub fn measure_normal_map_xy_std(image: &Image) -> (f32, f32) {
+    let w = image.texture_descriptor.size.width as usize;
+    let h = image.texture_descriptor.size.height as usize;
+    let Some(data) = image.data.as_deref() else {
+        return (0.0, 0.0);
+    };
+    let count = (w * h).min(data.len() / 4);
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut sq_x = 0.0_f64;
+    let mut sq_y = 0.0_f64;
+    for px in data[..count * 4].chunks_exact(4) {
+        let nx = f64::from(px[0]) / 127.5 - 1.0;
+        let ny = f64::from(px[1]) / 127.5 - 1.0;
+        sum_x += nx;
+        sum_y += ny;
+        sq_x += nx * nx;
+        sq_y += ny * ny;
+    }
+    let inv = 1.0 / count as f64;
+    let var_x = (sq_x * inv - (sum_x * inv).powi(2)).max(0.0);
+    let var_y = (sq_y * inv - (sum_y * inv).powi(2)).max(0.0);
+    (var_x.sqrt() as f32, var_y.sqrt() as f32)
+}
+
+fn add_pbr_triplet(
+    images: &mut Assets<Image>,
+    (diffuse, normal, arm): (Image, Image, Image),
+) -> CharacterPbrTextures {
+    CharacterPbrTextures {
+        diffuse: images.add(diffuse),
+        normal: images.add(normal),
+        arm: images.add(arm),
+    }
+}
+
 /// Single canonical character asset registry preloading all sculpted CC0 v3 body LODs,
 /// `LOD0` (`72j`) & `LOD1`/`LOD2` (`38j`) modular wardrobes, 5 KTX2 PBR texture triplets,
-/// VAT/impostor crowd handles, and held-prop assets from `character_manifest.json`.
+/// playable-distance OpenPBR weave & anisotropic hair maps, VAT/impostor crowd handles, and
+/// held-prop assets from `character_manifest.json`.
 #[derive(Resource)]
 pub struct CharacterAssetRegistry {
     pub manifest: CharacterManifest,
@@ -889,7 +1536,9 @@ pub struct CharacterAssetRegistry {
     pub skin_tex: CharacterPbrTextures,
     pub eye_tex: CharacterPbrTextures,
     pub hair_tex: CharacterPbrTextures,
+    pub hair_anisotropy_tex: Option<Handle<Image>>,
     pub fabric_tex: CharacterPbrTextures,
+    pub fabric_weaves: [CharacterPbrTextures; 5],
     pub footwear_tex: CharacterPbrTextures,
     pub vat: CharacterVatAssets,
     pub props: HeldPropAssets,
@@ -904,7 +1553,20 @@ impl CharacterAssetRegistry {
         materials: &mut Assets<StandardMaterial>,
     ) -> Self {
         let manifest = CharacterManifest::load_or_fallback();
-        Self::load_with_manifest(manifest, server, graphs, meshes, materials)
+        Self::load_with_manifest_and_images(manifest, server, graphs, meshes, materials, None)
+    }
+
+    /// Load all canonical CC0 v3 assets and synthesize playable-distance OpenPBR weave,
+    /// anisotropic hair, and pebbled leather maps directly into `images`.
+    pub fn load_with_images(
+        server: &AssetServer,
+        graphs: &mut Assets<AnimationGraph>,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: Option<&mut Assets<Image>>,
+    ) -> Self {
+        let manifest = CharacterManifest::load_or_fallback();
+        Self::load_with_manifest_and_images(manifest, server, graphs, meshes, materials, images)
     }
 
     /// Load all canonical CC0 v3 assets from an explicit parsed [`CharacterManifest`].
@@ -914,6 +1576,19 @@ impl CharacterAssetRegistry {
         graphs: &mut Assets<AnimationGraph>,
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
+    ) -> Self {
+        Self::load_with_manifest_and_images(manifest, server, graphs, meshes, materials, None)
+    }
+
+    /// Load all canonical CC0 v3 assets from `manifest`, synthesizing multi-weave OpenPBR garment
+    /// maps and layered anisotropic hair-strand maps when `images` is available.
+    pub fn load_with_manifest_and_images(
+        manifest: CharacterManifest,
+        server: &AssetServer,
+        graphs: &mut Assets<AnimationGraph>,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: Option<&mut Assets<Image>>,
     ) -> Self {
         let load_body = |asset_path: &str, graphs: &mut Assets<AnimationGraph>| {
             let scene = server.load(GltfAssetLabel::Scene(0).from_asset(asset_path.to_string()));
@@ -948,11 +1623,40 @@ impl CharacterAssetRegistry {
         let wardrobe_lod0_meshes = load_wardrobe(&manifest.wardrobe.lod0.asset_path);
         let wardrobe_lod1_meshes = load_wardrobe(&manifest.wardrobe.lod1.asset_path);
 
+        // Preserve UV-unwrapped curated painted facial skin & corneal iris KTX2 triplets verbatim.
         let skin_tex = load_pbr_triplet(server, &manifest.textures.char_skin);
         let eye_tex = load_pbr_triplet(server, &manifest.textures.char_eye);
-        let hair_tex = load_pbr_triplet(server, &manifest.textures.hair_strands);
-        let fabric_tex = load_pbr_triplet(server, &manifest.textures.wardrobe_fabrics);
-        let footwear_tex = load_pbr_triplet(server, &manifest.textures.footwear_leather);
+        let (hair_tex, hair_anisotropy_tex, fabric_weaves, fabric_tex, footwear_tex) =
+            if let Some(imgs) = images {
+                let (h_diff, h_nrm, h_arm, h_aniso) =
+                    generate_anisotropic_hair_pbr_images(CHARACTER_PROCEDURAL_PBR_RES);
+                let hair_tex = add_pbr_triplet(imgs, (h_diff, h_nrm, h_arm));
+                let hair_anisotropy_tex = Some(imgs.add(h_aniso));
+                let weaves = FabricWeaveKind::ALL.map(|kind| {
+                    add_pbr_triplet(
+                        imgs,
+                        generate_woven_fabric_pbr_images(kind, CHARACTER_PROCEDURAL_PBR_RES),
+                    )
+                });
+                let default_fabric = weaves[FabricWeaveKind::Twill.as_index()].clone();
+                let footwear_tex = add_pbr_triplet(
+                    imgs,
+                    generate_leather_pbr_images(CHARACTER_PROCEDURAL_PBR_RES),
+                );
+                (
+                    hair_tex,
+                    hair_anisotropy_tex,
+                    weaves,
+                    default_fabric,
+                    footwear_tex,
+                )
+            } else {
+                let hair_tex = load_pbr_triplet(server, &manifest.textures.hair_strands);
+                let fabric_tex = load_pbr_triplet(server, &manifest.textures.wardrobe_fabrics);
+                let weaves = std::array::from_fn(|_| fabric_tex.clone());
+                let footwear_tex = load_pbr_triplet(server, &manifest.textures.footwear_leather);
+                (hair_tex, None, weaves, fabric_tex, footwear_tex)
+            };
         let vat = load_vat_assets(server, &manifest.vat);
         let props = HeldPropAssets::load(
             server,
@@ -978,11 +1682,18 @@ impl CharacterAssetRegistry {
             skin_tex,
             eye_tex,
             hair_tex,
+            hair_anisotropy_tex,
             fabric_tex,
+            fabric_weaves,
             footwear_tex,
             vat,
             props,
         }
+    }
+
+    /// Resolve the woven OpenPBR texture triplet matching `weave`.
+    pub fn fabric_tex_for_weave(&self, weave: FabricWeaveKind) -> &CharacterPbrTextures {
+        &self.fabric_weaves[weave.as_index()]
     }
 
     /// Resolve the canonical body scene handle (`lod0`/`lod1`/`lod2`).
@@ -1038,6 +1749,7 @@ fn init_character_asset_registry(
     graphs: Option<ResMut<Assets<AnimationGraph>>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
+    mut images: Option<ResMut<Assets<Image>>>,
 ) {
     if existing.is_some() {
         return;
@@ -1047,7 +1759,13 @@ fn init_character_asset_registry(
     else {
         return;
     };
-    let registry = CharacterAssetRegistry::load(&server, &mut graphs, &mut meshes, &mut materials);
+    let registry = CharacterAssetRegistry::load_with_images(
+        &server,
+        &mut graphs,
+        &mut meshes,
+        &mut materials,
+        images.as_deref_mut(),
+    );
     commands.insert_resource(registry);
 }
 
@@ -1245,6 +1963,126 @@ mod tests {
         assert_ne!(
             registry.body_scene(Cc0BodyLod::Lod1).id(),
             registry.body_scene(Cc0BodyLod::Lod2).id()
+        );
+        assert!(
+            registry.hair_anisotropy_tex.is_some(),
+            "registry must synthesize KHR hair anisotropy map when Assets<Image> is present"
+        );
+        assert_ne!(
+            registry
+                .fabric_tex_for_weave(FabricWeaveKind::Twill)
+                .normal
+                .id(),
+            registry
+                .fabric_tex_for_weave(FabricWeaveKind::RibKnit)
+                .normal
+                .id(),
+            "distinct textile weave families must bind distinct normal maps"
+        );
+    }
+
+    #[test]
+    fn procedural_woven_garment_and_anisotropic_hair_pbr_maps_carry_non_flat_relief_and_alpha_cutout()
+     {
+        // 1. All 5 textile weave families must produce non-flat normal relief, mipmaps, and dielectric ARM.
+        for weave in FabricWeaveKind::ALL {
+            let (diff, nrm, arm) = generate_woven_fabric_pbr_images(weave, 128);
+            assert_eq!(nrm.texture_descriptor.mip_level_count, 8);
+            let (std_x, std_y) = measure_normal_map_xy_std(&nrm);
+            assert!(
+                std_x > 0.045 && std_y > 0.030,
+                "weave {weave:?} normal map must have non-flat woven relief (std_x={std_x:.4}, std_y={std_y:.4})"
+            );
+            if weave == FabricWeaveKind::RibKnit {
+                assert!(
+                    std_x > std_y * 1.15,
+                    "RibKnit vertical wales must show stronger horizontal normal relief (std_x={std_x:.4}, std_y={std_y:.4})"
+                );
+            }
+            let diff_data = diff.data.as_deref().expect("diffuse mip data");
+            let mut min_r = 255u8;
+            let mut max_r = 0u8;
+            for px in diff_data[..128 * 128 * 4].chunks_exact(4) {
+                min_r = min_r.min(px[0]);
+                max_r = max_r.max(px[0]);
+            }
+            assert!(
+                max_r.saturating_sub(min_r) >= 24,
+                "weave {weave:?} diffuse must carry readable tonal weave contrast (range {min_r}..{max_r})"
+            );
+            let arm_data = arm.data.as_deref().expect("arm mip data");
+            assert!(
+                arm_data[..128 * 128 * 4]
+                    .chunks_exact(4)
+                    .all(|px| px[2] == 0),
+                "woven fabric ARM metallic channel must remain strictly dielectric (0)"
+            );
+        }
+
+        // 2. Layered anisotropic hair PBR maps must show strong cross-strand normal anisotropy,
+        //    root-to-tip tonal depth darkening, solid root alpha, and wispy tip cutout at 0.52.
+        let (h_diff, h_nrm, h_arm, h_aniso) = generate_anisotropic_hair_pbr_images(128);
+        assert_eq!(h_diff.texture_descriptor.mip_level_count, 8);
+        let (hx, hy) = measure_normal_map_xy_std(&h_nrm);
+        assert!(
+            hx > 0.14 && hx > hy * 1.5,
+            "anisotropic hair normals must exhibit strong vertical strand curvature (std_x={hx:.4}, std_y={hy:.4})"
+        );
+        let h_data = h_diff.data.as_deref().expect("hair diffuse data");
+        let mip0 = &h_data[..128 * 128 * 4];
+        let cutoff_u8 = (crate::character_cast::HAIR_ALPHA_MASK_CUTOFF * 255.0) as u8;
+        let transparent_frac =
+            mip0.chunks_exact(4).filter(|px| px[3] < cutoff_u8).count() as f32 / (128.0 * 128.0);
+        assert!(
+            (0.14..=0.40).contains(&transparent_frac),
+            "hair wispy tip cutout coverage at cutoff 0.52 must sit in [14%, 40%], got {:.1}%",
+            transparent_frac * 100.0
+        );
+        // Root rows (`v < 0.08`) must stay solid & darker than mid-shaft (`v ∈ [0.38, 0.55]`).
+        let root_rows = &mip0[..10 * 128 * 4];
+        let mid_rows = &mip0[48 * 128 * 4..70 * 128 * 4];
+        let root_solid_frac = root_rows
+            .chunks_exact(4)
+            .filter(|px| px[3] >= cutoff_u8)
+            .count() as f32
+            / (10.0 * 128.0);
+        assert!(
+            root_solid_frac >= 0.98,
+            "hair root band must stay solid to prevent crown holes, got {:.2}%",
+            root_solid_frac * 100.0
+        );
+        let mean_luma = |slice: &[u8]| -> f32 {
+            slice
+                .chunks_exact(4)
+                .map(|px| f32::from(px[0]))
+                .sum::<f32>()
+                / (slice.len() / 4) as f32
+        };
+        assert!(
+            mean_luma(root_rows) < mean_luma(mid_rows) - 18.0,
+            "hair roots must shade darker than mid-shaft for root-to-tip depth (root={:.1}, mid={:.1})",
+            mean_luma(root_rows),
+            mean_luma(mid_rows)
+        );
+        let arm_mip0 = &h_arm.data.as_deref().expect("hair arm")[..128 * 128 * 4];
+        let mean_rough = arm_mip0
+            .chunks_exact(4)
+            .map(|px| f32::from(px[1]) / 255.0)
+            .sum::<f32>()
+            / (128.0 * 128.0);
+        assert!(
+            (0.32..=0.60).contains(&mean_rough),
+            "hair ARM roughness must sit in glossy anisotropic keratin band [0.32, 0.60], got {mean_rough:.3}"
+        );
+        let aniso_mip0 = &h_aniso.data.as_deref().expect("hair aniso")[..128 * 128 * 4];
+        let mean_strength = aniso_mip0
+            .chunks_exact(4)
+            .map(|px| f32::from(px[2]) / 255.0)
+            .sum::<f32>()
+            / (128.0 * 128.0);
+        assert!(
+            mean_strength > 0.65,
+            "hair KHR anisotropy texture must carry strong strand anisotropy strength, got {mean_strength:.3}"
         );
     }
 }

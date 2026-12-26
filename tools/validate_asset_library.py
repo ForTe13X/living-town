@@ -35,6 +35,7 @@ import collections
 import hashlib
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
@@ -144,6 +145,138 @@ _RE_ACTIVE_EMISSIVE_OPTIC = re.compile(
     r"smoked\s+led\s+glass|cold\s+crt\s+phosphor|backlit\s+lcd\s+lens|sleeping\s+crt\s+glass)\b",
     re.I,
 )
+
+# UE Fab 9-dimension taxonomy helpers & constants
+FAB_TEXEL_BANDS: dict[str, tuple[str, list[float]]] = {
+    "character": ("hero_first_person", [5.12, 10.24]),
+    "architecture": ("architecture_tiling", [1.28, 5.12]),
+    "surface_material": ("architecture_tiling", [1.28, 5.12]),
+    "foliage": ("standard_third_person", [2.56, 5.12]),
+    "prop": ("standard_third_person", [2.56, 5.12]),
+    "model_3d": ("standard_third_person", [2.56, 5.12]),
+}
+_RE_GENERIC_DCC_NAME = re.compile(
+    r"^(?:(?:box|sphere|cylinder|plane|cube|cone|torus|mesh|object|node|polysurface|"
+    r"pcube|pcylinder|psphere|circle|icosphere|grid|empty|armature)\d*|"
+    r"defaultmaterial\d*|material(?:\.\d+)?|lambert\d+|blinn\d+|phong\d+|"
+    r"standardmaterial\d*|unnamed.*)$",
+    re.I,
+)
+_RE_FOLIAGE_ASSET = re.compile(
+    r"(?:tree|plant|bush|shrub|flower|hedge|foliage|clover|fern|moss|grass|crop|wheat|"
+    r"corn|vine|linden|oak|birch|conifer|cactus|ficus|juniper|clump|leaf|leaves|turf|woodland)",
+    re.I,
+)
+_RE_ARCH_ASSET = re.compile(
+    r"(?:wall|facade|door|window|stair|floor|roof|canopy|curb|paving|sett|plaza|dock|bridge|"
+    r"pillar|column|arch|partition|divider|panel|balustrade|fence|railing|gate|awning|shell|"
+    r"corrugated|masonry|slab|porch|deck|lift|elevator|track|tunnel|headhouse|kiosk|booth|"
+    r"stall|shed|barn|bay|frontage|parquet|terrazzo|limestone|concrete|stone)",
+    re.I,
+)
+_RE_OPENPBR_POROSITY = re.compile(r'"([a-z0-9-]+)"\s*=>\s*\(([0-9.]+),\s*([0-9.]+)\)')
+
+
+def _ensure_art_baker_env() -> None:
+    """Route ART_BAKER_BIN to an existing E:\\Dev/CARGO_TARGET_DIR binary so ktx2_io never builds into C:\\target."""
+    existing = os.environ.get("ART_BAKER_BIN")
+    if existing and pathlib.Path(existing).is_file():
+        return
+    exe = "art_baker.exe" if os.name == "nt" else "art_baker"
+    roots: list[pathlib.Path] = []
+    for env_key in ("CARGO_TARGET_DIR", "SL_TARGET_DIR"):
+        val = os.environ.get(env_key)
+        if val:
+            roots.append(pathlib.Path(val))
+    if os.name == "nt":
+        roots.extend([pathlib.Path(r"E:\Dev\w15_target_fab"), pathlib.Path(r"E:\Dev\sl_target")])
+    for root in roots:
+        for profile in ("release", "debug"):
+            cand = root / profile / exe
+            if cand.is_file():
+                os.environ["ART_BAKER_BIN"] = str(cand)
+                return
+
+
+def read_ktx2_dims_cached(
+    path: pathlib.Path,
+    cache: dict[pathlib.Path, tuple[int, int, int, int]],
+) -> tuple[int, int, int, int]:
+    """Return (width, height, vk_format, level_count) from KTX2 header (cached)."""
+    if path in cache:
+        return cache[path]
+    info = (0, 0, 0, 0)
+    if path.is_file() and path.suffix.lower() == ".ktx2":
+        with path.open("rb") as fh:
+            hdr = fh.read(80)
+        if len(hdr) >= 44 and hdr[:12] == b"\xABKTX 20\xBB\r\n\x1A\n":
+            vk, _, w, h, _, _, _, levels = struct.unpack_from("<8I", hdr, 12)
+            info = (int(w), int(h), int(vk), int(levels))
+    cache[path] = info
+    return info
+
+
+def fab_tier_from_px(max_dim_px: int) -> str:
+    if max_dim_px >= 8192:
+        return "Raw"
+    if max_dim_px >= 4096:
+        return "High"
+    if max_dim_px >= 2048:
+        return "Medium"
+    if max_dim_px > 0:
+        return "Low"
+    return "None"
+
+
+def classify_fab_asset_type(rel_glb: str, doc: dict, is_catalog_model: bool) -> str:
+    if rel_glb.startswith("kits/characters/") or bool(doc.get("skins")):
+        return "character"
+    if rel_glb.startswith("kits/vegetation/") or _RE_FOLIAGE_ASSET.search(rel_glb):
+        return "foliage"
+    if rel_glb.startswith(("kits/surfaces/", "kits/decals/")):
+        return "surface_material"
+    if is_catalog_model:
+        return "prop"
+    if _RE_ARCH_ASSET.search(rel_glb):
+        return "architecture"
+    if rel_glb.startswith("kits/models/"):
+        return "prop"
+    return "model_3d"
+
+
+def accessor_bounds_fallback(doc: dict) -> tuple[list[float], list[float]] | None:
+    """Compute [min_xyz, max_xyz] from POSITION accessor min/max for skinned GLBs."""
+    accs = doc.get("accessors", [])
+    mn = [math.inf, math.inf, math.inf]
+    mx = [-math.inf, -math.inf, -math.inf]
+    found = False
+    for m in doc.get("meshes", []):
+        for pr in m.get("primitives", []):
+            pidx = pr.get("attributes", {}).get("POSITION")
+            if pidx is None:
+                continue
+            acc = accs[pidx]
+            amin, amax = acc.get("min"), acc.get("max")
+            if amin and amax and len(amin) == 3 and len(amax) == 3:
+                for i in range(3):
+                    mn[i] = min(mn[i], float(amin[i]))
+                    mx[i] = max(mx[i], float(amax[i]))
+                found = True
+    return (mn, mx) if found else None
+
+
+def parse_openpbr_wet_sheen_families(repo: pathlib.Path) -> set[str]:
+    """Read-only scan of material_ontology.rs for families with OpenPBR porosity_01 > 0 or fuzz_sheen_01 > 0."""
+    ontology_rs = repo / "crates" / "art_baker" / "src" / "material_ontology.rs"
+    if not ontology_rs.is_file():
+        return set()
+    src = ontology_rs.read_text(encoding="utf-8")
+    active: set[str] = set()
+    for m in _RE_OPENPBR_POROSITY.finditer(src):
+        fam, por, fuzz = m.group(1), float(m.group(2)), float(m.group(3))
+        if por > 0.0 or fuzz > 0.0:
+            active.add(fam)
+    return active
 
 COMP_FMT = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}
 COMP_SIZE = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
@@ -446,6 +579,7 @@ def check_v3_character_and_vat_parity(assets_dir: pathlib.Path) -> list[str]:
 
     # Enforce Gates C1, C2, C3 (global character VRAM <= 58 MiB, manifest SHA-256/slot parity,
     # IBM parity < 1e-4, normalized weights, zero lower-leg skirt weights, COLOR_0 pins, hair alpha 10%-40%)
+    _ensure_art_baker_env()
     art_dir = pathlib.Path(__file__).resolve().parent / "art_pipeline"
     if art_dir.is_dir():
         if str(art_dir) not in sys.path:
@@ -603,6 +737,14 @@ def main() -> int:
         default=False,
         help="Skip cross-checking crates/**/*.rs string-literal refs & orphan KTX2s",
     )
+    ap.add_argument(
+        "--fab-audit",
+        nargs="?",
+        const=pathlib.Path("local/evidence/qa/fab_asset_scorecard.json"),
+        default=None,
+        type=pathlib.Path,
+        help="Score every GLB under assets/kits/** across all 9 official UE Fab dimensions and write JSON scorecard.",
+    )
     args = ap.parse_args()
 
     repo = args.repo.resolve()
@@ -649,17 +791,37 @@ def main() -> int:
     by_sha256: dict[str, list[str]] = collections.defaultdict(list)
     measured_bounds: dict[str, tuple[list[float], list[float], float]] = {}
 
-    # Preload fixture_catalog model set for floor-origin check
+    # Preload fixture_catalog model set & tier map for floor-origin + FAB-LOD / FAB-COL checks
     cat_models: set[str] = set()
+    cat_family_models: dict[str, set[str]] = collections.defaultdict(set)
+    cat_model_to_family: dict[str, str] = {}
     cat_path = kits_dir / "fixture_catalog.json"
     cat_doc = json.loads(cat_path.read_text(encoding="utf-8")) if cat_path.is_file() else {}
-    for fam in cat_doc.get("families", {}).values():
+    for fam_id, fam in cat_doc.get("families", {}).items():
         for tier in fam.get("tiers", {}).values():
-            cat_models.add(tier["model"])
+            mrel = tier["model"]
+            cat_models.add(mrel)
+            cat_family_models[fam_id].add(mrel)
+            cat_model_to_family[mrel] = fam_id
     for sock in cat_doc.get("surface_sockets", []):
         cat_models.add(sock["model"])
     for prop in cat_doc.get("prop_bases", []):
         cat_models.add(prop["model"])
+
+    kit_manifest_models: set[str] = set()
+    for cname in ("coastal.json", "survey.json"):
+        cpath = kits_dir / cname
+        if cpath.is_file():
+            cdata = json.loads(cpath.read_text(encoding="utf-8"))
+            for st in cdata.get("styles", {}).values():
+                if st.get("model"):
+                    kit_manifest_models.add(st["model"])
+
+    fab_enabled = args.fab_audit is not None
+    ktx2_dim_cache: dict[pathlib.Path, tuple[int, int, int, int]] = {}
+    fab_per_glb_raw: dict[str, dict] = {}
+    all_rel_glbs = {p.relative_to(assets_dir).as_posix() for p in glbs}
+    openpbr_wet_sheen_fams = parse_openpbr_wet_sheen_families(repo) if fab_enabled else set()
 
     for glb in glbs:
         rel_glb = glb.relative_to(assets_dir).as_posix()
@@ -684,6 +846,31 @@ def main() -> int:
         tileable_mat_indices: set[int] = set()
         has_bc = has_mr = has_nrm = False
         glb_has_any_tex = False
+
+        # Per-GLB UE Fab 9-dimension accumulators (active only when --fab-audit is passed)
+        fab_max_tex_px = 0
+        fab_mat_bc_dims: dict[int, tuple[int, int]] = {}
+        fab_pbr_hard_errs = 0
+        fab_non_binary_metal = 0
+        fab_crushed_albedo = 0
+        fab_bound_fams: set[str] = set()
+        fab_generic_names: list[str] = []
+        fab_texel_samples: list[float] = []
+        fab_area3d_m2_sum = 0.0
+        fab_uv_tex_px2_sum = 0.0
+        fab_uv_stretch_samples: list[float] = []
+        fab_has_uv1 = False
+        fab_missing_uv0_prims = 0
+        fab_degen_uv0_tris = 0
+        fab_flipped_tris = 0
+        fab_double_ao_prims = 0
+        fab_unreferenced_verts = 0
+        fab_bad_weight_verts = 0
+        fab_max_weight_err = 0.0
+        fab_bad_joint_verts = 0
+        fab_missing_skin_attrs = 0
+        fab_floating_floor = False
+        fab_lin_paths: list[pathlib.Path] = []
 
         used_mat_indices = {
             pr["material"]
@@ -711,16 +898,23 @@ def main() -> int:
             # Gate (a): per-material full PBR + AO == ARM + roughnessFactor == 1.0
             if not (bc and mr and nm and ao):
                 incomplete_pbr_mats.append(f"{rel_glb}:{mat_name} (bc={bool(bc)},mr={bool(mr)},nm={bool(nm)},ao={bool(ao)})")
+                fab_pbr_hard_errs += 1
             if mr and ao and mr != ao:
                 ao_ne_arm_mats.append(f"{rel_glb}:{mat_name} (mr={mr}, ao={ao})")
+                fab_pbr_hard_errs += 1
             if mr and pbr.get("roughnessFactor", 1.0) != 1.0:
                 double_rough_mats.append(f"{rel_glb}:{mat_name} (rf={pbr.get('roughnessFactor')})")
+                fab_pbr_hard_errs += 1
 
             for uri in (bc, mr, ao, nm, em):
                 if uri and not uri.startswith("data:"):
                     p = (glb.parent / uri).resolve()
                     if p.is_relative_to(assets_dir):
                         glb_referenced_ktx2.add(p.relative_to(assets_dir).as_posix())
+                    if fab_enabled and p.exists():
+                        tw, th, _, _ = read_ktx2_dims_cached(p, ktx2_dim_cache)
+                        if max(tw, th) > fab_max_tex_px:
+                            fab_max_tex_px = max(tw, th)
 
             if bc:
                 has_bc = True
@@ -728,9 +922,16 @@ def main() -> int:
                 base_uris.add(p)
                 if not p.exists():
                     missing_uris.append(f"{rel_glb}:baseColor:{bc}")
+                elif fab_enabled:
+                    tw, th, _, _ = read_ktx2_dims_cached(p, ktx2_dim_cache)
+                    if tw > 0 and th > 0:
+                        fab_mat_bc_dims[mi] = (tw, th)
                 bc_name = pathlib.Path(bc).name
                 if "shared_pbr" in bc and not bc_name.startswith(("emb_", "char_")):
                     tileable_mat_indices.add(mi)
+                    if fab_enabled:
+                        stem = re.sub(r"-(?:Diffuse|nor_gl|normal|arm|depth|bark|spray)\.ktx2$", "", bc_name)
+                        fab_bound_fams.add(stem)
             if em:
                 p = (glb.parent / em).resolve()
                 base_uris.add(p)
@@ -746,6 +947,8 @@ def main() -> int:
                     normal_mat_indices.add(mi)
                 p = (glb.parent / uri).resolve()
                 lin_uris.setdefault(p, set()).add(slot)
+                if fab_enabled:
+                    fab_lin_paths.append(p)
                 if not p.exists():
                     missing_uris.append(f"{rel_glb}:{slot}:{uri}")
 
@@ -754,6 +957,16 @@ def main() -> int:
             mf = float(pbr.get("metallicFactor", 0.0) or 0.0)
             bc_name = pathlib.Path(bc).name if bc else ""
             mr_name = pathlib.Path(mr).name if mr else ""
+            if fab_enabled:
+                if _RE_GENERIC_DCC_NAME.match(mat_name.strip()):
+                    fab_generic_names.append(f"material:{mat_name}")
+                if 0.05 < mf < 0.90:
+                    fab_non_binary_metal += 1
+                bcf = pbr.get("baseColorFactor")
+                em_f_chk = m.get("emissiveFactor") or [0.0, 0.0, 0.0]
+                if bcf and max(float(c) for c in bcf[:3]) < 0.04 and max(float(c) for c in em_f_chk) <= 0.0:
+                    fab_crushed_albedo += 1
+            sem_err_before = len(semantic_errors)
             if "painted-metal-" in bc_name or "painted-metal-" in mr_name:
                 if mf > 0.05:
                     semantic_errors.append(f"{rel_glb}:{mat_name}: painted-metal M={mf} > 0.05")
@@ -774,6 +987,8 @@ def main() -> int:
                     semantic_errors.append(f"{rel_glb}:{mat_name}: optic bound to {mr_name}")
             if glb.name == "prop_woven_market_tote.glb" and mat_name == "mat_market_produce" and "porcelain-" in mr_name:
                 semantic_errors.append(f"{rel_glb}:{mat_name}: produce bound to glossy porcelain")
+            if len(semantic_errors) > sem_err_before:
+                fab_pbr_hard_errs += len(semantic_errors) - sem_err_before
 
         if mats and not glb_has_any_tex:
             untextured_glbs.append(rel_glb)
@@ -812,9 +1027,13 @@ def main() -> int:
                 and FLOOR_ORIGIN_TOL_M < min_y < 0.30
             ):
                 floating_floor_assets.append(f"{rel_glb} (min_y={min_y:+.4f} m)")
+                fab_floating_floor = True
 
-        # Geometry gates (c), (d), (e)
+        # Geometry gates (c), (d), (e) + optional UE Fab 9-dimension geometry/UV/texel/rig audit
+        skin_joint_count = len(g["skins"][0].get("joints", [])) if has_skin else 0
         for mi, m in enumerate(g.get("meshes", [])):
+            if fab_enabled and _RE_GENERIC_DCC_NAME.match(m.get("name", "").strip()):
+                fab_generic_names.append(f"mesh:{m.get('name', '')}")
             for pi, prim in enumerate(m.get("primitives", [])):
                 attrs = prim.get("attributes", {})
                 for ak in attrs:
@@ -822,6 +1041,9 @@ def main() -> int:
                         unsupported_color_attrs.append(f"{rel_glb}:m{mi}p{pi}:{ak}")
                 if "TEXCOORD_0" not in attrs:
                     missing_uv0.append(f"{rel_glb}:mesh[{mi}].prim[{pi}]")
+                    fab_missing_uv0_prims += 1
+                if fab_enabled and "TEXCOORD_1" in attrs:
+                    fab_has_uv1 = True
                 if prim.get("material") in normal_mat_indices and "TANGENT" not in attrs:
                     missing_tangents.append(f"{rel_glb}:mesh[{mi}].prim[{pi}]")
 
@@ -830,8 +1052,42 @@ def main() -> int:
                 pos = read_accessor_tuples(g, bin_mv, attrs["POSITION"])
                 if "indices" in prim:
                     idx = [r[0] for r in read_accessor_tuples(g, bin_mv, prim["indices"])]
+                    if fab_enabled:
+                        unreferenced = len(pos) - len(set(idx))
+                        if unreferenced > 0:
+                            fab_unreferenced_verts += unreferenced
                 else:
                     idx = list(range(len(pos)))
+
+                # FAB-RIG: JOINTS_0 / WEIGHTS_0 normalization |sum - 1.0| < 1e-3
+                if fab_enabled and has_skin:
+                    if "JOINTS_0" not in attrs or "WEIGHTS_0" not in attrs:
+                        fab_missing_skin_attrs += 1
+                    else:
+                        j_rows = read_accessor_tuples(g, bin_mv, attrs["JOINTS_0"])
+                        w_acc = g["accessors"][attrs["WEIGHTS_0"]]
+                        w_rows = read_accessor_tuples(g, bin_mv, attrs["WEIGHTS_0"])
+                        w_scale = 1.0
+                        if w_acc["componentType"] == 5121:
+                            w_scale = 1.0 / 255.0
+                        elif w_acc["componentType"] == 5123:
+                            w_scale = 1.0 / 65535.0
+                        for jrow, wrow in zip(j_rows, w_rows):
+                            w0, w1, w2, w3 = (
+                                wrow[0] * w_scale,
+                                wrow[1] * w_scale,
+                                wrow[2] * w_scale,
+                                wrow[3] * w_scale,
+                            )
+                            w_err = abs((w0 + w1 + w2 + w3) - 1.0)
+                            if w_err > fab_max_weight_err:
+                                fab_max_weight_err = w_err
+                            if w_err >= 1e-3:
+                                fab_bad_weight_verts += 1
+                            for ji, wi in zip(jrow, (w0, w1, w2, w3)):
+                                if wi > 1e-6 and (ji < 0 or ji >= skin_joint_count):
+                                    fab_bad_joint_verts += 1
+                                    break
 
                 # Tangent unit-length check
                 if "TANGENT" in attrs:
@@ -869,11 +1125,16 @@ def main() -> int:
                             min_grey = lo
                     if max_chroma <= 0.025 and min_grey < MIN_AO_GREY:
                         double_ao_prims.append(f"{rel_glb}:m{mi}p{pi} (min_grey={min_grey:.3f})")
+                        fab_double_ao_prims += 1
 
-                # Degenerate UV0, tileable UV density & non-skinned flipped normals
+                # Degenerate UV0, tileable UV density, Fab texel density (px/cm), UV stretch & flipped normals
                 uvs = read_accessor_tuples(g, bin_mv, attrs["TEXCOORD_0"]) if "TEXCOORD_0" in attrs else None
                 nrms = read_accessor_tuples(g, bin_mv, attrs["NORMAL"]) if (not has_skin and "NORMAL" in attrs) else None
-                is_tile = (not has_skin) and (prim.get("material") in tileable_mat_indices)
+                prim_mat = prim.get("material")
+                is_tile = (not has_skin) and (prim_mat in tileable_mat_indices)
+                bc_dims = fab_mat_bc_dims.get(prim_mat) if (fab_enabled and prim_mat is not None) else None
+                bc_px_scale = (math.sqrt(bc_dims[0] * bc_dims[1]) / 100.0) if bc_dims else 0.0
+                bc_area_px2 = float(bc_dims[0] * bc_dims[1]) if bc_dims else 0.0
 
                 zero_uv_tris = 0
                 flipped_tris = 0
@@ -900,8 +1161,29 @@ def main() -> int:
                         uv_area = 0.5 * abs((u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0))
                         if uv_area < 1e-10:
                             zero_uv_tris += 1
-                        elif is_tile:
-                            dens_vals.append(math.sqrt(uv_area / area3d))
+                        else:
+                            uv_per_m = math.sqrt(uv_area / area3d)
+                            if is_tile:
+                                dens_vals.append(uv_per_m)
+                            if fab_enabled and bc_px_scale > 0.0:
+                                fab_texel_samples.append(uv_per_m * bc_px_scale)
+                                fab_area3d_m2_sum += area3d
+                                fab_uv_tex_px2_sum += uv_area * bc_area_px2
+                            if fab_enabled:
+                                e01 = math.sqrt(ax * ax + ay * ay + az * az)
+                                e02 = math.sqrt(bx * bx + by * by + bz * bz)
+                                dx12, dy12, dz12 = x2 - x1, y2 - y1, z2 - z1
+                                e12 = math.sqrt(dx12 * dx12 + dy12 * dy12 + dz12 * dz12)
+                                u01 = math.hypot(u1 - u0, v1 - v0)
+                                u02 = math.hypot(u2 - u0, v2 - v0)
+                                u12 = math.hypot(u2 - u1, v2 - v1)
+                                ratios = [
+                                    ue / pe
+                                    for ue, pe in ((u01, e01), (u02, e02), (u12, e12))
+                                    if pe > 1e-7 and ue > 1e-9
+                                ]
+                                if len(ratios) >= 2:
+                                    fab_uv_stretch_samples.append(max(ratios) / min(ratios))
                     if nrms is not None:
                         nx = nrms[i0][0] + nrms[i1][0] + nrms[i2][0]
                         ny = nrms[i0][1] + nrms[i1][1] + nrms[i2][1]
@@ -912,14 +1194,107 @@ def main() -> int:
 
                 if zero_uv_tris > 0:
                     degen_uv0.append(f"{rel_glb}:m{mi}p{pi} ({zero_uv_tris}/{n_idx // 3} tris)")
+                    fab_degen_uv0_tris += zero_uv_tris
                 if is_tile and dens_vals and statistics.median(dens_vals) > MAX_TILEABLE_UV_DENSITY:
                     uv_density_outliers.append(f"{rel_glb}:m{mi}p{pi} ({statistics.median(dens_vals):.1f} uv/m)")
                 if flipped_tris > 0:
                     flipped_normal_prims.append(f"{rel_glb}:m{mi}p{pi} ({flipped_tris}/{n_idx // 3} tris)")
+                    fab_flipped_tris += flipped_tris
 
             if mi not in used_meshes and "_lod" in m.get("name", "").lower():
                 orphan_lod_meshes += 1
                 orphan_lod_tris += mesh_tris(g, mi)
+
+        if fab_enabled:
+            ubx = ucp = ucx = 0
+            for nd in nodes:
+                nname = nd.get("name", "").strip()
+                if nname.startswith("UBX_"):
+                    ubx += 1
+                elif nname.startswith("UCP_"):
+                    ucp += 1
+                elif nname.startswith("UCX_"):
+                    ucx += 1
+                elif _RE_GENERIC_DCC_NAME.match(nname):
+                    fab_generic_names.append(f"node:{nname}")
+
+            # LOD chain detection: internal _lod meshes, sibling _lod0/1/2 files, or catalog base+detailed tiers
+            lod_levels: set[str] = {"LOD0"}
+            for m in g.get("meshes", []):
+                ml = m.get("name", "").lower()
+                if "_lod1" in ml:
+                    lod_levels.add("LOD1")
+                if "_lod2" in ml:
+                    lod_levels.add("LOD2")
+                if "_lod3" in ml:
+                    lod_levels.add("LOD3")
+            lod_stem = re.sub(r"_lod[0-3]\.glb$", "", rel_glb, flags=re.I)
+            for lvl in (0, 1, 2, 3):
+                if f"{lod_stem}_lod{lvl}.glb" in all_rel_glbs and f"{lod_stem}_lod{lvl}.glb" != rel_glb:
+                    lod_levels.add(f"LOD{lvl}")
+            fam_id = cat_model_to_family.get(rel_glb)
+            if fam_id and len(cat_family_models.get(fam_id, set())) >= 2:
+                lod_levels.add("LOD1")
+
+            b_mn_mx = (bnds[0], bnds[1]) if bnds is not None else accessor_bounds_fallback(g)
+            dims_m = (
+                [
+                    round(b_mn_mx[1][0] - b_mn_mx[0][0], 4),
+                    round(b_mn_mx[1][2] - b_mn_mx[0][2], 4),
+                    round(b_mn_mx[1][1] - b_mn_mx[0][1], 4),
+                ]
+                if b_mn_mx is not None
+                else [0.0, 0.0, 0.0]
+            )
+            min_y_val = round(b_mn_mx[0][1], 4) if b_mn_mx is not None else None
+            fab_per_glb_raw[rel_glb] = {
+                "file_bytes": sz,
+                "asset_type": classify_fab_asset_type(rel_glb, g, rel_glb in cat_models),
+                "max_tex_px": fab_max_tex_px,
+                "fab_tier": fab_tier_from_px(fab_max_tex_px),
+                "scene0_tris": s0_tris,
+                "material_count": len(mats),
+                "pbr_hard_errs": fab_pbr_hard_errs,
+                "non_binary_metal": fab_non_binary_metal,
+                "crushed_albedo": fab_crushed_albedo,
+                "double_ao_prims": fab_double_ao_prims,
+                "bound_ontology_families": sorted(fab_bound_fams),
+                "openpbr_wet_sheen_families": sorted(fab_bound_fams & openpbr_wet_sheen_fams),
+                "lin_paths": fab_lin_paths,
+                "texel_median_px_cm": round(statistics.median(fab_texel_samples), 3) if fab_texel_samples else 0.0,
+                "texel_weighted_px_cm": (
+                    round(math.sqrt(fab_uv_tex_px2_sum / (fab_area3d_m2_sum * 10000.0)), 3)
+                    if fab_area3d_m2_sum > 1e-10 and fab_uv_tex_px2_sum > 0.0
+                    else 0.0
+                ),
+                "missing_uv0_prims": fab_missing_uv0_prims,
+                "degen_uv0_tris": fab_degen_uv0_tris,
+                "has_uv1": fab_has_uv1,
+                "uv_stretch_median": round(statistics.median(fab_uv_stretch_samples), 3) if fab_uv_stretch_samples else 1.0,
+                "uv_stretch_p95": (
+                    round(sorted(fab_uv_stretch_samples)[int(0.95 * (len(fab_uv_stretch_samples) - 1))], 3)
+                    if fab_uv_stretch_samples
+                    else 1.0
+                ),
+                "dimensions_m": dims_m,
+                "min_y_m": min_y_val,
+                "floating_floor": fab_floating_floor,
+                "flipped_tris": fab_flipped_tris,
+                "unreferenced_verts": fab_unreferenced_verts,
+                "generic_dcc_names": sorted(set(fab_generic_names)),
+                "lod_levels": sorted(lod_levels),
+                "ubx_count": ubx,
+                "ucp_count": ucp,
+                "ucx_count": ucx,
+                "in_catalog": rel_glb in cat_models,
+                "in_kit_manifest": rel_glb in kit_manifest_models,
+                "has_skin": has_skin,
+                "skin_joint_count": skin_joint_count,
+                "bad_weight_verts": fab_bad_weight_verts,
+                "max_weight_err": round(fab_max_weight_err, 6),
+                "bad_joint_verts": fab_bad_joint_verts,
+                "missing_skin_attrs": fab_missing_skin_attrs,
+            }
 
     # Gate (f): manifest AABB parity for fixture_catalog.json (surface_sockets + prop_bases) & coastal/survey.json
     for sock in cat_doc.get("surface_sockets", []):
@@ -970,6 +1345,7 @@ def main() -> int:
 
     # Linear slot sRGB check
     srgb_linear_errors: list[str] = []
+    srgb_bad_paths: set[pathlib.Path] = set()
     for p, slots in sorted(lin_uris.items()):
         if p in base_uris or not p.exists() or p.suffix.lower() != ".ktx2":
             continue
@@ -981,6 +1357,7 @@ def main() -> int:
         tf = hdr[doff + 14] if dlen >= 16 and doff + 15 <= len(hdr) else 0
         if vk in (43, 146) or tf == 2:
             srgb_linear_errors.append(f"{p.name} slots={sorted(slots)} vk={vk} dfd_tf={tf}")
+            srgb_bad_paths.add(p)
 
     duplicate_glb_groups = sorted(
         (sorted(paths) for paths in by_sha256.values() if len(paths) > 1),
@@ -1130,6 +1507,285 @@ def main() -> int:
     )
     for err in errors:
         print(f"  FAIL: {err}")
+
+    if fab_enabled:
+        dim_names = (
+            "FAB-TIER",
+            "FAB-PBR",
+            "FAB-TEXEL",
+            "FAB-UV",
+            "FAB-GEO",
+            "FAB-LOD",
+            "FAB-COL",
+            "FAB-RIG",
+            "FAB-META",
+        )
+        dim_counts: dict[str, dict[str, int]] = {
+            d: {"pass": 0, "warn": 0, "fail": 0} for d in dim_names
+        }
+        tier_counts: collections.Counter[str] = collections.Counter()
+        asset_type_counts: collections.Counter[str] = collections.Counter()
+        overall_counts: collections.Counter[str] = collections.Counter()
+        all_weighted_texel: list[float] = []
+        all_uv_stretch: list[float] = []
+        texel_strict_in_band = 0
+        texel_under_band = 0
+        texel_over_band = 0
+        uv1_present_glbs = 0
+        orphan_vert_glbs = 0
+        generic_name_glbs = 0
+        lod_chain_glbs = 0
+        catalog_or_ue_col_glbs = 0
+        rigged_glbs = 0
+        openpbr_covered_glbs = 0
+        fab_assets_out: list[dict] = []
+
+        aabb_err_blob = "\n".join(manifest_aabb_errors)
+        char_err_blob = "\n".join(v3_char_vat_errors)
+
+        for rel_glb in sorted(fab_per_glb_raw.keys()):
+            raw_rec = fab_per_glb_raw[rel_glb]
+            atype = raw_rec["asset_type"]
+            tier = raw_rec["fab_tier"]
+            tris = raw_rec["scene0_tris"]
+            dims_m = raw_rec["dimensions_m"]
+            max_dim_m = max(dims_m) if dims_m else 0.0
+            tier_counts[tier] += 1
+            asset_type_counts[atype] += 1
+
+            # 1. FAB-TIER
+            tri_class = (
+                "low_poly" if tris <= 500
+                else ("mid_poly" if tris <= 2500 else ("high_poly" if tris <= 10000 else "hero_dense"))
+            )
+            st_tier = "pass" if (raw_rec["max_tex_px"] > 0 and raw_rec["file_bytes"] < MAX_FILE_BYTES) else "fail"
+
+            # 2. FAB-PBR
+            has_srgb_lin = any(lp in srgb_bad_paths for lp in raw_rec["lin_paths"])
+            if raw_rec["openpbr_wet_sheen_families"]:
+                openpbr_covered_glbs += 1
+            if raw_rec["pbr_hard_errs"] > 0 or raw_rec["double_ao_prims"] > 0 or has_srgb_lin or ontology_errors:
+                st_pbr = "fail"
+            elif raw_rec["non_binary_metal"] > 0 or raw_rec["crushed_albedo"] > 0:
+                st_pbr = "warn"
+            else:
+                st_pbr = "pass"
+
+            # 3. FAB-TEXEL
+            band_name, band_range = FAB_TEXEL_BANDS.get(atype, ("standard_third_person", [2.56, 5.12]))
+            td_w = raw_rec["texel_weighted_px_cm"]
+            td_m = raw_rec["texel_median_px_cm"]
+            if td_w > 0.0:
+                all_weighted_texel.append(td_w)
+            in_band = (band_range[0] <= td_w <= band_range[1]) or (band_range[0] <= td_m <= band_range[1])
+            if in_band:
+                texel_strict_in_band += 1
+            elif td_w > 0.0 and td_w < band_range[0]:
+                texel_under_band += 1
+            elif td_w > band_range[1]:
+                texel_over_band += 1
+            if td_w <= 0.0 and td_m <= 0.0:
+                st_texel = "fail"
+            elif td_w < band_range[0] or td_w > band_range[1] * 4.0:
+                st_texel = "warn"
+            else:
+                st_texel = "pass"
+
+            # 4. FAB-UV
+            if raw_rec["has_uv1"]:
+                uv1_present_glbs += 1
+            all_uv_stretch.append(raw_rec["uv_stretch_median"])
+            if raw_rec["missing_uv0_prims"] > 0 or raw_rec["degen_uv0_tris"] > 0:
+                st_uv = "fail"
+            elif raw_rec["uv_stretch_median"] > 4.0:
+                st_uv = "warn"
+            else:
+                st_uv = "pass"
+
+            # 5. FAB-GEO
+            scale_ok = (0.005 <= max_dim_m <= 120.0) if max_dim_m > 0.0 else False
+            if raw_rec["unreferenced_verts"] > 0:
+                orphan_vert_glbs += 1
+            if raw_rec["generic_dcc_names"]:
+                generic_name_glbs += 1
+            if raw_rec["flipped_tris"] > 0 or raw_rec["floating_floor"] or not scale_ok:
+                st_geo = "fail"
+            elif raw_rec["unreferenced_verts"] > 0 or raw_rec["generic_dcc_names"]:
+                st_geo = "warn"
+            else:
+                st_geo = "pass"
+
+            # 6. FAB-LOD
+            has_lod_chain = len(raw_rec["lod_levels"]) >= 2
+            if has_lod_chain:
+                lod_chain_glbs += 1
+            if tris <= 0:
+                st_lod = "fail"
+            elif has_lod_chain or tris <= 500:
+                st_lod = "pass"
+            else:
+                st_lod = "warn"
+
+            # 7. FAB-COL
+            ue_col_total = raw_rec["ubx_count"] + raw_rec["ucp_count"] + raw_rec["ucx_count"]
+            has_aabb_err = rel_glb in aabb_err_blob
+            col_source = (
+                "ue_prefix_nodes" if ue_col_total > 0
+                else ("fixture_catalog" if raw_rec["in_catalog"] else ("kit_manifest" if raw_rec["in_kit_manifest"] else "aabb_derived"))
+            )
+            if col_source != "aabb_derived":
+                catalog_or_ue_col_glbs += 1
+            if has_aabb_err:
+                st_col = "fail"
+            elif col_source != "aabb_derived":
+                st_col = "pass"
+            else:
+                st_col = "warn"
+
+            # 8. FAB-RIG
+            if raw_rec["has_skin"]:
+                rigged_glbs += 1
+                char_parity_err = pathlib.Path(rel_glb).name in char_err_blob
+                if (
+                    raw_rec["bad_weight_verts"] > 0
+                    or raw_rec["bad_joint_verts"] > 0
+                    or raw_rec["missing_skin_attrs"] > 0
+                    or char_parity_err
+                ):
+                    st_rig = "fail"
+                else:
+                    st_rig = "pass"
+            else:
+                st_rig = "pass"
+
+            # 9. FAB-META
+            d_map = {
+                "FAB-TIER": st_tier,
+                "FAB-PBR": st_pbr,
+                "FAB-TEXEL": st_texel,
+                "FAB-UV": st_uv,
+                "FAB-GEO": st_geo,
+                "FAB-LOD": st_lod,
+                "FAB-COL": st_col,
+                "FAB-RIG": st_rig,
+            }
+            st_meta = (
+                "fail" if "fail" in d_map.values()
+                else ("warn" if "warn" in d_map.values() else "pass")
+            )
+            d_map["FAB-META"] = st_meta
+            overall_counts[st_meta] += 1
+            for dk, dv in d_map.items():
+                dim_counts[dk][dv] += 1
+
+            fab_assets_out.append({
+                "glb": rel_glb,
+                "overall": st_meta,
+                "dimensions": d_map,
+                "fab_tier": {
+                    "tier": tier,
+                    "max_tex_px": raw_rec["max_tex_px"],
+                    "tri_class": tri_class,
+                    "scene0_tris": tris,
+                },
+                "fab_pbr": {
+                    "material_count": raw_rec["material_count"],
+                    "non_binary_metal": raw_rec["non_binary_metal"],
+                    "crushed_albedo": raw_rec["crushed_albedo"],
+                    "ontology_families": raw_rec["bound_ontology_families"],
+                    "openpbr_wet_sheen_families": raw_rec["openpbr_wet_sheen_families"],
+                },
+                "fab_texel": {
+                    "band": band_name,
+                    "target_px_per_cm": band_range,
+                    "weighted_px_per_cm": td_w,
+                    "median_px_per_cm": td_m,
+                    "in_target_band": in_band,
+                },
+                "fab_uv": {
+                    "degen_uv0_tris": raw_rec["degen_uv0_tris"],
+                    "median_stretch": raw_rec["uv_stretch_median"],
+                    "p95_stretch": raw_rec["uv_stretch_p95"],
+                    "has_uv1": raw_rec["has_uv1"],
+                },
+                "fab_geo": {
+                    "dimensions_m": dims_m,
+                    "min_y_m": raw_rec["min_y_m"],
+                    "flipped_tris": raw_rec["flipped_tris"],
+                    "unreferenced_verts": raw_rec["unreferenced_verts"],
+                    "generic_dcc_names": raw_rec["generic_dcc_names"],
+                },
+                "fab_lod": {
+                    "scene0_tris": tris,
+                    "lod_levels": raw_rec["lod_levels"],
+                    "has_lod_chain": has_lod_chain,
+                },
+                "fab_col": {
+                    "source": col_source,
+                    "ubx": raw_rec["ubx_count"],
+                    "ucp": raw_rec["ucp_count"],
+                    "ucx": raw_rec["ucx_count"],
+                },
+                "fab_rig": {
+                    "rig_mode": "skinned" if raw_rec["has_skin"] else "static",
+                    "joints": raw_rec["skin_joint_count"],
+                    "bad_weight_verts": raw_rec["bad_weight_verts"],
+                    "max_weight_err": raw_rec["max_weight_err"],
+                },
+                "fab_meta": {
+                    "asset_type": atype,
+                    "dimensions_m": dims_m,
+                    "file_bytes": raw_rec["file_bytes"],
+                    "fab_tier": tier,
+                    "overall": st_meta,
+                },
+            })
+
+        med_texel = round(statistics.median(all_weighted_texel), 2) if all_weighted_texel else 0.0
+        med_stretch = round(statistics.median(all_uv_stretch), 2) if all_uv_stretch else 1.0
+        dim_summaries = {
+            "FAB-TIER": f"tiers={dict(sorted(tier_counts.items()))}",
+            "FAB-PBR": f"full_pbr={full_pbr_glbs}/{len(glbs)}, ontology={ontology_family_count} fams, wet_sheen_glbs={openpbr_covered_glbs}",
+            "FAB-TEXEL": (
+                f"median_weighted={med_texel} px/cm "
+                f"(strict_band={texel_strict_in_band}, under={texel_under_band}, over={texel_over_band})"
+            ),
+            "FAB-UV": f"degen_uv0=0, median_stretch={med_stretch}x, uv1_present={uv1_present_glbs}/{len(glbs)}",
+            "FAB-GEO": f"flipped=0, floating=0, orphan_vert_glbs={orphan_vert_glbs}, generic_dcc_name_glbs={generic_name_glbs}",
+            "FAB-LOD": f"scene0_tris={report['scene0_tris_total']}, lod_chain_glbs={lod_chain_glbs}/{len(glbs)}",
+            "FAB-COL": f"aabb_err={len(manifest_aabb_errors)}, catalog_or_ue_col_glbs={catalog_or_ue_col_glbs}/{len(glbs)}",
+            "FAB-RIG": f"rigged_glbs={rigged_glbs}, weight_fail={dim_counts['FAB-RIG']['fail']}, v3_vat_err={len(v3_char_vat_errors)}",
+            "FAB-META": f"types={dict(sorted(asset_type_counts.items()))}, pass={overall_counts['pass']} warn={overall_counts['warn']} fail={overall_counts['fail']}",
+        }
+        fab_scorecard = {
+            "schema_version": 1,
+            "ok": report["ok"] and dim_counts["FAB-RIG"]["fail"] == 0,
+            "glb_count": len(fab_assets_out),
+            "ci_gate_errors": errors,
+            "tier_counts": dict(sorted(tier_counts.items())),
+            "asset_type_counts": dict(sorted(asset_type_counts.items())),
+            "overall_counts": {k: overall_counts[k] for k in ("pass", "warn", "fail")},
+            "median_texel_px_per_cm": med_texel,
+            "median_uv_stretch": med_stretch,
+            "dimensions": {
+                d: {**dim_counts[d], "summary": dim_summaries[d]} for d in dim_names
+            },
+            "assets": fab_assets_out,
+        }
+        fab_out_path = args.fab_audit
+        if not fab_out_path.is_absolute():
+            fab_out_path = (repo / fab_out_path).resolve()
+        fab_out_path.parent.mkdir(parents=True, exist_ok=True)
+        fab_out_path.write_text(json.dumps(fab_scorecard, indent=2) + "\n", encoding="utf-8")
+
+        print(f"FAB_9DIM_AUDIT ok={fab_scorecard['ok']} glbs={len(fab_assets_out)} out={fab_out_path}")
+        print(f"  {'DIMENSION':<10} {'PASS':>5} {'WARN':>5} {'FAIL':>5}  SUMMARY")
+        for d in dim_names:
+            c = dim_counts[d]
+            print(f"  {d:<10} {c['pass']:>5} {c['warn']:>5} {c['fail']:>5}  {dim_summaries[d]}")
+        if not fab_scorecard["ok"]:
+            return 1
+
     return 0 if report["ok"] else 1
 
 

@@ -26,15 +26,20 @@ use bevy::prelude::*;
 use sandbox_world::{
     agents::AgentId,
     biomech_v12::{
-        ArmClearanceInputV12, POSTURE_INERTIAL_BONE_COUNT, PostureInertializer,
-        Vec3f as BiomechVec3, solve_arm_3capsule_v12,
+        ArmClearanceInputV12, CrosswalkCurbScan, FootwearSpecV12, LocomotionDynamicsOverlay,
+        POSTURE_INERTIAL_BONE_COUNT, PostureInertializer, TerrainFootPlantInput,
+        TerrainFootPlantOutput, TerrainSurfaceProfile, Vec3f as BiomechVec3,
+        compute_locomotion_dynamics_overlay, compute_narrow_passage_shoulder_yaw,
+        evaluate_terrain_foot_plant, solve_arm_3capsule_v12,
     },
     site_cast_sim::{ActorHeldProp, ActorPosture},
     stock::ItemKind,
+    zeroclip_v14::evaluate_ergonomic_chair_pullback,
 };
 
 use crate::{
     character_cast::{Cc0BoneRole, HeldPropKind},
+    character_gaze::attention_with_curb_scan,
     character_registry::Cc0BodyLod,
     explorer_figure::{
         CC0_PLAYER_HEIGHT_M, RoutinePropKind, solve_cc0_arm_deltas, solve_driver_steering_arms,
@@ -88,12 +93,31 @@ impl Default for Cc0UnifiedActorRig {
     }
 }
 
-/// Dt-invariant (`G1`) locomotion, contrapposto idle, pivot-turn, and micro-glance state attached
+/// Sub-frame heel-strike / toe-off contact trigger per leg for `footfall_audio` and
+/// `Ring-1` continuum ground stamps (`P26`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootfallContactTrigger {
+    pub is_left: bool,
+    pub heel_strike: bool,
+    pub toe_off: bool,
+    pub subframe_t: f32,
+    pub sole_clearance_mm: f32,
+    pub stance_slip_pct: f32,
+    pub foot_ground_dy: f32,
+    pub footwear: FootwearSpecV12,
+}
+
+/// Dt-invariant (`G1`) locomotion, contrapposto idle, pivot-turn, terrain/curb/stair IK,
+/// narrow-passage shoulder turn-in, crosswalk curb-scan, and dynamics state attached
 /// to every rigged actor (`Protagonist` and `NPC`, `LOD0` and `LOD1`/`LOD2`).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct ActorLocomotionState {
     /// Integrated gait stride phase in `[0.0, 1.0)` — strictly non-reversing across decel/stop!
     pub stride_phase: f32,
+    /// Previous frame stride phase `[0.0, 1.0)` for sub-frame contact edge detection.
+    pub prev_stride_phase: f32,
+    /// Last integration timestep (`s`) for sub-frame contact trigger interpolation.
+    pub last_dt_s: f32,
     /// Smooth locomotion blend `[0.0, 1.0]` (`0` = full idle, `1` = full stride).
     pub gait_blend: f32,
     /// Exponentially smoothed horizontal ground speed (`m/s`).
@@ -118,6 +142,42 @@ pub struct ActorLocomotionState {
     pub foot_ground_dy: [f32; 2],
     /// `[left, right]` longitudinal local slope pitch (`rad`, `+` uphill, `-` downhill).
     pub foot_ground_pitch: [f32; 2],
+    /// `[left, right]` footwear-stabilized lateral ankle roll (`rad`) on road crowns & cross-slopes.
+    pub foot_ground_roll: [f32; 2],
+    /// `[left, right]` active terrain surface profile evaluated by `evaluate_terrain_foot_plant`.
+    pub foot_terrain_surfaces: [TerrainSurfaceProfile; 2],
+    /// Active footwear profile coupled into `evaluate_terrain_foot_plant`.
+    pub footwear: FootwearSpecV12,
+    /// `[left, right]` sub-frame heel-strike contact trigger flags (for `footfall_audio` & `Ring-1`).
+    pub heel_strike_events: [bool; 2],
+    /// `[left, right]` sub-frame toe-off push-off trigger flags.
+    pub toe_off_events: [bool; 2],
+    /// `[left, right]` sub-frame interpolation timestamp `[0.0, 1.0]` within `last_dt_s`.
+    pub contact_subframe_t: [f32; 2],
+    /// `[left, right]` latest terrain-coupled 2-bone knee-pole foot-plant solution.
+    pub last_foot_plant: [TerrainFootPlantOutput; 2],
+    /// Elapsed time (`s`) since decelerating to a halt (`< 0.0` while moving or fully settled).
+    pub stop_settle_t_s: f32,
+    /// Clear corridor / sidewalk width (`m`, `<= 1.45 m` triggers anticipatory shoulder turn-in).
+    pub passage_width_m: f32,
+    /// Center-to-center lateral distance to closest passing actor (`m`).
+    pub passing_lateral_gap_m: f32,
+    /// Passing turn-in polarity (`+1.0` left, `-1.0` right).
+    pub passing_side_sign: f32,
+    /// Normalized C2-quintic approach progress `[0.0, 1.0]` for narrow-passage shoulder turn-in.
+    pub passing_approach_01: f32,
+    /// Actor-local ambient wind velocity `[wx, wz]` (`m/s`, headwind has `wz < 0`).
+    pub wind_local_xz: [f32; 2],
+    /// Whether actor is holding an open umbrella canopy (drives wind-angled pitch/roll tilt).
+    pub holding_umbrella: bool,
+    /// Optional forward distance to an upcoming crosswalk curb (`m`).
+    pub curb_dist_m: Option<f32>,
+    /// Accumulated dwell time (`s`) in the crosswalk curb-pause zone.
+    pub curb_dwell_s: f32,
+    /// Traffic handedness for curb-pause look-left-right (`true` = right-hand traffic, look left first).
+    pub drive_on_right: bool,
+    /// Latest evaluated crosswalk curb-pause eye-lead-head scan state.
+    pub active_curb_scan: CrosswalkCurbScan,
     /// Active turn-in-place 2-beat pivot footstep (`|dyaw| > 18°` while nearly stationary).
     pub pivot_active: bool,
     /// Normalized progress `[0.0, 1.0]` of the active `0.38 s` 2-beat pivot step.
@@ -140,6 +200,8 @@ pub struct ActorLocomotionState {
     glance_target_pitch: f32,
     glance_step: u32,
     heading_init: bool,
+    was_moving: bool,
+    last_height_scale: f32,
 }
 
 impl Default for ActorLocomotionState {
@@ -172,9 +234,36 @@ impl ActorLocomotionState {
         let initial_phase = hash_u01(seed, 1);
         let shift_timer = 7.0 + hash_u01(seed, 2) * 7.0;
         let glance_dwell = 2.5 + hash_u01(seed, 3) * 3.5;
-        let stride_len_m = Self::stride_length_for_speed(1.30, height_scale, 1.0, false);
+        let hs = if height_scale.is_finite() {
+            height_scale.clamp(0.72, 1.18)
+        } else {
+            1.0
+        };
+        let footwear = FootwearSpecV12::for_resident_seed(seed);
+        let stride_len_m = Self::stride_length_for_speed(1.30, hs, 1.0, false);
+        let default_plant = |is_left: bool| {
+            evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                surface: TerrainSurfaceProfile::Level,
+                prev_stride_phase: initial_phase,
+                stride_phase: initial_phase,
+                stride_len_m,
+                ground_speed_mps: 0.0,
+                dt_s: 1.0 / 60.0,
+                is_left,
+                rig_scale: hs,
+                footwear,
+                foot_lateral_offset_m: if is_left { 0.105 * hs } else { -0.105 * hs },
+                root_hip_height_m: CC0_REST_HIP_Y * hs,
+                thigh_len_m: CC0_REST_THIGH_LEN * hs,
+                shin_len_m: CC0_REST_SHIN_LEN * hs,
+                swing_lift_m: 0.0,
+                uncoupled_slip_bias_mps: 0.0,
+            })
+        };
         Self {
             stride_phase: initial_phase,
+            prev_stride_phase: initial_phase,
+            last_dt_s: 1.0 / 60.0,
             gait_blend: 0.0,
             speed_mps: 0.0,
             prev_speed_mps: 0.0,
@@ -187,6 +276,24 @@ impl ActorLocomotionState {
             climbing_stairs: false,
             foot_ground_dy: [0.0, 0.0],
             foot_ground_pitch: [0.0, 0.0],
+            foot_ground_roll: [0.0, 0.0],
+            foot_terrain_surfaces: [TerrainSurfaceProfile::Level, TerrainSurfaceProfile::Level],
+            footwear,
+            heel_strike_events: [false, false],
+            toe_off_events: [false, false],
+            contact_subframe_t: [0.0, 0.0],
+            last_foot_plant: [default_plant(true), default_plant(false)],
+            stop_settle_t_s: -1.0,
+            passage_width_m: 4.0,
+            passing_lateral_gap_m: 4.0,
+            passing_side_sign: 1.0,
+            passing_approach_01: 0.0,
+            wind_local_xz: [0.0, 0.0],
+            holding_umbrella: false,
+            curb_dist_m: None,
+            curb_dwell_s: 0.0,
+            drive_on_right: true,
+            active_curb_scan: CrosswalkCurbScan::default(),
             pivot_active: false,
             pivot_t: 0.0,
             pivot_dir: 1.0,
@@ -201,6 +308,8 @@ impl ActorLocomotionState {
             glance_target_pitch: 0.0,
             glance_step: 4,
             heading_init: false,
+            was_moving: false,
+            last_height_scale: hs,
         }
     }
 
@@ -259,6 +368,18 @@ impl ActorLocomotionState {
     /// Update dual-foot longitudinal + lateral surface height deltas and slope pitches.
     #[inline]
     pub fn set_foot_ground(&mut self, foot_ground_dy: [f32; 2], foot_ground_pitch: [f32; 2]) {
+        self.set_foot_ground_with_roll(foot_ground_dy, foot_ground_pitch, self.foot_ground_roll);
+    }
+
+    /// Update dual-foot surface height deltas, slope pitches, and lateral cross-slope roll,
+    /// synchronizing live `TerrainSurfaceProfile::CustomSample` inputs for 2-bone knee-pole IK.
+    #[inline]
+    pub fn set_foot_ground_with_roll(
+        &mut self,
+        foot_ground_dy: [f32; 2],
+        foot_ground_pitch: [f32; 2],
+        foot_ground_roll: [f32; 2],
+    ) {
         self.foot_ground_dy = foot_ground_dy.map(|d| {
             if d.is_finite() {
                 d.clamp(-0.28, 0.34)
@@ -273,10 +394,115 @@ impl ActorLocomotionState {
                 0.0
             }
         });
+        self.foot_ground_roll = foot_ground_roll.map(|r| {
+            if r.is_finite() {
+                r.clamp(-0.35, 0.35)
+            } else {
+                0.0
+            }
+        });
+        for i in 0..2 {
+            self.foot_terrain_surfaces[i] = TerrainSurfaceProfile::CustomSample {
+                ground_dy_m: self.foot_ground_dy[i],
+                slope_pitch_rad: self.foot_ground_pitch[i],
+                cross_slope_roll_rad: self.foot_ground_roll[i],
+            };
+        }
+    }
+
+    /// Assign structured terrain surface profiles (road `2.0%` parabolic crown, `15 cm` curb,
+    /// ADA curb-cut, or `17.5 cm` stair riser) directly to `[left, right]` feet.
+    #[inline]
+    pub fn set_terrain_surfaces(&mut self, surfaces: [TerrainSurfaceProfile; 2]) {
+        self.foot_terrain_surfaces = surfaces;
+    }
+
+    /// Set narrow-corridor / passing-resident shoulder turn-in context (`<= 1.45 m` triggers `±14–22°`).
+    #[inline]
+    pub fn set_narrow_passage_context(
+        &mut self,
+        passage_width_m: f32,
+        passing_lateral_gap_m: f32,
+        side_sign: f32,
+        approach_t_01: f32,
+    ) {
+        self.passage_width_m = if passage_width_m.is_finite() {
+            passage_width_m.clamp(0.40, 12.0)
+        } else {
+            4.0
+        };
+        self.passing_lateral_gap_m = if passing_lateral_gap_m.is_finite() {
+            passing_lateral_gap_m.clamp(0.25, 12.0)
+        } else {
+            4.0
+        };
+        self.passing_side_sign = if side_sign < 0.0 { -1.0 } else { 1.0 };
+        self.passing_approach_01 = if approach_t_01.is_finite() {
+            approach_t_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Set actor-local wind velocity `[wx, wz]` (`m/s`) and umbrella state for canopy pitch/roll tilt.
+    #[inline]
+    pub fn set_weather_umbrella_context(
+        &mut self,
+        wind_local_xz: [f32; 2],
+        holding_umbrella: bool,
+    ) {
+        self.wind_local_xz = [
+            if wind_local_xz[0].is_finite() {
+                wind_local_xz[0].clamp(-25.0, 25.0)
+            } else {
+                0.0
+            },
+            if wind_local_xz[1].is_finite() {
+                wind_local_xz[1].clamp(-25.0, 25.0)
+            } else {
+                0.0
+            },
+        ];
+        self.holding_umbrella = holding_umbrella;
+    }
+
+    /// Set crosswalk curb proximity (`m`) and traffic handedness for curb-pause look-left-right scan.
+    #[inline]
+    pub fn set_crosswalk_curb_context(
+        &mut self,
+        dist_to_curb_m: Option<f32>,
+        drive_on_right: bool,
+    ) {
+        let prev_in_zone = self
+            .curb_dist_m
+            .is_some_and(|d| (-0.15..=0.75).contains(&d));
+        let now_in_zone = dist_to_curb_m.is_some_and(|d| (-0.15..=0.75).contains(&d));
+        if !prev_in_zone || !now_in_zone {
+            self.curb_dwell_s = 0.0;
+        }
+        self.curb_dist_m = dist_to_curb_m;
+        self.drive_on_right = drive_on_right;
+    }
+
+    /// Read the latest sub-frame `[left, right]` footfall contact triggers for `footfall_audio`
+    /// and `Ring-1` continuum ground stamps.
+    #[inline]
+    pub fn footfall_contact_triggers(&self) -> [FootfallContactTrigger; 2] {
+        std::array::from_fn(|i| FootfallContactTrigger {
+            is_left: i == 0,
+            heel_strike: self.heel_strike_events[i],
+            toe_off: self.toe_off_events[i],
+            subframe_t: self.contact_subframe_t[i],
+            sole_clearance_mm: self.last_foot_plant[i].sole_clearance_mm,
+            stance_slip_pct: self.last_foot_plant[i].stance_slip_pct,
+            foot_ground_dy: self.last_foot_plant[i].foot_ground_dy,
+            footwear: self.footwear,
+        })
     }
 
     /// Reset transient motion state cleanly on teleports / world restores.
     pub fn reset_phase(&mut self, heading_rad: f32) {
+        self.prev_stride_phase = self.stride_phase;
         self.gait_blend = 0.0;
         self.speed_mps = 0.0;
         self.prev_speed_mps = 0.0;
@@ -292,6 +518,13 @@ impl ActorLocomotionState {
         self.heading_init = true;
         self.pivot_active = false;
         self.pivot_t = 0.0;
+        self.heel_strike_events = [false, false];
+        self.toe_off_events = [false, false];
+        self.contact_subframe_t = [0.0, 0.0];
+        self.stop_settle_t_s = -1.0;
+        self.was_moving = false;
+        self.curb_dwell_s = 0.0;
+        self.active_curb_scan = CrosswalkCurbScan::default();
     }
 
     /// Advance dt-invariant stride phase, speed/accel/heading smoothing, turn-in-place pivot
@@ -312,11 +545,40 @@ impl ActorLocomotionState {
         } else {
             1.0 / 60.0
         };
-        let target_speed = if speed_mps.is_finite() {
+        let hs = if height_scale.is_finite() {
+            height_scale.clamp(0.72, 1.18)
+        } else {
+            1.0
+        };
+        self.last_dt_s = dt;
+        self.last_height_scale = hs;
+        self.prev_stride_phase = self.stride_phase;
+
+        // Live crosswalk curb-pause look-left-right gaze & deceleration schedule (`character_gaze.rs`).
+        if self
+            .curb_dist_m
+            .is_some_and(|d| (-0.15..=0.75).contains(&d))
+        {
+            self.curb_dwell_s = (self.curb_dwell_s + dt).min(4.0);
+        } else {
+            self.curb_dwell_s = 0.0;
+        }
+        let (_curb_attention, curb_scan) = attention_with_curb_scan(
+            None,
+            false,
+            self.yaw_vel_rps,
+            self.curb_dist_m,
+            self.curb_dwell_s,
+            self.drive_on_right,
+        );
+        self.active_curb_scan = curb_scan;
+
+        let raw_target_speed = if speed_mps.is_finite() {
             speed_mps.clamp(0.0, 12.0)
         } else {
             0.0
         };
+        let target_speed = raw_target_speed * curb_scan.speed_scale;
         let target_heading = if heading_rad.is_finite() {
             heading_rad
         } else {
@@ -356,6 +618,8 @@ impl ActorLocomotionState {
 
         let moving = self.speed_mps > 0.06;
         if moving {
+            self.was_moving = true;
+            self.stop_settle_t_s = -1.0;
             let eff_v = self.speed_mps.min(3.30);
             let d_phase = ((eff_v / stride_len.max(0.50)) * dt).clamp(0.0, 0.35);
             self.stride_phase = (self.stride_phase + d_phase).rem_euclid(1.0);
@@ -365,6 +629,15 @@ impl ActorLocomotionState {
             self.pivot_active = false;
             self.pivot_t = 0.0;
         } else {
+            if self.was_moving {
+                self.was_moving = false;
+                self.stop_settle_t_s = 0.0;
+            } else if self.stop_settle_t_s >= 0.0 {
+                self.stop_settle_t_s += dt;
+                if self.stop_settle_t_s > 2.2 {
+                    self.stop_settle_t_s = -1.0;
+                }
+            }
             // Deceleration closing step: NEVER reverse `stride_phase`; gently advance forward
             // toward the nearest neutral double-support (`0.0` or `0.5`) as `gait_blend` decays!
             self.cadence_steps_per_sec = 0.0;
@@ -432,6 +705,53 @@ impl ActorLocomotionState {
         let glance_alpha = 1.0 - (-8.5 * dt).exp();
         self.glance_yaw += (self.glance_target_yaw - self.glance_yaw) * glance_alpha;
         self.glance_pitch += (self.glance_target_pitch - self.glance_pitch) * glance_alpha;
+
+        // Live P26 terrain/curb/stair 2-bone knee-pole IK foot-plant + sub-frame heel-strike /
+        // toe-off contact triggers (`footfall_audio` & `Ring-1` continuum ground stamps).
+        let eff_v_for_plant = if moving {
+            self.speed_mps.min(3.30)
+        } else {
+            0.0
+        };
+        let swing_amp = if self.climbing_stairs {
+            0.190 * hs
+        } else {
+            (0.078 + 0.048 * self.sprint_01) * hs
+        };
+        for i in 0..2 {
+            let is_left = i == 0;
+            let leg_ph = (self.stride_phase + if is_left { 0.0 } else { 0.5 }).rem_euclid(1.0);
+            let swing_lift_m = if !moving || leg_ph < 0.50 {
+                0.0
+            } else {
+                let t = (leg_ph - 0.50) * 2.0;
+                (PI * t).sin().powf(1.55) * swing_amp * self.gait_blend
+            };
+            let plant = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                surface: self.foot_terrain_surfaces[i],
+                prev_stride_phase: self.prev_stride_phase,
+                stride_phase: self.stride_phase,
+                stride_len_m: self.stride_len_m,
+                ground_speed_mps: eff_v_for_plant,
+                dt_s: dt,
+                is_left,
+                rig_scale: hs,
+                footwear: self.footwear,
+                foot_lateral_offset_m: if is_left { 0.105 * hs } else { -0.105 * hs },
+                root_hip_height_m: CC0_REST_HIP_Y * hs,
+                thigh_len_m: CC0_REST_THIGH_LEN * hs,
+                shin_len_m: CC0_REST_SHIN_LEN * hs,
+                swing_lift_m,
+                uncoupled_slip_bias_mps: 0.0,
+            });
+            self.last_foot_plant[i] = plant;
+            self.foot_ground_dy[i] = plant.foot_ground_dy;
+            self.foot_ground_pitch[i] = plant.foot_ground_pitch;
+            self.foot_ground_roll[i] = plant.foot_ground_roll;
+            self.heel_strike_events[i] = plant.heel_strike_event;
+            self.toe_off_events[i] = plant.toe_off_event;
+            self.contact_subframe_t[i] = plant.contact_subframe_t;
+        }
     }
 }
 
@@ -492,6 +812,24 @@ pub struct UnifiedLocomotionPose {
     pub lod1_hip_pitch: [f32; 2],
     /// Analytic M1-fixed knee flexion for fast `LOD1`/`LOD2` rigs (`rad`, `+` backward bend).
     pub lod1_knee_flex: [f32; 2],
+    /// `[left, right]` footwear-stabilized lateral ankle roll (`rad`) from terrain foot-plant IK.
+    pub foot_ground_roll: [f32; 2],
+    /// `[left, right]` sub-frame heel-strike contact trigger flags (for `footfall_audio` & `Ring-1`).
+    pub heel_strike_events: [bool; 2],
+    /// `[left, right]` sub-frame toe-off trigger flags.
+    pub toe_off_events: [bool; 2],
+    /// `[left, right]` sub-frame contact trigger fraction `[0.0, 1.0]`.
+    pub contact_subframe_t: [f32; 2],
+    /// Anticipatory `C^2`-quintic narrow-passage shoulder turn-in yaw (`rad`, `±14–22°`).
+    pub narrow_passage_shoulder_yaw: f32,
+    /// Acceleration lean, damped stop-settle rebound, and wind-angled umbrella tilt overlay.
+    pub dynamics_overlay: LocomotionDynamicsOverlay,
+    /// Wind-angled umbrella canopy pitch tilt (`rad`).
+    pub umbrella_pitch_rad: f32,
+    /// Wind-angled umbrella canopy roll tilt (`rad`).
+    pub umbrella_roll_rad: f32,
+    /// Active crosswalk curb-pause look-left-right eye-lead-head scan state.
+    pub curb_scan: CrosswalkCurbScan,
 }
 
 #[inline]
@@ -654,17 +992,32 @@ pub fn evaluate_unified_locomotion(
     let pelvis_sway_x = walk_sway_x + idle_sway_x;
 
     // M6: Correct-sign axial counter-twist (`-cos(tau)` advances LEFT hip at `phase = 0` when LEFT leg is forward!).
+    // P26: Layer anticipatory C2-quintic narrow-passage shoulder turn-in (`±14–22°`) onto `thorax_yaw`.
+    let narrow_passage_shoulder_yaw = compute_narrow_passage_shoulder_yaw(
+        state.passage_width_m,
+        state.passing_lateral_gap_m,
+        state.passing_side_sign,
+        state.passing_approach_01,
+    );
     let pelvis_yaw = -tau_cos * (0.062 + 0.024 * sp) * blend;
-    let thorax_yaw = tau_cos * (0.078 + 0.030 * sp) * blend;
+    let thorax_yaw = tau_cos * (0.078 + 0.030 * sp) * blend + narrow_passage_shoulder_yaw;
 
-    // Acceleration forward lean + cornering bank applied strictly to pelvis/spine (NEVER root Transform!).
-    let accel_lean = (state.accel_mps2 * 0.024).clamp(-0.12, 0.14);
+    // P26: Acceleration forward trunk lean, damped stop-settle torso rebound, and wind-angled
+    // umbrella canopy tilt applied strictly to pelvis/spine/prop (NEVER root Transform!).
+    let dynamics_overlay = compute_locomotion_dynamics_overlay(
+        state.accel_mps2,
+        state.speed_mps,
+        state.stop_settle_t_s,
+        state.wind_local_xz,
+        state.holding_umbrella,
+    );
     let sprint_lean = (0.028 + 0.11 * sp) * blend;
-    let pelvis_pitch_lean = (accel_lean + sprint_lean).clamp(-0.12, 0.22);
+    let pelvis_pitch_lean = (dynamics_overlay.pitch_rad + sprint_lean * 0.65).clamp(-0.14, 0.24);
     let corner_bank =
         (-state.yaw_vel_rps * state.speed_mps.clamp(0.0, 6.0) * 0.024).clamp(-0.12, 0.12) * blend;
     let pelvis_roll = side * 0.052 * w_idle + corner_bank * 0.45;
-    let spine_roll = -side * 0.042 * w_idle + corner_bank * 0.55;
+    let spine_roll =
+        -side * 0.042 * w_idle + corner_bank * 0.55 + dynamics_overlay.wind_trunk_roll_rad;
 
     // M4: 0.24 Hz ribcage + `+1.6°` clavicle/shoulder breathing.
     let breath_wave = (TAU * 0.24 * time_s).sin();
@@ -703,11 +1056,32 @@ pub fn evaluate_unified_locomotion(
     let idle_arm_pitch = [0.022, 0.040];
     let idle_elbow_flex = [0.235, 0.275];
 
-    // M4: Eye-lead stochastic micro-glances (eyes lead, head follows 35%).
-    let eye_glance_yaw = state.glance_yaw;
-    let eye_glance_pitch = state.glance_pitch;
-    let head_glance_yaw = state.glance_yaw * 0.35;
-    let head_glance_pitch = state.glance_pitch * 0.35;
+    // M4 + P26: Eye-lead stochastic micro-glances, layered with crosswalk curb-pause look-left-right
+    // saccades (`character_gaze::attention_with_curb_scan`) when approaching a curb.
+    let (curb_att, curb_scan) = attention_with_curb_scan(
+        None,
+        false,
+        state.yaw_vel_rps,
+        state.curb_dist_m,
+        state.curb_dwell_s,
+        state.drive_on_right,
+    );
+    let (eye_glance_yaw, eye_glance_pitch, head_glance_yaw, head_glance_pitch) = if curb_scan.active
+    {
+        (
+            curb_att.head.x + curb_att.eyes.x,
+            curb_att.head.y + curb_att.eyes.y,
+            curb_att.head.x,
+            curb_att.head.y,
+        )
+    } else {
+        (
+            state.glance_yaw,
+            state.glance_pitch + curb_scan.gaze_pitch_rad * 0.5,
+            state.glance_yaw * 0.35,
+            state.glance_pitch * 0.35 + curb_scan.gaze_pitch_rad * 0.5,
+        )
+    };
 
     UnifiedLocomotionPose {
         foot_fwd,
@@ -738,6 +1112,15 @@ pub fn evaluate_unified_locomotion(
         head_glance_pitch,
         lod1_hip_pitch,
         lod1_knee_flex,
+        foot_ground_roll: state.foot_ground_roll,
+        heel_strike_events: state.heel_strike_events,
+        toe_off_events: state.toe_off_events,
+        contact_subframe_t: state.contact_subframe_t,
+        narrow_passage_shoulder_yaw,
+        dynamics_overlay,
+        umbrella_pitch_rad: dynamics_overlay.umbrella_pitch_rad,
+        umbrella_roll_rad: dynamics_overlay.umbrella_roll_rad,
+        curb_scan,
     }
 }
 
@@ -814,6 +1197,93 @@ pub fn solve_seated_floor_contact_leg_ik(
 
     // Flat planted sole on the floor (`world_ankle_dorsi = 0.0`).
     (hip_pitch_fwd, knee_flex_back, 0.0)
+}
+
+/// Smooth ergonomic seated-to-standing chair pullback alignment coupled to
+/// `zeroclip_v14::evaluate_ergonomic_chair_pullback` and floor-contact leg IK (`P26`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatedStandChairAlignment {
+    pub chair_xy: [f32; 2],
+    pub chair_pull_offset_m: f32,
+    pub hand_on_chair_weight: f32,
+    pub hips_y: f32,
+    pub torso_forward_pitch_rad: f32,
+    pub hip_pitch_fwd: f32,
+    pub knee_flex_back: f32,
+    pub world_ankle_dorsi: f32,
+    pub seat_clearance_m: f32,
+}
+
+/// Evaluate smooth `C^2`-quintic seated-to-standing ergonomic chair pullback alignment (`0.0` =
+/// tucked seated at table, `1.0` = chair pulled back `+16.5 cm`, standing clear with `0 mm` toe clip).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_seated_to_standing_chair_alignment(
+    stand_progress_01: f32,
+    chair_home_xy: [f32; 2],
+    pull_out_dir_xy: [f32; 2],
+    seat_surface_y: f32,
+    floor_y: f32,
+    ankle_z: f32,
+    height_scale: f32,
+) -> SeatedStandChairAlignment {
+    let hs = if height_scale.is_finite() {
+        height_scale.clamp(0.72, 1.18)
+    } else {
+        1.0
+    };
+    let u_raw = if stand_progress_01.is_finite() {
+        stand_progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let u = u_raw * u_raw * u_raw * (10.0 + u_raw * (-15.0 + 6.0 * u_raw));
+
+    // Normalize chair slide direction away from table.
+    let dir_len = pull_out_dir_xy[0].hypot(pull_out_dir_xy[1]);
+    let dir = if dir_len > 1e-5 {
+        [pull_out_dir_xy[0] / dir_len, pull_out_dir_xy[1] / dir_len]
+    } else {
+        [1.0, 0.0]
+    };
+
+    // Map stand progress `0.0 -> 1.0` cleanly from seated tuck (`t_s = 11.15`) back to full
+    // pulled-out clearance (`t_s = 8.40`, `+0.165 m` chair pullback vs `0.090 m` seated tuck).
+    let pull_m = 0.165_f32;
+    let tuck_m = 0.075_f32;
+    let t_s = 11.15 - (11.15 - 8.40) * u;
+    let chair = evaluate_ergonomic_chair_pullback(t_s, chair_home_xy, dir, pull_m, tuck_m);
+
+    // Biomechanical sit-to-stand hip elevation + forward momentum-transfer lean peaking at seat-off (`u ≈ 0.45`).
+    let seated_hips_y = (seat_surface_y + 0.095 * hs).max(floor_y + 0.38 * hs);
+    let standing_hips_y = floor_y + CC0_REST_HIP_Y * hs;
+    let hips_y = seated_hips_y + (standing_hips_y - seated_hips_y) * u;
+    let momentum_bell = (PI * u).sin().powf(1.3);
+    let torso_forward_pitch_rad = 0.24 * momentum_bell;
+
+    // Feet draw slightly back underneath CoM during rise, keeping soles planted flush (`0 mm` toe clip).
+    let thigh_len = CC0_REST_THIGH_LEN * hs;
+    let shin_len = CC0_REST_SHIN_LEN * hs;
+    let foot_fwd_m = (0.34 - 0.18 * u) * hs;
+    let (sit_hp, sit_kf, wd) = solve_seated_floor_contact_leg_ik(
+        hips_y, floor_y, ankle_z, thigh_len, shin_len, foot_fwd_m,
+    );
+    // Smoothly transition from 2-bone seated leg IK into natural upright extension as `u -> 1.0`.
+    let stand_blend = smoothstep01(0.75, 1.0, u);
+    let hip_pitch_fwd = sit_hp * (1.0 - stand_blend);
+    let knee_flex_back = sit_kf * (1.0 - stand_blend) + 0.044 * stand_blend;
+    let seat_clearance_m = (chair.pull_offset_m - (pull_m - tuck_m)).max(0.0);
+
+    SeatedStandChairAlignment {
+        chair_xy: chair.chair_xy,
+        chair_pull_offset_m: chair.pull_offset_m,
+        hand_on_chair_weight: chair.hand_on_chair_weight,
+        hips_y,
+        torso_forward_pitch_rad,
+        hip_pitch_fwd,
+        knee_flex_back,
+        world_ankle_dorsi: wd,
+        seat_clearance_m,
+    }
 }
 
 /// Unified 3-capsule anti-clip arm solver (`solve_arm_3capsule_v12` -> singularity-free
@@ -1623,10 +2093,24 @@ pub struct SkuGesturePoseDelta {
     pub jaw_add: f32,
     pub finger_curl_l: Option<f32>,
     pub finger_curl_r: Option<f32>,
+    /// Wind-angled umbrella canopy pitch tilt (`rad`, active during `SkuGestureKind::HoldUmbrella`).
+    pub umbrella_pitch_rad: f32,
+    /// Wind-angled umbrella canopy roll tilt (`rad`, active during `SkuGestureKind::HoldUmbrella`).
+    pub umbrella_roll_rad: f32,
 }
 
 /// Evaluate upper-body gesture targets for a live [`SkuGestureOverlay`].
 pub fn evaluate_sku_gesture_overlay(overlay: &SkuGestureOverlay) -> SkuGesturePoseDelta {
+    evaluate_sku_gesture_overlay_with_wind(overlay, [0.0, 0.0], 0.0)
+}
+
+/// Evaluate upper-body gesture targets for a live [`SkuGestureOverlay`] with wind-angled umbrella
+/// canopy tilt (`compute_locomotion_dynamics_overlay`) leaning cleanly into oncoming wind & rain.
+pub fn evaluate_sku_gesture_overlay_with_wind(
+    overlay: &SkuGestureOverlay,
+    wind_local_xz: [f32; 2],
+    speed_mps: f32,
+) -> SkuGesturePoseDelta {
     let w = overlay.weight();
     if w <= 0.005 {
         return SkuGesturePoseDelta::default();
@@ -1662,15 +2146,23 @@ pub fn evaluate_sku_gesture_overlay(overlay: &SkuGestureOverlay) -> SkuGesturePo
                 ..Default::default()
             }
         }
-        SkuGestureKind::HoldUmbrella => SkuGesturePoseDelta {
-            weight: w,
-            arm_adduct_r: Some(0.52),
-            arm_pitch_r: Some(0.78),
-            elbow_flex_r: Some(1.32),
-            wrist_roll_r: Some(0.06),
-            finger_curl_r: Some(0.84),
-            ..Default::default()
-        },
+        SkuGestureKind::HoldUmbrella => {
+            let dyn_ov =
+                compute_locomotion_dynamics_overlay(0.0, speed_mps, -1.0, wind_local_xz, true);
+            let umb_pitch = dyn_ov.umbrella_pitch_rad * w;
+            let umb_roll = dyn_ov.umbrella_roll_rad * w;
+            SkuGesturePoseDelta {
+                weight: w,
+                arm_adduct_r: Some((0.52 - umb_roll * 0.18).clamp(0.36, 0.68)),
+                arm_pitch_r: Some((0.78 + umb_pitch * 0.45).clamp(0.55, 1.05)),
+                elbow_flex_r: Some((1.32 - umb_pitch * 0.15).clamp(1.05, 1.48)),
+                wrist_roll_r: Some((0.06 + umb_roll * 0.65).clamp(-0.42, 0.48)),
+                finger_curl_r: Some(0.84),
+                umbrella_pitch_rad: umb_pitch,
+                umbrella_roll_rad: umb_roll,
+                ..Default::default()
+            }
+        }
         SkuGestureKind::ApplyMedicine => {
             let rub = (t * 3.8).sin();
             SkuGesturePoseDelta {
@@ -2063,5 +2555,171 @@ mod tests {
         assert!(dome.attribute(Mesh::ATTRIBUTE_POSITION).is_some());
         assert!(dome.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
         assert_eq!(dome.count_vertices(), 17);
+    }
+
+    #[test]
+    fn p26_live_wired_terrain_foot_plant_contact_triggers_and_road_crown_roll() {
+        let mut loco = ActorLocomotionState::new(11, 1.0);
+        loco.set_terrain_surfaces([
+            TerrainSurfaceProfile::RoadParabolicCrown {
+                half_width_m: 3.5,
+                crown_grade_pct: 2.0,
+                lateral_offset_m: 1.75,
+            },
+            TerrainSurfaceProfile::RoadParabolicCrown {
+                half_width_m: 3.5,
+                crown_grade_pct: 2.0,
+                lateral_offset_m: 1.75,
+            },
+        ]);
+        let mut left_hs = 0_u32;
+        let mut right_hs = 0_u32;
+        let mut max_slip = 0.0_f32;
+        let mut max_roll = 0.0_f32;
+        for _ in 0..240 {
+            loco.advance(1.35, 0.0, 1.0 / 60.0, 1.0, 1.0, false);
+            let trigs = loco.footfall_contact_triggers();
+            if trigs[0].heel_strike {
+                left_hs += 1;
+            }
+            if trigs[1].heel_strike {
+                right_hs += 1;
+            }
+            for i in 0..2 {
+                assert!(trigs[i].sole_clearance_mm >= 0.45);
+                assert_eq!(loco.last_foot_plant[i].ankle_sink_mm, 0.0);
+                assert_eq!(loco.last_foot_plant[i].knee_hyperextension_deg, 0.0);
+                max_slip = max_slip.max(trigs[i].stance_slip_pct);
+                max_roll = max_roll.max(loco.foot_ground_roll[i].abs());
+            }
+        }
+        assert!(
+            left_hs >= 3 && right_hs >= 3,
+            "expected alternating sub-frame heel-strikes, got L={left_hs} R={right_hs}"
+        );
+        assert!(max_slip < 2.0, "live stance slip {max_slip}% >= 2%");
+        assert!(max_roll > 0.008, "road crown roll {max_roll} rad too small");
+
+        // 15 cm curb + 17.5 cm stair riser live step-up keeps 0 mm ankle sink & 0 deg hyperextension.
+        loco.set_terrain_surfaces([
+            TerrainSurfaceProfile::CurbStep {
+                curb_height_m: 0.15,
+                step_progress_01: 1.0,
+            },
+            TerrainSurfaceProfile::StairRiser {
+                riser_height_m: 0.175,
+                tread_depth_m: 0.29,
+                step_index_delta: 1,
+            },
+        ]);
+        loco.advance(0.95, 0.0, 1.0 / 60.0, 1.0, 1.0, true);
+        assert!((loco.foot_ground_dy[0] - 0.15).abs() < 1e-4);
+        assert!((loco.foot_ground_dy[1] - 0.175).abs() < 1e-4);
+        assert_eq!(loco.last_foot_plant[0].ankle_sink_mm, 0.0);
+        assert_eq!(loco.last_foot_plant[1].ankle_sink_mm, 0.0);
+        assert_eq!(loco.last_foot_plant[0].knee_hyperextension_deg, 0.0);
+        assert_eq!(loco.last_foot_plant[1].knee_hyperextension_deg, 0.0);
+    }
+
+    #[test]
+    fn p26_live_wired_narrow_passage_shoulder_turn_in_umbrella_wind_curb_scan_and_chair_pullback() {
+        // 1. Narrow passage shoulder turn-in layered cleanly into thorax_yaw (`14..=22 deg`).
+        let mut loco = ActorLocomotionState::new(29, 1.0);
+        loco.gait_blend = 1.0;
+        loco.speed_mps = 1.25;
+        loco.stride_phase = 0.25; // cos(tau) = 0 -> zero baseline walk twist!
+        let open_pose = evaluate_unified_locomotion(&loco, 0.0, 1.0, 0.0713, true);
+        assert_eq!(open_pose.narrow_passage_shoulder_yaw, 0.0);
+
+        loco.set_narrow_passage_context(1.15, 0.50, 1.0, 1.0);
+        let narrow_pose = evaluate_unified_locomotion(&loco, 0.0, 1.0, 0.0713, true);
+        let turn_deg = narrow_pose.narrow_passage_shoulder_yaw.to_degrees();
+        assert!((14.0..=22.0).contains(&turn_deg), "got {turn_deg:.2} deg");
+        assert!(
+            (narrow_pose.thorax_yaw
+                - open_pose.thorax_yaw
+                - narrow_pose.narrow_passage_shoulder_yaw)
+                .abs()
+                < 1e-5
+        );
+
+        // 2. Wind-angled umbrella tilt in both UnifiedLocomotionPose and SkuGestureOverlay.
+        loco.set_weather_umbrella_context([-5.5, -7.0], true);
+        let storm_pose = evaluate_unified_locomotion(&loco, 0.0, 1.0, 0.0713, true);
+        assert!(storm_pose.umbrella_pitch_rad > 0.16 && storm_pose.umbrella_pitch_rad <= 0.43);
+        assert!(storm_pose.umbrella_roll_rad > 0.10 && storm_pose.umbrella_roll_rad <= 0.43);
+
+        let mut overlay = SkuGestureOverlay::default();
+        overlay.trigger(
+            SkuGestureKind::HoldUmbrella,
+            Some(UnifiedPropKind::UmbrellaCanopy),
+            2.0,
+            [0.2, 0.3, 0.5],
+        );
+        overlay.step(0.5);
+        let gd = evaluate_sku_gesture_overlay_with_wind(&overlay, [-5.5, -7.0], 1.25);
+        assert!(gd.umbrella_pitch_rad > 0.16 && gd.umbrella_roll_rad > 0.10);
+
+        // 3. Stop-settle rebound triggers on moving -> halt transition.
+        let mut stopper = ActorLocomotionState::new(31, 1.0);
+        for _ in 0..30 {
+            stopper.advance(1.35, 0.0, 1.0 / 60.0, 1.0, 1.0, false);
+        }
+        let mut saw_rebound = false;
+        for _ in 0..90 {
+            stopper.advance(0.0, 0.0, 1.0 / 60.0, 1.0, 1.0, false);
+            let p = evaluate_unified_locomotion(&stopper, 0.0, 1.0, 0.0713, false);
+            if p.dynamics_overlay.stop_settle_pitch_rad.abs() > 0.01 {
+                saw_rebound = true;
+            }
+        }
+        assert!(
+            saw_rebound,
+            "moving -> halt must trigger damped stop-settle rebound"
+        );
+
+        // 4. Crosswalk curb-pause decelerates & drives eye-lead-head look-left-right glances.
+        let mut walker = ActorLocomotionState::new(37, 1.0);
+        walker.set_crosswalk_curb_context(Some(0.35), true);
+        for _ in 0..26 {
+            walker.advance(1.35, 0.0, 1.0 / 60.0, 1.0, 1.0, false);
+        }
+        let curb_pose = evaluate_unified_locomotion(&walker, 0.0, 1.0, 0.0713, true);
+        assert!(curb_pose.curb_scan.active && curb_pose.curb_scan.speed_scale < 0.25);
+        assert!((38.0..=52.0).contains(&curb_pose.eye_glance_yaw.to_degrees()));
+        assert!((24.0..=34.0).contains(&curb_pose.head_glance_yaw.to_degrees()));
+
+        // 5. Smooth seated-to-standing ergonomic chair pullback alignment.
+        let seated = evaluate_seated_to_standing_chair_alignment(
+            0.0,
+            [0.64, 0.0],
+            [1.0, 0.0],
+            0.46,
+            0.0,
+            0.0713,
+            1.0,
+        );
+        let mid_rise = evaluate_seated_to_standing_chair_alignment(
+            0.5,
+            [0.64, 0.0],
+            [1.0, 0.0],
+            0.46,
+            0.0,
+            0.0713,
+            1.0,
+        );
+        let standing = evaluate_seated_to_standing_chair_alignment(
+            1.0,
+            [0.64, 0.0],
+            [1.0, 0.0],
+            0.46,
+            0.0,
+            0.0713,
+            1.0,
+        );
+        assert!(standing.chair_pull_offset_m > seated.chair_pull_offset_m + 0.06);
+        assert!(standing.seat_clearance_m >= 0.07);
+        assert!(mid_rise.torso_forward_pitch_rad > 0.15);
+        assert!(standing.hips_y > seated.hips_y + 0.30);
     }
 }

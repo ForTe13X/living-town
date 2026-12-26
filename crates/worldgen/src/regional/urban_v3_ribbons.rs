@@ -47,6 +47,14 @@ pub const MOD90_PAVING_MAX_SEARCH_M: f64 = 60.0;
 pub const MOD90_PAVING_MIN_SEG_M: f64 = 3.0;
 /// Standard lane-centre oil/coolant/rubber drip band width (metres) on P6.6 spline carriageways.
 pub const SPLINE_LANE_DRIP_WIDTH_M: f32 = 0.50;
+/// ADA minimum unobstructed tactile curb-cut ramp width (metres).
+pub const ADA_MIN_CURB_CUT_WIDTH_M: f32 = 1.20;
+/// ADA maximum permissible running slope (`1:12 = 8.33%`) for tactile curb cuts and ramps.
+pub const ADA_MAX_CURB_CUT_SLOPE_PCT: f32 = 8.33;
+/// Standard ADA sidewalk drainage cross-slope (`1.5% <= 2.0%` max) draining back toward the gutter.
+pub const SIDEWALK_CROSS_SLOPE_GRADE: f32 = 0.015;
+/// Standard AASHTO concrete gutter-pan cross-slope (`8%`) channeling storm runoff to inlet grates.
+pub const GUTTER_PAN_CROSS_SLOPE_GRADE: f32 = 0.08;
 
 /// Evaluated physical traffic-wear intensities at `(u_along_m, lateral_offset_m)` on a spline road.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -101,6 +109,14 @@ pub struct RoadRibbonCurbSpec {
     pub gutter_width_m: f32,
     pub sidewalk_width_m: f32,
     pub has_bike_lane: bool,
+    /// Parabolic carriageway cross-crown grade in percent (`2.0%` arterial/collector, `1.5%` local, `1.0%` lane).
+    pub crown_grade_pct: f32,
+    /// Dedicated kerbside utility/furniture strip (streetlamps, trees, bollards, bins) in metres.
+    pub furniture_zone_m: f32,
+    /// Unobstructed ADA pedestrian clear through-corridor width in metres (`>= 1.80` arterial/collector, `>= 1.50` local, `>= 1.10` lane).
+    pub ped_through_zone_m: f32,
+    /// Shopfront / building stoop frontage buffer strip (`0.45..=0.75 m`).
+    pub frontage_zone_m: f32,
 }
 
 impl RoadRibbonCurbSpec {
@@ -113,6 +129,10 @@ impl RoadRibbonCurbSpec {
                 gutter_width_m: 0.45,
                 sidewalk_width_m: 3.2,
                 has_bike_lane: true,
+                crown_grade_pct: 2.0,
+                furniture_zone_m: 0.65,
+                ped_through_zone_m: 1.85,
+                frontage_zone_m: 0.70,
             },
             RoadTier::Collector => Self {
                 half_width_m: 4.5,
@@ -121,6 +141,10 @@ impl RoadRibbonCurbSpec {
                 gutter_width_m: 0.35,
                 sidewalk_width_m: 2.6,
                 has_bike_lane: true,
+                crown_grade_pct: 2.0,
+                furniture_zone_m: 0.55,
+                ped_through_zone_m: 1.80,
+                frontage_zone_m: 0.60,
             },
             RoadTier::Local => Self {
                 half_width_m: 3.5,
@@ -129,6 +153,10 @@ impl RoadRibbonCurbSpec {
                 gutter_width_m: 0.30,
                 sidewalk_width_m: 2.1,
                 has_bike_lane: false,
+                crown_grade_pct: 1.5,
+                furniture_zone_m: 0.45,
+                ped_through_zone_m: 1.50,
+                frontage_zone_m: 0.50,
             },
             RoadTier::Alley => Self {
                 half_width_m: 1.75,
@@ -137,6 +165,10 @@ impl RoadRibbonCurbSpec {
                 gutter_width_m: 0.18,
                 sidewalk_width_m: 1.1,
                 has_bike_lane: false,
+                crown_grade_pct: 1.0,
+                furniture_zone_m: 0.0,
+                ped_through_zone_m: 1.10,
+                frontage_zone_m: 0.45,
             },
         }
     }
@@ -145,6 +177,180 @@ impl RoadRibbonCurbSpec {
     pub fn total_corridor_half_width_m(self) -> f64 {
         f64::from(self.half_width_m + self.curb_width_m + self.sidewalk_width_m)
     }
+
+    /// Additional vertical depression across the concrete gutter pan from lip to curb flowline (metres).
+    #[inline]
+    pub fn gutter_invert_drop_m(self) -> f32 {
+        (self.gutter_width_m * GUTTER_PAN_CROSS_SLOPE_GRADE).max(0.012)
+    }
+
+    /// Lateral `[inner_m, outer_m]` distance band from road centerline for the kerbside furniture zone.
+    #[inline]
+    pub fn furniture_zone_lateral_range(self) -> (f32, f32) {
+        let inner = self.half_width_m + self.curb_width_m;
+        (inner, inner + self.furniture_zone_m)
+    }
+
+    /// Lateral `[inner_m, outer_m]` distance band from road centerline for the unobstructed
+    /// pedestrian clear through-corridor (`ped_through_zone_m`).
+    #[inline]
+    pub fn ped_through_zone_lateral_range(self) -> (f32, f32) {
+        let (_, f_outer) = self.furniture_zone_lateral_range();
+        (f_outer, f_outer + self.ped_through_zone_m)
+    }
+
+    /// Lateral `[inner_m, outer_m]` distance band from road centerline for the shopfront / stoop buffer.
+    #[inline]
+    pub fn frontage_zone_lateral_range(self) -> (f32, f32) {
+        let (_, p_outer) = self.ped_through_zone_lateral_range();
+        (p_outer, p_outer + self.frontage_zone_m)
+    }
+
+    /// Civil-engineering vertical surface offset (metres, relative to the carriageway centerline
+    /// crown peak `0.0`) at signed lateral distance `lateral_m` from the road centerline.
+    ///
+    /// Computes:
+    /// - Parabolic carriageway crown (`-(crown_grade_pct / 100) * traveled_half * (d / traveled_half)^2`)
+    ///   across the traveled roadway (`|lateral_m| <= half_width_m - gutter_width_m`),
+    /// - Steeper gutter-pan drop (`gutter_invert_drop_m`) across the drainage gutter up to the curb face,
+    /// - Linear curb-face rise (`+curb_height_m`) across `curb_width_m`,
+    /// - Gentle ADA sidewalk cross-slope (`+1.5%`) draining rainwater back toward the gutter.
+    #[inline]
+    pub fn crown_offset_at_lateral(&self, lateral_m: f32) -> f32 {
+        if !lateral_m.is_finite() {
+            return 0.0;
+        }
+        let d = lateral_m.abs();
+        let hw = self.half_width_m.max(0.25);
+        let gutter_w = self.gutter_width_m.clamp(0.0, hw * 0.45);
+        let traveled_half = (hw - gutter_w).max(0.25);
+        let crown_grade = self.crown_grade_pct.max(0.0) * 0.01;
+        let crown_fall = crown_grade * traveled_half;
+
+        if d <= traveled_half {
+            let u = d / traveled_half;
+            return -crown_fall * u * u;
+        }
+        let gutter_drop = self.gutter_invert_drop_m();
+        if d <= hw {
+            let g_t = if gutter_w > 1.0e-4 {
+                ((d - traveled_half) / gutter_w).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            return -crown_fall - gutter_drop * g_t;
+        }
+        let gutter_invert_y = -crown_fall - gutter_drop;
+        let curb_outer = hw + self.curb_width_m.max(0.0);
+        if d <= curb_outer {
+            let c_t = if self.curb_width_m > 1.0e-4 {
+                ((d - hw) / self.curb_width_m).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            return gutter_invert_y + self.curb_height_m * c_t;
+        }
+        let curb_top_y = gutter_invert_y + self.curb_height_m;
+        let max_walk_span = (self.sidewalk_width_m + self.frontage_zone_m).max(0.0);
+        let walk_d = (d - curb_outer).min(max_walk_span);
+        curb_top_y + SIDEWALK_CROSS_SLOPE_GRADE * walk_d
+    }
+}
+
+/// ADA-compliant tactile curb ramp paired 1:1 with a roadway crosswalk endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TactileCurbCut {
+    pub pos_xz: [f64; 2],
+    pub heading_rad: f32,
+    pub width_m: f32,
+    pub slope_pct: f32,
+    pub aligned_crosswalk_id: u32,
+}
+
+impl TactileCurbCut {
+    /// True iff this curb cut meets strict ADA accessibility geometry (`width >= 1.20 m`,
+    /// `0.0 <= slope <= 8.33%`).
+    #[inline]
+    pub fn is_ada_compliant(self) -> bool {
+        self.width_m.is_finite()
+            && self.slope_pct.is_finite()
+            && self.width_m >= ADA_MIN_CURB_CUT_WIDTH_M
+            && self.slope_pct >= 0.0
+            && self.slope_pct <= ADA_MAX_CURB_CUT_SLOPE_PCT
+    }
+}
+
+/// Stormwater inlet grate placed at low-point gutter intervals along crowned roadways.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StormDrainGrate {
+    pub pos_xz: [f64; 2],
+    pub gutter_side: i8,
+    pub invert_drop_m: f32,
+}
+
+/// Transit bus bay pullout recessed along arterial and collector corridors.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BusBayPullout {
+    pub pos_xz: [f64; 2],
+    pub length_m: f32,
+    pub depth_m: f32,
+}
+
+/// Roadside street-furniture asset category constrained strictly to `furniture_zone_m`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum CivilFurnitureKind {
+    StreetLamp,
+    StreetTree,
+    Bollard,
+    LitterBin,
+}
+
+/// Deterministic roadside furniture element anchored inside a ribbon's `furniture_zone_m` strip.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CivilStreetFurnitureItem {
+    pub ribbon_id: u64,
+    pub kind: CivilFurnitureKind,
+    pub pos_xz: [f64; 2],
+    pub side: i8,
+    pub lateral_offset_m: f32,
+    pub radius_m: f32,
+}
+
+/// Complete deterministic civil-engineering street furniture, ADA tactile curb-cut,
+/// and stormwater drainage audit report for an [`UrbanRibbonAtlas`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CivilStreetFurnitureReport {
+    pub ribbons_audited: usize,
+    pub crosswalk_count: usize,
+    pub crosswalk_endpoint_count: usize,
+    pub tactile_curb_cuts: Vec<TactileCurbCut>,
+    pub storm_drain_grates: Vec<StormDrainGrate>,
+    pub bus_bay_pullouts: Vec<BusBayPullout>,
+    pub street_furniture: Vec<CivilStreetFurnitureItem>,
+    pub ped_through_zone_intrusions: usize,
+    pub crosswalk_curb_cut_pairing_pct: f32,
+    pub ada_curb_cut_compliance_pct: f32,
+    pub crowned_ribbons_with_drains_pct: f32,
+    pub passed: bool,
+}
+
+/// Count how many roadside street-furniture items intrude into a ribbon's unobstructed
+/// pedestrian through-zone (`ped_through_zone_m`).
+pub fn count_ped_through_zone_intrusions(
+    curb: &RoadRibbonCurbSpec,
+    items: &[CivilStreetFurnitureItem],
+) -> usize {
+    let (ped_lo, ped_hi) = curb.ped_through_zone_lateral_range();
+    items
+        .iter()
+        .filter(|item| {
+            let lat = item.lateral_offset_m.abs();
+            let r = item.radius_m.max(0.0);
+            let item_lo = lat - r;
+            let item_hi = lat + r;
+            item_hi > ped_lo + 1.0e-4 && item_lo < ped_hi - 1.0e-4
+        })
+        .count()
 }
 
 /// One arc-length parameterized sample along a P6.6 cubic-spline road ribbon.
@@ -819,6 +1025,323 @@ impl UrbanRibbonAtlas {
             .get(&coord)
             .map(|ids| ids.iter().map(|&i| &self.interiors[i]).collect())
             .unwrap_or_default()
+    }
+
+    /// Deterministically generate and audit civil-engineering street furniture, ADA tactile curb
+    /// cuts paired 1:1 with crosswalk endpoints, low-point stormwater gutter grates, and
+    /// arterial/collector transit bus-bay pullouts across every spline road ribbon in this atlas.
+    pub fn generate_civil_street_furniture(&self) -> CivilStreetFurnitureReport {
+        if self.ribbons.is_empty() {
+            return CivilStreetFurnitureReport {
+                passed: true,
+                ..CivilStreetFurnitureReport::default()
+            };
+        }
+
+        let fillet_radii: FxHashMap<u64, f32> =
+            self.fillets.iter().map(|f| (f.id, f.radius_m)).collect();
+
+        let mut tactile_curb_cuts = Vec::new();
+        let mut storm_drain_grates = Vec::new();
+        let mut bus_bay_pullouts = Vec::new();
+        let mut street_furniture = Vec::new();
+        let mut ped_through_zone_intrusions = 0_usize;
+        let mut crosswalk_count = 0_usize;
+        let mut crosswalk_endpoint_count = 0_usize;
+        let mut paired_endpoints = 0_usize;
+        let mut crowned_ribbons = 0_usize;
+        let mut crowned_ribbons_with_drains = 0_usize;
+        let mut next_crosswalk_id = 1_u32;
+
+        for ribbon in &self.ribbons {
+            let total_len = ribbon.total_length_m as f32;
+            if total_len < 6.0 || ribbon.samples.len() < 2 {
+                continue;
+            }
+            let curb = ribbon.curb;
+
+            // 1. Crosswalk stations & 1:1 ADA tactile curb cuts (`width >= 1.20 m`, `slope <= 8.33%`).
+            let mut crosswalk_us: Vec<f32> = Vec::new();
+            if total_len >= 12.0 {
+                if let Some(j_id) = ribbon.start_junction {
+                    let r_fillet = fillet_radii.get(&j_id).copied().unwrap_or(6.0);
+                    let u_start = (r_fillet + 1.8).min(total_len * 0.30);
+                    crosswalk_us.push(u_start);
+                }
+                if let Some(j_id) = ribbon.end_junction {
+                    let r_fillet = fillet_radii.get(&j_id).copied().unwrap_or(6.0);
+                    let u_end = total_len - (r_fillet + 1.8).min(total_len * 0.30);
+                    if crosswalk_us
+                        .last()
+                        .is_none_or(|&prev| (u_end - prev).abs() >= 6.0)
+                    {
+                        crosswalk_us.push(u_end);
+                    }
+                }
+                if matches!(ribbon.tier, RoadTier::Arterial | RoadTier::Collector)
+                    && total_len >= 72.0
+                {
+                    let u_mid = total_len * 0.50;
+                    if crosswalk_us
+                        .iter()
+                        .all(|&prev| (u_mid - prev).abs() >= 12.0)
+                    {
+                        crosswalk_us.push(u_mid);
+                    }
+                }
+            }
+
+            let cut_width_m = match ribbon.tier {
+                RoadTier::Arterial => 1.60_f32,
+                RoadTier::Collector => 1.50_f32,
+                RoadTier::Local => 1.35_f32,
+                RoadTier::Alley => 1.20_f32,
+            };
+            // Engineered ADA curb ramp run keeps running slope <= 7.50% (strictly <= 8.33% max).
+            let ramp_run_m = (curb.curb_height_m / 0.075).max(1.0);
+            let cut_slope_pct = (curb.curb_height_m / ramp_run_m) * 100.0;
+            let lat_curb = f64::from(curb.half_width_m + curb.curb_width_m * 0.5);
+
+            for &u in &crosswalk_us {
+                let Some(s) = ribbon.sample_at_u(u) else {
+                    continue;
+                };
+                let cw_id = next_crosswalk_id;
+                next_crosswalk_id = next_crosswalk_id.saturating_add(1);
+                crosswalk_count += 1;
+                crosswalk_endpoint_count += 2;
+                for side in [-1_i8, 1_i8] {
+                    let sf = f64::from(side);
+                    let pos_xz = [
+                        s.pos[0] + s.right[0] * sf * lat_curb,
+                        s.pos[2] + s.right[1] * sf * lat_curb,
+                    ];
+                    let across = [-s.right[0] * sf, -s.right[1] * sf];
+                    let heading_rad = across[1].atan2(across[0]) as f32;
+                    tactile_curb_cuts.push(TactileCurbCut {
+                        pos_xz,
+                        heading_rad,
+                        width_m: cut_width_m,
+                        slope_pct: cut_slope_pct,
+                        aligned_crosswalk_id: cw_id,
+                    });
+                    paired_endpoints += 1;
+                }
+            }
+
+            // 2. Stormwater drain grates at low-point gutter sags and regular hydraulic intervals.
+            if curb.crown_grade_pct > 0.0 {
+                crowned_ribbons += 1;
+                let mut drain_us: Vec<f32> = Vec::new();
+                let clear_of_crosswalks =
+                    |u: f32| crosswalk_us.iter().all(|&cu| (u - cu).abs() >= 2.5);
+                // Detect local elevation sag low points along the ribbon.
+                for i in 1..ribbon.samples.len().saturating_sub(1) {
+                    let y_prev = ribbon.samples[i - 1].pos[1];
+                    let y_cur = ribbon.samples[i].pos[1];
+                    let y_next = ribbon.samples[i + 1].pos[1];
+                    if y_cur <= y_prev && y_cur <= y_next && (y_cur < y_prev || y_cur < y_next) {
+                        let u = ribbon.samples[i].u_along_m;
+                        if u >= 4.0
+                            && u <= total_len - 4.0
+                            && clear_of_crosswalks(u)
+                            && drain_us.iter().all(|&du| (u - du).abs() >= 12.0)
+                        {
+                            drain_us.push(u);
+                        }
+                    }
+                }
+                // Fill hydraulic gutter interval stations so every crowned ribbon drains cleanly.
+                let interval_m = match ribbon.tier {
+                    RoadTier::Arterial | RoadTier::Collector => 30.0_f32,
+                    RoadTier::Local => 36.0_f32,
+                    RoadTier::Alley => 40.0_f32,
+                };
+                let mut u = 12.0_f32.min(total_len * 0.5);
+                while u <= total_len - 6.0 {
+                    let candidate = if clear_of_crosswalks(u) {
+                        u
+                    } else if u + 3.0 <= total_len - 4.0 && clear_of_crosswalks(u + 3.0) {
+                        u + 3.0
+                    } else if u - 3.0 >= 4.0 && clear_of_crosswalks(u - 3.0) {
+                        u - 3.0
+                    } else {
+                        u
+                    };
+                    if drain_us.iter().all(|&du| (candidate - du).abs() >= 12.0) {
+                        drain_us.push(candidate);
+                    }
+                    u += interval_m;
+                }
+                if drain_us.is_empty() {
+                    let mid = total_len * 0.5;
+                    let fallback = if clear_of_crosswalks(mid) {
+                        mid
+                    } else {
+                        (mid + 3.0).min(total_len - 2.0)
+                    };
+                    drain_us.push(fallback);
+                }
+                drain_us.sort_by(f32::total_cmp);
+
+                let lat_gutter =
+                    f64::from((curb.half_width_m - curb.gutter_width_m * 0.5).max(0.2));
+                let invert_drop_m = curb.gutter_invert_drop_m() + 0.025;
+                let mut placed_left = false;
+                let mut placed_right = false;
+                for &du in &drain_us {
+                    let Some(s) = ribbon.sample_at_u(du) else {
+                        continue;
+                    };
+                    for gutter_side in [-1_i8, 1_i8] {
+                        let sf = f64::from(gutter_side);
+                        storm_drain_grates.push(StormDrainGrate {
+                            pos_xz: [
+                                s.pos[0] + s.right[0] * sf * lat_gutter,
+                                s.pos[2] + s.right[1] * sf * lat_gutter,
+                            ],
+                            gutter_side,
+                            invert_drop_m,
+                        });
+                        if gutter_side < 0 {
+                            placed_left = true;
+                        } else {
+                            placed_right = true;
+                        }
+                    }
+                }
+                if placed_left && placed_right {
+                    crowned_ribbons_with_drains += 1;
+                }
+            }
+
+            // 3. Transit bus-bay pullouts on Arterial & Collector transit corridors.
+            let mut ribbon_bays: Vec<(f32, i8, f32)> = Vec::new();
+            if matches!(ribbon.tier, RoadTier::Arterial | RoadTier::Collector) && total_len >= 48.0
+            {
+                let (bay_len, bay_depth) = match ribbon.tier {
+                    RoadTier::Arterial => (24.0_f32, 3.0_f32),
+                    _ => (20.0_f32, 2.8_f32),
+                };
+                let bay_side: i8 = if ribbon.id % 2 == 0 { 1 } else { -1 };
+                let candidate_fracs: &[f32] = if total_len >= 96.0 {
+                    &[0.36, 0.64]
+                } else {
+                    &[0.42]
+                };
+                let lat_bay = f64::from(curb.half_width_m) + f64::from(bay_depth) * 0.5;
+                for &frac in candidate_fracs {
+                    let u_bay = total_len * frac;
+                    if u_bay < 16.0 || u_bay > total_len - 16.0 {
+                        continue;
+                    }
+                    if crosswalk_us.iter().any(|&cu| (u_bay - cu).abs() < 10.0) {
+                        continue;
+                    }
+                    if let Some(s) = ribbon.sample_at_u(u_bay) {
+                        let sf = f64::from(bay_side);
+                        bus_bay_pullouts.push(BusBayPullout {
+                            pos_xz: [
+                                s.pos[0] + s.right[0] * sf * lat_bay,
+                                s.pos[2] + s.right[1] * sf * lat_bay,
+                            ],
+                            length_m: bay_len,
+                            depth_m: bay_depth,
+                        });
+                        ribbon_bays.push((u_bay, bay_side, bay_len * 0.5 + 2.0));
+                    }
+                }
+            }
+
+            // 4. Roadside street furniture strictly centered in `furniture_zone_m` (zero ped-zone intrusion).
+            let mut ribbon_items = Vec::new();
+            if curb.furniture_zone_m > 0.05 && total_len >= 20.0 {
+                let (fz_lo, fz_hi) = curb.furniture_zone_lateral_range();
+                let fz_w = fz_hi - fz_lo;
+                let lat_center = fz_lo + fz_w * 0.5;
+                let pattern = [
+                    (CivilFurnitureKind::StreetLamp, (fz_w * 0.28).min(0.18)),
+                    (CivilFurnitureKind::StreetTree, (fz_w * 0.42).min(0.26)),
+                    (CivilFurnitureKind::LitterBin, (fz_w * 0.32).min(0.18)),
+                    (CivilFurnitureKind::Bollard, (fz_w * 0.22).min(0.12)),
+                ];
+                let mut slot = 0_usize;
+                let mut u = 10.0_f32;
+                while u <= total_len - 10.0 {
+                    if crosswalk_us.iter().all(|&cu| (u - cu).abs() >= 3.5)
+                        && let Some(s) = ribbon.sample_at_u(u)
+                    {
+                        let (kind, radius_m) = pattern[slot % pattern.len()];
+                        for side in [-1_i8, 1_i8] {
+                            let in_bus_bay = ribbon_bays.iter().any(|&(bu, bs, half_span)| {
+                                bs == side && (u - bu).abs() <= half_span
+                            });
+                            if in_bus_bay {
+                                continue;
+                            }
+                            let sf = f64::from(side);
+                            let lat = f64::from(lat_center);
+                            ribbon_items.push(CivilStreetFurnitureItem {
+                                ribbon_id: ribbon.id,
+                                kind,
+                                pos_xz: [
+                                    s.pos[0] + s.right[0] * sf * lat,
+                                    s.pos[2] + s.right[1] * sf * lat,
+                                ],
+                                side,
+                                lateral_offset_m: lat_center,
+                                radius_m,
+                            });
+                        }
+                        slot += 1;
+                    }
+                    u += 14.0;
+                }
+            }
+
+            ped_through_zone_intrusions += count_ped_through_zone_intrusions(&curb, &ribbon_items);
+            street_furniture.extend(ribbon_items);
+        }
+
+        let ada_compliant_cuts = tactile_curb_cuts
+            .iter()
+            .filter(|cut| cut.is_ada_compliant())
+            .count();
+        let crosswalk_curb_cut_pairing_pct = if crosswalk_endpoint_count == 0 {
+            100.0
+        } else {
+            (paired_endpoints as f32 / crosswalk_endpoint_count as f32) * 100.0
+        };
+        let ada_curb_cut_compliance_pct = if tactile_curb_cuts.is_empty() {
+            100.0
+        } else {
+            (ada_compliant_cuts as f32 / tactile_curb_cuts.len() as f32) * 100.0
+        };
+        let crowned_ribbons_with_drains_pct = if crowned_ribbons == 0 {
+            100.0
+        } else {
+            (crowned_ribbons_with_drains as f32 / crowned_ribbons as f32) * 100.0
+        };
+
+        let passed = ped_through_zone_intrusions == 0
+            && crosswalk_curb_cut_pairing_pct >= 100.0
+            && ada_curb_cut_compliance_pct >= 100.0
+            && crowned_ribbons_with_drains_pct >= 100.0;
+
+        CivilStreetFurnitureReport {
+            ribbons_audited: self.ribbons.len(),
+            crosswalk_count,
+            crosswalk_endpoint_count,
+            tactile_curb_cuts,
+            storm_drain_grates,
+            bus_bay_pullouts,
+            street_furniture,
+            ped_through_zone_intrusions,
+            crosswalk_curb_cut_pairing_pct,
+            ada_curb_cut_compliance_pct,
+            crowned_ribbons_with_drains_pct,
+            passed,
+        }
     }
 }
 
@@ -1805,5 +2328,169 @@ mod wave4_paving_and_wear_tests {
         );
         assert_eq!(crosswalk.lane_drip_01, 0.0);
         assert_eq!(crosswalk.wheel_polish_01, 0.0);
+    }
+
+    #[test]
+    fn road_ribbon_curb_spec_civil_cross_section_zones_and_parabolic_crown() {
+        let arterial = RoadRibbonCurbSpec::for_tier(RoadTier::Arterial);
+        let collector = RoadRibbonCurbSpec::for_tier(RoadTier::Collector);
+        let local = RoadRibbonCurbSpec::for_tier(RoadTier::Local);
+        let alley = RoadRibbonCurbSpec::for_tier(RoadTier::Alley);
+
+        // Verify civil-engineering crown grades & zone specs across all 4 tiers.
+        assert!((arterial.crown_grade_pct - 2.0).abs() < 1.0e-6);
+        assert!((collector.crown_grade_pct - 2.0).abs() < 1.0e-6);
+        assert!((local.crown_grade_pct - 1.5).abs() < 1.0e-6);
+        assert!((alley.crown_grade_pct - 1.0).abs() < 1.0e-6);
+
+        assert!((arterial.furniture_zone_m - 0.65).abs() < 1.0e-6);
+        assert!((collector.furniture_zone_m - 0.55).abs() < 1.0e-6);
+        assert!((local.furniture_zone_m - 0.45).abs() < 1.0e-6);
+        assert!((alley.furniture_zone_m - 0.0).abs() < 1.0e-6);
+
+        assert!(arterial.ped_through_zone_m >= 1.80);
+        assert!(collector.ped_through_zone_m >= 1.80);
+        assert!(local.ped_through_zone_m >= 1.50);
+        assert!(alley.ped_through_zone_m >= 1.10);
+
+        for spec in [arterial, collector, local, alley] {
+            assert!(
+                (0.45..=0.75).contains(&spec.frontage_zone_m),
+                "frontage_zone_m {} outside 0.45..=0.75",
+                spec.frontage_zone_m
+            );
+            // Parabolic crown peaks at centerline (0.0), is symmetric, drops quadratically to
+            // traveled-way edge, drops further in gutter pan, then rises by curb_height_m.
+            assert_eq!(spec.crown_offset_at_lateral(0.0), 0.0);
+            assert_eq!(spec.crown_offset_at_lateral(f32::NAN), 0.0);
+            let mid_lane = (spec.half_width_m - spec.gutter_width_m) * 0.5;
+            let edge_traveled = spec.half_width_m - spec.gutter_width_m;
+            let y_mid = spec.crown_offset_at_lateral(mid_lane);
+            let y_edge = spec.crown_offset_at_lateral(edge_traveled);
+            let y_gutter = spec.crown_offset_at_lateral(spec.half_width_m);
+            let y_curb_top = spec.crown_offset_at_lateral(spec.half_width_m + spec.curb_width_m);
+            let y_walk_outer = spec.crown_offset_at_lateral(
+                spec.half_width_m + spec.curb_width_m + spec.sidewalk_width_m,
+            );
+            assert!(
+                (spec.crown_offset_at_lateral(-mid_lane) - y_mid).abs() < 1.0e-6,
+                "crown must be laterally symmetric"
+            );
+            // Parabolic ratio: at half-span, drop is exactly 1/4 of full traveled-way crown drop.
+            assert!(
+                (y_mid - y_edge * 0.25).abs() < 1.0e-5,
+                "expected parabolic 1/4 drop at half-span: y_mid={y_mid}, y_edge={y_edge}"
+            );
+            assert!(
+                y_gutter < y_edge - 0.01,
+                "gutter flowline ({y_gutter}) must drop below traveled-way edge ({y_edge})"
+            );
+            assert!(
+                ((y_curb_top - y_gutter) - spec.curb_height_m).abs() < 1.0e-5,
+                "curb rise must equal curb_height_m"
+            );
+            assert!(
+                y_walk_outer > y_curb_top,
+                "sidewalk must cross-slope back toward gutter"
+            );
+        }
+    }
+
+    #[test]
+    fn civil_street_furniture_report_passes_live_v300_seeds_and_catches_intrusions() {
+        for seed in [42_u64, 573_114] {
+            let world = RegionalWorld::new_v2(seed).expect("v300 world");
+            let report = world.urban_ribbon_atlas().generate_civil_street_furniture();
+            println!(
+                "[urban_v3_ribbons] seed={seed} ribbons={} crosswalks={} curb_cuts={} drains={} bus_bays={} furniture={} ped_intrusions={} pairing={:.1}% ada={:.1}% drains_cov={:.1}%",
+                report.ribbons_audited,
+                report.crosswalk_count,
+                report.tactile_curb_cuts.len(),
+                report.storm_drain_grates.len(),
+                report.bus_bay_pullouts.len(),
+                report.street_furniture.len(),
+                report.ped_through_zone_intrusions,
+                report.crosswalk_curb_cut_pairing_pct,
+                report.ada_curb_cut_compliance_pct,
+                report.crowned_ribbons_with_drains_pct,
+            );
+            assert!(
+                report.passed,
+                "seed {seed}: civil street furniture audit failed: {report:?}"
+            );
+            assert!(report.ribbons_audited > 0);
+            assert!(report.crosswalk_count > 0);
+            assert_eq!(
+                report.tactile_curb_cuts.len(),
+                report.crosswalk_endpoint_count
+            );
+            assert_eq!(report.ped_through_zone_intrusions, 0);
+            assert_eq!(report.crosswalk_curb_cut_pairing_pct, 100.0);
+            assert_eq!(report.ada_curb_cut_compliance_pct, 100.0);
+            assert_eq!(report.crowned_ribbons_with_drains_pct, 100.0);
+            assert!(
+                report.storm_drain_grates.len() >= report.ribbons_audited * 2,
+                "every crowned ribbon must have left+right stormwater grates"
+            );
+            assert!(
+                !report.bus_bay_pullouts.is_empty(),
+                "seed {seed}: arterial/collector transit corridors must emit BusBayPullout sites"
+            );
+            assert!(!report.street_furniture.is_empty());
+            for cut in &report.tactile_curb_cuts {
+                assert!(cut.is_ada_compliant(), "non-ADA curb cut: {cut:?}");
+                assert!(cut.width_m >= ADA_MIN_CURB_CUT_WIDTH_M);
+                assert!(cut.slope_pct <= ADA_MAX_CURB_CUT_SLOPE_PCT);
+                assert!(cut.aligned_crosswalk_id >= 1);
+            }
+            for grate in &report.storm_drain_grates {
+                assert!(grate.gutter_side == -1 || grate.gutter_side == 1);
+                assert!(grate.invert_drop_m > 0.02);
+            }
+            for bay in &report.bus_bay_pullouts {
+                assert!(bay.length_m >= 20.0);
+                assert!(bay.depth_m >= 2.8);
+            }
+        }
+
+        // Frozen v215 remains untouched and yields an empty passing report.
+        let w215 = RegionalWorld::new(42).expect("v215 world");
+        let r215 = w215.urban_ribbon_atlas().generate_civil_street_furniture();
+        assert!(r215.passed);
+        assert_eq!(r215.ribbons_audited, 0);
+
+        // Negative checks: injecting street furniture into `ped_through_zone_m` or a steep/narrow
+        // curb cut MUST be caught!
+        let curb = RoadRibbonCurbSpec::for_tier(RoadTier::Arterial);
+        let (ped_lo, ped_hi) = curb.ped_through_zone_lateral_range();
+        let intruding_lamp = CivilStreetFurnitureItem {
+            ribbon_id: 1,
+            kind: CivilFurnitureKind::StreetLamp,
+            pos_xz: [0.0, 0.0],
+            side: 1,
+            lateral_offset_m: (ped_lo + ped_hi) * 0.5,
+            radius_m: 0.16,
+        };
+        assert_eq!(
+            count_ped_through_zone_intrusions(&curb, &[intruding_lamp]),
+            1
+        );
+
+        let steep_cut = TactileCurbCut {
+            pos_xz: [0.0, 0.0],
+            heading_rad: 0.0,
+            width_m: 1.50,
+            slope_pct: 11.5,
+            aligned_crosswalk_id: 1,
+        };
+        let narrow_cut = TactileCurbCut {
+            pos_xz: [0.0, 0.0],
+            heading_rad: 0.0,
+            width_m: 0.90,
+            slope_pct: 6.5,
+            aligned_crosswalk_id: 1,
+        };
+        assert!(!steep_cut.is_ada_compliant());
+        assert!(!narrow_cut.is_ada_compliant());
     }
 }

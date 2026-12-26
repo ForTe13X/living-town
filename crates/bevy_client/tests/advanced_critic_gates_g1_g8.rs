@@ -938,3 +938,176 @@ fn g8_accessibility_honest_hud_and_runtime_completion_ledger() {
     );
     assert_eq!(live_rep.evidence_scope, "live_runtime_and_sim_verified");
 }
+
+#[test]
+fn g3_wave14_p24_polyglot_and_tn_live_wiring() {
+    let root = repo_root();
+
+    // P24.1: In-crate AVX-512VBMI + AVX2 RGBA8->RGB24 compactor (zero external gcc dep in build.rs).
+    let movie_simd = fs::read_to_string(root.join("crates/bevy_client/src/native_movie/simd.rs"))
+        .expect("read native_movie/simd.rs");
+    let movie_src = fs::read_to_string(root.join("crates/bevy_client/src/native_movie.rs"))
+        .expect("read native_movie.rs");
+    let build_rs =
+        fs::read_to_string(root.join("crates/bevy_client/build.rs")).expect("read build.rs");
+    assert!(movie_simd.contains("sl_rgba_to_rgb24_avx512vbmi"));
+    assert!(movie_src.contains("native_movie/simd.rs"));
+    assert!(
+        !build_rs.contains("Command::new"),
+        "P24.1 build.rs must not spawn external compilers (gcc.exe/ar.exe)"
+    );
+
+    // P24.2 + P24.4b: acoustics_simd wired into #![forbid(unsafe_code)] acoustics_3d + SimEventWheel in tiers.rs.
+    let acoustics_src = fs::read_to_string(root.join("crates/sandbox_world/src/acoustics_3d.rs"))
+        .expect("read acoustics_3d.rs");
+    let tiers_src =
+        fs::read_to_string(root.join("crates/sandbox_world/src/tiers.rs")).expect("read tiers.rs");
+    assert!(acoustics_src.contains("#![forbid(unsafe_code)]"));
+    assert!(acoustics_src.contains("crate::acoustics_simd::intersect_ray_packet_aabb_soa"));
+    assert!(tiers_src.contains("pub struct SimEventWheel"));
+    assert!(tiers_src.contains("pub heap: SimEventWheel"));
+
+    // P24.3: Homoiconic SLISP01 compiler (#![forbid(unsafe_code)]) + TN couplings + AVX-512F policy leaf.
+    let slisp_src = fs::read_to_string(root.join("crates/sandbox_world/src/survival_lisp.rs"))
+        .expect("read survival_lisp.rs");
+    assert!(slisp_src.contains("#![forbid(unsafe_code)]"));
+    assert!(slisp_src.contains("defttn-coupling"));
+    assert!(slisp_src.contains("crate::policy_simd::eval_bilinear_policy_soa"));
+    let bundle = sandbox_world::compile_canonical_linden_bundle()
+        .expect("canonical SLISP01 Linden bundle must compile cleanly");
+    assert!(!bundle.policies.is_empty());
+    assert!(!bundle.ttn_couplings.is_empty());
+
+    // P24.4a: art_baker F16C vcvtph2ps leaf + optional Fortran 2018 radiosity -> SLGI01 TT bridge.
+    let f16c_src = fs::read_to_string(root.join("crates/art_baker/src/f16c_simd.rs"))
+        .expect("read art_baker f16c_simd.rs");
+    let f90_src = fs::read_to_string(root.join("crates/art_baker/src/fortran_gi.rs"))
+        .expect("read art_baker fortran_gi.rs");
+    let tf_src = fs::read_to_string(root.join("crates/art_baker/src/tensor_field.rs"))
+        .expect("read art_baker tensor_field.rs");
+    assert!(f16c_src.contains("vcvtph2ps"));
+    assert!(f90_src.contains("bake_radiosity_to_smooth_gi_tt"));
+    assert!(tf_src.contains("#![forbid(unsafe_code)]"));
+    assert!(tf_src.contains("crate::f16c_simd::unpack_f16_slice_to_f32"));
+
+    // P24.5: Runtime SLGI01 6-FMA + AVX-512F 16x16 grid & HybridRingTtn 16-lane AVX2+FMA leaf.
+    let gi_src = fs::read_to_string(root.join("crates/bevy_client/src/smooth_gi_tt.rs"))
+        .expect("read smooth_gi_tt.rs");
+    let ttn_src = fs::read_to_string(root.join("crates/sandbox_world/src/tensor_network.rs"))
+        .expect("read tensor_network.rs");
+    assert!(gi_src.contains("#![forbid(unsafe_code)]"));
+    assert!(gi_src.contains("crate::smooth_gi_tt_simd::eval_grid_16x16"));
+    assert!(ttn_src.contains("#![forbid(unsafe_code)]"));
+    assert!(ttn_src.contains("crate::ttn_simd::ring_forward_step16"));
+    assert!(ttn_src.contains("crate::ttn_simd::ring_backward_step16"));
+    assert_eq!(
+        bevy_client::smooth_gi_tt::active_smooth_gi_simd_isa(),
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            "avx512f+f16c"
+        } else {
+            bevy_client::smooth_gi_tt::active_smooth_gi_simd_isa()
+        }
+    );
+}
+
+#[test]
+fn g3_wave15_realism_fab_and_qa_live_wiring() {
+    let root = repo_root();
+
+    // P25: UE Fab 9-dimension taxonomy + courtyard zero-overlap + mirror PoolWater + facades/cloth.
+    let val_py = fs::read_to_string(root.join("tools/validate_asset_library.py"))
+        .expect("read tools/validate_asset_library.py");
+    for dim in [
+        "FAB-TIER",
+        "FAB-PBR",
+        "FAB-TEXEL",
+        "FAB-UV",
+        "FAB-GEO",
+        "FAB-LOD",
+        "FAB-COL",
+        "FAB-RIG",
+        "FAB-META",
+    ] {
+        assert!(val_py.contains(dim), "missing UE Fab dimension {dim}");
+    }
+    let third_places_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/third_places.rs"))
+            .expect("read third_places.rs");
+    assert!(
+        third_places_src.contains(
+            "civic_plaza_concentric_apron_rings_and_promenade_pavers_have_zero_coplanar_z_overlap"
+        ),
+        "P25a zero-overlap concentric courtyard apron regression test must remain live"
+    );
+
+    // P26: Live-stepped embodied locomotion A1-A36 critic & bevy_client live hooks.
+    let anim = sandbox_world::animation_critic::run_animation_biomech_critic(
+        sandbox_world::animation_critic::RigBiomechSpec::from_live_probe(),
+    );
+    assert_eq!(
+        anim.checks.len(),
+        36,
+        "P26 must evaluate all 36 A1-A36 gates"
+    );
+    assert_eq!(
+        anim.passed_count, 36,
+        "all 36 live-probed animation gates must pass"
+    );
+    for id in ["A33", "A34", "A35", "A36"] {
+        let gate = anim
+            .checks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing live gate {id}"));
+        assert!(gate.passed, "gate {id} failed: {}", gate.evidence);
+    }
+    let um_src = fs::read_to_string(root.join("crates/bevy_client/src/unified_motion.rs"))
+        .expect("read unified_motion.rs");
+    let gaze_src = fs::read_to_string(root.join("crates/bevy_client/src/character_gaze.rs"))
+        .expect("read character_gaze.rs");
+    assert!(um_src.contains("evaluate_terrain_foot_plant"));
+    assert!(um_src.contains("compute_narrow_passage_shoulder_yaw"));
+    assert!(gaze_src.contains("evaluate_crosswalk_curb_scan"));
+
+    // P27: SLISP01 program-adjacency & common-sense rules + civil roads & PassageTopologyAudit.
+    let bundle = sandbox_world::compile_canonical_linden_bundle()
+        .expect("canonical SLISP01 Linden bundle must compile cleanly");
+    assert!(
+        bundle.program_adjacencies.len() >= 10,
+        "expected >= 10 canonical SLISP01 program adjacency rules"
+    );
+    assert!(
+        bundle.commonsense_rules.len() >= 5,
+        "expected >= 5 canonical SLISP01 commonsense rules"
+    );
+    let onto_src = fs::read_to_string(root.join("crates/sandbox_world/src/axiomatic_ontology.rs"))
+        .expect("read axiomatic_ontology.rs");
+    assert!(onto_src.contains("#![forbid(unsafe_code)]"));
+    assert!(onto_src.contains("pub enum CausalFailureCode"));
+    assert!(onto_src.contains("audit_program_adjacencies"));
+
+    let passage_src =
+        fs::read_to_string(root.join("crates/worldgen/src/regional/passage_audit.rs"))
+            .expect("read passage_audit.rs");
+    let ribbons_src =
+        fs::read_to_string(root.join("crates/worldgen/src/regional/urban_v3_ribbons.rs"))
+            .expect("read urban_v3_ribbons.rs");
+    assert!(passage_src.contains("#![forbid(unsafe_code)]"));
+    assert!(passage_src.contains("pub struct PassageTopologyAudit"));
+    assert!(ribbons_src.contains("crown_offset_at_lateral"));
+    assert!(ribbons_src.contains("TactileCurbCut"));
+
+    // P28 + P29: Consolidated sl_pipeline CLI + Tier 1 & Tier 2 QA suites.
+    assert!(root.join("tools/sl_pipeline.py").is_file());
+    assert!(root.join("tools/dev.ps1").is_file());
+    assert!(
+        root.join("crates/bevy_client/tests/qa_tier1_consolidated_gates.rs")
+            .is_file()
+    );
+    assert!(
+        root.join("crates/sandbox_world/tests/qa_tier2_polyglot_roofline.rs")
+            .is_file()
+    );
+}

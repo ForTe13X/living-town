@@ -787,8 +787,8 @@ fn v53_client_start_sites_driver_pso_invalidation_hrtf_coupled_reverb_and_144_cr
         active_l3_vram_mb: 120.0,
     };
     let verdict = run_unified_four_pillar_critic(tele, 42, 1_200, 365);
-    assert_eq!(verdict.total_gates, 144);
-    assert_eq!(verdict.total_passed, 144);
+    assert_eq!(verdict.total_gates, 148);
+    assert_eq!(verdict.total_passed, 148);
     assert!(verdict.harmonic_balance_score >= 96.0);
     let comp = evaluate_honest_project_completion();
     if let Ok(out_path) = std::env::var("EXPORT_V53_CRITIC_JSON") {

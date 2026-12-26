@@ -53,6 +53,272 @@ impl FootfallTimbre {
     }
 }
 
+/// Official UE Fab quality / texture resolution tier (`Raw`, `High`, `Medium`, `Low`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FabQualityTier {
+    Raw,
+    High,
+    Medium,
+    Low,
+}
+
+impl FabQualityTier {
+    /// Target maximum square texture resolution in pixels (`8192 / 4096 / 2048 / 1024`).
+    #[allow(dead_code)]
+    pub const fn target_resolution_px(self) -> u32 {
+        match self {
+            Self::Raw => 8192,
+            Self::High => 4096,
+            Self::Medium => 2048,
+            Self::Low => 1024,
+        }
+    }
+
+    /// Canonical UE Fab LOD tier label.
+    #[allow(dead_code)]
+    pub const fn lod_label(self) -> &'static str {
+        match self {
+            Self::Raw => "Raw/Source",
+            Self::High => "LOD0/High",
+            Self::Medium => "LOD1/Medium",
+            Self::Low => "LOD2-3/Low",
+        }
+    }
+
+    /// Classify an observed maximum bound texture dimension in pixels into a UE Fab tier.
+    #[allow(dead_code)]
+    pub const fn from_resolution_px(max_dim_px: u32) -> Self {
+        if max_dim_px >= 8192 {
+            Self::Raw
+        } else if max_dim_px >= 4096 {
+            Self::High
+        } else if max_dim_px >= 2048 {
+            Self::Medium
+        } else {
+            Self::Low
+        }
+    }
+}
+
+/// Official UE Fab asset category taxonomy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabAssetType {
+    Model3d,
+    SurfaceMaterial,
+    Foliage,
+    Character,
+    Architecture,
+    Prop,
+}
+
+impl FabAssetType {
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Model3d => "model_3d",
+            Self::SurfaceMaterial => "surface_material",
+            Self::Foliage => "foliage",
+            Self::Character => "character",
+            Self::Architecture => "architecture",
+            Self::Prop => "prop",
+        }
+    }
+}
+
+/// Official UE Fab simple collision hull prefix convention (`UBX_`, `UCP_`, `UCX_`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabCollisionKind {
+    BoxUbx,
+    CapsuleUcp,
+    ConvexUcx,
+}
+
+impl FabCollisionKind {
+    /// Canonical Unreal Engine / Fab simple collision prefix.
+    #[allow(dead_code)]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::BoxUbx => "UBX_",
+            Self::CapsuleUcp => "UCP_",
+            Self::ConvexUcx => "UCX_",
+        }
+    }
+}
+
+/// Target texel density band (`px/cm`) aligned with UE Fab & production camera distances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabTexelDensityBand {
+    HeroFirstPerson,
+    StandardThirdPerson,
+    ArchitectureTiling,
+}
+
+impl FabTexelDensityBand {
+    /// Target texel density envelope `[min_px_per_cm, max_px_per_cm]`.
+    #[allow(dead_code)]
+    pub const fn px_per_cm_range(self) -> [f32; 2] {
+        match self {
+            Self::HeroFirstPerson => [5.12, 10.24],
+            Self::StandardThirdPerson => [2.56, 5.12],
+            Self::ArchitectureTiling => [1.28, 5.12],
+        }
+    }
+
+    /// Return `true` when `px_per_cm` is finite and falls within this band's target range.
+    #[allow(dead_code)]
+    pub fn contains_density(self, px_per_cm: f32) -> bool {
+        let [lo, hi] = self.px_per_cm_range();
+        px_per_cm.is_finite() && px_per_cm >= lo && px_per_cm <= hi
+    }
+}
+
+/// Derived UE Fab surface metadata for a canonical [`PhysicalMaterialSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabSurfaceMetadata {
+    pub family_id: String,
+    pub asset_type: FabAssetType,
+    pub recommended_tier: FabQualityTier,
+    pub texel_band: FabTexelDensityBand,
+    pub preferred_collision: FabCollisionKind,
+    pub has_wet_porosity: bool,
+    pub has_fuzz_sheen: bool,
+}
+
+impl FabSurfaceMetadata {
+    /// Derive UE Fab surface taxonomy metadata from a validated [`PhysicalMaterialSpec`].
+    #[allow(dead_code)]
+    pub fn from_spec(spec: &PhysicalMaterialSpec) -> Self {
+        let fam = spec.family_id.as_str();
+        let asset_type = match fam {
+            "foliage-leaf"
+            | "foliage-matte"
+            | "v53-linden-leaf-cluster"
+            | "v53-linden-furrowed-bark"
+            | "rural-golden-straw" => FabAssetType::Foliage,
+            "brick"
+            | "concrete"
+            | "plaster"
+            | "soil-loam"
+            | "rural-furrowed-loam"
+            | "v53-dark-honed-slate"
+            | "v53-dressed-ashlar-stone"
+            | "rural-fluted-steel"
+            | "rural-patinated-zinc"
+            | "clear-glass"
+            | "v53-amber-fluted-glass"
+            | "v53-anodized-hvac-louver" => FabAssetType::Architecture,
+            "ceramic-glaze"
+            | "porcelain"
+            | "v53-cream-porcelain"
+            | "v53-porcelain-enamel-sign"
+            | "v53-glazed-pastry-crust"
+            | "v53-oiled-walnut-tray"
+            | "v53-hammered-copper"
+            | "v53-charred-barrel-oak"
+            | "leather"
+            | "linen-fabric"
+            | "matte-print"
+            | "emissive-optic"
+            | "mirror-glass" => FabAssetType::Prop,
+            _ => FabAssetType::SurfaceMaterial,
+        };
+
+        let recommended_tier = match fam {
+            // High-frequency hero organic, masonry, woven, and handcrafted micro-detail families
+            "v53-dressed-ashlar-stone"
+            | "v53-dark-honed-slate"
+            | "v53-oiled-walnut-tray"
+            | "v53-hammered-copper"
+            | "v53-linden-furrowed-bark"
+            | "v53-linden-leaf-cluster"
+            | "linen-fabric"
+            | "leather" => FabQualityTier::High,
+            // Smooth specular / low-frequency uniform coatings
+            "clear-glass"
+            | "mirror-glass"
+            | "emissive-optic"
+            | "ceramic-glaze"
+            | "porcelain"
+            | "v53-cream-porcelain"
+            | "matte-polymer"
+            | "painted-metal"
+            | "rubber"
+            | "vehicle-coat" => FabQualityTier::Low,
+            // Standard 2K PBR architectural, timber, metal, soil, and foliage families
+            _ => FabQualityTier::Medium,
+        };
+
+        let texel_band = match asset_type {
+            FabAssetType::Architecture => FabTexelDensityBand::ArchitectureTiling,
+            FabAssetType::Prop
+                if matches!(
+                    fam,
+                    "v53-oiled-walnut-tray"
+                        | "v53-glazed-pastry-crust"
+                        | "v53-porcelain-enamel-sign"
+                        | "v53-hammered-copper"
+                        | "matte-print"
+                        | "leather"
+                        | "linen-fabric"
+                        | "emissive-optic"
+                        | "mirror-glass"
+                ) =>
+            {
+                FabTexelDensityBand::HeroFirstPerson
+            }
+            FabAssetType::Character => FabTexelDensityBand::HeroFirstPerson,
+            _ => FabTexelDensityBand::StandardThirdPerson,
+        };
+
+        let preferred_collision = match asset_type {
+            FabAssetType::Architecture => FabCollisionKind::BoxUbx,
+            FabAssetType::Foliage | FabAssetType::Character => FabCollisionKind::CapsuleUcp,
+            FabAssetType::Model3d | FabAssetType::SurfaceMaterial | FabAssetType::Prop => {
+                FabCollisionKind::ConvexUcx
+            }
+        };
+
+        Self {
+            family_id: spec.family_id.clone(),
+            asset_type,
+            recommended_tier,
+            texel_band,
+            preferred_collision,
+            has_wet_porosity: spec.porosity_01 > 0.0,
+            has_fuzz_sheen: spec.fuzz_sheen_01 > 0.0,
+        }
+    }
+
+    /// Recommended UE Fab quality tier for this surface family.
+    #[allow(dead_code)]
+    pub const fn recommended_tier(&self) -> FabQualityTier {
+        self.recommended_tier
+    }
+
+    /// Recommended UE Fab texel density band (`px/cm`) for this surface family.
+    #[allow(dead_code)]
+    pub const fn texel_band(&self) -> FabTexelDensityBand {
+        self.texel_band
+    }
+
+    /// Return `true` when this surface carries active OpenPBR wet capillary porosity
+    /// or grazing microfiber fuzz/sheen.
+    #[allow(dead_code)]
+    pub const fn has_openpbr_wet_sheen(&self) -> bool {
+        self.has_wet_porosity || self.has_fuzz_sheen
+    }
+}
+
+impl From<&PhysicalMaterialSpec> for FabSurfaceMetadata {
+    fn from(spec: &PhysicalMaterialSpec) -> Self {
+        Self::from_spec(spec)
+    }
+}
+
 /// Unified visual PBR + 3D OBVHS acoustic & footfall ontology entry for a material family.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhysicalMaterialSpec {
@@ -277,6 +543,12 @@ impl PhysicalMaterialSpec {
         }
         let _ = (self.acoustic_class.as_str(), self.footfall_timbre.as_str());
         Ok(())
+    }
+
+    /// Derive official UE Fab surface metadata (`recommended_tier`, `texel_band`, OpenPBR wet/sheen).
+    #[allow(dead_code)]
+    pub fn fab_surface_metadata(&self) -> FabSurfaceMetadata {
+        FabSurfaceMetadata::from_spec(self)
     }
 }
 
@@ -1263,5 +1535,115 @@ mod tests {
         let roundtrip: MaterialOntologyManifest =
             serde_json::from_str(&json).expect("deserialize manifest");
         assert_eq!(roundtrip, manifest);
+    }
+
+    #[test]
+    fn p25_ue_fab_taxonomy_enums_and_surface_metadata_cover_all_41_families() {
+        // 1. Quality tiers: exact UE Fab resolution ladder & LOD labels
+        let tiers = [
+            (FabQualityTier::Raw, 8192_u32, "Raw/Source"),
+            (FabQualityTier::High, 4096_u32, "LOD0/High"),
+            (FabQualityTier::Medium, 2048_u32, "LOD1/Medium"),
+            (FabQualityTier::Low, 1024_u32, "LOD2-3/Low"),
+        ];
+        for (tier, px, label) in tiers {
+            assert_eq!(tier.target_resolution_px(), px);
+            assert_eq!(tier.lod_label(), label);
+            assert_eq!(FabQualityTier::from_resolution_px(px), tier);
+        }
+        assert_eq!(FabQualityTier::from_resolution_px(512), FabQualityTier::Low);
+
+        // 2. Asset types & collision prefixes
+        assert_eq!(FabAssetType::Model3d.as_str(), "model_3d");
+        assert_eq!(FabAssetType::SurfaceMaterial.as_str(), "surface_material");
+        assert_eq!(FabAssetType::Foliage.as_str(), "foliage");
+        assert_eq!(FabAssetType::Character.as_str(), "character");
+        assert_eq!(FabAssetType::Architecture.as_str(), "architecture");
+        assert_eq!(FabAssetType::Prop.as_str(), "prop");
+
+        assert_eq!(FabCollisionKind::BoxUbx.prefix(), "UBX_");
+        assert_eq!(FabCollisionKind::CapsuleUcp.prefix(), "UCP_");
+        assert_eq!(FabCollisionKind::ConvexUcx.prefix(), "UCX_");
+
+        // 3. Texel density bands (px/cm)
+        assert_eq!(
+            FabTexelDensityBand::HeroFirstPerson.px_per_cm_range(),
+            [5.12, 10.24]
+        );
+        assert_eq!(
+            FabTexelDensityBand::StandardThirdPerson.px_per_cm_range(),
+            [2.56, 5.12]
+        );
+        assert_eq!(
+            FabTexelDensityBand::ArchitectureTiling.px_per_cm_range(),
+            [1.28, 5.12]
+        );
+        assert!(FabTexelDensityBand::HeroFirstPerson.contains_density(8.0));
+        assert!(!FabTexelDensityBand::HeroFirstPerson.contains_density(2.0));
+        assert!(FabTexelDensityBand::StandardThirdPerson.contains_density(3.84));
+        assert!(FabTexelDensityBand::ArchitectureTiling.contains_density(2.0));
+        assert!(!FabTexelDensityBand::ArchitectureTiling.contains_density(f32::NAN));
+
+        // 4. Derived FabSurfaceMetadata across all 41 canonical families
+        let manifest = build_ontology_manifest().expect("valid ontology manifest");
+        assert_eq!(manifest.family_count, 41);
+
+        let mut wet_sheen_count = 0usize;
+        let mut non_wet_count = 0usize;
+        for spec in &manifest.families {
+            let meta = spec.fab_surface_metadata();
+            assert_eq!(meta, FabSurfaceMetadata::from(spec));
+            assert_eq!(meta.family_id, spec.family_id);
+            assert!(meta.recommended_tier().target_resolution_px() >= 1024);
+            let [lo, hi] = meta.texel_band().px_per_cm_range();
+            assert!(lo > 0.0 && hi > lo);
+
+            let expected_wet_sheen = spec.porosity_01 > 0.0 || spec.fuzz_sheen_01 > 0.0;
+            assert_eq!(
+                meta.has_openpbr_wet_sheen(),
+                expected_wet_sheen,
+                "{} OpenPBR wet/sheen flag mismatch",
+                spec.family_id
+            );
+            if meta.has_openpbr_wet_sheen() {
+                wet_sheen_count += 1;
+            } else {
+                non_wet_count += 1;
+            }
+
+            // JSON roundtrip for FabSurfaceMetadata
+            let json = serde_json::to_string(&meta).expect("serialize fab metadata");
+            let parsed: FabSurfaceMetadata =
+                serde_json::from_str(&json).expect("deserialize fab metadata");
+            assert_eq!(parsed, meta);
+        }
+        assert!(wet_sheen_count > 0 && non_wet_count > 0);
+
+        // Spot-check representative families
+        let linen = lookup_material_spec("linen-fabric")
+            .expect("linen")
+            .fab_surface_metadata();
+        assert_eq!(linen.recommended_tier(), FabQualityTier::High);
+        assert_eq!(linen.texel_band(), FabTexelDensityBand::HeroFirstPerson);
+        assert!(linen.has_openpbr_wet_sheen());
+
+        let brick = lookup_material_spec("brick")
+            .expect("brick")
+            .fab_surface_metadata();
+        assert_eq!(brick.recommended_tier(), FabQualityTier::Medium);
+        assert_eq!(brick.texel_band(), FabTexelDensityBand::ArchitectureTiling);
+        assert_eq!(brick.preferred_collision, FabCollisionKind::BoxUbx);
+        assert!(brick.has_openpbr_wet_sheen());
+
+        let steel = lookup_material_spec("bare-steel")
+            .expect("bare-steel")
+            .fab_surface_metadata();
+        assert!(!steel.has_openpbr_wet_sheen());
+
+        let clear_glass = lookup_material_spec("clear-glass")
+            .expect("clear-glass")
+            .fab_surface_metadata();
+        assert_eq!(clear_glass.recommended_tier(), FabQualityTier::Low);
+        assert!(!clear_glass.has_openpbr_wet_sheen());
     }
 }

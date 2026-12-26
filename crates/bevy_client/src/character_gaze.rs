@@ -1,6 +1,8 @@
-//! Restrained two-stage VOR attention for the neck/head and eyes of canonical CC0 v3 rigs.
+//! Restrained two-stage VOR attention for the neck/head and eyes of canonical CC0 v3 rigs,
+//! including deterministic crosswalk curb-pause look-left-right eye-lead saccades (`P26`).
 //! Angles are local to the actor (+Z forward, +Y up), in radians.
 use bevy::prelude::{Quat, Vec2, Vec3};
+use sandbox_world::biomech_v12::{CrosswalkCurbScan, CurbScanPhase, evaluate_crosswalk_curb_scan};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Attention {
@@ -39,7 +41,52 @@ pub(crate) fn sight_angles(local: Vec3) -> Option<Vec2> {
     (yaw.abs() <= 1.16 && pitch.abs() <= 0.65).then_some(Vec2::new(yaw, pitch))
 }
 
-pub(crate) fn attention(angles: Option<Vec2>, reading: bool, turn_compensation: f32) -> Attention {
+/// Layer a live [`CrosswalkCurbScan`] eye-lead-head traffic check cleanly onto base [`Attention`].
+pub(crate) fn layer_curb_scan_onto_attention(
+    base: Attention,
+    scan: CrosswalkCurbScan,
+) -> Attention {
+    match scan.phase {
+        CurbScanPhase::Inactive => base,
+        CurbScanPhase::ApproachDecel => Attention {
+            head: Vec2::new(
+                base.head.x,
+                (base.head.y + scan.gaze_pitch_rad * 0.65).clamp(-0.22, 0.18),
+            ),
+            eyes: Vec2::new(
+                base.eyes.x,
+                (base.eyes.y + scan.gaze_pitch_rad * 0.35).clamp(-0.18, 0.16),
+            ),
+        },
+        _ if scan.active => {
+            // Preserve the full ±24–34° cervical head turn and ±38–52° eye-lead total saccade.
+            let head = Vec2::new(
+                scan.head_yaw_rad.clamp(-0.62, 0.62),
+                (scan.gaze_pitch_rad * 0.70).clamp(-0.20, 0.18),
+            );
+            let eyes = Vec2::new(
+                scan.eye_local_yaw_rad.clamp(-0.75, 0.75),
+                (scan.gaze_pitch_rad * 0.30).clamp(-0.18, 0.16),
+            );
+            Attention { head, eyes }
+        }
+        CurbScanPhase::ClearToCross
+        | CurbScanPhase::LookNearTraffic
+        | CurbScanPhase::LookFarTraffic
+        | CurbScanPhase::LookNearRecheck => base,
+    }
+}
+
+/// Evaluate two-stage head + eyeball [`Attention`] with optional crosswalk curb-pause look-left-right
+/// eye-lead saccade layering (`evaluate_crosswalk_curb_scan`).
+pub(crate) fn attention_with_curb_scan(
+    angles: Option<Vec2>,
+    reading: bool,
+    turn_compensation: f32,
+    dist_to_curb_m: Option<f32>,
+    dwell_s: f32,
+    drive_on_right: bool,
+) -> (Attention, CrosswalkCurbScan) {
     let turn = (turn_compensation * 0.45).clamp(-0.13, 0.13);
     let target = if reading {
         Vec2::new(0.0, -0.30)
@@ -51,7 +98,16 @@ pub(crate) fn attention(angles: Option<Vec2>, reading: bool, turn_compensation: 
         (target.y * 0.54).clamp(-0.18, 0.18),
     );
     let eyes = (target - head).clamp(Vec2::new(-0.26, -0.16), Vec2::new(0.26, 0.16));
-    Attention { head, eyes }
+    let base = Attention { head, eyes };
+    let scan = dist_to_curb_m.map_or_else(
+        || evaluate_crosswalk_curb_scan(f32::INFINITY, 0.0, drive_on_right),
+        |dist| evaluate_crosswalk_curb_scan(dist, dwell_s, drive_on_right),
+    );
+    (layer_curb_scan_onto_attention(base, scan), scan)
+}
+
+pub(crate) fn attention(angles: Option<Vec2>, reading: bool, turn_compensation: f32) -> Attention {
+    attention_with_curb_scan(angles, reading, turn_compensation, None, 0.0, true).0
 }
 
 pub(crate) fn settle(current: Vec2, goal: Vec2, dt: f32, eye: bool) -> Vec2 {
@@ -167,5 +223,53 @@ mod tests {
         let relative = turned * rest.inverse();
         let axis = relative * Vec3::Z;
         assert!(axis.x > 0.17 && axis.y > 0.06);
+    }
+
+    #[test]
+    fn curb_scan_layers_eye_lead_look_left_right_onto_attention_for_both_traffic_hands() {
+        let base_angles = sight_angles(Vec3::new(0.25, 0.04, 2.0));
+        let base = attention(base_angles, false, 0.0);
+
+        // Far from curb (> 2.2 m): attention is bit-identical to baseline.
+        let (far_att, far_scan) =
+            attention_with_curb_scan(base_angles, false, 0.0, Some(5.0), 0.0, true);
+        assert!(!far_scan.active);
+        assert_eq!(far_att, base);
+
+        // Approach decel (1.4 m): downward curb glance added without hijacking social yaw.
+        let (app_att, app_scan) =
+            attention_with_curb_scan(base_angles, false, 0.0, Some(1.4), 0.0, true);
+        assert!(!app_scan.active);
+        assert_eq!(app_att.head.x, base.head.x);
+        assert!(app_att.head.y < base.head.y);
+        assert!(app_scan.speed_scale < 0.95);
+
+        // Active curb pause (0.35 m): drive_on_right looks LEFT first (+), then RIGHT (-).
+        let (left_att, left_scan) =
+            attention_with_curb_scan(base_angles, false, 0.0, Some(0.35), 0.42, true);
+        assert!(left_scan.active && left_scan.speed_scale < 0.25);
+        let total_left_deg = (left_att.head.x + left_att.eyes.x).to_degrees();
+        let head_left_deg = left_att.head.x.to_degrees();
+        assert!((38.0..=52.0).contains(&total_left_deg));
+        assert!((24.0..=34.0).contains(&head_left_deg));
+        assert!(
+            left_att.eyes.x > 0.0,
+            "eyes must lead head toward near lane"
+        );
+
+        let (right_att, right_scan) =
+            attention_with_curb_scan(base_angles, false, 0.0, Some(0.35), 1.15, true);
+        assert!(right_scan.active && right_scan.speed_scale < 0.25);
+        let total_right_deg = -(right_att.head.x + right_att.eyes.x).to_degrees();
+        let head_right_deg = -right_att.head.x.to_degrees();
+        assert!((38.0..=52.0).contains(&total_right_deg));
+        assert!((24.0..=34.0).contains(&head_right_deg));
+
+        // Left-hand traffic mirrors the first glance toward the RIGHT (-).
+        let (uk_att, uk_scan) =
+            attention_with_curb_scan(base_angles, false, 0.0, Some(0.35), 0.42, false);
+        assert!(uk_scan.active);
+        assert!((uk_att.head.x + left_att.head.x).abs() < 1e-4);
+        assert!((uk_att.eyes.x + left_att.eyes.x).abs() < 1e-4);
     }
 }

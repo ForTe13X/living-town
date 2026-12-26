@@ -1877,17 +1877,29 @@ fn handle_life_sim_hud_keys(
     }
 }
 
-/// Extract a live `AgentStore` `stable_id` from either `PickableResidentId` (ignoring showcase
-/// bit-63 IDs) or a `SimCastActor` key (`"resident_<id>"` / `"crowd_<id>"`).
+/// Extract a live `AgentStore` `stable_id` from either `PickableResidentId` or a `SimCastActor`
+/// key (`"resident_<id>"` / `"crowd_<id>"`).
+///
+/// Household residents derive `stable_id` from a full 64-bit hash, so ~50% of live residents
+/// legitimately have bit 63 set (the same high bit used by `showcase_pickable_id`). When
+/// `expedition` is available, authenticate `PickableResidentId` directly against
+/// `AgentStore::slot_for_stable_id` so live bit-63 residents bind cleanly while showcase actors
+/// remain excluded.
 fn extract_live_stable_id(
     pickable: Option<PickableResidentId>,
     actor: Option<&SimCastActor>,
+    expedition: Option<&Expedition>,
 ) -> Option<u64> {
     if let Some(PickableResidentId(id)) = pickable
         && id != 0
-        && (id & 0x8000_0000_0000_0000) == 0
     {
-        return Some(id);
+        if let Some(exp) = expedition {
+            if exp.world.agent_store().slot_for_stable_id(id).is_some() {
+                return Some(id);
+            }
+        } else if (id & 0x8000_0000_0000_0000) == 0 {
+            return Some(id);
+        }
     }
     if let Some(a) = actor
         && let Some(rest) = a
@@ -1896,6 +1908,7 @@ fn extract_live_stable_id(
             .or_else(|| a.actor_key.strip_prefix("crowd_"))
         && let Ok(id) = rest.parse::<u64>()
         && id != 0
+        && expedition.is_none_or(|exp| exp.world.agent_store().slot_for_stable_id(id).is_some())
     {
         return Some(id);
     }
@@ -1960,7 +1973,7 @@ fn handle_life_sim_hud_click(
         .iter()
         .filter(|(_, _, _, v)| *v != Some(&Visibility::Hidden))
         .map(|(pick, actor, gtf, _)| {
-            let stable_id = extract_live_stable_id(pick.copied(), actor);
+            let stable_id = extract_live_stable_id(pick.copied(), actor, expedition.as_deref());
             let actor_key = actor.map_or_else(
                 || {
                     stable_id.map_or_else(
@@ -2070,38 +2083,38 @@ fn plan_resident_follow_cam(
         Option<&PickableResidentId>,
         Option<&Visibility>,
     )| *v != Some(&Visibility::Hidden);
-    let (actor_entity, actor, _, _) =
-        if let Some(sid) = follow.locked_stable_id {
-            let Some(found) = actors.iter().filter(visible).find(|(_, a, pick, _)| {
-                extract_live_stable_id(pick.copied(), Some(a)) == Some(sid)
-            }) else {
-                follow.initialized = false;
-                return;
-            };
-            found
-        } else if let Some(key) = follow.locked_actor_key.as_deref() {
-            let Some(found) = actors
-                .iter()
-                .filter(visible)
-                .find(|(_, a, _, _)| a.actor_key == key)
-            else {
-                follow.initialized = false;
-                return;
-            };
-            found
-        } else {
-            let mut roster: Vec<_> = actors.iter().filter(visible).collect();
-            if roster.is_empty() {
-                follow.initialized = false;
-                return;
-            }
-            roster.sort_unstable_by(|a, b| a.1.actor_key.cmp(&b.1.actor_key));
-            let chosen = roster[state.inspected_index % roster.len()];
-            follow.locked_actor_key = Some(chosen.1.actor_key.clone());
-            follow.locked_stable_id = extract_live_stable_id(chosen.2.copied(), Some(chosen.1));
+    let (actor_entity, actor, _, _) = if let Some(sid) = follow.locked_stable_id {
+        let Some(found) = actors.iter().filter(visible).find(|(_, a, pick, _)| {
+            extract_live_stable_id(pick.copied(), Some(a), expedition.as_deref()) == Some(sid)
+        }) else {
             follow.initialized = false;
-            chosen
+            return;
         };
+        found
+    } else if let Some(key) = follow.locked_actor_key.as_deref() {
+        let Some(found) = actors
+            .iter()
+            .filter(visible)
+            .find(|(_, a, _, _)| a.actor_key == key)
+        else {
+            follow.initialized = false;
+            return;
+        };
+        found
+    } else {
+        let mut roster: Vec<_> = actors.iter().filter(visible).collect();
+        if roster.is_empty() {
+            follow.initialized = false;
+            return;
+        }
+        roster.sort_unstable_by(|a, b| a.1.actor_key.cmp(&b.1.actor_key));
+        let chosen = roster[state.inspected_index % roster.len()];
+        follow.locked_actor_key = Some(chosen.1.actor_key.clone());
+        follow.locked_stable_id =
+            extract_live_stable_id(chosen.2.copied(), Some(chosen.1), expedition.as_deref());
+        follow.initialized = false;
+        chosen
+    };
     let Ok(root) = transforms.compute_global_transform(actor_entity) else {
         return;
     };
@@ -2233,7 +2246,7 @@ fn sync_inspected_live_resident(
         .iter()
         .filter(|(_, _, _, v)| *v != Some(&Visibility::Hidden))
         .map(|(pick, actor, gtf, _)| {
-            let stable_id = extract_live_stable_id(pick.copied(), actor);
+            let stable_id = extract_live_stable_id(pick.copied(), actor, expedition.as_deref());
             let actor_key = actor.map_or_else(
                 || {
                     stable_id.map_or_else(
@@ -3426,6 +3439,34 @@ mod tests {
         assert_eq!(
             desire_assemblage_kind(sandbox_world::needs::DesireTag::SeekMedical as u8),
             AssemblageKind::CareOfTheSelfRest
+        );
+    }
+
+    #[test]
+    fn wave15_extract_live_stable_id_authenticates_bit63_residents_and_excludes_showcase_ids() {
+        let mut world = sandbox_world::Sandbox::new(42);
+        world.populate_regional_living_world(48);
+        let bit63_live = world
+            .agent_store()
+            .warm()
+            .iter()
+            .skip(1)
+            .map(|w| w.stable_id)
+            .find(|&id| id != 0 && (id & 0x8000_0000_0000_0000) != 0)
+            .expect("populated town has at least one live resident with bit 63 set");
+        let exp = Expedition::test_instance(world);
+
+        assert_eq!(
+            extract_live_stable_id(Some(PickableResidentId(bit63_live)), None, Some(&exp)),
+            Some(bit63_live),
+            "bit-63 live AgentStore resident must resolve cleanly when authenticated via Expedition"
+        );
+        let showcase_id = crate::character_cast::showcase_pickable_id("bear_hotline_carmy");
+        assert_ne!(showcase_id & 0x8000_0000_0000_0000, 0);
+        assert_eq!(
+            extract_live_stable_id(Some(PickableResidentId(showcase_id)), None, Some(&exp)),
+            None,
+            "non-AgentStore showcase pickable ID must remain excluded"
         );
     }
 }

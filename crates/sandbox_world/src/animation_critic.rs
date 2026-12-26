@@ -1,8 +1,9 @@
-//! `v38`–`v52` Quantitative Biomechanical Animation & Character Movement Critic (`A1`–`A32`).
+//! `v38`–`w15` Quantitative Biomechanical Animation & Character Movement Critic (`A1`–`A36`).
 //!
 //! Eliminates stiff, robotic, foot-sliding, or teleport-turning character locomotion by enforcing
-//! 32 clinical-biomechanics, zero-clip CCD, OGC cloth, and social micro-acting gates directly against
-//! live [`site_cast_sim`] trajectories, [`zeroclip_v14`], [`resident_dna`], and [`ai::social_acting`].
+//! 36 clinical-biomechanics, zero-clip CCD, OGC cloth, social micro-acting, and embodied terrain/
+//! micro-choreography gates directly against live [`site_cast_sim`] trajectories, [`biomech_v12`],
+//! [`zeroclip_v14`], [`resident_dna`], and [`ai::social_acting`].
 //!
 //! - **`A1` Stride-Velocity Foot-Slip Audit:** Verifies walking stride speed coupling holds mean
 //!   foot slip `< 5.0%` across Rue de Seine, Glacial Pier, Nuclear Apron & Alpine Climbers
@@ -108,6 +109,23 @@ pub struct RigBiomechSpec {
     pub v52_arm_reach_clamp_ratio: f32,
     pub v52_facs_channels: u32,
     pub v52_social_fallback_max_us: f32,
+    // `w15` (`P26` Embodied Locomotion & Micro-Choreography `A33`–`A36`):
+    pub p26_stance_slip_pct: f32,
+    pub p26_stance_slip_mm_per_step: f32,
+    pub p26_heel_strike_cadence_ok: bool,
+    pub p26_terrain_min_sole_clearance_mm: f32,
+    pub p26_terrain_max_ankle_sink_mm: f32,
+    pub p26_terrain_max_knee_hyperext_deg: f32,
+    pub p26_ada_ramp_grade_pct: f32,
+    pub p26_narrow_shoulder_yaw_deg: f32,
+    pub p26_passing_shoulder_clearance_mm: f32,
+    pub p26_curb_eye_lead_yaw_deg: f32,
+    pub p26_curb_head_yaw_deg: f32,
+    pub p26_curb_pause_speed_scale: f32,
+    pub p26_quintic_max_jerk_norm: f32,
+    pub p26_quintic_max_accel_jump: f32,
+    pub p26_quintic_c2_passed: bool,
+    pub p26_dynamics_bounded_ok: bool,
 }
 
 impl RigBiomechSpec {
@@ -381,6 +399,9 @@ impl RigBiomechSpec {
         }
         let pelvis_thorax_corr = p_sum / (p2_sum * t2_sum).sqrt().max(1e-6);
 
+        // 7. Live Wave 15 (`P26`) embodied locomotion & micro-choreography telemetry (`A33`–`A36`).
+        let p26 = probe_p26_live_locomotion_metrics();
+
         Self {
             clip_count: ActorPosture::CLIP_COUNT,
             crossfade_blend_s,
@@ -433,6 +454,22 @@ impl RigBiomechSpec {
             v52_arm_reach_clamp_ratio: reach_ratio,
             v52_facs_channels: social_probe.facs_24.len() as u32,
             v52_social_fallback_max_us: 100.0,
+            p26_stance_slip_pct: p26.max_slip_pct,
+            p26_stance_slip_mm_per_step: p26.max_slip_mm_per_step,
+            p26_heel_strike_cadence_ok: p26.cadence_ok,
+            p26_terrain_min_sole_clearance_mm: p26.min_sole_clearance_mm,
+            p26_terrain_max_ankle_sink_mm: p26.max_ankle_sink_mm,
+            p26_terrain_max_knee_hyperext_deg: p26.max_knee_hyperext_deg,
+            p26_ada_ramp_grade_pct: p26.ada_ramp_grade_pct,
+            p26_narrow_shoulder_yaw_deg: p26.narrow_shoulder_yaw_deg,
+            p26_passing_shoulder_clearance_mm: p26.passing_shoulder_clearance_mm,
+            p26_curb_eye_lead_yaw_deg: p26.curb_eye_lead_yaw_deg,
+            p26_curb_head_yaw_deg: p26.curb_head_yaw_deg,
+            p26_curb_pause_speed_scale: p26.curb_pause_speed_scale,
+            p26_quintic_max_jerk_norm: p26.quintic_max_jerk_norm,
+            p26_quintic_max_accel_jump: p26.quintic_max_accel_jump,
+            p26_quintic_c2_passed: p26.quintic_c2_passed,
+            p26_dynamics_bounded_ok: p26.dynamics_bounded_ok,
         }
     }
 
@@ -553,7 +590,276 @@ fn stride_locked_slip_pct(dna: ResidentDNA, posture: ActorPosture, v_ground: f32
     ((v_ground - v_anim).abs() / v_ground) * 100.0
 }
 
-/// Run the full 6-gate Biomechanical Animation & Character Movement Critic (`A1`–`A6`).
+struct P26LiveLocomotionMetrics {
+    max_slip_pct: f32,
+    max_slip_mm_per_step: f32,
+    heel_strikes_left: u32,
+    heel_strikes_right: u32,
+    crown_roll_deg: f32,
+    cadence_ok: bool,
+    min_sole_clearance_mm: f32,
+    max_ankle_sink_mm: f32,
+    max_knee_hyperext_deg: f32,
+    curb_dy_m: f32,
+    stair_dy_m: f32,
+    ada_ramp_grade_pct: f32,
+    narrow_shoulder_yaw_deg: f32,
+    passing_shoulder_clearance_mm: f32,
+    curb_eye_lead_yaw_deg: f32,
+    curb_head_yaw_deg: f32,
+    curb_pause_speed_scale: f32,
+    curb_eye_leads_head: bool,
+    quintic_max_jerk_norm: f32,
+    quintic_max_accel_jump: f32,
+    quintic_c2_passed: bool,
+    accel_lean_deg: f32,
+    stop_settle_peak_deg: f32,
+    umbrella_pitch_deg: f32,
+    umbrella_roll_deg: f32,
+    dynamics_bounded_ok: bool,
+}
+
+fn probe_p26_live_locomotion_metrics() -> P26LiveLocomotionMetrics {
+    use crate::biomech_v12::{
+        FootwearSpecV12, TerrainFootPlantInput, TerrainSurfaceProfile,
+        compute_locomotion_dynamics_overlay, compute_narrow_passage_shoulder_yaw,
+        compute_passing_shoulder_clearance_mm, evaluate_crosswalk_curb_scan,
+        evaluate_posture_inertializer_chain_audit, evaluate_quintic_transition_jerk,
+        evaluate_terrain_foot_plant,
+    };
+
+    // A33 probe: live 60 Hz walk across level ground & 2.0% parabolic road crown (4.0 s).
+    let dt = 1.0 / 60.0_f32;
+    let speed = 1.35_f32;
+    let stride = 1.30_f32;
+    let mut phase = 0.0_f32;
+    let mut max_slip_pct = 0.0_f32;
+    let mut max_slip_mm = 0.0_f32;
+    let mut hs_left = 0_u32;
+    let mut hs_right = 0_u32;
+    let mut to_left = 0_u32;
+    let mut to_right = 0_u32;
+    let mut max_crown_roll_deg = 0.0_f32;
+
+    for step in 0..240 {
+        let prev = phase;
+        phase = (phase + (speed / stride) * dt).rem_euclid(1.0);
+        let surface = if step < 120 {
+            TerrainSurfaceProfile::Level
+        } else {
+            TerrainSurfaceProfile::RoadParabolicCrown {
+                half_width_m: 3.5,
+                crown_grade_pct: 2.0,
+                lateral_offset_m: 1.75,
+            }
+        };
+        for is_left in [true, false] {
+            let out = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                surface,
+                prev_stride_phase: prev,
+                stride_phase: phase,
+                stride_len_m: stride,
+                ground_speed_mps: speed,
+                dt_s: dt,
+                is_left,
+                foot_lateral_offset_m: if is_left { 0.105 } else { -0.105 },
+                ..TerrainFootPlantInput::default()
+            });
+            max_slip_pct = max_slip_pct.max(out.stance_slip_pct);
+            max_slip_mm = max_slip_mm.max(out.stance_slip_mm_per_step);
+            if step >= 120 {
+                max_crown_roll_deg =
+                    max_crown_roll_deg.max(out.foot_ground_roll.abs().to_degrees());
+            }
+            if out.heel_strike_event {
+                if is_left {
+                    hs_left += 1;
+                } else {
+                    hs_right += 1;
+                }
+            }
+            if out.toe_off_event {
+                if is_left {
+                    to_left += 1;
+                } else {
+                    to_right += 1;
+                }
+            }
+        }
+    }
+    let cadence_ok = (3..=5).contains(&hs_left)
+        && (3..=5).contains(&hs_right)
+        && (3..=5).contains(&to_left)
+        && (3..=5).contains(&to_right)
+        && max_crown_roll_deg >= 0.45;
+
+    // A34 probe: 15 cm curb sweep, 8.33% ADA curb-cut sweep, and 17.5 cm stair riser (+/-1).
+    let mut min_sole_mm = f32::MAX;
+    let mut max_sink_mm = 0.0_f32;
+    let mut max_hyperext_deg = 0.0_f32;
+    let mut curb_dy_m = 0.0_f32;
+    let mut stair_dy_m = 0.0_f32;
+    let ada_grade_pct = 8.33_f32;
+
+    for fw in [
+        FootwearSpecV12::FLAT_DEFAULT,
+        FootwearSpecV12::CATALOG_16[0],
+        FootwearSpecV12::CATALOG_16[4],
+        FootwearSpecV12::CATALOG_16[7],
+    ] {
+        for s_idx in 0..=10 {
+            let p = s_idx as f32 / 10.0;
+            let curb_out = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                surface: TerrainSurfaceProfile::CurbStep {
+                    curb_height_m: 0.15,
+                    step_progress_01: p,
+                },
+                prev_stride_phase: 0.10,
+                stride_phase: 0.12,
+                footwear: fw,
+                ..TerrainFootPlantInput::default()
+            });
+            if s_idx == 10 {
+                curb_dy_m = curb_dy_m.max(curb_out.foot_ground_dy);
+            }
+            min_sole_mm = min_sole_mm.min(curb_out.sole_clearance_mm);
+            max_sink_mm = max_sink_mm.max(curb_out.ankle_sink_mm);
+            max_hyperext_deg = max_hyperext_deg.max(curb_out.knee_hyperextension_deg);
+
+            let fwd = -0.25 + 0.50 * p;
+            let ada_out = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                surface: TerrainSurfaceProfile::AdaCurbCut {
+                    slope_grade_pct: ada_grade_pct,
+                    forward_offset_m: fwd,
+                },
+                prev_stride_phase: 0.14,
+                stride_phase: 0.16,
+                footwear: fw,
+                ..TerrainFootPlantInput::default()
+            });
+            min_sole_mm = min_sole_mm.min(ada_out.sole_clearance_mm);
+            max_sink_mm = max_sink_mm.max(ada_out.ankle_sink_mm);
+            max_hyperext_deg = max_hyperext_deg.max(ada_out.knee_hyperextension_deg);
+        }
+        for delta in [-1_i8, 0, 1] {
+            let stair_out = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+                surface: TerrainSurfaceProfile::StairRiser {
+                    riser_height_m: 0.175,
+                    tread_depth_m: 0.29,
+                    step_index_delta: delta,
+                },
+                prev_stride_phase: 0.10,
+                stride_phase: 0.12,
+                footwear: fw,
+                ..TerrainFootPlantInput::default()
+            });
+            if delta == 1 {
+                stair_dy_m = stair_dy_m.max(stair_out.foot_ground_dy);
+            }
+            min_sole_mm = min_sole_mm.min(stair_out.sole_clearance_mm);
+            max_sink_mm = max_sink_mm.max(stair_out.ankle_sink_mm);
+            max_hyperext_deg = max_hyperext_deg.max(stair_out.knee_hyperextension_deg);
+        }
+    }
+
+    // A35 probe: narrow-passage shoulder turn-in (14..=22 deg, >= 45 mm clearance) + curb-pause scan.
+    let yaw_a = compute_narrow_passage_shoulder_yaw(1.18, 0.50, 1.0, 1.0);
+    let yaw_b = compute_narrow_passage_shoulder_yaw(1.18, 0.50, -1.0, 1.0);
+    let narrow_shoulder_yaw_deg = yaw_a.abs().to_degrees();
+    let passing_shoulder_clearance_mm =
+        compute_passing_shoulder_clearance_mm(0.50, 0.23, 0.13, yaw_a, yaw_b);
+
+    let mut peak_eye_deg = 0.0_f32;
+    let mut peak_head_deg = 0.0_f32;
+    let mut max_active_speed_scale = 0.0_f32;
+    let mut saw_left = false;
+    let mut saw_right = false;
+    for fi in 0..120 {
+        let dwell = fi as f32 * (1.90 / 120.0);
+        let scan = evaluate_crosswalk_curb_scan(0.35, dwell, true);
+        if scan.active {
+            let e_deg = scan.eye_lead_yaw_rad.to_degrees();
+            let h_deg = scan.head_yaw_rad.to_degrees();
+            peak_eye_deg = peak_eye_deg.max(e_deg.abs());
+            peak_head_deg = peak_head_deg.max(h_deg.abs());
+            max_active_speed_scale = max_active_speed_scale.max(scan.speed_scale);
+            if e_deg >= 38.0 {
+                saw_left = true;
+            }
+            if e_deg <= -38.0 {
+                saw_right = true;
+            }
+        }
+    }
+    let onset = evaluate_crosswalk_curb_scan(0.35, 0.12, true);
+    let mirror = evaluate_crosswalk_curb_scan(0.35, 0.40, false);
+    let right_first = evaluate_crosswalk_curb_scan(0.35, 0.40, true);
+    let curb_eye_leads_head = saw_left
+        && saw_right
+        && onset.eye_lead_yaw_rad.abs() > onset.head_yaw_rad.abs() + 0.25
+        && (mirror.eye_lead_yaw_rad + right_first.eye_lead_yaw_rad).abs() < 1e-4;
+
+    // A36 probe: Bollo quintic C2 jerk smoothness + accel lean / stop-settle / wind-angled umbrella tilt.
+    let single_q = evaluate_quintic_transition_jerk(0.60, 0.15, 0.30, 60);
+    let chain_q = evaluate_posture_inertializer_chain_audit(48);
+    let quintic_max_jerk_norm = single_q.max_jerk_norm.max(chain_q.max_jerk_norm);
+    let quintic_max_accel_jump = single_q
+        .max_step_accel_jump
+        .max(chain_q.max_step_accel_jump);
+    let quintic_c2_passed = single_q.passed && chain_q.passed;
+
+    let accel_ov = compute_locomotion_dynamics_overlay(2.4, 1.3, -1.0, [0.0, 0.0], false);
+    let mut settle_peak_rad = 0.0_f32;
+    for si in 0..90 {
+        let st = si as f32 / 60.0;
+        let ov = compute_locomotion_dynamics_overlay(0.0, 0.0, st, [0.0, 0.0], false);
+        settle_peak_rad = settle_peak_rad.max(ov.stop_settle_pitch_rad.abs());
+    }
+    let settle_end = compute_locomotion_dynamics_overlay(0.0, 0.0, 1.6, [0.0, 0.0], false);
+    let storm_ov = compute_locomotion_dynamics_overlay(0.2, 1.3, -1.0, [-6.5, -7.5], true);
+    let dry_ov = compute_locomotion_dynamics_overlay(0.2, 1.3, -1.0, [-6.5, -7.5], false);
+    let dynamics_bounded_ok = accel_ov.pitch_rad > 0.05
+        && accel_ov.pitch_rad <= 0.24
+        && (0.010..=0.055).contains(&settle_peak_rad)
+        && settle_end.stop_settle_pitch_rad.abs() < 0.002
+        && storm_ov.umbrella_pitch_rad > 0.15
+        && storm_ov.umbrella_pitch_rad <= 0.43
+        && storm_ov.umbrella_roll_rad > 0.10
+        && storm_ov.umbrella_roll_rad <= 0.43
+        && dry_ov.umbrella_pitch_rad == 0.0
+        && dry_ov.umbrella_roll_rad == 0.0;
+
+    P26LiveLocomotionMetrics {
+        max_slip_pct,
+        max_slip_mm_per_step: max_slip_mm,
+        heel_strikes_left: hs_left,
+        heel_strikes_right: hs_right,
+        crown_roll_deg: max_crown_roll_deg,
+        cadence_ok,
+        min_sole_clearance_mm: min_sole_mm,
+        max_ankle_sink_mm: max_sink_mm,
+        max_knee_hyperext_deg: max_hyperext_deg,
+        curb_dy_m,
+        stair_dy_m,
+        ada_ramp_grade_pct: ada_grade_pct,
+        narrow_shoulder_yaw_deg,
+        passing_shoulder_clearance_mm,
+        curb_eye_lead_yaw_deg: peak_eye_deg,
+        curb_head_yaw_deg: peak_head_deg,
+        curb_pause_speed_scale: max_active_speed_scale,
+        curb_eye_leads_head,
+        quintic_max_jerk_norm,
+        quintic_max_accel_jump,
+        quintic_c2_passed,
+        accel_lean_deg: accel_ov.pitch_rad.to_degrees(),
+        stop_settle_peak_deg: settle_peak_rad.to_degrees(),
+        umbrella_pitch_deg: storm_ov.umbrella_pitch_rad.to_degrees(),
+        umbrella_roll_deg: storm_ov.umbrella_roll_rad.to_degrees(),
+        dynamics_bounded_ok,
+    }
+}
+
+/// Run the full 36-gate Biomechanical Animation & Character Movement Critic (`A1`–`A36`).
 pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticReport {
     // 1. Sample ALL moving sites at 30 Hz over 45 seconds to audit live foot-slip, turn velocity & zero teleports!
     let dt = 1.0 / 30.0_f32;
@@ -1045,6 +1351,72 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
         && slm_us_per_call < f64::from(rig.v52_social_fallback_max_us);
     let a32_score = if a32_ok { 98.6 } else { 38.0 };
 
+    // Live Wave 15 (`P26`) embodied locomotion & micro-choreography verification (`A33`–`A36`).
+    let p26 = probe_p26_live_locomotion_metrics();
+
+    // Gate A33: Stance foot slip (< 2.0% & < 8 mm/step) + sub-frame heel-strike cadence on level & 2.0% road crown.
+    let eff_slip_pct = p26.max_slip_pct.max(rig.p26_stance_slip_pct);
+    let eff_slip_mm = p26
+        .max_slip_mm_per_step
+        .max(rig.p26_stance_slip_mm_per_step);
+    let a33_ok = eff_slip_pct < 2.0
+        && eff_slip_mm < 8.0
+        && p26.cadence_ok
+        && rig.p26_heel_strike_cadence_ok
+        && p26.crown_roll_deg >= 0.45;
+    let a33_score = if a33_ok {
+        (99.0 - eff_slip_pct * 2.0).clamp(90.0, 99.0)
+    } else {
+        36.0
+    };
+
+    // Gate A34: 15 cm curb, <= 8.33% ADA curb-cut, and 17.5 cm stair riser 2-bone knee-pole IK
+    // sole clearance (>= 0 mm, 0 mm ankle sink, 0 deg knee hyperextension).
+    let eff_min_sole_mm = p26
+        .min_sole_clearance_mm
+        .min(rig.p26_terrain_min_sole_clearance_mm);
+    let eff_max_sink_mm = p26.max_ankle_sink_mm.max(rig.p26_terrain_max_ankle_sink_mm);
+    let eff_max_hyperext_deg = p26
+        .max_knee_hyperext_deg
+        .max(rig.p26_terrain_max_knee_hyperext_deg);
+    let a34_ok = eff_min_sole_mm >= 0.0
+        && eff_max_sink_mm <= 0.001
+        && eff_max_hyperext_deg <= 0.001
+        && (p26.curb_dy_m - 0.15).abs() < 0.005
+        && (p26.stair_dy_m - 0.175).abs() < 0.005
+        && rig.p26_ada_ramp_grade_pct > 0.0
+        && rig.p26_ada_ramp_grade_pct <= 8.33;
+    let a34_score = if a34_ok { 98.8 } else { 34.0 };
+
+    // Gate A35: Narrow-passage passing shoulder turn-in (14..=22 deg, clearance >= 45 mm) +
+    // crosswalk curb-pause look-left-right eye-lead saccade verification.
+    let a35_ok = (14.0..=22.0).contains(&p26.narrow_shoulder_yaw_deg)
+        && (14.0..=22.0).contains(&rig.p26_narrow_shoulder_yaw_deg)
+        && p26.passing_shoulder_clearance_mm >= 45.0
+        && rig.p26_passing_shoulder_clearance_mm >= 45.0
+        && p26.curb_eye_leads_head
+        && (38.0..=52.0).contains(&p26.curb_eye_lead_yaw_deg)
+        && (38.0..=52.0).contains(&rig.p26_curb_eye_lead_yaw_deg)
+        && (24.0..=34.0).contains(&p26.curb_head_yaw_deg)
+        && (24.0..=34.0).contains(&rig.p26_curb_head_yaw_deg)
+        && (0.0..0.25).contains(&p26.curb_pause_speed_scale)
+        && (0.0..0.25).contains(&rig.p26_curb_pause_speed_scale);
+    let a35_score = if a35_ok { 98.6 } else { 36.0 };
+
+    // Gate A36: Bollo quintic posture-transition C2 jerk smoothness + acceleration lean /
+    // stop-settle rebound / wind-angled umbrella tilt bounded stability.
+    let eff_jerk_norm = p26.quintic_max_jerk_norm.max(rig.p26_quintic_max_jerk_norm);
+    let eff_accel_jump = p26
+        .quintic_max_accel_jump
+        .max(rig.p26_quintic_max_accel_jump);
+    let a36_ok = p26.quintic_c2_passed
+        && rig.p26_quintic_c2_passed
+        && eff_jerk_norm <= 2.5
+        && eff_accel_jump <= 6.5
+        && p26.dynamics_bounded_ok
+        && rig.p26_dynamics_bounded_ok;
+    let a36_score = if a36_ok { 98.7 } else { 35.0 };
+
     let checks = vec![
         AnimationCheckItem {
             id: "A1",
@@ -1437,6 +1809,68 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
             ),
             remediation: (!a32_ok).then(|| "Ensure deterministic weighted-decision social fallback executes in < 0.1 ms".into()),
         },
+        AnimationCheckItem {
+            id: "A33",
+            label: "w15 P26 Stance Foot Slip (<2%, <8mm/step) & Sub-Frame Heel-Strike Cadence (Level + 2.0% Crown)",
+            score_0_100: a33_score,
+            passed: a33_ok,
+            evidence: format!(
+                "slip={:.2}% ({:.2}mm/step), strikes=(L:{},R:{}), crown_roll={:.2}°",
+                eff_slip_pct,
+                eff_slip_mm,
+                p26.heel_strikes_left,
+                p26.heel_strikes_right,
+                p26.crown_roll_deg
+            ),
+            remediation: (!a33_ok).then(|| "Lock stance foot sweep to ground speed (<2%, <8mm/step) and emit sub-frame heel-strike triggers".into()),
+        },
+        AnimationCheckItem {
+            id: "A34",
+            label: "w15 P26 15cm Curb, <=8.33% ADA Curb-Cut & 17.5cm Stair 2-Bone Knee-Pole IK (0mm Sink, 0° Hyperext)",
+            score_0_100: a34_score,
+            passed: a34_ok,
+            evidence: format!(
+                "min_sole={:+.2}mm, ankle_sink={:.2}mm, knee_hyperext={:.2}°, curb={:.3}m, stair={:.3}m, ada={:.2}%",
+                eff_min_sole_mm,
+                eff_max_sink_mm,
+                eff_max_hyperext_deg,
+                p26.curb_dy_m,
+                p26.stair_dy_m,
+                rig.p26_ada_ramp_grade_pct
+            ),
+            remediation: (!a34_ok).then(|| "Couple solve_leg_3rocker_v12 against curb/ADA/stair surfaces with >=0mm sole clearance & 0 deg hyperextension".into()),
+        },
+        AnimationCheckItem {
+            id: "A35",
+            label: "w15 P26 Narrow-Passage Shoulder Turn-In (14..=22°, >=45mm) & Crosswalk Curb-Pause Eye-Lead Scan",
+            score_0_100: a35_score,
+            passed: a35_ok,
+            evidence: format!(
+                "shoulder_yaw={:.1}° (clr={:.1}mm >=45mm), curb_eye={:.1}°, curb_head={:.1}°, pause_spd={:.2}",
+                rig.p26_narrow_shoulder_yaw_deg,
+                rig.p26_passing_shoulder_clearance_mm,
+                rig.p26_curb_eye_lead_yaw_deg,
+                rig.p26_curb_head_yaw_deg,
+                rig.p26_curb_pause_speed_scale
+            ),
+            remediation: (!a35_ok).then(|| "Engage C2-quintic 14-22 deg shoulder turn-in and eye-lead crosswalk look-left-right curb pause".into()),
+        },
+        AnimationCheckItem {
+            id: "A36",
+            label: "w15 P26 Bollo Quintic C2 Posture-Transition Smoothness & Accel/Settle/Wind-Umbrella Stability",
+            score_0_100: a36_score,
+            passed: a36_ok,
+            evidence: format!(
+                "jerk_norm={:.2} (<=2.5), accel_jump={:.2} (<=6.5), lean={:.1}°, settle={:.2}°, umb=({:.1}°,{:.1}°)",
+                eff_jerk_norm,
+                eff_accel_jump,
+                p26.accel_lean_deg,
+                p26.stop_settle_peak_deg,
+                p26.umbrella_pitch_deg,
+                p26.umbrella_roll_deg
+            ),
+            remediation: (!a36_ok).then(|| "Step transitions via C2 Bollo quintic PostureInertializer and bound accel/settle/umbrella dynamics".into()),
+        },
     ];
 
     let passed_count = checks.iter().filter(|c| c.passed).count();
@@ -1460,7 +1894,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v52_animation_biomech_critic_passes_all_32_gates() {
+    fn v52_animation_biomech_critic_passes_all_36_gates() {
         let rig = RigBiomechSpec::from_live_probe();
         assert_eq!(rig.held_prop_types, 10);
         assert!(rig.castle_courtyard_braziers >= 6);
@@ -1469,14 +1903,20 @@ mod tests {
         let rep = run_animation_biomech_critic(rig);
         assert!(
             rep.all_passed,
-            "live-probed v52 rig must pass all 32 animation biomech gates: {:#?}",
+            "live-probed w15 rig must pass all 36 animation biomech gates: {:#?}",
             rep.checks
         );
-        assert_eq!(rep.passed_count, 32);
-        assert_eq!(rep.total_count, 32);
+        assert_eq!(rep.passed_count, 36);
+        assert_eq!(rep.total_count, 36);
         assert!(rep.mean_score >= 96.0);
         assert!(rep.max_yaw_rate_rad_s <= 7.5);
         assert!(rep.max_linear_speed_mps <= 2.2);
+        for check in &rep.checks[32..36] {
+            println!(
+                "P26_GATE {} passed={} score={:.1} evidence={}",
+                check.id, check.passed, check.score_0_100, check.evidence
+            );
+        }
     }
 
     #[test]
@@ -1529,6 +1969,22 @@ mod tests {
             v52_arm_reach_clamp_ratio: 1.35,
             v52_facs_channels: 0,
             v52_social_fallback_max_us: 500.0,
+            p26_stance_slip_pct: 6.4,
+            p26_stance_slip_mm_per_step: 28.0,
+            p26_heel_strike_cadence_ok: false,
+            p26_terrain_min_sole_clearance_mm: -12.0,
+            p26_terrain_max_ankle_sink_mm: 12.0,
+            p26_terrain_max_knee_hyperext_deg: 5.5,
+            p26_ada_ramp_grade_pct: 14.0,
+            p26_narrow_shoulder_yaw_deg: 0.0,
+            p26_passing_shoulder_clearance_mm: 24.0,
+            p26_curb_eye_lead_yaw_deg: 0.0,
+            p26_curb_head_yaw_deg: 0.0,
+            p26_curb_pause_speed_scale: 1.0,
+            p26_quintic_max_jerk_norm: 60.0,
+            p26_quintic_max_accel_jump: 60.0,
+            p26_quintic_c2_passed: false,
+            p26_dynamics_bounded_ok: false,
         };
         let rep = run_animation_biomech_critic(broken_pre_v43);
         assert!(
@@ -1643,6 +2099,111 @@ mod tests {
         assert!(
             !rep.checks[31].passed,
             "A32 must reject > 100 us social fallback budget"
+        );
+        assert!(
+            !rep.checks[32].passed,
+            "A33 must reject > 2% / > 8mm stance foot slip"
+        );
+        assert!(
+            !rep.checks[33].passed,
+            "A34 must reject curb ankle sink, hyperextension & non-ADA ramp"
+        );
+        assert!(
+            !rep.checks[34].passed,
+            "A35 must reject missing shoulder turn-in & curb scan"
+        );
+        assert!(
+            !rep.checks[35].passed,
+            "A36 must reject jagged linear-snap transitions & unbounded dynamics"
+        );
+    }
+
+    #[test]
+    fn w15_a33_a36_adversarial_regressions_are_individually_rejected() {
+        use crate::biomech_v12::{
+            TerrainFootPlantInput, TerrainSurfaceProfile, audit_sampled_transition_jerk,
+            compute_passing_shoulder_clearance_mm, evaluate_terrain_foot_plant,
+        };
+
+        let base = RigBiomechSpec::from_live_probe();
+
+        // 1. Adversarial A33: synthetic uncoupled foot-slip measured live by `evaluate_terrain_foot_plant`.
+        let slip_out = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
+            surface: TerrainSurfaceProfile::Level,
+            prev_stride_phase: 0.10,
+            stride_phase: 0.1173,
+            stride_len_m: 1.30,
+            ground_speed_mps: 1.35,
+            dt_s: 1.0 / 60.0,
+            uncoupled_slip_bias_mps: 0.22, // ~16% foot skate!
+            ..TerrainFootPlantInput::default()
+        });
+        assert!(slip_out.stance_slip_pct > 10.0 && slip_out.stance_slip_mm_per_step > 50.0);
+        let rep_a33 = run_animation_biomech_critic(RigBiomechSpec {
+            p26_stance_slip_pct: slip_out.stance_slip_pct,
+            p26_stance_slip_mm_per_step: slip_out.stance_slip_mm_per_step,
+            ..base
+        });
+        assert!(!rep_a33.all_passed);
+        assert!(
+            !rep_a33.checks[32].passed,
+            "A33 MUST fail on synthetic foot slip"
+        );
+        assert!(
+            rep_a33.checks[33].passed && rep_a33.checks[34].passed && rep_a33.checks[35].passed
+        );
+
+        // 2. Adversarial A34: curb ankle sink (-15 mm) & knee hyperextension.
+        let rep_a34 = run_animation_biomech_critic(RigBiomechSpec {
+            p26_terrain_min_sole_clearance_mm: -15.0,
+            p26_terrain_max_ankle_sink_mm: 15.0,
+            p26_terrain_max_knee_hyperext_deg: 3.5,
+            ..base
+        });
+        assert!(!rep_a34.all_passed);
+        assert!(
+            !rep_a34.checks[33].passed,
+            "A34 MUST fail on curb ankle sink / hyperextension"
+        );
+        assert!(
+            rep_a34.checks[32].passed && rep_a34.checks[34].passed && rep_a34.checks[35].passed
+        );
+
+        // 3. Adversarial A35: missing shoulder turn-in (0 deg -> clearance < 45 mm) & no curb pause.
+        let flat_clr_mm = compute_passing_shoulder_clearance_mm(0.50, 0.23, 0.13, 0.0, 0.0);
+        assert!(flat_clr_mm < 45.0);
+        let rep_a35 = run_animation_biomech_critic(RigBiomechSpec {
+            p26_narrow_shoulder_yaw_deg: 0.0,
+            p26_passing_shoulder_clearance_mm: flat_clr_mm,
+            p26_curb_pause_speed_scale: 1.0,
+            ..base
+        });
+        assert!(!rep_a35.all_passed);
+        assert!(
+            !rep_a35.checks[34].passed,
+            "A35 MUST fail on missing shoulder turn-in / curb scan"
+        );
+        assert!(
+            rep_a35.checks[32].passed && rep_a35.checks[33].passed && rep_a35.checks[35].passed
+        );
+
+        // 4. Adversarial A36: jagged linear-snap posture transition measured live by `audit_sampled_transition_jerk`.
+        let linear_snap: Vec<f32> = (0..=60).map(|i| 0.60 * (1.0 - i as f32 / 60.0)).collect();
+        let bad_q = audit_sampled_transition_jerk(&linear_snap, 0.0, 0.30);
+        assert!(!bad_q.passed && bad_q.max_jerk_norm > 10.0);
+        let rep_a36 = run_animation_biomech_critic(RigBiomechSpec {
+            p26_quintic_max_jerk_norm: bad_q.max_jerk_norm,
+            p26_quintic_max_accel_jump: bad_q.max_step_accel_jump,
+            p26_quintic_c2_passed: bad_q.passed,
+            ..base
+        });
+        assert!(!rep_a36.all_passed);
+        assert!(
+            !rep_a36.checks[35].passed,
+            "A36 MUST fail on jagged linear-snap transition"
+        );
+        assert!(
+            rep_a36.checks[32].passed && rep_a36.checks[33].passed && rep_a36.checks[34].passed
         );
     }
 }

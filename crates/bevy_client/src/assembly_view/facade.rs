@@ -1,6 +1,153 @@
 //! Building geometry, exterior level shells, regional facades, and interior/doorway tiles.
 use super::*;
 
+/// Authentic `0.18 m` recessed architectural window reveal depth (`0.16–0.22 m` target band)
+/// emitted on near/mid regional & fallback facade openings (`facade.rs`).
+pub(crate) const FACADE_OPENING_REVEAL_DEPTH_M: f32 = 0.18;
+/// Projecting weathered sloped stone sill overhang (`+5.0 cm` past jamb face) paired with a dark
+/// under-sill shadow drip groove.
+pub(crate) const FACADE_OPENING_SILL_PROJECTION_M: f32 = 0.05;
+
+/// Emit genuine `18 cm` recessed architectural reveal geometry around a `RegionalFacade` opening:
+/// dressed left/right stone jamb reveals, dark-shadowed top soffit overhang, projecting sloped
+/// stone sill (`+5 cm` past jambs) with dark under-sill shadow drip, clean architectural lintel
+/// header, and parallax `Surface::FacadeGlass` interior backing behind non-shopfront sashes.
+pub(super) fn emit_recessed_facade_opening_surround(
+    batch: &mut Batch,
+    face: &FacadeFace,
+    opening: Opening,
+    frame: Tint,
+    glazing: Tint,
+    lod: Lod,
+    has_balcony: bool,
+) {
+    if lod == Lod::Far {
+        return;
+    }
+    let detail = face.outward_detail(batch);
+    let at = |lx: f32, ly: f32, lz: f32| face.base + face.rotation * Vec3::new(lx, ly, lz);
+    let shade = |t: Tint, k: f32| [t[0] * k, t[1] * k, t[2] * k, 1.0];
+    let w = opening.width;
+    let h = opening.height;
+    let cy = opening.center;
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+
+    // Outward wall face is at `z = -0.50` (`-Z` outward); glazing sits at `z = -0.451`.
+    // Dressed stone jambs span `-0.451 .. -0.631` (`FACADE_OPENING_REVEAL_DEPTH_M = 0.18 m` deep).
+    let glass_z = -0.451_f32;
+    let outer_z = glass_z - FACADE_OPENING_REVEAL_DEPTH_M;
+    let mid_z = 0.5 * (glass_z + outer_z);
+    let jamb_w = (0.082_f32).min(((0.98 - w) * 0.5).max(0.052));
+    let stone = shade(frame, 0.96);
+    let soffit_dark = color([0.055, 0.060, 0.068], 1.0);
+    let cheek_dark = color([0.095, 0.102, 0.114], 1.0);
+    let drip_dark = color([0.065, 0.070, 0.078], 1.0);
+
+    // 1. Left/right dressed stone jamb reveals + recessed dark inner cheeks.
+    for sign in [-1.0_f32, 1.0] {
+        detail.surface_oriented_box(
+            at(sign * (hw + jamb_w * 0.5 - 0.008), cy, mid_z),
+            Vec3::new(jamb_w, h + 0.06, FACADE_OPENING_REVEAL_DEPTH_M),
+            face.rotation,
+            stone,
+            Surface::TowerDressedStone,
+        );
+        detail.surface_oriented_box(
+            at(sign * (hw - 0.012), cy, mid_z + 0.004),
+            Vec3::new(0.028, h - 0.01, FACADE_OPENING_REVEAL_DEPTH_M - 0.008),
+            face.rotation,
+            cheek_dark,
+            Surface::ResidentialLimestone,
+        );
+    }
+
+    // 2. Dark-shadowed top soffit overhang + clean architectural lintel header & cornice fillet.
+    detail.surface_oriented_box(
+        at(0.0, cy + hh - 0.014, mid_z),
+        Vec3::new(w + 0.02, 0.044, FACADE_OPENING_REVEAL_DEPTH_M),
+        face.rotation,
+        soffit_dark,
+        Surface::ResidentialLimestone,
+    );
+    let lintel_w = (w + jamb_w * 2.0 + 0.06).min(0.99);
+    let lintel_d = FACADE_OPENING_REVEAL_DEPTH_M + 0.032;
+    let lintel_z = glass_z - lintel_d * 0.5;
+    detail.surface_oriented_box(
+        at(0.0, cy + hh + 0.062, lintel_z),
+        Vec3::new(lintel_w, 0.118, lintel_d),
+        face.rotation,
+        shade(frame, 1.04),
+        Surface::TowerDressedStone,
+    );
+    detail.surface_oriented_box(
+        at(0.0, cy + hh + 0.132, lintel_z - 0.012),
+        Vec3::new((lintel_w + 0.04).min(0.995), 0.036, lintel_d + 0.024),
+        face.rotation,
+        shade(frame, 1.09),
+        Surface::ResidentialLimestone,
+    );
+
+    // 3. Projecting sloped weathered stone sill (`+5 cm` past outer jamb face) + dark under-sill drip.
+    if !has_balcony {
+        let sill_d = FACADE_OPENING_REVEAL_DEPTH_M + FACADE_OPENING_SILL_PROJECTION_M;
+        let sill_z = glass_z - sill_d * 0.5;
+        let sill_w = (w + jamb_w * 2.0 + 0.05).min(0.99);
+        let sill_y = cy - hh - 0.042;
+        detail.surface_oriented_box(
+            at(0.0, sill_y, sill_z),
+            Vec3::new(sill_w, 0.078, sill_d),
+            face.rotation,
+            shade(frame, 1.06),
+            Surface::TowerDressedStone,
+        );
+        // Sloped outward water-shedding wash top catching sunlit specular edge.
+        let slope_rot = face.rotation * Quat::from_rotation_x(-0.14);
+        detail.surface_oriented_box(
+            at(0.0, sill_y + 0.034, sill_z - 0.008),
+            Vec3::new(sill_w - 0.016, 0.022, sill_d * 0.92),
+            slope_rot,
+            shade(frame, 1.12),
+            Surface::ResidentialLimestone,
+        );
+        // Crisp dark under-sill shadow drip undercut.
+        let drip_d = FACADE_OPENING_REVEAL_DEPTH_M + 0.022;
+        detail.surface_oriented_box(
+            at(0.0, sill_y - 0.048, glass_z - drip_d * 0.5),
+            Vec3::new(sill_w - 0.03, 0.028, drip_d),
+            face.rotation,
+            drip_dark,
+            Surface::ResidentialLimestone,
+        );
+    }
+
+    // 4. Deep parallax `Surface::FacadeGlass` interior backing seated cleanly behind the window sash
+    //    (`z = -0.404`, in front of flat grey recess backing `-0.388` and behind curtains `-0.412`).
+    if !matches!(opening.sash, Sash::Stocked | Sash::Domestic | Sash::Privacy) {
+        let pw = (w - 0.09).max(0.24) * 0.5;
+        let ph = (h - 0.09).max(0.24) * 0.5;
+        let pane_z = -0.404_f32;
+        let p = |x: f32, y: f32| at(x, cy + y, pane_z);
+        let pane_top = [
+            (glazing[0] * 0.65 + 0.06).clamp(0.06, 0.44),
+            (glazing[1] * 0.65 + 0.09).clamp(0.08, 0.44),
+            (glazing[2] * 0.65 + 0.12).clamp(0.10, 0.48),
+            1.0,
+        ];
+        let pane_bot = shade(pane_top, 0.72);
+        detail.projected_surface_face_colors(
+            [p(pw, -ph), p(-pw, -ph), p(-pw, ph), p(pw, ph)],
+            [pane_bot, pane_bot, pane_top, pane_top],
+            Surface::FacadeGlass,
+            super::surfaces::SurfaceProjection {
+                origin: p(pw, ph),
+                u: face.rotation * Vec3::NEG_X,
+                v: Vec3::NEG_Y,
+            },
+        );
+    }
+}
+
 /// Crisp matte charcoal-black architectural poché cut-plane albedo (LINDEN style, rendered via
 /// existing PBR `Surface::Concrete` handle with `0` new untextured `StandardMaterial`s).
 pub(super) const LINDEN_POCHE_RGB: [f32; 3] = [0.025, 0.028, 0.032];
@@ -2369,7 +2516,22 @@ impl RegionalFacade {
                     );
                 }
                 if let Some(opening) = window {
+                    let has_balcony = multi_storey_articulated
+                        && storey >= 1
+                        && storey + 1 < self.storeys
+                        && lod != Lod::Far
+                        && (axis + i32::from(storey)).rem_euclid(2) == 0
+                        && !(display && self.window_boxes.contains(&point));
                     opening.fit(batch, &face, point, lod, self.frame, self.glazing);
+                    emit_recessed_facade_opening_surround(
+                        batch,
+                        &face,
+                        opening,
+                        self.frame,
+                        self.glazing,
+                        lod,
+                        has_balcony,
+                    );
                     if display && self.window_boxes.contains(&point) {
                         frontage::planting_view::window_box(
                             face.outward_detail(batch),
@@ -2378,12 +2540,7 @@ impl RegionalFacade {
                             lod,
                             self.school == Some(worldgen::design::DesignSchool::ArtsAndCrafts),
                         );
-                    } else if multi_storey_articulated
-                        && storey >= 1
-                        && storey + 1 < self.storeys
-                        && lod != Lod::Far
-                        && (axis + i32::from(storey)).rem_euclid(2) == 0
-                    {
+                    } else if has_balcony {
                         let detail = face.outward_detail(batch);
                         let iron = color([0.16, 0.16, 0.18], 1.0);
                         let sill_y = opening.center - opening.height * 0.5 - 0.03;
@@ -2805,34 +2962,107 @@ pub(super) fn wall_tile(
             }
         }
         if detail % 5 < 2 {
-            panel(
-                0.0,
-                height * 0.60,
-                -0.531,
-                0.69,
-                height * 0.40,
-                0.061,
+            // Genuine `0.18 m` recessed window embrasure replacing flat surface-sticker boxes:
+            // dressed stone jambs, dark top soffit, projecting sloped stone sill (+5 cm) with dark
+            // drip shadow, architrave lintel, recessed cross mullions, and `Surface::FacadeGlass`.
+            let cy = height * 0.60;
+            let ww = 0.58_f32;
+            let wh = (height * 0.34).clamp(0.72, 1.32);
+            let hw = ww * 0.5;
+            let hh = wh * 0.5;
+            let glass_z = -0.506_f32;
+            let outer_z = glass_z - FACADE_OPENING_REVEAL_DEPTH_M;
+            let mid_z = 0.5 * (glass_z + outer_z);
+            let jamb_w = 0.085_f32;
+            let soffit_dark = color([0.055, 0.060, 0.068], 1.0);
+            let cheek_dark = color([0.10, 0.11, 0.12], 1.0);
+            for sign in [-1.0_f32, 1.0] {
+                batch.surface_oriented_box(
+                    face(sign * (hw + jamb_w * 0.5), cy, mid_z),
+                    Vec3::new(jamb_w, wh + 0.06, FACADE_OPENING_REVEAL_DEPTH_M),
+                    rotation,
+                    frame,
+                    Surface::TowerDressedStone,
+                );
+                batch.surface_oriented_box(
+                    face(sign * (hw - 0.012), cy, mid_z + 0.004),
+                    Vec3::new(0.026, wh, FACADE_OPENING_REVEAL_DEPTH_M - 0.008),
+                    rotation,
+                    cheek_dark,
+                    Surface::ResidentialLimestone,
+                );
+            }
+            // Dark top soffit overhang + clean stone lintel header.
+            batch.surface_oriented_box(
+                face(0.0, cy + hh - 0.015, mid_z),
+                Vec3::new(ww + 0.02, 0.044, FACADE_OPENING_REVEAL_DEPTH_M),
+                rotation,
+                soffit_dark,
+                Surface::ResidentialLimestone,
+            );
+            let lintel_d = FACADE_OPENING_REVEAL_DEPTH_M + 0.032;
+            batch.surface_oriented_box(
+                face(0.0, cy + hh + 0.060, glass_z - lintel_d * 0.5),
+                Vec3::new(ww + jamb_w * 2.0 + 0.08, 0.115, lintel_d),
+                rotation,
+                color(style.accent, 0.90),
+                Surface::TowerDressedStone,
+            );
+            // Projecting sloped stone sill (`+5 cm` past jamb face) + dark under-sill shadow drip.
+            let sill_d = FACADE_OPENING_REVEAL_DEPTH_M + FACADE_OPENING_SILL_PROJECTION_M;
+            let sill_y = cy - hh - 0.040;
+            let sill_w = ww + jamb_w * 2.0 + 0.07;
+            batch.surface_oriented_box(
+                face(0.0, sill_y, glass_z - sill_d * 0.5),
+                Vec3::new(sill_w, 0.076, sill_d),
+                rotation,
+                color(style.accent, 0.94),
+                Surface::TowerDressedStone,
+            );
+            let slope_rot = rotation * Quat::from_rotation_x(-0.14);
+            batch.surface_oriented_box(
+                face(0.0, sill_y + 0.032, glass_z - sill_d * 0.52),
+                Vec3::new(sill_w - 0.016, 0.022, sill_d * 0.92),
+                slope_rot,
+                color(style.accent, 1.02),
+                Surface::ResidentialLimestone,
+            );
+            let drip_d = FACADE_OPENING_REVEAL_DEPTH_M + 0.022;
+            batch.surface_oriented_box(
+                face(0.0, sill_y - 0.046, glass_z - drip_d * 0.5),
+                Vec3::new(sill_w - 0.04, 0.028, drip_d),
+                rotation,
+                soffit_dark,
+                Surface::ResidentialLimestone,
+            );
+            // Recessed sash central mullion & upper transom rail.
+            batch.surface_oriented_box(
+                face(0.0, cy, glass_z - 0.026),
+                Vec3::new(0.032, wh - 0.02, 0.034),
+                rotation,
                 frame,
+                Surface::ResidentialLimestone,
             );
-            panel(
-                0.0,
-                height * 0.60,
-                -0.570,
-                0.56,
-                height * 0.29,
-                0.019,
-                glazing,
-            );
-            panel(
-                0.0,
-                height * 0.60,
-                -0.589,
-                0.031,
-                height * 0.29,
-                0.027,
+            batch.surface_oriented_box(
+                face(0.0, cy + wh * 0.12, glass_z - 0.026),
+                Vec3::new(ww - 0.02, 0.032, 0.034),
+                rotation,
                 frame,
+                Surface::ResidentialLimestone,
             );
-            panel(0.0, height * 0.435, -0.573, 0.72, 0.049, 0.11, frame);
+            // Deep-recessed parallax `Surface::FacadeGlass` pane.
+            let p = |x: f32, y: f32| face(x, cy + y, glass_z);
+            let pane_bot = [glazing[0] * 0.72, glazing[1] * 0.72, glazing[2] * 0.72, 1.0];
+            batch.projected_surface_face_colors(
+                [p(hw, -hh), p(-hw, -hh), p(-hw, hh), p(hw, hh)],
+                [pane_bot, pane_bot, glazing, glazing],
+                Surface::FacadeGlass,
+                super::surfaces::SurfaceProjection {
+                    origin: p(hw, hh),
+                    u: rotation * Vec3::NEG_X,
+                    v: Vec3::NEG_Y,
+                },
+            );
         }
     }
 }
@@ -3222,6 +3452,119 @@ mod tests {
         assert_eq!(
             *app.world().get::<Visibility>(shell_ent).unwrap(),
             Visibility::Inherited
+        );
+    }
+
+    #[test]
+    fn recessed_facade_opening_surround_and_wall_tile_emit_deep_reveals_and_facade_glass() {
+        assert!(
+            (0.16..=0.22).contains(&FACADE_OPENING_REVEAL_DEPTH_M),
+            "facade reveal depth must sit in [0.16, 0.22] m"
+        );
+        assert!(
+            (0.04..=0.06).contains(&FACADE_OPENING_SILL_PROJECTION_M),
+            "facade sloped sill projection must sit in [0.04, 0.06] m"
+        );
+
+        let mut batch = Batch::default();
+        let face = FacadeFace {
+            base: Vec3::ZERO,
+            rotation: Quat::IDENTITY, // outward normal is -Z
+        };
+        let opening = Opening::new(Sash::DoubleHung, 0.78, 1.18, 1.85);
+        emit_recessed_facade_opening_surround(
+            &mut batch,
+            &face,
+            opening,
+            color([0.74, 0.71, 0.64], 1.0),
+            color([0.22, 0.34, 0.42], 1.0),
+            Lod::Near,
+            false,
+        );
+        let detail = batch
+            .exterior_details
+            .get(&0)
+            .expect("north (-Z) outward detail batch populated");
+        assert!(
+            detail
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::FacadeGlass),
+            "recessed opening surround must emit Surface::FacadeGlass interior backing"
+        );
+        assert!(
+            detail
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::TowerDressedStone),
+            "recessed opening surround must emit dressed stone jambs, sill, and lintel"
+        );
+        let glass_z = detail
+            .surface_quads
+            .iter()
+            .filter(|&&(_, s)| s == Surface::FacadeGlass)
+            .flat_map(|&(ii, _)| {
+                (ii..ii + 6).map(|k| detail.positions[detail.indices[k] as usize][2])
+            })
+            .fold(f32::INFINITY, f32::min);
+        let sill_min_z = detail
+            .positions
+            .iter()
+            .filter(|p| p[1] < opening.center - opening.height * 0.5 - 0.04)
+            .map(|p| p[2])
+            .fold(f32::INFINITY, f32::min);
+        let lintel_min_z = detail
+            .positions
+            .iter()
+            .filter(|p| p[1] > opening.center + opening.height * 0.5 + 0.04)
+            .map(|p| p[2])
+            .fold(f32::INFINITY, f32::min);
+        let jamb_min_z = detail
+            .positions
+            .iter()
+            .filter(|p| (p[1] - (opening.center + opening.height * 0.5 + 0.03)).abs() < 0.005)
+            .map(|p| p[2])
+            .fold(f32::INFINITY, f32::min);
+
+        assert!(
+            glass_z - jamb_min_z >= 0.16,
+            "jamb reveal must project >= 0.16 m outward from recessed glass (glass={glass_z:.3}, jamb={jamb_min_z:.3})"
+        );
+        assert!(
+            jamb_min_z - sill_min_z >= 0.04,
+            "sloped sill must project >= 0.04 m past outer jamb face (jamb={jamb_min_z:.3}, sill={sill_min_z:.3})"
+        );
+        assert!(
+            lintel_min_z <= jamb_min_z - 0.02,
+            "architectural lintel header must project past jamb face (jamb={jamb_min_z:.3}, lintel={lintel_min_z:.3})"
+        );
+
+        // Fallback `wall_tile` windows must also emit >= 0.16 m recessed reveals & `Surface::FacadeGlass`.
+        let mut wall_batch = Batch::default();
+        let kit = Kit::default();
+        wall_tile(
+            &mut wall_batch,
+            Vec3::ZERO,
+            [true, false, false, false],
+            kit.style(Role::Wall),
+            Lod::Near,
+            1, // `1 % 5 < 2` -> emits window
+        );
+        assert!(
+            wall_batch
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::FacadeGlass),
+            "wall_tile window must emit recessed Surface::FacadeGlass instead of flat limestone"
+        );
+        let wt_min_z = wall_batch
+            .positions
+            .iter()
+            .map(|p| p[2])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            wt_min_z <= -0.506 - FACADE_OPENING_REVEAL_DEPTH_M - 0.04,
+            "wall_tile window must emit deep reveal + projecting sill (min_z={wt_min_z:.3})"
         );
     }
 }
