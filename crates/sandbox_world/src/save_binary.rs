@@ -55,6 +55,9 @@ static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug)]
 pub struct LazyChunkBlock {
     pub block: (i32, i32),
+    // Deferred payloads are copied unchanged when resaving. Track which
+    // resident positions still use the layout predating fitted town rooms.
+    refit_town: bool,
     pub agent_count: u32,
     pub uncompressed_len: u32,
     pub chunk_blake3: [u8; 32],
@@ -73,6 +76,8 @@ struct DirtyTileBlock {
 #[derive(Serialize)]
 struct GlobalBinarySnapshot<'a> {
     snapshot: GlobalSnapshotBody<'a>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    unfitted_blocks: BTreeSet<(i32, i32)>,
     parking: &'a ParkingLedger,
     tiers: &'a TierSim,
     #[serde(default)]
@@ -84,6 +89,8 @@ struct GlobalBinarySnapshot<'a> {
 #[derive(Serialize, Deserialize)]
 struct GlobalBinarySnapshotOwned {
     snapshot: Snapshot,
+    #[serde(default)]
+    unfitted_blocks: BTreeSet<(i32, i32)>,
     parking: ParkingLedger,
     tiers: TierSim,
     #[serde(default)]
@@ -1177,6 +1184,8 @@ impl LivingWorldBinarySnapshot {
 struct GlobalSnapshotBody<'a> {
     schema_version: u32,
     generator_version: u32,
+    #[serde(skip_serializing_if = "crate::save::TownLayout::is_unfitted")]
+    town_layout: crate::save::TownLayout,
     #[serde(skip_serializing_if = "Option::is_none")]
     world_features: Option<crate::save::SavedWorldFeatures>,
     seed: u64,
@@ -1658,6 +1667,7 @@ fn read_block_table(
         let compressed_bytes = cur.take(compressed_len)?.to_vec();
         let block = LazyChunkBlock {
             block: (bx, by),
+            refit_town: false,
             agent_count,
             uncompressed_len,
             chunk_blake3,
@@ -1671,7 +1681,10 @@ fn read_block_table(
     Ok(blocks)
 }
 
-fn decode_chunk_block(block: &LazyChunkBlock) -> Result<DecodedChunk, SaveError> {
+fn decode_chunk_block(
+    block: &LazyChunkBlock,
+    world: &crate::Sandbox,
+) -> Result<DecodedChunk, SaveError> {
     let raw = decompress_deflate(&block.compressed_bytes, block.uncompressed_len as usize)?;
     if *blake3::hash(&raw).as_bytes() != block.chunk_blake3 {
         return Err(SaveError::CorruptChecksum);
@@ -1888,6 +1901,13 @@ fn decode_chunk_block(block: &LazyChunkBlock) -> Result<DecodedChunk, SaveError>
     if cur.pos != raw.len() {
         return Err(SaveError::Binary("trailing bytes in chunk block".into()));
     }
+    if block.refit_town {
+        for agent in &mut agents {
+            if world.refit_resident(&mut agent.kinematic) {
+                agent.cold_path = None;
+            }
+        }
+    }
     Ok(DecodedChunk {
         opened_doors,
         opened_storey_doors,
@@ -1922,6 +1942,7 @@ impl crate::Sandbox {
         let body = GlobalSnapshotBody {
             schema_version: SAVE_SCHEMA_VERSION,
             generator_version: self.generation_version(),
+            town_layout: self.town_layout(),
             world_features: self.saved_world_features(),
             seed: self.seed(),
             player: self.player,
@@ -2001,6 +2022,12 @@ impl crate::Sandbox {
         };
         let global_env = GlobalBinarySnapshot {
             snapshot: body,
+            unfitted_blocks: self
+                .lazy_chunks
+                .values()
+                .filter(|block| block.refit_town)
+                .map(|block| block.block)
+                .collect(),
             parking: &self.parking,
             tiers: &self.tiers,
             total_agent_slots: self.agents.slot_len() as u32,
@@ -2299,7 +2326,9 @@ impl crate::Sandbox {
             ));
         }
         let blocks = read_block_table(&mut cur, chunk_count, total_slots)?;
+        let layout = global_owned.snapshot.town_layout;
         let mut sandbox = Self::decode_snapshot(global_owned.snapshot, existing, cache)?;
+        let refit = layout.needs_refit(&sandbox);
         sandbox.parking = global_owned.parking;
         sandbox.tiers = global_owned.tiers;
         sandbox
@@ -2311,6 +2340,9 @@ impl crate::Sandbox {
             .and_then(|lw| lw.player_apparel);
         if let Some(lw) = global_owned.living_world {
             lw.apply_to_sandbox(&mut sandbox)?;
+            if refit {
+                sandbox.refit_town_bindings();
+            }
         }
 
         let player = sandbox.player();
@@ -2322,7 +2354,8 @@ impl crate::Sandbox {
         let mut eager_curtains = BTreeSet::new();
         let mut eager_caches = BTreeSet::new();
 
-        for block in blocks {
+        for mut block in blocks {
+            block.refit_town = refit || global_owned.unfitted_blocks.contains(&block.block);
             let (bx, by) = block.block;
             let cx = i64::from(bx) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
             let cy = i64::from(by) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
@@ -2331,7 +2364,7 @@ impl crate::Sandbox {
             let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
 
             if dist_sq <= active_limit_sq {
-                let decoded = decode_chunk_block(&block)?;
+                let decoded = decode_chunk_block(&block, &sandbox)?;
                 sandbox.apply_decoded_chunk(
                     decoded,
                     &mut eager_doors,
@@ -2518,7 +2551,7 @@ impl crate::Sandbox {
         let Some(block) = self.lazy_chunks.get(&block_coord) else {
             return Ok(false);
         };
-        let decoded = decode_chunk_block(block)?;
+        let decoded = decode_chunk_block(block, self)?;
         // Leave the deferred bytes intact on any validation failure.
         for &d in &decoded.opened_storey_doors {
             if !self.valid_storey_door(d) {
@@ -2634,6 +2667,69 @@ mod tests {
     use super::*;
     use crate::agents::{TrajectorySample, atomic_code, venue_tag};
     use crate::needs::DesireTag;
+
+    #[test]
+    fn deferred_town_positions_survive_resave_and_json_export_without_loading_the_live_world() {
+        let mut world =
+            crate::Sandbox::new_region_version(42, worldgen::PCG_V3_REGION_GENERATOR_VERSION)
+                .unwrap();
+        let handle = world.shared_worldgen();
+        let crate::WorldSource::Region(region) = handle.as_ref() else {
+            unreachable!()
+        };
+        let (blocked, expected) = region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|t| &t.buildings)
+            .filter(|b| b.storeys > 1 && b.door_world.x.abs_diff(world.player().x) > 2000)
+            .find_map(|b| {
+                let fx = region.shared_town_interior(b.id)?;
+                fx.interior_tiles
+                    .iter()
+                    .find_map(|&p| world.refit_point(p, 1).map(|free| (p, free)))
+            })
+            .unwrap();
+        world.ensure_player_agent();
+        let npc = world
+            .agents
+            .spawn(
+                AgentKinematic {
+                    pos_x: blocked.x,
+                    pos_y: blocked.y,
+                    goal_x: blocked.x,
+                    goal_y: blocked.y,
+                    level: 1,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+        let mut deferred = world
+            .restore_matching_binary(&world.to_binary().unwrap())
+            .unwrap();
+        let coord = block_coord(blocked);
+        deferred.lazy_chunks.get_mut(&coord).unwrap().refit_town = true;
+        let data = deferred.to_binary().unwrap();
+        let mut loaded = world.restore_matching_binary(&data).unwrap();
+        assert!(!loaded.agents.is_alive(npc));
+        assert!(loaded.lazy_chunks[&coord].refit_town);
+        let json = loaded.to_json().unwrap();
+        let exported = world.restore_matching_json(&json).unwrap();
+        assert!(!loaded.agents.is_alive(npc));
+        assert!(loaded.promote_lazy_chunk(coord).unwrap());
+        for w in [&loaded, &exported] {
+            assert_eq!(
+                w.agent_position(npc),
+                StoreyPosition {
+                    point: expected,
+                    level: 1
+                }
+            );
+            assert_eq!(w.total_saved_agent_count(), world.total_saved_agent_count());
+        }
+        assert!(deferred.corrupt_lazy_chunk_for_test(coord));
+        assert!(deferred.to_json().is_err());
+    }
 
     #[test]
     fn slsave01_and_json_roundtrip_preserve_drives_atomic_desire_and_trajectories() {

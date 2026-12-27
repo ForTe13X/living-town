@@ -789,65 +789,35 @@ impl Sandbox {
         let WorldSource::Region(region) = source.as_ref() else {
             return 0;
         };
-        let Some(fixtures) = region.non_grid_interior_fixtures(bldg_id) else {
+        let Some(fixtures) = region.shared_town_interior(bldg_id) else {
             return 0;
         };
+        self.index_town_fixtures(&fixtures)
+    }
+
+    pub(crate) fn index_town_fixtures(
+        &mut self,
+        fixtures: &worldgen::regional::NonGridInteriorFixtures,
+    ) -> usize {
         let building_key = fixtures.door;
         let before = self.ai_state.affordances.len();
-
-        let all_anchors = fixtures
-            .anchors
-            .iter()
-            .chain(fixtures.beds.iter())
-            .chain(fixtures.toilets.iter())
-            .chain(fixtures.showers.iter())
-            .chain(fixtures.vanities.iter())
-            .chain(fixtures.kitchens.iter())
-            .chain(fixtures.dining_seats.iter())
-            .chain(fixtures.workstations.iter())
-            .chain(fixtures.retail_shelves.iter())
-            .chain(fixtures.entertainment_seats.iter());
-
-        for anchor in all_anchors {
-            let kind = AffordanceKind::from_non_grid_fixture(anchor.kind);
+        // Beds, sinks and shelves are views of this same anchor list.
+        for anchor in &fixtures.anchors {
+            let at = StoreyPosition {
+                point: anchor.point,
+                level: anchor.level,
+            };
+            let Some(kind) = AffordanceKind::town_service(fixtures, at) else {
+                continue;
+            };
             let (power, water, max_users) = affordance_requirements(kind);
             self.ai_state.affordances.register(
                 kind,
-                StoreyPosition {
-                    point: anchor.point,
-                    level: anchor.level,
-                },
+                at,
                 building_key,
                 power,
                 water,
                 110,
-                max_users,
-            );
-        }
-
-        // Also register role-level venue affordance at entry when applicable.
-        let role_aff = match fixtures.role {
-            worldgen::NonGridBuildingRole::GroceryShop => Some(AffordanceKind::RetailShelf),
-            worldgen::NonGridBuildingRole::DinerCafe => Some(AffordanceKind::RestaurantTable),
-            worldgen::NonGridBuildingRole::BarLounge => Some(AffordanceKind::BarCounter),
-            worldgen::NonGridBuildingRole::CinemaEntertainment => {
-                Some(AffordanceKind::EntertainmentSeat)
-            }
-            worldgen::NonGridBuildingRole::ClinicApothecary => Some(AffordanceKind::ToiletryShelf),
-            _ => None,
-        };
-        if let Some(kind) = role_aff {
-            let (power, water, max_users) = affordance_requirements(kind);
-            self.ai_state.affordances.register(
-                kind,
-                StoreyPosition {
-                    point: fixtures.entry,
-                    level: 0,
-                },
-                building_key,
-                power,
-                water,
-                105,
                 max_users,
             );
         }

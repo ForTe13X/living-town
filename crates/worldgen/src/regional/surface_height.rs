@@ -16,6 +16,8 @@ use super::{
 
 #[path = "surface_height/county.rs"]
 mod county;
+#[path = "surface_height/formation.rs"]
+mod formation;
 #[path = "surface_height/inland.rs"]
 mod inland;
 
@@ -167,8 +169,9 @@ struct OrientedParcelPad {
 impl OrientedParcelPad {
     #[inline]
     fn local_dist(self, point: Point) -> f64 {
-        let wx = f64::from(point.x) + 0.5;
-        let wz = f64::from(point.y) + 0.5;
+        // Road contacts, fitted furniture and walking use integer centres.
+        let wx = f64::from(point.x);
+        let wz = f64::from(point.y);
         let dx = wx - self.obb.center[0];
         let dz = wz - self.obb.center[1];
         let (s, c) = self.obb.angle_rad.sin_cos();
@@ -278,13 +281,17 @@ type GradeInput = [[GroundControl; TILE_SIDE]; TILE_SIDE];
 struct ChunkGradeBundle {
     pads: Vec<ParcelPad>,
     oriented_pads: Vec<OrientedParcelPad>,
+    fitted: Option<Arc<formation::Formation>>,
     road_grades: Vec<RoadCorridorGrade>,
 }
 
 impl ChunkGradeBundle {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.pads.is_empty() && self.oriented_pads.is_empty() && self.road_grades.is_empty()
+        self.pads.is_empty()
+            && self.oriented_pads.is_empty()
+            && self.road_grades.is_empty()
+            && self.fitted.is_none()
     }
 }
 
@@ -328,9 +335,17 @@ impl Default for TerrainCacheState {
 pub(super) struct TerrainCache {
     state: Mutex<TerrainCacheState>,
     county: Mutex<county::Profiles>,
+    formation: Option<formation::Cache>,
 }
 
 impl TerrainCache {
+    pub(super) fn fitted() -> Self {
+        Self {
+            formation: Some(formation::Cache::default()),
+            ..Self::default()
+        }
+    }
+
     fn grade_bundle(&self, world: &RegionalWorld, coord: ChunkCoord) -> Arc<ChunkGradeBundle> {
         let (slot, empty_bundle) = {
             let mut state = self.state.lock();
@@ -349,15 +364,22 @@ impl TerrainCache {
             } else {
                 Vec::new()
             };
-            let road_grades = collect_sorted_road_grades_3x3(world, coord);
-            if pads.is_empty() && oriented_pads.is_empty() && road_grades.is_empty() {
+            let (fitted, road_grades) = if let Some(cache) = &self.formation {
+                let plan = cache.plan(world, coord);
+                ((!plan.empty()).then_some(plan), Vec::new())
+            } else {
+                (None, collect_sorted_road_grades_3x3(world, coord))
+            };
+            let bundle = ChunkGradeBundle {
+                pads,
+                oriented_pads,
+                fitted,
+                road_grades,
+            };
+            if bundle.is_empty() {
                 empty_bundle
             } else {
-                Arc::new(ChunkGradeBundle {
-                    pads,
-                    oriented_pads,
-                    road_grades,
-                })
+                Arc::new(bundle)
             }
         }));
         let mut state = self.state.lock();
@@ -391,7 +413,11 @@ impl TerrainCache {
         computed
     }
 
-    fn parcel_pads(&self, world: &RegionalWorld, coord: ChunkCoord) -> Arc<Vec<ParcelPad>> {
+    pub(super) fn parcel_pads(
+        &self,
+        world: &RegionalWorld,
+        coord: ChunkCoord,
+    ) -> Arc<Vec<ParcelPad>> {
         let (slot, empty) = {
             let mut state = self.state.lock();
             if let Some(hit) = state.pads.get(&coord) {
@@ -586,7 +612,6 @@ impl TerrainSurface {
 
     /// Build a continuous `i32` cm terrain surface for a `v300` chunk without any 6m cap or seam tears.
     fn build_v2(world: &RegionalWorld, coord: ChunkCoord) -> Self {
-        let max_cm = world.atlas.dem_max_cm();
         let origin = coord.origin();
         // Reuse cached per-chunk `ChunkGradeBundle` (pads + oriented pads + sorted 3x3 road grades)
         // for both interior cells and the 1-cell border ring so adjacent chunks compute bit-exact
@@ -609,12 +634,12 @@ impl TerrainSurface {
                 let natural_cm = world.atlas.base_height_cm(p);
                 let pc = p.chunk();
                 let (h, cap_opt) = if pc == coord {
-                    Self::grade_point_v2(max_cm, p, natural_cm, &local_bundle)
+                    Self::grade_point_v2(&world.atlas, p, natural_cm, &local_bundle)
                 } else {
                     let b = border_bundles
                         .entry(pc)
                         .or_insert_with(|| world.terrain_surfaces.grade_bundle(world, pc));
-                    Self::grade_point_v2(max_cm, p, natural_cm, b)
+                    Self::grade_point_v2(&world.atlas, p, natural_cm, b)
                 };
                 *cell = h;
                 if let Some(cap) = cap_opt {
@@ -650,18 +675,22 @@ impl TerrainSurface {
         });
         Self {
             heights_cm,
-            county_grade: !local_bundle.road_grades.is_empty(),
+            county_grade: !local_bundle.road_grades.is_empty() || local_bundle.fitted.is_some(),
             base_cm,
         }
     }
 
     #[inline]
     fn grade_road_dem_point_v2(
-        max_cm: i32,
+        atlas: &crate::region::RegionAtlas,
         point: Point,
         natural_cm: i32,
         bundle: &ChunkGradeBundle,
-    ) -> i32 {
+    ) -> formation::Grade {
+        if let Some(fit) = &bundle.fitted {
+            return fit.sample(atlas, point, natural_cm);
+        }
+        let max_cm = atlas.dem_max_cm();
         if !bundle.road_grades.is_empty() {
             let mut sum_wh = 0.0_f64;
             let mut sum_w = 0.0_f64;
@@ -672,25 +701,29 @@ impl TerrainSurface {
                 }
             }
             if sum_w > 0.0 {
-                return ((sum_wh / sum_w).round() as i32).clamp(0, max_cm);
+                return formation::Grade::unprotected(
+                    ((sum_wh / sum_w).round() as i32).clamp(0, max_cm),
+                );
             }
         }
-        natural_cm.clamp(0, max_cm)
+        formation::Grade::unprotected(natural_cm.clamp(0, max_cm))
     }
 
     #[inline]
     fn grade_point_v2(
-        max_cm: i32,
+        atlas: &crate::region::RegionAtlas,
         point: Point,
         natural_cm: i32,
         bundle: &ChunkGradeBundle,
     ) -> (i32, Option<i32>) {
+        let max_cm = atlas.dem_max_cm();
         if bundle.is_empty() {
             return (natural_cm.clamp(0, max_cm), None);
         }
         // Compute Stage-1 graded road/DEM surface FIRST so building pad and oriented-pad skirts
         // blend C1-continuously into graded road corridors rather than jumping back to raw DEM.
-        let base_h = Self::grade_road_dem_point_v2(max_cm, point, natural_cm, bundle);
+        let grade = Self::grade_road_dem_point_v2(atlas, point, natural_cm, bundle);
+        let base_h = grade.height_cm;
         if !bundle.pads.is_empty()
             && let Some(pad) = select_parcel_pad(bundle.pads.iter(), point)
             && let Some(graded) = pad.grade_height_cm(point, base_h)
@@ -699,7 +732,7 @@ impl TerrainSurface {
             let cap = pad
                 .contains_pad(point)
                 .then_some(pad.pad_cm.clamp(0, max_cm));
-            return (h, cap);
+            return grade.place(h, cap);
         }
         if !bundle.oriented_pads.is_empty() {
             let mut skirt_best: Option<(i32, f64)> = None;
@@ -707,7 +740,7 @@ impl TerrainSurface {
                 if let Some((graded, inside)) = op.grade_height_cm(point, base_h) {
                     if inside {
                         let h = graded.clamp(0, max_cm);
-                        return (h, Some(op.pad_cm.clamp(0, max_cm)));
+                        return grade.place(h, Some(op.pad_cm.clamp(0, max_cm)));
                     }
                     let d = op.local_dist(point);
                     if skirt_best.is_none_or(|(_, bd)| d < bd) {
@@ -716,7 +749,7 @@ impl TerrainSurface {
                 }
             }
             if let Some((graded, _)) = skirt_best {
-                return (graded.clamp(0, max_cm), None);
+                return grade.place(graded.clamp(0, max_cm), None);
             }
         }
         (base_h, None)
@@ -728,6 +761,17 @@ impl TerrainSurface {
 
     pub const fn base_cm(&self) -> i32 {
         self.base_cm
+    }
+
+    /// Elevation on the actual pair of triangles in a half-metre terrain
+    /// cell, with the local datum restored after interpolation.
+    #[inline]
+    pub fn elevation_m(&self, x: f32, z: f32) -> f32 {
+        let offset = self.height(x, z);
+        if self.base_cm == 0 {
+            return offset;
+        }
+        ((f64::from(self.base_cm) + f64::from(offset) * 100.0) * 0.01) as f32
     }
 
     /// Terrain above the local flat datum, in metres.
@@ -892,7 +936,7 @@ impl RegionalWorld {
         if bundle.is_empty() {
             return natural_cm.clamp(0, max_cm);
         }
-        let (h, _) = TerrainSurface::grade_point_v2(max_cm, point, natural_cm, &bundle);
+        let (h, _) = TerrainSurface::grade_point_v2(&self.atlas, point, natural_cm, &bundle);
         h
     }
 
@@ -905,10 +949,26 @@ impl RegionalWorld {
         if !self.features.pcg_v2 {
             return self.height_cm(point);
         }
-        let max_cm = self.atlas.dem_max_cm();
         let natural_cm = self.atlas.base_height_cm(point);
         let bundle = self.terrain_surfaces.grade_bundle(self, point.chunk());
-        TerrainSurface::grade_road_dem_point_v2(max_cm, point, natural_cm, &bundle)
+        TerrainSurface::grade_road_dem_point_v2(&self.atlas, point, natural_cm, &bundle).height_cm
+    }
+
+    /// Road formation before cutting open channels. Keep the triangulation
+    /// aligned with the signed metre lattice on both sides of a bank.
+    pub(super) fn road_survey_y(&self, x: f64, z: f64) -> Option<f64> {
+        let fit = self.terrain_surfaces.formation.as_ref()?;
+        let (a, b) = (x.floor() as i32, z.floor() as i32);
+        let (u, v) = (x - f64::from(a), z - f64::from(b));
+        let at = |dx, dz| f64::from(fit.survey(self, Point::new(a + dx, b + dz))) * 0.01;
+        let (nw, se) = (at(0, 0), at(1, 1));
+        Some(if u >= v {
+            let ne = at(1, 0);
+            nw + (ne - nw) * u + (se - ne) * v
+        } else {
+            let sw = at(0, 1);
+            nw + (sw - nw) * v + (se - sw) * u
+        })
     }
 
     /// Absolute step height change in centimetres between two points.
@@ -979,19 +1039,23 @@ impl RegionalWorld {
             .collect()
     }
 
-    fn build_parcel_pad(&self, plan: &crate::BuildingPlan) -> ParcelPad {
+    pub(super) fn build_parcel_pad(&self, plan: &crate::BuildingPlan) -> ParcelPad {
         let (min, max) = bounds(plan.tiles.iter().copied()).unwrap_or((plan.id, plan.id));
         let polygon = vec![min, Point::new(max.x, min.y), max, Point::new(min.x, max.y)];
         let mut min_h = i32::MAX;
         let mut max_h = i32::MIN;
         let mut sum_h = 0i64;
+        let survey = |p| match &self.terrain_surfaces.formation {
+            Some(cache) => cache.pre_pad(self, p),
+            None => self.atlas.base_height_cm(p),
+        };
         for corner in &polygon {
-            let h = self.atlas.base_height_cm(*corner);
+            let h = survey(*corner);
             min_h = min_h.min(h);
             max_h = max_h.max(h);
             sum_h += i64::from(h);
         }
-        let door_h = self.atlas.base_height_cm(plan.door);
+        let door_h = survey(plan.door);
         let relief_cm = (max_h - min_h).max(0);
         let pad_cm = (((sum_h / 4) as i32 + door_h) / 2).max(door_h - 15);
         let (foundation_kind, transition_m) = if relief_cm <= 80 {
@@ -1392,15 +1456,26 @@ fn collect_non_grid_oriented_pads(
                 if !seen.insert(b.id) {
                     continue;
                 }
-                let mut sum_h = 0_i64;
-                let samples = b.sample_points();
-                for [sx, sz] in samples {
-                    let pt = Point::new(sx.round() as i32, sz.round() as i32);
-                    sum_h += i64::from(world.atlas.base_height_cm(pt));
-                }
-                let avg_h = (sum_h / samples.len() as i64) as i32;
-                let door_h = world.atlas.base_height_cm(b.door_world);
-                let pad_cm = ((avg_h + door_h) / 2).max(door_h - 12);
+                // The footing can step down at the rear. Use the finished
+                // street-side threshold to keep the entrance connected.
+                let pad_cm = if let Some(cache) = &world.terrain_surfaces.formation {
+                    cache.pre_pad(world, b.door_world)
+                } else {
+                    let samples = b.sample_points();
+                    let sum: i64 = samples
+                        .iter()
+                        .map(|&[x, z]| {
+                            i64::from(
+                                world
+                                    .atlas
+                                    .base_height_cm(Point::new(x.round() as i32, z.round() as i32)),
+                            )
+                        })
+                        .sum();
+                    let avg = (sum / samples.len() as i64) as i32;
+                    let door = world.atlas.base_height_cm(b.door_world);
+                    ((avg + door) / 2).max(door - 12)
+                };
                 raw.push((
                     b.id,
                     OrientedParcelPad {

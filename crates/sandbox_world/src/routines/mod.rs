@@ -222,7 +222,7 @@ impl AgentRoutineState {
 }
 
 /// Cached validated walkable daily circuit for an inhabited citizen:
-/// distinct indoor home fixture slots + stair portal + sidewalk commute waypoints +
+/// distinct indoor home fixture slots + sidewalk commute waypoints +
 /// real indoor work/shop/diner/entertainment/restroom/school/clinic/library/civic anchors.
 #[derive(Clone, Debug)]
 pub struct AgentCircadianCircuit {
@@ -237,7 +237,6 @@ pub struct AgentCircadianCircuit {
     pub home_shower: StoreyPosition,
     pub home_vanity: StoreyPosition,
     pub home_kitchen: StoreyPosition,
-    pub stair_tile: Point,
     pub work_building: Option<Point>,
     pub work_slot: Option<StoreyPosition>,
     pub shop_slot: Option<Point>,
@@ -270,7 +269,6 @@ impl Default for AgentCircadianCircuit {
             home_shower: zero,
             home_vanity: zero,
             home_kitchen: zero,
-            stair_tile: Point::new(0, 0),
             work_building: None,
             work_slot: None,
             shop_slot: None,
@@ -305,8 +303,6 @@ pub struct RoutineWorldState {
     pub sanitation_depots: Vec<Point>,
     pub available_dwellings: Vec<crate::urban_demographics::DwellingOffer>,
     pub facility_roles: FxHashMap<Point, FacilityRole>,
-    pub non_grid_building_ids: FxHashMap<Point, u64>,
-    pub stair_portals: FxHashMap<Point, Point>,
     pub opened_interior_floors: FxHashSet<(Point, i8)>,
     pub opened_home_floors: FxHashSet<(Point, i8)>,
     pub detour_paths: FxHashMap<AgentId, (Point, std::collections::VecDeque<Point>)>,
@@ -917,35 +913,10 @@ impl Sandbox {
         visited.len() >= 24
     }
 
-    fn resolve_v400_stair_portal(
-        &self,
-        home_building: Point,
-        home_pt: Point,
-    ) -> Option<(u64, Point)> {
-        let WorldSource::Region(region) = self.worldgen() else {
-            return None;
-        };
-        if !region.features().non_grid_towns {
-            return None;
-        }
-        let b = region
-            .non_grid_building_at_door_or_interior(home_pt)
-            .or_else(|| region.non_grid_building_at_door_or_interior(home_building))?;
-        let fx = region.non_grid_interior_fixtures(b.id);
-        let raw = fx.as_ref().map_or(b.door_world, |f| f.stair_tile);
-        let portal =
-            if !self.is_blocked_by_non_grid_building(raw) && self.is_indoor_or_building_tile(raw) {
-                raw
-            } else {
-                b.door_world
-            };
-        Some((b.id, portal))
-    }
-
     fn find_building_entrance_for_tile(&self, target: Point) -> Option<(Point, Point)> {
         if let WorldSource::Region(region) = self.worldgen()
             && region.features().non_grid_towns
-            && let Some(b) = region.non_grid_building_at_door_or_interior(target)
+            && let Some(b) = region.active_town_building_at(target, self.pinned_legacy_building())
         {
             return Some((b.door_world, b.approach_world));
         }
@@ -2481,109 +2452,86 @@ impl Sandbox {
         self.advance_agent_procedure(agent);
     }
 
-    /// Continuous 1-tile/tick movement toward `dest` using stair portals for vertical transitions
-    /// (ZERO teleports!). Returns `true` if the agent moved 1 tile or transitioned 1 storey on a stair.
-    fn step_one_tile_toward_no_teleport(
+    /// Resolve a horizontal target on the actor's actual level. Reaching a
+    /// landing spends this action on the transition. A blocked link leaves
+    /// both the position and goal on the departure landing.
+    fn approach_floor_leg(
         &mut self,
         agent: AgentId,
-        dest: StoreyPosition,
-        stair_portal: Point,
-    ) -> bool {
+        goal: StoreyPosition,
+        stairs_ready: bool,
+    ) -> (StoreyPosition, bool) {
+        use crate::storey::FloorLeg;
         let cur = self.agent_position(agent);
-        if cur == dest {
-            return false;
-        }
-        if cur.level != dest.level {
-            let d_stair = cur
-                .point
-                .x
-                .abs_diff(stair_portal.x)
-                .saturating_add(cur.point.y.abs_diff(stair_portal.y));
-            if d_stair <= 1 {
-                let ascending = dest.level > cur.level;
-                if self.use_stairs_for(agent, ascending) {
-                    if let Some(km) = self.agents.get_kinematic_mut(agent) {
-                        km.goal_x = dest.point.x;
-                        km.goal_y = dest.point.y;
-                    }
-                    return true;
-                }
-                let next_lvl = if ascending {
-                    cur.level.saturating_add(1)
-                } else {
-                    cur.level.saturating_sub(1)
-                };
-                if let Some(km) = self.agents.get_kinematic_mut(agent) {
-                    km.level = next_lvl;
-                    km.goal_x = dest.point.x;
-                    km.goal_y = dest.point.y;
-                }
-                return true;
-            }
-            return self.step_one_tile_toward_no_teleport(
-                agent,
+        match self.floor_leg(cur, goal) {
+            None => (cur, false),
+            Some(FloorLeg::Walk(point)) => (
                 StoreyPosition {
-                    point: stair_portal,
+                    point,
                     level: cur.level,
                 },
-                stair_portal,
-            );
-        }
-
-        let dx = dest.point.x - cur.point.x;
-        let dy = dest.point.y - cur.point.y;
-        let mut candidates: [(i32, i32, u8); 4] = [(0, 0, 0); 4];
-        let mut count = 0usize;
-        if dx.abs() >= dy.abs() {
-            if dx != 0 {
-                candidates[count] = (dx.signum(), 0, if dx > 0 { 1 } else { 3 });
-                count += 1;
-            }
-            if dy != 0 {
-                candidates[count] = (0, dy.signum(), if dy > 0 { 2 } else { 0 });
-                count += 1;
-            }
-        } else {
-            if dy != 0 {
-                candidates[count] = (0, dy.signum(), if dy > 0 { 2 } else { 0 });
-                count += 1;
-            }
-            if dx != 0 {
-                candidates[count] = (dx.signum(), 0, if dx > 0 { 1 } else { 3 });
-                count += 1;
-            }
-        }
-        for &(ox, oy, facing) in &candidates[..count] {
-            let next = Point::new(cur.point.x + ox, cur.point.y + oy);
-            if !next.in_bounds() {
-                continue;
-            }
-            let passable = if cur.level != 0 {
-                true
-            } else {
-                self.agent_ground_step_cost_for_goal(cur.point, next, dest.point)
-                    .is_some()
-            };
-            if passable {
-                if let Some(km) = self.agents.get_kinematic_mut(agent) {
-                    km.pos_x = next.x;
-                    km.pos_y = next.y;
-                    km.facing = facing;
-                    km.goal_x = dest.point.x;
-                    km.goal_y = dest.point.y;
-                    km.blocked_ticks = 0;
-                    if next == dest.point {
-                        km.flags &= !FLAG_IN_TRANSIT;
-                    } else {
-                        km.flags |= FLAG_IN_TRANSIT;
-                    }
+                false,
+            ),
+            Some(FloorLeg::Stairs { landing, ascending }) => {
+                if cur.point != landing {
+                    return (
+                        StoreyPosition {
+                            point: landing,
+                            level: cur.level,
+                        },
+                        false,
+                    );
                 }
-                return true;
+                let moved = stairs_ready && self.use_stairs_for(agent, ascending);
+                (self.agent_position(agent), moved)
             }
         }
-        false
     }
 
+    /// One cardinal step or a single stair action, using the agent's
+    /// own building, permissions and floor even outside the camera.
+    pub(crate) fn step_toward_fixture(&mut self, agent: AgentId, goal: StoreyPosition) -> bool {
+        let cur = self.agent_position(agent);
+        let (dest, transitioned) = self.approach_floor_leg(agent, goal, true);
+        if let Some(km) = self.agents.get_kinematic_mut(agent) {
+            km.goal_x = dest.point.x;
+            km.goal_y = dest.point.y;
+        }
+        if transitioned || cur == dest {
+            return transitioned;
+        }
+        let Some(next) = self
+            .local_actor_path(agent, dest.point)
+            .and_then(|path| path.first().copied())
+        else {
+            return false;
+        };
+        let at = StoreyPosition {
+            point: next,
+            level: cur.level,
+        };
+        if let Some(door) = self.door_on_step(cur, at)
+            && !self.door_open_at(door)
+            && self.operate_door_for(agent, next, true) != crate::ActionResult::DoorOpened
+        {
+            return false;
+        }
+        let Some(km) = self.agents.get_kinematic_mut(agent) else {
+            return false;
+        };
+        km.pos_x = next.x;
+        km.pos_y = next.y;
+        km.sub_x = 0;
+        km.sub_y = 0;
+        km.facing = worldgen::geom::facing_between(cur.point, next).expect("cardinal path");
+        km.blocked_ticks = 0;
+        if next == dest.point {
+            km.flags &= !FLAG_IN_TRANSIT;
+        } else {
+            km.flags |= FLAG_IN_TRANSIT;
+        }
+        true
+    }
     fn advance_agent_procedure(&mut self, agent: AgentId) {
         for _ in 0..16 {
             let step = {
@@ -2671,13 +2619,7 @@ impl Sandbox {
                             }
                             continue;
                         }
-                        let stair = self
-                            .routines
-                            .stair_portals
-                            .get(&aff.building)
-                            .copied()
-                            .unwrap_or(aff.building);
-                        let moved = self.step_one_tile_toward_no_teleport(agent, aff.at, stair);
+                        let moved = self.step_toward_fixture(agent, aff.at);
                         let after = self.agent_position(agent);
                         if after == aff.at {
                             let _ = self.ai_state.affordances.claim_affordance_at(
@@ -2997,11 +2939,11 @@ impl Sandbox {
                 }
             }
             if home_slots.len() < 3 {
-                if let Some(&ng_id) = self.routines.non_grid_building_ids.get(&hh.building)
-                    && let WorldSource::Region(region) = self.worldgen()
-                    && let Some(fx) = region.non_grid_interior_fixtures(ng_id)
-                {
-                    for &pt in &fx.interior_tiles {
+                if let Some((_, fx)) = self.resolve_non_grid_at(hh.building) {
+                    for pt in fx.reachable_tiles(own_slot.level) {
+                        if home_slots.len() == 4 {
+                            break;
+                        }
                         let cand = StoreyPosition {
                             point: pt,
                             level: own_slot.level,
@@ -3086,12 +3028,6 @@ impl Sandbox {
             home_building,
             home_slots.get(1).copied().unwrap_or(primary_home),
         );
-        let stair_tile = self
-            .resolve_v400_stair_portal(home_building, home_pt)
-            .map(|(_, p)| p)
-            .or_else(|| self.routines.stair_portals.get(&home_building).copied())
-            .unwrap_or(home_pt);
-
         // Anchor street_exit to the building's true front entrance approach (NEVER a back alley
         // behind a solid attached rowhouse wall!) so commutes leave and return on the door side!
         let street_exit =
@@ -3320,7 +3256,6 @@ impl Sandbox {
             home_shower,
             home_vanity,
             home_kitchen,
-            stair_tile,
             work_building: wp_hint,
             work_slot,
             shop_slot,
@@ -5371,85 +5306,22 @@ impl Sandbox {
                 && !queued_for_bathroom
                 && cur_pos != target_pos
             {
-                // Multi-storey transitions strictly via stair/lift portal tile (ONLY once indoors!)
-                // with reversal cooldown (`>= 24` ticks unless `bladder >= 85`) -> ZERO L0<->L1 ping-pong!
-                if tier < 2 && cur_pos.level != target_pos.level {
-                    let v400_home = self.resolve_v400_stair_portal(circuit.home_building, home_pt);
-                    let portal = v400_home
-                        .map(|(_, p)| p)
-                        .or_else(|| {
-                            self.routines
-                                .stair_portals
-                                .get(&circuit.home_building)
-                                .copied()
-                        })
-                        .unwrap_or(circuit.stair_tile);
-                    let d_portal = cur_pos
-                        .point
-                        .x
-                        .abs_diff(portal.x)
-                        .saturating_add(cur_pos.point.y.abs_diff(portal.y));
-                    let in_own_v400_home = v400_home.is_some_and(|(home_ng_id, _)| {
-                        cur_indoors
-                            && matches!(self.worldgen(), WorldSource::Region(r)
-                                if r.non_grid_building_at_door_or_interior(cur_pos.point)
-                                    .is_some_and(|b| b.id == home_ng_id))
-                    });
-                    let cur_stall = self
-                        .routines
-                        .agents
-                        .get(&id)
-                        .map_or(0, |s| s.transit_stall_ticks);
-                    let portal_reached = (d_portal <= 1 && cur_indoors)
-                        || (in_own_v400_home
-                            && (d_portal <= 2
-                                || (cur_stall >= 3 && d_portal <= 14)
-                                || needs.fatigue >= 88
-                                || drives.bladder >= 88));
+                if tier < 2 && (cur_pos.level != 0 || target_pos.level != 0) {
                     let last_stair = self
                         .routines
                         .agents
                         .get(&id)
                         .map_or(0, |s| s.last_stair_transition_tick);
-                    let stair_ready =
-                        now_tick >= last_stair.saturating_add(24) || drives.bladder >= 85;
-                    if portal_reached {
-                        if stair_ready {
-                            let ascending = target_pos.level > cur_pos.level;
-                            let mut moved_floor = self.use_stairs_for(id, ascending);
-                            if !moved_floor
-                                && ascending
-                                && cur_pos.level == 0
-                                && let Some(bid) = self.effective_building_id_at(cur_pos.point)
-                            {
-                                moved_floor = self.board_hotel_escalator_for(id, bid);
-                            }
-                            if !moved_floor {
-                                let next_lvl = if ascending {
-                                    cur_pos.level.saturating_add(1)
-                                } else {
-                                    cur_pos.level.saturating_sub(1)
-                                };
-                                if let Some(km) = self.agents.get_kinematic_mut(id) {
-                                    km.level = next_lvl;
-                                    km.blocked_ticks = 0;
-                                }
-                            }
-                            if let Some(st) = self.routines.agents.get_mut(&id) {
-                                st.last_stair_transition_tick = now_tick;
-                                st.transit_stall_ticks = 0;
-                            }
-                        } else {
-                            nav_target = cur_pos;
-                        }
-                    } else {
-                        nav_target = StoreyPosition {
-                            point: portal,
-                            level: cur_pos.level,
-                        };
+                    let ready = last_stair == 0
+                        || now_tick >= last_stair.saturating_add(24)
+                        || drives.bladder >= 85;
+                    let (leg, transitioned) = self.approach_floor_leg(id, target_pos, ready);
+                    nav_target = leg;
+                    if transitioned && let Some(st) = self.routines.agents.get_mut(&id) {
+                        st.last_stair_transition_tick = now_tick;
+                        st.transit_stall_ticks = 0;
                     }
                 }
-
                 // Tier 0/1 door threshold routing for legacy grid buildings ONLY (Tier 2 advances
                 // analytically straight toward `target_pos`, and v400 `NonGridBuilding` thresholds
                 // are routed directly by `step_crowd_tiers` A* — overriding `nav_target` on
@@ -6026,11 +5898,7 @@ impl Sandbox {
                                         )
                                         .is_some();
                                 if open_x && open_y {
-                                    let _ = self.step_one_tile_toward_no_teleport(
-                                        id,
-                                        nav_target,
-                                        circuit.stair_tile,
-                                    );
+                                    let _ = self.step_toward_fixture(id, nav_target);
                                 }
                             }
 

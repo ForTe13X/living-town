@@ -1,5 +1,5 @@
 //! ORCA/steering, corridor swap-move, doorway FIFO slot queues,
-//! bidirectional vehicle-NPC yielding, polite door closing, and `ParkingBay`/`ParkedVehicle`.
+//! bidirectional vehicle-NPC yielding and polite door closing.
 
 #![warn(clippy::unwrap_used)]
 
@@ -7,231 +7,13 @@ use super::grid::DIRS;
 use super::orca::kinematic_world_pos_2d;
 use crate::agents::{AgentId, AgentKinematic, FLAG_ALIVE, FLAG_SEATED, FLAG_SLEEPING};
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use worldgen::{Point, regional::nav_topology::CrosswalkZone2D, storeys::StoreyPosition};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum VehicleKind {
-    Bicycle,
-    Car,
-    Rv,
-    Ferry,
-}
-
-impl VehicleKind {
-    pub const fn speed_tiles_per_tick(self) -> u8 {
-        match self {
-            Self::Bicycle => 3,
-            Self::Car => 9,
-            Self::Rv => 7,
-            Self::Ferry => 4,
-        }
-    }
-
-    pub const fn is_player_drivable(self) -> bool {
-        matches!(self, Self::Bicycle | Self::Car | Self::Rv)
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Bicycle => "Bicycle",
-            Self::Car => "Sedan",
-            Self::Rv => "Camper RV",
-            Self::Ferry => "Ferry",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParkingBay {
-    pub id: u32,
-    pub at: Point,
-    pub facing: u8,
-    pub kind: VehicleKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParkedVehicle {
-    pub id: u32,
-    pub kind: VehicleKind,
-    pub owner_household: Option<u64>,
-    pub parked_at: Point,
-    pub bay_id: Option<u32>,
-    pub in_use_by: Option<AgentId>,
-    /// Cardinal heading (`0 = North/-Y, 1 = East/+X, 2 = South/+Y, 3 = West/-X`).
-    #[serde(default)]
-    pub facing: u8,
-}
-
-/// Manages `ParkingBay`s and `ParkedVehicle`s (`Bicycle` / `Car` / `Rv`) for R2 commuting and driving.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ParkingLedger {
-    pub bays: BTreeMap<u32, ParkingBay>,
-    pub vehicles: BTreeMap<u32, ParkedVehicle>,
-    next_bay_id: u32,
-    next_vehicle_id: u32,
-}
-
-impl ParkingLedger {
-    pub fn register_bay(&mut self, at: Point, facing: u8, kind: VehicleKind) -> u32 {
-        let id = self.next_bay_id;
-        self.next_bay_id = self.next_bay_id.saturating_add(1);
-        self.bays.insert(
-            id,
-            ParkingBay {
-                id,
-                at,
-                facing: facing % 4,
-                kind,
-            },
-        );
-        id
-    }
-
-    pub fn spawn_vehicle(
-        &mut self,
-        kind: VehicleKind,
-        owner_household: Option<u64>,
-        bay_id: Option<u32>,
-        fallback_at: Point,
-    ) -> u32 {
-        self.spawn_vehicle_with_facing(kind, owner_household, bay_id, fallback_at, 0)
-    }
-
-    pub fn spawn_vehicle_with_facing(
-        &mut self,
-        kind: VehicleKind,
-        owner_household: Option<u64>,
-        bay_id: Option<u32>,
-        fallback_at: Point,
-        facing: u8,
-    ) -> u32 {
-        let id = self.next_vehicle_id;
-        self.next_vehicle_id = self.next_vehicle_id.saturating_add(1);
-        let (parked_at, init_facing) = bay_id
-            .and_then(|bid| self.bays.get(&bid).map(|b| (b.at, b.facing % 4)))
-            .unwrap_or((fallback_at, facing % 4));
-        self.vehicles.insert(
-            id,
-            ParkedVehicle {
-                id,
-                kind,
-                owner_household,
-                parked_at,
-                bay_id,
-                in_use_by: None,
-                facing: init_facing,
-            },
-        );
-        id
-    }
-
-    pub fn board_vehicle(&mut self, vehicle_id: u32, agent: AgentId) -> bool {
-        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
-            return false;
-        };
-        if v.in_use_by.is_some() {
-            return false;
-        }
-        v.in_use_by = Some(agent);
-        true
-    }
-
-    pub fn update_vehicle_pose(&mut self, vehicle_id: u32, at: Point, facing: u8) -> bool {
-        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
-            return false;
-        };
-        v.parked_at = at;
-        v.facing = facing % 4;
-        true
-    }
-
-    pub fn alight_vehicle(&mut self, vehicle_id: u32, at: Point, bay_id: Option<u32>) -> bool {
-        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
-            return false;
-        };
-        v.in_use_by = None;
-        if let Some(bay) = bay_id.and_then(|bid| self.bays.get(&bid)) {
-            v.parked_at = bay.at;
-            v.facing = bay.facing % 4;
-        } else {
-            v.parked_at = at;
-        }
-        v.bay_id = bay_id;
-        true
-    }
-
-    pub fn available_bay_near(&self, near: Point, kind: VehicleKind) -> Option<&ParkingBay> {
-        self.bays
-            .values()
-            .filter(|b| {
-                b.kind == kind
-                    && !self
-                        .vehicles
-                        .values()
-                        .any(|v| v.in_use_by.is_none() && v.bay_id == Some(b.id))
-            })
-            .min_by_key(|b| (b.at.x.abs_diff(near.x) + b.at.y.abs_diff(near.y), b.id))
-    }
-
-    pub fn nearest_available_vehicle(
-        &self,
-        near: Point,
-        max_manhattan: u32,
-    ) -> Option<&ParkedVehicle> {
-        self.vehicles
-            .values()
-            .filter(|v| {
-                v.in_use_by.is_none()
-                    && v.kind.is_player_drivable()
-                    && v.parked_at
-                        .x
-                        .abs_diff(near.x)
-                        .saturating_add(v.parked_at.y.abs_diff(near.y))
-                        <= max_manhattan
-            })
-            .min_by_key(|v| {
-                (
-                    v.parked_at
-                        .x
-                        .abs_diff(near.x)
-                        .saturating_add(v.parked_at.y.abs_diff(near.y)),
-                    v.id,
-                )
-            })
-    }
-
-    pub fn ensure_curb_vehicle(&mut self, at: Point, facing: u8, kind: VehicleKind) -> u32 {
-        if let Some(existing) = self.vehicles.values().find(|v| {
-            v.kind == kind
-                && v.parked_at
-                    .x
-                    .abs_diff(at.x)
-                    .saturating_add(v.parked_at.y.abs_diff(at.y))
-                    <= 1
-        }) {
-            return existing.id;
-        }
-        if let Some(bay) = self.bays.values().find(|b| b.kind == kind && b.at == at) {
-            let bid = bay.id;
-            if let Some(v) = self.vehicles.values().find(|v| v.bay_id == Some(bid)) {
-                return v.id;
-            }
-            return self.spawn_vehicle_with_facing(kind, None, Some(bid), at, facing);
-        }
-        let bid = self.register_bay(at, facing, kind);
-        self.spawn_vehicle_with_facing(kind, None, Some(bid), at, facing)
-    }
-
-    pub fn vehicle_at(&self, point: Point) -> Option<&ParkedVehicle> {
-        self.vehicles
-            .values()
-            .find(|v| v.in_use_by.is_none() && v.parked_at == point)
-    }
-}
+// Keep historical import paths working for downstream callers.
+pub use super::parking::{CarAppearance, ParkedVehicle, ParkingBay, ParkingLedger, VehicleKind};
 
 /// Per-doorway FIFO slot queue + exiting-before-entering priority + polite auto-close tracking.
 #[derive(Clone, Debug, Default)]
@@ -339,12 +121,18 @@ impl DoorwayQueueManager {
     /// Remove stale queue entries for agents that are no longer alive or no longer
     /// within doorway approach range (`<= 2` tiles to accommodate `1.2 m` exterior standoff).
     pub fn prune_stale(&mut self, kinematics: &[AgentKinematic]) {
+        self.prune_subset(kinematics, None);
+    }
+
+    fn prune_subset(&mut self, kinematics: &[AgentKinematic], slots: Option<&[usize]>) {
         if self.queues.is_empty() {
             return;
         }
         self.queues.retain(|&door, state| {
             state.queue.retain(|id| {
-                let Some(k) = kinematics.get(id.0 as usize) else {
+                let agent = id.0 as usize;
+                let local = slots.map_or(Some(agent), |indices| indices.binary_search(&agent).ok());
+                let Some(k) = local.and_then(|i| kinematics.get(i)) else {
                     return false;
                 };
                 if k.flags & FLAG_ALIVE == 0 || k.level != door.level {
@@ -699,19 +487,59 @@ pub fn step_crowd_movements_with_scratch<F, D, O>(
     mut can_traverse: F,
     mut is_doorway: D,
     mut open_door: O,
-    mut close_door: impl FnMut(StoreyPosition),
+    close_door: impl FnMut(StoreyPosition),
 ) -> CrowdStepStats
 where
     F: FnMut(StoreyPosition, StoreyPosition) -> bool,
     D: FnMut(StoreyPosition) -> Option<bool>, // Some(is_open) if doorway
     O: FnMut(StoreyPosition) -> bool,
 {
+    step_resident_movements(
+        kinematics,
+        None,
+        doors,
+        vehicle_tiles,
+        scratch,
+        |_, from, to| can_traverse(from, to),
+        |_, to| is_doorway(to).map(|open| DoorState { anchor: to, open }),
+        |_, _, anchor| open_door(anchor),
+        close_door,
+    )
+}
+
+/// A door can be on a partition between two rooms. Its persistent anchor
+/// need not be the destination tile, especially on double doors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DoorState {
+    pub anchor: StoreyPosition,
+    pub open: bool,
+}
+
+/// The local slice is dense. The optional ordered slot map keeps household
+/// access and queue reservations tied to the original actor through LOD changes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_resident_movements(
+    kinematics: &mut [AgentKinematic],
+    slots: Option<&[usize]>,
+    doors: &mut DoorwayQueueManager,
+    vehicle_tiles: &[Point],
+    scratch: &mut CrowdSteerScratch,
+    mut can_traverse: impl FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
+    mut doorway: impl FnMut(StoreyPosition, StoreyPosition) -> Option<DoorState>,
+    mut open_door: impl FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
+    mut close_door: impl FnMut(StoreyPosition),
+) -> CrowdStepStats {
+    debug_assert!(
+        slots
+            .is_none_or(|ids| ids.len() == kinematics.len() && ids.windows(2).all(|p| p[0] < p[1]))
+    );
+    let actor = |idx: usize| AgentId(slots.map_or(idx, |ids| ids[idx]) as u32);
     let mut stats = CrowdStepStats::default();
     let count = kinematics.len();
     if count == 0 {
         return stats;
     }
-    doors.prune_stale(kinematics);
+    doors.prune_subset(kinematics, slots);
 
     scratch.tile_occ.prepare(count);
     if scratch.home_occ_slot.len() < count {
@@ -794,7 +622,9 @@ where
                         point: first_pt,
                         level: k.level,
                     };
-                    if is_doorway(first_pos).is_none() && can_traverse(cur_pos, first_pos) {
+                    if doorway(cur_pos, first_pos).is_none()
+                        && can_traverse(actor(idx), cur_pos, first_pos)
+                    {
                         let first_key = pack_storey_occ_key(first_pos);
                         scratch.desired_keys[idx] = first_key;
                         scratch.active_movers.push(idx as u32);
@@ -830,10 +660,10 @@ where
                 };
                 if p1.in_bounds()
                     && p2.in_bounds()
-                    && is_doorway(pos1).is_none()
-                    && is_doorway(pos2).is_none()
-                    && can_traverse(cur_pos, pos1)
-                    && can_traverse(cur_pos, pos2)
+                    && doorway(cur_pos, pos1).is_none()
+                    && doorway(cur_pos, pos2).is_none()
+                    && can_traverse(actor(idx), cur_pos, pos1)
+                    && can_traverse(actor(idx), cur_pos, pos2)
                 {
                     let k1 = pack_storey_occ_key(pos1);
                     let pick = if !scratch.tile_occ.contains_key(k1) {
@@ -894,18 +724,22 @@ where
                 stats.yields += 1;
                 continue;
             }
-            if let Some(is_open) = is_doorway(next_pos) {
-                let agent_id = AgentId(idx as u32);
-                if !doors.request_slot(next_pos, agent_id) {
+            let agent_id = actor(idx);
+            if !can_traverse(agent_id, cur_pos, next_pos) {
+                continue;
+            }
+            if let Some(door) = doorway(cur_pos, next_pos) {
+                if !doors.request_slot(door.anchor, agent_id) {
                     continue;
                 }
-                if !is_open && open_door(next_pos) {
-                    doors.mark_opened_by_npc(next_pos);
+                if !door.open {
+                    if !open_door(agent_id, cur_pos, door.anchor) {
+                        doors.release_slot(door.anchor, agent_id);
+                        continue;
+                    }
+                    doors.mark_opened_by_npc(door.anchor);
                     stats.doors_opened += 1;
                 }
-            }
-            if !can_traverse(cur_pos, next_pos) {
-                continue;
             }
             let md_next =
                 i64::from(next_pt.x.abs_diff(goal.x)) + i64::from(next_pt.y.abs_diff(goal.y));
@@ -925,6 +759,7 @@ where
                 let can_advance_past = md_here > 1
                     && fwd_pt.in_bounds()
                     && can_traverse(
+                        actor(idx),
                         next_pos,
                         StoreyPosition {
                             point: fwd_pt,
@@ -979,8 +814,14 @@ where
                         point: Point::new(kinematics[idx].pos_x, kinematics[idx].pos_y),
                         level: kinematics[idx].level,
                     };
-                    if is_doorway(from).is_some() {
-                        doors.release_slot(from, AgentId(idx as u32));
+                    let to = unpack_storey_occ_key(target_key);
+                    if let Some(door) = doorway(from, from) {
+                        doors.release_slot(door.anchor, actor(idx));
+                    }
+                    if let Some(door) = doorway(from, to)
+                        && door.anchor != to
+                    {
+                        doors.release_slot(door.anchor, actor(idx));
                     }
                 }
                 scratch
@@ -1046,9 +887,9 @@ where
         {
             continue;
         }
-        let here_door = is_doorway(here);
-        let target_door = is_doorway(target);
-        if here_door == Some(false) || target_door == Some(false) {
+        let here_door = doorway(target, here);
+        let target_door = doorway(here, target);
+        if here_door.is_some_and(|d| !d.open) || target_door.is_some_and(|d| !d.open) {
             continue;
         }
         if has_vehicles
@@ -1079,14 +920,14 @@ where
             && here_door.is_none()
             && target_door.is_none();
         if (other_wants_here || opposing_goals || allow_idle_swap)
-            && can_traverse(here, target)
-            && can_traverse(target, here)
+            && can_traverse(actor(idx), here, target)
+            && can_traverse(actor(other_idx), target, here)
         {
-            if here_door.is_some() {
-                doors.release_slot(here, AgentId(idx as u32));
+            if let Some(door) = here_door {
+                doors.release_slot(door.anchor, actor(idx));
             }
-            if target_door.is_some() {
-                doors.release_slot(target, AgentId(other_idx as u32));
+            if let Some(door) = target_door {
+                doors.release_slot(door.anchor, actor(other_idx));
             }
             scratch.tile_occ.set_slot_single(target_slot, idx);
             scratch.tile_occ.set_slot_single(here_slot, other_idx);

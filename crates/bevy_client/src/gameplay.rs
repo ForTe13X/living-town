@@ -119,36 +119,48 @@ pub(crate) fn non_grid_role_label(role: worldgen::regional::NonGridBuildingRole)
     }
 }
 
+fn room_name(kind: worldgen::RoomKind) -> &'static str {
+    use worldgen::RoomKind;
+    match kind {
+        RoomKind::Circulation => "Hall",
+        RoomKind::Storage => "Storeroom",
+        RoomKind::Workshop => "Workroom",
+        RoomKind::Rest => "Sleeping quarters",
+        RoomKind::Living => "Living room",
+        RoomKind::Kitchen => "Kitchen",
+        RoomKind::Bath => "Bathroom",
+        RoomKind::Retail => "Sales floor",
+        RoomKind::Reading => "Reading room",
+        RoomKind::Meeting => "Meeting room",
+        RoomKind::Staff => "Staff room",
+        RoomKind::Service => "Service room",
+        RoomKind::Reception => "Reception",
+        RoomKind::Examination => "Exam room",
+        RoomKind::Nursing => "Nurses' station",
+        RoomKind::Ward => "Patient room",
+    }
+}
+
 pub(crate) fn non_grid_room_heading(world: &Sandbox, point: Point, level: i8) -> String {
-    use worldgen::regional::NonGridFixtureKind as K;
     let floor_num = i32::from(level.max(0)) + 1;
-    let nearest_zone = world.active_non_grid_fixtures().and_then(|fix| {
-        fix.anchors
-            .iter()
-            .filter(|a| a.level == level)
-            .filter_map(|a| {
-                let d = a.point.x.abs_diff(point.x) + a.point.y.abs_diff(point.y);
-                (d <= 6).then_some((d, a.kind))
-            })
-            .min_by_key(|&(d, _)| d)
-            .map(|(_, kind)| match kind {
-                K::Bed => "Bedroom",
-                K::Toilet | K::Shower | K::Vanity => "Bathroom",
-                K::Stove | K::Fridge => "Kitchen",
-                K::DiningSeat => "Dining area",
-                K::Workstation => "Workroom",
-                K::RetailShelf => "Sales floor",
-                K::BookshopShelf => "Reading & books",
-                K::EntertainmentSeat | K::ArcadeCabinet | K::StageSeat => "Lounge",
-            })
+    let label = world.active_non_grid_building().and_then(|b| {
+        let fx = world.active_non_grid_fixtures()?;
+        if point == fx.door {
+            return Some("Doorway");
+        }
+        if point == fx.stair_tile && fx.storey_count > 1 {
+            return Some("Stairs");
+        }
+        let floor = fx.floor(level)?;
+        let room = floor.room_at(b.interior_point_mm(point))?;
+        Some(room_name(room.kind))
     });
-    match nearest_zone {
+    match label {
         Some(zone) if level > 0 => format!("{zone} · Floor {floor_num}"),
         Some(zone) => zone.to_owned(),
         None => format!("Floor {floor_num}"),
     }
 }
-
 pub(crate) fn update_location(
     expedition: Res<Expedition>,
     mut previous: Local<Option<LocationReadout>>,
@@ -384,24 +396,7 @@ pub(crate) fn update_location(
             FactoryDepartment::FinishedGoods => "Finished goods",
             FactoryDepartment::Staff => "Staff room",
         },
-        (_, _, Some(FloorCellKind::Room(kind))) => match kind {
-            RoomKind::Circulation => "Hall",
-            RoomKind::Storage => "Storeroom",
-            RoomKind::Workshop => "Workroom",
-            RoomKind::Rest => "Sleeping quarters",
-            RoomKind::Living => "Living room",
-            RoomKind::Kitchen => "Kitchen",
-            RoomKind::Bath => "Bathroom",
-            RoomKind::Retail => "Sales floor",
-            RoomKind::Reading => "Reading room",
-            RoomKind::Meeting => "Meeting room",
-            RoomKind::Staff => "Staff room",
-            RoomKind::Service => "Service room",
-            RoomKind::Reception => "Reception",
-            RoomKind::Examination => "Exam room",
-            RoomKind::Nursing => "Nurses' station",
-            RoomKind::Ward => "Patient room",
-        },
+        (_, _, Some(FloorCellKind::Room(kind))) => room_name(kind),
         (_, _, Some(FloorCellKind::Door)) => "Doorway",
         _ => "Landing",
     };
@@ -1652,7 +1647,7 @@ mod tests {
         assert_ne!(loc, "REGIONAL EXPLORATION");
         assert!(
             !room.is_empty(),
-            "RoomHeading must reflect nearest fixture zone or Floor N"
+            "RoomHeading must reflect the active room or floor"
         );
     }
 

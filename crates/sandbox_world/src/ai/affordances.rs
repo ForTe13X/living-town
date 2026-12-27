@@ -118,6 +118,32 @@ impl AffordanceKind {
         }
     }
 
+    /// One physical use point has one capacity and one service, determined
+    /// by its actual tenant and room. Upper flats never inherit shop uses.
+    pub(crate) fn town_service(
+        fx: &worldgen::regional::NonGridInteriorFixtures,
+        at: StoreyPosition,
+    ) -> Option<Self> {
+        use worldgen::{NonGridBuildingRole as Role, NonGridFixtureKind as F, RoomKind as R};
+        let floor = fx.floor(at.level)?;
+        let fitting = floor.fitting_at(at.point)?;
+        let room = floor.rooms.get(fitting.room)?.kind;
+        Some(match (fx.role.use_on_floor(at.level), fitting.kind) {
+            (Role::ClinicApothecary, F::Bed) => Self::ClinicBed,
+            (Role::ClinicApothecary, F::RetailShelf) => Self::ToiletryShelf,
+            (Role::DinerCafe, F::DiningSeat) => Self::RestaurantTable,
+            (Role::BarLounge, F::Workstation) => Self::BarCounter,
+            (Role::BarLounge, F::DiningSeat) => Self::QuietLounge,
+            (Role::CinemaEntertainment, F::StageSeat) => Self::CinemaSeat,
+            (Role::WorkshopIndustrial | Role::WarehouseDepot, F::RetailShelf)
+                if matches!(room, R::Storage | R::Workshop) =>
+            {
+                Self::StockroomPallet
+            }
+            _ => Self::from_non_grid_fixture(fitting.kind),
+        })
+    }
+
     pub const fn from_domestic_role(
         role: worldgen::furnishing::domestic::DomesticRole,
     ) -> Option<Self> {
@@ -256,6 +282,7 @@ pub struct AffordanceRegistry {
     items: FxHashMap<u64, AdvertisedAffordance>,
     by_kind: FxHashMap<AffordanceKind, Vec<u64>>,
     by_building: FxHashMap<Point, Vec<u64>>,
+    by_position: FxHashMap<StoreyPosition, smallvec::SmallVec<[u64; 1]>>,
 }
 
 impl AffordanceRegistry {
@@ -268,6 +295,7 @@ impl AffordanceRegistry {
         self.items.clear();
         self.by_kind.clear();
         self.by_building.clear();
+        self.by_position.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,14 +310,9 @@ impl AffordanceRegistry {
         max_users: u8,
     ) -> u64 {
         if let Some(existing) = self
-            .by_building
-            .get(&building)
-            .into_iter()
-            .flatten()
-            .find_map(|&id| {
-                let a = self.items.get(&id)?;
-                (a.kind == kind && a.at == at).then_some(id)
-            })
+            .at_position(at)
+            .find(|a| a.kind == kind && a.building == building)
+            .map(|a| a.id)
         {
             return existing;
         }
@@ -307,10 +330,24 @@ impl AffordanceRegistry {
             claimed_by: Vec::new(),
             claim_until: Vec::new(),
         };
-        self.items.insert(id, aff);
-        self.by_kind.entry(kind).or_default().push(id);
-        self.by_building.entry(building).or_default().push(id);
+        self.insert(aff);
         id
+    }
+
+    fn insert(&mut self, aff: AdvertisedAffordance) {
+        let id = aff.id;
+        self.by_kind.entry(aff.kind).or_default().push(id);
+        self.by_building.entry(aff.building).or_default().push(id);
+        self.by_position.entry(aff.at).or_default().push(id);
+        self.items.insert(id, aff);
+    }
+
+    pub fn at_position(&self, at: StoreyPosition) -> impl Iterator<Item = &AdvertisedAffordance> {
+        self.by_position
+            .get(&at)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.items.get(id))
     }
 
     pub fn get(&self, id: u64) -> Option<&AdvertisedAffordance> {
@@ -445,10 +482,7 @@ impl AffordanceRegistry {
         self.clear();
         self.next_id = next_id;
         for aff in list {
-            let id = aff.id;
-            self.by_kind.entry(aff.kind).or_default().push(id);
-            self.by_building.entry(aff.building).or_default().push(id);
-            self.items.insert(id, aff);
+            self.insert(aff);
         }
     }
 }

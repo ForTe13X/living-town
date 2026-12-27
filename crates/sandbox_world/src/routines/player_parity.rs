@@ -15,7 +15,7 @@ use crate::routines::atomic::{ActiveAtomic, AtomicKind, ClothingState, WorkBuffe
 use crate::stock::ItemKind;
 use crate::{Sandbox, WeatherKind, WorldSource};
 use serde::{Deserialize, Serialize};
-use worldgen::regional::NonGridFixtureKind;
+use worldgen::regional::NonGridInteriorFixtures;
 use worldgen::{Point, storeys::StoreyPosition};
 
 /// Compact 1-byte work-role codes shared across `InspectedAgentLiveSnapshot`,
@@ -307,50 +307,6 @@ fn map_affordance_to_player_fixture(
     })
 }
 
-fn map_non_grid_fixture_to_player(
-    kind: NonGridFixtureKind,
-    building_role: Option<FacilityRole>,
-) -> PlayerFixtureActionKind {
-    match kind {
-        NonGridFixtureKind::Toilet => PlayerFixtureActionKind::Toilet,
-        NonGridFixtureKind::Shower => PlayerFixtureActionKind::Shower,
-        NonGridFixtureKind::Vanity => PlayerFixtureActionKind::Vanity,
-        NonGridFixtureKind::Bed => match building_role {
-            Some(FacilityRole::Clinic) => PlayerFixtureActionKind::ClinicTreatment,
-            _ => PlayerFixtureActionKind::Bed,
-        },
-        NonGridFixtureKind::Stove | NonGridFixtureKind::Fridge => PlayerFixtureActionKind::Stove,
-        NonGridFixtureKind::DiningSeat => match building_role {
-            Some(FacilityRole::Diner | FacilityRole::Cafe) => PlayerFixtureActionKind::DinerSeat,
-            _ => PlayerFixtureActionKind::Stove,
-        },
-        NonGridFixtureKind::Workstation => match building_role {
-            Some(FacilityRole::Clinic) => PlayerFixtureActionKind::ClinicTreatment,
-            Some(FacilityRole::Laundromat) => PlayerFixtureActionKind::LaundryWash,
-            Some(FacilityRole::CivicBankPost) => PlayerFixtureActionKind::BankPostal,
-            Some(FacilityRole::Library | FacilityRole::School) => {
-                PlayerFixtureActionKind::LibraryStudy
-            }
-            Some(FacilityRole::SanitationDepot) => PlayerFixtureActionKind::CleanRestroom,
-            Some(FacilityRole::UtilityPlant) => PlayerFixtureActionKind::RepairUtility,
-            _ => PlayerFixtureActionKind::Workstation,
-        },
-        NonGridFixtureKind::RetailShelf => match building_role {
-            Some(FacilityRole::ClothingShop) => PlayerFixtureActionKind::WardrobeChange,
-            _ => PlayerFixtureActionKind::ShopShelf,
-        },
-        NonGridFixtureKind::BookshopShelf => match building_role {
-            Some(FacilityRole::Library | FacilityRole::School) => {
-                PlayerFixtureActionKind::LibraryStudy
-            }
-            _ => PlayerFixtureActionKind::EntertainmentSeat,
-        },
-        NonGridFixtureKind::EntertainmentSeat
-        | NonGridFixtureKind::ArcadeCabinet
-        | NonGridFixtureKind::StageSeat => PlayerFixtureActionKind::EntertainmentSeat,
-    }
-}
-
 fn default_fixture_cost_cents(kind: PlayerFixtureActionKind, role: Option<FacilityRole>) -> i64 {
     match kind {
         PlayerFixtureActionKind::DinerSeat => match role {
@@ -377,9 +333,61 @@ fn default_fixture_cost_cents(kind: PlayerFixtureActionKind, role: Option<Facili
 }
 
 impl Sandbox {
-    /// Discover a player-usable fixture (`Toilet`, `Shower`, `Vanity`, `Bed`, `Stove`,
-    /// `DinerSeat`, `EntertainmentSeat`, `ShopShelf`, `Workstation`) at `point` or any
-    /// orthogonally adjacent tile on the player's current storey (`self.player_level()`).
+    fn fixture_prompt(
+        &self,
+        kind: AffordanceKind,
+        at: StoreyPosition,
+        building: Point,
+        role: Option<FacilityRole>,
+    ) -> Option<PlayerUsableFixture> {
+        let kind = map_affordance_to_player_fixture(kind, role)?;
+        let cost = default_fixture_cost_cents(kind, role);
+        let cost_cents = if kind == PlayerFixtureActionKind::ShopShelf {
+            self.cheapest_stocked_retail_price(building).unwrap_or(cost)
+        } else {
+            cost
+        };
+        Some(PlayerUsableFixture {
+            kind,
+            at,
+            building,
+            label: kind.prompt_label(),
+            cost_cents,
+        })
+    }
+
+    /// Resolve unindexed and indexed interiors identically. A blocked
+    /// fitting or a wall cannot be bypassed by the facility at its address.
+    fn town_prompt(
+        &self,
+        fx: &NonGridInteriorFixtures,
+        from: StoreyPosition,
+        at: StoreyPosition,
+        agent: AgentId,
+    ) -> Option<PlayerUsableFixture> {
+        if from.level != at.level
+            || !fx.walkable(from.level, from.point)
+            || (at != from && !fx.allows_step(at.level, from.point, at.point))
+        {
+            return None;
+        }
+        let service = AffordanceKind::town_service(fx, at)?;
+        if self.ai_state.affordances.at_position(at).any(|a| {
+            a.building == fx.door
+                && a.kind == service
+                && !a.is_available_at(self.inhabitant_tick(), Some(agent))
+        }) {
+            return None;
+        }
+        let role = if fx.role.use_on_floor(at.level) != fx.role {
+            None
+        } else {
+            self.routines.facility_roles.get(&fx.door).copied()
+        };
+        self.fixture_prompt(service, at, fx.door, role)
+    }
+
+    /// Discover a player-usable fixture at or next to the given position.
     pub fn player_usable_fixture_at(&self, point: Point) -> Option<PlayerUsableFixture> {
         self.player_usable_fixture_at_storey(StoreyPosition {
             point,
@@ -412,114 +420,31 @@ impl Sandbox {
             },
         ];
 
-        // 1. Check live indexed Smart Object affordances first (covers homes, venues, and non-grid).
-        let candidate_kinds = [
-            AffordanceKind::Toilet,
-            AffordanceKind::Shower,
-            AffordanceKind::Vanity,
-            AffordanceKind::Bed,
-            AffordanceKind::Stove,
-            AffordanceKind::Fridge,
-            AffordanceKind::CoffeeMachine,
-            AffordanceKind::Toaster,
-            AffordanceKind::RestaurantTable,
-            AffordanceKind::CafeTable,
-            AffordanceKind::DiningChair,
-            AffordanceKind::EntertainmentSeat,
-            AffordanceKind::CinemaSeat,
-            AffordanceKind::ArcadeCabinet,
-            AffordanceKind::KaraokeStage,
-            AffordanceKind::BarCounter,
-            AffordanceKind::PartyFloor,
-            AffordanceKind::GymEquipment,
-            AffordanceKind::SportsCourt,
-            AffordanceKind::ParkBench,
-            AffordanceKind::BookshopShelf,
-            AffordanceKind::Bookcase,
-            AffordanceKind::StageSeat,
-            AffordanceKind::RetailShelf,
-            AffordanceKind::ToiletryShelf,
-            AffordanceKind::Workstation,
-            AffordanceKind::DeskChair,
-            AffordanceKind::ClinicBed,
-            AffordanceKind::LaundryMachine,
-            AffordanceKind::BankCounter,
-            AffordanceKind::PostalCounter,
-            AffordanceKind::LibraryDesk,
-            AffordanceKind::SchoolDesk,
-            AffordanceKind::ApparelRack,
-            AffordanceKind::SanitationStation,
-            AffordanceKind::UtilityPanel,
-            AffordanceKind::QuietLounge,
-            AffordanceKind::HeatSource,
-        ];
-        let mut best: Option<(u32, PlayerUsableFixture)> = None;
-        for kind in candidate_kinds {
-            if let Some(aff) = self.ai_state.affordances.find_nearest(kind, at, None) {
-                let dist = aff
-                    .at
-                    .point
-                    .x
-                    .abs_diff(at.point.x)
-                    .saturating_add(aff.at.point.y.abs_diff(at.point.y));
-                if aff.at.level == at.level && dist <= 1 {
-                    let role = self.routines.facility_roles.get(&aff.building).copied();
-                    if let Some(pkind) = map_affordance_to_player_fixture(aff.kind, role) {
-                        let cost = if pkind == PlayerFixtureActionKind::ShopShelf {
-                            self.cheapest_stocked_retail_price(aff.building)
-                                .unwrap_or_else(|| default_fixture_cost_cents(pkind, role))
-                        } else {
-                            default_fixture_cost_cents(pkind, role)
-                        };
-                        let cand = PlayerUsableFixture {
-                            kind: pkind,
-                            at: aff.at,
-                            building: aff.building,
-                            label: pkind.prompt_label(),
-                            cost_cents: cost,
-                        };
-                        if best.is_none_or(|(bd, _)| dist < bd) {
-                            best = Some((dist, cand));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((_, found)) = best {
-            return Some(found);
+        if let Some((_, fx)) = self.resolve_non_grid_at(at.point) {
+            return probes
+                .into_iter()
+                .find_map(|probe| self.town_prompt(&fx, at, probe, self.active_protagonist_id));
         }
 
-        // 2. Direct worldgen query for unindexed non-grid interiors or legacy ground fixtures.
+        // Only query this storey and the four adjacent cells. A global
+        // nearest-by-kind query can select the wrong side of a partition.
+        let reachable = |p: &StoreyPosition| !self.is_non_grid_door_or_interior(p.point);
+        if let Some(fixture) = probes
+            .iter()
+            .filter(|&probe| reachable(probe))
+            .flat_map(|&probe| self.ai_state.affordances.at_position(probe))
+            .filter(|a| a.is_available_at(self.inhabitant_tick(), Some(self.active_protagonist_id)))
+            .filter_map(|a| {
+                let role = self.routines.facility_roles.get(&a.building).copied();
+                let prompt = self.fixture_prompt(a.kind, a.at, a.building, role)?;
+                Some(((a.at != at, a.kind, a.id), prompt))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, prompt)| prompt)
+        {
+            return Some(fixture);
+        }
         if let WorldSource::Region(region) = self.worldgen() {
-            if region.features().non_grid_towns {
-                for probe in probes {
-                    if let Some(b) = region.non_grid_building_at_door_or_interior(probe.point)
-                        && let Some(fixtures) = region.non_grid_interior_fixtures(b.id)
-                    {
-                        let role = self.routines.facility_roles.get(&b.door_world).copied();
-                        for anchor in &fixtures.anchors {
-                            let dist = anchor
-                                .point
-                                .x
-                                .abs_diff(at.point.x)
-                                .saturating_add(anchor.point.y.abs_diff(at.point.y));
-                            if anchor.level == at.level && dist <= 1 {
-                                let pkind = map_non_grid_fixture_to_player(anchor.kind, role);
-                                return Some(PlayerUsableFixture {
-                                    kind: pkind,
-                                    at: StoreyPosition {
-                                        point: anchor.point,
-                                        level: anchor.level,
-                                    },
-                                    building: b.door_world,
-                                    label: pkind.prompt_label(),
-                                    cost_cents: default_fixture_cost_cents(pkind, role),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
             if at.level == 0 {
                 for probe in probes {
                     if let Some(bid) = self.effective_building_id_at(probe.point)
@@ -556,8 +481,8 @@ impl Sandbox {
             }
         }
 
-        // 3. Fallback to registered economy facility role when standing at a venue entrance.
-        for probe in probes {
+        // Standalone economy stops have no fitted floor.
+        for probe in probes.into_iter().filter(reachable) {
             if let Some(&role) = self.routines.facility_roles.get(&probe.point) {
                 let pkind = match role {
                     FacilityRole::Grocery => PlayerFixtureActionKind::ShopShelf,
@@ -642,6 +567,49 @@ impl Sandbox {
                 summary: "Actor is not alive".to_string(),
             };
         }
+        // Prompts can outlive a step, a stair transition or another user's
+        // claim. Validate before interrupting work or touching anyone's wallet.
+        let mut claim = None;
+        let fixture = if let Some((_, fx)) =
+            self.resolve_non_grid_at(fixture.at.point).or_else(|| {
+                self.resolve_non_grid_at(fixture.building)
+                    .filter(|(_, fx)| fx.door == fixture.building)
+            }) {
+            let checked = self
+                .town_prompt(&fx, self.agent_position(agent), fixture.at, agent)
+                .filter(|p| p.building == fixture.building && p.kind == fixture.kind);
+            let denied = |reason: &str| PlayerFixtureActionOutcome {
+                kind: fixture.kind,
+                at: fixture.at,
+                accepted: false,
+                cost_cents: 0,
+                earned_cents: 0,
+                summary: reason.to_owned(),
+            };
+            let Some(checked) = checked else {
+                return denied("Fixture is unavailable or out of reach");
+            };
+            let service = AffordanceKind::town_service(&fx, fixture.at);
+            self.index_town_fixtures(&fx);
+            let Some(binding) = self
+                .ai_state
+                .affordances
+                .at_position(fixture.at)
+                .find(|a| a.building == fx.door && Some(a.kind) == service)
+            else {
+                return denied("Fixture is no longer installed");
+            };
+            if binding.requires_water && !self.building_has_water(binding.building) {
+                return denied("No running water at this fixture");
+            }
+            if binding.requires_power && !self.building_has_power(binding.building) {
+                return denied("No power at this fixture");
+            }
+            claim = Some(binding.id);
+            checked
+        } else {
+            fixture
+        };
         let econ_sid = self.economy_agent_id(agent);
         let payer_account = AccountId::for_agent(econ_sid);
         if econ_sid == 0 {
@@ -1193,7 +1161,21 @@ impl Sandbox {
             self.agents.set_current_desire(agent, desire);
 
             let spec = atomic_spec(atomic_kind);
+            if let Some(id) = claim {
+                let until = now.saturating_add(u64::from(spec.duration_ticks.clamp(3, 12)));
+                let claimed = self
+                    .ai_state
+                    .affordances
+                    .claim_affordance_at(agent, id, now, until);
+                debug_assert!(
+                    claimed,
+                    "validated fixture capacity changed during a single action"
+                );
+            }
             let st = self.routines.agents.entry(agent).or_default();
+            if claim.is_some() {
+                st.claimed_affordance = claim;
+            }
             if is_protag {
                 st.active_player_fixture = Some(fixture.kind);
             }

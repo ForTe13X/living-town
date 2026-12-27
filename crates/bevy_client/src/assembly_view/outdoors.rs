@@ -763,7 +763,7 @@ impl FoliageExclusionGrid {
                     }
                     _ => {}
                 }
-                if world.worldgen().building_id_at(pt).is_some() {
+                if world.effective_building_id_at(pt).is_some() {
                     grid.stamp_tile_flags_local(lx, lz, EXCLUSION_BUILDING, 0.28);
                 }
                 match tile.feature {
@@ -783,6 +783,17 @@ impl FoliageExclusionGrid {
 
         if let WorldSource::Region(region) = world.worldgen() {
             let f = region.features();
+            let pinned = world.pinned_legacy_building();
+            let street = region.street_plan(coord, pinned);
+            for &[x, z] in &street.clearance {
+                grid.stamp_doorway_porch_local(
+                    Vec2::new(
+                        (x - f64::from(origin.x)) as f32,
+                        (z - f64::from(origin.y)) as f32,
+                    ),
+                    1.25,
+                );
+            }
             if f.non_grid_towns {
                 let mut road_poly = Vec::new();
                 for edge in region.non_grid_road_edges_iter_in_chunk(coord) {
@@ -804,7 +815,7 @@ impl FoliageExclusionGrid {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         let nc = ChunkCoord::new(coord.x + dx, coord.y + dy);
-                        for b in region.non_grid_buildings_in_chunk(nc) {
+                        for b in region.solid_non_grid_buildings_in_chunk(nc, pinned) {
                             let c = Vec2::new(
                                 (b.obb.center[0] - f64::from(origin.x)) as f32,
                                 (b.obb.center[1] - f64::from(origin.y)) as f32,
@@ -818,46 +829,27 @@ impl FoliageExclusionGrid {
                     }
                 }
             }
-            let cmin_x = origin.x - EXCLUSION_GRID_PAD_M;
-            let cmax_x = origin.x + CHUNK_SIZE + EXCLUSION_GRID_PAD_M;
-            let cmin_z = origin.y - EXCLUSION_GRID_PAD_M;
-            let cmax_z = origin.y + CHUNK_SIZE + EXCLUSION_GRID_PAD_M;
-            let stamp_site = |grid: &mut Self, min: Point, max: Point| {
-                if max.x >= cmin_x && min.x <= cmax_x && max.y >= cmin_z && min.y <= cmax_z {
-                    grid.stamp_building_aabb_local(
-                        Vec2::new(
-                            (min.x - origin.x) as f32 - 0.5,
-                            (min.y - origin.y) as f32 - 0.5,
-                        ),
-                        Vec2::new(
-                            (max.x - origin.x) as f32 + 0.5,
-                            (max.y - origin.y) as f32 + 0.5,
-                        ),
-                        0.55,
+            for s in region.nearby_site_entrances(coord, pinned) {
+                grid.stamp_building_aabb_local(
+                    Vec2::new(
+                        (s.min.x - origin.x) as f32 - 0.5,
+                        (s.min.y - origin.y) as f32 - 0.5,
+                    ),
+                    Vec2::new(
+                        (s.max.x - origin.x) as f32 + 0.5,
+                        (s.max.y - origin.y) as f32 + 0.5,
+                    ),
+                    0.55,
+                );
+                if let Some(plaza) = region.third_place_at_building(s.site)
+                    && plaza.kind == worldgen::regional::ThirdPlaceKind::CivicPlaza
+                {
+                    let (sw, sd) = plaza.kind.footprint_m();
+                    let basin_c = Vec2::new(
+                        (s.min.x - origin.x) as f32 - 0.5 + sw as f32 * 0.5,
+                        (s.min.y - origin.y) as f32 - 0.5 + sd as f32 * 0.5,
                     );
-                }
-            };
-            if f.urban_planning_v1 {
-                for s in region.third_places() {
-                    stamp_site(&mut grid, s.min, s.max);
-                    if s.kind == worldgen::regional::ThirdPlaceKind::CivicPlaza {
-                        let (sw, sd) = s.kind.footprint_m();
-                        let basin_c = Vec2::new(
-                            (s.min.x - origin.x) as f32 - 0.5 + sw as f32 * 0.5,
-                            (s.min.y - origin.y) as f32 - 0.5 + sd as f32 * 0.5,
-                        );
-                        grid.stamp_water_disc_local(basin_c, 3.05);
-                    }
-                }
-            }
-            if f.modular_variants_v1 {
-                for s in region.modular_variants() {
-                    stamp_site(&mut grid, s.min, s.max);
-                }
-            }
-            if f.nts_micro {
-                for u in region.nts_micro_units() {
-                    stamp_site(&mut grid, u.min, u.max);
+                    grid.stamp_water_disc_local(basin_c, 3.05);
                 }
             }
             for lz in 0..CHUNK_SIZE {
@@ -2727,7 +2719,14 @@ fn build_outdoor_prep_cpu(
         && region.features().non_grid_towns
         && lod != Lod::Far
     {
-        plan_non_grid_urban_canopy(region, coord, relief.as_deref(), lod, season)
+        plan_non_grid_urban_canopy(
+            region,
+            coord,
+            world.pinned_legacy_building(),
+            relief.as_deref(),
+            lod,
+            season,
+        )
     } else {
         NonGridCanopyPlan::default()
     };
@@ -3568,6 +3567,7 @@ fn emit_courtyard_bollard_lamp_sleeves(
 fn plan_non_grid_urban_canopy(
     region: &worldgen::regional::RegionalWorld,
     coord: ChunkCoord,
+    pinned: Option<Point>,
     relief: Option<&worldgen::regional::TerrainSurface>,
     lod: Lod,
     season: sandbox_world::Season,
@@ -3577,49 +3577,32 @@ fn plan_non_grid_urban_canopy(
     };
     use worldgen::regional::{
         NonGridTypology, ParcelUse, ParkPlant, ParkPlantKind, ThirdPlaceKind,
-        nav_topology::{StreetFixtureKind2D, non_grid_street_fixtures_in_chunk},
+        nav_topology::StreetFixtureKind2D,
     };
 
     let mut nearby_buildings = Vec::new();
     for dy in -1..=1 {
         for dx in -1..=1 {
-            nearby_buildings.extend(
-                region.non_grid_buildings_in_chunk(ChunkCoord::new(coord.x + dx, coord.y + dy)),
-            );
+            nearby_buildings.extend(region.solid_non_grid_buildings_in_chunk(
+                ChunkCoord::new(coord.x + dx, coord.y + dy),
+                pinned,
+            ));
         }
     }
     let origin = coord.origin();
-    let cmin_x = origin.x - 40;
-    let cmax_x = origin.x + worldgen::CHUNK_SIZE + 40;
-    let cmin_z = origin.y - 40;
-    let cmax_z = origin.y + worldgen::CHUNK_SIZE + 40;
     let f = region.features();
-    let mut nearby_sites: Vec<(f64, f64, f64, f64)> = Vec::new();
-    let push_site = |out: &mut Vec<(f64, f64, f64, f64)>, min: Point, max: Point| {
-        if max.x >= cmin_x && min.x <= cmax_x && max.y >= cmin_z && min.y <= cmax_z {
-            out.push((
-                f64::from(min.x),
-                f64::from(min.y),
-                f64::from(max.x),
-                f64::from(max.y),
-            ));
-        }
-    };
-    if f.urban_planning_v1 {
-        for s in region.third_places() {
-            push_site(&mut nearby_sites, s.min, s.max);
-        }
-    }
-    if f.modular_variants_v1 {
-        for s in region.modular_variants() {
-            push_site(&mut nearby_sites, s.min, s.max);
-        }
-    }
-    if f.nts_micro {
-        for u in region.nts_micro_units() {
-            push_site(&mut nearby_sites, u.min, u.max);
-        }
-    }
+    let street = region.street_plan(coord, pinned);
+    let nearby_sites: Vec<_> = region
+        .nearby_site_entrances(coord, pinned)
+        .map(|s| {
+            (
+                f64::from(s.min.x),
+                f64::from(s.min.y),
+                f64::from(s.max.x),
+                f64::from(s.max.y),
+            )
+        })
+        .collect();
     let hits_site = |wx: f64, wz: f64, pad: f64| {
         nearby_sites.iter().any(|&(x0, z0, x1, z1)| {
             wx >= x0 - pad && wx <= x1 + pad && wz >= z0 - pad && wz <= z1 + pad
@@ -3668,14 +3651,19 @@ fn plan_non_grid_urban_canopy(
     };
     let mut try_plant = |wx: f64, wz: f64, hash: usize, is_elm: bool, compact: bool| {
         let pt = Point::new(wx.round() as i32, wz.round() as i32);
-        if pt.chunk() != coord {
+        if pt.chunk() != coord
+            || street
+                .clearance
+                .iter()
+                .any(|p| (p[0] - f64::from(pt.x)).hypot(p[1] - f64::from(pt.y)) < 2.0)
+        {
             return;
         }
         for dz in -2..=2 {
             for dx in -2..=2 {
                 if region
                     .building_id_at(Point::new(pt.x + dx, pt.y + dz))
-                    .is_some()
+                    .is_some_and(|id| !region.is_legacy_building_suppressed(id, pinned))
                 {
                     return;
                 }
@@ -3724,7 +3712,7 @@ fn plan_non_grid_urban_canopy(
 
     // 1. Rhythmic curbside avenue street elms driven 1:1 by shared `nav_topology` `TreePit`s
     //    so trunks land dead-center inside `chunk.rs` tree-pits across every tier (incl. 9m Collectors).
-    for fix in non_grid_street_fixtures_in_chunk(region, coord) {
+    for fix in &street.fixtures {
         if fix.kind != StreetFixtureKind2D::TreePit {
             continue;
         }

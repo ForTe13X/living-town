@@ -1,0 +1,268 @@
+//! Collision for the architectural camera in a rotated, partitioned building.
+//! Work in local millimetres, where the same walls, openings and circulation
+//! graph still agree at addresses hundreds of kilometres from the origin.
+
+use super::*;
+use worldgen::regional::{
+    NonGridFixtureKind as F,
+    town_interior::{FloorRect, TownFloor},
+};
+
+struct Sight<'a> {
+    floor: &'a TownFloor,
+    subject: [i32; 2],
+    service: Option<FloorRect>,
+    extent: [i32; 2],
+    centre: Vec3,
+    rotation: Quat,
+    angle: f32,
+    rise: f32,
+}
+
+impl<'a> Sight<'a> {
+    fn new(exp: &'a crate::Expedition, b: &NonGridBuilding) -> Self {
+        let world = &exp.world;
+        let fx = world
+            .active_non_grid_fixtures()
+            .expect("active building has its fitted floor");
+        let (level, _) = exp.town_floor_view();
+        let floor = fx.floor(level).expect("player on a fitted floor");
+        let subject = if world.player() == fx.door {
+            fx.entry
+        } else {
+            world.player()
+        };
+        let angle = b.obb.angle_rad as f32;
+        let centre = Vec3::new(
+            (b.obb.center[0] - f64::from(exp.render_origin.x)) as f32,
+            non_grid_floor_y(world, b, level),
+            (b.obb.center[1] - f64::from(exp.render_origin.y)) as f32,
+        );
+        Self {
+            floor,
+            subject: b.interior_point_mm(subject),
+            service: floor.fitting_at(subject).map(|f| f.bounds),
+            extent: b.obb.half_extents.map(|v| (v * 1000.) as i32 - 400),
+            centre,
+            rotation: Quat::from_rotation_y(-angle),
+            angle,
+            rise: non_grid_storey_height(b),
+        }
+    }
+
+    fn view(&self, at: [i32; 2], height: f32) -> Vec3 {
+        self.centre
+            + self.rotation
+                * Vec3::new(
+                    at[0] as f32 * 0.001,
+                    height.clamp(0.6, self.rise - 0.40),
+                    at[1] as f32 * 0.001,
+                )
+    }
+
+    fn visible(&self, eye: [i32; 2], height: f32) -> bool {
+        self.sightline(eye, self.subject, height, None)
+    }
+
+    fn sightline(
+        &self,
+        eye: [i32; 2],
+        subject: [i32; 2],
+        height: f32,
+        ignore: Option<FloorRect>,
+    ) -> bool {
+        let blocks = |r: FloorRect| r.expanded(115).crosses(eye, subject);
+        !self.floor.partitions.iter().copied().any(blocks)
+            && !self.floor.core.is_some_and(|s| blocks(s.bounds))
+            && self.floor.fixtures.iter().all(|f| {
+                if Some(f.bounds) == ignore {
+                    return true;
+                }
+                let tall = height < 1.23
+                    || matches!(
+                        f.kind,
+                        F::Fridge
+                            | F::RetailShelf
+                            | F::BookshopShelf
+                            | F::ArcadeCabinet
+                            | F::Shower
+                    );
+                if tall {
+                    !blocks(f.bounds)
+                } else {
+                    !f.bounds.expanded(135).contains(eye)
+                }
+            })
+    }
+
+    /// Keep the lens on the subject's side of a wall. Low furniture can sit
+    /// beneath the arm but the lens itself never rests inside its envelope.
+    fn pull_in(&self, requested: [i32; 2], height: f32) -> [i32; 2] {
+        let end: [i32; 2] =
+            std::array::from_fn(|i| requested[i].clamp(-self.extent[i], self.extent[i]));
+        let start: [i32; 2] =
+            std::array::from_fn(|i| self.subject[i].clamp(-self.extent[i], self.extent[i]));
+        for k in (1..=24).rev() {
+            let eye = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * k / 24);
+            if self.visible(eye, height) {
+                return eye;
+            }
+        }
+        start
+    }
+
+    /// Keep a useful shot at human scale, even in a large building with
+    /// several aligned openings. When standing at a service, prefer an
+    /// oblique view of the person AND the front of the fitting.
+    fn automatic(&self, h: f32) -> ([i32; 2], [i32; 2]) {
+        let [x, z] = self.subject;
+        let delta = |q: [i32; 2]| Vec2::new((q[0] - x) as f32, (q[1] - z) as f32);
+        let room = self.floor.room_at(self.subject);
+        let mut best = (f32::NEG_INFINITY, self.subject, self.subject);
+        for i in 0..24 {
+            let (s, c) = (std::f32::consts::TAU * i as f32 / 24.).sin_cos();
+            let eye = self.pull_in([x + (s * 3700.) as i32, z + (c * 3700.) as i32], h);
+            let v = delta(eye);
+            let distance = v.length();
+            if distance < 1. || !self.visible(eye, h) {
+                continue;
+            }
+            let unit = v / distance;
+            let mut score = distance;
+            let mut look_at = self.subject;
+            if let Some(f) = self.service {
+                let face = f.center();
+                let front = -delta(face).normalize_or_zero();
+                let facing = unit.dot(front);
+                if facing > 0.0 && self.sightline(eye, face, h, Some(f)) {
+                    // Slightly off the line between the operator and the
+                    // fitting so their shoulders do not cover the action.
+                    score += 1100. - 1800. * (facing - 0.55).abs();
+                    let t = (distance * 0.15 / delta(face).length().max(1.)).min(0.42);
+                    look_at = [
+                        x + (t * delta(face).x) as i32,
+                        z + (t * delta(face).y) as i32,
+                    ];
+                }
+            }
+            if self.floor.room_at(eye) == room {
+                score += 350.;
+            }
+            // Prefer a clear pair of shoulders over a keyhole view.
+            let dx = (unit.y * 240.) as i32;
+            let dz = (unit.x * 240.) as i32;
+            for edge in [[x + dx, z - dz], [x - dx, z + dz]] {
+                if self.sightline(eye, edge, h, None) {
+                    score += 260.;
+                }
+            }
+            if score > best.0 {
+                best = (score, eye, look_at);
+            }
+        }
+        (best.1, best.2)
+    }
+}
+
+pub(crate) fn pose(
+    exp: &crate::Expedition,
+    b: &NonGridBuilding,
+    height: f32,
+    orbit: f32,
+) -> Transform {
+    let sight = Sight::new(exp, b);
+    let [x, z] = sight.subject;
+    let mut pitch = exp.archviz_pitch_deg.clamp(-45., 45.).to_radians();
+    let (eye, yaw) = if let Some(deg) = exp.archviz_yaw_deg {
+        let yaw = deg.to_radians();
+        let (sin, cos) = (yaw + sight.angle).sin_cos();
+        let eye = sight.pull_in([x + (sin * 3800.) as i32, z + (cos * 3800.) as i32], height);
+        (eye, yaw)
+    } else {
+        let (eye, look) = sight.automatic(height);
+        let dx = (eye[0] - look[0]) as f32 * 0.001;
+        let dz = (eye[1] - look[1]) as f32 * 0.001;
+        if pitch.abs() < 1e-4 {
+            let eye_y = height.clamp(0.6, sight.rise - 0.40);
+            pitch = (1.04 - eye_y)
+                .atan2(dx.hypot(dz).max(1.4))
+                .clamp(-0.44, 0.22);
+        }
+        (eye, dx.atan2(dz) - sight.angle)
+    };
+    Transform::from_translation(sight.view(eye, height)).with_rotation(Quat::from_euler(
+        EulerRot::YXZ,
+        yaw + orbit,
+        pitch,
+        0.,
+    ))
+}
+pub(crate) fn clear(exp: &crate::Expedition, b: &NonGridBuilding, desired: Vec3) -> Vec3 {
+    let sight = Sight::new(exp, b);
+    let local = sight.rotation.inverse() * (desired - sight.centre);
+    let eye = sight.pull_in(
+        [
+            (local.x * 1000.).round() as i32,
+            (local.z * 1000.).round() as i32,
+        ],
+        local.y,
+    );
+    sight.view(eye, local.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION;
+
+    #[test]
+    fn service_views_clear_partitions_at_several_bearings_and_heights() {
+        let mut seen = 0;
+        let mut medium = 0;
+        for seed in [42, 573114, 99173] {
+            let region =
+                RegionalWorld::load_or_build_cached(seed, PCG_V3_REGION_GENERATOR_VERSION).unwrap();
+            let mut types = std::collections::BTreeSet::new();
+            for b in region.non_grid_towns().iter().flat_map(|t| &t.buildings) {
+                if b.storeys == 0 || !types.insert(b.role()) {
+                    continue;
+                }
+                let fx = region.shared_town_interior(b.id).unwrap();
+                for level in 0..fx.storey_count.min(2) {
+                    let floor = fx.floor(level as i8).unwrap();
+                    for f in &floor.fixtures {
+                        let subject = b.interior_point_mm(f.point);
+                        let sight = Sight {
+                            floor,
+                            subject,
+                            service: Some(f.bounds),
+                            extent: b.obb.half_extents.map(|v| (v * 1000.) as i32 - 400),
+                            centre: Vec3::new(-12., 123., 72.),
+                            rotation: Quat::from_rotation_y(-b.obb.angle_rad as f32),
+                            angle: b.obb.angle_rad as f32,
+                            rise: non_grid_storey_height(b),
+                        };
+                        for h in [1.15, 1.68, 2.10] {
+                            let (eye, target) = sight.automatic(h);
+                            assert!(sight.visible(eye, h), "{seed} {} {f:?} {eye:?}", b.id);
+                            assert!((0..2).all(|i| eye[i].abs() <= sight.extent[i]));
+                            let d = sight.view(eye, h).distance(sight.view(subject, h));
+                            assert!(d <= 3.701);
+                            if target != subject {
+                                assert!(sight.sightline(eye, f.bounds.center(), h, Some(f.bounds)));
+                            }
+                            seen += 1;
+                            medium += usize::from(d >= 1.5);
+                        }
+                    }
+                }
+                if types.len() == 11 {
+                    break;
+                }
+            }
+            assert!(types.len() >= 10);
+        }
+        eprintln!("{seen} fitted sightlines, {medium} at least 1.5m deep");
+        assert!(seen > 600 && medium > 0);
+    }
+}

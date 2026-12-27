@@ -129,18 +129,15 @@ fn find_indoor_room_tile(
     if let sandbox_world::WorldSource::Region(region) = world.worldgen()
         && region.features().non_grid_towns
         && let Some(bldg) = region.non_grid_building_at_door_or_interior(anchor.point)
-        && let Some(fx) = region.non_grid_interior_fixtures(bldg.id)
+        && let Some(fx) = region.shared_town_interior(bldg.id)
     {
         let pt = fx
-            .interior_tiles
-            .iter()
-            .copied()
+            .reachable_tiles(0)
             .max_by_key(|&p| {
-                [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                    .into_iter()
-                    .filter(|&(dx, dy)| {
-                        fx.interior_tiles
-                            .contains(&worldgen::Point::new(p.x + dx, p.y + dy))
+                sandbox_world::nav::DIRS
+                    .iter()
+                    .filter(|&&(dx, dy, _)| {
+                        fx.allows_step(0, p, worldgen::Point::new(p.x + dx, p.y + dy))
                     })
                     .count()
             })

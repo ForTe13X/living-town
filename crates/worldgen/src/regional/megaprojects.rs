@@ -80,6 +80,28 @@ pub struct MegaStructurePlan {
 }
 
 impl MegaStructurePlan {
+    /// The atlas may still carry a street under a later station or raised park.
+    /// Only road portals admit through traffic. Rail and pedestrian connectors
+    /// lead up to the reservation, never through its floor or retaining walls.
+    #[inline]
+    pub fn blocks_street_traffic(&self, wx: f64, wz: f64) -> bool {
+        if self
+            .portals
+            .iter()
+            .any(|p| p.kind == MegaPortalKind::RoadDeck)
+        {
+            return false;
+        }
+        let [cx, cz] = self.bounds.center;
+        let [hx, hz] = self.bounds.half_extents;
+        let (dx, dz) = (wx - cx, wz - cz);
+        if dx.abs().max(dz.abs()) > hx + hz {
+            return false;
+        }
+        let (s, c) = self.bounds.angle_rad.sin_cos();
+        (dx * c + dz * s).abs() <= hx && (dz * c - dx * s).abs() <= hz
+    }
+
     /// Walkable riverbank overlook viewpoint oriented near `anchor` to keep the crossing central.
     pub fn showcase_point(&self) -> Point {
         let sin_y = self.yaw_rad.sin();
@@ -806,6 +828,7 @@ mod tests {
         assert!(plan.deck_clearance_m >= 16.0);
         assert!(plan.pylon_height_m >= 38.0);
         assert!(plan.covered_chunks.contains(&plan.owner_chunk));
+        assert!(!plan.blocks_street_traffic(f64::from(anchor.x), f64::from(anchor.y)));
         let d = f64::from(plan.portals[1].point.x - plan.portals[0].point.x)
             .hypot(f64::from(plan.portals[1].point.y - plan.portals[0].point.y));
         assert!((d - f64::from(plan.length_m)).abs() <= 2.5);
@@ -840,5 +863,14 @@ mod tests {
         assert!(st.covered_chunks.contains(&st.owner_chunk));
         assert!(ci.covered_chunks.contains(&ci.owner_chunk));
         assert_eq!(st.portals[1].point.x - st.portals[0].point.x, 84);
+        for mut plan in [st, ci] {
+            let [cx, cz] = plan.bounds.center;
+            let [hx, hz] = plan.bounds.half_extents;
+            assert!(plan.blocks_street_traffic(cx + hx, cz - hz));
+            assert!(!plan.blocks_street_traffic(cx, cz + hz + 0.01));
+            plan.bounds.angle_rad = std::f64::consts::FRAC_PI_2;
+            assert!(plan.blocks_street_traffic(cx, cz + hx - 0.01));
+            assert!(!plan.blocks_street_traffic(cx + hz + 0.01, cz));
+        }
     }
 }

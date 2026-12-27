@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::unwrap_used)]
 
+pub(super) mod shells;
+
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use rustc_hash::FxHashSet;
@@ -156,7 +158,7 @@ impl StaticObstacle2D {
     }
 
     #[inline]
-    fn overlaps_aabb(self, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool {
+    pub fn overlaps_aabb(self, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool {
         match self.shape {
             StaticObstacleShape2D::Obb {
                 center,
@@ -294,20 +296,20 @@ struct HubCluster {
     max_hw: f32,
     max_walk_w: f32,
     is_alley_only: bool,
-    edge_ids: Vec<usize>,
+    edge_ids: Vec<(u32, usize)>,
     touches: usize,
 }
 
 #[derive(Clone, Copy)]
 struct RoadSeg {
-    edge_id: usize,
+    edge_id: (u32, usize),
     a: [f64; 2],
     b: [f64; 2],
     hw: f64,
 }
 
-struct ChunkNeighborhood {
-    edges: Vec<NonGridRoadEdge>,
+struct ChunkNeighborhood<'a> {
+    edges: Vec<(u32, &'a NonGridRoadEdge)>,
     segs: Vec<RoadSeg>,
     hubs: Vec<HubCluster>,
     buildings: Vec<NonGridBuilding>,
@@ -317,7 +319,8 @@ fn collect_neighborhood(
     world: &RegionalWorld,
     coord: ChunkCoord,
     hub_pad_m: f64,
-) -> ChunkNeighborhood {
+    with_buildings: bool,
+) -> ChunkNeighborhood<'_> {
     let origin = coord.origin();
     let ox = f64::from(origin.x);
     let oz = f64::from(origin.y);
@@ -327,17 +330,20 @@ fn collect_neighborhood(
     let max_z = oz + f64::from(CHUNK_SIZE) + hub_pad_m;
 
     let mut seen_edge_ids = FxHashSet::default();
-    let mut edges: Vec<NonGridRoadEdge> = Vec::new();
+    let mut edges = Vec::new();
     let mut buildings: Vec<NonGridBuilding> = Vec::new();
     let mut seen_bldg_ids = FxHashSet::default();
 
     for dy in -1..=1 {
         for dx in -1..=1 {
             let nb = ChunkCoord::new(coord.x + dx, coord.y + dy);
-            for edge in world.non_grid_road_edges_iter_in_chunk(nb) {
-                if seen_edge_ids.insert(edge.id) {
-                    edges.push(edge.clone());
+            for (town, edge) in world.non_grid_towns.addressed_edges_in_chunk(nb) {
+                if seen_edge_ids.insert((town, edge.id)) {
+                    edges.push((town, edge));
                 }
+            }
+            if !with_buildings {
+                continue;
             }
             for b in world.non_grid_buildings_in_chunk(nb) {
                 if b.use_kind != ParcelUse::PocketPark && seen_bldg_ids.insert(b.id) {
@@ -346,12 +352,13 @@ fn collect_neighborhood(
             }
         }
     }
-    edges.sort_unstable_by_key(|e| e.id);
+    edges.sort_unstable_by_key(|&(town, edge)| (town, edge.id));
     buildings.sort_unstable_by_key(|b| b.id);
 
     let mut segs: Vec<RoadSeg> = Vec::new();
     let mut hubs: Vec<HubCluster> = Vec::new();
-    for edge in &edges {
+    for &(town, edge) in &edges {
+        let key = (town, edge.id);
         let hw_f32 = edge.tier.half_width_m();
         let hw = f64::from(hw_f32);
         let is_alley = edge.tier == RoadTier::Alley;
@@ -381,8 +388,8 @@ fn collect_neighborhood(
                     n.max_hw = n.max_hw.max(hw_f32);
                     n.max_walk_w = n.max_walk_w.max(walk_w);
                     n.is_alley_only &= is_alley;
-                    if !n.edge_ids.contains(&edge.id) {
-                        n.edge_ids.push(edge.id);
+                    if !n.edge_ids.contains(&key) {
+                        n.edge_ids.push(key);
                     }
                     n.touches += 1;
                 } else {
@@ -392,7 +399,7 @@ fn collect_neighborhood(
                         max_hw: hw_f32,
                         max_walk_w: walk_w,
                         is_alley_only: is_alley,
-                        edge_ids: vec![edge.id],
+                        edge_ids: vec![key],
                         touches: 1,
                     });
                 }
@@ -400,7 +407,7 @@ fn collect_neighborhood(
         }
         for w in edge.points.windows(2) {
             segs.push(RoadSeg {
-                edge_id: edge.id,
+                edge_id: key,
                 a: w[0],
                 b: w[1],
                 hw,
@@ -408,6 +415,18 @@ fn collect_neighborhood(
         }
     }
 
+    // The approaching highway reserves the intersection even where its
+    // centre meets the middle of an edge. Keep curb bays and trees clear.
+    for gateway in world.town_gateways_in_chunk(coord) {
+        for pair in gateway.points.windows(2) {
+            segs.push(RoadSeg {
+                edge_id: gateway.key(),
+                a: pair[0],
+                b: pair[1],
+                hw: f64::from(gateway.tier.half_width_m()),
+            });
+        }
+    }
     ChunkNeighborhood {
         edges,
         segs,
@@ -417,7 +436,13 @@ fn collect_neighborhood(
 }
 
 #[inline]
-fn inside_other_road(segs: &[RoadSeg], self_edge_id: usize, wx: f64, wz: f64, pad: f64) -> bool {
+fn inside_other_road(
+    segs: &[RoadSeg],
+    self_edge_id: (u32, usize),
+    wx: f64,
+    wz: f64,
+    pad: f64,
+) -> bool {
     segs.iter().any(|s| {
         if s.edge_id == self_edge_id {
             return false;
@@ -439,7 +464,7 @@ fn inside_other_road(segs: &[RoadSeg], self_edge_id: usize, wx: f64, wz: f64, pa
 
 #[inline]
 fn hits_any_road(segs: &[RoadSeg], wx: f64, wz: f64, pad: f64) -> bool {
-    inside_other_road(segs, usize::MAX, wx, wz, pad)
+    inside_other_road(segs, (u32::MAX, usize::MAX), wx, wz, pad)
 }
 
 #[inline]
@@ -506,7 +531,7 @@ pub fn non_grid_conjunction_hubs_in_chunk(
     if !world.features.non_grid_towns {
         return Vec::new();
     }
-    let nb = collect_neighborhood(world, coord, 14.0);
+    let nb = collect_neighborhood(world, coord, 14.0, false);
     nb.hubs
         .into_iter()
         .filter(|h| {
@@ -528,20 +553,58 @@ pub fn non_grid_crosswalks_in_chunk(
     world: &RegionalWorld,
     coord: ChunkCoord,
 ) -> Vec<CrosswalkZone2D> {
+    crosswalks_with_margin(world, coord, None, 0.5)
+}
+
+pub(super) fn crosswalks_with_margin(
+    world: &RegionalWorld,
+    coord: ChunkCoord,
+    pinned: Option<Point>,
+    margin: f64,
+) -> Vec<CrosswalkZone2D> {
     if !world.features.non_grid_towns {
         return Vec::new();
     }
-    let nb = collect_neighborhood(world, coord, 20.0);
     let origin = coord.origin();
-    let min_x = f64::from(origin.x) - 0.5;
-    let min_z = f64::from(origin.y) - 0.5;
-    let max_x = f64::from(origin.x + CHUNK_SIZE) + 0.5;
-    let max_z = f64::from(origin.y + CHUNK_SIZE) + 0.5;
+    let min_x = f64::from(origin.x) - margin;
+    let min_z = f64::from(origin.y) - margin;
+    let max_x = f64::from(origin.x + CHUNK_SIZE) + margin;
+    let max_z = f64::from(origin.y + CHUNK_SIZE) + margin;
 
-    let mut out: Vec<CrosswalkZone2D> = Vec::new();
+    // Consult the owner even for a single stripe or ramp in this chunk.
+    // A visibility margin must never affect selection or exclusion.
+    let mut out = Vec::new();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let owner = ChunkCoord::new(coord.x + dx, coord.y + dy);
+            let crossings = world
+                .street_cache
+                .owned_crossings
+                .get_or_init((owner, pinned), || {
+                    owned_crosswalks(world, owner, pinned).into()
+                });
+            out.extend(
+                crossings
+                    .iter()
+                    .copied()
+                    .filter(|c| c.overlaps_aabb(min_x, min_z, max_x, max_z)),
+            );
+        }
+    }
+    out.sort_unstable_by_key(|cw| cw.id);
+    out
+}
+
+fn owned_crosswalks(
+    world: &RegionalWorld,
+    coord: ChunkCoord,
+    pinned: Option<Point>,
+) -> Vec<CrosswalkZone2D> {
+    let nb = collect_neighborhood(world, coord, 20.0, false);
+    let mut out = Vec::new();
 
     // 1. Junction-mouth crosswalks for every non-alley road edge touching a `>= 2`-edge hub.
-    for edge in &nb.edges {
+    for &(town, edge) in &nb.edges {
         if edge.tier == RoadTier::Alley || edge.points.len() < 2 {
             continue;
         }
@@ -575,17 +638,11 @@ pub fn non_grid_crosswalks_in_chunk(
             let Some((cx, cz, tx, tz)) = sample_polyline_at(&edge.points, sample_dist) else {
                 continue;
             };
-            if inside_other_road(&nb.segs, edge.id, cx, cz, 0.55) {
-                continue;
-            }
-            if out
-                .iter()
-                .any(|existing| (existing.center[0] - cx).hypot(existing.center[1] - cz) < 3.6)
-            {
+            if inside_other_road(&nb.segs, (town, edge.id), cx, cz, 0.55) {
                 continue;
             }
             let zone = CrosswalkZone2D {
-                id: ((edge.id as u64) << 8) | (end_idx as u64 + 1),
+                id: (u64::from(town) << 32) | ((edge.id as u64) << 8) | (end_idx as u64 + 1),
                 edge_id: edge.id,
                 center: [cx, cz],
                 across_dir: [tz, -tx],
@@ -594,22 +651,17 @@ pub fn non_grid_crosswalks_in_chunk(
                 half_depth_along_m: 1.25,
                 road_tier: edge.tier,
             };
-            if zone.overlaps_aabb(min_x, min_z, max_x, max_z) {
-                out.push(zone);
-            }
+            out.push(zone);
         }
 
         // 2. Mid-corridor crosswalk on long Arterial/Collector runs (`>= 44 m`).
         if matches!(edge.tier, RoadTier::Arterial | RoadTier::Collector)
             && total_len >= 44.0
             && let Some((cx, cz, tx, tz)) = sample_polyline_at(&edge.points, total_len * 0.5)
-            && !inside_other_road(&nb.segs, edge.id, cx, cz, 0.8)
-            && !out
-                .iter()
-                .any(|existing| (existing.center[0] - cx).hypot(existing.center[1] - cz) < 8.0)
+            && !inside_other_road(&nb.segs, (town, edge.id), cx, cz, 0.8)
         {
             let zone = CrosswalkZone2D {
-                id: ((edge.id as u64) << 8) | 3,
+                id: (u64::from(town) << 32) | ((edge.id as u64) << 8) | 3,
                 edge_id: edge.id,
                 center: [cx, cz],
                 across_dir: [tz, -tx],
@@ -618,14 +670,40 @@ pub fn non_grid_crosswalks_in_chunk(
                 half_depth_along_m: 1.25,
                 road_tier: edge.tier,
             };
-            if zone.overlaps_aabb(min_x, min_z, max_x, max_z) {
-                out.push(zone);
-            }
+            out.push(zone);
         }
     }
 
-    out.sort_unstable_by_key(|cw| cw.id);
-    out
+    if out.is_empty() {
+        return out;
+    }
+    // Preserve junction mouths before mid-block markings. Compare to
+    // all higher-priority candidates, including across an owner edge.
+    let mask = world.street_exclusions(coord, pinned);
+    out.retain(|c| {
+        !point_in_non_grid_road_exclusion(
+            &mask,
+            c.center[0],
+            c.center[1],
+            c.half_width_across_m.max(c.half_depth_along_m),
+        )
+    });
+    out.sort_unstable_by_key(|cw| (cw.id & 255 == 3, cw.id));
+    let mut owned = Vec::new();
+    for (i, &zone) in out.iter().enumerate() {
+        let [x, z] = zone.center;
+        if point_chunk_floor(x, z) != coord {
+            continue;
+        }
+        let radius = if zone.id & 255 == 3 { 8.0 } else { 3.6 };
+        if !out[..i]
+            .iter()
+            .any(|c| (c.center[0] - x).hypot(c.center[1] - z) < radius)
+        {
+            owned.push(zone);
+        }
+    }
+    owned
 }
 
 /// Deterministic parked curb-car slots owned by `coord` (`slot.cell.chunk() == coord`).
@@ -640,12 +718,12 @@ pub fn non_grid_curb_car_slots_in_chunk(
     if !world.features.non_grid_towns {
         return Vec::new();
     }
-    let nb = collect_neighborhood(world, coord, 18.0);
+    let nb = collect_neighborhood(world, coord, 18.0, true);
     let seed = world.seed();
     let mut placed: Vec<[f64; 2]> = Vec::new();
     let mut slots: Vec<CurbCarSlot2D> = Vec::new();
 
-    for edge in &nb.edges {
+    for &(town, edge) in &nb.edges {
         if edge.tier == RoadTier::Alley || edge.points.len() < 2 {
             continue;
         }
@@ -669,6 +747,10 @@ pub fn non_grid_curb_car_slots_in_chunk(
             continue;
         }
 
+        // On a seven-metre street two parking strips leave too little
+        // room for a moving vehicle to follow an oblique centreline on
+        // the one-metre control grid. Give one side the entire block.
+        let curb_side = (sample(seed, CURB_CAR_SALT, town as i32, edge.id as i32) & 1) as usize;
         let mut dist = end_clear;
         let mut slot_i = 0usize;
         while dist < total_len - end_clear {
@@ -676,6 +758,9 @@ pub fn non_grid_curb_car_slots_in_chunk(
                 let nx = tz;
                 let nz = -tx;
                 for (si, side) in [-1.0_f64, 1.0].into_iter().enumerate() {
+                    if edge.tier == RoadTier::Local && si != curb_side {
+                        continue;
+                    }
                     let h = sample(
                         seed,
                         CURB_CAR_SALT ^ (edge.id as u64).wrapping_mul(31),
@@ -694,7 +779,7 @@ pub fn non_grid_curb_car_slots_in_chunk(
                     }
 
                     let hits_cross_road = [-2.35_f64, 0.0, 2.35].into_iter().any(|s| {
-                        inside_other_road(&nb.segs, edge.id, wx + tx * s, wz + tz * s, 1.35)
+                        inside_other_road(&nb.segs, (town, edge.id), wx + tx * s, wz + tz * s, 1.35)
                     });
                     if hits_cross_road {
                         continue;
@@ -755,7 +840,10 @@ pub fn non_grid_curb_car_slots_in_chunk(
                     let fx = tx * side;
                     let fz = tz * side;
                     let angle_rad = fz.atan2(fx) + f64::from(yaw_jitter);
-                    let id = ((edge.id as u64) << 20) | ((slot_i as u64) << 2) | (si as u64);
+                    let id = (u64::from(town) << 40)
+                        | ((edge.id as u64) << 20)
+                        | ((slot_i as u64) << 2)
+                        | (si as u64);
                     slots.push(CurbCarSlot2D {
                         id,
                         edge_id: edge.id,
@@ -787,12 +875,12 @@ pub fn non_grid_street_fixtures_in_chunk(
     if !world.features.non_grid_towns {
         return Vec::new();
     }
-    let nb = collect_neighborhood(world, coord, 18.0);
+    let nb = collect_neighborhood(world, coord, 18.0, true);
     let mut out: Vec<StreetFixture2D> = Vec::new();
     let mut tree_centers: Vec<[f64; 2]> = Vec::new();
 
     // 1. Roadside tree pits (`r = 0.56 m`) & cast-iron streetlamps (`r = 0.22 m`) along non-alley sidewalks.
-    for (ei, edge) in nb.edges.iter().enumerate() {
+    for &(town, edge) in &nb.edges {
         if edge.tier == RoadTier::Alley || edge.points.len() < 2 {
             continue;
         }
@@ -822,13 +910,14 @@ pub fn non_grid_street_fixtures_in_chunk(
                     });
                     if point_chunk_floor(twx, twz) == coord
                         && !near_hub
-                        && !inside_other_road(&nb.segs, edge.id, twx, twz, 4.2)
+                        && !inside_other_road(&nb.segs, (town, edge.id), twx, twz, 4.2)
                         && !hits_any_building(&nb.buildings, twx, twz, 0.92)
                         && !near_building_door_or_approach(&nb.buildings, twx, twz, 2.4)
                     {
                         tree_centers.push([twx, twz]);
                         out.push(StreetFixture2D {
                             id: (1_u64 << 60)
+                                | (u64::from(town) << 40)
                                 | ((edge.id as u64) << 18)
                                 | ((ti as u64) << 2)
                                 | (si as u64),
@@ -851,7 +940,7 @@ pub fn non_grid_street_fixtures_in_chunk(
             if let Some((bx, bz, tx, tz)) = sample_polyline_at(&edge.points, ls) {
                 let nx = tz;
                 let nz = -tx;
-                let side = if (lamp_i + ei).is_multiple_of(2) {
+                let side = if (lamp_i + edge.id).is_multiple_of(2) {
                     1.0_f64
                 } else {
                     -1.0_f64
@@ -868,12 +957,15 @@ pub fn non_grid_street_fixtures_in_chunk(
                 if point_chunk_floor(lwx, lwz) == coord
                     && !near_hub
                     && !near_tree
-                    && !inside_other_road(&nb.segs, edge.id, lwx, lwz, 2.4)
+                    && !inside_other_road(&nb.segs, (town, edge.id), lwx, lwz, 2.4)
                     && !hits_any_building(&nb.buildings, lwx, lwz, 0.38)
                     && !near_building_door_or_approach(&nb.buildings, lwx, lwz, 2.8)
                 {
                     out.push(StreetFixture2D {
-                        id: (2_u64 << 60) | ((edge.id as u64) << 18) | (lamp_i as u64),
+                        id: (2_u64 << 60)
+                            | (u64::from(town) << 40)
+                            | ((edge.id as u64) << 18)
+                            | (lamp_i as u64),
                         kind: StreetFixtureKind2D::StreetLamp,
                         center: [lwx, lwz],
                         radius_m: 0.22,
@@ -1079,9 +1171,7 @@ pub fn non_grid_road_exclusion_obbs_in_chunk(
     let max_z = f64::from(origin.y + CHUNK_SIZE) + pad;
 
     let mut out: Vec<OrientedBox> = Vec::new();
-    let mut seen_legacy: FxHashSet<Point> = FxHashSet::default();
-    let mut seen_rot: FxHashSet<u64> = FxHashSet::default();
-    let mut seen_rur: FxHashSet<u64> = FxHashSet::default();
+    let mut visited = FxHashSet::default();
 
     let mut push_if_overlaps = |obb: OrientedBox| {
         if obb_overlaps_aabb(obb, min_x, min_z, max_x, max_z) {
@@ -1089,374 +1179,25 @@ pub fn non_grid_road_exclusion_obbs_in_chunk(
         }
     };
 
-    if world.features.urban_planning_v1 {
-        for site in world.third_places() {
-            if let Some(obb) = exclusive_site_bounds_to_obb(site.min, site.max) {
-                push_if_overlaps(obb);
-            }
-        }
-    }
-    if world.features.modular_variants_v1 {
-        for site in world.modular_variants() {
-            if let Some(obb) = exclusive_site_bounds_to_obb(site.min, site.max) {
-                push_if_overlaps(obb);
-            }
-        }
-    }
-    if world.features.nts_micro {
-        for unit in world.nts_micro_units() {
-            if let Some(obb) = exclusive_site_bounds_to_obb(unit.min, unit.max) {
-                push_if_overlaps(obb);
-            }
+    for site in world.nearby_site_entrances(coord, extra_kept_legacy) {
+        if let Some(obb) = exclusive_site_bounds_to_obb(site.min, site.max) {
+            push_if_overlaps(obb);
         }
     }
 
     for dy in -1..=1 {
         for dx in -1..=1 {
             let nb = ChunkCoord::new(coord.x + dx, coord.y + dy);
-
-            for plan in world.buildings_in_chunk(nb) {
-                if !seen_legacy.insert(plan.id) {
-                    continue;
-                }
-                if world.features.non_grid_towns
-                    && world.is_legacy_building_suppressed(plan.id, extra_kept_legacy)
-                {
-                    continue;
-                }
-                if let Some(obb) = building_plan_footprint_obb(&plan) {
-                    push_if_overlaps(obb);
-                }
-                if let Some(storeys) = plan.resolved_storeys.as_deref() {
-                    for flight in &storeys.stairs {
-                        if flight.lower.level < 0 {
-                            let pts = [
-                                flight.lower.point,
-                                flight.treads[0],
-                                flight.treads[1],
-                                flight.treads[2],
-                            ];
-                            let mut sx0 = i32::MAX;
-                            let mut sx1 = i32::MIN;
-                            let mut sz0 = i32::MAX;
-                            let mut sz1 = i32::MIN;
-                            for p in pts {
-                                sx0 = sx0.min(p.x);
-                                sx1 = sx1.max(p.x);
-                                sz0 = sz0.min(p.y);
-                                sz1 = sz1.max(p.y);
-                            }
-                            if sx0 <= sx1 && sz0 <= sz1 {
-                                push_if_overlaps(inclusive_tile_bounds_to_obb(sx0, sz0, sx1, sz1));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if world.features.pcg_v2 {
-                for urb in world.rotated_interiors_in_chunk(nb) {
-                    if !seen_rot.insert(urb.id) {
-                        continue;
-                    }
-                    push_if_overlaps(urb.frame.obb);
-                    if let Some(patio) = urb.patio_obb {
-                        push_if_overlaps(patio);
-                    }
-                }
-                for rur in world.outer_rural_interiors_in_chunk(nb) {
-                    if !seen_rur.insert(rur.id) {
-                        continue;
-                    }
-                    push_if_overlaps(rur.frame.obb);
-                    if let Some(porch) = rur.porch_obb {
-                        push_if_overlaps(porch);
-                    }
-                    if let Some(rc) = &rur.root_cellar {
-                        push_if_overlaps(rc.stairwell_obb);
+            for shell in shells::in_chunk(world, nb, extra_kept_legacy).iter() {
+                if visited.insert(shell.id) {
+                    for &obb in &shell.reserved {
+                        push_if_overlaps(obb);
                     }
                 }
             }
         }
     }
-
     out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_building_plan_wall_and_cellar_obstacles(
-    plan: &BuildingPlan,
-    id_namespace: u64,
-    only_storey_walls: bool,
-    min_x: f64,
-    min_z: f64,
-    max_x: f64,
-    max_z: f64,
-    seen: &mut FxHashSet<(StaticObstacleKind, u64)>,
-    out: &mut Vec<StaticObstacle2D>,
-) {
-    if plan.tiles.is_empty() {
-        return;
-    }
-    let tile_set: FxHashSet<Point> = plan.tiles.iter().copied().collect();
-    let mut door_set: FxHashSet<Point> = FxHashSet::default();
-    door_set.insert(plan.door);
-    if let Some(sf) = plan.storefront {
-        door_set.insert(sf.entrance);
-        door_set.insert(sf.stockroom_door);
-    }
-    if let Some(grade) = plan.resolved_storeys.as_deref().and_then(|s| s.floor(0)) {
-        for cell in &grade.cells {
-            if cell.kind == FloorCellKind::Door {
-                door_set.insert(cell.point);
-            }
-        }
-    }
-
-    let approach = CARDINAL
-        .into_iter()
-        .map(|[dx, dy]| Point::new(plan.door.x + dx, plan.door.y + dy))
-        .find(|p| !tile_set.contains(p))
-        .unwrap_or_else(|| Point::new(plan.door.x, plan.door.y + 1));
-
-    let mut wall_tiles: FxHashSet<Point> = FxHashSet::default();
-    if let Some(grade) = plan.resolved_storeys.as_deref().and_then(|s| s.floor(0)) {
-        for cell in &grade.cells {
-            if cell.kind != FloorCellKind::Wall || door_set.contains(&cell.point) {
-                continue;
-            }
-            let touches_exterior = (-1..=1).any(|dy| {
-                (-1..=1).any(|dx| {
-                    (dx != 0 || dy != 0)
-                        && !tile_set.contains(&Point::new(cell.point.x + dx, cell.point.y + dy))
-                })
-            });
-            if touches_exterior {
-                wall_tiles.insert(cell.point);
-            }
-        }
-    }
-    if wall_tiles.is_empty() && !only_storey_walls {
-        for &pt in &plan.tiles {
-            if door_set.contains(&pt) {
-                continue;
-            }
-            let touches_exterior = CARDINAL
-                .into_iter()
-                .any(|[dx, dy]| !tile_set.contains(&Point::new(pt.x + dx, pt.y + dy)));
-            if touches_exterior {
-                wall_tiles.insert(pt);
-            }
-        }
-    }
-
-    // Coalesce perimeter wall tiles into maximal contiguous horizontal/vertical runs so every
-    // doorway remains an open portal and shoppers/residents inside rooms are never ejected.
-    let mut wall_boxes: Vec<OrientedBox> = Vec::new();
-    let mut used: FxHashSet<Point> = FxHashSet::default();
-
-    let mut by_row: Vec<Point> = wall_tiles.iter().copied().collect();
-    by_row.sort_unstable_by_key(|p| (p.y, p.x));
-    for p in by_row {
-        if used.contains(&p) {
-            continue;
-        }
-        let mut x_end = p.x;
-        while wall_tiles.contains(&Point::new(x_end + 1, p.y))
-            && !used.contains(&Point::new(x_end + 1, p.y))
-        {
-            x_end += 1;
-        }
-        if x_end > p.x {
-            for x in p.x..=x_end {
-                used.insert(Point::new(x, p.y));
-            }
-            wall_boxes.push(inclusive_tile_bounds_to_obb(p.x, p.y, x_end, p.y));
-        }
-    }
-
-    let mut by_col: Vec<Point> = wall_tiles
-        .iter()
-        .copied()
-        .filter(|p| !used.contains(p))
-        .collect();
-    by_col.sort_unstable_by_key(|p| (p.x, p.y));
-    for p in by_col {
-        if used.contains(&p) {
-            continue;
-        }
-        let mut y_end = p.y;
-        while wall_tiles.contains(&Point::new(p.x, y_end + 1))
-            && !used.contains(&Point::new(p.x, y_end + 1))
-        {
-            y_end += 1;
-        }
-        for y in p.y..=y_end {
-            used.insert(Point::new(p.x, y));
-        }
-        wall_boxes.push(inclusive_tile_bounds_to_obb(p.x, p.y, p.x, y_end));
-    }
-
-    let key = point_key_48(plan.id);
-    for (piece_idx, obb) in wall_boxes.into_iter().enumerate() {
-        let obs = StaticObstacle2D {
-            id: (id_namespace << 58) | (((piece_idx as u64) & 0x3ff) << 48) | key,
-            kind: StaticObstacleKind::BuildingObb,
-            shape: StaticObstacleShape2D::Obb {
-                center: obb.center,
-                half_extents: obb.half_extents,
-                angle_rad: obb.angle_rad,
-            },
-            door_world: Some(plan.door),
-            approach_world: Some(approach),
-        };
-        if obs.overlaps_aabb(min_x, min_z, max_x, max_z) && seen.insert((obs.kind, obs.id)) {
-            out.push(obs);
-        }
-    }
-
-    // Emit exterior / below-grade cellar stairwell OBBs (`floor(-1)` flights).
-    if let Some(storeys) = plan.resolved_storeys.as_deref() {
-        for (fi, flight) in storeys.stairs.iter().enumerate() {
-            if flight.lower.level >= 0 {
-                continue;
-            }
-            let pts = [
-                flight.lower.point,
-                flight.treads[0],
-                flight.treads[1],
-                flight.treads[2],
-            ];
-            let mut sx0 = i32::MAX;
-            let mut sx1 = i32::MIN;
-            let mut sz0 = i32::MAX;
-            let mut sz1 = i32::MIN;
-            for p in pts {
-                sx0 = sx0.min(p.x);
-                sx1 = sx1.max(p.x);
-                sz0 = sz0.min(p.y);
-                sz1 = sz1.max(p.y);
-            }
-            if sx0 <= sx1 && sz0 <= sz1 {
-                let obb = inclusive_tile_bounds_to_obb(sx0, sz0, sx1, sz1);
-                let obs = StaticObstacle2D {
-                    id: (9_u64 << 58) | (((fi as u64) & 0x3ff) << 48) | key,
-                    kind: StaticObstacleKind::CellarStairwellObb,
-                    shape: StaticObstacleShape2D::Obb {
-                        center: obb.center,
-                        half_extents: obb.half_extents,
-                        angle_rad: 0.0,
-                    },
-                    door_world: None,
-                    approach_world: None,
-                };
-                if obs.overlaps_aabb(min_x, min_z, max_x, max_z) && seen.insert((obs.kind, obs.id))
-                {
-                    out.push(obs);
-                }
-            }
-        }
-        if let Some(cellar_floor) = storeys.floor(-1) {
-            let mut ox0 = i32::MAX;
-            let mut ox1 = i32::MIN;
-            let mut oz0 = i32::MAX;
-            let mut oz1 = i32::MIN;
-            for cell in &cellar_floor.cells {
-                if !tile_set.contains(&cell.point) {
-                    ox0 = ox0.min(cell.point.x);
-                    ox1 = ox1.max(cell.point.x);
-                    oz0 = oz0.min(cell.point.y);
-                    oz1 = oz1.max(cell.point.y);
-                }
-            }
-            if ox0 <= ox1 && oz0 <= oz1 {
-                let obb = inclusive_tile_bounds_to_obb(ox0, oz0, ox1, oz1);
-                let obs = StaticObstacle2D {
-                    id: (9_u64 << 58) | (0x3ff_u64 << 48) | key,
-                    kind: StaticObstacleKind::CellarStairwellObb,
-                    shape: StaticObstacleShape2D::Obb {
-                        center: obb.center,
-                        half_extents: obb.half_extents,
-                        angle_rad: 0.0,
-                    },
-                    door_world: None,
-                    approach_world: None,
-                };
-                if obs.overlaps_aabb(min_x, min_z, max_x, max_z) && seen.insert((obs.kind, obs.id))
-                {
-                    out.push(obs);
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_rotated_shell_wall_obstacles(
-    id_namespace: u64,
-    shell_id: u64,
-    frame: &RigidInteriorFrame,
-    portal: RotatedInteriorPortal,
-    min_x: f64,
-    min_z: f64,
-    max_x: f64,
-    max_z: f64,
-    seen: &mut FxHashSet<(StaticObstacleKind, u64)>,
-    out: &mut Vec<StaticObstacle2D>,
-) {
-    let [hx, hz] = frame.obb.half_extents;
-    if hx < 0.8 || hz < 0.8 {
-        return;
-    }
-    let wall_half_t = 0.24_f64;
-    let angle = frame.obb.angle_rad;
-    let front_sign = if portal.local_socket[1] <= 0.0 {
-        -1.0_f64
-    } else {
-        1.0_f64
-    };
-    let front_z = front_sign * (hz - wall_half_t);
-    let back_z = -front_sign * (hz - wall_half_t);
-    let door_x = portal.local_socket[0].clamp(-hx + 0.5, hx - 0.5);
-    let gap_half = 0.85_f64;
-
-    let mut strips: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(5);
-    strips.push(([0.0, back_z], [hx, wall_half_t]));
-    strips.push(([-hx + wall_half_t, 0.0], [wall_half_t, hz]));
-    strips.push(([hx - wall_half_t, 0.0], [wall_half_t, hz]));
-    let left_end = door_x - gap_half;
-    if left_end > -hx + 0.25 {
-        strips.push((
-            [0.5 * (-hx + left_end), front_z],
-            [0.5 * (left_end - (-hx)), wall_half_t],
-        ));
-    }
-    let right_start = door_x + gap_half;
-    if right_start < hx - 0.25 {
-        strips.push((
-            [0.5 * (right_start + hx), front_z],
-            [0.5 * (hx - right_start), wall_half_t],
-        ));
-    }
-
-    let key = shell_id & 0x0000_ffff_ffff_ffff;
-    for (piece_idx, (local_c, he)) in strips.into_iter().enumerate() {
-        let wc = frame.local_to_world(local_c);
-        let obs = StaticObstacle2D {
-            id: (id_namespace << 58) | (((piece_idx as u64) & 0x3ff) << 48) | key,
-            kind: StaticObstacleKind::BuildingObb,
-            shape: StaticObstacleShape2D::Obb {
-                center: wc,
-                half_extents: he,
-                angle_rad: angle,
-            },
-            door_world: Some(portal.door_tile),
-            approach_world: Some(portal.approach_tile),
-        };
-        if obs.overlaps_aabb(min_x, min_z, max_x, max_z) && seen.insert((obs.kind, obs.id)) {
-            out.push(obs);
-        }
-    }
 }
 
 /// All deterministic 2D static obstacles overlapping `coord` (scanning `3x3` neighbors for
@@ -1469,6 +1210,34 @@ pub fn chunk_static_obstacles_with_pinned(
     coord: ChunkCoord,
     extra_kept_legacy: Option<Point>,
 ) -> Vec<StaticObstacle2D> {
+    let mut out = chunk_structures_with_pinned(world, coord, extra_kept_legacy);
+    let origin = coord.origin();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let owner = ChunkCoord::new(coord.x + dx, coord.y + dy);
+            for car in &world.street_plan(owner, extra_kept_legacy).cars {
+                let obs = car.obstacle();
+                if obs.overlaps_aabb(
+                    f64::from(origin.x) - 1.,
+                    f64::from(origin.y) - 1.,
+                    f64::from(origin.x + CHUNK_SIZE) + 1.,
+                    f64::from(origin.y + CHUNK_SIZE) + 1.,
+                ) {
+                    out.push(obs);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Immutable structural obstacles only. A running simulation overlays
+/// its own car occupancy before building clearance fields.
+pub fn chunk_structures_with_pinned(
+    world: &RegionalWorld,
+    coord: ChunkCoord,
+    extra_kept_legacy: Option<Point>,
+) -> Vec<StaticObstacle2D> {
     let origin = coord.origin();
     let min_x = f64::from(origin.x) - 1.0;
     let min_z = f64::from(origin.y) - 1.0;
@@ -1476,9 +1245,7 @@ pub fn chunk_static_obstacles_with_pinned(
     let max_z = f64::from(origin.y + CHUNK_SIZE) + 1.0;
 
     let mut seen: FxHashSet<(StaticObstacleKind, u64)> = FxHashSet::default();
-    let mut seen_legacy: FxHashSet<Point> = FxHashSet::default();
-    let mut seen_rot: FxHashSet<u64> = FxHashSet::default();
-    let mut seen_rur: FxHashSet<u64> = FxHashSet::default();
+    let mut visited = FxHashSet::default();
     let mut out: Vec<StaticObstacle2D> = Vec::new();
 
     for dy in -1..=1 {
@@ -1486,10 +1253,7 @@ pub fn chunk_static_obstacles_with_pinned(
             let nb = ChunkCoord::new(coord.x + dx, coord.y + dy);
 
             if world.features.non_grid_towns {
-                for b in world.non_grid_buildings_in_chunk(nb) {
-                    if b.use_kind == ParcelUse::PocketPark {
-                        continue;
-                    }
+                for b in world.solid_non_grid_buildings_in_chunk(nb, extra_kept_legacy) {
                     let obs = StaticObstacle2D {
                         id: b.id,
                         kind: StaticObstacleKind::BuildingObb,
@@ -1508,26 +1272,7 @@ pub fn chunk_static_obstacles_with_pinned(
                     }
                 }
 
-                for car in non_grid_curb_car_slots_in_chunk(world, nb) {
-                    let obs = StaticObstacle2D {
-                        id: car.id,
-                        kind: StaticObstacleKind::CurbCarObb,
-                        shape: StaticObstacleShape2D::Obb {
-                            center: car.center,
-                            half_extents: car.half_extents,
-                            angle_rad: car.angle_rad,
-                        },
-                        door_world: None,
-                        approach_world: None,
-                    };
-                    if obs.overlaps_aabb(min_x, min_z, max_x, max_z)
-                        && seen.insert((obs.kind, obs.id))
-                    {
-                        out.push(obs);
-                    }
-                }
-
-                for fx in non_grid_street_fixtures_in_chunk(world, nb) {
+                for fx in &world.street_plan(nb, extra_kept_legacy).fixtures {
                     let kind = match fx.kind {
                         StreetFixtureKind2D::TreePit => StaticObstacleKind::StreetTreePit,
                         StreetFixtureKind2D::StreetLamp => StaticObstacleKind::StreetLamp,
@@ -1552,52 +1297,9 @@ pub fn chunk_static_obstacles_with_pinned(
                 }
             }
 
-            // Kept legacy `BuildingPlan` perimeter walls & `floor(-1)` cellar stairwells (incl. `sku-shop`).
-            for plan in world.buildings_in_chunk(nb) {
-                if !seen_legacy.insert(plan.id) {
-                    continue;
-                }
-                if world.features.non_grid_towns
-                    && world.is_legacy_building_suppressed(plan.id, extra_kept_legacy)
-                {
-                    continue;
-                }
-                emit_building_plan_wall_and_cellar_obstacles(
-                    &plan, 5, false, min_x, min_z, max_x, max_z, &mut seen, &mut out,
-                );
-            }
-
-            // `Q-010` rotated urban shells & `Q-011` outer rural shells + `root_cellar.stairwell_obb`.
-            if world.features.pcg_v2 {
-                for urb in world.rotated_interiors_in_chunk(nb) {
-                    if !seen_rot.insert(urb.id) {
-                        continue;
-                    }
-                    emit_rotated_shell_wall_obstacles(
-                        7, urb.id, &urb.frame, urb.portal, min_x, min_z, max_x, max_z, &mut seen,
-                        &mut out,
-                    );
-                }
-                for rur in world.outer_rural_interiors_in_chunk(nb) {
-                    if !seen_rur.insert(rur.id) {
-                        continue;
-                    }
-                    emit_rotated_shell_wall_obstacles(
-                        8, rur.id, &rur.frame, rur.portal, min_x, min_z, max_x, max_z, &mut seen,
-                        &mut out,
-                    );
-                    if let Some(rc) = &rur.root_cellar {
-                        let obs = StaticObstacle2D {
-                            id: (10_u64 << 58) | (rur.id & 0x00ff_ffff_ffff_ffff),
-                            kind: StaticObstacleKind::CellarStairwellObb,
-                            shape: StaticObstacleShape2D::Obb {
-                                center: rc.stairwell_obb.center,
-                                half_extents: rc.stairwell_obb.half_extents,
-                                angle_rad: rc.stairwell_obb.angle_rad,
-                            },
-                            door_world: None,
-                            approach_world: None,
-                        };
+            for shell in shells::in_chunk(world, nb, extra_kept_legacy).iter() {
+                if visited.insert(shell.id) {
+                    for &obs in &shell.walls {
                         if obs.overlaps_aabb(min_x, min_z, max_x, max_z)
                             && seen.insert((obs.kind, obs.id))
                         {
@@ -1608,43 +1310,6 @@ pub fn chunk_static_obstacles_with_pinned(
             }
         }
     }
-
-    // `PlacedVariantSite` shells (door portals preserved; open-air sites emit only walled cores).
-    if world.features.modular_variants_v1 {
-        for site in world.modular_variants() {
-            if let Some(obb) = exclusive_site_bounds_to_obb(site.min, site.max)
-                && obb_overlaps_aabb(obb, min_x, min_z, max_x, max_z)
-                && seen_legacy.insert(site.plan.id)
-            {
-                emit_building_plan_wall_and_cellar_obstacles(
-                    &site.plan,
-                    6,
-                    site.is_open_air,
-                    min_x,
-                    min_z,
-                    max_x,
-                    max_z,
-                    &mut seen,
-                    &mut out,
-                );
-            }
-        }
-    }
-
-    // `NtsMicroUnit` compact shells (door portals preserved).
-    if world.features.nts_micro {
-        for unit in world.nts_micro_units() {
-            if let Some(obb) = exclusive_site_bounds_to_obb(unit.min, unit.max)
-                && obb_overlaps_aabb(obb, min_x, min_z, max_x, max_z)
-                && seen_legacy.insert(unit.plan.id)
-            {
-                emit_building_plan_wall_and_cellar_obstacles(
-                    &unit.plan, 11, false, min_x, min_z, max_x, max_z, &mut seen, &mut out,
-                );
-            }
-        }
-    }
-
     out
 }
 

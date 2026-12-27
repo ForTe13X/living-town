@@ -47,10 +47,14 @@ pub struct InlandWaterBody {
 }
 
 impl InlandWaterBody {
+    pub(crate) fn extent_m(&self) -> i32 {
+        self.radius_m + self.radius_m / 4 + 8
+    }
+
     /// Organic perturbed boundary radius in metres at `point`.
     pub fn contains(&self, point: Point) -> bool {
         let d2 = distance_squared(point, self.center);
-        let max_r = i64::from(self.radius_m + self.radius_m / 4 + 8);
+        let max_r = i64::from(self.extent_m());
         if d2 > max_r * max_r {
             return false;
         }

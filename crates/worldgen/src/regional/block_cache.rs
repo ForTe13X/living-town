@@ -1,4 +1,7 @@
-use std::{hash::Hash, sync::Arc};
+use std::{
+    hash::Hash,
+    sync::{Arc, OnceLock},
+};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -136,6 +139,37 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
             self.map.insert(key, idx);
             self.push_front(idx);
         }
+    }
+}
+
+type PlanSlot<T> = Arc<OnceLock<Arc<T>>>;
+
+/// Concurrent readers of a resident key share one immutable result. Only
+/// finding the slot needs the global lock. Building a value may in turn
+/// query a lower layer, never the same key. Eviction leaves readers intact.
+pub(super) struct SharedPlanCache<K, T: ?Sized> {
+    slots: Mutex<LruCache<K, PlanSlot<T>>>,
+}
+
+impl<K: Eq + Hash + Clone, T: ?Sized> SharedPlanCache<K, T> {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            slots: Mutex::new(LruCache::new(capacity)),
+        }
+    }
+
+    pub(super) fn get_or_init(&self, key: K, build: impl FnOnce() -> Arc<T>) -> Arc<T> {
+        let slot = {
+            let mut slots = self.slots.lock();
+            if let Some(slot) = slots.get(&key) {
+                Arc::clone(slot)
+            } else {
+                let slot = PlanSlot::default();
+                slots.insert(key, Arc::clone(&slot));
+                slot
+            }
+        };
+        Arc::clone(slot.get_or_init(build))
     }
 }
 
@@ -342,6 +376,37 @@ impl<T> Default for BlockCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_plan_only_builds_a_resident_key_once_and_readers_survive_eviction() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let plans: SharedPlanCache<u32, [usize]> = SharedPlanCache::new(1);
+        let barrier = Barrier::new(8);
+        let builds = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let threads = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        plans.get_or_init(1, || Arc::from([builds.fetch_add(1, Ordering::Relaxed)]))
+                    })
+                })
+                .collect::<Vec<_>>();
+            let views = threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(builds.load(Ordering::Relaxed), 1);
+            assert!(views.iter().all(|v| Arc::ptr_eq(v, &views[0])));
+            plans.get_or_init(2, || Arc::from([2]));
+            let rebuilt = plans.get_or_init(1, || Arc::from([3]));
+            assert_eq!(&*views[0], &[0]);
+            assert_eq!(&*rebuilt, &[3]);
+        });
+    }
 
     #[test]
     fn moving_a_region_does_not_move_or_resize_its_cache_shards() {

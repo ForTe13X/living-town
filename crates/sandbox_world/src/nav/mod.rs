@@ -15,6 +15,7 @@ pub mod hpa;
 pub mod long_route;
 pub mod lru;
 pub mod orca;
+pub mod parking;
 pub mod router;
 
 pub use clearance::{
@@ -23,9 +24,9 @@ pub use clearance::{
     ChunkDoorPortal,
 };
 pub use crowd_steer::{
-    CrowdSteerScratch, CrowdStepStats, DoorwayQueueManager, ParkedVehicle, ParkingBay,
-    ParkingLedger, VehicleKind, step_crowd_movements, step_crowd_movements_with_scratch,
-    vehicle_should_yield_on_crosswalks, vehicle_should_yield_to_pedestrians,
+    CrowdSteerScratch, CrowdStepStats, DoorwayQueueManager, step_crowd_movements,
+    step_crowd_movements_with_scratch, vehicle_should_yield_on_crosswalks,
+    vehicle_should_yield_to_pedestrians,
 };
 pub use flow_field::{
     FLOW_FIELD_CACHE_CAP, FlowField, FlowFieldCache, MAX_DIAL_STEP_COST, step_cost_with_crosswalk,
@@ -49,6 +50,9 @@ pub use orca::{
     ORCA_TAU_PED_S, ORCA_TAU_VEH_S, ORCA_VEHICLE_CURB_TTC_S, OrcaAgentInput, OrcaAvoidanceStep,
     OrcaStepStats, SUB_FIXED_SCALE, kinematic_vel_mps_2d, kinematic_world_pos_2d,
     step_orca_avoidance, write_kinematic_world_pos_vel,
+};
+pub use parking::{
+    CarAppearance, ParkedVehicle, ParkingBay, ParkingIndex, ParkingLedger, VehicleKind,
 };
 pub use router::{
     FUNNEL_MIN_CLEARANCE_M, ROUTER_DIRECT_MESO_RANGE, ROUTER_MESO_MAX_EXPANSIONS,

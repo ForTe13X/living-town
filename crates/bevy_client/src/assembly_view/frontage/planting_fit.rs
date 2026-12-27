@@ -93,7 +93,12 @@ pub(super) fn fit(plan: &BuildingPlan, world: &Sandbox) -> Vec<Planting> {
         .collect();
     let parking: Vec<_> = chunk_neighborhood
         .iter()
-        .flat_map(|&chunk| region.parking_bays_in_chunk(chunk))
+        .flat_map(|&chunk| {
+            region
+                .street_plan(chunk, world.pinned_legacy_building())
+                .bays
+                .clone()
+        })
         .collect();
     let doors: Vec<_> = floor
         .cells

@@ -237,6 +237,9 @@ pub struct NonGridInteriorFixtures {
     pub interior_tiles: Vec<Point>,
     pub storey_count: u8,
     pub stair_tile: Point,
+    /// Fitted ground and repeatable upper floor, with their own access graphs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floors: Vec<super::town_interior::TownFloor>,
     pub anchors: Vec<NonGridFixtureAnchor>,
     pub beds: Vec<NonGridFixtureAnchor>,
     pub toilets: Vec<NonGridFixtureAnchor>,
@@ -326,6 +329,18 @@ pub struct NonGridBuilding {
 }
 
 impl NonGridBuilding {
+    /// Building identity is scoped to a region. The world limit fits in 21
+    /// bits per signed coordinate. A settlement-local slot is a design input,
+    /// not an address. Keep its style seed separate from spatial ownership.
+    fn address_id(settlement: u32, door: Point) -> u64 {
+        const MASK: u64 = (1 << 21) - 1;
+        const _: () = assert!(crate::WORLD_LIMIT < (1 << 20));
+        (0x3e_u64 << 58)
+            | ((u64::from(settlement) & 0xffff) << 42)
+            | (((door.x as u64) & MASK) << 21)
+            | ((door.y as u64) & MASK)
+    }
+
     #[inline]
     pub fn owner_chunk(self) -> ChunkCoord {
         Point::new(
@@ -813,7 +828,12 @@ impl NonGridTownPlan {
 
         let mut all_approaches = FxHashSet::default();
         let mut all_doors = FxHashSet::default();
-        for b in &self.buildings {
+        for b in &mut self.buildings {
+            // This path runs after generation, SLREGN04 decoding and pruning.
+            // Repair old rowhouse IDs before indexing rooms and fixtures.
+            if b.typology == NonGridTypology::RowhouseBay {
+                b.id = NonGridBuilding::address_id(b.settlement_id, b.door_world);
+            }
             self.walkable_door_and_approach.insert(b.door_world);
             self.walkable_door_and_approach.insert(b.approach_world);
             all_doors.insert(b.door_world);
@@ -1113,11 +1133,11 @@ impl NonGridTownAtlas {
         Self::build_planned(seed, atlas, reserved_obbs, false)
     }
 
-    fn from_towns(towns: Vec<NonGridTownPlan>) -> Self {
+    fn from_towns(mut towns: Vec<NonGridTownPlan>) -> Self {
         let mut by_settlement = BTreeMap::new();
         let mut chunk_towns: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
         let mut building_by_id: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
-        for (idx, town) in towns.iter().enumerate() {
+        for (idx, town) in towns.iter_mut().enumerate() {
             by_settlement.insert(town.settlement_id, idx);
             let r = town.radius_m + 32;
             let b0 = bin_point(town.center.x - r, town.center.y - r);
@@ -1127,7 +1147,15 @@ impl NonGridTownAtlas {
                     chunk_towns.entry(Point::new(bx, by)).or_default().push(idx);
                 }
             }
-            for (b_idx, b) in town.buildings.iter().enumerate() {
+            for (b_idx, b) in town.buildings.iter_mut().enumerate() {
+                // A future generator or an older cache may contain another
+                // duplicate. Never overwrite the previously indexed building.
+                if building_by_id.contains_key(&b.id) {
+                    b.id = NonGridBuilding::address_id(b.settlement_id, b.door_world);
+                    while building_by_id.contains_key(&b.id) {
+                        b.id = b.id.wrapping_add(1);
+                    }
+                }
                 building_by_id.insert(b.id, (idx, b_idx));
                 for pt in [b.door_world, b.approach_world] {
                     let pb = bin_point(pt.x, pt.y);
@@ -1195,19 +1223,27 @@ impl NonGridTownAtlas {
         &self,
         coord: ChunkCoord,
     ) -> impl Iterator<Item = &NonGridRoadEdge> + '_ {
+        self.addressed_edges_in_chunk(coord).map(|(_, edge)| edge)
+    }
+
+    /// Edge numbers are indices within a town. Always include the town
+    /// when joining adjacent bins or addressing a persistent attachment.
+    pub(super) fn addressed_edges_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = (u32, &NonGridRoadEdge)> + '_ {
+        let edges = move |t_idx: usize| {
+            let town = &self.towns[t_idx];
+            town.edges_iter_in_chunk(coord)
+                .map(move |edge| (town.settlement_id, edge))
+        };
         let nearby = self.town_indices_near_chunk(coord);
         let mut idx_buf = [usize::MAX; 8];
         let overflow = nearby.overflow;
         let inline_len = if overflow.is_some() { 0 } else { nearby.len };
         idx_buf[..inline_len].copy_from_slice(&nearby.inline[..inline_len]);
-        let inline_iter = idx_buf
-            .into_iter()
-            .take(inline_len)
-            .flat_map(move |t_idx| self.towns[t_idx].edges_iter_in_chunk(coord));
-        let overflow_iter = overflow
-            .into_iter()
-            .flatten()
-            .flat_map(move |t_idx| self.towns[t_idx].edges_iter_in_chunk(coord));
+        let inline_iter = idx_buf.into_iter().take(inline_len).flat_map(edges);
+        let overflow_iter = overflow.into_iter().flatten().flat_map(edges);
         inline_iter.chain(overflow_iter)
     }
 
@@ -2320,365 +2356,47 @@ fn compute_walkable_interior_tiles(b: NonGridBuilding) -> (Point, Vec<Point>) {
     }
 }
 
-/// Build deterministic walkable interior fixture anchors for `b` across `0..b.storeys.max(1)`.
+/// The shell raster owns the address. Preserve the entrance and stair landing
+/// when refitting rooms so a new interior cannot move either end of a trip.
 pub fn build_non_grid_interior_fixtures(b: NonGridBuilding) -> NonGridInteriorFixtures {
-    let role = b.role();
     let (entry, interior_tiles) = compute_walkable_interior_tiles(b);
-    let storey_count = b.storeys.max(1);
-    let max_sim_storeys = storey_count.min(10);
-    let hx = (b.obb.half_extents[0] - 1.0).max(0.8);
-    let hz = (b.obb.half_extents[1] - 1.0).max(0.8);
-    let out = front_outward_normal(b.obb, b.front_side);
-    let base_facing = crate::geom::facing_from_delta(
-        dominant_cardinal_step(out).0,
-        dominant_cardinal_step(out).1,
-    )
-    .unwrap_or(0);
-
-    let pick_nearest = |target_world: [f64; 2],
-                        used: &FxHashSet<(Point, i8)>,
-                        level: i8,
-                        avoid_a: Point,
-                        avoid_b: Option<Point>|
-     -> Point {
-        let score = |p: Point| {
-            let dx = f64::from(p.x) - target_world[0];
-            let dy = f64::from(p.y) - target_world[1];
-            (dx * dx + dy * dy).to_bits()
-        };
-        interior_tiles
-            .iter()
-            .copied()
-            .filter(|&p| {
-                !used.contains(&(p, level)) && p != avoid_a && avoid_b.is_none_or(|ab| p != ab)
-            })
-            .min_by_key(|&p| (score(p), p.y, p.x))
-            .or_else(|| {
-                interior_tiles
-                    .iter()
-                    .copied()
-                    .filter(|&p| !used.contains(&(p, level)))
-                    .min_by_key(|&p| (score(p), p.y, p.x))
-            })
-            .unwrap_or(entry)
-    };
-
-    let stair_target = obb_to_world(b.obb, hx * 0.55, -hz * 0.35);
-    let empty_used = FxHashSet::default();
-    let stair_tile = pick_nearest(stair_target, &empty_used, 0, entry, None);
-
-    let mut used: FxHashSet<(Point, i8)> = FxHashSet::default();
-    let mut anchors: Vec<NonGridFixtureAnchor> = Vec::new();
-    let mut beds = Vec::new();
-    let mut toilets = Vec::new();
-    let mut showers = Vec::new();
-    let mut vanities = Vec::new();
-    let mut kitchens = Vec::new();
-    let mut dining_seats = Vec::new();
-    let mut workstations = Vec::new();
-    let mut retail_shelves = Vec::new();
-    let mut entertainment_seats = Vec::new();
-
-    let mut push_anchor = |lx_frac: f64, lz_frac: f64, level: i8, kind: NonGridFixtureKind| {
-        let target = obb_to_world(b.obb, hx * lx_frac, hz * lz_frac);
-        let pt = pick_nearest(
-            target,
-            &used,
-            level,
-            entry,
-            (storey_count > 1).then_some(stair_tile),
-        );
-        used.insert((pt, level));
-        let anchor = NonGridFixtureAnchor {
-            point: pt,
-            level,
-            kind,
-            facing: base_facing,
-        };
-        anchors.push(anchor);
-        match kind {
-            NonGridFixtureKind::Bed => beds.push(anchor),
-            NonGridFixtureKind::Toilet => toilets.push(anchor),
-            NonGridFixtureKind::Shower => showers.push(anchor),
-            NonGridFixtureKind::Vanity => vanities.push(anchor),
-            NonGridFixtureKind::Stove | NonGridFixtureKind::Fridge => kitchens.push(anchor),
-            NonGridFixtureKind::DiningSeat => dining_seats.push(anchor),
-            NonGridFixtureKind::Workstation => workstations.push(anchor),
-            NonGridFixtureKind::RetailShelf => retail_shelves.push(anchor),
-            NonGridFixtureKind::EntertainmentSeat
-            | NonGridFixtureKind::ArcadeCabinet
-            | NonGridFixtureKind::BookshopShelf
-            | NonGridFixtureKind::StageSeat => entertainment_seats.push(anchor),
-        }
-    };
-
-    fn push_residential_unit(
-        push_anchor: &mut impl FnMut(f64, f64, i8, NonGridFixtureKind),
-        level: i8,
-        bed_count: usize,
-    ) {
-        push_anchor(0.75, 0.72, level, NonGridFixtureKind::Toilet);
-        push_anchor(0.45, 0.75, level, NonGridFixtureKind::Vanity);
-        push_anchor(0.78, 0.42, level, NonGridFixtureKind::Shower);
-        push_anchor(-0.72, 0.68, level, NonGridFixtureKind::Stove);
-        push_anchor(-0.42, 0.72, level, NonGridFixtureKind::Fridge);
-        push_anchor(-0.35, -0.10, level, NonGridFixtureKind::DiningSeat);
-        push_anchor(0.15, -0.10, level, NonGridFixtureKind::DiningSeat);
-        for bi in 0..bed_count {
-            let bx = -0.68 + (bi as f64) * 0.52;
-            let bz = 0.25 - (bi as f64) * 0.20;
-            push_anchor(
-                bx.clamp(-0.8, 0.8),
-                bz.clamp(-0.6, 0.7),
-                level,
-                NonGridFixtureKind::Bed,
-            );
-        }
-        push_anchor(-0.72, -0.45, level, NonGridFixtureKind::BookshopShelf);
-    }
-
-    match role {
-        NonGridBuildingRole::ResidentialHouse => {
-            let ground_beds = if max_sim_storeys == 1 { 2 } else { 1 };
-            push_residential_unit(&mut push_anchor, 0, ground_beds);
-            for lvl in 1..max_sim_storeys {
-                push_residential_unit(&mut push_anchor, lvl as i8, 2);
-            }
-        }
-        NonGridBuildingRole::ApartmentBlock => {
-            push_residential_unit(&mut push_anchor, 0, 2);
-            for lvl in 1..max_sim_storeys {
-                let l = lvl as i8;
-                push_residential_unit(&mut push_anchor, l, 3);
-                push_anchor(0.30, 0.65, l, NonGridFixtureKind::Toilet);
-                push_anchor(0.10, 0.65, l, NonGridFixtureKind::Vanity);
-            }
-        }
-        NonGridBuildingRole::GroceryShop => {
-            for sx in [-0.70, -0.30, 0.10, 0.50, -0.50] {
-                push_anchor(sx, -0.20, 0, NonGridFixtureKind::RetailShelf);
-            }
-            push_anchor(-0.60, 0.45, 0, NonGridFixtureKind::Fridge);
-            push_anchor(-0.15, -0.65, 0, NonGridFixtureKind::Workstation);
-            push_anchor(0.25, -0.65, 0, NonGridFixtureKind::Workstation);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            for lvl in 1..max_sim_storeys {
-                push_residential_unit(&mut push_anchor, lvl as i8, 2);
-            }
-        }
-        NonGridBuildingRole::DinerCafe => {
-            for (dx, dz) in [
-                (-0.60, -0.35),
-                (-0.20, -0.35),
-                (0.25, -0.35),
-                (-0.55, 0.15),
-                (0.15, 0.15),
-            ] {
-                push_anchor(dx, dz, 0, NonGridFixtureKind::DiningSeat);
-            }
-            push_anchor(-0.70, 0.70, 0, NonGridFixtureKind::Stove);
-            push_anchor(-0.40, 0.70, 0, NonGridFixtureKind::Fridge);
-            push_anchor(-0.10, 0.65, 0, NonGridFixtureKind::Workstation);
-            push_anchor(0.20, 0.65, 0, NonGridFixtureKind::Workstation);
-            push_anchor(0.65, -0.25, 0, NonGridFixtureKind::EntertainmentSeat);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            for lvl in 1..max_sim_storeys {
-                push_residential_unit(&mut push_anchor, lvl as i8, 2);
-            }
-        }
-        NonGridBuildingRole::BarLounge => {
-            for (dx, dz) in [(-0.55, -0.30), (-0.15, -0.30), (0.30, -0.30), (-0.50, 0.15)] {
-                push_anchor(dx, dz, 0, NonGridFixtureKind::DiningSeat);
-            }
-            push_anchor(-0.70, 0.65, 0, NonGridFixtureKind::Workstation);
-            push_anchor(-0.40, 0.65, 0, NonGridFixtureKind::Workstation);
-            push_anchor(-0.15, 0.70, 0, NonGridFixtureKind::Fridge);
-            push_anchor(0.10, 0.25, 0, NonGridFixtureKind::StageSeat);
-            push_anchor(0.45, 0.25, 0, NonGridFixtureKind::StageSeat);
-            push_anchor(0.65, -0.05, 0, NonGridFixtureKind::ArcadeCabinet);
-            push_anchor(0.65, -0.45, 0, NonGridFixtureKind::ArcadeCabinet);
-            push_anchor(-0.75, -0.60, 0, NonGridFixtureKind::EntertainmentSeat);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            for lvl in 1..max_sim_storeys {
-                push_residential_unit(&mut push_anchor, lvl as i8, 2);
-            }
-        }
-        NonGridBuildingRole::CinemaEntertainment => {
-            for (sx, sz) in [
-                (-0.55, 0.10),
-                (-0.15, 0.10),
-                (0.25, 0.10),
-                (-0.55, 0.45),
-                (-0.15, 0.45),
-                (0.25, 0.45),
-            ] {
-                push_anchor(sx, sz, 0, NonGridFixtureKind::StageSeat);
-            }
-            push_anchor(-0.65, -0.40, 0, NonGridFixtureKind::ArcadeCabinet);
-            push_anchor(0.65, -0.40, 0, NonGridFixtureKind::ArcadeCabinet);
-            push_anchor(-0.30, -0.55, 0, NonGridFixtureKind::EntertainmentSeat);
-            push_anchor(0.30, -0.55, 0, NonGridFixtureKind::EntertainmentSeat);
-            push_anchor(-0.75, -0.10, 0, NonGridFixtureKind::RetailShelf);
-            push_anchor(-0.10, -0.75, 0, NonGridFixtureKind::Workstation);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            for lvl in 1..max_sim_storeys {
-                let l = lvl as i8;
-                for sx in [-0.50, -0.10, 0.30] {
-                    push_anchor(sx, 0.25, l, NonGridFixtureKind::StageSeat);
-                }
-                push_anchor(0.0, -0.35, l, NonGridFixtureKind::EntertainmentSeat);
-                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
-                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
-            }
-        }
-        NonGridBuildingRole::WorkshopIndustrial => {
-            for (wx, wz) in [
-                (-0.65, -0.20),
-                (-0.20, -0.20),
-                (0.25, -0.20),
-                (-0.55, 0.35),
-                (0.05, 0.35),
-            ] {
-                push_anchor(wx, wz, 0, NonGridFixtureKind::Workstation);
-            }
-            push_anchor(-0.75, 0.72, 0, NonGridFixtureKind::RetailShelf);
-            push_anchor(-0.40, 0.72, 0, NonGridFixtureKind::RetailShelf);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Shower);
-            for lvl in 1..max_sim_storeys {
-                let l = lvl as i8;
-                for wx in [-0.55, 0.0, 0.45] {
-                    push_anchor(wx, 0.0, l, NonGridFixtureKind::Workstation);
-                }
-                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
-                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
-            }
-        }
-        NonGridBuildingRole::WarehouseDepot => {
-            for (rx, rz) in [
-                (-0.70, -0.30),
-                (-0.30, -0.30),
-                (0.15, -0.30),
-                (-0.70, 0.25),
-                (-0.30, 0.25),
-                (0.15, 0.25),
-            ] {
-                push_anchor(rx, rz, 0, NonGridFixtureKind::RetailShelf);
-            }
-            push_anchor(-0.55, 0.72, 0, NonGridFixtureKind::Workstation);
-            push_anchor(-0.10, 0.72, 0, NonGridFixtureKind::Workstation);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            for lvl in 1..max_sim_storeys {
-                let l = lvl as i8;
-                for rx in [-0.55, 0.0, 0.45] {
-                    push_anchor(rx, 0.15, l, NonGridFixtureKind::RetailShelf);
-                }
-                push_anchor(-0.40, -0.45, l, NonGridFixtureKind::Workstation);
-            }
-        }
-        NonGridBuildingRole::CivicHall => {
-            for bx in [-0.70, -0.30, 0.15] {
-                push_anchor(bx, 0.55, 0, NonGridFixtureKind::BookshopShelf);
-            }
-            for wx in [-0.55, 0.0, 0.45] {
-                push_anchor(wx, -0.45, 0, NonGridFixtureKind::Workstation);
-            }
-            push_anchor(-0.40, 0.05, 0, NonGridFixtureKind::EntertainmentSeat);
-            push_anchor(0.10, 0.05, 0, NonGridFixtureKind::EntertainmentSeat);
-            push_anchor(-0.15, 0.25, 0, NonGridFixtureKind::StageSeat);
-            push_anchor(0.35, 0.25, 0, NonGridFixtureKind::StageSeat);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            for lvl in 1..max_sim_storeys {
-                let l = lvl as i8;
-                push_anchor(-0.55, 0.35, l, NonGridFixtureKind::BookshopShelf);
-                push_anchor(0.0, 0.35, l, NonGridFixtureKind::BookshopShelf);
-                push_anchor(-0.35, -0.30, l, NonGridFixtureKind::Workstation);
-                push_anchor(0.25, -0.30, l, NonGridFixtureKind::Workstation);
-                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
-                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
-            }
-        }
-        NonGridBuildingRole::ClinicApothecary => {
-            push_anchor(-0.70, -0.35, 0, NonGridFixtureKind::RetailShelf);
-            push_anchor(-0.35, -0.35, 0, NonGridFixtureKind::RetailShelf);
-            push_anchor(-0.70, 0.45, 0, NonGridFixtureKind::Fridge);
-            push_anchor(-0.15, -0.55, 0, NonGridFixtureKind::Workstation);
-            push_anchor(0.25, -0.35, 0, NonGridFixtureKind::Workstation);
-            push_anchor(-0.35, 0.35, 0, NonGridFixtureKind::Bed);
-            push_anchor(0.15, 0.35, 0, NonGridFixtureKind::Bed);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            for lvl in 1..max_sim_storeys {
-                let l = lvl as i8;
-                push_anchor(-0.55, 0.25, l, NonGridFixtureKind::Bed);
-                push_anchor(0.0, 0.25, l, NonGridFixtureKind::Bed);
-                push_anchor(0.45, 0.25, l, NonGridFixtureKind::Bed);
-                push_anchor(-0.35, -0.45, l, NonGridFixtureKind::Workstation);
-                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
-                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
-            }
-        }
-        NonGridBuildingRole::HotelLodging => {
-            push_anchor(-0.55, -0.55, 0, NonGridFixtureKind::Workstation);
-            push_anchor(-0.15, -0.55, 0, NonGridFixtureKind::Workstation);
-            push_anchor(-0.55, 0.15, 0, NonGridFixtureKind::DiningSeat);
-            push_anchor(-0.10, 0.15, 0, NonGridFixtureKind::DiningSeat);
-            push_anchor(0.35, 0.15, 0, NonGridFixtureKind::EntertainmentSeat);
-            push_anchor(-0.70, 0.70, 0, NonGridFixtureKind::Stove);
-            push_anchor(-0.40, 0.70, 0, NonGridFixtureKind::Fridge);
-            push_anchor(0.75, 0.75, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.75, 0.45, 0, NonGridFixtureKind::Toilet);
-            push_anchor(0.50, 0.75, 0, NonGridFixtureKind::Vanity);
-            if max_sim_storeys == 1 {
-                push_anchor(0.25, -0.25, 0, NonGridFixtureKind::Bed);
-                push_anchor(0.50, 0.45, 0, NonGridFixtureKind::Shower);
-            }
-            for lvl in 1..max_sim_storeys {
-                let l = lvl as i8;
-                push_anchor(-0.65, 0.20, l, NonGridFixtureKind::Bed);
-                push_anchor(-0.05, 0.20, l, NonGridFixtureKind::Bed);
-                push_anchor(0.50, 0.20, l, NonGridFixtureKind::Bed);
-                push_anchor(0.75, 0.75, l, NonGridFixtureKind::Toilet);
-                push_anchor(0.15, 0.75, l, NonGridFixtureKind::Toilet);
-                push_anchor(0.50, 0.75, l, NonGridFixtureKind::Vanity);
-                push_anchor(-0.20, 0.75, l, NonGridFixtureKind::Vanity);
-                push_anchor(0.75, 0.45, l, NonGridFixtureKind::Shower);
-            }
-        }
-    }
-
-    NonGridInteriorFixtures {
+    let [hx, hz] = b.obb.half_extents.map(|v| (v - 1.0).max(0.8));
+    let [x, z] = obb_to_world(b.obb, hx * 0.55, -hz * 0.35);
+    let stair_tile = interior_tiles
+        .iter()
+        .copied()
+        .filter(|&p| p != entry)
+        .min_by_key(|p| {
+            let dx = f64::from(p.x) - x;
+            let dz = f64::from(p.y) - z;
+            ((dx * dx + dz * dz).to_bits(), p.y, p.x)
+        })
+        .unwrap_or(entry);
+    let mut fx = NonGridInteriorFixtures {
         building_id: b.id,
         settlement_id: b.settlement_id,
-        role,
+        role: b.role(),
         door: b.door_world,
         approach: b.approach_world,
         entry,
         interior_tiles,
-        storey_count,
+        storey_count: b.storeys.max(1),
         stair_tile,
-        anchors,
-        beds,
-        toilets,
-        showers,
-        vanities,
-        kitchens,
-        dining_seats,
-        workstations,
-        retail_shelves,
-        entertainment_seats,
-    }
+        floors: vec![],
+        anchors: vec![],
+        beds: vec![],
+        toilets: vec![],
+        showers: vec![],
+        vanities: vec![],
+        kitchens: vec![],
+        dining_seats: vec![],
+        workstations: vec![],
+        retail_shelves: vec![],
+        entertainment_seats: vec![],
+    };
+    super::town_interior::fit(b, &mut fx);
+    fx
 }
-
 fn front_side_and_door(parcel: &NonGridParcel, obb: OrientedBox) -> (u8, Point, Point) {
     let (a, b) = parcel.frontage_edge;
     let dx = 0.5 * (a[0] + b[0]) - obb.center[0];
@@ -3933,8 +3651,7 @@ fn fit_town_buildings(
                         );
                         let idx = out.len();
                         out.push(NonGridBuilding {
-                            id: style_hash
-                                ^ (slot_counter as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                            id: NonGridBuilding::address_id(settlement_id, door_world),
                             settlement_id,
                             block_id,
                             parcel_id: nearest_parcel_id(block_id, center),
@@ -6586,6 +6303,39 @@ mod tests {
                 rep.passed,
             );
             assert!(rep.passed, "seed {seed} failed P7 city checkup: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn cached_rowhouse_aliases_are_repaired_without_changing_the_building_program() {
+        let atlas = RegionAtlas::new(42);
+        let metro = *atlas
+            .settlements()
+            .iter()
+            .find(|s| s.kind == SettlementKind::Metro)
+            .expect("metro");
+        let plan = NonGridTownPlan::build_planned(42, &atlas, metro, &[], true);
+        let mut cached = NonGridTownAtlas::from_towns(vec![plan.clone()]);
+        let mut rows = cached.towns[0]
+            .buildings
+            .iter_mut()
+            .filter(|b| b.typology == NonGridTypology::RowhouseBay);
+        let first = rows.next().expect("rowhouse");
+        let second = rows.next().expect("another rowhouse");
+        // Reproduce an old SLREGN04 stream with a town-local ID used twice.
+        first.id = 1234;
+        second.id = 1234;
+        let mut bytes = Vec::new();
+        cached.encode_binary(&mut bytes);
+        let mut source = bytes.as_slice();
+        let mut restored = NonGridTownAtlas::decode_binary(&mut source).unwrap();
+        assert!(source.is_empty());
+        assert_eq!(restored.towns[0].buildings, plan.buildings);
+        let remove = plan.buildings[0].id;
+        restored.prune_buildings(|b| b.id == remove);
+        assert!(restored.building_by_id(remove).is_none());
+        for &b in &plan.buildings[1..] {
+            assert_eq!(restored.building_by_id(b.id), Some(b));
         }
     }
 

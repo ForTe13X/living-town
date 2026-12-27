@@ -11,7 +11,7 @@ Subcommands:
   bench     Release polyglot/SIMD/TN/TimingWheel benchmarks validated against regression floors.
   capture   Native sandbox.exe Plate B/courtyard 30 fps AVX-512VBMI MP4 + ffprobe/0-black audit.
   qa        Execute Tiers 0..N and emit unified qa_report.json + standalone qa_scorecard.html.
-  cleanup   Remove stale temp dirs and stray .mod/.partial.mp4 artifacts + print C:/E: free space.
+  cleanup   Reap abandoned capture/cache writes and report disk usage. User caches are opt-in.
 
 Global flags:
   --dry-run / --plan-only   Emit exact execution plan without running subprocesses or deleting files.
@@ -1094,52 +1094,115 @@ def build_capture_steps(
 # Cleanup subcommand
 # ---------------------------------------------------------------------------
 
-def run_cleanup(repo: Path, *, dry_run: bool) -> dict[str, Any]:
-    candidates: list[Path] = []
-    # 1. Stray .mod and .partial.mp4 files in repo root / crates / local
-    for pattern in ("*.mod", "*.partial.mp4"):
-        for p in sorted(repo.rglob(pattern)):
-            if ".git" in p.parts:
-                continue
-            candidates.append(p)
-    # 2. Stale temp subdirectories inside E:\Dev\sl_tmp or local/tmp (never deleting root tmp dir itself)
-    temp_roots = [repo / "local" / "tmp"]
-    if os.name == "nt" and Path("E:\\Dev").is_dir():
-        temp_roots.extend([Path(r"E:\Dev\sl_tmp"), Path(r"E:\Dev\w15_tmp")])
-    stale_cutoff = time.time() - 3600.0  # older than 1 hour
-    for troot in temp_roots:
-        if not troot.is_dir():
-            continue
-        for child in sorted(troot.iterdir()):
-            try:
-                if child.stat().st_mtime < stale_cutoff:
-                    candidates.append(child)
-            except OSError:
-                continue
+_STAGED_MOVIE = re.compile(r"\.movie-([1-9]\d{0,9})-\d+\.partial\.mp4")
+_STAGED_CACHE = re.compile(
+    r"(?:atlas|region)-\d+-v\d+(?:-f[0-9a-f]+)?(?:-legacy)?\.bin\.tmp\.([1-9]\d{0,9})\.\d+(?:\.[0-9a-f]{8})?"
+)
 
+
+def _owner_exited(pid: int) -> bool:
+    """Only reap a staged file when we can positively establish its writer is gone."""
+    if not 1 <= pid <= 0x7FFFFFFF:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) is destructive on Windows. Request only a wait handle.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER, no such PID
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 0
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _direct_path(path: Path) -> bool:
+    try:
+        return path.resolve(strict=True) == path and not path.is_symlink()
+    except (OSError, RuntimeError):
+        return False  # Broken link, symlink loop or inaccessible parent.
+
+
+def _cleanup_candidates(repo: Path, windows_local: Path | None):
+    """Yield individual generated files and minimum ages. Never recurse through junctions."""
+    local = repo / "local"
+    for folder, dirs, names in os.walk(local, followlinks=False):
+        base = Path(folder)
+        if not _direct_path(base):
+            dirs.clear()
+            continue
+        dirs[:] = sorted(d for d in dirs if d not in {".git", ".worktrees"}
+                         and _direct_path(base / d))
+        for name in sorted(names):
+            match = _STAGED_MOVIE.fullmatch(name)
+            if base == local / "cache":
+                match = match or _STAGED_CACHE.fullmatch(name)
+            if match:
+                yield base / name, 3600, int(match[1])
+            elif base == local / "tmp" and name.endswith(".tmp"):
+                yield base / name, 86400, None
+
+    # This is the only module emitted by our optional Fortran build.
+    for base in (repo, repo / "crates/art_baker", repo / "crates/art_baker/fortran"):
+        yield base / "sl_afterlight_radiosity.mod", 86400, None
+
+    if windows_local is not None:
+        # Explicit opt-in only. No app profiles, installers, dump files or active build caches.
+        for sub, pattern in (
+            ("NVIDIA/DXCache", r"[0-9a-fA-F]{16}\.(?:nvph|nvps)"),
+            ("Temp", r"wct[0-9a-fA-F]{1,4}\.tmp"),
+        ):
+            base = windows_local / sub
+            if base.is_dir() and _direct_path(base):
+                try:
+                    for path in sorted(base.iterdir()):
+                        if re.fullmatch(pattern, path.name):
+                            yield path, 14 * 86400, None
+                except (FileNotFoundError, PermissionError):
+                    continue
+
+
+def run_cleanup(repo: Path, *, dry_run: bool, windows_local: Path | None = None) -> dict[str, Any]:
     removed: list[str] = []
+    preview: list[dict[str, Any]] = []
     reclaimed_bytes = 0
     errors: list[str] = []
-    for item in candidates:
-        size = 0
+    skipped = 0
+    now = time.time()
+    for item, age, pid in _cleanup_candidates(repo.resolve(), windows_local):
         try:
-            if item.is_file():
-                size = item.stat().st_size
-            elif item.is_dir():
-                size = sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
-        except OSError:
-            pass
-        if dry_run:
-            removed.append(f"[dry-run] {item} ({size} B)")
-            reclaimed_bytes += size
-            continue
-        try:
-            if item.is_dir():
-                shutil.rmtree(item)
+            if not item.is_file() or not _direct_path(item):
+                continue
+            info = item.stat()
+            if info.st_mtime > now - age or info.st_nlink != 1 or (pid is not None and not _owner_exited(pid)):
+                skipped += 1
+                continue
+            if dry_run:
+                preview.append({"path": str(item), "bytes": info.st_size})
             else:
+                latest = item.stat()
+                if (latest != info or latest.st_mtime_ns != info.st_mtime_ns
+                        or not _direct_path(item)):
+                    skipped += 1
+                    continue
                 item.unlink()
-            removed.append(str(item))
-            reclaimed_bytes += size
+                removed.append(str(item))
+            reclaimed_bytes += info.st_size
+        except (FileNotFoundError, PermissionError):
+            skipped += 1
         except OSError as exc:
             errors.append(f"{item}: {exc}")
 
@@ -1157,8 +1220,12 @@ def run_cleanup(repo: Path, *, dry_run: bool) -> dict[str, Any]:
     return {
         "ok": len(errors) == 0,
         "dry_run": dry_run,
+        "skipped_count": skipped,
+        "candidate_count": len(preview) if dry_run else len(removed),
+        "preview": preview,
+        "candidate_bytes": reclaimed_bytes,
         "removed_count": len(removed),
-        "reclaimed_mib": round(reclaimed_bytes / (1024 ** 2), 2),
+        "reclaimed_mib": 0 if dry_run else round(reclaimed_bytes / (1024 ** 2), 2),
         "removed": removed,
         "errors": errors,
         "disks": disks,
@@ -1376,7 +1443,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_qa.add_argument("--out-dir", type=Path, default=Path("local/evidence/qa"))
     p_qa.add_argument("--seed", type=int, default=573114)
 
-    sub.add_parser("cleanup", parents=[common], help="Remove stale temp dirs & stray .mod/.partial.mp4 files + print C:/E: free space")
+    clean = sub.add_parser("cleanup", parents=[common], help="Reap abandoned sandbox writes and report disk space")
+    clean.add_argument("--windows-caches", action="store_true",
+                       help="Also check 14-day-old NVIDIA DX cache and wct*.tmp files in LocalAppData")
 
     return ap
 
@@ -1535,13 +1604,13 @@ def main(argv: list[str] | None = None) -> int:
     dry_run = bool(args.dry_run)
     python_exe = sys.executable or "python"
     workers = getattr(args, "workers", None)
-    env, env_meta = resolve_build_env(repo, workers_override=workers, create_dirs=not dry_run)
-
     if args.subcommand == "cleanup":
-        res = run_cleanup(repo, dry_run=dry_run)
+        local = os.environ.get("LOCALAPPDATA") if args.windows_caches and os.name == "nt" else None
+        res = run_cleanup(repo, dry_run=dry_run, windows_local=Path(local) if local else None)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
 
+    env, env_meta = resolve_build_env(repo, workers_override=workers, create_dirs=not dry_run)
     steps: list[StepSpec] = []
     manifest_diff: dict[str, Any] | None = None
     manifest_current: dict[str, Any] | None = None

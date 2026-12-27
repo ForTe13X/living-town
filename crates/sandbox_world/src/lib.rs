@@ -215,6 +215,8 @@ pub mod laundry;
 pub mod library_print;
 pub mod lifetime_track;
 pub mod memory;
+mod mobility;
+pub use mobility::CurbAccess;
 pub mod names;
 pub mod nav;
 pub mod oilseed;
@@ -252,6 +254,7 @@ pub use site_cast_sim::{
 mod site_visit;
 pub mod stock;
 mod storey;
+mod street_parking;
 mod stretcher;
 pub use stretcher::{StretcherMove, StretcherPose};
 pub mod sku_custody_v52;
@@ -477,10 +480,7 @@ const fn mix_rev_word(mut acc: u64, word: u64) -> u64 {
     acc ^ (acc >> 31)
 }
 
-type NonGridNavChunkData = (
-    Vec<worldgen::regional::nav_topology::CrosswalkZone2D>,
-    Vec<worldgen::regional::nav_topology::StaticObstacle2D>,
-);
+pub use street_parking::StreetObstacles;
 
 pub struct Sandbox {
     generator: std::sync::Arc<WorldSource>,
@@ -502,7 +502,7 @@ pub struct Sandbox {
     interior: Option<storey::Interior>,
     active_non_grid: Option<(
         worldgen::regional::NonGridBuilding,
-        worldgen::regional::NonGridInteriorFixtures,
+        std::sync::Arc<worldgen::regional::NonGridInteriorFixtures>,
     )>,
     resident: BTreeMap<ChunkCoord, Chunk>,
     opened_doors: BTreeSet<Point>,
@@ -526,6 +526,7 @@ pub struct Sandbox {
     pub agents: agents::AgentStore,
     pub nav_grid: nav::NavGrid,
     pub parking: nav::ParkingLedger,
+    last_parking_visit: Option<(ChunkCoord, Option<Point>)>,
     pub tiers: tiers::TierSim,
     pub(crate) npc_custody: actions::NpcSubsystemCustody,
     pub(crate) actor_custody: actions::ActorCustody,
@@ -543,8 +544,7 @@ pub struct Sandbox {
     pub(crate) fauna: fauna::FaunaState,
     pub(crate) pasture_yields: BTreeMap<Point, stock::PastureYieldTotals>,
     pub(crate) interior_lru: nav::BoundedLru<Point, storey::Interior>,
-    non_grid_nav_cache:
-        parking_lot::Mutex<nav::BoundedLru<ChunkCoord, std::sync::Arc<NonGridNavChunkData>>>,
+    street_nav_cache: parking_lot::Mutex<street_parking::StreetNavCache>,
     pub(crate) lazy_chunks: rustc_hash::FxHashMap<(i32, i32), save_binary::LazyChunkBlock>,
     // Transient restore diagnostics. Cold blocks can only be removed from a running world.
     pub(crate) rejected_lazy_chunks: BTreeSet<(i32, i32)>,
@@ -927,7 +927,7 @@ impl Sandbox {
     pub(crate) fn is_non_grid_door_or_interior(&self, point: Point) -> bool {
         matches!(self.worldgen(), WorldSource::Region(region)
             if region.features().non_grid_towns
-                && region.non_grid_building_at_door_or_interior(point).is_some())
+                && region.active_town_building_at(point, self.pinned_legacy_building()).is_some())
     }
 
     /// True if `point` lies on an interior building floor tile or active building threshold.
@@ -1106,6 +1106,7 @@ impl Sandbox {
             agents: agents::AgentStore::new(),
             nav_grid: nav::NavGrid::new(),
             parking: nav::ParkingLedger::default(),
+            last_parking_visit: None,
             tiers: tiers::TierSim::new(),
             npc_custody: actions::NpcSubsystemCustody::default(),
             actor_custody: actions::ActorCustody::default(),
@@ -1123,7 +1124,7 @@ impl Sandbox {
             fauna: fauna::FaunaState::default(),
             pasture_yields: BTreeMap::new(),
             interior_lru: nav::BoundedLru::new(tiers::INTERIOR_LRU_CAP),
-            non_grid_nav_cache: parking_lot::Mutex::new(nav::BoundedLru::new(512)),
+            street_nav_cache: Default::default(),
             lazy_chunks: Default::default(),
             rejected_lazy_chunks: BTreeSet::new(),
             last_lazy_focus: None,
@@ -2368,7 +2369,12 @@ impl Sandbox {
                     (-2..=2)
                         .map(move |dx| ChunkCoord::new(center_chunk.x + dx, center_chunk.y + dy))
                 })
-                .flat_map(|coord| region.parking_bays_in_chunk(coord))
+                .flat_map(|coord| {
+                    region
+                        .street_plan(coord, self.pinned_legacy_building())
+                        .bays
+                        .clone()
+                })
                 .filter(|bay| bay.vehicle.is_none())
                 .map(|bay| {
                     let dist = bay.center.x.abs_diff(origin.x) + bay.center.y.abs_diff(origin.y);
@@ -2516,6 +2522,9 @@ impl Sandbox {
             || !cardinal_neighbors(from, to)
         {
             return None;
+        }
+        if level != 0 {
+            return self.signed_edge_at(from, to, level);
         }
         // An occupied building supplies both its interior partitions and its exterior boundaries.
         if let Some(floor) = self.active_interior().and_then(|p| p.floor(level))
@@ -2760,18 +2769,36 @@ impl Sandbox {
     }
 
     fn base_tile(&self, point: Point) -> Tile {
-        let tile = self.raw_base_tile(point);
-        if let WorldSource::Region(region) = self.worldgen()
-            && region.features().non_grid_towns
-            && region
-                .building_id_at(point)
-                .is_some_and(|id| self.is_suppressed_legacy_building_id(id))
-        {
+        let raw = self.raw_base_tile(point);
+        let WorldSource::Region(region) = self.worldgen() else {
+            return raw;
+        };
+        // Approach viaducts carry the same surface as the main span.
+        // Preserve the land and water below for terrain and habitat.
+        if region.fitted_deck_at(point).is_some() && raw.terrain != Terrain::Floor {
             return Tile {
-                terrain: Terrain::Grass,
-                feature: None,
-                elevation: tile.elevation,
+                terrain: Terrain::Bridge,
+                feature: raw.feature.filter(|f| *f == Feature::Relay),
+                elevation: raw.elevation,
             };
+        }
+        let mut tile = if region.features().non_grid_towns {
+            region
+                .project_ground(point, raw, self.pinned_legacy_building())
+                .0
+        } else {
+            raw
+        };
+        // A painted lot can span five tile features. Clear the entire
+        // original footprint once its car leaves, including across seams.
+        if tile.feature == Some(Feature::ParkedVehicle)
+            && !self.street_obstacles(point.chunk()).car_contains(
+                f64::from(point.x),
+                f64::from(point.y),
+                0.0,
+            )
+        {
+            tile.feature = None;
         }
         tile
     }
@@ -2829,8 +2856,13 @@ impl Sandbox {
         {
             return false;
         }
-        if self.is_non_grid_door_or_interior(point) {
-            return true;
+        if let Some((_, fx)) = self.resolve_non_grid_at(point) {
+            return fx.walkable(0, point);
+        }
+        if let WorldSource::Region(region) = self.worldgen()
+            && let Some(deck) = region.fitted_deck_at(point)
+        {
+            return deck.walkable() && !self.parked_vehicle_blocks(point);
         }
         let tile = self.tile(point);
         if tile.terrain != Terrain::Floor
@@ -2894,29 +2926,58 @@ impl Sandbox {
     }
 
     pub(crate) fn terrain_step_between(&self, from: Point, to: Point) -> bool {
-        (self.player_level != 0
-            || (!self.stretcher_blocks_ground(to)
-                && !self.market_cart_blocks_ground(to)
-                && !self.grocery_handler_blocks_ground(to)
-                && !self.preserves_market_blocks_ground(to)))
-            && self.terrain_step_without_stretcher(from, to)
+        if self.player_level == 0 {
+            self.ground_step_between(from, to)
+        } else {
+            self.terrain_step_without_stretcher(from, to)
+        }
+    }
+
+    fn ground_step_between(&self, from: Point, to: Point) -> bool {
+        !self.stretcher_blocks_ground(to)
+            && !self.market_cart_blocks_ground(to)
+            && !self.grocery_handler_blocks_ground(to)
+            && !self.preserves_market_blocks_ground(to)
+            && self.terrain_step_on_level(from, to, 0)
     }
 
     fn terrain_step_without_stretcher(&self, from: Point, to: Point) -> bool {
-        if !cardinal_neighbors(from, to)
-            || self.mill_guard_between(from, to)
-            || self.bank_queue_blocks(from, to)
-            || self.stair_side_blocks(from, to)
+        self.terrain_step_on_level(from, to, self.player_level)
+    }
+
+    fn terrain_step_on_level(&self, from: Point, to: Point, level: i8) -> bool {
+        use worldgen::regional::access::TownPassage;
+        if !cardinal_neighbors(from, to) {
+            return false;
+        }
+        // The finished room is level. Neither the raw terrain slope below
+        // it nor a partition from a displaced parcel divides its floor.
+        match self.town_passage(from, to, level) {
+            TownPassage::Blocked => return false,
+            TownPassage::Inside | TownPassage::Enter(_) | TownPassage::Exit => {
+                return if level == 0 {
+                    self.ground_is_walkable_without_stretcher(to)
+                } else {
+                    self.is_walkable(to)
+                };
+            }
+            TownPassage::Unclaimed => {}
+        }
+        if (level > 0 && self.mill_guard_between(from, to))
+            || (level == 0 && self.bank_queue_blocks(from, to))
+            || self
+                .active_interior()
+                .is_some_and(|plan| Self::stair_side_blocks_on(plan, from, to, level))
         {
             return false;
         }
-        let seat_passage = if self.player_level == 0 {
+        let seat_passage = if level == 0 {
             self.chair_passage(from, to)
         } else {
             None
         };
         if !seat_passage.unwrap_or_else(|| {
-            if self.player_level == 0 {
+            if level == 0 {
                 self.ground_is_walkable_without_stretcher(to)
             } else {
                 self.is_walkable(to)
@@ -2924,7 +2985,7 @@ impl Sandbox {
         }) {
             return false;
         }
-        if self.player_level == 0
+        if level == 0
             && self.base_tile(from).terrain != Terrain::Floor
             && self.base_tile(to).terrain != Terrain::Floor
             && self.is_raised_plaza_obstacle([
@@ -2934,17 +2995,14 @@ impl Sandbox {
         {
             return false;
         }
-        if self.player_level == 0 && !self.terrain_grade_allows_step(from, to) {
+        if level == 0 && !self.terrain_grade_allows_step(from, to) {
             return false;
         }
-        match self
-            .floor_edge(from, to, self.player_level)
-            .map(|edge| edge.kind)
-        {
+        match self.floor_edge(from, to, level).map(|edge| edge.kind) {
             None => true,
             Some(FloorEdgeKind::Door { anchor }) => self.door_open_at(StoreyPosition {
                 point: anchor,
-                level: self.player_level,
+                level,
             }),
             Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => false,
         }
@@ -3170,39 +3228,24 @@ impl Sandbox {
                 },
                 true,
             )
-        } else if pos.level != 0 {
-            (
-                StoreyPosition {
-                    point: target,
-                    level: pos.level,
-                },
-                false,
-            )
+        } else if pos.level != 0
+            && let Some(door) = self.signed_door_at(StoreyPosition {
+                point: target,
+                level: pos.level,
+            })
+        {
+            (door, true)
         } else {
             return ActionResult::NoFeature;
         };
 
         let is_open = self.door_open_at(door_pos);
         if !is_open && self.door_locked_at(door_pos) {
-            let cur_bldg = self.effective_building_id_at(pos.point);
-            let door_bldg = self.effective_building_id_at(door_pos.point);
-            let owns_home = self.household_of(agent).is_some_and(|h| {
-                door_bldg == Some(h.building)
-                    || h.building == door_pos.point
-                    || door_pos
-                        .point
-                        .x
-                        .abs_diff(h.building.x)
-                        .saturating_add(door_pos.point.y.abs_diff(h.building.y))
-                        <= 10
-            });
-            let exiting_inside = cur_bldg.is_some() && cur_bldg == door_bldg;
-            if unlock_if_owner && (owns_home || exiting_inside) {
-                if !self.changed_door_locks.insert(door_pos) {
-                    self.changed_door_locks.remove(&door_pos);
-                }
-            } else if !self.unlock_hotel_suite(door_pos) {
+            if !unlock_if_owner || !self.can_unlatch_from(Some(agent), pos, door_pos) {
                 return ActionResult::DoorLocked;
+            }
+            if !self.changed_door_locks.insert(door_pos) {
+                self.changed_door_locks.remove(&door_pos);
             }
         }
         let res = self.toggle_door_at(door_pos, occupies_tile);
@@ -3487,78 +3530,71 @@ impl Sandbox {
 
     /// Build or fetch a 576 B/chunk bitset `NavGridChunk` at `(coord, level)` and store it in the 512-cap LRU.
     pub fn build_nav_chunk(&mut self, coord: ChunkCoord, level: i8) -> nav::NavGridChunk {
+        self.nav_grid
+            .sync_street(self.parking.index(), self.pinned_legacy_building());
         if let Some(cached) = self.nav_grid.get_chunk(coord, level) {
             return cached.clone();
         }
         let mut chunk = nav::NavGridChunk::default();
         let origin = coord.origin();
-        let saved_level = self.player_level;
-        self.player_level = level;
         for ly in 0..CHUNK_SIZE as usize {
             for lx in 0..CHUNK_SIZE as usize {
                 let pt = Point::new(origin.x + lx as i32, origin.y + ly as i32);
                 if !pt.in_bounds() {
                     continue;
                 }
+                if level != 0 {
+                    chunk.set_bits(
+                        lx,
+                        ly,
+                        self.signed_nav_bits(StoreyPosition { point: pt, level }),
+                    );
+                    continue;
+                }
                 let mut bits = 0u8;
                 let tile = self.tile(pt);
-                if level == 0 {
-                    if matches!(tile.terrain, Terrain::Road | Terrain::Bridge) {
-                        bits |= nav::TILE_ROAD;
-                    }
-                    if tile.terrain == Terrain::Floor {
-                        bits |= nav::TILE_INDOOR;
-                    }
-                    if tile.feature == Some(Feature::Door) {
-                        bits |= nav::TILE_DOORWAY;
-                    }
-                } else {
+                if matches!(tile.terrain, Terrain::Road | Terrain::Bridge) {
+                    bits |= nav::TILE_ROAD;
+                }
+                if tile.terrain == Terrain::Floor || self.is_non_grid_door_or_interior(pt) {
                     bits |= nav::TILE_INDOOR;
                 }
-                if self.is_walkable(pt) {
+                if tile.feature == Some(Feature::Door) {
+                    bits |= nav::TILE_DOORWAY;
+                }
+                if self.ground_is_walkable(pt) {
                     bits |= nav::TILE_WALKABLE;
                 }
                 for (dx, dy, edge_bit) in nav::DIRS {
                     let nb = Point::new(pt.x + dx, pt.y + dy);
-                    if self.terrain_step_between(pt, nb) {
+                    if self.ground_step_between(pt, nb) {
                         bits |= edge_bit;
                     }
                 }
                 chunk.set_bits(lx, ly, bits);
             }
         }
-        self.player_level = saved_level;
         self.nav_grid.insert_chunk(coord, level, chunk.clone());
         chunk
     }
 
-    /// Non-grid building entry rule:
-    /// - `None` when `to` is not a `NonGridBuilding` door/interior (or `non_grid_towns` is off).
-    /// - `Some(true)` when `from` is already inside the SAME building OR `goal` targets that building.
-    /// - `Some(false)` when an outdoor passer-by (or neighbor building occupant) would barge into
-    ///   a non-target `NonGridBuilding` (prevents 12鑴?2 U-shaped cul-de-sac traps!).
+    /// A resident can approach a town doorway intentionally or leave a
+    /// pocket with no other exit. The actual wall edge is always enforced.
     #[inline]
     fn non_grid_entry_allowed(&self, from: Point, to: Point, goal: Point) -> Option<bool> {
+        use worldgen::regional::access::TownPassage;
         let WorldSource::Region(region) = self.worldgen() else {
             return None;
         };
-        if !region.features().non_grid_towns {
-            return None;
-        }
-        let to_ng = region.non_grid_building_at_door_or_interior(to)?;
-        if self.is_blocked_by_non_grid_building(to) {
-            return Some(false);
-        }
-        let from_same = region
-            .non_grid_building_at_door_or_interior(from)
-            .is_some_and(|b| b.id == to_ng.id);
-        if from_same {
-            return Some(true);
-        }
-        let goal_ng_id = region
-            .non_grid_building_at_door_or_interior(goal)
-            .map(|b| b.id);
-        if goal_ng_id == Some(to_ng.id) {
+        let pinned = self.pinned_legacy_building();
+        let target = match self.town_passage(from, to, 0) {
+            TownPassage::Unclaimed | TownPassage::Exit => return None,
+            TownPassage::Inside => return Some(true),
+            TownPassage::Blocked => return Some(false),
+            TownPassage::Enter(id) => id,
+        };
+        let goal_ng_id = region.active_town_building_at(goal, pinned).map(|b| b.id);
+        if goal_ng_id == Some(target) {
             return Some(true);
         }
         // Escape guard for tight 1-tile outdoor alley pockets surrounded on 3 sides by solid
@@ -3573,7 +3609,7 @@ impl Sandbox {
                 return false;
             }
             region
-                .non_grid_building_at_door_or_interior(nb)
+                .active_town_building_at(nb, pinned)
                 .is_none_or(|b| goal_ng_id == Some(b.id))
         });
         Some(!has_non_building_exit)
@@ -3585,73 +3621,28 @@ impl Sandbox {
         self.agent_ground_step_cost_for_goal(from, to, to)
     }
 
-    /// Cached per-chunk `(crosswalks, curb_car_obbs)` for `v400` non-grid towns (static immutable
-    /// geometry in a 512-chunk `Sync`-safe LRU so A*, door-connectivity BFS, and `step_crowd_tiers`
-    /// never recompute `nav_topology` per tile or per tick).
-    fn cached_non_grid_nav_chunk(
-        &self,
-        region: &worldgen::regional::RegionalWorld,
-        coord: ChunkCoord,
-    ) -> std::sync::Arc<NonGridNavChunkData> {
-        {
-            let mut cache = self.non_grid_nav_cache.lock();
-            if let Some(hit) = cache.get(&coord) {
-                return std::sync::Arc::clone(hit);
+    fn pedestrian_cost(terrain: Terrain, lane: bool, bridged: bool, crossing: bool) -> u32 {
+        if !bridged && (terrain == Terrain::Road || lane) {
+            if crossing {
+                nav::SIDEWALK_BASE_STEP_COST
+            } else {
+                nav::ROADWAY_PENALTY_STEP_COST
             }
+        } else if bridged
+            || matches!(
+                terrain,
+                Terrain::Pavement | Terrain::Floor | Terrain::Bridge
+            )
+        {
+            nav::SIDEWALK_BASE_STEP_COST
+        } else {
+            nav::SIDEWALK_BASE_STEP_COST + 1
         }
-        let cws = worldgen::regional::nav_topology::non_grid_crosswalks_in_chunk(region, coord);
-        let cars: Vec<_> =
-            worldgen::regional::nav_topology::non_grid_static_obstacles_in_chunk(region, coord)
-                .into_iter()
-                .filter(|o| {
-                    o.kind == worldgen::regional::nav_topology::StaticObstacleKind::CurbCarObb
-                })
-                .collect();
-        let entry = std::sync::Arc::new((cws, cars));
-        let mut cache = self.non_grid_nav_cache.lock();
-        cache.insert(coord, std::sync::Arc::clone(&entry));
-        entry
     }
 
-    /// True if `pt` lies inside a deterministic `v400` zebra crosswalk zone.
-    fn is_crosswalk_point_uncached(&self, pt: Point) -> bool {
-        let WorldSource::Region(region) = self.worldgen() else {
-            return false;
-        };
-        if !region.features().non_grid_towns {
-            return false;
-        }
-        let entry = self.cached_non_grid_nav_chunk(region, pt.chunk());
-        if entry.0.is_empty() {
-            return false;
-        }
-        let wx = f64::from(pt.x) + 0.5;
-        let wz = f64::from(pt.y) + 0.5;
-        entry.0.iter().any(|cw| cw.contains(wx, wz, 0.5))
-    }
-
-    /// True if `pt` falls inside a deterministic `v400` curb-car OBB.
-    fn is_curb_car_point_uncached(&self, pt: Point) -> bool {
-        let WorldSource::Region(region) = self.worldgen() else {
-            return false;
-        };
-        if !region.features().non_grid_towns {
-            return false;
-        }
-        let entry = self.cached_non_grid_nav_chunk(region, pt.chunk());
-        if entry.1.is_empty() {
-            return false;
-        }
-        let wx = f64::from(pt.x) + 0.5;
-        let wz = f64::from(pt.y) + 0.5;
-        entry.1.iter().any(|obs| obs.contains_padded(wx, wz, 0.20))
-    }
-
-    /// Core ground-floor step cost shared by `actor_step_cost`, `agent_ground_step_cost_for_goal`,
-    /// and `step_crowd_tiers` (enforcing rotated OBBs, walkable grades, raised plazas, unlocked or
-    /// owner-accessible doors, parked/curb vehicles, moving transit, and crosswalk cost bonuses).
-    #[allow(clippy::too_many_arguments)]
-    fn ground_step_cost_core(
+    /// Shared by both detailed resident tiers and actor routing. Hints are
+    /// snapshots of the same crosswalks, curbs and doors used by live queries.
+    fn ground_step_plan(
         &self,
         agent: Option<agents::AgentId>,
         from: Point,
@@ -3659,24 +3650,48 @@ impl Sandbox {
         goal: Point,
         crosswalk_hint: Option<bool>,
         curb_car_hint: Option<bool>,
-        door_open_override: Option<bool>,
-    ) -> Option<u32> {
+    ) -> Option<tiers::StepPlan> {
+        use tiers::StepPlan;
         if !cardinal_neighbors(from, to) || self.is_blocked_by_non_grid_building(to) {
             return None;
         }
-        if let Some(allowed) = self.non_grid_entry_allowed(from, to, goal) {
-            return allowed.then_some(nav::SIDEWALK_BASE_STEP_COST);
-        }
-        if matches!(self.worldgen(), WorldSource::Region(region)
-            if region.features().non_grid_towns
-                && region
-                    .non_grid_building_at_door_or_interior(from)
-                    .is_some_and(|b| b.approach_world == to))
-            && !matches!(self.base_tile(to).terrain, Terrain::Water | Terrain::Rock)
+        if let WorldSource::Region(region) = self.worldgen()
+            && let Some(open) = region.deck_step(from, to)
         {
-            return Some(nav::SIDEWALK_BASE_STEP_COST);
+            if !open
+                || !self.ground_is_walkable_without_stretcher(to)
+                || self.bus_blocks_ground(to)
+                || self.airport_link_blocks_ground(to)
+                || self.airport_coach_blocks_ground(to)
+            {
+                return None;
+            }
+            let footway = region.fitted_deck_at(to).is_some_and(|hit| hit.promenade);
+            return Some(StepPlan::walk(if footway {
+                nav::SIDEWALK_BASE_STEP_COST
+            } else {
+                nav::ROADWAY_PENALTY_STEP_COST
+            }));
         }
-
+        // Compact outdoor tiles have no regional frontage, grade data or
+        // road markings. One terrain sample fully describes their structure.
+        if let WorldSource::Expedition(_) = self.worldgen() {
+            let tile = self.tile(to);
+            if tile.terrain != Terrain::Floor && tile.feature != Some(Feature::Door) {
+                if !tile.walkable() || self.outdoor_fixture_blocks(to) {
+                    return None;
+                }
+                return Some(StepPlan::walk(Self::pedestrian_cost(
+                    tile.terrain,
+                    false,
+                    false,
+                    false,
+                )));
+            }
+        }
+        if let Some(allowed) = self.non_grid_entry_allowed(from, to, goal) {
+            return allowed.then_some(StepPlan::walk(nav::SIDEWALK_BASE_STEP_COST));
+        }
         let from_bldg = self.effective_building_id_at(from);
         let to_bldg = self.effective_building_id_at(to);
         let outdoors_both = from_bldg.is_none()
@@ -3733,29 +3748,21 @@ impl Sandbox {
                     }
                 }
                 if escaping_vehicle {
-                    return Some(nav::ROADWAY_PENALTY_STEP_COST);
+                    return Some(StepPlan::walk(nav::ROADWAY_PENALTY_STEP_COST));
                 }
                 let in_ng_vehicle_lane = matches!(
                     self.worldgen(),
                     WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to)
                 );
-                if (terrain == Terrain::Road || in_ng_vehicle_lane) && !bridged {
-                    let on_crosswalk =
-                        crosswalk_hint.unwrap_or_else(|| self.is_crosswalk_point_uncached(to));
-                    return Some(if on_crosswalk {
-                        nav::SIDEWALK_BASE_STEP_COST
-                    } else {
-                        nav::ROADWAY_PENALTY_STEP_COST
-                    });
-                }
-                if matches!(
+                let crossing = (terrain == Terrain::Road || in_ng_vehicle_lane)
+                    && !bridged
+                    && crosswalk_hint.unwrap_or_else(|| self.is_crosswalk_point_uncached(to));
+                return Some(StepPlan::walk(Self::pedestrian_cost(
                     terrain,
-                    Terrain::Pavement | Terrain::Floor | Terrain::Bridge
-                ) || bridged
-                {
-                    return Some(nav::SIDEWALK_BASE_STEP_COST);
-                }
-                return Some(nav::SIDEWALK_BASE_STEP_COST + 1);
+                    in_ng_vehicle_lane,
+                    bridged,
+                    crossing,
+                )));
             }
             if !self.terrain_grade_allows_step(from, to) {
                 return None;
@@ -3793,13 +3800,13 @@ impl Sandbox {
                 }
             }
             if escaping_vehicle {
-                return Some(nav::ROADWAY_PENALTY_STEP_COST);
+                return Some(StepPlan::walk(nav::ROADWAY_PENALTY_STEP_COST));
             }
         }
 
         // Check per-door cost: open door = base cost, closed unlocked (or owner/exit) door = +1,
         // stranger's locked door = impassable.
-        let mut closed_door_penalty = 0u32;
+        let mut closed_door = None;
         let to_tile = self.tile(to);
         let is_ground_door = to_tile.feature == Some(Feature::Door);
         let edge_kind = self.floor_edge(from, to, 0).map(|e| e.kind);
@@ -3815,28 +3822,20 @@ impl Sandbox {
                 point: door_anchor,
                 level: 0,
             };
-            let is_open = door_open_override.unwrap_or_else(|| self.door_open_at(door_sp));
-            if !is_open {
-                let locked = self.door_locked_at(door_sp);
-                if locked {
-                    let exiting_same = from_bldg.is_some() && from_bldg == to_bldg;
-                    let goal_inside = to_bldg.is_some()
-                        && (self.effective_building_id_at(goal) == to_bldg || goal == to);
-                    let owner_ok = agent.is_none_or(|aid| {
-                        self.household_of(aid).is_some_and(|h| {
-                            to_bldg == Some(h.building)
-                                || door_anchor
-                                    .x
-                                    .abs_diff(h.building.x)
-                                    .saturating_add(door_anchor.y.abs_diff(h.building.y))
-                                    <= 10
-                        })
-                    });
-                    if !(exiting_same || (goal_inside && owner_ok)) {
-                        return None;
-                    }
+            if !self.door_open_at(door_sp) {
+                if self.door_locked_at(door_sp)
+                    && !self.can_unlatch_from(
+                        agent,
+                        StoreyPosition {
+                            point: from,
+                            level: 0,
+                        },
+                        door_sp,
+                    )
+                {
+                    return None;
                 }
-                closed_door_penalty = 1;
+                closed_door = Some(door_sp);
             }
         }
 
@@ -3848,7 +3847,7 @@ impl Sandbox {
                 ) && !self.outdoor_fixture_blocks(to)
             } else if from_bldg.is_none() && to_bldg.is_none() {
                 let feat_ok = to_tile.feature.is_none()
-                    || (is_ground_door && closed_door_penalty <= 1)
+                    || is_ground_door
                     || (to_tile.feature == Some(Feature::ParkedVehicle)
                         && self.in_non_grid_cleared_area(to));
                 !matches!(
@@ -3860,48 +3859,36 @@ impl Sandbox {
                 !self.bus_blocks_ground(to)
                     && !self.airport_link_blocks_ground(to)
                     && !self.airport_coach_blocks_ground(to)
-                    && !self.mill_guard_between(from, to)
                     && !self.bank_queue_blocks(from, to)
-                    && !self.stair_side_blocks(from, to)
+                    && !self
+                        .active_interior()
+                        .is_some_and(|plan| Self::stair_side_blocks_on(plan, from, to, 0))
                     && !matches!(
                         self.base_tile(to).terrain,
                         worldgen::Terrain::Water | worldgen::Terrain::Rock
                     )
-            } else if self.player_level == 0 {
+            } else {
                 !self.bus_blocks_ground(to)
                     && !self.airport_link_blocks_ground(to)
                     && !self.airport_coach_blocks_ground(to)
-                    && self.terrain_step_between(from, to)
-            } else {
-                !matches!(to_tile.terrain, worldgen::Terrain::Water)
+                    && self.ground_step_between(from, to)
             };
         if !passable {
             return None;
         }
-        let terrain = self.base_tile(to).terrain;
-        let in_ng_vehicle_lane = matches!(
-            self.worldgen(),
-            WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to)
-        );
-        if (terrain == Terrain::Road || in_ng_vehicle_lane) && !self.is_bridge_tile(to) {
-            let on_crosswalk =
-                crosswalk_hint.unwrap_or_else(|| self.is_crosswalk_point_uncached(to));
-            let base = if on_crosswalk {
-                nav::SIDEWALK_BASE_STEP_COST
-            } else {
-                nav::ROADWAY_PENALTY_STEP_COST
-            };
-            return Some(base + closed_door_penalty);
-        }
-        if matches!(
-            terrain,
-            Terrain::Pavement | Terrain::Floor | Terrain::Bridge
-        ) {
-            return Some(nav::SIDEWALK_BASE_STEP_COST + closed_door_penalty);
-        }
-        Some(nav::SIDEWALK_BASE_STEP_COST + 1 + closed_door_penalty)
+        let terrain = to_tile.terrain;
+        let lane = matches!(self.worldgen(), WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to));
+        let roadway = terrain == Terrain::Road || lane;
+        let bridged = roadway && self.is_bridge_tile(to);
+        let crossing = roadway
+            && !bridged
+            && crosswalk_hint.unwrap_or_else(|| self.is_crosswalk_point_uncached(to));
+        let cost = Self::pedestrian_cost(terrain, lane, bridged, crossing);
+        Some(match closed_door {
+            Some(door) => StepPlan::open(door, cost),
+            None => StepPlan::walk(cost),
+        })
     }
-
     /// Canonical actor step cost shared identically by BOTH protagonist & NPCs, enforcing
     /// OBBs, walkable grades, raised plazas, doors, parked/curb cars, moving transit, and crosswalks.
     pub fn actor_step_cost(
@@ -3913,47 +3900,11 @@ impl Sandbox {
     ) -> Option<u32> {
         let level = self.agent_position(agent).level;
         if level == 0 {
-            return self.ground_step_cost_core(Some(agent), from, to, goal, None, None, None);
+            return self
+                .ground_step_plan(Some(agent), from, to, goal, None, None)
+                .map(|step| step.cost);
         }
-        if !cardinal_neighbors(from, to) {
-            return None;
-        }
-        if level > 0
-            && let WorldSource::Region(region) = self.worldgen()
-            && region.features().non_grid_towns
-            && let Some(from_b) = region.non_grid_building_at_door_or_interior(from)
-        {
-            let same_walkable = region
-                .non_grid_building_at_door_or_interior(to)
-                .is_some_and(|to_b| to_b.id == from_b.id)
-                && !self.is_blocked_by_non_grid_building(to);
-            return same_walkable.then_some(nav::SIDEWALK_BASE_STEP_COST);
-        }
-        let edge_kind = self.floor_edge(from, to, level).map(|e| e.kind);
-        if matches!(edge_kind, Some(FloorEdgeKind::Wall | FloorEdgeKind::Window)) {
-            return None;
-        }
-        if let Some(FloorEdgeKind::Door { anchor }) = edge_kind {
-            let door_sp = StoreyPosition {
-                point: anchor,
-                level,
-            };
-            if !self.door_open_at(door_sp) && self.door_locked_at(door_sp) {
-                let owns_home = self
-                    .household_of(agent)
-                    .is_some_and(|h| self.effective_building_id_at(anchor) == Some(h.building));
-                if !owns_home {
-                    return None;
-                }
-            }
-            return Some(nav::SIDEWALK_BASE_STEP_COST + u32::from(!self.door_open_at(door_sp)));
-        }
-        let passable = if level == self.player_level {
-            self.terrain_step_between(from, to)
-        } else {
-            !matches!(self.tile(to).terrain, worldgen::Terrain::Water)
-        };
-        passable.then_some(nav::SIDEWALK_BASE_STEP_COST)
+        self.signed_step_cost(Some(agent), from, to, level)
     }
 
     /// Unified smooth 2D hierarchical path planner (`nav::router::UnifiedPathRouter`) shared
@@ -3975,7 +3926,11 @@ impl Sandbox {
         };
         let nav_epoch = self.nav_grid.nav_epoch();
         let mut tiers = std::mem::take(&mut self.tiers);
-        if tiers.hpa_graph.is_none()
+        tiers
+            .clearance
+            .set_parking(self.parking.index(), self.pinned_legacy_building());
+        if pos.level == 0
+            && tiers.hpa_graph.is_none()
             && pos
                 .point
                 .x
@@ -3994,8 +3949,8 @@ impl Sandbox {
             start_2d,
             goal_sp,
             nav_epoch,
-            tiers.hpa_graph.as_ref(),
-            Some((&mut tiers.clearance, region_opt)),
+            tiers.hpa_graph.as_ref().filter(|_| pos.level == 0),
+            (pos.level == 0).then_some((&mut tiers.clearance, region_opt)),
             None,
             |a, b| self.actor_step_cost(agent, a, b, goal),
         );
@@ -4011,7 +3966,8 @@ impl Sandbox {
         to: Point,
         goal: Point,
     ) -> Option<u32> {
-        self.ground_step_cost_core(None, from, to, goal, None, None, None)
+        self.ground_step_plan(None, from, to, goal, None, None)
+            .map(|step| step.cost)
     }
 
     /// Collect live moving vehicle velocity obstacles near `focus` for continuous 2D ORCA avoidance.
@@ -4079,10 +4035,7 @@ impl Sandbox {
                 }
             }
         }
-        for v in self.parking.vehicles.values() {
-            if v.in_use_by.is_none() {
-                continue;
-            }
+        for v in self.parking.active_vehicles() {
             let pos = [v.parked_at.x as f32 + 0.5, v.parked_at.y as f32 + 0.5];
             if !near_focus(pos) {
                 continue;
@@ -4111,6 +4064,23 @@ impl Sandbox {
         vos
     }
 
+    fn door_on_step(&self, from: StoreyPosition, to: StoreyPosition) -> Option<StoreyPosition> {
+        if from.level != to.level || !cardinal_neighbors(from.point, to.point) {
+            return None;
+        }
+        match self
+            .floor_edge(from.point, to.point, from.level)
+            .map(|e| e.kind)
+        {
+            Some(FloorEdgeKind::Door { anchor }) => Some(StoreyPosition {
+                point: anchor,
+                level: from.level,
+            }),
+            Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => None,
+            None => self.doorway_anchor_at(to),
+        }
+    }
+
     fn doorway_anchor_at(&self, pos: StoreyPosition) -> Option<StoreyPosition> {
         if !pos.point.in_bounds() {
             return None;
@@ -4124,12 +4094,7 @@ impl Sandbox {
             }
             return None;
         }
-        if let Some(storeys) = self.active_storeys()
-            && self.storey_door(storeys, pos)
-        {
-            return Some(pos);
-        }
-        None
+        self.signed_door_at(pos)
     }
 
     /// Step all 3 simulation tiers (`Tier0` / `Tier1` / `Tier2`) for `self.agents` around
@@ -4145,11 +4110,12 @@ impl Sandbox {
             }
         }
         let tick = self.inhabitant_tick();
+        // Only Tier 0 runs the discrete pedestrian step below. Include its
+        // next move across the demotion boundary, never the entire save.
         let vehicle_tiles: Vec<Point> = self
             .parking
-            .vehicles
-            .values()
-            .filter(|v| v.in_use_by.is_none())
+            .index()
+            .parked_near(focus, tiers::TIER0_DEMOTE_M as u32 + 2)
             .map(|v| v.parked_at)
             .collect();
         let vehicle_vos = self.collect_dynamic_vehicle_vos(focus);
@@ -4157,21 +4123,15 @@ impl Sandbox {
             .protagonist_manual_vel
             .map(|v| (self.active_protagonist_id, v));
 
-        // Snapshot cached non-grid crosswalks & curb-car OBBs for the local 5x5 chunks around
-        // `focus` (25 O(1) `Arc` clones) so Tier 0 and parallel (`Sync`) Tier 1 stay lock-free.
-        let mut local_nav: rustc_hash::FxHashMap<ChunkCoord, std::sync::Arc<NonGridNavChunkData>> =
-            rustc_hash::FxHashMap::default();
-        if let WorldSource::Region(region) = self.worldgen()
-            && region.features().non_grid_towns
-        {
+        // Snapshot all local entries, including empty ones. Outside the ring,
+        // workers consult the same live index as serial ground routing.
+        let mut local_nav = rustc_hash::FxHashMap::default();
+        if matches!(self.worldgen(), WorldSource::Region(_)) {
             let fc = focus.chunk();
-            for cy in -2..=2i32 {
-                for cx in -2..=2i32 {
+            for cy in -2..=2 {
+                for cx in -2..=2 {
                     let cc = ChunkCoord::new(fc.x + cx, fc.y + cy);
-                    let entry = self.cached_non_grid_nav_chunk(region, cc);
-                    if !entry.0.is_empty() || !entry.1.is_empty() {
-                        local_nav.insert(cc, entry);
-                    }
+                    local_nav.insert(cc, self.street_obstacles(cc));
                 }
             }
         }
@@ -4209,6 +4169,9 @@ impl Sandbox {
         let mut tiers = std::mem::take(&mut self.tiers);
         let mut agents = std::mem::take(&mut self.agents);
         tiers.set_nav_epoch(self.nav_grid.nav_epoch());
+        tiers
+            .clearance
+            .set_parking(self.parking.index(), self.pinned_legacy_building());
         if tiers.hpa_graph.is_none()
             && agents.kinematics().iter().any(|k| {
                 (k.flags & agents::FLAG_ALIVE) != 0
@@ -4226,29 +4189,6 @@ impl Sandbox {
             WorldSource::Expedition(_) => None,
         };
 
-        let is_crosswalk_fast = |pt: Point| -> bool {
-            let Some(entry) = local_nav.get(&pt.chunk()) else {
-                return false;
-            };
-            if entry.0.is_empty() {
-                return false;
-            }
-            let wx = f64::from(pt.x) + 0.5;
-            let wz = f64::from(pt.y) + 0.5;
-            entry.0.iter().any(|cw| cw.contains(wx, wz, 0.5))
-        };
-        let is_curb_car_fast = |pt: Point| -> bool {
-            let Some(entry) = local_nav.get(&pt.chunk()) else {
-                return false;
-            };
-            if entry.1.is_empty() {
-                return false;
-            }
-            let wx = f64::from(pt.x) + 0.5;
-            let wz = f64::from(pt.y) + 0.5;
-            entry.1.iter().any(|car| car.contains_padded(wx, wz, 0.20))
-        };
-
         let alive_positions: Vec<StoreyPosition> = agents
             .kinematics()
             .iter()
@@ -4259,162 +4199,23 @@ impl Sandbox {
             })
             .collect();
 
-        let step_cost_t1 = |from: Point, level: i8, dir_idx: usize, goal: Point| -> Option<u32> {
-            let &(ox, oy, _) = nav::grid::DIRS.get(dir_idx)?;
-            let to = Point::new(from.x + ox, from.y + oy);
-            if level > 0
-                && let WorldSource::Region(region) = self.worldgen()
-                && region.features().non_grid_towns
-                && let Some(from_b) = region.non_grid_building_at_door_or_interior(from)
-            {
-                let same_walkable = region
-                    .non_grid_building_at_door_or_interior(to)
-                    .is_some_and(|to_b| to_b.id == from_b.id)
-                    && !self.is_blocked_by_non_grid_building(to);
-                return same_walkable.then_some(nav::SIDEWALK_BASE_STEP_COST);
+        // Both resident tiers share physical edges. Cached hints can remove
+        // repeated spatial queries, never change which doors or floors exist.
+        let plan_step = |id, from: Point, to: Point, level: i8, goal| {
+            if level != 0 {
+                return self.signed_step_plan(Some(id), from, to, level);
             }
-            if level == 0
-                && let Some(allowed) = self.non_grid_entry_allowed(from, to, goal)
-            {
-                return allowed.then_some(nav::SIDEWALK_BASE_STEP_COST);
-            }
-            if level == 0
-                && !self.is_blocked_by_non_grid_building(to)
-                && matches!(self.worldgen(), WorldSource::Region(region)
-                    if region.features().non_grid_towns
-                        && region
-                            .non_grid_building_at_door_or_interior(from)
-                            .is_some_and(|b| b.approach_world == to))
-                && !matches!(self.base_tile(to).terrain, Terrain::Water | Terrain::Rock)
-            {
-                return Some(nav::SIDEWALK_BASE_STEP_COST);
-            }
-            if level == 0
-                && self.in_non_grid_cleared_area(to)
-                && self.effective_building_id_at(to).is_none()
-            {
-                if self.is_blocked_by_non_grid_building(to) || self.outdoor_fixture_blocks(to) {
-                    return None;
-                }
-                let t = self.base_tile(to).terrain;
-                if matches!(t, Terrain::Water | Terrain::Rock) {
-                    return None;
-                }
-                let mut escaping_vehicle = false;
-                if to != goal {
-                    if self.parking.vehicle_at(to).is_some() {
-                        self.parking.vehicle_at(from)?;
-                        escaping_vehicle = true;
-                    }
-                    if is_curb_car_fast(to) {
-                        if !is_curb_car_fast(from) {
-                            return None;
-                        }
-                        escaping_vehicle = true;
-                    }
-                }
-                if escaping_vehicle {
-                    return Some(nav::ROADWAY_PENALTY_STEP_COST);
-                }
-                let in_ng_vehicle_lane = matches!(
-                    self.worldgen(),
-                    WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to)
-                );
-                if (t == Terrain::Road || in_ng_vehicle_lane) && !self.is_bridge_tile(to) {
-                    return Some(if is_crosswalk_fast(to) {
-                        nav::SIDEWALK_BASE_STEP_COST
-                    } else {
-                        nav::ROADWAY_PENALTY_STEP_COST
-                    });
-                }
-                return Some(nav::SIDEWALK_BASE_STEP_COST);
-            }
-            let Some(chunk) = self.nav_grid.peek_chunk(from.chunk(), level) else {
-                if level == 0 {
-                    if self.is_blocked_by_non_grid_building(to) {
-                        return None;
-                    }
-                    let mut escaping_vehicle = false;
-                    if to != goal {
-                        if self.parking.vehicle_at(to).is_some() {
-                            self.parking.vehicle_at(from)?;
-                            escaping_vehicle = true;
-                        }
-                        if is_curb_car_fast(to) {
-                            if !is_curb_car_fast(from) {
-                                return None;
-                            }
-                            escaping_vehicle = true;
-                        }
-                    }
-                    if escaping_vehicle {
-                        return Some(nav::ROADWAY_PENALTY_STEP_COST);
-                    }
-                    let t = self.base_tile(to).terrain;
-                    let in_ng_vehicle_lane = matches!(
-                        self.worldgen(),
-                        WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to)
-                    );
-                    if (t == Terrain::Road || in_ng_vehicle_lane) && !self.is_bridge_tile(to) {
-                        return Some(if is_crosswalk_fast(to) {
-                            nav::SIDEWALK_BASE_STEP_COST
-                        } else {
-                            nav::ROADWAY_PENALTY_STEP_COST
-                        });
-                    }
-                    return Some(nav::SIDEWALK_BASE_STEP_COST);
-                }
-                return Some(nav::SIDEWALK_BASE_STEP_COST);
-            };
-            let lx = from.x.rem_euclid(worldgen::CHUNK_SIZE) as usize;
-            let ly = from.y.rem_euclid(worldgen::CHUNK_SIZE) as usize;
-            if !chunk.can_step_dir(lx, ly, dir_idx) {
-                let to_sp = StoreyPosition { point: to, level };
-                let door_anchor = self.doorway_anchor_at(to_sp).or_else(|| {
-                    match self.floor_edge(from, to, level).map(|e| e.kind) {
-                        Some(FloorEdgeKind::Door { anchor }) => Some(StoreyPosition {
-                            point: anchor,
-                            level,
-                        }),
-                        _ => None,
-                    }
-                });
-                if let Some(anchor) = door_anchor {
-                    let passable_door = if !self.door_locked_at(anchor) {
-                        true
-                    } else if level == 0 {
-                        let from_bldg = self.effective_building_id_at(from);
-                        let to_bldg = self.effective_building_id_at(to);
-                        let exiting_same = from_bldg.is_some() && from_bldg == to_bldg;
-                        let goal_inside = to_bldg.is_some()
-                            && (self.effective_building_id_at(goal) == to_bldg || goal == to);
-                        exiting_same || goal_inside
-                    } else {
-                        false
-                    };
-                    if passable_door {
-                        return Some(nav::SIDEWALK_BASE_STEP_COST);
-                    }
-                }
-                return None;
-            }
-            if level == 0
-                && let Some(dest_chunk) = self.nav_grid.peek_chunk(to.chunk(), level)
-            {
-                let dlx = to.x.rem_euclid(worldgen::CHUNK_SIZE) as usize;
-                let dly = to.y.rem_euclid(worldgen::CHUNK_SIZE) as usize;
-                let in_ng_vehicle_lane = matches!(
-                    self.worldgen(),
-                    WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to)
-                );
-                if (dest_chunk.is_road(dlx, dly) || in_ng_vehicle_lane) && !is_crosswalk_fast(to) {
-                    return Some(nav::ROADWAY_PENALTY_STEP_COST);
-                }
-            }
-            Some(nav::SIDEWALK_BASE_STEP_COST)
+            let hints = local_nav.get(&to.chunk());
+            self.ground_step_plan(
+                Some(id),
+                from,
+                to,
+                goal,
+                hints.map(|s| s.crosses(to)),
+                hints.map(|s| s.blocks_agent(to)),
+            )
         };
-
-        let summary = tiers.step_tick_with_doors_and_avoidance(
+        let summary = tiers.step_with_access(
             &mut agents,
             focus,
             tick,
@@ -4423,65 +4224,37 @@ impl Sandbox {
             &vehicle_vos,
             region_opt,
             protagonist_manual_vel,
-            |from, to, goal| {
-                if from.level != to.level || !cardinal_neighbors(from.point, to.point) {
+            |id, from, to, goal| {
+                if from.level != to.level {
                     return None;
                 }
-                if from.level == 0 {
-                    let door_override = self
-                        .doorway_anchor_at(to)
-                        .and_then(|d| door_deltas.borrow().open_override(d));
-                    return self.ground_step_cost_core(
-                        None,
-                        from.point,
-                        to.point,
-                        goal.point,
-                        Some(is_crosswalk_fast(to.point)),
-                        Some(is_curb_car_fast(to.point)),
-                        door_override,
-                    );
-                }
-                if from.level > 0
-                    && let WorldSource::Region(region) = self.worldgen()
-                    && region.features().non_grid_towns
-                    && let Some(from_b) = region.non_grid_building_at_door_or_interior(from.point)
-                {
-                    let same_walkable = region
-                        .non_grid_building_at_door_or_interior(to.point)
-                        .is_some_and(|to_b| to_b.id == from_b.id)
-                        && !self.is_blocked_by_non_grid_building(to.point);
-                    return same_walkable.then_some(nav::SIDEWALK_BASE_STEP_COST);
-                }
-                let passable = if from.level == self.player_level {
-                    self.terrain_step_between(from.point, to.point)
-                } else {
-                    !matches!(self.tile(to.point).terrain, worldgen::Terrain::Water)
-                };
-                passable.then_some(nav::SIDEWALK_BASE_STEP_COST)
+                plan_step(id, from.point, to.point, from.level, goal.point).map(|s| s.cost)
             },
-            &step_cost_t1,
-            |pos| {
-                let anchor = self.doorway_anchor_at(pos)?;
-                let is_open = door_deltas
+            &|id, from, level, dir_idx, goal| {
+                let &(ox, oy, _) = nav::grid::DIRS.get(dir_idx)?;
+                plan_step(id, from, Point::new(from.x + ox, from.y + oy), level, goal)
+            },
+            |from, to| {
+                let anchor = if from == to {
+                    self.doorway_anchor_at(to)?
+                } else {
+                    self.door_on_step(from, to)?
+                };
+                let open = door_deltas
                     .borrow()
                     .open_override(anchor)
                     .unwrap_or_else(|| self.door_open_at(anchor));
-                Some(is_open)
+                Some(nav::crowd_steer::DoorState { anchor, open })
             },
-            |pos| {
-                let Some(anchor) = self.doorway_anchor_at(pos) else {
-                    return false;
-                };
-                if self.door_locked_at(anchor) {
+            |agent, from, anchor| {
+                if self.door_locked_at(anchor) && !self.can_unlatch_from(Some(agent), from, anchor)
+                {
                     return false;
                 }
                 door_deltas.borrow_mut().mark_open(anchor);
                 true
             },
-            |pos| {
-                let Some(anchor) = self.doorway_anchor_at(pos) else {
-                    return;
-                };
+            |anchor| {
                 let near_any_agent = (self.player_level == anchor.level
                     && self
                         .player
@@ -4509,6 +4282,9 @@ impl Sandbox {
         let deltas = door_deltas.into_inner();
         let mut doors_changed = false;
         for pos in deltas.opened {
+            if self.door_locked_at(pos) && !self.changed_door_locks.insert(pos) {
+                self.changed_door_locks.remove(&pos);
+            }
             let changed = if pos.level == 0 {
                 self.opened_doors.insert(pos.point)
             } else {
@@ -4593,7 +4369,7 @@ impl Sandbox {
         let mut public_restrooms: Vec<Point> = Vec::new();
         let mut warehouses: Vec<Point> = Vec::new();
         let mut typed_facilities: Vec<(Point, economy::FacilityRole)> = Vec::new();
-        let mut non_grid_bldg_records: Vec<(Point, u64, Point)> = Vec::new();
+        let mut local_interiors = Vec::new();
         let mut legacy_buildings_to_index: Vec<Point> = Vec::new();
         let mut settlements_meta: Vec<(
             Point,
@@ -4962,12 +4738,31 @@ impl Sandbox {
                 towns.sort_by_key(|t| dist_sq_to_focus(t.center));
                 for town in towns {
                     for b in &town.buildings {
-                        let fixtures_opt = region.non_grid_interior_fixtures(b.id);
-                        let stair_tile =
-                            fixtures_opt.as_ref().map_or(b.door_world, |f| f.stair_tile);
-                        if non_grid_bldg_records.len() < 512 {
-                            non_grid_bldg_records.push((b.door_world, b.id, stair_tile));
+                        if self
+                            .pinned_legacy_building()
+                            .is_some_and(|id| region.non_grid_building_overlaps_legacy(b, id))
+                        {
+                            continue;
                         }
+                        // Materialise only nearby public interaction candidates and
+                        // the households actually assigned during this pass.
+                        let fixtures_opt = if local_interiors.len() < 512 {
+                            let fx = region.shared_town_interior(b.id);
+                            if let Some(fx) = &fx {
+                                local_interiors.push(std::sync::Arc::clone(fx));
+                            }
+                            fx
+                        } else if dwellings.len() < desired_dwellings
+                            && matches!(
+                                b.role(),
+                                worldgen::regional::NonGridBuildingRole::ResidentialHouse
+                                    | worldgen::regional::NonGridBuildingRole::ApartmentBlock
+                            )
+                        {
+                            region.shared_town_interior(b.id)
+                        } else {
+                            None
+                        };
                         if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
                             parks.push(b.door_world);
                             entertainment_venues.push(b.door_world);
@@ -5006,7 +4801,13 @@ impl Sandbox {
                                         }
                                         let storeys = fx.storey_count.clamp(1, 5) as i8;
                                         for lvl in 0..storeys {
-                                            for &pt in &fx.interior_tiles {
+                                            if slots.len() == 5 {
+                                                break;
+                                            }
+                                            for pt in fx.reachable_tiles(lvl) {
+                                                if slots.len() == 5 {
+                                                    break;
+                                                }
                                                 let sp = StoreyPosition {
                                                     point: pt,
                                                     level: lvl,
@@ -5656,10 +5457,10 @@ impl Sandbox {
 
         // Index real building & non-grid interior affordances (beds, toilets, showers, vanities,
         // kitchens, workstations, retail shelves, entertainment seats) + stair portals.
-        for &(door_pt, ng_id, stair_pt) in &non_grid_bldg_records {
-            self.routines.non_grid_building_ids.insert(door_pt, ng_id);
-            self.routines.stair_portals.insert(door_pt, stair_pt);
-            let _ = self.index_non_grid_interior_affordances(ng_id);
+        let mut indexed_doors = rustc_hash::FxHashSet::default();
+        for fixtures in local_interiors {
+            indexed_doors.insert(fixtures.door);
+            self.index_town_fixtures(&fixtures);
         }
         for &bid in &legacy_buildings_to_index {
             self.index_building_affordances(bid);
@@ -6262,8 +6063,11 @@ impl Sandbox {
             self.ensure_agent_wallet(sid, wallet_cents);
         }
         for hb in home_buildings_to_index {
-            if let Some(&ng_id) = self.routines.non_grid_building_ids.get(&hb) {
-                let _ = self.index_non_grid_interior_affordances(ng_id);
+            if !indexed_doors.insert(hb) {
+                continue;
+            }
+            if let Some((_, fx)) = self.resolve_non_grid_at(hb) {
+                self.index_town_fixtures(&fx);
             } else {
                 self.index_building_affordances(hb);
             }
@@ -6713,10 +6517,6 @@ impl Sandbox {
             .values()
             .map(|v| v.parked_at)
             .collect();
-        let mut curb_slot_cache: rustc_hash::FxHashMap<
-            ChunkCoord,
-            Vec<worldgen::regional::nav_topology::CurbCarSlot2D>,
-        > = rustc_hash::FxHashMap::default();
         let candidates: Vec<(u64, Point, bool)> = self
             .households
             .households
@@ -6751,40 +6551,24 @@ impl Sandbox {
             };
 
             let mut spot: Option<(Point, u8)> = None;
-            if let WorldSource::Region(region) = self.worldgen()
-                && region.features().non_grid_towns
+            let mut appearance = None;
+            if kind == nav::VehicleKind::Car
+                && let WorldSource::Region(region) = self.worldgen()
             {
-                let chunk = bldg.chunk();
-                let slots = curb_slot_cache.entry(chunk).or_insert_with(|| {
-                    worldgen::regional::nav_topology::non_grid_curb_car_slots_in_chunk(
-                        region, chunk,
-                    )
-                });
-                if let Some(slot) = slots
+                let plan = region.street_plan(bldg.chunk(), self.pinned_legacy_building());
+                let distance = |cell: Point| {
+                    cell.x
+                        .abs_diff(bldg.x)
+                        .saturating_add(cell.y.abs_diff(bldg.y))
+                };
+                if let Some(&car) = plan
+                    .cars
                     .iter()
-                    .filter(|s| {
-                        s.cell
-                            .x
-                            .abs_diff(bldg.x)
-                            .saturating_add(s.cell.y.abs_diff(bldg.y))
-                            <= 20
-                            && !occupied_cells.contains(&s.cell)
-                    })
-                    .min_by_key(|s| {
-                        s.cell
-                            .x
-                            .abs_diff(bldg.x)
-                            .saturating_add(s.cell.y.abs_diff(bldg.y))
-                    })
+                    .filter(|c| distance(c.cell) <= 20 && !occupied_cells.contains(&c.cell))
+                    .min_by_key(|c| distance(c.cell))
                 {
-                    let facing = if slot.forward[0].abs() >= slot.forward[1].abs() {
-                        if slot.forward[0] >= 0.0 { 1 } else { 3 }
-                    } else if slot.forward[1] >= 0.0 {
-                        2
-                    } else {
-                        0
-                    };
-                    spot = Some((slot.cell, facing));
+                    spot = Some((car.cell, car.facing()));
+                    appearance = Some(car.into());
                 }
             }
 
@@ -6817,7 +6601,7 @@ impl Sandbox {
                                 nav::VehicleKind::Car => {
                                     self.is_motor_drivable_surface_for_route(pt, kind)
                                 }
-                                _ => true,
+                                _ => !self.is_restricted_vehicle_zone(pt),
                             };
                             if ok_surface && self.ground_is_walkable_without_stretcher(pt) {
                                 spot = Some((pt, ((hh_id % 4) as u8)));
@@ -6830,8 +6614,16 @@ impl Sandbox {
 
             if let Some((at, facing)) = spot {
                 let bay = self.parking.register_bay(at, facing, kind);
-                self.parking
-                    .spawn_vehicle_with_facing(kind, Some(hh_id), Some(bay), at, facing);
+                let vehicle = self.parking.spawn_vehicle_with_facing(
+                    kind,
+                    Some(hh_id),
+                    Some(bay),
+                    at,
+                    facing,
+                );
+                if let Some(look) = appearance {
+                    self.parking.set_car_appearance(vehicle, look);
+                }
                 owned_households.insert(hh_id);
                 occupied_cells.insert(at);
                 if kind == nav::VehicleKind::Car {
@@ -6984,11 +6776,7 @@ impl Sandbox {
                                 > 24
                         });
                     if slots_stale {
-                        let new_slots = if let Some(&ng_id) =
-                            self.routines.non_grid_building_ids.get(&bldg)
-                            && let WorldSource::Region(region) = self.worldgen()
-                            && let Some(fx) = region.non_grid_interior_fixtures(ng_id)
-                        {
+                        let new_slots = if let Some((_, fx)) = self.resolve_non_grid_at(bldg) {
                             let mut s: Vec<StoreyPosition> = fx
                                 .beds
                                 .iter()
@@ -7411,18 +7199,11 @@ mod resident_stream_tests {
                         if let Some(from) = from_opt
                             && region.point_inside_non_grid_vehicle_lane(to)
                             && world.is_crosswalk_point_uncached(to)
-                            && let Some(cost) = world.ground_step_cost_core(
-                                None,
-                                from,
-                                to,
-                                to,
-                                Some(true),
-                                Some(false),
-                                None,
-                            )
+                            && let Some(step) =
+                                world.ground_step_plan(None, from, to, to, Some(true), Some(false))
                         {
                             assert_eq!(
-                                cost,
+                                step.cost,
                                 nav::SIDEWALK_BASE_STEP_COST,
                                 "crosswalk step over non-grid lane must keep sidewalk cost"
                             );
@@ -7450,18 +7231,11 @@ mod resident_stream_tests {
                         if let Some(from) = from_opt
                             && region.point_inside_non_grid_vehicle_lane(to)
                             && !world.is_crosswalk_point_uncached(to)
-                            && let Some(cost) = world.ground_step_cost_core(
-                                None,
-                                from,
-                                to,
-                                to,
-                                Some(false),
-                                Some(false),
-                                None,
-                            )
+                            && let Some(step) =
+                                world.ground_step_plan(None, from, to, to, Some(false), Some(false))
                         {
                             assert_eq!(
-                                cost,
+                                step.cost,
                                 nav::ROADWAY_PENALTY_STEP_COST,
                                 "non-crosswalk step into non-grid vehicle lane must incur roadway penalty"
                             );

@@ -115,48 +115,10 @@ impl Sandbox {
         let WorldSource::Region(region) = self.worldgen() else {
             return false;
         };
-        if region.bridge_at(point).is_some() {
-            return true;
-        }
-        let wx = f64::from(point.x);
-        let wz = f64::from(point.y);
-        region
-            .megaprojects_in_chunk(point.chunk())
-            .into_iter()
-            .any(|m| {
-                m.kind == worldgen::regional::MegaKind::CableStayedCrossing && {
-                    let dx = wx - m.bounds.center[0];
-                    let dz = wz - m.bounds.center[1];
-                    let c = m.bounds.angle_rad.cos();
-                    let s = m.bounds.angle_rad.sin();
-                    let lx = dx * c + dz * s;
-                    let lz = -dx * s + dz * c;
-                    lx.abs() <= m.bounds.half_extents[0] + 0.75
-                        && lz.abs() <= m.bounds.half_extents[1] + 2.0
-                }
-            })
+        !region.features().non_grid_towns && region.bridge_at(point).is_some()
     }
-
     pub(crate) fn is_citadel_graded_surface(&self, point: Point) -> bool {
-        let WorldSource::Region(region) = self.worldgen() else {
-            return false;
-        };
-        let Some(citadel) = region.citadel() else {
-            return false;
-        };
-        for anchor in [
-            citadel.motor_court_center,
-            citadel.approach_bridge_start,
-            citadel.courtyard_center,
-        ] {
-            if point.x.abs_diff(anchor.x) <= 14 && point.y.abs_diff(anchor.y) <= 14 {
-                return true;
-            }
-        }
-        region
-            .citadel_approach_road()
-            .iter()
-            .any(|&rp| point.x.abs_diff(rp.x) <= 5 && point.y.abs_diff(rp.y) <= 5)
+        matches!(self.worldgen(), crate::WorldSource::Region(region) if region.is_citadel_graded_surface(point))
     }
 
     /// Evaluates terrain slope, bridge ramp transitions, foundation stairs/ramps/skirts,
@@ -170,10 +132,22 @@ impl Sandbox {
             return true;
         };
 
+        if let Some(passable) = region.deck_step(from, to) {
+            return passable;
+        }
         let from_tile = self.tile(from);
         let to_tile = self.tile(to);
-        let from_bridge = region.bridge_at(from);
-        let to_bridge = region.bridge_at(to);
+        // The fitted deck query above covers the entire modern crossing,
+        // including its widened approaches. Only legacy spans need a second lookup.
+        let legacy = |p| {
+            if region.features().non_grid_towns {
+                None
+            } else {
+                region.bridge_at(p)
+            }
+        };
+        let from_bridge = legacy(from);
+        let to_bridge = legacy(to);
         let from_bridged = from_tile.terrain == Terrain::Bridge || from_bridge.is_some();
         let to_bridged = to_tile.terrain == Terrain::Bridge || to_bridge.is_some();
 
@@ -229,10 +203,12 @@ impl Sandbox {
             let bridge_pt = if from_bridged { from } else { to };
             let ground_pt = if from_bridged { to } else { from };
             let deck_cm = region
-                .bridge_crossings_in_chunk(bridge_pt.chunk())
-                .into_iter()
-                .find(|c| c.span.covers_tile(bridge_pt))
-                .map_or_else(|| region.height_cm(bridge_pt) + 90, |c| c.deck_cm);
+                .ground_patch(bridge_pt.chunk(), self.pinned_legacy_building())
+                .bridge(f64::from(bridge_pt.x), f64::from(bridge_pt.y))
+                .map_or_else(
+                    || region.height_cm(bridge_pt) + 90,
+                    |c| (c.height_m * 100.).round() as i32,
+                );
             return evaluate_step_grade(
                 deck_cm,
                 region.height_cm(ground_pt),

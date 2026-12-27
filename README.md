@@ -17,7 +17,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,254 Rust tests" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,319 Rust tests" width="100%" />
   </picture>
 </p>
 
@@ -96,10 +96,10 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
   </picture>
 </p>
 
+- **Unified Spatial Truth (Floors, Stairs, Roads &amp; Vehicles):** Surveyed building shells fit signed room plans, floor elevations, real stair flights, corner entrance sweeps, and reachable furnishings across `worldgen`, `sandbox_world`, and `bevy_client`; residents navigate real thresholds, stairs, and private latches; a single terrain-conforming road grade connects highways, junctions, river-mouth bridges, and town streets; parked, cutaway, and drivable vehicles share one continuous identity and door footprint; and landmarks preserve persistent ownership across terrain LOD transitions.
 - **10M-Tree Voxel Forests, GPU Fluid Ground Mist &amp; Coupled Continuum:** Hierarchical voxel-aggregate forest proxy tiles (`16×16 → 8×8 → 4×4` mip tree, `<= 64 MiB` bounded VRAM arena covering `15 km²`), 4-pass toroidal GPU Eulerian fluid ground-mist solver with 8-layer anti-slice volumetric rendering &amp; unified wind, `DistantGrass v2` + procedural climbing ivy + sunlit emerald ferns, and Ring-1 `512²` GPU VRCS with granular avalanches, wet-sand capillary adhesion, chromatic underwater caustics, and cellular bubble foam.
-- **Tensor-Network GI, Exact Ecology &amp; Wire-Cost Shards:** `SLGI01` compresses 4D sky-diffuse and urban-canyon bounce GI `18.9×` (`53.8 dB` PSNR, `0` extra GPU taps); exact `ChristallerTtn`/`HybridRingTtn` resolves `420` settlements in **`34–40 µs`** (`+2.97×` AVX2+FMA); Euclidean wire-cost partitioning cuts cross-shard commutes from `70.5%` to **`12.2%`** across `102.4k` Merkle-sharded residents.
-- **In-Crate Polyglot SIMD, Architectural Views &amp; Embodied IK:** Zero-external-compiler Rust `AVX-512VBMI` / `AVX2` frame compaction, `AVX-512F` 16-ray acoustic packets, `SLISP01` declarative rules, orthographic **`Plan`** / matte-poché **`3D`** / fog-free shadowed **`ArchViz`** interiors, `262k` GPU light-cluster capacity with forward vehicle headlights, mirror-Fresnel basins, Deferred SSR rain puddles, and terrain/curb/stair IK.
-- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, `6`-room 3D HRTF + Doppler audio, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,254`** Rust tests across Vulkan &amp; DirectX 12.
+- **Tensor-Network GI, Exact Ecology &amp; In-Crate SIMD:** `SLGI01` compresses 4D sky-diffuse and urban-canyon bounce GI `18.9×` (`53.8 dB` PSNR, `0` extra GPU taps); exact `ChristallerTtn`/`HybridRingTtn` resolves `420` settlements in **`34–40 µs`** (`+2.97×` AVX2+FMA); Euclidean wire-cost partitioning cuts cross-shard commutes `70.5% → 12.2%` across `102.4k` Merkle-sharded residents; plus zero-external-compiler Rust `AVX-512VBMI`/`AVX-512F` SIMD, `SLISP01` declarative rules, orthographic **`Plan`** / matte-poché **`3D`** / fog-free shadowed **`ArchViz`** views, Deferred SSR puddles, and `262k` GPU light clusters.
+- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, `6`-room 3D HRTF + Doppler audio, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,319`** Rust tests across Vulkan &amp; DirectX 12.
 
 ---
 
@@ -122,7 +122,7 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
 | **World Scale** | **`144,000 km²`** (`8.57 s` · `10M`-tree voxel forests · `34 µs` TTN) | Small neighborhoods | Exterior shells | Single map tile |
 | **Interiors &amp; Transit** | **`Plan` / `3D` / `ArchViz` rooms + drivable cars &amp; walkable rail/bus/ferry** | Lot loading screens | Non-playable shells | Top-down tiles |
 | **Visuals &amp; Audio** | **SLGI01 GI · 4-pass fluid mist · `512²` VRCS caustics · `6`-room 3D HRTF** | Preset loops | Ambient beds | Minimal |
-| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,254` tests) · in-crate AVX-512 · `613` CC0 models** | Closed | Closed | Closed |
+| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,319` tests) · in-crate AVX-512 · `613` CC0 models** | Closed | Closed | Closed |
 
 ---
 
@@ -138,7 +138,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit train-cutaway
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit sku-shop
 
-# Run formatting, Clippy, and all 2,254 workspace tests
+# Run formatting, Clippy, and all 2,319 workspace tests
 ./tools/dev.ps1 -Action Verify
 ```
 

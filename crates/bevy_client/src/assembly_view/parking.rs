@@ -8,29 +8,36 @@ use bevy::{ecs::system::SystemParam, mesh::VertexAttributeValues, render::render
 use sandbox_world::{
     VehicleCutawayKind,
     inhabitants::Temperament,
-    nav::VehicleKind,
+    nav::{CarAppearance, VehicleKind},
     resident_dna::ResidentDNA,
     site_cast_sim::{ActorHeldProp, ActorPosture},
 };
 use std::collections::VecDeque;
 use worldgen::regional::ParkedBody;
 
+mod fleet;
 #[path = "parking/islands.rs"]
 mod islands;
 #[path = "parking/residential.rs"]
 mod residential;
+mod sedan;
 pub(super) use islands::draw_tile as island_tile;
 pub(super) use islands::foliage::draw as low_plant;
 pub(super) use residential::draw_tile as drive_tile;
 
-const SEDAN_INTERIOR: &str = "kits/models/street-sedan-interior.glb";
-const SEDAN_ROOF: &str = "kits/models/street-sedan-roof.glb";
 const RV_BODY: &str = "kits/models/vehicle-rv.glb";
 const RV_ROOF: &str = "kits/models/vehicle-rv-roof.glb";
 const BICYCLE_BODY: &str = "kits/models/bicycle_parked.glb";
 
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ParkedSedanBay(pub Point);
+/// Fractional placement from the generated street. The parking ledger decides
+/// whether the spot is still occupied and by which vehicle.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct ParkedCarBay {
+    at: Point,
+    appearance: CarAppearance,
+    offset: Vec2,
+    yaw: f32,
+}
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ParkedRvBay(pub Point);
@@ -153,175 +160,24 @@ fn spawn_driven_vehicle_headlights(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CurbCarSpec {
-    cell: Point,
-    wx: f64,
-    wz: f64,
-    fx: f32,
-    fz: f32,
-    yaw_j: f32,
-    model: usize,
-    paint_idx: usize,
-    label: &'static str,
+const CAR_BODIES: [ParkedBody; 4] = ParkedBody::MODELS;
+const fn model_index(body: ParkedBody) -> usize {
+    body.model_index()
 }
 
-fn facing_from_forward(fx: f32, fz: f32) -> u8 {
-    if fx.abs() >= fz.abs() {
-        if fx >= 0.0 { 1 } else { 3 }
-    } else if fz >= 0.0 {
-        2
-    } else {
-        0
-    }
-}
-
-fn collect_non_grid_curb_cars(
-    world: &Sandbox,
-    region: &RegionalWorld,
-    coord: ChunkCoord,
-) -> Vec<CurbCarSpec> {
-    let slots = worldgen::regional::nav_topology::non_grid_curb_car_slots_in_chunk(region, coord);
-    if slots.is_empty() {
-        return Vec::new();
-    }
-    let pinned = world.pinned_legacy_building();
-    let mut kept_entries: Vec<[f64; 2]> = Vec::new();
-    let mut push_entry = |min: Point, max: Point, door_x: i32| {
-        kept_entries.extend(super::site_frontage::site_crosswalk_points(
-            world, region, min, max, door_x,
-        ));
-    };
-    for site in region.third_places() {
-        if !region.is_legacy_building_suppressed(site.id, pinned) {
-            push_entry(site.min, site.max, (site.min.x + site.max.x) / 2);
-        }
-    }
-    for site in region.modular_variants() {
-        if !region.is_legacy_building_suppressed(site.id, pinned) {
-            push_entry(site.min, site.max, (site.min.x + site.max.x) / 2);
-        }
-    }
-    for unit in region.nts_micro_units() {
-        if !region.is_legacy_building_suppressed(unit.id, pinned) {
-            push_entry(unit.min, unit.max, (unit.min.x + unit.max.x) / 2);
-        }
-    }
-    let mut specs = Vec::with_capacity(slots.len());
-    for slot in slots {
-        let wx = slot.center[0];
-        let wz = slot.center[1];
-        let tx = slot.forward[0];
-        let tz = slot.forward[1];
-        let hits_kept = [-2.0_f64, 0.0, 2.0].into_iter().any(|s| {
-            let p = Point::new((wx + tx * s).round() as i32, (wz + tz * s).round() as i32);
-            world.effective_building_id_at(p).is_some()
-        }) || kept_entries
-            .iter()
-            .any(|e| (e[0] - wx).hypot(e[1] - wz) < 6.0);
-        if hits_kept {
-            continue;
-        }
-        specs.push(CurbCarSpec {
-            cell: slot.cell,
-            wx,
-            wz,
-            fx: tx as f32,
-            fz: tz as f32,
-            yaw_j: slot.yaw_jitter,
-            model: usize::from(slot.model_variant) % 4,
-            paint_idx: usize::from(slot.paint_idx) % 6,
-            label: slot.label(),
-        });
-    }
-    specs
-}
-
-/// Deterministically register nearby v300 curb sedans, legacy parking bay vehicles, and RV turnout
-/// sites into `world.parking` so walking up to a visible curb vehicle and pressing `[E]` boards it.
-pub(crate) fn ensure_nearby_curb_vehicles(world: &mut Sandbox) {
-    let center = world.player().chunk();
-    let mut to_register: Vec<(Point, u8, VehicleKind)> = Vec::new();
-    if let WorldSource::Region(region) = world.worldgen() {
-        let ng_enabled = region.features().non_grid_towns;
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let coord = ChunkCoord::new(center.x + dx, center.y + dz);
-                let ng_in_core = ng_enabled && region.chunk_inside_non_grid_town_core(coord);
-                let ng_mask = ng_enabled.then(|| {
-                    (
-                        region.non_grid_road_edges_in_chunk(coord),
-                        region.non_grid_parcels_in_chunk(coord),
-                    )
-                });
-                for bay in region.parking_bays_in_chunk(coord) {
-                    if ng_in_core
-                        || ng_mask.as_ref().is_some_and(|(roads, parcels)| {
-                            super::chunk::tile_inside_non_grid_footprint(bay.center, roads, parcels)
-                        })
-                    {
-                        continue;
-                    }
-                    let Some(car) = bay.vehicle else { continue };
-                    let forward = Vec3::new(bay.forward[0] as f32, 0.0, bay.forward[1] as f32);
-                    let front = if car.reversed { -forward } else { forward };
-                    to_register.push((
-                        bay.center,
-                        facing_from_forward(front.x, front.z),
-                        VehicleKind::Car,
-                    ));
-                }
-                if ng_enabled {
-                    for spec in collect_non_grid_curb_cars(world, region, coord) {
-                        to_register.push((
-                            spec.cell,
-                            facing_from_forward(spec.fx, spec.fz),
-                            VehicleKind::Car,
-                        ));
-                    }
-                }
-                for site in region.rv_sites_in_chunk(coord) {
-                    if ng_in_core
-                        || ng_mask.as_ref().is_some_and(|(roads, parcels)| {
-                            super::chunk::tile_inside_non_grid_footprint(
-                                site.center,
-                                roads,
-                                parcels,
-                            )
-                        })
-                    {
-                        continue;
-                    }
-                    to_register.push((
-                        site.center,
-                        facing_from_forward(site.forward[0] as f32, site.forward[1] as f32),
-                        VehicleKind::Rv,
-                    ));
-                }
-            }
-        }
-    }
-    for (at, facing, kind) in to_register {
-        world.parking.ensure_curb_vehicle(at, facing, kind);
-    }
-}
-
-pub(crate) fn register_nearby_curb_vehicles(
-    mut expedition: ResMut<Expedition>,
-    mut last_chunk: Local<Option<ChunkCoord>>,
-) {
-    let chunk = expedition.world.player().chunk();
-    if *last_chunk != Some(chunk) {
-        *last_chunk = Some(chunk);
-        ensure_nearby_curb_vehicles(&mut expedition.world);
+pub(crate) fn register_nearby_curb_vehicles(mut expedition: ResMut<Expedition>) {
+    if !expedition.world.street_parking_current() {
+        expedition.world.discover_street_parking();
     }
 }
 
 #[derive(Default)]
 pub(super) struct StreetVehicles {
     bodies: [[Handle<WorldAsset>; 6]; 4],
+    sedan: sedan::Model,
     sedan_taillamp_meshes: Vec<Handle<Mesh>>,
     sedan_glass_meshes: Vec<Handle<Mesh>>,
+    bicycle: Handle<WorldAsset>,
     rv_body: Handle<WorldAsset>,
     rv_roof: Handle<WorldAsset>,
     islands: islands::Models,
@@ -329,47 +185,20 @@ pub(super) struct StreetVehicles {
 
 impl StreetVehicles {
     pub fn load(server: &AssetServer) -> Self {
-        let mut sedan_taillamp_meshes = Vec::with_capacity(12);
-        let mut sedan_glass_meshes = Vec::with_capacity(12);
-        for paint_idx in 0..6 {
-            sedan_taillamp_meshes.push(
+        let mut sedan_taillamp_meshes = Vec::with_capacity(6);
+        let mut sedan_glass_meshes = Vec::with_capacity(6);
+        for mesh in 0..6 {
+            let primitive = |primitive| {
                 server.load(
-                    GltfAssetLabel::Primitive {
-                        mesh: paint_idx,
-                        primitive: 8,
-                    }
-                    .from_asset("kits/models/street-sedan.glb"),
-                ),
-            );
-            sedan_taillamp_meshes.push(
-                server.load(
-                    GltfAssetLabel::Primitive {
-                        mesh: paint_idx,
-                        primitive: 7,
-                    }
-                    .from_asset(SEDAN_INTERIOR),
-                ),
-            );
-            sedan_glass_meshes.push(
-                server.load(
-                    GltfAssetLabel::Primitive {
-                        mesh: paint_idx,
-                        primitive: 6,
-                    }
-                    .from_asset("kits/models/street-sedan.glb"),
-                ),
-            );
-            sedan_glass_meshes.push(
-                server.load(
-                    GltfAssetLabel::Primitive {
-                        mesh: paint_idx,
-                        primitive: 1,
-                    }
-                    .from_asset(SEDAN_ROOF),
-                ),
-            );
+                    GltfAssetLabel::Primitive { mesh, primitive }
+                        .from_asset("kits/models/street-sedan.glb"),
+                )
+            };
+            sedan_taillamp_meshes.push(primitive(8));
+            sedan_glass_meshes.push(primitive(6));
         }
         Self {
+            sedan: sedan::Model::load(server),
             bodies: [
                 "street-sedan.glb",
                 "street-cargo-van.glb",
@@ -383,6 +212,7 @@ impl StreetVehicles {
             }),
             sedan_taillamp_meshes,
             sedan_glass_meshes,
+            bicycle: server.load(GltfAssetLabel::Scene(0).from_asset(BICYCLE_BODY)),
             rv_body: server.load(GltfAssetLabel::Scene(0).from_asset(RV_BODY)),
             rv_roof: server.load(GltfAssetLabel::Scene(0).from_asset(RV_ROOF)),
             islands: islands::Models::load(server),
@@ -400,22 +230,8 @@ impl StreetVehicles {
         let WorldSource::Region(region) = world.worldgen() else {
             return;
         };
-        let ng_enabled = region.features().non_grid_towns;
-        let ng_in_core = ng_enabled && region.chunk_inside_non_grid_town_core(coord);
-        let ng_mask = ng_enabled.then(|| {
-            (
-                region.non_grid_road_edges_in_chunk(coord),
-                region.non_grid_parcels_in_chunk(coord),
-            )
-        });
-        for bay in region.parking_bays_in_chunk(coord) {
-            if ng_in_core
-                || ng_mask.as_ref().is_some_and(|(roads, parcels)| {
-                    super::chunk::tile_inside_non_grid_footprint(bay.center, roads, parcels)
-                })
-            {
-                continue;
-            }
+        let plan = region.street_plan(coord, world.pinned_legacy_building());
+        for bay in &plan.bays {
             let bay_y = terrain_y(
                 world,
                 coord.origin(),
@@ -423,7 +239,7 @@ impl StreetVehicles {
                 (bay.center.y - coord.origin().y) as f32,
             );
             let center =
-                ground(bay.center) - ground(coord.origin()) + Vec3::Y * (bay_y + PAVEMENT_HEIGHT);
+                ground_rel(bay.center, coord.origin()) + Vec3::Y * (bay_y + PAVEMENT_HEIGHT);
             let forward = Vec3::new(bay.forward[0] as f32, 0., bay.forward[1] as f32);
             let right = Vec3::new(forward.z, 0., -forward.x);
             if bay.needs_paint {
@@ -464,58 +280,42 @@ impl StreetVehicles {
                     );
                 }
             }
-            let Some(car) = bay.vehicle else { continue };
-            let model = match car.body {
-                ParkedBody::Sedan => 0,
-                ParkedBody::CargoVan => 1,
-                ParkedBody::Wagon => 2,
-                ParkedBody::Compact => 3,
+        }
+        let origin = coord.origin();
+        for &car in &plan.cars {
+            let local_x = (car.center[0] - f64::from(origin.x)) as f32;
+            let local_z = (car.center[1] - f64::from(origin.y)) as f32;
+            let pavement = if car.curb_id.is_some() {
+                0.028
+            } else {
+                PAVEMENT_HEIGHT
             };
-            let front = if car.reversed { -forward } else { forward };
-            let mut entity_cmd = commands.spawn((
+            let car_y = terrain_y(world, origin, local_x, local_z) + pavement;
+            let yaw = (std::f64::consts::FRAC_PI_2 - car.angle_rad) as f32;
+            let offset = Vec2::new(local_x, local_z) - ground_rel(car.cell, origin).xz();
+            commands.spawn((
                 Name::new(match car.body {
                     ParkedBody::Sedan => "Parked sedan",
                     ParkedBody::CargoVan => "Parked cargo van",
                     ParkedBody::Wagon => "Parked station wagon",
                     ParkedBody::Compact => "Parked compact hatchback",
                 }),
-                WorldAssetRoot(self.bodies[model][usize::from(car.paint)].clone()),
+                ParkedCarBay {
+                    at: car.cell,
+                    appearance: car.into(),
+                    offset,
+                    yaw,
+                },
+                WorldAssetRoot(
+                    self.bodies[model_index(car.body)][usize::from(car.paint) % 6].clone(),
+                ),
                 ChildOf(parent),
-                Transform::from_translation(center + right * f32::from(car.offset_cm) * 0.01)
-                    .with_rotation(Quat::from_rotation_y(front.x.atan2(front.z))),
+                Transform::from_translation(Vec3::new(local_x, car_y, local_z))
+                    .with_rotation(Quat::from_rotation_y(yaw)),
                 Visibility::Inherited,
             ));
-            if car.body == ParkedBody::Sedan {
-                entity_cmd.insert(ParkedSedanBay(bay.center));
-            }
         }
-        // Parallel-park clearcoated multi-paint GLB vehicles along non-grid curbs driven 1:1 by
-        // shared `worldgen::regional::nav_topology::non_grid_curb_car_slots_in_chunk`.
-        if ng_enabled {
-            let origin = coord.origin();
-            for spec in collect_non_grid_curb_cars(world, region, coord) {
-                let local_x = (spec.wx - f64::from(origin.x)) as f32;
-                let local_z = (spec.wz - f64::from(origin.y)) as f32;
-                let car_y = terrain_y(world, origin, local_x, local_z) + 0.028;
-                commands.spawn((
-                    Name::new(spec.label),
-                    ParkedSedanBay(spec.cell),
-                    WorldAssetRoot(self.bodies[spec.model][spec.paint_idx].clone()),
-                    ChildOf(parent),
-                    Transform::from_translation(Vec3::new(local_x, car_y, local_z))
-                        .with_rotation(Quat::from_rotation_y(spec.fx.atan2(spec.fz) + spec.yaw_j)),
-                    Visibility::Inherited,
-                ));
-            }
-        }
-        for site in region.rv_sites_in_chunk(coord) {
-            if ng_in_core
-                || ng_mask.as_ref().is_some_and(|(roads, parcels)| {
-                    super::chunk::tile_inside_non_grid_footprint(site.center, roads, parcels)
-                })
-            {
-                continue;
-            }
+        for site in &plan.rv_sites {
             let rv_y = terrain_y(
                 world,
                 coord.origin(),
@@ -964,17 +764,6 @@ pub(crate) fn vehicle_mesh_rotation(kind: DrivenVisualKind, heading_rad: f32) ->
 /// asphalt/non-grid/terrain surfaces without sinking or z-fighting.
 pub(crate) const DRIVEN_TIRE_CONTACT_OFFSET_M: f32 = 0.035;
 
-/// Whether a driven or active sedan should render its complete closed exterior
-/// (`kits/models/street-sedan.glb`, with intact rear windshield & outer beltline) rather than the
-/// top-down ISO cutaway (`SEDAN_INTERIOR` + `SEDAN_ROOF`).
-#[inline]
-pub(crate) fn should_use_closed_exterior_sedan(
-    camera_mode: crate::CameraMode,
-    force_exterior: bool,
-) -> bool {
-    camera_mode == crate::CameraMode::ArchVizPerspective || force_exterior
-}
-
 /// Compute a slope-conforming, wheel-grounded vehicle `Transform` from exact ground heights across
 /// the vehicle's center, all four wheel contact patches, and front/rear bumper overhangs so tires
 /// and chassis never sink below road grade, curbs, or terrain slopes.
@@ -987,7 +776,7 @@ pub(crate) fn compute_vehicle_wheel_grounded_pose(
     sample_surface_y: impl Fn(f32, f32) -> f32,
 ) -> Transform {
     let (half_x, half_z, overhang_z, bumper_bottom_y) = match kind {
-        DrivenVisualKind::Car => (0.80_f32, 1.44_f32, 2.34_f32, 0.19_f32),
+        DrivenVisualKind::Car => (sedan::TRACK, sedan::AXLE, 2.46_f32, 0.19_f32),
         DrivenVisualKind::Rv => (1.05_f32, 2.45_f32, 3.60_f32, 0.28_f32),
         DrivenVisualKind::Bicycle => (0.12_f32, 0.65_f32, 0.85_f32, 0.16_f32),
     };
@@ -1070,104 +859,22 @@ pub(crate) fn vehicle_grounded_pose_for_world(
         render_dz,
         heading_rad,
         clearance,
-        |x, z| {
-            let surf = crate::rendered_walkable_surface_y(world, origin, x, z);
-            let raw = terrain_y(world, origin, x, z);
-            surf.max(raw)
-        },
+        |x, z| crate::rendered_walkable_surface_y(world, origin, x, z),
     )
 }
 
-/// Sample the nearest road centerline tangent (`NonGridRoadEdge` or regional `RoadLink`) around
-/// `pos`, sign-aligned with `hint_fwd`, avoiding 90° cardinal snapping on angled roads.
+/// Sign-aligned street tangent shared with the simulation's parked poses.
 pub(crate) fn road_tangent_forward_at(
     world: &Sandbox,
     pos: Point,
     hint_fwd: [f32; 2],
 ) -> Option<[f32; 2]> {
-    let hint = normalize_xz(hint_fwd[0], hint_fwd[1])?;
     let WorldSource::Region(region) = world.worldgen() else {
         return None;
     };
-    let wx = f64::from(pos.x);
-    let wz = f64::from(pos.y);
-    let max_d2 = 12.0 * 12.0;
-    let mut best: Option<(f64, f64, f64)> = None;
-
-    if region.features().non_grid_towns {
-        let cc = pos.chunk();
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                for edge in
-                    region.non_grid_road_edges_iter_in_chunk(ChunkCoord::new(cc.x + dx, cc.y + dz))
-                {
-                    for seg in edge.points.windows(2) {
-                        let vx = seg[1][0] - seg[0][0];
-                        let vz = seg[1][1] - seg[0][1];
-                        let l2 = vx * vx + vz * vz;
-                        if l2 < 1e-4 {
-                            continue;
-                        }
-                        let t =
-                            (((wx - seg[0][0]) * vx + (wz - seg[0][1]) * vz) / l2).clamp(0.0, 1.0);
-                        let px = seg[0][0] + vx * t;
-                        let pz = seg[0][1] + vz * t;
-                        let d2 = (wx - px) * (wx - px) + (wz - pz) * (wz - pz);
-                        if d2 <= max_d2 && best.is_none_or(|b| d2 < b.0) {
-                            let inv_l = l2.sqrt().recip();
-                            let tx = vx * inv_l;
-                            let tz = vz * inv_l;
-                            let dot = tx * f64::from(hint[0]) + tz * f64::from(hint[1]);
-                            if dot.abs() >= 0.25 {
-                                let sign = if dot < 0.0 { -1.0 } else { 1.0 };
-                                best = Some((d2, tx * sign, tz * sign));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if best.is_none() {
-        for road in region.atlas().roads() {
-            for seg in road.points.windows(2) {
-                let ax = f64::from(seg[0].x);
-                let az = f64::from(seg[0].y);
-                let bx = f64::from(seg[1].x);
-                let bz = f64::from(seg[1].y);
-                if wx < ax.min(bx) - 14.0
-                    || wx > ax.max(bx) + 14.0
-                    || wz < az.min(bz) - 14.0
-                    || wz > az.max(bz) + 14.0
-                {
-                    continue;
-                }
-                let vx = bx - ax;
-                let vz = bz - az;
-                let l2 = vx * vx + vz * vz;
-                if l2 < 1.0 {
-                    continue;
-                }
-                let t = (((wx - ax) * vx + (wz - az) * vz) / l2).clamp(0.0, 1.0);
-                let px = ax + vx * t;
-                let pz = az + vz * t;
-                let d2 = (wx - px) * (wx - px) + (wz - pz) * (wz - pz);
-                if d2 <= max_d2 && best.is_none_or(|b| d2 < b.0) {
-                    let inv_l = l2.sqrt().recip();
-                    let tx = vx * inv_l;
-                    let tz = vz * inv_l;
-                    let dot = tx * f64::from(hint[0]) + tz * f64::from(hint[1]);
-                    if dot.abs() >= 0.25 {
-                        let sign = if dot < 0.0 { -1.0 } else { 1.0 };
-                        best = Some((d2, tx * sign, tz * sign));
-                    }
-                }
-            }
-        }
-    }
-
-    best.and_then(|(_, tx, tz)| normalize_xz(tx as f32, tz as f32))
+    region
+        .road_tangent_at(pos, hint_fwd.map(f64::from))
+        .map(|dir| dir.map(|v| v as f32))
 }
 
 /// Compute a continuous travel-direction unit forward `[dx, dz]` from a multi-tile lookahead
@@ -1258,7 +965,7 @@ struct ActiveVehiclePose {
     vehicle_id: Option<u32>,
     pose: Transform,
     forward: [f32; 2],
-    paint: usize,
+    appearance: CarAppearance,
     point: Point,
 }
 
@@ -1291,16 +998,17 @@ fn active_vehicle_pose(world: &Sandbox, origin: Point) -> Option<ActiveVehiclePo
         let heading_rad = fwd[0].atan2(fwd[1]);
         let pose =
             vehicle_grounded_pose_for_world(world, origin, visual_kind, dx, dz, heading_rad, true);
-        let paint = driven
-            .bay_id
-            .map_or(driven.vehicle_id as usize, |b| b as usize)
-            % 6;
+        let appearance = world
+            .parking
+            .vehicles
+            .get(&driven.vehicle_id)?
+            .car_appearance();
         return Some(ActiveVehiclePose {
             kind: visual_kind,
             vehicle_id: Some(driven.vehicle_id),
             pose,
             forward: fwd,
-            paint,
+            appearance,
             point: driven.position,
         });
     }
@@ -1324,7 +1032,7 @@ fn active_vehicle_pose(world: &Sandbox, origin: Point) -> Option<ActiveVehiclePo
             .find(|v| v.kind == desired_kind)
             .map(|v| v.id)
     });
-    let (point, facing, bay_id) = if let Some(vid) = vid
+    let (point, facing, appearance) = if let Some(vid) = vid
         && let Some(v) = world.parking.vehicles.get(&vid)
     {
         let pt = if v.in_use_by.is_some() {
@@ -1339,9 +1047,16 @@ fn active_vehicle_pose(world: &Sandbox, origin: Point) -> Option<ActiveVehiclePo
                 .and_then(|bid| world.parking.bays.get(&bid).map(|b| b.facing))
                 .unwrap_or(0)
         };
-        (pt, best_facing, v.bay_id.unwrap_or(v.id) as usize)
+        (pt, best_facing, v.car_appearance())
     } else {
-        (world.player(), 0, 0)
+        (
+            world.player(),
+            0,
+            CarAppearance {
+                body: ParkedBody::Sedan,
+                paint: 0,
+            },
+        )
     };
     let fwd = if visual_kind == DrivenVisualKind::Rv
         && let sandbox_world::WorldSource::Region(region) = world.worldgen()
@@ -1358,13 +1073,12 @@ fn active_vehicle_pose(world: &Sandbox, origin: Point) -> Option<ActiveVehiclePo
     let heading_rad = fwd[0].atan2(fwd[1]);
     let pose =
         vehicle_grounded_pose_for_world(world, origin, visual_kind, dx, dz, heading_rad, false);
-    let paint = bay_id % 6;
     Some(ActiveVehiclePose {
         kind: visual_kind,
         vehicle_id: vid,
         pose,
         forward: fwd,
-        paint,
+        appearance,
         point,
     })
 }
@@ -1432,10 +1146,9 @@ fn snap_ambient_vehicle_to_road(
     };
     if !region.features().non_grid_towns {
         let pt = Point::new(wx.round() as i32, wz.round() as i32);
-        return world
-            .effective_building_id_at(pt)
-            .is_none()
-            .then_some((wx, wz, default_yaw));
+        return (world.effective_building_id_at(pt).is_none()
+            && !world.is_restricted_vehicle_zone(pt))
+        .then_some((wx, wz, default_yaw));
     }
     let center_chunk = Point::new(wx.round() as i32, wz.round() as i32).chunk();
     let mut best: Option<(f64, f64, f64, f64, f64, f64)> = None;
@@ -1485,7 +1198,9 @@ fn snap_ambient_vehicle_to_road(
         (wx, wz, default_yaw)
     };
     let snap_pt = Point::new(sx.round() as i32, sz.round() as i32);
-    if world.effective_building_id_at(snap_pt).is_some() {
+    if world.effective_building_id_at(snap_pt).is_some()
+        || world.is_restricted_vehicle_zone(snap_pt)
+    {
         return None;
     }
     let snap_chunk = snap_pt.chunk();
@@ -1768,17 +1483,17 @@ const RV_PASSENGER_SEAT_LOCAL: Vec3 = Vec3::new(0.54, 0.52, -1.68);
 #[derive(Default)]
 pub(crate) struct ActiveCutawayScene {
     active: Option<ActiveVehicleEntity>,
+    parked: fleet::ParkedFleet,
 }
 
 struct ActiveVehicleEntity {
     kind: DrivenVisualKind,
     vehicle_id: Option<u32>,
-    paint: usize,
-    closed_exterior: bool,
+    appearance: CarAppearance,
+    sedan: Option<sedan::Rig>,
     root: Entity,
     passenger_seed: u64,
     passenger: Option<Entity>,
-    origin_parked_at: Point,
     /// Render-local smoothed XZ/Y vehicle position relative to `last_render_origin`.
     smooth_world_pos: Vec3,
     last_render_origin: Point,
@@ -1860,13 +1575,12 @@ pub(crate) fn step_rebased_vehicle_smooth(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
-    server: Res<AssetServer>,
     assets: Res<ViewAssets>,
     registry: Option<Res<CharacterAssetRegistry>>,
     mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
     mut transforms: Query<&mut Transform, Without<SimCastActor>>,
-    mut static_sedans: Query<(&ParkedSedanBay, &mut Visibility)>,
-    mut static_rvs: Query<(&ParkedRvBay, &mut Visibility), Without<ParkedSedanBay>>,
+    mut static_cars: Query<(&ParkedCarBay, &mut Visibility)>,
+    mut static_rvs: Query<(&ParkedRvBay, &mut Visibility), Without<ParkedCarBay>>,
     mut driven_headlights: Query<(&DrivenVehicleHeadlight, &mut SpotLight)>,
     expedition: Res<Expedition>,
     horizon_nav: Option<Res<crate::HorizonNavState>>,
@@ -1890,7 +1604,17 @@ pub(crate) fn sync(
         &mut transforms,
         &mut traffic_pool,
     );
-    let Some(active) = active_vehicle_pose(world, origin) else {
+    let active_pose = active_vehicle_pose(world, origin);
+    scene.parked.sync(
+        &mut commands,
+        &assets.street_vehicles,
+        world,
+        origin,
+        &mut static_cars,
+        &mut static_rvs,
+        active_pose.as_ref().and_then(|a| a.vehicle_id),
+    );
+    let Some(active) = active_pose else {
         if let Some(old) = scene.active.take() {
             old.despawn(&mut commands);
         }
@@ -1898,12 +1622,6 @@ pub(crate) fn sync(
             state.active = None;
             state.trail.clear();
             state.last_step_elapsed_s = Some(time.elapsed_secs_f64());
-        }
-        for (_, mut vis) in &mut static_sedans {
-            vis.set_if_neq(Visibility::Inherited);
-        }
-        for (_, mut vis) in &mut static_rvs {
-            vis.set_if_neq(Visibility::Inherited);
         }
         return;
     };
@@ -1921,46 +1639,17 @@ pub(crate) fn sync(
     });
     let ahead_pts = collect_route_lookahead(&expedition, horizon_nav.as_deref(), 12);
 
-    let use_closed_exterior = active.kind == DrivenVisualKind::Car
-        && should_use_closed_exterior_sedan(expedition.camera_mode, expedition.force_exterior);
     let needs_spawn = scene.active.as_ref().is_none_or(|a| {
         a.kind != active.kind
-            || a.paint != active.paint
+            || a.appearance != active.appearance
             || a.vehicle_id != active.vehicle_id
-            || a.closed_exterior != use_closed_exterior
     });
     if needs_spawn {
-        let prev_same_vehicle = scene.active.take().and_then(|old| {
-            let same = old.kind == active.kind
-                && old.paint == active.paint
-                && old.vehicle_id == active.vehicle_id;
-            let saved = same.then(|| {
-                (
-                    old.origin_parked_at,
-                    old.smooth_world_pos,
-                    old.last_render_origin,
-                    old.smooth_yaw_rad,
-                    old.smooth_rot,
-                    old.trail.clone(),
-                )
-            });
+        if let Some(old) = scene.active.take() {
             old.despawn(&mut commands);
-            saved
-        });
+        }
         let (init_pose, init_yaw, init_rot) = if let Some(s) = shared_smooth {
             (s.smooth_pose, s.heading_rad, s.smooth_pose.rotation)
-        } else if let Some((_, pos, prev_orig, yaw, rot, _)) = prev_same_vehicle.as_ref() {
-            let mut p = *pos;
-            if *prev_orig != origin {
-                let shift = ground_rel(*prev_orig, origin);
-                p.x += shift.x;
-                p.z += shift.z;
-            }
-            (
-                Transform::from_translation(p).with_rotation(*rot),
-                *yaw,
-                *rot,
-            )
         } else {
             let init_fwd =
                 compute_lookahead_chord_forward(active.point, &ahead_pts, &[], active.forward);
@@ -1984,26 +1673,8 @@ pub(crate) fn sync(
             world.world_clock().minute_of_day,
             world.weather().kind,
         );
+        let mut sedan = None;
         let (root, passenger) = match active.kind {
-            DrivenVisualKind::Car if use_closed_exterior => {
-                // In exterior ArchViz follow-cam (or `--exterior`), render the complete closed
-                // `street-sedan.glb` exterior with intact tinted rear glass, C-pillars, and
-                // beltline trim instead of the top-down cutaway `SEDAN_INTERIOR` + `SEDAN_ROOF`.
-                let root = commands
-                    .spawn((
-                        WorldAssetRoot(assets.street_vehicles.bodies[0][active.paint].clone()),
-                        init_pose,
-                        Visibility::Inherited,
-                    ))
-                    .id();
-                spawn_driven_vehicle_headlights(
-                    &mut commands,
-                    root,
-                    DrivenVisualKind::Car,
-                    headlights_on,
-                );
-                (root, None)
-            }
             DrivenVisualKind::Car => {
                 let owner = VehicleCutawayOwner(VehicleCutawayTarget::Car(active.vehicle_id));
                 let hide_roof = super::should_hide_vehicle_cutaway_roof(
@@ -2015,30 +1686,27 @@ pub(crate) fn sync(
                     VehicleCutawayKind::Car,
                     Some(owner),
                 );
-                let root =
-                    commands
-                        .spawn((
-                            WorldAssetRoot(server.load(
-                                GltfAssetLabel::Scene(active.paint).from_asset(SEDAN_INTERIOR),
-                            )),
-                            init_pose,
-                            Visibility::Inherited,
-                        ))
-                        .id();
-                commands.spawn((
-                    WorldAssetRoot(
-                        server.load(GltfAssetLabel::Scene(active.paint).from_asset(SEDAN_ROOF)),
-                    ),
+                let root = commands
+                    .spawn((Name::new("Driven sedan"), init_pose, Visibility::Inherited))
+                    .id();
+                let rig = assets.street_vehicles.sedan.spawn(
+                    &mut commands,
+                    root,
+                    active.appearance,
+                    world.seed(),
+                    active.vehicle_id.unwrap_or_default(),
+                    headlights_on,
+                );
+                commands.entity(rig.roof).insert((
                     VehicleCutawayRoof(VehicleCutawayKind::Car),
                     owner,
-                    Transform::IDENTITY,
                     if hide_roof {
                         Visibility::Hidden
                     } else {
                         Visibility::Inherited
                     },
-                    ChildOf(root),
                 ));
+                sedan = Some(rig);
                 commands.spawn((
                     VehicleCutawayLight(VehicleCutawayKind::Car),
                     owner,
@@ -2074,13 +1742,13 @@ pub(crate) fn sync(
                 );
                 let root = commands
                     .spawn((
-                        WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(RV_BODY))),
+                        WorldAssetRoot(assets.street_vehicles.rv_body.clone()),
                         init_pose,
                         Visibility::Inherited,
                     ))
                     .id();
                 commands.spawn((
-                    WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(RV_ROOF))),
+                    WorldAssetRoot(assets.street_vehicles.rv_roof.clone()),
                     VehicleCutawayRoof(VehicleCutawayKind::Rv),
                     owner,
                     Transform::IDENTITY,
@@ -2122,9 +1790,7 @@ pub(crate) fn sync(
             DrivenVisualKind::Bicycle => {
                 let root = commands
                     .spawn((
-                        WorldAssetRoot(
-                            server.load(GltfAssetLabel::Scene(0).from_asset(BICYCLE_BODY)),
-                        ),
+                        WorldAssetRoot(assets.street_vehicles.bicycle.clone()),
                         init_pose,
                         Visibility::Inherited,
                     ))
@@ -2138,23 +1804,16 @@ pub(crate) fn sync(
                 (root, None)
             }
         };
-        let (origin_parked_at, trail) =
-            if let Some((orig_pt, _, _, _, _, prev_trail)) = prev_same_vehicle {
-                (orig_pt, prev_trail)
-            } else {
-                let mut t = VecDeque::with_capacity(12);
-                t.push_back(active.point);
-                (active.point, t)
-            };
+        let mut trail = VecDeque::with_capacity(12);
+        trail.push_back(active.point);
         scene.active = Some(ActiveVehicleEntity {
             kind: active.kind,
             vehicle_id: active.vehicle_id,
-            paint: active.paint,
-            closed_exterior: use_closed_exterior,
+            appearance: active.appearance,
+            sedan,
             root,
             passenger_seed,
             passenger,
-            origin_parked_at,
             smooth_world_pos: init_pose.translation,
             last_render_origin: origin,
             smooth_yaw_rad: init_yaw,
@@ -2164,29 +1823,6 @@ pub(crate) fn sync(
     }
 
     if let Some(ent) = scene.active.as_mut() {
-        let origin_pt = ent.origin_parked_at;
-        for (bay, mut vis) in &mut static_sedans {
-            let hide = active.kind == DrivenVisualKind::Car
-                && (bay.0 == active.point || bay.0 == origin_pt);
-            vis.set_if_neq(if hide {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            });
-        }
-        for (bay, mut vis) in &mut static_rvs {
-            let hide_static = active.kind == DrivenVisualKind::Rv
-                && (bay.0 == active.point
-                    || bay.0 == origin_pt
-                    || (bay.0.x.abs_diff(active.point.x) <= 24
-                        && bay.0.y.abs_diff(active.point.y) <= 24));
-            vis.set_if_neq(if hide_static {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            });
-        }
-
         let smooth_pose = if let Some(shared) = shared_smooth {
             ent.smooth_world_pos = shared.smooth_pose.translation;
             ent.last_render_origin = origin;
@@ -2258,6 +1894,20 @@ pub(crate) fn sync(
             world.world_clock().minute_of_day,
             world.weather().kind,
         );
+        if let Some(rig) = &mut ent.sedan {
+            rig.update(
+                &mut commands,
+                &mut transforms,
+                &assets.street_vehicles.sedan,
+                sedan::Sample {
+                    origin,
+                    position: smooth_pose.translation,
+                    yaw: ent.smooth_yaw_rad,
+                    dt,
+                    lights: headlights_on,
+                },
+            );
+        }
         for (lamp, mut spot) in &mut driven_headlights {
             let target_intensity = if headlights_on { lamp.0 } else { 0.0 };
             if (spot.intensity - target_intensity).abs() > 1.0 {
@@ -2526,20 +2176,7 @@ mod tests {
     }
 
     #[test]
-    fn archviz_sedan_uses_closed_exterior_glb_and_wheel_grounding_clears_slopes() {
-        assert!(should_use_closed_exterior_sedan(
-            crate::CameraMode::ArchVizPerspective,
-            false
-        ));
-        assert!(should_use_closed_exterior_sedan(
-            crate::CameraMode::Orthographic,
-            true
-        ));
-        assert!(!should_use_closed_exterior_sedan(
-            crate::CameraMode::Orthographic,
-            false
-        ));
-
+    fn sedan_wheel_grounding_clears_slopes() {
         // 1. Flat road: tires rest strictly at `ground + DRIVEN_TIRE_CONTACT_OFFSET_M` with level attitude.
         let flat = compute_vehicle_wheel_grounded_pose(
             DrivenVisualKind::Car,

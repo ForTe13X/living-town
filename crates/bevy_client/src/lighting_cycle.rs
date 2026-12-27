@@ -2011,6 +2011,18 @@ pub(crate) fn sync(
             let bloom = 0.09 + 0.020 * golden + 0.055 * dusk;
             (temp, sat, mid_c, sh_c, sh_g, sh_s, bloom)
         };
+        // Bevy applies contrast around 0.5 *before* gain/lift. At 1.06 this
+        // otherwise discards the first 0.028 of linear radiance, including
+        // almost all moonlit pavement. Re-anchor black without adding a grey
+        // veil. Ease in at twilight and leave daytime and interiors unchanged.
+        let night_vision = if indoors || below_street {
+            0.0
+        } else {
+            // The clock is a full-day cosine. Dusk only reaches 1 at
+            // 01:00. Finish the transition when daylight drops below 26%.
+            smoothstep_f32(0.45, 0.74, dusk)
+        };
+        let shadow_lift = 0.5 * (target_shadow_contrast - 1.0) * target_shadow_gain * night_vision;
         for (exposure, fog, ibl, grading, bloom, _, vol_fog) in &mut camera_query {
             if let Some(mut exp) = exposure
                 && (exp.ev100 - target_ev).abs() > 1e-3
@@ -2038,6 +2050,8 @@ pub(crate) fn sync(
                 grade.midtones.contrast = target_mid_contrast;
                 grade.shadows.contrast = target_shadow_contrast;
                 grade.shadows.gain = target_shadow_gain;
+                grade.shadows.lift = shadow_lift;
+                grade.shadows.gamma = 1.0 + 0.018 * night_vision;
                 grade.shadows.saturation = target_shadow_sat;
             }
             if let Some(mut bloom) = bloom
@@ -4053,6 +4067,18 @@ mod tests {
             .world()
             .get::<ColorGrading>(night_cam)
             .expect("night grading");
+        let shadows = &night_grade.shadows;
+        let grade = |v: f32| {
+            let contrasted = 0.5 + (v - 0.5) * shadows.contrast;
+            (contrasted * shadows.gain + shadows.lift)
+                .max(0.0)
+                .powf(shadows.gamma.recip())
+        };
+        assert!(grade(0.0) < 1e-5, "unlit black should stay black");
+        assert!(
+            grade(0.002) > 0.001 && grade(0.008) > grade(0.002) * 3.0,
+            "moonlit asphalt must retain shadow detail"
+        );
         assert!(
             (night_grade.shadows.contrast - 1.06).abs() < 0.02
                 && (night_grade.shadows.gain - 1.00).abs() < 0.02,

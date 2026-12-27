@@ -52,6 +52,7 @@ mod shop_bread;
 mod shop_encounter;
 mod shop_menu;
 mod shop_surface;
+mod town_visit;
 mod visit_region;
 use session_keys::{Shortcut, shortcut};
 use visit_region::{VisitMap, VisitRegion};
@@ -186,9 +187,15 @@ use worldgen::{CHUNK_SIZE, ChunkCoord, Feature, Point, regional::SiteKind};
 use worldgen::{CourtKind, DetachedHouseFamily, IndustryKind};
 
 pub const DEFAULT_SEED: u64 = 573_114;
-/// Thread stack size (`8 MiB`) for Bevy `IO`, `AsyncCompute`, and `Compute` task pools on
-/// Windows so deep `bevy_gltf` / KTX2 / `worldgen` async futures never trigger `0xC00000FD`.
+/// Compute, streaming and async workers.
 pub const TASK_POOL_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+/// The Windows asset loader can exceed 8 MiB during a cold, dense street
+/// load. Keep the larger reservation confined to the small I/O pool.
+const IO_STACK_SIZE_BYTES: usize = if cfg!(target_os = "windows") {
+    32 * 1024 * 1024
+} else {
+    TASK_POOL_STACK_SIZE_BYTES
+};
 pub const STEP_SECONDS: f32 = 0.165;
 pub const SPRINT_STEP_SECONDS: f32 = 0.11;
 /// Distance threshold (`m`) below which `[P]` live protagonist possess glides smoothly and at or
@@ -1792,101 +1799,7 @@ pub(crate) fn archviz_camera_pose_with_vehicle_heading(
     } else if !expedition.force_exterior
         && let Some(ng) = expedition.world.active_non_grid_building()
     {
-        // `v400` non-grid building interior ArchViz framing: place camera strictly inside `ng.obb`
-        // inset >= 0.75 m from exterior walls (clear of 0.18 m perimeter walls) aimed across the
-        // player and primary floor fixtures so the lens NEVER clips outside exterior walls!
-        let level = expedition.world.player_level();
-        let storey_h = assembly_view::non_grid_storey_height(&ng);
-        let floor_y = assembly_view::non_grid_floor_y(&expedition.world, &ng, level) + 0.04;
-        let clamped_eye_h = eye_h.min((storey_h - 0.40).max(1.15));
-        let c = ng.obb.angle_rad.cos();
-        let s = ng.obb.angle_rad.sin();
-        let world_to_local = |wx: f64, wz: f64| -> [f64; 2] {
-            let dx = wx - ng.obb.center[0];
-            let dz = wz - ng.obb.center[1];
-            [dx * c + dz * s, -dx * s + dz * c]
-        };
-        let local_to_world = |lx: f64, lz: f64| -> [f64; 2] {
-            [
-                ng.obb.center[0] + lx * c - lz * s,
-                ng.obb.center[1] + lx * s + lz * c,
-            ]
-        };
-        let inset = 0.75_f64;
-        let safe_hx = (ng.obb.half_extents[0] - inset).max(0.35);
-        let safe_hz = (ng.obb.half_extents[1] - inset).max(0.35);
-
-        let player_pt = expedition.world.player();
-        let player_loc = world_to_local(f64::from(player_pt.x), f64::from(player_pt.y));
-        let fixture_loc = expedition.world.active_non_grid_fixtures().and_then(|fix| {
-            let mut sum_x = 0.0_f64;
-            let mut sum_z = 0.0_f64;
-            let mut count = 0_usize;
-            for a in fix.anchors.iter().filter(|a| a.level == level) {
-                let loc = world_to_local(f64::from(a.point.x), f64::from(a.point.y));
-                sum_x += loc[0];
-                sum_z += loc[1];
-                count += 1;
-            }
-            (count > 0).then(|| [sum_x / count as f64, sum_z / count as f64])
-        });
-        let focus_loc = match fixture_loc {
-            Some(fl) => [
-                (player_loc[0] * 0.55 + fl[0] * 0.45).clamp(-safe_hx * 0.70, safe_hx * 0.70),
-                (player_loc[1] * 0.55 + fl[1] * 0.45).clamp(-safe_hz * 0.70, safe_hz * 0.70),
-            ],
-            None => [
-                player_loc[0].clamp(-safe_hx * 0.70, safe_hx * 0.70),
-                player_loc[1].clamp(-safe_hz * 0.70, safe_hz * 0.70),
-            ],
-        };
-        let eye_loc = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
-            let yaw_rad = f64::from(yaw_deg.to_radians());
-            // Forward vector in Bevy XZ is `(-sin(yaw), -cos(yaw))`, so camera sits behind focus.
-            let fwd_wx = -yaw_rad.sin();
-            let fwd_wz = -yaw_rad.cos();
-            let fwd_lx = fwd_wx * c + fwd_wz * s;
-            let fwd_lz = -fwd_wx * s + fwd_wz * c;
-            let arm = safe_hx.hypot(safe_hz).clamp(1.2, 3.2);
-            [
-                (focus_loc[0] - fwd_lx * arm).clamp(-safe_hx, safe_hx),
-                (focus_loc[1] - fwd_lz * arm).clamp(-safe_hz, safe_hz),
-            ]
-        } else {
-            let corners = [
-                [-safe_hx, -safe_hz],
-                [safe_hx, -safe_hz],
-                [-safe_hx, safe_hz],
-                [safe_hx, safe_hz],
-            ];
-            corners
-                .into_iter()
-                .max_by(|a, b| {
-                    let da = (a[0] - focus_loc[0]).hypot(a[1] - focus_loc[1]);
-                    let db = (b[0] - focus_loc[0]).hypot(b[1] - focus_loc[1]);
-                    da.total_cmp(&db)
-                })
-                .unwrap_or([-safe_hx, -safe_hz])
-        };
-        let eye_w = local_to_world(eye_loc[0], eye_loc[1]);
-        let focus_w = local_to_world(focus_loc[0], focus_loc[1]);
-        let eye_pos = Vec3::new(
-            eye_w[0] as f32 - render_offset.x,
-            floor_y + clamped_eye_h,
-            eye_w[1] as f32 - render_offset.z,
-        );
-        let to_focus = Vec2::new(
-            (focus_w[0] - eye_w[0]) as f32,
-            (focus_w[1] - eye_w[1]) as f32,
-        );
-        let base_yaw = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
-            yaw_deg.to_radians()
-        } else if to_focus.length_squared() > 0.04 {
-            (-to_focus.x).atan2(-to_focus.y)
-        } else {
-            std::f32::consts::FRAC_PI_4
-        };
-        (eye_pos, base_yaw + orbit_rad)
+        return assembly_view::non_grid::camera::pose(expedition, &ng, eye_h, orbit_rad);
     } else if expedition.force_exterior
         && let Some(ng) = expedition.world.active_non_grid_building()
         && expedition.world.active_interior().is_none()
@@ -2363,22 +2276,33 @@ pub(crate) fn archviz_camera_pose_with_vehicle_heading(
             -32.0_f32.to_radians() + orbit_rad
         };
         let forward = Vec3::new(-base_yaw.sin(), 0.0, -base_yaw.cos());
-        let chase_dist = if vehicle_yaw.is_some() { 5.4 } else { 2.8 };
-        let chase_eye_h = if vehicle_yaw.is_some() {
+        let sedan = vehicle_yaw.is_some()
+            && expedition
+                .world
+                .driven_vehicle()
+                .is_some_and(|d| d.kind == sandbox_world::nav::VehicleKind::Car);
+        let chase_dist = if sedan {
+            // A narrow lens needs more room behind the rear bumper.
+            let half_fov = expedition.archviz_fov_deg.clamp(20.0, 90.0).to_radians() * 0.5;
+            2.45 + (1.90 / half_fov.tan()).max(4.4)
+        } else if vehicle_yaw.is_some() {
+            5.4
+        } else {
+            2.8
+        };
+        let chase_eye_h = if sedan {
+            eye_h.max(2.72)
+        } else if vehicle_yaw.is_some() {
             eye_h.max(2.15)
         } else {
             eye_h
         };
-        // Center the driven-car chase camera horizontally on the vehicle centerline (`+0.42 m`
-        // right of the left-hand driver seat) so the closed sedan frames symmetrically.
-        let chase_anchor = if vehicle_yaw.is_some()
-            && expedition
-                .world
-                .driven_vehicle()
-                .is_some_and(|d| d.kind == sandbox_world::nav::VehicleKind::Car)
-        {
-            let right = forward.cross(Vec3::Y).normalize_or_zero();
-            cam_anchor + right * 0.42
+        // The seat offset rotates with the chassis, never with a camera orbit.
+        let chase_anchor = if sedan && let Some(yaw) = vehicle_yaw {
+            let seat = assembly_view::parking::SmoothedActiveVehicle::local_driver_seat(
+                assembly_view::parking::DrivenVisualKind::Car,
+            );
+            cam_anchor - Quat::from_rotation_y(yaw - std::f32::consts::PI) * seat
         } else {
             cam_anchor
         };
@@ -2421,7 +2345,7 @@ pub(crate) fn archviz_camera_pose_with_vehicle_heading(
         if vehicle_yaw.is_some() && expedition.archviz_pitch_deg.abs() <= 0.01 {
             // Aim slightly down toward the driven sedan roof/cabin so the entire vehicle (tires,
             // bumper, intact rear glass with seated driver) and road ahead stay framed cleanly.
-            let target_y = chase_anchor.y + 1.15;
+            let target_y = chase_anchor.y + if sedan { 1.48 } else { 1.15 };
             let chase_pitch = ((target_y - eye_pos.y) / chase_dist.max(1.0))
                 .atan()
                 .clamp(-18.0_f32.to_radians(), -5.0_f32.to_radians());
@@ -2452,6 +2376,7 @@ pub(crate) fn archviz_avatar_hide_radius(expedition: &Expedition, fixed_photo: b
 }
 
 pub struct StairMotion {
+    pub(crate) town_flight: Option<assembly_view::non_grid::TownFlight>,
     pub start: Vec3,
     pub end: Vec3,
     pub progress: f32,
@@ -2460,8 +2385,29 @@ pub struct StairMotion {
     pub frame_at_half: bool,
 }
 
+impl Expedition {
+    /// Keep the full flight visible until the actor clears the shaft. The
+    /// simulation has already moved to the destination storey.
+    pub(crate) fn town_floor_view(&self) -> (i8, bool) {
+        if let Some(motion) = &self.stair_motion
+            && let Some(flight) = &motion.town_flight
+        {
+            (flight.lower, true)
+        } else {
+            (self.world.player_level(), false)
+        }
+    }
+}
+
 impl StairMotion {
     pub fn position(&self) -> Vec3 {
+        if let Some(flight) = &self.town_flight {
+            return if self.end.y >= self.start.y {
+                self.start + flight.sample(self.progress)
+            } else {
+                self.end + flight.sample(1. - self.progress)
+            };
+        }
         let mut point = self.start.lerp(self.end, self.progress);
         if self.profiled_flight {
             let up = self.end.y > self.start.y;
@@ -2483,7 +2429,9 @@ impl StairMotion {
     }
 
     pub fn seconds(&self) -> f32 {
-        if self.subway_flight {
+        if let Some(flight) = &self.town_flight {
+            flight.seconds()
+        } else if self.subway_flight {
             1.8
         } else if self.profiled_flight {
             0.96
@@ -2560,6 +2508,7 @@ pub enum StartSite {
     NtsMicro(worldgen::regional::NtsMicroKind),
     ThirdPlace(worldgen::regional::ThirdPlaceKind),
     ModularVariant(&'static str),
+    TownRoom(worldgen::NonGridBuildingRole, u8),
     CableBridge,
     MegaWonder(worldgen::regional::MegaKind),
     VehicleCutaway(sandbox_world::VehicleCutawayKind),
@@ -2657,6 +2606,7 @@ impl StartSite {
                     return Some(Self::ModularVariant(matched));
                 }
             }
+            name if name.starts_with("town-") => return town_visit::parse(name),
             "cable-bridge" => return Some(Self::CableBridge),
             "grand-station" => {
                 return Some(Self::MegaWonder(
@@ -2990,12 +2940,14 @@ impl StartSite {
                 let spawn_pt = region.modular_variant_by_slug(slug)?.spawn_point;
                 Sandbox::from_region_at(region, spawn_pt)
             }),
+            Self::TownRoom(role, level) => trip.with_required_layers(true, true)
+                .enter(VisitMap::Ordinary, |region| town_visit::enter(region, role, level)),
             Self::CableBridge => trip.enter(VisitMap::Megaprojects, |region| {
                 let plan = region
                     .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)?;
                 let chosen = if let Some(view) =
                     assembly_view::megaprojects::cable_stayed_crossing_open_viewpoint(plan)
-                    && region.tile(view.spawn_tile).walkable()
+                    && region.cable_at(view.spawn_tile).is_some_and(|hit|hit.walkable())
                 {
                     view.spawn_tile
                 } else {
@@ -3010,17 +2962,10 @@ impl StartSite {
                                     continue;
                                 }
                                 let p = Point::new(anchor.x + dx, anchor.y + dy);
-                                if !plan.covers_bridge_deck(p) || !region.tile(p).walkable() {
+                                let Some(hit) = region.cable_at(p).filter(|h|h.walkable()) else {
                                     continue;
-                                }
-                                let deck_y =
-                                    assembly_view::megaprojects::cable_stayed_crossing_surface_y(
-                                        plan,
-                                        f64::from(p.x),
-                                        f64::from(p.y),
-                                        plan.water_level_m,
-                                    )
-                                    .unwrap_or(plan.water_level_m + plan.deck_clearance_m);
+                                };
+                                let deck_y = hit.height_m;
                                 if assembly_view::megaprojects::cable_stayed_crossing_point_hits_solid(
                                     plan,
                                     f64::from(p.x),
@@ -3228,7 +3173,7 @@ impl StartSite {
                                     x: origin.x + dx,
                                     y: origin.y + dy,
                                 };
-                                for bay in region.parking_bays_in_chunk(c) {
+                                for bay in &region.street_plan(c,None).bays {
                                     let Some(car) = bay.vehicle else { continue };
                                     if car.body != body
                                         || car.paint < paint_lo
@@ -4190,7 +4135,7 @@ pub struct Options {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
 
-pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-LEVEL]|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
 
 impl Options {
     pub fn parse() -> Result<Self, String> {
@@ -5651,6 +5596,16 @@ pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition,
     })
 }
 
+fn development_workers(requested: &std::ffi::OsStr, available: usize) -> usize {
+    // sl_pipeline budgets 16 workers on a 32-thread host. A larger request
+    // should saturate at the host limit, never silently collapse to one.
+    requested
+        .to_str()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, available.clamp(1, 32))
+}
+
 fn assign_pool_threads(
     policy: &bevy::app::TaskPoolThreadAssignmentPolicy,
     remaining: usize,
@@ -5667,13 +5622,13 @@ fn assign_pool_threads(
 }
 
 /// Pre-initialize Bevy's global `IoTaskPool`, `AsyncComputeTaskPool`, and `ComputeTaskPool`
-/// with an explicit `8 MiB` thread stack before `TaskPoolPlugin::build` runs.
+/// with explicit thread stacks before `TaskPoolPlugin::build` runs.
 ///
 /// Bevy 0.20's `TaskPoolOptions` does not pass `TaskPoolBuilder::stack_size`, leaving Windows
 /// worker threads on the small OS default stack that overflows (`0xC00000FD`) when loading
 /// deep glTF/KTX2 asset graphs (e.g. `--visit train-cutaway --pcg-v2 --non-grid-towns`).
 /// Because `TaskPoolOptions::create_default_pools` calls `get_or_init`, pre-initializing here
-/// preserves thread-count policy while giving every pool an `8 MiB` stack.
+/// preserves the thread-count policy.
 pub(crate) fn init_task_pools_with_stack_size(options: &bevy::app::TaskPoolOptions) {
     use bevy::tasks::{
         AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool, TaskPoolBuilder, available_parallelism,
@@ -5687,7 +5642,7 @@ pub(crate) fn init_task_pools_with_stack_size(options: &bevy::app::TaskPoolOptio
     IoTaskPool::get_or_init(|| {
         TaskPoolBuilder::default()
             .num_threads(io_threads)
-            .stack_size(TASK_POOL_STACK_SIZE_BYTES)
+            .stack_size(IO_STACK_SIZE_BYTES)
             .thread_name("IO Task Pool".to_string())
             .build()
     });
@@ -5746,14 +5701,8 @@ pub fn run_sandbox(options: Options) -> AppExit {
     });
     // The development launcher sets a per-pool budget. Keep one IO thread
     // and one async worker, while leaving direct launches on Bevy defaults.
-    // Pre-initialize all global task pools with an 8 MiB stack so Windows never hits
-    // `0xC00000FD` stack overflow inside `IO Task Pool (0)` or async chunk workers.
     let task_pool_options = if let Some(requested) = std::env::var_os("SURVIVAL_LAB_WORKERS") {
-        let workers = requested
-            .to_str()
-            .and_then(|n| n.parse::<usize>().ok())
-            .filter(|n| (1..=8).contains(n))
-            .unwrap_or(1);
+        let workers = development_workers(&requested, bevy::tasks::available_parallelism());
         let mut pools = bevy::app::TaskPoolOptions::with_num_threads(workers + 2);
         pools.io.max_threads = 1;
         pools.async_compute.max_threads = 1;
@@ -7536,31 +7485,7 @@ pub(crate) fn archviz_camera_occlusion_clear(
     if !expedition.force_exterior
         && let Some(ng) = expedition.world.active_non_grid_building()
     {
-        // Keep the ArchViz camera arm strictly inside `ng.obb` inset by 0.45 m from exterior walls
-        // (clear of 0.18 m perimeter walls) so indoor cameras NEVER clip outside exterior walls.
-        let ro = ground(expedition.render_origin);
-        let c = ng.obb.angle_rad.cos();
-        let s = ng.obb.angle_rad.sin();
-        let max_lx = (ng.obb.half_extents[0] - 0.45).max(0.25);
-        let max_lz = (ng.obb.half_extents[1] - 0.45).max(0.25);
-        let wx = f64::from(desired_eye.x + ro.x);
-        let wz = f64::from(desired_eye.z + ro.z);
-        let dx = wx - ng.obb.center[0];
-        let dz = wz - ng.obb.center[1];
-        let lx = (dx * c + dz * s).clamp(-max_lx, max_lx);
-        let lz = (-dx * s + dz * c).clamp(-max_lz, max_lz);
-        let clamped_wx = ng.obb.center[0] + lx * c - lz * s;
-        let clamped_wz = ng.obb.center[1] + lx * s + lz * c;
-        let storey_h = assembly_view::non_grid_storey_height(&ng);
-        let floor_y = assembly_view::non_grid_floor_y(&expedition.world, &ng, level) + 0.04;
-        let clamped_y = desired_eye
-            .y
-            .clamp(floor_y + 0.85, floor_y + (storey_h - 0.35).max(1.15));
-        return Vec3::new(
-            clamped_wx as f32 - ro.x,
-            clamped_y,
-            clamped_wz as f32 - ro.z,
-        );
+        return assembly_view::non_grid::camera::clear(expedition, &ng, desired_eye);
     }
     // Zero-heap 64-slot direct-mapped tile memo cuts up to ~7,200 repeated sphere-probe tile
     // evaluations across the 5 lateral-slide rays down to <= 20 unique world lookups per frame.
@@ -7604,7 +7529,8 @@ pub(crate) fn archviz_camera_occlusion_clear(
                                 0.45,
                             )
                     });
-            !(blocked_bridge_pylon
+            !(region.street_reserved_by_megaproject(f64::from(pt.x), f64::from(pt.y))
+                || blocked_bridge_pylon
                 || region.point_blocked_by_non_grid_building(pt, pinned_legacy)
                 || region.public_tree_at(pt).is_some())
         } else {
@@ -7872,10 +7798,6 @@ pub(crate) fn try_board_personal_vehicle(
         || expedition.door_transfer.is_some()
         || expedition.world.player_level() != 0
     {
-        return false;
-    }
-    parking::ensure_nearby_curb_vehicles(&mut expedition.world);
-    if expedition.world.nearby_drivable_vehicle(2).is_none() {
         return false;
     }
     match expedition.world.board_nearest_vehicle(2) {
@@ -8957,142 +8879,33 @@ pub fn vehicle_seat_heading(world: &Sandbox) -> Option<f32> {
     Some(fwd[0].atan2(fwd[1]))
 }
 
-/// Unified non-grid carriageway surface offset above `TerrainSurface` (`+0.02 m`, 1:1 with
-/// `CrowdGroundingScratch` and `chunk.rs`).
-pub const NON_GRID_ROAD_SURFACE_OFFSET_M: f32 = 0.02;
-/// Unified non-grid sidewalk/plaza surface offset above `TerrainSurface` (`+0.10 m`, 1:1 with
-/// `CrowdGroundingScratch` and `chunk.rs`).
-pub const NON_GRID_SIDEWALK_SURFACE_OFFSET_M: f32 = 0.10;
-
-/// Resolve the upper walkable rendered surface elevation (`m`) at render-local `(local_x, local_z)`
-/// relative to `origin`, accounting for DEM `terrain_y`, `BridgeCrossing` decks/ramps,
-/// `MegaKind::CableStayedCrossing` cambered decks/abutments/approach ramps, continuous
-/// `NonGridRoadEdge` `TerrainSurface` road (`+0.02 m`) & sidewalk (`+0.10 m`) datums, and
-/// `ParcelPad` slabs so on-foot explorers, vehicles, and ArchViz cameras never clip beneath
-/// rendered decks or curbs.
+pub use worldgen::regional::nav_topology::{
+    NON_GRID_ROAD_SURFACE_OFFSET_M, NON_GRID_SIDEWALK_SURFACE_OFFSET_M,
+};
+/// Structural contact for the camera, explorer, cast and wheel samples.
+/// Rebase in f64 so the same fractional point owns the same chunk at any
+/// camera origin, including on the negative half-tile boundary.
 pub(crate) fn rendered_walkable_surface_y(
     world: &Sandbox,
     origin: Point,
     local_x: f32,
     local_z: f32,
 ) -> f32 {
-    let base_y = terrain_y(world, origin, local_x, local_z);
     let sandbox_world::WorldSource::Region(region) = world.worldgen() else {
-        return base_y;
+        return 0.0;
     };
+    let x = f64::from(origin.x) + f64::from(local_x);
+    let z = f64::from(origin.y) + f64::from(local_z);
     if !region.features().pcg_v2 {
-        return base_y;
+        return region.terrain_y_at(x, z);
     }
-    let ox = f64::from(origin.x);
-    let oz = f64::from(origin.y);
-    let wx = ox + f64::from(local_x);
-    let wz = oz + f64::from(local_z);
-    let pt = Point::new(wx.round() as i32, wz.round() as i32);
-    let coord = pt.chunk();
-    let mut best_y = base_y;
-
-    // 1. Analytic bridge decks & approach ramps (`bridges.rs` renders at `crossing.deck_cm * 0.01`).
-    let ramp = worldgen::regional::BridgeSpan::RAMP_LENGTH.max(1.5);
-    for crossing in region.bridge_crossings_in_chunk(coord) {
-        let span = crossing.span;
-        let ax = span.end[0] - span.start[0];
-        let az = span.end[1] - span.start[1];
-        let len = ax.hypot(az);
-        if len < 0.25 {
-            continue;
-        }
-        let ux = ax / len;
-        let uz = az / len;
-        let rx = wx - span.start[0];
-        let rz = wz - span.start[1];
-        let along = rx * ux + rz * uz;
-        let lateral = (rx * uz - rz * ux).abs();
-        if lateral > span.half_width + 0.35 || !(-ramp..=len + ramp).contains(&along) {
-            continue;
-        }
-        let deck_y = f64::from(crossing.deck_cm) * 0.01;
-        let surface_y = if (0.0..=len).contains(&along) {
-            deck_y
-        } else if along < 0.0 {
-            let start_pt = Point::new(span.start[0].round() as i32, span.start[1].round() as i32);
-            let start_y = (f64::from(region.height_cm(start_pt)) * 0.01).min(deck_y);
-            let t = ((along + ramp) / ramp).clamp(0.0, 1.0);
-            start_y + (deck_y - start_y) * t
-        } else {
-            let end_pt = Point::new(span.end[0].round() as i32, span.end[1].round() as i32);
-            let end_y = (f64::from(region.height_cm(end_pt)) * 0.01).min(deck_y);
-            let t = ((along - len) / ramp).clamp(0.0, 1.0);
-            deck_y + (end_y - deck_y) * t
-        };
-        best_y = best_y.max(surface_y as f32 + 0.04);
-    }
-
-    // 1b. Tier-L0 `CableStayedCrossing` cambered bridge decks, walkways, abutments & ramps.
-    if region.features().megaprojects {
-        for plan in region.megaprojects_in_chunk(coord) {
-            if let Some(deck_y) =
-                assembly_view::megaprojects::cable_stayed_crossing_surface_y(plan, wx, wz, base_y)
-            {
-                best_y = best_y.max(deck_y);
-            }
-        }
-    }
-
-    // 2. Non-grid carriageway & sidewalk continuous `TerrainSurface` datum (`road +0.02 m`,
-    //    `sidewalk +0.10 m`), replacing endpoint-only linear chord interpolation.
-    if region.features().non_grid_towns {
-        let mut on_carriageway = false;
-        let mut on_sidewalk = false;
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
-                for edge in region.non_grid_road_edges_iter_in_chunk(nc) {
-                    let hw = f64::from(edge.tier.half_width_m());
-                    let walk_w = worldgen::regional::road_tier_walk_width_m(edge.tier);
-                    let outer_hw = hw + walk_w;
-                    let hw_sq = hw * hw;
-                    let outer_sq = outer_hw * outer_hw;
-                    for seg in edge.points.windows(2) {
-                        let vx = seg[1][0] - seg[0][0];
-                        let vz = seg[1][1] - seg[0][1];
-                        let l2 = vx * vx + vz * vz;
-                        if l2 < 1e-4 {
-                            continue;
-                        }
-                        let t =
-                            (((wx - seg[0][0]) * vx + (wz - seg[0][1]) * vz) / l2).clamp(0.0, 1.0);
-                        let px = seg[0][0] + vx * t;
-                        let pz = seg[0][1] + vz * t;
-                        let d2 = (wx - px) * (wx - px) + (wz - pz) * (wz - pz);
-                        if d2 <= hw_sq {
-                            on_carriageway = true;
-                        } else if d2 <= outer_sq {
-                            on_sidewalk = true;
-                        }
-                    }
-                }
-            }
-        }
-        if on_carriageway {
-            best_y = best_y.max(base_y + NON_GRID_ROAD_SURFACE_OFFSET_M);
-        } else if on_sidewalk {
-            best_y = best_y.max(base_y + NON_GRID_SIDEWALK_SURFACE_OFFSET_M);
-        }
-    }
-
-    // 3. Flat graded parcel pads.
-    if let Some(pad) = region.parcel_pad_at(pt)
-        && pad.contains_pad(pt)
-    {
-        let pad_y = pad.pad_cm as f32 * 0.01;
-        if (0.02..=6.0).contains(&(pad_y - base_y)) {
-            best_y = best_y.max(pad_y);
-        }
-    }
-
-    best_y
+    region
+        .ground_patch(
+            worldgen::regional::contact_chunk(x, z),
+            world.pinned_legacy_building(),
+        )
+        .surface_y(x, z, 0.)
 }
-
 pub fn explorer_position(world: &Sandbox) -> Vec3 {
     if let Some(position) = vehicle_rider_position(world, Point::new(0, 0)) {
         return position;
@@ -9101,7 +8914,7 @@ pub fn explorer_position(world: &Sandbox) -> Vec3 {
     if world.active_building_plan().is_none()
         && let Some(ng) = world.active_non_grid_building()
     {
-        at.y = assembly_view::non_grid_floor_y(world, &ng, world.player_level()) + 0.04;
+        at.y = assembly_view::non_grid_floor_y(world, &ng, world.player_level());
     } else if let Some(plan) = world.active_building_plan()
         && let sandbox_world::WorldSource::Region(region) = world.worldgen()
         && region.features().pcg_v2
@@ -9168,6 +8981,11 @@ pub fn begin_stair(expedition: &mut Expedition, ascending: bool) -> bool {
         && (start.x != end.x || start.z != end.z);
     let subway_flight = was_subway || expedition.world.active_subway_station().is_some();
     expedition.stair_motion = Some(StairMotion {
+        town_flight: assembly_view::non_grid::TownFlight::between(
+            &expedition.world,
+            start_level,
+            next_level,
+        ),
         start,
         end,
         progress: 0.0,
@@ -10887,18 +10705,28 @@ pub fn follow_explorer(
                     smooth_vehicle.map(|v| v.heading_rad),
                 )
             });
+            // Chassis motion has already been damped in ActiveVehicleSmoothPose.
+            // A second world-space lerp trails by metres at speed and cuts through
+            // corners even when both endpoints passed the obstruction sweep.
+            let sedan_center = smooth_vehicle
+                .filter(|v| {
+                    v.kind == assembly_view::parking::DrivenVisualKind::Car
+                        && expedition.world.driven_vehicle().is_some()
+                })
+                .map(|v| v.smooth_pose.translation);
             // Pull ArchViz lens forward or slide laterally (±12°) around walls, trees & planters.
             if !fixed_photo
                 && aisle.is_none()
                 && civic_pose.is_none()
-                && !expedition.force_exterior
+                && (!expedition.force_exterior || sedan_center.is_some())
                 && expedition.proc_interior.is_none()
                 && expedition.castle_focus.is_none()
             {
+                let subject = sedan_center.unwrap_or(cam_anchor);
                 let cleared_eye =
-                    archviz_camera_occlusion_clear(&expedition, cam_anchor, pose.translation);
-                let old_arm_xz = (pose.translation - cam_anchor).xz();
-                let new_arm_xz = (cleared_eye - cam_anchor).xz();
+                    archviz_camera_occlusion_clear(&expedition, subject, pose.translation);
+                let old_arm_xz = (pose.translation - subject).xz();
+                let new_arm_xz = (cleared_eye - subject).xz();
                 if old_arm_xz.length_squared() > 0.04 && new_arm_xz.length_squared() > 0.04 {
                     let old_yaw = old_arm_xz.x.atan2(old_arm_xz.y);
                     let new_yaw = new_arm_xz.x.atan2(new_arm_xz.y);
@@ -10910,6 +10738,20 @@ pub fn follow_explorer(
                     }
                 }
                 pose.translation = cleared_eye;
+                if let Some(center) = sedan_center {
+                    // A pedestrian-height compressed arm would enter the rear
+                    // glass. Rise above the roof and keep the road in sight.
+                    let compression =
+                        (1.0 - new_arm_xz.length() / old_arm_xz.length().max(0.1)).clamp(0.0, 1.0);
+                    pose.translation.y =
+                        pose.translation.y.max(center.y + 2.72 + 0.95 * compression);
+                    if compression > 0.001 && expedition.archviz_pitch_deg.abs() <= 0.01 {
+                        let direction = pose.forward().xz().normalize_or_zero();
+                        let focus = center
+                            + Vec3::new(direction.x * compression, 1.48, direction.y * compression);
+                        pose.look_at(focus, Vec3::Y);
+                    }
+                }
                 if !expedition.world.is_indoors()
                     && expedition.world.player_level() == 0
                     && let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
@@ -10932,6 +10774,7 @@ pub fn follow_explorer(
             // Under deterministic `--capture-fixed`, smooth orbit, aisle view, or `reduce_motion`,
             // apply the exact pose directly so orbit motion has zero lag jitter and reduce-motion cuts cleanly.
             let direct_pose = fixed_photo
+                || sedan_center.is_some()
                 || expedition.camera_snap
                 || orbiting
                 || aisle.is_some()
@@ -11249,6 +11092,22 @@ pub fn finished_demo_capture(path: &Path, started: SystemTime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_workers_honor_pipeline_and_host_limits() {
+        use std::ffi::OsStr;
+        for (input, host, expected) in [
+            ("16", 32, 16),
+            ("9", 12, 9),
+            ("16", 4, 4),
+            ("9999", 64, 32),
+            ("0", 32, 1),
+            ("invalid", 32, 1),
+            ("2", 0, 1),
+        ] {
+            assert_eq!(development_workers(OsStr::new(input), host), expected);
+        }
+    }
 
     #[test]
     fn terrain_click_selects_the_first_surface_at_signed_coordinates() {
@@ -11677,6 +11536,7 @@ mod tests {
         assert!(!map.allows_inventory_toggle());
 
         exp.stair_motion = Some(StairMotion {
+            town_flight: None,
             start: Vec3::ZERO,
             end: Vec3::Y * 3.0,
             progress: 0.25,
@@ -12654,7 +12514,7 @@ mod tests {
             .map(String::from),
         )
         .expect("parse car-cutaway archviz options");
-        let exp = build_ordinary_expedition(&opts).expect("build car-cutaway expedition");
+        let mut exp = build_ordinary_expedition(&opts).expect("build car-cutaway expedition");
         assert_eq!(
             exp.world.generation_version(),
             worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION
@@ -12705,6 +12565,36 @@ mod tests {
             "ArchViz chase camera y={:.2} must clear terrain behind car ({cam_ground:.2})",
             cam_pose.translation.y
         );
+        // Orbit around the car, including a narrow lens and both rear quarters.
+        // A camera-relative seat correction used to pull the subject off axis.
+        exp.archviz_pitch_deg = 0.0;
+        exp.archviz_yaw_deg = None;
+        exp.camera_orbit_elapsed = 12.0;
+        for fov in [20.0_f32, 46.0, 70.0] {
+            exp.archviz_fov_deg = fov;
+            let tan = (fov.to_radians() * 0.5).tan();
+            for orbit in [0.0, 35.0, -35.0, 90.0, 180.0] {
+                exp.camera_orbit_deg = orbit;
+                let cam = archviz_camera_pose_with_vehicle_heading(&exp, rider, Some(heading));
+                let local = |p| cam.rotation.inverse() * (p - cam.translation);
+                let center = local(veh_pose.translation);
+                assert!(
+                    center.x.abs() < 0.025,
+                    "off axis by {} m on {orbit} deg orbit",
+                    center.x
+                );
+                for x in [-0.86, 0.86] {
+                    for z in [-2.46, 2.46] {
+                        let bumper = local(veh_pose.transform_point(Vec3::new(x, 0.20, z)));
+                        let half_height = -bumper.z * tan;
+                        assert!(
+                            bumper.y.abs() < half_height && bumper.x.abs() < half_height * 1.6,
+                            "cropped bumper {bumper:?} at fov {fov} and orbit {orbit}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

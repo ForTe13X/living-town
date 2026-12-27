@@ -7,11 +7,12 @@
 use crate::agents::{
     AgentId, AgentKinematic, AgentStore, FLAG_ALIVE, FLAG_IN_TRANSIT, FLAG_SEATED, FLAG_SLEEPING,
 };
+use crate::nav::crowd_steer::{DoorState, step_resident_movements};
 use crate::nav::{
     AStarBudget, BoundedLru, CachedPath, ChunkClearanceCache, CrowdSteerScratch, CrowdStepStats,
     DoorwayQueueManager, DynamicVehicleVo, FUNNEL_MIN_CLEARANCE_M, FlowFieldCache, HpaGraph,
-    ORCA_PED_RADIUS_M, OrcaAgentInput, OrcaAvoidanceStep, PortalStep, SIDEWALK_BASE_STEP_COST,
-    SmoothPath2D, TravelMode, UnifiedPathRouter, kinematic_world_pos_2d,
+    ORCA_PED_RADIUS_M, OrcaAgentInput, OrcaAvoidanceStep, PortalStep, ROADWAY_PENALTY_STEP_COST,
+    SIDEWALK_BASE_STEP_COST, SmoothPath2D, TravelMode, UnifiedPathRouter, kinematic_world_pos_2d,
     step_crowd_movements_with_scratch, step_orca_avoidance, write_kinematic_world_pos_vel,
 };
 use crate::needs::NeedDeltas;
@@ -390,6 +391,30 @@ impl<'de> Deserialize<'de> for SimEventWheel {
 
 /// Deterministic delta emitted by Tier 1 parallel graph evaluation and sorted by
 /// `(ChunkCoord, Point, AgentId)` before sequential application.
+/// Planning can include an interaction. Parallel workers return the action
+/// to the serial commit phase and never move through a closed door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepPlan {
+    pub cost: u32,
+    pub closed_door: Option<StoreyPosition>,
+}
+
+impl StepPlan {
+    pub fn walk(cost: u32) -> Self {
+        Self {
+            cost,
+            closed_door: None,
+        }
+    }
+
+    pub fn open(at: StoreyPosition, base_cost: u32) -> Self {
+        Self {
+            cost: base_cost + 1,
+            closed_door: Some(at),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tier1Delta {
     chunk: ChunkCoord,
@@ -404,6 +429,7 @@ struct Tier1Delta {
     used_flow_field: u8,
     invalidate_path: bool,
     needs_repath: bool,
+    pending_door: Option<StoreyPosition>,
     blocked: bool,
 }
 
@@ -439,6 +465,49 @@ fn is_cardinal_step(from: Point, to: Point) -> bool {
     cardinal_dir_idx(from, to).is_some()
 }
 
+/// Use the same local planner for both detailed simulation tiers.
+/// An object (a counter, a parked car, a wall) can be a valid destination
+/// without being a place to stand. Check incoming directed edges before
+/// committing a search to an impossible final step.
+fn plan_resident_leg(
+    router: &mut UnifiedPathRouter,
+    budget: &mut AStarBudget,
+    here: Point,
+    target: Point,
+    mut step: impl FnMut(Point, Point) -> Option<u32>,
+) -> Option<smallvec::SmallVec<[Point; 16]>> {
+    let distance = here
+        .x
+        .abs_diff(target.x)
+        .saturating_add(here.y.abs_diff(target.y));
+    let local = distance <= LOCAL_ASTAR_DIRECT_RANGE;
+    let approach = local
+        && !crate::nav::grid::DIRS.iter().any(|&(dx, dy, _)| {
+            let prev = Point::new(target.x.saturating_add(dx), target.y.saturating_add(dy));
+            prev.in_bounds() && step(prev, target).is_some()
+        });
+    if approach && distance <= 1 {
+        return None;
+    }
+    // One search covers both exact and partial routes. A short obstruction
+    // gets an initial neighborhood search. Long legs use the full budget.
+    let expansions = if local {
+        ((distance as usize + 8).pow(2)).min(LOCAL_ASTAR_MAX_EXPANSIONS)
+    } else {
+        LOCAL_ASTAR_PARTIAL_EXPANSIONS
+    };
+    router.plan_weighted_tiles_toward(
+        here,
+        target,
+        approach,
+        None,
+        expansions,
+        SIDEWALK_BASE_STEP_COST,
+        Some(budget),
+        step,
+    )
+}
+
 #[inline]
 fn direct_greedy_blocked_or_penalized_tier0<F>(
     here: Point,
@@ -463,7 +532,7 @@ where
             && let Some(c) = step_cost(cur, StoreyPosition { point: next, level })
         {
             any_open = true;
-            if c <= SIDEWALK_BASE_STEP_COST {
+            if c < ROADWAY_PENALTY_STEP_COST {
                 any_low_cost = true;
             }
         }
@@ -474,7 +543,7 @@ where
             && let Some(c) = step_cost(cur, StoreyPosition { point: next, level })
         {
             any_open = true;
-            if c <= SIDEWALK_BASE_STEP_COST {
+            if c < ROADWAY_PENALTY_STEP_COST {
                 any_low_cost = true;
             }
         }
@@ -981,7 +1050,7 @@ impl TierSim {
         step_cost_tier1: &T1,
         mut is_doorway: D,
         mut open_door: O,
-        mut close_door: C,
+        close_door: C,
     ) -> TierTickSummary
     where
         F: FnMut(
@@ -992,6 +1061,56 @@ impl TierSim {
         T1: Fn(Point, i8, usize, Point) -> Option<u32> + Sync,
         D: FnMut(StoreyPosition) -> Option<bool>,
         O: FnMut(StoreyPosition) -> bool,
+        C: FnMut(StoreyPosition),
+    {
+        self.step_with_access(
+            agents,
+            focus,
+            tick,
+            parallel_tier1,
+            vehicle_tiles,
+            vehicle_vos,
+            region,
+            protagonist_manual_vel,
+            |_, from, to, goal| step_cost_t0(from, to, goal),
+            &|_, from, level, dir, goal| {
+                step_cost_tier1(from, level, dir, goal).map(StepPlan::walk)
+            },
+            |_, to| is_doorway(to).map(|open| DoorState { anchor: to, open }),
+            |_, _, at| open_door(at),
+            close_door,
+        )
+    }
+
+    /// Actor-aware simulation entry point. The public callbacks above
+    /// remain usable by standalone crowd simulations without households.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_with_access<F, T1, D, O, C>(
+        &mut self,
+        agents: &mut AgentStore,
+        focus: Point,
+        tick: u64,
+        parallel_tier1: bool,
+        vehicle_tiles: &[Point],
+        vehicle_vos: &[DynamicVehicleVo],
+        region: Option<&RegionalWorld>,
+        protagonist_manual_vel: Option<(AgentId, [f32; 2])>,
+        mut step_cost_t0: F,
+        step_cost_tier1: &T1,
+        mut is_doorway: D,
+        mut open_door: O,
+        mut close_door: C,
+    ) -> TierTickSummary
+    where
+        F: FnMut(
+            AgentId,
+            worldgen::storeys::StoreyPosition,
+            worldgen::storeys::StoreyPosition,
+            worldgen::storeys::StoreyPosition,
+        ) -> Option<u32>,
+        T1: Fn(AgentId, Point, i8, usize, Point) -> Option<StepPlan> + Sync,
+        D: FnMut(StoreyPosition, StoreyPosition) -> Option<DoorState>,
+        O: FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
         C: FnMut(StoreyPosition),
     {
         let mut tier0_indices = std::mem::take(&mut self.tier0_scratch);
@@ -1119,7 +1238,7 @@ impl TierSim {
                     } else if let Some(wp) = path.current_step() {
                         let wp_pos = StoreyPosition { point: wp, level };
                         if is_cardinal_step(here, wp)
-                            && step_cost_t0(cur_pos, wp_pos, goal_pos).is_some()
+                            && step_cost_t0(id, cur_pos, wp_pos, goal_pos).is_some()
                         {
                             guided_next = Some((wp, true));
                         } else {
@@ -1135,7 +1254,7 @@ impl TierSim {
                 if guided_next.is_none()
                     && let Some(field) = self.flow_fields.get(goal_pos, nav_epoch)
                     && let Some(step) = field.next_step(here)
-                    && step_cost_t0(cur_pos, StoreyPosition { point: step, level }, goal_pos)
+                    && step_cost_t0(id, cur_pos, StoreyPosition { point: step, level }, goal_pos)
                         .is_some()
                 {
                     self.flow_field_steps_total = self.flow_field_steps_total.saturating_add(1);
@@ -1146,7 +1265,7 @@ impl TierSim {
                 if guided_next.is_none() {
                     let (greedy_blocked, road_penalized) =
                         direct_greedy_blocked_or_penalized_tier0(here, goal, level, &mut |f, t| {
-                            step_cost_t0(f, t, goal_pos)
+                            step_cost_t0(id, f, t, goal_pos)
                         });
                     if greedy_blocked || road_penalized || k.blocked_ticks >= 3 {
                         let on_cooldown =
@@ -1175,6 +1294,7 @@ impl TierSim {
                                     nav_epoch,
                                     |from_pt, to_pt| {
                                         step_cost_t0(
+                                            id,
                                             StoreyPosition {
                                                 point: from_pt,
                                                 level,
@@ -1189,6 +1309,7 @@ impl TierSim {
                                 );
                                 if let Some(step) = field.next_step(here)
                                     && step_cost_t0(
+                                        id,
                                         cur_pos,
                                         StoreyPosition { point: step, level },
                                         goal_pos,
@@ -1204,6 +1325,7 @@ impl TierSim {
                             if guided_next.is_none() {
                                 let mut plan_target = goal;
                                 if manhattan > LOCAL_ASTAR_DIRECT_RANGE
+                                    && level == 0
                                     && let Some(graph) = self.hpa_graph.as_ref()
                                     && self.router.plan_macro_polyline(
                                         graph,
@@ -1227,13 +1349,10 @@ impl TierSim {
                                     self.hpa_routes_total = self.hpa_routes_total.saturating_add(1);
                                 }
 
-                                let plan_dist = here
-                                    .x
-                                    .abs_diff(plan_target.x)
-                                    .saturating_add(here.y.abs_diff(plan_target.y));
                                 let deferred_before = self.astar_budget.deferred_this_tick;
                                 let mut weighted_step = |from_pt: Point, to_pt: Point| {
                                     step_cost_t0(
+                                        id,
                                         StoreyPosition {
                                             point: from_pt,
                                             level,
@@ -1245,44 +1364,13 @@ impl TierSim {
                                         goal_pos,
                                     )
                                 };
-                                let planned = if plan_dist <= LOCAL_ASTAR_DIRECT_RANGE {
-                                    let direct = self.router.plan_weighted_tiles(
-                                        here,
-                                        plan_target,
-                                        false,
-                                        None,
-                                        LOCAL_ASTAR_MAX_EXPANSIONS,
-                                        SIDEWALK_BASE_STEP_COST,
-                                        Some(&mut self.astar_budget),
-                                        &mut weighted_step,
-                                    );
-                                    if direct.is_some() {
-                                        direct
-                                    } else {
-                                        self.router.plan_weighted_tiles_toward(
-                                            here,
-                                            plan_target,
-                                            false,
-                                            None,
-                                            LOCAL_ASTAR_PARTIAL_EXPANSIONS,
-                                            SIDEWALK_BASE_STEP_COST,
-                                            Some(&mut self.astar_budget),
-                                            &mut weighted_step,
-                                        )
-                                    }
-                                } else {
-                                    self.router.plan_weighted_tiles_toward(
-                                        here,
-                                        plan_target,
-                                        false,
-                                        None,
-                                        LOCAL_ASTAR_PARTIAL_EXPANSIONS,
-                                        SIDEWALK_BASE_STEP_COST,
-                                        Some(&mut self.astar_budget),
-                                        &mut weighted_step,
-                                    )
-                                };
-
+                                let planned = plan_resident_leg(
+                                    &mut self.router,
+                                    &mut self.astar_budget,
+                                    here,
+                                    plan_target,
+                                    &mut weighted_step,
+                                );
                                 if let Some(waypoints) = planned
                                     && let Some(&first_step) = waypoints.first()
                                 {
@@ -1343,13 +1431,23 @@ impl TierSim {
                     let y_cand = (dy != 0).then_some(Point::new(here.x, here.y + dy.signum()));
                     let x_open = x_cand.is_some_and(|p| {
                         p.in_bounds()
-                            && step_cost_t0(cur_pos, StoreyPosition { point: p, level }, goal_pos)
-                                .is_some()
+                            && step_cost_t0(
+                                id,
+                                cur_pos,
+                                StoreyPosition { point: p, level },
+                                goal_pos,
+                            )
+                            .is_some()
                     });
                     let y_open = y_cand.is_some_and(|p| {
                         p.in_bounds()
-                            && step_cost_t0(cur_pos, StoreyPosition { point: p, level }, goal_pos)
-                                .is_some()
+                            && step_cost_t0(
+                                id,
+                                cur_pos,
+                                StoreyPosition { point: p, level },
+                                goal_pos,
+                            )
+                            .is_some()
                     });
                     let x_blocked = x_cand.is_some() && !x_open;
                     let y_blocked = y_cand.is_some() && !y_open;
@@ -1373,12 +1471,13 @@ impl TierSim {
             }
 
             if tier0_indices.len() == agents.kinematics.len() {
-                step_crowd_movements_with_scratch(
+                step_resident_movements(
                     &mut agents.kinematics,
+                    None,
                     &mut self.doors,
                     vehicle_tiles,
                     &mut self.crowd_scratch,
-                    |from, to| step_cost_t0(from, to, to).is_some(),
+                    |id, from, to| step_cost_t0(id, from, to, to).is_some(),
                     &mut is_doorway,
                     &mut open_door,
                     &mut close_door,
@@ -1387,12 +1486,13 @@ impl TierSim {
                 let mut local_k = std::mem::take(&mut self.local_k_scratch);
                 local_k.clear();
                 local_k.extend(tier0_indices.iter().map(|&i| agents.kinematics[i]));
-                step_crowd_movements_with_scratch(
+                step_resident_movements(
                     &mut local_k,
+                    Some(&tier0_indices),
                     &mut self.doors,
                     vehicle_tiles,
                     &mut self.crowd_scratch,
-                    |from, to| step_cost_t0(from, to, to).is_some(),
+                    |id, from, to| step_cost_t0(id, from, to, to).is_some(),
                     &mut is_doorway,
                     &mut open_door,
                     &mut close_door,
@@ -1427,7 +1527,9 @@ impl TierSim {
                         level: k.level,
                     };
                     if is_cardinal_step(orig_pt, raw_discrete)
-                        && step_cost_t0(orig_pos, disc_pos, goal_pos).is_some()
+                        && step_cost_t0(AgentId(slot as u32), orig_pos, disc_pos, goal_pos)
+                            .is_some()
+                        && is_doorway(orig_pos, disc_pos).is_none_or(|d| d.open)
                     {
                         raw_discrete
                     } else {
@@ -1484,8 +1586,8 @@ impl TierSim {
                         });
                     // Keep exact discrete tile transitions across legacy and `v400` non-grid
                     // doorway thresholds/approaches/interiors so room entry/exit stays 100% atomic.
-                    if is_doorway(orig_pos).is_some()
-                        || is_doorway(new_pos).is_some()
+                    if is_doorway(orig_pos, orig_pos).is_some()
+                        || is_doorway(orig_pos, new_pos).is_some()
                         || near_v400_door_or_interior
                     {
                         agents.kinematics[slot].pos_x = discrete_new_pt.x;
@@ -1603,9 +1705,13 @@ impl TierSim {
                     level: km.level,
                 };
 
+                let mut traversable = |from, to| {
+                    step_cost_t0(AgentId(slot as u32), from, to, goal_pos).is_some()
+                        && is_doorway(from, to).is_none_or(|d| d.open)
+                };
                 let invalid_tile = if new_pt != orig_pt {
-                    let step_ok = is_cardinal_step(orig_pt, new_pt)
-                        && step_cost_t0(orig_pos, new_pos, goal_pos).is_some();
+                    let step_ok =
+                        is_cardinal_step(orig_pt, new_pt) && traversable(orig_pos, new_pos);
                     let mid_x = StoreyPosition {
                         point: Point::new(new_pt.x, orig_pt.y),
                         level: orig_lvl,
@@ -1617,10 +1723,8 @@ impl TierSim {
                     let diag_ok = !is_cardinal_step(orig_pt, new_pt)
                         && orig_pt.x.abs_diff(new_pt.x) <= 1
                         && orig_pt.y.abs_diff(new_pt.y) <= 1
-                        && ((step_cost_t0(orig_pos, mid_x, goal_pos).is_some()
-                            && step_cost_t0(mid_x, new_pos, goal_pos).is_some())
-                            || (step_cost_t0(orig_pos, mid_y, goal_pos).is_some()
-                                && step_cost_t0(mid_y, new_pos, goal_pos).is_some()));
+                        && ((traversable(orig_pos, mid_x) && traversable(mid_x, new_pos))
+                            || (traversable(orig_pos, mid_y) && traversable(mid_y, new_pos)));
                     !step_ok && !diag_ok
                 } else {
                     false
@@ -1722,9 +1826,9 @@ impl TierSim {
                     let mut used_flow_field = 0u8;
                     let mut invalidate_path = false;
                     let mut needs_repath = false;
+                    let mut pending_door = None;
                     let wants_move = k.flags & (FLAG_SEATED | FLAG_SLEEPING) == 0
                         && (nx != k.goal_x || ny != k.goal_y);
-
                     if wants_move {
                         let goal_pos = StoreyPosition {
                             point: Point::new(k.goal_x, k.goal_y),
@@ -1745,96 +1849,75 @@ impl TierSim {
                                 break;
                             }
                             let here = Point::new(nx, ny);
-                            let mut stepped = false;
-
-                            if !invalidate_path
-                                && let Some(path) = cached
-                                && let Some(&wp) = path.waypoints.get(path_cursor)
-                            {
-                                if wp == here {
-                                    path_cursor += 1;
-                                    path_cursor_advance = path_cursor_advance.saturating_add(1);
-                                }
-                                if let Some(&wp) = path.waypoints.get(path_cursor) {
-                                    if let Some(dir_idx) = cardinal_dir_idx(here, wp)
-                                        && step_cost_tier1(here, k.level, dir_idx, goal_pos.point)
-                                            .is_some()
-                                    {
-                                        nx = wp.x;
-                                        ny = wp.y;
-                                        facing = dir_idx as u8;
+                            let quote =
+                                |dir| step_cost_tier1(id, here, k.level, dir, goal_pos.point);
+                            let cached_step =
+                                cached.filter(|_| !invalidate_path).and_then(|path| {
+                                    if path.waypoints.get(path_cursor) == Some(&here) {
                                         path_cursor += 1;
-                                        path_cursor_advance = path_cursor_advance.saturating_add(1);
-                                        steps_taken = steps_taken.saturating_add(1);
-                                        stepped = true;
-                                    } else {
-                                        invalidate_path = true;
+                                        path_cursor_advance += 1;
                                     }
-                                }
-                            }
-
-                            if !stepped
-                                && let Some(field) = flow_field
-                                && let Some(next_pt) = field.next_step(here)
-                                && let Some(dir_idx) = cardinal_dir_idx(here, next_pt)
-                                && step_cost_tier1(here, k.level, dir_idx, goal_pos.point)
-                                    .is_some_and(|c| c <= SIDEWALK_BASE_STEP_COST)
-                            {
-                                nx = next_pt.x;
-                                ny = next_pt.y;
-                                facing = dir_idx as u8;
-                                steps_taken = steps_taken.saturating_add(1);
-                                used_flow_field = used_flow_field.saturating_add(1);
-                                stepped = true;
-                            }
-
-                            if !stepped {
+                                    let next = *path.waypoints.get(path_cursor)?;
+                                    let step = cardinal_dir_idx(here, next)
+                                        .and_then(|dir| quote(dir).map(|plan| (dir, plan)));
+                                    invalidate_path = step.is_none();
+                                    step
+                                });
+                            let flow_step = || {
+                                let dir = cardinal_dir_idx(here, flow_field?.next_step(here)?)?;
+                                let plan = quote(dir)?;
+                                (plan.cost < ROADWAY_PENALTY_STEP_COST).then_some((dir, plan))
+                            };
+                            let mut follow_path = false;
+                            let mut follow_flow = false;
+                            let (dir, step) = if let Some(step) = cached_step {
+                                follow_path = true;
+                                step
+                            } else if let Some(step) = flow_step() {
+                                follow_flow = true;
+                                step
+                            } else {
                                 let dx = k.goal_x - nx;
                                 let dy = k.goal_y - ny;
-                                let mut tries = [255usize; 2];
-                                let mut n_tries = 0;
-                                if dx != 0 {
-                                    tries[n_tries] = if dx > 0 { 1 } else { 3 };
-                                    n_tries += 1;
+                                let candidates = [
+                                    (dx != 0).then_some(if dx > 0 { 1 } else { 3 }),
+                                    (dy != 0).then_some(if dy > 0 { 2 } else { 0 }),
+                                ];
+                                let best = candidates
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|dir| quote(dir).map(|step| (dir, step)))
+                                    .min_by_key(|(_, step)| step.cost);
+                                let Some((dir, step)) = best else {
+                                    needs_repath = true;
+                                    break;
+                                };
+                                if step.cost >= ROADWAY_PENALTY_STEP_COST && steps_taken == 0 {
+                                    needs_repath = true;
+                                    break;
                                 }
-                                if dy != 0 {
-                                    tries[n_tries] = if dy > 0 { 2 } else { 0 };
-                                    n_tries += 1;
-                                }
-                                let mut best_dir: Option<(u32, usize)> = None;
-                                for &dir_idx in &tries[..n_tries] {
-                                    if let Some(cost) =
-                                        step_cost_tier1(here, k.level, dir_idx, goal_pos.point)
-                                        && best_dir.is_none_or(|(bc, _)| cost < bc)
-                                    {
-                                        best_dir = Some((cost, dir_idx));
-                                    }
-                                }
-                                if let Some((cost, dir_idx)) = best_dir {
-                                    if cost > SIDEWALK_BASE_STEP_COST && steps_taken == 0 {
-                                        // Trigger weighted sidewalk A* replan rather than walking down the roadway.
-                                        needs_repath = true;
-                                        break;
-                                    }
-                                    let (ox, oy, _) = super::nav::grid::DIRS[dir_idx];
-                                    nx += ox;
-                                    ny += oy;
-                                    facing = dir_idx as u8;
-                                    steps_taken = steps_taken.saturating_add(1);
-                                    stepped = true;
-                                }
-                            }
-
-                            if !stepped {
-                                needs_repath = true;
+                                (dir, step)
+                            };
+                            if step.closed_door.is_some() {
+                                pending_door = step.closed_door;
                                 break;
                             }
+                            if follow_path {
+                                path_cursor += 1;
+                                path_cursor_advance += 1;
+                            }
+                            used_flow_field += u8::from(follow_flow);
+                            let (ox, oy, _) = crate::nav::grid::DIRS[dir];
+                            nx += ox;
+                            ny += oy;
+                            facing = dir as u8;
+                            steps_taken += 1;
                         }
                         if nx == k.goal_x && ny == k.goal_y {
                             jobs_add = 1;
                         }
                     }
-                    let blocked = wants_move && steps_taken == 0;
+                    let blocked = wants_move && steps_taken == 0 && pending_door.is_none();
                     let pt = Point::new(nx, ny);
                     Tier1Delta {
                         chunk: pt.chunk(),
@@ -1849,6 +1932,7 @@ impl TierSim {
                         used_flow_field,
                         invalidate_path,
                         needs_repath,
+                        pending_door,
                         blocked,
                     }
                 };
@@ -1877,6 +1961,18 @@ impl TierSim {
                 k.pos_x = d.new_x;
                 k.pos_y = d.new_y;
                 k.facing = d.new_facing;
+                if let Some(door) = d.pending_door
+                    && open_door(
+                        d.agent,
+                        StoreyPosition {
+                            point: d.point,
+                            level: k.level,
+                        },
+                        door,
+                    )
+                {
+                    self.doors.mark_opened_by_npc(door);
+                }
                 if k.pos_x == k.goal_x && k.pos_y == k.goal_y {
                     k.flags &= !FLAG_IN_TRANSIT;
                     k.blocked_ticks = 0;
@@ -1949,7 +2045,9 @@ impl TierSim {
                             let mut sidestep: Option<(u32, i32, i32, u8)> = None;
                             for (dir_idx, &(ox, oy, _)) in super::nav::grid::DIRS.iter().enumerate()
                             {
-                                if step_cost_tier1(here, level, dir_idx, goal).is_some() {
+                                if step_cost_tier1(d.agent, here, level, dir_idx, goal)
+                                    .is_some_and(|step| step.closed_door.is_none())
+                                {
                                     let cx = here.x + ox;
                                     let cy = here.y + oy;
                                     let dist =
@@ -1993,7 +2091,8 @@ impl TierSim {
                         nav_epoch,
                         |from_pt, to_pt| {
                             cardinal_dir_idx(from_pt, to_pt)
-                                .and_then(|dir| step_cost_tier1(from_pt, level, dir, goal))
+                                .and_then(|dir| step_cost_tier1(d.agent, from_pt, level, dir, goal))
+                                .map(|step| step.cost)
                         },
                     );
                     has_flow = true;
@@ -2004,6 +2103,7 @@ impl TierSim {
                 let mut ny = here.y;
                 let mut facing = k.facing;
                 let mut flow_steps = 0u64;
+                let mut stopped_at_door = false;
 
                 if has_flow && let Some(field) = self.flow_fields.get(goal_pos, nav_epoch) {
                     for _ in 0..remaining_steps {
@@ -2013,9 +2113,17 @@ impl TierSim {
                         let cur = Point::new(nx, ny);
                         if let Some(next_pt) = field.next_step(cur)
                             && let Some(dir_idx) = cardinal_dir_idx(cur, next_pt)
-                            && step_cost_tier1(cur, level, dir_idx, goal)
-                                .is_some_and(|c| c <= SIDEWALK_BASE_STEP_COST)
+                            && let Some(step) = step_cost_tier1(d.agent, cur, level, dir_idx, goal)
+                            && step.cost < ROADWAY_PENALTY_STEP_COST
                         {
+                            if let Some(door) = step.closed_door {
+                                if open_door(d.agent, StoreyPosition { point: cur, level }, door) {
+                                    self.doors.mark_opened_by_npc(door);
+                                }
+                                // Do not start another search after spending an action on the door.
+                                stopped_at_door = true;
+                                break;
+                            }
                             nx = next_pt.x;
                             ny = next_pt.y;
                             facing = dir_idx as u8;
@@ -2028,9 +2136,10 @@ impl TierSim {
                 self.flow_field_steps_total =
                     self.flow_field_steps_total.saturating_add(flow_steps);
 
-                if flow_steps == 0 {
+                if flow_steps == 0 && !stopped_at_door {
                     let mut plan_target = goal;
                     if manhattan > LOCAL_ASTAR_DIRECT_RANGE
+                        && level == 0
                         && let Some(graph) = self.hpa_graph.as_ref()
                     {
                         let mut hpa_steps = std::mem::take(&mut self.hpa_steps_scratch);
@@ -2056,54 +2165,19 @@ impl TierSim {
                         self.hpa_steps_scratch = hpa_steps;
                     }
 
-                    let plan_dist = here
-                        .x
-                        .abs_diff(plan_target.x)
-                        .saturating_add(here.y.abs_diff(plan_target.y));
                     let deferred_before = self.astar_budget.deferred_this_tick;
                     let weighted_step = |from_pt: Point, to_pt: Point| {
                         cardinal_dir_idx(from_pt, to_pt)
-                            .and_then(|dir| step_cost_tier1(from_pt, level, dir, goal))
+                            .and_then(|dir| step_cost_tier1(d.agent, from_pt, level, dir, goal))
+                            .map(|step| step.cost)
                     };
-                    let planned = if plan_dist <= LOCAL_ASTAR_DIRECT_RANGE {
-                        let direct = self.router.plan_weighted_tiles(
-                            here,
-                            plan_target,
-                            false,
-                            None,
-                            LOCAL_ASTAR_MAX_EXPANSIONS,
-                            SIDEWALK_BASE_STEP_COST,
-                            Some(&mut self.astar_budget),
-                            weighted_step,
-                        );
-                        if direct.is_some() {
-                            direct
-                        } else {
-                            // Partial A* fallback around angled non-grid streetwall blocks when exact goal
-                            // exceeds direct expansion budget.
-                            self.router.plan_weighted_tiles_toward(
-                                here,
-                                plan_target,
-                                false,
-                                None,
-                                LOCAL_ASTAR_PARTIAL_EXPANSIONS,
-                                SIDEWALK_BASE_STEP_COST,
-                                Some(&mut self.astar_budget),
-                                weighted_step,
-                            )
-                        }
-                    } else {
-                        self.router.plan_weighted_tiles_toward(
-                            here,
-                            plan_target,
-                            false,
-                            None,
-                            LOCAL_ASTAR_PARTIAL_EXPANSIONS,
-                            SIDEWALK_BASE_STEP_COST,
-                            Some(&mut self.astar_budget),
-                            weighted_step,
-                        )
-                    };
+                    let planned = plan_resident_leg(
+                        &mut self.router,
+                        &mut self.astar_budget,
+                        here,
+                        plan_target,
+                        weighted_step,
+                    );
                     if let Some(waypoints) = planned
                         && !waypoints.is_empty()
                     {
@@ -2118,8 +2192,19 @@ impl TierSim {
                                 break;
                             };
                             if let Some(dir_idx) = cardinal_dir_idx(cur, wp)
-                                && step_cost_tier1(cur, level, dir_idx, goal).is_some()
+                                && let Some(step) =
+                                    step_cost_tier1(d.agent, cur, level, dir_idx, goal)
                             {
+                                if let Some(door) = step.closed_door {
+                                    if open_door(
+                                        d.agent,
+                                        StoreyPosition { point: cur, level },
+                                        door,
+                                    ) {
+                                        self.doors.mark_opened_by_npc(door);
+                                    }
+                                    break;
+                                }
                                 nx = wp.x;
                                 ny = wp.y;
                                 facing = dir_idx as u8;
@@ -2456,6 +2541,9 @@ impl Crowd4000FastPath {
             + self.neighbor_scratch.capacity() * std::mem::size_of::<AgentId>()
     }
 }
+
+#[cfg(test)]
+mod access_tests;
 
 #[cfg(test)]
 mod crowd4000_tests {

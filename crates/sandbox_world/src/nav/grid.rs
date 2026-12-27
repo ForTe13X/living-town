@@ -98,6 +98,8 @@ struct CachedNavChunk {
 pub struct NavGrid {
     nav_epoch: u64,
     chunks: BoundedLru<(ChunkCoord, i8), CachedNavChunk>,
+    parking: super::ParkingIndex,
+    pinned: Option<Point>,
 }
 
 impl Default for NavGrid {
@@ -111,6 +113,23 @@ impl NavGrid {
         Self {
             nav_epoch: 1,
             chunks: BoundedLru::new(NAV_CHUNK_LRU_CAP),
+            parking: Default::default(),
+            pinned: None,
+        }
+    }
+
+    /// Only ground grids intersect parked vehicles. A changed session pin
+    /// can instead change ownership on every storey.
+    pub(crate) fn sync_street(&mut self, parking: &super::ParkingIndex, pinned: Option<Point>) {
+        if self.pinned != pinned {
+            self.chunks.clear();
+            self.pinned = pinned;
+        }
+        if !self.parking.same_snapshot(parking) {
+            self.chunks.retain(|&(coord, level), _| {
+                level != 0 || self.parking.same_neighborhood(parking, coord)
+            });
+            self.parking = parking.clone();
         }
     }
 
@@ -512,74 +531,55 @@ pub fn local_astar_weighted_with_scratch(
     w_den: u32,
     budget: Option<&mut AStarBudget>,
     scratch: &mut WeightedAStarScratch,
-    mut step_cost: impl FnMut(Point, Point) -> Option<u32>,
+    step_cost: impl FnMut(Point, Point) -> Option<u32>,
 ) -> Option<SmallVec<[Point; 16]>> {
-    let manhattan =
-        |a: Point, b: Point| -> u32 { a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) };
-    if start == goal || (adjacent && manhattan(start, goal) == 1) {
-        return Some(SmallVec::new());
-    }
-    if let Some(b) = budget
-        && !b.try_consume()
-    {
-        return None;
-    }
-
-    let h_scale = min_step_cost.max(1);
-    let wn = w_num.max(1);
-    let wd = w_den.max(1);
-    let heuristic = |a: Point, b: Point| -> u32 {
-        let rem = manhattan(a, b);
-        let eff = if adjacent { rem.saturating_sub(1) } else { rem };
-        eff.saturating_mul(h_scale).saturating_mul(wn) / wd
-    };
-
-    scratch.prepare();
-    scratch.upsert(start, 0, start);
-    scratch.open.push(Reverse(OpenNode {
-        f: heuristic(start, goal),
-        g: 0,
-        pt: start,
-    }));
-
-    let mut expansions = 0usize;
-    while let Some(Reverse(OpenNode { g, pt, .. })) = scratch.open.pop() {
-        if pt == goal || (adjacent && manhattan(pt, goal) == 1) {
-            return scratch.reconstruct(start, pt);
-        }
-        if g > scratch.get_g(pt) {
-            continue;
-        }
-        expansions += 1;
-        if expansions > max_expansions {
-            return None;
-        }
-        for (dx, dy, _) in DIRS {
-            let next = Point::new(pt.x + dx, pt.y + dy);
-            if !next.in_bounds() || !within_corridor_bounds(next, corridor_bounds) {
-                continue;
-            }
-            let Some(cost) = step_cost(pt, next) else {
-                continue;
-            };
-            let tent_g = g.saturating_add(cost.max(h_scale));
-            if tent_g < scratch.get_g(next) {
-                scratch.upsert(next, tent_g, pt);
-                scratch.open.push(Reverse(OpenNode {
-                    f: tent_g.saturating_add(heuristic(next, goal)),
-                    g: tent_g,
-                    pt: next,
-                }));
-            }
-        }
-    }
-    None
+    search_weighted::<false>(
+        start,
+        goal,
+        adjacent,
+        corridor_bounds,
+        max_expansions,
+        min_step_cost,
+        w_num,
+        w_den,
+        budget,
+        scratch,
+        step_cost,
+    )
 }
 
-/// Zero-allocation generation-stamped weighted local A* that falls back to the best frontier
-/// waypoint making progress toward `goal` when `max_expansions` is reached.
+/// Use the best reachable frontier when an exact route exceeds this search.
 #[allow(clippy::too_many_arguments)]
 pub fn local_astar_toward_weighted_with_scratch(
+    start: Point,
+    goal: Point,
+    adjacent: bool,
+    corridor_bounds: Option<[i32; 4]>,
+    max_expansions: usize,
+    min_step_cost: u32,
+    w_num: u32,
+    w_den: u32,
+    budget: Option<&mut AStarBudget>,
+    scratch: &mut WeightedAStarScratch,
+    step_cost: impl FnMut(Point, Point) -> Option<u32>,
+) -> Option<SmallVec<[Point; 16]>> {
+    search_weighted::<true>(
+        start,
+        goal,
+        adjacent,
+        corridor_bounds,
+        max_expansions,
+        min_step_cost,
+        w_num,
+        w_den,
+        budget,
+        scratch,
+        step_cost,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_weighted<const PARTIAL: bool>(
     start: Point,
     goal: Point,
     adjacent: bool,
@@ -633,7 +633,7 @@ pub fn local_astar_toward_weighted_with_scratch(
         if g > scratch.get_g(pt) {
             continue;
         }
-        if pt != start {
+        if PARTIAL && pt != start {
             let h = manhattan(pt, goal);
             if (h, g, pt.x, pt.y) < (best_h, best_g, best_node.x, best_node.y) {
                 best_node = pt;
@@ -643,7 +643,7 @@ pub fn local_astar_toward_weighted_with_scratch(
         }
         expansions += 1;
         if expansions > max_expansions {
-            return (best_node != start && best_h < start_h)
+            return (PARTIAL && best_node != start && best_h < start_h)
                 .then(|| scratch.reconstruct(start, best_node))
                 .flatten();
         }
@@ -652,11 +652,17 @@ pub fn local_astar_toward_weighted_with_scratch(
             if !next.in_bounds() || !within_corridor_bounds(next, corridor_bounds) {
                 continue;
             }
+            // Even the minimum legal edge cannot improve this node.
+            // Skip potentially expensive terrain and room resolution.
+            let known = scratch.get_g(next);
+            if g.saturating_add(h_scale) >= known {
+                continue;
+            }
             let Some(cost) = step_cost(pt, next) else {
                 continue;
             };
             let tent_g = g.saturating_add(cost.max(h_scale));
-            if tent_g < scratch.get_g(next) {
+            if tent_g < known {
                 scratch.upsert(next, tent_g, pt);
                 scratch.open.push(Reverse(OpenNode {
                     f: tent_g.saturating_add(heuristic(next, goal)),
@@ -666,12 +672,10 @@ pub fn local_astar_toward_weighted_with_scratch(
             }
         }
     }
-    (best_node != start && best_h < start_h)
+    (PARTIAL && best_node != start && best_h < start_h)
         .then(|| scratch.reconstruct(start, best_node))
         .flatten()
 }
-
-/// Weighted, optionally corridor-bounded local A* pathfinder (reuses thread-local generation-stamped scratch).
 #[allow(clippy::too_many_arguments)]
 pub fn local_astar_weighted(
     start: Point,

@@ -3210,11 +3210,20 @@ pub(super) fn animate(
             } else if let Some(stair) = &expedition.stair_motion {
                 let climb_sign = (stair.end.y - stair.start.y).signum();
                 let fwd_offs = gait.walk.foot_forward_offsets();
-                let riser_scale = 0.24 * climb_sign;
-                [
-                    (fwd_offs[0] * riser_scale).clamp(-0.22, 0.26),
-                    (fwd_offs[1] * riser_scale).clamp(-0.22, 0.26),
-                ]
+                if let Some(flight) = &stair.town_flight {
+                    let along = if climb_sign > 0. {
+                        stair.progress
+                    } else {
+                        1. - stair.progress
+                    };
+                    flight.foot_lifts(along, climb_sign, fwd_offs)
+                } else {
+                    let riser_scale = 0.24 * climb_sign;
+                    [
+                        (fwd_offs[0] * riser_scale).clamp(-0.22, 0.26),
+                        (fwd_offs[1] * riser_scale).clamp(-0.22, 0.26),
+                    ]
+                }
             } else if expedition.world.player_level() == 0
                 && !expedition.world.is_indoors()
                 && crate::terrain_active(
@@ -3336,17 +3345,15 @@ pub(super) fn animate(
                         .map(|f| furniture_heading(f.facing % 4))
                 })
                 .or_else(|| {
-                    let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
-                    else {
-                        return None;
-                    };
-                    let bldg = region.non_grid_building_at_door_or_interior(p)?;
-                    let fixtures = region.non_grid_interior_fixtures(bldg.id)?;
+                    let fixtures = expedition.world.active_non_grid_fixtures()?;
                     fixtures
                         .toilets
                         .iter()
+                        .filter(|f| {
+                            f.level == lvl
+                                && (f.point == p || fixtures.allows_step(lvl, p, f.point))
+                        })
                         .min_by_key(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y))
-                        .filter(|f| f.point.x.abs_diff(p.x) + f.point.y.abs_diff(p.y) <= 2)
                         .map(|f| furniture_heading(f.facing % 4))
                 })
                 .unwrap_or(gait.visual_heading)

@@ -686,32 +686,27 @@ impl HpaGraph {
 
         // 6. Tier-L0 Megaprojects (`CableStayedCrossing`, `GrandCentralStation`, `CathedralCistern`).
         for plan in region.megaprojects() {
-            let p0 = graph.add_portal(
-                StoreyPosition {
-                    point: plan.portals[0].point,
-                    level: 0,
-                },
-                PortalKind::BridgePortal,
-            );
-            let p1 = graph.add_portal(
-                StoreyPosition {
-                    point: plan.portals[1].point,
-                    level: 0,
-                },
-                PortalKind::BridgePortal,
-            );
-            let span_m = manhattan_pt(plan.portals[0].point, plan.portals[1].point)
-                .max(plan.length_m.round() as u32);
-            if plan.kind == MegaKind::CableStayedCrossing {
-                let mid = graph.add_portal(
-                    StoreyPosition {
-                        point: plan.anchor,
-                        level: 0,
-                    },
-                    PortalKind::BridgePortal,
-                );
-                graph.connect_road_leg(p0, mid, (span_m / 2).max(1), RoadClass::Highway);
-                graph.connect_road_leg(mid, p1, (span_m / 2).max(1), RoadClass::Highway);
+            let road = plan.kind == MegaKind::CableStayedCrossing;
+            let (ends, length) = if road {
+                let Some(banks) = region.cable_banks(plan.id) else {
+                    continue;
+                };
+                let endpoints = banks.map(|bank| {
+                    Point::new(bank.center[0].round() as i32, bank.center[1].round() as i32)
+                });
+                (
+                    endpoints,
+                    f64::from(plan.length_m) + banks[0].distance + banks[1].distance,
+                )
+            } else {
+                (plan.portals.map(|p| p.point), f64::from(plan.length_m))
+            };
+            let [p0, p1] = ends.map(|point| {
+                graph.add_portal(StoreyPosition { point, level: 0 }, PortalKind::BridgePortal)
+            });
+            let span_m = manhattan_pt(ends[0], ends[1]).max(length.ceil() as u32);
+            if road {
+                graph.connect_road_leg(p0, p1, span_m.max(1), RoadClass::Highway);
             } else {
                 graph.connect_bidir(p0, p1, span_m.max(1), TravelMode::Walk);
             }
@@ -720,7 +715,7 @@ impl HpaGraph {
                 if let Some((near_id, dist_m)) =
                     graph.nearest_ground_portal_excluding(ppt, 4_500, Some(p0), Some(p1))
                 {
-                    if dist_m <= 160 {
+                    if road && dist_m <= 160 {
                         graph.connect_road_leg(pid, near_id, dist_m, RoadClass::Collector);
                     } else {
                         graph.connect_non_motor_leg(pid, near_id, dist_m);

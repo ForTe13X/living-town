@@ -395,13 +395,34 @@ pub(super) fn audit_world_datum_grade_receipts_with(
         } else {
             world.height_cm(abutment_pt)
         };
-        let signed_deck_cm = if world.features.pcg_v2 {
-            stage1_pre_parcel_height_cm(world, mid_pt) + clearance_cm
-        } else {
-            crossing.deck_cm
-        };
         let obs_abutment_cm = height_cm_at(abutment_pt);
-        let obs_deck_cm = height_cm_at(mid_pt) + clearance_cm;
+        let (signed_deck_cm, obs_deck_cm) = if world.features.non_grid_towns {
+            // The post-fit deck comes from the actual bank-to-bank surface,
+            // independent of the channel height. Keep the bed observation
+            // in the audit as well, so a later earthwork cannot go unnoticed.
+            let fitted = world.road_decks_in_chunk(mid_pt.chunk());
+            let measured =
+                if let Some(deck) = fitted.iter().find(|d| d.crossing.span == crossing.span) {
+                    let [x, z] = crossing.span.start;
+                    let [u, v] = crossing.span.end;
+                    let station = (u - x).hypot(v - z) * 0.5;
+                    (deck.height_at(station, 0.) * 100.).round() as i32
+                } else if let Some(beam) = world.cable_at(mid_pt) {
+                    ((beam.height_m - super::CableDeck::PAVING_M) * 100.).round() as i32
+                } else {
+                    // Missing a physical span is itself an invalid elevation.
+                    -1
+                };
+            let bed_drift = height_cm_at(mid_pt) - stage1_pre_parcel_height_cm(world, mid_pt);
+            (crossing.deck_cm, measured + bed_drift)
+        } else {
+            let signed = if world.features.pcg_v2 {
+                stage1_pre_parcel_height_cm(world, mid_pt) + clearance_cm
+            } else {
+                crossing.deck_cm
+            };
+            (signed, height_cm_at(mid_pt) + clearance_cm)
+        };
         receipts.push(DatumGradeReceipt::sign_and_observe(
             seed,
             version,
@@ -522,6 +543,36 @@ pub(super) fn audit_world_datum_grade_receipts_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_decks_retain_their_own_survey_over_the_channel() {
+        for seed in [42, 573114, 99173] {
+            let world =
+                RegionalWorld::load_or_build_cached(seed, crate::PCG_V3_REGION_GENERATOR_VERSION)
+                    .unwrap();
+            let audit = world.audit_datum_grade_receipts();
+            let errors = audit
+                .receipts
+                .iter()
+                .filter(|r| r.drift_cm() != 0)
+                .take(3)
+                .collect::<Vec<_>>();
+            assert!(
+                audit.is_clean() && audit.bridge_count > 0,
+                "{seed} {errors:?}, {} bridges",
+                audit.bridge_count
+            );
+            let deck = audit
+                .receipts
+                .iter()
+                .find(|r| r.kind == DatumContactKind::Bridge)
+                .unwrap();
+            let bed = deck.secondary_anchor;
+            let moved =
+                world.audit_datum_grade_receipts_with(|p| world.height_cm(p) + i32::from(p == bed));
+            assert!(!moved.is_clean());
+        }
+    }
 
     #[test]
     fn datum_grade_receipts_prove_zero_post_stage_elevation_drift_across_seeds_42_and_573114() {

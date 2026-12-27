@@ -60,6 +60,21 @@ impl<K: Copy + Eq + Hash, V> BoundedLru<K, V> {
         self.map.contains_key(key)
     }
 
+    /// Evict selected entries while preserving the order of survivors.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        // take() swaps the last element into the vacated slot. Visit the
+        // replacement next, without allocating a temporary list of keys.
+        let mut i = 0;
+        while let Some(slot) = self.slots.get(i) {
+            if keep(&slot.key, &slot.value) {
+                i += 1;
+            } else {
+                let key = slot.key;
+                self.take(&key);
+            }
+        }
+    }
+
     pub fn peek(&self, key: &K) -> Option<&V> {
         let &idx = self.map.get(key)?;
         Some(&self.slots[idx].value)

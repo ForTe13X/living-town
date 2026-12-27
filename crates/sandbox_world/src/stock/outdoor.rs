@@ -228,10 +228,12 @@ impl OutdoorFixture<'_> {
 
 impl Sandbox {
     pub fn outdoor_fixture_blocks(&self, point: Point) -> bool {
-        if self.parking.vehicle_at(point).is_some() {
+        if self.parked_vehicle_blocks(point) {
             return true;
         }
-        if self.in_non_grid_cleared_area(point) {
+        if self.in_non_grid_cleared_area(point)
+            || matches!(self.worldgen(),crate::WorldSource::Region(region) if region.fitted_deck_at(point).is_some())
+        {
             return false;
         }
         matches!(self.worldgen(), crate::WorldSource::Region(region)

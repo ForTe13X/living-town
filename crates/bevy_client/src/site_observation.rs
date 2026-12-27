@@ -38,19 +38,14 @@ const PROFILE_WARMUP: Duration = Duration::from_secs(2);
 /// Consecutive post-chunk render frames with zero `Queued`/`Creating` pipelines required before
 /// declaring GPU shader compilation settled.
 const PIPELINE_SETTLE_STREAK_FRAMES: u32 = 4;
-/// Minimum post-chunk live updates before probing `01-arrival.png` so initial GLTFs & extended
+/// Minimum post-chunk render frames before probing `01-arrival.png` so initial GLTFs & extended
 /// materials have queued their specialized pipelines.
-const POST_CHUNK_WARMUP_UPDATES: u32 = 6;
+const POST_CHUNK_WARMUP_FRAMES: u32 = 6;
 /// Consecutive valid 3D center-viewport readback probes that must converge before `render_ready`.
 const REQUIRED_CONVERGED_PROBES: u32 = 2;
 /// Maximum valid 3D center-viewport probes before accepting a highly dynamic scene (e.g. moving
 /// traffic/rain) so convergence never deadlocks live captures.
 const MAX_DYNAMIC_VALID_PROBES: u32 = 6;
-/// Safety ceiling on waiting for `PipelineCache` idle (so an unrelated optional shader error
-/// never permanently stalls `--observe`).
-const PIPELINE_WAIT_CEILING: Duration = Duration::from_secs(25);
-const DX12_PIPELINE_WAIT_CEILING: Duration = Duration::from_secs(60);
-
 #[derive(Default)]
 struct PipelineReadinessCounters {
     render_app_installed: AtomicBool,
@@ -262,7 +257,8 @@ pub(crate) fn evaluate_scene_center_frame(
 ///    missing-pipeline silhouettes).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SceneReadinessTracker {
-    post_chunk_updates: u32,
+    post_chunk_frames: u32,
+    probe_generation: u64,
     last_render_frame: Option<u64>,
     last_ready_pipelines: usize,
     pipeline_stable_streak: u32,
@@ -273,52 +269,59 @@ pub(crate) struct SceneReadinessTracker {
 }
 
 impl SceneReadinessTracker {
+    /// A late readback cannot qualify a newer scene. Invalidate the entire
+    /// streak together if either the visible ring or the material set changes.
+    fn invalidate_probes(&mut self) {
+        if self.pipelines_settled {
+            self.probe_generation = self.probe_generation.wrapping_add(1);
+        }
+        self.pipelines_settled = false;
+        self.last_valid_metrics = None;
+        self.converged_probe_streak = 0;
+        self.valid_probe_count = 0;
+    }
+
     pub(crate) fn update_pipeline_gate(
         &mut self,
         snap: PipelineReadinessSnapshot,
-        elapsed: Duration,
-        dx12: bool,
+        chunks_ready: bool,
     ) -> bool {
-        self.post_chunk_updates = self.post_chunk_updates.saturating_add(1);
+        if !chunks_ready {
+            self.invalidate_probes();
+            self.last_render_frame = Some(snap.render_frames);
+            self.post_chunk_frames = 0;
+            self.pipeline_stable_streak = 0;
+            return false;
+        }
         if !snap.render_app_installed {
             self.pipelines_settled = true;
             return true;
         }
-        let ceiling = if dx12 {
-            DX12_PIPELINE_WAIT_CEILING
-        } else {
-            PIPELINE_WAIT_CEILING
-        };
-        if elapsed >= ceiling {
-            self.pipelines_settled = true;
-            return true;
-        }
-        if self.post_chunk_updates < POST_CHUNK_WARMUP_UPDATES {
-            return false;
-        }
-        let advanced_render_frame = self
+        let advanced = self
             .last_render_frame
             .is_none_or(|prev| snap.render_frames > prev);
-        if snap.total_pipelines > 0 && snap.ready_pipelines > 0 && snap.pending_pipelines == 0 {
-            if advanced_render_frame {
-                if snap.ready_pipelines == self.last_ready_pipelines {
-                    self.pipeline_stable_streak = self.pipeline_stable_streak.saturating_add(1);
-                } else {
-                    self.last_ready_pipelines = snap.ready_pipelines;
-                    self.pipeline_stable_streak = 1;
-                }
-                self.last_render_frame = Some(snap.render_frames);
-            }
-            if self.pipeline_stable_streak >= PIPELINE_SETTLE_STREAK_FRAMES {
-                self.pipelines_settled = true;
-                return true;
-            }
-        } else {
-            self.pipeline_stable_streak = 0;
-            self.last_ready_pipelines = snap.ready_pipelines;
+        if advanced {
             self.last_render_frame = Some(snap.render_frames);
+            self.post_chunk_frames = self.post_chunk_frames.saturating_add(1);
+        }
+        let ready =
+            snap.total_pipelines > 0 && snap.ready_pipelines > 0 && snap.pending_pipelines == 0;
+        if !ready || snap.ready_pipelines != self.last_ready_pipelines {
+            self.invalidate_probes();
+            self.last_ready_pipelines = snap.ready_pipelines;
+            self.pipeline_stable_streak = 0;
+        }
+        if ready && advanced && self.post_chunk_frames >= POST_CHUNK_WARMUP_FRAMES {
+            self.pipeline_stable_streak = self.pipeline_stable_streak.saturating_add(1);
+            self.pipelines_settled = self.pipeline_stable_streak >= PIPELINE_SETTLE_STREAK_FRAMES;
         }
         self.pipelines_settled
+    }
+
+    fn converged(&self) -> bool {
+        self.pipelines_settled
+            && (self.converged_probe_streak >= REQUIRED_CONVERGED_PROBES
+                || self.valid_probe_count >= MAX_DYNAMIC_VALID_PROBES)
     }
 
     pub(crate) fn observe_probe_metrics(&mut self, metrics: Option<SceneCenterMetrics>) -> bool {
@@ -345,8 +348,7 @@ impl SceneReadinessTracker {
             self.converged_probe_streak = 1;
         }
         self.last_valid_metrics = Some(curr);
-        self.converged_probe_streak >= REQUIRED_CONVERGED_PROBES
-            || self.valid_probe_count >= MAX_DYNAMIC_VALID_PROBES
+        self.converged()
     }
 }
 
@@ -887,6 +889,7 @@ pub(crate) struct Observation {
     first_frame_at: Option<Instant>,
     render_ready: bool,
     probe_pending: bool,
+    timeout_probe: Option<(Option<SceneCenterMetrics>, Image)>,
     readiness: SceneReadinessTracker,
     start_tick: Option<u64>,
     arrival: Option<Value>,
@@ -1002,6 +1005,7 @@ pub(super) fn install(
             first_frame_at: None,
             render_ready: false,
             probe_pending: false,
+            timeout_probe: None,
             readiness: SceneReadinessTracker::default(),
             start_tick: None,
             arrival: None,
@@ -1221,9 +1225,8 @@ fn record(
     mut exit: MessageWriter<AppExit>,
 ) {
     if !obs.render_ready {
-        // Start readiness and chunk-settle timers on the first live frame after `app.run()`
-        // enters `Update`, so synchronous pre-window world/asset setup never consumes the
-        // 12 s resident chunk-settle budget before streaming starts.
+        // This is a failure deadline only. CPU time spent loading is never
+        // counted as successfully rendered frames.
         let first_frame_elapsed = obs
             .first_frame_at
             .get_or_insert_with(Instant::now)
@@ -1235,7 +1238,24 @@ fn record(
             Duration::from_secs(90)
         };
         if first_frame_elapsed > ready_timeout {
-            eprintln!("Timed out waiting for a rendered scene before starting the observation");
+            let snapshot = pipeline_status
+                .as_deref()
+                .map(ObservationPipelineStatus::snapshot);
+            eprintln!(
+                "Timed out waiting for a rendered scene before starting the observation. Loaded {}/{} chunks. Pipeline {snapshot:?}. Probes {:?}",
+                exp.views.len(),
+                exp.world.resident().len(),
+                obs.readiness,
+            );
+            if let Some((metrics, probe)) = obs.timeout_probe.take() {
+                let path = exp.capture_dir.join("readiness-rejected.png");
+                eprintln!("Rejected frame {metrics:?} at {}", path.display());
+                if let Ok(img) = probe.try_into_dynamic()
+                    && let Err(error) = img.into_rgb8().save(&path)
+                {
+                    eprintln!("Failed to save rejected probe {error}");
+                }
+            }
             exit.write(AppExit::error());
             return;
         }
@@ -1243,26 +1263,23 @@ fn record(
             obs.render_ready = profile.warmup_ready(&exp, view.wall_time.elapsed());
             return;
         }
-        // Wait for the loading overlay to clear and the player's chunk + resident streaming ring
-        // (bounded at 12 s from first active frame) before checking GPU pipelines or readback.
-        let overlay_cleared = loading.as_deref().is_none_or(|l| l.ready);
-        let chunks_ready = overlay_cleared
-            && exp.views.contains_key(&exp.world.player().chunk())
-            && exp.views.len() >= exp.world.resident().len().max(1);
-        if !chunks_ready && first_frame_elapsed < Duration::from_secs(12) {
-            return;
-        }
+        let chunks_ready = loading.as_deref().is_none_or(|l| l.ready)
+            && (exp.proc_interior.is_some() || crate::streaming::initial_chunk_ring_settled(&exp));
         let snap = pipeline_status
             .as_deref()
             .map(ObservationPipelineStatus::snapshot)
             .unwrap_or_default();
-        if !obs
-            .readiness
-            .update_pipeline_gate(snap, first_frame_elapsed, dx12)
-        {
+        if !obs.readiness.update_pipeline_gate(snap, chunks_ready) {
+            return;
+        }
+        // Re-check the live gate after async readback before unlocking playback.
+        if obs.readiness.converged() {
+            obs.render_ready = true;
+            obs.timeout_probe = None;
             return;
         }
         if !obs.probe_pending {
+            let generation = obs.readiness.probe_generation;
             let target = exp
                 .capture_image
                 .as_ref()
@@ -1270,8 +1287,8 @@ fn record(
                     Screenshot::image(image.clone())
                 });
             commands.spawn(target).observe(
-                |shot: On<bevy::render::view::screenshot::ScreenshotCaptured>,
-                 mut observer: ResMut<Observation>| {
+                move |shot: On<bevy::render::view::screenshot::ScreenshotCaptured>,
+                      mut observer: ResMut<Observation>| {
                     let bgra = matches!(
                         shot.image.texture_descriptor.format,
                         TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
@@ -1284,7 +1301,18 @@ fn record(
                             bgra,
                         )
                     });
-                    observer.render_ready = observer.readiness.observe_probe_metrics(metrics);
+                    if generation != observer.readiness.probe_generation {
+                        observer.probe_pending = false;
+                        return;
+                    }
+                    let converged = observer.readiness.observe_probe_metrics(metrics);
+                    // Keep at most one late probe to diagnose a rejected view.
+                    if !converged
+                        && observer.timeout_probe.is_none()
+                        && first_frame_elapsed + Duration::from_secs(10) >= ready_timeout
+                    {
+                        observer.timeout_probe = Some((metrics, shot.image.clone()));
+                    }
                     observer.probe_pending = false;
                 },
             );
@@ -1551,6 +1579,50 @@ mod tests {
     }
 
     #[test]
+    fn stalled_loading_and_stale_probes_never_satisfy_the_capture_gate() {
+        let mut t = SceneReadinessTracker::default();
+        let mut s = PipelineReadinessSnapshot {
+            render_app_installed: true,
+            total_pipelines: 15,
+            ready_pipelines: 15,
+            ..default()
+        };
+        for frame in 1..=120 {
+            s.render_frames = frame;
+            assert!(!t.update_pipeline_gate(s, false));
+        }
+        // Main-world updates are not render frames.
+        for _ in 0..100 {
+            assert!(!t.update_pipeline_gate(s, true));
+        }
+        for _ in 0..POST_CHUNK_WARMUP_FRAMES + PIPELINE_SETTLE_STREAK_FRAMES {
+            s.render_frames += 1;
+            t.update_pipeline_gate(s, true);
+        }
+        assert!(t.pipelines_settled);
+        let sent = t.probe_generation;
+        t.converged_probe_streak = REQUIRED_CONVERGED_PROBES;
+        assert!(t.converged());
+        s.pending_pipelines = 1;
+        for _ in 0..150 {
+            s.render_frames += 1;
+            assert!(!t.update_pipeline_gate(s, true));
+        }
+        assert!(!t.converged());
+        assert_ne!(sent, t.probe_generation);
+        s.pending_pipelines = 0;
+        for _ in 0..PIPELINE_SETTLE_STREAK_FRAMES {
+            s.render_frames += 1;
+            t.update_pipeline_gate(s, true);
+        }
+        assert!(t.pipelines_settled && !t.converged());
+        let fresh = t.probe_generation;
+        assert!(!t.update_pipeline_gate(s, false));
+        assert_ne!(fresh, t.probe_generation);
+        assert_eq!(t.post_chunk_frames, 0);
+    }
+
+    #[test]
     fn scene_readiness_rejects_blank_skybox_hud_and_pending_pipelines_until_converged() {
         let w = 160u32;
         let h = 100u32;
@@ -1606,8 +1678,7 @@ mod tests {
                     ready_pipelines: 39,
                     render_frames: f,
                 },
-                Duration::from_secs(1),
-                false,
+                true,
             ));
         }
         let mut settled = false;
@@ -1620,8 +1691,7 @@ mod tests {
                     ready_pipelines: 42,
                     render_frames: f,
                 },
-                Duration::from_secs(2),
-                false,
+                true,
             );
         }
         assert!(
@@ -1670,8 +1740,7 @@ mod tests {
                 render_app_installed: false,
                 ..Default::default()
             },
-            Duration::from_millis(16),
-            false,
+            true,
         ));
     }
 }

@@ -5,6 +5,9 @@
 //! so Ring-1 chunk visuals, Ring-2 horizon massing (`distant_lod.rs`), and simulation collision &
 //! navigation (`sandbox_world`) always read the exact same geometry.
 
+pub(crate) mod camera;
+pub(super) mod interior;
+pub(crate) use interior::stairs::TownFlight;
 use std::f32::consts::FRAC_PI_2;
 
 use super::ImportedFixture;
@@ -13,10 +16,7 @@ use sandbox_world::Sandbox;
 use worldgen::{
     ChunkCoord, Point,
     design::{ArchitecturalGenre, RoofGrammar},
-    regional::{
-        NonGridBuilding, NonGridBuildingRole, NonGridFixtureAnchor, NonGridFixtureKind,
-        NonGridInteriorFixtures, NonGridParcel, NonGridTypology, ParcelUse, RegionalWorld,
-    },
+    regional::{NonGridBuilding, NonGridParcel, NonGridTypology, ParcelUse, RegionalWorld},
 };
 
 use super::{
@@ -61,6 +61,7 @@ pub struct NonGridInteriorKey {
     pub building_id: u64,
     pub level: i8,
     pub archviz: bool,
+    pub travelling: bool,
     pub force_exterior: bool,
 }
 
@@ -109,11 +110,19 @@ fn non_grid_obb_terrain_minmax(world: &Sandbox, b: &NonGridBuilding) -> (f32, f3
     }
 }
 
-/// Authoritative world-space base elevation for floor `level` of `b`, kept above sloped hillside
-/// terrain across the full footprint (`max_obb_terrain_y + 0.24 + level * storey_h`).
+// The shell stands on the plinth. Only the active floor adds its finished surface.
+// Keeping these distinct avoids coplanar foundation faces in the cutaway.
+const PLINTH_RISE: f32 = 0.24;
+const FLOOR_BUILDUP: f32 = 0.04;
+
+fn structural_floor_y(max_terrain: f32, b: &NonGridBuilding, level: i8) -> f32 {
+    max_terrain + PLINTH_RISE + f32::from(level.max(0)) * non_grid_storey_height(b)
+}
+
+/// World-space top of the finished walking surface across the full footprint.
 pub fn non_grid_floor_y(world: &Sandbox, b: &NonGridBuilding, level: i8) -> f32 {
     let (_, max_ty) = non_grid_obb_terrain_minmax(world, b);
-    max_ty + 0.24 + f32::from(level.max(0)) * non_grid_storey_height(b)
+    structural_floor_y(max_ty, b, level) + FLOOR_BUILDUP
 }
 
 struct GenreStyle {
@@ -270,48 +279,6 @@ pub(super) fn parcel_owner_chunk(parcel: &NonGridParcel) -> ChunkCoord {
         parcel.obb.center[1].floor() as i32,
     )
     .chunk()
-}
-
-pub(super) fn kept_legacy_ids(world: &Sandbox, region: &RegionalWorld) -> Vec<Point> {
-    let mut ids = Vec::with_capacity(4);
-    for id in region
-        .non_grid_default_kept_ids()
-        .into_iter()
-        .flatten()
-        .chain(world.pinned_legacy_building())
-        .chain(world.active_building_plan().map(|plan| plan.id))
-    {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
-pub(super) fn point_in_kept_building(
-    region: &RegionalWorld,
-    wx: f64,
-    wz: f64,
-    pad_m: f64,
-    kept_ids: &[Point],
-) -> bool {
-    if kept_ids.is_empty() {
-        return false;
-    }
-    let r = pad_m.ceil() as i32;
-    let cx = wx.round() as i32;
-    let cz = wz.round() as i32;
-    for dz in -r..=r {
-        for dx in -r..=r {
-            let pt = Point::new(cx + dx, cz + dz);
-            if let Some(id) = region.building_id_at(pt)
-                && kept_ids.contains(&id)
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Shared silhouette and diffuse-matched tints so Ring-2 distant LOD matches Ring-1 seamlessly.
@@ -2115,7 +2082,7 @@ fn emit_highrise_massing_profile(
     if include_plinth {
         draw_box_projected(
             sinks.batch,
-            center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+            center + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
             rot,
             Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
             plinth_tint,
@@ -2482,13 +2449,7 @@ pub(super) fn emit_non_grid_buildings(
         }
     }
 
-    for b in region.non_grid_buildings_in_chunk(coord) {
-        if pinned_legacy.is_some_and(|id| region.non_grid_building_overlaps_legacy(&b, id)) {
-            continue;
-        }
-        if b.use_kind == ParcelUse::PocketPark {
-            continue;
-        }
+    for b in region.solid_non_grid_buildings_in_chunk(coord, pinned_legacy) {
         if active_cutaway_obbs
             .iter()
             .any(|cobb| worldgen::obb_overlaps_sat(b.obb, *cobb, 0.75))
@@ -2510,7 +2471,7 @@ pub(super) fn emit_non_grid_buildings(
         } else {
             (0.0, 0.0)
         };
-        // Anchor exterior wall datum `wall_y0 = base_y + 0.24` identically to `non_grid_floor_y`
+        // Anchor exterior wall datum to the structural floor directly under the finish
         // (`max_obb_terrain_y + 0.24`), extending the stone plinth skirt down below `min_ty` so
         // uphill slopes never pierce interiors and downhill corners never hover.
         let base_y = if geom.relief.is_some() { max_ty } else { 0.032 };
@@ -2576,8 +2537,8 @@ pub(super) fn emit_non_grid_buildings(
         let trim_tint = color(st.trim_rgb, 1.0);
         let accent_tint = color(st.accent_rgb, 1.0);
         let storey_h = non_grid_storey_height(&b);
-        let wall_y0 = base_y + 0.24;
-        let plinth_h = 0.28 + relief_skirt;
+        let wall_y0 = structural_floor_y(base_y, &b, 0);
+        let plinth_h = PLINTH_RISE + relief_skirt;
         let patio_tint = color([0.82, 0.78, 0.72], 1.0);
         let court_lawn = color([0.73, 0.75, 0.71], 1.0);
         let plinth_tint = color([0.62, 0.61, 0.58], 1.0);
@@ -2612,7 +2573,7 @@ pub(super) fn emit_non_grid_buildings(
             NonGridTypology::SteppedPodiumTower if storeys >= 4 && hw >= 4.4 && hd >= 4.2 => {
                 draw_box_projected(
                     &mut geom.foundation,
-                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    center + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                     rot,
                     Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
                     plinth_tint,
@@ -2622,7 +2583,7 @@ pub(super) fn emit_non_grid_buildings(
             NonGridTypology::CornerAnchor => {
                 draw_box_projected(
                     &mut geom.foundation,
-                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    center + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                     rot,
                     Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
                     plinth_tint,
@@ -2643,7 +2604,7 @@ pub(super) fn emit_non_grid_buildings(
                 for (wc, whw, whd) in [(bar_c, hw, bar_hd), (wing_c, wing_hw, wing_hd)] {
                     draw_box_projected(
                         &mut geom.foundation,
-                        wc + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                        wc + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                         rot,
                         Vec3::new(whw * 2.0 + 0.08, plinth_h, whd * 2.0 + 0.08),
                         plinth_tint,
@@ -2705,7 +2666,7 @@ pub(super) fn emit_non_grid_buildings(
                 ] {
                     draw_box_projected(
                         &mut geom.foundation,
-                        wc + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                        wc + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                         rot,
                         Vec3::new(whw * 2.0 + 0.08, plinth_h, whd * 2.0 + 0.08),
                         plinth_tint,
@@ -2758,7 +2719,7 @@ pub(super) fn emit_non_grid_buildings(
                 };
                 draw_box_projected(
                     &mut geom.foundation,
-                    main_c + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    main_c + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                     rot,
                     Vec3::new(hw * 2.0 + 0.04, plinth_h, main_hd * 2.0 + 0.06),
                     plinth_tint,
@@ -2787,9 +2748,9 @@ pub(super) fn emit_non_grid_buildings(
             NonGridTypology::CivicHall => {
                 draw_box_projected(
                     &mut geom.foundation,
-                    center + Vec3::Y * (base_y + 0.24 - relief_skirt * 0.5),
+                    center + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                     rot,
-                    Vec3::new(hw * 2.0 + 0.28, plinth_h + 0.24, hd * 2.0 + 0.28),
+                    Vec3::new(hw * 2.0 + 0.28, plinth_h, hd * 2.0 + 0.28),
                     trim_tint,
                     Surface::TowerDressedStone,
                 );
@@ -2799,7 +2760,7 @@ pub(super) fn emit_non_grid_buildings(
                 let main_c = to_world(0.0, 0.0, -hd * 0.12);
                 draw_box_projected(
                     &mut geom.foundation,
-                    main_c + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    main_c + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                     rot,
                     Vec3::new(hw * 2.0 + 0.12, plinth_h, main_hd * 2.0 + 0.12),
                     plinth_tint,
@@ -2869,7 +2830,7 @@ pub(super) fn emit_non_grid_buildings(
             _ if storeys >= 5 && hw >= 4.4 && hd >= 4.2 => {
                 draw_box_projected(
                     &mut geom.foundation,
-                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    center + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                     rot,
                     Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
                     plinth_tint,
@@ -2879,7 +2840,7 @@ pub(super) fn emit_non_grid_buildings(
             _ => {
                 draw_box_projected(
                     &mut geom.foundation,
-                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    center + Vec3::Y * (base_y + (PLINTH_RISE - relief_skirt) * 0.5),
                     rot,
                     Vec3::new(hw * 2.0 + 0.08, plinth_h, hd * 2.0 + 0.08),
                     plinth_tint,
@@ -9671,12 +9632,14 @@ pub(crate) fn sync_active_non_grid_interior(
     } else {
         world.active_non_grid_building()
     };
+    let (level, travelling) = expedition.town_floor_view();
     let desired_key = desired_building.map(|b| NonGridInteriorKey {
         seed: world.seed(),
         version: world.generation_version(),
         building_id: b.id,
-        level: world.player_level(),
+        level,
         archviz,
+        travelling,
         force_exterior,
     });
 
@@ -9712,13 +9675,19 @@ pub(crate) fn sync_active_non_grid_interior(
         return;
     };
 
-    let level = world.player_level();
     let anchor_origin = Point::new(
         b.obb.center[0].floor() as i32,
         b.obb.center[1].floor() as i32,
     );
-    let (mut batch, fixture_count) =
-        build_active_non_grid_interior_batch(world, &b, fixtures, level, anchor_origin, archviz);
+    let (mut batch, fixture_count) = interior::build(
+        world,
+        &b,
+        fixtures,
+        level,
+        anchor_origin,
+        archviz,
+        travelling,
+    );
     batch.prebuild(assets.live.is_some(), anchor_origin);
 
     let root = commands
@@ -9732,1250 +9701,6 @@ pub(crate) fn sync_active_non_grid_interior(
     active.entity = Some(root);
     active.anchor_origin = Some(anchor_origin);
     active.fixture_count = fixture_count;
-}
-
-fn non_grid_interior_palette(
-    role: NonGridBuildingRole,
-) -> (Surface, Tint, Surface, Tint, Option<Tint>) {
-    match role {
-        NonGridBuildingRole::ResidentialHouse
-        | NonGridBuildingRole::ApartmentBlock
-        | NonGridBuildingRole::HotelLodging => (
-            Surface::LivingParquet,
-            color([0.78, 0.67, 0.52], 1.0),
-            Surface::UpperLimewash,
-            color([0.92, 0.89, 0.83], 1.0),
-            Some(color([0.56, 0.42, 0.34], 1.0)),
-        ),
-        NonGridBuildingRole::DinerCafe | NonGridBuildingRole::BarLounge => (
-            Surface::KitchenQuarry,
-            color([0.80, 0.74, 0.65], 1.0),
-            Surface::UpperLimewash,
-            color([0.91, 0.86, 0.78], 1.0),
-            (role == NonGridBuildingRole::BarLounge).then(|| color([0.48, 0.25, 0.24], 1.0)),
-        ),
-        NonGridBuildingRole::ClinicApothecary => (
-            Surface::ClinicalSheet,
-            color([0.85, 0.88, 0.86], 1.0),
-            Surface::ClinicalPlaster,
-            color([0.93, 0.95, 0.94], 1.0),
-            None,
-        ),
-        NonGridBuildingRole::GroceryShop => (
-            Surface::Terrazzo,
-            color([0.83, 0.81, 0.75], 1.0),
-            Surface::UpperLimewash,
-            color([0.93, 0.90, 0.84], 1.0),
-            None,
-        ),
-        NonGridBuildingRole::CivicHall => (
-            Surface::LibraryReadingOak,
-            color([0.75, 0.63, 0.48], 1.0),
-            Surface::AuditoriumPlaster,
-            color([0.92, 0.90, 0.85], 1.0),
-            Some(color([0.31, 0.43, 0.48], 1.0)),
-        ),
-        NonGridBuildingRole::CinemaEntertainment => (
-            Surface::CinemaAisleCarpet,
-            color([0.54, 0.26, 0.30], 1.0),
-            Surface::AuditoriumPlaster,
-            color([0.84, 0.80, 0.76], 1.0),
-            None,
-        ),
-        NonGridBuildingRole::WorkshopIndustrial | NonGridBuildingRole::WarehouseDepot => (
-            Surface::ShopConcrete,
-            color([0.72, 0.72, 0.70], 1.0),
-            Surface::Concrete,
-            color([0.86, 0.85, 0.82], 1.0),
-            None,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_non_grid_interior_wall(
-    batch: &mut Batch,
-    center: Vec3,
-    rot: Quat,
-    along_x: bool,
-    perp_coord: f32,
-    inward_sign: f32,
-    a0: f32,
-    a1: f32,
-    base_y: f32,
-    wall_h: f32,
-    wall_t: f32,
-    wall_tint: Tint,
-    wall_surf: Surface,
-    archviz: bool,
-    is_party: bool,
-    door_along: Option<f32>,
-) {
-    let span = a1 - a0;
-    if span < 0.12 {
-        return;
-    }
-    let oak_trim = color([0.44, 0.30, 0.18], 1.0);
-    let door_jamb = color([0.36, 0.24, 0.15], 1.0);
-    let poche_cap = color(LINDEN_POCHE_RGB, 1.0);
-    let crown_tint = color([0.95, 0.94, 0.90], 1.0);
-    let baseboard_h = 0.125_f32;
-    let crown_h = 0.085_f32;
-    let cap_h = 0.056_f32;
-
-    let emit_box = |batch: &mut Batch,
-                    lo: f32,
-                    hi: f32,
-                    y0: f32,
-                    y1: f32,
-                    p_off: f32,
-                    thick: f32,
-                    tint: Tint,
-                    surf: Surface| {
-        let len = hi - lo;
-        let h = y1 - y0;
-        if len < 0.03 || h < 0.01 {
-            return;
-        }
-        let mid_a = 0.5 * (lo + hi);
-        let mid_y = 0.5 * (y0 + y1);
-        let (local_pos, size) = if along_x {
-            (
-                Vec3::new(mid_a, mid_y, perp_coord + p_off),
-                Vec3::new(len, h, thick),
-            )
-        } else {
-            (
-                Vec3::new(perp_coord + p_off, mid_y, mid_a),
-                Vec3::new(thick, h, len),
-            )
-        };
-        draw_box_projected(batch, center + rot * local_pos, rot, size, tint, surf);
-    };
-
-    // Collect ordered openings `(lo, hi, sill_h, head_h)` along `[a0, a1]`.
-    let mut openings: Vec<(f32, f32, f32, f32)> = Vec::new();
-    let door_half = 0.64_f32;
-    if let Some(da) = door_along {
-        let min_c = a0 + door_half + 0.18;
-        let max_c = a1 - door_half - 0.18;
-        if max_c >= min_c {
-            let dc = da.clamp(min_c, max_c);
-            openings.push((dc - door_half, dc + door_half, 0.0, 2.18_f32.min(wall_h)));
-        }
-    }
-    if archviz && !is_party && wall_h >= 2.10 {
-        let sill_h = 0.90_f32;
-        let head_h = (wall_h - 0.42).max(1.55);
-        let win_half = 0.60_f32;
-        let start = a0 + 1.05;
-        let end = a1 - 1.05;
-        if end > start {
-            let count = (((end - start) / 3.2).floor() as usize + 1).clamp(1, 4);
-            for i in 0..count {
-                let frac = if count == 1 {
-                    0.5
-                } else {
-                    i as f32 / (count - 1) as f32
-                };
-                let wx = start + (end - start) * frac;
-                let wlo = wx - win_half;
-                let whi = wx + win_half;
-                let clashes_door = openings
-                    .iter()
-                    .any(|&(olo, ohi, _, _)| whi > olo - 0.45 && wlo < ohi + 0.45);
-                if !clashes_door && wlo > a0 + 0.25 && whi < a1 - 0.25 {
-                    openings.push((wlo, whi, sill_h, head_h));
-                }
-            }
-        }
-    }
-    openings.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let in_base_off = inward_sign * (wall_t * 0.5 + 0.009);
-    let in_crown_off = inward_sign * (wall_t * 0.5 + 0.012);
-    let mut cursor = a0;
-
-    for (olo, ohi, sill_h, head_h) in openings {
-        if olo > cursor + 0.03 {
-            emit_box(
-                batch,
-                cursor,
-                olo,
-                base_y,
-                base_y + wall_h,
-                0.0,
-                wall_t,
-                wall_tint,
-                wall_surf,
-            );
-            emit_box(
-                batch,
-                cursor,
-                olo,
-                base_y,
-                base_y + baseboard_h,
-                in_base_off,
-                0.018,
-                oak_trim,
-                Surface::Oak,
-            );
-            if archviz {
-                emit_box(
-                    batch,
-                    cursor,
-                    olo,
-                    base_y + wall_h - crown_h,
-                    base_y + wall_h,
-                    in_crown_off,
-                    0.024,
-                    crown_tint,
-                    Surface::UpperLimewash,
-                );
-            } else {
-                emit_box(
-                    batch,
-                    cursor,
-                    olo,
-                    base_y + wall_h,
-                    base_y + wall_h + cap_h,
-                    0.0,
-                    wall_t + 0.02,
-                    poche_cap,
-                    LINDEN_POCHE_SURFACE,
-                );
-            }
-        }
-
-        if sill_h > 0.02 {
-            // Daylight window bay: lower apron wall, oak sill/jambs/mullion, upper header.
-            emit_box(
-                batch,
-                olo,
-                ohi,
-                base_y,
-                base_y + sill_h,
-                0.0,
-                wall_t,
-                wall_tint,
-                wall_surf,
-            );
-            emit_box(
-                batch,
-                olo,
-                ohi,
-                base_y,
-                base_y + baseboard_h,
-                in_base_off,
-                0.018,
-                oak_trim,
-                Surface::Oak,
-            );
-            emit_box(
-                batch,
-                olo - 0.04,
-                ohi + 0.04,
-                base_y + sill_h,
-                base_y + sill_h + 0.05,
-                inward_sign * 0.02,
-                wall_t + 0.06,
-                oak_trim,
-                Surface::Oak,
-            );
-            emit_box(
-                batch,
-                olo,
-                olo + 0.055,
-                base_y + sill_h + 0.05,
-                base_y + head_h,
-                0.0,
-                wall_t + 0.01,
-                oak_trim,
-                Surface::Oak,
-            );
-            emit_box(
-                batch,
-                ohi - 0.055,
-                ohi,
-                base_y + sill_h + 0.05,
-                base_y + head_h,
-                0.0,
-                wall_t + 0.01,
-                oak_trim,
-                Surface::Oak,
-            );
-            let mid = 0.5 * (olo + ohi);
-            emit_box(
-                batch,
-                mid - 0.02,
-                mid + 0.02,
-                base_y + sill_h + 0.05,
-                base_y + head_h,
-                0.0,
-                0.045,
-                oak_trim,
-                Surface::Oak,
-            );
-        } else {
-            // Walkable doorway aligned to `b.door_world`: oak threshold & jamb casings.
-            emit_box(
-                batch,
-                olo,
-                ohi,
-                base_y,
-                base_y + 0.018,
-                0.0,
-                wall_t + 0.04,
-                door_jamb,
-                Surface::DoorTimber,
-            );
-            emit_box(
-                batch,
-                olo,
-                olo + 0.075,
-                base_y,
-                base_y + head_h,
-                0.0,
-                wall_t + 0.025,
-                door_jamb,
-                Surface::DoorTimber,
-            );
-            emit_box(
-                batch,
-                ohi - 0.075,
-                ohi,
-                base_y,
-                base_y + head_h,
-                0.0,
-                wall_t + 0.025,
-                door_jamb,
-                Surface::DoorTimber,
-            );
-        }
-
-        if archviz && wall_h - head_h > 0.04 {
-            emit_box(
-                batch,
-                olo,
-                ohi,
-                base_y + head_h,
-                base_y + wall_h,
-                0.0,
-                wall_t,
-                wall_tint,
-                wall_surf,
-            );
-            emit_box(
-                batch,
-                olo - 0.03,
-                ohi + 0.03,
-                base_y + head_h - 0.04,
-                base_y + head_h + 0.02,
-                0.0,
-                wall_t + 0.03,
-                oak_trim,
-                Surface::Oak,
-            );
-            emit_box(
-                batch,
-                olo,
-                ohi,
-                base_y + wall_h - crown_h,
-                base_y + wall_h,
-                in_crown_off,
-                0.024,
-                crown_tint,
-                Surface::UpperLimewash,
-            );
-        }
-        cursor = ohi;
-    }
-
-    if a1 > cursor + 0.03 {
-        emit_box(
-            batch,
-            cursor,
-            a1,
-            base_y,
-            base_y + wall_h,
-            0.0,
-            wall_t,
-            wall_tint,
-            wall_surf,
-        );
-        emit_box(
-            batch,
-            cursor,
-            a1,
-            base_y,
-            base_y + baseboard_h,
-            in_base_off,
-            0.018,
-            oak_trim,
-            Surface::Oak,
-        );
-        if archviz {
-            emit_box(
-                batch,
-                cursor,
-                a1,
-                base_y + wall_h - crown_h,
-                base_y + wall_h,
-                in_crown_off,
-                0.024,
-                crown_tint,
-                Surface::UpperLimewash,
-            );
-        } else {
-            emit_box(
-                batch,
-                cursor,
-                a1,
-                base_y + wall_h,
-                base_y + wall_h + cap_h,
-                0.0,
-                wall_t + 0.02,
-                poche_cap,
-                LINDEN_POCHE_SURFACE,
-            );
-        }
-    }
-}
-
-fn emit_non_grid_interior_fixture_prop(
-    batch: &mut Batch,
-    base: Vec3,
-    rot: Quat,
-    anchor: NonGridFixtureAnchor,
-    role: NonGridBuildingRole,
-    style_hash: u64,
-) {
-    let oak = color([0.56, 0.39, 0.24], 1.0);
-    let walnut = color([0.38, 0.25, 0.16], 1.0);
-    let pine = color([0.74, 0.60, 0.42], 1.0);
-    let porcelain = color([0.93, 0.93, 0.91], 1.0);
-    let steel = color([0.72, 0.75, 0.78], 1.0);
-    let dark_iron = color([0.22, 0.24, 0.27], 1.0);
-    let linen = color([0.92, 0.90, 0.85], 1.0);
-    let brass = color([0.80, 0.65, 0.30], 1.0);
-    let h = style_hash
-        ^ ((anchor.point.x as u64).wrapping_mul(0x9e37_79b9))
-        ^ ((anchor.point.y as u64).wrapping_mul(0x85eb_ca6b));
-    let bedding_palette = [
-        color([0.28, 0.44, 0.56], 1.0),
-        color([0.62, 0.34, 0.28], 1.0),
-        color([0.32, 0.48, 0.38], 1.0),
-        color([0.54, 0.44, 0.30], 1.0),
-    ];
-    let blanket = bedding_palette[(h as usize) % bedding_palette.len()];
-    let goods_palette = [
-        color([0.74, 0.30, 0.24], 1.0),
-        color([0.30, 0.54, 0.34], 1.0),
-        color([0.82, 0.66, 0.28], 1.0),
-        color([0.26, 0.42, 0.62], 1.0),
-        color([0.78, 0.52, 0.30], 1.0),
-    ];
-
-    let part = |batch: &mut Batch, local: Vec3, size: Vec3, tint: Tint, surf: Surface| {
-        draw_box_projected(batch, base + rot * local, rot, size, tint, surf);
-    };
-
-    match anchor.kind {
-        NonGridFixtureKind::Bed => {
-            if role == NonGridBuildingRole::ClinicApothecary {
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.24, 0.0),
-                    Vec3::new(1.02, 0.40, 1.88),
-                    steel,
-                    Surface::Sheet,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.50, 0.0),
-                    Vec3::new(0.96, 0.16, 1.80),
-                    color([0.92, 0.94, 0.93], 1.0),
-                    Surface::ClinicalSheet,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.60, 0.34),
-                    Vec3::new(0.92, 0.08, 0.92),
-                    color([0.54, 0.72, 0.68], 1.0),
-                    Surface::Felt,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.62, -0.66),
-                    Vec3::new(0.68, 0.12, 0.34),
-                    linen,
-                    Surface::Felt,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.56, -0.92),
-                    Vec3::new(1.04, 0.76, 0.07),
-                    steel,
-                    Surface::Sheet,
-                );
-            } else {
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.20, 0.0),
-                    Vec3::new(1.24, 0.34, 1.82),
-                    oak,
-                    Surface::Oak,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.44, 0.0),
-                    Vec3::new(1.16, 0.18, 1.74),
-                    linen,
-                    Surface::Felt,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.50, 0.26),
-                    Vec3::new(1.18, 0.12, 1.12),
-                    blanket,
-                    Surface::Felt,
-                );
-                for px in [-0.28_f32, 0.28] {
-                    part(
-                        batch,
-                        Vec3::new(px, 0.58, -0.60),
-                        Vec3::new(0.46, 0.12, 0.32),
-                        linen,
-                        Surface::Felt,
-                    );
-                }
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.52, -0.88),
-                    Vec3::new(1.28, 0.88, 0.09),
-                    walnut,
-                    Surface::Oak,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.84, 0.26, -0.62),
-                    Vec3::new(0.38, 0.52, 0.38),
-                    oak,
-                    Surface::Oak,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.84, 0.64, -0.62),
-                    Vec3::new(0.18, 0.22, 0.18),
-                    brass,
-                    Surface::Felt,
-                );
-            }
-        }
-        NonGridFixtureKind::Toilet => {
-            part(
-                batch,
-                Vec3::new(0.0, 0.19, 0.08),
-                Vec3::new(0.38, 0.38, 0.48),
-                porcelain,
-                Surface::ResidentialLimestone,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.40, 0.10),
-                Vec3::new(0.42, 0.05, 0.46),
-                linen,
-                Surface::ResidentialLimestone,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.56, -0.22),
-                Vec3::new(0.44, 0.48, 0.20),
-                porcelain,
-                Surface::ResidentialLimestone,
-            );
-            part(
-                batch,
-                Vec3::new(0.24, 0.72, -0.20),
-                Vec3::new(0.08, 0.04, 0.04),
-                steel,
-                Surface::Sheet,
-            );
-        }
-        NonGridFixtureKind::Shower => {
-            part(
-                batch,
-                Vec3::new(0.0, 0.05, 0.0),
-                Vec3::new(0.92, 0.10, 0.92),
-                color([0.86, 0.88, 0.89], 1.0),
-                Surface::KitchenQuarry,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.92, -0.42),
-                Vec3::new(0.92, 1.72, 0.08),
-                color([0.88, 0.91, 0.92], 1.0),
-                Surface::ClinicalPlaster,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.15, -0.34),
-                Vec3::new(0.05, 1.40, 0.05),
-                steel,
-                Surface::Sheet,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.82, -0.22),
-                Vec3::new(0.22, 0.05, 0.26),
-                steel,
-                Surface::Sheet,
-            );
-            part(
-                batch,
-                Vec3::new(0.36, 1.02, -0.32),
-                Vec3::new(0.18, 0.42, 0.06),
-                color([0.42, 0.62, 0.70], 1.0),
-                Surface::Felt,
-            );
-        }
-        NonGridFixtureKind::Vanity => {
-            part(
-                batch,
-                Vec3::new(0.0, 0.39, 0.0),
-                Vec3::new(0.76, 0.78, 0.48),
-                oak,
-                Surface::Oak,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.81, 0.0),
-                Vec3::new(0.82, 0.07, 0.52),
-                porcelain,
-                Surface::ResidentialLimestone,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.92, -0.14),
-                Vec3::new(0.06, 0.18, 0.10),
-                steel,
-                Surface::Sheet,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.36, -0.20),
-                Vec3::new(0.64, 0.66, 0.05),
-                walnut,
-                Surface::Oak,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.36, -0.17),
-                Vec3::new(0.54, 0.56, 0.03),
-                color([0.62, 0.72, 0.78], 1.0),
-                Surface::Concrete,
-            );
-        }
-        NonGridFixtureKind::Stove => {
-            let body_surf = if matches!(
-                role,
-                NonGridBuildingRole::DinerCafe | NonGridBuildingRole::HotelLodging
-            ) {
-                Surface::Sheet
-            } else {
-                Surface::Concrete
-            };
-            let body_tint = if body_surf == Surface::Sheet {
-                steel
-            } else {
-                color([0.30, 0.32, 0.35], 1.0)
-            };
-            part(
-                batch,
-                Vec3::new(0.0, 0.43, 0.0),
-                Vec3::new(0.86, 0.86, 0.68),
-                body_tint,
-                body_surf,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.68, 0.35),
-                Vec3::new(0.64, 0.05, 0.05),
-                steel,
-                Surface::Sheet,
-            );
-            for (bx, bz) in [(-0.20, -0.14), (0.20, -0.14), (-0.20, 0.14), (0.20, 0.14)] {
-                part(
-                    batch,
-                    Vec3::new(bx, 0.88, bz),
-                    Vec3::new(0.22, 0.03, 0.22),
-                    dark_iron,
-                    Surface::Concrete,
-                );
-            }
-            part(
-                batch,
-                Vec3::new(-0.20, 0.96, 0.14),
-                Vec3::new(0.24, 0.14, 0.24),
-                color([0.74, 0.44, 0.26], 1.0),
-                Surface::Sheet,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.04, -0.30),
-                Vec3::new(0.86, 0.36, 0.08),
-                color([0.84, 0.84, 0.80], 1.0),
-                Surface::KitchenQuarry,
-            );
-        }
-        NonGridFixtureKind::Fridge => {
-            part(
-                batch,
-                Vec3::new(0.0, 0.86, 0.0),
-                Vec3::new(0.72, 1.72, 0.66),
-                color([0.89, 0.91, 0.92], 1.0),
-                Surface::ClinicalPlaster,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.24, 0.335),
-                Vec3::new(0.70, 0.025, 0.02),
-                dark_iron,
-                Surface::Sheet,
-            );
-            for hy in [0.90_f32, 1.46] {
-                part(
-                    batch,
-                    Vec3::new(0.24, hy, 0.355),
-                    Vec3::new(0.04, 0.28, 0.04),
-                    steel,
-                    Surface::Sheet,
-                );
-            }
-        }
-        NonGridFixtureKind::DiningSeat => {
-            // Table + paired cushioned timber dining chair.
-            part(
-                batch,
-                Vec3::new(0.0, 0.74, 0.0),
-                Vec3::new(0.84, 0.06, 0.74),
-                oak,
-                Surface::Oak,
-            );
-            for (lx, lz) in [(-0.34, -0.28), (0.34, -0.28), (-0.34, 0.28), (0.34, 0.28)] {
-                part(
-                    batch,
-                    Vec3::new(lx, 0.36, lz),
-                    Vec3::new(0.07, 0.72, 0.07),
-                    walnut,
-                    Surface::Oak,
-                );
-            }
-            part(
-                batch,
-                Vec3::new(-0.14, 0.79, 0.0),
-                Vec3::new(0.24, 0.03, 0.24),
-                porcelain,
-                Surface::ResidentialLimestone,
-            );
-            part(
-                batch,
-                Vec3::new(0.18, 0.81, -0.06),
-                Vec3::new(0.09, 0.10, 0.09),
-                color([0.30, 0.48, 0.54], 1.0),
-                Surface::ResidentialLimestone,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.44, 0.48),
-                Vec3::new(0.42, 0.07, 0.40),
-                blanket,
-                Surface::CinemaCloth,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.72, 0.66),
-                Vec3::new(0.42, 0.50, 0.06),
-                oak,
-                Surface::Oak,
-            );
-            for (cx, cz) in [(-0.17, 0.32), (0.17, 0.32), (-0.17, 0.64), (0.17, 0.64)] {
-                part(
-                    batch,
-                    Vec3::new(cx, 0.22, cz),
-                    Vec3::new(0.055, 0.44, 0.055),
-                    walnut,
-                    Surface::Oak,
-                );
-            }
-        }
-        NonGridFixtureKind::Workstation => {
-            if role == NonGridBuildingRole::WorkshopIndustrial {
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.84, 0.0),
-                    Vec3::new(1.24, 0.09, 0.66),
-                    pine,
-                    Surface::Oak,
-                );
-                for (lx, lz) in [(-0.54, -0.26), (0.54, -0.26), (-0.54, 0.26), (0.54, 0.26)] {
-                    part(
-                        batch,
-                        Vec3::new(lx, 0.40, lz),
-                        Vec3::new(0.08, 0.80, 0.08),
-                        dark_iron,
-                        Surface::Sheet,
-                    );
-                }
-                part(
-                    batch,
-                    Vec3::new(-0.34, 0.98, 0.08),
-                    Vec3::new(0.32, 0.18, 0.20),
-                    color([0.68, 0.24, 0.20], 1.0),
-                    Surface::Sheet,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.36, 0.95, -0.06),
-                    Vec3::new(0.20, 0.14, 0.24),
-                    steel,
-                    Surface::Sheet,
-                );
-            } else {
-                // Polished service / checkout / office desk with register/monitor.
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.45, 0.0),
-                    Vec3::new(1.18, 0.90, 0.56),
-                    oak,
-                    Surface::Oak,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.0, 0.93, 0.0),
-                    Vec3::new(1.24, 0.07, 0.62),
-                    porcelain,
-                    Surface::ResidentialLimestone,
-                );
-                part(
-                    batch,
-                    Vec3::new(-0.22, 1.12, -0.04),
-                    Vec3::new(0.34, 0.28, 0.22),
-                    dark_iron,
-                    Surface::Concrete,
-                );
-                part(
-                    batch,
-                    Vec3::new(0.28, 1.00, 0.04),
-                    Vec3::new(0.28, 0.06, 0.22),
-                    linen,
-                    Surface::Felt,
-                );
-            }
-        }
-        NonGridFixtureKind::RetailShelf => {
-            let rack_surf = if role == NonGridBuildingRole::WarehouseDepot {
-                Surface::Sheet
-            } else {
-                Surface::Oak
-            };
-            let rack_tint = if rack_surf == Surface::Sheet {
-                steel
-            } else {
-                oak
-            };
-            for sx in [-0.52_f32, 0.52] {
-                part(
-                    batch,
-                    Vec3::new(sx, 0.78, 0.0),
-                    Vec3::new(0.06, 1.56, 0.44),
-                    rack_tint,
-                    rack_surf,
-                );
-            }
-            for (ti, sy) in [0.22_f32, 0.72, 1.22].into_iter().enumerate() {
-                part(
-                    batch,
-                    Vec3::new(0.0, sy, 0.0),
-                    Vec3::new(1.04, 0.05, 0.42),
-                    pine,
-                    rack_surf,
-                );
-                for bi in 0..3 {
-                    let bx = -0.30 + bi as f32 * 0.30;
-                    let g_tint = goods_palette[((h as usize) + ti * 3 + bi) % goods_palette.len()];
-                    part(
-                        batch,
-                        Vec3::new(bx, sy + 0.16, 0.02),
-                        Vec3::new(0.22, 0.26, 0.26),
-                        g_tint,
-                        Surface::Felt,
-                    );
-                }
-            }
-        }
-        NonGridFixtureKind::BookshopShelf => {
-            for sx in [-0.54_f32, 0.54] {
-                part(
-                    batch,
-                    Vec3::new(sx, 0.86, 0.0),
-                    Vec3::new(0.06, 1.72, 0.36),
-                    walnut,
-                    Surface::LibraryReadingOak,
-                );
-            }
-            part(
-                batch,
-                Vec3::new(0.0, 0.86, -0.16),
-                Vec3::new(1.08, 1.72, 0.04),
-                oak,
-                Surface::LibraryReadingOak,
-            );
-            for (ti, sy) in [0.20_f32, 0.62, 1.04, 1.46].into_iter().enumerate() {
-                part(
-                    batch,
-                    Vec3::new(0.0, sy, 0.0),
-                    Vec3::new(1.08, 0.045, 0.34),
-                    oak,
-                    Surface::LibraryReadingOak,
-                );
-                for bi in 0..4 {
-                    let bx = -0.36 + bi as f32 * 0.24;
-                    let b_tint = goods_palette[((h as usize) + ti * 2 + bi) % goods_palette.len()];
-                    part(
-                        batch,
-                        Vec3::new(bx, sy + 0.15, 0.02),
-                        Vec3::new(0.19, 0.24, 0.20),
-                        b_tint,
-                        Surface::CinemaCloth,
-                    );
-                }
-            }
-        }
-        NonGridFixtureKind::EntertainmentSeat => {
-            part(
-                batch,
-                Vec3::new(0.0, 0.26, 0.0),
-                Vec3::new(0.96, 0.32, 0.72),
-                blanket,
-                Surface::CinemaCloth,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.62, -0.28),
-                Vec3::new(0.96, 0.46, 0.18),
-                blanket,
-                Surface::CinemaCloth,
-            );
-            for ax in [-0.42_f32, 0.42] {
-                part(
-                    batch,
-                    Vec3::new(ax, 0.46, 0.02),
-                    Vec3::new(0.14, 0.24, 0.66),
-                    walnut,
-                    Surface::Oak,
-                );
-            }
-            part(
-                batch,
-                Vec3::new(0.0, 0.22, 0.62),
-                Vec3::new(0.68, 0.38, 0.40),
-                oak,
-                Surface::Oak,
-            );
-        }
-        NonGridFixtureKind::ArcadeCabinet => {
-            part(
-                batch,
-                Vec3::new(0.0, 0.84, 0.0),
-                Vec3::new(0.66, 1.68, 0.62),
-                color([0.20, 0.26, 0.42], 1.0),
-                Surface::Concrete,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.18, 0.28),
-                Vec3::new(0.54, 0.42, 0.08),
-                color([0.24, 0.68, 0.72], 1.0),
-                Surface::ClinicalSheet,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.84, 0.34),
-                Vec3::new(0.62, 0.12, 0.24),
-                color([0.78, 0.28, 0.24], 1.0),
-                Surface::Felt,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 1.56, 0.26),
-                Vec3::new(0.58, 0.16, 0.12),
-                brass,
-                Surface::Felt,
-            );
-        }
-        NonGridFixtureKind::StageSeat => {
-            let velvet = color([0.62, 0.18, 0.22], 1.0);
-            part(
-                batch,
-                Vec3::new(0.0, 0.40, 0.0),
-                Vec3::new(0.58, 0.12, 0.50),
-                velvet,
-                Surface::CinemaCloth,
-            );
-            part(
-                batch,
-                Vec3::new(0.0, 0.74, -0.22),
-                Vec3::new(0.58, 0.58, 0.12),
-                velvet,
-                Surface::CinemaCloth,
-            );
-            for ax in [-0.30_f32, 0.30] {
-                part(
-                    batch,
-                    Vec3::new(ax, 0.34, 0.0),
-                    Vec3::new(0.07, 0.56, 0.48),
-                    walnut,
-                    Surface::DoorTimber,
-                );
-            }
-        }
-    }
-}
-
-pub(super) fn build_active_non_grid_interior_batch(
-    world: &Sandbox,
-    b: &NonGridBuilding,
-    fixtures: &NonGridInteriorFixtures,
-    level: i8,
-    anchor_origin: Point,
-    archviz: bool,
-) -> (Batch, usize) {
-    let mut batch = Batch::default();
-    let ox = f64::from(anchor_origin.x);
-    let oz = f64::from(anchor_origin.y);
-    let center = Vec3::new(
-        (b.obb.center[0] - ox) as f32,
-        0.0,
-        (b.obb.center[1] - oz) as f32,
-    );
-    let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
-    let hw = (b.obb.half_extents[0] as f32).max(1.8);
-    let hd = (b.obb.half_extents[1] as f32).max(1.8);
-    let wall_t = NON_GRID_WALL_THICKNESS_M;
-    let storey_h = non_grid_storey_height(b);
-    let (min_ty, max_ty) = non_grid_obb_terrain_minmax(world, b);
-    let floor_y = max_ty + 0.24 + f32::from(level.max(0)) * storey_h;
-    let floor_top_y = floor_y + 0.04;
-
-    let (floor_surf, floor_tint, wall_surf, wall_tint, rug_tint) =
-        non_grid_interior_palette(fixtures.role);
-
-    // 1. Watertight role-finished floor slab + sloped-hillside skirt plinth on ground level.
-    draw_box_projected(
-        &mut batch,
-        center + Vec3::Y * (floor_y + 0.01),
-        rot,
-        Vec3::new(hw * 2.0, 0.06, hd * 2.0),
-        floor_tint,
-        floor_surf,
-    );
-    if level == 0 {
-        let skirt_bot = min_ty - 0.50;
-        let skirt_h = (floor_y - 0.02 - skirt_bot).max(0.24);
-        draw_box_projected(
-            &mut batch,
-            center + Vec3::Y * (skirt_bot + skirt_h * 0.5),
-            rot,
-            Vec3::new(
-                (hw * 2.0 - 0.04).max(1.0),
-                skirt_h,
-                (hd * 2.0 - 0.04).max(1.0),
-            ),
-            color([0.56, 0.55, 0.52], 1.0),
-            Surface::TowerDressedStone,
-        );
-    }
-    if let Some(rug) = rug_tint
-        && hw >= 2.6
-        && hd >= 2.4
-    {
-        draw_box_projected(
-            &mut batch,
-            center + Vec3::Y * (floor_top_y + 0.005),
-            rot,
-            Vec3::new((hw * 0.92).min(3.8), 0.010, (hd * 0.84).min(3.2)),
-            rug,
-            Surface::Carpet,
-        );
-    }
-
-    // 2. Perimeter walls (`0.18 m` thick): stepped back (`1.46 m`) vs front (`0.96 m`) matte
-    //    charcoal-black poché cutaway in ISO; full-height windowed enclosure in ArchViz.
-    let iso_cam_xz = Vec3::new(36.0, 0.0, 40.0).normalize();
-    let wall_h_for = |outward_local: Vec3| -> f32 {
-        if archviz {
-            (storey_h - 0.08).clamp(2.50, 3.22)
-        } else if (rot * outward_local).dot(iso_cam_xz) < 0.12 {
-            NON_GRID_ISO_BACK_WALL_H
-        } else {
-            NON_GRID_ISO_CUTAWAY_WALL_H
-        }
-    };
-    let wall_h = if archviz {
-        (storey_h - 0.08).clamp(2.50, 3.22)
-    } else {
-        NON_GRID_ISO_CUTAWAY_WALL_H
-    };
-    let c = b.obb.angle_rad.cos();
-    let s = b.obb.angle_rad.sin();
-    let ddx = f64::from(b.door_world.x) - b.obb.center[0];
-    let ddz = f64::from(b.door_world.y) - b.obb.center[1];
-    let door_lx = (ddx * c + ddz * s) as f32;
-    let door_lz = (-ddx * s + ddz * c) as f32;
-
-    // `+X` wall (`front_side == 0`) & `-X` wall (`front_side == 1`) run full `[-hd, +hd]`.
-    emit_non_grid_interior_wall(
-        &mut batch,
-        center,
-        rot,
-        false,
-        hw - wall_t * 0.5,
-        -1.0,
-        -hd,
-        hd,
-        floor_top_y,
-        wall_h_for(Vec3::X),
-        wall_t,
-        wall_tint,
-        wall_surf,
-        archviz,
-        (b.party_sides & 1) != 0,
-        (level == 0 && b.front_side == 0).then_some(door_lz),
-    );
-    emit_non_grid_interior_wall(
-        &mut batch,
-        center,
-        rot,
-        false,
-        -hw + wall_t * 0.5,
-        1.0,
-        -hd,
-        hd,
-        floor_top_y,
-        wall_h_for(Vec3::NEG_X),
-        wall_t,
-        wall_tint,
-        wall_surf,
-        archviz,
-        (b.party_sides & 2) != 0,
-        (level == 0 && b.front_side == 1).then_some(door_lz),
-    );
-    // `+Z` wall (`front_side == 2`) & `-Z` wall (`front_side == 3`) trimmed inside X walls.
-    let z_lo = -hw + wall_t + 0.002;
-    let z_hi = hw - wall_t - 0.002;
-    emit_non_grid_interior_wall(
-        &mut batch,
-        center,
-        rot,
-        true,
-        hd - wall_t * 0.5,
-        -1.0,
-        z_lo,
-        z_hi,
-        floor_top_y,
-        wall_h_for(Vec3::Z),
-        wall_t,
-        wall_tint,
-        wall_surf,
-        archviz,
-        (b.party_sides & 4) != 0,
-        (level == 0 && b.front_side == 2).then_some(door_lx),
-    );
-    emit_non_grid_interior_wall(
-        &mut batch,
-        center,
-        rot,
-        true,
-        -hd + wall_t * 0.5,
-        1.0,
-        z_lo,
-        z_hi,
-        floor_top_y,
-        wall_h_for(Vec3::NEG_Z),
-        wall_t,
-        wall_tint,
-        wall_surf,
-        archviz,
-        (b.party_sides & 8) != 0,
-        (level == 0 && b.front_side == 3).then_some(door_lx),
-    );
-
-    // 3. Bright warm plaster ceiling slab + luminaire trim housings in ArchViz mode.
-    if archviz {
-        let ceil_y = floor_top_y + wall_h + 0.04;
-        draw_box_projected(
-            &mut batch,
-            center + Vec3::Y * ceil_y,
-            rot,
-            Vec3::new(hw * 2.0, 0.08, hd * 2.0),
-            color([0.95, 0.94, 0.91], 1.0),
-            Surface::UpperLimewash,
-        );
-        draw_box_projected(
-            &mut batch,
-            center + Vec3::Y * (floor_top_y + wall_h - 0.03),
-            rot,
-            Vec3::new(0.84, 0.05, 0.34),
-            color([0.96, 0.94, 0.88], 1.0),
-            Surface::ResidentialLimestone,
-        );
-    }
-
-    // 4. Compact oak staircase flight on multi-storey buildings.
-    let clear_hx = (hw - wall_t - 0.42).max(0.5);
-    let clear_hz = (hd - wall_t - 0.42).max(0.5);
-    let clamp_to_room = |pt: Point| -> Vec3 {
-        let dx = f64::from(pt.x) - b.obb.center[0];
-        let dz = f64::from(pt.y) - b.obb.center[1];
-        let lx = ((dx * c + dz * s) as f32).clamp(-clear_hx, clear_hx);
-        let lz = ((-dx * s + dz * c) as f32).clamp(-clear_hz, clear_hz);
-        center + rot * Vec3::new(lx, floor_top_y, lz)
-    };
-    if fixtures.storey_count > 1 {
-        let stair_base = clamp_to_room(fixtures.stair_tile);
-        let step_count = if archviz { 9 } else { 5 };
-        let tread_oak = color([0.52, 0.36, 0.22], 1.0);
-        for si in 0..step_count {
-            let sy = 0.10 + si as f32 * 0.20;
-            let sz = -0.55 + si as f32 * 0.22;
-            draw_box_projected(
-                &mut batch,
-                stair_base + rot * Vec3::new(0.0, sy * 0.5, sz),
-                rot,
-                Vec3::new(0.88, sy, 0.22),
-                tread_oak,
-                Surface::Oak,
-            );
-        }
-    }
-
-    // 5. Textured interior props at every `NonGridInteriorFixtures` anchor on the active floor.
-    let mut fixture_count = 0usize;
-    for &anchor in fixtures.anchors.iter().filter(|a| a.level == level) {
-        let base = clamp_to_room(anchor.point);
-        emit_non_grid_interior_fixture_prop(
-            &mut batch,
-            base,
-            rot,
-            anchor,
-            fixtures.role,
-            b.style_hash,
-        );
-        fixture_count += 1;
-    }
-
-    (batch, fixture_count)
 }
 
 #[cfg(test)]

@@ -1212,6 +1212,17 @@ impl VariantAtlas {
         &self.sites
     }
 
+    pub(super) fn iter_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = &PlacedVariantSite> {
+        self.by_chunk
+            .get(&coord)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.sites[i])
+    }
+
     pub fn by_building_id(&self, id: Point) -> Option<&PlacedVariantSite> {
         self.by_id.get(&id).map(|&i| &self.sites[i])
     }

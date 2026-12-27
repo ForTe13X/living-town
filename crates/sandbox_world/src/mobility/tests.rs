@@ -1,0 +1,186 @@
+use super::*;
+mod crossings;
+use crate::{VehicleBoardAction, agents::AgentId, nav::LongRouteMode};
+use worldgen::{ChunkCoord, PCG_V3_REGION_GENERATOR_VERSION as V3, regional::RegionalWorld};
+
+fn region(w: &Sandbox) -> &RegionalWorld {
+    let WorldSource::Region(r) = w.worldgen() else {
+        panic!("expected region")
+    };
+    r
+}
+
+#[test]
+fn final_town_pavement_overrides_the_grid_under_it() {
+    for seed in [42, 573114, 99173] {
+        let w = Sandbox::new_region_version(seed, V3).unwrap();
+        let r = region(&w);
+        let center = r.non_grid_start_point().chunk();
+        let mut hidden = 0;
+        let mut walks = 0;
+        let mut false_stops = 0;
+        let mut curbs = 0;
+        for z in -2..=2 {
+            for x in -2..=2 {
+                let coord = ChunkCoord::new(center.x + x, center.y + z);
+                let orig = coord.origin();
+                let s = r.street_surface(coord, None);
+                let footprint = r.street_footprint(coord);
+                for dz in 0..worldgen::CHUNK_SIZE {
+                    for dx in 0..worldgen::CHUNK_SIZE {
+                        let p = Point::new(orig.x + dx, orig.y + dz);
+                        let c = s.contact_local(dx as f32, dz as f32);
+                        if w.is_bridge_tile(p) {
+                            continue;
+                        }
+                        if c.is_some_and(|c| {
+                            matches!(
+                                c.kind,
+                                PavingKind::Sidewalk | PavingKind::Curb | PavingKind::Alley
+                            )
+                        }) {
+                            walks += 1;
+                            for k in [VehicleKind::Car, VehicleKind::Rv] {
+                                assert!(
+                                    !w.is_motor_drivable_surface_for_route(p, k),
+                                    "{seed} {p:?} {c:?}"
+                                );
+                            }
+                            if false_stops < 5
+                                && [(0, -1), (1, 0), (0, 1), (-1, 0)]
+                                    .into_iter()
+                                    .any(|(x, y)| {
+                                        w.can_drive_vehicle_kind_between(
+                                            p,
+                                            Point::new(p.x + x, p.y + y),
+                                            VehicleKind::Car,
+                                        )
+                                    })
+                            {
+                                assert!(w.curb_access(p, VehicleKind::Car).is_none());
+                                false_stops += 1;
+                            }
+                        } else if c.is_none()
+                            && r.tile(p).terrain == Terrain::Road
+                            && footprint.covers(p, Terrain::Road)
+                            && r.building_id_at(p).is_none()
+                        {
+                            hidden += 1;
+                            assert_eq!(w.tile(p).terrain, Terrain::Grass);
+                            assert!(!w.is_motor_drivable_surface_for_route(p, VehicleKind::Car));
+                        } else if curbs < 10
+                            && c.is_some_and(|c| c.motor_margin_m >= 1.0)
+                            && let Some(stop) = w.curb_access(p, VehicleKind::Car)
+                        {
+                            assert!(stop.directions > 0 && w.is_walkable(stop.pedestrian_exit));
+                            curbs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "seed {seed}, {hidden} hidden, {walks} pedestrian tiles, {false_stops} false stops, {curbs} usable"
+        );
+        assert!(hidden > 0 && walks > 0 && curbs > 0);
+    }
+}
+
+fn stop_near(world: &Sandbox, coords: [f64; 2]) -> Option<Point> {
+    let p = Point::new(coords[0].round() as i32, coords[1].round() as i32);
+    for rad in 0i32..=8 {
+        for dz in -rad..=rad {
+            for dx in -rad..=rad {
+                if dx.abs().max(dz.abs()) != rad {
+                    continue;
+                }
+                let cand = Point::new(p.x + dx, p.y + dz);
+                if world
+                    .curb_access(cand, VehicleKind::Car)
+                    .is_some_and(|access| access.directions >= 2)
+                {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn ordinary_drive_reaches_street_from_both_highway_directions() {
+    for seed in [42, 573114, 99173] {
+        let mut w = Sandbox::new_region_version(seed, V3).unwrap();
+        for forward in [false, true] {
+            let g = region(&w)
+                .town_gateways()
+                .iter()
+                .find(|g| {
+                    let [x, z] = g.points[0];
+                    let [a, b] = *g.points.last().unwrap();
+                    (g.settlement < g.neighbor) == forward && (x - a).hypot(z - b) > 60.
+                })
+                .unwrap()
+                .clone();
+            let start = stop_near(&w, g.points[0]).unwrap_or_else(|| panic!("no entry {g:?}"));
+            let goal =
+                stop_near(&w, *g.points.last().unwrap()).unwrap_or_else(|| panic!("no stop {g:?}"));
+            let mut route = w
+                .plan_long_horizon_route(start, goal, LongRouteMode::Car)
+                .expect("road connection");
+            assert_eq!((route.start, route.goal), (start, goal));
+            let access = w.curb_access(start, VehicleKind::Car).unwrap();
+            let id = w
+                .parking
+                .ensure_curb_vehicle(start, access.facing, VehicleKind::Car);
+            assert!(
+                w.restore_position(StoreyPosition {
+                    point: access.pedestrian_exit,
+                    level: 0
+                }),
+                "validated door blocked by the parked car at {start:?} with {access:?}"
+            );
+            assert_eq!(w.nearby_drivable_vehicle(2).unwrap().id, id);
+            assert!(w.board_vehicle_for(AgentId(0), id));
+            let mut meters = 0;
+            let mut on_town_street = 0;
+            let mut closest = f64::INFINITY;
+            while w.player() != goal && meters < 1500 {
+                let p = w.player();
+                let next = w.next_corridor_step(&mut route).unwrap_or_else(|| {
+                    panic!("seed {seed} stalled after {meters} steps at {p:?} towards {goal:?} on {g:?}")
+                });
+                assert!(w.drive_vehicle_step(next.x - p.x, next.y - p.y).moved());
+                let (x, z) = (f64::from(next.x), f64::from(next.y));
+                let r = region(&w);
+                if let Some(hit) = r.street_contact(x, z, w.pinned_legacy_building()) {
+                    assert!(matches!(hit.kind, PavingKind::Asphalt | PavingKind::Gutter));
+                    on_town_street += 1;
+                }
+                let obs = w.street_obstacles(next.chunk());
+                closest = closest.min(obs.car_distance(x, z));
+                let hint = [f64::from(next.x - p.x), f64::from(next.y - p.y)];
+                let [tx, tz] = r.road_tangent_at(next, hint).unwrap_or(hint);
+                assert!(!obs.overlaps_vehicle(
+                    OrientedBox {
+                        center: [x, z],
+                        angle_rad: tz.atan2(tx),
+                        half_extents: [2.3, 1.0]
+                    },
+                    0.03
+                ));
+                meters += 1;
+            }
+            assert_eq!(w.player(), goal);
+            assert!(on_town_street >= 30 && closest >= 1.04);
+            assert!(
+                matches!(w.alight_current_vehicle(),VehicleBoardAction::Alighted{parked_at,..} if parked_at==goal)
+            );
+            assert!(w.is_walkable(w.player()));
+            eprintln!(
+                "seed {seed} link {} to {} drove {meters}m, {on_town_street}m on street, gap {closest:.2}m",
+                g.neighbor, g.settlement
+            );
+        }
+    }
+}

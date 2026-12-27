@@ -1,4 +1,6 @@
 mod curtains;
+mod movement;
+pub(crate) use movement::FloorLeg;
 use std::{collections::HashSet, sync::OnceLock};
 use worldgen::{
     regional::{
@@ -93,7 +95,7 @@ impl Sandbox {
 
     /// Cached walkable interior fixtures for the currently occupied `v400` non-grid building.
     pub fn active_non_grid_fixtures(&self) -> Option<&worldgen::regional::NonGridInteriorFixtures> {
-        self.active_non_grid.as_ref().map(|(_, fx)| fx)
+        self.active_non_grid.as_ref().map(|(_, fx)| fx.as_ref())
     }
 
     /// True when the player currently occupies any indoor building (legacy grid `BuildingPlan`
@@ -107,19 +109,7 @@ impl Sandbox {
         fx: &worldgen::regional::NonGridInteriorFixtures,
         pos: StoreyPosition,
     ) -> bool {
-        let storeys = i8::try_from(b.storeys.max(fx.storey_count).max(1)).unwrap_or(1);
-        if pos.level < 0 || pos.level >= storeys {
-            return false;
-        }
-        if pos.point == fx.stair_tile || fx.interior_tiles.contains(&pos.point) {
-            return true;
-        }
-        if pos.level == 0 && (pos.point == fx.door || pos.point == fx.entry) {
-            return true;
-        }
-        fx.anchors
-            .iter()
-            .any(|a| a.level == pos.level && a.point == pos.point)
+        b.id == fx.building_id && fx.walkable(pos.level, pos.point)
     }
 
     pub(super) fn resolve_non_grid_at(
@@ -127,7 +117,7 @@ impl Sandbox {
         point: Point,
     ) -> Option<(
         worldgen::regional::NonGridBuilding,
-        worldgen::regional::NonGridInteriorFixtures,
+        std::sync::Arc<worldgen::regional::NonGridInteriorFixtures>,
     )> {
         let WorldSource::Region(region) = self.worldgen() else {
             return None;
@@ -135,8 +125,8 @@ impl Sandbox {
         if !region.features().non_grid_towns {
             return None;
         }
-        let b = region.non_grid_building_at_door_or_interior(point)?;
-        let fx = region.non_grid_interior_fixtures(b.id)?;
+        let b = region.active_town_building_at(point, self.pinned_legacy_building())?;
+        let fx = region.shared_town_interior(b.id)?;
         Some((b, fx))
     }
 
@@ -222,44 +212,16 @@ impl Sandbox {
     }
 
     fn stair_destination_at(&self, pos: StoreyPosition, ascending: bool) -> Option<StoreyPosition> {
-        if let Some(plan) = self.active_storeys()
-            && let Some(destination) = plan.stair_at(pos, ascending)
-        {
+        if let Some((destination, walkable)) = self.with_floor_plan(pos, |plan| {
+            let destination = plan.stair_at(pos, ascending)?;
             let walkable = if destination.level == 0 {
                 self.ground_is_walkable(destination.point)
             } else {
                 self.storey_is_walkable(plan, destination)
             };
+            Some((destination, walkable))
+        }) {
             return (walkable && !self.resident_at(destination)).then_some(destination);
-        }
-        if let Some(bid) = self.effective_building_id_at(pos.point) {
-            let cached_plan = self
-                .interior_lru
-                .peek(&bid)
-                .map(Interior::storeys)
-                .filter(|s| !s.stairs.is_empty());
-            if let Some(plan) = cached_plan {
-                if let Some(destination) = plan.stair_at(pos, ascending) {
-                    let walkable = if destination.level == 0 {
-                        self.ground_is_walkable(destination.point)
-                    } else {
-                        self.storey_is_walkable(plan, destination)
-                    };
-                    return (walkable && !self.resident_at(destination)).then_some(destination);
-                }
-            } else if let Some(temp_interior) = self.interior_at(pos) {
-                let plan = temp_interior.storeys();
-                if !plan.stairs.is_empty()
-                    && let Some(destination) = plan.stair_at(pos, ascending)
-                {
-                    let walkable = if destination.level == 0 {
-                        self.ground_is_walkable(destination.point)
-                    } else {
-                        self.storey_is_walkable(plan, destination)
-                    };
-                    return (walkable && !self.resident_at(destination)).then_some(destination);
-                }
-            }
         }
         let ng_owned;
         let (b, fx) = if let Some((b, fx)) = self.active_non_grid.as_ref()
@@ -669,16 +631,22 @@ impl Sandbox {
         let Some(interior) = self.active_interior() else {
             return false;
         };
-        let level = self.player_level;
+        Self::stair_side_blocks_on(interior, from, to, self.player_level)
+    }
+
+    pub(super) fn stair_side_blocks_on(
+        interior: &BuildingStoreys,
+        from: Point,
+        to: Point,
+        level: i8,
+    ) -> bool {
         let dx = to.x - from.x;
         let dy = to.y - from.y;
         let floor = interior.floor(level);
-        if floor.is_some_and(|f| {
-            f.edges.iter().any(|e| {
-                matches!(e.kind, FloorEdgeKind::Door { .. })
-                    && ((e.a == from && e.b == to) || (e.a == to && e.b == from))
-            })
-        }) {
+        if floor
+            .and_then(|f| f.edge_between(from, to))
+            .is_some_and(|e| matches!(e.kind, FloorEdgeKind::Door { .. }))
+        {
             return false;
         }
         interior.stairs.iter().any(|flight| {
@@ -731,23 +699,6 @@ impl Sandbox {
             && self
                 .industrial_site_at(building)
                 .is_some_and(|site| site.id == building && site.mill_gallery().is_some())
-    }
-
-    pub(super) fn storey_is_walkable(&self, plan: &BuildingStoreys, at: StoreyPosition) -> bool {
-        plan.floor(at.level).is_some_and(|floor| {
-            let access = match floor.cell(at.point) {
-                Some(FloorCellKind::Room(_)) => true,
-                Some(FloorCellKind::Door) => self.door_open_at(at),
-                _ => false,
-            };
-            access
-                && !self.subway_blocks_walk(at)
-                && !plan.domestic_blocks_at(at.level, at.point)
-                && floor.props.iter().all(|prop| {
-                    prop.point != at.point
-                        || self.passable_gallery_fixture(plan.id, at.level, prop.role)
-                })
-        })
     }
 
     pub(super) fn storey_door(&self, plan: &BuildingStoreys, at: StoreyPosition) -> bool {

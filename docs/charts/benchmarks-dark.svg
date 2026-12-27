@@ -39,15 +39,15 @@
   <line x1="506" y1="54" x2="928" y2="54" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="76" r="3.5" fill="#3fb950"/>
   <text x="524" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">3-Mode Interiors</text>
-  <text x="928" y="80" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Plan · ISO cutaway · ArchViz</text>
+  <text x="928" y="80" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Fitted floors · real stairs &amp; doors</text>
   <line x1="506" y1="97" x2="928" y2="97" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="114" r="3.5" fill="#58a6ff"/>
-  <text x="524" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Flora, Ivy &amp; Courtyards</text>
-  <text x="928" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">DistantGrass v2 · climbing ivy</text>
+  <text x="524" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Roads &amp; Bridges</text>
+  <text x="928" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Unified grade · highway-to-street</text>
   <line x1="506" y1="135" x2="928" y2="135" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="152" r="3.5" fill="#58a6ff"/>
   <text x="524" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Vehicles &amp; Transit</text>
-  <text x="928" y="156" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Drivable cars · rail, bus, ferry</text>
+  <text x="928" y="156" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Unified parking/cutaway · rail &amp; bus</text>
   <line x1="506" y1="173" x2="928" y2="173" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="190" r="3.5" fill="#a371f7"/>
   <text x="524" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Characters &amp; Cloth</text>
@@ -63,5 +63,5 @@
   <line x1="506" y1="287" x2="928" y2="287" stroke="#21262d" stroke-width="1"/>
   <circle cx="512" cy="304" r="3.5" fill="#d29922"/>
   <text x="524" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Cross-GPU &amp; Tests</text>
-  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">2,254 Rust tests · Vulkan/DX12</text>
+  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">2,319 Rust tests · Vulkan/DX12</text>
 </svg>

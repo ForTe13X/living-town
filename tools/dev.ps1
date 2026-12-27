@@ -33,7 +33,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$Adapter,
     [switch]$Release,
     [ValidateSet('balanced','high','path-traced')][string]$Quality,
-    [ValidateRange(1,8)][int]$Workers=1,
+    [ValidateRange(1,32)][int]$Workers=1,
     [switch]$PlanOnly
 )
 $ErrorActionPreference='Stop'
@@ -81,6 +81,13 @@ $pzLimits=[ordered]@{
     MKL_NUM_THREADS='1'
 }
 $pzLocal=Join-Path $pzRoot 'local'
+# Keep compiler scratch off the system disk when the checkout lives elsewhere.
+# The process environment is restored by the existing finally block.
+$pzScratch=if($env:SL_TMP_DIR){$env:SL_TMP_DIR}elseif($env:TEMP -like 'C:\*' -and $pzRoot -notlike 'C:\*'){Join-Path $pzLocal 'tmp'}
+if($pzScratch){
+    $pzLimits['TEMP']=$pzScratch
+    $pzLimits['TMP']=$pzScratch
+}
 $pzLockPath=Join-Path $pzLocal 'dev-run.lock'
 if($PlanOnly){
     [pscustomobject]@{
@@ -95,6 +102,7 @@ if($PlanOnly){
     return
 }
 [void][IO.Directory]::CreateDirectory($pzLocal)
+if($pzScratch){[void][IO.Directory]::CreateDirectory($pzScratch)}
 try {
     $pzLease=[IO.File]::Open($pzLockPath,'OpenOrCreate','ReadWrite','None')
 } catch [IO.IOException] {

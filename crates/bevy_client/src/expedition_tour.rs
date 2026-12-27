@@ -115,7 +115,6 @@ pub struct MidTownStopPlan {
     pub door_pt: Option<Point>,
     pub approach_pt: Point,
     pub interior_target_pt: Point,
-    pub car_facing: u8,
     pub leg2_route: LongHorizonRoute,
 }
 
@@ -139,6 +138,7 @@ pub struct ExpeditionTourPlan {
     pub door_pt: Option<Point>,
     pub car_curb_pt: Point,
     pub car_facing: u8,
+    pub boarding_point: Point,
     pub car_vehicle_id: u32,
     pub arrival_curb_pt: Point,
     pub entrance_goal_pt: Point,
@@ -178,7 +178,7 @@ pub struct ExpeditionTourState {
     leg_start_distance_m: u32,
     leg_start_origin_shifts: u32,
     leg_start_elapsed_secs: f32,
-    mid_stop_parked_curb: Option<Point>,
+    mid_stop_parked_curb: Option<(Point, Point)>,
     mid_stop_stage_elapsed_secs: f32,
     mid_stop_action_tried: bool,
     odyssey_circadian_accum: f32,
@@ -379,18 +379,6 @@ impl Plugin for ExpeditionTourPlugin {
     }
 }
 
-fn facing_from_step(from: Point, to: Point) -> u8 {
-    let dx = to.x - from.x;
-    let dy = to.y - from.y;
-    if dx.abs() >= dy.abs() {
-        if dx >= 0 { 1 } else { 3 }
-    } else if dy >= 0 {
-        2
-    } else {
-        0
-    }
-}
-
 fn find_nearest_car_tile(world: &Sandbox, center: Point, max_radius: i32) -> Option<Point> {
     for r in 0..=max_radius {
         for dy in -r..=r {
@@ -402,17 +390,7 @@ fn find_nearest_car_tile(world: &Sandbox, center: Point, max_radius: i32) -> Opt
                 if !cand.in_bounds() {
                     continue;
                 }
-                let has_neighbor =
-                    [(0, -1), (1, 0), (0, 1), (-1, 0)]
-                        .into_iter()
-                        .any(|(ox, oy)| {
-                            world.can_drive_vehicle_kind_between(
-                                cand,
-                                Point::new(cand.x + ox, cand.y + oy),
-                                VehicleKind::Car,
-                            )
-                        });
-                if has_neighbor {
+                if world.curb_access(cand, VehicleKind::Car).is_some() {
                     return Some(cand);
                 }
             }
@@ -680,17 +658,9 @@ fn matching_cable_crossing(world: &Sandbox, landmark_anchor: Point) -> Option<&M
 pub(crate) fn arrival_surface_overhang_m(world: &Sandbox, pt: Point) -> f32 {
     let tile_y = crate::terrain_y(world, pt, 0.0, 0.0);
     let deck_y = crate::rendered_walkable_surface_y(world, pt, 0.0, 0.0);
-    let on_clear_cable_deck = matches!(world.worldgen(), WorldSource::Region(r) if r.features().megaprojects
-    && r.megaprojects_in_chunk(pt.chunk()).into_iter().any(|plan| {
-        !point_obstructed_by_bridge_abutment(plan, pt)
-            && crate::assembly_view::megaprojects::cable_stayed_crossing_surface_y(
-                plan,
-                f64::from(pt.x),
-                f64::from(pt.y),
-                tile_y,
-            )
-            .is_some()
-    }));
+    let on_clear_cable_deck = matches!(world.worldgen(), WorldSource::Region(r)
+        if r.cable_at(pt).is_some_and(|hit|hit.walkable())
+        && !any_bridge_abutment_obstructs(world,pt));
     let mut overhang = if on_clear_cable_deck {
         0.0
     } else {
@@ -900,37 +870,28 @@ fn find_best_arrival_car_tile(world: &Sandbox, center: Point, max_radius: i32) -
                 if any_bridge_abutment_obstructs(world, cand) {
                     continue;
                 }
-                let drivable_neighbors = [(0, -1), (1, 0), (0, 1), (-1, 0)]
-                    .into_iter()
-                    .filter(|&(ox, oy)| {
-                        world.can_drive_vehicle_kind_between(
-                            cand,
-                            Point::new(cand.x + ox, cand.y + oy),
-                            VehicleKind::Car,
-                        )
-                    })
-                    .count();
-                if drivable_neighbors == 0 {
+                let Some(access) = world.curb_access(cand, VehicleKind::Car) else {
                     continue;
-                }
-                let is_bridge = world.tile(cand).terrain == Terrain::Bridge;
+                };
                 let overhang = arrival_surface_overhang_m(world, cand);
-                let overhang_cm =
-                    (overhang * 100.0).round() as i32 + if is_bridge { 200 } else { 0 };
-                if !is_bridge && overhang <= CLEAN_ARRIVAL_OVERHANG_M && drivable_neighbors >= 2 {
-                    let key = (r, overhang_cm, cand);
+                let overhang_cm = (overhang * 100.0).round() as i32;
+                // A real side-door landing on a footway is worth a
+                // few metres of walking over a stop in the running lane.
+                let walk = r + if access.faces_footway { 0 } else { 6 };
+                if overhang <= CLEAN_ARRIVAL_OVERHANG_M && access.directions >= 2 {
+                    let key = (walk, overhang_cm, cand);
                     if best_clean.is_none_or(|prev| key < prev) {
                         best_clean = Some(key);
                     }
                 } else {
-                    let key = (overhang_cm, r, cand);
+                    let key = (overhang_cm, walk, cand);
                     if best_fallback.is_none_or(|prev| key < prev) {
                         best_fallback = Some(key);
                     }
                 }
             }
         }
-        if best_clean.is_some() {
+        if best_clean.is_some_and(|(walk, _, _)| r >= walk) {
             break;
         }
     }
@@ -1012,7 +973,9 @@ pub fn plan_expedition_tour(
             let door_pt = cand
                 .door_pt
                 .filter(|&d| crate::manhattan(d, start_indoor_pt) <= 12);
-            let car_facing = facing_from_step(car_curb_pt, first_step);
+            let Some(stop) = world.curb_access(car_curb_pt, VehicleKind::Car) else {
+                continue;
+            };
             let route_arrival_pt = drive_route.goal;
             let entrance_goal_pt = find_clean_walkable_entrance(
                 world,
@@ -1026,7 +989,8 @@ pub fn plan_expedition_tour(
                 start_indoor_pt,
                 door_pt,
                 car_curb_pt,
-                car_facing,
+                car_facing: stop.facing,
+                boarding_point: stop.pedestrian_exit,
                 car_vehicle_id: 0,
                 arrival_curb_pt: route_arrival_pt,
                 entrance_goal_pt,
@@ -1094,7 +1058,7 @@ fn select_non_grid_interior_target(
     let WorldSource::Region(region) = world.worldgen() else {
         return None;
     };
-    let fix = region.non_grid_interior_fixtures(bldg.id)?;
+    let fix = region.shared_town_interior(bldg.id)?;
     let anchor_pt = fix
         .dining_seats
         .iter()
@@ -1443,7 +1407,6 @@ pub fn plan_odyssey_tour(
                     {
                         continue;
                     }
-                    let mid_car_facing = facing_from_step(mid_curb_pt, leg2_first);
 
                     let start_candidates =
                         collect_odyssey_start_candidates(world, mid_curb_pt, arrival_curb_pt);
@@ -1495,7 +1458,9 @@ pub fn plan_odyssey_tour(
                         let door_pt = cand
                             .door_pt
                             .filter(|&d| crate::manhattan(d, start_indoor_pt) <= 12);
-                        let car_facing = facing_from_step(car_curb_pt, leg1_first);
+                        let Some(stop) = world.curb_access(car_curb_pt, VehicleKind::Car) else {
+                            continue;
+                        };
                         let route_arrival_pt = leg2_route.goal;
                         let entrance_goal_pt = find_clean_walkable_entrance(
                             world,
@@ -1509,7 +1474,8 @@ pub fn plan_odyssey_tour(
                             start_indoor_pt,
                             door_pt,
                             car_curb_pt,
-                            car_facing,
+                            car_facing: stop.facing,
+                            boarding_point: stop.pedestrian_exit,
                             car_vehicle_id: 0,
                             arrival_curb_pt: route_arrival_pt,
                             entrance_goal_pt,
@@ -1522,7 +1488,6 @@ pub fn plan_odyssey_tour(
                                 door_pt: mid.door_pt,
                                 approach_pt: mid.approach_pt,
                                 interior_target_pt: mid.interior_target_pt,
-                                car_facing: mid_car_facing,
                                 leg2_route,
                             }),
                         };
@@ -1861,7 +1826,7 @@ fn step_continuous_drive_leg(
     };
     let rem_m = lr.remaining_distance_m(player);
     let direct_m = crate::manhattan(player, leg_target_curb);
-    if lr.is_finished(player) || direct_m <= 8 {
+    if player == leg_target_curb {
         return DriveLegOutcome::ArrivedCurb;
     }
     if tour.leg_initial_distance_m == 0 {
@@ -1896,7 +1861,12 @@ fn step_continuous_drive_leg(
         false
     };
     if over_base_budget && !grace_active {
-        return if direct_m <= 64 {
+        return if direct_m <= 8
+            && expedition
+                .world
+                .curb_access(player, VehicleKind::Car)
+                .is_some()
+        {
             DriveLegOutcome::ArrivedCurb
         } else {
             DriveLegOutcome::StoppedEarly("duration_cap")
@@ -2020,8 +1990,7 @@ fn step_continuous_drive_leg(
                 break;
             }
         }
-        if lr.is_finished(expedition.world.player())
-            || crate::manhattan(expedition.world.player(), leg_target_curb) <= 8
+        if expedition.world.player() == leg_target_curb || lr.is_finished(expedition.world.player())
         {
             break;
         }
@@ -2059,10 +2028,18 @@ fn step_continuous_drive_leg(
     }
     let replan_exhausted_stall =
         tour.replan_attempts >= MAX_DRIVE_REPLAN_ATTEMPTS && tour.stalled_secs >= 0.75;
-    if lr.is_finished(now_p) || now_direct_m <= 8 {
+    if now_p == leg_target_curb {
         DriveLegOutcome::ArrivedCurb
-    } else if tour.stalled_secs >= MAX_DRIVE_STALL_SECS || replan_exhausted_stall {
-        if now_direct_m <= 64 {
+    } else if lr.is_finished(now_p)
+        || tour.stalled_secs >= MAX_DRIVE_STALL_SECS
+        || replan_exhausted_stall
+    {
+        if now_direct_m <= 8
+            && expedition
+                .world
+                .curb_access(now_p, VehicleKind::Car)
+                .is_some()
+        {
             DriveLegOutcome::ArrivedCurb
         } else {
             DriveLegOutcome::StoppedEarly("stalled_recovery")
@@ -2257,9 +2234,7 @@ pub(crate) fn advance(
                 crate::trigger_door_reach(&expedition, horizon_nav.as_deref_mut(), door);
             }
             if !tour.walk_route_issued {
-                let target =
-                    find_nearest_walkable_tile(&expedition.world, tour.plan.car_curb_pt, 1, 3)
-                        .unwrap_or(tour.plan.car_curb_pt);
+                let target = tour.plan.boarding_point;
                 let _ = crate::set_long_or_local_route(
                     &mut expedition,
                     horizon_nav.as_deref_mut(),
@@ -2297,20 +2272,10 @@ pub(crate) fn advance(
                 || (expedition.path.is_empty() && tour.phase_elapsed_secs >= 1.2)
                 || tour.phase_elapsed_secs >= MAX_BOARD_SECS
             {
-                let car_vid = expedition.world.parking.ensure_curb_vehicle(
-                    tour.plan.car_curb_pt,
-                    tour.plan.car_facing,
-                    VehicleKind::Car,
-                );
-                tour.plan.car_vehicle_id = car_vid;
-                let boarded = expedition.world.board_vehicle_for(AgentId(0), car_vid)
-                    || matches!(
-                        expedition
-                            .world
-                            .board_nearest_vehicle(if near_car { 2 } else { 14 }),
-                        sandbox_world::VehicleBoardAction::Boarded { .. }
-                            | sandbox_world::VehicleBoardAction::AlreadyInVehicle
-                    );
+                let boarded = near_car
+                    && expedition
+                        .world
+                        .board_vehicle_for(AgentId(0), tour.plan.car_vehicle_id);
                 if boarded {
                     let car_pos = expedition.world.player();
                     let leg1_goal = tour
@@ -2334,7 +2299,7 @@ pub(crate) fn advance(
                     expedition.path.clear();
                     // Hand off yaw smoothly to vehicle-aligned chase camera (ZERO camera_snap!).
                     expedition.archviz_yaw_deg = None;
-                    expedition.archviz_pitch_deg = -3.0;
+                    expedition.archviz_pitch_deg = 0.0;
                     tour.prev_player = car_pos;
                     tour.prev_drive_pt = None;
                     tour.recent_drive_pts.clear();
@@ -2347,14 +2312,8 @@ pub(crate) fn advance(
                     };
                     tour.transition(next_phase);
                 } else if tour.phase_elapsed_secs >= MAX_BOARD_SECS {
-                    let _ = crate::set_long_or_local_route(
-                        &mut expedition,
-                        horizon_nav.as_deref_mut(),
-                        tour.plan.entrance_goal_pt,
-                        false,
-                    );
-                    expedition.archviz_yaw_deg = None;
-                    tour.transition(ExpeditionTourPhase::WalkToLandmarkEntrance);
+                    tour.stop_reason = "unreachable_vehicle";
+                    tour.transition(ExpeditionTourPhase::Complete);
                 }
             }
         }
@@ -2496,14 +2455,18 @@ pub(crate) fn advance(
                     if let Some(t) = telemetry.as_deref_mut() {
                         t.travel_speed_mps = tour.drive_speed_mps;
                     }
-                    let car_tile = expedition.world.player();
-                    if expedition.world.driving_vehicle().is_some() {
-                        let alighted = matches!(
-                            expedition.world.alight_current_vehicle(),
-                            sandbox_world::VehicleBoardAction::Alighted { .. }
-                                | sandbox_world::VehicleBoardAction::NotDriving
-                        );
-                        if !alighted && tour.mid_stop_stage_elapsed_secs < MAX_PARK_SIM_SECS {
+                    match expedition.world.alight_current_vehicle() {
+                        sandbox_world::VehicleBoardAction::Alighted {
+                            vehicle_id,
+                            parked_at,
+                            player_at,
+                            ..
+                        } if vehicle_id == tour.plan.car_vehicle_id => {
+                            tour.mid_stop_parked_curb = Some((parked_at, player_at));
+                        }
+                        sandbox_world::VehicleBoardAction::BlockedExit
+                            if tour.mid_stop_stage_elapsed_secs < MAX_PARK_SIM_SECS =>
+                        {
                             for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
                                 if matches!(
                                     expedition.world.drive_vehicle_step(dx, dy),
@@ -2515,15 +2478,12 @@ pub(crate) fn advance(
                             }
                             return;
                         }
+                        _ => {
+                            tour.stop_reason = "blocked_exit";
+                            tour.transition(ExpeditionTourPhase::Complete);
+                            return;
+                        }
                     }
-                    let parked_curb = find_nearest_car_tile(&expedition.world, car_tile, 8)
-                        .unwrap_or(mid.curb_pt);
-                    tour.mid_stop_parked_curb = Some(parked_curb);
-                    let _ = expedition.world.parking.ensure_curb_vehicle(
-                        parked_curb,
-                        mid.car_facing,
-                        VehicleKind::Car,
-                    );
                     // Only attempt the indoor building visit if we parked within reasonable walk reach.
                     if crate::manhattan(expedition.world.player(), mid.interior_target_pt) <= 72
                         && !overall_mid_timeout
@@ -2626,10 +2586,11 @@ pub(crate) fn advance(
                     if tour.mid_stop_stage_elapsed_secs >= MID_STOP_INDOOR_HOLD_SECS
                         || overall_mid_timeout
                     {
-                        let reboard_curb = tour.mid_stop_parked_curb.unwrap_or(mid.curb_pt);
-                        let target =
-                            find_nearest_walkable_tile(&expedition.world, reboard_curb, 1, 3)
-                                .unwrap_or(reboard_curb);
+                        let Some((_, target)) = tour.mid_stop_parked_curb else {
+                            tour.stop_reason = "missing_vehicle";
+                            tour.transition(ExpeditionTourPhase::Complete);
+                            return;
+                        };
                         let _ = crate::set_long_or_local_route(
                             &mut expedition,
                             horizon_nav.as_deref_mut(),
@@ -2646,7 +2607,11 @@ pub(crate) fn advance(
                 }
                 MidTownStopStage::WalkOutAndReboard => {
                     let p = expedition.world.player();
-                    let reboard_curb = tour.mid_stop_parked_curb.unwrap_or(mid.curb_pt);
+                    let Some((reboard_curb, _)) = tour.mid_stop_parked_curb else {
+                        tour.stop_reason = "missing_vehicle";
+                        tour.transition(ExpeditionTourPhase::Complete);
+                        return;
+                    };
                     if let Some(&next) = expedition.path.front()
                         && crate::manhattan(p, next) == 1
                         && expedition.world.interaction_feature(next) == Some(Feature::Door)
@@ -2672,18 +2637,10 @@ pub(crate) fn advance(
                         || tour.mid_stop_stage_elapsed_secs >= MAX_MID_STOP_WALK_SECS
                         || overall_mid_timeout
                     {
-                        let car_vid = expedition.world.parking.ensure_curb_vehicle(
-                            reboard_curb,
-                            mid.car_facing,
-                            VehicleKind::Car,
-                        );
-                        tour.plan.car_vehicle_id = car_vid;
-                        let boarded = expedition.world.board_vehicle_for(AgentId(0), car_vid)
-                            || matches!(
-                                expedition.world.board_nearest_vehicle(14),
-                                sandbox_world::VehicleBoardAction::Boarded { .. }
-                                    | sandbox_world::VehicleBoardAction::AlreadyInVehicle
-                            );
+                        let boarded = near_car
+                            && expedition
+                                .world
+                                .board_vehicle_for(AgentId(0), tour.plan.car_vehicle_id);
                         if boarded {
                             let car_pos = expedition.world.player();
                             let route = if car_pos == mid.curb_pt
@@ -2705,7 +2662,7 @@ pub(crate) fn advance(
                             }
                             expedition.path.clear();
                             expedition.archviz_yaw_deg = None;
-                            expedition.archviz_pitch_deg = -3.0;
+                            expedition.archviz_pitch_deg = 0.0;
                             tour.prev_player = car_pos;
                             tour.prev_drive_pt = None;
                             tour.recent_drive_pts.clear();
@@ -2713,15 +2670,11 @@ pub(crate) fn advance(
                             tour.replan_attempts = 0;
                             tour.begin_leg_tracking(expedition.origin_shifts);
                             tour.transition(ExpeditionTourPhase::OdysseyLeg2Drive);
-                        } else {
-                            let _ = crate::set_long_or_local_route(
-                                &mut expedition,
-                                horizon_nav.as_deref_mut(),
-                                tour.plan.entrance_goal_pt,
-                                false,
-                            );
-                            expedition.archviz_yaw_deg = None;
-                            tour.transition(ExpeditionTourPhase::WalkToLandmarkEntrance);
+                        } else if tour.mid_stop_stage_elapsed_secs >= MAX_MID_STOP_WALK_SECS
+                            || overall_mid_timeout
+                        {
+                            tour.stop_reason = "unreachable_vehicle";
+                            tour.transition(ExpeditionTourPhase::Complete);
                         }
                     }
                 }
@@ -2812,6 +2765,10 @@ pub(crate) fn advance(
                     if tour.phase_elapsed_secs < MAX_PARK_SIM_SECS {
                         return;
                     }
+                    tour.reached_goal_curb = false;
+                    tour.stop_reason = "blocked_exit";
+                    tour.transition(ExpeditionTourPhase::Complete);
+                    return;
                 }
             }
             let p = expedition.world.player();
@@ -2913,6 +2870,113 @@ pub(crate) fn advance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_cross_region_drive_respects_the_intermodal_concourse() {
+        let options = Options::parse_args(
+            ["--seed", "42", "--expedition-tour"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("parse regional launch");
+        let (exp, tour, _) =
+            build_expedition_tour(&options, 320.0).expect("discover connected sites");
+        let mut world = exp.world;
+        let plan = tour.plan;
+        let mut route = plan.drive_route;
+        let WorldSource::Region(region) = world.worldgen() else {
+            panic!("region")
+        };
+        let terminal = region
+            .megaproject_of_kind(MegaKind::GrandCentralStation)
+            .expect("generated intermodal terminal")
+            .clone();
+        let start = plan.car_curb_pt;
+        eprintln!(
+            "drive {start:?} -> {:?}, terminal {:?}",
+            route.goal, terminal.anchor
+        );
+        assert!(world.move_near_outdoor(plan.boarding_point, 0));
+        assert!(world.board_vehicle_for(AgentId(0), plan.car_vehicle_id));
+        let mut intrusions = 0;
+        let mut minimum_clearance = f32::INFINITY;
+        let mut distance = 0;
+        let mut parked_gap = f64::INFINITY;
+        let mut town_meters = 0;
+        while world.player() != plan.arrival_curb_pt && distance < 8_000 {
+            let p = world.player();
+            let Some(next) = world.next_corridor_step(&mut route) else {
+                break;
+            };
+            assert!(
+                matches!(world.drive_vehicle_step(next.x - p.x, next.y - p.y),
+                sandbox_world::DriveStepResult::Moved { to, .. } if to == next)
+            );
+            distance += 1;
+            let (x, z) = (f64::from(next.x), f64::from(next.y));
+            parked_gap = parked_gap.min(world.street_obstacles(next.chunk()).car_distance(x, z));
+            let WorldSource::Region(region) = world.worldgen() else {
+                unreachable!()
+            };
+            if let Some(hit) = region.street_contact(x, z, world.pinned_legacy_building()) {
+                use worldgen::regional::streets::paving::PavingKind;
+                assert!(
+                    matches!(hit.kind, PavingKind::Asphalt | PavingKind::Gutter),
+                    "drove on {hit:?} at {next:?}"
+                );
+                town_meters += 1;
+            } else {
+                assert!(
+                    matches!(
+                        world.tile(next).terrain,
+                        Terrain::Road | Terrain::Bridge | Terrain::Pavement
+                    ) || region.residential_drive_at(next).is_some()
+                        || region.parking_pavement_at(next)
+                        || region.bridge_at(next).is_some(),
+                    "uncovered drive at {next:?}"
+                );
+            }
+            let dx = next.x.abs_diff(terminal.anchor.x) as f32 - terminal.width_m * 0.5;
+            let dz = next.y.abs_diff(terminal.anchor.y) as f32 - terminal.length_m * 0.5;
+            minimum_clearance = minimum_clearance.min(dx.max(dz));
+            intrusions += usize::from(dx.max(dz) <= 0.0);
+        }
+        eprintln!(
+            "drove {distance} m to {:?}, {intrusions} indoor steps, closest {minimum_clearance} m",
+            world.player()
+        );
+        assert_eq!(intrusions, 0, "crossed the train shed");
+        assert!(minimum_clearance > 3., "clipped the station approaches");
+        eprintln!("{town_meters} town metres, closest parked footprint {parked_gap:.3} m");
+        assert!(town_meters > 100 && parked_gap >= 1.04);
+        assert_eq!(
+            world.player(),
+            plan.arrival_curb_pt,
+            "did not reach the curb"
+        );
+        let id = plan.car_vehicle_id;
+        let appearance = world.parking.vehicles[&id].car_appearance();
+        let sandbox_world::VehicleBoardAction::Alighted { parked_at, .. } =
+            world.alight_current_vehicle()
+        else {
+            panic!("expected a walkable curb at the destination");
+        };
+        assert_ne!(world.player(), parked_at);
+        assert!(world.parking.vehicle_at(start).is_none());
+        let json = world.to_json().expect("save parked car");
+        let binary = world.to_binary().expect("save binary");
+        for mut resumed in [
+            world.restore_matching_json(&json).expect("read JSON"),
+            world.restore_matching_binary(&binary).expect("read binary"),
+        ] {
+            let vehicle = resumed.parking.vehicle_at(parked_at).expect("parked car");
+            assert_eq!((vehicle.id, vehicle.car_appearance()), (id, appearance));
+            assert!(resumed.parking.vehicle_at(start).is_none());
+            assert!(matches!(resumed.board_nearest_vehicle(2),
+                sandbox_world::VehicleBoardAction::Boarded {vehicle_id, ..} if vehicle_id==id));
+            assert_eq!(resumed.player(), parked_at);
+        }
+    }
 
     #[test]
     fn cli_parses_expedition_tour_in_standard_mode_with_record_and_offscreen() {
@@ -3195,12 +3259,10 @@ mod tests {
         .expect("v400 regional sandbox");
         let plan = plan_odyssey_tour(&mut world, false).expect("seed-derived multi-leg odyssey");
         let mid_stop = plan.mid_stop.clone().expect("v400 mid-stop");
-        if !world.teleport_to_storey(StoreyPosition {
-            point: plan.car_curb_pt,
+        assert!(world.teleport_to_storey(StoreyPosition {
+            point: plan.boarding_point,
             level: 0,
-        }) {
-            let _ = world.move_near_outdoor(plan.car_curb_pt, 2);
-        }
+        }));
         assert!(
             world.board_vehicle_for(AgentId(0), plan.car_vehicle_id),
             "player at {:?} must board tour car {} at {:?}",

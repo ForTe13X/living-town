@@ -558,7 +558,7 @@ pub enum VehicleBoardAction {
     Unavailable,
 }
 
-const fn facing_to_forward(facing: u8) -> [i32; 2] {
+pub(crate) const fn facing_to_forward(facing: u8) -> [i32; 2] {
     match facing % 4 {
         0 => [0, -1],
         1 => [1, 0],
@@ -1048,139 +1048,13 @@ impl Sandbox {
             .copied()
     }
 
-    pub(crate) fn point_on_non_grid_road_surface(&self, point: Point) -> bool {
-        self.point_on_non_grid_road(point)
-    }
-
-    fn point_on_non_grid_road(&self, point: Point) -> bool {
-        let WorldSource::Region(region) = self.worldgen() else {
-            return false;
-        };
-        if region.point_inside_non_grid_vehicle_lane(point) {
-            return true;
-        }
-        self.is_citadel_graded_surface(point)
-    }
-
-    fn is_parking_or_driveway_surface(&self, point: Point, kind: VehicleKind) -> bool {
-        let terrain = self.base_tile(point).terrain;
-        if self.parking.bays.values().any(|b| {
-            b.at == point
-                || (terrain == Terrain::Pavement
-                    && b.at.x.abs_diff(point.x) <= 1
-                    && b.at.y.abs_diff(point.y) <= 1)
-        }) {
-            return true;
-        }
-        let WorldSource::Region(region) = self.worldgen() else {
-            return false;
-        };
-        if region.parking_pavement_at(point) || region.residential_drive_at(point).is_some() {
-            return true;
-        }
-        let c = point.chunk();
-        if region.parking_bays_in_chunk(c).into_iter().any(|bay| {
-            bay.center == point
-                || (terrain == Terrain::Pavement
-                    && bay.center.x.abs_diff(point.x) <= 2
-                    && bay.center.y.abs_diff(point.y) <= 2)
-        }) {
-            return true;
-        }
-        kind == VehicleKind::Rv
-            && region.rv_sites_in_chunk(c).into_iter().any(|site| {
-                site.center.x.abs_diff(point.x) <= 3 && site.center.y.abs_diff(point.y) <= 4
-            })
-    }
-
-    pub(crate) fn is_motor_drivable_surface_for_route(
-        &self,
-        point: Point,
-        kind: VehicleKind,
-    ) -> bool {
-        self.is_motor_drivable_surface(point, kind)
-    }
-
-    /// True when `point` falls inside a restricted airport terminal/airfield zone OR a surface
-    /// rail station concourse/platform or non-crossing rail track right-of-way (`D-L8`).
+    /// Keep vehicles clear of non-road structures, airport airside areas,
+    /// station concourses and non-crossing rail rights of way.
     /// Legitimate highway grade crossings (where an actual road intersects the track outside any
     /// station concourse) remain drivable.
     #[inline]
-    fn is_restricted_transit_or_airport_zone(&self, point: Point) -> bool {
-        let crate::WorldSource::Region(region) = self.worldgen() else {
-            return false;
-        };
-        if region
-            .airports()
-            .iter()
-            .any(|site| site.terminal_bounds().contains(point))
-        {
-            return true;
-        }
-        if matches!(
-            region.airport_at(point),
-            Some((
-                _,
-                worldgen::regional::AirportSurface::Terminal(_)
-                    | worldgen::regional::AirportSurface::Runway
-                    | worldgen::regional::AirportSurface::Apron
-                    | worldgen::regional::AirportSurface::Taxiway
-            ))
-        ) {
-            return true;
-        }
-        // Reject all surface rail station concourses, glass canopies, and raised platforms
-        // (+1 m wall/fascia clearance) so vehicles never clip station walls or merge into trains.
-        if region.surface_rail_stations().iter().any(|st| {
-            point.x >= st.platform_min.x - 1
-                && point.x <= st.platform_max.x
-                && point.y >= st.platform_min.y - 1
-                && point.y <= st.platform_max.y
-        }) {
-            return true;
-        }
-        // Reject railway track/ballast right-of-way unless an actual regional or non-grid road
-        // crosses it at a true level grade crossing.
-        if let Some(role) = region.surface_rail_role_at(point) {
-            if role == worldgen::regional::RailTileKind::Platform {
-                return true;
-            }
-            let on_true_road = region
-                .atlas()
-                .sample(point)
-                .is_some_and(|s| s.road.is_some())
-                || self.point_on_non_grid_road(point);
-            if !on_true_road {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn is_motor_drivable_surface(&self, point: Point, kind: VehicleKind) -> bool {
-        if self.is_restricted_transit_or_airport_zone(point) {
-            return false;
-        }
-        let tile = self.base_tile(point);
-        if matches!(tile.terrain, Terrain::Road | Terrain::Bridge) || self.is_bridge_tile(point) {
-            return true;
-        }
-        if self.point_on_non_grid_road(point) || self.is_parking_or_driveway_surface(point, kind) {
-            return true;
-        }
-        // Allow curb pull-in / pull-out on pavement directly bordering a road, non-grid street, or bridge.
-        if tile.terrain == Terrain::Pavement {
-            return [(0, -1), (1, 0), (0, 1), (-1, 0)]
-                .into_iter()
-                .any(|(dx, dy)| {
-                    let nb = Point::new(point.x + dx, point.y + dy);
-                    nb.in_bounds()
-                        && (matches!(self.base_tile(nb).terrain, Terrain::Road | Terrain::Bridge)
-                            || self.is_bridge_tile(nb)
-                            || self.point_on_non_grid_road(nb))
-                });
-        }
-        false
+    pub fn is_restricted_vehicle_zone(&self, point: Point) -> bool {
+        matches!(self.worldgen(), crate::WorldSource::Region(region) if region.is_restricted_vehicle_zone(point))
     }
 
     fn can_drive_vehicle_between_kind(
@@ -1193,86 +1067,6 @@ impl Sandbox {
             return Err(DriveStepResult::BlockedSurface);
         }
         self.can_drive_vehicle_between_kind_at_ground(from, to, kind)
-    }
-
-    pub(crate) fn can_drive_vehicle_between_kind_at_ground(
-        &self,
-        from: Point,
-        to: Point,
-        kind: VehicleKind,
-    ) -> Result<(), DriveStepResult> {
-        if !kind.is_player_drivable() {
-            return Err(DriveStepResult::NotDriving);
-        }
-        if !crate::cardinal_neighbors(from, to) {
-            return Err(DriveStepResult::InvalidDirection);
-        }
-        let to_tile = self.base_tile(to);
-        if to_tile.terrain == Terrain::Floor
-            || self.effective_building_id_at(to).is_some()
-            || self.is_blocked_by_non_grid_building(to)
-            || self.is_restricted_transit_or_airport_zone(to)
-        {
-            return Err(DriveStepResult::BlockedSurface);
-        }
-        match kind {
-            VehicleKind::Car | VehicleKind::Rv => {
-                if !self.is_motor_drivable_surface(to, kind) {
-                    return Err(DriveStepResult::BlockedSurface);
-                }
-            }
-            VehicleKind::Bicycle => {
-                if !self.is_motor_drivable_surface(to, kind)
-                    && !matches!(
-                        to_tile.terrain,
-                        Terrain::Pavement
-                            | Terrain::Grass
-                            | Terrain::Sand
-                            | Terrain::Field
-                            | Terrain::Forest
-                    )
-                {
-                    return Err(DriveStepResult::BlockedSurface);
-                }
-            }
-            VehicleKind::Ferry => return Err(DriveStepResult::NotDriving),
-        }
-        if !self.terrain_grade_allows_step(from, to) {
-            return Err(DriveStepResult::BlockedSurface);
-        }
-        if self.is_raised_plaza_obstacle([to.x as f32, to.y as f32])
-            || self.is_raised_plaza_obstacle([
-                (from.x + to.x) as f32 * 0.5,
-                (from.y + to.y) as f32 * 0.5,
-            ])
-        {
-            return Err(DriveStepResult::BlockedSurface);
-        }
-        if self.floor_edge(from, to, 0).is_some() {
-            return Err(DriveStepResult::BlockedSurface);
-        }
-        if !self.ground_is_walkable_without_stretcher(to) {
-            return if self.parking.vehicle_at(to).is_some() || self.outdoor_fixture_blocks(to) {
-                Err(DriveStepResult::BlockedObstacle)
-            } else {
-                Err(DriveStepResult::BlockedSurface)
-            };
-        }
-        if self.bus_blocks_ground(to)
-            || self.airport_link_blocks_ground(to)
-            || self.airport_coach_blocks_ground(to)
-            || self.stretcher_blocks_ground(to)
-            || self.market_cart_blocks_ground(to)
-            || self.grocery_handler_blocks_ground(to)
-            || self.preserves_market_blocks_ground(to)
-            || self.resident_at(StoreyPosition {
-                point: to,
-                level: 0,
-            })
-        {
-            return Err(DriveStepResult::BlockedObstacle);
-        }
-        Ok(())
     }
 
     /// True if a drivable vehicle of `kind` (`Car`, `Rv`, or `Bicycle`) can drive 1 cardinal step
@@ -1418,24 +1212,45 @@ impl Sandbox {
         }
     }
 
-    fn find_safe_alight_tile(&self, park_at: Point, facing: u8) -> Option<Point> {
-        let fwd = facing_to_forward(facing);
-        let left = [-fwd[1], fwd[0]];
-        let right = [fwd[1], -fwd[0]];
-        let ring1 = [
-            Point::new(park_at.x + left[0], park_at.y + left[1]),
-            Point::new(park_at.x + right[0], park_at.y + right[1]),
-            Point::new(park_at.x - fwd[0], park_at.y - fwd[1]),
-            Point::new(park_at.x + fwd[0], park_at.y + fwd[1]),
-        ];
-        let ring2 = [
-            Point::new(park_at.x + left[0] + fwd[0], park_at.y + left[1] + fwd[1]),
-            Point::new(park_at.x + right[0] + fwd[0], park_at.y + right[1] + fwd[1]),
-            Point::new(park_at.x + left[0] - fwd[0], park_at.y + left[1] - fwd[1]),
-            Point::new(park_at.x + right[0] - fwd[0], park_at.y + right[1] - fwd[1]),
-            Point::new(park_at.x + left[0] * 2, park_at.y + left[1] * 2),
-            Point::new(park_at.x + right[0] * 2, park_at.y + right[1] * 2),
-        ];
+    fn find_safe_alight_tile(
+        &self,
+        vehicle: ParkedVehicle,
+        park_at: Point,
+        bay: Option<u32>,
+    ) -> Option<Point> {
+        let facing = bay
+            .and_then(|id| self.parking.bays.get(&id))
+            .map_or(vehicle.facing, |b| b.facing);
+        let (center, forward) = self.curb_frame(park_at, vehicle.kind, facing, bay.is_some());
+        self.side_exit(park_at, vehicle.kind, center, forward)
+    }
+
+    pub(crate) fn curb_frame(
+        &self,
+        at: Point,
+        kind: VehicleKind,
+        facing: u8,
+        marked: bool,
+    ) -> ([f64; 2], [f64; 2]) {
+        let hint = facing_to_forward(facing).map(f64::from);
+        let center = [f64::from(at.x), f64::from(at.y)];
+        let WorldSource::Region(region) = self.worldgen() else {
+            return (center, hint);
+        };
+        let pose = kind.parked_pose(region, self.pinned_legacy_building(), at, facing, marked);
+        (pose.center, [pose.angle_rad.cos(), pose.angle_rad.sin()])
+    }
+
+    /// Use the same side-door reach for stopping decisions and the
+    /// actual action, including a parked car's sub-tile bay alignment.
+    pub(crate) fn side_exit(
+        &self,
+        park_at: Point,
+        kind: VehicleKind,
+        center: [f64; 2],
+        forward: [f64; 2],
+    ) -> Option<Point> {
+        let half_width = kind.road_half_extents()[1];
         let is_safe_curb = |p: Point| -> bool {
             p != park_at
                 && p.in_bounds()
@@ -1447,16 +1262,62 @@ impl Sandbox {
                 && !self.airport_coach_blocks_ground(p)
                 && !self.resident_at(StoreyPosition { point: p, level: 0 })
         };
-        if let Some(curb) = ring1
-            .into_iter()
-            .find(|&p| is_safe_curb(p) && self.base_tile(p).terrain == Terrain::Pavement)
-        {
-            return Some(curb);
+        // Prefer a side door facing a pavement. Every candidate must be in
+        // boarding range, outside the vehicle and reachable without jumping
+        // an intervening wall. Narrow vehicles can use the adjacent tile.
+        let mut best = None;
+        for (dx, dz) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (2, 0),
+            (-2, 0),
+            (0, 2),
+            (0, -2),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ] {
+            let p = Point::new(park_at.x + dx, park_at.y + dz);
+            let x = f64::from(p.x) - center[0];
+            let z = f64::from(p.y) - center[1];
+            let lateral = (x * forward[1] - z * forward[0]).abs();
+            if lateral < half_width + 0.18 || !is_safe_curb(p) {
+                continue;
+            }
+            if dx.abs() + dz.abs() > 1
+                && ![(dx.signum(), 0), (0, dz.signum())]
+                    .into_iter()
+                    .any(|(ex, ez)| {
+                        let via = Point::new(park_at.x + ex, park_at.y + ez);
+                        via != park_at
+                            && is_safe_curb(via)
+                            && self.floor_edge(park_at, via, 0).is_none()
+                            && self.floor_edge(via, p, 0).is_none()
+                            && self.terrain_grade_allows_step(park_at, via)
+                            && self.terrain_grade_allows_step(via, p)
+                    })
+            {
+                continue;
+            }
+            if dx.abs() + dz.abs() == 1
+                && (self.floor_edge(park_at, p, 0).is_some()
+                    || !self.terrain_grade_allows_step(park_at, p))
+            {
+                continue;
+            }
+            let score = (
+                !self.paved_footway(p),
+                ((x * forward[0] + z * forward[1]).abs() * 100.).round() as i32,
+                dx.abs() + dz.abs(),
+            );
+            if best.is_none_or(|(prev, _)| score < prev) {
+                best = Some((score, p));
+            }
         }
-        if let Some(adj) = ring1.into_iter().find(|&p| is_safe_curb(p)) {
-            return Some(adj);
-        }
-        ring2.into_iter().find(|&p| is_safe_curb(p))
+        best.map(|(_, p)| p)
     }
 
     /// Board the nearest unboarded personal vehicle (`Bicycle`, `Car`, or `Rv`) within `max_manhattan` tiles.
@@ -1467,6 +1328,7 @@ impl Sandbox {
         if self.player_level != 0 || !self.activity().is_free() {
             return VehicleBoardAction::Unavailable;
         }
+        self.discover_street_parking();
         let Some(v) = self.nearby_drivable_vehicle(max_manhattan) else {
             return VehicleBoardAction::NoVehicleNearby;
         };
@@ -1494,17 +1356,10 @@ impl Sandbox {
         let park_at = self.player;
         let matching_bay = self
             .parking
-            .bays
-            .values()
-            .find(|b| {
-                b.kind == v.kind
-                    && b.at == park_at
-                    && !self.parking.vehicles.values().any(|other| {
-                        other.id != vid && other.in_use_by.is_none() && other.bay_id == Some(b.id)
-                    })
-            })
-            .map(|b| b.id);
-        let Some(exit_tile) = self.find_safe_alight_tile(park_at, v.facing) else {
+            .index()
+            .bay_at(park_at, v.kind)
+            .filter(|_| self.parking.vehicle_at(park_at).is_none());
+        let Some(exit_tile) = self.find_safe_alight_tile(v, park_at, matching_bay) else {
             return VehicleBoardAction::BlockedExit;
         };
         if !self.parking.alight_vehicle(vid, park_at, matching_bay) {
@@ -1672,8 +1527,8 @@ impl Sandbox {
         let park_at = bay_id
             .and_then(|bid| self.parking.bays.get(&bid).map(|b| b.at))
             .unwrap_or(at);
-        let facing = prev_vehicle.map_or(0, |v| v.facing);
-        let exit_tile = self.find_safe_alight_tile(park_at, facing);
+        let exit_tile =
+            prev_vehicle.and_then(|vehicle| self.find_safe_alight_tile(vehicle, park_at, bay_id));
         if !self.parking.alight_vehicle(vehicle_id, at, bay_id) {
             return false;
         }
@@ -3326,6 +3181,48 @@ mod tests {
             world.execute_physical_implement_swing(npc, axe_req_npc),
             Err(ActionRejectReason::OutOfReach)
         );
+    }
+
+    #[test]
+    fn non_road_landmarks_reserve_their_full_floors_for_each_vehicle_kind() {
+        use worldgen::regional::{
+            MegaKind, PCG_V3_REGION_GENERATOR_VERSION as VERSION, WorldFeatures,
+        };
+        for seed in [42, 573114, 99173] {
+            let mut features = WorldFeatures::for_version(VERSION);
+            features.non_grid_towns = true;
+            features.megaprojects = true;
+            let world = Sandbox::new_region_with_features(seed, VERSION, features).expect("region");
+            let crate::WorldSource::Region(region) = world.worldgen() else {
+                unreachable!()
+            };
+            for family in [MegaKind::GrandCentralStation, MegaKind::CathedralCistern] {
+                let site = region
+                    .megaproject_of_kind(family)
+                    .expect("generated landmark");
+                let half_x = site.width_m as i32 / 2;
+                let half_y = site.length_m as i32 / 2;
+                for x in [-half_x, 0, half_x] {
+                    for y in [-half_y, 0, half_y] {
+                        let p = Point::new(site.anchor.x + x, site.anchor.y + y);
+                        let from = Point::new(p.x - 1, p.y);
+                        for kind in [VehicleKind::Car, VehicleKind::Rv, VehicleKind::Bicycle] {
+                            assert!(world.is_restricted_vehicle_zone(p));
+                            assert!(!world.is_motor_drivable_surface_for_route(p, kind));
+                            assert_eq!(
+                                world.can_drive_vehicle_between_kind_at_ground(from, p, kind),
+                                Err(DriveStepResult::BlockedSurface),
+                                "{seed} {family:?} {p:?}"
+                            );
+                        }
+                    }
+                }
+                assert!(!region.street_reserved_by_megaproject(
+                    f64::from(site.anchor.x),
+                    f64::from(site.anchor.y + half_y + 5)
+                ));
+            }
+        }
     }
 
     #[test]

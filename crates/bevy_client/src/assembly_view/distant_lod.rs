@@ -878,7 +878,7 @@ pub struct DistantLodState {
     anchor_c3: Option<Point>,
     last_player_cell: Option<Point>,
     last_render_origin: Option<Point>,
-    last_resident_sig: u64,
+    resident_chunks: Arc<[ChunkCoord]>,
     cells_settled: bool,
     desired: FxHashMap<(LodRing, Point), u8>,
     spawned: FxHashMap<(LodRing, Point), (DistantCellKey, Entity)>,
@@ -1868,13 +1868,6 @@ pub fn build_distant_cell_cpu_with_options(
                     forest_summary = Some(tile.summary_from_emit(stats));
                 }
             }
-            super::megaprojects::emit_distant_megaprojects(
-                &mut batch,
-                region,
-                cell_origin,
-                cell_end,
-                excluded_chunks,
-            );
         }
         LodRing::Ring3 => {
             forest_summary = emit_ring3_water_and_canopy(
@@ -1906,13 +1899,6 @@ pub fn build_distant_cell_cpu_with_options(
             {
                 emit_distant_citadel_silhouette(&mut bldg_batch, citadel, cell_origin, 3);
             }
-            super::megaprojects::emit_distant_megaprojects(
-                &mut batch,
-                region,
-                cell_origin,
-                cell_end,
-                excluded_chunks,
-            );
         }
     }
 
@@ -4116,7 +4102,6 @@ fn build_ring4_region_cpu(
     // Emit major horizon landmarks from `RegionalLandmarkCatalog` outside the Ring-3 cutout window.
     let mut landmark_count = 0usize;
     let mut emitted_citadel = false;
-    let mut emitted_megaprojects = false;
     let tower_wall = color([0.56, 0.58, 0.62], 1.0);
     let tower_roof = color([0.28, 0.30, 0.34], 1.0);
     let lm_target = if merge_landmarks_into_terrain {
@@ -4144,20 +4129,9 @@ fn build_ring4_region_cpu(
                     landmark_count += 1;
                 }
             }
+            // These structures have independent roots spanning several terrain cells.
             worldgen::LandmarkKind::CableStayedCrossing
-            | worldgen::LandmarkKind::GrandCentralStation => {
-                if !emitted_megaprojects {
-                    super::megaprojects::emit_distant_megaprojects(
-                        lm_target,
-                        region,
-                        cell_origin,
-                        cell_end,
-                        &[],
-                    );
-                    emitted_megaprojects = true;
-                }
-                landmark_count += 1;
-            }
+            | worldgen::LandmarkKind::GrandCentralStation => {}
             worldgen::LandmarkKind::DowntownSkyline => {
                 emit_ring4_downtown_skyline_cluster(
                     lm_target,
@@ -4203,7 +4177,8 @@ fn build_ring4_region_cpu(
         }
     }
 
-    // Ensure Alpine Citadel & Megaprojects still render in Ring 4 even if anchor falls outside catalog filter.
+    // The citadel can fall outside the filtered catalogue. Large engineering
+    // structures stream independently of these cells.
     if !emitted_citadel
         && let Some(citadel) = region.citadel()
         && citadel.anchor.x >= cell_origin.x
@@ -4215,20 +4190,6 @@ fn build_ring4_region_cpu(
         emit_distant_citadel_silhouette(lm_target, citadel, cell_origin, 4);
         landmark_count += 1;
     }
-    if !emitted_megaprojects && region.features().megaprojects {
-        let before = lm_target.indices.len();
-        super::megaprojects::emit_distant_megaprojects(
-            lm_target,
-            region,
-            cell_origin,
-            cell_end,
-            &[],
-        );
-        if lm_target.indices.len() > before {
-            landmark_count += 1;
-        }
-    }
-
     Ring4BuiltGeometry {
         terrain: batch,
         landmarks: landmark_batch,
@@ -4366,17 +4327,47 @@ fn emit_ring3_water_and_canopy(
     }
 }
 
-fn resident_signature(views: &std::collections::BTreeMap<ChunkCoord, crate::ChunkView>) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for coord in views.keys() {
-        hash ^= (coord.x as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        hash = hash.rotate_left(13);
-        hash ^= (coord.y as i64 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        hash = hash.rotate_left(17);
-    }
-    hash ^ views.len() as u64
-}
+impl DistantLodState {
+    /// The source is the sorted set of visible detailed chunks. Track both
+    /// entrants and departures so the last departing chunk restores the
+    /// underlying terrain. Edge samples also read the adjacent chunk.
+    fn refresh_residents(
+        &mut self,
+        views: impl ExactSizeIterator<Item = ChunkCoord> + Clone,
+    ) -> FxHashSet<Point> {
+        let mut dirty = FxHashSet::default();
+        if views.len() == self.resident_chunks.len()
+            && views.clone().eq(self.resident_chunks.iter().copied())
+        {
+            return dirty;
+        }
+        let next: Arc<[ChunkCoord]> = views.collect();
+        debug_assert!(next.is_sorted());
+        let old = std::mem::replace(&mut self.resident_chunks, next);
+        let current = &self.resident_chunks;
+        let entering = current.iter().filter(|cc| old.binary_search(cc).is_err());
+        let leaving = old.iter().filter(|cc| current.binary_search(cc).is_err());
+        const SIDE: i32 = RING2_CELL_M / CHUNK_SIZE;
+        for cc in entering.chain(leaving) {
+            for y in (cc.y - 1).div_euclid(SIDE)..=(cc.y + 1).div_euclid(SIDE) {
+                for x in (cc.x - 1).div_euclid(SIDE)..=(cc.x + 1).div_euclid(SIDE) {
+                    dirty.insert(Point::new(x, y));
+                }
+            }
+        }
 
+        // Never let a worker built under the previous cutout replace a
+        // synchronous repair in a later frame. Keep unrelated work alive.
+        let valid = |key: &DistantCellKey| key.ring != LodRing::Ring2 || !dirty.contains(&key.cell);
+        let pending = self.inflight.len() + self.ready.len();
+        self.inflight.retain(|k, _| valid(k));
+        self.ready.retain(|v| valid(&v.key));
+        let dropped = pending - self.inflight.len() - self.ready.len();
+        self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(dropped as u64);
+        self.cells_settled = false;
+        dirty
+    }
+}
 fn ensure_distant_root_and_material(
     commands: &mut Commands,
     lod_state: &mut DistantLodState,
@@ -4482,7 +4473,6 @@ pub(crate) fn sync_distant_lod(
     }
 
     let player = expedition.world.player();
-    let res_sig = resident_signature(&expedition.views);
     let player_cell = Point::new(
         player.x.div_euclid(RING2_CELL_M),
         player.y.div_euclid(RING2_CELL_M),
@@ -4518,14 +4508,9 @@ pub(crate) fn sync_distant_lod(
             lod_state.active_ring3_draw_calls = nearest.merged_ring3_draw_calls.min(24);
         }
     }
-    let resident_changed = lod_state.last_resident_sig != res_sig;
-    if lod_state.last_player_cell != Some(player_cell) {
-        lod_state.last_player_cell = Some(player_cell);
-    }
-    if resident_changed {
-        lod_state.last_resident_sig = res_sig;
-        lod_state.cells_settled = false;
-    }
+    let dirty = lod_state.refresh_residents(expedition.views.keys().copied());
+    let resident_changed = !dirty.is_empty();
+    lod_state.last_player_cell = Some(player_cell);
     let stale_spawned = lod_state.update_desired_with_hysteresis(player);
     let evicted_any = !stale_spawned.is_empty();
     for id in stale_spawned {
@@ -4756,7 +4741,7 @@ pub(crate) fn sync_distant_lod(
     // Share the live immutable `Arc<WorldSource>` directly (zero duplicate regional world rebuild,
     // preserving exact `WorldFeatures` including `non_grid_towns`, `venues_v2`, and `megaprojects`).
     let worker_source = expedition.world.shared_worldgen();
-    let excluded_chunks: Vec<ChunkCoord> = expedition.views.keys().copied().collect();
+    let excluded_chunks = Arc::clone(&lod_state.resident_chunks);
     let active_season = expedition.world.season();
     let active_forest_quality = lod_state.forest_quality;
 
@@ -4791,19 +4776,8 @@ pub(crate) fn sync_distant_lod(
             let (min, max) = cell_world_bounds(ring, cell);
             let cx = i64::from((min.x + max.x) / 2 - player.x);
             let cz = i64::from((min.y + max.y) / 2 - player.y);
-            if cx * cx + cz * cz > reach * reach {
-                continue;
-            }
-            let touches_resident = ring == LodRing::Ring2
-                && resident_changed
-                && excluded_chunks.iter().any(|cc| {
-                    let o = cc.origin();
-                    o.x + CHUNK_SIZE > min.x
-                        && o.x < max.x
-                        && o.y + CHUNK_SIZE > min.y
-                        && o.y < max.y
-                });
-            if only_resident && !touches_resident {
+            let touches_resident = ring == LodRing::Ring2 && dirty.contains(&cell);
+            if !touches_resident && (only_resident || cx * cx + cz * cz > reach * reach) {
                 continue;
             }
             let up_to_date = !touches_resident
@@ -4821,7 +4795,7 @@ pub(crate) fn sync_distant_lod(
         }
         for key in sync_keys {
             let excluded = if key.ring == LodRing::Ring2 {
-                excluded_chunks.as_slice()
+                excluded_chunks.as_ref()
             } else {
                 &[]
             };
@@ -5013,11 +4987,7 @@ pub(crate) fn sync_distant_lod(
                     request_epoch: lod_state.request_epoch,
                 };
                 let source_ref = Arc::clone(&worker_source);
-                let excluded = if ring == LodRing::Ring2 {
-                    excluded_chunks.clone()
-                } else {
-                    Vec::new()
-                };
+                let excluded = Arc::clone(&excluded_chunks);
                 let task = pool.spawn(async move {
                     let WorldSource::Region(region) = source_ref.as_ref() else {
                         return BuiltDistantCell {
@@ -5034,7 +5004,11 @@ pub(crate) fn sync_distant_lod(
                     build_distant_cell_cpu_with_options(
                         region,
                         key,
-                        &excluded,
+                        if ring == LodRing::Ring2 {
+                            &excluded
+                        } else {
+                            &[]
+                        },
                         active_season,
                         active_forest_quality,
                     )
@@ -5188,6 +5162,76 @@ mod tests {
                 r2_edge.contains(pt),
                 "Ring 3 seam corner {pt:?} missing from Ring 2 east edge {r2_edge:?}"
             );
+        }
+    }
+
+    #[test]
+    fn resident_cutouts_invalidate_both_sides_of_a_move_and_drop_old_pending_work() {
+        let mut state = DistantLodState::default();
+        let at = |x| ChunkCoord::new(x, -2);
+        let first = state.refresh_residents([at(-1)].into_iter());
+        assert_eq!(first.len(), 2);
+        assert!(first.contains(&Point::new(-1, -1)));
+        assert!(first.contains(&Point::new(0, -1)));
+        assert!(state.refresh_residents([at(-1)].into_iter()).is_empty());
+
+        for (ring, x) in [
+            (LodRing::Ring2, -1),
+            (LodRing::Ring2, 1),
+            (LodRing::Ring2, 2),
+            (LodRing::Ring3, -1),
+        ] {
+            let key = DistantCellKey {
+                ring,
+                cell: Point::new(x, -1),
+                border_mask: 0,
+                request_epoch: 0,
+            };
+            state.ready.push_back(BuiltDistantCell {
+                key,
+                world_origin: key.world_origin(),
+                mesh: None,
+                building_mesh: None,
+                bounds: None,
+                vertex_count: 0,
+                triangle_count: 0,
+                forest_summary: None,
+            });
+        }
+        let moved = state.refresh_residents([at(5)].into_iter());
+        assert_eq!(moved.len(), 3);
+        assert!(moved.contains(&Point::new(-1, -1)) && moved.contains(&Point::new(1, -1)));
+        assert_eq!(state.dropped_stale_tasks(), 2);
+        assert_eq!(state.ready.len(), 2);
+        assert_eq!(state.ready[0].key.cell.x, 2);
+        assert_eq!(state.ready[1].key.ring, LodRing::Ring3);
+        assert_eq!(state.refresh_residents([].into_iter()).len(), 1);
+    }
+
+    #[test]
+    fn terrain_cells_never_duplicate_standalone_landmarks() {
+        let version = worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION;
+        for seed in [42, 573114, 99173] {
+            let mut features = worldgen::regional::WorldFeatures::for_version(version);
+            features.megaprojects = true;
+            let region =
+                RegionalWorld::load_or_build_cached_features(seed, version, features).unwrap();
+            let mut bridges = 0;
+            for plan in region.megaprojects() {
+                let p = plan.anchor;
+                let c = Point::new(p.x.div_euclid(RING3_CELL_M), p.y.div_euclid(RING3_CELL_M));
+                // Isolate the tile containing this anchor. An entire
+                // 384m cell may also contain a downtown or settlement.
+                let origin = p.chunk().origin();
+                for edge in [c, Point::new(c.x + 1, c.y + 1)] {
+                    let cell =
+                        build_ring4_region_cpu(&region, origin, CHUNK_SIZE, 4, c, edge, false);
+                    assert_eq!(cell.landmark_count, 0);
+                    assert!(cell.landmarks.indices.is_empty());
+                }
+                bridges += usize::from(plan.cable_deck().is_some());
+            }
+            assert!(bridges > 0);
         }
     }
 

@@ -30,6 +30,7 @@ pub use postal::{
     PostalFixture, PostalFixtureKind, PostalTier,
 };
 pub use pottery::{CommercialStreet, PotteryProgram, PotteryShop};
+pub mod access;
 mod block_cache;
 mod bus;
 pub use bus::{BusLoop, BusPose, BusShelter, BusStop, BusStopKind};
@@ -46,6 +47,11 @@ pub use subway_transfer::{
 mod commercial;
 pub use commercial::{CommercialService, OfficeStaffAccess};
 mod bridges;
+mod grounding;
+pub use grounding::{
+    ApproachSection, ApproachStation, BridgeContact, CableDeck, GroundPatch, RoadDeck,
+    contact_chunk,
+};
 mod civic;
 pub mod landmarks;
 mod megaprojects;
@@ -107,6 +113,7 @@ pub use neighborhood_park::{
     NeighborhoodPark, ParkKind, ParkPauseCourt, ParkPauseCourtSize, ParkPauseSeat, ParkPavilion,
 };
 mod parking;
+pub mod streets;
 pub use parking::{
     DistrictDriveway, ParkedBody, ParkedVehicle, ParkingBay, ParkingUse, ResidentialDrive,
     ResidentialDriveFinish,
@@ -133,6 +140,7 @@ use studio_transfers::TransferAtlas;
 pub use studio_transfers::{StudioDonor, StudioTransfer, StudioWardBudget};
 pub mod non_grid_town;
 mod side_street;
+pub mod town_interior;
 mod tract;
 pub use non_grid_town::{
     CityCheckupReport, NonGridBlock, NonGridBuilding, NonGridBuildingRole, NonGridFixtureAnchor,
@@ -1167,6 +1175,7 @@ pub struct RegionalWorld {
     neighborhood_forecourts: BTreeMap<Point, NeighborhoodForecourt>,
     vocational_sites: BTreeMap<Point, VocationalSite>,
     terrain_surfaces: surface_height::TerrainCache,
+    ground_cache: grounding::GroundCache,
     river_street_ends: river_street_ends::RiverStreetEndCache,
     specs: WorldgenSpecs,
     layer_registry: LayerRegistry,
@@ -1183,6 +1192,8 @@ pub struct RegionalWorld {
     rural_parcels: RuralParcelsPass,
     utilities: UtilitiesPass,
     transit_hooks: OnceLock<transit_hooks::TransitHooksCache>,
+    street_cache: streets::StreetCache,
+    access_cache: access::AccessCache,
     default_urban_ribbons: OnceLock<UrbanRibbonAtlas>,
     default_outer_rural_villages: OnceLock<OuterRuralVillageAtlas>,
     default_town_sku_interiors: OnceLock<DefaultTownSkuAtlas>,
@@ -1274,24 +1285,22 @@ impl RegionalWorld {
         )
     }
 
-    /// Deterministic file path for the regional warm-boot binary cache (`region-{seed}-v{version}[-f{tag:08x}].bin`).
+    /// The region payload (unlike the atlas) depends on the legacy build flag.
+    /// Keep the usual game path stable when a workspace test enables that feature.
     pub fn region_cache_path_with_features(
         cache_dir: impl AsRef<Path>,
         seed: u64,
         version: u32,
         features: WorldFeatures,
     ) -> PathBuf {
-        let default_features = WorldFeatures::for_version(version);
-        if features == default_features {
-            cache_dir
-                .as_ref()
-                .join(format!("region-{seed}-v{version}.bin"))
-        } else {
-            let tag = features.features_tag();
-            cache_dir
-                .as_ref()
-                .join(format!("region-{seed}-v{version}-f{tag:08x}.bin"))
+        let mut name = format!("region-{seed}-v{version}");
+        if features != WorldFeatures::for_version(version) {
+            name.push_str(&format!("-f{:08x}", features.features_tag()));
         }
+        if cfg!(feature = "legacy-worldgen") {
+            name.push_str("-legacy");
+        }
+        cache_dir.as_ref().join(name).with_extension("bin")
     }
 
     /// Load or build a `RegionalWorld` with explicit `WorldFeatures`.
@@ -1575,6 +1584,7 @@ impl RegionalWorld {
             neighborhood_forecourts: BTreeMap::new(),
             vocational_sites: BTreeMap::new(),
             terrain_surfaces: Default::default(),
+            ground_cache: Default::default(),
             river_street_ends: Default::default(),
             specs,
             layer_registry: LayerRegistry::standard(),
@@ -1591,6 +1601,8 @@ impl RegionalWorld {
             rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
             utilities: UtilitiesPass::default(),
             transit_hooks: OnceLock::new(),
+            street_cache: streets::StreetCache::default(),
+            access_cache: access::AccessCache::default(),
             default_urban_ribbons: OnceLock::new(),
             default_outer_rural_villages: OnceLock::new(),
             default_town_sku_interiors: OnceLock::new(),
@@ -2279,6 +2291,7 @@ impl RegionalWorld {
             neighborhood_forecourts: snap.neighborhood_forecourts,
             vocational_sites: snap.vocational_sites,
             terrain_surfaces: Default::default(),
+            ground_cache: Default::default(),
             river_street_ends: Default::default(),
             specs,
             layer_registry: LayerRegistry::standard(),
@@ -2295,6 +2308,8 @@ impl RegionalWorld {
             rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
             utilities,
             transit_hooks: OnceLock::new(),
+            street_cache: streets::StreetCache::default(),
+            access_cache: access::AccessCache::default(),
             default_urban_ribbons: OnceLock::new(),
             default_outer_rural_villages: OnceLock::new(),
             default_town_sku_interiors: OnceLock::new(),
@@ -2331,6 +2346,17 @@ impl RegionalWorld {
             roads.extend_extra_legs(self.atlas.rivers(), extra_legs);
         }
 
+        // Base towns and highways retain their serialized identities.
+        // Join their live street geometry after both have been restored.
+        self.street_cache.gateways = streets::GatewayIndex::build(self);
+        // Surveying landmarks can sample the provisional terrain. Cold
+        // generation and restoration both start the final grade here,
+        // after every connector and building reservation is in place.
+        if self.features.non_grid_towns {
+            self.fit_road_crossings();
+            self.terrain_surfaces = surface_height::TerrainCache::fitted();
+        }
+        self.fit_bridge_approaches();
         self.site_oracle = crate::site_oracle::compile_and_validate_regional(self);
         self.site_oracle.validate().ok()?;
         Some(())
@@ -4513,6 +4539,25 @@ impl RegionalWorld {
     }
 
     pub fn buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<BuildingPlan> {
+        self.collect_building_plans(coord, |_| true)
+    }
+
+    /// Filter replaced lots before constructing storeys, fitting the roof
+    /// and resolving furnishings. Preserve the ordinary plan for every lot
+    /// that survives, including an explicitly pinned legacy building.
+    pub fn active_buildings_in_chunk(
+        &self,
+        coord: ChunkCoord,
+        pinned: Option<Point>,
+    ) -> Vec<BuildingPlan> {
+        self.collect_building_plans(coord, |id| !self.is_legacy_building_suppressed(id, pinned))
+    }
+
+    fn collect_building_plans(
+        &self,
+        coord: ChunkCoord,
+        keep: impl Fn(Point) -> bool,
+    ) -> Vec<BuildingPlan> {
         let min = coord.origin();
         let max = end_of_chunk(min);
         let mut lots = Vec::new();
@@ -4524,6 +4569,7 @@ impl RegionalWorld {
         }
         let mut plans: Vec<_> = lots
             .into_iter()
+            .filter(|lot| keep(lot.door))
             .map(|lot| self.plan_lot(lot, self.select_cellar(lot)))
             .filter(|plan| {
                 plan.tiles.iter().any(|point| point.chunk() == coord)
@@ -4535,6 +4581,7 @@ impl RegionalWorld {
             })
             .collect();
         self.append_site_buildings(coord, &mut plans);
+        plans.retain(|p| keep(p.id));
         for plan in &mut plans {
             self.preserves_markets.furnish(plan);
         }
@@ -4697,35 +4744,53 @@ impl RegionalWorld {
             .or_else(|| self.county_bridges.at(point))
     }
 
-    /// Rich bridge crossings (distinguishing trunk vs county bridges and megaproject deck elevation).
-    pub fn bridge_crossings_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeCrossing> {
-        let mut out = Vec::new();
+    /// Horizontal surveys only. The formation fit needs these before
+    /// any terrain or bank elevation queries may safely run.
+    fn surveyed_spans_in_window(&self, first: Point, last: Point) -> Vec<(BridgeSpan, bool)> {
+        let mut spans = Vec::new();
         if let Some(roads) = &self.stitched {
-            for span in roads.bridge_spans_in_chunk(coord) {
-                let mid = Point::new(
-                    ((span.start[0] + span.end[0]) * 0.5).round() as i32,
-                    ((span.start[1] + span.end[1]) * 0.5).round() as i32,
-                );
-                let deck_cm = self.height_cm(mid) + 120;
-                out.push(BridgeCrossing {
-                    span,
-                    is_county: false,
-                    deck_cm,
-                });
+            spans.extend(
+                roads
+                    .bridge_spans_in_window(first, last)
+                    .into_iter()
+                    .map(|s| (s, false)),
+            );
+        }
+        for span in self.county_bridges.in_window(first, last) {
+            if !spans.iter().any(|(s, _)| *s == span) {
+                spans.push((span, true));
             }
         }
-        for span in self.county_bridges.in_chunk(coord) {
-            let mid = Point::new(
-                ((span.start[0] + span.end[0]) * 0.5).round() as i32,
-                ((span.start[1] + span.end[1]) * 0.5).round() as i32,
-            );
-            let deck_cm = self.height_cm(mid) + 90;
-            out.push(BridgeCrossing {
-                span,
-                is_county: true,
-                deck_cm,
-            });
-        }
+        spans
+    }
+
+    fn road_crossings_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeCrossing> {
+        let first = coord.origin();
+        let last = Point::new(first.x + CHUNK_SIZE, first.y + CHUNK_SIZE);
+        self.surveyed_spans_in_window(first, last)
+            .into_iter()
+            .map(|(span, is_county)| {
+                let x = (span.start[0] + span.end[0]) * 0.5;
+                let z = (span.start[1] + span.end[1]) * 0.5;
+                let deck_cm = if let Some(y) = self.road_survey_y(x, z) {
+                    ((y + RoadDeck::SURFACING_M) * 100.).round() as i32
+                } else {
+                    self.height_cm(Point::new(x.round() as i32, z.round() as i32))
+                        + if is_county { 90 } else { 120 }
+                };
+                BridgeCrossing {
+                    span,
+                    is_county,
+                    deck_cm,
+                }
+            })
+            .collect()
+    }
+
+    /// Nominal centre elevation for each crossing. Driving surfaces use the
+    /// fitted longitudinal profile and crossfall from `road_decks_in_chunk`.
+    pub fn bridge_crossings_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeCrossing> {
+        let mut out = self.road_crossings_in_chunk(coord);
         if self.features.megaprojects {
             for mp in self.megaprojects.in_chunk(coord) {
                 if let Some(span) = mp.deck_bridge_span() {
@@ -4792,39 +4857,16 @@ impl RegionalWorld {
         self.non_grid_towns.road_edges_arc_in_chunk(coord)
     }
 
-    /// Zero-allocation O(1) check whether `point` sits inside a motorized asphalt carriageway of
-    /// a non-grid town road or `pcg_v2` cubic-spline ribbon (excluding pedestrian `RoadTier::Alley`).
+    /// Fast geometric lane query for occupancy broad phases. Preview splines
+    /// and parallel design studies do not grant motor access.
     #[inline]
     pub fn point_inside_non_grid_vehicle_lane(&self, point: Point) -> bool {
-        if self.features.non_grid_towns && self.non_grid_towns.point_inside_vehicle_lane(point) {
-            return true;
-        }
-        if self.features.pcg_v2 {
-            let px = f64::from(point.x);
-            let pz = f64::from(point.y);
-            let coord = point.chunk();
-            for ribbon in self.spline_road_ribbons_in_chunk(coord) {
-                if ribbon.tier == RoadTier::Alley {
-                    continue;
-                }
-                if ribbon.samples.windows(2).any(|w| {
-                    let hw = f64::from(w[0].half_width_m.max(w[1].half_width_m));
-                    point_to_seg_dist_sq_2d(
-                        px,
-                        pz,
-                        w[0].pos[0],
-                        w[0].pos[2],
-                        w[1].pos[0],
-                        w[1].pos[2],
-                    ) < hw * hw
-                }) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.features.non_grid_towns
+            && (self.non_grid_towns.point_inside_vehicle_lane(point)
+                || self
+                    .town_gateways_in_chunk(point.chunk())
+                    .any(|g| g.distance_to_lane(f64::from(point.x), f64::from(point.y)) <= 0.0))
     }
-
     pub fn non_grid_parcels_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridParcel> {
         self.non_grid_towns.parcels_in_chunk(coord)
     }
@@ -4894,6 +4936,21 @@ impl RegionalWorld {
         self.non_grid_towns.buildings_in_chunk(coord)
     }
 
+    /// Town shells present in the current session. An open park has no
+    /// walls. Restoring a legacy site displaces every overlapping shell.
+    pub fn solid_non_grid_buildings_in_chunk(
+        &self,
+        coord: ChunkCoord,
+        pinned: Option<Point>,
+    ) -> impl Iterator<Item = NonGridBuilding> + '_ {
+        self.non_grid_buildings_in_chunk(coord)
+            .into_iter()
+            .filter(move |b| {
+                b.use_kind != ParcelUse::PocketPark
+                    && !pinned.is_some_and(|id| self.non_grid_building_overlaps_legacy(b, id))
+            })
+    }
+
     pub fn non_grid_conjunction_hubs_in_chunk(&self, coord: ChunkCoord) -> Vec<ConjunctionHub2D> {
         nav_topology::non_grid_conjunction_hubs_in_chunk(self, coord)
     }
@@ -4936,7 +4993,7 @@ impl RegionalWorld {
         if !self.features.non_grid_towns {
             return None;
         }
-        self.non_grid_towns.interior_fixtures(bldg_id)
+        self.shared_town_interior(bldg_id).map(|fx| (*fx).clone())
     }
 
     pub fn non_grid_start_point(&self) -> Point {
@@ -5080,6 +5137,17 @@ impl RegionalWorld {
 
     pub fn megaprojects(&self) -> &[MegaStructurePlan] {
         self.megaprojects.plans()
+    }
+
+    /// Shared by routing, vehicle placement and camera obstruction checks.
+    /// There are at most four plans, so avoid allocating a chunk query per tile.
+    #[inline]
+    pub fn street_reserved_by_megaproject(&self, wx: f64, wz: f64) -> bool {
+        self.features.megaprojects
+            && self
+                .megaprojects()
+                .iter()
+                .any(|p| p.blocks_street_traffic(wx, wz))
     }
 
     pub fn megaproject_of_kind(&self, kind: MegaKind) -> Option<&MegaStructurePlan> {
@@ -6250,8 +6318,7 @@ fn save_region_cache(
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("bin.tmp.{}.{seq}", std::process::id()));
-    {
-        let mut file = File::create(&tmp_path)?;
+    crate::region::publish_cache(path, &tmp_path, |file| {
         file.write_all(REGION_CACHE_MAGIC)?;
         file.write_all(&REGION_CACHE_FORMAT_VERSION.to_le_bytes())?;
         file.write_all(&[legacy_flag])?;
@@ -6261,13 +6328,8 @@ fn save_region_cache(
         file.write_all(&(payload.len() as u64).to_le_bytes())?;
         file.write_all(hash.as_bytes())?;
         file.write_all(&payload)?;
-        file.flush()?;
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+        file.flush()
+    })
 }
 
 fn since_epoch(version: u32, epoch: u32) -> bool {
@@ -6824,6 +6886,42 @@ mod tests {
             &preserved_retained_after
         ));
         assert!(Arc::ptr_eq(&preserved_live_before, &preserved_live_after));
+    }
+
+    #[test]
+    fn regional_cache_build_mode_and_failed_writes_are_isolated() {
+        let dir = std::env::temp_dir().join(format!("region-staging-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("scratch folder");
+        let version = PCG_V3_REGION_GENERATOR_VERSION;
+        let mut features = WorldFeatures::for_version(version);
+        let base = RegionalWorld::region_cache_path_with_features(&dir, 42, version, features);
+        features.megaprojects = !features.megaprojects;
+        let custom = RegionalWorld::region_cache_path_with_features(&dir, 42, version, features);
+        assert_ne!(base, custom);
+        for path in [&base, &custom] {
+            assert_eq!(
+                path.ends_with("region-42-v400.bin"),
+                path == &base && !cfg!(feature = "legacy-worldgen")
+            );
+            assert_eq!(
+                path.to_string_lossy().ends_with("-legacy.bin"),
+                cfg!(feature = "legacy-worldgen")
+            );
+        }
+        let tmp = dir.join("write.tmp");
+        fs::write(&base, b"original").expect("existing cache");
+        let err = crate::region::publish_cache(&base, &tmp, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated disk failure"))
+        });
+        assert!(err.is_err() && !tmp.exists());
+        assert_eq!(fs::read(&base).expect("old payload"), b"original");
+        fs::write(&tmp, b"other writer").expect("other temp");
+        assert!(crate::region::publish_cache(&base, &tmp, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&tmp).expect("other payload"), b"other writer");
+        fs::remove_file(tmp).expect("remove fixture");
+        fs::remove_file(base).expect("remove fixture");
+        fs::remove_dir(dir).expect("remove scratch folder");
     }
 
     #[test]

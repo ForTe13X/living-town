@@ -412,7 +412,7 @@ pub(crate) fn sync_non_grid_lights(
         .flatten();
     let archviz = expedition.is_archviz();
     let origin = expedition.render_origin;
-    let level = world.player_level();
+    let (level, _) = expedition.town_floor_view();
     let address = ng_building.map(|b| NonGridLightAddress {
         building_id: b.id,
         seed: world.seed(),
@@ -423,7 +423,7 @@ pub(crate) fn sync_non_grid_lights(
     });
 
     let compute_env = |b: worldgen::regional::NonGridBuilding| {
-        let role = b.role();
+        let role = b.role().use_on_floor(level);
         let power_on = world.district_utilities_at(b.door_world).power_on;
         let minute = world.world_clock().minute_of_day % 1440;
         let venue_open = !non_grid_role_is_commercial_or_civic(role)
@@ -475,46 +475,35 @@ pub(crate) fn sync_non_grid_lights(
 
             let floor_y = super::non_grid::non_grid_floor_y(world, &b, level);
             let storey_h = super::non_grid::non_grid_storey_height(&b);
-            let lamp_y = floor_y + (storey_h - 0.30).clamp(2.15, 2.95);
+            let lamp_y = floor_y + storey_h - 0.32;
             let cx = (b.obb.center[0] - f64::from(origin.x)) as f32;
             let cz = (b.obb.center[1] - f64::from(origin.y)) as f32;
             let center = Vec3::new(cx, 0.0, cz);
             let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
             let hw = (b.obb.half_extents[0] as f32).max(1.8);
             let hd = (b.obb.half_extents[1] as f32).max(1.8);
-            let (lamp_color, base_lumens, lamp_range) = non_grid_role_lamp_spec(b.role());
-            let capped_lumens = base_lumens.min(MAX_CEILING_LAMP_LUMENS);
-
-            let long_half = hw.max(hd);
-            let offsets: &[f32] = if long_half > 6.2 {
-                &[-0.52, 0.0, 0.52]
-            } else if long_half >= 3.4 {
-                &[-0.42, 0.42]
-            } else {
-                &[0.0]
+            let (lamp_color, base_lumens, max_range) =
+                non_grid_role_lamp_spec(b.role().use_on_floor(level));
+            let Some(floor) = world
+                .active_non_grid_fixtures()
+                .and_then(|fx| fx.floor(level))
+            else {
+                return;
             };
+            let mut mounts = super::non_grid::interior::ceiling_mounts(floor);
+            mounts.sort_by(|a, b| b.area_m2.total_cmp(&a.area_m2));
             let initial_vis = if scale > 0.0 {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
             };
             let shadow_budget = tier.max_shadowed_interior_lamps().min(3);
-            let mut ranked_offsets: Vec<(usize, f32)> =
-                offsets.iter().copied().enumerate().collect();
-            // Prioritize center hero ceiling lamps for shadow casting first.
-            ranked_offsets.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
-            let mut shadowed_slots = vec![false; offsets.len()];
-            for &(slot_idx, _) in ranked_offsets.iter().take(shadow_budget) {
-                shadowed_slots[slot_idx] = true;
-            }
-            for (slot_idx, &frac) in offsets.iter().enumerate() {
-                let local_xz = if hw >= hd {
-                    Vec3::new(frac * hw, lamp_y, 0.0)
-                } else {
-                    Vec3::new(0.0, lamp_y, frac * hd)
-                };
-                let pos = center + rot * local_xz;
-                let cast_shadow = shadowed_slots[slot_idx] && scale > 0.0;
+            for (slot_idx, mount) in mounts.into_iter().enumerate() {
+                let pos = center + rot * (mount.local + Vec3::Y * lamp_y);
+                let coverage = (mount.area_m2 / 27.).clamp(0.23, 1.);
+                let capped_lumens = (base_lumens * coverage).min(MAX_CEILING_LAMP_LUMENS);
+                let lamp_range = (mount.area_m2.sqrt() * 1.35 + 1.8).min(max_range);
+                let cast_shadow = slot_idx < shadow_budget && scale > 0.;
                 let lamp_entity = commands
                     .spawn((
                         PointLight {
@@ -545,10 +534,10 @@ pub(crate) fn sync_non_grid_lights(
                                 color: lamp_color,
                                 intensity: rl * scale,
                                 range: lamp_range,
-                                width: 0.90,
-                                height: 0.36,
+                                width: mount.width,
+                                height: mount.depth,
                             },
-                            Transform::IDENTITY.looking_at(Vec3::NEG_Y, Vec3::Z),
+                            Transform::IDENTITY.looking_at(Vec3::NEG_Y, rot * Vec3::Z),
                             ChildOf(lamp_entity),
                         ))
                         .id();
@@ -633,14 +622,19 @@ pub(crate) fn sync_non_grid_lights(
     } else {
         1.0 - (-dt * 8.0).exp()
     };
-    for lamp in &ng_state.lamps {
+    for (rank, lamp) in ng_state.lamps.iter().enumerate() {
         if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
             let target = lamp.lumens * scale;
             if (light.intensity - target).abs() > 0.2 {
                 light.intensity += (target - light.intensity) * blend;
             }
-            if scale <= 0.0 && light.shadow_maps_enabled {
-                light.shadow_maps_enabled = false;
+            let cast_shadow = scale > 0. && rank < tier.max_shadowed_interior_lamps().min(3);
+            if light.shadow_maps_enabled != cast_shadow
+                || light.contact_shadows_enabled != (scale > 0.)
+            {
+                light.shadow_maps_enabled = cast_shadow;
+                light.contact_shadows_enabled = scale > 0.;
+                light.soft_shadows_enabled = cast_shadow && tier.uses_pcss();
             }
         }
         if let Some(rect_entity) = lamp.rect_entity

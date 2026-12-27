@@ -283,7 +283,7 @@ impl Sandbox {
         // Gather active threats: player + any active vehicle (`in_use_by.is_some()` or agent `FLAG_IN_TRANSIT`).
         let mut threats: Vec<Point> = Vec::with_capacity(8);
         threats.push(player_pos);
-        for v in self.parking.vehicles.values() {
+        for v in self.parking.active_vehicles() {
             if let Some(rider) = v.in_use_by {
                 threats.push(self.agent_position(rider).point);
             }

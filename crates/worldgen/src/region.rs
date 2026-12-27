@@ -40,6 +40,50 @@ pub use geology::{
 pub use hydrology::RiverReachV2;
 pub use lakes::{InlandWaterBody, Lake, ShoreSite, WaterBodyKind};
 
+/// A failed write, flush or rename must not leave a half-written atlas or region
+/// behind. Create exclusively so that a reused PID cannot overwrite a stale file.
+pub(crate) fn publish_cache(
+    path: &Path,
+    tmp: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    struct Staged<'a>(Option<&'a Path>);
+    impl Drop for Staged<'_> {
+        fn drop(&mut self) {
+            if let Some(tmp) = self.0 {
+                let _ = fs::remove_file(tmp);
+            }
+        }
+    }
+    let file = File::create_new(tmp)?;
+    let mut staged = Staged(Some(tmp));
+    {
+        let mut file = file;
+        write(&mut file)?;
+    }
+    match fs::rename(tmp, path) {
+        Ok(()) => {
+            staged.0 = None;
+            Ok(())
+        }
+        // On Windows another builder may have published and opened the
+        // same deterministic payload first. Only accept an identical winner.
+        Err(error) => {
+            fn digest(path: &Path) -> std::io::Result<blake3::Hash> {
+                let mut hasher = blake3::Hasher::new();
+                std::io::copy(&mut File::open(path)?, &mut hasher)?;
+                Ok(hasher.finalize())
+            }
+            if let Ok(winner) = digest(path)
+                && digest(tmp).is_ok_and(|ours| ours == winner)
+            {
+                return Ok(());
+            }
+            Err(error)
+        }
+    }
+}
+
 fn read_array<const N: usize>(cur: &mut &[u8], context: &str) -> Result<[u8; N], String> {
     let (chunk, rest) = cur
         .split_first_chunk::<N>()
@@ -621,8 +665,7 @@ impl RegionAtlas {
             seq,
             tid_nonce
         ));
-        {
-            let mut file = File::create(&tmp_path)?;
+        publish_cache(path, &tmp_path, |file| {
             file.write_all(ATLAS_CACHE_MAGIC)?;
             file.write_all(&ATLAS_CACHE_FORMAT_VERSION.to_le_bytes())?;
             file.write_all(&self.seed.to_le_bytes())?;
@@ -631,18 +674,8 @@ impl RegionAtlas {
             file.write_all(&(compressed.len() as u64).to_le_bytes())?;
             file.write_all(hash.as_bytes())?;
             file.write_all(&compressed)?;
-            file.sync_all()?;
-        }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            // Another thread/process may have atomically published the identical deterministic
-            // cache file right ahead of us (common on Windows during concurrent same-seed tests).
-            if path.exists() {
-                return Ok(());
-            }
-            return Err(err);
-        }
-        Ok(())
+            file.sync_all()
+        })
     }
 
     fn encode_binary(&self) -> Vec<u8> {
@@ -1312,6 +1345,22 @@ impl RegionAtlas {
             flags.extend_from_slice(&f_row);
         }
         (heights, flags)
+    }
+
+    /// A bridge is constrained by the pool stage even when its channel
+    /// runs several metres below that datum. Dry controls retain the DEM.
+    pub(crate) fn crossing_control_cm(&self, p: Point) -> i32 {
+        self.inland_body_at(p).map_or_else(
+            || self.base_height_cm(p),
+            |body| body.pool_stage_cm.max(self.base_height_cm(p)),
+        )
+    }
+
+    /// Water-bed ownership without material, climate or settlement sampling.
+    pub(crate) fn is_open_water(&self, point: Point) -> bool {
+        Self::contains(point)
+            && (self.water_at(point, self.bin(point)) == Water::Channel
+                || self.is_inland_water(point))
     }
 
     pub fn is_inland_water(&self, point: Point) -> bool {

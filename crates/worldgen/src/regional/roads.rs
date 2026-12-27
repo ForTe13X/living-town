@@ -199,6 +199,22 @@ impl StitchedRoads {
         self.links.values().flatten().copied()
     }
 
+    pub(super) fn all_legs(&self) -> impl Iterator<Item = Leg> + '_ {
+        self.legs().chain(self.extra_legs.iter().copied())
+    }
+
+    pub(super) fn set_crossings(&mut self, index: BridgeIndex) {
+        self.bridges = index;
+        self.extra_bridges = None;
+    }
+
+    /// Settlement order and travel direction are part of the route.
+    pub(super) fn link_legs(&self) -> impl Iterator<Item = ((u32, u32), &[Leg])> + '_ {
+        self.links
+            .iter()
+            .map(|(&pair, path)| (pair, path.as_slice()))
+    }
+
     pub(super) fn near_axis(&self, point: Point, reach: i32) -> bool {
         let min = bin_at(Point::new(point.x - reach, point.y - reach));
         let max = bin_at(Point::new(point.x + reach, point.y + reach));
@@ -217,16 +233,49 @@ impl StitchedRoads {
         })
     }
 
+    #[inline]
+    pub(super) fn near_deck(&self, point: Point) -> bool {
+        self.bridges.near_deck(point)
+            || self
+                .extra_bridges
+                .as_ref()
+                .is_some_and(|extra| extra.near_deck(point))
+    }
+
     pub(super) fn bridge_spans_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeSpan> {
-        let mut spans = self.bridges.in_chunk(coord);
+        let first = coord.origin();
+        self.bridge_spans_in_window(
+            first,
+            Point::new(first.x + crate::CHUNK_SIZE, first.y + crate::CHUNK_SIZE),
+        )
+    }
+
+    pub(super) fn bridge_spans_in_window(&self, first: Point, last: Point) -> Vec<BridgeSpan> {
+        let mut spans = self.bridges.in_window(first, last);
         if let Some(extra) = &self.extra_bridges {
-            for span in extra.in_chunk(coord) {
+            for span in extra.in_window(first, last) {
                 if !spans.contains(&span) {
                     spans.push(span);
                 }
             }
         }
         spans
+    }
+
+    /// Visit only the bins intersecting a local driving query. Duplicate
+    /// segments on bin edges are harmless to a nearest-segment query.
+    pub(super) fn visit_near(&self, at: Point, radius: i32, mut visit: impl FnMut(Point, Point)) {
+        let lo = bin_at(Point::new(at.x - radius, at.y - radius));
+        let hi = bin_at(Point::new(at.x + radius, at.y + radius));
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                if let Some(legs) = self.bins.get(&Point::new(x, y)) {
+                    for leg in legs {
+                        visit(leg.from, leg.to);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn road_spans_in_chunk(

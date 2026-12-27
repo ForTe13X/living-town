@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
-use worldgen::{Feature, Point, Terrain, storeys::StoreyPosition};
+use worldgen::{Point, Terrain, storeys::StoreyPosition};
 
 use crate::{
     Sandbox, WorldSource,
@@ -20,7 +20,7 @@ use crate::{
 pub const CORRIDOR_WINDOW_METRES: i32 = 512;
 /// Default lateral padding around a macro leg (`±96 m`).
 pub const CORRIDOR_HALF_WIDTH_METRES: i32 = 96;
-/// Maximum sub-leg span solved by a single corridor-bounded local A* pass.
+/// Spacing of intermediate guides on long, unstructured regional legs.
 const MAX_CORRIDOR_SUBLEG_M: u32 = 256;
 /// Refill trigger threshold on `LongHorizonRoute::local_window`.
 const REFILL_LOW_WATERMARK: usize = 64;
@@ -101,6 +101,15 @@ fn manhattan(a: Point, b: Point) -> u32 {
     a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y))
 }
 
+fn corridor_bounds(a: Point, b: Point, pad: i32) -> [i32; 4] {
+    [
+        a.x.min(b.x).saturating_sub(pad),
+        a.x.max(b.x).saturating_add(pad),
+        a.y.min(b.y).saturating_sub(pad),
+        a.y.max(b.y).saturating_add(pad),
+    ]
+}
+
 impl LongHorizonRoute {
     /// Macro polyline suitable for `[M]` Regional Atlas live route overlay.
     #[inline]
@@ -119,20 +128,22 @@ impl LongHorizonRoute {
         if self.is_finished(from) {
             return 0;
         }
-        if self.macro_waypoints.len() <= 1 {
-            return manhattan(from, self.goal);
+        let mut rem = 0u32;
+        let mut at = from;
+        if let (Some(&first), Some(&last)) = (self.local_window.front(), self.local_window.back()) {
+            rem = manhattan(from, first).saturating_add((self.local_window.len() - 1) as u32);
+            at = last;
         }
-        let idx = self.macro_cursor.clamp(1, self.macro_waypoints.len() - 1);
-        let Some(&target) = self.macro_waypoints.get(idx) else {
-            return manhattan(from, self.goal);
-        };
-        let mut rem = manhattan(from, target);
-        for w in self.macro_waypoints[idx..].windows(2) {
-            rem = rem.saturating_add(manhattan(w[0], w[1]));
+        for &next in self.macro_waypoints.iter().skip(self.macro_cursor) {
+            rem = rem.saturating_add(manhattan(at, next));
+            at = next;
         }
-        rem
+        if self.is_finished(at) {
+            rem
+        } else {
+            rem.saturating_add(manhattan(at, self.goal))
+        }
     }
-
     /// Lookahead point `lookahead_m` (`40–120 m`) ahead along the route for `update_stream_ahead`.
     pub fn current_corridor_ahead(&self, from: Point, lookahead_m: i32) -> Point {
         let want = lookahead_m.max(8) as usize;
@@ -207,8 +218,9 @@ impl Sandbox {
                 {
                     return false;
                 }
-                if matches!(kind, VehicleKind::Car | VehicleKind::Rv)
-                    && !self.is_motor_drivable_surface_for_route(pt, kind)
+                if (kind == VehicleKind::Bicycle && self.is_restricted_vehicle_zone(pt))
+                    || (matches!(kind, VehicleKind::Car | VehicleKind::Rv)
+                        && !self.is_motor_drivable_surface_for_route(pt, kind))
                 {
                     return false;
                 }
@@ -221,14 +233,7 @@ impl Sandbox {
                 // Require at least one drivable cardinal exit so we never snap onto a boxed-in cell.
                 [(0, -1), (1, 0), (0, 1), (-1, 0)]
                     .into_iter()
-                    .any(|(dx, dy)| {
-                        self.can_drive_vehicle_between_kind_at_ground(
-                            pt,
-                            Point::new(pt.x + dx, pt.y + dy),
-                            kind,
-                        )
-                        .is_ok()
-                    })
+                    .any(|(dx, dy)| self.road_link_open(pt, Point::new(pt.x + dx, pt.y + dy), kind))
             }
             None => self.ground_is_walkable_for_route(pt),
         }
@@ -279,69 +284,16 @@ impl Sandbox {
     }
 
     fn ground_is_walkable_for_route(&self, pt: Point) -> bool {
-        if !pt.in_bounds()
-            || self.airport_blocks_ground(pt)
-            || self.subway_blocks_walk(StoreyPosition {
-                point: pt,
-                level: 0,
-            })
-            || self.is_blocked_by_non_grid_building(pt)
-        {
-            return false;
-        }
-        let tile = self.tile(pt);
-        if tile.terrain != Terrain::Floor
-            && self.is_raised_plaza_obstacle([pt.x as f32, pt.y as f32])
-        {
-            return false;
-        }
-        let bridged = self.is_bridge_tile(pt);
-        if matches!(self.worldgen(), WorldSource::Region(region)
-            if region.features().pcg_v2 && !bridged && region.water_table_depth_cm(pt) <= 0)
-        {
-            return false;
-        }
-        if bridged && tile.terrain == Terrain::Water {
-            return !matches!(tile.feature, Some(Feature::Wall));
-        }
-        if tile.feature == Some(Feature::Door) {
-            return self.door_open(pt);
-        }
-        tile.walkable() && !self.outdoor_fixture_blocks(pt)
+        self.ground_is_walkable_without_stretcher(pt)
     }
 
     pub(crate) fn static_foot_step_cost(&self, from: Point, to: Point) -> Option<u32> {
-        if !crate::cardinal_neighbors(from, to) || !self.ground_is_walkable_for_route(to) {
+        // Use the same structural edge, raised surface and door test as a
+        // player on the ground. The router prices legal edges separately.
+        if !self.terrain_step_on_level(from, to, 0) {
             return None;
         }
-        if !self.terrain_grade_allows_step(from, to) {
-            return None;
-        }
-        let from_t = self.base_tile(from).terrain;
         let to_t = self.base_tile(to).terrain;
-        if from_t != Terrain::Floor
-            && to_t != Terrain::Floor
-            && self.is_raised_plaza_obstacle([
-                (from.x + to.x) as f32 * 0.5,
-                (from.y + to.y) as f32 * 0.5,
-            ])
-        {
-            return None;
-        }
-        if let Some(edge) = self.floor_edge(from, to, 0) {
-            match edge.kind {
-                worldgen::storeys::FloorEdgeKind::Door { anchor } => {
-                    if !self.door_open_at(StoreyPosition {
-                        point: anchor,
-                        level: 0,
-                    }) {
-                        return None;
-                    }
-                }
-                worldgen::storeys::FloorEdgeKind::Wall
-                | worldgen::storeys::FloorEdgeKind::Window => return None,
-            }
-        }
         let cost = match to_t {
             Terrain::Pavement | Terrain::Bridge | Terrain::Floor => 2,
             Terrain::Road => {
@@ -360,32 +312,6 @@ impl Sandbox {
                     return None;
                 }
             }
-        };
-        Some(cost)
-    }
-
-    pub(crate) fn static_drive_step_cost(
-        &self,
-        from: Point,
-        to: Point,
-        kind: VehicleKind,
-    ) -> Option<u32> {
-        if self
-            .can_drive_vehicle_between_kind_at_ground(from, to, kind)
-            .is_err()
-        {
-            return None;
-        }
-        let to_tile = self.base_tile(to);
-        let cost = if matches!(to_tile.terrain, Terrain::Road | Terrain::Bridge)
-            || self.is_bridge_tile(to)
-            || self.point_on_non_grid_road_surface(to)
-        {
-            2
-        } else if to_tile.terrain == Terrain::Pavement {
-            4
-        } else {
-            5
         };
         Some(cost)
     }
@@ -481,7 +407,52 @@ impl Sandbox {
             });
         }
 
+        // A straight-line subdivision can place successive targets on
+        // opposite carriageways. For a bounded journey, take waypoints
+        // from a proven contiguous path before using the regional graph.
+        if direct_dist > MAX_CORRIDOR_SUBLEG_M
+            && direct_dist <= 2 * CORRIDOR_WINDOW_METRES as u32
+            && let Some(kind) = mode.vehicle_kind()
+            && let Some(steps) = local_astar_weighted(
+                eff_start,
+                goal,
+                adjacent_goal,
+                Some(corridor_bounds(eff_start, goal, CORRIDOR_HALF_WIDTH_METRES)),
+                16000,
+                2,
+                None,
+                |a, b| self.drive_step_cost_at_ground(a, b, kind).ok(),
+            )
+        {
+            let total_distance_m = steps.len() as u32;
+            let mut macro_waypoints = vec![eff_start];
+            let stride = MAX_CORRIDOR_SUBLEG_M as usize;
+            for i in (stride..steps.len()).step_by(stride) {
+                macro_waypoints.push(steps[i - 1]);
+            }
+            macro_waypoints.push(goal);
+            let take = steps.len().min(CORRIDOR_WINDOW_METRES as usize);
+            let macro_cursor = if take == steps.len() {
+                macro_waypoints.len()
+            } else {
+                1 + take / stride
+            };
+            let local_window = steps.into_iter().take(take).collect();
+            return Some(LongHorizonRoute {
+                start: eff_start,
+                goal,
+                mode,
+                macro_waypoints,
+                legs: vec![],
+                macro_cursor,
+                local_window,
+                total_distance_m,
+                adjacent_goal,
+            });
+        }
+
         let mut raw_chain: Vec<Point> = vec![eff_start];
+        let mut bank_links = Vec::new();
         let mut legs: Vec<LongHorizonLeg> = Vec::new();
 
         if direct_dist > CORRIDOR_WINDOW_METRES as u32 {
@@ -511,7 +482,7 @@ impl Sandbox {
                         .hpa_graph
                         .as_ref()
                         .and_then(|g| g.settlement_for_portal(step.node));
-                    // Skip first/last portal if it backtracks significantly away from goal/start.
+                    // Skip the first portal if it backtracks significantly.
                     if idx == 0 && steps.len() >= 2 {
                         let next_pt = steps[1].pos.point;
                         if manhattan(eff_start, next_pt) + 120
@@ -524,7 +495,6 @@ impl Sandbox {
                     }
 
                     // Expand exact stitched highway centerline if crossing directly between two linked settlements.
-                    let mut expanded_stitched = false;
                     if let (Some(sa), Some(sb), WorldSource::Region(region)) =
                         (prev_settlement, cur_settlement, self.worldgen())
                         && sa != sb
@@ -536,11 +506,17 @@ impl Sandbox {
                                 raw_chain.push(tile_pt);
                             }
                         }
-                        expanded_stitched = true;
                     }
 
                     let portal_pt = step.pos.point;
                     if raw_chain.last().copied() != Some(portal_pt) {
+                        if idx > 0
+                            && step.kind == PortalKind::BridgePortal
+                            && steps[idx - 1].kind == PortalKind::BridgePortal
+                            && raw_chain.last().copied() == Some(steps[idx - 1].pos.point)
+                        {
+                            bank_links.push(raw_chain.len() - 1);
+                        }
                         raw_chain.push(portal_pt);
                     }
                     let d = manhattan(prev_pt, portal_pt);
@@ -555,7 +531,6 @@ impl Sandbox {
                         prev_pt = portal_pt;
                     }
                     prev_settlement = cur_settlement;
-                    let _ = expanded_stitched;
                 }
                 if prev_pt != goal {
                     legs.push(LongHorizonLeg {
@@ -584,8 +559,13 @@ impl Sandbox {
         // each rolling 512 m corridor window snaps its active sub-target lazily on demand!
         let mut macro_waypoints = Vec::with_capacity(raw_chain.len() * 2);
         macro_waypoints.push(eff_start);
-        for pair in raw_chain.windows(2) {
-            Self::append_subdivided_waypoints(&mut macro_waypoints, pair[0], pair[1]);
+        for (i, pair) in raw_chain.windows(2).enumerate() {
+            if bank_links.binary_search(&i).is_ok() {
+                // Resolve a divided crossing as a single lane choice.
+                macro_waypoints.push(pair[1]);
+            } else {
+                Self::append_subdivided_waypoints(&mut macro_waypoints, pair[0], pair[1]);
+            }
         }
 
         let total_distance_m: u32 = macro_waypoints
@@ -628,12 +608,7 @@ impl Sandbox {
             (CORRIDOR_HALF_WIDTH_METRES * 2, 24_000usize, true),
             (CORRIDOR_HALF_WIDTH_METRES * 3, 48_000usize, true),
         ] {
-            let bounds = [
-                cur.x.min(target.x).saturating_sub(pad),
-                cur.x.max(target.x).saturating_add(pad),
-                cur.y.min(target.y).saturating_sub(pad),
-                cur.y.max(target.y).saturating_add(pad),
-            ];
+            let bounds = corridor_bounds(cur, target, pad);
             let res = match mode.vehicle_kind() {
                 Some(vkind) => {
                     if !allow_partial {
@@ -645,7 +620,7 @@ impl Sandbox {
                             max_exp,
                             2,
                             None,
-                            |a, b| self.static_drive_step_cost(a, b, vkind),
+                            |a, b| self.drive_step_cost_at_ground(a, b, vkind).ok(),
                         )
                     } else {
                         local_astar_toward_weighted(
@@ -656,7 +631,7 @@ impl Sandbox {
                             max_exp,
                             2,
                             None,
-                            |a, b| self.static_drive_step_cost(a, b, vkind),
+                            |a, b| self.drive_step_cost_at_ground(a, b, vkind).ok(),
                         )
                     }
                 }
@@ -766,12 +741,8 @@ impl Sandbox {
                     skipped_waypoints += 1;
                     continue;
                 }
-                if is_final && manhattan(anchor, route.goal) <= 24 {
-                    // Already at the closest reachable drivable curb to the destination landmark.
-                    route.goal = anchor;
-                    route.macro_cursor = route.macro_waypoints.len();
-                    return true;
-                }
+                // A stalled search cannot turn an approximate curb into
+                // the requested destination. Let the caller recover or stop.
                 break;
             };
             let reached = steps.last().copied().unwrap_or(anchor);
@@ -800,10 +771,6 @@ impl Sandbox {
                     break;
                 }
             } else {
-                if manhattan(anchor, route.goal) <= 16 {
-                    route.goal = anchor;
-                    route.macro_cursor = route.macro_waypoints.len();
-                }
                 break;
             }
         }
@@ -854,6 +821,9 @@ impl Sandbox {
         // Full macro replan from `here` when a local road network transition or obstacle blocked the old chain.
         if let Some(replanned) =
             self.plan_long_horizon_route_inner(here, route.goal, route.mode, route.adjacent_goal)
+            && replanned.start == here
+            && replanned.goal == route.goal
+            && replanned.adjacent_goal == route.adjacent_goal
         {
             *route = replanned;
             if let Some(step) = route.local_window.front().copied()

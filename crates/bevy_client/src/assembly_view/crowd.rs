@@ -71,9 +71,7 @@ use sandbox_world::{
     },
 };
 use serde::Deserialize;
-use worldgen::{
-    ChunkCoord, Point, Terrain, furnishing::InteriorUse, regional::nav_topology::CurbCarSlot2D,
-};
+use worldgen::{ChunkCoord, Point, Terrain, furnishing::InteriorUse};
 
 use super::{FLOOR, PAVEMENT_HEIGHT, ground, ground_rel, inhabited};
 use crate::Expedition;
@@ -1777,7 +1775,8 @@ pub struct CrowdState {
     clip_transitions: FxHashMap<u64, ClipTransitionTrack>,
     tile_cache_key: (u64, Point, u64),
     tile_valid_cache: FxHashMap<(Point, bool), bool>,
-    curb_car_slots_cache: FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>>,
+    curb_car_slots_cache: StreetCache,
+    parking_snapshot: sandbox_world::nav::ParkingIndex,
     clearance_cache: ChunkClearanceCache,
     synthetic_roster_key: (u64, Point, u64, usize),
     synthetic_weather_key: Option<(bool, bool, bool, u8)>,
@@ -1821,6 +1820,7 @@ impl Default for CrowdState {
             tile_cache_key: (0, Point::new(i32::MIN, i32::MIN), 0),
             tile_valid_cache: FxHashMap::default(),
             curb_car_slots_cache: FxHashMap::default(),
+            parking_snapshot: Default::default(),
             clearance_cache: ChunkClearanceCache::new(),
             synthetic_roster_key: (0, Point::new(i32::MIN, i32::MIN), 0, 0),
             synthetic_weather_key: None,
@@ -2955,7 +2955,7 @@ pub(crate) fn point_inside_non_grid_vehicle_lane(
 fn check_outdoor_tile_cached(
     world: &Sandbox,
     tile_cache: Option<&mut FxHashMap<(Point, bool), bool>>,
-    curb_cache: Option<&mut FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>>>,
+    curb_cache: Option<&mut StreetCache>,
     pt: Point,
     allow_road: bool,
     max_entries: usize,
@@ -2981,7 +2981,7 @@ fn find_nearest_sidewalk_tile(
     origin: Point,
     in_loaded: Option<&dyn Fn(Point) -> bool>,
     mut tile_cache: Option<&mut FxHashMap<(Point, bool), bool>>,
-    mut curb_cache: Option<&mut FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>>>,
+    mut curb_cache: Option<&mut StreetCache>,
 ) -> Option<Point> {
     const DIRS: [(i32, i32); 8] = [
         (1, 0),
@@ -3030,52 +3030,28 @@ fn find_nearest_sidewalk_tile(
     None
 }
 
-#[inline]
-fn point_hits_curb_car_slots(slots: &[CurbCarSlot2D], pt: Point) -> bool {
-    let px = f64::from(pt.x);
-    let pz = f64::from(pt.y);
-    for slot in slots {
-        if slot.cell == pt {
-            return true;
-        }
-        let obb = slot.obb();
-        let dx = px - obb.center[0];
-        let dz = pz - obb.center[1];
-        let c = obb.angle_rad.cos();
-        let s = obb.angle_rad.sin();
-        let lx = dx * c + dz * s;
-        let lz = -dx * s + dz * c;
-        if lx.abs() <= obb.half_extents[0] + 0.35 && lz.abs() <= obb.half_extents[1] + 0.35 {
-            return true;
-        }
-    }
-    false
-}
+/// Borrow the simulation's occupancy snapshot for every sample in a chunk.
+type StreetCache = FxHashMap<ChunkCoord, std::sync::Arc<sandbox_world::StreetObstacles>>;
 
-/// Chunk-cached curb-car occupancy check inside `CrowdState` (eliminating `O(N²)` up-to-48,000×
-/// recomputations of `non_grid_curb_car_slots_in_chunk` during synthetic crowd roster builds).
-pub(crate) fn point_occupied_by_non_grid_curb_car_cached(
-    region: &worldgen::regional::RegionalWorld,
+fn point_occupied_by_non_grid_curb_car_cached(
+    world: &Sandbox,
     pt: Point,
-    cache: &mut FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>>,
+    cache: &mut StreetCache,
 ) -> bool {
     let chunk = pt.chunk();
     if cache.len() >= CURB_CAR_CACHE_MAX_CHUNKS && !cache.contains_key(&chunk) {
         cache.clear();
     }
-    let slots = cache.entry(chunk).or_insert_with(|| {
-        worldgen::regional::nav_topology::non_grid_curb_car_slots_in_chunk(region, chunk)
-    });
-    point_hits_curb_car_slots(slots, pt)
+    let street = cache
+        .entry(chunk)
+        .or_insert_with(|| world.street_obstacles(chunk));
+    street.car_contains(f64::from(pt.x), f64::from(pt.y), 0.35)
 }
 
-fn point_occupied_by_non_grid_curb_car(
-    region: &worldgen::regional::RegionalWorld,
-    pt: Point,
-) -> bool {
-    let slots =
-        worldgen::regional::nav_topology::non_grid_curb_car_slots_in_chunk(region, pt.chunk());
-    point_hits_curb_car_slots(&slots, pt)
+fn point_occupied_by_non_grid_curb_car(world: &Sandbox, pt: Point) -> bool {
+    world
+        .street_obstacles(pt.chunk())
+        .car_contains(f64::from(pt.x), f64::from(pt.y), 0.35)
 }
 
 fn point_near_non_grid_sidewalk_or_park(
@@ -3142,7 +3118,7 @@ fn is_urban_crowd_tile_with_curb_cache(
     world: &Sandbox,
     pt: Point,
     allow_road: bool,
-    curb_cache: Option<&mut FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>>>,
+    curb_cache: Option<&mut StreetCache>,
 ) -> bool {
     let WorldSource::Region(region) = world.worldgen() else {
         let t = world.tile(pt).terrain;
@@ -3163,9 +3139,9 @@ fn is_urban_crowd_tile_with_curb_cache(
     }
     if region.point_inside_non_grid_town_core(pt) {
         let occupied_by_car = if let Some(cache) = curb_cache {
-            point_occupied_by_non_grid_curb_car_cached(region, pt, cache)
+            point_occupied_by_non_grid_curb_car_cached(world, pt, cache)
         } else {
-            point_occupied_by_non_grid_curb_car(region, pt)
+            point_occupied_by_non_grid_curb_car(world, pt)
         };
         if occupied_by_car {
             return false;
@@ -3222,7 +3198,7 @@ fn valid_outdoor_crowd_tile_with_curb_cache(
     world: &Sandbox,
     pt: Point,
     allow_road: bool,
-    curb_cache: Option<&mut FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>>>,
+    curb_cache: Option<&mut StreetCache>,
 ) -> bool {
     let tile = world.tile(pt);
     let t = tile.terrain;
@@ -3629,7 +3605,7 @@ fn rebuild_synthetic_crowd_roster(
     bounds_xz: (f32, f32, f32, f32),
     in_loaded: &dyn Fn(Point) -> bool,
     tile_cache: &mut FxHashMap<(Point, bool), bool>,
-    curb_cache: &mut FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>>,
+    curb_cache: &mut StreetCache,
     clearance_cache: &mut ChunkClearanceCache,
     grounding: &mut CrowdGroundingScratch,
     fast_path_store: &mut AgentStore,
@@ -4593,20 +4569,25 @@ pub(crate) fn sync(
     let target_n = target_count.as_deref().map_or(0, |t| t.0);
     let has_loaded_views = !expedition.views.is_empty();
     let views_sig = compute_loaded_views_sig(&expedition.views);
-    // Tile walkability & terrain/plaza elevation depend only on `(seed, generation_version)` —
-    // keep `tile_valid_cache` and `grounding_scratch` warm across chunk streaming boundaries!
+    let pinned = world.pinned_legacy_building();
     let cache_key = (
         world.seed(),
-        Point::new(world.generation_version() as i32, 0),
-        0,
+        pinned.unwrap_or(Point::new(i32::MIN, i32::MIN)),
+        u64::from(world.generation_version()),
     );
-    if state.tile_cache_key != cache_key {
+    let world_changed = state.tile_cache_key != cache_key;
+    if world_changed {
         state.tile_cache_key = cache_key;
-        state.tile_valid_cache.clear();
-        state.curb_car_slots_cache.clear();
         state.clearance_cache.clear();
         state.grounding_scratch.clear();
     }
+    let parking = world.parking.index();
+    if world_changed || !state.parking_snapshot.same_snapshot(parking) {
+        state.parking_snapshot = parking.clone();
+        state.tile_valid_cache.clear();
+        state.curb_car_slots_cache.clear();
+    }
+    state.clearance_cache.set_parking(parking, pinned);
     if let Some(prev_origin) = state.last_render_origin.replace(origin)
         && prev_origin != origin
     {
@@ -6154,7 +6135,7 @@ mod tests {
                     .kind
                     != PlazaSurfaceKind::FlatTerrain;
                 let on_curb_car = region.point_inside_non_grid_town_core(pt)
-                    && point_occupied_by_non_grid_curb_car(region, pt);
+                    && point_occupied_by_non_grid_curb_car(&world, pt);
                 if (in_lane || on_curb_car) && !on_plaza {
                     assert!(
                         !is_urban_crowd_tile(&world, pt, false),
@@ -6865,13 +6846,13 @@ mod tests {
             panic!("expected regional world");
         };
         let center = world.player();
-        let mut curb_cache: FxHashMap<ChunkCoord, Vec<CurbCarSlot2D>> = FxHashMap::default();
+        let mut curb_cache: StreetCache = FxHashMap::default();
         for dz in -16..=16_i32 {
             for dx in -16..=16_i32 {
                 let pt = Point::new(center.x + dx, center.y + dz);
                 let cached =
-                    point_occupied_by_non_grid_curb_car_cached(region, pt, &mut curb_cache);
-                let direct = point_occupied_by_non_grid_curb_car(region, pt);
+                    point_occupied_by_non_grid_curb_car_cached(&world, pt, &mut curb_cache);
+                let direct = point_occupied_by_non_grid_curb_car(&world, pt);
                 assert_eq!(cached, direct, "curb car cache mismatch at {pt:?}");
             }
         }

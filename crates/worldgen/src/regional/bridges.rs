@@ -1,5 +1,6 @@
 //! Bridge axes where trunk or rural county roads cross river/creek capsules.
 
+mod survey;
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
 use super::roads::{Leg, bin_at};
 
 /// The deck runs between these global metre coordinates. Its ramps extend a
-/// short distance beyond either endpoint, outside the collision model.
+/// short distance beyond either endpoint, meeting the surveyed bank.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BridgeSpan {
     pub start: [f64; 2],
@@ -51,109 +52,15 @@ pub(super) struct BridgeIndex {
 
 impl BridgeIndex {
     pub(super) fn new(rivers: &[RiverSegment], legs: impl Iterator<Item = Leg>) -> Self {
-        use rayon::prelude::*;
-        let waterways: Vec<_> = rivers
-            .iter()
-            .map(|river| {
-                let start = coordinates(river.from);
-                let end = coordinates(river.to);
-                let radius = f64::from(river.width_m.div_ceil(2));
+        survey::Hydrography::new(rivers, &[]).compile(
+            legs.map(|leg| {
                 (
-                    Axis::new(start, end),
-                    radius,
-                    Bounds::new(start, end, radius),
+                    Axis::new(coordinates(leg.from), coordinates(leg.to)),
+                    f64::from(leg.half_width) + 0.10,
                 )
             })
-            .collect();
-        let mut index = Self::default();
-        if waterways.is_empty() {
-            return index;
-        }
-        let mut river_bins: FxHashMap<Point, Vec<usize>> = FxHashMap::default();
-        for (i, &(_, _, b)) in waterways.iter().enumerate() {
-            let min = bin_at(Point::new(b.min[0].floor() as i32, b.min[1].floor() as i32));
-            let max = bin_at(Point::new(b.max[0].ceil() as i32, b.max[1].ceil() as i32));
-            for y in min.y..=max.y {
-                for x in min.x..=max.x {
-                    river_bins.entry(Point::new(x, y)).or_default().push(i);
-                }
-            }
-        }
-        let legs: Vec<Leg> = legs.collect();
-        let per_leg_spans: Vec<Vec<BridgeSpan>> = legs
-            .into_par_iter()
-            .map(|leg| {
-                let road = Axis::new(coordinates(leg.from), coordinates(leg.to));
-                let half_width = f64::from(leg.half_width) + 0.10;
-                let bounds = Bounds::new(road.start, road.end, half_width);
-                let bmin = bin_at(Point::new(
-                    bounds.min[0].floor() as i32,
-                    bounds.min[1].floor() as i32,
-                ));
-                let bmax = bin_at(Point::new(
-                    bounds.max[0].ceil() as i32,
-                    bounds.max[1].ceil() as i32,
-                ));
-                let mut candidate_indices = Vec::new();
-                for y in bmin.y..=bmax.y {
-                    for x in bmin.x..=bmax.x {
-                        if let Some(list) = river_bins.get(&Point::new(x, y)) {
-                            candidate_indices.extend_from_slice(list);
-                        }
-                    }
-                }
-                if candidate_indices.is_empty() {
-                    return Vec::new();
-                }
-                candidate_indices.sort_unstable();
-                candidate_indices.dedup();
-
-                let mut channels = Vec::new();
-                for &wi in &candidate_indices {
-                    let (channel, radius, water_bounds) = waterways[wi];
-                    if bounds.intersects(water_bounds)
-                        && capsule_interval(road, channel, radius).is_some()
-                        && let Some(interval) = capsule_interval(road, channel, radius + half_width)
-                    {
-                        channels.push(interval);
-                    }
-                }
-                if channels.is_empty() {
-                    return Vec::new();
-                }
-                channels.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
-                let mut spans = Vec::new();
-                for interval in merged_intervals(channels) {
-                    if interval.end - interval.start >= 0.5 {
-                        spans.push(BridgeSpan {
-                            start: road.at(interval.start),
-                            end: road.at(interval.end),
-                            half_width,
-                        });
-                    }
-                }
-                spans
-            })
-            .collect();
-        for spans in per_leg_spans {
-            for span in spans {
-                let bounds = span.bounds();
-                let min = bin_at(Point::new(
-                    bounds.min[0].floor() as i32,
-                    bounds.min[1].floor() as i32,
-                ));
-                let max = bin_at(Point::new(
-                    bounds.max[0].ceil() as i32,
-                    bounds.max[1].ceil() as i32,
-                ));
-                for y in min.y..=max.y {
-                    for x in min.x..=max.x {
-                        index.bins.entry(Point::new(x, y)).or_default().push(span);
-                    }
-                }
-            }
-        }
-        index
+            .collect(),
+        )
     }
 
     pub(super) fn from_county_segments(
@@ -176,10 +83,14 @@ impl BridgeIndex {
             first.x.saturating_add(CHUNK_SIZE),
             first.y.saturating_add(CHUNK_SIZE),
         );
+        self.in_window(first, last)
+    }
+
+    pub(super) fn in_window(&self, first: Point, last: Point) -> Vec<BridgeSpan> {
         let min = bin_at(first);
         let max = bin_at(last);
         let first = coordinates(first).map(|value| value - 0.5);
-        let last = first.map(|value| value + f64::from(CHUNK_SIZE));
+        let last = coordinates(last).map(|value| value - 0.5);
         let bounds = Bounds::new(first, last, 0.0);
         let mut spans = Vec::new();
         for y in min.y..=max.y {
@@ -194,6 +105,11 @@ impl BridgeIndex {
             }
         }
         spans
+    }
+
+    #[inline]
+    pub(super) fn near_deck(&self, point: Point) -> bool {
+        self.bins.contains_key(&bin_at(point))
     }
 
     pub(super) fn at(&self, point: Point) -> Option<BridgeSpan> {

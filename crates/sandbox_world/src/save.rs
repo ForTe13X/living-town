@@ -5,6 +5,9 @@ use worldgen::{
     Feature, GENERATOR_VERSION, Point, regional::RegionalWorld, storeys::StoreyPosition,
 };
 
+mod town_layout;
+pub(crate) use town_layout::TownLayout;
+
 pub const SAVE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug)]
@@ -205,6 +208,8 @@ pub(crate) struct SavedWorldFeatures {
 pub(crate) struct Snapshot {
     schema_version: u32,
     generator_version: u32,
+    #[serde(default, skip_serializing_if = "TownLayout::is_unfitted")]
+    pub(crate) town_layout: TownLayout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     world_features: Option<SavedWorldFeatures>,
     seed: u64,
@@ -320,6 +325,8 @@ pub(crate) struct Snapshot {
 struct SnapshotRef<'a> {
     schema_version: u32,
     generator_version: u32,
+    #[serde(skip_serializing_if = "TownLayout::is_unfitted")]
+    town_layout: TownLayout,
     #[serde(skip_serializing_if = "Option::is_none")]
     world_features: Option<SavedWorldFeatures>,
     seed: u64,
@@ -433,6 +440,13 @@ impl Sandbox {
 
     /// Encode the seed and durable edits. The stream cache is rebuilt after load.
     pub fn to_json(&self) -> Result<String, SaveError> {
+        // JSON has no deferred records. Materialize a private copy so export
+        // validates all blocks without changing the running world's active set.
+        if !self.lazy_chunks.is_empty() {
+            let mut full = self.restore_matching_binary(&self.to_binary()?)?;
+            full.materialize_all_lazy_chunks()?;
+            return full.to_json();
+        }
         let stock = self.stock_snapshot();
         let default_recipe = crate::stock::RecipeVersion::for_version(self.generation_version());
         let parking = (!(self.parking.bays.is_empty() && self.parking.vehicles.is_empty()))
@@ -444,6 +458,7 @@ impl Sandbox {
         Ok(serde_json::to_string_pretty(&SnapshotRef {
             schema_version: SAVE_SCHEMA_VERSION,
             generator_version: self.generation_version(),
+            town_layout: self.town_layout(),
             world_features: self.saved_world_features(),
             seed: self.seed(),
             stock: (!stock.is_empty(default_recipe)).then_some(stock),
@@ -597,6 +612,11 @@ impl Sandbox {
         }
 
         sandbox.pinned_legacy_building = snapshot.pinned_legacy_building;
+        // Reconcile static parking before validating a position. The player
+        // may now be standing in a bay that was occupied at generation.
+        if let Some(parking) = snapshot.parking {
+            sandbox.parking = parking;
+        }
         sandbox.opened_doors = sandbox.validate_edits(snapshot.opened_doors, Feature::Door)?;
         for door in snapshot.opened_storey_doors {
             if !sandbox.valid_storey_door(door) {
@@ -649,6 +669,7 @@ impl Sandbox {
         for record in snapshot.seen_hall_rooms {
             sandbox.restore_hall_rooms(record)?;
         }
+        let refit = snapshot.town_layout.needs_refit(&sandbox);
         let position = StoreyPosition {
             point: snapshot.player,
             level: snapshot.player_level,
@@ -764,6 +785,12 @@ impl Sandbox {
             && snapshot.airport_link.rider.is_none()
             && snapshot.airport_coach.rider().is_none()
             && !sandbox.restore_position(position)
+            && !(refit
+                && sandbox
+                    .refit_point(position.point, position.level)
+                    .is_some_and(|point| {
+                        sandbox.restore_position(StoreyPosition { point, ..position })
+                    }))
         {
             return Err(if position.level == 0 {
                 SaveError::UnwalkablePlayer(position.point)
@@ -814,17 +841,24 @@ impl Sandbox {
             .restore_life(snapshot.life)
             .map_err(SaveError::InvalidLife)?;
         sandbox.agents.restore_stable_dnas(snapshot.resident_dna);
-        if let Some(parking) = snapshot.parking {
-            sandbox.parking = parking;
-        }
         if let Some(tiers) = snapshot.tiers {
             sandbox.tiers = tiers.into_tiers();
         }
-        if let Some(agents) = snapshot.agents {
+        if let Some(mut agents) = snapshot.agents {
+            if refit {
+                for rec in &mut agents.records {
+                    if sandbox.refit_resident(&mut rec.kinematic) {
+                        rec.cold_path = None;
+                    }
+                }
+            }
             agents.apply_to_sandbox(&mut sandbox)?;
         }
         if let Some(living_world) = snapshot.living_world {
             living_world.apply_to_sandbox(&mut sandbox)?;
+            if refit {
+                sandbox.refit_town_bindings();
+            }
         }
         if !sandbox.restore_postal(snapshot.postal) {
             return Err(SaveError::InvalidPostal);

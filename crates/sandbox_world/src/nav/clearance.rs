@@ -7,6 +7,7 @@
 #![warn(clippy::unwrap_used)]
 
 use super::lru::BoundedLru;
+use super::parking::ParkingIndex;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use worldgen::{
@@ -14,8 +15,7 @@ use worldgen::{
     regional::{
         RegionalWorld,
         nav_topology::{
-            CrosswalkZone2D, StaticObstacle2D, StaticObstacleKind,
-            chunk_static_obstacles_with_pinned, non_grid_crosswalks_in_chunk,
+            CrosswalkZone2D, StaticObstacle2D, StaticObstacleKind, chunk_structures_with_pinned,
         },
     },
 };
@@ -51,6 +51,7 @@ pub struct ChunkDoorPortal {
 pub struct ChunkClearanceData {
     pub coord: ChunkCoord,
     pub nav_epoch: u64,
+    pinned: Option<Point>,
     pub obstacles: SmallVec<[StaticObstacle2D; 32]>,
     pub crosswalks: SmallVec<[CrosswalkZone2D; 8]>,
     pub door_portals: SmallVec<[ChunkDoorPortal; 12]>,
@@ -110,6 +111,7 @@ impl ChunkClearanceData {
         Self {
             coord,
             nav_epoch,
+            pinned: None,
             obstacles,
             crosswalks,
             door_portals,
@@ -132,8 +134,25 @@ impl ChunkClearanceData {
         nav_epoch: u64,
         extra_kept_legacy: Option<Point>,
     ) -> Self {
-        let raw_obs = chunk_static_obstacles_with_pinned(region, coord, extra_kept_legacy);
-        let raw_cw = non_grid_crosswalks_in_chunk(region, coord);
+        Self::build_with_parking(
+            region,
+            coord,
+            nav_epoch,
+            extra_kept_legacy,
+            &ParkingIndex::default(),
+        )
+    }
+
+    fn build_with_parking(
+        region: &RegionalWorld,
+        coord: ChunkCoord,
+        nav_epoch: u64,
+        extra_kept_legacy: Option<Point>,
+        parking: &ParkingIndex,
+    ) -> Self {
+        let mut raw_obs = chunk_structures_with_pinned(region, coord, extra_kept_legacy);
+        raw_obs.extend(parking.car_obstacles(region, coord, extra_kept_legacy));
+        let street = region.street_plan(coord, extra_kept_legacy);
         let mut obstacles: SmallVec<[StaticObstacle2D; 32]> =
             SmallVec::with_capacity(raw_obs.len());
         let mut door_portals: SmallVec<[ChunkDoorPortal; 12]> = SmallVec::new();
@@ -172,11 +191,11 @@ impl ChunkClearanceData {
             obstacles.push(obs);
         }
 
-        let mut crosswalks: SmallVec<[CrosswalkZone2D; 8]> = SmallVec::with_capacity(raw_cw.len());
-        crosswalks.extend(raw_cw);
+        let crosswalks = SmallVec::from_slice(&street.crossings);
 
         let mut data =
             Self::build_from_parts(coord, nav_epoch, obstacles, crosswalks, door_portals);
+        data.pinned = extra_kept_legacy;
         if region.features().non_grid_towns {
             let origin = coord.origin();
             let min_x = f64::from(origin.x) - 10.0;
@@ -316,6 +335,8 @@ impl ChunkClearanceData {
 pub struct ChunkClearanceCache {
     nav_epoch: u64,
     chunks: BoundedLru<ChunkCoord, ChunkClearanceData>,
+    parking: ParkingIndex,
+    pinned: Option<Point>,
 }
 
 impl Default for ChunkClearanceCache {
@@ -329,6 +350,8 @@ impl ChunkClearanceCache {
         Self {
             nav_epoch: 1,
             chunks: BoundedLru::new(CLEARANCE_CHUNK_LRU_CAP),
+            parking: ParkingIndex::default(),
+            pinned: None,
         }
     }
 
@@ -363,6 +386,16 @@ impl ChunkClearanceCache {
         self.chunks.is_empty()
     }
 
+    /// Apply one parking snapshot per simulation step. Only fields touched
+    /// by changed cars and their neighboring chunks can become stale.
+    pub fn set_parking(&mut self, parking: &ParkingIndex, pinned: Option<Point>) {
+        self.parking.sync_cache(parking, &mut self.chunks);
+        if self.pinned != pinned {
+            self.pinned = pinned;
+            self.clear();
+        }
+    }
+
     /// Insert a synthetic or prebuilt chunk clearance slice (useful for tests & local scenes).
     pub fn insert_custom(&mut self, coord: ChunkCoord, mut data: ChunkClearanceData) {
         data.coord = coord;
@@ -383,7 +416,7 @@ impl ChunkClearanceCache {
         region: &RegionalWorld,
         coord: ChunkCoord,
     ) -> &ChunkClearanceData {
-        self.get_or_build_with_pinned(region, coord, None)
+        self.get_or_build_with_pinned(region, coord, self.pinned)
     }
 
     /// Fetch or lazily build clearance data for `coord`, preserving an optional session-pinned
@@ -397,13 +430,14 @@ impl ChunkClearanceCache {
         let epoch = self.nav_epoch;
         self.chunks.get_or_replace_with(
             coord,
-            |c| c.nav_epoch == epoch,
+            |c| c.nav_epoch == epoch && c.pinned == extra_kept_legacy,
             || {
-                ChunkClearanceData::build_for_chunk_with_pinned(
+                ChunkClearanceData::build_with_parking(
                     region,
                     coord,
                     epoch,
                     extra_kept_legacy,
+                    &self.parking,
                 )
             },
         )

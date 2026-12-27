@@ -2384,84 +2384,25 @@ pub fn resolve_grounded_citizen_surface_y(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CachedBridgeDeck {
-    start: [f64; 2],
-    ux: f64,
-    uz: f64,
-    len: f64,
-    half_width: f64,
-    deck_y: f64,
-    start_y: f64,
-    end_y: f64,
-}
-
-/// Sample the exact cambered roadway/promenade deck or abutment approach ramp elevation (`m`)
-/// of a [`worldgen::regional::MegaKind::CableStayedCrossing`] at world `(wx, wz)`, matching
-/// `bevy_client::assembly_view::megaprojects::camber_deck_y` 1:1.
-/// Returns `None` if `plan` is not a cable-stayed crossing or `(wx, wz)` falls outside the deck/ramps.
+/// Sample the main cable span. The approaches also need bank data and
+/// are available through the regional ground patch.
 #[inline]
 pub fn sample_cable_stayed_crossing_deck_y(
     plan: &worldgen::regional::MegaStructurePlan,
     wx: f64,
     wz: f64,
 ) -> Option<f32> {
-    if plan.kind != worldgen::regional::MegaKind::CableStayedCrossing {
-        return None;
-    }
-    let half_l = (f64::from(plan.length_m) * 0.5).max(1.0);
-    let half_w = f64::from(plan.width_m) * 0.5;
-    let road_w = (half_w - 2.05).max(1.0);
-    let (sin_y, cos_y) = plan.yaw_rad.sin_cos();
-    let dx = wx - f64::from(plan.anchor.x);
-    let dz = wz - f64::from(plan.anchor.y);
-    // Span axis `+local Z = (sin yaw, cos yaw)`, lateral `+local X = (cos yaw, -sin yaw)`.
-    let along_s = dx * sin_y + dz * cos_y;
-    let lateral = (dx * cos_y - dz * sin_y).abs();
-    const ABUTMENT_RAMP_M: f64 = 7.5;
-    if lateral > half_w + 0.50 || along_s.abs() > half_l + ABUTMENT_RAMP_M {
-        return None;
-    }
-    if along_s.abs() <= half_l {
-        let u = ((along_s / half_l) as f32).clamp(-1.0, 1.0);
-        let arch = (1.0 - u * u).powf(0.78);
-        let deck_y = plan.water_level_m + 0.55 + (plan.deck_clearance_m - 0.55) * arch;
-        let top_offset = if lateral > road_w { 0.23 } else { 0.03 };
-        Some(deck_y + top_offset)
-    } else {
-        let dist_past = (along_s.abs() - half_l).clamp(0.0, ABUTMENT_RAMP_M);
-        let t = (1.0 - dist_past / ABUTMENT_RAMP_M) as f32;
-        let deck_end = plan.water_level_m + 0.55 * t;
-        let top_offset = if lateral > road_w { 0.23 * t } else { 0.03 * t };
-        Some(deck_end + top_offset)
-    }
+    Some(plan.cable_deck()?.contact(wx, wz)?.height_m)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CachedRoadRibbonSeg {
-    ax: f64,
-    az: f64,
-    vx: f64,
-    vz: f64,
-    inv_l2: f64,
-    hw_carriageway_sq: f64,
-    hw_sidewalk_sq: f64,
-}
-
-#[derive(Clone)]
 struct CachedGroundSlot {
     coord: worldgen::ChunkCoord,
-    surface: Option<std::sync::Arc<worldgen::regional::TerrainSurface>>,
-    bridges: Vec<CachedBridgeDeck>,
-    cable_crossings: Vec<worldgen::regional::MegaStructurePlan>,
-    road_segs: Vec<CachedRoadRibbonSeg>,
-    road_exclusions: Vec<worldgen::OrientedBox>,
-    parcel_pads: Vec<worldgen::regional::ParcelPad>,
+    source: (u64, u32, u64, Option<worldgen::Point>),
+    patch: std::sync::Arc<worldgen::regional::GroundPatch>,
 }
 
-/// Direct-mapped 64-slot chunk DEM + bridge/cable-stayed/non-grid-road/parcel-pad + O(1) plaza-slab
-/// grounding cache matching `bevy_client::rendered_walkable_surface_y` 1:1 while eliminating
-/// per-agent `Mutex` locks and heap allocations when grounding `4,000` outdoor crowd instances per frame.
+/// Direct-mapped front cache. A batch keeps the same immutable patch the
+/// renderer uses without a regional cache lookup for every citizen.
 pub struct CrowdGroundingScratch {
     slots: [Option<CachedGroundSlot>; 64],
 }
@@ -2490,7 +2431,7 @@ impl CrowdGroundingScratch {
         }
     }
 
-    /// Sample exact `CableStayedCrossing` cambered deck/promenade/ramp elevation (`m`).
+    /// Sample the main span, including the promenade.
     #[inline]
     pub fn sample_cable_stayed_crossing_deck_y(
         plan: &worldgen::regional::MegaStructurePlan,
@@ -2500,173 +2441,47 @@ impl CrowdGroundingScratch {
         sample_cable_stayed_crossing_deck_y(plan, wx, wz)
     }
 
-    #[inline]
-    fn surface_height_at(
-        surface: &worldgen::regional::TerrainSurface,
-        coord: worldgen::ChunkCoord,
-        wx: f32,
-        wz: f32,
-    ) -> f32 {
-        let base = coord.origin();
-        let lx = wx - base.x as f32;
-        let lz = wz - base.y as f32;
-        let base_cm = surface.base_cm();
-        if base_cm == 0 {
-            surface.height(lx, lz)
-        } else {
-            ((f64::from(base_cm) + f64::from(surface.height(lx, lz)) * 100.0) * 0.01) as f32
-        }
-    }
-
-    fn ensure_region_slot(
+    fn patch(
         &mut self,
         region: &worldgen::regional::RegionalWorld,
         coord: worldgen::ChunkCoord,
-    ) -> usize {
-        let slot_idx = (((coord.x as u32).wrapping_mul(73_856_093)
+        pinned: Option<worldgen::Point>,
+    ) -> &worldgen::regional::GroundPatch {
+        let source = (
+            region.seed(),
+            region.version(),
+            region.features().features_tag(),
+            pinned,
+        );
+        let index = (((coord.x as u32).wrapping_mul(73_856_093)
             ^ (coord.y as u32).wrapping_mul(19_349_663))
             & 63) as usize;
-        if self.slots[slot_idx]
+        let slot = &mut self.slots[index];
+        if slot
             .as_ref()
-            .is_some_and(|s| s.coord == coord)
+            .is_some_and(|s| s.coord != coord || s.source != source)
         {
-            return slot_idx;
+            *slot = None;
         }
-
-        let surface = region.terrain_surface(coord);
-        let mut bridges = Vec::new();
-        let mut cable_crossings = Vec::new();
-        let mut road_segs = Vec::new();
-        let mut road_exclusions = Vec::new();
-        let mut parcel_pads = Vec::new();
-
-        if region.features().pcg_v2 {
-            for crossing in region.bridge_crossings_in_chunk(coord) {
-                let span = crossing.span;
-                let ax = span.end[0] - span.start[0];
-                let az = span.end[1] - span.start[1];
-                let len = ax.hypot(az);
-                if len < 0.25 {
-                    continue;
-                }
-                let deck_y = f64::from(crossing.deck_cm) * 0.01;
-                let start_pt = worldgen::Point::new(
-                    span.start[0].round() as i32,
-                    span.start[1].round() as i32,
-                );
-                let end_pt =
-                    worldgen::Point::new(span.end[0].round() as i32, span.end[1].round() as i32);
-                let start_y = (f64::from(region.height_cm(start_pt)) * 0.01).min(deck_y);
-                let end_y = (f64::from(region.height_cm(end_pt)) * 0.01).min(deck_y);
-                bridges.push(CachedBridgeDeck {
-                    start: span.start,
-                    ux: ax / len,
-                    uz: az / len,
-                    len,
-                    half_width: span.half_width,
-                    deck_y,
-                    start_y,
-                    end_y,
-                });
-            }
-
-            if region.features().megaprojects {
-                for mega in region.megaprojects_in_chunk(coord) {
-                    if mega.kind == worldgen::regional::MegaKind::CableStayedCrossing {
-                        cable_crossings.push(mega.clone());
-                    }
-                }
-            }
-
-            if region.features().non_grid_towns {
-                let origin = coord.origin();
-                let ox = f64::from(origin.x);
-                let oz = f64::from(origin.y);
-                let chunk_w = f64::from(worldgen::CHUNK_SIZE);
-                let mut seen_edges: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let nb = worldgen::ChunkCoord::new(coord.x + dx, coord.y + dy);
-                        for edge in region.non_grid_road_edges_in_chunk(nb) {
-                            if !seen_edges.insert(edge.id) {
-                                continue;
-                            }
-                            let hw_carriageway = f64::from(edge.tier.half_width_m());
-                            let walk_w = if edge.tier == worldgen::RoadTier::Alley {
-                                0.0
-                            } else {
-                                worldgen::regional::road_tier_walk_width_m(edge.tier)
-                            };
-                            let hw_sidewalk = hw_carriageway + walk_w;
-                            let margin = hw_sidewalk + 1.0;
-                            let min_x = ox - margin;
-                            let max_x = ox + chunk_w + margin;
-                            let min_z = oz - margin;
-                            let max_z = oz + chunk_w + margin;
-                            let hw_carriageway_sq = hw_carriageway * hw_carriageway;
-                            let hw_sidewalk_sq = hw_sidewalk * hw_sidewalk;
-                            for seg in edge.points.windows(2) {
-                                let sx0 = seg[0][0].min(seg[1][0]);
-                                let sx1 = seg[0][0].max(seg[1][0]);
-                                let sz0 = seg[0][1].min(seg[1][1]);
-                                let sz1 = seg[0][1].max(seg[1][1]);
-                                if sx1 < min_x || sx0 > max_x || sz1 < min_z || sz0 > max_z {
-                                    continue;
-                                }
-                                let vx = seg[1][0] - seg[0][0];
-                                let vz = seg[1][1] - seg[0][1];
-                                let l2 = vx * vx + vz * vz;
-                                if l2 < 1e-4 {
-                                    continue;
-                                }
-                                road_segs.push(CachedRoadRibbonSeg {
-                                    ax: seg[0][0],
-                                    az: seg[0][1],
-                                    vx,
-                                    vz,
-                                    inv_l2: 1.0 / l2,
-                                    hw_carriageway_sq,
-                                    hw_sidewalk_sq,
-                                });
-                            }
-                        }
-                    }
-                }
-                road_exclusions =
-                    worldgen::regional::nav_topology::non_grid_road_exclusion_obbs_in_chunk(
-                        region, coord, None,
-                    );
-            }
-
-            parcel_pads = region.parcel_pads_in_chunk(coord);
-        }
-
-        self.slots[slot_idx] = Some(CachedGroundSlot {
-            coord,
-            surface,
-            bridges,
-            cable_crossings,
-            road_segs,
-            road_exclusions,
-            parcel_pads,
-        });
-        slot_idx
+        &slot
+            .get_or_insert_with(|| CachedGroundSlot {
+                coord,
+                source,
+                patch: region.ground_patch(coord, pinned),
+            })
+            .patch
     }
 
-    /// Resolve exact `(surface_y, walkable)` at world `[wx, wz]` combining tile pavement
-    /// (`0.065 m`), cached chunk DEM `TerrainSurface`, `BridgeCrossing` & `CableStayedCrossing`
-    /// decks/ramps, `3x3` `NonGridRoadEdge` carriageways (`+0.02 m`) & sidewalks (`+0.10 m`),
-    /// `ParcelPad` slabs, and O(1) raised plaza/terrace masonry slabs (1:1 parity with
-    /// `bevy_client::rendered_walkable_surface_y`).
+    /// Add simulation-owned tile thickness and live plaza occupancy to
+    /// the shared terrain, building, bridge and street geometry.
     #[inline]
     pub fn resolve_world_surface_y(
         &mut self,
         world: &crate::Sandbox,
         world_xz: [f32; 2],
     ) -> (f32, bool) {
-        let wx = world_xz[0];
-        let wz = world_xz[1];
-        let pt = worldgen::Point::new(wx.round() as i32, wz.round() as i32);
+        let [wx, wz] = world_xz.map(f64::from);
+        let pt = worldgen::Point::new((wx + 0.5).floor() as i32, (wz + 0.5).floor() as i32);
         let tile_y = match world.tile(pt).terrain {
             worldgen::Terrain::Floor => 0.045,
             worldgen::Terrain::Pavement => 0.065,
@@ -2674,110 +2489,17 @@ impl CrowdGroundingScratch {
             worldgen::Terrain::Bridge => 0.080,
             _ => 0.0,
         };
-
-        let mut terrain_y = 0.0_f32;
-        let mut best_y = tile_y;
-
-        if let crate::WorldSource::Region(region) = world.worldgen() {
-            let dx = (wx + 0.5).floor() as i32;
-            let dz = (wz + 0.5).floor() as i32;
-            let coord = worldgen::Point::new(dx, dz).chunk();
-            let slot_idx = self.ensure_region_slot(region, coord);
-            if let Some(slot) = self.slots[slot_idx].as_ref() {
-                if let Some(ref surface) = slot.surface {
-                    terrain_y = Self::surface_height_at(surface, coord, wx, wz);
-                }
-                best_y = terrain_y + tile_y;
-
-                if region.features().pcg_v2 {
-                    let wx64 = f64::from(wx);
-                    let wz64 = f64::from(wz);
-
-                    // 1. Analytic bridge decks & approach ramps.
-                    let ramp = worldgen::regional::BridgeSpan::RAMP_LENGTH.max(1.5);
-                    for b in &slot.bridges {
-                        let rx = wx64 - b.start[0];
-                        let rz = wz64 - b.start[1];
-                        let along = rx * b.ux + rz * b.uz;
-                        let lateral = (rx * b.uz - rz * b.ux).abs();
-                        if lateral > b.half_width + 0.35 || !(-ramp..=b.len + ramp).contains(&along)
-                        {
-                            continue;
-                        }
-                        let surface_y = if (0.0..=b.len).contains(&along) {
-                            b.deck_y
-                        } else if along < 0.0 {
-                            let t = ((along + ramp) / ramp).clamp(0.0, 1.0);
-                            b.start_y + (b.deck_y - b.start_y) * t
-                        } else {
-                            let t = ((along - b.len) / ramp).clamp(0.0, 1.0);
-                            b.deck_y + (b.end_y - b.deck_y) * t
-                        };
-                        best_y = best_y.max(surface_y as f32 + 0.04);
-                    }
-
-                    // 1b. MegaKind::CableStayedCrossing cambered decks, promenades & approach ramps.
-                    for mega in &slot.cable_crossings {
-                        if let Some(deck_y) =
-                            Self::sample_cable_stayed_crossing_deck_y(mega, wx64, wz64)
-                        {
-                            best_y = best_y.max(deck_y);
-                        }
-                    }
-
-                    // 2. Non-grid carriageways (`+0.02 m`) & sidewalks (`+0.10 m`) sampled directly
-                    //    on the unified `TerrainSurface` datum (zero endpoint-chord cliffs).
-                    if !slot.road_segs.is_empty()
-                        && !worldgen::regional::nav_topology::point_in_non_grid_road_exclusion(
-                            &slot.road_exclusions,
-                            wx64,
-                            wz64,
-                            0.0,
-                        )
-                    {
-                        let mut on_carriageway = false;
-                        let mut on_sidewalk = false;
-                        for seg in &slot.road_segs {
-                            let t = (((wx64 - seg.ax) * seg.vx + (wz64 - seg.az) * seg.vz)
-                                * seg.inv_l2)
-                                .clamp(0.0, 1.0);
-                            let px = seg.ax + seg.vx * t;
-                            let pz = seg.az + seg.vz * t;
-                            let d2 = (wx64 - px) * (wx64 - px) + (wz64 - pz) * (wz64 - pz);
-                            if d2 <= seg.hw_carriageway_sq {
-                                on_carriageway = true;
-                                break;
-                            }
-                            if d2 <= seg.hw_sidewalk_sq {
-                                on_sidewalk = true;
-                            }
-                        }
-                        if on_carriageway {
-                            best_y = best_y.max(terrain_y + Self::NON_GRID_ROAD_SURFACE_OFFSET_M);
-                        } else if on_sidewalk {
-                            best_y =
-                                best_y.max(terrain_y + Self::NON_GRID_SIDEWALK_SURFACE_OFFSET_M);
-                        }
-                    }
-
-                    // 3. Flat graded parcel pads.
-                    for pad in &slot.parcel_pads {
-                        if pad.contains_pad(pt) {
-                            let pad_y = pad.pad_cm as f32 * 0.01;
-                            if (0.02..=6.0).contains(&(pad_y - terrain_y)) {
-                                best_y = best_y.max(pad_y);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        let (best_y, clear) = match world.worldgen() {
+            crate::WorldSource::Region(region) => self
+                .patch(region, pt.chunk(), world.pinned_legacy_building())
+                .support(wx, wz, tile_y),
+            crate::WorldSource::Expedition(_) => (tile_y, true),
+        };
         let plaza = world.sample_plaza_or_terrace_surface(world_xz);
         if plaza.kind == PlazaSurfaceKind::FlatTerrain {
-            (best_y, true)
+            (best_y, clear)
         } else {
-            (best_y.max(plaza.surface_y), plaza.walkable)
+            (best_y.max(plaza.surface_y), clear && plaza.walkable)
         }
     }
 
@@ -2786,17 +2508,13 @@ impl CrowdGroundingScratch {
         let crate::WorldSource::Region(region) = world.worldgen() else {
             return 0.0;
         };
-        let dx = (wx + 0.5).floor() as i32;
-        let dz = (wz + 0.5).floor() as i32;
-        let coord = worldgen::Point::new(dx, dz).chunk();
-        let slot_idx = self.ensure_region_slot(region, coord);
-        let Some(surface) = self.slots[slot_idx]
-            .as_ref()
-            .and_then(|slot| slot.surface.as_ref())
-        else {
-            return 0.0;
-        };
-        Self::surface_height_at(surface, coord, wx, wz)
+        let (x, z) = (f64::from(wx), f64::from(wz));
+        self.patch(
+            region,
+            worldgen::regional::contact_chunk(x, z),
+            world.pinned_legacy_building(),
+        )
+        .terrain_y(x, z)
     }
 }
 
@@ -3631,81 +3349,61 @@ mod tests {
 
         let mut scratch = CrowdGroundingScratch::new();
 
-        // 1. Non-grid carriageway (`+0.02 m`) vs raised sidewalk (`+0.10 m`) on actual `TerrainSurface`.
+        // Check real asphalt, a full-height slab and the lowered part of a
+        // zebra ramp. A polyline midpoint can fall on any of the three.
+        use worldgen::regional::streets::paving::PavingKind;
         let start_chunk = region.non_grid_start_point().chunk();
-        let mut checked_sidewalk = false;
-        'edge_search: for dz in -2..=2 {
+        let mut counts = [0; 3];
+        'search: for dz in -2..=2 {
             for dx in -2..=2 {
                 let cc = worldgen::ChunkCoord::new(start_chunk.x + dx, start_chunk.y + dz);
-                for edge in region.non_grid_road_edges_in_chunk(cc) {
-                    if edge.tier == worldgen::RoadTier::Alley || edge.points.len() < 2 {
-                        continue;
-                    }
-                    let a = edge.points[0];
-                    let b = edge.points[1];
-                    let vx = b[0] - a[0];
-                    let vz = b[1] - a[1];
-                    let len = vx.hypot(vz);
-                    if len < 10.0 {
-                        continue;
-                    }
-                    let mx = 0.5 * (a[0] + b[0]);
-                    let mz = 0.5 * (a[1] + b[1]);
-                    let nx = vz / len;
-                    let nz = -vx / len;
-                    let hw = f64::from(edge.tier.half_width_m());
-                    let walk_w = worldgen::regional::road_tier_walk_width_m(edge.tier);
-                    let sw_x = mx + nx * (hw + walk_w * 0.5);
-                    let sw_z = mz + nz * (hw + walk_w * 0.5);
-                    let sw_pt = worldgen::Point::new(sw_x.round() as i32, sw_z.round() as i32);
-                    if region.point_inside_non_grid_vehicle_lane(sw_pt) {
-                        continue;
-                    }
-                    let ex_road =
-                        worldgen::regional::nav_topology::non_grid_road_exclusion_obbs_in_chunk(
-                            region,
-                            worldgen::Point::new(mx.round() as i32, mz.round() as i32).chunk(),
-                            None,
+                let patch = region.street_surface(cc, world.pinned_legacy_building());
+                let origin = cc.origin();
+                for j in 0..2 * worldgen::CHUNK_SIZE {
+                    for i in 0..2 * worldgen::CHUNK_SIZE {
+                        let x = i as f32 * 0.5 - 0.25;
+                        let z = j as f32 * 0.5 - 0.25;
+                        let Some(c) = patch.contact_local(x, z) else {
+                            continue;
+                        };
+                        let (slot, expected) = match c.kind {
+                            PavingKind::Asphalt => (0, NON_GRID_ROAD_SURFACE_OFFSET_M),
+                            PavingKind::Sidewalk
+                                if c.height_m == NON_GRID_SIDEWALK_SURFACE_OFFSET_M =>
+                            {
+                                (1, NON_GRID_SIDEWALK_SURFACE_OFFSET_M)
+                            }
+                            PavingKind::Sidewalk if c.height_m > 0.03 && c.height_m < 0.09 => {
+                                (2, c.height_m)
+                            }
+                            _ => continue,
+                        };
+                        if counts[slot] >= 8 {
+                            continue;
+                        }
+                        let pos = [origin.x as f32 + x, origin.y as f32 + z];
+                        let terrain = scratch.sample_cached_terrain_y(&world, pos[0], pos[1]);
+                        let (y, _) = scratch.resolve_world_surface_y(&world, pos);
+                        assert!(
+                            y >= terrain + expected - 1e-4,
+                            "surface below {c:?} at {pos:?} ({y}, terrain {terrain})"
                         );
-                    let ex_sw =
-                        worldgen::regional::nav_topology::non_grid_road_exclusion_obbs_in_chunk(
-                            region,
-                            sw_pt.chunk(),
-                            None,
-                        );
-                    if worldgen::regional::nav_topology::point_in_non_grid_road_exclusion(
-                        &ex_road, mx, mz, 0.0,
-                    ) || worldgen::regional::nav_topology::point_in_non_grid_road_exclusion(
-                        &ex_sw, sw_x, sw_z, 0.0,
-                    ) {
-                        continue;
+                        // A bridge deck or raised plaza may stand over the street.
+                        // Count only points actually standing on this pavement.
+                        if (y - (terrain + expected)).abs() < 1e-4 {
+                            counts[slot] += 1;
+                            if counts == [8; 3] {
+                                break 'search;
+                            }
+                        }
                     }
-                    let terrain_road =
-                        scratch.sample_cached_terrain_y(&world, mx as f32, mz as f32);
-                    let terrain_sw =
-                        scratch.sample_cached_terrain_y(&world, sw_x as f32, sw_z as f32);
-                    let (y_road, _) =
-                        scratch.resolve_world_surface_y(&world, [mx as f32, mz as f32]);
-                    let (y_sw, _) =
-                        scratch.resolve_world_surface_y(&world, [sw_x as f32, sw_z as f32]);
-                    assert!(
-                        y_road >= terrain_road + NON_GRID_ROAD_SURFACE_OFFSET_M - 1e-4,
-                        "carriageway must sit >= terrain + 0.02 m (y={y_road}, terrain={terrain_road})"
-                    );
-                    assert!(
-                        y_sw >= terrain_sw + NON_GRID_SIDEWALK_SURFACE_OFFSET_M - 1e-4,
-                        "sidewalk must sit >= terrain + 0.10 m (y={y_sw}, terrain={terrain_sw})"
-                    );
-                    checked_sidewalk = true;
-                    break 'edge_search;
                 }
             }
         }
-        assert!(
-            checked_sidewalk,
-            "expected at least one non-alley road edge with sidewalk near v400 start"
+        assert_eq!(
+            counts, [8; 3],
+            "need asphalt, raised pavement and crossing ramps"
         );
-
         // 2. MegaKind::CableStayedCrossing cambered deck, promenade, and approach ramp grounding.
         let bridge = region
             .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)
@@ -3720,7 +3418,10 @@ mod tests {
         );
         let (resolved_mid, walkable_mid) =
             scratch.resolve_world_surface_y(&world, [mid_x as f32, mid_z as f32]);
-        assert!(walkable_mid);
+        assert!(
+            !walkable_mid,
+            "the concrete median occupies the centre line"
+        );
         assert!(
             resolved_mid >= expected_mid - 1e-3,
             "CrowdGroundingScratch must ground actors on CableStayedCrossing deck ({resolved_mid} vs {expected_mid})"
@@ -3733,5 +3434,8 @@ mod tests {
         let prom_y =
             sample_cable_stayed_crossing_deck_y(bridge, prom_x, prom_z).expect("promenade height");
         assert!((prom_y - expected_mid - 0.20).abs() < 1e-3);
+        let (resolved, clear) =
+            scratch.resolve_world_surface_y(&world, [prom_x as f32, prom_z as f32]);
+        assert!(clear && (resolved - prom_y).abs() < 1e-3);
     }
 }

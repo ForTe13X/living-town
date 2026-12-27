@@ -272,14 +272,8 @@ pub(crate) const MAX_COASTAL_RELIEF: f32 = RegionalWorld::MAX_COASTAL_RELIEF;
 
 #[inline]
 pub(crate) fn terrain_surface_y(surface: &TerrainSurface, x: f32, z: f32) -> f32 {
-    let base_cm = surface.base_cm();
-    if base_cm == 0 {
-        surface.height(x, z)
-    } else {
-        ((f64::from(base_cm) + f64::from(surface.height(x, z)) * 100.0) * 0.01) as f32
-    }
+    surface.elevation_m(x, z)
 }
-
 pub fn terrain_active(world: &Sandbox, at: Point) -> bool {
     matches!(world.worldgen(), WorldSource::Region(region)
         if region.features().pcg_v2
@@ -291,21 +285,11 @@ pub fn terrain_y(world: &Sandbox, origin: Point, x: f32, z: f32) -> f32 {
     let WorldSource::Region(region) = world.worldgen() else {
         return 0.0;
     };
-    // Offset in signed integral metres first. The fractional part survives
-    // even near the atlas limits and is independent of render-origin shifts.
-    let dx = (x + 0.5).floor() as i32;
-    let dz = (z + 0.5).floor() as i32;
-    let coord = Point::new(origin.x + dx, origin.y + dz).chunk();
-    let base = coord.origin();
-    region.terrain_surface(coord).map_or(0.0, |surface| {
-        terrain_surface_y(
-            &surface,
-            x + (origin.x - base.x) as f32,
-            z + (origin.y - base.y) as f32,
-        )
-    })
+    region.terrain_y_at(
+        f64::from(origin.x) + f64::from(x),
+        f64::from(origin.y) + f64::from(z),
+    )
 }
-
 #[derive(Resource, Default)]
 pub struct ActiveStoreyView {
     pub scene: Option<(StoreySceneKey, Entity)>,
@@ -1311,6 +1295,14 @@ impl Plugin for AssemblyViewPlugin {
         outdoors::install(app);
         public_venue::install(app);
         install_room_view(app);
+        app.add_systems(
+            Update,
+            megaprojects::sync_landmarks
+                .in_set(crate::SimSet::Stream)
+                .after(crate::streaming::stream_view)
+                .run_if(resource_exists::<crate::Expedition>)
+                .run_if(resource_exists::<ViewAssets>),
+        );
         app.init_resource::<ActiveStoreyView>()
             .init_resource::<ActiveNonGridInterior>()
             .init_resource::<ForegroundCutaway>()

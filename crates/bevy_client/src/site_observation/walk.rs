@@ -8,6 +8,8 @@ use worldgen::storeys::{FloorCellKind, StoreyPosition};
 mod mill;
 #[path = "walk/office.rs"]
 mod office;
+#[path = "walk/town.rs"]
+mod town;
 #[path = "walk/works.rs"]
 mod works;
 
@@ -20,6 +22,7 @@ pub(super) struct Walk {
     trail: Vec<StoreyPosition>,
     actions: Vec<Value>,
     visited: Vec<Point>,
+    town: town::Visit,
     route: VecDeque<Point>,
     held: Option<(StoreyPosition, ItemKind)>,
     visits: usize,
@@ -49,6 +52,7 @@ impl Walk {
             trail: Vec::new(),
             actions: Vec::new(),
             visited: Vec::new(),
+            town: town::Visit::default(),
             route: VecDeque::new(),
             held: None,
             visits: 0,
@@ -131,6 +135,7 @@ fn drive_inner(
     };
     if walk.trail.last() != Some(&at) {
         walk.trail.push(at);
+        town::observe_step(walk);
     }
     if routine.is_some() {
         return;
@@ -256,7 +261,7 @@ fn drive_inner(
         }
         walk.route.clear();
     }
-    if works::visit(walk, exp) || mill::visit(walk, exp) {
+    if town::visit(walk, exp) || works::visit(walk, exp) || mill::visit(walk, exp) {
         return;
     }
     let venue = exp
