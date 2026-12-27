@@ -2160,9 +2160,12 @@ fn build_civic_plaza(
     lod: Lod,
 ) {
     use super::civic::{
-        BloomPalette, BlossomTreeMode, emit_blossom_canopy_tree, emit_fallen_leaf_scatter,
-        emit_hydrangea_cluster, emit_ornamental_grass_tuft,
+        BloomPalette, BlossomTreeMode, IvyClimbMode, emit_blossom_canopy_tree,
+        emit_climbing_ivy_vines, emit_fallen_leaf_scatter, emit_hydrangea_cluster,
+        emit_ornamental_grass_tuft,
     };
+
+    let ivy_autumn_shift = if snow.active { 0.65_f32 } else { 0.35_f32 };
 
     let mut pb = Builder { mesh, base };
     let limestone = color([0.88, 0.85, 0.78], 1.0);
@@ -3173,6 +3176,35 @@ fn build_civic_plaza(
         } else {
             pb.shade_tree_fallback(px, 0.62, pz, 2.35, 1.72, idx);
         }
+        // Procedural climbing ivy hugging the courtyard-facing stone retaining wall of each corner
+        // seat-planter (East face on west planters, West face on east planters — clear of cedar
+        // seating on N/S sides, clear of cardinal walkways, and >1.1 m clear of the octagonal apron).
+        if lod != Lod::Far {
+            let is_west_planter = idx % 2 == 0;
+            let face_x = if is_west_planter {
+                px + 1.32
+            } else {
+                px - 1.32
+            };
+            let outward = if is_west_planter {
+                Vec3::X
+            } else {
+                Vec3::NEG_X
+            };
+            emit_climbing_ivy_vines(
+                pb.mesh,
+                base + Vec3::new(face_x, 0.25, pz),
+                IvyClimbMode::WallFace {
+                    outward,
+                    width: 1.72,
+                    height: 0.36,
+                },
+                3,
+                ivy_autumn_shift,
+                lod,
+                0x1F40_5000 + idx as u64 * 79,
+            );
+        }
         // Seasonal fallen autumn/summer leaf drift around the corner planter kerbs (`y = 0.213`).
         if !snow.active && lod != Lod::Far {
             emit_fallen_leaf_scatter(
@@ -3330,7 +3362,10 @@ fn build_civic_plaza(
             Surface::Oak,
         );
     }
-    // Subtle climbing flowering vine accents hugging the outer north pergola posts (outside walkway).
+    // Subtle climbing flowering vine accents + procedural ForestTools-inspired climbing ivy
+    // ascending the 4 north pergola columns, trailing across the fascia lintel beams, and hugging
+    // select north perimeter stone planter retaining edges (strictly keeping all 4 cardinal
+    // entrances, promenade walkways, crowd spots, and octagonal apron rings 100% unobstructed!).
     if lod != Lod::Far {
         for (vi, &vx) in [5.52_f32, 10.48_f32].iter().enumerate() {
             emit_hydrangea_cluster(
@@ -3341,6 +3376,89 @@ fn build_civic_plaza(
                 BloomPalette::Lavender,
                 lod,
                 0x9E46_0000 + vi as u64 * 41,
+            );
+        }
+        // 4 North Pergola columns: meandering GroundedBark vine stems + layered emerald/autumn ivy.
+        for (pi, &(px, pz)) in [
+            (5.63_f32, 0.93_f32),
+            (10.37, 0.93),
+            (5.63, 2.53),
+            (10.37, 2.53),
+        ]
+        .iter()
+        .enumerate()
+        {
+            emit_climbing_ivy_vines(
+                pb.mesh,
+                base + Vec3::new(px, 0.36, pz),
+                IvyClimbMode::Column {
+                    radius: 0.092,
+                    height: 2.50,
+                },
+                if pi >= 2 { 3 } else { 2 },
+                ivy_autumn_shift,
+                lod,
+                0x1F40_7000 + pi as u64 * 97,
+            );
+        }
+        // North Pergola lintel beams: front south-facing fascia (prominently framed in Plate B & C),
+        // rear north fascia, and east/west side beams (all vertices >= 2.65 m headroom!).
+        emit_climbing_ivy_vines(
+            pb.mesh,
+            base + Vec3::new(5.63, 2.98, 2.53),
+            IvyClimbMode::LintelBeam {
+                span: Vec3::new(4.74, 0.0, 0.0),
+                outward: Vec3::Z,
+                half_thickness: 0.095,
+            },
+            3,
+            ivy_autumn_shift,
+            lod,
+            0x1F40_7101,
+        );
+        emit_climbing_ivy_vines(
+            pb.mesh,
+            base + Vec3::new(5.63, 2.98, 0.93),
+            IvyClimbMode::LintelBeam {
+                span: Vec3::new(4.74, 0.0, 0.0),
+                outward: Vec3::NEG_Z,
+                half_thickness: 0.095,
+            },
+            2,
+            ivy_autumn_shift,
+            lod,
+            0x1F40_7102,
+        );
+        for (si, &(sx, out_x)) in [(5.63_f32, -1.0_f32), (10.37, 1.0)].iter().enumerate() {
+            emit_climbing_ivy_vines(
+                pb.mesh,
+                base + Vec3::new(sx, 2.98, 0.93),
+                IvyClimbMode::LintelBeam {
+                    span: Vec3::new(0.0, 0.0, 1.60),
+                    outward: Vec3::new(out_x, 0.0, 0.0),
+                    half_thickness: 0.095,
+                },
+                2,
+                ivy_autumn_shift,
+                lod,
+                0x1F40_7110 + si as u64 * 31,
+            );
+        }
+        // Select north perimeter stone planter retaining edges framing the north courtyard backdrop
+        // (strictly outside `[5.45..10.55]` cardinal entrances!).
+        for (ri, &rx) in [2.75_f32, w - 2.75].iter().enumerate() {
+            emit_climbing_ivy_vines(
+                pb.mesh,
+                base + Vec3::new(rx, 0.23, 0.23),
+                IvyClimbMode::WallFace {
+                    outward: Vec3::Z,
+                    width: 2.00,
+                    height: 0.25,
+                },
+                3,
+                ivy_autumn_shift,
+                lod,
+                0x1F40_7200 + ri as u64 * 53,
             );
         }
     }
@@ -4098,6 +4216,117 @@ mod tests {
         assert_eq!(
             bevel_quads, 16,
             "octagonal basin coping must emit 8 outer + 8 inner chamfered bevel quads"
+        );
+    }
+
+    #[test]
+    fn civic_plaza_climbing_ivy_adorns_pergola_and_planter_walls_without_obstructing_walkways_or_apron()
+     {
+        let mut batch = Batch::default();
+        let w = 16.0_f32;
+        let d = 16.0_f32;
+        build_civic_plaza(
+            &mut batch,
+            None,
+            Vec3::ZERO,
+            w,
+            d,
+            false,
+            16 * 60 + 30,
+            calm_winter_no_snow(),
+            Lod::Near,
+        );
+
+        let cx = w * 0.5;
+        let cz = d * 0.5;
+        let oct_apothem = |x: f32, z: f32| -> f32 {
+            const OCT_COS: f32 = 0.923_879_5;
+            const OCT_SIN: f32 = 0.382_683_4;
+            let adx = (x - cx).abs();
+            let adz = (z - cz).abs();
+            adx.max(adz) * OCT_COS + adx.min(adz) * OCT_SIN
+        };
+
+        let mut pergola_column_bark = 0usize;
+        let mut pergola_column_leaves = 0usize;
+        let mut pergola_lintel_leaves = 0usize;
+        let mut planter_wall_ivy = 0usize;
+
+        for &(index_start, surf) in &batch.surface_quads {
+            if !matches!(surf, Surface::GroundedBark | Surface::CutTurf) {
+                continue;
+            }
+            let base_v = batch.indices[index_start] as usize;
+            let mut qx = 0.0_f32;
+            let mut qy = 0.0_f32;
+            let mut qz = 0.0_f32;
+            let mut q_min_y = f32::INFINITY;
+            for k in 0..4 {
+                let p = batch.positions[base_v + k];
+                qx += p[0] * 0.25;
+                qy += p[1] * 0.25;
+                qz += p[2] * 0.25;
+                q_min_y = q_min_y.min(p[1]);
+            }
+
+            // 1. North pergola column ivy (`y in [0.40..2.88]` hugging the 4 posts).
+            let near_pergola_post = [
+                (5.63_f32, 0.93_f32),
+                (10.37, 0.93),
+                (5.63, 2.53),
+                (10.37, 2.53),
+            ]
+            .iter()
+            .any(|&(px, pz)| (qx - px).hypot(qz - pz) <= 0.30);
+            if near_pergola_post && (0.40..=2.88).contains(&qy) {
+                if surf == Surface::GroundedBark {
+                    pergola_column_bark += 1;
+                } else {
+                    pergola_column_leaves += 1;
+                }
+            }
+
+            // 2. North pergola lintel ivy (`y >= 2.55`, `x in [5.50..10.50]`, `z in [0.75..2.80]`).
+            if (5.50..=10.50).contains(&qx) && (0.75..=2.80).contains(&qz) && qy >= 2.55 {
+                if surf == Surface::CutTurf {
+                    pergola_lintel_leaves += 1;
+                }
+                // Central pergola walkway span (`x in [6.0..10.0]`) must preserve full headroom!
+                if (6.0..=10.0).contains(&qx) {
+                    assert!(
+                        q_min_y >= 2.55,
+                        "pergola lintel ivy at ({qx:.2}, {qy:.2}, {qz:.2}) dropped below 2.55 m headroom (min_y={q_min_y:.2})"
+                    );
+                }
+            }
+
+            // 3. Corner stone planter courtyard-facing retaining wall ivy (`x near 4.07 or 11.93`, `y in [0.24..0.68]`).
+            let on_planter_retaining_face = ((qx - 4.13).abs() <= 0.22
+                || (qx - 11.87).abs() <= 0.22)
+                && ((1.75..=3.75).contains(&qz) || (12.25..=14.25).contains(&qz))
+                && (0.24..=0.68).contains(&qy);
+            if on_planter_retaining_face {
+                planter_wall_ivy += 1;
+                // Strictly clear of the concentric octagonal terracotta/limestone apron rings (`<= 3.74 m`).
+                let ap = oct_apothem(qx, qz);
+                assert!(
+                    ap > 4.20,
+                    "planter retaining wall ivy ({qx:.2}, {qz:.2}) must stay clear of octagonal apron (ap={ap:.2})"
+                );
+            }
+        }
+
+        assert!(
+            pergola_column_bark >= 250 && pergola_column_leaves >= 450,
+            "north pergola columns must carry climbing GroundedBark stems ({pergola_column_bark}) and CutTurf ivy sprays ({pergola_column_leaves})"
+        );
+        assert!(
+            pergola_lintel_leaves >= 120,
+            "north pergola lintels must carry trailing CutTurf ivy sprays ({pergola_lintel_leaves})"
+        );
+        assert!(
+            planter_wall_ivy >= 200,
+            "corner stone planter retaining walls must carry climbing ivy ({planter_wall_ivy} quads)"
         );
     }
 }

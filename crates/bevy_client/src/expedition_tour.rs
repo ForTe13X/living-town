@@ -64,7 +64,10 @@ const CLEAN_ARRIVAL_OVERHANG_M: f32 = 0.25;
 const MID_STOP_INDOOR_HOLD_SECS: f32 = 2.4;
 const MAX_MID_STOP_WALK_SECS: f32 = 20.0;
 const MAX_MID_STOP_SIM_SECS: f32 = 45.0;
-const ODYSSEY_CIRCADIAN_MINUTES_PER_SEC: f32 = 4.2;
+/// Gentle circadian sky progression (`0.85` game-minutes per sim-second) across multi-leg
+/// odyssey drives so a full regional crossing transitions cleanly from golden morning through
+/// midday to warm twilight without spinning repeatedly through pitch-black midnights.
+const ODYSSEY_CIRCADIAN_MINUTES_PER_SEC: f32 = 0.85;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TourMode {
@@ -2072,6 +2075,66 @@ fn step_continuous_drive_leg(
     }
 }
 
+/// Compute an unobstructed arrival ArchViz `(yaw_deg, pitch_deg)` from `p` toward `anchor`,
+/// avoiding blank masonry facades within `<= 4 m` so arrival frames the landmark skyline or open
+/// boulevard (`D-L9`).
+fn clear_arrival_vista_yaw_and_pitch(
+    world: &Sandbox,
+    p: Point,
+    anchor: Point,
+    is_bridge: bool,
+) -> (f32, f32) {
+    let dx = (anchor.x - p.x) as f32;
+    let dz = (anchor.y - p.y) as f32;
+    let base_yaw = if dx.hypot(dz) > 0.5 {
+        (-dx).atan2(-dz).to_degrees()
+    } else {
+        0.0
+    };
+    let sight_clearance = |yaw_deg: f32| -> u32 {
+        let rad = yaw_deg.to_radians();
+        // Forward direction for Bevy camera yaw `yaw_deg` is `(-sin(yaw), -cos(yaw))`.
+        let fx = -rad.sin();
+        let fz = -rad.cos();
+        let mut clear = 0u32;
+        for step in 1..=10 {
+            let q = Point::new(
+                p.x + (fx * step as f32).round() as i32,
+                p.y + (fz * step as f32).round() as i32,
+            );
+            if !q.in_bounds() || world.is_indoor_or_building_tile(q) {
+                break;
+            }
+            clear = step;
+        }
+        clear
+    };
+    let base_clear = sight_clearance(base_yaw);
+    if base_clear >= 5 {
+        return (base_yaw, if is_bridge { 6.0 } else { 3.5 });
+    }
+    // Direct vector hits a building wall within 4 m — sweep for the clearest open street vista
+    // while keeping architectural upward pitch toward the landmark silhouette.
+    let mut best_yaw = base_yaw;
+    let mut best_clear = base_clear;
+    for offset in [28.0_f32, -28.0, 56.0, -56.0, 90.0, -90.0, 130.0, -130.0] {
+        let cand = base_yaw + offset;
+        let c = sight_clearance(cand);
+        if c > best_clear {
+            best_clear = c;
+            best_yaw = cand;
+        }
+    }
+    let pitch = if is_bridge {
+        7.5
+    } else if best_clear < 6 {
+        15.0
+    } else {
+        8.5
+    };
+    (best_yaw, pitch)
+}
+
 /// Advance the continuous zero-cut `--expedition-tour` / `--odyssey` state machine in
 /// `SimSet::TourOrDemo`.
 #[allow(clippy::too_many_arguments)]
@@ -2752,15 +2815,14 @@ pub(crate) fn advance(
                 }
             }
             let p = expedition.world.player();
-            let dx = (tour.plan.goal_landmark.anchor.x - p.x) as f32;
-            let dz = (tour.plan.goal_landmark.anchor.y - p.y) as f32;
-            expedition.archviz_yaw_deg = Some((-dx).atan2(-dz).to_degrees());
-            expedition.archviz_pitch_deg =
-                if tour.plan.goal_landmark.kind == LandmarkKind::CableStayedCrossing {
-                    6.0
-                } else {
-                    2.0
-                };
+            let (vista_yaw, vista_pitch) = clear_arrival_vista_yaw_and_pitch(
+                &expedition.world,
+                p,
+                tour.plan.goal_landmark.anchor,
+                tour.plan.goal_landmark.kind == LandmarkKind::CableStayedCrossing,
+            );
+            expedition.archviz_yaw_deg = Some(vista_yaw);
+            expedition.archviz_pitch_deg = vista_pitch;
             // If we stopped early away from the planned arrival curb, pick a clean level nearby
             // arrival step toward the landmark so we never walk into a trench or abutment wall.
             let walk_target = if crate::manhattan(p, tour.plan.entrance_goal_pt) <= 44 {
@@ -2799,14 +2861,17 @@ pub(crate) fn advance(
                 let _ = crate::interact(&mut expedition, next);
                 crate::trigger_door_reach(&expedition, horizon_nav.as_deref_mut(), next);
             }
-            let dx = (tour.plan.goal_landmark.anchor.x - p.x) as f32;
-            let dz = (tour.plan.goal_landmark.anchor.y - p.y) as f32;
-            if dx.hypot(dz) > 0.5 {
-                let target_yaw = (-dx).atan2(-dz).to_degrees();
-                let cur_yaw = expedition.archviz_yaw_deg.unwrap_or(target_yaw);
-                expedition.archviz_yaw_deg =
-                    Some(smooth_yaw_deg(cur_yaw, target_yaw, 1.0 - (-dt * 4.0).exp()));
-            }
+            let (target_yaw, target_pitch) = clear_arrival_vista_yaw_and_pitch(
+                &expedition.world,
+                p,
+                tour.plan.goal_landmark.anchor,
+                tour.plan.goal_landmark.kind == LandmarkKind::CableStayedCrossing,
+            );
+            let cur_yaw = expedition.archviz_yaw_deg.unwrap_or(target_yaw);
+            expedition.archviz_yaw_deg =
+                Some(smooth_yaw_deg(cur_yaw, target_yaw, 1.0 - (-dt * 4.0).exp()));
+            expedition.archviz_pitch_deg +=
+                (target_pitch - expedition.archviz_pitch_deg) * (1.0 - (-dt * 4.0).exp());
             let arrived_entrance = expedition.path.is_empty()
                 || crate::manhattan(p, tour.plan.entrance_goal_pt) <= 2
                 || tour.phase_elapsed_secs >= MAX_ARRIVAL_WALK_SECS;

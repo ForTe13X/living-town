@@ -189,7 +189,11 @@ def _ensure_art_baker_env() -> None:
         if val:
             roots.append(pathlib.Path(val))
     if os.name == "nt":
-        roots.extend([pathlib.Path(r"E:\Dev\w15_target_fab"), pathlib.Path(r"E:\Dev\sl_target")])
+        roots.extend([
+            pathlib.Path(r"E:\Dev\w16_target_fab"),
+            pathlib.Path(r"E:\Dev\w15_target_fab"),
+            pathlib.Path(r"E:\Dev\sl_target"),
+        ])
     for root in roots:
         for profile in ("release", "debug"):
             cand = root / profile / exe
@@ -817,6 +821,22 @@ def main() -> int:
                 if st.get("model"):
                     kit_manifest_models.add(st["model"])
 
+    char_manifest_models: set[str] = set()
+    char_manifest_path = kits_dir / "characters" / "character_manifest.json"
+    if char_manifest_path.is_file():
+        cm_doc = json.loads(char_manifest_path.read_text(encoding="utf-8"))
+        for body_entry in cm_doc.get("bodies", {}).values():
+            if isinstance(body_entry, dict) and body_entry.get("asset_path"):
+                char_manifest_models.add(body_entry["asset_path"])
+        wardrobe_sec = cm_doc.get("wardrobe", {})
+        for lod_key in ("lod0", "lod1", "lod2", "lod3"):
+            w_entry = wardrobe_sec.get(lod_key)
+            if isinstance(w_entry, dict) and w_entry.get("asset_path"):
+                char_manifest_models.add(w_entry["asset_path"])
+        vat_sec = cm_doc.get("vat", {})
+        if isinstance(vat_sec, dict) and vat_sec.get("mesh_asset_path"):
+            char_manifest_models.add(vat_sec["mesh_asset_path"])
+
     fab_enabled = args.fab_audit is not None
     ktx2_dim_cache: dict[pathlib.Path, tuple[int, int, int, int]] = {}
     fab_per_glb_raw: dict[str, dict] = {}
@@ -1228,10 +1248,22 @@ def main() -> int:
                     lod_levels.add("LOD2")
                 if "_lod3" in ml:
                     lod_levels.add("LOD3")
-            lod_stem = re.sub(r"_lod[0-3]\.glb$", "", rel_glb, flags=re.I)
+            # Normalize sibling LOD family stem across `_lod[0-3]`, `_sculpt`, `_sculpt_lod[0-3]`, and `_vat` suffixes
+            lod_stem = re.sub(r"(?:_(?:sculpt|vat))?(?:_lod[0-3])?\.glb$", "", rel_glb, flags=re.I)
+            own_lod_m = re.search(r"_lod([0-3])\.glb$", rel_glb, flags=re.I)
+            if own_lod_m:
+                lod_levels.add(f"LOD{own_lod_m.group(1)}")
+            elif rel_glb.lower().endswith("_vat.glb"):
+                lod_levels.add("LOD3")
             for lvl in (0, 1, 2, 3):
-                if f"{lod_stem}_lod{lvl}.glb" in all_rel_glbs and f"{lod_stem}_lod{lvl}.glb" != rel_glb:
-                    lod_levels.add(f"LOD{lvl}")
+                for variant_suffix in (f"_lod{lvl}.glb", f"_sculpt_lod{lvl}.glb"):
+                    cand = f"{lod_stem}{variant_suffix}"
+                    if cand in all_rel_glbs and cand != rel_glb:
+                        lod_levels.add(f"LOD{lvl}")
+            if f"{lod_stem}_sculpt.glb" in all_rel_glbs and f"{lod_stem}_sculpt.glb" != rel_glb:
+                lod_levels.add("LOD0")
+            if f"{lod_stem}_vat.glb" in all_rel_glbs and f"{lod_stem}_vat.glb" != rel_glb:
+                lod_levels.add("LOD3")
             fam_id = cat_model_to_family.get(rel_glb)
             if fam_id and len(cat_family_models.get(fam_id, set())) >= 2:
                 lod_levels.add("LOD1")
@@ -1288,6 +1320,7 @@ def main() -> int:
                 "ucx_count": ucx,
                 "in_catalog": rel_glb in cat_models,
                 "in_kit_manifest": rel_glb in kit_manifest_models,
+                "in_character_manifest": rel_glb in char_manifest_models,
                 "has_skin": has_skin,
                 "skin_joint_count": skin_joint_count,
                 "bad_weight_verts": fab_bad_weight_verts,
@@ -1631,7 +1664,13 @@ def main() -> int:
             has_aabb_err = rel_glb in aabb_err_blob
             col_source = (
                 "ue_prefix_nodes" if ue_col_total > 0
-                else ("fixture_catalog" if raw_rec["in_catalog"] else ("kit_manifest" if raw_rec["in_kit_manifest"] else "aabb_derived"))
+                else (
+                    "character_manifest" if raw_rec["in_character_manifest"]
+                    else (
+                        "fixture_catalog" if raw_rec["in_catalog"]
+                        else ("kit_manifest" if raw_rec["in_kit_manifest"] else "aabb_derived")
+                    )
+                )
             )
             if col_source != "aabb_derived":
                 catalog_or_ue_col_glbs += 1

@@ -254,21 +254,663 @@ fn plant_index(kind: PlantKind) -> usize {
     }
 }
 
+/// Exclusion bitflags stored per `0.5 m` cell inside [`FoliageExclusionGrid`].
+pub const EXCLUSION_NONE: u8 = 0;
+/// Paved road & sidewalk splines plus shoulder buffer.
+pub const EXCLUSION_ROAD: u8 = 1 << 0;
+/// Building footprints, slabs, porches & doorway thresholds.
+pub const EXCLUSION_BUILDING: u8 = 1 << 1;
+/// Water basins & submerged stream beds.
+pub const EXCLUSION_WATER: u8 = 1 << 2;
+/// Tall-tree trunk / root collar exclusion disc.
+pub const EXCLUSION_TREE_TRUNK: u8 = 1 << 3;
+/// Combined hardscape & water exclusion mask (blocks both canopy trees and understory foliage).
+pub const EXCLUSION_HARDSCAPE_MASK: u8 = EXCLUSION_ROAD | EXCLUSION_BUILDING | EXCLUSION_WATER;
+/// Combined hard exclusion mask blocking any understory foliage root.
+pub const EXCLUSION_ANY_HARD: u8 = EXCLUSION_HARDSCAPE_MASK | EXCLUSION_TREE_TRUNK;
+
+const EXCLUSION_GRID_CELL_M: f32 = 0.5;
+const EXCLUSION_GRID_INV_CELL: f32 = 2.0;
+const EXCLUSION_GRID_HALF_CELL: f32 = 0.25;
+const EXCLUSION_GRID_PAD_M: i32 = 4;
+const EXCLUSION_GRID_SIDE: usize = 64;
+const EXCLUSION_GRID_CELLS: usize = EXCLUSION_GRID_SIDE * EXCLUSION_GRID_SIDE;
+const _: () = assert!(
+    ((worldgen::CHUNK_SIZE + 2 * EXCLUSION_GRID_PAD_M) as usize) * 2 == EXCLUSION_GRID_SIDE
+);
+
+/// ForestTools-inspired smart ecological habitat cluster group classifying finished-habitat
+/// micro-sites to drive organic species balance, density, and understory structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HabitatClusterKind {
+    /// Dappled shade beneath tall tree crowns: shade-loving ferns, mossy wood-grass, moderated
+    /// turf density, and zero shrubs placed inside trunk cores.
+    MotherTreeUnderstory,
+    /// Moist streamside / shoreline banks: lush sedge skirts, tall reeds, cattails, and bank
+    /// wildflowers strictly outside submerged water basins.
+    RiparianSedgeCluster,
+    /// Sunlit well-drained meadows on gentle slopes: grass spires and seasonal wildflower/clover
+    /// drifts.
+    MeadowWildflowerDrift,
+    /// Woodland-to-meadow ecotone margins and sloped woodland shoulders: layered tall sedge,
+    /// fern, and herbaceous woodland-edge clusters.
+    WoodlandEdgeShrubs,
+}
+
+/// Finished-habitat micro-site reading sampled at a candidate foliage root.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HabitatSample {
+    /// Local soil/riparian moisture in `[0.0, 1.0]`.
+    pub moisture: f32,
+    /// Local terrain gradient magnitude (`rise / run`, clamped `[0.0, 1.5]`).
+    pub slope: f32,
+    /// Overhead tall-tree canopy shade in `[0.0, 1.0]` queried in `O(1)` from [`FoliageExclusionGrid`].
+    pub canopy_shade: f32,
+    /// Ground elevation above local datum (`m`).
+    pub altitude: f32,
+}
+
+/// Deterministic density & species weights derived from a [`HabitatClusterKind`] and [`HabitatSample`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HabitatClusterProfile {
+    pub kind: HabitatClusterKind,
+    pub grass_density_mul: f32,
+    pub fern_weight: f32,
+    pub wildflower_weight: f32,
+    pub sedge_weight: f32,
+    pub edge_shrub_weight: f32,
+    pub height_scale: f32,
+    pub shade_coolness: f32,
+}
+
+impl HabitatClusterKind {
+    /// Deterministically classify the active habitat cluster group from finished-habitat factors
+    /// (`moisture`, `slope`, `canopy_shade`, `altitude`) and continuous world-space drift noise.
+    #[inline]
+    pub fn classify(sample: HabitatSample, drift_n: f32) -> Self {
+        let moisture = sample.moisture.clamp(0.0, 1.0);
+        let shade = sample.canopy_shade.clamp(0.0, 1.0);
+        let slope = sample.slope.clamp(0.0, 1.5);
+        if moisture >= 0.68 && shade < 0.78 {
+            Self::RiparianSedgeCluster
+        } else if shade >= 0.52 {
+            Self::MotherTreeUnderstory
+        } else if shade >= 0.22 || slope >= 0.34 || (moisture >= 0.52 && drift_n > 0.58) {
+            Self::WoodlandEdgeShrubs
+        } else {
+            Self::MeadowWildflowerDrift
+        }
+    }
+
+    /// Evaluate deterministic density, height, shade-tint, and species weights for this cluster.
+    #[inline]
+    pub fn profile(self, sample: HabitatSample) -> HabitatClusterProfile {
+        let moisture = sample.moisture.clamp(0.0, 1.0);
+        let shade = sample.canopy_shade.clamp(0.0, 1.0);
+        let slope = sample.slope.clamp(0.0, 1.5);
+        let alt_vigor = (1.0 - ((sample.altitude - 45.0).max(0.0) / 90.0)).clamp(0.55, 1.05);
+        let slope_damp = (1.0 - slope * 0.52).clamp(0.45, 1.0);
+        match self {
+            Self::MotherTreeUnderstory => HabitatClusterProfile {
+                kind: self,
+                grass_density_mul: (0.64 + 0.22 * (1.0 - shade)) * slope_damp,
+                fern_weight: (0.72 + 0.26 * shade).clamp(0.0, 1.0),
+                wildflower_weight: (0.14 * (1.0 - 0.65 * shade)).clamp(0.0, 1.0),
+                sedge_weight: (0.18 * moisture).clamp(0.0, 1.0),
+                edge_shrub_weight: 0.36,
+                height_scale: (0.84 + 0.22 * moisture) * alt_vigor,
+                shade_coolness: (0.55 + 0.40 * shade).clamp(0.0, 1.0),
+            },
+            Self::RiparianSedgeCluster => HabitatClusterProfile {
+                kind: self,
+                grass_density_mul: (1.06 + 0.28 * moisture) * slope_damp,
+                fern_weight: 0.34,
+                wildflower_weight: (0.38 * (1.0 - 0.40 * shade)).clamp(0.0, 1.0),
+                sedge_weight: (0.78 + 0.22 * moisture).clamp(0.0, 1.0),
+                edge_shrub_weight: 0.42,
+                height_scale: (1.12 + 0.28 * moisture) * alt_vigor,
+                shade_coolness: (0.20 + 0.30 * shade).clamp(0.0, 1.0),
+            },
+            Self::MeadowWildflowerDrift => HabitatClusterProfile {
+                kind: self,
+                grass_density_mul: (0.96 + 0.24 * (1.0 - shade)) * slope_damp,
+                fern_weight: 0.08,
+                wildflower_weight: ((0.76 + 0.22 * (1.0 - shade)) * alt_vigor.min(1.0))
+                    .clamp(0.0, 1.0),
+                sedge_weight: (0.12 * moisture).clamp(0.0, 1.0),
+                edge_shrub_weight: 0.22,
+                height_scale: (0.96 + 0.18 * moisture) * alt_vigor,
+                shade_coolness: (0.06 + 0.20 * shade).clamp(0.0, 1.0),
+            },
+            Self::WoodlandEdgeShrubs => HabitatClusterProfile {
+                kind: self,
+                grass_density_mul: (0.88 + 0.20 * moisture) * slope_damp,
+                fern_weight: (0.48 + 0.24 * shade).clamp(0.0, 1.0),
+                wildflower_weight: (0.42 * (1.0 - 0.45 * shade)).clamp(0.0, 1.0),
+                sedge_weight: (0.32 * moisture).clamp(0.0, 1.0),
+                edge_shrub_weight: 0.84,
+                height_scale: (1.06 + 0.20 * moisture) * alt_vigor,
+                shade_coolness: (0.26 + 0.35 * shade).clamp(0.0, 1.0),
+            },
+        }
+    }
+}
+
+#[inline]
+fn point_to_segment_dist_sq_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let l2 = ab.length_squared();
+    let t = if l2 > 1e-6 {
+        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + ab * t)).length_squared()
+}
+
+/// Compact deterministic `0.5 m` spatial exclusion & overhead canopy-shade grid (`64 × 64` cells
+/// covering a `24 m` chunk plus `4 m` halo = `8 KiB` total) inspired by EvaFrise's *ForestTools*
+/// bi-directional exclusion zones.
+///
+/// Built once off-thread per chunk (`0` per-frame allocations) and queried in `O(1)` across paved
+/// road/sidewalk splines (+ shoulder buffer), building footprints/doorways/porches, submerged
+/// water basins, and tall-tree trunk/canopy exclusion rings.
+#[derive(Clone, Debug)]
+pub struct FoliageExclusionGrid {
+    origin: Point,
+    flags: Box<[u8; EXCLUSION_GRID_CELLS]>,
+    canopy_shade: Box<[u8; EXCLUSION_GRID_CELLS]>,
+}
+
+impl FoliageExclusionGrid {
+    pub fn new(origin: Point) -> Self {
+        Self {
+            origin,
+            flags: vec![EXCLUSION_NONE; EXCLUSION_GRID_CELLS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact exclusion flag grid size"),
+            canopy_shade: vec![0u8; EXCLUSION_GRID_CELLS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact canopy shade grid size"),
+        }
+    }
+
+    #[inline]
+    pub const fn origin(&self) -> Point {
+        self.origin
+    }
+
+    #[inline]
+    fn cell_index_local(lx: f32, lz: f32) -> Option<usize> {
+        let gx = ((lx + EXCLUSION_GRID_PAD_M as f32) * EXCLUSION_GRID_INV_CELL).floor() as i32;
+        let gz = ((lz + EXCLUSION_GRID_PAD_M as f32) * EXCLUSION_GRID_INV_CELL).floor() as i32;
+        if (0..EXCLUSION_GRID_SIDE as i32).contains(&gx)
+            && (0..EXCLUSION_GRID_SIDE as i32).contains(&gz)
+        {
+            Some(((gz as usize) << 6) | (gx as usize))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn cell_center_local(gx: usize, gz: usize) -> Vec2 {
+        Vec2::new(
+            (gx as f32 + 0.5) * EXCLUSION_GRID_CELL_M - EXCLUSION_GRID_PAD_M as f32,
+            (gz as f32 + 0.5) * EXCLUSION_GRID_CELL_M - EXCLUSION_GRID_PAD_M as f32,
+        )
+    }
+
+    #[inline]
+    fn cell_bounds_for_aabb(
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let lo = -EXCLUSION_GRID_PAD_M as f32;
+        let hi = (worldgen::CHUNK_SIZE + EXCLUSION_GRID_PAD_M) as f32;
+        if max_x < lo || min_x > hi || max_z < lo || min_z > hi {
+            return None;
+        }
+        let gx0 = (((min_x - lo) * EXCLUSION_GRID_INV_CELL).floor() as i32)
+            .clamp(0, (EXCLUSION_GRID_SIDE - 1) as i32) as usize;
+        let gx1 = (((max_x - lo) * EXCLUSION_GRID_INV_CELL).floor() as i32)
+            .clamp(0, (EXCLUSION_GRID_SIDE - 1) as i32) as usize;
+        let gz0 = (((min_z - lo) * EXCLUSION_GRID_INV_CELL).floor() as i32)
+            .clamp(0, (EXCLUSION_GRID_SIDE - 1) as i32) as usize;
+        let gz1 = (((max_z - lo) * EXCLUSION_GRID_INV_CELL).floor() as i32)
+            .clamp(0, (EXCLUSION_GRID_SIDE - 1) as i32) as usize;
+        Some((gx0, gx1, gz0, gz1))
+    }
+
+    /// Stamp a `1×1 m` tile centered at `(lx, lz)` expanded by `margin_m` with `flag`.
+    pub fn stamp_tile_flags_local(&mut self, lx: i32, lz: i32, flag: u8, margin_m: f32) {
+        let half = 0.5 + margin_m.max(0.0);
+        let fx = lx as f32;
+        let fz = lz as f32;
+        self.stamp_aabb_flags_local(
+            Vec2::new(fx - half, fz - half),
+            Vec2::new(fx + half, fz + half),
+            flag,
+        );
+    }
+
+    fn stamp_aabb_flags_local(&mut self, min_xz: Vec2, max_xz: Vec2, flag: u8) {
+        let Some((gx0, gx1, gz0, gz1)) =
+            Self::cell_bounds_for_aabb(min_xz.x, max_xz.x, min_xz.y, max_xz.y)
+        else {
+            return;
+        };
+        for gz in gz0..=gz1 {
+            let row = gz << 6;
+            for gx in gx0..=gx1 {
+                let c = Self::cell_center_local(gx, gz);
+                if c.x + EXCLUSION_GRID_HALF_CELL >= min_xz.x
+                    && c.x - EXCLUSION_GRID_HALF_CELL <= max_xz.x
+                    && c.y + EXCLUSION_GRID_HALF_CELL >= min_xz.y
+                    && c.y - EXCLUSION_GRID_HALF_CELL <= max_xz.y
+                {
+                    self.flags[row | gx] |= flag;
+                }
+            }
+        }
+    }
+
+    fn stamp_disc_flags_local(&mut self, center: Vec2, radius_m: f32, flag: u8) {
+        let r = radius_m.max(0.0);
+        let Some((gx0, gx1, gz0, gz1)) =
+            Self::cell_bounds_for_aabb(center.x - r, center.x + r, center.y - r, center.y + r)
+        else {
+            return;
+        };
+        let r_sq = r * r;
+        for gz in gz0..=gz1 {
+            let row = gz << 6;
+            for gx in gx0..=gx1 {
+                let c = Self::cell_center_local(gx, gz);
+                let dx = ((center.x - c.x).abs() - EXCLUSION_GRID_HALF_CELL).max(0.0);
+                let dz = ((center.y - c.y).abs() - EXCLUSION_GRID_HALF_CELL).max(0.0);
+                if dx * dx + dz * dz <= r_sq {
+                    self.flags[row | gx] |= flag;
+                }
+            }
+        }
+    }
+
+    /// Stamp a paved road/sidewalk spline segment plus shoulder buffer (`EXCLUSION_ROAD`).
+    pub fn stamp_road_capsule_local(&mut self, a: Vec2, b: Vec2, half_width_plus_shoulder: f32) {
+        let r = half_width_plus_shoulder.max(0.0);
+        let r_eff = r + EXCLUSION_GRID_HALF_CELL * std::f32::consts::SQRT_2;
+        let min_x = a.x.min(b.x) - r_eff;
+        let max_x = a.x.max(b.x) + r_eff;
+        let min_z = a.y.min(b.y) - r_eff;
+        let max_z = a.y.max(b.y) + r_eff;
+        let Some((gx0, gx1, gz0, gz1)) = Self::cell_bounds_for_aabb(min_x, max_x, min_z, max_z)
+        else {
+            return;
+        };
+        let r_eff_sq = r_eff * r_eff;
+        for gz in gz0..=gz1 {
+            let row = gz << 6;
+            for gx in gx0..=gx1 {
+                let c = Self::cell_center_local(gx, gz);
+                if point_to_segment_dist_sq_2d(c, a, b) <= r_eff_sq {
+                    self.flags[row | gx] |= EXCLUSION_ROAD;
+                }
+            }
+        }
+    }
+
+    /// Stamp a multi-segment paved road & sidewalk spline with shoulder buffer (`EXCLUSION_ROAD`).
+    pub fn stamp_road_polyline_local(&mut self, points: &[Vec2], half_width_plus_shoulder: f32) {
+        for seg in points.windows(2) {
+            self.stamp_road_capsule_local(seg[0], seg[1], half_width_plus_shoulder);
+        }
+    }
+
+    /// Stamp an axis-aligned building footprint slab expanded by `margin_m` (`EXCLUSION_BUILDING`).
+    pub fn stamp_building_aabb_local(&mut self, min_xz: Vec2, max_xz: Vec2, margin_m: f32) {
+        let m = margin_m.max(0.0);
+        self.stamp_aabb_flags_local(
+            min_xz - Vec2::splat(m),
+            max_xz + Vec2::splat(m),
+            EXCLUSION_BUILDING,
+        );
+    }
+
+    /// Stamp a rotated building OBB footprint expanded by `margin_m` (`EXCLUSION_BUILDING`).
+    pub fn stamp_building_obb_local(
+        &mut self,
+        center: Vec2,
+        half_extents: Vec2,
+        angle_rad: f32,
+        margin_m: f32,
+    ) {
+        let m = margin_m.max(0.0);
+        let hx = half_extents.x + m;
+        let hz = half_extents.y + m;
+        let (sa, ca) = angle_rad.sin_cos();
+        let ex = hx * ca.abs() + hz * sa.abs();
+        let ez = hx * sa.abs() + hz * ca.abs();
+        let Some((gx0, gx1, gz0, gz1)) =
+            Self::cell_bounds_for_aabb(center.x - ex, center.x + ex, center.y - ez, center.y + ez)
+        else {
+            return;
+        };
+        let cell_proj = EXCLUSION_GRID_HALF_CELL * (ca.abs() + sa.abs());
+        for gz in gz0..=gz1 {
+            let row = gz << 6;
+            for gx in gx0..=gx1 {
+                let d = Self::cell_center_local(gx, gz) - center;
+                let ux = d.x * ca + d.y * sa;
+                let uz = -d.x * sa + d.y * ca;
+                if ux.abs() <= hx + cell_proj && uz.abs() <= hz + cell_proj {
+                    self.flags[row | gx] |= EXCLUSION_BUILDING;
+                }
+            }
+        }
+    }
+
+    /// Stamp a circular doorway/porch apron clearance buffer (`EXCLUSION_BUILDING`).
+    pub fn stamp_doorway_porch_local(&mut self, center: Vec2, radius_m: f32) {
+        self.stamp_disc_flags_local(center, radius_m, EXCLUSION_BUILDING);
+    }
+
+    /// Stamp a submerged water basin or stream bed disc (`EXCLUSION_WATER`).
+    pub fn stamp_water_disc_local(&mut self, center: Vec2, radius_m: f32) {
+        self.stamp_disc_flags_local(center, radius_m, EXCLUSION_WATER);
+    }
+
+    /// Stamp a tall tree's bi-directional exclusion footprint: hard trunk core (`EXCLUSION_TREE_TRUNK`)
+    /// preventing shrubs/blades from spawning inside trunks, plus a smooth radial overhead canopy
+    /// shade ring (`canopy_shade`) modulating understory density & species balance across the drip-line.
+    pub fn stamp_tree_canopy_local(
+        &mut self,
+        center: Vec2,
+        trunk_radius_m: f32,
+        canopy_radius_m: f32,
+        shade_strength: f32,
+    ) {
+        let trunk_r = trunk_radius_m.max(0.25);
+        let canopy_r = canopy_radius_m.max(trunk_r);
+        let strength = shade_strength.clamp(0.0, 1.0);
+        self.stamp_disc_flags_local(center, trunk_r, EXCLUSION_TREE_TRUNK);
+        let Some((gx0, gx1, gz0, gz1)) = Self::cell_bounds_for_aabb(
+            center.x - canopy_r,
+            center.x + canopy_r,
+            center.y - canopy_r,
+            center.y + canopy_r,
+        ) else {
+            return;
+        };
+        let inv_r = 1.0 / canopy_r.max(0.1);
+        for gz in gz0..=gz1 {
+            let row = gz << 6;
+            for gx in gx0..=gx1 {
+                let c = Self::cell_center_local(gx, gz);
+                let norm_d = (c.distance(center) * inv_r).min(1.0);
+                if norm_d < 1.0 {
+                    let shade = (strength * (1.0 - norm_d * norm_d) * 255.0).round() as u8;
+                    let idx = row | gx;
+                    if shade > self.canopy_shade[idx] {
+                        self.canopy_shade[idx] = shade;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Raise baseline canopy shade across a `1×1 m` woodland floor tile without stamping a trunk block.
+    pub fn stamp_ambient_canopy_shade_tile(&mut self, lx: i32, lz: i32, shade: f32) {
+        let q = (shade.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let fx = lx as f32;
+        let fz = lz as f32;
+        let Some((gx0, gx1, gz0, gz1)) =
+            Self::cell_bounds_for_aabb(fx - 0.5, fx + 0.5, fz - 0.5, fz + 0.5)
+        else {
+            return;
+        };
+        for gz in gz0..=gz1 {
+            let row = gz << 6;
+            for gx in gx0..=gx1 {
+                let idx = row | gx;
+                if q > self.canopy_shade[idx] {
+                    self.canopy_shade[idx] = q;
+                }
+            }
+        }
+    }
+
+    /// `O(1)` lookup of exclusion bitflags at chunk-local `(lx, lz)`.
+    #[inline]
+    pub fn flags_at_local(&self, lx: f32, lz: f32) -> u8 {
+        Self::cell_index_local(lx, lz).map_or(EXCLUSION_NONE, |idx| self.flags[idx])
+    }
+
+    /// `O(1)` check whether any hard exclusion zone (road, building/porch, water, or tree trunk)
+    /// blocks foliage at chunk-local `(lx, lz)`.
+    #[inline]
+    pub fn is_excluded_local(&self, lx: f32, lz: f32) -> bool {
+        (self.flags_at_local(lx, lz) & EXCLUSION_ANY_HARD) != 0
+    }
+
+    /// `O(1)` check whether road, building/porch, or water excludes placement at `(lx, lz)`.
+    #[inline]
+    pub fn is_hardscape_or_water_excluded_local(&self, lx: f32, lz: f32) -> bool {
+        (self.flags_at_local(lx, lz) & EXCLUSION_HARDSCAPE_MASK) != 0
+    }
+
+    /// `O(1)` check whether a discrete world tile center `pt` is hard-excluded.
+    #[inline]
+    pub fn is_excluded_point(&self, pt: Point) -> bool {
+        let lx = pt.x.saturating_sub(self.origin.x) as f32;
+        let lz = pt.y.saturating_sub(self.origin.y) as f32;
+        self.is_excluded_local(lx, lz)
+    }
+
+    /// `O(1)` continuous overhead canopy shade query (`0.0..=1.0`) at chunk-local `(lx, lz)`.
+    #[inline]
+    pub fn canopy_shade_at_local(&self, lx: f32, lz: f32) -> f32 {
+        Self::cell_index_local(lx, lz).map_or(0.0, |idx| f32::from(self.canopy_shade[idx]) / 255.0)
+    }
+
+    /// Bi-directional `O(1)` clearance query for placing a tall canopy tree trunk at `(lx, lz)`:
+    /// ensures neither the trunk center nor its radial clearance ring touches roads, buildings,
+    /// water basins, or another already-stamped tree trunk.
+    #[inline]
+    pub fn can_place_canopy_stem_local(&self, lx: f32, lz: f32, trunk_clearance_m: f32) -> bool {
+        if self.is_excluded_local(lx, lz) {
+            return false;
+        }
+        let r = trunk_clearance_m.max(0.25);
+        for (ox, oz) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
+            if self.is_hardscape_or_water_excluded_local(lx + ox, lz + oz)
+                || (self.flags_at_local(lx + ox, lz + oz) & EXCLUSION_TREE_TRUNK) != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Build the chunk's deterministic exclusion & canopy-shade grid off-thread from live world
+    /// terrain tiles, road/sidewalk splines, buildings/doorways/porches, water basins, and public
+    /// canopy placements.
+    pub(crate) fn build_for_chunk(world: &sandbox_world::Sandbox, coord: ChunkCoord) -> Self {
+        use worldgen::{CHUNK_SIZE, Feature, Terrain};
+        let origin = coord.origin();
+        let mut grid = Self::new(origin);
+
+        for lz in -EXCLUSION_GRID_PAD_M..(CHUNK_SIZE + EXCLUSION_GRID_PAD_M) {
+            for lx in -EXCLUSION_GRID_PAD_M..(CHUNK_SIZE + EXCLUSION_GRID_PAD_M) {
+                let pt = Point::new(origin.x + lx, origin.y + lz);
+                let tile = world.tile(pt);
+                match tile.terrain {
+                    Terrain::Road | Terrain::Pavement | Terrain::Bridge => {
+                        grid.stamp_tile_flags_local(lx, lz, EXCLUSION_ROAD, 0.22);
+                    }
+                    Terrain::Floor => {
+                        grid.stamp_tile_flags_local(lx, lz, EXCLUSION_BUILDING, 0.28);
+                    }
+                    Terrain::Water => {
+                        grid.stamp_tile_flags_local(lx, lz, EXCLUSION_WATER, 0.16);
+                    }
+                    Terrain::Forest => {
+                        grid.stamp_ambient_canopy_shade_tile(lx, lz, 0.44);
+                    }
+                    _ => {}
+                }
+                if world.worldgen().building_id_at(pt).is_some() {
+                    grid.stamp_tile_flags_local(lx, lz, EXCLUSION_BUILDING, 0.28);
+                }
+                match tile.feature {
+                    Some(Feature::Door) => {
+                        grid.stamp_doorway_porch_local(Vec2::new(lx as f32, lz as f32), 0.90);
+                    }
+                    Some(Feature::Wall) => {
+                        grid.stamp_tile_flags_local(lx, lz, EXCLUSION_BUILDING, 0.24);
+                    }
+                    Some(Feature::ParkedVehicle | Feature::Supply | Feature::Relay) => {
+                        grid.stamp_tile_flags_local(lx, lz, EXCLUSION_BUILDING, 0.12);
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        if let WorldSource::Region(region) = world.worldgen() {
+            let f = region.features();
+            if f.non_grid_towns {
+                let mut road_poly = Vec::new();
+                for edge in region.non_grid_road_edges_iter_in_chunk(coord) {
+                    let sidewalk_pad = if edge.tier == worldgen::regional::RoadTier::Alley {
+                        0.90_f32
+                    } else {
+                        2.15_f32
+                    };
+                    let half_w = edge.tier.half_width_m() + sidewalk_pad + 0.45;
+                    road_poly.clear();
+                    road_poly.extend(edge.points.iter().map(|pt| {
+                        Vec2::new(
+                            (pt[0] - f64::from(origin.x)) as f32,
+                            (pt[1] - f64::from(origin.y)) as f32,
+                        )
+                    }));
+                    grid.stamp_road_polyline_local(&road_poly, half_w);
+                }
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let nc = ChunkCoord::new(coord.x + dx, coord.y + dy);
+                        for b in region.non_grid_buildings_in_chunk(nc) {
+                            let c = Vec2::new(
+                                (b.obb.center[0] - f64::from(origin.x)) as f32,
+                                (b.obb.center[1] - f64::from(origin.y)) as f32,
+                            );
+                            let he = Vec2::new(
+                                b.obb.half_extents[0] as f32,
+                                b.obb.half_extents[1] as f32,
+                            );
+                            grid.stamp_building_obb_local(c, he, b.obb.angle_rad as f32, 0.55);
+                        }
+                    }
+                }
+            }
+            let cmin_x = origin.x - EXCLUSION_GRID_PAD_M;
+            let cmax_x = origin.x + CHUNK_SIZE + EXCLUSION_GRID_PAD_M;
+            let cmin_z = origin.y - EXCLUSION_GRID_PAD_M;
+            let cmax_z = origin.y + CHUNK_SIZE + EXCLUSION_GRID_PAD_M;
+            let stamp_site = |grid: &mut Self, min: Point, max: Point| {
+                if max.x >= cmin_x && min.x <= cmax_x && max.y >= cmin_z && min.y <= cmax_z {
+                    grid.stamp_building_aabb_local(
+                        Vec2::new(
+                            (min.x - origin.x) as f32 - 0.5,
+                            (min.y - origin.y) as f32 - 0.5,
+                        ),
+                        Vec2::new(
+                            (max.x - origin.x) as f32 + 0.5,
+                            (max.y - origin.y) as f32 + 0.5,
+                        ),
+                        0.55,
+                    );
+                }
+            };
+            if f.urban_planning_v1 {
+                for s in region.third_places() {
+                    stamp_site(&mut grid, s.min, s.max);
+                    if s.kind == worldgen::regional::ThirdPlaceKind::CivicPlaza {
+                        let (sw, sd) = s.kind.footprint_m();
+                        let basin_c = Vec2::new(
+                            (s.min.x - origin.x) as f32 - 0.5 + sw as f32 * 0.5,
+                            (s.min.y - origin.y) as f32 - 0.5 + sd as f32 * 0.5,
+                        );
+                        grid.stamp_water_disc_local(basin_c, 3.05);
+                    }
+                }
+            }
+            if f.modular_variants_v1 {
+                for s in region.modular_variants() {
+                    stamp_site(&mut grid, s.min, s.max);
+                }
+            }
+            if f.nts_micro {
+                for u in region.nts_micro_units() {
+                    stamp_site(&mut grid, u.min, u.max);
+                }
+            }
+            for lz in 0..CHUNK_SIZE {
+                for lx in 0..CHUNK_SIZE {
+                    let pt = Point::new(origin.x + lx, origin.y + lz);
+                    if tile_is_paved_hardscape(region, pt) {
+                        grid.stamp_tile_flags_local(lx, lz, EXCLUSION_ROAD, 0.16);
+                    }
+                    if super::chunk::point_inside_rv_pad_region(region, pt) {
+                        grid.stamp_tile_flags_local(lx, lz, EXCLUSION_BUILDING, 0.20);
+                    }
+                }
+            }
+            for plant in region
+                .public_canopy_in_chunk(coord)
+                .iter()
+                .chain(region.civic_plants_in_chunk(coord).iter())
+                .filter(|p| p.kind.is_tree())
+            {
+                let c = Vec2::new(
+                    (plant.at.x - origin.x) as f32,
+                    (plant.at.y - origin.y) as f32,
+                );
+                let canopy_r = (0.1 * f32::from(plant.radius_dm)).clamp(1.8, 4.4);
+                grid.stamp_tree_canopy_local(c, 0.52, canopy_r, 0.78);
+            }
+        }
+
+        grid
+    }
+}
+
 fn plant_chunk(
     (commands, meshes): (&mut Commands, &mut Assets<Mesh>),
     assets: &FieldAssets,
     ecology: &EcologyChunk,
+    exclusion: &FoliageExclusionGrid,
     managed: impl Fn(Point) -> bool,
     (coord, parent): (ChunkCoord, Entity),
     (lod, batched): (Lod, bool),
     terrain_height: impl Fn(f32, f32) -> f32,
 ) {
     const WIND_ACCENTS: usize = 12;
-    let origin = ground(coord.origin());
+    let origin = ground(exclusion.origin());
+    debug_assert_eq!(exclusion.origin(), coord.origin());
     let plants: Vec<_> = ecology
         .vegetation
         .iter()
-        .filter(|p| !managed(p.at) && (lod != Lod::Mid || p.variant.is_multiple_of(3)))
+        .filter(|p| {
+            !managed(p.at)
+                && !exclusion.is_excluded_point(p.at)
+                && (lod != Lod::Mid || p.variant.is_multiple_of(3))
+        })
         .collect();
     let mut accents = BTreeSet::new();
     if batched && lod == Lod::Near {
@@ -290,21 +932,56 @@ fn plant_chunk(
         {
             continue;
         }
+        let jx = (((h >> 19) & 0x7f) as f32 / 127.0 - 0.5) * 0.82;
+        let jz = (((h >> 26) & 0x7f) as f32 / 127.0 - 0.5) * 0.82;
+        let mut base = ground(p.at) - origin + Vec3::new(jx, 0.009, jz);
+        // `O(1)` bi-directional exclusion check on the exact jittered root prevents stems from
+        // poking through curbs, sidewalks, porches, water basins, or tree trunks.
+        if exclusion.is_excluded_local(base.x, base.z) {
+            continue;
+        }
+        let canopy_shade = exclusion.canopy_shade_at_local(base.x, base.z);
+        let altitude = terrain_height(base.x, base.z);
+        let slope = ((terrain_height(base.x + 1.0, base.z) - terrain_height(base.x - 1.0, base.z))
+            * 0.5)
+            .hypot(
+                (terrain_height(base.x, base.z + 1.0) - terrain_height(base.x, base.z - 1.0)) * 0.5,
+            );
+        let moisture = match p.kind {
+            PlantKind::Reed => 0.85,
+            PlantKind::Fern => 0.58,
+            PlantKind::Wildflower | PlantKind::MeadowGrass => 0.44,
+        };
+        let hab = HabitatSample {
+            moisture,
+            slope,
+            canopy_shade,
+            altitude,
+        };
+        let cluster = HabitatClusterKind::classify(hab, drift);
+        let profile = cluster.profile(hab);
+        // Sun-loving wildflowers step back naturally in deep MotherTreeUnderstory shade.
+        if p.kind == PlantKind::Wildflower
+            && profile.wildflower_weight < 0.18
+            && !h.is_multiple_of(4)
+        {
+            continue;
+        }
         let variant = f32::from(p.variant) / 255.;
         let index = plant_index(p.kind);
         let size_var = 0.72 + ((h & 0x3f) as f32 / 63.0) * 0.58;
         let aspect_var = 0.84 + (((h >> 6) & 0x1f) as f32 / 31.0) * 0.34;
-        let height = [0.44, 0.80, 1.24, 0.58][index] * (0.76 + 0.46 * variant) * size_var;
+        let height = [0.44, 0.80, 1.24, 0.58][index]
+            * (0.76 + 0.46 * variant)
+            * size_var
+            * profile.height_scale;
         let width_x = [0.78, 0.78, 0.84, 0.90][index]
             * (0.86 + 0.14 * f32::from(p.density))
             * size_var
             * aspect_var;
         let width_z = width_x / aspect_var.max(0.75);
         let yaw = ((h >> 11) & 0xff) as f32 / 255.0 * TAU;
-        let jx = (((h >> 19) & 0x7f) as f32 / 127.0 - 0.5) * 0.82;
-        let jz = (((h >> 26) & 0x7f) as f32 / 127.0 - 0.5) * 0.82;
-        let mut base = ground(p.at) - origin + Vec3::new(jx, 0.009, jz);
-        base.y += terrain_height(base.x, base.z);
+        base.y += altitude;
         let stem = (lod == Lod::Near).then(|| Stem {
             yaw,
             phase: (p.at.x.rem_euclid(83) as f32 * 0.19 + p.at.y.rem_euclid(79) as f32 * 0.13)
@@ -444,6 +1121,7 @@ fn meadow_carpet_mesh(
     coord: ChunkCoord,
     lod: Lod,
     terrain_height: impl Fn(f32, f32) -> f32,
+    exclusion: &FoliageExclusionGrid,
 ) -> (Option<Mesh>, Option<Mesh>) {
     use worldgen::{CHUNK_SIZE, Terrain};
     if lod == Lod::Far {
@@ -461,6 +1139,32 @@ fn meadow_carpet_mesh(
     let region_ref = match world.worldgen() {
         WorldSource::Region(r) => Some(r),
         _ => None,
+    };
+    // Sample regional climate moisture bilinearly at the 4 chunk corners (only 4 lookups/chunk,
+    // 100% seamless across chunk boundaries).
+    let season_day: u16 = match world.season() {
+        sandbox_world::Season::Spring => 105,
+        sandbox_world::Season::Summer => 195,
+        sandbox_world::Season::Autumn => 285,
+        sandbox_world::Season::Winter => 15,
+    };
+    let sample_corner_moisture = |dx: i32, dz: i32| -> f32 {
+        region_ref
+            .and_then(|r| r.climate_at(Point::new(origin.x + dx, origin.y + dz), season_day))
+            .map_or(0.46, |c| {
+                (f32::from(c.base.moisture) / 1000.0).clamp(0.10, 0.95)
+            })
+    };
+    let m00 = sample_corner_moisture(0, 0);
+    let m10 = sample_corner_moisture(CHUNK_SIZE, 0);
+    let m01 = sample_corner_moisture(0, CHUNK_SIZE);
+    let m11 = sample_corner_moisture(CHUNK_SIZE, CHUNK_SIZE);
+    let regional_moisture = |lx: i32, lz: i32| -> f32 {
+        let u = (lx as f32 / CHUNK_SIZE as f32).clamp(0.0, 1.0);
+        let v = (lz as f32 / CHUNK_SIZE as f32).clamp(0.0, 1.0);
+        let top = m00 + (m10 - m00) * u;
+        let bot = m01 + (m11 - m01) * u;
+        top + (bot - top) * v
     };
     let ng_mask = region_ref.filter(|r| r.features().non_grid_towns).map(|r| {
         (
@@ -526,6 +1230,9 @@ fn meadow_carpet_mesh(
                             height: f32,
                             root_rgb: [f32; 3],
                             tip_rgb: [f32; 3]| {
+        if exclusion.is_excluded_local(base.x, base.z) {
+            return;
+        }
         let left = (cell % 2) as f32 * 0.5 + 0.0015;
         let top = (cell / 2) as f32 * 0.5 + 0.0015;
         let half_w = width * 0.5;
@@ -566,6 +1273,9 @@ fn meadow_carpet_mesh(
                       sway_scale: f32,
                       root_rgb: [f32; 3],
                       tip_rgb: [f32; 3]| {
+        if exclusion.is_excluded_local(base.x, base.z) {
+            return;
+        }
         let (s, c) = yaw.sin_cos();
         let fwd = Vec3::new(c, 0.0, s);
         let side = Vec3::new(-s, 0.0, c) * (width * 0.5);
@@ -647,6 +1357,9 @@ fn meadow_carpet_mesh(
                         yaw: f32,
                         height: f32,
                         lean: f32| {
+        if exclusion.is_excluded_local(base.x, base.z) {
+            return;
+        }
         let (s, c) = yaw.sin_cos();
         let fwd = Vec3::new(c, 0.0, s);
         let stalk_base = base;
@@ -736,6 +1449,53 @@ fn meadow_carpet_mesh(
             let warm_n = fbm2(wx * 0.085 + 31.4, wz * 0.085 - 14.2, seed ^ 0x3333_4444);
             let flower_n = fbm2(wx * 0.24 - 19.0, wz * 0.24 + 42.5, seed ^ 0x5555_6666);
 
+            // Evaluate finished-habitat ecological micro-site (`moisture`, `slope`, `canopy_shade`,
+            // `altitude`) to drive ForestTools-inspired `HabitatClusterKind` density & species balance.
+            let lx_f = lx as f32;
+            let lz_f = lz as f32;
+            let altitude = safe_height(lx_f, lz_f);
+            let hx = (safe_height(lx_f + 1.0, lz_f) - safe_height(lx_f - 1.0, lz_f)) * 0.5;
+            let hz = (safe_height(lx_f, lz_f + 1.0) - safe_height(lx_f, lz_f - 1.0)) * 0.5;
+            let slope = hx.hypot(hz).clamp(0.0, 1.5);
+            let mut canopy_shade = exclusion.canopy_shade_at_local(lx_f, lz_f);
+            if terrain == Terrain::Forest {
+                canopy_shade = canopy_shade.max(0.55);
+            }
+            let near_water_boost = if [
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+                (-2, 0),
+                (2, 0),
+                (0, -2),
+                (0, 2),
+            ]
+            .into_iter()
+            .any(|(dx, dz)| at_grid(lx + dx, lz + dz).0 == Terrain::Water)
+            {
+                0.42_f32
+            } else {
+                0.0_f32
+            };
+            let base_moisture = (regional_moisture(lx, lz)
+                + near_water_boost
+                + if terrain == Terrain::Forest {
+                    0.08
+                } else {
+                    0.0
+                }
+                + (warm_n - 0.5) * 0.14)
+                .clamp(0.0, 1.0);
+            let hab_sample = HabitatSample {
+                moisture: base_moisture,
+                slope,
+                canopy_shade,
+                altitude,
+            };
+            let cluster_kind = HabitatClusterKind::classify(hab_sample, drift_n);
+            let cluster_profile = cluster_kind.profile(hab_sample);
+
             let season = world.season();
             match terrain {
                 Terrain::Grass => {
@@ -764,8 +1524,17 @@ fn meadow_carpet_mesh(
                     let cool_tip = pal.cool_tip;
                     let warm_tip = pal.warm_tip;
                     let spire_ref = pal.spire_ref;
-                    let root_rgb = lerp3(cool_root, warm_root, warm_n);
-                    let tip_rgb = lerp3(cool_tip, warm_tip, warm_n);
+                    let shade_t = (cluster_profile.shade_coolness * 0.55).clamp(0.0, 0.65);
+                    let root_rgb = lerp3(
+                        lerp3(cool_root, warm_root, warm_n),
+                        pal.forest_root,
+                        shade_t,
+                    );
+                    let tip_rgb = lerp3(
+                        lerp3(cool_tip, warm_tip, warm_n),
+                        pal.forest_tip,
+                        shade_t * 0.85,
+                    );
 
                     if near {
                         // Layer 0: Organic clustered botanical meadow cards (fBM-gated & varied in
@@ -778,6 +1547,12 @@ fn meadow_carpet_mesh(
                             let c_yaw = (((h >> 16) & 0xff) as f32 / 255.0) * TAU;
                             let c_var = (((h >> 24) & 0x3f) as f32) / 63.0;
                             let card_root = lerp3(root_rgb, tip_rgb, 0.25);
+                            let card_cell = match cluster_kind {
+                                HabitatClusterKind::MotherTreeUnderstory => 3,
+                                HabitatClusterKind::RiparianSedgeCluster => 2,
+                                HabitatClusterKind::MeadowWildflowerDrift
+                                | HabitatClusterKind::WoodlandEdgeShrubs => 0,
+                            };
                             push_meadow_card(
                                 &mut card_positions,
                                 &mut card_normals,
@@ -786,17 +1561,21 @@ fn meadow_carpet_mesh(
                                 &mut card_colors,
                                 &mut card_indices,
                                 c_base,
-                                0,
+                                card_cell,
                                 c_yaw,
                                 0.42 + 0.34 * c_var + 0.14 * drift_n,
-                                0.18 + 0.16 * c_var + 0.10 * drift_n,
+                                (0.18 + 0.16 * c_var + 0.10 * drift_n)
+                                    * cluster_profile.height_scale,
                                 card_root,
                                 tip_rgb,
                             );
                         }
                         // Layer 1: Slender curved overlapping blades with staggered roots
-                        // (`0.024..0.044 m` wide, replacing chunky opaque triangular shards).
-                        let clusters = 6 + ((drift_n * 3.0) as usize).min(3);
+                        // (`0.024..0.044 m` wide, density & height modulated by `HabitatClusterKind`).
+                        let base_clusters = 6 + ((drift_n * 3.0) as usize).min(3);
+                        let clusters = ((base_clusters as f32) * cluster_profile.grass_density_mul)
+                            .round()
+                            .clamp(2.0, 10.0) as usize;
                         for t in 0..clusters {
                             let th = h.rotate_left((t as u32) * 11 + 3);
                             let ox = ((th & 0x1ff) as f32 / 511.0 - 0.5) * 1.06;
@@ -806,6 +1585,7 @@ fn meadow_carpet_mesh(
                             let base_yaw = (((th >> 18) & 0xff) as f32 / 255.0) * TAU;
                             let v = (((th >> 26) & 0x3f) as f32) / 63.0;
                             let tall = (0.11 + 0.12 * v + 0.08 * drift_n)
+                                * cluster_profile.height_scale
                                 * if border_adj && t < 3 { 1.35 } else { 1.0 };
                             let tint_shift = (((th >> 32) & 0x1f) as f32 / 31.0 - 0.5) * 0.28;
                             let c_root =
@@ -915,9 +1695,67 @@ fn meadow_carpet_mesh(
                                 }
                             }
                         }
-                        // Layer 3: Natural clustered wildflower & clover drifts (dormant in Winter).
+                        // Layer 2c: Habitat-grouped understory ferns (MotherTreeUnderstory) and
+                        // woodland-edge / riparian sedge tussocks on shaded or moist lawn margins.
+                        if cluster_profile.fern_weight >= 0.46 && drift_n > 0.38 {
+                            let fh = h.rotate_right(17);
+                            let ox = ((fh & 0xff) as f32 / 255.0 - 0.5) * 0.78;
+                            let oz = (((fh >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.78;
+                            let mut base = clamp_dry(tile_center, ox, oz);
+                            base.y -= 0.008;
+                            let fyaw0 = (((fh >> 16) & 0xff) as f32 / 255.0) * TAU;
+                            let ftall = (0.20 + 0.16 * cluster_profile.fern_weight)
+                                * cluster_profile.height_scale;
+                            for b in 0..5 {
+                                let fyaw = fyaw0 + b as f32 * (TAU / 5.0);
+                                push_blade(
+                                    &mut batch,
+                                    &mut uv_b,
+                                    base,
+                                    fyaw,
+                                    0.125,
+                                    ftall * if b & 1 == 0 { 1.0 } else { 0.80 },
+                                    ftall * 0.84,
+                                    0.80,
+                                    pal.forest_root,
+                                    pal.forest_tip,
+                                );
+                            }
+                        } else if (cluster_kind == HabitatClusterKind::WoodlandEdgeShrubs
+                            && cluster_profile.edge_shrub_weight >= 0.72
+                            && drift_n > 0.52)
+                            || (cluster_kind == HabitatClusterKind::RiparianSedgeCluster
+                                && cluster_profile.sedge_weight >= 0.70
+                                && drift_n > 0.34)
+                        {
+                            let eh = h.rotate_left(23);
+                            let ox = ((eh & 0xff) as f32 / 255.0 - 0.5) * 0.74;
+                            let oz = (((eh >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.74;
+                            let mut base = clamp_dry(tile_center, ox, oz);
+                            base.y -= 0.008;
+                            let eyaw = (((eh >> 16) & 0xff) as f32 / 255.0) * TAU;
+                            let etall = (0.24 + 0.14 * drift_n) * cluster_profile.height_scale;
+                            for b in 0..4 {
+                                push_blade(
+                                    &mut batch,
+                                    &mut uv_b,
+                                    base,
+                                    eyaw + b as f32 * (TAU * 0.25) + 0.25,
+                                    0.056,
+                                    etall * (0.86 + 0.14 * (b & 1) as f32),
+                                    etall * 0.68,
+                                    0.95,
+                                    root_rgb,
+                                    lerp3(tip_rgb, spire_ref, 0.32),
+                                );
+                            }
+                        }
+                        // Layer 3: Natural clustered wildflower & clover drifts (dormant in Winter,
+                        // peaking in sunlit `MeadowWildflowerDrift` and receding under heavy shade).
+                        let flower_thresh =
+                            (0.76 - 0.21 * cluster_profile.wildflower_weight).clamp(0.54, 0.80);
                         if season != sandbox_world::Season::Winter
-                            && flower_n > 0.61
+                            && flower_n > flower_thresh
                             && !h.is_multiple_of(3)
                         {
                             let species = ((wx * 0.09 + wz * 0.07).sin() * 2.0 + 2.0) as usize % 4;
@@ -927,7 +1765,10 @@ fn meadow_carpet_mesh(
                                 2 => [0.82, 0.74, 0.94], // wild lavender
                                 _ => [0.76, 0.87, 0.96], // meadow forget-me-not
                             };
-                            let heads = 1 + usize::from(flower_n > 0.70);
+                            let heads = 1 + usize::from(
+                                flower_n > flower_thresh + 0.09
+                                    && cluster_profile.wildflower_weight > 0.55,
+                            );
                             for f in 0..heads {
                                 let fh = h.rotate_left((f as u32) * 19 + 41);
                                 let ox = ((fh & 0x7f) as f32 / 127.0 - 0.5) * 0.84;
@@ -986,8 +1827,12 @@ fn meadow_carpet_mesh(
                     let fern_tip = lerp3(pal.forest_tip, pal.cool_tip, warm_n * 0.5);
 
                     if near {
-                        // Layer 1: Soft overlapping mossy wood-grass & sorrel ground carpet.
-                        let tufts = 5 + ((drift_n * 3.0) as usize).min(3);
+                        // Layer 1: Soft overlapping mossy wood-grass & sorrel ground carpet
+                        // modulated by `MotherTreeUnderstory` / `WoodlandEdgeShrubs` density.
+                        let base_tufts = 5 + ((drift_n * 3.0) as usize).min(3);
+                        let tufts = ((base_tufts as f32) * cluster_profile.grass_density_mul)
+                            .round()
+                            .clamp(2.0, 8.0) as usize;
                         for t in 0..tufts {
                             let th = h.rotate_left((t as u32) * 13 + 7);
                             let ox = ((th & 0x1ff) as f32 / 511.0 - 0.5) * 1.06;
@@ -996,7 +1841,8 @@ fn meadow_carpet_mesh(
                             base.y -= 0.010;
                             let yaw = (((th >> 18) & 0xff) as f32 / 255.0) * TAU;
                             let v = ((th >> 26) & 0x3f) as f32 / 63.0;
-                            let tall = 0.13 + 0.14 * v + 0.08 * drift_n;
+                            let tall =
+                                (0.13 + 0.14 * v + 0.08 * drift_n) * cluster_profile.height_scale;
                             for b in 0..3 {
                                 let bh_hash = th.rotate_right((b as u32) * 9 + 5);
                                 let j_yaw = ((bh_hash & 0x3f) as f32 / 63.0 - 0.5) * 0.90;
@@ -1017,9 +1863,16 @@ fn meadow_carpet_mesh(
                                 );
                             }
                         }
-                        // Layer 2: Lush arching radial fern rosettes clustered in damp fBM glades.
-                        if drift_n > 0.36 {
-                            let rosettes = if drift_n > 0.64 { 2 } else { 1 };
+                        // Layer 2: Lush arching radial fern rosettes clustered in damp fBM glades
+                        // (enriched under `MotherTreeUnderstory` canopy shade).
+                        let fern_thresh =
+                            (0.48 - 0.18 * cluster_profile.fern_weight).clamp(0.28, 0.48);
+                        if drift_n > fern_thresh {
+                            let rosettes = if drift_n > 0.62 || cluster_profile.fern_weight > 0.85 {
+                                2
+                            } else {
+                                1
+                            };
                             for r in 0..rosettes {
                                 let rh = h.rotate_right((r as u32) * 19 + 11);
                                 let ox = ((rh & 0xff) as f32 / 255.0 - 0.5) * 0.90;
@@ -1027,9 +1880,10 @@ fn meadow_carpet_mesh(
                                 let mut base = tile_center + Vec3::new(ox, 0.0, oz);
                                 base.y = safe_height(base.x, base.z) - 0.008;
                                 let base_yaw = (((rh >> 16) & 0xff) as f32 / 255.0) * TAU;
-                                let tall = 0.25
+                                let tall = (0.25
                                     + 0.24 * drift_n
-                                    + (((rh >> 24) & 31) as f32 / 31.0) * 0.11;
+                                    + (((rh >> 24) & 31) as f32 / 31.0) * 0.11)
+                                    * cluster_profile.height_scale;
                                 for b in 0..6 {
                                     let fyaw =
                                         base_yaw + b as f32 * (TAU / 6.0) + (b & 1) as f32 * 0.14;
@@ -1163,10 +2017,15 @@ fn meadow_carpet_mesh(
 
                     // Band 0: Dense dry-bank reed & sedge skirts whose roots stay strictly on
                     // land (never inside Water tiles) while upper tips gracefully arch over the shore.
+                    let riparian_scale = (0.85 + 0.35 * cluster_profile.sedge_weight)
+                        * cluster_profile.height_scale.clamp(0.75, 1.35);
                     if water_dist <= 1.8 && drift_n > 0.08 {
                         let toward_water = water_dir.normalize_or_zero();
                         let water_yaw = toward_water.y.atan2(toward_water.x);
-                        let clusters = 12 + ((drift_n * 5.0) as usize).min(5);
+                        let clusters = ((12.0 + (drift_n * 5.0).min(5.0))
+                            * (0.80 + 0.30 * cluster_profile.sedge_weight))
+                            .round()
+                            .clamp(6.0, 18.0) as usize;
                         for t in 0..clusters {
                             let th = h.rotate_left((t as u32) * 11 + 5);
                             let mut ox = ((th & 0x1ff) as f32 / 511.0 - 0.5) * 0.80;
@@ -1184,7 +2043,7 @@ fn meadow_carpet_mesh(
                                 (((th >> 18) & 0xff) as f32 / 255.0) * TAU
                             };
                             let v = ((th >> 28) & 0x3f) as f32 / 63.0;
-                            let tall = 0.34 + 0.32 * v + 0.26 * drift_n;
+                            let tall = (0.34 + 0.32 * v + 0.26 * drift_n) * riparian_scale;
                             for b in 0..3 {
                                 let byaw = base_yaw
                                     + (b as f32 - 1.0) * (if t < 6 { 0.56 } else { 1.88 })
@@ -1655,6 +2514,7 @@ struct NonGridCanopyPlan {
 struct OutdoorAsyncPrep {
     key: OutdoorPrepKey,
     ng_mask_bits: Option<[u64; 9]>,
+    exclusion_grid: Arc<FoliageExclusionGrid>,
     front_garden_cells: FxHashSet<Point>,
     lower_cover_mesh: Option<Mesh>,
     highstreet_cover: Option<worldgen::regional::HighStreetCover>,
@@ -1822,51 +2682,9 @@ fn build_outdoor_prep_cpu(
             .map_or(0.0, |surface| super::terrain_surface_y(surface, x, z))
     };
 
-    let lower_cover = incoming_prebuilt
-        .as_mut()
-        .and_then(|p| p.lower_cover.take())
-        .or_else(|| {
-            (world.generation_version() >= HABITAT_COVER_REGION_GENERATOR_VERSION)
-                .then(|| world.habitat_cover_in_chunk(coord))
-        });
-    // Replace untextured opaque shard tufts (`habitat-cover-v210.bin`) with unified alpha-masked
-    // botanical meadow cards (`prairie-understory-Diffuse.ktx2`, `AlphaMode::Mask(0.45)`).
-    let lower_cover_mesh = lower_cover.as_ref().and_then(|cover| {
-        habitat_cover::botanical_card_mesh(
-            cover,
-            coord,
-            lod,
-            season,
-            in_front_garden,
-            terrain_height,
-        )
-    });
-
-    let highstreet_cover = incoming_prebuilt
-        .as_mut()
-        .and_then(|p| p.highstreet_cover.take())
-        .or_else(|| {
-            if lod != Lod::Far
-                && let WorldSource::Region(region) = world.worldgen()
-            {
-                Some(region.highstreet_cover_in_chunk(coord))
-            } else {
-                None
-            }
-        });
-    let mut highstreet_cover_mesh = incoming_prebuilt
-        .as_mut()
-        .and_then(|p| p.highstreet_cover_mesh.take())
-        .or_else(|| {
-            highstreet_cover.as_ref().and_then(|cover| {
-                highstreet_cover::mesh(cover, coord, fixture_tier, in_front_garden)
-            })
-        });
-    if let Some(mesh) = highstreet_cover_mesh.as_mut() {
-        polish_grass_cover_mesh(mesh, season);
-    }
-
-    let (meadow_carpet, meadow_cards) = meadow_carpet_mesh(world, coord, lod, terrain_height);
+    // 1. Build the chunk's compact deterministic `0.5 m` bi-directional `FoliageExclusionGrid`
+    //    (roads/sidewalk splines + shoulders, buildings/doorways/porches, water basins, public canopy).
+    let mut exclusion_grid = FoliageExclusionGrid::build_for_chunk(world, coord);
 
     let habitat = if lod == Lod::Far {
         None
@@ -1881,9 +2699,12 @@ fn build_outdoor_prep_cpu(
 
     let prepared_natural_stems = if uses_native_canopy {
         let blocked = |pt: Point| {
+            let lx = pt.x.saturating_sub(chunk_origin.x) as f32;
+            let lz = pt.y.saturating_sub(chunk_origin.y) as f32;
             is_non_grid_blocked(pt)
                 || hits_kept_building_at(world, pt)
                 || super::chunk::point_inside_rv_pad_world(world, pt)
+                || !exclusion_grid.can_place_canopy_stem_local(lx, lz, 0.55)
         };
         if let Some(hab) = habitat.as_ref() {
             canopy::prepare_natural_stems(
@@ -1911,9 +2732,77 @@ fn build_outdoor_prep_cpu(
         NonGridCanopyPlan::default()
     };
 
+    // 2. Bi-directional canopy stamp: project accepted tall-tree trunks & dense overhead crowns
+    //    back into `FoliageExclusionGrid` so understory foliage clears trunk collars and shifts
+    //    organically into `MotherTreeUnderstory` / `WoodlandEdgeShrubs` across the drip-line.
+    for stem in &prepared_natural_stems {
+        let center = Vec2::new(stem.pose.translation.x, stem.pose.translation.z);
+        let trunk_r = (0.46 * stem.pose.scale.x).clamp(0.42, 0.85);
+        let canopy_r = stem.woodland_radius.max(2.2).clamp(2.2, 4.6);
+        exclusion_grid.stamp_tree_canopy_local(
+            center,
+            trunk_r,
+            canopy_r,
+            if stem.mature { 0.90 } else { 0.72 },
+        );
+    }
+    for (plant, _) in &non_grid_canopy.trees {
+        let center = Vec2::new(
+            plant.at.x.saturating_sub(chunk_origin.x) as f32,
+            plant.at.y.saturating_sub(chunk_origin.y) as f32,
+        );
+        let canopy_r = (0.1 * f32::from(plant.radius_dm)).clamp(1.8, 4.2);
+        exclusion_grid.stamp_tree_canopy_local(center, 0.52, canopy_r, 0.78);
+    }
+    let exclusion_grid = Arc::new(exclusion_grid);
+
+    let excluded_tile =
+        |point: Point| in_front_garden(point) || exclusion_grid.is_excluded_point(point);
+
+    let lower_cover = incoming_prebuilt
+        .as_mut()
+        .and_then(|p| p.lower_cover.take())
+        .or_else(|| {
+            (world.generation_version() >= HABITAT_COVER_REGION_GENERATOR_VERSION)
+                .then(|| world.habitat_cover_in_chunk(coord))
+        });
+    // Replace untextured opaque shard tufts (`habitat-cover-v210.bin`) with unified alpha-masked
+    // botanical meadow cards (`prairie-understory-Diffuse.ktx2`, `AlphaMode::Mask(0.45)`).
+    let lower_cover_mesh = lower_cover.as_ref().and_then(|cover| {
+        habitat_cover::botanical_card_mesh(cover, coord, lod, season, excluded_tile, terrain_height)
+    });
+
+    let highstreet_cover = incoming_prebuilt
+        .as_mut()
+        .and_then(|p| p.highstreet_cover.take())
+        .or_else(|| {
+            if lod != Lod::Far
+                && let WorldSource::Region(region) = world.worldgen()
+            {
+                Some(region.highstreet_cover_in_chunk(coord))
+            } else {
+                None
+            }
+        });
+    let mut highstreet_cover_mesh = incoming_prebuilt
+        .as_mut()
+        .and_then(|p| p.highstreet_cover_mesh.take())
+        .or_else(|| {
+            highstreet_cover
+                .as_ref()
+                .and_then(|cover| highstreet_cover::mesh(cover, coord, fixture_tier, excluded_tile))
+        });
+    if let Some(mesh) = highstreet_cover_mesh.as_mut() {
+        polish_grass_cover_mesh(mesh, season);
+    }
+
+    let (meadow_carpet, meadow_cards) =
+        meadow_carpet_mesh(world, coord, lod, terrain_height, &exclusion_grid);
+
     OutdoorAsyncPrep {
         key,
         ng_mask_bits,
+        exclusion_grid,
         front_garden_cells,
         lower_cover_mesh,
         highstreet_cover,
@@ -2313,6 +3202,7 @@ fn sync(
                 (&mut commands, &mut meshes),
                 &assets,
                 habitat,
+                &prep.exclusion_grid,
                 |point| {
                     is_non_grid_blocked(point)
                         || in_front_garden(point)
@@ -3429,6 +4319,273 @@ mod tests {
         assert!(
             bulbs.has_geometry(),
             "CivicPlaza bollard lamp sleeves must emit recessed amber diffuser geometry"
+        );
+    }
+
+    #[test]
+    fn foliage_exclusion_grid_blocks_100_percent_of_road_building_basin_and_trunk_zones_while_preserving_lush_margins()
+     {
+        let origin = Point::new(240, -120);
+        let mut grid = FoliageExclusionGrid::new(origin);
+
+        // 1. Paved road & sidewalk spline with shoulder buffer crossing diagonally across the chunk.
+        let road_a = Vec2::new(1.0, 5.0);
+        let road_b = Vec2::new(22.0, 9.0);
+        let road_r = 2.6_f32;
+        grid.stamp_road_polyline_local(&[road_a, road_b], road_r);
+
+        // 2. Rotated building footprint + doorway porch clearance.
+        let bldg_c = Vec2::new(7.5, 16.5);
+        let bldg_he = Vec2::new(3.0, 2.2);
+        let bldg_ang = 0.35_f32;
+        let bldg_margin = 0.55_f32;
+        grid.stamp_building_obb_local(bldg_c, bldg_he, bldg_ang, bldg_margin);
+        let porch_c = Vec2::new(11.1, 17.8);
+        let porch_r = 0.95_f32;
+        grid.stamp_doorway_porch_local(porch_c, porch_r);
+
+        // 3. Submerged water basin disc.
+        let basin_c = Vec2::new(18.5, 18.0);
+        let basin_r = 2.4_f32;
+        grid.stamp_water_disc_local(basin_c, basin_r);
+
+        // 4. Overhead tall tree trunk core + canopy drip-line shade ring.
+        let tree_c = Vec2::new(4.0, 1.5);
+        let trunk_r = 0.60_f32;
+        let canopy_r = 3.20_f32;
+        grid.stamp_tree_canopy_local(tree_c, trunk_r, canopy_r, 0.92);
+
+        // Dense 0.20 m probe sweep proving 100% exclusion inside EVERY road, building, porch,
+        // water basin, and tree trunk zone!
+        let (sa, ca) = bldg_ang.sin_cos();
+        let mut road_hits = 0usize;
+        let mut bldg_hits = 0usize;
+        let mut porch_hits = 0usize;
+        let mut water_hits = 0usize;
+        let mut trunk_hits = 0usize;
+        let mut drip_line_unblocked = 0usize;
+        let mut valid_meadow_unblocked = 0usize;
+
+        for iz in 0..120 {
+            let lz = iz as f32 * 0.20;
+            for ix in 0..120 {
+                let lx = ix as f32 * 0.20;
+                let p = Vec2::new(lx, lz);
+                let flags = grid.flags_at_local(lx, lz);
+
+                if point_to_segment_dist_sq_2d(p, road_a, road_b) <= road_r * road_r {
+                    road_hits += 1;
+                    assert!(
+                        grid.is_excluded_local(lx, lz) && (flags & EXCLUSION_ROAD) != 0,
+                        "road spline point ({lx:.2}, {lz:.2}) leaked past FoliageExclusionGrid"
+                    );
+                }
+                let d_b = p - bldg_c;
+                let ux = d_b.x * ca + d_b.y * sa;
+                let uz = -d_b.x * sa + d_b.y * ca;
+                if ux.abs() <= bldg_he.x + bldg_margin && uz.abs() <= bldg_he.y + bldg_margin {
+                    bldg_hits += 1;
+                    assert!(
+                        grid.is_excluded_local(lx, lz) && (flags & EXCLUSION_BUILDING) != 0,
+                        "building footprint point ({lx:.2}, {lz:.2}) leaked past FoliageExclusionGrid"
+                    );
+                }
+                if p.distance(porch_c) <= porch_r {
+                    porch_hits += 1;
+                    assert!(
+                        grid.is_excluded_local(lx, lz) && (flags & EXCLUSION_BUILDING) != 0,
+                        "doorway porch point ({lx:.2}, {lz:.2}) leaked past FoliageExclusionGrid"
+                    );
+                }
+                if p.distance(basin_c) <= basin_r {
+                    water_hits += 1;
+                    assert!(
+                        grid.is_excluded_local(lx, lz) && (flags & EXCLUSION_WATER) != 0,
+                        "water basin point ({lx:.2}, {lz:.2}) leaked past FoliageExclusionGrid"
+                    );
+                }
+                let tree_d = p.distance(tree_c);
+                if tree_d <= trunk_r {
+                    trunk_hits += 1;
+                    assert!(
+                        grid.is_excluded_local(lx, lz) && (flags & EXCLUSION_TREE_TRUNK) != 0,
+                        "tree trunk point ({lx:.2}, {lz:.2}) leaked past FoliageExclusionGrid"
+                    );
+                } else if (trunk_r + 0.55..=canopy_r - 0.65).contains(&tree_d)
+                    && point_to_segment_dist_sq_2d(p, road_a, road_b) > (road_r + 1.0).powi(2)
+                {
+                    // Outer canopy drip-line ring must remain unblocked while projecting overhead shade!
+                    assert!(
+                        !grid.is_excluded_local(lx, lz),
+                        "canopy drip-line understory ({lx:.2}, {lz:.2}) should stay open for shaded ferns"
+                    );
+                    assert!(
+                        grid.canopy_shade_at_local(lx, lz) > 0.25,
+                        "canopy drip-line ({lx:.2}, {lz:.2}) must carry overhead shade for MotherTreeUnderstory"
+                    );
+                    drip_line_unblocked += 1;
+                }
+
+                // Clear sunlit meadow margin well away from all exclusion zones stays lush & unblocked.
+                if (13.5..=16.5).contains(&lx) && (1.0..=3.5).contains(&lz) {
+                    assert!(
+                        !grid.is_excluded_local(lx, lz),
+                        "valid sunlit meadow margin ({lx:.2}, {lz:.2}) must remain unblocked"
+                    );
+                    assert_eq!(grid.canopy_shade_at_local(lx, lz), 0.0);
+                    valid_meadow_unblocked += 1;
+                }
+            }
+        }
+        assert!(
+            road_hits > 1000
+                && bldg_hits > 500
+                && porch_hits > 50
+                && water_hits > 350
+                && trunk_hits > 20,
+            "test sweep must exercise all exclusion zones thoroughly"
+        );
+        assert!(
+            drip_line_unblocked > 100 && valid_meadow_unblocked > 150,
+            "valid canopy drip-line understory ({drip_line_unblocked}) and sunlit meadow margins ({valid_meadow_unblocked}) must remain lush"
+        );
+
+        // Bi-directional tree placement query: blocked on roads/buildings/water/trunks, allowed in clearings.
+        assert!(!grid.can_place_canopy_stem_local(11.0, 7.0, 0.6));
+        assert!(!grid.can_place_canopy_stem_local(7.5, 16.5, 0.6));
+        assert!(!grid.can_place_canopy_stem_local(18.5, 18.0, 0.6));
+        assert!(!grid.can_place_canopy_stem_local(4.0, 1.5, 0.6));
+        assert!(grid.can_place_canopy_stem_local(15.0, 2.2, 0.6));
+
+        // Live integration check: meadow_carpet_mesh obeys FoliageExclusionGrid with 0 roots
+        // landing inside stamped exclusion zones while emitting lush blades in valid margins.
+        let world = sandbox_world::Sandbox::new(42);
+        let coord = world.player().chunk();
+        let mut live_grid = FoliageExclusionGrid::build_for_chunk(&world, coord);
+        // Stamp an explicit exclusion road + building slab across the middle of the live chunk.
+        live_grid.stamp_road_capsule_local(Vec2::new(2.0, 12.0), Vec2::new(22.0, 12.0), 2.5);
+        live_grid.stamp_building_aabb_local(Vec2::new(8.0, 2.0), Vec2::new(14.0, 7.0), 0.5);
+        let (blades_opt, _) = meadow_carpet_mesh(&world, coord, Lod::Near, |_, _| 0.0, &live_grid);
+        if let Some(blades) = blades_opt
+            && let Some(VertexAttributeValues::Float32x3(pos)) =
+                blades.attribute(Mesh::ATTRIBUTE_POSITION)
+            && let Some(VertexAttributeValues::Float32x2(uv1)) =
+                blades.attribute(Mesh::ATTRIBUTE_UV_1)
+        {
+            // Every 7-vertex blade starts with its two root vertices `[i]` and `[i + 1]` at
+            // `uv1[..][0] == 0.0` centered on `base` (whereas cattail heads sit at `uv1 >= 0.75`).
+            let mut checked_roots = 0usize;
+            let mut i = 0usize;
+            while i + 1 < pos.len() {
+                if uv1[i][0] == 0.0 && uv1[i + 1][0] == 0.0 {
+                    let root_x = 0.5 * (pos[i][0] + pos[i + 1][0]);
+                    let root_z = 0.5 * (pos[i][2] + pos[i + 1][2]);
+                    assert!(
+                        !live_grid.is_excluded_local(root_x, root_z),
+                        "meadow blade root ({root_x:.2}, {root_z:.2}) poked into FoliageExclusionGrid zone"
+                    );
+                    checked_roots += 1;
+                    i += 7;
+                } else {
+                    i += 1;
+                }
+            }
+            assert!(
+                checked_roots > 100,
+                "expected lush valid meadow blade roots outside exclusion zones, got {checked_roots}"
+            );
+        }
+    }
+
+    #[test]
+    fn habitat_cluster_kind_deterministically_shifts_density_and_species_balance_across_habitats() {
+        let riparian = HabitatSample {
+            moisture: 0.86,
+            slope: 0.08,
+            canopy_shade: 0.14,
+            altitude: 2.0,
+        };
+        let understory = HabitatSample {
+            moisture: 0.54,
+            slope: 0.10,
+            canopy_shade: 0.82,
+            altitude: 14.0,
+        };
+        let sunlit_meadow = HabitatSample {
+            moisture: 0.42,
+            slope: 0.06,
+            canopy_shade: 0.04,
+            altitude: 18.0,
+        };
+        let woodland_edge = HabitatSample {
+            moisture: 0.50,
+            slope: 0.24,
+            canopy_shade: 0.34,
+            altitude: 20.0,
+        };
+        let alpine_steep = HabitatSample {
+            moisture: 0.35,
+            slope: 0.72,
+            canopy_shade: 0.05,
+            altitude: 110.0,
+        };
+
+        let k_rip = HabitatClusterKind::classify(riparian, 0.52);
+        let k_und = HabitatClusterKind::classify(understory, 0.52);
+        let k_mea = HabitatClusterKind::classify(sunlit_meadow, 0.52);
+        let k_edg = HabitatClusterKind::classify(woodland_edge, 0.52);
+        assert_eq!(k_rip, HabitatClusterKind::RiparianSedgeCluster);
+        assert_eq!(k_und, HabitatClusterKind::MotherTreeUnderstory);
+        assert_eq!(k_mea, HabitatClusterKind::MeadowWildflowerDrift);
+        assert_eq!(k_edg, HabitatClusterKind::WoodlandEdgeShrubs);
+
+        // Strict determinism across repeated queries.
+        assert_eq!(
+            HabitatClusterKind::classify(understory, 0.52),
+            HabitatClusterKind::MotherTreeUnderstory
+        );
+        let p_rip = k_rip.profile(riparian);
+        let p_und = k_und.profile(understory);
+        let p_mea = k_mea.profile(sunlit_meadow);
+        let p_edg = k_edg.profile(woodland_edge);
+        assert_eq!(p_mea, k_mea.profile(sunlit_meadow));
+
+        // Species dominance matches finished habitat ecology:
+        assert!(
+            p_rip.sedge_weight > p_mea.sedge_weight * 4.0 && p_rip.sedge_weight > 0.90,
+            "riparian banks must strongly favor sedges/reeds ({p_rip:?})"
+        );
+        assert!(
+            p_und.fern_weight > p_mea.fern_weight * 5.0 && p_und.fern_weight > 0.85,
+            "under-canopy MotherTreeUnderstory must strongly favor ferns ({p_und:?})"
+        );
+        assert!(
+            p_mea.wildflower_weight > p_und.wildflower_weight * 5.0
+                && p_mea.wildflower_weight > 0.85,
+            "sunlit meadows must strongly favor wildflowers over deep shade ({p_mea:?} vs {p_und:?})"
+        );
+        assert!(
+            p_edg.edge_shrub_weight > p_mea.edge_shrub_weight
+                && p_edg.edge_shrub_weight > p_und.edge_shrub_weight,
+            "woodland edge must peak in woodland-edge herbaceous shrubs ({p_edg:?})"
+        );
+
+        // Density, shade coolness, and slope/altitude modulation behave ecologically:
+        assert!(
+            p_rip.grass_density_mul > p_und.grass_density_mul
+                && p_mea.grass_density_mul > p_und.grass_density_mul,
+            "dense canopy shade must moderate grass density relative to sunlit meadows and wet banks"
+        );
+        assert!(
+            p_und.shade_coolness > p_edg.shade_coolness
+                && p_edg.shade_coolness > p_mea.shade_coolness,
+            "shade coolness must rise monotonically from sunlit meadow -> woodland edge -> under-canopy"
+        );
+        let p_alpine = HabitatClusterKind::classify(alpine_steep, 0.45).profile(alpine_steep);
+        assert!(
+            p_alpine.grass_density_mul < p_mea.grass_density_mul
+                && p_alpine.height_scale < p_mea.height_scale,
+            "steep high-altitude slopes must damp height and turf density ({p_alpine:?})"
         );
     }
 }

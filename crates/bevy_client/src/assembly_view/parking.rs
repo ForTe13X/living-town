@@ -35,6 +35,124 @@ pub(crate) struct ParkedSedanBay(pub Point);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ParkedRvBay(pub Point);
 
+/// Dynamic forward headlight emitter attached as a child of the active driven vehicle.
+/// Stores its physical active luminous flux (`lm`) so `parking::sync` can modulate it cleanly
+/// across dusk/night/fog/rain transitions without respawning entities.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct DrivenVehicleHeadlight(pub f32);
+
+/// Whether driven vehicle forward headlights should illuminate (`dusk`, `night`, or `fog/rain/storm`).
+#[inline]
+pub(crate) fn driven_vehicle_headlights_active(
+    minute_of_day: u16,
+    weather: sandbox_world::WeatherKind,
+) -> bool {
+    let hour = f32::from(minute_of_day % 1_440) / 60.0;
+    !(6.75..18.25).contains(&hour)
+        || matches!(
+            weather,
+            sandbox_world::WeatherKind::Fog
+                | sandbox_world::WeatherKind::Rain
+                | sandbox_world::WeatherKind::Storm
+        )
+}
+
+fn spawn_driven_vehicle_headlights(
+    commands: &mut Commands,
+    root: Entity,
+    kind: DrivenVisualKind,
+    active: bool,
+) {
+    let specs: &[(&str, Vec3, Vec3, f32, f32, f32, f32)] = match kind {
+        DrivenVisualKind::Car => &[
+            (
+                "DrivenCarHeadlightLeft",
+                Vec3::new(0.62, 0.86, 2.48),
+                Vec3::new(0.45, -0.10, 28.0),
+                1_450_000.0,
+                82.0,
+                0.30,
+                0.68,
+            ),
+            (
+                "DrivenCarHeadlightRight",
+                Vec3::new(-0.62, 0.86, 2.48),
+                Vec3::new(-0.45, -0.10, 28.0),
+                1_450_000.0,
+                82.0,
+                0.30,
+                0.68,
+            ),
+            (
+                "DrivenCarHeadlightApronFill",
+                Vec3::new(0.0, 0.92, 2.52),
+                Vec3::new(0.0, -0.35, 14.0),
+                320_000.0,
+                34.0,
+                0.50,
+                0.98,
+            ),
+        ],
+        DrivenVisualKind::Rv => &[
+            (
+                "DrivenRvHeadlightLeft",
+                Vec3::new(0.84, 1.04, -3.72),
+                Vec3::new(0.65, -0.10, -30.0),
+                1_600_000.0,
+                86.0,
+                0.30,
+                0.68,
+            ),
+            (
+                "DrivenRvHeadlightRight",
+                Vec3::new(-0.84, 1.04, -3.72),
+                Vec3::new(-0.65, -0.10, -30.0),
+                1_600_000.0,
+                86.0,
+                0.30,
+                0.68,
+            ),
+            (
+                "DrivenRvHeadlightApronFill",
+                Vec3::new(0.0, 1.08, -3.76),
+                Vec3::new(0.0, -0.30, -15.0),
+                360_000.0,
+                36.0,
+                0.50,
+                0.98,
+            ),
+        ],
+        DrivenVisualKind::Bicycle => &[(
+            "DrivenBicycleHeadlight",
+            Vec3::new(0.0, 0.98, 0.88),
+            Vec3::new(0.0, 0.10, 16.0),
+            240_000.0,
+            30.0,
+            0.30,
+            0.68,
+        )],
+    };
+
+    for &(label, origin, target, lumens, range, inner_angle, outer_angle) in specs {
+        commands.spawn((
+            Name::new(label),
+            DrivenVehicleHeadlight(lumens),
+            SpotLight {
+                color: Color::srgb(1.0, 0.95, 0.85),
+                intensity: if active { lumens } else { 0.0 },
+                range,
+                radius: 0.16,
+                inner_angle,
+                outer_angle,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(origin).looking_at(target, Vec3::Y),
+            ChildOf(root),
+        ));
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CurbCarSpec {
     cell: Point,
@@ -1749,6 +1867,7 @@ pub(crate) fn sync(
     mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     mut static_sedans: Query<(&ParkedSedanBay, &mut Visibility)>,
     mut static_rvs: Query<(&ParkedRvBay, &mut Visibility), Without<ParkedSedanBay>>,
+    mut driven_headlights: Query<(&DrivenVehicleHeadlight, &mut SpotLight)>,
     expedition: Res<Expedition>,
     horizon_nav: Option<Res<crate::HorizonNavState>>,
     time: Res<Time>,
@@ -1861,6 +1980,10 @@ pub(crate) fn sync(
         let target_owner = super::active_vehicle_cutaway_target(world);
         let transferring = expedition.door_transfer.is_some();
         let passenger_seed = world.seed() ^ 0x5256_0001;
+        let headlights_on = driven_vehicle_headlights_active(
+            world.world_clock().minute_of_day,
+            world.weather().kind,
+        );
         let (root, passenger) = match active.kind {
             DrivenVisualKind::Car if use_closed_exterior => {
                 // In exterior ArchViz follow-cam (or `--exterior`), render the complete closed
@@ -1873,6 +1996,12 @@ pub(crate) fn sync(
                         Visibility::Inherited,
                     ))
                     .id();
+                spawn_driven_vehicle_headlights(
+                    &mut commands,
+                    root,
+                    DrivenVisualKind::Car,
+                    headlights_on,
+                );
                 (root, None)
             }
             DrivenVisualKind::Car => {
@@ -1924,6 +2053,12 @@ pub(crate) fn sync(
                     Transform::from_xyz(0.0, 1.48, -0.05),
                     ChildOf(root),
                 ));
+                spawn_driven_vehicle_headlights(
+                    &mut commands,
+                    root,
+                    DrivenVisualKind::Car,
+                    headlights_on,
+                );
                 (root, None)
             }
             DrivenVisualKind::Rv => {
@@ -1970,6 +2105,12 @@ pub(crate) fn sync(
                     Transform::from_xyz(0.0, 2.25, -0.4),
                     ChildOf(root),
                 ));
+                spawn_driven_vehicle_headlights(
+                    &mut commands,
+                    root,
+                    DrivenVisualKind::Rv,
+                    headlights_on,
+                );
                 let passenger = ActiveVehicleEntity::spawn_rv_passenger(
                     &mut commands,
                     registry.as_deref(),
@@ -1988,6 +2129,12 @@ pub(crate) fn sync(
                         Visibility::Inherited,
                     ))
                     .id();
+                spawn_driven_vehicle_headlights(
+                    &mut commands,
+                    root,
+                    DrivenVisualKind::Bicycle,
+                    headlights_on,
+                );
                 (root, None)
             }
         };
@@ -2106,6 +2253,16 @@ pub(crate) fn sync(
             *t = smooth_pose;
         } else {
             commands.entity(ent.root).insert(smooth_pose);
+        }
+        let headlights_on = driven_vehicle_headlights_active(
+            world.world_clock().minute_of_day,
+            world.weather().kind,
+        );
+        for (lamp, mut spot) in &mut driven_headlights {
+            let target_intensity = if headlights_on { lamp.0 } else { 0.0 };
+            if (spot.intensity - target_intensity).abs() > 1.0 {
+                spot.intensity = target_intensity;
+            }
         }
         if ent.kind == DrivenVisualKind::Rv && ent.passenger.is_none() && registry.is_some() {
             ent.passenger = ActiveVehicleEntity::spawn_rv_passenger(
@@ -2537,5 +2694,38 @@ mod tests {
                 && glass_mat.alpha_mode == AlphaMode::Blend,
             "rear glass must carry crisp specular reflectivity and smooth blend mode"
         );
+    }
+
+    #[test]
+    fn driven_vehicle_headlights_activate_at_dusk_night_and_inclement_weather() {
+        use sandbox_world::WeatherKind;
+
+        // Clear midday stays off; dawn, dusk, night, fog, rain, and storm all activate beams.
+        assert!(!driven_vehicle_headlights_active(
+            12 * 60,
+            WeatherKind::Clear
+        ));
+        assert!(!driven_vehicle_headlights_active(
+            14 * 60 + 30,
+            WeatherKind::Overcast
+        ));
+        assert!(driven_vehicle_headlights_active(
+            5 * 60 + 30,
+            WeatherKind::Clear
+        ));
+        assert!(driven_vehicle_headlights_active(
+            19 * 60,
+            WeatherKind::Clear
+        ));
+        assert!(driven_vehicle_headlights_active(
+            23 * 60 + 45,
+            WeatherKind::Clear
+        ));
+        assert!(driven_vehicle_headlights_active(12 * 60, WeatherKind::Fog));
+        assert!(driven_vehicle_headlights_active(13 * 60, WeatherKind::Rain));
+        assert!(driven_vehicle_headlights_active(
+            15 * 60,
+            WeatherKind::Storm
+        ));
     }
 }

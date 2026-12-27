@@ -1,6 +1,6 @@
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
-    mesh_view_bindings::view,
+    mesh_view_bindings::{view, lights},
     pbr_fragment::pbr_input_from_vertex_output,
     pbr_functions::{apply_pbr_lighting, calculate_tbn_mikktspace, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT,
@@ -347,6 +347,145 @@ fn cliff_axis_world_normal(n_ts: vec3<f32>, axis: u32, wn: vec3<f32>) -> vec3<f3
     return vec3(n_ts.x, n_ts.y, 0.0) * sign(wn.z);
 }
 
+// Wave 16 P31a — `@EvaFrise` `FT DistantGrass v2`-inspired single-noise distant lush grass.
+// Driven purely by our integer-PCG `value_noise` basis (`0` extra texture samplers, zero float sin-hash):
+// - Tangent-projected virtual blade-height parallax (`0.12..0.22 m`) with clump density & root-to-tip micro-AO (`0.68..1.08`).
+// - Seamless FG->Mid->BG envelope (`5..18 m` undergrowth fill -> `18..95 m` full lush relief -> `95..165 m` anti-shimmer taper).
+// - Synchronized rolling gust waves (`world_xz.x * 0.43 + world_xz.y * 0.31 - wind_t * 1.4`) matching `grass_wind.wesl`.
+// - Directional blade-tip normal tilt + live PBR radiance-gated sun-facing backlit translucency.
+struct FtDistantGrassResult {
+    albedo_tint: vec3<f32>,
+    micro_ao: f32,
+    roughness_delta: f32,
+    normal_tilt_xz: vec2<f32>,
+    tip_factor: f32,
+    sss_weight: f32,
+    strength: f32,
+};
+
+fn ft_distant_grass_eval(
+    world_xz: vec2<f32>,
+    wn: vec3<f32>,
+    view_dir: vec3<f32>,
+    cam_dist: f32,
+    world_px_size: f32,
+    grass_splat: f32,
+    rock_blend: f32,
+    arid_mask: f32,
+    shore_dist: f32,
+    snow_cover: f32,
+    rut_dep: f32,
+    puddle_w: f32,
+    roadside: f32,
+    wind_time_raw: f32,
+) -> FtDistantGrassResult {
+    let neutral = FtDistantGrassResult(
+        vec3<f32>(1.0),
+        1.0,
+        0.0,
+        vec2<f32>(0.0),
+        0.5,
+        0.0,
+        0.0,
+    );
+
+    // Gate strictly on grassy terrain (`hw.a > 0.15`) and suppress cleanly on cliffs,
+    // submerged/tidal beds, arid rock/desert, deep snow, crushed ruts, and standing puddles.
+    let turf_mask = smoothstep(0.15, 0.56, grass_splat);
+    let slope_keep = smoothstep(0.62, 0.86, wn.y) * (1.0 - smoothstep(0.08, 0.42, rock_blend));
+    let dry_bank_keep = smoothstep(0.35, 2.2, shore_dist);
+    let arid_keep = 1.0 - clamp(arid_mask, 0.0, 1.0);
+    let snow_keep = 1.0 - smoothstep(0.28, 0.72, snow_cover);
+    let surface_keep = (1.0 - 0.75 * clamp(rut_dep, 0.0, 1.0)) * (1.0 - smoothstep(0.15, 0.65, puddle_w));
+    let habitat_mask = turf_mask * slope_keep * dry_bank_keep * arid_keep * snow_keep * surface_keep;
+
+    // Seamless FG -> Mid -> BG distance envelope & anti-shimmer filter:
+    // - 5..18 m: gentle undergrowth depth right beneath Ring-1 instanced grass tufts
+    // - 18..95 m: full lush distant grass parallax relief & tuft silhouette grain
+    // - 95..165 m: smooth anti-shimmer attenuation of high-frequency spatial grain
+    let fg_fill = smoothstep(5.0, 18.0, cam_dist);
+    let mid_bloom = smoothstep(16.0, 36.0, cam_dist);
+    let far_grain_keep = 1.0 - smoothstep(95.0, 165.0, cam_dist);
+    let far_macro_keep = 1.0 - smoothstep(175.0, 310.0, cam_dist);
+    let nyquist_keep = 1.0 - smoothstep(0.11, 0.24, world_px_size);
+
+    let base_ramp = mix(0.36 * fg_fill, 1.0, mid_bloom);
+    let detail_strength = habitat_mask * base_ramp * far_grain_keep * nyquist_keep;
+    let macro_strength = habitat_mask * base_ramp * far_macro_keep;
+    if macro_strength <= 0.001 {
+        return neutral;
+    }
+
+    // Wrapped continuous wind clock (strictly bounded `[0, 3600)` per G4, phase-locked to `grass_wind.wesl`).
+    let wind_t = max(wind_time_raw, 0.0) % 3600.0;
+    let gust_phase = world_xz.x * 0.43 + world_xz.y * 0.31 - wind_t * 1.4;
+    let ripple_phase = world_xz.x * 1.13 - world_xz.y * 0.89 + wind_t * (1.4 * 1.6);
+    let macro_wind_band = value_noise(world_xz * 0.048 - vec2<f32>(wind_t * 0.11, wind_t * 0.08));
+    let gust_wave = (sin(gust_phase) * 0.65 + sin(ripple_phase) * 0.35) * (0.62 + 0.38 * macro_wind_band);
+    let wind_dir_xz = vec2<f32>(0.8111, 0.5849);
+
+    // Clump-modulated virtual blade canopy height (`0.12..0.22 m`), trimmed gently at verges & winter dormancy.
+    let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
+    let clump_n = value_noise(world_xz * 0.55 + vec2<f32>(7.3, -4.1));
+    let lawn_trim = mix(1.0, 0.64, clamp(roadside, 0.0, 1.0));
+    let season_h = mix(1.0, 0.74, dormant_mix);
+    let blade_height_m = mix(0.12, 0.22, clump_n) * lawn_trim * season_h;
+
+    // Tangent-projected view-ray parallax offset through the virtual grass canopy.
+    let ndotv_raw = clamp(dot(wn, view_dir), 0.0, 1.0);
+    let ndotv = max(ndotv_raw, 0.24);
+    let v_tan = view_dir - wn * dot(view_dir, wn);
+    let ray_step_xz = -v_tan.xz * min(blade_height_m / ndotv, blade_height_m * 2.5);
+    let wind_lean_xz = wind_dir_xz * (gust_wave * blade_height_m * 0.42);
+
+    // Single-noise (`value_noise`) multi-slice virtual blade stratification (`0` extra texture taps).
+    let tuft_scale = 3.35;
+    let p_mid = world_xz + ray_step_xz * 0.5 + wind_lean_xz * 0.45;
+    let p_tip = world_xz + ray_step_xz + wind_lean_xz;
+    let h_root = value_noise(world_xz * tuft_scale);
+    let h_mid = value_noise(p_mid * tuft_scale + vec2<f32>(3.1, -2.7));
+    let h_tip = value_noise(p_tip * tuft_scale + vec2<f32>(3.1, -2.7));
+    let fine_grain = value_noise(p_tip * 6.7 + vec2<f32>(-11.4, 6.2));
+    let grain_mix = mix(0.5, fine_grain, far_grain_keep * nyquist_keep);
+
+    // Volumetric parallax height-slice intersection: grazing rays catch sunlit tips; steep rays expose root thatch.
+    let raw_tip = clamp(h_tip * 0.50 + h_mid * 0.28 + grain_mix * 0.22, 0.0, 1.0);
+    let grazing_canopy = (1.0 - ndotv_raw) * 0.24;
+    let parallax_relief = (h_tip - h_root) * 0.46;
+    let tip_factor = clamp(raw_tip + grazing_canopy + parallax_relief, 0.0, 1.0);
+
+    // Root-to-tip micro-AO (`0.68..1.08`) blended smoothly by `detail_strength` (+ gentle macro clump modulation).
+    let raw_micro_ao = mix(0.68, 1.08, smoothstep(0.12, 0.88, tip_factor));
+    let macro_ao = mix(0.92, 1.04, 0.5 * clump_n + 0.5 * macro_wind_band);
+    let micro_ao = mix(mix(1.0, macro_ao, macro_strength * 0.65), raw_micro_ao, detail_strength);
+
+    // Root-to-tip lush chroma lift synced to `seasonal_turf_tint` + rolling meadow wind streaks.
+    let root_chroma = vec3<f32>(0.84, 0.87, 0.80);
+    let tip_chroma = mix(vec3<f32>(1.05, 1.11, 0.91), vec3<f32>(1.09, 1.04, 0.88), dormant_mix);
+    let blade_tint = mix(root_chroma, tip_chroma, smoothstep(0.15, 0.88, tip_factor));
+    let gust_luma_streak = 1.0 + gust_wave * 0.055 * macro_strength;
+    let albedo_tint = mix(vec3<f32>(1.0), blade_tint, detail_strength * 0.78) * gust_luma_streak;
+
+    // Directional blade-tip normal tilt: synchronized rolling gust wave + micro tuft crown relief.
+    let gust_tilt_xz = vec2<f32>(gust_wave * 0.36, gust_wave * 0.26) * macro_strength;
+    let tuft_tilt_xz = vec2<f32>(h_tip - h_root, h_mid - h_root) * (0.40 * detail_strength);
+    let normal_tilt_xz = gust_tilt_xz + tuft_tilt_xz;
+
+    // Subtle cuticle tip sheen vs matte root thatch roughness shift.
+    let roughness_delta = mix(0.06, -0.10, tip_factor) * detail_strength
+        - max(gust_wave, 0.0) * 0.04 * macro_strength;
+
+    return FtDistantGrassResult(
+        albedo_tint,
+        micro_ao,
+        roughness_delta,
+        normal_tilt_xz,
+        tip_factor,
+        macro_strength,
+        max(detail_strength, macro_strength),
+    );
+}
+
 @fragment
 fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_vertex_output(vertex, is_front, false);
@@ -358,11 +497,12 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let du = dpdx(uv) * lod_bias;
     let dv = dpdy(uv) * lod_bias;
 
-    // Precompute triplanar coordinates and derivatives in uniform control flow (DXC/SPIR-V safe).
+    // Precompute triplanar & distant-grass screen-space derivatives in uniform control flow (DXC/SPIR-V safe).
     let cliff_scale = select(0.35, soil_params.w, soil_params.w > 0.01);
     let wp = vertex.world_position.xyz * cliff_scale;
     let dwp_x = dpdx(wp) * lod_bias;
     let dwp_y = dpdy(wp) * lod_bias;
+    let world_px_size = max(length(dpdx(vertex.world_position.xz)), length(dpdy(vertex.world_position.xz)));
 
     var weights = max(vertex.color - vec4(0.003), vec4(0.0));
     weights /= max(dot(weights, vec4(1.0)), 1e-6);
@@ -625,11 +765,13 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     }
 
     // Physical altitude- and slope-gated alpine snowline & glacial firn (strictly 0.0 below 1,360 m).
+    var total_snow_cover = 0.0;
     let snow_alt = smoothstep(1360.0, 1690.0, alt_m);
     if snow_alt > 0.001 {
         let snow_slope = smoothstep(0.68, 0.88, wn.y);
         let high_firn = smoothstep(2050.0, 2320.0, alt_m) * smoothstep(0.46, 0.70, wn.y) * 0.55;
         let snow_w = clamp(snow_alt * snow_slope + high_firn, 0.0, 1.0);
+        total_snow_cover = max(total_snow_cover, snow_w);
         let snow_albedo = mix(vec3(0.80, 0.86, 0.94), vec3(0.95, 0.97, 0.99), 0.35 + 0.65 * macro_n);
         ground.albedo = mix(ground.albedo, snow_albedo, snow_w);
         ground.ao_roughness = mix(ground.ao_roughness, vec2(0.96, 0.34), snow_w);
@@ -699,6 +841,7 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
             0.0,
             0.88,
         );
+        total_snow_cover = max(total_snow_cover, dust_w);
         let frost_albedo = mix(vec3<f32>(0.76, 0.81, 0.88), vec3<f32>(0.90, 0.93, 0.96), snow_n);
         ground.albedo = mix(ground.albedo, frost_albedo, dust_w);
         ground.ao_roughness.y = mix(ground.ao_roughness.y, 0.42, dust_w);
@@ -739,6 +882,35 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         }
     }
 
+    // Single-noise FT DistantGrass v2 relief bridging Ring-1 grass cards into distant meadows (`0` extra texture taps).
+    let arid_suppress = clamp(max(arid_rock_mask, max(desert_sand_mask, mesa_floor_mask)), 0.0, 1.0);
+    let dg = ft_distant_grass_eval(
+        world_xz,
+        wn,
+        pbr.V,
+        cam_dist,
+        world_px_size,
+        hw.a,
+        rock_blend,
+        arid_suppress,
+        shore_dist,
+        total_snow_cover,
+        continuum_rut_dep,
+        soil_puddle,
+        vertex.uv_b.y,
+        soil_weather_season.y,
+    );
+    if dg.strength > 0.001 {
+        ground.albedo *= dg.albedo_tint * mix(1.0, dg.micro_ao, 0.72);
+        ground.ao_roughness.x = clamp(ground.ao_roughness.x * clamp(dg.micro_ao, 0.68, 1.04), 0.12, 1.08);
+        ground.ao_roughness.y = clamp(ground.ao_roughness.y + dg.roughness_delta, 0.18, 0.99);
+        world_n = normalize(vec3<f32>(
+            world_n.x + dg.normal_tilt_xz.x,
+            max(world_n.y, 0.25),
+            world_n.z + dg.normal_tilt_xz.y,
+        ));
+    }
+
     pbr.material.base_color = vec4(ground.albedo, 1.0);
     pbr.material.perceptual_roughness = ground.ao_roughness.y;
     pbr.material.reflectance = vec3(soil_reflectance);
@@ -747,6 +919,39 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
 
     var result: FragmentOutput;
     var lit = apply_pbr_lighting(pbr);
+    if dg.sss_weight > 0.001 {
+        let lit_luma = rec709_luma(lit.rgb);
+        let daylight_radiance_gate = smoothstep(0.015, 0.12, lit_luma);
+        if daylight_radiance_gate > 0.001 {
+            var sun_dir = normalize(vec3<f32>(0.42, 0.68, 0.60));
+            if lights.n_directional_lights > 0u {
+                let d_raw = lights.directional_lights[0].direction_to_light;
+                if dot(d_raw, d_raw) > 1e-6 {
+                    sun_dir = normalize(d_raw);
+                }
+            }
+            let sun_elev_gate = smoothstep(0.01, 0.25, sun_dir.y);
+            let v_dot_neg_l = clamp(dot(pbr.V, -sun_dir), 0.0, 1.0);
+            let back_lobe = v_dot_neg_l * v_dot_neg_l * v_dot_neg_l;
+            let view_grazing = 1.0 - clamp(dot(pbr.N, pbr.V), 0.0, 1.0);
+            let wrap_ndotl = clamp(dot(pbr.N, sun_dir) * 0.6 + 0.4, 0.0, 1.0);
+            let tint_valid = dot(seasonal_turf_tint.rgb, vec3<f32>(1.0)) > 0.01;
+            let tint_rgb = select(vec3<f32>(1.0), seasonal_turf_tint.rgb, tint_valid);
+            let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
+            let spring_summer_sss = vec3<f32>(0.58, 0.78, 0.20) * tint_rgb;
+            let autumn_ochre_sss = vec3<f32>(0.82, 0.62, 0.24);
+            let sss_chroma = mix(spring_summer_sss, autumn_ochre_sss, clamp(dormant_mix * 2.2, 0.0, 1.0));
+            let season_sss_gain = 1.0 - smoothstep(0.28, 0.55, dormant_mix) * 0.65;
+            let scatter = (back_lobe * 0.72 + view_grazing * view_grazing * wrap_ndotl * 0.34)
+                * sun_elev_gate
+                * daylight_radiance_gate
+                * (0.35 + 0.65 * dg.tip_factor)
+                * dg.sss_weight
+                * season_sss_gain;
+            let sss_glow = sss_chroma * (lit_luma * min(scatter, 0.42));
+            lit = vec4<f32>(lit.rgb + sss_glow, lit.a);
+        }
+    }
     if soil_puddle > 0.01 {
         let ndotv = max(dot(pbr.N, pbr.V), 0.001);
         let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);

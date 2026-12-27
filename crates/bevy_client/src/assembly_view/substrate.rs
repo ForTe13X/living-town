@@ -108,9 +108,22 @@ pub(crate) fn seasonal_soil_turf_tint(season: sandbox_world::Season) -> Vec4 {
     }
 }
 
-/// Live `(rain_wetness_01, season_code, snow_cover_01, puddle_coverage_01)` uniform vector for
-/// `natural_soil.wesl` driven directly from `Sandbox::weather` + `evaluate_active_wet_puddles`
-/// (`0` chunk rebuilds during rain/drying/season transitions).
+/// Wrapped continuous grass-wind clock period in seconds (`[0.0, 3600.0)`), matching `G4`'s
+/// bounded-time invariant and phase-locked to `outdoors.rs` (`grass_wind.wesl`).
+pub(crate) const SOIL_GRASS_WIND_TIME_WRAP_SECS: f32 = 3600.0;
+
+/// Compute the wrapped continuous wind clock (`[0.0, 3600.0)`) for `natural_soil.wesl`'s
+/// `soil_weather_season.y` channel so rolling meadow gusts (`world_xz.x * 0.43 + world_xz.y * 0.31
+/// - wind_t * 1.4`) stay phase-locked with foreground `grass_wind.wesl` blades (`t * 2.15`,
+/// where `t = ((inhabitant_tick % 4096) + tick_fraction) * 0.65`).
+pub(crate) fn compute_soil_wind_time_secs(world: &Sandbox) -> f32 {
+    let ticks = (world.inhabitant_tick() % 4096) as f32 + world.tick_fraction().clamp(0.0, 1.0);
+    (ticks * (0.65 * 2.15 / 1.4)).rem_euclid(SOIL_GRASS_WIND_TIME_WRAP_SECS)
+}
+
+/// Live `(rain_wetness_01, wrapped_wind_time_s, snow_cover_01, puddle_coverage_01)` uniform vector
+/// for `natural_soil.wesl` driven directly from `Sandbox::weather` + `evaluate_active_wet_puddles`
+/// + wrapped simulation wind clock (`0` chunk rebuilds during rain/drying/season/wind updates).
 pub(crate) fn compute_soil_weather_season_vec(world: &Sandbox) -> Vec4 {
     let weather = world.weather();
     let puddle_profile = super::non_grid::evaluate_active_wet_puddles(world);
@@ -127,12 +140,7 @@ pub(crate) fn compute_soil_weather_season_vec(world: &Sandbox) -> Vec4 {
             _ => (puddle_profile.coverage_01 * 0.85).clamp(0.0, 1.0),
         },
     };
-    let season_code = match world.season() {
-        sandbox_world::Season::Spring => 0.0,
-        sandbox_world::Season::Summer => 1.0,
-        sandbox_world::Season::Autumn => 2.0,
-        sandbox_world::Season::Winter => 3.0,
-    };
+    let wrapped_wind_time_s = compute_soil_wind_time_secs(world);
     let snow_cover = if weather.precipitation_state == sandbox_world::PrecipitationState::Snow {
         0.72
     } else if weather.kind == sandbox_world::WeatherKind::ColdSnap
@@ -144,7 +152,7 @@ pub(crate) fn compute_soil_weather_season_vec(world: &Sandbox) -> Vec4 {
     };
     Vec4::new(
         rain_wet.clamp(0.0, 1.0),
-        season_code,
+        wrapped_wind_time_s,
         snow_cover,
         puddle_profile.coverage_01.clamp(0.0, 1.0),
     )
@@ -226,7 +234,7 @@ impl NaturalSoil {
                 origin_and_grid: IVec4::ZERO,
                 scale_params: Vec4::new(0.5, 2.4, 1.8, 1.0),
             },
-            weather_season: Vec4::new(0.0, 1.0, 0.0, 0.0),
+            weather_season: Vec4::ZERO,
             seasonal_turf_tint: Vec4::new(1.0, 1.0, 1.0, 0.0),
             appearance,
         }
@@ -314,24 +322,26 @@ pub(crate) fn prepare(
         .live
         .as_ref()
         .and_then(|live| live.substrate.as_ref())
-        && let Some(mut soil) = materials.get_mut(handle)
+        && let Some(existing) = materials.get(handle)
     {
-        if soil.soil_params != desired_params {
+        let cells_changed = continuum
+            .as_deref()
+            .is_some_and(|state| existing.continuum_cells != state.cells_buffer);
+        let needs_update = existing.soil_params != desired_params
+            || existing.weather_season != desired_weather
+            || existing.seasonal_turf_tint != desired_turf_tint
+            || existing.continuum_meta != desired_meta
+            || cells_changed;
+        if needs_update && let Some(mut soil) = materials.get_mut(handle) {
             soil.soil_params = desired_params;
-        }
-        if soil.weather_season != desired_weather {
             soil.weather_season = desired_weather;
-        }
-        if soil.seasonal_turf_tint != desired_turf_tint {
             soil.seasonal_turf_tint = desired_turf_tint;
-        }
-        if soil.continuum_meta != desired_meta {
             soil.continuum_meta = desired_meta;
-        }
-        if let Some(state) = continuum.as_deref()
-            && soil.continuum_cells != state.cells_buffer
-        {
-            soil.continuum_cells = state.cells_buffer.clone();
+            if let Some(state) = continuum.as_deref()
+                && soil.continuum_cells != state.cells_buffer
+            {
+                soil.continuum_cells = state.cells_buffer.clone();
+            }
         }
     }
 }
@@ -909,5 +919,480 @@ mod tests {
                 "expected -dP/dv north bitangent for n={n:?}, got {b:?}"
             );
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct FtDistantGrassEnvelopeCpu {
+        detail_strength: f32,
+        macro_strength: f32,
+        gust_phase: f32,
+    }
+
+    fn ft_distant_grass_envelope_cpu(
+        world_xz: Vec2,
+        wn_y: f32,
+        cam_dist: f32,
+        world_px_size: f32,
+        grass_splat: f32,
+        rock_blend: f32,
+        arid_mask: f32,
+        shore_dist: f32,
+        snow_cover: f32,
+        rut_dep: f32,
+        puddle_w: f32,
+        wind_time_raw: f32,
+    ) -> FtDistantGrassEnvelopeCpu {
+        let turf_mask = smooth(0.15, 0.56, grass_splat);
+        let slope_keep = smooth(0.62, 0.86, wn_y) * (1.0 - smooth(0.08, 0.42, rock_blend));
+        let dry_bank_keep = smooth(0.35, 2.2, shore_dist);
+        let arid_keep = 1.0 - arid_mask.clamp(0.0, 1.0);
+        let snow_keep = 1.0 - smooth(0.28, 0.72, snow_cover);
+        let surface_keep =
+            (1.0 - 0.75 * rut_dep.clamp(0.0, 1.0)) * (1.0 - smooth(0.15, 0.65, puddle_w));
+        let habitat_mask =
+            turf_mask * slope_keep * dry_bank_keep * arid_keep * snow_keep * surface_keep;
+
+        let fg_fill = smooth(5.0, 18.0, cam_dist);
+        let mid_bloom = smooth(16.0, 36.0, cam_dist);
+        let far_grain_keep = 1.0 - smooth(95.0, 165.0, cam_dist);
+        let far_macro_keep = 1.0 - smooth(175.0, 310.0, cam_dist);
+        let nyquist_keep = 1.0 - smooth(0.11, 0.24, world_px_size);
+
+        let base_ramp = 0.36 * fg_fill + (1.0 - 0.36 * fg_fill) * mid_bloom;
+        let detail_strength = habitat_mask * base_ramp * far_grain_keep * nyquist_keep;
+        let macro_strength = habitat_mask * base_ramp * far_macro_keep;
+        let wind_t = wind_time_raw.max(0.0) % SOIL_GRASS_WIND_TIME_WRAP_SECS;
+        let gust_phase = world_xz.x * 0.43 + world_xz.y * 0.31 - wind_t * 1.4;
+        FtDistantGrassEnvelopeCpu {
+            detail_strength,
+            macro_strength,
+            gust_phase,
+        }
+    }
+
+    #[test]
+    fn natural_soil_and_grass_wind_wesl_compile_cleanly_and_meet_g4_budget() {
+        use bevy::asset::uuid::Uuid;
+        use bevy::shader::{
+            Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal,
+        };
+        use std::fs;
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let soil_src = fs::read_to_string(root.join("assets/shaders/natural_soil.wesl"))
+            .expect("read assets/shaders/natural_soil.wesl");
+        let grass_src = fs::read_to_string(
+            root.join("crates/bevy_client/src/assembly_view/outdoors/grass_wind.wesl"),
+        )
+        .expect("read grass_wind.wesl");
+
+        // 1. Strict G4 hygiene & zero extra texture bindings / taps.
+        assert!(!soil_src.contains("fract(sin("));
+        assert!(!grass_src.contains("fract(sin("));
+        let soil_texture_decls = soil_src.matches("texture_2d<f32>").count();
+        // 12 texture_2d bindings + 5 function-parameter type annotations = 17 total; zero new bindings.
+        let binding_texture_decls = soil_src
+            .lines()
+            .filter(|l| l.contains("@binding(") && l.contains("texture_2d<f32>"))
+            .count();
+        assert_eq!(
+            binding_texture_decls, 12,
+            "natural_soil.wesl must add 0 new texture bindings (expected 12, got {binding_texture_decls}, total token count {soil_texture_decls})"
+        );
+        for b in 0..=18 {
+            assert!(
+                soil_src.contains(&format!("@binding({b})")),
+                "natural_soil.wesl must preserve existing binding({b})"
+            );
+        }
+
+        let dg_start = soil_src
+            .find("fn ft_distant_grass_eval")
+            .expect("ft_distant_grass_eval in natural_soil.wesl");
+        let dg_end = soil_src[dg_start..]
+            .find("@fragment")
+            .expect("@fragment after ft_distant_grass_eval");
+        assert!(
+            !soil_src[dg_start..dg_start + dg_end].contains("textureSample"),
+            "ft_distant_grass_eval must use strictly 0 texture taps"
+        );
+
+        let (soil_taps, soil_time_viols) =
+            sandbox_world::frontier_critic_engine::audit_shader_source_g4(
+                "natural_soil.wesl",
+                &soil_src,
+            );
+        // Baseline runtime worst-case is <= 16 taps/px (static G4 upper bound is 18 <= 20 since
+        // `!pure_cliff` vs `pure_cliff` mutual exclusion is not tracked statically); 0 taps added.
+        assert!(
+            soil_taps <= 18,
+            "natural_soil.wesl static G4 tap bound must stay <= 18 (<= 20 limit, <= 16 runtime), got {soil_taps}"
+        );
+        assert!(
+            soil_time_viols.is_empty(),
+            "natural_soil.wesl unwrapped time violations: {soil_time_viols:?}"
+        );
+
+        let (grass_taps, grass_time_viols) =
+            sandbox_world::frontier_critic_engine::audit_shader_source_g4(
+                "grass_wind.wesl",
+                &grass_src,
+            );
+        assert_eq!(grass_taps, 0);
+        assert!(grass_time_viols.is_empty());
+
+        // 2. Compile `natural_soil.wesl` through Bevy's WESL -> WGSL ShaderCache against Bevy 0.20 PBR stubs.
+        let mut cache: ShaderCache<String, ()> =
+            ShaderCache::new((), |_, source, _| match source {
+                ShaderCacheSource::Wgsl(wgsl) => Ok(wgsl),
+                _ => Err(ShaderCacheError::CreateShaderModule(
+                    "expected wgsl output".into(),
+                )),
+            });
+
+        let soil_pbr_stub = r#"
+const STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT: u32 = 1u;
+struct VertexOutput {
+    position: vec4<f32>,
+    world_position: vec4<f32>,
+    world_normal: vec3<f32>,
+    uv: vec2<f32>,
+    uv_b: vec2<f32>,
+    world_tangent: vec4<f32>,
+    color: vec4<f32>,
+};
+struct FragmentOutput { @location(0) color: vec4<f32> };
+struct StdMat {
+    base_color: vec4<f32>,
+    perceptual_roughness: f32,
+    reflectance: vec3<f32>,
+    flags: u32,
+};
+struct PbrInput {
+    material: StdMat,
+    world_normal: vec3<f32>,
+    N: vec3<f32>,
+    V: vec3<f32>,
+    diffuse_occlusion: vec3<f32>,
+};
+struct ViewStub { world_position: vec3<f32>, mip_bias: f32 };
+struct DirectionalLightStub { direction_to_light: vec3<f32> };
+struct LightsStub {
+    directional_lights: array<DirectionalLightStub, 1>,
+    n_directional_lights: u32,
+};
+var<private> view: ViewStub;
+var<private> lights: LightsStub;
+fn pbr_input_from_vertex_output(_in: VertexOutput, _front: bool, _double: bool) -> PbrInput {
+    var p: PbrInput;
+    return p;
+}
+fn calculate_tbn_mikktspace(_n: vec3<f32>, _t: vec4<f32>) -> mat3x3<f32> {
+    return mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+}
+fn apply_pbr_lighting(p: PbrInput) -> vec4<f32> { return p.material.base_color; }
+fn main_pass_post_lighting_processing(_p: PbrInput, c: vec4<f32>) -> vec4<f32> { return c; }
+"#;
+        let soil_body_idx = soil_src
+            .find("@group(constants::MATERIAL_BIND_GROUP)")
+            .expect("material bind group in natural_soil.wesl");
+        let standalone_soil_wesl = format!(
+            "{soil_pbr_stub}\n{}",
+            soil_src[soil_body_idx..].replace("constants::MATERIAL_BIND_GROUP", "3u")
+        );
+        let soil_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x31a0_0001),
+        };
+        cache.set_shader(
+            soil_id,
+            Shader::from_wesl(standalone_soil_wesl, "shaders/natural_soil.wesl"),
+        );
+        let soil_wgsl = cache
+            .get(0, soil_id, &[])
+            .expect("natural_soil.wesl must compile cleanly to WGSL");
+        assert!(soil_wgsl.contains("ft_distant_grass_eval"));
+        assert!(soil_wgsl.contains("sss_glow"));
+        assert!(soil_wgsl.contains("world_px_size"));
+
+        // 3. Compile `grass_wind.wesl` in BOTH Forward and PREPASS_PIPELINE modes.
+        let grass_stub = r#"
+struct ViewStub { world_position: vec3<f32> };
+var<private> view: ViewStub;
+struct Vertex {
+    @builtin(instance_index) instance_index: u32,
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec4<f32>,
+    uv: vec2<f32>,
+    uv_b: vec2<f32>,
+    color: vec4<f32>,
+};
+alias UncompressedVertex = Vertex;
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    world_position: vec4<f32>,
+    previous_world_position: vec4<f32>,
+    world_normal: vec3<f32>,
+    world_tangent: vec4<f32>,
+    uv: vec2<f32>,
+    uv_b: vec2<f32>,
+    color: vec4<f32>,
+    unclipped_depth: f32,
+    instance_index: u32,
+    visibility_range_dither: i32,
+};
+fn decompress_vertex(v: Vertex, _idx: u32) -> Vertex { return v; }
+fn get_world_from_local(_idx: u32) -> mat4x4<f32> {
+    return mat4x4<f32>(
+        vec4<f32>(1.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 1.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 1.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+    );
+}
+fn get_previous_world_from_local(idx: u32) -> mat4x4<f32> { return get_world_from_local(idx); }
+fn mesh_position_local_to_world(m: mat4x4<f32>, p: vec4<f32>) -> vec4<f32> { return m * p; }
+fn mesh_normal_local_to_world(n: vec3<f32>, _idx: u32) -> vec3<f32> { return n; }
+fn mesh_tangent_local_to_world(_m: mat4x4<f32>, t: vec4<f32>, _idx: u32) -> vec4<f32> { return t; }
+fn position_world_to_clip(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(p, 1.0); }
+"#;
+        let grass_body_idx = grass_src
+            .find("// x = current sway time")
+            .expect("wind_params comment in grass_wind.wesl");
+        let standalone_grass_wesl = format!(
+            "{grass_stub}\n{}",
+            grass_src[grass_body_idx..]
+                .replace("constants::MATERIAL_BIND_GROUP", "3u")
+                .replace("mesh_functions::", "")
+        );
+        let grass_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x31a0_0002),
+        };
+        cache.set_shader(
+            grass_id,
+            Shader::from_wesl(standalone_grass_wesl, "shaders/grass_wind.wesl"),
+        );
+
+        let forward_defs = [
+            ShaderDefVal::Bool("VERTEX_POSITIONS".into(), true),
+            ShaderDefVal::Bool("VERTEX_NORMALS".into(), true),
+            ShaderDefVal::Bool("VERTEX_UVS_A".into(), true),
+            ShaderDefVal::Bool("VERTEX_UVS_B".into(), true),
+            ShaderDefVal::Bool("VERTEX_COLORS".into(), true),
+        ];
+        let grass_fwd_wgsl = cache
+            .get(0, grass_id, &forward_defs)
+            .expect("grass_wind.wesl Forward variant must compile cleanly");
+        assert!(grass_fwd_wgsl.contains("fg_fade"));
+        assert!(grass_fwd_wgsl.contains("settle_drop"));
+        assert!(grass_fwd_wgsl.contains("ground_n"));
+
+        let prepass_defs = [
+            ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true),
+            ShaderDefVal::Bool("VERTEX_POSITIONS".into(), true),
+            ShaderDefVal::Bool("VERTEX_NORMALS".into(), true),
+            ShaderDefVal::Bool("NORMAL_PREPASS_OR_DEFERRED_PREPASS".into(), true),
+            ShaderDefVal::Bool("MOTION_VECTOR_PREPASS".into(), true),
+            ShaderDefVal::Bool("VERTEX_UVS_B".into(), true),
+        ];
+        let grass_prepass_wgsl = cache
+            .get(0, grass_id, &prepass_defs)
+            .expect("grass_wind.wesl PREPASS_PIPELINE variant must compile cleanly");
+        assert!(grass_prepass_wgsl.contains("fg_fade"));
+        assert!(grass_prepass_wgsl.contains("settle_drop"));
+        assert!(grass_prepass_wgsl.contains("previous_world_position"));
+    }
+
+    #[test]
+    fn ft_distant_grass_envelope_and_suppression_cpu_parity() {
+        let eval_at = |dist: f32| {
+            ft_distant_grass_envelope_cpu(
+                Vec2::new(24.0, -13.0),
+                1.0,
+                dist,
+                0.04,
+                0.92,
+                0.0,
+                0.0,
+                8.0,
+                0.0,
+                0.0,
+                0.0,
+                12.5,
+            )
+        };
+
+        // Smooth FG -> Mid -> BG transition envelope:
+        let close = eval_at(3.5);
+        let under_fg = eval_at(12.0);
+        let mid_bloom = eval_at(45.0);
+        let far_taper = eval_at(130.0);
+        let very_far = eval_at(170.0);
+
+        assert_eq!(close.detail_strength, 0.0, "<= 5 m stays pure close scan");
+        assert!(
+            under_fg.detail_strength > 0.05 && under_fg.detail_strength < 0.40,
+            "5..18 m gently fills undergrowth under Ring-1 cards: {}",
+            under_fg.detail_strength
+        );
+        assert!(
+            mid_bloom.detail_strength > 0.98,
+            "18..95 m blooms to full lush distant grass: {}",
+            mid_bloom.detail_strength
+        );
+        assert!(
+            far_taper.detail_strength > 0.05 && far_taper.detail_strength < 0.90,
+            "95..165 m smoothly attenuates high-frequency grain: {}",
+            far_taper.detail_strength
+        );
+        assert_eq!(
+            very_far.detail_strength, 0.0,
+            ">= 165 m eliminates high-frequency spatial grain to prevent shimmer"
+        );
+        assert!(
+            very_far.macro_strength > 0.5,
+            "low-frequency rolling meadow wind sheen persists cleanly on distant hills"
+        );
+
+        // Clean suppression on non-grass, cliffs, submerged beds, arid rock, and deep snow:
+        let non_grass = ft_distant_grass_envelope_cpu(
+            Vec2::ZERO,
+            1.0,
+            45.0,
+            0.04,
+            0.14,
+            0.0,
+            0.0,
+            8.0,
+            0.0,
+            0.0,
+            0.0,
+            5.0,
+        );
+        assert_eq!(non_grass.detail_strength, 0.0);
+        assert_eq!(non_grass.macro_strength, 0.0);
+
+        let cliff = ft_distant_grass_envelope_cpu(
+            Vec2::ZERO,
+            0.55,
+            45.0,
+            0.04,
+            0.95,
+            0.65,
+            0.0,
+            8.0,
+            0.0,
+            0.0,
+            0.0,
+            5.0,
+        );
+        assert_eq!(cliff.detail_strength, 0.0);
+
+        let submerged = ft_distant_grass_envelope_cpu(
+            Vec2::ZERO,
+            1.0,
+            45.0,
+            0.04,
+            0.95,
+            0.0,
+            0.0,
+            0.1,
+            0.0,
+            0.0,
+            0.0,
+            5.0,
+        );
+        assert_eq!(submerged.detail_strength, 0.0);
+
+        let arid = ft_distant_grass_envelope_cpu(
+            Vec2::ZERO,
+            1.0,
+            45.0,
+            0.04,
+            0.95,
+            0.0,
+            1.0,
+            8.0,
+            0.0,
+            0.0,
+            0.0,
+            5.0,
+        );
+        assert_eq!(arid.detail_strength, 0.0);
+
+        let deep_snow = ft_distant_grass_envelope_cpu(
+            Vec2::ZERO,
+            1.0,
+            45.0,
+            0.04,
+            0.95,
+            0.0,
+            0.0,
+            8.0,
+            0.78,
+            0.0,
+            0.0,
+            5.0,
+        );
+        assert_eq!(deep_snow.detail_strength, 0.0);
+        assert_eq!(deep_snow.macro_strength, 0.0);
+
+        // Temporal stability: huge timestamps wrap strictly mod 3600 s with finite phase.
+        let t_a = ft_distant_grass_envelope_cpu(
+            Vec2::new(10.0, 20.0),
+            1.0,
+            45.0,
+            0.04,
+            0.95,
+            0.0,
+            0.0,
+            8.0,
+            0.0,
+            0.0,
+            0.0,
+            42.5,
+        );
+        let t_b = ft_distant_grass_envelope_cpu(
+            Vec2::new(10.0, 20.0),
+            1.0,
+            45.0,
+            0.04,
+            0.95,
+            0.0,
+            0.0,
+            8.0,
+            0.0,
+            0.0,
+            0.0,
+            42.5 + 7.0 * SOIL_GRASS_WIND_TIME_WRAP_SECS,
+        );
+        assert!(t_a.gust_phase.is_finite());
+        assert!((t_a.gust_phase - t_b.gust_phase).abs() < 1e-3);
+    }
+
+    #[test]
+    fn soil_weather_season_packs_bounded_wind_clock_in_y_channel() {
+        let mut world = Sandbox::new(42);
+        let v0 = compute_soil_weather_season_vec(&world);
+        assert!(
+            (0.0..SOIL_GRASS_WIND_TIME_WRAP_SECS).contains(&v0.y),
+            "wrapped wind time must stay in [0, 3600), got {}",
+            v0.y
+        );
+        // Verify exact phase-lock with `outdoors::clock` (`t * 2.15 == wind_t * 1.4`).
+        let outdoors_t =
+            (world.inhabitant_tick() % 4096) as f32 * 0.65 + world.tick_fraction() * 0.65;
+        assert!(
+            ((v0.y * 1.4) - (outdoors_t * 2.15)).abs() < 1e-4,
+            "natural_soil wind phase must match grass_wind.wesl: soil={} outdoors={}",
+            v0.y * 1.4,
+            outdoors_t * 2.15
+        );
+
+        world.set_weather_override(Some(sandbox_world::WeatherKind::ColdSnap));
+        let v_snow = compute_soil_weather_season_vec(&world);
+        assert!(v_snow.z >= 0.30, "ColdSnap snow cover expected in .z");
+        assert!((0.0..SOIL_GRASS_WIND_TIME_WRAP_SECS).contains(&v_snow.y));
     }
 }

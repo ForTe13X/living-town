@@ -14,24 +14,24 @@
   <text x="454" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">SLGI01 53.8 dB · TTN 34 µs</text>
   <line x1="32" y1="135" x2="454" y2="135" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="38" cy="152" r="3.5" fill="#0969da"/>
-  <text x="50" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">GPU Horizon &amp; Shards</text>
-  <text x="454" y="156" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">16 km arena · 12.2% shard cut</text>
+  <text x="50" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">10M-Tree Voxel Forest</text>
+  <text x="454" y="156" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">15 km² tiles · &lt;= 64 MiB VRAM</text>
   <line x1="32" y1="173" x2="454" y2="173" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="38" cy="190" r="3.5" fill="#8250df"/>
-  <text x="50" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">In-Crate SIMD &amp; Rules</text>
-  <text x="454" y="194" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">AVX-512VBMI · 16-ray · SLISP01</text>
+  <text x="50" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">GPU Fluid Ground Mist</text>
+  <text x="454" y="194" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">4-pass Eulerian · 8-layer vol</text>
   <line x1="32" y1="211" x2="454" y2="211" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="38" cy="228" r="3.5" fill="#8250df"/>
   <text x="50" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Continuum &amp; Water</text>
-  <text x="454" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">512² VRCS · mirror Fresnel</text>
+  <text x="454" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">512² VRCS · caustics &amp; avalanche</text>
   <line x1="32" y1="249" x2="454" y2="249" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="38" cy="266" r="3.5" fill="#9a6700"/>
-  <text x="50" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">3D Spatial Audio Engine</text>
-  <text x="454" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">6-room BFS · 24-voice HRTF</text>
+  <text x="50" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">In-Crate SIMD &amp; Audio</text>
+  <text x="454" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">AVX-512VBMI · 6-room 3D HRTF</text>
   <line x1="32" y1="287" x2="454" y2="287" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="38" cy="304" r="3.5" fill="#9a6700"/>
-  <text x="50" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Embodied IK &amp; Soak</text>
-  <text x="454" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">Stair/curb IK · 0 drift 4h</text>
+  <text x="50" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Shards &amp; Embodied IK</text>
+  <text x="454" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">12.2% cut · stair/curb IK</text>
   <rect x="486" y="8" width="462" height="324" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="506" y="38" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.6" fill="#57606a">WORLD &amp; SIMULATION SPECS</text>
   <rect x="844" y="23" width="84" height="22" rx="11" fill="#dafbe1"/>
@@ -42,8 +42,8 @@
   <text x="928" y="80" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">Plan · ISO cutaway · ArchViz</text>
   <line x1="506" y1="97" x2="928" y2="97" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="512" cy="114" r="3.5" fill="#0969da"/>
-  <text x="524" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Courtyards &amp; Facades</text>
-  <text x="928" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">Reflecting basin · deep reveals</text>
+  <text x="524" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Flora, Ivy &amp; Courtyards</text>
+  <text x="928" y="118" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">DistantGrass v2 · climbing ivy</text>
   <line x1="506" y1="135" x2="928" y2="135" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="512" cy="152" r="3.5" fill="#0969da"/>
   <text x="524" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Vehicles &amp; Transit</text>
@@ -55,13 +55,13 @@
   <line x1="506" y1="211" x2="928" y2="211" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="512" cy="228" r="3.5" fill="#8250df"/>
   <text x="524" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Lighting &amp; Wet PBR</text>
-  <text x="928" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">Deferred SSR · 32B light tree</text>
+  <text x="928" y="232" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">Deferred SSR · 262k clusters</text>
   <line x1="506" y1="249" x2="928" y2="249" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="512" cy="266" r="3.5" fill="#9a6700"/>
   <text x="524" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Asset Library</text>
-  <text x="928" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">613 CC0 full PBR · 0 paid</text>
+  <text x="928" y="270" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">613 CC0 Fab-audited PBR · 0 paid</text>
   <line x1="506" y1="287" x2="928" y2="287" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="512" cy="304" r="3.5" fill="#9a6700"/>
   <text x="524" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Cross-GPU &amp; Tests</text>
-  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">2,226 Rust tests · Vulkan/DX12</text>
+  <text x="928" y="308" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#57606a">2,254 Rust tests · Vulkan/DX12</text>
 </svg>

@@ -207,6 +207,10 @@ impl AirportTerminal {
         a.y.max(b.y)
     }
 
+    pub fn terminal_bounds(&self) -> AirportBounds {
+        self.terminal_bounds
+    }
+
     pub fn apron_bounds(&self) -> AirportBounds {
         self.apron
     }

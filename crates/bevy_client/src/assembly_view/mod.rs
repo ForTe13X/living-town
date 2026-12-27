@@ -78,12 +78,14 @@ pub(crate) mod feed_mill;
 mod fenestration;
 pub(crate) mod ferry;
 mod foreground;
+pub mod forest_aggregate;
 mod fringe;
 mod frontage;
 mod frontage_operations;
 mod gallery_house;
 pub(crate) mod grain_elevator;
 pub(crate) mod grocery_section;
+pub mod ground_mist;
 mod highstreet_entry;
 mod highstreet_facade;
 pub(crate) mod hospital_lift;
@@ -1302,6 +1304,7 @@ impl Plugin for AssemblyViewPlugin {
             distant_lod::DistantLodPlugin,
             crowd::CrowdPlugin,
             continuum_field::Ring1ContinuumPlugin,
+            ground_mist::GroundMistFluidPlugin,
         ));
         #[cfg(feature = "solari")]
         app.add_plugins(solari::SolariQualityPlugin);

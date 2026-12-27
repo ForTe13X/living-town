@@ -32,9 +32,7 @@ use crate::{
     Expedition, LaunchVisuals, SimSet,
     assembly_view::{
         FLOOR, SyncParallelViews, ground_rel, non_grid_floor_y,
-        parking::{ActiveVehicleSmoothPose, compute_ambient_traffic_samples},
-        quality::QualityTier,
-        subway, terrain_y,
+        parking::compute_ambient_traffic_samples, quality::QualityTier, subway, terrain_y,
     },
     native_movie,
     smooth_gi_tt::{SmoothGiLightingModulation, SmoothGiTensorTrainResource},
@@ -2171,7 +2169,6 @@ fn sync_street_lamp_pool(
     ),
     quality: Option<Res<QualityTier>>,
     dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
-    active_vehicle: Option<Res<ActiveVehicleSmoothPose>>,
     mut shader_buffers: Option<ResMut<Assets<ShaderBuffer>>>,
     mut ambient: Option<ResMut<GlobalAmbientLight>>,
     mut pool: ResMut<StreetLampPool>,
@@ -2612,40 +2609,10 @@ fn sync_street_lamp_pool(
             });
         }
 
-        // 4. Vehicle headlights (driven player vehicle + moving ambient road traffic).
+        // 4. Moving ambient road traffic headlights (the active player vehicle uses zero-latency
+        //    chassis-attached directional `SpotLight` beams in `parking.rs` so headlights never lag
+        //    behind the trunk as stale pooled `PointLight` spheres).
         if state.streetlights_on {
-            if let Some(veh) = active_vehicle
-                .as_deref()
-                .and_then(|smooth| smooth.matching(world))
-            {
-                let rebase = if veh.render_origin != origin {
-                    ground_rel(veh.render_origin, origin)
-                } else {
-                    Vec3::ZERO
-                };
-                let fwd = Vec3::new(veh.heading_rad.sin(), 0.0, veh.heading_rad.cos())
-                    .normalize_or(Vec3::Z);
-                let head_pos = veh.smooth_pose.translation + rebase + fwd * 2.15 + Vec3::Y * 0.82;
-                let pt = Point::new(
-                    origin.x + head_pos.x.round() as i32,
-                    origin.y + head_pos.z.round() as i32,
-                );
-                logical_lights.push(LogicalLight {
-                    id: 0x5000_0000_0000_0000_u64 ^ u64::from(veh.vehicle_id.unwrap_or(0)),
-                    world_point: pt,
-                    position: head_pos,
-                    direction: (fwd - Vec3::Y * 0.16).normalize(),
-                    color: Color::srgb(1.0, 0.94, 0.82),
-                    flux_lumens: 32_000.0,
-                    range_m: 24.0,
-                    cos_theta_o: 0.65,
-                    cos_theta_e: 0.40,
-                    kind: AdaptiveLightKind::Headlight,
-                    shadow_eligible: true,
-                    powered: true,
-                });
-            }
-
             let supply = world.world_supply_snapshot();
             for sample in compute_ambient_traffic_samples(world, origin, &supply) {
                 let fwd = (sample.rotation * Vec3::Z).normalize_or(Vec3::Z);

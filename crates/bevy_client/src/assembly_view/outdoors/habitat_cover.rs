@@ -242,6 +242,20 @@ fn append_patch(
     }
 }
 
+/// Convert a palette sRGB tint into a luma-normalized linear multiplier around neutral AO so
+/// textured `FieldAssets::botanical` cards (`prairie-understory-Diffuse.ktx2`) preserve vibrant
+/// species chroma without double-multiplying linear texture albedo into black silhouettes.
+fn botanical_card_vertex_tint(srgb: [f32; 3], ao: f32) -> [f32; 4] {
+    let luma = (0.2126 * srgb[0] + 0.7152 * srgb[1] + 0.0722 * srgb[2]).max(0.18);
+    let norm = [srgb[0] / luma, srgb[1] / luma, srgb[2] / luma];
+    [
+        ((1.0 + (norm[0] - 1.0) * 0.38).clamp(0.76, 1.18)) * ao,
+        ((1.0 + (norm[1] - 1.0) * 0.38).clamp(0.76, 1.18)) * ao,
+        ((1.0 + (norm[2] - 1.0) * 0.38).clamp(0.72, 1.16)) * ao,
+        1.0,
+    ]
+}
+
 /// Build crossed alpha-masked botanical meadow cards mapped to `prairie-understory-Diffuse.ktx2`
 /// (`AlphaMode::Mask(0.45)`) instead of untextured opaque triangular shard meshes.
 pub(crate) fn botanical_card_mesh(
@@ -294,8 +308,8 @@ pub(crate) fn botanical_card_mesh(
         let left = (cell % 2) as f32 * 0.5 + 0.0015;
         let top = (cell / 2) as f32 * 0.5 + 0.0015;
         let yaw = f32::from(patch.variant) * TAU / 256.0;
-        let root_c = super::super::color(root_rgb, 0.78);
-        let tip_c = super::super::color(tip_rgb, 1.02);
+        let root_c = botanical_card_vertex_tint(root_rgb, 0.64);
+        let tip_c = botanical_card_vertex_tint(tip_rgb, 1.04);
 
         for angle in [yaw, yaw + std::f32::consts::FRAC_PI_2] {
             let side = Vec3::new(angle.cos(), 0.0, angle.sin()) * half_w;
@@ -526,6 +540,52 @@ mod tests {
                 assert!(b.position.x.hypot(b.position.z) + 0.180 * BROAD_OFFSET < 0.5);
                 assert!((b.normal.length_squared() - 1.0).abs() < 0.000_01);
             }
+        }
+    }
+
+    #[test]
+    fn botanical_card_mesh_preserves_luminous_neutral_ao_without_double_tinting() {
+        let coord = ChunkCoord::new(0, 0);
+        let origin = coord.origin();
+        let cover = HabitatCover {
+            patches: vec![
+                CoverPatch {
+                    at: origin,
+                    offset_mm: [0, 0],
+                    kind: CoverKind::Bunchgrass,
+                    variant: 1,
+                    density: 2,
+                },
+                CoverPatch {
+                    at: Point::new(origin.x + 1, origin.y),
+                    offset_mm: [0, 0],
+                    kind: CoverKind::Fern,
+                    variant: 2,
+                    density: 3,
+                },
+            ],
+        };
+        let mesh = botanical_card_mesh(
+            &cover,
+            coord,
+            Lod::Near,
+            sandbox_world::Season::Summer,
+            |_| false,
+            |_, _| 0.0,
+        )
+        .expect("botanical card mesh");
+        let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
+            mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("expected Float32x4 ATTRIBUTE_COLOR");
+        };
+        assert!(!colors.is_empty());
+        for c in colors {
+            let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            assert!(
+                luma >= 0.48,
+                "botanical card vertex tint {c:?} (luma={luma:.3}) must not double-crush textured foliage into black silhouettes"
+            );
         }
     }
 }

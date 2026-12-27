@@ -1238,7 +1238,7 @@ pub fn generate_woven_fabric_pbr_images(
                     let ao_val = (0.78 + 0.20 * (1.0 - 0.35 * grid) * (0.85 + 0.15 * macro_var))
                         .clamp(0.72, 0.99);
                     let rough_val =
-                        (0.56 - 0.10 * grid + 0.06 * (macro_var - 0.5)).clamp(0.42, 0.66);
+                        (0.78 - 0.08 * grid + 0.05 * (macro_var - 0.5)).clamp(0.68, 0.86);
                     let warm = 0.008 * (macro_var - 0.5);
                     let tonal = 0.82 + 0.14 * h_val;
                     (h_val, ao_val, rough_val, warm, tonal)
@@ -1262,11 +1262,11 @@ pub fn generate_woven_fabric_pbr_images(
     }
 
     let bump_strength = match weave {
-        FabricWeaveKind::RibKnit => 7.2,
-        FabricWeaveKind::Herringbone => 6.4,
-        FabricWeaveKind::Twill => 5.6,
-        FabricWeaveKind::WoolFelt => 4.8,
-        FabricWeaveKind::CoatedTech => 4.2,
+        FabricWeaveKind::RibKnit => 3.2,
+        FabricWeaveKind::Herringbone => 2.9,
+        FabricWeaveKind::Twill => 2.6,
+        FabricWeaveKind::WoolFelt => 2.4,
+        FabricWeaveKind::CoatedTech => 2.1,
     };
     let nrm0 = height_to_opengl_normal_rgba8(&height, n, bump_strength, true);
 

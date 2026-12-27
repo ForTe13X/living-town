@@ -169,34 +169,38 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
         let puddle_field = macro_n * 0.68 + crevice_depth * crevice_w;
         let thresh = u_wet.wet_params.y;
-        // Crisp water-meniscus puddle boundary + narrow dark capillary moisture halo.
-        puddle_mask = smoothstep(thresh, thresh + 0.036, puddle_field) * wetness * upward;
+        // Naturally feathered water-meniscus puddle boundary + capillary moisture halo (no binary ink blots).
+        puddle_mask = smoothstep(thresh, thresh + 0.085, puddle_field) * wetness * upward;
         let capillary_rim =
-            smoothstep(thresh - 0.085, thresh + 0.012, puddle_field) * wetness * upward;
+            smoothstep(thresh - 0.11, thresh + 0.025, puddle_field) * wetness * upward;
         let damp_mask =
             clamp(max(wetness * (0.76 + 0.24 * macro_n), continuum_pore_wet * 0.94), 0.0, 1.0);
 
-        // 1. Physical Angström porous wet darkening + chroma deepening (wet porous masonry
-        //    darkens to 0.30..0.46 outside puddles; puddle beds darken deepest so SSR pops).
-        let puddle_dark = clamp(u_wet.wet_params.w, 0.16, 0.72);
-        let stone_dark = mix(0.45, 0.30, capillary_rim * 0.68 + crevice_depth * 0.32);
-        let dark_mult = mix(1.0, mix(stone_dark, puddle_dark, puddle_mask), damp_mask);
+        // 1. Physical Angström porous wet darkening + chroma deepening, with an asphalt floor
+        //    preventing already-dark road tarmac from crushing to `#040608` black blobs.
+        let puddle_dark = clamp(u_wet.wet_params.w, 0.18, 0.74);
+        let stone_dark = mix(0.48, 0.34, capillary_rim * 0.68 + crevice_depth * 0.32);
+        let raw_dark_mult = mix(1.0, mix(stone_dark, puddle_dark, puddle_mask), damp_mask);
+        let base_luma = dot(pbr.material.base_color.rgb, vec3(0.2126, 0.7152, 0.0722));
+        let asphalt_floor_w = smoothstep(0.14, 0.025, base_luma);
+        let dark_mult = mix(raw_dark_mult, max(raw_dark_mult, 0.56), asphalt_floor_w);
         let deepened_rgb = mix(
             pbr.material.base_color.rgb,
-            pow(max(pbr.material.base_color.rgb, vec3(0.0001)), vec3(1.18)),
-            damp_mask * 0.90,
+            pow(max(pbr.material.base_color.rgb, vec3(0.0001)), vec3(1.12)),
+            damp_mask * (0.85 - 0.45 * asphalt_floor_w),
         );
-        pbr.material.base_color = vec4(deepened_rgb * dark_mult, pbr.material.base_color.a);
+        let wet_rgb = max(deepened_rgb * dark_mult, vec3(0.026, 0.028, 0.031) * asphalt_floor_w);
+        pbr.material.base_color = vec4(wet_rgb, pbr.material.base_color.a);
 
-        // 2. Crisp bimodal roughness: tactile matte damp stone outside (>= 0.50, zero milky SSR
-        //    sheen) vs mirror-smooth water meniscus inside puddles (~0.018, full Deferred SSR).
+        // 2. Tactile damp stone/asphalt satin sheen outside vs mirror-smooth water meniscus inside puddles.
         let damp_rough = clamp(
-            pbr.material.perceptual_roughness * mix(1.0, 0.90, damp_mask) - capillary_rim * 0.05,
-            u_wet.specular_params.y,
+            pbr.material.perceptual_roughness * mix(1.0, mix(0.88, 0.68, asphalt_floor_w), damp_mask)
+                - capillary_rim * 0.05,
+            mix(u_wet.specular_params.y, 0.30, asphalt_floor_w),
             0.95,
         );
         pbr.material.perceptual_roughness = mix(damp_rough, u_wet.specular_params.x, puddle_mask);
-        pbr.material.reflectance = mix(vec3(0.28), vec3(0.98), puddle_mask);
+        pbr.material.reflectance = mix(vec3(mix(0.28, 0.42, asphalt_floor_w)), vec3(0.96), puddle_mask);
 
         // 3. Flattened water meniscus normal + animated raindrop concentric ripples + live Ring-1 footfall wakes!
         let ripple_amp = u_wet.specular_params.w * puddle_mask;

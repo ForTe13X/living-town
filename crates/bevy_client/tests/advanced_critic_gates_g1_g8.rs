@@ -1111,3 +1111,102 @@ fn g3_wave15_realism_fab_and_qa_live_wiring() {
             .is_file()
     );
 }
+
+#[test]
+fn g3_wave16_fab_remediation_evafrise_foliage_and_ubiq_physics_live_wiring() {
+    let root = repo_root();
+
+    // P30: UE Fab 9-dim static GLB remediation engine + validator sibling LOD/character pairing.
+    let glb_opt_src =
+        fs::read_to_string(root.join("crates/art_baker/src/glb_opt.rs")).expect("read glb_opt.rs");
+    let baker_main_src =
+        fs::read_to_string(root.join("crates/art_baker/src/main.rs")).expect("read main.rs");
+    let val_py = fs::read_to_string(root.join("tools/validate_asset_library.py"))
+        .expect("read validate_asset_library.py");
+    assert!(glb_opt_src.contains("pub fn remediate_glb_fab_debt"));
+    assert!(glb_opt_src.contains("pub fn remediate_fab_batch"));
+    assert!(baker_main_src.contains("remediate-fab-batch"));
+    assert!(val_py.contains("character_manifest"));
+
+    // P31a: @EvaFrise FT DistantGrass v2 single-noise blend + FG<->BG handoff (0 extra taps).
+    let soil_src = fs::read_to_string(root.join("assets/shaders/natural_soil.wesl"))
+        .expect("read natural_soil.wesl");
+    let grass_wind_src = fs::read_to_string(
+        root.join("crates/bevy_client/src/assembly_view/outdoors/grass_wind.wesl"),
+    )
+    .expect("read grass_wind.wesl");
+    let substrate_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/substrate.rs"))
+            .expect("read substrate.rs");
+    assert!(soil_src.contains("fn ft_distant_grass_eval"));
+    assert!(grass_wind_src.contains("settle_drop"));
+    assert!(substrate_src.contains("compute_soil_wind_time_secs"));
+
+    // P31b: @EvaFrise ForestTools HabitatClusterKind, FoliageExclusionGrid, and climbing ivy.
+    let outdoors_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/outdoors.rs"))
+            .expect("read outdoors.rs");
+    let civic_src = fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/civic.rs"))
+        .expect("read civic.rs");
+    let third_places_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/third_places.rs"))
+            .expect("read third_places.rs");
+    assert!(outdoors_src.contains("enum HabitatClusterKind"));
+    assert!(outdoors_src.contains("struct FoliageExclusionGrid"));
+    assert!(civic_src.contains("fn emit_climbing_ivy_vines"));
+    assert!(third_places_src.contains("emit_climbing_ivy_vines"));
+
+    // P32: @TimurMurMurik coupled granular avalanches, wet-sand adhesion, chromatic caustics & foam.
+    let ring1_src = fs::read_to_string(root.join("assets/shaders/ring1_continuum.wesl"))
+        .expect("read ring1_continuum.wesl");
+    let water_src =
+        fs::read_to_string(root.join("assets/shaders/water.wesl")).expect("read water.wesl");
+    let cont_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/continuum_field.rs"))
+            .expect("read continuum_field.rs");
+    assert!(ring1_src.contains("fn wet_sand_repose_slope"));
+    assert!(ring1_src.contains("fn granular_pair_flux"));
+    assert!(water_src.contains("fn chromatic_water_caustics"));
+    assert!(water_src.contains("cellular_bubble_foam"));
+    assert!(cont_src.contains("pub fn wet_sand_repose_slope"));
+    assert!(cont_src.contains("pub fn step_granular_avalanche_and_capillary_3x3"));
+}
+
+#[test]
+fn g3_wave17_chlorophyll_forest_and_eteru_fluid_mist_live_wiring() {
+    let root = repo_root();
+
+    // P33: Chlorophyll Engine 10M-tree hierarchical voxel-aggregate forest tiles wired live into Ring 2/3.
+    let forest_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/forest_aggregate.rs"))
+            .expect("read forest_aggregate.rs");
+    let distant_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/distant_lod.rs"))
+            .expect("read distant_lod.rs");
+    assert!(forest_src.contains("pub fn projected_tree_footprint_px"));
+    assert!(forest_src.contains("pub fn should_evict_instances_to_aggregate"));
+    assert!(forest_src.contains("pub struct ForestVoxelAggregateTile"));
+    assert!(forest_src.contains("pub struct ForestAggregateArena"));
+    assert!(forest_src.contains("fn emit_forest_voxel_aggregate_into_batch"));
+    assert!(distant_src.contains("emit_forest_voxel_aggregate_into_batch"));
+    assert!(distant_src.contains("ForestAggregateTelemetry"));
+
+    // P34: Atelier Eteru 4-pass GPU fluid ground-mist solver, 8-layer volumetric renderer & AetherWind.
+    let mist_fluid_src = fs::read_to_string(root.join("assets/shaders/ground_mist_fluid.wesl"))
+        .expect("read ground_mist_fluid.wesl");
+    let mist_render_src = fs::read_to_string(root.join("assets/shaders/ground_mist_render.wesl"))
+        .expect("read ground_mist_render.wesl");
+    let mist_rs_src =
+        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/ground_mist.rs"))
+            .expect("read ground_mist.rs");
+    let av_mod_src = fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/mod.rs"))
+        .expect("read assembly_view/mod.rs");
+    assert!(mist_fluid_src.contains("fn mist_advect_and_inject"));
+    assert!(mist_fluid_src.contains("fn mist_vorticity_and_divergence"));
+    assert!(mist_fluid_src.contains("fn mist_jacobi_pressure"));
+    assert!(mist_fluid_src.contains("fn mist_project_velocity"));
+    assert!(mist_render_src.contains("mist_field"));
+    assert!(mist_rs_src.contains("pub struct AetherWindState"));
+    assert!(mist_rs_src.contains("pub struct GroundMistFluidPlugin"));
+    assert!(av_mod_src.contains("ground_mist::GroundMistFluidPlugin"));
+}

@@ -93,6 +93,17 @@ fn hash21(p: vec2<f32>) -> f32 {
     return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    let ix = bitcast<u32>(i32(p.x));
+    let iy = bitcast<u32>(i32(p.y));
+    let hx = pcg_u32(ix ^ pcg_u32(iy + 0x9e3779b9u));
+    let hy = pcg_u32(iy ^ pcg_u32(ix + 0x85ebca6bu));
+    return vec2(
+        f32(hx & 0x00ffffffu) * (1.0 / 16777216.0),
+        f32(hy & 0x00ffffffu) * (1.0 / 16777216.0),
+    );
+}
+
 fn foam_noise(p: vec2<f32>) -> f32 {
     let i = floor(p);
     let f = fract(p);
@@ -102,6 +113,97 @@ fn foam_noise(p: vec2<f32>) -> f32 {
     let c = hash21(i + vec2(0.0, 1.0));
     let d = hash21(i + vec2(1.0, 1.0));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Wave 16 P32: Analytical animated Voronoi ridge + counter-scrolling wave interference web
+// for refracted underwater caustics (0 extra texture taps, bit-exact u32 PCG hash).
+fn caustic_voronoi_ridge(p: vec2<f32>, phase: f32) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    var f1 = 8.0;
+    var f2 = 8.0;
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            let g = vec2(f32(ox), f32(oy));
+            let h = hash22(cell + g);
+            let site = g + vec2(0.5) + 0.36 * sin(vec2(phase, phase * 0.89) + h * 6.2831853);
+            let d = length(site - f);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    let ridge = clamp(f2 - f1, 0.0, 1.0);
+    return pow(clamp(1.0 - ridge * 2.4, 0.0, 1.0), 3.4);
+}
+
+fn caustic_dual_layer_web(p: vec2<f32>, flow_dir: vec2<f32>, t: f32) -> f32 {
+    let rot = mat2x2(vec2(0.80, 0.60), vec2(-0.60, 0.80));
+    let q_a = p * 1.45 + flow_dir * (t * 0.44);
+    let q_b = (rot * p) * 2.10 - flow_dir * (t * 0.36);
+    let vor = caustic_voronoi_ridge(q_a, t * 1.15);
+    let w1 = sin(q_b.x * 2.8 + sin(q_b.y * 2.2 + t * 1.28));
+    let w2 = cos(q_b.y * 2.6 - cos(q_b.x * 2.4 - t * 1.08));
+    let interf = pow(clamp(1.0 - abs(w1 + w2) * 0.50, 0.0, 1.0), 3.6);
+    return clamp(vor * 0.72 + interf * 0.42 + vor * interf * 0.65, 0.0, 1.5);
+}
+
+// Wave 16 P32: Dual-layer analytical refracted Voronoi/interference caustics evaluated at
+// 3 chromatic RGB dispersion offsets (R: +0.024, G: 0.0, B: -0.024) driven by surface wave
+// slope `n_ts.xy`, attenuated by shallow water depth (0.04..2.4 m) and Beer-Lambert transmittance.
+fn chromatic_water_caustics(
+    world_xz: vec2<f32>,
+    flow_dir: vec2<f32>,
+    t: f32,
+    n_ts: vec3<f32>,
+    depth_m: f32,
+) -> vec3<f32> {
+    let shallow_fade = smoothstep(0.04, 0.22, depth_m) * (1.0 - smoothstep(1.15, 2.40, depth_m));
+    if (shallow_fade <= 1e-4) {
+        return vec3(0.0);
+    }
+    let proj_depth = clamp(depth_m, 0.15, 1.80);
+    let base_p = world_xz * 1.15 + n_ts.xy * (0.38 * proj_depth);
+    let disp_vec = n_ts.xy * (0.85 + 0.35 * proj_depth) + flow_dir * 0.28;
+    let c_r = caustic_dual_layer_web(base_p + disp_vec * 0.024, flow_dir, t);
+    let c_g = caustic_dual_layer_web(base_p, flow_dir, t);
+    let c_b = caustic_dual_layer_web(base_p - disp_vec * 0.024, flow_dir, t);
+    let caustic_trans = exp(-vec3(0.42, 0.14, 0.065) * depth_m);
+    return vec3(c_r, c_g, c_b) * shallow_fade * caustic_trans;
+}
+
+// Wave 16 P32: Multi-scale cellular bubble froth (0 extra texture taps) driven by breaking
+// wave slope + oscillating shoreline run-up/backwash.
+fn bubble_cell_ring(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    var min_d = 8.0;
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            let g = vec2(f32(ox), f32(oy));
+            let h = hash22(cell + g);
+            let center = g + vec2(0.18) + 0.64 * h;
+            min_d = min(min_d, length(center - f));
+        }
+    }
+    return smoothstep(0.18, 0.46, min_d);
+}
+
+fn cellular_bubble_foam(
+    world_xz: vec2<f32>,
+    flow_dir: vec2<f32>,
+    t: f32,
+    break_slope: f32,
+    wave_lap: f32,
+) -> f32 {
+    let p_coarse = world_xz * 4.8 + flow_dir * (t * 0.48);
+    let p_fine = world_xz * 12.6 - flow_dir * (t * 0.72) + vec2(3.1, -1.9);
+    let froth_web = bubble_cell_ring(p_coarse) * 0.58 + bubble_cell_ring(p_fine) * 0.42;
+    let energy = clamp(smoothstep(0.14, 0.52, break_slope) * 0.85 + wave_lap * 0.45, 0.0, 1.0);
+    return smoothstep(0.34, 0.78, froth_web * (0.55 + 0.65 * energy)) * energy;
 }
 
 // P18 Subnautica 2: Analytical Henyey-Greenstein scattering phase function (0 texture taps).
@@ -240,14 +342,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         refracted_bed = textureSample(view_transmission_texture, view_transmission_sampler, refract_uv).rgb;
     }
 
+    let caustics_rgb = chromatic_water_caustics(world_xz, flow_dir, t, n_ts, water_depth);
+    let sun_caustic_factor = clamp(0.45 + 0.55 * max(dot(world_n, -light_down), 0.0), 0.25, 1.0);
     let shore_wet_dark = 1.0 - continuum_pore_wet * 0.26 * smoothstep(0.34, 0.0, water_depth);
-    let water_body = refracted_bed * shore_wet_dark * transmittance + volume_scatter * (vec3(1.0) - transmittance);
+    let natural_caustic_bed = select(
+        caustics_rgb * (vec3(0.28, 0.34, 0.38) * sun_caustic_factor * (vec3(0.45) + 0.55 * refracted_bed)),
+        vec3(0.0),
+        is_pool,
+    );
+    let water_body = (refracted_bed * shore_wet_dark + natural_caustic_bed) * transmittance
+        + volume_scatter * (vec3(1.0) - transmittance);
 
     // Schlick Fresnel
     let f0 = select(0.02, water.wave_params.z, water.wave_params.z > 0.0);
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
 
-    // Animated shoreline / pier foam (depth < 0.28 m) + organically warped wet-bank feather.
+    // Animated shoreline / pier foam (depth < 0.28 m) + organically warped wet-bank feather +
+    // Wave 16 P32 multi-scale cellular bubble froth & thin-water backwash meniscus sheen.
     // Architectural pools & fountains pass `shallow_color.a` in `(0.005, 0.05)` to opt out of
     // muddy river-bank foam & depth-fade edge clipping while retaining dual-ripple wave shimmer.
     let shore_warp = (foam_noise(world_xz * 1.15) - 0.5) * 0.14
@@ -256,25 +367,42 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let foam_limit = select(0.28, water.shallow_color.a, water.shallow_color.a > 0.01);
     let shore_factor = smoothstep(foam_limit, 0.02, organic_depth);
     let wave_lap = 0.5 + 0.5 * sin(organic_depth * 24.0 - t * 2.6 + n_ts.x * 4.0);
+    let break_slope = length(continuum_wake_grad) + length(n_ts.xy) * 0.42;
+    let bubble_froth = cellular_bubble_foam(world_xz, flow_dir, t, break_slope, wave_lap);
     let f_tex = foam_noise(world_xz * 3.8 + flow_dir * (t * 0.55)) * 0.65
               + foam_noise(world_xz * 9.5 - flow_dir * (t * 0.85)) * 0.35;
     let foam_mask = smoothstep(0.42, 0.78, f_tex + wave_lap * 0.35) * shore_factor;
+    let crest_froth = bubble_froth * max(shore_factor, smoothstep(0.24, 0.62, break_slope) * 0.75);
     let wet_splash = smoothstep(0.085, 0.0, organic_depth) * (0.24 + 0.22 * f_tex);
     let foam = select(
-        clamp(foam_mask + wet_splash + continuum_wake_foam, 0.0, 1.0),
-        clamp(continuum_wake_foam * 0.55, 0.0, 0.65),
+        clamp(
+            foam_mask * (0.68 + 0.48 * bubble_froth)
+                + crest_froth * 0.48
+                + wet_splash
+                + continuum_wake_foam,
+            0.0,
+            1.0,
+        ),
+        clamp(continuum_wake_foam * (0.45 + 0.30 * bubble_froth), 0.0, 0.65),
         is_pool,
     );
 
-    let caustic_raw = pow(clamp(1.0 - abs(n_ts.x - n_ts.y) * 2.4, 0.0, 1.0), 5.0)
-                    * (0.55 + 0.45 * foam_noise(world_xz * 2.4 + flow_dir * (t * 0.42)));
+    // Thin-water shoreline backwash meniscus sheen (`organic_depth < 0.09 m`) boosting wet
+    // shoreline grazing reflectance on natural water (disabled on architectural pools).
+    let backwash_film = select(
+        smoothstep(0.09, 0.012, organic_depth) * smoothstep(0.0, 0.008, organic_depth),
+        0.0,
+        is_pool,
+    );
+    let meniscus_sheen = backwash_film * (0.45 + 0.55 * wave_lap) * (1.0 - foam * 0.65);
+
     // Deep dark architectural charcoal-slate/teal diffuse base (`luminance ~0.02-0.048`) so bright
     // sky diffuse never washes reflecting basins pale grey, while preserving crisp submerged
-    // dark-stone Beer-Lambert visibility at steep viewing angles (`ndotv` high).
+    // dark-stone Beer-Lambert visibility + delicate prismatic RGB caustics at steep viewing angles.
     let pool_deep_base = vec3(0.008, 0.020, 0.026);
     let pool_shallow_base = vec3(0.018, 0.044, 0.052);
     let pool_tint = mix(pool_shallow_base, pool_deep_base, clamp(1.0 - transmittance.g, 0.15, 0.92));
-    let pool_caustic = vec3(0.006, 0.018, 0.022) * caustic_raw * smoothstep(0.08, 0.58, ndotv) * transmittance.g;
+    let pool_caustic = caustics_rgb * vec3(0.014, 0.022, 0.028) * smoothstep(0.10, 0.60, ndotv) * transmittance;
     let pool_albedo = clamp(
         mix(water_body * 0.42, pool_tint, 0.62) + pool_caustic,
         vec3(0.004, 0.010, 0.014),
@@ -298,16 +426,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let alpha = select(natural_alpha, pool_alpha, is_pool);
 
     pbr.material.base_color = vec4(final_albedo, alpha);
-    pbr.material.perceptual_roughness = select(mix(0.06, 0.72, foam), 0.026, is_pool);
+    pbr.material.perceptual_roughness = select(
+        clamp(mix(0.06, 0.72, foam) - meniscus_sheen * 0.04, 0.025, 0.85),
+        0.026,
+        is_pool,
+    );
     // Calibrated dielectric water reflectance (`F0 ~ 0.021` at normal incidence, rising cleanly
-    // at grazing angles) so ambient IBL never paints a flat milky veil over the dark basin.
+    // at grazing angles) + wet backwash meniscus grazing sheen on natural shorelines.
     pbr.material.reflectance = select(
-        vec3(clamp(0.48 + fresnel * 0.52, 0.0, 1.0)),
+        vec3(clamp(0.48 + fresnel * (0.52 + meniscus_sheen * 0.42) + meniscus_sheen * 0.14, 0.0, 1.0)),
         vec3(clamp(0.36 + fresnel * 0.28, 0.0, 0.68)),
         is_pool,
     );
-    pbr.material.clearcoat = select(0.0, 0.45, is_pool);
-    pbr.material.clearcoat_perceptual_roughness = select(0.1, 0.020, is_pool);
+    pbr.material.clearcoat = select(meniscus_sheen * (0.28 + 0.52 * fresnel), 0.45, is_pool);
+    pbr.material.clearcoat_perceptual_roughness = select(mix(0.10, 0.028, meniscus_sheen), 0.020, is_pool);
 
     var lit_color = apply_pbr_lighting(pbr);
     if is_pool {

@@ -2852,6 +2852,49 @@ pub(crate) fn smooth_cc0_outer_coat_mesh(mesh: &mut Mesh) -> usize {
                 touched += 1;
             }
         }
+        // Flip triangle winding for every inward-facing triangle so repaired upper torso & sleeve
+        // shells render as true front-faces (`is_front == true`) instead of back-faces whose
+        // normals get negated by `double_sided: true` (`prepare_world_normal`)!
+        if let Some(indices) = mesh.indices_mut() {
+            match indices {
+                bevy::mesh::Indices::U32(idx) => {
+                    for tri in idx.chunks_exact_mut(3) {
+                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if i0 < n_verts && i1 < n_verts && i2 < n_verts {
+                            let a = Vec3::from_array(pos[i0]);
+                            let b = Vec3::from_array(pos[i1]);
+                            let c = Vec3::from_array(pos[i2]);
+                            let avg_n = Vec3::from_array(nrm[i0])
+                                + Vec3::from_array(nrm[i1])
+                                + Vec3::from_array(nrm[i2]);
+                            let face_n = (b - a).cross(c - a);
+                            if face_n.dot(avg_n) < 0.0 {
+                                tri.swap(1, 2);
+                                touched += 1;
+                            }
+                        }
+                    }
+                }
+                bevy::mesh::Indices::U16(idx) => {
+                    for tri in idx.chunks_exact_mut(3) {
+                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if i0 < n_verts && i1 < n_verts && i2 < n_verts {
+                            let a = Vec3::from_array(pos[i0]);
+                            let b = Vec3::from_array(pos[i1]);
+                            let c = Vec3::from_array(pos[i2]);
+                            let avg_n = Vec3::from_array(nrm[i0])
+                                + Vec3::from_array(nrm[i1])
+                                + Vec3::from_array(nrm[i2]);
+                            let face_n = (b - a).cross(c - a);
+                            if face_n.dot(avg_n) < 0.0 {
+                                tri.swap(1, 2);
+                                touched += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Smooth protruding rectangular wrist cuff bars (`|x| >= 0.415, y ∈ [1.00, 1.22]`) so cuffs

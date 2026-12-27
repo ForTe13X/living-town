@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -1232,8 +1233,28 @@ fn generate_tangents(verts: &mut [Vertex], indices: &[u32]) {
     let _ = bevy_mikktspace::generate_tangents(&mut helper);
     for v in verts.iter_mut() {
         let len2 = v.tan[0] * v.tan[0] + v.tan[1] * v.tan[1] + v.tan[2] * v.tan[2];
-        if !v.tan.iter().all(|x| x.is_finite()) || len2 < 1e-6 {
-            v.tan = [1.0, 0.0, 0.0, 1.0];
+        if v.tan.iter().all(|x| x.is_finite()) && len2 > 1e-6 {
+            let len = len2.sqrt();
+            let sign = if v.tan[3] < 0.0 { -1.0 } else { 1.0 };
+            v.tan = [v.tan[0] / len, v.tan[1] / len, v.tan[2] / len, sign];
+        } else {
+            let n = normalize_or_up(v.nrm);
+            let up = if n[1].abs() < 0.9 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let cx = [
+                up[1] * n[2] - up[2] * n[1],
+                up[2] * n[0] - up[0] * n[2],
+                up[0] * n[1] - up[1] * n[0],
+            ];
+            let cl = (cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2]).sqrt();
+            v.tan = if cl > 1e-5 {
+                [cx[0] / cl, cx[1] / cl, cx[2] / cl, 1.0]
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            };
         }
     }
 }
@@ -1418,6 +1439,20 @@ fn decimate_cluster(
     if verts.is_empty() || indices.len() < 12 {
         return (verts.to_vec(), indices.to_vec());
     }
+    let tris = indices.len() / 3;
+    let target_verts = ((tris as f32 * target_ratio) * 0.7).max(8.0);
+    let cells_per_axis = target_verts.cbrt().clamp(3.0, 24.0);
+    decimate_cluster_with_cells(verts, indices, cells_per_axis)
+}
+
+fn decimate_cluster_with_cells(
+    verts: &[Vertex],
+    indices: &[u32],
+    cells_per_axis: f32,
+) -> (Vec<Vertex>, Vec<u32>) {
+    if verts.is_empty() || indices.len() < 12 {
+        return (verts.to_vec(), indices.to_vec());
+    }
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     for v in verts {
@@ -1431,9 +1466,6 @@ fn decimate_cluster(
         (bmax[1] - bmin[1]).max(1e-4),
         (bmax[2] - bmin[2]).max(1e-4),
     ];
-    let tris = indices.len() / 3;
-    let target_verts = ((tris as f32 * target_ratio) * 0.7).max(8.0);
-    let cells_per_axis = target_verts.cbrt().clamp(3.0, 24.0);
 
     let mut cell_map: HashMap<[i32; 3], usize> = HashMap::new();
     let mut out_verts: Vec<Vertex> = Vec::new();
@@ -2677,6 +2709,2184 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
     })
 }
 
+/// Per-GLB summary returned by [`remediate_glb_fab_debt`] (Wave 16 Pillar P30).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FabGlbRemediationReport {
+    pub file: String,
+    pub skipped: bool,
+    pub skip_reason: Option<String>,
+    pub modified: bool,
+    pub dry_run: bool,
+    pub generic_names_renamed: usize,
+    pub metallic_snapped: usize,
+    pub crushed_albedo_lifted: usize,
+    pub uv_prims_reprojected: usize,
+    pub lod1_added: bool,
+    pub lod0_tris: usize,
+    pub lod1_tris: usize,
+    pub collision_added: Option<String>,
+    pub meta_stamped: bool,
+}
+
+/// Aggregate summary returned by [`remediate_fab_batch`] across an asset directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct FabBatchRemediationReport {
+    pub assets_dir: String,
+    pub dry_run: bool,
+    pub total_glbs: usize,
+    pub processed_glbs: usize,
+    pub skipped_glbs: usize,
+    pub modified_glbs: usize,
+    pub total_generic_names_renamed: usize,
+    pub total_metallic_snapped: usize,
+    pub total_crushed_albedo_lifted: usize,
+    pub total_uv_prims_reprojected: usize,
+    pub total_lod1_added: usize,
+    pub total_ubx_added: usize,
+    pub total_ucp_added: usize,
+    pub total_meta_stamped: usize,
+    pub entries: Vec<FabGlbRemediationReport>,
+}
+
+const IDENTITY_MAT4: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+const FAB_NOMINAL_TEX_PX: f64 = 1024.0;
+/// Target texel density (`3.84 px/cm` = `384 px/m`), comfortably centered inside both
+/// `[2.56, 5.12]` (standard third-person / prop / foliage) and `[1.28, 5.12]` (architecture).
+/// On a `1024 px` texture this yields `384 / 1024 = 0.375 uv/m`; on `512 px` -> `0.75 uv/m`;
+/// on `256 px` -> `1.50 uv/m`.
+const FAB_TARGET_TEXEL_PX_PER_M: f64 = 384.0;
+
+#[inline]
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+#[inline]
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+fn is_character_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("characters"))
+    })
+}
+
+fn manifest_value_pins_glb(val: &Value, glb_norm: &str, rel_norm: &str, file_name: &str) -> bool {
+    match val {
+        Value::Object(map) => {
+            if map.get("sha256").and_then(|v| v.as_str()).is_some() {
+                for key in [
+                    "asset_path",
+                    "repo_path",
+                    "file",
+                    "mesh_asset_path",
+                    "mesh_file",
+                ] {
+                    if let Some(p) = map.get(key).and_then(|v| v.as_str()) {
+                        let p_norm = p.replace('\\', "/").to_ascii_lowercase();
+                        if p_norm == file_name
+                            || p_norm == rel_norm
+                            || p_norm.ends_with(&format!("/{rel_norm}"))
+                            || glb_norm.ends_with(&p_norm)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            map.values()
+                .any(|v| manifest_value_pins_glb(v, glb_norm, rel_norm, file_name))
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| manifest_value_pins_glb(v, glb_norm, rel_norm, file_name)),
+        _ => false,
+    }
+}
+
+/// Detect GLBs whose exact SHA-256 hash is pinned in `characters/character_manifest.json`
+/// (e.g., hand-socketed props like `prop_woven_market_tote.glb`) so Gate C2 / Gate 8 parity
+/// remains 100% bit-identical.
+fn is_character_manifest_sha256_pinned(glb_path: &Path) -> bool {
+    let Some(file_name) = glb_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    let glb_norm = glb_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mut cur = glb_path.parent();
+    for _ in 0..4 {
+        let Some(dir) = cur else {
+            break;
+        };
+        let cand = dir.join("characters").join("character_manifest.json");
+        if cand.is_file()
+            && let Ok(text) = fs::read_to_string(&cand)
+            && let Ok(manifest) = serde_json::from_str::<Value>(&text)
+        {
+            let rel_norm = glb_path
+                .strip_prefix(dir)
+                .map(|r| r.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+                .unwrap_or_else(|_| file_name.clone());
+            if manifest_value_pins_glb(&manifest, &glb_norm, &rel_norm, &file_name) {
+                return true;
+            }
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn has_non_empty_array(doc: &Value, key: &str) -> bool {
+    doc.get(key)
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+}
+
+fn has_morph_targets(doc: &Value) -> bool {
+    doc.get("meshes")
+        .and_then(|v| v.as_array())
+        .is_some_and(|meshes| {
+            meshes.iter().any(|m| {
+                m.get("primitives")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|prims| {
+                        prims.iter().any(|p| {
+                            p.get("targets")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|t| !t.is_empty())
+                        })
+                    })
+            })
+        })
+}
+
+fn is_generic_dcc_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("unnamed") {
+        return true;
+    }
+    if lower == "material" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("material.")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    let base = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(
+        base,
+        "box"
+            | "sphere"
+            | "cylinder"
+            | "plane"
+            | "cube"
+            | "cone"
+            | "torus"
+            | "mesh"
+            | "object"
+            | "node"
+            | "polysurface"
+            | "pcube"
+            | "pcylinder"
+            | "psphere"
+            | "circle"
+            | "icosphere"
+            | "grid"
+            | "empty"
+            | "armature"
+            | "default"
+            | "scene"
+            | "defaultmaterial"
+            | "lambert"
+            | "blinn"
+            | "phong"
+            | "standardmaterial"
+    )
+}
+
+fn classify_fab_asset_type(glb_path: &Path) -> &'static str {
+    let norm = glb_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if norm.contains("/characters/") || norm.starts_with("characters/") {
+        return "character";
+    }
+    if norm.contains("/vegetation/")
+        || norm.starts_with("vegetation/")
+        || [
+            "tree", "plant", "bush", "shrub", "flower", "hedge", "foliage", "clover", "fern",
+            "moss", "grass", "crop", "wheat", "corn", "vine", "linden", "oak", "birch", "conifer",
+            "cactus", "ficus", "juniper", "clump", "leaf", "leaves", "turf", "woodland",
+        ]
+        .iter()
+        .any(|kw| norm.contains(kw))
+    {
+        return "foliage";
+    }
+    if norm.contains("/surfaces/")
+        || norm.contains("/decals/")
+        || norm.starts_with("surfaces/")
+        || norm.starts_with("decals/")
+    {
+        return "surface_material";
+    }
+    if [
+        "wall",
+        "facade",
+        "door",
+        "window",
+        "stair",
+        "floor",
+        "roof",
+        "canopy",
+        "curb",
+        "paving",
+        "sett",
+        "plaza",
+        "dock",
+        "bridge",
+        "pillar",
+        "column",
+        "arch",
+        "partition",
+        "divider",
+        "panel",
+        "balustrade",
+        "fence",
+        "railing",
+        "gate",
+        "awning",
+        "shell",
+        "corrugated",
+        "masonry",
+        "slab",
+        "porch",
+        "deck",
+        "lift",
+        "elevator",
+        "track",
+        "tunnel",
+        "headhouse",
+        "kiosk",
+        "booth",
+        "stall",
+        "shed",
+        "barn",
+        "bay",
+        "frontage",
+        "parquet",
+        "terrazzo",
+        "limestone",
+        "concrete",
+        "stone",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw))
+    {
+        return "architecture";
+    }
+    if norm.contains("/models/") || norm.starts_with("models/") {
+        return "prop";
+    }
+    "model_3d"
+}
+
+fn texel_band_for_asset_type(asset_type: &str) -> (f64, f64) {
+    match asset_type {
+        "architecture" | "surface_material" => (1.28, 5.12),
+        _ => (2.56, 5.12),
+    }
+}
+
+fn resolve_base_color_uri(doc: &Value, mat_idx: usize) -> Option<String> {
+    let mat = doc
+        .get("materials")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(mat_idx))?;
+    let tex_idx = mat
+        .get("pbrMetallicRoughness")
+        .and_then(|p| p.get("baseColorTexture"))
+        .and_then(|t| t.get("index"))
+        .and_then(|v| v.as_u64())? as usize;
+    let tex = doc
+        .get("textures")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(tex_idx))?;
+    let src_idx = tex
+        .get("extensions")
+        .and_then(|e| e.get("KHR_texture_basisu"))
+        .and_then(|b| b.get("source"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| tex.get("source").and_then(|v| v.as_u64()))? as usize;
+    let img = doc
+        .get("images")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(src_idx))?;
+    img.get("uri").and_then(|v| v.as_str()).map(String::from)
+}
+
+fn is_shared_tiling_pbr_uri(uri: &str) -> bool {
+    let norm = uri.replace('\\', "/");
+    if !norm.contains("shared_pbr/") {
+        return false;
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    !fname.starts_with("emb_") && !fname.starts_with("char_")
+}
+
+fn read_ktx2_nominal_dim(glb_path: &Path, uri: &str) -> f64 {
+    if let Some(parent) = glb_path.parent() {
+        let tex_path = parent.join(uri);
+        if let Ok(bytes) = fs::read(&tex_path)
+            && bytes.len() >= 44
+            && bytes[0..12] == *b"\xABKTX 20\xBB\r\n\x1A\n"
+            && let (Ok(wb), Ok(hb)) = (bytes[20..24].try_into(), bytes[24..28].try_into())
+        {
+            let w = u32::from_le_bytes(wb);
+            let h = u32::from_le_bytes(hb);
+            if w > 0 && h > 0 {
+                return ((w as f64) * (h as f64)).sqrt();
+            }
+        }
+    }
+    FAB_NOMINAL_TEX_PX
+}
+
+fn node_matrix_4x4(node: &Value) -> [[f64; 4]; 4] {
+    if let Some(arr) = node.get("matrix").and_then(|v| v.as_array())
+        && arr.len() == 16
+    {
+        let mut m = [[0.0; 4]; 4];
+        for col in 0..4 {
+            for row in 0..4 {
+                m[row][col] = arr[col * 4 + row].as_f64().unwrap_or(0.0);
+            }
+        }
+        return m;
+    }
+    let t = node
+        .get("translation")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            [
+                a.first().and_then(|v| v.as_f64()).unwrap_or(0.0),
+                a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0),
+                a.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0),
+            ]
+        })
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let s = node
+        .get("scale")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            [
+                a.first().and_then(|v| v.as_f64()).unwrap_or(1.0),
+                a.get(1).and_then(|v| v.as_f64()).unwrap_or(1.0),
+                a.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0),
+            ]
+        })
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let q = node
+        .get("rotation")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            [
+                a.first().and_then(|v| v.as_f64()).unwrap_or(0.0),
+                a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0),
+                a.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0),
+                a.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0),
+            ]
+        })
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let ql = if ql > 1e-12 { ql } else { 1.0 };
+    let (x, y, z, w) = (q[0] / ql, q[1] / ql, q[2] / ql, q[3] / ql);
+    let (r00, r01, r02) = (
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - z * w),
+        2.0 * (x * z + y * w),
+    );
+    let (r10, r11, r12) = (
+        2.0 * (x * y + z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - x * w),
+    );
+    let (r20, r21, r22) = (
+        2.0 * (x * z - y * w),
+        2.0 * (y * z + x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    );
+    [
+        [r00 * s[0], r01 * s[1], r02 * s[2], t[0]],
+        [r10 * s[0], r11 * s[1], r12 * s[2], t[1]],
+        [r20 * s[0], r21 * s[1], r22 * s[2], t[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mul_mat4(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] =
+                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+fn transform_point_mat4(m: [[f64; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+    let (px, py, pz) = (p[0] as f64, p[1] as f64, p[2] as f64);
+    [
+        (m[0][0] * px + m[0][1] * py + m[0][2] * pz + m[0][3]) as f32,
+        (m[1][0] * px + m[1][1] * py + m[1][2] * pz + m[1][3]) as f32,
+        (m[2][0] * px + m[2][1] * py + m[2][2] * pz + m[2][3]) as f32,
+    ]
+}
+
+fn upper3_det_and_cofactor(m: [[f64; 4]; 4]) -> (f64, [[f64; 3]; 3]) {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    (det, [[c00, c01, c02], [c10, c11, c12], [c20, c21, c22]])
+}
+
+fn transform_normal_cofactor(cof: [[f64; 3]; 3], n: [f32; 3]) -> [f32; 3] {
+    let (nx, ny, nz) = (n[0] as f64, n[1] as f64, n[2] as f64);
+    let tx = (cof[0][0] * nx + cof[0][1] * ny + cof[0][2] * nz) as f32;
+    let ty = (cof[1][0] * nx + cof[1][1] * ny + cof[1][2] * nz) as f32;
+    let tz = (cof[2][0] * nx + cof[2][1] * ny + cof[2][2] * nz) as f32;
+    normalize_or_up([tx, ty, tz])
+}
+
+struct Scene0Stats {
+    scene0_tris: usize,
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    has_bounds: bool,
+    mesh_instances: Vec<(usize, [[f64; 4]; 4])>,
+}
+
+fn compute_scene0_stats(doc: &Value, bin: &[u8]) -> Result<Scene0Stats, String> {
+    let scenes = doc.get("scenes").and_then(|v| v.as_array());
+    let nodes = doc.get("nodes").and_then(|v| v.as_array());
+    let meshes = doc.get("meshes").and_then(|v| v.as_array());
+    let accessors = doc.get("accessors").and_then(|v| v.as_array());
+
+    let mut stats = Scene0Stats {
+        scene0_tris: 0,
+        bounds_min: [f64::INFINITY; 3],
+        bounds_max: [f64::NEG_INFINITY; 3],
+        has_bounds: false,
+        mesh_instances: Vec::new(),
+    };
+
+    if let (Some(scenes), Some(nodes), Some(meshes)) = (scenes, nodes, meshes)
+        && let Some(scene0) = scenes.first()
+        && let Some(root_nodes) = scene0.get("nodes").and_then(|v| v.as_array())
+    {
+        let mut stack: Vec<(usize, [[f64; 4]; 4])> = root_nodes
+            .iter()
+            .filter_map(|v| v.as_u64().map(|ni| (ni as usize, IDENTITY_MAT4)))
+            .collect();
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        while let Some((ni, parent)) = stack.pop() {
+            if !seen.insert(ni) {
+                continue;
+            }
+            let Some(node) = nodes.get(ni) else {
+                continue;
+            };
+            let world = mul_mat4(parent, node_matrix_4x4(node));
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for ch in children {
+                    if let Some(ci) = ch.as_u64() {
+                        stack.push((ci as usize, world));
+                    }
+                }
+            }
+            if let Some(mi) = node.get("mesh").and_then(|v| v.as_u64()) {
+                let mi = mi as usize;
+                stats.mesh_instances.push((mi, world));
+                if let Some(mesh) = meshes.get(mi)
+                    && let Some(prims) = mesh.get("primitives").and_then(|v| v.as_array())
+                {
+                    for prim in prims {
+                        let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
+                        if mode == 4 {
+                            if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
+                                let count = accessors
+                                    .and_then(|a| a.get(idx_acc as usize))
+                                    .and_then(|acc| acc.get("count"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                                    as usize;
+                                stats.scene0_tris += count / 3;
+                            } else if let Some(pos_acc) = prim
+                                .get("attributes")
+                                .and_then(|a| a.get("POSITION"))
+                                .and_then(|v| v.as_u64())
+                            {
+                                let count = accessors
+                                    .and_then(|a| a.get(pos_acc as usize))
+                                    .and_then(|acc| acc.get("count"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                                    as usize;
+                                stats.scene0_tris += count / 3;
+                            }
+                        }
+                        if let Some(pos_acc) = prim
+                            .get("attributes")
+                            .and_then(|a| a.get("POSITION"))
+                            .and_then(|v| v.as_u64())
+                        {
+                            let pts = read_vec3_f32(doc, bin, pos_acc as usize)?;
+                            for p in pts {
+                                let px = p[0] as f64;
+                                let py = p[1] as f64;
+                                let pz = p[2] as f64;
+                                let wx = world[0][0] * px
+                                    + world[0][1] * py
+                                    + world[0][2] * pz
+                                    + world[0][3];
+                                let wy = world[1][0] * px
+                                    + world[1][1] * py
+                                    + world[1][2] * pz
+                                    + world[1][3];
+                                let wz = world[2][0] * px
+                                    + world[2][1] * py
+                                    + world[2][2] * pz
+                                    + world[2][3];
+                                stats.bounds_min[0] = stats.bounds_min[0].min(wx);
+                                stats.bounds_min[1] = stats.bounds_min[1].min(wy);
+                                stats.bounds_min[2] = stats.bounds_min[2].min(wz);
+                                stats.bounds_max[0] = stats.bounds_max[0].max(wx);
+                                stats.bounds_max[1] = stats.bounds_max[1].max(wy);
+                                stats.bounds_max[2] = stats.bounds_max[2].max(wz);
+                                stats.has_bounds = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to accessor min/max if scene0 had no vertex bounds
+    if !stats.has_bounds
+        && let (Some(meshes), Some(accessors)) = (meshes, accessors)
+    {
+        for mesh in meshes {
+            if let Some(prims) = mesh.get("primitives").and_then(|v| v.as_array()) {
+                for prim in prims {
+                    if let Some(pos_acc) = prim
+                        .get("attributes")
+                        .and_then(|a| a.get("POSITION"))
+                        .and_then(|v| v.as_u64())
+                        && let Some(acc) = accessors.get(pos_acc as usize)
+                        && let (Some(amin), Some(amax)) = (
+                            acc.get("min").and_then(|v| v.as_array()),
+                            acc.get("max").and_then(|v| v.as_array()),
+                        )
+                        && amin.len() == 3
+                        && amax.len() == 3
+                    {
+                        for i in 0..3 {
+                            if let (Some(lo), Some(hi)) = (amin[i].as_f64(), amax[i].as_f64()) {
+                                stats.bounds_min[i] = stats.bounds_min[i].min(lo);
+                                stats.bounds_max[i] = stats.bounds_max[i].max(hi);
+                                stats.has_bounds = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len().is_multiple_of(2) {
+        0.5 * (vals[mid - 1] + vals[mid])
+    } else {
+        vals[mid]
+    }
+}
+
+struct PrimUvMetrics {
+    stretch_median: f64,
+    td_weighted: f64,
+    td_median: f64,
+    degen_uv0_tris: usize,
+    valid_tris: usize,
+}
+
+fn measure_prim_uv_metrics(
+    positions: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+    tex_dim: f64,
+) -> PrimUvMetrics {
+    let px_scale = tex_dim / 100.0;
+    let tex_area_px2 = tex_dim * tex_dim;
+    let mut td_samples = Vec::new();
+    let mut stretch_samples = Vec::new();
+    let mut area3d_sum = 0.0_f64;
+    let mut uv_px2_sum = 0.0_f64;
+    let mut degen_uv0_tris = 0usize;
+    let mut valid_tris = 0usize;
+
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= positions.len()
+            || i1 >= positions.len()
+            || i2 >= positions.len()
+            || i0 >= uvs.len()
+            || i1 >= uvs.len()
+            || i2 >= uvs.len()
+        {
+            continue;
+        }
+        let (p0, p1, p2) = (positions[i0], positions[i1], positions[i2]);
+        let (ax, ay, az) = (
+            (p1[0] - p0[0]) as f64,
+            (p1[1] - p0[1]) as f64,
+            (p1[2] - p0[2]) as f64,
+        );
+        let (bx, by, bz) = (
+            (p2[0] - p0[0]) as f64,
+            (p2[1] - p0[1]) as f64,
+            (p2[2] - p0[2]) as f64,
+        );
+        let (cx, cy, cz) = (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
+        let area3d = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+        if area3d <= 1e-10 {
+            continue;
+        }
+        valid_tris += 1;
+        let (u0, u1, u2) = (uvs[i0], uvs[i1], uvs[i2]);
+        let du1 = (u1[0] - u0[0]) as f64;
+        let dv1 = (u1[1] - u0[1]) as f64;
+        let du2 = (u2[0] - u0[0]) as f64;
+        let dv2 = (u2[1] - u0[1]) as f64;
+        let uv_area = 0.5 * (du1 * dv2 - dv1 * du2).abs();
+        if uv_area < 1e-10 {
+            degen_uv0_tris += 1;
+            continue;
+        }
+        let uv_per_m = (uv_area / area3d).sqrt();
+        td_samples.push(uv_per_m * px_scale);
+        area3d_sum += area3d;
+        uv_px2_sum += uv_area * tex_area_px2;
+
+        let e01 = (ax * ax + ay * ay + az * az).sqrt();
+        let e02 = (bx * bx + by * by + bz * bz).sqrt();
+        let (dx12, dy12, dz12) = (
+            (p2[0] - p1[0]) as f64,
+            (p2[1] - p1[1]) as f64,
+            (p2[2] - p1[2]) as f64,
+        );
+        let e12 = (dx12 * dx12 + dy12 * dy12 + dz12 * dz12).sqrt();
+        let u01 = du1.hypot(dv1);
+        let u02 = du2.hypot(dv2);
+        let u12 = ((u2[0] - u1[0]) as f64).hypot((u2[1] - u1[1]) as f64);
+        let mut ratios = [0.0_f64; 3];
+        let mut r_count = 0usize;
+        for (ue, pe) in [(u01, e01), (u02, e02), (u12, e12)] {
+            if pe > 1e-7 && ue > 1e-9 {
+                ratios[r_count] = ue / pe;
+                r_count += 1;
+            }
+        }
+        if r_count >= 2 {
+            let mut rmin = ratios[0];
+            let mut rmax = ratios[0];
+            for &r in &ratios[1..r_count] {
+                rmin = rmin.min(r);
+                rmax = rmax.max(r);
+            }
+            if rmin > 0.0 {
+                stretch_samples.push(rmax / rmin);
+            }
+        }
+    }
+
+    let td_weighted = if area3d_sum > 1e-10 && uv_px2_sum > 0.0 {
+        (uv_px2_sum / (area3d_sum * 10_000.0)).sqrt()
+    } else {
+        0.0
+    };
+    let td_median = median_f64(&mut td_samples);
+    let stretch_median = if stretch_samples.is_empty() {
+        1.0
+    } else {
+        median_f64(&mut stretch_samples)
+    };
+
+    PrimUvMetrics {
+        stretch_median,
+        td_weighted,
+        td_median,
+        degen_uv0_tris,
+        valid_tris,
+    }
+}
+
+fn dominant_tri_axis(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> (u8, [f64; 3], f64) {
+    let e1 = [
+        (p1[0] - p0[0]) as f64,
+        (p1[1] - p0[1]) as f64,
+        (p1[2] - p0[2]) as f64,
+    ];
+    let e2 = [
+        (p2[0] - p0[0]) as f64,
+        (p2[1] - p0[1]) as f64,
+        (p2[2] - p0[2]) as f64,
+    ];
+    let fnrm = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let len = (fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]).sqrt();
+    let ax = fnrm[0].abs();
+    let ay = fnrm[1].abs();
+    let az = fnrm[2].abs();
+    let axis = if ay >= ax && ay >= az {
+        1u8
+    } else if ax >= az {
+        0u8
+    } else {
+        2u8
+    };
+    (axis, fnrm, 0.5 * len)
+}
+
+fn project_axis_uv(pos: [f32; 3], axis: u8, uv_scale: f32) -> [f32; 2] {
+    match axis {
+        1 => [pos[0] * uv_scale, pos[2] * uv_scale],
+        0 => [pos[2] * uv_scale, pos[1] * uv_scale],
+        _ => [pos[0] * uv_scale, pos[1] * uv_scale],
+    }
+}
+
+/// Compute local isometric orthonormal 2D triangle UVs centered on `anchor_uv` with guaranteed
+/// non-degenerate `uv_area >= 2e-9` and `1.0x` stretch for microscopic sliver triangles.
+fn local_isometric_tri_uvs(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    fnrm: [f64; 3],
+    area3d: f64,
+    uv_scale: f64,
+    anchor_uv: [f32; 2],
+) -> [[f32; 2]; 3] {
+    let e1 = [
+        (p1[0] - p0[0]) as f64,
+        (p1[1] - p0[1]) as f64,
+        (p1[2] - p0[2]) as f64,
+    ];
+    let e2 = [
+        (p2[0] - p0[0]) as f64,
+        (p2[1] - p0[1]) as f64,
+        (p2[2] - p0[2]) as f64,
+    ];
+    let eps = anchor_uv[0].abs().max(anchor_uv[1].abs()).max(1.0) * 1e-3;
+    let safe_tri = [
+        anchor_uv,
+        [anchor_uv[0] + eps, anchor_uv[1]],
+        [anchor_uv[0], anchor_uv[1] + eps],
+    ];
+    let e1_len = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
+    let n_len = (fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]).sqrt();
+    if e1_len <= 1e-12 || n_len <= 1e-12 || area3d <= 1e-12 {
+        return safe_tri;
+    }
+    let t = [e1[0] / e1_len, e1[1] / e1_len, e1[2] / e1_len];
+    let n = [fnrm[0] / n_len, fnrm[1] / n_len, fnrm[2] / n_len];
+    let b = [
+        n[1] * t[2] - n[2] * t[1],
+        n[2] * t[0] - n[0] * t[2],
+        n[0] * t[1] - n[1] * t[0],
+    ];
+    let local_scale = (2.0e-9_f64 / area3d).sqrt().max(uv_scale);
+    let x1 = e1_len * local_scale;
+    let x2 = (e2[0] * t[0] + e2[1] * t[1] + e2[2] * t[2]) * local_scale;
+    let y2 = (e2[0] * b[0] + e2[1] * b[1] + e2[2] * b[2]) * local_scale;
+    let cx = (x1 + x2) / 3.0;
+    let cy = y2 / 3.0;
+    let cand = [
+        [anchor_uv[0] - cx as f32, anchor_uv[1] - cy as f32],
+        [anchor_uv[0] + (x1 - cx) as f32, anchor_uv[1] - cy as f32],
+        [
+            anchor_uv[0] + (x2 - cx) as f32,
+            anchor_uv[1] + (y2 - cy) as f32,
+        ],
+    ];
+    let uv_area_f32 = 0.5
+        * (((cand[1][0] - cand[0][0]) as f64) * ((cand[2][1] - cand[0][1]) as f64)
+            - ((cand[1][1] - cand[0][1]) as f64) * ((cand[2][0] - cand[0][0]) as f64))
+            .abs();
+    if uv_area_f32 >= 1e-8 && cand.iter().flatten().all(|v| v.is_finite()) {
+        cand
+    } else {
+        safe_tri
+    }
+}
+
+struct RebuiltFabPrim {
+    verts: Vec<Vertex>,
+    uv1: Option<Vec<[f32; 2]>>,
+    indices: Vec<u32>,
+    has_color0: bool,
+    mat_idx: Option<usize>,
+    extras: Option<Value>,
+}
+
+/// Isometric dominant-face-axis `box_triplanar_uv` projection at `uv_scale`, preserving exact
+/// `POSITION`, `NORMAL`, `COLOR_0`, and optional `TEXCOORD_1` while guaranteeing zero degenerate
+/// UV0 triangles, <= 1.73x stretch, zero unreferenced vertices, and unit-length MikkTSpace tangents.
+fn reproject_prim_triplanar_uv(
+    verts: &[Vertex],
+    uv1: Option<&[[f32; 2]]>,
+    indices: &[u32],
+    has_color0: bool,
+    mat_idx: Option<usize>,
+    extras: Option<Value>,
+    uv_scale: f32,
+) -> RebuiltFabPrim {
+    let mut out_verts: Vec<Vertex> = Vec::with_capacity(verts.len());
+    let mut out_uv1: Option<Vec<[f32; 2]>> = uv1.map(|u| Vec::with_capacity(u.len()));
+    let mut out_indices: Vec<u32> = Vec::with_capacity(indices.len());
+    let mut seam_map: HashMap<(usize, u8), u32> = HashMap::with_capacity(verts.len());
+
+    let mut get_or_insert =
+        |old_vi: usize, axis: u8, ov: &mut Vec<Vertex>, ouv1: &mut Option<Vec<[f32; 2]>>| -> u32 {
+            if let Some(&ni) = seam_map.get(&(old_vi, axis)) {
+                return ni;
+            }
+            let mut v = verts[old_vi];
+            v.uv = project_axis_uv(v.pos, axis, uv_scale);
+            let ni = ov.len() as u32;
+            ov.push(v);
+            if let (Some(dst), Some(src)) = (ouv1.as_mut(), uv1) {
+                dst.push(src[old_vi]);
+            }
+            seam_map.insert((old_vi, axis), ni);
+            ni
+        };
+
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (verts[i0].pos, verts[i1].pos, verts[i2].pos);
+        let (axis, fnrm, area3d) = dominant_tri_axis(p0, p1, p2);
+        let u0 = project_axis_uv(p0, axis, uv_scale);
+        let u1 = project_axis_uv(p1, axis, uv_scale);
+        let u2 = project_axis_uv(p2, axis, uv_scale);
+        let uv_area = 0.5
+            * (((u1[0] - u0[0]) as f64) * ((u2[1] - u0[1]) as f64)
+                - ((u1[1] - u0[1]) as f64) * ((u2[0] - u0[0]) as f64))
+                .abs();
+
+        if area3d > 1e-10 && uv_area < 1e-9 {
+            let local_uvs = local_isometric_tri_uvs(
+                p0,
+                p1,
+                p2,
+                fnrm,
+                area3d,
+                uv_scale as f64,
+                [(u0[0] + u1[0] + u2[0]) / 3.0, (u0[1] + u1[1] + u2[1]) / 3.0],
+            );
+            for (k, &old_vi) in [i0, i1, i2].iter().enumerate() {
+                let mut v = verts[old_vi];
+                v.uv = local_uvs[k];
+                let ni = out_verts.len() as u32;
+                out_verts.push(v);
+                if let (Some(dst), Some(src)) = (out_uv1.as_mut(), uv1) {
+                    dst.push(src[old_vi]);
+                }
+                out_indices.push(ni);
+            }
+        } else {
+            let n0 = get_or_insert(i0, axis, &mut out_verts, &mut out_uv1);
+            let n1 = get_or_insert(i1, axis, &mut out_verts, &mut out_uv1);
+            let n2 = get_or_insert(i2, axis, &mut out_verts, &mut out_uv1);
+            out_indices.extend_from_slice(&[n0, n1, n2]);
+        }
+    }
+
+    generate_tangents(&mut out_verts, &out_indices);
+    RebuiltFabPrim {
+        verts: out_verts,
+        uv1: out_uv1,
+        indices: out_indices,
+        has_color0,
+        mat_idx,
+        extras,
+    }
+}
+
+/// Sanitize a decimated LOD1 primitive so it strictly guarantees:
+/// - 0 geometrically degenerate triangles (`area3d <= 1e-10`)
+/// - 0 flipped-normal triangles (`dot(face_n, avg_vert_n) >= 0`)
+/// - 0 degenerate UV0 triangles (`uv_area >= 1e-9` whenever `area3d > 1e-10`)
+/// - 0 unreferenced vertices
+/// - monochrome `COLOR_0` >= 0.60 (Gate 6 double-AO guard)
+/// - finite unit-length MikkTSpace tangents
+fn sanitize_lod1_prim(
+    verts: &[Vertex],
+    indices: &[u32],
+    has_color0: bool,
+    is_shared_tiling: bool,
+    tex_dim: f64,
+    mat_idx: Option<usize>,
+) -> RebuiltFabPrim {
+    // 1. Filter out degenerate 3D triangles and fix any flipped winding relative to vertex normals.
+    let mut work_verts: Vec<Vertex> = verts
+        .iter()
+        .map(|v| {
+            let mut c = *v;
+            c.nrm = normalize_or_up(c.nrm);
+            c
+        })
+        .collect();
+    let mut work_indices: Vec<u32> = Vec::with_capacity(indices.len());
+    let mut non_degen_uv_per_m: Vec<f64> = Vec::new();
+
+    for tri in indices.chunks_exact(3) {
+        let (a, mut b, mut c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= work_verts.len()
+            || b >= work_verts.len()
+            || c >= work_verts.len()
+            || a == b
+            || b == c
+            || a == c
+        {
+            continue;
+        }
+        let (p0, p1, p2) = (work_verts[a].pos, work_verts[b].pos, work_verts[c].pos);
+        let (_, fnrm, area3d) = dominant_tri_axis(p0, p1, p2);
+        if area3d <= 1e-10 {
+            continue;
+        }
+        let avg_n = [
+            (work_verts[a].nrm[0] + work_verts[b].nrm[0] + work_verts[c].nrm[0]) as f64,
+            (work_verts[a].nrm[1] + work_verts[b].nrm[1] + work_verts[c].nrm[1]) as f64,
+            (work_verts[a].nrm[2] + work_verts[b].nrm[2] + work_verts[c].nrm[2]) as f64,
+        ];
+        let avg_len = (avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2]).sqrt();
+        if avg_len > 1e-4 {
+            let dot = fnrm[0] * avg_n[0] + fnrm[1] * avg_n[1] + fnrm[2] * avg_n[2];
+            if dot < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+            }
+            work_indices.extend_from_slice(&[a as u32, b as u32, c as u32]);
+        } else {
+            let fn_len = (fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]).sqrt();
+            let unit_fn = [
+                (fnrm[0] / fn_len) as f32,
+                (fnrm[1] / fn_len) as f32,
+                (fnrm[2] / fn_len) as f32,
+            ];
+            for old_vi in [a, b, c] {
+                let mut v = work_verts[old_vi];
+                v.nrm = unit_fn;
+                let ni = work_verts.len() as u32;
+                work_verts.push(v);
+                work_indices.push(ni);
+            }
+        }
+        let (u0, u1, u2) = (work_verts[a].uv, work_verts[b].uv, work_verts[c].uv);
+        let uv_area = 0.5
+            * (((u1[0] - u0[0]) as f64) * ((u2[1] - u0[1]) as f64)
+                - ((u1[1] - u0[1]) as f64) * ((u2[0] - u0[0]) as f64))
+                .abs();
+        if uv_area >= 1e-10 {
+            non_degen_uv_per_m.push((uv_area / area3d).sqrt());
+        }
+    }
+
+    // 2. Ensure zero degenerate UV0 triangles (shared tiling uses clean isometric triplanar;
+    // unique/emb textures preserve clustered UVs and only locally repair collapsed UV0 triangles).
+    let mut final_prim = if is_shared_tiling {
+        let uv_scale = (FAB_TARGET_TEXEL_PX_PER_M / tex_dim) as f32;
+        reproject_prim_triplanar_uv(
+            &work_verts,
+            None,
+            &work_indices,
+            has_color0,
+            mat_idx,
+            None,
+            uv_scale,
+        )
+    } else {
+        let med_uv_scale = if non_degen_uv_per_m.is_empty() {
+            0.5_f64
+        } else {
+            median_f64(&mut non_degen_uv_per_m).clamp(0.05, 10.0)
+        };
+        let mut fixed_indices = Vec::with_capacity(work_indices.len());
+        for tri in work_indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (p0, p1, p2) = (work_verts[a].pos, work_verts[b].pos, work_verts[c].pos);
+            let (u0, u1, u2) = (work_verts[a].uv, work_verts[b].uv, work_verts[c].uv);
+            let uv_area = 0.5
+                * (((u1[0] - u0[0]) as f64) * ((u2[1] - u0[1]) as f64)
+                    - ((u1[1] - u0[1]) as f64) * ((u2[0] - u0[0]) as f64))
+                    .abs();
+            if uv_area < 1e-9 {
+                let (_, fnrm, area3d) = dominant_tri_axis(p0, p1, p2);
+                let anchor = [(u0[0] + u1[0] + u2[0]) / 3.0, (u0[1] + u1[1] + u2[1]) / 3.0];
+                let local_uvs =
+                    local_isometric_tri_uvs(p0, p1, p2, fnrm, area3d, med_uv_scale, anchor);
+                for (k, &old_vi) in [a, b, c].iter().enumerate() {
+                    let mut v = work_verts[old_vi];
+                    v.uv = local_uvs[k];
+                    let ni = work_verts.len() as u32;
+                    work_verts.push(v);
+                    fixed_indices.push(ni);
+                }
+            } else {
+                fixed_indices.extend_from_slice(tri);
+            }
+        }
+        // Compact unreferenced vertices
+        let mut remap = vec![u32::MAX; work_verts.len()];
+        let mut compacted = Vec::with_capacity(work_verts.len());
+        for idx in &mut fixed_indices {
+            let u = *idx as usize;
+            if remap[u] == u32::MAX {
+                remap[u] = compacted.len() as u32;
+                compacted.push(work_verts[u]);
+            }
+            *idx = remap[u];
+        }
+        generate_tangents(&mut compacted, &fixed_indices);
+        RebuiltFabPrim {
+            verts: compacted,
+            uv1: None,
+            indices: fixed_indices,
+            has_color0,
+            mat_idx,
+            extras: None,
+        }
+    };
+
+    // 3. Guard monochrome COLOR_0 >= 0.60 so Gate 6 never fails on averaged cluster vertices.
+    if final_prim.has_color0 && !final_prim.verts.is_empty() {
+        let max_chroma = final_prim
+            .verts
+            .iter()
+            .map(|v| {
+                let hi = v.col[0].max(v.col[1]).max(v.col[2]);
+                let lo = v.col[0].min(v.col[1]).min(v.col[2]);
+                hi - lo
+            })
+            .fold(0.0_f32, f32::max);
+        if max_chroma <= 0.025 {
+            for v in &mut final_prim.verts {
+                for ch in &mut v.col[0..3] {
+                    if *ch < 0.60 {
+                        *ch = 0.60;
+                    }
+                }
+            }
+        }
+    }
+
+    final_prim
+}
+
+fn decimate_prim_to_target(
+    verts: &[Vertex],
+    indices: &[u32],
+    target_ratio: f32,
+    has_color0: bool,
+    is_shared_tiling: bool,
+    tex_dim: f64,
+    mat_idx: Option<usize>,
+) -> RebuiltFabPrim {
+    let orig_tris = indices.len() / 3;
+    if orig_tris < 12 {
+        return sanitize_lod1_prim(
+            verts,
+            indices,
+            has_color0,
+            is_shared_tiling,
+            tex_dim,
+            mat_idx,
+        );
+    }
+    let target_tris = ((orig_tris as f32) * target_ratio).round().max(4.0) as usize;
+    let lo_goal = ((orig_tris as f32) * 0.38).floor().max(2.0) as usize;
+    let hi_goal = ((orig_tris as f32) * 0.50).ceil().max(lo_goal as f32) as usize;
+
+    let mut lo = 1.5_f32;
+    let mut hi = 96.0_f32;
+    let mut best: Option<(usize, Vec<Vertex>, Vec<u32>)> = None;
+
+    let score_candidate = |tris: usize| -> (u8, usize) {
+        if tris >= lo_goal && tris <= hi_goal {
+            (0, tris.abs_diff(target_tris))
+        } else {
+            (1, tris.abs_diff(target_tris))
+        }
+    };
+
+    for _ in 0..9 {
+        let mid = 0.5 * (lo + hi);
+        let (dv, di) = decimate_cluster_with_cells(verts, indices, mid);
+        let tris = di.len() / 3;
+        if tris > 0 && tris < orig_tris {
+            let take = match &best {
+                None => true,
+                Some((bt, _, _)) => score_candidate(tris) < score_candidate(*bt),
+            };
+            if take {
+                best = Some((tris, dv, di));
+            }
+        }
+        if tris > target_tris {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+
+    // Fallback to classic decimate_cluster if binary search did not find a strictly smaller mesh
+    let (chosen_v, chosen_i) = match best {
+        Some((_, dv, di)) => (dv, di),
+        None => decimate_cluster(verts, indices, target_ratio),
+    };
+    sanitize_lod1_prim(
+        &chosen_v,
+        &chosen_i,
+        has_color0,
+        is_shared_tiling,
+        tex_dim,
+        mat_idx,
+    )
+}
+
+fn strip_lod_suffix(stem: &str) -> &str {
+    let lower = stem.to_ascii_lowercase();
+    for suffix in ["_lod0", "_lod1", "_lod2", "_lod3"] {
+        if lower.ends_with(suffix) {
+            return &stem[..stem.len() - suffix.len()];
+        }
+    }
+    stem
+}
+
+fn has_sibling_lod_file(glb_path: &Path) -> bool {
+    let Some(parent) = glb_path.parent() else {
+        return false;
+    };
+    let Some(stem) = glb_path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(self_name) = glb_path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let base = strip_lod_suffix(stem);
+    for lvl in 0..=3 {
+        let cand_name = format!("{base}_lod{lvl}.glb");
+        if !cand_name.eq_ignore_ascii_case(self_name) && parent.join(&cand_name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_lod_levels(doc: &Value, glb_path: &Path) -> Vec<String> {
+    let mut levels: BTreeSet<String> = BTreeSet::new();
+    levels.insert("LOD0".to_string());
+    if let Some(meshes) = doc.get("meshes").and_then(|v| v.as_array()) {
+        for m in meshes {
+            let ml = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ml.contains("_lod1") {
+                levels.insert("LOD1".to_string());
+            }
+            if ml.contains("_lod2") {
+                levels.insert("LOD2".to_string());
+            }
+            if ml.contains("_lod3") {
+                levels.insert("LOD3".to_string());
+            }
+        }
+    }
+    if let (Some(parent), Some(stem), Some(self_name)) = (
+        glb_path.parent(),
+        glb_path.file_stem().and_then(|s| s.to_str()),
+        glb_path.file_name().and_then(|s| s.to_str()),
+    ) {
+        let base = strip_lod_suffix(stem);
+        for lvl in 0..=3 {
+            let cand = format!("{base}_lod{lvl}.glb");
+            if !cand.eq_ignore_ascii_case(self_name) && parent.join(&cand).is_file() {
+                levels.insert(format!("LOD{lvl}"));
+            }
+        }
+    }
+    levels.into_iter().collect()
+}
+
+struct ParsedFabPrim {
+    verts: Vec<Vertex>,
+    uv1: Option<Vec<[f32; 2]>>,
+    indices: Vec<u32>,
+    has_color0: bool,
+}
+
+fn read_prim_to_vertices(doc: &Value, bin: &[u8], prim: &Value) -> Result<ParsedFabPrim, String> {
+    let attrs = prim
+        .get("attributes")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "primitive missing attributes".to_string())?;
+    let pos_idx = attrs
+        .get("POSITION")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "primitive missing POSITION".to_string())? as usize;
+    let positions = read_vec3_f32(doc, bin, pos_idx)?;
+    let v_count = positions.len();
+    let indices: Vec<u32> = if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
+        read_indices(doc, bin, idx_acc as usize)?
+    } else {
+        (0..v_count as u32).collect()
+    };
+
+    let mut normals = if let Some(n_acc) = attrs.get("NORMAL").and_then(|v| v.as_u64()) {
+        read_vec3_f32(doc, bin, n_acc as usize)?
+    } else {
+        let mut derived = vec![[0.0, 1.0, 0.0]; v_count];
+        for tri in indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 < v_count && i1 < v_count && i2 < v_count {
+                let (_, fnrm, area) =
+                    dominant_tri_axis(positions[i0], positions[i1], positions[i2]);
+                if area > 1e-10 {
+                    let n = normalize_or_up([fnrm[0] as f32, fnrm[1] as f32, fnrm[2] as f32]);
+                    derived[i0] = n;
+                    derived[i1] = n;
+                    derived[i2] = n;
+                }
+            }
+        }
+        derived
+    };
+    for n in &mut normals {
+        *n = normalize_or_up(*n);
+    }
+
+    let uvs = if let Some(u_acc) = attrs.get("TEXCOORD_0").and_then(|v| v.as_u64()) {
+        Some(read_vec2_f32(doc, bin, u_acc as usize)?)
+    } else {
+        None
+    };
+    let uv1 = if let Some(u1_acc) = attrs.get("TEXCOORD_1").and_then(|v| v.as_u64()) {
+        Some(read_vec2_f32(doc, bin, u1_acc as usize)?)
+    } else {
+        None
+    };
+    let cols = if let Some(c_acc) = attrs.get("COLOR_0").and_then(|v| v.as_u64()) {
+        Some(read_vec4_f32(doc, bin, c_acc as usize)?)
+    } else {
+        None
+    };
+    let tans = if let Some(t_acc) = attrs.get("TANGENT").and_then(|v| v.as_u64()) {
+        Some(read_vec4_f32(doc, bin, t_acc as usize)?)
+    } else {
+        None
+    };
+
+    let mut verts = Vec::with_capacity(v_count);
+    for i in 0..v_count {
+        verts.push(Vertex {
+            pos: positions[i],
+            nrm: normals[i],
+            uv: uvs.as_ref().map(|u| u[i]).unwrap_or([0.0, 0.0]),
+            col: cols.as_ref().map(|c| c[i]).unwrap_or([1.0, 1.0, 1.0, 1.0]),
+            tan: tans.as_ref().map(|t| t[i]).unwrap_or([1.0, 0.0, 0.0, 1.0]),
+            joints: [0; 4],
+            weights: [0.0; 4],
+        });
+    }
+    Ok(ParsedFabPrim {
+        verts,
+        uv1,
+        indices,
+        has_color0: cols.is_some(),
+    })
+}
+
+fn copy_accessor_preserving_target(
+    doc: &Value,
+    bin: &[u8],
+    acc_idx: usize,
+    bb: &mut BinBuilder,
+    cache: &mut HashMap<usize, usize>,
+) -> Result<usize, String> {
+    if let Some(&existing) = cache.get(&acc_idx) {
+        return Ok(existing);
+    }
+    let acc = doc
+        .get("accessors")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(acc_idx))
+        .ok_or_else(|| format!("missing accessor {acc_idx}"))?;
+    let bv_idx = acc
+        .get("bufferView")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("accessor {acc_idx} missing bufferView"))? as usize;
+    let target = doc
+        .get("bufferViews")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(bv_idx))
+        .and_then(|bv| bv.get("target"))
+        .and_then(|v| v.as_u64());
+    let (off, stride, count, comp, ty, normalized) = accessor_slice(doc, acc_idx)?;
+    let elem_count = match ty.as_str() {
+        "SCALAR" => 1,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" | "MAT2" => 4,
+        "MAT3" => 9,
+        "MAT4" => 16,
+        other => return Err(format!("unsupported accessor type {other}")),
+    };
+    let comp_bytes = match comp {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        other => return Err(format!("unsupported accessor componentType {other}")),
+    };
+    let elem_bytes = elem_count * comp_bytes;
+    let mut raw = Vec::with_capacity(count * elem_bytes);
+    for i in 0..count {
+        let s = off + i * stride;
+        if s + elem_bytes > bin.len() {
+            return Err(format!(
+                "accessor {acc_idx} element {i} at {s}..{} exceeds bin len {}",
+                s + elem_bytes,
+                bin.len()
+            ));
+        }
+        raw.extend_from_slice(&bin[s..s + elem_bytes]);
+    }
+    let view = bb.push_view(&raw, target);
+    let mut new_acc = Map::new();
+    new_acc.insert("bufferView".into(), json!(view));
+    new_acc.insert("componentType".into(), json!(comp));
+    new_acc.insert("count".into(), json!(count));
+    new_acc.insert("type".into(), json!(ty));
+    if normalized {
+        new_acc.insert("normalized".into(), json!(true));
+    }
+    if let Some(min_v) = acc.get("min") {
+        new_acc.insert("min".into(), min_v.clone());
+    }
+    if let Some(max_v) = acc.get("max") {
+        new_acc.insert("max".into(), max_v.clone());
+    }
+    let new_idx = bb.accessors.len();
+    bb.accessors.push(Value::Object(new_acc));
+    cache.insert(acc_idx, new_idx);
+    Ok(new_idx)
+}
+
+fn emit_rebuilt_fab_prim(prim: &RebuiltFabPrim, bb: &mut BinBuilder) -> Value {
+    let pos: Vec<[f32; 3]> = prim.verts.iter().map(|v| v.pos).collect();
+    let nrm: Vec<[f32; 3]> = prim.verts.iter().map(|v| v.nrm).collect();
+    let uv0: Vec<[f32; 2]> = prim.verts.iter().map(|v| v.uv).collect();
+    let tan: Vec<[f32; 4]> = prim.verts.iter().map(|v| v.tan).collect();
+    let mut attrs = Map::new();
+    attrs.insert("POSITION".into(), json!(bb.push_vec3(&pos, true)));
+    attrs.insert("NORMAL".into(), json!(bb.push_vec3(&nrm, false)));
+    attrs.insert("TEXCOORD_0".into(), json!(bb.push_vec2(&uv0)));
+    if let Some(uv1) = &prim.uv1 {
+        attrs.insert("TEXCOORD_1".into(), json!(bb.push_vec2(uv1)));
+    }
+    if prim.has_color0 {
+        let col: Vec<[f32; 4]> = prim.verts.iter().map(|v| v.col).collect();
+        attrs.insert("COLOR_0".into(), json!(bb.push_vec4(&col)));
+    }
+    attrs.insert("TANGENT".into(), json!(bb.push_vec4(&tan)));
+
+    let mut pobj = Map::new();
+    pobj.insert("attributes".into(), Value::Object(attrs));
+    pobj.insert("indices".into(), json!(bb.push_indices(&prim.indices)));
+    if let Some(mi) = prim.mat_idx {
+        pobj.insert("material".into(), json!(mi));
+    }
+    if let Some(ex) = &prim.extras {
+        pobj.insert("extras".into(), ex.clone());
+    }
+    Value::Object(pobj)
+}
+
+fn serialize_glb(doc: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
+    let mut json_bytes = serde_json::to_vec(doc).map_err(|e| format!("JSON serialize: {e}"))?;
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let mut bin_padded = bin.to_vec();
+    while !bin_padded.len().is_multiple_of(4) {
+        bin_padded.push(0);
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_padded.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin_padded);
+    Ok(out)
+}
+
+/// Apply all 6 safe, deterministic, idempotent UE Fab 9-dimension remediations (`FAB-GEO`,
+/// `FAB-PBR`, `FAB-UV`/`FAB-TEXEL`, `FAB-LOD`, `FAB-COL`, `FAB-META`) to a single static `.glb`
+/// file while preserving `Scene(0)` rendering 100% artifact-free.
+///
+/// Automatically skips any GLB with `skins`, `animations`, morph `targets`, or under `characters/`
+/// so character rigs, blendshapes, and VAT vertex indices stay 100% bit-identical.
+pub fn remediate_glb_fab_debt(
+    glb_path: &Path,
+    dry_run: bool,
+) -> Result<FabGlbRemediationReport, String> {
+    let file_label = glb_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let stem = glb_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset")
+        .to_string();
+
+    let mut report = FabGlbRemediationReport {
+        file: file_label,
+        dry_run,
+        ..Default::default()
+    };
+
+    if is_character_path(glb_path) {
+        report.skipped = true;
+        report.skip_reason = Some("characters_dir".to_string());
+        return Ok(report);
+    }
+    if is_character_manifest_sha256_pinned(glb_path) {
+        report.skipped = true;
+        report.skip_reason = Some("character_manifest_sha256_pinned".to_string());
+        return Ok(report);
+    }
+
+    let raw = fs::read(glb_path).map_err(|e| format!("read {}: {e}", glb_path.display()))?;
+    let (mut doc, bin) = parse_glb(&raw)?;
+
+    if has_non_empty_array(&doc, "skins") {
+        report.skipped = true;
+        report.skip_reason = Some("has_skins".to_string());
+        return Ok(report);
+    }
+    if has_non_empty_array(&doc, "animations") {
+        report.skipped = true;
+        report.skip_reason = Some("has_animations".to_string());
+        return Ok(report);
+    }
+    if has_morph_targets(&doc) {
+        report.skipped = true;
+        report.skip_reason = Some("has_morph_targets".to_string());
+        return Ok(report);
+    }
+
+    let asset_type = classify_fab_asset_type(glb_path);
+    let (band_min, band_max) = texel_band_for_asset_type(asset_type);
+
+    // (a) FAB-GEO: Rename generic DCC names on meshes, nodes, and materials.
+    if let Some(meshes) = doc.get_mut("meshes").and_then(|v| v.as_array_mut()) {
+        let generic_indices: Vec<usize> = meshes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                is_generic_dcc_name(name).then_some(i)
+            })
+            .collect();
+        let multi = generic_indices.len() > 1;
+        for mi in generic_indices {
+            if let Some(obj) = meshes.get_mut(mi).and_then(|m| m.as_object_mut()) {
+                let new_name = if multi {
+                    format!("{stem}_mesh_{mi}")
+                } else {
+                    format!("{stem}_mesh")
+                };
+                obj.insert("name".into(), json!(new_name));
+                report.generic_names_renamed += 1;
+            }
+        }
+    }
+    if let Some(nodes) = doc.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+        let generic_indices: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.starts_with("UBX_") || name.starts_with("UCP_") || name.starts_with("UCX_")
+                {
+                    return None;
+                }
+                is_generic_dcc_name(name).then_some(i)
+            })
+            .collect();
+        let multi = generic_indices.len() > 1;
+        for ni in generic_indices {
+            if let Some(obj) = nodes.get_mut(ni).and_then(|n| n.as_object_mut()) {
+                let new_name = if multi {
+                    format!("{stem}_node_{ni}")
+                } else {
+                    format!("{stem}_node")
+                };
+                obj.insert("name".into(), json!(new_name));
+                report.generic_names_renamed += 1;
+            }
+        }
+    }
+    if let Some(mats) = doc.get_mut("materials").and_then(|v| v.as_array_mut()) {
+        let generic_indices: Vec<usize> = mats
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                is_generic_dcc_name(name).then_some(i)
+            })
+            .collect();
+        let multi = generic_indices.len() > 1;
+        for mi in generic_indices {
+            if let Some(obj) = mats.get_mut(mi).and_then(|m| m.as_object_mut()) {
+                let new_name = if multi {
+                    format!("{stem}_mat_{mi}")
+                } else {
+                    format!("{stem}_mat")
+                };
+                obj.insert("name".into(), json!(new_name));
+                report.generic_names_renamed += 1;
+            }
+        }
+    }
+
+    // (b) FAB-PBR: Snap non-binary metallicFactor and lift crushed dark opaque baseColorFactor.
+    if let Some(mats) = doc.get_mut("materials").and_then(|v| v.as_array_mut()) {
+        for mat in mats.iter_mut() {
+            let alpha_mode = mat
+                .get("alphaMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("OPAQUE")
+                .to_string();
+            let is_emissive = mat
+                .get("emissiveFactor")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.iter().any(|c| c.as_f64().unwrap_or(0.0) > 1e-6));
+
+            if let Some(pbr) = mat
+                .get_mut("pbrMetallicRoughness")
+                .and_then(|v| v.as_object_mut())
+            {
+                if let Some(mf) = pbr.get("metallicFactor").and_then(|v| v.as_f64())
+                    && mf > 0.05
+                    && mf < 0.90
+                {
+                    let snapped = if mf <= 0.45 { 0.0 } else { 0.92 };
+                    pbr.insert("metallicFactor".into(), json!(snapped));
+                    report.metallic_snapped += 1;
+                }
+
+                if alpha_mode == "OPAQUE"
+                    && !is_emissive
+                    && let Some(bcf) = pbr.get("baseColorFactor").and_then(|v| v.as_array())
+                    && bcf.len() >= 3
+                {
+                    let r = bcf[0].as_f64().unwrap_or(1.0);
+                    let g = bcf[1].as_f64().unwrap_or(1.0);
+                    let b = bcf[2].as_f64().unwrap_or(1.0);
+                    let a = bcf.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let max_rgb = r.max(g).max(b);
+                    if a >= 0.98 && max_rgb < 0.04 {
+                        let lifted = if max_rgb > 1e-6 {
+                            let scale = 0.045 / max_rgb;
+                            [r * scale, g * scale, b * scale, a]
+                        } else {
+                            [0.045, 0.045, 0.045, a]
+                        };
+                        let new_arr = if bcf.len() >= 4 {
+                            json!([lifted[0], lifted[1], lifted[2], lifted[3]])
+                        } else {
+                            json!([lifted[0], lifted[1], lifted[2]])
+                        };
+                        pbr.insert("baseColorFactor".into(), new_arr);
+                        report.crushed_albedo_lifted += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // (c) FAB-UV + FAB-TEXEL: For static primitives referencing shared tiling PBR textures
+    // (`../shared_pbr/...` ONLY, never `emb_*` / `char_*` / unique signage/decals), check stretch
+    // and texel density; re-project isometric triplanar UV scaled to target texel density and
+    // recompute MikkTSpace tangents.
+    let mut reprojected_prims: HashMap<(usize, usize), RebuiltFabPrim> = HashMap::new();
+    let mesh_count_orig = doc
+        .get("meshes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    for mi in 0..mesh_count_orig {
+        let prim_count = doc["meshes"][mi]
+            .get("primitives")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        for pi in 0..prim_count {
+            let prim = &doc["meshes"][mi]["primitives"][pi];
+            let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
+            if mode != 4 {
+                continue;
+            }
+            let Some(mat_idx) = prim
+                .get("material")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+            else {
+                continue;
+            };
+            let Some(uri) = resolve_base_color_uri(&doc, mat_idx) else {
+                continue;
+            };
+            if !is_shared_tiling_pbr_uri(&uri) {
+                continue;
+            }
+            let tex_dim = read_ktx2_nominal_dim(glb_path, &uri);
+            let attrs = prim.get("attributes").and_then(|v| v.as_object());
+            let has_uv0 = attrs.is_some_and(|a| a.contains_key("TEXCOORD_0"));
+            let parsed = read_prim_to_vertices(&doc, &bin, prim)?;
+            if parsed.indices.len() < 3 {
+                continue;
+            }
+            let needs_reproject = if !has_uv0 {
+                true
+            } else {
+                let positions: Vec<[f32; 3]> = parsed.verts.iter().map(|v| v.pos).collect();
+                let uvs: Vec<[f32; 2]> = parsed.verts.iter().map(|v| v.uv).collect();
+                let metrics = measure_prim_uv_metrics(&positions, &uvs, &parsed.indices, tex_dim);
+                metrics.valid_tris > 0
+                    && (metrics.degen_uv0_tris > 0
+                        || metrics.stretch_median > 4.0
+                        || metrics.td_weighted < band_min
+                        || metrics.td_weighted > band_max * 4.0
+                        || metrics.td_median < band_min
+                        || metrics.td_median > band_max * 4.0)
+            };
+            if needs_reproject {
+                let uv_scale = (FAB_TARGET_TEXEL_PX_PER_M / tex_dim) as f32;
+                let extras = prim.get("extras").cloned();
+                let rebuilt = reproject_prim_triplanar_uv(
+                    &parsed.verts,
+                    parsed.uv1.as_deref(),
+                    &parsed.indices,
+                    parsed.has_color0,
+                    Some(mat_idx),
+                    extras,
+                    uv_scale,
+                );
+                reprojected_prims.insert((mi, pi), rebuilt);
+                report.uv_prims_reprojected += 1;
+            }
+        }
+    }
+
+    // Compute Scene(0) triangle count, bounds, and mesh instances.
+    let s0 = compute_scene0_stats(&doc, &bin)?;
+    report.lod0_tris = s0.scene0_tris;
+
+    // (d) FAB-LOD: If scene0_tris > 500 and no internal `_lod1` mesh nor sibling `_lod1.glb`,
+    // generate a decimated `<stem>_LOD1` mesh (~38-50% tris) appended to `gltf.meshes` strictly
+    // outside `scenes[0].nodes`.
+    let has_internal_lod1 = doc
+        .get("meshes")
+        .and_then(|v| v.as_array())
+        .is_some_and(|meshes| {
+            meshes.iter().any(|m| {
+                m.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("_lod1")
+            })
+        });
+    let mut lod1_built_prims: Option<Vec<RebuiltFabPrim>> = None;
+    if s0.scene0_tris > 500 && !has_internal_lod1 && !has_sibling_lod_file(glb_path) {
+        let mut candidate_prims: Vec<RebuiltFabPrim> = Vec::new();
+        let mut candidate_tris = 0usize;
+
+        let build_lod1_with_ratio = |ratio: f32| -> Result<(Vec<RebuiltFabPrim>, usize), String> {
+            let mut out_prims = Vec::new();
+            let mut total_t = 0usize;
+            for &(mi, world) in &s0.mesh_instances {
+                let is_identity = world == IDENTITY_MAT4;
+                let (det, cof) = upper3_det_and_cofactor(world);
+                let flip_winding = det < 0.0;
+                let prim_count = doc["meshes"][mi]
+                    .get("primitives")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                for pi in 0..prim_count {
+                    let prim = &doc["meshes"][mi]["primitives"][pi];
+                    if prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4) != 4 {
+                        continue;
+                    }
+                    let mat_idx = prim
+                        .get("material")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
+                    let uri = mat_idx.and_then(|m| resolve_base_color_uri(&doc, m));
+                    let is_shared = uri.as_deref().is_some_and(is_shared_tiling_pbr_uri);
+                    let tex_dim = uri
+                        .as_deref()
+                        .map(|u| read_ktx2_nominal_dim(glb_path, u))
+                        .unwrap_or(FAB_NOMINAL_TEX_PX);
+
+                    let (mut verts, mut indices, has_color0) =
+                        if let Some(reproj) = reprojected_prims.get(&(mi, pi)) {
+                            (
+                                reproj.verts.clone(),
+                                reproj.indices.clone(),
+                                reproj.has_color0,
+                            )
+                        } else {
+                            let parsed = read_prim_to_vertices(&doc, &bin, prim)?;
+                            (parsed.verts, parsed.indices, parsed.has_color0)
+                        };
+                    if indices.len() < 3 {
+                        continue;
+                    }
+                    if !is_identity {
+                        for v in &mut verts {
+                            v.pos = transform_point_mat4(world, v.pos);
+                            v.nrm = transform_normal_cofactor(cof, v.nrm);
+                        }
+                        if flip_winding {
+                            for tri in indices.chunks_exact_mut(3) {
+                                tri.swap(1, 2);
+                            }
+                        }
+                    }
+                    let dec = decimate_prim_to_target(
+                        &verts, &indices, ratio, has_color0, is_shared, tex_dim, mat_idx,
+                    );
+                    if !dec.indices.is_empty() {
+                        total_t += dec.indices.len() / 3;
+                        out_prims.push(dec);
+                    }
+                }
+            }
+            Ok((out_prims, total_t))
+        };
+
+        let (prims_44, tris_44) = build_lod1_with_ratio(0.44)?;
+        if tris_44 > 0 && tris_44 < s0.scene0_tris {
+            candidate_prims = prims_44;
+            candidate_tris = tris_44;
+        }
+        // If multi-primitive rounding landed above 55%, tighten ratio once to stay in ~38-50%.
+        if candidate_tris == 0 || candidate_tris > ((s0.scene0_tris as f32) * 0.55) as usize {
+            let (prims_36, tris_36) = build_lod1_with_ratio(0.36)?;
+            if tris_36 > 0
+                && tris_36 < s0.scene0_tris
+                && (candidate_tris == 0 || tris_36 < candidate_tris)
+            {
+                candidate_prims = prims_36;
+                candidate_tris = tris_36;
+            }
+        }
+        if candidate_tris > 0 && candidate_tris < s0.scene0_tris {
+            report.lod1_added = true;
+            report.lod1_tris = candidate_tris;
+            lod1_built_prims = Some(candidate_prims);
+        }
+    }
+
+    // (e) FAB-COL: If zero UBX_/UCP_/UCX_ nodes exist, append a tight-fit UE collision proxy node
+    // (`UCP_<stem>` for tall slender assets where height > 1.8 * max(w, d) and max(w, d) < 1.5 m,
+    // otherwise `UBX_<stem>`) into `gltf.nodes` strictly outside `scenes[0].nodes`, with NO "mesh".
+    let existing_col_kind: Option<&'static str> = doc
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .and_then(|nodes| {
+            nodes.iter().find_map(|n| {
+                let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if name.starts_with("UBX_") {
+                    Some("UBX")
+                } else if name.starts_with("UCP_") {
+                    Some("UCP")
+                } else if name.starts_with("UCX_") {
+                    Some("UCX")
+                } else {
+                    None
+                }
+            })
+        });
+
+    let (min_m, max_m) = if s0.has_bounds {
+        (s0.bounds_min, s0.bounds_max)
+    } else {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    };
+    let w_x = (max_m[0] - min_m[0]).max(0.0);
+    let h_y = (max_m[1] - min_m[1]).max(0.0);
+    let d_z = (max_m[2] - min_m[2]).max(0.0);
+    let max_wd = w_x.max(d_z);
+
+    let collision_kind: &'static str = if let Some(kind) = existing_col_kind {
+        kind
+    } else {
+        let kind = if h_y > 1.8 * max_wd && max_wd < 1.5 && max_wd > 1e-4 {
+            "UCP"
+        } else {
+            "UBX"
+        };
+        let col_name = format!("{kind}_{stem}");
+        let center = [
+            round6(0.5 * (min_m[0] + max_m[0])),
+            round6(0.5 * (min_m[1] + max_m[1])),
+            round6(0.5 * (min_m[2] + max_m[2])),
+        ];
+        let half_extents = [
+            round6((0.5 * w_x).max(1e-4)),
+            round6((0.5 * h_y).max(1e-4)),
+            round6((0.5 * d_z).max(1e-4)),
+        ];
+        let col_node = json!({
+            "name": col_name,
+            "translation": center,
+            "scale": half_extents,
+            "extras": {
+                "fab_collision_kind": kind,
+                "min_m": [round6(min_m[0]), round6(min_m[1]), round6(min_m[2])],
+                "max_m": [round6(max_m[0]), round6(max_m[1]), round6(max_m[2])]
+            }
+        });
+        let doc_obj = doc
+            .as_object_mut()
+            .ok_or_else(|| "GLB JSON root is not object".to_string())?;
+        let nodes_val = doc_obj.entry("nodes").or_insert_with(|| json!([]));
+        if let Some(nodes_arr) = nodes_val.as_array_mut() {
+            nodes_arr.push(col_node);
+        }
+        report.collision_added = Some(kind.to_string());
+        kind
+    };
+
+    // Rebuild BIN + mesh accessors cleanly ONLY when geometry changed (UV reprojection or LOD1).
+    let needs_bin_rebuild = !reprojected_prims.is_empty() || lod1_built_prims.is_some();
+    let final_bin: Vec<u8> = if needs_bin_rebuild {
+        let mut bb = BinBuilder::new();
+        let mut acc_cache: HashMap<usize, usize> = HashMap::new();
+
+        // Preserve any embedded image bufferViews if present.
+        if let Some(orig_bvs) = doc.get("bufferViews").and_then(|v| v.as_array()).cloned()
+            && let Some(images) = doc.get_mut("images").and_then(|v| v.as_array_mut())
+        {
+            let mut img_bv_cache: HashMap<usize, usize> = HashMap::new();
+            for img in images.iter_mut() {
+                if let Some(old_bv) = img.get("bufferView").and_then(|v| v.as_u64()) {
+                    let old_bv = old_bv as usize;
+                    let new_bv = if let Some(&cached) = img_bv_cache.get(&old_bv) {
+                        cached
+                    } else if let Some(bv) = orig_bvs.get(old_bv) {
+                        let off =
+                            bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let len =
+                            bv.get("byteLength").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        if off + len > bin.len() {
+                            return Err(format!("image bufferView {old_bv} out of bounds"));
+                        }
+                        let nbv = bb.push_view(&bin[off..off + len], None);
+                        img_bv_cache.insert(old_bv, nbv);
+                        nbv
+                    } else {
+                        return Err(format!("missing image bufferView {old_bv}"));
+                    };
+                    if let Some(iobj) = img.as_object_mut() {
+                        iobj.insert("bufferView".into(), json!(new_bv));
+                    }
+                }
+            }
+        }
+
+        // Rebuild all existing meshes preserving untouched primitives bit-for-bit.
+        let orig_meshes = doc
+            .get("meshes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut new_meshes =
+            Vec::with_capacity(orig_meshes.len() + usize::from(lod1_built_prims.is_some()));
+
+        for (mi, orig_mesh) in orig_meshes.iter().enumerate() {
+            let mut mesh_obj = orig_mesh.as_object().cloned().unwrap_or_default();
+            let orig_prims = orig_mesh
+                .get("primitives")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut new_prims = Vec::with_capacity(orig_prims.len());
+            for (pi, orig_prim) in orig_prims.iter().enumerate() {
+                if let Some(rebuilt) = reprojected_prims.get(&(mi, pi)) {
+                    new_prims.push(emit_rebuilt_fab_prim(rebuilt, &mut bb));
+                } else {
+                    let mut pobj = orig_prim.as_object().cloned().unwrap_or_default();
+                    if let Some(attrs) = pobj.get_mut("attributes").and_then(|v| v.as_object_mut())
+                    {
+                        for acc_val in attrs.values_mut() {
+                            if let Some(old_acc) = acc_val.as_u64() {
+                                let new_acc = copy_accessor_preserving_target(
+                                    &doc,
+                                    &bin,
+                                    old_acc as usize,
+                                    &mut bb,
+                                    &mut acc_cache,
+                                )?;
+                                *acc_val = json!(new_acc);
+                            }
+                        }
+                    }
+                    if let Some(old_idx) = pobj.get("indices").and_then(|v| v.as_u64()) {
+                        let new_idx = copy_accessor_preserving_target(
+                            &doc,
+                            &bin,
+                            old_idx as usize,
+                            &mut bb,
+                            &mut acc_cache,
+                        )?;
+                        pobj.insert("indices".into(), json!(new_idx));
+                    }
+                    new_prims.push(Value::Object(pobj));
+                }
+            }
+            mesh_obj.insert("primitives".into(), Value::Array(new_prims));
+            new_meshes.push(Value::Object(mesh_obj));
+        }
+
+        // Append `<stem>_LOD1` mesh strictly outside `scenes[0].nodes`.
+        if let Some(lod1_prims) = &lod1_built_prims {
+            let prim_vals: Vec<Value> = lod1_prims
+                .iter()
+                .map(|p| emit_rebuilt_fab_prim(p, &mut bb))
+                .collect();
+            new_meshes.push(json!({
+                "name": format!("{stem}_LOD1"),
+                "primitives": prim_vals
+            }));
+        }
+
+        while !bb.data.len().is_multiple_of(4) {
+            bb.data.push(0);
+        }
+        let doc_obj = doc
+            .as_object_mut()
+            .ok_or_else(|| "GLB JSON root is not object".to_string())?;
+        doc_obj.insert("meshes".into(), Value::Array(new_meshes));
+        doc_obj.insert("bufferViews".into(), Value::Array(bb.views));
+        doc_obj.insert("accessors".into(), Value::Array(bb.accessors));
+        doc_obj.insert("buffers".into(), json!([{"byteLength": bb.data.len()}]));
+        bb.data
+    } else {
+        bin
+    };
+
+    // (f) FAB-META: Stamp structured `asset.extras.ue_fab` JSON metadata.
+    let lod_levels = collect_lod_levels(&doc, glb_path);
+    let ue_fab_meta = json!({
+        "schema_version": 1,
+        "asset_type": asset_type,
+        "dimensions_m": [round4(w_x), round4(d_z), round4(h_y)],
+        "collision_kind": collision_kind,
+        "lod_levels": lod_levels,
+        "remediated_by": "art_baker_p30"
+    });
+    let already_matching_meta = doc
+        .get("asset")
+        .and_then(|a| a.get("extras"))
+        .and_then(|e| e.get("ue_fab"))
+        .is_some_and(|cur| *cur == ue_fab_meta);
+    if !already_matching_meta {
+        let doc_obj = doc
+            .as_object_mut()
+            .ok_or_else(|| "GLB JSON root is not object".to_string())?;
+        let asset_val = doc_obj
+            .entry("asset")
+            .or_insert_with(|| json!({"version": "2.0"}));
+        if let Some(asset_obj) = asset_val.as_object_mut() {
+            asset_obj.entry("version").or_insert_with(|| json!("2.0"));
+            let extras_val = asset_obj.entry("extras").or_insert_with(|| json!({}));
+            if let Some(ex_obj) = extras_val.as_object_mut() {
+                ex_obj.insert("ue_fab".into(), ue_fab_meta);
+            }
+        }
+        report.meta_stamped = true;
+    }
+
+    report.modified = report.generic_names_renamed > 0
+        || report.metallic_snapped > 0
+        || report.crushed_albedo_lifted > 0
+        || report.uv_prims_reprojected > 0
+        || report.lod1_added
+        || report.collision_added.is_some()
+        || report.meta_stamped;
+
+    if report.modified && !dry_run {
+        let out_bytes = serialize_glb(&doc, &final_bin)?;
+        fs::write(glb_path, &out_bytes)
+            .map_err(|e| format!("write {}: {e}", glb_path.display()))?;
+    }
+
+    Ok(report)
+}
+
+fn collect_glbs_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_glbs_recursive(&path, out)?;
+        } else if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Recursively scan `assets_dir` for `.glb` assets and run [`remediate_glb_fab_debt`] in parallel
+/// via `rayon`, automatically skipping skinned/animated/morph-target/character GLBs.
+pub fn remediate_fab_batch(
+    assets_dir: &Path,
+    dry_run: bool,
+) -> Result<FabBatchRemediationReport, String> {
+    if !assets_dir.is_dir() {
+        return Err(format!(
+            "assets_dir does not exist or is not a directory: {}",
+            assets_dir.display()
+        ));
+    }
+    let mut glbs = Vec::new();
+    collect_glbs_recursive(assets_dir, &mut glbs)?;
+    glbs.sort();
+
+    let entries: Vec<FabGlbRemediationReport> = glbs
+        .par_iter()
+        .map(|p| {
+            let mut rep = remediate_glb_fab_debt(p, dry_run)?;
+            if let Ok(rel) = p.strip_prefix(assets_dir) {
+                rep.file = rel.to_string_lossy().replace('\\', "/");
+            }
+            Ok(rep)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let total_glbs = entries.len();
+    let skipped_glbs = entries.iter().filter(|e| e.skipped).count();
+    let processed_glbs = total_glbs - skipped_glbs;
+    let modified_glbs = entries.iter().filter(|e| e.modified).count();
+    let total_generic_names_renamed = entries.iter().map(|e| e.generic_names_renamed).sum();
+    let total_metallic_snapped = entries.iter().map(|e| e.metallic_snapped).sum();
+    let total_crushed_albedo_lifted = entries.iter().map(|e| e.crushed_albedo_lifted).sum();
+    let total_uv_prims_reprojected = entries.iter().map(|e| e.uv_prims_reprojected).sum();
+    let total_lod1_added = entries.iter().filter(|e| e.lod1_added).count();
+    let total_ubx_added = entries
+        .iter()
+        .filter(|e| e.collision_added.as_deref() == Some("UBX"))
+        .count();
+    let total_ucp_added = entries
+        .iter()
+        .filter(|e| e.collision_added.as_deref() == Some("UCP"))
+        .count();
+    let total_meta_stamped = entries.iter().filter(|e| e.meta_stamped).count();
+
+    Ok(FabBatchRemediationReport {
+        assets_dir: assets_dir.to_string_lossy().replace('\\', "/"),
+        dry_run,
+        total_glbs,
+        processed_glbs,
+        skipped_glbs,
+        modified_glbs,
+        total_generic_names_renamed,
+        total_metallic_snapped,
+        total_crushed_albedo_lifted,
+        total_uv_prims_reprojected,
+        total_lod1_added,
+        total_ubx_added,
+        total_ucp_added,
+        total_meta_stamped,
+        entries,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3669,5 +5879,857 @@ mod tests {
             concave_shelf_ao + 0.08 < convex_shelf_ao,
             "concave joinery seam ({concave_shelf_ao:.3}) must bake noticeably darker than convex bevel ridge ({convex_shelf_ao:.3}) at identical height y=0.40"
         );
+    }
+
+    fn assert_fab_and_ci_geometry_clean(glb_path: &Path) {
+        let raw = fs::read(glb_path).expect("read glb");
+        let parsed = gltf::Glb::from_slice(&raw).expect("valid glb container");
+        let _gltf = gltf::Gltf::from_slice(&parsed.json).expect("valid gltf 2.0 json");
+        let (doc, bin) = parse_glb(&raw).expect("parse glb");
+
+        let meshes = doc["meshes"].as_array().expect("meshes");
+        for (mi, m) in meshes.iter().enumerate() {
+            let mname = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                !is_generic_dcc_name(mname),
+                "{}: mesh[{mi}] still has generic DCC name `{mname}`",
+                glb_path.display()
+            );
+            for (pi, prim) in m["primitives"]
+                .as_array()
+                .expect("prims")
+                .iter()
+                .enumerate()
+            {
+                let attrs = prim["attributes"].as_object().expect("attrs");
+                let pos_acc = attrs["POSITION"].as_u64().expect("POSITION") as usize;
+                let pos = read_vec3_f32(&doc, &bin, pos_acc).expect("read pos");
+                let idx: Vec<u32> = if let Some(ia) = prim.get("indices").and_then(|v| v.as_u64()) {
+                    read_indices(&doc, &bin, ia as usize).expect("read idx")
+                } else {
+                    (0..pos.len() as u32).collect()
+                };
+
+                // 0 unreferenced vertices
+                let used: BTreeSet<u32> = idx.iter().copied().collect();
+                assert_eq!(
+                    used.len(),
+                    pos.len(),
+                    "{}: m{mi}p{pi} has {} unreferenced verts",
+                    glb_path.display(),
+                    pos.len().saturating_sub(used.len())
+                );
+
+                // TEXCOORD_0 present + 0 degenerate UV0 triangles
+                let uv_acc = attrs
+                    .get("TEXCOORD_0")
+                    .and_then(|v| v.as_u64())
+                    .expect("TEXCOORD_0") as usize;
+                let uvs = read_vec2_f32(&doc, &bin, uv_acc).expect("read uvs");
+
+                let nrms = attrs
+                    .get("NORMAL")
+                    .and_then(|v| v.as_u64())
+                    .map(|a| read_vec3_f32(&doc, &bin, a as usize).expect("read nrms"));
+
+                for tri in idx.chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    let (_, fnrm, area3d) = dominant_tri_axis(pos[i0], pos[i1], pos[i2]);
+                    if area3d <= 1e-10 {
+                        continue;
+                    }
+                    let (u0, u1, u2) = (uvs[i0], uvs[i1], uvs[i2]);
+                    let uv_area = 0.5
+                        * (((u1[0] - u0[0]) as f64) * ((u2[1] - u0[1]) as f64)
+                            - ((u1[1] - u0[1]) as f64) * ((u2[0] - u0[0]) as f64))
+                            .abs();
+                    assert!(
+                        uv_area >= 1e-10,
+                        "{}: m{mi}p{pi} has degenerate UV0 triangle (area3d={area3d}, uv_area={uv_area})",
+                        glb_path.display()
+                    );
+                    if let Some(nrms) = &nrms {
+                        let avg_n = [
+                            (nrms[i0][0] + nrms[i1][0] + nrms[i2][0]) as f64,
+                            (nrms[i0][1] + nrms[i1][1] + nrms[i2][1]) as f64,
+                            (nrms[i0][2] + nrms[i1][2] + nrms[i2][2]) as f64,
+                        ];
+                        let fn_len =
+                            (fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]).sqrt();
+                        let an_len =
+                            (avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2])
+                                .sqrt();
+                        if fn_len > 1e-10 && an_len > 1e-10 {
+                            let cos =
+                                (fnrm[0] * avg_n[0] + fnrm[1] * avg_n[1] + fnrm[2] * avg_n[2])
+                                    / (fn_len * an_len);
+                            assert!(
+                                cos >= -0.1,
+                                "{}: m{mi}p{pi} has flipped normal triangle (cos={cos:.3})",
+                                glb_path.display()
+                            );
+                        }
+                    }
+                }
+
+                // TANGENT unit-length & valid handedness
+                if let Some(t_acc) = attrs.get("TANGENT").and_then(|v| v.as_u64()) {
+                    let tans = read_vec4_f32(&doc, &bin, t_acc as usize).expect("read tan");
+                    for t in &tans {
+                        assert!(t.iter().all(|x| x.is_finite()), "non-finite tangent");
+                        let tl = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                        assert!(
+                            (tl - 1.0).abs() <= 0.05 && (t[3].abs() - 1.0).abs() <= 0.01,
+                            "{}: m{mi}p{pi} bad tangent {t:?}",
+                            glb_path.display()
+                        );
+                    }
+                }
+
+                // Gate 6: monochrome COLOR_0 min_grey >= 0.55
+                if let Some(c_acc) = attrs.get("COLOR_0").and_then(|v| v.as_u64()) {
+                    let cols = read_vec4_f32(&doc, &bin, c_acc as usize).expect("read color0");
+                    let max_chroma = cols
+                        .iter()
+                        .map(|c| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]))
+                        .fold(0.0_f32, f32::max);
+                    let min_grey = cols
+                        .iter()
+                        .map(|c| c[0].min(c[1]).min(c[2]))
+                        .fold(2.0_f32, f32::min);
+                    if max_chroma <= 0.025 {
+                        assert!(
+                            min_grey >= 0.55,
+                            "{}: m{mi}p{pi} violated Gate 6 COLOR_0 min_grey={min_grey:.3}",
+                            glb_path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_synthetic_fab_debt_glb(path: &Path) {
+        // Primitive 0: 20x16 curved sheet (640 tris > 500) on shared tiling PBR texture with
+        // extreme UV stretch (~25x) & wrong texel density, generic DCC names, non-binary metallic,
+        // and crushed dark opaque albedo.
+        // Primitive 1: 2-tri plaque on unique `emb_` BLEND texture with intentionally stretched UVs
+        // & dark tinted glass albedo (must NOT be reprojected or lifted!).
+        let mut bb = BinBuilder::new();
+        let nx = 20usize;
+        let ny = 16usize;
+        let mut pos0 = Vec::new();
+        let mut nrm0 = Vec::new();
+        let mut uv0 = Vec::new();
+        let mut col0 = Vec::new();
+        for j in 0..=ny {
+            for i in 0..=nx {
+                let x = (i as f32 / nx as f32) * 1.6 - 0.8;
+                let y = (j as f32 / ny as f32) * 0.8;
+                let z = ((x * 2.5).sin() * (y * 2.5).cos()) * 0.08;
+                pos0.push([x, y, z]);
+                nrm0.push([0.0, 0.0, 1.0]);
+                // Bad 25x stretched UVs at wildly wrong scale
+                uv0.push([x * 25.0, y * 1.0]);
+                col0.push([0.85, 0.85, 0.85, 1.0]);
+            }
+        }
+        let mut idx0 = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                let a = (j * (nx + 1) + i) as u32;
+                let b = a + 1;
+                let c = a + (nx + 1) as u32;
+                let d = c + 1;
+                idx0.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let p0_acc = bb.push_vec3(&pos0, true);
+        let n0_acc = bb.push_vec3(&nrm0, false);
+        let u0_acc = bb.push_vec2(&uv0);
+        let c0_acc = bb.push_vec4(&col0);
+        let i0_acc = bb.push_indices(&idx0);
+
+        // Primitive 1: unique signage/glass plaque (2 tris, emb_* URI, BLEND dark tint)
+        let pos1 = [
+            [-0.2, 0.2, 0.12],
+            [0.2, 0.2, 0.12],
+            [0.2, 0.5, 0.12],
+            [-0.2, 0.5, 0.12],
+        ];
+        let nrm1 = [[0.0, 0.0, 1.0]; 4];
+        // Intentionally stretched unique UV (must remain bit-identical!)
+        let uv1 = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.05], [0.0, 0.05]];
+        let tan1 = [[1.0, 0.0, 0.0, 1.0]; 4];
+        let idx1 = [0u32, 1, 2, 0, 2, 3];
+        let p1_acc = bb.push_vec3(&pos1, true);
+        let n1_acc = bb.push_vec3(&nrm1, false);
+        let u1_acc = bb.push_vec2(&uv1);
+        let t1_acc = bb.push_vec4(&tan1);
+        let i1_acc = bb.push_indices(&idx1);
+
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Cube", "mesh": 0}],
+            "meshes": [{
+                "name": "Mesh",
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": p0_acc,
+                            "NORMAL": n0_acc,
+                            "TEXCOORD_0": u0_acc,
+                            "COLOR_0": c0_acc
+                        },
+                        "indices": i0_acc,
+                        "material": 0
+                    },
+                    {
+                        "attributes": {
+                            "POSITION": p1_acc,
+                            "NORMAL": n1_acc,
+                            "TEXCOORD_0": u1_acc,
+                            "TANGENT": t1_acc
+                        },
+                        "indices": i1_acc,
+                        "material": 2
+                    }
+                ]
+            }],
+            "materials": [
+                {
+                    "name": "Material.001",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.01, 0.015, 0.02, 1.0],
+                        "metallicFactor": 0.72,
+                        "roughnessFactor": 1.0,
+                        "baseColorTexture": {"index": 0},
+                        "metallicRoughnessTexture": {"index": 1}
+                    },
+                    "normalTexture": {"index": 2},
+                    "occlusionTexture": {"index": 1}
+                },
+                {
+                    "name": "Painted Chassis",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.5, 0.4, 0.3, 1.0],
+                        "metallicFactor": 0.30,
+                        "roughnessFactor": 1.0,
+                        "baseColorTexture": {"index": 3},
+                        "metallicRoughnessTexture": {"index": 1}
+                    },
+                    "normalTexture": {"index": 2},
+                    "occlusionTexture": {"index": 1}
+                },
+                {
+                    "name": "Dark Glass Sign",
+                    "alphaMode": "BLEND",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.01, 0.02, 0.03, 0.52],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 1.0,
+                        "baseColorTexture": {"index": 4},
+                        "metallicRoughnessTexture": {"index": 1}
+                    },
+                    "normalTexture": {"index": 2},
+                    "occlusionTexture": {"index": 1}
+                }
+            ],
+            "images": [
+                {"uri": "../shared_pbr/bare-steel-Diffuse.ktx2", "mimeType": "image/ktx2"},
+                {"uri": "../shared_pbr/bare-steel-arm.ktx2", "mimeType": "image/ktx2"},
+                {"uri": "../shared_pbr/bare-steel-nor_gl.ktx2", "mimeType": "image/ktx2"},
+                {"uri": "../shared_pbr/painted-metal-Diffuse.ktx2", "mimeType": "image/ktx2"},
+                {"uri": "../shared_pbr/emb_deadbeef1234.ktx2", "mimeType": "image/ktx2"}
+            ],
+            "textures": [
+                {"source": 0},
+                {"source": 1},
+                {"source": 2},
+                {"source": 3},
+                {"source": 4}
+            ],
+            "bufferViews": bb.views,
+            "accessors": bb.accessors,
+            "buffers": [{"byteLength": bb.data.len()}]
+        });
+        write_glb(path, doc, bb.data);
+    }
+
+    #[test]
+    fn remediate_glb_fab_debt_fixes_all_6_dimensions_and_is_strictly_idempotent() {
+        let dir = temp_dir("fab_synth_all6");
+        let models_dir = dir.join("models");
+        fs::create_dir_all(&models_dir).expect("mkdir models");
+        let glb_path = models_dir.join("test-bench.glb");
+        build_synthetic_fab_debt_glb(&glb_path);
+        let orig_bytes = fs::read(&glb_path).expect("read orig");
+
+        // Dry run reports all fixes and leaves bytes untouched.
+        let dry = remediate_glb_fab_debt(&glb_path, true).expect("dry run");
+        assert!(!dry.skipped);
+        assert!(dry.modified);
+        assert!(dry.dry_run);
+        assert_eq!(dry.generic_names_renamed, 3);
+        assert_eq!(dry.metallic_snapped, 2);
+        assert_eq!(dry.crushed_albedo_lifted, 1);
+        assert_eq!(dry.uv_prims_reprojected, 1);
+        assert!(dry.lod1_added);
+        assert_eq!(dry.collision_added.as_deref(), Some("UBX"));
+        assert!(dry.meta_stamped);
+        assert_eq!(fs::read(&glb_path).expect("read after dry"), orig_bytes);
+
+        // Pass 1 applies all 6 remediations cleanly.
+        let r1 = remediate_glb_fab_debt(&glb_path, false).expect("pass 1");
+        assert!(r1.modified);
+        assert_eq!(r1.generic_names_renamed, 3);
+        assert_eq!(r1.metallic_snapped, 2);
+        assert_eq!(r1.crushed_albedo_lifted, 1);
+        assert_eq!(r1.uv_prims_reprojected, 1);
+        assert!(r1.lod1_added);
+        assert_eq!(r1.lod0_tris, 642);
+        assert!(
+            r1.lod1_tris >= 200 && r1.lod1_tris <= 360,
+            "expected ~38-50% LOD1 tris from 642, got {}",
+            r1.lod1_tris
+        );
+        assert_eq!(r1.collision_added.as_deref(), Some("UBX"));
+        assert!(r1.meta_stamped);
+
+        assert_fab_and_ci_geometry_clean(&glb_path);
+
+        let bytes_after_1 = fs::read(&glb_path).expect("read pass 1");
+        let (doc1, bin1) = parse_glb(&bytes_after_1).expect("parse pass 1");
+
+        // Scene(0) nodes unchanged!
+        assert_eq!(doc1["scenes"][0]["nodes"], json!([0]));
+
+        // (a) FAB-GEO names cleaned
+        assert_eq!(doc1["meshes"][0]["name"], json!("test-bench_mesh"));
+        assert_eq!(doc1["nodes"][0]["name"], json!("test-bench_node"));
+        assert_eq!(doc1["materials"][0]["name"], json!("test-bench_mat"));
+
+        // (b) FAB-PBR metallic snapped + crushed opaque lifted preserving hue ratios; BLEND untouched
+        let m0 = &doc1["materials"][0]["pbrMetallicRoughness"];
+        assert_eq!(m0["metallicFactor"], json!(0.92));
+        let bcf0 = m0["baseColorFactor"].as_array().expect("bcf0");
+        let r = bcf0[0].as_f64().expect("r");
+        let g = bcf0[1].as_f64().expect("g");
+        let b = bcf0[2].as_f64().expect("b");
+        assert!((r.max(g).max(b) - 0.045).abs() < 1e-6);
+        assert!(((r / b) - 0.5).abs() < 1e-5, "hue ratio r/b must stay 0.5");
+        assert!(
+            ((g / b) - 0.75).abs() < 1e-5,
+            "hue ratio g/b must stay 0.75"
+        );
+        assert_eq!(
+            doc1["materials"][1]["pbrMetallicRoughness"]["metallicFactor"],
+            json!(0.0)
+        );
+        // BLEND dark glass untouched!
+        assert_eq!(
+            doc1["materials"][2]["pbrMetallicRoughness"]["baseColorFactor"],
+            json!([0.01, 0.02, 0.03, 0.52])
+        );
+
+        // (c) FAB-UV + FAB-TEXEL: shared tiling prim0 reprojected at 0.375 uv/m (3.84 px/cm on 1024px);
+        // emb_ prim1 UVs strictly untouched!
+        let p0 = &doc1["meshes"][0]["primitives"][0];
+        let pos0 = read_vec3_f32(
+            &doc1,
+            &bin1,
+            p0["attributes"]["POSITION"].as_u64().expect("p") as usize,
+        )
+        .expect("pos");
+        let uv0 = read_vec2_f32(
+            &doc1,
+            &bin1,
+            p0["attributes"]["TEXCOORD_0"].as_u64().expect("u") as usize,
+        )
+        .expect("uv");
+        let idx0 =
+            read_indices(&doc1, &bin1, p0["indices"].as_u64().expect("i") as usize).expect("idx");
+        let m_uv = measure_prim_uv_metrics(&pos0, &uv0, &idx0, 1024.0);
+        assert_eq!(m_uv.degen_uv0_tris, 0);
+        assert!(
+            m_uv.stretch_median <= 1.8,
+            "stretch={}",
+            m_uv.stretch_median
+        );
+        assert!(
+            (2.56..=5.12).contains(&m_uv.td_weighted),
+            "td_weighted={} outside [2.56, 5.12]",
+            m_uv.td_weighted
+        );
+        let p1 = &doc1["meshes"][0]["primitives"][1];
+        let uv1 = read_vec2_f32(
+            &doc1,
+            &bin1,
+            p1["attributes"]["TEXCOORD_0"].as_u64().expect("u1") as usize,
+        )
+        .expect("uv1");
+        assert_eq!(
+            uv1,
+            vec![[0.0, 0.0], [1.0, 0.0], [1.0, 0.05], [0.0, 0.05]],
+            "unique emb_ primitive UVs must never be altered"
+        );
+
+        // (d) FAB-LOD: `<stem>_LOD1` mesh appended at meshes[1], outside scenes[0].nodes
+        let meshes1 = doc1["meshes"].as_array().expect("meshes1");
+        assert_eq!(meshes1.len(), 2);
+        assert_eq!(meshes1[1]["name"], json!("test-bench_LOD1"));
+
+        // (e) FAB-COL: UBX_<stem> node appended outside scenes[0].nodes with NO "mesh" key
+        let nodes1 = doc1["nodes"].as_array().expect("nodes1");
+        assert_eq!(nodes1.len(), 2);
+        assert_eq!(nodes1[1]["name"], json!("UBX_test-bench"));
+        assert!(nodes1[1].get("mesh").is_none());
+        assert_eq!(nodes1[1]["extras"]["fab_collision_kind"], json!("UBX"));
+        assert!(
+            nodes1[1]["translation"]
+                .as_array()
+                .is_some_and(|a| a.len() == 3)
+        );
+        assert!(nodes1[1]["scale"].as_array().is_some_and(|a| a.len() == 3));
+
+        // (f) FAB-META: asset.extras.ue_fab stamped
+        let meta = &doc1["asset"]["extras"]["ue_fab"];
+        assert_eq!(meta["schema_version"], json!(1));
+        assert_eq!(meta["asset_type"], json!("prop"));
+        assert_eq!(meta["collision_kind"], json!("UBX"));
+        assert_eq!(meta["lod_levels"], json!(["LOD0", "LOD1"]));
+        assert_eq!(meta["remediated_by"], json!("art_baker_p30"));
+
+        // Pass 2: strictly idempotent (zero changes, zero duplicate LOD1/UBX, bit-identical bytes)!
+        let r2 = remediate_glb_fab_debt(&glb_path, false).expect("pass 2");
+        assert!(!r2.modified);
+        assert_eq!(r2.generic_names_renamed, 0);
+        assert_eq!(r2.metallic_snapped, 0);
+        assert_eq!(r2.crushed_albedo_lifted, 0);
+        assert_eq!(r2.uv_prims_reprojected, 0);
+        assert!(!r2.lod1_added);
+        assert!(r2.collision_added.is_none());
+        assert!(!r2.meta_stamped);
+        assert_eq!(fs::read(&glb_path).expect("read pass 2"), bytes_after_1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remediate_glb_fab_debt_selects_ucp_for_tall_slender_and_skips_protected_assets() {
+        let dir = temp_dir("fab_ucp_and_skip");
+
+        // 1. Tall slender post: 0.20m x 0.20m x 1.20m -> height 1.2 > 1.8 * 0.20 and max(w, d) < 1.5 -> UCP_
+        let post_path = dir.join("tall-post.glb");
+        let mut bb = BinBuilder::new();
+        let faces = sharp_box_faces();
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+        for (fi, (n, pts)) in faces.iter().enumerate() {
+            for p in pts {
+                let sp = [p[0] * 0.2, p[1] * 1.2, p[2] * 0.2];
+                pos.push(sp);
+                nrm.push(*n);
+                uv.push(box_triplanar_uv(sp, *n));
+            }
+            let base = (fi * 4) as u32;
+            idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let p_acc = bb.push_vec3(&pos, true);
+        let n_acc = bb.push_vec3(&nrm, false);
+        let u_acc = bb.push_vec2(&uv);
+        let i_acc = bb.push_indices(&idx);
+        let post_doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "tall-post", "mesh": 0}],
+            "meshes": [{"name": "tall-post", "primitives": [{
+                "attributes": {"POSITION": p_acc, "NORMAL": n_acc, "TEXCOORD_0": u_acc},
+                "indices": i_acc
+            }]}],
+            "bufferViews": bb.views,
+            "accessors": bb.accessors,
+            "buffers": [{"byteLength": bb.data.len()}]
+        });
+        write_glb(&post_path, post_doc, bb.data);
+        let rep = remediate_glb_fab_debt(&post_path, false).expect("remediate post");
+        assert_eq!(rep.collision_added.as_deref(), Some("UCP"));
+        let (pdoc, _) = parse_glb(&fs::read(&post_path).expect("read post")).expect("parse post");
+        assert_eq!(pdoc["nodes"][1]["name"], json!("UCP_tall-post"));
+        assert!(pdoc["nodes"][1].get("mesh").is_none());
+        assert_eq!(
+            pdoc["nodes"][1]["extras"]["fab_collision_kind"],
+            json!("UCP")
+        );
+        assert_eq!(
+            pdoc["asset"]["extras"]["ue_fab"]["collision_kind"],
+            json!("UCP")
+        );
+
+        // 2. characters/ path skip -> 100% bit-identical
+        let char_dir = dir.join("characters");
+        fs::create_dir_all(&char_dir).expect("mkdir characters");
+        let char_glb = char_dir.join("hero.glb");
+        build_box_glb(&char_glb, None, &[], "Cloth");
+        let char_bytes = fs::read(&char_glb).expect("read char");
+        let crep = remediate_glb_fab_debt(&char_glb, false).expect("char skip");
+        assert!(crep.skipped);
+        assert_eq!(crep.skip_reason.as_deref(), Some("characters_dir"));
+        assert_eq!(fs::read(&char_glb).expect("read char 2"), char_bytes);
+
+        // 3. Skinned GLB skip
+        let skin_glb = dir.join("skinned_prop.glb");
+        let mut sbb = BinBuilder::new();
+        let sp = sbb.push_vec3(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], true);
+        let si = sbb.push_indices(&[0, 1, 2]);
+        let sdoc = json!({
+            "asset": {"version": "2.0"},
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Mesh", "mesh": 0, "skin": 0}],
+            "skins": [{"joints": [0]}],
+            "meshes": [{"name": "Mesh", "primitives": [{"attributes": {"POSITION": sp}, "indices": si}]}],
+            "bufferViews": sbb.views,
+            "accessors": sbb.accessors,
+            "buffers": [{"byteLength": sbb.data.len()}]
+        });
+        write_glb(&skin_glb, sdoc, sbb.data);
+        let skin_bytes = fs::read(&skin_glb).expect("read skin");
+        let srep = remediate_glb_fab_debt(&skin_glb, false).expect("skin skip");
+        assert!(srep.skipped);
+        assert_eq!(srep.skip_reason.as_deref(), Some("has_skins"));
+        assert_eq!(fs::read(&skin_glb).expect("read skin 2"), skin_bytes);
+
+        // 4. Morph targets GLB skip
+        let morph_glb = dir.join("morph_prop.glb");
+        let mut mbb = BinBuilder::new();
+        let mp = mbb.push_vec3(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], true);
+        let md = mbb.push_vec3(&[[0.0, 0.1, 0.0], [0.0, 0.1, 0.0], [0.0, 0.1, 0.0]], true);
+        let mi = mbb.push_indices(&[0, 1, 2]);
+        let mdoc = json!({
+            "asset": {"version": "2.0"},
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Mesh", "mesh": 0}],
+            "meshes": [{"name": "Mesh", "primitives": [{
+                "attributes": {"POSITION": mp},
+                "indices": mi,
+                "targets": [{"POSITION": md}]
+            }]}],
+            "bufferViews": mbb.views,
+            "accessors": mbb.accessors,
+            "buffers": [{"byteLength": mbb.data.len()}]
+        });
+        write_glb(&morph_glb, mdoc, mbb.data);
+        let morph_bytes = fs::read(&morph_glb).expect("read morph");
+        let mrep = remediate_glb_fab_debt(&morph_glb, false).expect("morph skip");
+        assert!(mrep.skipped);
+        assert_eq!(mrep.skip_reason.as_deref(), Some("has_morph_targets"));
+        assert_eq!(fs::read(&morph_glb).expect("read morph 2"), morph_bytes);
+
+        // 5. Animated GLB skip
+        let anim_glb = dir.join("anim_prop.glb");
+        let mut abb = BinBuilder::new();
+        let ap = abb.push_vec3(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], true);
+        let ai = abb.push_indices(&[0, 1, 2]);
+        let adoc = json!({
+            "asset": {"version": "2.0"},
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Mesh", "mesh": 0}],
+            "animations": [{"name": "spin", "channels": [], "samplers": []}],
+            "meshes": [{"name": "Mesh", "primitives": [{"attributes": {"POSITION": ap}, "indices": ai}]}],
+            "bufferViews": abb.views,
+            "accessors": abb.accessors,
+            "buffers": [{"byteLength": abb.data.len()}]
+        });
+        write_glb(&anim_glb, adoc, abb.data);
+        let anim_bytes = fs::read(&anim_glb).expect("read anim");
+        let arep = remediate_glb_fab_debt(&anim_glb, false).expect("anim skip");
+        assert!(arep.skipped);
+        assert_eq!(arep.skip_reason.as_deref(), Some("has_animations"));
+        assert_eq!(fs::read(&anim_glb).expect("read anim 2"), anim_bytes);
+
+        // 6. character_manifest.json SHA-256 pinned prop skip (preserves Gate C2 / Gate 8 parity)
+        let pinned_models_dir = dir.join("models");
+        fs::create_dir_all(&pinned_models_dir).expect("mkdir pinned models");
+        let pinned_glb = pinned_models_dir.join("prop_woven_market_tote.glb");
+        build_box_glb(&pinned_glb, None, &[], "Wicker");
+        fs::write(
+            char_dir.join("character_manifest.json"),
+            serde_json::to_string(&json!({
+                "props": {
+                    "woven_market_tote": {
+                        "asset_path": "kits/models/prop_woven_market_tote.glb",
+                        "sha256": "deadbeef"
+                    }
+                }
+            }))
+            .expect("manifest json"),
+        )
+        .expect("write character_manifest.json");
+        let pinned_bytes = fs::read(&pinned_glb).expect("read pinned");
+        let prep = remediate_glb_fab_debt(&pinned_glb, false).expect("pinned skip");
+        assert!(prep.skipped);
+        assert_eq!(
+            prep.skip_reason.as_deref(),
+            Some("character_manifest_sha256_pinned")
+        );
+        assert_eq!(fs::read(&pinned_glb).expect("read pinned 2"), pinned_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remediate_glb_fab_debt_real_repo_glbs_and_batch_idempotency() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let src_models = repo_root.join("assets").join("kits").join("models");
+        let src_chars = repo_root.join("assets").join("kits").join("characters");
+        let src_shared = repo_root.join("assets").join("kits").join("shared_pbr");
+        if !src_models.is_dir() || !src_shared.is_dir() {
+            return;
+        }
+
+        let dir = temp_dir("fab_real_glbs");
+        let dst_models = dir.join("models");
+        let dst_chars = dir.join("characters");
+        let dst_shared = dir.join("shared_pbr");
+        fs::create_dir_all(&dst_models).expect("mkdir models");
+        fs::create_dir_all(&dst_chars).expect("mkdir characters");
+        fs::create_dir_all(&dst_shared).expect("mkdir shared_pbr");
+
+        let real_models = [
+            "survey-lamp.glb",
+            "admissions195-chair.glb",
+            "bath124-soap-rim.glb",
+            "bicycle_parked.glb",
+        ];
+
+        // Copy real GLBs and the KTX2 headers they reference so real texel dimensions are read.
+        let mut orig_scene0_nodes: HashMap<String, Value> = HashMap::new();
+        for fname in &real_models {
+            let src = src_models.join(fname);
+            let dst = dst_models.join(fname);
+            fs::copy(&src, &dst).expect("copy real glb");
+            let raw = fs::read(&dst).expect("read copied glb");
+            let (doc, _) = parse_glb(&raw).expect("parse real glb");
+            orig_scene0_nodes.insert((*fname).to_string(), doc["scenes"][0]["nodes"].clone());
+            if let Some(imgs) = doc.get("images").and_then(|v| v.as_array()) {
+                for img in imgs {
+                    if let Some(uri) = img.get("uri").and_then(|v| v.as_str())
+                        && let Some(kname) = uri.rsplit('/').next()
+                    {
+                        let ks = src_shared.join(kname);
+                        let kd = dst_shared.join(kname);
+                        if ks.is_file() && !kd.exists() {
+                            fs::copy(&ks, &kd).expect("copy shared_pbr ktx2");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Capture bath124-soap-rim.glb emb_ prim0 UVs before remediation (must stay untouched!).
+        let soap_path = dst_models.join("bath124-soap-rim.glb");
+        let soap_orig_emb_uvs = {
+            let raw = fs::read(&soap_path).expect("read soap orig");
+            let (doc, bin) = parse_glb(&raw).expect("parse soap orig");
+            let u_acc = doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"]
+                .as_u64()
+                .expect("soap uv0") as usize;
+            read_vec2_f32(&doc, &bin, u_acc).expect("read soap uv0")
+        };
+
+        // Also copy a character GLB to verify batch skipping leaves it bit-identical.
+        let char_src = src_chars.join("cc0_human_v3_vat.glb");
+        let char_dst = dst_chars.join("cc0_human_v3_vat.glb");
+        let char_orig_bytes = if char_src.is_file() {
+            fs::copy(&char_src, &char_dst).expect("copy char vat");
+            Some(fs::read(&char_dst).expect("read char vat"))
+        } else {
+            None
+        };
+
+        // Dry run must leave every copied file untouched (pre-remediation reports modified == 4;
+        // post-remediation repo GLBs report modified == 0 because they are already clean).
+        let dry_batch = remediate_fab_batch(&dir, true).expect("dry batch");
+        assert_eq!(dry_batch.processed_glbs, real_models.len());
+        assert_eq!(
+            dry_batch.skipped_glbs,
+            usize::from(char_orig_bytes.is_some())
+        );
+
+        // Pass 1: remediate (or confirm already-clean) all temp-copied real GLBs in parallel.
+        let batch1 = remediate_fab_batch(&dir, false).expect("batch pass 1");
+        assert_eq!(batch1.processed_glbs, real_models.len());
+        assert_eq!(batch1.modified_glbs, dry_batch.modified_glbs);
+        if batch1.modified_glbs == real_models.len() {
+            assert!(batch1.total_generic_names_renamed >= 1);
+            assert!(batch1.total_metallic_snapped >= 1);
+            assert!(batch1.total_uv_prims_reprojected >= 1);
+            assert!(batch1.total_lod1_added >= 2);
+            assert_eq!(
+                batch1.total_ubx_added + batch1.total_ucp_added,
+                real_models.len()
+            );
+            assert_eq!(batch1.total_meta_stamped, real_models.len());
+        }
+
+        // Character VAT GLB remained 100% bit-identical.
+        if let Some(orig) = &char_orig_bytes {
+            assert_eq!(&fs::read(&char_dst).expect("read char vat after"), orig);
+        }
+
+        // Validate every remediated real GLB cleanly!
+        for fname in &real_models {
+            let p = dst_models.join(fname);
+            assert_fab_and_ci_geometry_clean(&p);
+            let (doc, _) = parse_glb(&fs::read(&p).expect("read")).expect("parse");
+            assert_eq!(
+                doc["scenes"][0]["nodes"], orig_scene0_nodes[*fname],
+                "{fname}: scenes[0].nodes must stay unchanged"
+            );
+            assert_eq!(
+                doc["asset"]["extras"]["ue_fab"]["remediated_by"],
+                json!("art_baker_p30")
+            );
+            let col_nodes: Vec<&Value> = doc["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .filter(|n| {
+                    let nm = n.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    nm.starts_with("UBX_") || nm.starts_with("UCP_") || nm.starts_with("UCX_")
+                })
+                .collect();
+            assert_eq!(
+                col_nodes.len(),
+                1,
+                "{fname} must have exactly 1 collision node"
+            );
+            assert!(col_nodes[0].get("mesh").is_none());
+        }
+
+        // survey-lamp.glb: mesh:mesh renamed + tall slender UCP_survey-lamp added.
+        let (lamp_doc, _) =
+            parse_glb(&fs::read(dst_models.join("survey-lamp.glb")).expect("read lamp"))
+                .expect("parse lamp");
+        assert_eq!(lamp_doc["meshes"][0]["name"], json!("survey-lamp_mesh"));
+        assert!(
+            lamp_doc["nodes"]
+                .as_array()
+                .expect("lamp nodes")
+                .iter()
+                .any(|n| n.get("name").and_then(|v| v.as_str()) == Some("UCP_survey-lamp")),
+            "survey-lamp.glb should receive UCP_survey-lamp"
+        );
+
+        // admissions195-chair.glb: metallic 0.82 -> 0.92 + admissions195-chair_LOD1 appended.
+        let (chair_doc, _) =
+            parse_glb(&fs::read(dst_models.join("admissions195-chair.glb")).expect("read chair"))
+                .expect("parse chair");
+        assert_eq!(
+            chair_doc["materials"][1]["pbrMetallicRoughness"]["metallicFactor"],
+            json!(0.92)
+        );
+        assert!(
+            chair_doc["meshes"]
+                .as_array()
+                .expect("chair meshes")
+                .iter()
+                .any(|m| m.get("name").and_then(|v| v.as_str()) == Some("admissions195-chair_LOD1"))
+        );
+
+        // bath124-soap-rim.glb: unique emb_ prim0 UVs stayed bit-identical.
+        let (soap_doc, soap_bin) =
+            parse_glb(&fs::read(&soap_path).expect("read soap after")).expect("parse soap after");
+        let soap_after_emb_uvs = read_vec2_f32(
+            &soap_doc,
+            &soap_bin,
+            soap_doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"]
+                .as_u64()
+                .expect("soap uv0 after") as usize,
+        )
+        .expect("read soap uv0 after");
+        assert_eq!(
+            soap_after_emb_uvs, soap_orig_emb_uvs,
+            "bath124-soap-rim.glb emb_ UVs must stay untouched"
+        );
+
+        // bicycle_parked.glb: shared_pbr primitives reprojected cleanly into [2.56, 5.12] px/cm & stretch <= 4.0 + LOD1 added.
+        let (bike_doc, bike_bin) =
+            parse_glb(&fs::read(dst_models.join("bicycle_parked.glb")).expect("read bike"))
+                .expect("parse bike");
+        for pi in 0..bike_doc["meshes"][0]["primitives"]
+            .as_array()
+            .expect("prims")
+            .len()
+        {
+            let pr = &bike_doc["meshes"][0]["primitives"][pi];
+            let pos = read_vec3_f32(
+                &bike_doc,
+                &bike_bin,
+                pr["attributes"]["POSITION"].as_u64().expect("p") as usize,
+            )
+            .expect("pos");
+            let uv = read_vec2_f32(
+                &bike_doc,
+                &bike_bin,
+                pr["attributes"]["TEXCOORD_0"].as_u64().expect("u") as usize,
+            )
+            .expect("uv");
+            let idx = read_indices(
+                &bike_doc,
+                &bike_bin,
+                pr["indices"].as_u64().expect("i") as usize,
+            )
+            .expect("idx");
+            let mat_i = pr["material"].as_u64().expect("mat") as usize;
+            let uri = resolve_base_color_uri(&bike_doc, mat_i).expect("uri");
+            let td = read_ktx2_nominal_dim(&dst_models.join("bicycle_parked.glb"), &uri);
+            let m = measure_prim_uv_metrics(&pos, &uv, &idx, td);
+            assert!(
+                m.stretch_median <= 4.0 && m.td_weighted >= 2.56 && m.td_weighted <= 20.48,
+                "bicycle_parked prim {pi} expected clean stretch/texel, got stretch={} td_w={}",
+                m.stretch_median,
+                m.td_weighted
+            );
+        }
+        assert!(
+            bike_doc["meshes"]
+                .as_array()
+                .expect("bike meshes")
+                .iter()
+                .any(|m| m.get("name").and_then(|v| v.as_str()) == Some("bicycle_parked_LOD1"))
+        );
+
+        // Pass 2: strictly idempotent across the entire batch (0 modified, bit-identical bytes)!
+        let snapshots: Vec<(PathBuf, Vec<u8>)> = real_models
+            .iter()
+            .map(|f| {
+                let p = dst_models.join(f);
+                let b = fs::read(&p).expect("snap");
+                (p, b)
+            })
+            .collect();
+        let batch2 = remediate_fab_batch(&dir, false).expect("batch pass 2");
+        assert_eq!(batch2.modified_glbs, 0);
+        assert_eq!(batch2.total_lod1_added, 0);
+        assert_eq!(batch2.total_ubx_added, 0);
+        assert_eq!(batch2.total_ucp_added, 0);
+        for (p, snap) in snapshots {
+            assert_eq!(
+                fs::read(&p).expect("re-read"),
+                snap,
+                "{} must be bit-identical on pass 2",
+                p.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,7 @@
     <line x1="16" y1="63" x2="198" y2="63" stroke="#21262d" stroke-width="1"/>
     <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">144,000 km² from a single seed</text>
     <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">StageDag waves &amp; BLAKE3 datums</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">3,840 facades &amp; 48 root cellars</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">10M-tree tiles &amp; 3,840 facades</text>
   </g>
   <line x1="230" y1="75" x2="243" y2="75" stroke="#30363d" stroke-width="1.6"/>
   <polygon points="247,75 241,71 241,79" fill="#8b949e"/>
@@ -20,7 +20,7 @@
     <line x1="16" y1="63" x2="198" y2="63" stroke="#21262d" stroke-width="1"/>
     <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">34 µs TTN ecology &amp; SLISP01</text>
     <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">12.2%-cut Merkle shards &amp; IK</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">512² VRCS tracks &amp; transit</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">512² VRCS · avalanche &amp; transit</text>
   </g>
   <line x1="470" y1="75" x2="483" y2="75" stroke="#30363d" stroke-width="1.6"/>
   <polygon points="487,75 481,71 481,79" fill="#8b949e"/>
@@ -31,8 +31,8 @@
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#e6edf3">bevy_client</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#21262d" stroke-width="1"/>
     <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Plan · ISO cutaway · ArchViz</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">SLGI01 4D GI · SSR · light tree</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Mirror Fresnel &amp; 6-room HRTF</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">SLGI01 GI · 4-pass fluid mist</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Deferred SSR · 262k light clusters</text>
   </g>
   <line x1="710" y1="75" x2="723" y2="75" stroke="#30363d" stroke-width="1.6"/>
   <polygon points="727,75 721,71 721,79" fill="#8b949e"/>
@@ -42,7 +42,7 @@
     <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#3fb950">04 · ASSETS</text>
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#e6edf3">art_baker</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#21262d" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">613 procedural CC0 PBR models</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">613 Fab-audited CC0 PBR models</text>
     <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Content-addressed synth cache</text>
     <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">OpenPBR wet-acoustic ontology</text>
   </g>

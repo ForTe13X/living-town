@@ -13,7 +13,9 @@ use std::process::ExitCode;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use glb_opt::{GlbOptConfig, extract_unique_embedded_images, optimize_glb_file};
+use glb_opt::{
+    GlbOptConfig, extract_unique_embedded_images, optimize_glb_file, remediate_fab_batch,
+};
 use ktx2_codec::{TargetFormat, decode_ktx2_to_rgba8, encode_single_png, run_raw_mips_manifest};
 use material_ontology::{build_ontology_manifest, verify_shared_pbr_directory_parity};
 use synth_cache::run_synth_cache_benchmark;
@@ -63,6 +65,7 @@ fn print_help() {
            decode-ktx2-batch --manifest <json>\n\
            extract-glb-images --models-dir <dir> --out-dir <dir> --manifest-out <json>\n\
            optimize-glb-batch --manifest <json> [--report-out <json>] [--rebake-ao]\n\
+           remediate-fab-batch [--assets-dir <dir>] [--report-out <json>] [--dry-run]\n\
            dump-material-ontology [--output <json>] [--verify-shared-pbr <dir>]\n\
            synth-cache-bench [--cache-dir <dir>] [--tex-size <n>] [--unpack-dir <dir>] [--report-out <json>]",
         env!("CARGO_PKG_VERSION")
@@ -257,6 +260,41 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "optimized {} GLBs: verts {vb} -> {va0} LOD0 ({vaa} incl LOD1/2), untextured {ub}/{tm} -> {ua}/{tm}, stripped_attrs={stripped}",
                 reports.len()
+            );
+            Ok(())
+        }
+        "remediate-fab-batch" => {
+            let assets_dir = Path::new(flag_value(args, "--assets-dir").unwrap_or("assets/kits"));
+            let dry_run = has_flag(args, "--dry-run");
+            let report = remediate_fab_batch(assets_dir, dry_run)?;
+            if let Some(report_out) = flag_value(args, "--report-out") {
+                let p = Path::new(report_out);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                }
+                let json_str = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("json serialize report: {e}"))?;
+                fs::write(p, json_str).map_err(|e| format!("write {report_out}: {e}"))?;
+            }
+            println!(
+                "remediate-fab-batch dir={} dry_run={} total={} processed={} skipped={} modified={} renamed={} metal_snapped={} albedo_lifted={} uv_reproj={} lod1_added={} ubx={} ucp={} meta={}",
+                report.assets_dir,
+                report.dry_run,
+                report.total_glbs,
+                report.processed_glbs,
+                report.skipped_glbs,
+                report.modified_glbs,
+                report.total_generic_names_renamed,
+                report.total_metallic_snapped,
+                report.total_crushed_albedo_lifted,
+                report.total_uv_prims_reprojected,
+                report.total_lod1_added,
+                report.total_ubx_added,
+                report.total_ucp_added,
+                report.total_meta_stamped,
             );
             Ok(())
         }

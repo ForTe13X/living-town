@@ -62,6 +62,96 @@ use super::{LiveMovingVehicles, MovingVehicleKind, ViewAssets};
 
 pub const RING1_WORKGROUP_SIDE: u32 = 8;
 pub const MAX_CONTINUUM_GPU_STAMPS: usize = 32;
+pub const GRANULAR_SLUMP_RATE_PER_S: f32 = 6.0;
+pub const CAPILLARY_DIFFUSION_M2_PER_S: f32 = 0.045;
+pub const WAVE_BREAKING_SLOPE_THRESHOLD: f32 = 0.16;
+
+/// Pure CPU parity mirror of `wet_sand_repose_slope` in `assets/shaders/ring1_continuum.wesl`.
+/// Dry sand (`0.0`) ~ `0.625` (`tan 32 deg`), damp capillary cohesion peak (`0.35`) ~ `0.966`
+/// (`tan 44 deg`), saturated liquefied sand (`1.0`) ~ `0.325` (`tan 18 deg`).
+pub fn wet_sand_repose_slope(pore_wetness: f32) -> f32 {
+    let w = pore_wetness.clamp(0.0, 1.0);
+    let dry_slope = 0.625_f32;
+    let damp_peak = 0.966_f32;
+    let sat_slope = 0.325_f32;
+    if w <= 0.35 {
+        let t = w / 0.35;
+        let s = t * t * (3.0 - 2.0 * t);
+        dry_slope + (damp_peak - dry_slope) * s
+    } else {
+        let t = (w - 0.35) / 0.65;
+        let s = t * t * (3.0 - 2.0 * t);
+        damp_peak + (sat_slope - damp_peak) * s
+    }
+}
+
+/// Pure CPU parity mirror of `wet_sand_heal_multiplier` in `assets/shaders/ring1_continuum.wesl`.
+/// Damp sand heals slower (`~0.48x` capillary adhesion), while flooded sand washes faster (`~1.60x`).
+pub fn wet_sand_heal_multiplier(pore_wetness: f32) -> f32 {
+    let w = pore_wetness.clamp(0.0, 1.0);
+    let dry_mult = 1.0_f32;
+    let damp_mult = 0.48_f32;
+    let flooded_mult = 1.60_f32;
+    if w <= 0.35 {
+        let t = w / 0.35;
+        let s = t * t * (3.0 - 2.0 * t);
+        dry_mult + (damp_mult - dry_mult) * s
+    } else {
+        let t = (w - 0.35) / 0.65;
+        let s = t * t * (3.0 - 2.0 * t);
+        damp_mult + (flooded_mult - damp_mult) * s
+    }
+}
+
+/// Pure CPU parity mirror of one symmetric mass-conserving 4-neighbor granular avalanche +
+/// lateral capillary moisture diffusion substep from `continuum_step_grid` on a `3 x 3` row-major
+/// cell patch (zero-flux Neumann boundaries).
+pub fn step_granular_avalanche_and_capillary_3x3(
+    cells: &mut [ContinuumCellGpu; 9],
+    pitch_m: f32,
+    dt: f32,
+) {
+    let snap = *cells;
+    let pitch = pitch_m.max(0.05);
+    let clamped_dt = dt.clamp(1.0 / 960.0, 1.0 / 30.0);
+    let slump_rate_dt = (GRANULAR_SLUMP_RATE_PER_S * clamped_dt).clamp(0.0, 0.22);
+    let cap_rate_dt =
+        (CAPILLARY_DIFFUSION_M2_PER_S * clamped_dt / (pitch * pitch)).clamp(0.0, 0.22);
+
+    for z in 0..3usize {
+        for x in 0..3usize {
+            let idx = z * 3 + x;
+            let h_c = snap[idx].granular_h;
+            let w_c = snap[idx].pore_wetness.clamp(0.0, 1.0);
+            let mut slump_flux = 0.0_f32;
+            let mut cap_diff = 0.0_f32;
+
+            let neighbors: [(bool, usize); 4] = [
+                (x > 0, z * 3 + x.saturating_sub(1)),
+                (x < 2, z * 3 + (x + 1).min(2)),
+                (z > 0, z.saturating_sub(1) * 3 + x),
+                (z < 2, (z + 1).min(2) * 3 + x),
+            ];
+            for (valid, n_idx) in neighbors {
+                if !valid {
+                    continue;
+                }
+                let h_n = snap[n_idx].granular_h;
+                let w_n = snap[n_idx].pore_wetness.clamp(0.0, 1.0);
+                let dh = h_n - h_c;
+                let abs_dh = dh.abs();
+                let crit = 0.5 * (wet_sand_repose_slope(w_c) + wet_sand_repose_slope(w_n)) * pitch;
+                if abs_dh > crit {
+                    slump_flux += slump_rate_dt * dh.signum() * (abs_dh - crit);
+                }
+                cap_diff += w_n - w_c;
+            }
+
+            cells[idx].granular_h = h_c + slump_flux;
+            cells[idx].pore_wetness = (w_c + cap_rate_dt * cap_diff).clamp(0.0, 1.0);
+        }
+    }
+}
 
 /// P16 (*DOOM: The Dark Ages*) Variable-Rate Compute Shader (VRCS) `8 x 8` tile execution tier
 /// matching `VRCS_RATE_*` constants in `assets/shaders/ring1_continuum.wesl`.
@@ -73,7 +163,7 @@ pub enum VrcsTileRate {
     Dormant0x0 = 0,
     /// Granular healing / pore relaxation only (`1u`): `2 x 2` quad leader evaluates & broadcasts.
     Healing2x2 = 1,
-    /// Active shallow-water waves or approaching 1-cell halo wave (`2u`): full-rate `1 x 1` 9-pt stencil.
+    /// Active shallow-water waves, steep avalanches, or halo waves (`2u`): full-rate `1 x 1`.
     Active1x1 = 2,
 }
 
@@ -88,9 +178,32 @@ pub fn classify_vrcs_tile_rate(
         return VrcsTileRate::Active1x1;
     }
     let mut rate = VrcsTileRate::Dormant0x0;
-    for c in tile_cells {
+    for (idx, c) in tile_cells.iter().enumerate() {
         if c.wave_h.abs() > 1e-6 || c.wave_vel.abs() > 1e-6 {
             return VrcsTileRate::Active1x1;
+        }
+        if tile_cells.len() == 64 {
+            let x = idx % 8;
+            let z = idx / 8;
+            let slope_c = wet_sand_repose_slope(c.pore_wetness);
+            let dirs: [(bool, usize); 4] = [
+                (x > 0, idx.saturating_sub(1)),
+                (x < 7, (idx + 1).min(63)),
+                (z > 0, idx.saturating_sub(8)),
+                (z < 7, (idx + 8).min(63)),
+            ];
+            for (valid, n_idx) in dirs {
+                if !valid {
+                    continue;
+                }
+                let n = &tile_cells[n_idx];
+                let crit = 0.5
+                    * (slope_c + wet_sand_repose_slope(n.pore_wetness))
+                    * RING1_CONTINUUM_PITCH_M;
+                if (n.granular_h - c.granular_h).abs() > crit {
+                    return VrcsTileRate::Active1x1;
+                }
+            }
         }
         if c.granular_h.abs() > 1e-6 || (c.pore_wetness - ambient).abs() > 1e-4 {
             rate = rate.max(VrcsTileRate::Healing2x2);
@@ -321,10 +434,12 @@ impl FromWorld for Ring1ContinuumState {
         cells_sb.label = "ring1_continuum_cells".into();
         let cells_buffer = buffers.add(cells_sb);
 
-        let mut wave_sb = ShaderBuffer::new(
-            vec![0u8; n * n * size_of::<f32>()],
-            RenderAssetUsages::RENDER_WORLD,
-        );
+        let mut init_wave_prev_bytes = vec![0u8; n * n * size_of::<[f32; 4]>()];
+        for slot in init_wave_prev_bytes.chunks_exact_mut(16) {
+            // Snapshot layout: vec4(wave_h, granular_h, pore_wetness, wave_vel)
+            slot[8..12].copy_from_slice(&amb_bytes);
+        }
+        let mut wave_sb = ShaderBuffer::new(init_wave_prev_bytes, RenderAssetUsages::RENDER_WORLD);
         wave_sb.label = "ring1_continuum_wave_prev".into();
         let wave_prev_buffer = buffers.add(wave_sb);
 
@@ -1166,7 +1281,7 @@ impl FromWorld for Ring1ContinuumPipelines {
                         binding_types::uniform_buffer::<Ring1ContinuumUniforms>(true),
                     ),
                     (1, binding_types::storage_buffer::<ContinuumCellGpu>(false)),
-                    (2, binding_types::storage_buffer::<f32>(false)),
+                    (2, binding_types::storage_buffer::<Vec4>(false)),
                     (
                         3,
                         binding_types::storage_buffer_read_only::<ContinuumStampGpu>(false),
@@ -1549,6 +1664,8 @@ mod tests {
         assert!(compute_wgsl.contains("continuum_prepare_and_stamp"));
         assert!(compute_wgsl.contains("continuum_classify_vrcs_tiles"));
         assert!(compute_wgsl.contains("continuum_step_grid"));
+        assert!(compute_wgsl.contains("wet_sand_repose_slope"));
+        assert!(compute_wgsl.contains("wet_sand_heal_multiplier"));
         assert!(compute_wgsl.contains("tile_rates"));
         assert!(compute_wgsl.contains("var<workgroup>"));
 
@@ -1573,7 +1690,7 @@ mod tests {
         let pbr_stub = r#"
 struct VertexOutput { position: vec4<f32>, world_position: vec4<f32> };
 struct FragmentOutput { @location(0) color: vec4<f32> };
-struct StdMat { base_color: vec4<f32>, perceptual_roughness: f32, reflectance: vec3<f32> };
+struct StdMat { base_color: vec4<f32>, perceptual_roughness: f32, reflectance: vec3<f32>, clearcoat: f32, clearcoat_perceptual_roughness: f32 };
 struct PbrInput { material: StdMat, world_normal: vec3<f32>, N: vec3<f32>, V: vec3<f32> };
 struct ViewStub { viewport: vec4<f32> };
 struct GlobalsStub { time: f32 };
@@ -1608,6 +1725,8 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
             .expect("water.wesl default WaterMaterial variant must compile");
         assert!(!base_wgsl.contains("continuum_cells"));
         assert!(base_wgsl.contains("dual_lobe_water_inscatter"));
+        assert!(base_wgsl.contains("chromatic_water_caustics"));
+        assert!(base_wgsl.contains("cellular_bubble_foam"));
         assert!(base_wgsl.contains("0.065"));
 
         let continuum_defs = [ShaderDefVal::Bool("RING1_CONTINUUM_WATER".into(), true)];
@@ -1616,6 +1735,151 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
             .expect("water.wesl RING1_CONTINUUM_WATER variant must compile");
         assert!(continuum_wgsl.contains("continuum_cells"));
         assert!(continuum_wgsl.contains("dual_lobe_water_inscatter"));
+        assert!(continuum_wgsl.contains("chromatic_water_caustics"));
+        assert!(continuum_wgsl.contains("cellular_bubble_foam"));
+    }
+
+    #[test]
+    fn wet_sand_repose_slope_and_heal_multiplier_capture_capillary_cohesion_peak() {
+        let dry = wet_sand_repose_slope(0.0);
+        let damp = wet_sand_repose_slope(0.35);
+        let sat = wet_sand_repose_slope(1.0);
+        assert!((dry - 0.625).abs() < 1e-4, "dry repose ~0.625, got {dry}");
+        assert!(
+            (damp - 0.966).abs() < 1e-4,
+            "damp repose ~0.966, got {damp}"
+        );
+        assert!((sat - 0.325).abs() < 1e-4, "sat repose ~0.325, got {sat}");
+        assert!(
+            damp > dry && dry > sat,
+            "damp ({damp}) must peak above dry ({dry}) above saturated ({sat})"
+        );
+
+        // Verify strict peak at w = 0.35 across dense sweep.
+        for step in 0..=100 {
+            let w = step as f32 * 0.01;
+            let s = wet_sand_repose_slope(w);
+            assert!(
+                s <= damp + 1e-6,
+                "repose slope at w={w} ({s}) must not exceed damp cohesion peak ({damp})"
+            );
+        }
+
+        // Damp cohesive sand heals slower than dry; flooded sand washes faster.
+        let heal_dry = wet_sand_heal_multiplier(0.0);
+        let heal_damp = wet_sand_heal_multiplier(0.35);
+        let heal_flooded = wet_sand_heal_multiplier(1.0);
+        assert!(heal_damp < heal_dry && heal_dry < heal_flooded);
+        assert!((heal_damp - 0.48).abs() < 1e-4);
+        assert!((heal_flooded - 1.60).abs() < 1e-4);
+    }
+
+    #[test]
+    fn granular_avalanche_conserves_mass_respects_wet_adhesion_and_diffuses_capillary_moisture() {
+        let pitch = 0.50_f32;
+        let dt = 1.0_f32 / 60.0;
+
+        // 1. Dry spike (`0.45 m`) exceeds dry critical height (`0.625 * 0.50 = 0.3125 m`) -> slumps
+        //    symmetrically while strictly conserving total granular mass (`|sum_after - sum_before| < 1e-5`).
+        let mut dry_grid = [ContinuumCellGpu::default(); 9];
+        dry_grid[4].granular_h = 0.45;
+        let dry_sum_before: f32 = dry_grid.iter().map(|c| c.granular_h).sum();
+        for _ in 0..24 {
+            step_granular_avalanche_and_capillary_3x3(&mut dry_grid, pitch, dt);
+        }
+        let dry_sum_after: f32 = dry_grid.iter().map(|c| c.granular_h).sum();
+        assert!(
+            (dry_sum_after - dry_sum_before).abs() < 1e-5,
+            "dry avalanche must conserve mass: before={dry_sum_before}, after={dry_sum_after}"
+        );
+        assert!(
+            dry_grid[4].granular_h < 0.40,
+            "steep dry spike must slump downward, got {}",
+            dry_grid[4].granular_h
+        );
+        for &n_idx in &[1usize, 3, 5, 7] {
+            assert!(
+                dry_grid[n_idx].granular_h > 0.01,
+                "orthogonal neighbor {n_idx} must receive slumped mass, got {}",
+                dry_grid[n_idx].granular_h
+            );
+        }
+
+        // 2. Identical `0.45 m` spike in damp cohesive sand (`w = 0.35`, crit = `0.966 * 0.50 = 0.483 m`)
+        //    holds its steeper slope cleanly without slumping.
+        let mut damp_grid = [ContinuumCellGpu {
+            pore_wetness: 0.35,
+            ..Default::default()
+        }; 9];
+        damp_grid[4].granular_h = 0.45;
+        let damp_sum_before: f32 = damp_grid.iter().map(|c| c.granular_h).sum();
+        for _ in 0..24 {
+            step_granular_avalanche_and_capillary_3x3(&mut damp_grid, pitch, dt);
+        }
+        let damp_sum_after: f32 = damp_grid.iter().map(|c| c.granular_h).sum();
+        assert!((damp_sum_after - damp_sum_before).abs() < 1e-5);
+        assert!(
+            damp_grid[4].granular_h > dry_grid[4].granular_h + 0.05,
+            "damp cohesive spike ({}) must hold steeper slope than dry spike ({})",
+            damp_grid[4].granular_h,
+            dry_grid[4].granular_h
+        );
+
+        // 3. Even steeper `0.65 m` spike slumps in both dry & damp sand while strictly conserving
+        //    mass and keeping damp spike steeper than dry > saturated.
+        let mut steep_damp = [ContinuumCellGpu {
+            pore_wetness: 0.35,
+            ..Default::default()
+        }; 9];
+        let mut steep_sat = [ContinuumCellGpu {
+            pore_wetness: 1.0,
+            ..Default::default()
+        }; 9];
+        steep_damp[4].granular_h = 0.65;
+        steep_sat[4].granular_h = 0.65;
+        for _ in 0..24 {
+            step_granular_avalanche_and_capillary_3x3(&mut steep_damp, pitch, dt);
+            step_granular_avalanche_and_capillary_3x3(&mut steep_sat, pitch, dt);
+        }
+        let steep_damp_sum: f32 = steep_damp.iter().map(|c| c.granular_h).sum();
+        let steep_sat_sum: f32 = steep_sat.iter().map(|c| c.granular_h).sum();
+        assert!((steep_damp_sum - 0.65).abs() < 1e-5);
+        assert!((steep_sat_sum - 0.65).abs() < 1e-5);
+        assert!(
+            steep_damp[4].granular_h > steep_sat[4].granular_h + 0.12,
+            "damp cohesive pile ({}) must stay steeper than liquefied saturated sand ({})",
+            steep_damp[4].granular_h,
+            steep_sat[4].granular_h
+        );
+
+        // 4. Lateral capillary moisture diffuses organically outward into dry neighbors while
+        //    conserving total moisture.
+        let mut cap_grid = [ContinuumCellGpu::default(); 9];
+        cap_grid[4].pore_wetness = 0.90;
+        let wet_before: f32 = cap_grid.iter().map(|c| c.pore_wetness).sum();
+        for _ in 0..30 {
+            step_granular_avalanche_and_capillary_3x3(&mut cap_grid, pitch, dt);
+        }
+        let wet_after: f32 = cap_grid.iter().map(|c| c.pore_wetness).sum();
+        assert!(
+            (wet_after - wet_before).abs() < 1e-5,
+            "capillary diffusion must conserve moisture: before={wet_before}, after={wet_after}"
+        );
+        assert!(cap_grid[4].pore_wetness < 0.85);
+        for &n_idx in &[1usize, 3, 5, 7] {
+            assert!(
+                cap_grid[n_idx].pore_wetness > 0.02,
+                "dry orthogonal neighbor {n_idx} must absorb capillary moisture, got {}",
+                cap_grid[n_idx].pore_wetness
+            );
+        }
+        for &c_idx in &[0usize, 2, 6, 8] {
+            assert!(
+                cap_grid[c_idx].pore_wetness > 0.001,
+                "dry corner neighbor {c_idx} must absorb diffused moisture, got {}",
+                cap_grid[c_idx].pore_wetness
+            );
+        }
     }
 
     #[test]
@@ -1650,6 +1914,14 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
             classify_vrcs_tile_rate(&active_tile, 0.0, 0.25),
             VrcsTileRate::Active1x1
         );
+
+        // Steep dry granular spike exceeding angle of repose promotes tile to Active1x1.
+        let mut avalanche_tile = [ContinuumCellGpu::default(); 64];
+        avalanche_tile[27].granular_h = 0.45;
+        assert_eq!(
+            classify_vrcs_tile_rate(&avalanche_tile, 0.0, 0.0),
+            VrcsTileRate::Active1x1
+        );
     }
 
     #[test]
@@ -1668,6 +1940,22 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
         assert_eq!(
             bufs_0, 4,
             "expected 4 persistent continuum ShaderBuffers (cells, wave_prev, stamps, tile_rates)"
+        );
+        let state = app.world().resource::<Ring1ContinuumState>();
+        let n = state.field.grid_n();
+        let wave_prev_bytes = app
+            .world()
+            .resource::<Assets<ShaderBuffer>>()
+            .get(&state.wave_prev_buffer)
+            .map(|sb| match &sb.data {
+                bevy::render::storage::ShaderBufferData::Initialized { data, .. } => data.len(),
+                _ => 0,
+            })
+            .expect("wave_prev_buffer data");
+        assert_eq!(
+            wave_prev_bytes,
+            n * n * size_of::<[f32; 4]>(),
+            "wave_prev_buffer must store vec4<f32> snapshots per cell"
         );
 
         for _ in 0..16 {

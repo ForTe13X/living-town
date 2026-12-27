@@ -248,6 +248,18 @@ pub enum SimSet {
     Hud,
 }
 
+/// Wave 18 D-L11: Pre-size Bevy GPU clustered-lighting index capacity so dense regional drives
+/// with 64+ streetlamps and vehicle headlights never resize mid-frame.
+fn raise_gpu_cluster_index_capacity(
+    mut settings: Option<ResMut<bevy::light::cluster::GlobalClusterSettings>>,
+) {
+    if let Some(ref mut s) = settings
+        && let Some(ref mut gpu) = s.gpu_clustering
+    {
+        gpu.initial_index_list_capacity = gpu.initial_index_list_capacity.max(262_144);
+    }
+}
+
 #[derive(Resource, Default)]
 struct SimSetConfigured;
 
@@ -6028,6 +6040,10 @@ pub fn run_sandbox(options: Options) -> AppExit {
     };
 
     configure_sim_sets(&mut app);
+    // Wave 18 D-L11: Pre-size Bevy GPU clustered-lighting index list (`65,536 -> 262,144`) so
+    // long cross-world regional drives with 64+ streetlamps + vehicle headlights never trigger
+    // mid-frame GPU clustering buffer resizes or transient lighting corruption.
+    app.add_systems(Startup, raise_gpu_cluster_index_capacity);
     app.insert_resource(region_map_ui::RegionMapLaunch {
         open_on_start: options.region_map,
         zoom_tier: options.map_zoom,

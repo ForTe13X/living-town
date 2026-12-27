@@ -1101,7 +1101,66 @@ impl Sandbox {
         self.is_motor_drivable_surface(point, kind)
     }
 
+    /// True when `point` falls inside a restricted airport terminal/airfield zone OR a surface
+    /// rail station concourse/platform or non-crossing rail track right-of-way (`D-L8`).
+    /// Legitimate highway grade crossings (where an actual road intersects the track outside any
+    /// station concourse) remain drivable.
+    #[inline]
+    fn is_restricted_transit_or_airport_zone(&self, point: Point) -> bool {
+        let crate::WorldSource::Region(region) = self.worldgen() else {
+            return false;
+        };
+        if region
+            .airports()
+            .iter()
+            .any(|site| site.terminal_bounds().contains(point))
+        {
+            return true;
+        }
+        if matches!(
+            region.airport_at(point),
+            Some((
+                _,
+                worldgen::regional::AirportSurface::Terminal(_)
+                    | worldgen::regional::AirportSurface::Runway
+                    | worldgen::regional::AirportSurface::Apron
+                    | worldgen::regional::AirportSurface::Taxiway
+            ))
+        ) {
+            return true;
+        }
+        // Reject all surface rail station concourses, glass canopies, and raised platforms
+        // (+1 m wall/fascia clearance) so vehicles never clip station walls or merge into trains.
+        if region.surface_rail_stations().iter().any(|st| {
+            point.x >= st.platform_min.x - 1
+                && point.x <= st.platform_max.x
+                && point.y >= st.platform_min.y - 1
+                && point.y <= st.platform_max.y
+        }) {
+            return true;
+        }
+        // Reject railway track/ballast right-of-way unless an actual regional or non-grid road
+        // crosses it at a true level grade crossing.
+        if let Some(role) = region.surface_rail_role_at(point) {
+            if role == worldgen::regional::RailTileKind::Platform {
+                return true;
+            }
+            let on_true_road = region
+                .atlas()
+                .sample(point)
+                .is_some_and(|s| s.road.is_some())
+                || self.point_on_non_grid_road(point);
+            if !on_true_road {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_motor_drivable_surface(&self, point: Point, kind: VehicleKind) -> bool {
+        if self.is_restricted_transit_or_airport_zone(point) {
+            return false;
+        }
         let tile = self.base_tile(point);
         if matches!(tile.terrain, Terrain::Road | Terrain::Bridge) || self.is_bridge_tile(point) {
             return true;
@@ -1152,6 +1211,7 @@ impl Sandbox {
         if to_tile.terrain == Terrain::Floor
             || self.effective_building_id_at(to).is_some()
             || self.is_blocked_by_non_grid_building(to)
+            || self.is_restricted_transit_or_airport_zone(to)
         {
             return Err(DriveStepResult::BlockedSurface);
         }
@@ -3266,5 +3326,55 @@ mod tests {
             world.execute_physical_implement_swing(npc, axe_req_npc),
             Err(ActionRejectReason::OutOfReach)
         );
+    }
+
+    #[test]
+    fn motor_vehicles_cannot_route_or_drive_into_rail_stations_or_airport_terminals() {
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        );
+        features.non_grid_towns = true;
+        let world = Sandbox::new_region_with_features(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+            features,
+        )
+        .expect("v400 regional world");
+        let crate::WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+        let station = region
+            .surface_rail_stations()
+            .first()
+            .expect("seed 42 regional world must include surface rail stations");
+        let platform_center = Point::new(
+            (station.platform_min.x + station.platform_max.x) / 2,
+            (station.platform_min.y + station.platform_max.y) / 2,
+        );
+        assert!(
+            !world.is_motor_drivable_surface_for_route(platform_center, VehicleKind::Car),
+            "surface rail station platform/concourse must never be motor-drivable"
+        );
+        let neighbor = Point::new(platform_center.x - 1, platform_center.y);
+        assert_eq!(
+            world.can_drive_vehicle_between_kind_at_ground(
+                neighbor,
+                platform_center,
+                VehicleKind::Car,
+            ),
+            Err(DriveStepResult::BlockedSurface)
+        );
+
+        // Also guard airport terminal & runway footprints whenever present in a region.
+        if let Some(airport) = region.airports().first() {
+            let tb = airport.terminal_bounds();
+            let term_center = Point::new((tb.min.x + tb.max.x) / 2, (tb.min.y + tb.max.y) / 2);
+            let runway_center = Point::new(
+                (airport.runway.bounds.min.x + airport.runway.bounds.max.x) / 2,
+                (airport.runway.bounds.min.y + airport.runway.bounds.max.y) / 2,
+            );
+            assert!(!world.is_motor_drivable_surface_for_route(term_center, VehicleKind::Car));
+            assert!(!world.is_motor_drivable_surface_for_route(runway_center, VehicleKind::Car));
+        }
     }
 }

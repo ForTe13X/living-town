@@ -1428,8 +1428,8 @@ fn emit_tapered_branch_chain(
     }
 }
 
-/// Emit a softly lobed, shaded volumetric inner canopy massing puff so courtyard trees carry
-/// lush architectural canopy depth & self-shadowing rather than hollow twig gaps.
+/// Emit a lush, airy volumetric inner canopy rosette composed strictly of overlapping shaded
+/// ovate botanical leaf/blossom sprays (zero chunky faceted polyhedral spheres at close distance).
 #[allow(clippy::too_many_arguments)]
 fn emit_billowing_canopy_cloud(
     batch: &mut Batch,
@@ -1444,44 +1444,54 @@ fn emit_billowing_canopy_cloud(
     key: u64,
 ) {
     use std::f32::consts::TAU;
+    let sprig_count = (sectors.saturating_mul(2)).clamp(10, 22);
     let phase = unit(key) * TAU;
-    let ring_pt = |a: f32, r_scale: f32, y_scale: f32| -> Vec3 {
-        let lobe = 0.86
-            + 0.16 * (0.5 + 0.5 * (a * 3.0 + phase).sin())
-            + 0.10 * (0.5 + 0.5 * (a * 5.0 - phase * 1.4).cos());
-        let (sa, ca) = a.sin_cos();
-        center
+    for i in 0..sprig_count {
+        let h = key.wrapping_add(u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let az = phase + (i as f32) * 2.399_963 + (unit(h) - 0.5) * 0.42;
+        let elev = -0.44 + 1.18 * unit(h >> 8);
+        let (se, ce) = elev.sin_cos();
+        let (sa, ca) = az.sin_cos();
+        let dir = Vec3::new(ca * ce, se, sa * ce).normalize_or(Vec3::Y);
+        let core_r = 0.14 + 0.36 * unit(h >> 16);
+        let root = center
             + Vec3::new(
-                ca * radius_xz * r_scale * lobe,
-                radius_y * y_scale,
-                sa * radius_xz * r_scale * lobe,
+                ca * ce * radius_xz * core_r,
+                se * radius_y * core_r,
+                sa * ce * radius_xz * core_r,
+            );
+        let leaf_len = (radius_xz * (0.68 + 0.40 * unit(h >> 24))).clamp(0.14, 0.38);
+        let tip = root + dir * leaf_len;
+        let roll = (unit(h >> 32) - 0.5) * 1.15;
+        let up_ref = if dir.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+        let base_side = dir.cross(up_ref).normalize_or(Vec3::X);
+        let side = (Quat::from_axis_angle(dir, roll) * base_side)
+            * (leaf_len * (0.48 + 0.16 * unit(h >> 40)));
+        let sun = 0.5 + 0.5 * (dir.x * 0.55 + dir.y * 0.65 + dir.z * 0.52);
+        let (c_left, c_right) = if elev < -0.05 {
+            (
+                shade(tint_under, 0.80 + 0.18 * sun),
+                shade(tint_mid, 0.86 + 0.16 * sun),
             )
-    };
-    for p in 0..sectors {
-        let a0 = phase + (p as f32) * TAU / sectors as f32;
-        let a1 = phase + (p as f32 + 1.0) * TAU / sectors as f32;
-        let am = 0.5 * (a0 + a1);
-        let sun = 0.82 + 0.28 * (0.5 + 0.5 * (am - 0.65).cos());
-        let b0 = ring_pt(a0, 0.54, -0.74);
-        let b1 = ring_pt(a1, 0.54, -0.74);
-        let lo0 = ring_pt(a0, 0.96, -0.18);
-        let lo1 = ring_pt(a1, 0.96, -0.18);
-        let hi0 = ring_pt(a0, 0.88, 0.44);
-        let hi1 = ring_pt(a1, 0.88, 0.44);
-        let cr0 = ring_pt(a0, 0.36, 0.88);
-        let cr1 = ring_pt(a1, 0.36, 0.88);
-        let ap0 = ring_pt(a0, 0.08, 0.98);
-        let ap1 = ring_pt(a1, 0.08, 0.98);
-
-        // Deeply shaded under-canopy belly catching ground bounce.
-        batch.surface_face([lo0, lo1, b1, b0], shade(tint_under, 0.78 * sun), surface);
-        // Equatorial billowing bough wall.
-        batch.surface_face([lo0, hi0, hi1, lo1], shade(tint_mid, 0.92 * sun), surface);
-        // Upper sunlit canopy shoulder & rounded crown cap.
-        batch.surface_face([hi0, cr0, cr1, hi1], shade(tint_top, 0.98 * sun), surface);
-        batch.surface_face(
-            [cr0, ap0, ap1, cr1],
-            shade(tint_top, (1.06 * sun).min(1.18)),
+        } else if elev > 0.32 && sun > 0.52 {
+            (
+                shade(tint_mid, 0.94 + 0.14 * sun),
+                shade(tint_top, 0.98 + 0.14 * unit(h >> 48)),
+            )
+        } else {
+            (
+                shade(tint_under, 0.88 + 0.16 * sun),
+                shade(tint_mid, 0.96 + 0.14 * sun),
+            )
+        };
+        emit_ovate_foliage_sprig(
+            batch,
+            root,
+            tip,
+            side,
+            (leaf_len * 0.14).clamp(0.012, 0.028),
+            c_left,
+            c_right,
             surface,
         );
     }
@@ -1645,13 +1655,19 @@ pub(super) fn emit_botanical_shrub(
         let br = key.wrapping_add(u64::from(b).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let ang = yaw + b as f32 * (TAU / branches as f32) + (unit(br >> 5) - 0.5) * 0.45;
         let out = Vec3::new(ang.cos(), 0.0, ang.sin());
-        let tip = out * (radius * (0.34 + 0.18 * unit(br >> 13)))
+        let thick = (radius * 0.055)
+            .clamp(0.012, 0.038)
+            .min(radius * 0.12)
+            .min(height * 0.12);
+        let foot = base + Vec3::Y * (thick * 0.72);
+        let tip_pos = base
+            + out * (radius * (0.30 + 0.16 * unit(br >> 13)))
             + Vec3::Y * (height * (0.44 + 0.18 * unit(br >> 21)));
-        let len = tip.length().max(0.06);
-        let dir = tip / len;
-        let thick = (radius * 0.055).clamp(0.016, 0.038);
+        let stalk = tip_pos - foot;
+        let len = stalk.length().max(0.02);
+        let dir = stalk / len;
         batch.surface_oriented_box(
-            base + tip * 0.5,
+            foot.lerp(tip_pos, 0.5),
             Vec3::new(thick, len, thick),
             Quat::from_rotation_arc(Vec3::Y, dir),
             bark,
@@ -1659,25 +1675,27 @@ pub(super) fn emit_botanical_shrub(
         );
     }
 
-    // 2. Layered 5-tier high-frequency botanical leaf rosettes on PBR `Surface::CutTurf`.
+    // 2. Layered 5-tier high-frequency botanical leaf rosettes on PBR `Surface::CutTurf`,
+    //    strictly bounded inside the signed `(radius, height)` envelope at every LOD.
     let count: u32 = match lod {
         Lod::Near => 84,
         Lod::Mid => 46,
         Lod::Far => 22,
     };
     let sun_crown_accent = color([0.46, 0.68, 0.30], 1.0);
+    let leaf_ridge_lift = (height * 0.025).min(0.016);
     for i in 0..count {
         let random = key.wrapping_add(u64::from(i).wrapping_mul(0x6a09_e667_f3bc_c909));
         let angle = yaw + i as f32 * 2.399_963;
         let radial = Vec3::new(angle.cos(), 0.0, angle.sin());
         let tier = i % 5;
         let tier_f = tier as f32 / 4.0;
-        let rise = 0.11 + tier as f32 * 0.172 + 0.092 * unit(random >> 12);
-        let silhouette = [0.88, 0.80, 0.70, 0.54, 0.33][tier as usize];
-        let reach = (0.34 + 0.66 * unit(random >> 27)) * silhouette;
+        let rise = 0.08 + tier as f32 * 0.155 + 0.065 * unit(random >> 12);
+        let silhouette = [0.68, 0.62, 0.54, 0.42, 0.28][tier as usize];
+        let reach = (0.28 + 0.68 * unit(random >> 27)) * silhouette;
         let root = base + radial * (radius * reach) + Vec3::Y * (height * rise);
-        let out_span = radius * (0.19 + 0.09 * unit(random >> 35));
-        let pitch_lift = height * (0.06 + 0.11 * tier_f + 0.05 * unit(random >> 41));
+        let out_span = radius * (0.16 + 0.08 * unit(random >> 35));
+        let pitch_lift = height * (0.04 + 0.08 * tier_f + 0.04 * unit(random >> 41));
         let tip = root + radial * out_span + Vec3::Y * pitch_lift;
         let side = Vec3::Y.cross(radial) * radius * [0.135, 0.098, 0.156][form];
         let sun_dir = 0.5 + 0.5 * (angle - 0.65).cos();
@@ -1697,7 +1715,7 @@ pub(super) fn emit_botanical_shrub(
             root,
             tip,
             side,
-            0.016,
+            leaf_ridge_lift,
             shade(base_leaf, light * 0.92),
             shade(base_leaf, light * 1.16),
             Surface::CutTurf,
@@ -1727,10 +1745,12 @@ pub(super) fn emit_botanical_shrub(
         for b in 0..buds {
             let bh = key.wrapping_add(u64::from(b).wrapping_mul(0x517c_c1b7_2722_0a95));
             let a = yaw + b as f32 * 2.399_963 + 0.4;
-            let rr = radius * (0.28 + 0.42 * unit(bh >> 6));
-            let ry = height * (0.64 + 0.26 * unit(bh >> 14));
+            let br = (radius * (0.12 + 0.04 * unit(bh >> 22)))
+                .min(height * 0.14)
+                .min(0.14);
+            let rr = (radius - br * 1.55).max(0.0) * (0.30 + 0.55 * unit(bh >> 6));
+            let ry = (height - br * 1.40).max(height * 0.45) * (0.68 + 0.25 * unit(bh >> 14));
             let c = base + Vec3::new(a.cos() * rr, ry, a.sin() * rr);
-            let br = (radius * (0.14 + 0.06 * unit(bh >> 22))).clamp(0.055, 0.14);
             emit_floret_dome(batch, c, br, br * 0.78, core, mid, tip_c, 5, a);
         }
     }
@@ -2442,6 +2462,434 @@ pub(super) fn emit_blossom_canopy_tree(
     }
 }
 
+/// Geometric attachment mode for [`emit_climbing_ivy_vines`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum IvyClimbMode {
+    /// Spiral/meander around a vertical architectural post/column of half-width/radius `radius`
+    /// starting at `base` and ascending `height` metres.
+    Column { radius: f32, height: f32 },
+    /// Meander across a vertical masonry/planter retaining wall face whose outward normal is
+    /// `outward` (unit XZ vector), spanning `width` horizontally and `height` vertically from
+    /// `base` (centered horizontally along the wall span, `base.y` at bottom of the climb).
+    WallFace {
+        outward: Vec3,
+        width: f32,
+        height: f32,
+    },
+    /// Trail and drape organically along a horizontal pergola header/lintel beam between `base`
+    /// and `base + span`, hugging `half_thickness` outside the `outward` beam face with short
+    /// overhead leaf tendrils that keep pedestrian headroom unobstructed.
+    LintelBeam {
+        span: Vec3,
+        outward: Vec3,
+        half_thickness: f32,
+    },
+}
+
+/// Emit organic meandering woody climbing ivy vines (`Surface::GroundedBark`) ascending a
+/// vertical post/column, hugging a retaining wall/planter face, or trailing along a pergola
+/// lintel beam, adorned with dense layered overlapping heart/ovate ivy leaf sprays
+/// (`Surface::CutTurf`: deep-shaded inner leaves, sunlit warm emerald outer tips, and subtle
+/// autumn bronze-crimson edge accents controlled by `autumn_shift in 0.0..=1.0`, using
+/// [`emit_ovate_foliage_sprig`] with zero blocky polyhedra and `G6`-clean textured surfaces).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_climbing_ivy_vines(
+    batch: &mut Batch,
+    base: Vec3,
+    mode: IvyClimbMode,
+    vine_strands: u32,
+    autumn_shift: f32,
+    lod: Lod,
+    key: u64,
+) {
+    use std::f32::consts::TAU;
+
+    let strands = match lod {
+        Lod::Near => vine_strands.clamp(1, 6),
+        Lod::Mid => vine_strands.clamp(1, 4),
+        Lod::Far => vine_strands.clamp(1, 2),
+    };
+    let autumn = autumn_shift.clamp(0.0, 1.0);
+    let bark_root = color([0.21, 0.16, 0.11], 1.0);
+    let bark_tip = color([0.34, 0.27, 0.19], 1.0);
+
+    // Calibrated for `Surface::CutTurf` dark-green albedo (~linear 0.13, 0.17, 0.06):
+    // deep shaded inner cushion leaves + sunlit warm emerald outer tips + autumn bronze-crimson accents.
+    let ivy_deep = color([0.30, 0.52, 0.26], 1.0);
+    let ivy_mid = color([0.48, 0.75, 0.34], 1.0);
+    let ivy_sunlit = color([0.70, 0.92, 0.44], 1.0);
+    let ivy_bronze = color([0.92, 0.56, 0.22], 1.0);
+    let ivy_crimson = color([0.92, 0.30, 0.19], 1.0);
+
+    let blend_tint = |a: Tint, b: Tint, t: f32| -> Tint {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            1.0,
+        ]
+    };
+
+    let stem_sides: usize = match lod {
+        Lod::Near => 6,
+        Lod::Mid => 5,
+        Lod::Far => 4,
+    };
+
+    // Emit one shingled heart/ovate ivy leaf spray anchored at `stem_pt` facing outward along `outward`.
+    let emit_ivy_leaf_spray = |batch: &mut Batch,
+                               stem_pt: Vec3,
+                               outward: Vec3,
+                               tangent: Vec3,
+                               leaf_scale: f32,
+                               is_outer: bool,
+                               tip_bias: f32,
+                               lh: u64| {
+        let out_n = outward.normalize_or(Vec3::Z);
+        let tan_n = tangent.normalize_or(Vec3::X);
+        let side_sign = if (lh & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+        let fan_spread = side_sign * (0.28 + 0.56 * unit(lh >> 4));
+        let droop = if is_outer {
+            0.52 + 0.28 * unit(lh >> 10)
+        } else {
+            0.38 + 0.24 * unit(lh >> 10)
+        };
+        let reach_out = if is_outer {
+            0.46 + 0.26 * unit(lh >> 16)
+        } else {
+            0.22 + 0.16 * unit(lh >> 16)
+        };
+        let dir = (tan_n * fan_spread + out_n * reach_out - Vec3::Y * droop).normalize_or(out_n);
+        let desired_normal = (out_n * 0.78 + Vec3::Y * 0.62).normalize_or(Vec3::Y);
+        let roll = (unit(lh >> 22) - 0.5) * 0.42;
+        let base_side = desired_normal
+            .cross(dir)
+            .try_normalize()
+            .unwrap_or_else(|| dir.any_orthonormal_vector());
+        let leaf_len = leaf_scale * (0.82 + 0.42 * unit(lh >> 28));
+        let leaf_half_w = leaf_len * (0.56 + 0.14 * unit(lh >> 34));
+        let side_vec = (Quat::from_axis_angle(dir, roll) * base_side) * leaf_half_w;
+        let root_off = out_n * if is_outer { 0.016 } else { 0.005 }
+            + tan_n * ((unit(lh >> 40) - 0.5) * leaf_len * 0.32);
+        let root = stem_pt + root_off;
+        let tip = root + dir * leaf_len;
+
+        let sun = 0.5 + 0.5 * (out_n.x * 0.52 + 0.58 + out_n.z * 0.52);
+        let (mut c_left, mut c_right) = if is_outer {
+            (
+                shade(ivy_mid, 0.92 + 0.16 * sun),
+                shade(ivy_sunlit, 0.94 + 0.14 * unit(lh >> 46)),
+            )
+        } else {
+            (
+                shade(ivy_deep, 0.80 + 0.18 * sun),
+                shade(ivy_mid, 0.84 + 0.16 * sun),
+            )
+        };
+
+        // Subtle autumn bronze-crimson edge accents preferentially kissing outer & terminal leaves.
+        if autumn > 0.01 && is_outer {
+            let edge_roll = unit(lh >> 50);
+            let accent_prob = autumn * (0.30 + 0.45 * tip_bias);
+            if edge_roll < accent_prob {
+                let accent = if (lh >> 56).is_multiple_of(3) {
+                    ivy_crimson
+                } else {
+                    ivy_bronze
+                };
+                let strength = (0.45 + 0.55 * autumn).clamp(0.0, 1.0);
+                c_left = blend_tint(c_left, shade(accent, 0.86), strength * 0.72);
+                c_right = blend_tint(c_right, accent, strength);
+            }
+        }
+
+        emit_ovate_foliage_sprig(
+            batch,
+            root,
+            tip,
+            side_vec,
+            (leaf_len * 0.12).clamp(0.007, 0.018),
+            c_left,
+            c_right,
+            Surface::CutTurf,
+        );
+    };
+
+    match mode {
+        IvyClimbMode::Column { radius, height } => {
+            if height <= 0.10 || radius <= 0.01 {
+                return;
+            }
+            let steps: usize = match lod {
+                Lod::Near => ((height * 6.5).round() as usize).clamp(10, 20),
+                Lod::Mid => ((height * 4.2).round() as usize).clamp(7, 13),
+                Lod::Far => 5,
+            };
+            let leaves_per_step: u32 = match lod {
+                Lod::Near => 3,
+                Lod::Mid => 2,
+                Lod::Far => 1,
+            };
+            let base_phase = unit(key) * TAU;
+            for s in 0..strands {
+                let sh = key.wrapping_add(u64::from(s).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let start_ang =
+                    base_phase + (s as f32) * (TAU / strands as f32) + (unit(sh >> 3) - 0.5) * 0.45;
+                let spin_dir = if (s & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+                let turns = (0.82 + 0.56 * unit(sh >> 9)) * (height / 2.2).clamp(0.6, 1.5);
+                let climb_h = height * (0.86 + 0.14 * unit(sh >> 15));
+                let y_start = 0.02 + 0.07 * unit(sh >> 21);
+
+                let mut pts = Vec::with_capacity(steps + 1);
+                let mut rads = Vec::with_capacity(steps + 1);
+                let mut outs = Vec::with_capacity(steps + 1);
+                let mut tans = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let meander = 0.24 * (t * TAU * 1.5 + unit(sh >> 27) * TAU).sin();
+                    let ang = start_ang + spin_dir * (t * turns * TAU + meander);
+                    let (sa, ca) = ang.sin_cos();
+                    let hug_r = radius + 0.014 + 0.007 * (t * TAU * 2.0 + s as f32).sin().abs();
+                    let y = y_start + (climb_h - y_start) * t;
+                    let p = base + Vec3::new(ca * hug_r, y, sa * hug_r);
+                    pts.push(p);
+                    rads.push(0.0145 * (1.0 - 0.62 * t) + 0.004);
+                    outs.push(Vec3::new(ca, 0.0, sa));
+                    tans.push(Vec3::new(-sa * spin_dir, 0.32, ca * spin_dir).normalize());
+                }
+                emit_tapered_branch_chain(
+                    batch,
+                    &pts,
+                    &rads,
+                    stem_sides,
+                    bark_root,
+                    bark_tip,
+                    Surface::GroundedBark,
+                    true,
+                );
+
+                // Layered heart/ovate ivy foliage clusters clinging tightly around the column.
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let node_h = sh.wrapping_add(u64::from(i as u32).wrapping_mul(0x6a09_e667));
+                    let scale = (0.088 + 0.026 * (1.0 - (t - 0.55).abs())).clamp(0.068, 0.116);
+                    for l in 0..leaves_per_step {
+                        let lh = node_h.wrapping_add(u64::from(l).wrapping_mul(0xbf58_476d));
+                        let is_outer = l > 0 || leaves_per_step == 1;
+                        emit_ivy_leaf_spray(
+                            batch,
+                            pts[i],
+                            outs[i],
+                            tans[i],
+                            scale * if is_outer { 0.92 } else { 1.08 },
+                            is_outer,
+                            t,
+                            lh,
+                        );
+                    }
+                }
+            }
+        }
+        IvyClimbMode::WallFace {
+            outward,
+            width,
+            height,
+        } => {
+            if width <= 0.10 || height <= 0.10 {
+                return;
+            }
+            let out_n = Vec3::new(outward.x, 0.0, outward.z).normalize_or(Vec3::Z);
+            let wall_tan = Vec3::Y.cross(out_n).normalize_or(Vec3::X);
+            let half_w = width * 0.5;
+            let steps: usize = match lod {
+                Lod::Near => ((height.max(width * 0.5) * 7.5).round() as usize).clamp(8, 16),
+                Lod::Mid => 7,
+                Lod::Far => 5,
+            };
+            let leaves_per_step: u32 = match lod {
+                Lod::Near => 3,
+                Lod::Mid => 2,
+                Lod::Far => 1,
+            };
+
+            for s in 0..strands {
+                let sh = key.wrapping_add(u64::from(s).wrapping_mul(0x517c_c1b7_2722_0a95));
+                let frac = (s as f32 + 0.5) / strands as f32;
+                let u_anchor = (frac - 0.5) * width * 0.84 + (unit(sh >> 4) - 0.5) * 0.14;
+                let lateral_dir = if (s & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+                let lateral_drift = lateral_dir * width * (0.14 + 0.14 * unit(sh >> 10));
+                let climb_h = height * (0.80 + 0.22 * unit(sh >> 16));
+                let wave_phase = unit(sh >> 22) * TAU;
+
+                let mut pts = Vec::with_capacity(steps + 1);
+                let mut rads = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let u_raw = u_anchor
+                        + lateral_drift * t.powf(0.85)
+                        + 0.11 * (t * TAU * 1.4 + wave_phase).sin();
+                    let u = u_raw.clamp(-half_w * 0.94, half_w * 0.94);
+                    // Graceful horizontal cresting as the vine nears the planter coping rim.
+                    let y = 0.02 + climb_h * (1.0 - (1.0 - t).powf(1.35));
+                    let lift = 0.015 + 0.010 * (t * TAU + wave_phase).sin().abs();
+                    pts.push(base + wall_tan * u + out_n * lift + Vec3::Y * y);
+                    rads.push(0.0125 * (1.0 - 0.58 * t) + 0.0038);
+                }
+                emit_tapered_branch_chain(
+                    batch,
+                    &pts,
+                    &rads,
+                    stem_sides,
+                    bark_root,
+                    bark_tip,
+                    Surface::GroundedBark,
+                    true,
+                );
+
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let node_h = sh.wrapping_add(u64::from(i as u32).wrapping_mul(0x94d0_49bb));
+                    let seg_tan = (pts[i] - pts[i - 1]).normalize_or(wall_tan);
+                    let scale = (0.078 + 0.024 * (1.0 - (t - 0.6).abs())).clamp(0.060, 0.104);
+                    for l in 0..leaves_per_step {
+                        let lh = node_h.wrapping_add(u64::from(l).wrapping_mul(0xbf58_476d));
+                        let is_outer = l > 0 || leaves_per_step == 1;
+                        let tan_mix = (wall_tan * 0.72 + seg_tan * 0.28).normalize_or(wall_tan);
+                        emit_ivy_leaf_spray(
+                            batch,
+                            pts[i],
+                            out_n,
+                            tan_mix,
+                            scale * if is_outer { 0.90 } else { 1.06 },
+                            is_outer,
+                            t,
+                            lh,
+                        );
+                    }
+                }
+            }
+        }
+        IvyClimbMode::LintelBeam {
+            span,
+            outward,
+            half_thickness,
+        } => {
+            let len = span.length();
+            if len <= 0.15 {
+                return;
+            }
+            let axis = span / len;
+            let out_n = Vec3::new(outward.x, 0.0, outward.z).normalize_or(Vec3::Z);
+            let steps: usize = match lod {
+                Lod::Near => ((len * 4.5).round() as usize).clamp(10, 22),
+                Lod::Mid => ((len * 2.8).round() as usize).clamp(7, 14),
+                Lod::Far => 6,
+            };
+            let leaves_per_step: u32 = match lod {
+                Lod::Near => 3,
+                Lod::Mid => 2,
+                Lod::Far => 1,
+            };
+
+            for s in 0..strands {
+                let sh = key.wrapping_add(u64::from(s).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let phase = unit(sh >> 5) * TAU;
+                // Anchor strands symmetrically from the two ends of the pergola lintel so ivy climbs
+                // seamlessly from the vertical columns across the header beam!
+                let reverse = (s & 1) == 1;
+                let reach_frac = if strands <= 2 {
+                    0.82 + 0.16 * unit(sh >> 11)
+                } else {
+                    0.46 + 0.52 * unit(sh >> 11)
+                };
+
+                let mut pts = Vec::with_capacity(steps + 1);
+                let mut rads = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let u = i as f32 / steps as f32;
+                    let along = if reverse {
+                        1.0 - u * reach_frac
+                    } else {
+                        u * reach_frac
+                    };
+                    let y_und = 0.055 * (u * TAU * 1.6 + phase).sin() - 0.025 * u;
+                    let out_off =
+                        half_thickness + 0.016 + 0.010 * (u * TAU * 2.1 + phase).cos().abs();
+                    pts.push(base + axis * (len * along) + out_n * out_off + Vec3::Y * y_und);
+                    rads.push(0.0125 * (1.0 - 0.62 * u) + 0.0038);
+                }
+                emit_tapered_branch_chain(
+                    batch,
+                    &pts,
+                    &rads,
+                    stem_sides,
+                    bark_root,
+                    bark_tip,
+                    Surface::GroundedBark,
+                    true,
+                );
+
+                for (i, &pt) in pts.iter().enumerate().skip(1) {
+                    let u = i as f32 / steps as f32;
+                    let node_h = sh.wrapping_add(u64::from(i as u32).wrapping_mul(0x6a09_e667));
+                    let scale = (0.092 + 0.028 * (1.0 - 0.35 * u)).clamp(0.072, 0.122);
+                    for l in 0..leaves_per_step {
+                        let lh = node_h.wrapping_add(u64::from(l).wrapping_mul(0xbf58_476d));
+                        let is_outer = l > 0 || leaves_per_step == 1;
+                        emit_ivy_leaf_spray(
+                            batch,
+                            pt,
+                            out_n,
+                            axis,
+                            scale * if is_outer { 0.95 } else { 1.10 },
+                            is_outer,
+                            u,
+                            lh,
+                        );
+                    }
+                    // Short graceful trailing festoon tendrils hanging <= 0.18 m below the lintel
+                    // (stays cleanly above >= 2.66 m pedestrian headroom!).
+                    if lod != Lod::Far && i % 4 == 2 {
+                        let drape_len = 0.11 + 0.06 * unit(node_h >> 12);
+                        let drape_mid = pt + out_n * 0.018 - Vec3::Y * (drape_len * 0.55);
+                        let drape_tip = pt + out_n * 0.024 - Vec3::Y * drape_len;
+                        emit_tapered_branch_chain(
+                            batch,
+                            &[pt, drape_mid, drape_tip],
+                            &[0.006, 0.0045, 0.003],
+                            4,
+                            bark_tip,
+                            bark_tip,
+                            Surface::GroundedBark,
+                            true,
+                        );
+                        emit_ivy_leaf_spray(
+                            batch,
+                            drape_mid,
+                            out_n,
+                            axis,
+                            0.082,
+                            true,
+                            0.85,
+                            node_h ^ 0xD4A9,
+                        );
+                        emit_ivy_leaf_spray(
+                            batch,
+                            drape_tip,
+                            out_n,
+                            axis,
+                            0.072,
+                            true,
+                            1.0,
+                            node_h ^ 0xD4AA,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Emit deterministic wind-drifted golden/copper/ochre fallen leaves across courtyard pavers,
 /// grass edges, or floating on reflecting-water surfaces (`0` untextured materials).
 #[allow(clippy::too_many_arguments)]
@@ -2764,6 +3212,131 @@ mod tests {
         assert!(
             leaf_batch.normals.iter().all(|n| n[1] > 0.5),
             "fallen leaf scatter quads must face upward (+Y) to catch sky & sunlight"
+        );
+    }
+
+    #[test]
+    fn climbing_ivy_vines_emit_grounded_bark_and_layered_foliage_across_columns_walls_and_lintels()
+    {
+        // 1. Vertical column climbing ivy (summer emerald, zero autumn bronze).
+        let mut col_batch = Batch::default();
+        emit_climbing_ivy_vines(
+            &mut col_batch,
+            Vec3::new(0.0, 0.36, 0.0),
+            IvyClimbMode::Column {
+                radius: 0.095,
+                height: 2.48,
+            },
+            3,
+            0.0,
+            Lod::Near,
+            0x1F40_C001,
+        );
+        let col_bark = col_batch
+            .surface_quads
+            .iter()
+            .filter(|&&(_, s)| s == Surface::GroundedBark)
+            .count();
+        let col_foliage = col_batch
+            .surface_quads
+            .iter()
+            .filter(|&&(_, s)| s == Surface::CutTurf)
+            .count();
+        assert!(
+            col_bark >= 120 && col_foliage >= 240,
+            "column climbing ivy must emit meandering GroundedBark stems ({col_bark}) + dense CutTurf leaf sprays ({col_foliage})"
+        );
+        assert!(
+            col_batch
+                .surface_quads
+                .iter()
+                .all(|&(_, s)| matches!(s, Surface::GroundedBark | Surface::CutTurf)),
+            "climbing ivy must stay strictly G6-clean on GroundedBark + CutTurf surfaces"
+        );
+        // Column vines must hug the post tightly without sprawling into adjacent walkways.
+        let max_radial = col_batch
+            .positions
+            .iter()
+            .map(|p| p[0].hypot(p[2]))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_radial <= 0.28,
+            "column ivy radial envelope ({max_radial:.3} m) must hug the post cleanly"
+        );
+
+        // 2. Retaining wall ivy with autumn bronze-crimson edge accents (`autumn_shift = 0.75`).
+        let mut wall_batch = Batch::default();
+        emit_climbing_ivy_vines(
+            &mut wall_batch,
+            Vec3::new(0.0, 0.24, 0.0),
+            IvyClimbMode::WallFace {
+                outward: Vec3::X,
+                width: 1.75,
+                height: 0.38,
+            },
+            4,
+            0.75,
+            Lod::Near,
+            0x1F40_A002,
+        );
+        assert!(
+            wall_batch
+                .surface_quads
+                .iter()
+                .any(|&(_, s)| s == Surface::GroundedBark)
+                && wall_batch
+                    .surface_quads
+                    .iter()
+                    .any(|&(_, s)| s == Surface::CutTurf),
+            "retaining wall ivy must pair GroundedBark stems with CutTurf leaf sprays"
+        );
+        // Every wall vine vertex must remain cleanly on the outward side (`x >= -0.02 m`, never burying behind stone).
+        let min_x = wall_batch
+            .positions
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_x >= -0.02,
+            "retaining wall ivy must hug the outward masonry face cleanly (min_x={min_x:.3})"
+        );
+        // Autumn shift must produce warm bronze/crimson edge-accent leaves (`r > g`) alongside emerald foliage (`g > r`).
+        let has_autumn_accent = wall_batch
+            .colors
+            .iter()
+            .any(|c| c[0] > c[1] * 1.35 && c[0] > 0.35);
+        let has_emerald_foliage = wall_batch
+            .colors
+            .iter()
+            .any(|c| c[1] > c[0] * 1.25 && c[1] > 0.15);
+        assert!(
+            has_autumn_accent && has_emerald_foliage,
+            "autumn climbing ivy must blend emerald foliage with bronze-crimson edge accents"
+        );
+
+        // 3. Overhead pergola lintel beam ivy (stays cleanly above pedestrian headroom).
+        let mut lintel_batch = Batch::default();
+        emit_climbing_ivy_vines(
+            &mut lintel_batch,
+            Vec3::new(5.63, 2.98, 2.53),
+            IvyClimbMode::LintelBeam {
+                span: Vec3::new(4.74, 0.0, 0.0),
+                outward: Vec3::Z,
+                half_thickness: 0.095,
+            },
+            2,
+            0.35,
+            Lod::Near,
+            0x1F40_B003,
+        );
+        let min_lintel_y = lintel_batch
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_lintel_y >= 2.55,
+            "overhead pergola lintel ivy must preserve pedestrian headroom >= 2.55 m (got {min_lintel_y:.3})"
         );
     }
 }

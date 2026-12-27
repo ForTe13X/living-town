@@ -3098,21 +3098,13 @@ pub(crate) fn build_openpbr_garment_material(
     tex_set: &CharacterPbrTextures,
 ) -> StandardMaterial {
     let safe_color = enforce_garment_albedo_floor(color);
-    let sheen_tint = cloth_sheen_specular_tint(safe_color);
-    let (rough, refl, clearcoat, cc_rough, aniso_str, aniso_rot, uv_scale) = match weave {
-        FabricWeaveKind::Twill => (
-            0.94,
-            0.28,
-            0.06,
-            0.78,
-            0.16,
-            std::f32::consts::FRAC_PI_4,
-            Vec2::splat(1.35),
-        ),
-        FabricWeaveKind::Herringbone => (0.96, 0.26, 0.08, 0.80, 0.22, 0.0, Vec2::splat(1.25)),
-        FabricWeaveKind::RibKnit => (0.98, 0.22, 0.10, 0.86, 0.14, 0.0, Vec2::new(1.55, 1.35)),
-        FabricWeaveKind::WoolFelt => (0.98, 0.24, 0.11, 0.84, 0.08, 0.0, Vec2::splat(1.15)),
-        FabricWeaveKind::CoatedTech => (0.88, 0.42, 0.20, 0.44, 0.06, 0.0, Vec2::splat(1.60)),
+    let _ = cloth_sheen_specular_tint(safe_color);
+    let (rough, refl, clearcoat, cc_rough) = match weave {
+        FabricWeaveKind::Twill => (0.94, 0.22, 0.0, 0.82),
+        FabricWeaveKind::Herringbone => (0.96, 0.20, 0.0, 0.84),
+        FabricWeaveKind::RibKnit => (0.98, 0.18, 0.0, 0.86),
+        FabricWeaveKind::WoolFelt => (0.98, 0.19, 0.0, 0.86),
+        FabricWeaveKind::CoatedTech => (0.90, 0.24, 0.0, 0.64),
     };
     StandardMaterial {
         base_color: safe_color,
@@ -3123,12 +3115,8 @@ pub(crate) fn build_openpbr_garment_material(
         perceptual_roughness: rough,
         metallic: 0.0,
         reflectance: refl,
-        specular_tint: sheen_tint,
         clearcoat,
         clearcoat_perceptual_roughness: cc_rough,
-        anisotropy_strength: aniso_str,
-        anisotropy_rotation: aniso_rot,
-        uv_transform: bevy::math::Affine2::from_scale(uv_scale),
         alpha_mode: AlphaMode::Opaque,
         double_sided: true,
         cull_mode: None,
@@ -3151,11 +3139,11 @@ pub(crate) fn build_openpbr_hair_material(
         occlusion_texture: Some(hair_tex.arm.clone()),
         perceptual_roughness: 0.92,
         metallic: 0.0,
-        reflectance: 0.42,
+        reflectance: 0.36,
         specular_tint: hair_anisotropic_specular_tint(safe_color),
-        clearcoat: 0.14,
-        clearcoat_perceptual_roughness: 0.36,
-        anisotropy_strength: 0.72,
+        clearcoat: 0.10,
+        clearcoat_perceptual_roughness: 0.42,
+        anisotropy_strength: 0.62,
         anisotropy_rotation: 0.0,
         anisotropy_texture: hair_anisotropy_tex.cloned(),
         alpha_mode: AlphaMode::Mask(HAIR_ALPHA_MASK_CUTOFF),
@@ -7583,11 +7571,9 @@ fn polish_v35_character_materials(
                     polished.occlusion_texture = Some(tex.arm.clone());
                 }
                 polished.perceptual_roughness = (0.94 + pcg_micro * 0.5).clamp(0.86, 0.99);
-                polished.reflectance = 0.26;
-                polished.specular_tint = cloth_sheen_specular_tint(polished.base_color);
-                polished.clearcoat = 0.08;
-                polished.clearcoat_perceptual_roughness = 0.82;
-                polished.anisotropy_strength = 0.16;
+                polished.reflectance = 0.20;
+                polished.clearcoat = 0.0;
+                polished.anisotropy_strength = 0.0;
                 polished.metallic = 0.0;
             }
         }
@@ -11869,7 +11855,7 @@ fn spawn_umbrella_canopy_prop(
                 pendulum: None,
                 open_ease: 0.0,
             },
-            Transform::from_translation(Vec3::new(0.0, 0.055, 0.0))
+            Transform::from_translation(Vec3::new(0.045, 0.065, 0.045))
                 .with_rotation(rot)
                 .with_scale(Vec3::splat(0.001)),
             Visibility::Hidden,

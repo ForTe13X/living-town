@@ -5449,6 +5449,14 @@ impl RegionalWorld {
         &self.transit_hooks().rail_stops
     }
 
+    pub fn surface_rail_stations(&self) -> &[RailStation] {
+        self.surface_rail.stations()
+    }
+
+    pub fn surface_rail_role_at(&self, point: Point) -> Option<RailTileKind> {
+        self.surface_rail.role_at(point)
+    }
+
     pub fn surface_rail_showcase_segments(&self) -> &[RailSegment] {
         &self.transit_hooks().rail_segments
     }
