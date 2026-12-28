@@ -468,11 +468,11 @@ mod tests {
         let mut g0 = [[0.0_f32; SMOOTH_GI_NX]; MAX_TT_BOND_RANK];
         let mut w1 = [[0.0_f32; SMOOTH_GI_NY]; MAX_TT_BOND_RANK];
         for a in 0..6 {
-            for x in 0..16 {
-                g0[a][x] = ((a * 17 + x * 13) as f32 * 0.037).sin();
+            for (x, value) in g0[a][..16].iter_mut().enumerate() {
+                *value = ((a * 17 + x * 13) as f32 * 0.037).sin();
             }
-            for y in 0..16 {
-                w1[a][y] = ((a * 11 + y * 19) as f32 * 0.041).cos();
+            for (y, value) in w1[a][..16].iter_mut().enumerate() {
+                *value = ((a * 11 + y * 19) as f32 * 0.041).cos();
             }
         }
         let mut out_simd = [0.0_f32; 256];

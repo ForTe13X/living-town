@@ -222,9 +222,46 @@ fn a_vacated_painted_bay_is_walkable_and_loadable_across_its_whole_footprint() {
         level: 0
     }));
     let bytes = world.to_json().expect("save inside vacated lot");
-    let restored = world
-        .restore_matching_json(&bytes)
-        .expect("load empty bay before validating the player");
-    assert_eq!(restored.player(), at);
-    assert!(restored.is_walkable(at));
+    let binary = world.to_binary().expect("binary inside vacated lot");
+    for restored in [
+        world.restore_matching_json(&bytes),
+        world.restore_matching_binary(&binary),
+    ] {
+        let restored = restored.expect("load empty bay before validating the player");
+        assert_eq!(restored.player(), at);
+        assert!(restored.is_walkable(at));
+    }
+}
+
+#[test]
+fn survey_cars_use_a_generated_stall_and_a_reversible_side_door() {
+    for seed in [42, 573114, 99173] {
+        let mut world = Sandbox::new_region_version(seed, V3).unwrap();
+        let start = region(&world).non_grid_start_point();
+        assert!(world.move_near_outdoor(start, 32));
+        let center = world
+            .approach_street_car()
+            .expect("accessible street parking");
+        let door = world.player();
+        let parked = *world.parking.vehicle_at(center).unwrap();
+        let plan = region(&world).street_plan(center.chunk(), None);
+        let car = plan.cars.iter().find(|c| c.cell == center).unwrap();
+        assert_eq!(parked.car_appearance(), (*car).into());
+        assert_eq!(world.vehicle_entrance(parked), Some(door));
+        assert!(world.is_walkable(door));
+        assert!(!world.is_walkable(center));
+        assert!(world.board_vehicle_for(world.active_protagonist_id, parked.id));
+        assert_eq!(world.player(), center);
+        assert!(matches!(world.alight_current_vehicle(),
+            VehicleBoardAction::Alighted { player_at, .. } if player_at == door));
+        let mut restored = world
+            .restore_matching_binary(&world.to_binary().unwrap())
+            .unwrap();
+        assert!(matches!(restored.board_nearest_vehicle(2),
+            VehicleBoardAction::Boarded { vehicle_id, .. } if vehicle_id == parked.id));
+        eprintln!(
+            "seed {seed} {:?} at {center:?}, on foot at {door:?}",
+            car.body
+        );
+    }
 }

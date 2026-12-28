@@ -538,6 +538,30 @@ fn m3_showcase_car_clear_footprint_and_rv_facing_parity() {
         car_world.base_tile(car_pt).terrain,
         Terrain::Road | Terrain::Pavement
     ));
+    let parked = *car_world.parking.vehicle_at(car_pt).unwrap();
+    let entrance = car_world
+        .vehicle_entrance(parked)
+        .expect("reachable side door");
+    assert!(car_world.is_walkable(entrance));
+    assert!(car_world.move_near_outdoor(entrance, 0));
+    assert_eq!(car_world.nearby_drivable_vehicle(2).unwrap().id, parked.id);
+    let body = car_world.street_obstacles(car_pt.chunk());
+    let mut occluded = 0;
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let p = Point::new(car_pt.x + dx, car_pt.y + dy);
+            let covered = body.car_contains(p.x as f64, p.y as f64, 0.12);
+            assert_eq!(
+                car_world.is_walkable(p),
+                !covered,
+                "parked footprint at {p:?}"
+            );
+            occluded += usize::from(covered);
+        }
+    }
+    assert!(occluded > 1 && occluded < 25);
+    assert!(car_world.board_vehicle_for(car_world.active_protagonist_id, parked.id));
+    assert_eq!(car_world.player(), car_pt);
     for dy in -2..=2 {
         for dx in -2..=2 {
             let p = Point::new(car_pt.x + dx, car_pt.y + dy);
@@ -573,8 +597,13 @@ fn m3_showcase_car_clear_footprint_and_rv_facing_parity() {
             }
         }
     }
-    assert!(car_world.board_showcase_vehicle(VehicleCutawayKind::Car));
     let car_vid = car_world.active_car().expect("active car");
+    assert_eq!(car_vid, parked.id);
+    assert!(
+        matches!(car_world.alight_current_vehicle(), crate::VehicleBoardAction::Alighted{player_at,..} if player_at==entrance)
+    );
+    assert_eq!(car_world.nearby_drivable_vehicle(2).unwrap().id, parked.id);
+    assert!(car_world.board_showcase_vehicle(VehicleCutawayKind::Car));
     assert!(
         car_world
             .parking

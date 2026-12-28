@@ -887,7 +887,9 @@ pub(crate) fn resolve_player_wave6_fixture_pose(
     match world.player_active_fixture_action()? {
         PlayerFixtureActionKind::ClinicTreatment => Some(Wave6PlayerFixturePose::ClinicTreatment),
         PlayerFixtureActionKind::LaundryWash => Some(Wave6PlayerFixturePose::LaundryWash),
-        PlayerFixtureActionKind::BankPostal => Some(Wave6PlayerFixturePose::BankPostal),
+        PlayerFixtureActionKind::HotelReception | PlayerFixtureActionKind::BankPostal => {
+            Some(Wave6PlayerFixturePose::BankPostal)
+        }
         PlayerFixtureActionKind::LibraryStudy => Some(Wave6PlayerFixturePose::LibraryStudy),
         PlayerFixtureActionKind::WardrobeChange => Some(Wave6PlayerFixturePose::WardrobeChange),
         PlayerFixtureActionKind::CleanRestroom => Some(Wave6PlayerFixturePose::CleanRestroom),
@@ -2595,6 +2597,7 @@ pub(super) struct Gait {
     driver_steer_rad: f32,
     prev_vehicle_heading: Option<f32>,
     seat_heading: f32,
+    town_contact: Option<crate::assembly_view::non_grid::TownContact>,
     seated: f32,
     sleep_blend: f32,
     toilet_blend: f32,
@@ -3143,12 +3146,27 @@ pub(super) fn animate(
         gait.prev_vehicle_heading = None;
         gait.driver_steer_rad *= (-elapsed * 10.0).exp();
     }
-    let seat_heading = expedition
-        .world
-        .player_bed_rest()
-        .map(|rest| {
-            let player = expedition.world.player();
-            ((rest.approach.x - player.x) as f32).atan2((rest.approach.y - player.y) as f32)
+    let active_contact = crate::assembly_view::non_grid::town_contact(&expedition.world);
+    // Keep the old support only during stand-up, never across a floor change.
+    gait.town_contact = active_contact.or_else(|| {
+        gait.town_contact.filter(|p| {
+            p.current_floor(&expedition.world)
+                && if p.sleep {
+                    gait.sleep_blend > 0.
+                } else {
+                    gait.seated > 0.
+                }
+        })
+    });
+    let fitted_bed = gait.town_contact.filter(|p| p.sleep);
+    let fitted_seat = gait.town_contact.filter(|p| !p.sleep);
+    let seat_heading = active_contact
+        .map(|p| p.yaw)
+        .or_else(|| {
+            expedition.world.player_bed_rest().map(|rest| {
+                let player = expedition.world.player();
+                ((rest.approach.x - player.x) as f32).atan2((rest.approach.y - player.y) as f32)
+            })
         })
         .or_else(|| {
             working
@@ -3364,6 +3382,14 @@ pub(super) fn animate(
 
     let carries_carton = expedition.world.carried_corrugated_case().is_some()
         || expedition.world.carried_preserves_market().is_some();
+    let quiet_seat = fitted_seat.is_some()
+        && matches!(
+            active_atomic_kind,
+            Some(
+                sandbox_world::routines::atomic::AtomicKind::WatchShow
+                    | sandbox_world::routines::atomic::AtomicKind::SitQuietly
+            )
+        );
     let live_props = active_routine_props_with_variant(&expedition.world, None);
     // M6/M10 fix: only brace left arm when a visible bag/tote prop is actually held in hand
     // (never freezing left arm whenever pockets hold coins/tickets!).
@@ -3484,7 +3510,9 @@ pub(super) fn animate(
     let mut elbow_rot = [Quat::IDENTITY; 2];
     let on_bed = expedition.world.player_bed_rest().is_some();
     let sleep_yaw = if gait.sleep_blend > 0.0 {
-        if let Some(rest) = expedition.world.player_bed_rest() {
+        if let Some(bed) = fitted_bed {
+            bed.yaw
+        } else if let Some(rest) = expedition.world.player_bed_rest() {
             let bed_facing = expedition.world.active_interior().and_then(|s| {
                 s.domestic_rooms(rest.head.level)
                     .iter()
@@ -3678,7 +3706,11 @@ pub(super) fn animate(
             let sitting = match *joint {
                 Joint::Body => {
                     // Lower the pelvis to the fitted cover as both knees bend.
-                    t.translation.y = t.translation.y * (1. - blend) - 0.12 * blend;
+                    if let Some(seat) = fitted_seat {
+                        t.translation += seat.horizontal() * blend;
+                    }
+                    let sitting_y = fitted_seat.map_or(-0.12, |seat| seat.hips_y() - 0.735);
+                    t.translation.y = t.translation.y * (1. - blend) + sitting_y * blend;
                     t.translation.z += sit_stand_lean * 0.12;
                     Quat::from_rotation_y(gait.seat_heading) * Quat::from_rotation_x(sit_stand_lean)
                 }
@@ -3689,12 +3721,16 @@ pub(super) fn animate(
                     } else {
                         0.0
                     };
-                    Quat::from_rotation_y(steer_gaze)
-                        * Quat::from_rotation_x(0.06 - sit_stand_lean * 0.5)
+                    let (gaze, tilt) = fitted_seat
+                        .and_then(|s| s.watching())
+                        .unwrap_or((steer_gaze, 0.06));
+                    Quat::from_rotation_y(gaze) * Quat::from_rotation_x(tilt - sit_stand_lean * 0.5)
                 }
                 Joint::Shoulder(sign) => {
                     if let Some(arms) = driver_arms {
                         arms[usize::from(sign > 0.0)].0
+                    } else if quiet_seat {
+                        Quat::from_rotation_z(sign * 0.075) * Quat::from_rotation_x(-0.14)
                     } else {
                         Quat::from_rotation_z(sign * 0.12) * Quat::from_rotation_x(-0.51)
                     }
@@ -3702,6 +3738,9 @@ pub(super) fn animate(
                 Joint::Elbow(sign) => {
                     if let Some(arms) = driver_arms {
                         arms[usize::from(sign > 0.0)].1
+                    } else if quiet_seat {
+                        // Bend the elbows towards the lap and leave the armrests clear.
+                        Quat::from_rotation_z(-sign * 0.48) * Quat::from_rotation_x(-1.00)
                     } else {
                         Quat::from_rotation_x(-0.76)
                     }
@@ -4576,12 +4615,14 @@ pub(super) fn animate(
         if gait.sleep_blend > 0.0 {
             let b = gait.sleep_blend * gait.sleep_blend * (3.0 - 2.0 * gait.sleep_blend);
             let sleep_breath = (beat * 1.25).sin();
-            let rest_y = if on_bed { 0.34 } else { 0.16 } + sleep_breath * 0.006;
+            let rest_y = fitted_bed.map_or(if on_bed { 0.34 } else { 0.16 }, |bed| bed.hips_y())
+                + sleep_breath * 0.006;
             let shift_z = if on_bed { 0.16 } else { 0.22 };
             let facing = Quat::from_rotation_y(sleep_yaw);
             let target = match *joint {
                 Joint::Body => {
-                    let centered = facing * Vec3::Z * (shift_z * b);
+                    let centered =
+                        fitted_bed.map_or(facing * Vec3::Z * shift_z, |bed| bed.horizontal()) * b;
                     t.translation.x = t.translation.x * (1.0 - b) + centered.x;
                     t.translation.z = t.translation.z * (1.0 - b) + centered.z;
                     t.translation.y = t.translation.y * (1.0 - b) + rest_y * b;
@@ -4696,11 +4737,14 @@ pub(super) fn animate(
             let sleep_breath = (beat * 1.25).sin();
             (
                 lerp_angle(gait.visual_heading, sleep_yaw, b),
-                Vec3::ZERO,
+                fitted_bed.map_or(Vec3::ZERO, |bed| bed.horizontal() * b),
                 Vec3::new(
                     0.0,
-                    (if on_bed { -0.48 } else { -0.72 } + sleep_breath * 0.006) * b,
-                    (if on_bed { 0.16 } else { 0.22 }) * b,
+                    (fitted_bed.map_or(if on_bed { -0.48 } else { -0.72 }, |bed| {
+                        bed.hips_y() - walk::CC0_HIPS_REST_Y
+                    }) + sleep_breath * 0.006)
+                        * b,
+                    fitted_bed.map_or(if on_bed { 0.16 } else { 0.22 }, |_| 0.) * b,
                 ),
                 Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2 * b),
                 0.02 * b,
@@ -4773,6 +4817,8 @@ pub(super) fn animate(
             let sit_stand_lean = (gait.seated * std::f32::consts::PI).sin() * 0.24;
             let ry = if toilet_b > 0.01 {
                 lerp_angle(body_yaw_e, toilet_yaw, toilet_b)
+            } else if let Some(seat) = fitted_seat {
+                lerp_angle(body_yaw_e, seat.yaw, seat_b)
             } else {
                 body_yaw_e
             };
@@ -4780,7 +4826,7 @@ pub(super) fn animate(
             let drop = if toilet_b > seat_b {
                 -0.38 * toilet_b
             } else {
-                -0.34 * seat_b
+                fitted_seat.map_or(-0.34, |seat| seat.hips_y() - walk::CC0_HIPS_REST_Y) * seat_b
             };
             let hips_y_seated = (walk::CC0_HIPS_REST_Y + drop).max(0.46);
             let (ik_hip, ik_knee, ik_ankle_w) =
@@ -4804,8 +4850,12 @@ pub(super) fn animate(
             ];
             (
                 ry,
-                Vec3::ZERO,
-                Vec3::new(0.0, drop, 0.03 * sit_w + sit_stand_lean * 0.10),
+                fitted_seat.map_or(Vec3::ZERO, |seat| seat.horizontal() * seat_b),
+                Vec3::new(
+                    0.0,
+                    drop,
+                    fitted_seat.map_or(0.03, |_| 0.) * sit_w + sit_stand_lean * 0.10,
+                ),
                 Quat::IDENTITY,
                 body_pitch_e,
                 0.0,

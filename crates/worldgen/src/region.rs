@@ -1436,6 +1436,15 @@ impl RegionAtlas {
     }
 
     /// The county grid is independent of trunks and town street overlays.
+    // Only county roads outside municipal boundaries are carried by the
+    // base layer. Stream channels have spans, lakes and reservoirs do not.
+    pub(crate) fn county_grade(&self, p: Point) -> bool {
+        Self::contains(p)
+            && self.settlement_at(p, self.bin(p)).is_none()
+            && !self.is_lake(p)
+            && !self.is_inland_water(p)
+    }
+
     pub fn county_road(&self, point: Point) -> bool {
         Self::contains(point)
             && !self.is_lake(point)

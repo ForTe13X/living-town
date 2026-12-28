@@ -694,3 +694,71 @@ fn furnished_hotels_reach_every_guest_via_two_public_gates() {
         summary(balcony_sizes)
     );
 }
+
+#[test]
+fn public_washroom_is_an_epoch_scoped_refit_with_a_reachable_working_side() {
+    use worldgen::regional::{
+        PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION,
+    };
+    for (seed, inward) in [
+        (42, Point::new(0, -1)),
+        (573114, Point::new(1, 0)),
+        (731, Point::new(0, 1)),
+    ] {
+        let old = HotelSite {
+            version: REGION_GENERATOR_VERSION,
+            entrance: Point::new(1024, -1024),
+            inward,
+        };
+        let baseline = old.plan(seed);
+        let grade = baseline
+            .resolved_storeys
+            .as_ref()
+            .unwrap()
+            .floor(0)
+            .unwrap();
+        assert!(
+            !grade
+                .cells
+                .iter()
+                .any(|c| old.space_at(seed, c.point, 0) == Some(HotelSpace::Bath { index: 0 }))
+        );
+        for version in [
+            PCG_V2_REGION_GENERATOR_VERSION,
+            PCG_V3_REGION_GENERATOR_VERSION,
+        ] {
+            let hotel = HotelSite { version, ..old };
+            let building = hotel.plan(seed);
+            assert_eq!(building.door, baseline.door);
+            assert_eq!(building.tiles, baseline.tiles);
+            let structure = building.resolved_storeys.as_ref().unwrap();
+            let floor = structure.floor(0).unwrap();
+            let public = structure.reachable_cells(pos(building.door, 0), |p| {
+                hotel.private_latch(seed, p).is_none()
+            });
+            let bath: BTreeSet<_> = floor
+                .cells
+                .iter()
+                .filter(|c| hotel.space_at(seed, c.point, 0) == Some(HotelSpace::Bath { index: 0 }))
+                .map(|c| c.point)
+                .collect();
+            assert_eq!(bath.len(), 16);
+            assert!(
+                bath.iter()
+                    .all(|&p| old.space_at(seed, p, 0) == Some(HotelSpace::Hall))
+            );
+            for role in [PropRole::Shelf, PropRole::Counter] {
+                let fixture = floor
+                    .props
+                    .iter()
+                    .find(|f| bath.contains(&f.point) && f.role == role)
+                    .expect("public fitting");
+                let [west, east, north, south] = neighbors(fixture.point);
+                let side = [north, east, south, west][usize::from(fixture.facing)];
+                assert!(bath.contains(&side) && public.contains(&pos(side, 0)));
+                assert!(!floor.props.iter().any(|p| p.point == side));
+                assert!(floor.edge_between(fixture.point, side).is_none());
+            }
+        }
+    }
+}

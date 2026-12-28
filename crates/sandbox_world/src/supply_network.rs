@@ -16,7 +16,7 @@
 //!    SKU book enabling `10,000–100,000+` active SKUs from the `67.1M` universe in `< 3 MB` RAM.
 
 use rustc_hash::FxHashMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use worldgen::sku_catalog::{
     HS_FAMILIES, ItemSkuId, REGIONAL_BOM_RECIPES, SourcingMode, decode_sku,
@@ -119,7 +119,7 @@ pub fn landed_sku_cost_cents(sku: ItemSkuId, shock: Option<&SupplyShockConfig>, 
     ((spec.wholesale_price_cents as u64 * total_bps) / 10_000) as u32
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct TrackedMarketDef {
     sku: ItemSkuId,
     base_demand: f32,
@@ -204,7 +204,7 @@ const DEFAULT_TRACKED_BASKET: &[TrackedMarketDef] = &[
 /// - True Base-Stock `(on_hand + on_order)` ordering across real un-clamped `12 d / 4 d / 2 d` leads
 /// - Strict mass-conserving BoM input deduction (`REGIONAL_BOM_RECIPES`)
 /// - Endogenous domestic production buffers & smooth scarcity/surplus market clearing
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RegionalSupplyEngine {
     day: u16,
     defs: Vec<TrackedMarketDef>,
@@ -267,6 +267,29 @@ impl RegionalSupplyEngine {
         }
     }
 
+    /// All per-market arrays and pending arrivals share the same SKU order.
+    /// Reject incompatible snapshots before the next daily step can index them.
+    pub(crate) fn valid_snapshot(&self) -> bool {
+        let n = DEFAULT_TRACKED_BASKET.len();
+        self.defs == DEFAULT_TRACKED_BASKET
+            && self.base_prices.len() == n
+            && self.cleared_prices.len() == n
+            && [
+                &self.inv,
+                &self.on_order,
+                &self.fill_accum,
+                &self.imp_units,
+                &self.dom_units,
+            ]
+            .into_iter()
+            .all(|series| series.len() == n && series.iter().all(|q| q.is_finite() && *q >= 0.0))
+            && self
+                .in_transit
+                .values()
+                .flatten()
+                .all(|&(i, units)| i < n && units.is_finite() && units >= 0.0)
+    }
+
     /// Modulate aggregate regional consumer demand from live resident cohort spending (`0.60..=1.60`).
     pub fn set_external_demand_scale(&mut self, scale: f32) {
         self.demand_scale = scale.clamp(0.60, 1.60);
@@ -309,8 +332,17 @@ impl RegionalSupplyEngine {
         if !requested_units.is_finite() || requested_units <= 0.0 || self.inv.is_empty() {
             return 0.0;
         }
-        let bucket_idx = self
-            .defs
+        let bucket_idx = self.market_bucket(hs_family);
+        let Some(avail) = self.inv.get_mut(bucket_idx) else {
+            return 0.0;
+        };
+        let drawn = avail.min(requested_units).max(0.0);
+        *avail -= drawn;
+        drawn
+    }
+
+    fn market_bucket(&self, hs_family: u8) -> usize {
+        self.defs
             .iter()
             .position(|m| m.sku.hs_family() == hs_family)
             .unwrap_or(match hs_family {
@@ -326,13 +358,25 @@ impl RegionalSupplyEngine {
                 45..=49 | 52 | 53 | 55 => 5, // Apparel, Footwear, Linens, Tools, Cookware, Media -> timber/mfg pool
                 50 | 51 | 54 => 9, // LED Bulbs, Batteries, Personal Electronics -> electronics pool
                 _ => 0,
-            });
-        let Some(avail) = self.inv.get_mut(bucket_idx) else {
-            return 0.0;
-        };
-        let drawn = avail.min(requested_units).max(0.0);
-        *avail -= drawn;
-        drawn
+            })
+    }
+
+    /// Orders and maintenance move whole packages. Keep any fractional
+    /// production in the wholesale pool until it makes up a complete unit.
+    pub(crate) fn available_packages(&self, hs_family: u8, requested: u16) -> u16 {
+        let available = self
+            .inv
+            .get(self.market_bucket(hs_family))
+            .copied()
+            .unwrap_or(0.0);
+        (available.floor() as u16).min(requested)
+    }
+
+    pub(crate) fn take_packages(&mut self, hs_family: u8, requested: u16) -> u16 {
+        let count = self.available_packages(hs_family, requested);
+        let drawn = self.draw_regional_wholesale_stock(hs_family, f32::from(count));
+        debug_assert_eq!(drawn, f32::from(count));
+        count
     }
 
     /// Advance the regional supply network by one simulated day.
@@ -735,6 +779,19 @@ pub fn simulate_regional_supply_network(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parcel_dispatch_keeps_partial_production_in_the_same_market() {
+        let mut engine = RegionalSupplyEngine::new_default();
+        for hs in [30, 29, 8, 48] {
+            let idx = engine.market_bucket(hs);
+            engine.inv[idx] = 2.875;
+            assert_eq!(engine.take_packages(hs, 1), 1);
+            assert_eq!(engine.take_packages(hs, 4), 1);
+            assert_eq!(engine.take_packages(hs, 1), 0);
+            assert_eq!(engine.inv[idx], 0.875);
+        }
+    }
 
     #[test]
     fn normal_open_economy_clears_above_90_pct_fill_rate_and_exports_domestic_surpluses() {

@@ -6,9 +6,12 @@ mod frontage;
 mod gateways;
 mod ground;
 pub mod paving;
+mod planting;
+pub use planting::{PlantBed, TownPlanting, TownTree, TreeSite};
 mod tangent;
 #[cfg(test)]
 mod tests;
+mod thresholds;
 pub use cars::PlannedCar;
 pub use frontage::{Entrance, FrontageBlocker, FrontagePlan, facing_dir};
 pub(super) use gateways::GatewayIndex;
@@ -40,10 +43,14 @@ type PlanKey = (ChunkCoord, Option<Point>);
 
 pub(super) struct StreetCache {
     pub(super) gateways: GatewayIndex,
+    pub(super) rail_lots: SharedPlanCache<Point, bool>,
     footprints: SharedPlanCache<ChunkCoord, StreetFootprint>,
     pub(super) shells: SharedPlanCache<PlanKey, [nav_topology::shells::Shell]>,
+    thresholds: SharedPlanCache<PlanKey, [OrientedBox]>,
     entrances: OnceLock<frontage::FrontageIndex>,
     plans: SharedPlanCache<PlanKey, StreetPlan>,
+    plant_candidates: SharedPlanCache<PlanKey, TownPlanting>,
+    planting: SharedPlanCache<PlanKey, TownPlanting>,
     surfaces: SharedPlanCache<PlanKey, paving::StreetSurface>,
     pub(super) owned_crossings: SharedPlanCache<PlanKey, [CrosswalkZone2D]>,
     exclusions: SharedPlanCache<PlanKey, [OrientedBox]>,
@@ -53,10 +60,14 @@ impl Default for StreetCache {
     fn default() -> Self {
         Self {
             gateways: GatewayIndex::default(),
+            rail_lots: SharedPlanCache::new(4096),
             footprints: SharedPlanCache::new(768),
             shells: SharedPlanCache::new(768),
+            thresholds: SharedPlanCache::new(768),
             entrances: OnceLock::new(),
             plans: SharedPlanCache::new(512),
+            planting: SharedPlanCache::new(512),
+            plant_candidates: SharedPlanCache::new(512),
             surfaces: SharedPlanCache::new(256),
             owned_crossings: SharedPlanCache::new(768),
             exclusions: SharedPlanCache::new(512),
@@ -88,7 +99,18 @@ impl RegionalWorld {
         pinned: Option<Point>,
     ) -> (Tile, Option<Point>) {
         let id = self.building_id_at(point);
-        if id.is_some_and(|id| self.is_legacy_building_suppressed(id, pinned))
+        let suppressed = id.is_some_and(|id| self.is_legacy_building_suppressed(id, pinned));
+        if (suppressed || id.is_none())
+            && self.features().non_grid_towns
+            && !matches!(
+                raw.feature,
+                Some(crate::Feature::Relay | crate::Feature::Supply)
+            )
+            && let Some(tile) = self.rail_ground_tile(point, u16::from(raw.elevation))
+        {
+            return (tile, None);
+        }
+        if suppressed
             || (id.is_none()
                 && matches!(raw.terrain, Terrain::Road | Terrain::Pavement)
                 && self.features().non_grid_towns
@@ -145,18 +167,16 @@ impl RegionalWorld {
         // Reject all surface rail station concourses, glass canopies, and raised platforms
         // (+1 m wall/fascia clearance) so vehicles never clip station walls or merge into trains.
         if region.surface_rail_stations().iter().any(|st| {
-            point.x >= st.platform_min.x - 1
-                && point.x <= st.platform_max.x
-                && point.y >= st.platform_min.y - 1
-                && point.y <= st.platform_max.y
+            st.contains(point, 1) || (region.features().non_grid_towns && st.on_stairs(point))
         }) {
             return true;
         }
-        // Reject railway track/ballast right-of-way unless an actual regional or non-grid road
-        // crosses it at a true level grade crossing.
         if let Some(role) = region.surface_rail_role_at(point) {
             if role == super::RailTileKind::Platform {
                 return true;
+            }
+            if self.features().non_grid_towns {
+                return !self.road_beneath_rail(point);
             }
             let on_true_road = region
                 .atlas()
@@ -212,6 +232,14 @@ impl StreetPlan {
                 plan.fixtures.retain(|fixture| {
                     let [x, z] = fixture.center;
                     clear(fixture.center, fixture.radius_m + 0.45)
+                        && !region.rail_space_reserved(
+                            fixture.center,
+                            if fixture.kind == nav_topology::StreetFixtureKind2D::TreePit {
+                                3.7
+                            } else {
+                                fixture.radius_m + 0.55
+                            },
+                        )
                         && !plan
                             .clearance
                             .iter()
@@ -235,6 +263,8 @@ impl StreetPlan {
                 let [wx, wz] = slot.center;
                 if !clear(wx, wz)
                     || region.is_restricted_vehicle_zone(slot.cell)
+                    || region.rail_space_reserved(slot.center, 2.8)
+                    || region.obstructs_entrance(slot.obb(), pinned)
                     || plan
                         .crossings
                         .iter()
@@ -266,6 +296,7 @@ impl StreetPlan {
             let mut eligible = |p: Point| {
                 p.chunk() == coord
                     && !region.is_restricted_vehicle_zone(p)
+                    && !region.rail_reserves_point(p, 4.1)
                     && !mask.as_ref().is_some_and(|(roads, parcels)| {
                         tile_inside_non_grid_footprint_padded(p, roads, parcels, 0., 0.)
                     })
@@ -279,7 +310,17 @@ impl StreetPlan {
             plan.bays = region
                 .parking_bays_in_chunk(coord)
                 .into_iter()
-                .filter(|b| eligible(b.center))
+                .filter(|b| {
+                    eligible(b.center)
+                        && !region.obstructs_entrance(
+                            OrientedBox {
+                                center: [f64::from(b.center.x), f64::from(b.center.y)],
+                                half_extents: [2.5, 1.2],
+                                angle_rad: f64::from(b.forward[1]).atan2(f64::from(b.forward[0])),
+                            },
+                            pinned,
+                        )
+                })
                 .collect();
             plan.cars
                 .extend(plan.bays.iter().filter_map(PlannedCar::at_bay));

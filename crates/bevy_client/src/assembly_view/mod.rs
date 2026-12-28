@@ -109,6 +109,7 @@ mod modular_venues;
 mod motel;
 mod neighborhood_hall;
 pub(crate) mod non_grid;
+pub(crate) use non_grid::interior::projection::Projection as TownProjection;
 pub use non_grid::{
     ActiveNonGridInterior, ActiveNonGridInteriorRoot, NON_GRID_WALL_THICKNESS_M,
     NonGridInteriorKey, NonGridShellPiece, effective_crop_day_of_year, non_grid_floor_y,
@@ -589,7 +590,7 @@ pub(crate) fn sync_live_moving_vehicles(
     expedition: Res<crate::Expedition>,
     time: Res<Time>,
     mut telemetry: ResMut<LiveMovingVehicles>,
-    mut prev_positions: Local<std::collections::HashMap<u64, Vec3>>,
+    mut prev_positions: Local<std::collections::HashMap<u64, bevy::math::DVec3>>,
 ) {
     const TELEMETRY_RANGE_M: u32 = 96;
     let world = &expedition.world;
@@ -599,38 +600,48 @@ pub(crate) fn sync_live_moving_vehicles(
     telemetry.vehicles.clear();
     let mut next_prev = std::collections::HashMap::new();
 
-    let mut push_vehicle = |id: u64,
-                            kind: MovingVehicleKind,
-                            world_x: f32,
-                            world_z: f32,
-                            y_offset: f32,
-                            player_aboard: bool| {
-        let dx = world_x - origin.x as f32;
-        let dz = world_z - origin.y as f32;
-        let y = terrain_y(world, origin, dx, dz) + y_offset;
-        let world_pos = Vec3::new(world_x, y, world_z);
-        let render_pos = Vec3::new(dx, y, dz);
-        let velocity_mps = if let Some(&prev) = prev_positions.get(&id)
-            && dt > 1e-4
-        {
-            let raw = (world_pos - prev) / dt;
-            let spd = raw.length();
-            if spd > 45.0 { Vec3::ZERO } else { raw }
-        } else {
-            Vec3::ZERO
+    let ground_position = |[x, z]: [f32; 2], offset: f32| {
+        let (dx, dz) = (x - origin.x as f32, z - origin.y as f32);
+        let y = match world.worldgen() {
+            WorldSource::Region(r) if r.features().pcg_v2 => {
+                let (wx, wz) = (f64::from(x), f64::from(z));
+                r.ground_patch(
+                    worldgen::regional::contact_chunk(wx, wz),
+                    world.pinned_legacy_building(),
+                )
+                .surface_y(wx, wz, offset)
+            }
+            _ => terrain_y(world, origin, dx, dz) + offset,
         };
-        let speed_mps = velocity_mps.length();
-        next_prev.insert(id, world_pos);
-        telemetry.vehicles.push(LiveMovingVehicle {
-            id,
-            kind,
-            world_pos,
-            render_pos,
-            velocity_mps,
-            speed_mps,
-            player_aboard,
-        });
+        Vec3::new(dx, y, dz)
     };
+
+    let mut push_vehicle =
+        |id: u64, kind: MovingVehicleKind, render_pos: Vec3, player_aboard: bool| {
+            let precise = render_pos.as_dvec3()
+                + bevy::math::DVec3::new(f64::from(origin.x), 0., f64::from(origin.y));
+            let world_pos = precise.as_vec3();
+            let velocity_mps = if let Some(&prev) = prev_positions.get(&id)
+                && dt > 1e-4
+            {
+                let raw = (precise - prev).as_vec3() / dt;
+                let spd = raw.length();
+                if spd > 45.0 { Vec3::ZERO } else { raw }
+            } else {
+                Vec3::ZERO
+            };
+            let speed_mps = velocity_mps.length();
+            next_prev.insert(id, precise);
+            telemetry.vehicles.push(LiveMovingVehicle {
+                id,
+                kind,
+                world_pos,
+                render_pos,
+                velocity_mps,
+                speed_mps,
+                player_aboard,
+            });
+        };
 
     if let WorldSource::Region(region) = world.worldgen() {
         for line in region.bus_loops() {
@@ -642,9 +653,7 @@ pub(crate) fn sync_live_moving_vehicles(
                 push_vehicle(
                     vehicle_telemetry_id(1, line.id),
                     MovingVehicleKind::LocalBus,
-                    pose.position[0],
-                    pose.position[1],
-                    0.0,
+                    ground_position(pose.position, 0.),
                     world.riding_bus() == Some(line.id),
                 );
             }
@@ -658,9 +667,7 @@ pub(crate) fn sync_live_moving_vehicles(
                 push_vehicle(
                     vehicle_telemetry_id(2, link.id),
                     MovingVehicleKind::AirportShuttle,
-                    pose.position[0],
-                    pose.position[1],
-                    0.0,
+                    ground_position(pose.position, 0.),
                     world.riding_airport_link() == Some(link.id),
                 );
             }
@@ -674,9 +681,7 @@ pub(crate) fn sync_live_moving_vehicles(
                 push_vehicle(
                     vehicle_telemetry_id(3, coach.airport),
                     MovingVehicleKind::RegionalCoach,
-                    pose.position[0],
-                    pose.position[1],
-                    0.0,
+                    ground_position(pose.position, 0.),
                     world.riding_airport_coach() == Some(coach.airport),
                 );
             }
@@ -692,9 +697,7 @@ pub(crate) fn sync_live_moving_vehicles(
         push_vehicle(
             vehicle_telemetry_id(4, line),
             MovingVehicleKind::SurfaceRail,
-            pose.position[0],
-            pose.position[1],
-            0.21,
+            surface_rail::body_pose(world, &pose, origin).translation,
             world.riding_surface_rail() == Some(line),
         );
     }
@@ -708,9 +711,7 @@ pub(crate) fn sync_live_moving_vehicles(
         push_vehicle(
             vehicle_telemetry_id(5, route),
             MovingVehicleKind::Ferry,
-            pose.position[0],
-            pose.position[1],
-            0.04,
+            ground_position(pose.position, 0.04),
             world.riding_ferry() == Some(route),
         );
     }
@@ -726,9 +727,10 @@ pub(crate) fn sync_live_moving_vehicles(
             push_vehicle(
                 (6u64 << 56) ^ u64::from(driven.vehicle_id),
                 kind,
-                driven.position.x as f32,
-                driven.position.y as f32,
-                PAVEMENT_HEIGHT,
+                ground_position(
+                    [driven.position.x as f32, driven.position.y as f32],
+                    PAVEMENT_HEIGHT,
+                ),
                 true,
             );
         }
@@ -1383,7 +1385,11 @@ impl Plugin for AssemblyViewPlugin {
                 Update,
                 (
                     sync_storey_view,
-                    non_grid::sync_active_non_grid_interior,
+                    (
+                        non_grid::sync_active_non_grid_interior,
+                        non_grid::interior::projection::play,
+                    )
+                        .chain(),
                     sync_hall_windows.run_if(any_with_component::<HallPane>),
                     sync_retail_sight.before(workshop_section::update),
                     workshop_section::update

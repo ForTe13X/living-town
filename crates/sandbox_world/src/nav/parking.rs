@@ -117,6 +117,9 @@ pub struct ParkingLedger {
     records: ParkingRecords,
     #[serde(skip)]
     index: OnceLock<ParkingIndex>,
+    /// Previous crowd sample, never durable vehicle state.
+    #[serde(skip)]
+    sampled_at: BTreeMap<u32, Point>,
 }
 
 // Retain field access for readers. All mutations go through ledger methods
@@ -139,6 +142,24 @@ impl ParkingLedger {
     /// vehicles encountered over the lifetime of the save.
     pub fn active_vehicles(&self) -> impl Iterator<Item = &ParkedVehicle> {
         self.index().active_ids().map(|id| &self.vehicles[&id])
+    }
+
+    /// Derive velocity from the motion accepted since the last pedestrian
+    /// update. A vehicle waiting for a pedestrian casts no oncoming hazard.
+    pub(crate) fn sample_motion(&mut self) -> impl Iterator<Item = (ParkedVehicle, [f32; 2])> + '_ {
+        let index = self.index.get_or_init(|| ParkingIndex::from_records(self));
+        let records = &self.records;
+        let sampled = &mut self.sampled_at;
+        index.active_ids().map(move |id| {
+            let v = records.vehicles[&id];
+            let p = v.parked_at;
+            let old = sampled.insert(id, p).unwrap_or(p);
+            let dx = (p.x - old.x) as f32;
+            let dy = (p.y - old.y) as f32;
+            let maximum = f32::from(v.kind.speed_tiles_per_tick());
+            let scale = maximum / maximum.max(dx.hypot(dy)).max(1.0);
+            (v, [dx * scale, dy * scale])
+        })
     }
 
     pub fn register_bay(&mut self, at: Point, facing: u8, kind: VehicleKind) -> u32 {
@@ -219,6 +240,7 @@ impl ParkingLedger {
         if car.in_use_by.is_some() {
             return false;
         }
+        self.sampled_at.insert(vehicle_id, car.parked_at);
         car.in_use_by = Some(agent);
         self.write_vehicle(car);
         true
@@ -247,6 +269,7 @@ impl ParkingLedger {
         let Some(mut car) = self.vehicles.get(&vehicle_id).copied() else {
             return false;
         };
+        self.sampled_at.remove(&vehicle_id);
         car.in_use_by = None;
         if let Some(bay) = bay_id.and_then(|bid| self.bays.get(&bid)) {
             car.parked_at = bay.at;
@@ -279,6 +302,15 @@ impl ParkingLedger {
         near: Point,
         max_manhattan: u32,
     ) -> Option<&ParkedVehicle> {
+        self.nearest_matching_vehicle(near, max_manhattan, |_| true)
+    }
+
+    pub(crate) fn nearest_matching_vehicle(
+        &self,
+        near: Point,
+        max_manhattan: u32,
+        accessible: impl Fn(&ParkedVehicle) -> bool,
+    ) -> Option<&ParkedVehicle> {
         let distance = |v: &ParkedVehicle| {
             v.parked_at
                 .x
@@ -286,7 +318,10 @@ impl ParkingLedger {
                 .saturating_add(v.parked_at.y.abs_diff(near.y))
         };
         let eligible = |v: &&ParkedVehicle| {
-            v.in_use_by.is_none() && v.kind.is_player_drivable() && distance(v) <= max_manhattan
+            v.in_use_by.is_none()
+                && v.kind.is_player_drivable()
+                && distance(v) <= max_manhattan
+                && accessible(v)
         };
         let key = |v: &&ParkedVehicle| (distance(v), v.id);
         if max_manhattan > 256 {
@@ -354,6 +389,23 @@ impl ParkingLedger {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stopped_driver_has_no_lingering_approach_velocity() {
+        let mut fleet = ParkingLedger::default();
+        let start = Point::new(-164, 850);
+        let car = fleet.spawn_vehicle(VehicleKind::Car, None, None, start);
+        assert!(fleet.board_vehicle(car, AgentId(1)));
+        let speed = |cars: &mut ParkingLedger| cars.sample_motion().next().expect("active car").1;
+        assert_eq!(speed(&mut fleet), [0., 0.]);
+        assert!(fleet.update_vehicle_pose(car, Point::new(-165, 850), 3));
+        assert!(fleet.update_vehicle_pose(car, Point::new(-166, 850), 3));
+        assert_eq!(speed(&mut fleet), [-2., 0.]);
+        assert_eq!(speed(&mut fleet), [0., 0.]);
+        assert!(fleet.alight_vehicle(car, start, None));
+        assert!(fleet.sample_motion().next().is_none());
+        assert!(fleet.board_vehicle(car, AgentId(2)));
+        assert_eq!(speed(&mut fleet), [0., 0.]);
+    }
     use super::*;
 
     #[test]

@@ -7,7 +7,7 @@
 use crate::Sandbox;
 use crate::agents::{AgentId, FLAG_ALIVE};
 use crate::ai::blackboard::{BlackboardJobKind, JobTicket, TicketStatus};
-use crate::economy::SupplySkuFamily;
+mod trade;
 use crate::economy::accounts::AccountId;
 use crate::interaction_fx::{InteractionVerb, SkuInteractionEvent};
 use crate::names::format_name;
@@ -16,6 +16,7 @@ use crate::ownership::OwnershipZone;
 use crate::relations::RoleBond;
 use crate::stock::ItemKind;
 use serde::{Deserialize, Serialize};
+pub use trade::{CounterOrder, TRADE_RADIUS_M};
 use worldgen::{Point, storeys::StoreyPosition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -60,6 +61,7 @@ pub enum DialogueOffer {
     },
     BlackboardContract(ContractOffer),
     FirstAidRescue(RescueOffer),
+    CounterOrder(CounterOrder),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -85,6 +87,7 @@ pub enum DialogueAction {
     CompleteContract { ticket_id: u64 },
     ApplyFirstAid,
     EscortToHospitalBed { hospital: Point },
+    Order(CounterOrder),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +193,9 @@ impl Sandbox {
         {
             return AccountId::Household(h.id);
         }
+        if self.generation_version() >= worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION {
+            return AccountId::for_agent(self.economy_agent_id(npc));
+        }
         let pos = self.agent_position(npc).point;
         AccountId::Business(self.worldgen().building_id_at(pos).unwrap_or(pos))
     }
@@ -239,74 +245,7 @@ impl Sandbox {
         let ownership = self.ownership_at(pos);
 
         let mut offers = Vec::new();
-
-        // 1. Trade quotes from NPC's bag + site stock
-        let mut quotes = Vec::new();
-        for stack in self.agents.bag_of(npc) {
-            let buy = self.economy.prices.price_cents(site, stack.item);
-            let sell = (buy * 70 / 100).max(1);
-            quotes.push(TradeQuote {
-                item: stack.item,
-                label: stack.item.label(),
-                buy_price_cents: buy,
-                sell_price_cents: sell,
-                stock_qty: stack.quantity,
-            });
-        }
-        if let Some(site_map) = self.economy.spoilage.site_stocks.get(&site) {
-            for (&item, &qty) in site_map {
-                if qty == 0 || quotes.iter().any(|q| q.item == item) {
-                    continue;
-                }
-                let buy = self.economy.prices.price_cents(site, item);
-                let sell = (buy * 70 / 100).max(1);
-                quotes.push(TradeQuote {
-                    item,
-                    label: item.label(),
-                    buy_price_cents: buy,
-                    sell_price_cents: sell,
-                    stock_qty: qty,
-                });
-            }
-        }
-        // Surface real retail fixture shelf inventory when speaking to staff inside an active Shop.
-        if self
-            .active_building_plan()
-            .is_some_and(|p| p.kind == worldgen::BuildingKind::Shop)
-        {
-            let mut shelf_totals = std::collections::BTreeMap::<ItemKind, u16>::new();
-            for bin in self.active_stock() {
-                for stack in bin.stacks {
-                    if stack.quantity > 0 && !stack.item.individually_tracked() {
-                        let e = shelf_totals.entry(stack.item).or_default();
-                        *e = e.saturating_add(stack.quantity);
-                    }
-                }
-            }
-            let mut sorted_shelf: Vec<(ItemKind, u16)> = shelf_totals.into_iter().collect();
-            sorted_shelf
-                .sort_by_key(|&(item, _)| (SupplySkuFamily::from_item_kind(item), item.label()));
-            for (item, qty) in sorted_shelf {
-                if quotes.len() >= 16 {
-                    break;
-                }
-                if qty == 0 || quotes.iter().any(|q| q.item == item) {
-                    continue;
-                }
-                let buy = self.economy.prices.price_cents(site, item);
-                let sell = (buy * 70 / 100).max(1);
-                quotes.push(TradeQuote {
-                    item,
-                    label: item.label(),
-                    buy_price_cents: buy,
-                    sell_price_cents: sell,
-                    stock_qty: qty,
-                });
-            }
-        }
-        if !quotes.is_empty() {
-            offers.push(DialogueOffer::BuySell(quotes));
-        }
+        self.trade_offers(npc, site, &mut offers);
 
         // 2. Converse / Rumors offer
         let player_stable = self.agents.get_warm(active).map_or(0, |w| w.stable_id);
@@ -400,7 +339,6 @@ impl Sandbox {
             };
         }
         let npc_pos = self.agent_position(npc);
-        let site = self.npc_site(npc);
         let district = self.district_anchor_at(npc_pos.point);
         let npc_stable = self
             .agents
@@ -448,198 +386,9 @@ impl Sandbox {
         }
 
         match action {
-            DialogueAction::BuyItem { item, qty } => {
-                if qty == 0 {
-                    return DialogueOutcome {
-                        accepted: false,
-                        summary: "Quantity must be positive.".into(),
-                        cents_delta: 0,
-                        reputation_delta: 0,
-                        rumors: Vec::new(),
-                        contract_status: None,
-                    };
-                }
-                let unit_price = self.economy.prices.price_cents(site, item);
-                let total_cost = unit_price * i64::from(qty);
-                let bag_avail = self
-                    .agents
-                    .bag_of(npc)
-                    .iter()
-                    .find(|s| s.item == item)
-                    .map_or(0, |s| s.quantity);
-                let site_avail = self.economy.spoilage.site_qty(site, item);
-                let active_shop_id = self
-                    .active_building_plan()
-                    .filter(|p| p.kind == worldgen::BuildingKind::Shop)
-                    .map(|p| p.id);
-                let shelf_avail: u16 = if active_shop_id.is_some() && !item.individually_tracked() {
-                    self.active_stock()
-                        .into_iter()
-                        .flat_map(|b| b.stacks)
-                        .filter(|s| s.item == item)
-                        .fold(0u16, |acc, s| acc.saturating_add(s.quantity))
-                } else {
-                    0
-                };
-                if bag_avail < qty && site_avail < qty && shelf_avail < qty {
-                    return DialogueOutcome {
-                        accepted: false,
-                        summary: format!("{} is out of stock.", item.label()),
-                        cents_delta: 0,
-                        reputation_delta: 0,
-                        rumors: Vec::new(),
-                        contract_status: None,
-                    };
-                }
-                let seller_acc = self.npc_account(npc);
-                if self
-                    .economy
-                    .accounts
-                    .transfer(player_acc, seller_acc, total_cost)
-                    .is_err()
-                {
-                    return DialogueOutcome {
-                        accepted: false,
-                        summary: "Insufficient cents to purchase.".into(),
-                        cents_delta: 0,
-                        reputation_delta: 0,
-                        rumors: Vec::new(),
-                        contract_status: None,
-                    };
-                }
-                if bag_avail >= qty {
-                    let taken = self.agents.remove_bag_item(npc, item, qty);
-                    let _ = self.add_agent_bag_item(active, item, taken);
-                } else if site_avail >= qty {
-                    let consumed = self.economy.spoilage.consume_from_site(site, item, qty);
-                    let _ = self.add_agent_bag_item(active, item, consumed);
-                } else if let Some(shop_id) = active_shop_id {
-                    // Deduct real shelf stock and place the purchased item directly into the player's carry pocket
-                    // so `inventory()` and held shopping bags reflect the paid purchase without double-counting.
-                    let mut remaining = qty;
-                    let bins = self.active_stock();
-                    for bin in bins {
-                        if remaining == 0 {
-                            break;
-                        }
-                        let on_bin = bin
-                            .stacks
-                            .iter()
-                            .find(|s| s.item == item)
-                            .map_or(0, |s| s.quantity);
-                        let take = on_bin.min(remaining);
-                        if take > 0 {
-                            let delta = -(take.min(i16::MAX as u16) as i16);
-                            self.stock.change((shop_id, bin.at), item, delta);
-                            remaining -= take;
-                        }
-                    }
-                    let bought = qty - remaining;
-                    if bought > 0 {
-                        let slot = self.stock.pocket.entry(item).or_default();
-                        *slot = slot.saturating_add(bought);
-                        self.stock.revision = self.stock.revision.wrapping_add(1);
-                    }
-                }
-                self.sync_player_to_agent();
-                self.push_interaction_fx(SkuInteractionEvent::for_item(
-                    tick,
-                    active,
-                    Some(npc),
-                    npc_pos,
-                    InteractionVerb::Purchase,
-                    item,
-                    -SkuInteractionEvent::clamp_cents(total_cost),
-                ));
-                self.social.record_pair(
-                    player_stable,
-                    npc_stable,
-                    tick,
-                    RoleBond::MerchantCustomer,
-                    4,
-                    2,
-                    2,
-                );
-                DialogueOutcome {
-                    accepted: true,
-                    summary: format!("Bought {}x {} for {} cents.", qty, item.label(), total_cost),
-                    cents_delta: -total_cost,
-                    reputation_delta: 1,
-                    rumors: Vec::new(),
-                    contract_status: None,
-                }
-            }
-            DialogueAction::SellItem { item, qty } => {
-                if qty == 0 {
-                    return DialogueOutcome {
-                        accepted: false,
-                        summary: "Quantity must be positive.".into(),
-                        cents_delta: 0,
-                        reputation_delta: 0,
-                        rumors: Vec::new(),
-                        contract_status: None,
-                    };
-                }
-                let player_bag: u16 = self
-                    .agents
-                    .bag_of(active)
-                    .iter()
-                    .find(|s| s.item == item)
-                    .map_or(0, |s| s.quantity);
-                let player_pocket: u16 = if item.individually_tracked() {
-                    0
-                } else {
-                    self.stock.pocket.get(&item).copied().unwrap_or(0)
-                };
-                if player_bag.saturating_add(player_pocket) < qty {
-                    return DialogueOutcome {
-                        accepted: false,
-                        summary: format!("You do not carry enough {}.", item.label()),
-                        cents_delta: 0,
-                        reputation_delta: 0,
-                        rumors: Vec::new(),
-                        contract_status: None,
-                    };
-                }
-                let unit_price = (self.economy.prices.price_cents(site, item) * 70 / 100).max(1);
-                let total_payout = unit_price * i64::from(qty);
-                let buyer_acc = self.npc_account(npc);
-                if self
-                    .economy
-                    .accounts
-                    .transfer(buyer_acc, player_acc, total_payout)
-                    .is_err()
-                {
-                    return DialogueOutcome {
-                        accepted: false,
-                        summary: "Merchant lacks funds to buy that.".into(),
-                        cents_delta: 0,
-                        reputation_delta: 0,
-                        rumors: Vec::new(),
-                        contract_status: None,
-                    };
-                }
-                let _ = self.remove_agent_bag_item(active, item, qty);
-                self.agents.add_bag_item(npc, item, qty);
-                self.sync_player_to_agent();
-                self.push_interaction_fx(SkuInteractionEvent::for_item(
-                    tick,
-                    active,
-                    Some(npc),
-                    npc_pos,
-                    InteractionVerb::Sell,
-                    item,
-                    SkuInteractionEvent::clamp_cents(total_payout),
-                ));
-                DialogueOutcome {
-                    accepted: true,
-                    summary: format!("Sold {}x {} for {} cents.", qty, item.label(), total_payout),
-                    cents_delta: total_payout,
-                    reputation_delta: 1,
-                    rumors: Vec::new(),
-                    contract_status: None,
-                }
-            }
+            DialogueAction::BuyItem { item, qty } => self.personal_trade(npc, item, qty, true),
+            DialogueAction::SellItem { item, qty } => self.personal_trade(npc, item, qty, false),
+            DialogueAction::Order(order) => self.retail_handoff(npc, order),
             DialogueAction::Converse | DialogueAction::AskRumors => {
                 // Chat and news are parts of one exchange. Reopening the
                 // card or reloading must not repeatedly mint social credit.

@@ -2509,6 +2509,7 @@ pub enum StartSite {
     ThirdPlace(worldgen::regional::ThirdPlaceKind),
     ModularVariant(&'static str),
     TownRoom(worldgen::NonGridBuildingRole, u8),
+    TownForm(worldgen::NonGridTypology, u8),
     CableBridge,
     MegaWonder(worldgen::regional::MegaKind),
     VehicleCutaway(sandbox_world::VehicleCutawayKind),
@@ -2941,7 +2942,9 @@ impl StartSite {
                 Sandbox::from_region_at(region, spawn_pt)
             }),
             Self::TownRoom(role, level) => trip.with_required_layers(true, true)
-                .enter(VisitMap::Ordinary, |region| town_visit::enter(region, role, level)),
+                .enter(VisitMap::Ordinary, |region| town_visit::enter(region, level, |b| b.role() == role)),
+            Self::TownForm(form, level) => trip.with_required_layers(true, true)
+                .enter(VisitMap::Ordinary, |region| town_visit::enter(region, level, |b| b.typology == form)),
             Self::CableBridge => trip.enter(VisitMap::Megaprojects, |region| {
                 let plan = region
                     .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)?;
@@ -2999,7 +3002,18 @@ impl StartSite {
 
                 trip.enter(VisitMap::Ordinary, |region| {
                     let spawn = region.spawn();
-                    let mut car_road_spot: Option<(Point, u8)> = None;
+                    if kind==VehicleCutawayKind::SurfaceRail
+                        && let Some(access)=region.station_accesses().first(){
+                        let start=access.boarding;
+                        let mut world=Sandbox::from_region_near_outdoor(region,start,0)?;
+                        let (line,_)=world.nearby_surface_rail()?;
+                        return (world.board_surface_rail(line)==sandbox_world::SurfaceRailAction::Boarded).then_some(world);
+                    }
+                    if kind == VehicleCutawayKind::Car && region.features().non_grid_towns {
+                        let start = region.non_grid_start_point();
+                        let mut world = Sandbox::from_region_near_outdoor(region, start, 32)?;
+                        return world.board_showcase_vehicle(kind).then_some(world);
+                    }
                     let start_pt = match kind {
                         VehicleCutawayKind::Bus => {
                             region.bus_loops().next().map(|b| b.stops[0].boarding)
@@ -3017,99 +3031,7 @@ impl StartSite {
                         VehicleCutawayKind::Ferry => {
                             region.ferry_routes().first().map(|r| r.pier_a)
                         }
-                        VehicleCutawayKind::Car => {
-                            if region.features().non_grid_towns {
-                                // Site driven v400 sedan cleanly on a flat, unobstructed non-grid
-                                // arterial/collector carriageway instead of a legacy hillside bay.
-                                let ng_start = region.non_grid_start_point();
-                                let cc = ng_start.chunk();
-                                let mut best: Option<(i32, u32, Point, u8)> = None;
-                                for dz in -2..=2 {
-                                    for dx in -2..=2 {
-                                        let nc = ChunkCoord::new(cc.x + dx, cc.y + dz);
-                                        for edge in region.non_grid_road_edges_iter_in_chunk(nc) {
-                                            if edge.tier == worldgen::regional::RoadTier::Alley {
-                                                continue;
-                                            }
-                                            for seg in edge.points.windows(2) {
-                                                let vx = seg[1][0] - seg[0][0];
-                                                let vz = seg[1][1] - seg[0][1];
-                                                let len = vx.hypot(vz);
-                                                if len < 8.0 {
-                                                    continue;
-                                                }
-                                                let ux = vx / len;
-                                                let uz = vz / len;
-                                                let mx = 0.5 * (seg[0][0] + seg[1][0]);
-                                                let mz = 0.5 * (seg[0][1] + seg[1][1]);
-                                                let pt = Point::new(
-                                                    mx.round() as i32,
-                                                    mz.round() as i32,
-                                                );
-                                                if !region.tile(pt).walkable()
-                                                    || region
-                                                        .point_blocked_by_non_grid_building(
-                                                            pt, None,
-                                                        )
-                                                {
-                                                    continue;
-                                                }
-                                                // Avoid bridge overpasses and steep grade transitions.
-                                                let mut min_h = i32::MAX;
-                                                let mut max_h = i32::MIN;
-                                                let mut blocked = false;
-                                                for s in [-5.0_f64, -2.5, 0.0, 2.5, 5.0] {
-                                                    let sp = Point::new(
-                                                        (mx + ux * s).round() as i32,
-                                                        (mz + uz * s).round() as i32,
-                                                    );
-                                                    let t = region.tile(sp);
-                                                    if !t.walkable()
-                                                        || t.terrain == worldgen::Terrain::Bridge
-                                                        || region
-                                                            .point_blocked_by_non_grid_building(
-                                                                sp, None,
-                                                            )
-                                                    {
-                                                        blocked = true;
-                                                        break;
-                                                    }
-                                                    let h = region.height_cm(sp);
-                                                    min_h = min_h.min(h);
-                                                    max_h = max_h.max(h);
-                                                }
-                                                if blocked {
-                                                    continue;
-                                                }
-                                                let grade_cm = (max_h - min_h).max(0);
-                                                let dist = manhattan(pt, ng_start);
-                                                let facing = if ux.abs() >= uz.abs() {
-                                                    if ux >= 0.0 { 1 } else { 3 }
-                                                } else if uz >= 0.0 {
-                                                    2
-                                                } else {
-                                                    0
-                                                };
-                                                let cand = (grade_cm / 25, dist, pt, facing);
-                                                if best.is_none_or(|b| {
-                                                    (cand.0, cand.1) < (b.0, b.1)
-                                                }) {
-                                                    best = Some(cand);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some((_, _, pt, facing)) = best {
-                                    car_road_spot = Some((pt, facing));
-                                    Some(pt)
-                                } else {
-                                    Some(ng_start)
-                                }
-                            } else {
-                                None
-                            }
-                        }
+                        VehicleCutawayKind::Car => None,
                     }
                     .unwrap_or(spawn);
                     let mut world = Sandbox::from_region_at(region, start_pt).or_else(|| {
@@ -3117,14 +3039,7 @@ impl StartSite {
                         let fallback = r.spawn();
                         Sandbox::from_region_at(r, fallback)
                     })?;
-                    if let Some((pt, facing)) = car_road_spot {
-                        world
-                            .parking
-                            .ensure_curb_vehicle(pt, facing, sandbox_world::nav::VehicleKind::Car);
-                    }
-                    world.ensure_showcase_vehicle(kind);
-                    world.board_showcase_vehicle(kind);
-                    Some(world)
+                    world.board_showcase_vehicle(kind).then_some(world)
                 })
             }
             Self::Building(kind) => {
@@ -7857,31 +7772,7 @@ pub(crate) fn alight_personal_vehicle(
     }
 }
 
-fn fixture_kind_to_atomic(
-    kind: sandbox_world::PlayerFixtureActionKind,
-) -> sandbox_world::routines::atomic::AtomicKind {
-    use sandbox_world::PlayerFixtureActionKind as F;
-    use sandbox_world::ai::utility::LeisureActivity;
-    use sandbox_world::routines::atomic::AtomicKind as A;
-    match kind {
-        F::Toilet => A::UseToilet,
-        F::Shower => A::TakeShower,
-        F::Vanity => A::BrushTeeth,
-        F::Bed => A::Sleep,
-        F::Stove => A::PrepareBreakfast,
-        F::DinerSeat => A::EatMeal,
-        F::EntertainmentSeat => A::LeisureActivity(LeisureActivity::Gaming),
-        F::ShopShelf => A::LeisureActivity(LeisureActivity::Shopping),
-        F::Workstation => A::WorkShift,
-        F::ClinicTreatment => A::TreatInjury,
-        F::LaundryWash => A::TakeShower,
-        F::BankPostal => A::WorkShift,
-        F::LibraryStudy => A::LeisureActivity(LeisureActivity::Reading),
-        F::WardrobeChange => A::ChangeClothes,
-        F::CleanRestroom => A::BrushTeeth,
-        F::RepairUtility => A::WorkShift,
-    }
-}
+use home_activity::player_fixture_kind_to_atomic as fixture_kind_to_atomic;
 
 fn try_player_fixture_interact(
     expedition: &mut Expedition,
@@ -7895,7 +7786,16 @@ fn try_player_fixture_interact(
     expedition.status = outcome.summary;
     if outcome.accepted {
         expedition.path.clear();
-        home_activity::play_fixture_sfx(expedition, fixture_kind_to_atomic(fixture.kind));
+        let actor = expedition.world.active_protagonist_id();
+        let performed = expedition
+            .world
+            .agent_routine(actor)
+            .and_then(|state| state.active_atomic.as_ref())
+            .map_or_else(
+                || fixture_kind_to_atomic(fixture.kind),
+                |active| active.kind,
+            );
+        home_activity::play_fixture_sfx(expedition, performed);
         if let Some(trauma) = camera_trauma {
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.012, 0.0), 0.12);
         }
@@ -8510,6 +8410,13 @@ pub(crate) fn input(
     if keys.just_pressed(KeyCode::KeyX) && is_actively_forming_pottery(&expedition.world) {
         pottery::cancel(&mut expedition);
     }
+    if keys.just_pressed(KeyCode::Slash)
+        && !context.inventory.as_deref().is_some_and(|panel| panel.open)
+        && let Some(quote) = expedition.world.cycle_player_shelf()
+    {
+        expedition.status = hud::interact::format_player_fixture_prompt(quote);
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyJ) {
         expedition.path.clear();
         expedition.status = if expedition.world.player_bed_rest().is_some() {
@@ -8959,8 +8866,7 @@ pub fn explorer_position(world: &Sandbox) -> Vec3 {
         };
         at += Vec3::new(dx * offset, 0.0, dz * offset);
     }
-    if let Some(rest) = world.player_bed_rest() {
-        let _ = rest;
+    if world.player_bed_rest().is_some() && world.active_non_grid_fixtures().is_none() {
         at += Vec3::Y * 0.18;
     }
     at
@@ -9691,7 +9597,9 @@ pub fn set_long_or_local_route(
     if dist <= 140 && !adjacent && expedition.world.player_level() == 0 {
         let protagonist_id = expedition.world.active_protagonist_id();
         let smooth = expedition.world.route_actor_smooth_2d(protagonist_id, to);
-        if let Some(path) = smooth_path_to_step_queue(&expedition.world, player, &smooth) {
+        if let Some(path) = smooth_path_to_step_queue(&expedition.world, player, &smooth)
+            && path.back().copied().unwrap_or(player) == to
+        {
             if let Some(nav) = nav {
                 nav.long_route = None;
             }

@@ -3,13 +3,17 @@
 use super::*;
 use crate::geom::cardinal_step;
 
+#[derive(Clone)]
 pub(super) struct Node {
     pub point: Point,
     pub local: Local,
     neighbours: [usize; 4],
 }
 
+#[derive(Clone)]
 pub(super) struct Plate {
+    pub level: u8,
+    pub outline: FloorPlate,
     pub nodes: Vec<Node>,
     pub entry: usize,
     pub stair: Option<usize>,
@@ -30,20 +34,47 @@ impl Plate {
                 }),
             })
             .collect();
-        let max = b
-            .obb
-            .half_extents
-            .map(|half| (half * 1000.).floor() as i32 - OUTER_WALL_MM);
+        let outline = b.structure().ground();
         Self {
+            level: 0,
+            outline,
             nodes,
             entry: find(entry).unwrap(),
             stair: (b.storeys > 1).then(|| find(stair).unwrap()),
-            shell: FloorRect {
-                min: max.map(|v| -v),
-                max,
-            },
+            shell: outline.main.expanded(-OUTER_WALL_MM),
             door: local_point(b, b.door_world),
         }
+    }
+
+    /// Keep the common survey's point indices. Remove both directions
+    /// of any edge outside this floor, including steps across a corner.
+    pub fn clip(&self, level: u8, outline: FloorPlate) -> Self {
+        let mut p = self.clone();
+        p.outline = outline;
+        p.level = level;
+        p.shell = outline.main.expanded(-OUTER_WALL_MM);
+        if level > 0 {
+            p.entry = p.stair.expect("upper floor has a landing");
+            p.door = p.nodes[p.entry].local;
+        }
+        let clearance = OUTER_WALL_MM + WALK_CLEARANCE_MM;
+        for (i, j, d) in self.edges() {
+            let a = self.nodes[i].local;
+            let b = self.nodes[j].local;
+            // Only the street threshold has an opening in the outer ring.
+            let threshold = level == 0 && (i == p.entry || j == p.entry);
+            if !threshold && !outline.clear_segment(a, b, clearance) {
+                p.nodes[i].neighbours[d] = usize::MAX;
+                p.nodes[j].neighbours[d ^ 2] = usize::MAX;
+            }
+        }
+        p
+    }
+
+    pub fn index(&self, point: Point) -> usize {
+        self.nodes
+            .binary_search_by_key(&(point.y, point.x), |n| (n.point.y, n.point.x))
+            .expect("point on surveyed floor")
     }
 
     pub fn edges(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
@@ -66,8 +97,9 @@ impl Plate {
 
 /// A fitting trial uses scratch masks. A failed trial has no effect on
 /// circulation. Success commits the reduced graph and protects the new use point.
+#[derive(Clone)]
 pub(super) struct Circulation<'a> {
-    plate: &'a Plate,
+    pub(super) plate: &'a Plate,
     pub links: Vec<u8>,
     required: Vec<bool>,
     claimed: Vec<bool>,
@@ -110,20 +142,42 @@ impl<'a> Circulation<'a> {
         self.required[i] && !self.claimed[i]
     }
 
-    pub fn reserve(&mut self, rect: FloorRect, use_at: Option<usize>) -> bool {
-        let p = self.plate;
-        if p.blocks_entrance(rect) {
+    pub fn protect(&mut self, i: usize) -> bool {
+        if !self.is_free(i) {
             return false;
         }
+        self.required[i] = true;
+        self.claimed[i] = true;
+        true
+    }
+
+    pub fn reserve(&mut self, rect: FloorRect, use_at: Option<usize>) -> bool {
+        self.reserve_all([rect], use_at)
+    }
+
+    /// Remove all affected links before a single flood fill. A disconnected
+    /// component cannot become reachable by adding another obstruction.
+    pub fn reserve_all(
+        &mut self,
+        rects: impl IntoIterator<Item = FloorRect>,
+        use_at: Option<usize>,
+    ) -> bool {
+        let p = self.plate;
         self.trial.clone_from(&self.links);
-        let block = rect.expanded(WALK_CLEARANCE_MM);
-        for (i, j, d) in p.edges() {
-            if self.trial[i] & (1 << d) != 0 && block.crosses(p.nodes[i].local, p.nodes[j].local) {
-                self.trial[i] &= !(1 << d);
-                self.trial[j] &= !(1 << (d ^ 2));
+        for rect in rects {
+            if p.blocks_entrance(rect) {
+                return false;
+            }
+            let block = rect.expanded(WALK_CLEARANCE_MM);
+            for (i, j, d) in p.edges() {
+                if self.trial[i] & (1 << d) != 0
+                    && block.crosses(p.nodes[i].local, p.nodes[j].local)
+                {
+                    self.trial[i] &= !(1 << d);
+                    self.trial[j] &= !(1 << (d ^ 2));
+                }
             }
         }
-
         if self
             .openings
             .iter()

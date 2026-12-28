@@ -57,6 +57,9 @@ pub struct CivicSite {
     upper: Option<upper::UpperReading>,
     recreation: Option<RecreationTier>,
     park_fieldhouse: bool,
+    /// Derived from the enclosing regional epoch on construction and decode.
+    #[serde(skip)]
+    pub(super) fitted_washroom: bool,
 }
 
 impl CivicSite {
@@ -151,6 +154,7 @@ impl CivicSite {
             upper: None,
             recreation: None,
             park_fieldhouse: false,
+            fitted_washroom: true,
         };
         site.id = site.world(0, front);
         site.staff_entrance = site.world(-5, back);
@@ -457,7 +461,7 @@ impl CivicSite {
                 };
                 match (x - sink_x, y == back) {
                     (0, true) => Some(Counter),
-                    (1, true) => Some(Shelf),
+                    (1, true) => Some(if self.fitted_washroom { Shelf } else { Chair }),
                     _ => None,
                 }
             }

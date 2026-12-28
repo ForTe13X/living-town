@@ -1,5 +1,6 @@
 //! Mesh batching and colour helpers for chunk and building assemblies.
 use super::*;
+mod clip;
 
 pub(in crate::assembly_view) type Tint = [f32; 4];
 

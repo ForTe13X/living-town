@@ -265,7 +265,7 @@ pub fn inverted_u_homophily(same_share: f64) -> f64 {
 }
 
 /// Candidate residential dwelling described for Alonso-Muth-Mills bid-rent allocation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DwellingOffer {
     pub building: Point,
     pub bedrooms: u8,

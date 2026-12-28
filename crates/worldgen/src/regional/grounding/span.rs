@@ -18,6 +18,8 @@ pub(super) struct Section {
 #[derive(Debug, Clone)]
 pub struct RoadDeck {
     pub crossing: BridgeCrossing,
+    /// A track deck has a service footway and no motor lane.
+    pub railway: bool,
     pub toe_y: [f64; 2],
     pub bed_y: f64,
     direction: [f64; 2],
@@ -51,6 +53,7 @@ impl RoadDeck {
         });
         Some(Self {
             crossing,
+            railway: false,
             toe_y,
             bed_y,
             direction,
@@ -112,6 +115,7 @@ impl RoadDeck {
         ];
         Some(Self {
             crossing,
+            railway: false,
             toe_y,
             bed_y,
             direction,
@@ -168,7 +172,11 @@ impl RoadDeck {
         Some(BridgeContact {
             height_m: self.height_at(along, lateral) as f32,
             tangent: self.direction,
-            motor_margin_m: rim as f32,
+            motor_margin_m: if self.railway {
+                f32::NEG_INFINITY
+            } else {
+                rim as f32
+            },
             walking_margin_m: rim as f32,
             divider: None,
             promenade: false,

@@ -105,11 +105,17 @@ impl TownEnvelope {
                 {
                     return;
                 }
-                neighbours.push(Neighbour {
-                    obb: other.obb,
-                    // Allow for the roof edge and parapet above the top storey.
-                    roof: world.town_section(other).eaves() + 0.75,
-                });
+                let section = world.town_section(other);
+                for band in other.structure().bands() {
+                    // Each setback exposes the part of its neighbour above
+                    // the lower ledge. Include the height of the parapet.
+                    for slab in band.plate.slabs() {
+                        neighbours.push(Neighbour {
+                            obb: other.survey_box(slab),
+                            roof: section.slab(band.end as i8) + 0.75,
+                        });
+                    }
+                }
             });
         Self { neighbours }
     }

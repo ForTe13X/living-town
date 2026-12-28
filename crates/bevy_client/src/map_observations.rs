@@ -243,7 +243,9 @@ const fn supply_sku_rgb(sku: SupplySkuFamily) -> [u8; 3] {
         | SupplySkuFamily::PersonalCare
         | SupplySkuFamily::CleaningSupplies => [52, 214, 228],
         SupplySkuFamily::Medicine => [244, 92, 118],
-        SupplySkuFamily::ApparelFootwear | SupplySkuFamily::HomewareLinens => [186, 126, 246],
+        SupplySkuFamily::ApparelFootwear
+        | SupplySkuFamily::HomewareLinens
+        | SupplySkuFamily::Bedding => [186, 126, 246],
         SupplySkuFamily::HardwareElectrical => [236, 152, 64],
         SupplySkuFamily::MediaLeisure => [98, 168, 248],
         SupplySkuFamily::FloristGarden => [118, 218, 96],
@@ -627,9 +629,10 @@ pub(crate) fn draw_supply_demand_rgba(
                 FacilityRole::School | FacilityRole::Library | FacilityRole::CivicBankPost => {
                     [96, 178, 250]
                 }
-                FacilityRole::Entertainment | FacilityRole::Diner | FacilityRole::Cafe => {
-                    [216, 124, 248]
-                }
+                FacilityRole::Entertainment
+                | FacilityRole::Diner
+                | FacilityRole::Cafe
+                | FacilityRole::Hotel => [216, 124, 248],
                 FacilityRole::Farm
                 | FacilityRole::Mill
                 | FacilityRole::Bakery
@@ -640,6 +643,8 @@ pub(crate) fn draw_supply_demand_rgba(
                 | FacilityRole::Warehouse => [244, 248, 252],
                 FacilityRole::Grocery
                 | FacilityRole::ClothingShop
+                | FacilityRole::Bookshop
+                | FacilityRole::HardwareStore
                 | FacilityRole::Laundromat
                 | FacilityRole::Clinic => [18, 28, 42],
             }

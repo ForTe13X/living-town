@@ -41,7 +41,7 @@ use crate::{
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use worldgen::{Point, Terrain, storeys::StoreyPosition};
+use worldgen::{Point, storeys::StoreyPosition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -875,9 +875,7 @@ impl Sandbox {
         let Some(k) = self.agents.get_kinematic_mut(active) else {
             return;
         };
-        k.pos_x = self.player.x;
-        k.pos_y = self.player.y;
-        k.level = self.player_level;
+        k.anchor_controller(self.player, self.player_level);
         if let Some(v) = driving_vehicle {
             k.facing = v.facing % 4;
         }
@@ -1044,7 +1042,9 @@ impl Sandbox {
             return None;
         }
         self.parking
-            .nearest_available_vehicle(self.player, max_manhattan)
+            .nearest_matching_vehicle(self.player, max_manhattan, |v| {
+                self.can_reach_vehicle_door(self.player, *v)
+            })
             .copied()
     }
 
@@ -1105,6 +1105,17 @@ impl Sandbox {
     /// `ParkedVehicle.parked_at` and `facing` continuously, yielding to pedestrians on
     /// roadways/crosswalks, and blocking indoor/stairs/off-road entry. Identical for
     /// both protagonist and autonomous NPCs.
+    pub(crate) fn traffic_occupied(&self, p: Point, driver: AgentId) -> bool {
+        (!self.is_active_protagonist(driver) && self.player_level == 0 && self.player == p)
+            || self.agents.kinematics().iter().enumerate().any(|(i, k)| {
+                i != driver.0 as usize
+                    && k.flags & FLAG_ALIVE != 0
+                    && k.level == 0
+                    && k.pos_x == p.x
+                    && k.pos_y == p.y
+            })
+    }
+
     pub fn drive_vehicle_step_for(&mut self, agent: AgentId, dx: i32, dy: i32) -> DriveStepResult {
         let Some(facing) = step_to_facing(dx, dy) else {
             return DriveStepResult::InvalidDirection;
@@ -1128,20 +1139,9 @@ impl Sandbox {
         if let Err(reason) = self.can_drive_vehicle_between_kind_at_ground(from, to, v.kind) {
             return reason;
         }
-        // Yield to any ground-level unseated pedestrian ahead on `to` (protagonist OR NPC).
-        let ped_on_target = (!is_protag
-            && self.player_level == 0
-            && self.activity().can_step()
-            && self.player == to)
-            || self.agents.kinematics().iter().enumerate().any(|(idx, k)| {
-                idx != agent.0 as usize
-                    && (k.flags & FLAG_ALIVE) != 0
-                    && (k.flags & (FLAG_SEATED | crate::agents::FLAG_SLEEPING)) == 0
-                    && k.level == 0
-                    && k.pos_x == to.x
-                    && k.pos_y == to.y
-            });
-        if ped_on_target {
+        // A queue, a resting person and another stopped driver all
+        // occupy real ground. No one can drive into their cell.
+        if self.traffic_occupied(to, agent) {
             return DriveStepResult::BlockedObstacle;
         }
         let _ = self.parking.update_vehicle_pose(vid, to, facing);
@@ -1221,103 +1221,12 @@ impl Sandbox {
         let facing = bay
             .and_then(|id| self.parking.bays.get(&id))
             .map_or(vehicle.facing, |b| b.facing);
-        let (center, forward) = self.curb_frame(park_at, vehicle.kind, facing, bay.is_some());
-        self.side_exit(park_at, vehicle.kind, center, forward)
-    }
-
-    pub(crate) fn curb_frame(
-        &self,
-        at: Point,
-        kind: VehicleKind,
-        facing: u8,
-        marked: bool,
-    ) -> ([f64; 2], [f64; 2]) {
-        let hint = facing_to_forward(facing).map(f64::from);
-        let center = [f64::from(at.x), f64::from(at.y)];
-        let WorldSource::Region(region) = self.worldgen() else {
-            return (center, hint);
-        };
-        let pose = kind.parked_pose(region, self.pinned_legacy_building(), at, facing, marked);
-        (pose.center, [pose.angle_rad.cos(), pose.angle_rad.sin()])
-    }
-
-    /// Use the same side-door reach for stopping decisions and the
-    /// actual action, including a parked car's sub-tile bay alignment.
-    pub(crate) fn side_exit(
-        &self,
-        park_at: Point,
-        kind: VehicleKind,
-        center: [f64; 2],
-        forward: [f64; 2],
-    ) -> Option<Point> {
-        let half_width = kind.road_half_extents()[1];
-        let is_safe_curb = |p: Point| -> bool {
-            p != park_at
-                && p.in_bounds()
-                && self.ground_is_walkable(p)
-                && self.effective_building_id_at(p).is_none()
-                && self.base_tile(p).terrain != Terrain::Floor
-                && !self.bus_blocks_ground(p)
-                && !self.airport_link_blocks_ground(p)
-                && !self.airport_coach_blocks_ground(p)
-                && !self.resident_at(StoreyPosition { point: p, level: 0 })
-        };
-        // Prefer a side door facing a pavement. Every candidate must be in
-        // boarding range, outside the vehicle and reachable without jumping
-        // an intervening wall. Narrow vehicles can use the adjacent tile.
-        let mut best = None;
-        for (dx, dz) in [
-            (1, 0),
-            (-1, 0),
-            (0, 1),
-            (0, -1),
-            (2, 0),
-            (-2, 0),
-            (0, 2),
-            (0, -2),
-            (1, 1),
-            (1, -1),
-            (-1, 1),
-            (-1, -1),
-        ] {
-            let p = Point::new(park_at.x + dx, park_at.y + dz);
-            let x = f64::from(p.x) - center[0];
-            let z = f64::from(p.y) - center[1];
-            let lateral = (x * forward[1] - z * forward[0]).abs();
-            if lateral < half_width + 0.18 || !is_safe_curb(p) {
-                continue;
-            }
-            if dx.abs() + dz.abs() > 1
-                && ![(dx.signum(), 0), (0, dz.signum())]
-                    .into_iter()
-                    .any(|(ex, ez)| {
-                        let via = Point::new(park_at.x + ex, park_at.y + ez);
-                        via != park_at
-                            && is_safe_curb(via)
-                            && self.floor_edge(park_at, via, 0).is_none()
-                            && self.floor_edge(via, p, 0).is_none()
-                            && self.terrain_grade_allows_step(park_at, via)
-                            && self.terrain_grade_allows_step(via, p)
-                    })
-            {
-                continue;
-            }
-            if dx.abs() + dz.abs() == 1
-                && (self.floor_edge(park_at, p, 0).is_some()
-                    || !self.terrain_grade_allows_step(park_at, p))
-            {
-                continue;
-            }
-            let score = (
-                !self.paved_footway(p),
-                ((x * forward[0] + z * forward[1]).abs() * 100.).round() as i32,
-                dx.abs() + dz.abs(),
-            );
-            if best.is_none_or(|(prev, _)| score < prev) {
-                best = Some((score, p));
-            }
-        }
-        best.map(|(_, p)| p)
+        self.parking_exit(park_at, vehicle.kind, facing, bay.is_some())
+            .filter(|exit| {
+                vehicle
+                    .in_use_by
+                    .is_none_or(|id| !self.traffic_occupied(*exit, id))
+            })
     }
 
     /// Board the nearest unboarded personal vehicle (`Bicycle`, `Car`, or `Rv`) within `max_manhattan` tiles.
@@ -1445,6 +1354,7 @@ impl Sandbox {
                 .abs_diff(pos.point.x)
                 .saturating_add(v.parked_at.y.abs_diff(pos.point.y))
                 > max_manhattan
+            || !self.can_reach_vehicle_door(pos.point, v)
         {
             return false;
         }
@@ -1523,12 +1433,21 @@ impl Sandbox {
             };
             (vid, Point::new(k.pos_x, k.pos_y))
         };
-        let prev_vehicle = self.parking.vehicles.get(&vehicle_id).copied();
-        let park_at = bay_id
-            .and_then(|bid| self.parking.bays.get(&bid).map(|b| b.at))
-            .unwrap_or(at);
-        let exit_tile =
-            prev_vehicle.and_then(|vehicle| self.find_safe_alight_tile(vehicle, park_at, bay_id));
+        let Some(vehicle) = self.parking.vehicles.get(&vehicle_id).copied() else {
+            return false;
+        };
+        if let Some(bid) = bay_id
+            && self
+                .parking
+                .bays
+                .get(&bid)
+                .is_none_or(|b| b.at != at || b.kind != vehicle.kind)
+        {
+            return false;
+        }
+        let Some(tile) = self.find_safe_alight_tile(vehicle, at, bay_id) else {
+            return false;
+        };
         if !self.parking.alight_vehicle(vehicle_id, at, bay_id) {
             return false;
         }
@@ -1537,22 +1456,18 @@ impl Sandbox {
             if matches!(self.activity, PlayerActivity::DrivingVehicle(_)) {
                 self.activity = PlayerActivity::Free;
             }
-            if let Some(v) = prev_vehicle
-                && self.inspect_vehicle_cutaway == vehicle_kind_to_cutaway(v.kind)
-            {
+            if self.inspect_vehicle_cutaway == vehicle_kind_to_cutaway(vehicle.kind) {
                 self.inspect_vehicle_cutaway = None;
             }
-            if let Some(tile) = exit_tile {
-                self.player = tile;
-                self.player_level = 0;
-                self.refresh_ground_interior();
-            }
+            self.player = tile;
+            self.player_level = 0;
+            self.refresh_ground_interior();
         } else {
             self.npc_custody.boarded_vehicles.remove(&agent);
             self.actor_custody.activities.remove(&agent);
         }
         if let Some(k) = self.agents.get_kinematic_mut(agent) {
-            if !is_protag && let Some(tile) = exit_tile {
+            if !is_protag {
                 k.pos_x = tile.x;
                 k.pos_y = tile.y;
                 k.level = 0;

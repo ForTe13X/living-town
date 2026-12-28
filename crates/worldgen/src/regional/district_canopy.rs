@@ -357,6 +357,12 @@ impl Fitter<'_> {
         allow: impl Fn(Point) -> bool,
     ) -> bool {
         let root = plant.at;
+        if self
+            .world
+            .rail_reserves_point(root, f64::from(plant.radius_dm) * 0.1 + 0.3)
+        {
+            return false;
+        }
         let coord = root.chunk();
         if self
             .chunks

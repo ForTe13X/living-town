@@ -4,7 +4,7 @@
 #![warn(clippy::unwrap_used)]
 
 use crate::agents::AgentId;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use worldgen::{
     Point,
@@ -70,6 +70,8 @@ pub enum AffordanceKind {
     UtilityPanel,
     StockroomPallet,
     LoadingDock,
+    HotelReception,
+    ShopCounter,
 }
 
 impl AffordanceKind {
@@ -124,24 +126,7 @@ impl AffordanceKind {
         fx: &worldgen::regional::NonGridInteriorFixtures,
         at: StoreyPosition,
     ) -> Option<Self> {
-        use worldgen::{NonGridBuildingRole as Role, NonGridFixtureKind as F, RoomKind as R};
-        let floor = fx.floor(at.level)?;
-        let fitting = floor.fitting_at(at.point)?;
-        let room = floor.rooms.get(fitting.room)?.kind;
-        Some(match (fx.role.use_on_floor(at.level), fitting.kind) {
-            (Role::ClinicApothecary, F::Bed) => Self::ClinicBed,
-            (Role::ClinicApothecary, F::RetailShelf) => Self::ToiletryShelf,
-            (Role::DinerCafe, F::DiningSeat) => Self::RestaurantTable,
-            (Role::BarLounge, F::Workstation) => Self::BarCounter,
-            (Role::BarLounge, F::DiningSeat) => Self::QuietLounge,
-            (Role::CinemaEntertainment, F::StageSeat) => Self::CinemaSeat,
-            (Role::WorkshopIndustrial | Role::WarehouseDepot, F::RetailShelf)
-                if matches!(room, R::Storage | R::Workshop) =>
-            {
-                Self::StockroomPallet
-            }
-            _ => Self::from_non_grid_fixture(fitting.kind),
-        })
+        Some(crate::town_business::TownService::at(fx, at)?.kind)
     }
 
     pub const fn from_domestic_role(
@@ -276,11 +261,17 @@ impl AdvertisedAffordance {
 }
 
 /// Registry of Smart Object affordances indexed by ID, kind, and building.
+const BIN: i32 = 48;
+
 #[derive(Clone, Debug, Default)]
 pub struct AffordanceRegistry {
     next_id: u64,
     items: FxHashMap<u64, AdvertisedAffordance>,
     by_kind: FxHashMap<AffordanceKind, Vec<u64>>,
+    by_area: FxHashMap<(AffordanceKind, i32, i32), Vec<u64>>,
+    // A mutable handle can create a lease directly. Recheck touched handles
+    // on the next expiry pass and retain only those with live reservations.
+    claimed: FxHashSet<u64>,
     by_building: FxHashMap<Point, Vec<u64>>,
     by_position: FxHashMap<StoreyPosition, smallvec::SmallVec<[u64; 1]>>,
 }
@@ -294,6 +285,8 @@ impl AffordanceRegistry {
         self.next_id = 0;
         self.items.clear();
         self.by_kind.clear();
+        self.by_area.clear();
+        self.claimed.clear();
         self.by_building.clear();
         self.by_position.clear();
     }
@@ -337,6 +330,15 @@ impl AffordanceRegistry {
     fn insert(&mut self, aff: AdvertisedAffordance) {
         let id = aff.id;
         self.by_kind.entry(aff.kind).or_default().push(id);
+        let bin = (
+            aff.kind,
+            aff.at.point.x.div_euclid(BIN),
+            aff.at.point.y.div_euclid(BIN),
+        );
+        self.by_area.entry(bin).or_default().push(id);
+        if !aff.claimed_by.is_empty() {
+            self.claimed.insert(id);
+        }
         self.by_building.entry(aff.building).or_default().push(id);
         self.by_position.entry(aff.at).or_default().push(id);
         self.items.insert(id, aff);
@@ -355,19 +357,99 @@ impl AffordanceRegistry {
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut AdvertisedAffordance> {
-        self.items.get_mut(&id)
+        let item = self.items.get_mut(&id)?;
+        self.claimed.insert(id);
+        Some(item)
     }
 
+    /// Installation is structural. A current lease can make an installed
+    /// service unavailable to a second actor without removing the service.
     pub fn has_kind(&self, kind: AffordanceKind, building: Option<Point>) -> bool {
-        self.find_nearest(
-            kind,
-            StoreyPosition {
-                point: Point::new(0, 0),
-                level: 0,
-            },
-            building,
-        )
-        .is_some()
+        let Some(county) = self.by_kind.get(&kind) else {
+            return false;
+        };
+        let Some(site) = building else {
+            return !county.is_empty();
+        };
+        let Some(address) = self.by_building.get(&site) else {
+            return false;
+        };
+        let ids = if address.len() < county.len() {
+            address
+        } else {
+            county
+        };
+        ids.iter().any(|id| {
+            self.items
+                .get(id)
+                .is_some_and(|a| a.kind == kind && a.building == site)
+        })
+    }
+
+    /// Query nearby services without scanning the county. Use signed floor
+    /// distance at ranking time so stacked venues remain separate.
+    pub(crate) fn nearby(
+        &self,
+        kind: AffordanceKind,
+        from: Point,
+        radius: u16,
+    ) -> impl Iterator<Item = &AdvertisedAffordance> {
+        let r = i32::from(radius);
+        let xs =
+            from.x.saturating_sub(r).div_euclid(BIN)..=from.x.saturating_add(r).div_euclid(BIN);
+        let ys =
+            from.y.saturating_sub(r).div_euclid(BIN)..=from.y.saturating_add(r).div_euclid(BIN);
+        ys.flat_map(move |y| xs.clone().map(move |x| (kind, x, y)))
+            .filter_map(|key| self.by_area.get(&key))
+            .flatten()
+            .filter_map(|id| self.items.get(id))
+            .filter(move |a| {
+                from.x
+                    .abs_diff(a.at.point.x)
+                    .saturating_add(from.y.abs_diff(a.at.point.y))
+                    <= u32::from(radius)
+            })
+    }
+
+    fn nearest_matching(
+        &self,
+        kind: AffordanceKind,
+        from: StoreyPosition,
+        building: Option<Point>,
+        accepts: impl Fn(&AdvertisedAffordance) -> bool,
+    ) -> Option<&AdvertisedAffordance> {
+        let rank = |a: &&AdvertisedAffordance| {
+            let dist = u64::from(a.at.point.x.abs_diff(from.point.x))
+                + u64::from(a.at.point.y.abs_diff(from.point.y))
+                + u64::from(a.at.level.abs_diff(from.level)) * 10;
+            (dist, a.id)
+        };
+        let county = self.by_kind.get(&kind)?;
+        if let Some(site) = building {
+            let address = self.by_building.get(&site)?;
+            if address.len() < county.len() {
+                return address
+                    .iter()
+                    .filter_map(|id| self.items.get(id))
+                    .filter(|a| a.kind == kind && accepts(a))
+                    .min_by_key(rank);
+            }
+        } else if county.len() > 64 {
+            const LOCAL: u16 = 36;
+            if let Some(hit) = self
+                .nearby(kind, from.point, LOCAL)
+                .filter(|a| accepts(a))
+                .min_by_key(rank)
+                && rank(&hit).0 <= u64::from(LOCAL)
+            {
+                return Some(hit);
+            }
+        }
+        county
+            .iter()
+            .filter_map(|id| self.items.get(id))
+            .filter(|a| building.is_none_or(|site| site == a.building) && accepts(a))
+            .min_by_key(rank)
     }
 
     pub fn find_nearest(
@@ -376,21 +458,11 @@ impl AffordanceRegistry {
         from: StoreyPosition,
         building: Option<Point>,
     ) -> Option<&AdvertisedAffordance> {
-        self.by_kind
-            .get(&kind)?
-            .iter()
-            .filter_map(|id| self.items.get(id))
-            .filter(|a| a.is_available() && building.is_none_or(|b| a.building == b))
-            .min_by_key(|a| {
-                let dist = u64::from(a.at.point.x.abs_diff(from.point.x))
-                    + u64::from(a.at.point.y.abs_diff(from.point.y))
-                    + u64::from(a.at.level.abs_diff(from.level)) * 10;
-                (dist, a.id)
-            })
+        self.nearest_matching(kind, from, building, AdvertisedAffordance::is_available)
     }
 
     pub fn claim(&mut self, id: u64, agent: AgentId) -> bool {
-        self.items.get_mut(&id).is_some_and(|a| a.claim(agent))
+        self.get_mut(id).is_some_and(|a| a.claim(agent))
     }
 
     /// Claim affordance `key` for `agent_id` until `until_tick` (`max_users` strictly enforced).
@@ -406,8 +478,7 @@ impl AffordanceRegistry {
         now_tick: u64,
         until_tick: u64,
     ) -> bool {
-        self.items
-            .get_mut(&key)
+        self.get_mut(key)
             .is_some_and(|a| a.claim_until_tick(agent_id, now_tick, until_tick))
     }
 
@@ -420,12 +491,14 @@ impl AffordanceRegistry {
 
     /// Expire all occupancy holds whose `until_tick <= now_tick`.
     pub fn expire_claims(&mut self, now_tick: u64) {
-        for aff in self.items.values_mut() {
-            aff.expire(now_tick);
-        }
+        self.claimed.retain(|id| {
+            self.items.get_mut(id).is_some_and(|item| {
+                item.expire(now_tick);
+                !item.claimed_by.is_empty()
+            })
+        });
     }
 
-    /// Nearest affordance of `kind` available at `now_tick` (optionally already held by `agent`).
     pub fn find_nearest_available(
         &self,
         kind: AffordanceKind,
@@ -434,19 +507,9 @@ impl AffordanceRegistry {
         now_tick: u64,
         agent: Option<AgentId>,
     ) -> Option<&AdvertisedAffordance> {
-        self.by_kind
-            .get(&kind)?
-            .iter()
-            .filter_map(|id| self.items.get(id))
-            .filter(|a| {
-                a.is_available_at(now_tick, agent) && building.is_none_or(|b| a.building == b)
-            })
-            .min_by_key(|a| {
-                let dist = u64::from(a.at.point.x.abs_diff(from.point.x))
-                    + u64::from(a.at.point.y.abs_diff(from.point.y))
-                    + u64::from(a.at.level.abs_diff(from.level)) * 10;
-                (dist, a.id)
-            })
+        self.nearest_matching(kind, from, building, |item| {
+            item.is_available_at(now_tick, agent)
+        })
     }
 
     pub fn affordances_in_building(
@@ -461,9 +524,12 @@ impl AffordanceRegistry {
     }
 
     pub fn release_all_for(&mut self, agent: AgentId) {
-        for aff in self.items.values_mut() {
-            aff.release(agent);
-        }
+        self.claimed.retain(|id| {
+            self.items.get_mut(id).is_some_and(|item| {
+                item.release(agent);
+                !item.claimed_by.is_empty()
+            })
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -484,5 +550,100 @@ impl AffordanceRegistry {
         for aff in list {
             self.insert(aff);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_counter_is_still_installed_and_keeps_its_original_role() {
+        let mut r = AffordanceRegistry::new();
+        let site = Point::new(34, 51);
+        let at = StoreyPosition {
+            point: Point::new(31, 56),
+            level: 0,
+        };
+        let kind = AffordanceKind::ShopCounter;
+        let id = r.register(kind, at, site, true, false, 70, 1);
+        assert!(r.claim_affordance_at(AgentId(4), id, 2, 11));
+        let (seq, rows) = r.snapshot_parts();
+        r.restore_parts(seq, rows);
+        for place in [None, Some(site)] {
+            assert!(r.has_kind(kind, place));
+            assert!(r.find_nearest(kind, at, place).is_none());
+            assert!(
+                r.find_nearest_available(kind, at, place, 5, Some(AgentId(4)))
+                    .is_some()
+            );
+            assert!(
+                r.find_nearest_available(kind, at, place, 5, Some(AgentId(5)))
+                    .is_none()
+            );
+        }
+        assert!(!r.has_kind(kind, Some(at.point)));
+    }
+
+    #[test]
+    fn spatial_search_matches_full_ranking_and_expires_restored_claims() {
+        let mut registry = AffordanceRegistry::new();
+        let toilet = AffordanceKind::Toilet;
+        let mut ids = Vec::new();
+        for x in -90i32..=90 {
+            let point = Point::new(x * 3, (x * 7).rem_euclid(53) - 26);
+            let at = StoreyPosition {
+                point,
+                level: (x.rem_euclid(9) - 2) as i8,
+            };
+            let building = Point::new(x.div_euclid(7), 0);
+            ids.push(registry.register(toilet, at, building, false, true, 80, 1));
+        }
+        for &key in ids.iter().step_by(4) {
+            assert!(registry.claim_affordance_at(AgentId(2), key, 0, 20));
+        }
+        let (next, mut frozen) = registry.snapshot_parts();
+        frozen.reverse();
+        registry.restore_parts(next, frozen);
+        for x in -110..=110 {
+            let from = StoreyPosition {
+                point: Point::new(3 * x, -15),
+                level: -1,
+            };
+            for building in [None, Some(Point::new(x.div_euclid(7), 0))] {
+                let expected = registry
+                    .items
+                    .values()
+                    .filter(|a| a.is_available() && building.is_none_or(|b| a.building == b))
+                    .min_by_key(|a| {
+                        (
+                            from.point.x.abs_diff(a.at.point.x)
+                                + from.point.y.abs_diff(a.at.point.y)
+                                + u32::from(from.level.abs_diff(a.at.level)) * 10,
+                            a.id,
+                        )
+                    })
+                    .map(|a| a.id);
+                assert_eq!(
+                    registry.find_nearest(toilet, from, building).map(|a| a.id),
+                    expected
+                );
+                assert_eq!(
+                    registry
+                        .find_nearest_available(toilet, from, building, 19, None)
+                        .map(|a| a.id),
+                    expected
+                );
+            }
+        }
+        registry.expire_claims(20);
+        assert!(registry.claimed.is_empty());
+        assert!(registry.get_mut(ids[2]).expect("item").claim(AgentId(3)));
+        registry.expire_claims(21);
+        assert!(!registry.get(ids[2]).expect("item").is_available());
+        registry.release_all_for(AgentId(3));
+        assert!(registry.claimed.is_empty());
+        registry.clear();
+        assert_eq!(registry.nearby(toilet, Point::new(0, 0), 24).count(), 0);
     }
 }

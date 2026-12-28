@@ -559,6 +559,41 @@ fn linear_program_3(lines: &[OrcaLine], begin_line: usize, radius: f32, result: 
     }
 }
 
+/// A pedestrian yielding to a vehicle must retain their current space in
+/// the crowd pass. Check the same time-to-contact rule before a following
+/// pedestrian can take that tile.
+pub(crate) fn wait_at_curb(
+    k: &AgentKinematic,
+    at_curb: bool,
+    vehicles: &[DynamicVehicleVo],
+) -> bool {
+    let origin = kinematic_world_pos_2d(k);
+    let desired = [k.goal_x as f32 - origin[0], k.goal_y as f32 - origin[1]];
+    let scale = 0.96 / desired[0].hypot(desired[1]).max(0.96);
+    vehicles.iter().any(|v| {
+        evaluate_vehicle_vo_and_curb_hold(
+            origin,
+            v2_scale(desired, scale),
+            ORCA_PED_RADIUS_M,
+            at_curb,
+            v,
+        )
+        .0
+    })
+}
+
+/// Keep the continuous correction inside the cell won in the occupancy pass.
+/// A lateral push must never steal a second tile or undo a chain of moves.
+pub(crate) fn align_reserved_tile(k: &mut AgentKinematic, won: worldgen::Point) {
+    let offset = |raw: i32, cell: i32, sub: i16| {
+        ((i64::from(raw) - i64::from(cell)) * 1024 + i64::from(sub)).clamp(-460, 460) as i16
+    };
+    k.sub_x = offset(k.pos_x, won.x, k.sub_x);
+    k.sub_y = offset(k.pos_y, won.y, k.sub_y);
+    k.pos_x = won.x;
+    k.pos_y = won.y;
+}
+
 /// Evaluate capsule closest-point and curb-hold TTC against a moving vehicle VO.
 #[inline]
 fn evaluate_vehicle_vo_and_curb_hold(
@@ -1051,6 +1086,21 @@ mod tests {
     }
 
     #[test]
+    fn reciprocal_correction_preserves_an_accepted_or_blocked_tile() {
+        let mut k = AgentKinematic {
+            pos_x: -7,
+            pos_y: 4,
+            sub_x: 70,
+            sub_y: -18,
+            ..Default::default()
+        };
+        align_reserved_tile(&mut k, worldgen::Point::new(-8, 4));
+        assert_eq!((k.pos_x, k.pos_y, k.sub_x, k.sub_y), (-8, 4, 460, -18));
+        align_reserved_tile(&mut k, worldgen::Point::new(-8, 5));
+        assert_eq!((k.pos_x, k.pos_y, k.sub_x, k.sub_y), (-8, 5, 460, -460));
+    }
+
+    #[test]
     fn orca_curb_hold_stops_pedestrian_when_oncoming_vehicle_ttc_below_2_5s() {
         let mut kins = vec![AgentKinematic {
             pos_x: 10,
@@ -1080,6 +1130,7 @@ mod tests {
             road_tangent: None,
             at_curb_edge: true,
         }];
+        assert!(wait_at_curb(&kins[0], true, &[veh]));
         let stats = step_orca_avoidance(&mut kins, &inputs, &[veh], 0.25, None, &mut scratch);
         assert_eq!(stats.vehicle_curb_holds, 1);
         assert_eq!((kins[0].vel_x, kins[0].vel_y), (0, 0));

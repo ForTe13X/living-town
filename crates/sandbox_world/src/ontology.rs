@@ -255,7 +255,8 @@ impl IsicSection {
             | AffordanceKind::LoadingDock => Self::H,
             AffordanceKind::LibraryPress => Self::J,
             AffordanceKind::HospitalLift | AffordanceKind::ClinicBed => Self::Q,
-            AffordanceKind::HotelEscalator
+            AffordanceKind::HotelReception
+            | AffordanceKind::HotelEscalator
             | AffordanceKind::RestaurantTable
             | AffordanceKind::BarCounter
             | AffordanceKind::CafeTable => Self::I,
@@ -270,6 +271,7 @@ impl IsicSection {
             | AffordanceKind::StageSeat
             | AffordanceKind::QuietLounge => Self::R,
             AffordanceKind::RetailShelf
+            | AffordanceKind::ShopCounter
             | AffordanceKind::ToiletryShelf
             | AffordanceKind::ApparelRack
             | AffordanceKind::StockroomPallet => Self::G,
@@ -336,7 +338,9 @@ impl IcatusDivision {
             | AtomicKind::ClockIn
             | AtomicKind::WorkShift
             | AtomicKind::ClockOut => Self::Employment,
-            AtomicKind::RecreationBreak => Self::CultureLeisureMediaSports,
+            AtomicKind::RecreationBreak | AtomicKind::WatchShow | AtomicKind::SitQuietly => {
+                Self::CultureLeisureMediaSports
+            }
             AtomicKind::LeisureActivity(act) => Self::from_leisure_activity(act),
         }
     }

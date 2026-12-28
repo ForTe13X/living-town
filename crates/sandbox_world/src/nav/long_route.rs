@@ -17,6 +17,8 @@ use crate::{
 };
 
 /// Rolling local tile-by-tile A* window length (`512 m`).
+mod survey;
+
 pub const CORRIDOR_WINDOW_METRES: i32 = 512;
 /// Default lateral padding around a macro leg (`±96 m`).
 pub const CORRIDOR_HALF_WIDTH_METRES: i32 = 96;
@@ -94,6 +96,8 @@ pub struct LongHorizonRoute {
     pub total_distance_m: u32,
     /// True when reaching cardinal adjacency (`manhattan <= 1`) satisfies `goal`.
     pub adjacent_goal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    survey: Option<survey::Survey>,
 }
 
 #[inline]
@@ -101,7 +105,7 @@ fn manhattan(a: Point, b: Point) -> u32 {
     a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y))
 }
 
-fn corridor_bounds(a: Point, b: Point, pad: i32) -> [i32; 4] {
+pub(crate) fn corridor_bounds(a: Point, b: Point, pad: i32) -> [i32; 4] {
     [
         a.x.min(b.x).saturating_sub(pad),
         a.x.max(b.x).saturating_add(pad),
@@ -133,6 +137,9 @@ impl LongHorizonRoute {
         if let (Some(&first), Some(&last)) = (self.local_window.front(), self.local_window.back()) {
             rem = manhattan(from, first).saturating_add((self.local_window.len() - 1) as u32);
             at = last;
+        }
+        if let Some(survey) = &self.survey {
+            return rem.saturating_add(survey.remaining());
         }
         for &next in self.macro_waypoints.iter().skip(self.macro_cursor) {
             rem = rem.saturating_add(manhattan(at, next));
@@ -404,12 +411,20 @@ impl Sandbox {
                 local_window: VecDeque::new(),
                 total_distance_m: 0,
                 adjacent_goal,
+                survey: None,
             });
         }
 
         // A straight-line subdivision can place successive targets on
         // opposite carriageways. For a bounded journey, take waypoints
         // from a proven contiguous path before using the regional graph.
+        if direct_dist > MAX_CORRIDOR_SUBLEG_M
+            && !adjacent_goal
+            && let Some(kind) = mode.vehicle_kind()
+            && !self.road_endpoints_open(eff_start, goal, kind)
+        {
+            return None;
+        }
         if direct_dist > MAX_CORRIDOR_SUBLEG_M
             && direct_dist <= 2 * CORRIDOR_WINDOW_METRES as u32
             && let Some(kind) = mode.vehicle_kind()
@@ -448,6 +463,7 @@ impl Sandbox {
                 local_window,
                 total_distance_m,
                 adjacent_goal,
+                survey: None,
             });
         }
 
@@ -583,6 +599,7 @@ impl Sandbox {
             local_window: VecDeque::with_capacity(CORRIDOR_WINDOW_METRES as usize),
             total_distance_m,
             adjacent_goal,
+            survey: None,
         };
 
         let _ = self.refill_corridor_window_up_to(&mut route, eff_start, 160);
@@ -703,6 +720,24 @@ impl Sandbox {
         }
 
         let mut anchor = route.local_window.back().copied().unwrap_or(from);
+        if let Some(survey) = route.survey.as_mut() {
+            if survey.extend(anchor, &mut route.local_window, target_window_len) {
+                route.macro_cursor =
+                    survey.next_station(route.total_distance_m, route.macro_waypoints.len());
+                return !route.local_window.is_empty();
+            }
+            // An unexpected move or newly occupied lane invalidates the
+            // remaining survey. Rejoin using the ordinary streamed planner.
+            route.survey = None;
+            let Some(replacement) = self
+                .plan_long_horizon_route(from, route.goal, route.mode)
+                .filter(|r| r.start == from && r.goal == route.goal)
+            else {
+                return false;
+            };
+            *route = replacement;
+            return !route.local_window.is_empty();
+        }
         let mut skipped_waypoints = 0usize;
         while route.local_window.len() < target_window_len
             && route.macro_cursor < route.macro_waypoints.len()

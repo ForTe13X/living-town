@@ -1096,7 +1096,8 @@ def build_capture_steps(
 
 _STAGED_MOVIE = re.compile(r"\.movie-([1-9]\d{0,9})-\d+\.partial\.mp4")
 _STAGED_CACHE = re.compile(
-    r"(?:atlas|region)-\d+-v\d+(?:-f[0-9a-f]+)?(?:-legacy)?\.bin\.tmp\.([1-9]\d{0,9})\.\d+(?:\.[0-9a-f]{8})?"
+    r"(?:atlas-\d+-v\d+|region-\d+-v\d+(?:-archive)?)"
+    r"(?:-f(?:[0-9a-f]{8}|[1-9a-f][0-9a-f]{8,15}))?(?:-legacy)?\.bin\.tmp\.([1-9]\d{0,9})\.\d+(?:\.[0-9a-f]{8})?"
 )
 
 

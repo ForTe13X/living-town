@@ -263,6 +263,7 @@ impl Sandbox {
             return false;
         };
         self.release_stretcher();
+        self.leave_player_fixture();
         self.player = destination.point;
         self.player_level = destination.level;
         self.update_hall_sight(true);
@@ -302,11 +303,43 @@ impl Sandbox {
     }
 
     pub(super) fn restore_position(&mut self, position: StoreyPosition) -> bool {
+        if !self.restore_position_with_delivery(position, false) {
+            return false;
+        }
+        // A relocation crosses the same authority boundary as a step.
+        // Never let the next save put the controlled actor in an old block.
+        self.align_controlled_position();
+        true
+    }
+
+    pub(crate) fn align_controlled_position(&mut self) {
+        let id = self.active_protagonist_id();
+        if self
+            .agents
+            .get_warm(id)
+            .is_some_and(|w| w.flags & crate::agents::WARM_FLAG_INPUT_CONTROLLER != 0)
+            && let Some(k) = self.agents.get_kinematic_mut(id)
+        {
+            k.anchor_controller(self.player, self.player_level);
+        }
+    }
+
+    pub(super) fn restore_saved_position(&mut self, position: StoreyPosition) -> bool {
+        self.restore_position_with_delivery(position, true)
+    }
+
+    fn restore_position_with_delivery(
+        &mut self,
+        position: StoreyPosition,
+        from_save: bool,
+    ) -> bool {
         if self.flying() {
             return false;
         }
         if position.level == 0 {
-            if !self.ground_is_walkable(position.point) {
+            if !self.ground_is_walkable(position.point)
+                && !(from_save && self.awaiting_vehicle_boarding(position.point))
+            {
                 // A lateral step can end within a chair row. Rebuild its hall
                 // before validating the saved position, even on a cold load.
                 let Some(interior) = self.interior_at(position) else {

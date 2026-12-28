@@ -40,6 +40,9 @@ pub enum FacilityRole {
     CivicBankPost,
     UtilityPlant,
     SanitationDepot,
+    Hotel,
+    Bookshop,
+    HardwareStore,
 }
 
 /// High-level daily-life & supply-chain SKU family bridging `ItemKind` and `worldgen::sku_catalog`
@@ -71,10 +74,11 @@ pub enum SupplySkuFamily {
     HomewareLinens,
     MediaLeisure,
     FloristGarden,
+    Bedding,
 }
 
 impl SupplySkuFamily {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Flour,
         Self::Bread,
         Self::Milk,
@@ -95,6 +99,7 @@ impl SupplySkuFamily {
         Self::HomewareLinens,
         Self::MediaLeisure,
         Self::FloristGarden,
+        Self::Bedding,
     ];
 
     /// Canonical `stock::ItemKind` backing this supply family.
@@ -120,6 +125,7 @@ impl SupplySkuFamily {
             Self::HomewareLinens => ItemKind::CastIronPan,
             Self::MediaLeisure => ItemKind::Paperback,
             Self::FloristGarden => ItemKind::CutFlowers,
+            Self::Bedding => ItemKind::BedLinens,
         }
     }
 
@@ -147,8 +153,9 @@ impl SupplySkuFamily {
             | TurnedSleeve | BearingSleeve | LightBulb | BatteryPack | Igniter => {
                 Self::HardwareElectrical
             }
-            BedLinens | CastIronPan | MokaPot | StonewareMug | GlazedBowl | EarthenwareJug
-            | CeramicPlate | Clay | UnfiredMug => Self::HomewareLinens,
+            BedLinens => Self::Bedding,
+            CastIronPan | MokaPot | StonewareMug | GlazedBowl | EarthenwareJug | CeramicPlate
+            | Clay | UnfiredMug => Self::HomewareLinens,
             Notebook | Pencil | ReferenceBook | LocalNewspaper | DailyNewspaper | VideoCassette
             | SnowGlobe | PictureBook | Magazine | Paperback | PortableCdPlayer | PhotoBook
             | MusicDisc | Basketball | ReadingGuide | GamingHandheld | AdmissionTicket
@@ -178,7 +185,8 @@ impl SupplySkuFamily {
             Self::CleaningSupplies => 43,
             Self::ApparelFootwear => 45,
             Self::HardwareElectrical => 50,
-            Self::HomewareLinens => 53,
+            Self::HomewareLinens => worldgen::sku_catalog::HS_FAMILY_COOKWARE_CUTLERY,
+            Self::Bedding => worldgen::sku_catalog::HS_FAMILY_BEDDING_LINENS,
             Self::MediaLeisure => 55,
             Self::FloristGarden => 56,
         }
@@ -203,7 +211,8 @@ impl SupplySkuFamily {
             Self::CleaningSupplies => "Cleaning Supplies",
             Self::ApparelFootwear => "Apparel & Rainwear",
             Self::HardwareElectrical => "Hardware & Electrical",
-            Self::HomewareLinens => "Homeware & Linens",
+            Self::HomewareLinens => "Housewares",
+            Self::Bedding => "Bedding & Linens",
             Self::MediaLeisure => "Books & Media",
             Self::FloristGarden => "Florist & Garden",
         }
@@ -247,6 +256,9 @@ impl FacilityRole {
             Self::CivicBankPost => "Civic Bank & Post",
             Self::UtilityPlant => "Utility Plant",
             Self::SanitationDepot => "Sanitation Depot",
+            Self::Hotel => "Hotel",
+            Self::Bookshop => "Bookshop",
+            Self::HardwareStore => "Hardware Store",
         }
     }
 
@@ -259,9 +271,14 @@ impl FacilityRole {
                 LaborSector::ManufacturingApparel
             }
             Self::Warehouse => LaborSector::LogisticsFreight,
-            Self::Grocery | Self::Diner | Self::Cafe | Self::ClothingShop | Self::Laundromat => {
-                LaborSector::RetailHospitality
-            }
+            Self::Hotel
+            | Self::Grocery
+            | Self::Diner
+            | Self::Cafe
+            | Self::Bookshop
+            | Self::HardwareStore
+            | Self::ClothingShop
+            | Self::Laundromat => LaborSector::RetailHospitality,
             Self::Clinic => LaborSector::HealthcarePharmacy,
             Self::PublicRestroom | Self::SanitationDepot | Self::UtilityPlant => {
                 LaborSector::SanitationUtilities
@@ -295,6 +312,9 @@ impl FacilityRole {
             Self::CivicBankPost => "Civic Bank Clerk",
             Self::UtilityPlant => "Utility Technician",
             Self::SanitationDepot => "Sanitation Specialist",
+            Self::Hotel => "Hotel Receptionist",
+            Self::Bookshop => "Bookseller",
+            Self::HardwareStore => "Hardware Clerk",
         }
     }
 
@@ -306,8 +326,12 @@ impl FacilityRole {
             Self::Farm | Self::Mill | Self::Dairy => 1,
             Self::Factory | Self::SoapPaperWorks | Self::TextileApparelWorks => 2,
             Self::Warehouse => 3,
-            Self::Grocery | Self::ClothingShop | Self::Laundromat => 4,
-            Self::Diner | Self::Cafe | Self::Bakery => 5,
+            Self::Grocery
+            | Self::Bookshop
+            | Self::HardwareStore
+            | Self::ClothingShop
+            | Self::Laundromat => 4,
+            Self::Diner | Self::Cafe | Self::Bakery | Self::Hotel => 5,
             Self::Clinic => 6,
             Self::PublicRestroom | Self::SanitationDepot | Self::UtilityPlant => 7,
             Self::School | Self::Library | Self::CivicBankPost => 8,
@@ -324,12 +348,15 @@ impl FacilityRole {
             | Self::Entertainment
             | Self::Clinic
             | Self::Warehouse
+            | Self::Bookshop
+            | Self::HardwareStore
             | Self::ClothingShop
             | Self::TextileApparelWorks
             | Self::School
             | Self::CivicBankPost
             | Self::UtilityPlant
             | Self::SanitationDepot
+            | Self::Hotel
             | Self::Farm
             | Self::Mill
             | Self::Bakery
@@ -364,10 +391,13 @@ impl FacilityRole {
             }
             Self::Warehouse => SupplySkuFamily::Bread,
             Self::Grocery => SupplySkuFamily::Bread,
+            Self::HardwareStore => SupplySkuFamily::HardwareElectrical,
+            Self::Bookshop => SupplySkuFamily::MediaLeisure,
             Self::Diner => SupplySkuFamily::CookedMeal,
             Self::Cafe => SupplySkuFamily::Beverage,
             Self::Entertainment => SupplySkuFamily::Beverage,
             Self::Clinic => SupplySkuFamily::Medicine,
+            Self::Hotel => SupplySkuFamily::Bedding,
             Self::PublicRestroom
             | Self::SanitationDepot
             | Self::School
@@ -397,13 +427,14 @@ impl FacilityRole {
             Self::Clinic => 2_400,
             Self::PublicRestroom => 1_200,
             Self::TextileApparelWorks => 1_650,
-            Self::ClothingShop => 1_400,
+            Self::Bookshop | Self::HardwareStore | Self::ClothingShop => 1_400,
             Self::Laundromat => 1_300,
             Self::School => 1_950,
             Self::Library => 1_650,
             Self::CivicBankPost => 1_850,
             Self::UtilityPlant => 2_150,
             Self::SanitationDepot => 1_550,
+            Self::Hotel => 1_500,
         }
     }
 
@@ -423,7 +454,7 @@ impl FacilityRole {
     pub const fn open_hours(self) -> (u16, u16) {
         match self {
             Self::Grocery => (7 * 60, 22 * 60),
-            Self::ClothingShop => (9 * 60, 21 * 60),
+            Self::Bookshop | Self::HardwareStore | Self::ClothingShop => (9 * 60, 21 * 60),
             Self::Laundromat => (6 * 60, 23 * 60),
             Self::Diner => (6 * 60, 23 * 60),
             Self::Cafe => (6 * 60, 20 * 60),
@@ -431,9 +462,11 @@ impl FacilityRole {
             Self::School => (7 * 60 + 30, 15 * 60 + 30),
             Self::Library => (8 * 60, 21 * 60),
             Self::CivicBankPost => (8 * 60, 18 * 60),
-            Self::Clinic | Self::PublicRestroom | Self::UtilityPlant | Self::SanitationDepot => {
-                (0, 24 * 60)
-            }
+            Self::Hotel
+            | Self::Clinic
+            | Self::PublicRestroom
+            | Self::UtilityPlant
+            | Self::SanitationDepot => (0, 24 * 60),
             Self::Farm
             | Self::Mill
             | Self::Bakery
@@ -476,6 +509,8 @@ impl FacilityRole {
                 | Self::Entertainment
                 | Self::Clinic
                 | Self::PublicRestroom
+                | Self::Bookshop
+                | Self::HardwareStore
                 | Self::ClothingShop
                 | Self::Laundromat
                 | Self::School
@@ -483,6 +518,7 @@ impl FacilityRole {
                 | Self::CivicBankPost
                 | Self::UtilityPlant
                 | Self::SanitationDepot
+                | Self::Hotel
         )
     }
 
@@ -506,10 +542,15 @@ impl FacilityRole {
                 SupplySkuFamily::HomewareLinens,
                 SupplySkuFamily::FloristGarden,
             ],
+            Self::Bookshop => &[SupplySkuFamily::MediaLeisure],
+            Self::HardwareStore => &[
+                SupplySkuFamily::HardwareElectrical,
+                SupplySkuFamily::HomewareLinens,
+            ],
             Self::ClothingShop => &[
                 SupplySkuFamily::GeneralGoods,
                 SupplySkuFamily::ApparelFootwear,
-                SupplySkuFamily::HomewareLinens,
+                SupplySkuFamily::Bedding,
                 SupplySkuFamily::Soap,
                 SupplySkuFamily::ToiletPaper,
             ],
@@ -544,6 +585,12 @@ impl FacilityRole {
                 SupplySkuFamily::MediaLeisure,
                 SupplySkuFamily::Soap,
                 SupplySkuFamily::ToiletPaper,
+            ],
+            Self::Hotel => &[
+                SupplySkuFamily::Bedding,
+                SupplySkuFamily::Soap,
+                SupplySkuFamily::ToiletPaper,
+                SupplySkuFamily::CleaningSupplies,
             ],
             Self::Clinic => &[
                 SupplySkuFamily::Medicine,
@@ -582,7 +629,7 @@ impl FacilityRole {
                 Self::ClothingShop,
                 SupplySkuFamily::GeneralGoods | SupplySkuFamily::ApparelFootwear,
             ) => 8,
-            (Self::ClothingShop, _) => 4,
+            (Self::Bookshop | Self::HardwareStore | Self::ClothingShop, _) => 4,
             (Self::Laundromat, SupplySkuFamily::Soap | SupplySkuFamily::CleaningSupplies) => 6,
             (Self::Laundromat, _) => 4,
             (
@@ -641,8 +688,19 @@ pub struct FreightReplenishmentOrder {
     pub in_transit: bool,
 }
 
+/// A retail delivery is payable by one leaseholder on receipt. Saving
+/// the signed address prevents a vacated flat from receiving the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeDelivery {
+    pub household: u64,
+    pub address: StoreyPosition,
+    pub unit_cents: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreightOrderMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<HomeDelivery>,
     pub departed_tick: u64,
     pub duration_ticks: u64,
     pub wholesale_cents: i64,
@@ -925,6 +983,7 @@ impl ProductionAndClinicLedger {
         self.freight_meta.insert(
             id,
             FreightOrderMeta {
+                home: None,
                 departed_tick: now_tick,
                 duration_ticks,
                 wholesale_cents: wholesale_cents.max(0),
@@ -976,6 +1035,7 @@ impl ProductionAndClinicLedger {
                 .get(&order.id)
                 .copied()
                 .unwrap_or(FreightOrderMeta {
+                    home: None,
                     departed_tick: 0,
                     duration_ticks: 30,
                     wholesale_cents: order.sku_family.wholesale_unit_cents() * i64::from(order.qty),

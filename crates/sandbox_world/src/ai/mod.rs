@@ -431,9 +431,11 @@ fn affordance_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
             | AffordanceKind::Toaster
             | AffordanceKind::Fridge
             | AffordanceKind::Television
+            | AffordanceKind::CinemaSeat
             | AffordanceKind::ArcadeCabinet
             | AffordanceKind::KaraokeStage
             | AffordanceKind::HeatSource
+            | AffordanceKind::HotelReception
             | AffordanceKind::LaundryMachine
     );
     let water = matches!(
@@ -452,6 +454,7 @@ fn affordance_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
         | AffordanceKind::Vanity
         | AffordanceKind::Bed
         | AffordanceKind::ClinicBed
+        | AffordanceKind::HotelReception
         | AffordanceKind::Workstation
         | AffordanceKind::DeskChair
         | AffordanceKind::SchoolDesk
@@ -483,11 +486,22 @@ fn affordance_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
     (power, water, max_users)
 }
 
+/// In fitted rooms each standing point belongs to one physical chair,
+/// including those grouped at a common table or in a waiting room.
+pub(crate) fn town_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
+    let (power, water, slots) = affordance_requirements(kind);
+    let seat = matches!(
+        kind,
+        AffordanceKind::QuietLounge | AffordanceKind::RestaurantTable
+    );
+    (power, water, if seat { 1 } else { slots })
+}
+
 fn affordance_from_prop(role: PropRole, kind: worldgen::BuildingKind) -> Option<AffordanceKind> {
     Some(match role {
         PropRole::Cot => AffordanceKind::Bed,
         PropRole::Table | PropRole::Chair => match kind {
-            worldgen::BuildingKind::Shop => AffordanceKind::CafeTable,
+            worldgen::BuildingKind::Shop => AffordanceKind::DeskChair,
             worldgen::BuildingKind::Civic => AffordanceKind::DeskChair,
             _ => AffordanceKind::DiningChair,
         },
@@ -526,6 +540,73 @@ fn register_fixture_slot(
             100,
             max_users,
         );
+    }
+}
+
+/// Props provide the geometry for typed fittings as well as ordinary
+/// furniture. A washroom shelf represents the toilet, never a retail offer.
+fn register_plan_services(
+    registry: &mut AffordanceRegistry,
+    plan: &worldgen::BuildingPlan,
+    slots: &[worldgen::config::FixtureSlot],
+    score: u16,
+    shop: Option<crate::town_business::ShopProgram>,
+) {
+    if let Some(program) = shop {
+        // These leases name the public working side, like the anchors in
+        // a fitted town. Equipment behind the counter remains a staff post.
+        for (desk, kind) in [
+            (program.checkout, AffordanceKind::ShopCounter),
+            (program.food, AffordanceKind::CafeTable),
+        ] {
+            if let Some(desk) = desk {
+                registry.register(
+                    kind,
+                    StoreyPosition {
+                        point: desk.customer,
+                        level: 0,
+                    },
+                    plan.id,
+                    true,
+                    kind == AffordanceKind::CafeTable,
+                    score,
+                    1,
+                );
+            }
+        }
+    }
+    for &slot in slots {
+        register_fixture_slot(registry, plan.id, slot, 0);
+    }
+    for prop in &plan.props {
+        if slots.iter().any(|slot| slot.point == prop.point) {
+            continue;
+        }
+        if let Some(kind) = affordance_from_prop(prop.role, plan.kind) {
+            let kind = match (shop, prop.role) {
+                (Some(program), PropRole::Table | PropRole::Shelf)
+                    if program.role() == crate::economy::FacilityRole::ClothingShop =>
+                {
+                    AffordanceKind::ApparelRack
+                }
+                (Some(_), PropRole::Table | PropRole::Shelf) => AffordanceKind::RetailShelf,
+                (Some(_), PropRole::Chair) => AffordanceKind::DeskChair,
+                _ => kind,
+            };
+            let (power, water, max_users) = affordance_requirements(kind);
+            registry.register(
+                kind,
+                StoreyPosition {
+                    point: prop.point,
+                    level: 0,
+                },
+                plan.id,
+                power,
+                water,
+                score,
+                max_users,
+            );
+        }
     }
 }
 
@@ -575,26 +656,14 @@ impl Sandbox {
         let mut plans = region.buildings_in_chunk(building.chunk());
         if let Some(plan) = plans.drain(..).find(|b| b.id == building) {
             let door = plan.door;
-            for slot in region.building_fixtures(&plan) {
-                register_fixture_slot(&mut self.ai_state.affordances, building, slot, 0);
-            }
-            for prop in &plan.props {
-                if let Some(kind) = affordance_from_prop(prop.role, plan.kind) {
-                    let (power, water, max_users) = affordance_requirements(kind);
-                    self.ai_state.affordances.register(
-                        kind,
-                        StoreyPosition {
-                            point: prop.point,
-                            level: 0,
-                        },
-                        building,
-                        power,
-                        water,
-                        95,
-                        max_users,
-                    );
-                }
-            }
+            let program = self.shop_program(&plan);
+            register_plan_services(
+                &mut self.ai_state.affordances,
+                &plan,
+                &region.building_fixtures(&plan),
+                95,
+                program,
+            );
             if let Some(storeys) = plan.resolved_storeys.as_deref() {
                 for (&level, rooms) in &storeys.domestic_rooms {
                     for room in rooms {
@@ -686,26 +755,13 @@ impl Sandbox {
 
         // Index ThirdPlaceSite (`Cafe`, `TavernPub`, `CivicPlaza`) fixtures and props.
         if let Some(tp) = region.third_place_at_building(building) {
-            for &slot in &tp.fixtures {
-                register_fixture_slot(&mut self.ai_state.affordances, building, slot, 0);
-            }
-            for prop in &tp.plan.props {
-                if let Some(kind) = affordance_from_prop(prop.role, tp.plan.kind) {
-                    let (power, water, max_users) = affordance_requirements(kind);
-                    self.ai_state.affordances.register(
-                        kind,
-                        StoreyPosition {
-                            point: prop.point,
-                            level: 0,
-                        },
-                        building,
-                        power,
-                        water,
-                        105,
-                        max_users,
-                    );
-                }
-            }
+            register_plan_services(
+                &mut self.ai_state.affordances,
+                &tp.plan,
+                &tp.fixtures,
+                105,
+                None,
+            );
             let site_kind = match tp.kind {
                 worldgen::regional::ThirdPlaceKind::Cafe => AffordanceKind::CafeTable,
                 worldgen::regional::ThirdPlaceKind::TavernPub => AffordanceKind::BarCounter,
@@ -728,26 +784,13 @@ impl Sandbox {
 
         // Index PlacedVariantSite fixtures, props, and typology anchors.
         if let Some(mv) = region.modular_variant_at_building(building) {
-            for &slot in &mv.fixtures {
-                register_fixture_slot(&mut self.ai_state.affordances, building, slot, 0);
-            }
-            for prop in &mv.plan.props {
-                if let Some(kind) = affordance_from_prop(prop.role, mv.plan.kind) {
-                    let (power, water, max_users) = affordance_requirements(kind);
-                    self.ai_state.affordances.register(
-                        kind,
-                        StoreyPosition {
-                            point: prop.point,
-                            level: 0,
-                        },
-                        building,
-                        power,
-                        water,
-                        105,
-                        max_users,
-                    );
-                }
-            }
+            register_plan_services(
+                &mut self.ai_state.affordances,
+                &mv.plan,
+                &mv.fixtures,
+                105,
+                None,
+            );
             let typology_kind = match mv.variant.typology {
                 worldgen::regional::BuildingTypology::Dining => {
                     Some(AffordanceKind::RestaurantTable)
@@ -810,7 +853,7 @@ impl Sandbox {
             let Some(kind) = AffordanceKind::town_service(fixtures, at) else {
                 continue;
             };
-            let (power, water, max_users) = affordance_requirements(kind);
+            let (power, water, max_users) = town_requirements(kind);
             self.ai_state.affordances.register(
                 kind,
                 at,

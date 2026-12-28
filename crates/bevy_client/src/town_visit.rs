@@ -4,7 +4,8 @@
 use crate::StartSite;
 use sandbox_world::Sandbox;
 use worldgen::{
-    NonGridBuildingRole as Role, NonGridFixtureKind as F, Point,
+    NonGridBuilding, NonGridBuildingRole as Role, NonGridFixtureKind as F, NonGridTypology as Form,
+    Point,
     regional::{NonGridInteriorFixtures, RegionalWorld},
 };
 
@@ -22,14 +23,29 @@ const SITES: [(&str, Role); 11] = [
     ("hotel", Role::HotelLodging),
 ];
 
+const FORMS: [(&str, Form); 6] = [
+    ("setback", Form::SteppedPodiumTower),
+    ("courtyard", Form::PerimeterU),
+    ("elbow", Form::PerimeterL),
+    ("cottage", Form::DetachedLCottage),
+    ("rowhouse", Form::RowhouseBay),
+    ("anchor", Form::CornerAnchor),
+];
+
 pub(super) fn parse(name: &str) -> Option<StartSite> {
     let slug = name.strip_prefix("town-")?;
     let (name, level) = match slug.rsplit_once('-') {
         Some((name, suffix)) => (name, suffix.parse::<u8>().ok()?),
         None => (slug, 0),
     };
-    let &(_, role) = SITES.iter().find(|(k, _)| *k == name)?;
-    (level <= i8::MAX as u8).then_some(StartSite::TownRoom(role, level))
+    if level > i8::MAX as u8 {
+        return None;
+    }
+    if let Some(&(_, role)) = SITES.iter().find(|(k, _)| *k == name) {
+        return Some(StartSite::TownRoom(role, level));
+    }
+    let &(_, form) = FORMS.iter().find(|(k, _)| *k == name)?;
+    Some(StartSite::TownForm(form, level))
 }
 
 fn destination(fx: &NonGridInteriorFixtures, level: i8) -> Option<Point> {
@@ -45,6 +61,7 @@ fn destination(fx: &NonGridInteriorFixtures, level: i8) -> Option<Point> {
         _ => F::Workstation,
     };
     let floor = fx.floor(level)?;
+    use worldgen::regional::town_interior::TownDepartment as D;
     floor
         .fixtures
         .iter()
@@ -57,6 +74,15 @@ fn destination(fx: &NonGridInteriorFixtures, level: i8) -> Option<Point> {
                 .count();
             (
                 f.kind != priority,
+                match (fx.role, level) {
+                    (CinemaEntertainment, _) => floor.screen_at(f.point).is_none(),
+                    (HotelLodging, 0) => floor.department(fx.role, f.room) != Some(D::FrontDesk),
+                    (GroceryShop, 0) => floor.department(fx.role, f.room) != Some(D::Market),
+                    (WorkshopIndustrial, _) => {
+                        floor.department(fx.role, f.room) != Some(D::Workshop)
+                    }
+                    _ => false,
+                },
                 matches!(f.kind, F::Vanity | F::Toilet | F::Shower),
                 std::cmp::Reverse(open),
                 f.point,
@@ -78,13 +104,17 @@ fn walk(world: &mut Sandbox, goal: Point) -> bool {
     world.player() == goal
 }
 
-pub(super) fn enter(region: RegionalWorld, role: Role, level: u8) -> Option<Sandbox> {
+pub(super) fn enter(
+    region: RegionalWorld,
+    level: u8,
+    accepts: impl Fn(&NonGridBuilding) -> bool,
+) -> Option<Sandbox> {
     let spawn = region.spawn();
     let mut candidates = region
         .non_grid_towns()
         .iter()
         .flat_map(|t| &t.buildings)
-        .filter(|b| b.role() == role && b.storeys > level)
+        .filter(|b| b.storeys > level && accepts(b))
         .map(|b| {
             let dx = i64::from(b.door_world.x) - i64::from(spawn.x);
             let dz = i64::from(b.door_world.y) - i64::from(spawn.y);
@@ -128,8 +158,10 @@ pub(super) fn enter(region: RegionalWorld, role: Role, level: u8) -> Option<Sand
         if prompt.at.point != target || prompt.building != fx.door {
             continue;
         }
+        let b = region.non_grid_building_by_id(id)?;
+        let (role, form) = (b.role(), b.typology);
         eprintln!(
-            "Town visit {role:?} address {id} via {:?} and {:?}, floor {level} of {}, {} rooms, {:?} at {target:?}",
+            "Town visit {role:?} {form:?} address {id} via {:?} and {:?}, floor {level} of {}, {} rooms, {:?} at {target:?}",
             fx.approach,
             fx.door,
             fx.storey_count,
@@ -144,6 +176,28 @@ pub(super) fn enter(region: RegionalWorld, role: Role, level: u8) -> Option<Sand
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visits_can_discover_a_building_form_and_reach_a_setback() {
+        for (seed, name) in [
+            (42, "town-setback-4"),
+            (573114, "town-courtyard-1"),
+            (99173, "town-rowhouse"),
+        ] {
+            let site = StartSite::parse(name).unwrap();
+            let StartSite::TownForm(form, level) = site else {
+                unreachable!()
+            };
+            let world = site.start(seed).unwrap();
+            let b = world.active_non_grid_building().unwrap();
+            assert_eq!(b.typology, form);
+            assert_eq!(world.player_level(), level as i8);
+            if form == Form::SteppedPodiumTower {
+                assert_ne!(b.structure().ground(), b.structure().level(level).unwrap());
+            }
+            let fx = world.active_non_grid_fixtures().unwrap();
+            assert_eq!(Some(world.player()), destination(fx, level as i8));
+        }
+    }
     #[test]
     fn surveyed_visits_walk_to_the_selected_service_and_floor() {
         assert_eq!(StartSite::parse("town-home-256"), None);

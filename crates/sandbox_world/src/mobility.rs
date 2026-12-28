@@ -6,6 +6,8 @@ use worldgen::{
     OrientedBox, Point, Terrain, regional::streets::paving::PavingKind, storeys::StoreyPosition,
 };
 
+mod arrival;
+mod doors;
 #[cfg(test)]
 mod tests;
 
@@ -312,6 +314,121 @@ impl Sandbox {
                 .is_ok()
     }
 
+    /// A parked bike occupies one walking cell. Its four neighbours can
+    /// currently reach one another through that cell. Keep those connections
+    /// around the bike instead of cutting a one-tile passage in two.
+    fn bike_leaves_passage(&self, center: Point) -> bool {
+        let ring = [
+            (0, -1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (-1, 1),
+            (-1, 0),
+            (-1, -1),
+        ]
+        .map(|(dx, dy)| Point::new(center.x + dx, center.y + dy));
+        let mut required = 0u8;
+        for i in (0..8).step_by(2) {
+            if self.ground_step_between(center, ring[i]) {
+                required |= 1 << i;
+            }
+        }
+        if required.count_ones() < 2 {
+            return true;
+        }
+        let start = required.trailing_zeros() as usize;
+        let mut connected = 1 << start;
+        for stride in [1usize, 7] {
+            let mut prev = start;
+            for _ in 1..8 {
+                let next = (prev + stride) % 8;
+                if connected & (1 << next) != 0
+                    || !self.ground_step_between(ring[prev], ring[next])
+                    || !self.ground_step_between(ring[next], ring[prev])
+                {
+                    break;
+                }
+                connected |= 1 << next;
+                if connected & required == required {
+                    return true;
+                }
+                prev = next;
+            }
+        }
+        false
+    }
+
+    /// Commit a stop only if the same footprint and exit are available
+    /// to the next pedestrian after the vehicle becomes an obstacle.
+    pub(crate) fn parking_exit(
+        &self,
+        at: Point,
+        kind: VehicleKind,
+        facing: u8,
+        marked: bool,
+    ) -> Option<Point> {
+        if !kind.is_player_drivable() || self.parking.vehicle_at(at).is_some() {
+            return None;
+        }
+        let (center, forward) = self.curb_frame(at, kind, facing, marked);
+        let body = OrientedBox {
+            center,
+            half_extents: kind.road_half_extents(),
+            angle_rad: forward[1].atan2(forward[0]),
+        };
+        let street = self.street_obstacles(at.chunk());
+        if street.blocks_crossing(body, 0.3) || street.overlaps_vehicle(body, 0.08) {
+            return None;
+        }
+        if let WorldSource::Region(region) = self.worldgen()
+            && (region
+                .rail_space_reserved(center, body.half_extents[0].hypot(body.half_extents[1]))
+                || region.obstructs_entrance(body, self.pinned_legacy_building()))
+        {
+            return None;
+        }
+        // Bicycles and campers have no generated car proxy. Include
+        // their live footprint when placing the next vehicle.
+        for other in self.parking.index().parked_near(at, 9) {
+            if other.kind == VehicleKind::Car || !other.kind.is_player_drivable() {
+                continue;
+            }
+            let (c, f) = self.curb_frame(
+                other.parked_at,
+                other.kind,
+                other.facing,
+                other.bay_id.is_some(),
+            );
+            let occupied = OrientedBox {
+                center: c,
+                half_extents: other.kind.road_half_extents(),
+                angle_rad: f[1].atan2(f[0]),
+            };
+            if worldgen::obb_overlaps_sat(body, occupied, 0.25) {
+                return None;
+            }
+        }
+        if kind == VehicleKind::Bicycle && !self.bike_leaves_passage(at) {
+            return None;
+        }
+        self.side_exit(at, kind, center, forward)
+    }
+
+    /// The last driving edge fixes the parked body unless a marked bay
+    /// supplies its own heading. The pedestrian side must match the one
+    /// that was checked when planning the walk from the stop.
+    pub(crate) fn arrival_exit(&self, from: Point, at: Point, kind: VehicleKind) -> Option<Point> {
+        let bay = self.parking.index().bay_at(at, kind);
+        let facing = bay.and_then(|id| self.parking.bays.get(&id)).map_or_else(
+            || crate::forward_to_facing([at.x - from.x, at.y - from.y]),
+            |b| b.facing,
+        );
+        self.parking_exit(at, kind, facing, bay.is_some())
+    }
+
+    /// Return a feasible pedestrian exit and the heading which serves it.
     pub fn curb_access(&self, at: Point, kind: VehicleKind) -> Option<CurbAccess> {
         if !kind.is_player_drivable()
             || !self.is_motor_drivable_surface_for_route(at, kind)
@@ -320,7 +437,6 @@ impl Sandbox {
         {
             return None;
         }
-        let street = self.street_obstacles(at.chunk());
         let bay = self.parking.index().bay_at(at, kind);
         let mut directions = 0;
         let mut preferred = None;
@@ -332,16 +448,7 @@ impl Sandbox {
             let facing = bay
                 .and_then(|id| self.parking.bays.get(&id))
                 .map_or_else(|| crate::forward_to_facing([dx, dz]), |b| b.facing);
-            let (center, forward) = self.curb_frame(at, kind, facing, bay.is_some());
-            let body = OrientedBox {
-                center,
-                half_extents: kind.road_half_extents(),
-                angle_rad: forward[1].atan2(forward[0]),
-            };
-            if street.blocks_crossing(body, 0.3) || street.overlaps_vehicle(body, 0.08) {
-                continue;
-            }
-            let Some(exit) = self.side_exit(at, kind, center, forward) else {
+            let Some(exit) = self.parking_exit(at, kind, facing, bay.is_some()) else {
                 continue;
             };
             directions += 1;

@@ -1,6 +1,7 @@
 //! Chunk-local terrain, road, field, and building assembly.
 use super::{assets::ChunkBuildConfig, *};
 mod paving;
+mod rail;
 
 #[derive(Component, Clone, Copy, Debug)]
 pub struct CurbsideLampAnchor(pub Vec3);
@@ -909,16 +910,18 @@ pub(crate) fn build_chunk_cpu(
             {
                 continue;
             }
-            if tracts.draw(
-                ground_batch,
-                &mut geom.decor,
-                &mut geom.lamp_bulbs,
-                &mut geom.lamp_anchors,
-                &mut geom.outdoor_imports,
-                point,
-                lod,
-                seed,
-            ) {
+            if !matches!(world.worldgen(),WorldSource::Region(r) if r.rail_reserves_point(point,0.84))
+                && tracts.draw(
+                    ground_batch,
+                    &mut geom.decor,
+                    &mut geom.lamp_bulbs,
+                    &mut geom.lamp_anchors,
+                    &mut geom.outdoor_imports,
+                    point,
+                    lod,
+                    seed,
+                )
+            {
                 tracts.draw_walk_join(&mut geom, point);
                 continue;
             }
@@ -1249,7 +1252,9 @@ pub(crate) fn build_chunk_cpu(
         });
     }
     if pcg_v2 && let WorldSource::Region(region) = world.worldgen() {
-        draw_surface_rail(&mut geom.decor, region, coord, lod);
+        if !region.features().non_grid_towns {
+            draw_surface_rail(&mut geom.decor, region, coord, lod);
+        }
         draw_street_utilities(&mut geom.decor, region, coord, lod);
     }
     if let WorldSource::Region(region) = world.worldgen()
@@ -1304,7 +1309,6 @@ pub(crate) fn build_chunk_cpu(
             coord,
             lod,
             ng_pinned,
-            kit,
             has_live,
         );
     }
@@ -1395,7 +1399,10 @@ pub(crate) fn build_chunk_cpu(
     if geom.pcg_v2
         && let WorldSource::Region(region) = world.worldgen()
     {
-        let decks = region.road_decks_in_chunk(coord);
+        if region.features().non_grid_towns {
+            rail::draw(&mut geom.foundation, region, coord, lod);
+        }
+        let decks = region.transport_decks_in_chunk(coord);
         for deck in decks.iter() {
             bridges::draw_crossing(
                 deck,
@@ -2318,6 +2325,7 @@ impl ChunkGeometry {
             && meter.rem_euclid(18) == 6
             && lod != Lod::Far
             && !blocks_frontage
+            && !matches!(world.worldgen(),WorldSource::Region(r) if r.rail_reserves_point(point,1.24))
         {
             streetlight(
                 &mut self.decor,
@@ -3450,9 +3458,18 @@ pub(in crate::assembly_view) fn loam_tint(
 }
 
 /// Primary mainline track unit tangent `[dir_x, dir_z]` departing `station_id`.
-/// Matches `sandbox_world::surface_rail::surface_rail_endpoints` so the rendered station
-/// platform, canopy, and station tail track align 100% parallel to the Siemens Venture railcar.
+/// Fitted stations use the physical tangent shared by every service.
 pub(crate) fn surface_rail_station_tangent(region: &RegionalWorld, station_id: Point) -> [f64; 2] {
+    if let Some(access) = region
+        .station_accesses()
+        .iter()
+        .find(|a| a.station.id == station_id)
+    {
+        return access.station.tangent();
+    }
+    if let Some(route) = region.passenger_service(station_id) {
+        return route.position(0.).tangent;
+    }
     let segs = region.surface_rail_showcase_segments();
     if let Some(seg) = segs.iter().find(|s| {
         s.kind == worldgen::RailLineKind::Mainline && (s.from == station_id || s.to == station_id)

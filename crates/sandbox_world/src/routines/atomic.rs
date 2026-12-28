@@ -172,6 +172,8 @@ pub enum AtomicKind {
     Sleep,
     WarmUp,
     TreatInjury,
+    WatchShow,
+    SitQuietly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -452,6 +454,22 @@ pub fn atomic_spec(kind: AtomicKind) -> AtomicSpec {
             interrupt: InterruptPolicy::Yieldable,
             allows_concurrent_media: true,
         },
+        AtomicKind::WatchShow | AtomicKind::SitQuietly => AtomicSpec {
+            kind,
+            duration_ticks: 12,
+            required_affordance: Some(if kind == AtomicKind::WatchShow {
+                AffordanceKind::CinemaSeat
+            } else {
+                AffordanceKind::QuietLounge
+            }),
+            requires_power: kind == AtomicKind::WatchShow,
+            requires_water: false,
+            item_inputs: SV::new(),
+            item_outputs: SV::new(),
+            need_deltas_per_tick: NeedDeltas::ZERO,
+            interrupt: InterruptPolicy::Preemptible,
+            allows_concurrent_media: false,
+        },
         AtomicKind::LeisureActivity(act) => {
             let (aff, power, deltas) = match act {
                 LeisureActivity::Gaming => (
@@ -522,17 +540,10 @@ pub fn atomic_spec(kind: AtomicKind) -> AtomicSpec {
                         ..NeedDeltas::ZERO
                     },
                 ),
-                LeisureActivity::Restaurants => (
-                    AffordanceKind::RestaurantTable,
-                    false,
-                    NeedDeltas {
-                        hunger: -6,
-                        thirst: -3,
-                        morale: 3,
-                        stress: -2,
-                        ..NeedDeltas::ZERO
-                    },
-                ),
+                // Food, drink and comfort are applied once, at paid service.
+                LeisureActivity::Restaurants => {
+                    (AffordanceKind::RestaurantTable, false, NeedDeltas::ZERO)
+                }
             };
             AtomicSpec {
                 kind,

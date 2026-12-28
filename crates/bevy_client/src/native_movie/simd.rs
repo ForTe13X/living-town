@@ -786,11 +786,7 @@ mod tests {
             assert!(in_gbps > 0.0 && rw_gbps > 0.0);
         };
 
-        measure(
-            "dispatch",
-            64,
-            Box::new(|src, dst| compact_rgba8_to_rgb24_into(src, dst)),
-        );
+        measure("dispatch", 64, Box::new(compact_rgba8_to_rgb24_into));
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -820,10 +816,6 @@ mod tests {
                 }),
             );
         }
-        measure(
-            "scalar",
-            16,
-            Box::new(|src, dst| compact_rgba8_to_rgb24_scalar(src, dst)),
-        );
+        measure("scalar", 16, Box::new(compact_rgba8_to_rgb24_scalar));
     }
 }

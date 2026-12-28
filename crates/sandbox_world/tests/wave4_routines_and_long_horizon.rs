@@ -4,7 +4,7 @@
 //! (b) Full regional `HpaGraph` v2 & `plan_long_horizon_route` (`3–20 km` highways/bridges
 //!     in `< 2 ms` on `Foot` & in `Car`), bicycle `Terrain::Field` drivability, `TierSim`
 //!     sidewalk preference, and 2D diagonal cone stream prefetch,
-//! (c) O(1) strictly monotonic `Sandbox::scenery_revision` on door/stock/SKU/weather edits.
+//! (c) Independent dynamic door and static scenery revisions.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -334,7 +334,7 @@ fn wave4_tiersim_prefers_sidewalk_over_roadway_and_diagonal_stream_cone_prefetch
 }
 
 #[test]
-fn wave4_scenery_revision_is_o1_monotonic_on_door_stock_sku_and_weather_edits() {
+fn wave4_door_epoch_and_static_scenery_revisions_track_their_own_edits() {
     let mut world = Sandbox::new_region_v2(42).expect("v300 regional world");
     let rev0 = world.scenery_revision();
     let snap0 = world.scenery_snapshot();
@@ -388,6 +388,7 @@ fn wave4_scenery_revision_is_o1_monotonic_on_door_stock_sku_and_weather_edits() 
         point: adj,
         level: 0
     }));
+    let door_epoch = exp.nav_grid.nav_epoch();
     let d_rev0 = exp.scenery_revision();
     let d_snap = exp.scenery_snapshot();
     assert!(exp.scenery_snapshot_matches(&d_snap));
@@ -395,8 +396,17 @@ fn wave4_scenery_revision_is_o1_monotonic_on_door_stock_sku_and_weather_edits() 
     assert_eq!(exp.tile(door).feature, Some(Feature::Door));
     assert_eq!(exp.interact(door), ActionResult::DoorOpened);
     let d_rev1 = exp.scenery_revision();
-    assert!(d_rev1 > d_rev0, "opening door must bump scenery_revision");
-    assert!(!exp.scenery_snapshot_matches(&d_snap));
+    // Doors animate independently. Their live state invalidates paths, while
+    // async terrain and building mesh jobs may still publish their results.
+    assert!(exp.nav_grid.nav_epoch() > door_epoch);
+    let at = StoreyPosition {
+        point: door,
+        level: 0,
+    };
+    assert!(!d_snap.door_open_at(at));
+    assert!(exp.door_open_at(at));
+    assert_eq!(d_rev1, d_rev0);
+    assert!(exp.scenery_snapshot_matches(&d_snap));
 
     // Step inside and take an item from a display stock container -> bumps scenery_revision via stock.revision!
     let _ = exp.teleport_to_storey(StoreyPosition {
@@ -424,12 +434,14 @@ fn wave4_scenery_revision_is_o1_monotonic_on_door_stock_sku_and_weather_edits() 
         level: 0,
     });
     let before_close = exp.scenery_revision();
+    let opened_epoch = exp.nav_grid.nav_epoch();
+    let opened = exp.scenery_snapshot();
     assert_eq!(exp.interact(door), ActionResult::DoorClosed);
-    let d_rev2 = exp.scenery_revision();
-    assert!(
-        d_rev2 > before_close,
-        "closing door must bump scenery_revision strictly monotonically"
-    );
+    assert!(exp.nav_grid.nav_epoch() > opened_epoch);
+    assert!(opened.door_open_at(at));
+    assert!(!exp.door_open_at(at));
+    assert_eq!(exp.scenery_revision(), before_close);
+    assert!(exp.scenery_snapshot_matches(&opened));
 }
 
 #[test]

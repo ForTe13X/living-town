@@ -43,6 +43,7 @@ pub(super) fn build(
     frame: Frame,
     program: BankProgram,
     street_to_door: Vec<Point>,
+    washrooms: bool,
 ) -> (BuildingPlan, BankBranch) {
     use FloorCellKind::{Door, Room, Wall};
     use PropRole::{Chair, Counter, DepositBox, PottedFicus, Shelf, Table};
@@ -123,7 +124,10 @@ pub(super) fn build(
                 Wall
             } else if x > office_width {
                 Room(Storage)
-            } else if (bath_x0..=bath_x1).contains(&x) && (bath_y0..=bath_y1).contains(&y) {
+            } else if washrooms
+                && (bath_x0..=bath_x1).contains(&x)
+                && (bath_y0..=bath_y1).contains(&y)
+            {
                 Room(Bath)
             } else if office_program && y == 14 {
                 if x == office_door { Door } else { Wall }
@@ -185,9 +189,11 @@ pub(super) fn build(
         props.push(slot(2, depth - 2, Table, 0, -1));
         props.push(slot(4, depth - 2, Chair, 0, -1));
     }
-    let bath_prop_x = if bath_dx > 0 { bath_x0 } else { bath_x1 };
-    props.push(slot(bath_prop_x, bath_y0, Counter, bath_dx, 0));
-    props.push(slot(bath_prop_x, bath_y1, Shelf, bath_dx, 0));
+    if washrooms {
+        let bath_prop_x = if bath_dx > 0 { bath_x0 } else { bath_x1 };
+        props.push(slot(bath_prop_x, bath_y0, Counter, bath_dx, 0));
+        props.push(slot(bath_prop_x, bath_y1, Shelf, bath_dx, 0));
+    }
     let box_y = if office_program { 14 } else { depth - 2 };
     for x in (office_width + 2)..(width - 2) {
         props.push(slot(x, box_y, DepositBox, 0, -1));

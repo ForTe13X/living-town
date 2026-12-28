@@ -268,7 +268,7 @@ fn is_blocking_interior_prop(role: PropRole) -> bool {
     )
 }
 
-fn room_slot_priority(room: RoomKind) -> u8 {
+pub(super) fn room_slot_priority(room: RoomKind) -> u8 {
     match room {
         RoomKind::Living => 0,
         RoomKind::Rest => 1,
@@ -493,6 +493,14 @@ fn resolve_distinct_member_slots(
     resolved
 }
 
+fn household_draw(seed: u64, home: StoreyPosition) -> u64 {
+    mix(household_id_for(seed, home) ^ 0x517c_c1b7_2722_0a95)
+}
+
+pub(super) fn planned_members(seed: u64, home: StoreyPosition, bedrooms: u8) -> usize {
+    sample_household_composition(household_draw(seed, home), bedrooms).1
+}
+
 /// Choose `(HouseholdKind, member_count)` scaled by `bedroom_count` (`1..=5` members)
 /// yielding a realistic town mean of `~2.3-2.7`.
 pub fn sample_household_composition(draw: u64, bedroom_count: u8) -> (HouseholdKind, usize) {
@@ -579,7 +587,7 @@ impl HouseholdLedger {
             return Some(existing);
         }
         let hid = household_id_for(seed, home);
-        let draw = mix(hid ^ 0x517c_c1b7_2722_0a95);
+        let draw = household_draw(seed, home);
         let (kind, count) = sample_household_composition(draw, bedroom_count);
         let dinner_minute = 18 * 60 + ((draw >> 16) % 90) as u16; // 18:00..19:29
         let member_slots = resolve_distinct_member_slots(home, interior_slots, count);
@@ -996,9 +1004,8 @@ impl HouseholdLedger {
         (youth, adult, retiree)
     }
 
-    /// Coordinate families/households whose `dinner_minute` window is active to walk home
-    /// continuously (zero teleports!) and eat together on distinct interior dining/room slots,
-    /// strengthening `RoleBond::Household`.
+    /// Share dinner among household members who made it home.
+    /// Each resident's routine retains control over travel.
     pub fn step_family_dinners(
         &mut self,
         day: u32,
@@ -1007,12 +1014,10 @@ impl HouseholdLedger {
         agents: &mut AgentStore,
         social: &mut SocialLedger,
     ) -> usize {
-        self.step_family_dinners_inner(day, minute_of_day, tick, agents, social, None)
+        self.step_family_dinners_inner(day, minute_of_day, tick, agents, social, None, None)
     }
 
-    /// Grounded family dinner coordinator drawing real food from each household's pantry
-    /// (`SpoilageLedger`) and depositing food-prep waste (`WasteLedger`), with zero teleports
-    /// and zero free magic hunger resets.
+    /// Use the assigned slots when only a ledger and its pantry are available.
     #[allow(clippy::too_many_arguments)]
     pub fn step_family_dinners_with_pantry(
         &mut self,
@@ -1031,11 +1036,12 @@ impl HouseholdLedger {
             agents,
             social,
             Some((spoilage, waste)),
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn step_family_dinners_inner(
+    pub(crate) fn step_family_dinners_inner(
         &mut self,
         day: u32,
         minute_of_day: u16,
@@ -1043,6 +1049,7 @@ impl HouseholdLedger {
         agents: &mut AgentStore,
         social: &mut SocialLedger,
         mut economy_io: Option<(&mut SpoilageLedger, &mut WasteLedger)>,
+        homes: Option<&FxHashMap<StoreyPosition, crate::housing::HomeFloor>>,
     ) -> usize {
         const PANTRY_DINNER_FOODS: [ItemKind; 11] = [
             ItemKind::PreparedBreakfast,
@@ -1067,36 +1074,27 @@ impl HouseholdLedger {
                 continue;
             }
 
-            // Collect members physically present at home (continuous arrival only — NEVER teleport!).
-            let mut present_members: Vec<usize> = Vec::new();
+            let floor = homes.and_then(|index| index.get(&h.home));
+            let mut present_members = Vec::new();
             for (m_idx, m) in h.members.iter().enumerate() {
-                let slot_pos = h.slot_for_member(m_idx);
-                if let Some(km) = agents.get_kinematic_mut(m.agent) {
-                    if (km.flags & crate::agents::FLAG_SLEEPING) != 0 {
-                        continue;
-                    }
-                    let dist_slot = km
-                        .pos_x
-                        .abs_diff(slot_pos.point.x)
-                        .saturating_add(km.pos_y.abs_diff(slot_pos.point.y));
-                    let dist_home = km
-                        .pos_x
-                        .abs_diff(h.home.point.x)
-                        .saturating_add(km.pos_y.abs_diff(h.home.point.y));
-                    let at_home = (km.level == slot_pos.level && dist_slot <= 6)
-                        || (km.level == h.home.level && dist_home <= 6);
-                    if at_home {
-                        present_members.push(m_idx);
-                        if dist_slot > 0 && km.level == slot_pos.level {
-                            km.goal_x = slot_pos.point.x;
-                            km.goal_y = slot_pos.point.y;
-                        }
-                    } else {
-                        // Direct absent member to walk home continuously via TierSim (no snap!).
-                        km.goal_x = slot_pos.point.x;
-                        km.goal_y = slot_pos.point.y;
-                        km.flags |= crate::agents::FLAG_IN_TRANSIT;
-                    }
+                let Some(k) = agents.get_kinematic(m.agent) else {
+                    continue;
+                };
+                if k.flags
+                    & (FLAG_ALIVE | crate::agents::FLAG_SLEEPING | crate::agents::FLAG_SEATED)
+                    != FLAG_ALIVE
+                {
+                    continue;
+                }
+                let at = StoreyPosition {
+                    point: Point::new(k.pos_x, k.pos_y),
+                    level: k.level,
+                };
+                if floor.map_or_else(
+                    || at == h.home || h.member_slots.contains(&at),
+                    |f| f.contains(at),
+                ) {
+                    present_members.push(m_idx);
                 }
             }
 

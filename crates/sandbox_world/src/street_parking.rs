@@ -9,6 +9,57 @@ mod tests;
 use worldgen::{ChunkCoord, regional::streets::StreetPlan};
 
 impl Sandbox {
+    /// Locate a real parked car in a new regional world. Use its public
+    /// entrance and the same discovery and boarding path as ordinary play.
+    pub(crate) fn approach_street_car(&mut self) -> Option<Point> {
+        let anchor = self.player();
+        let home = anchor.chunk();
+        for radius in 0..=4i32 {
+            let mut choices = Vec::new();
+            let WorldSource::Region(region) = self.worldgen() else {
+                return None;
+            };
+            let pin = self.pinned_legacy_building();
+            for dz in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs().max(dz.abs()) != radius {
+                        continue;
+                    }
+                    let plan = region.street_plan(ChunkCoord::new(home.x + dx, home.y + dz), pin);
+                    for &car in &plan.cars {
+                        let p = car.cell;
+                        let distance = p.x.abs_diff(anchor.x) + p.y.abs_diff(anchor.y);
+                        choices.push((distance, car));
+                    }
+                }
+            }
+            choices.sort_unstable_by_key(|(d, c)| (*d, c.cell));
+            for (_, car) in choices {
+                let pt = car.cell;
+                if !self.is_motor_drivable_surface_for_route(pt, VehicleKind::Car) {
+                    continue;
+                }
+                self.parking
+                    .discover_curb(pt, car.facing(), VehicleKind::Car, Some(car.into()));
+                let Some(parked) = self
+                    .parking
+                    .vehicle_at(pt)
+                    .copied()
+                    .filter(|v| v.kind == VehicleKind::Car)
+                else {
+                    continue;
+                };
+                if let Some(entrance) = self.vehicle_entrance(parked)
+                    && self.move_near_outdoor(entrance, 0)
+                {
+                    self.discover_street_parking();
+                    return Some(pt);
+                }
+            }
+        }
+        None
+    }
+
     pub fn street_parking_current(&self) -> bool {
         self.last_parking_visit == Some((self.player.chunk(), self.pinned_legacy_building))
     }
@@ -113,6 +164,15 @@ impl StreetObstacles {
         self.cars
             .iter()
             .any(|car| car.contains_padded(x, z, padding))
+    }
+
+    /// A door path can cross its own car body. Other parked vehicles
+    /// still block that path, including cars originating in the next chunk.
+    pub(crate) fn another_vehicle_blocks(&self, point: Point, own: Point) -> bool {
+        let id = worldgen::regional::streets::PlannedCar::obstacle_id(own);
+        self.cars.iter().any(|car| {
+            car.id != id && car.contains_padded(f64::from(point.x), f64::from(point.y), 0.12)
+        })
     }
 
     pub(super) fn blocks_agent(&self, pt: Point) -> bool {

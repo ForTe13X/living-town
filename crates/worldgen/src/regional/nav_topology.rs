@@ -1254,16 +1254,44 @@ pub fn chunk_structures_with_pinned(
 
             if world.features.non_grid_towns {
                 for b in world.solid_non_grid_buildings_in_chunk(nb, extra_kept_legacy) {
+                    // The parts share one address, also used by the actor
+                    // clearance exemption. Only the main bar owns a portal.
+                    if !seen.insert((StaticObstacleKind::BuildingObb, b.id)) {
+                        continue;
+                    }
+                    for (i, slab) in b.structure().ground().slabs().enumerate() {
+                        let obb = b.survey_box(slab);
+                        let obs = StaticObstacle2D {
+                            id: b.id,
+                            kind: StaticObstacleKind::BuildingObb,
+                            shape: StaticObstacleShape2D::Obb {
+                                center: obb.center,
+                                half_extents: obb.half_extents,
+                                angle_rad: obb.angle_rad,
+                            },
+                            door_world: (i == 0).then_some(b.door_world),
+                            approach_world: (i == 0).then_some(b.approach_world),
+                        };
+                        if obs.overlaps_aabb(min_x, min_z, max_x, max_z) {
+                            out.push(obs);
+                        }
+                    }
+                }
+
+                for tree in &world.town_planting(nb, extra_kept_legacy).trees {
+                    if tree.site == super::streets::TreeSite::StreetPit {
+                        continue;
+                    }
+                    let p = tree.plant.at;
                     let obs = StaticObstacle2D {
-                        id: b.id,
-                        kind: StaticObstacleKind::BuildingObb,
-                        shape: StaticObstacleShape2D::Obb {
-                            center: b.obb.center,
-                            half_extents: b.obb.half_extents,
-                            angle_rad: b.obb.angle_rad,
+                        id: (u64::from(p.x as u32) << 32) | u64::from(p.y as u32),
+                        kind: StaticObstacleKind::StreetTreePit,
+                        shape: StaticObstacleShape2D::Circle {
+                            center: [f64::from(p.x), f64::from(p.y)],
+                            radius_m: 0.38,
                         },
-                        door_world: Some(b.door_world),
-                        approach_world: Some(b.approach_world),
+                        door_world: None,
+                        approach_world: None,
                     };
                     if obs.overlaps_aabb(min_x, min_z, max_x, max_z)
                         && seen.insert((obs.kind, obs.id))
@@ -1271,7 +1299,6 @@ pub fn chunk_structures_with_pinned(
                         out.push(obs);
                     }
                 }
-
                 for fx in &world.street_plan(nb, extra_kept_legacy).fixtures {
                     let kind = match fx.kind {
                         StreetFixtureKind2D::TreePit => StaticObstacleKind::StreetTreePit,

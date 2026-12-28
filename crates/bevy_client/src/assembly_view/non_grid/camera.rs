@@ -12,7 +12,7 @@ struct Sight<'a> {
     floor: &'a TownFloor,
     subject: [i32; 2],
     service: Option<FloorRect>,
-    extent: [i32; 2],
+    lens_limits: FloorRect,
     centre: Vec3,
     rotation: Quat,
     angle: f32,
@@ -42,7 +42,7 @@ impl<'a> Sight<'a> {
             floor,
             subject: b.interior_point_mm(subject),
             service: floor.fitting_at(subject).map(|f| f.bounds),
-            extent: b.obb.half_extents.map(|v| (v * 1000.) as i32 - 400),
+            lens_limits: floor.plate.bounds().expanded(-400),
             centre,
             rotation: Quat::from_rotation_y(-angle),
             angle,
@@ -72,7 +72,8 @@ impl<'a> Sight<'a> {
         ignore: Option<FloorRect>,
     ) -> bool {
         let blocks = |r: FloorRect| r.expanded(115).crosses(eye, subject);
-        !self.floor.partitions.iter().copied().any(blocks)
+        self.floor.plate.clear_segment(eye, subject, 280)
+            && !self.floor.partitions.iter().copied().any(blocks)
             && !self.floor.core.is_some_and(|s| blocks(s.bounds))
             && self.floor.fixtures.iter().all(|f| {
                 if Some(f.bounds) == ignore {
@@ -98,10 +99,12 @@ impl<'a> Sight<'a> {
     /// Keep the lens on the subject's side of a wall. Low furniture can sit
     /// beneath the arm but the lens itself never rests inside its envelope.
     fn pull_in(&self, requested: [i32; 2], height: f32) -> [i32; 2] {
-        let end: [i32; 2] =
-            std::array::from_fn(|i| requested[i].clamp(-self.extent[i], self.extent[i]));
-        let start: [i32; 2] =
-            std::array::from_fn(|i| self.subject[i].clamp(-self.extent[i], self.extent[i]));
+        let end: [i32; 2] = std::array::from_fn(|i| {
+            requested[i].clamp(self.lens_limits.min[i], self.lens_limits.max[i])
+        });
+        let start: [i32; 2] = std::array::from_fn(|i| {
+            self.subject[i].clamp(self.lens_limits.min[i], self.lens_limits.max[i])
+        });
         for k in (1..=24).rev() {
             let eye = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * k / 24);
             if self.visible(eye, height) {
@@ -114,6 +117,65 @@ impl<'a> Sight<'a> {
     /// Keep a useful shot at human scale, even in a large building with
     /// several aligned openings. When standing at a service, prefer an
     /// oblique view of the person AND the front of the fitting.
+    /// When seated, favour a view just behind the viewer's shoulder.
+    /// Sample both shoulders and then the seat axis. Reject a candidate
+    /// if either the chair or any edge of the picture would be hidden.
+    fn showing(&self, exp: &crate::Expedition) -> Option<Transform> {
+        let contact = super::town_contact(&exp.world)?;
+        let (claim, target) = contact.picture?;
+        let base = ground_rel(exp.world.player(), exp.render_origin).with_y(self.centre.y);
+        let at = base + contact.horizontal();
+        let target = base + target;
+        let look = (target - at).with_y(0.).try_normalize()?;
+        let right = Vec3::Y.cross(look);
+        let local = |point: Vec3| {
+            let offset = self.rotation.inverse() * (point - self.centre) * 1000.;
+            [offset.x.round() as i32, offset.z.round() as i32]
+        };
+        let seat = self.floor.fitting_at(claim)?;
+        let panel = self.floor.screen_at(seat.point)?;
+        let middle = panel.face_mm();
+        let axis = usize::from(panel.quarter_turns & 1);
+        let half = panel.width_mm() / 2 - 35;
+        let height = 1.74_f32.min(self.rise - 0.38);
+        for (back, side) in [
+            (1.30, 0.45),
+            (1.30, -0.45),
+            (0.92, 0.31),
+            (0.92, -0.31),
+            (0.68, 0.),
+            (0.22, 0.),
+            (0., 0.),
+        ] {
+            let eye = at - look * back + right * side + Vec3::Y * height;
+            let p = local(eye);
+            if !self.sightline(p, seat.bounds.center(), height, Some(seat.bounds)) {
+                continue;
+            }
+            if ![-half, 0, half].into_iter().all(|dx| {
+                let mut end = middle;
+                end[axis] += dx;
+                self.floor.plate.clear_segment(p, end, 180)
+                    && !self.floor.partitions.iter().any(|r| r.crosses(p, end))
+                    && !self.floor.core.is_some_and(|s| s.bounds.crosses(p, end))
+                    && !self.floor.fixtures.iter().any(|f| {
+                        matches!(
+                            f.kind,
+                            F::Fridge
+                                | F::RetailShelf
+                                | F::BookshopShelf
+                                | F::ArcadeCabinet
+                                | F::Shower
+                        ) && f.bounds.crosses(p, end)
+                    })
+            }) {
+                continue;
+            }
+            return Some(Transform::from_translation(eye).looking_at(target, Vec3::Y));
+        }
+        None
+    }
+
     fn automatic(&self, h: f32) -> ([i32; 2], [i32; 2]) {
         let [x, z] = self.subject;
         let delta = |q: [i32; 2]| Vec2::new((q[0] - x) as f32, (q[1] - z) as f32);
@@ -171,6 +233,13 @@ pub(crate) fn pose(
     orbit: f32,
 ) -> Transform {
     let sight = Sight::new(exp, b);
+    if exp.archviz_yaw_deg.is_none()
+        && exp.archviz_pitch_deg.abs() < 1e-4
+        && orbit.abs() < 1e-4
+        && let Some(pose) = sight.showing(exp)
+    {
+        return pose;
+    }
     let [x, z] = sight.subject;
     let mut pitch = exp.archviz_pitch_deg.clamp(-45., 45.).to_radians();
     let (eye, yaw) = if let Some(deg) = exp.archviz_yaw_deg {
@@ -228,15 +297,14 @@ mod tests {
                     continue;
                 }
                 let fx = region.shared_town_interior(b.id).unwrap();
-                for level in 0..fx.storey_count.min(2) {
-                    let floor = fx.floor(level as i8).unwrap();
+                for floor in &fx.floors {
                     for f in &floor.fixtures {
                         let subject = b.interior_point_mm(f.point);
                         let sight = Sight {
                             floor,
                             subject,
                             service: Some(f.bounds),
-                            extent: b.obb.half_extents.map(|v| (v * 1000.) as i32 - 400),
+                            lens_limits: floor.plate.bounds().expanded(-400),
                             centre: Vec3::new(-12., 123., 72.),
                             rotation: Quat::from_rotation_y(-b.obb.angle_rad as f32),
                             angle: b.obb.angle_rad as f32,
@@ -245,7 +313,8 @@ mod tests {
                         for h in [1.15, 1.68, 2.10] {
                             let (eye, target) = sight.automatic(h);
                             assert!(sight.visible(eye, h), "{seed} {} {f:?} {eye:?}", b.id);
-                            assert!((0..2).all(|i| eye[i].abs() <= sight.extent[i]));
+                            assert!(sight.lens_limits.contains(eye));
+                            assert!(floor.plate.clear_segment(eye, subject, 280));
                             let d = sight.view(eye, h).distance(sight.view(subject, h));
                             assert!(d <= 3.701);
                             if target != subject {

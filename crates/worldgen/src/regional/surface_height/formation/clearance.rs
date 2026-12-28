@@ -25,6 +25,7 @@ pub(super) fn nearby(world: &RegionalWorld, group: ChunkCoord) -> Vec<BridgeSpan
         .surveyed_spans_in_window(min, max)
         .into_iter()
         .map(|(s, _)| s)
+        .chain(world.surface_rail.spans_in_window(min, max))
         .collect()
 }
 

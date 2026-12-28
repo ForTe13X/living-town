@@ -37,6 +37,7 @@ fn overlaps(a: Point, b: Point, c: Point, d: Point) -> bool {
 
 fn proposal(
     seed: u64,
+    washrooms: bool,
     p: &TractParcel,
     parcels: &[TractParcel],
     surface: &impl Fn(Point) -> Option<TractTile>,
@@ -78,7 +79,7 @@ fn proposal(
         if surface(street_to_door[0]) != Some(TractTile::Street) {
             continue;
         }
-        let (mut plan, mut branch) = plan::build(seed, f, program, street_to_door);
+        let (mut plan, mut branch) = plan::build(seed, f, program, street_to_door, washrooms);
         // The new parcel registers a real walk across the existing district strip.
         // Street and pavement retain precedence over the paved section in both atlases.
         let mut walk = vec![f.at(-1, -setback + 1), f.at(1, -1)];
@@ -145,7 +146,13 @@ impl RegionalWorld {
                     BankProgram::Compact,
                 ] {
                     options.extend(proposal(
-                        self.seed, p, parcels, &surface, program, frontages,
+                        self.seed,
+                        super::super::fitted_public_washrooms(self.version),
+                        p,
+                        parcels,
+                        &surface,
+                        program,
+                        frontages,
                     ));
                 }
             }

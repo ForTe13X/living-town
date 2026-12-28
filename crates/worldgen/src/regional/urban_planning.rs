@@ -148,7 +148,9 @@ impl GravityRoadLink {
 }
 
 /// New Urbanist Rural-to-Urban Transect tier derived from composite Alonso-Muth-Mills bid-rent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum TransectZone {
     T1Natural,
     T2Rural,

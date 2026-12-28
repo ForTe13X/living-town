@@ -57,6 +57,9 @@ impl VenueDemandState {
             FacilityRole::Cafe => (28, 14, 12),
             FacilityRole::Entertainment => (45, 24, 12),
             FacilityRole::Clinic => (24, 16, 12),
+            FacilityRole::Bookshop | FacilityRole::HardwareStore | FacilityRole::Hotel => {
+                (24, 16, 12)
+            }
             FacilityRole::PublicRestroom => (48, 36, 10),
             FacilityRole::SanitationDepot => (24, 24, 16),
             FacilityRole::UtilityPlant => (16, 8, 12),
@@ -204,15 +207,29 @@ pub struct WorldSupplySnapshot {
     pub labor: LaborMarketSnapshot,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VenueDemandLedger {
+    #[serde(with = "crate::save::pairs::ordered")]
     pub venues: BTreeMap<Point, VenueDemandState>,
+    #[serde(with = "crate::save::pairs::ordered")]
     pub district_housing: BTreeMap<Point, DistrictHousingPressure>,
     pub total_stockouts_all_time: u32,
     pub any_shifts_recorded: bool,
 }
 
 impl VenueDemandLedger {
+    /// The initial roster and subsequent recruitment start from the
+    /// same number of daily shifts. A demand pulse may add urgent posts.
+    pub(crate) fn staffing_target(&self, site: Point, role: FacilityRole) -> u8 {
+        self.venues
+            .get(&site)
+            .map_or_else(
+                || role.default_target_staff_shifts_per_day(),
+                |v| v.target_staff_shifts_per_day,
+            )
+            .max(1)
+    }
+
     pub fn register_venue(&mut self, site: Point, role: FacilityRole) {
         self.venues
             .entry(site)

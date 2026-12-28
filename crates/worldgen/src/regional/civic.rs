@@ -41,6 +41,13 @@ struct ChunkSite {
 }
 
 impl CivicAtlas {
+    pub(super) fn for_version(mut self, version: u32) -> Self {
+        for site in &mut self.sites {
+            site.fitted_washroom = super::fitted_public_washrooms(version);
+        }
+        self
+    }
+
     pub(super) fn fit_grounds(&mut self, seed: u64, version: u32) {
         for &site in &self.sites {
             for plant in planting::fit(seed, version, site) {

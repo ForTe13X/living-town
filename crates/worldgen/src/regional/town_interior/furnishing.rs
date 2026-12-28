@@ -62,12 +62,20 @@ impl FixturePlacement {
     }
 }
 
+// The planner may sacrifice a second chair or a shelf in a tight bay.
+// Service diversity, privacy, and essential appliances outweigh repetitions.
+pub(super) const MISSING_ESSENTIAL: i32 = 30_000;
+const OPEN_WASHROOM: i32 = 6_000;
+const OMIT_REPEAT: i32 = 90;
+const INFILL_BUDGET: usize = 32;
+pub(super) const MISSING_SERVICE: i32 = 2_000;
+
 pub(super) fn fit(
     plate: &Plate,
     core: Option<StairCore>,
     role: NonGridBuildingRole,
     program: &Program,
-) -> (TownFloor, i32) {
+) -> Option<(TownFloor, i32)> {
     let mut order = program.requests.clone();
     // Give every use a first fitting before placing repetitions.
     order.sort_by_key(|r| {
@@ -89,91 +97,191 @@ pub(super) fn fit(
     });
     let mut best = None;
     let mut lowest = i32::MAX;
-    'schemes: for base in rooms::layouts(plate, core, program) {
-        // A cramped service bay may only have one viable position for a
-        // particular appliance. Refit that demand first, with a small,
-        // fixed retry budget. No random resampling or relaxed clearance.
-        let mut sequence = order.clone();
-        for attempt in 0..6 {
-            let mut floor = base.clone();
-            let Some(mut paths) = prepare(plate, &floor) else {
-                continue 'schemes;
-            };
-            let mut cost = if floor.rooms.len() == 1 { 460 } else { 0 };
-            let mut missed = None;
-            for (index, request) in sequence.iter().enumerate() {
-                let target = program.destination(request);
-                if let Some(item) = place(
-                    plate,
-                    &floor,
-                    &mut paths,
-                    role,
-                    request,
-                    target,
-                    attempt >= 2,
-                ) {
-                    if item.compact {
-                        cost += 1;
-                    }
-                    if floor.rooms[item.room].kind != target {
-                        cost += if request.kind == Bed { 24 } else { 4 };
-                    }
-                    floor.fixtures.push(item);
-                } else {
-                    if missed.is_none() {
-                        missed = Some(index);
-                    }
-                    cost += if request.ordinal != 0 {
-                        50
-                    } else if matches!(
-                        request.kind,
-                        Toilet | Vanity | Shower | Bed | Stove | Workstation | RetailShelf
-                    ) {
-                        30_000
-                    } else {
-                        2_000
-                    };
-                }
-                if cost >= lowest {
-                    break;
-                }
+    // A sleeping bay alone does not make the wash fittings private.
+    // In a shallow bar the entire rear return may be the better wet room.
+    let sanitary = program.wash_fittings() > 0;
+    for compact in [false, true] {
+        let schemes = if compact {
+            if !sanitary || lowest < MISSING_SERVICE {
+                break;
             }
-            if cost < lowest {
-                for r in 1..floor.rooms.len() {
-                    if !floor.fixtures.iter().any(|f| f.room == r) {
-                        cost += 80;
-                    }
+            rooms::infill(plate, core, program)
+        } else {
+            rooms::layouts(plate, core, program)
+        };
+        for (idx, base) in schemes.into_iter().enumerate() {
+            // Stop refining repetitions only after every service is present.
+            // Keep searching all possible positions if a service is missing.
+            if compact && idx >= INFILL_BUDGET && lowest < MISSING_SERVICE {
+                break;
+            }
+            let returns = if sanitary && base.rooms.len() == 1 {
+                plate.outline.inner_wings()
+            } else {
+                [None, None]
+            };
+            let washes = returns
+                .into_iter()
+                .flatten()
+                .filter(|r| r.area_mm2() <= 18_000_000)
+                .map(Some)
+                .chain([None]);
+            for wash in washes {
+                let mut plan = base.clone();
+                let Some(paths) = wings::serve(&mut plan, plate, program, wash) else {
+                    continue;
+                };
+                let penalty = if sanitary && !plan.rooms.iter().any(|r| r.kind == RoomKind::Bath) {
+                    OPEN_WASHROOM
+                } else if plan.rooms.len() == 1 {
+                    460
+                } else {
+                    0
+                };
+                if penalty >= lowest || penalty + minimum_cost(&plan, &paths, program) >= lowest {
+                    continue;
                 }
-                if cost < lowest {
-                    floor.exits = paths.links;
+                if let Some((floor, cost)) =
+                    furnish(&plan, paths, role, program, &order, penalty, lowest)
+                {
+                    if cost < 24 || compact && floor.fixtures.len() == order.len() {
+                        return Some((floor, cost));
+                    }
                     best = Some(floor);
                     lowest = cost;
                 }
             }
-            if lowest < 24 {
-                break 'schemes;
-            }
-            let Some(i) = missed else {
-                break;
-            };
-            if i == 0 || attempt > 2 && sequence[i].ordinal > 0 {
-                break;
-            }
-            sequence[..=i].rotate_right(1);
         }
     }
-    (
-        best.expect("open floor with the surveyed stair is feasible"),
-        lowest,
-    )
+    best.map(|floor| (floor, lowest))
 }
 
-fn prepare<'a>(p: &'a Plate, floor: &TownFloor) -> Option<Circulation<'a>> {
-    let mut paths = Circulation::new(p);
-    for rect in floor.obstacles() {
-        if !paths.reserve(rect, None) {
-            return None;
+/// Every fitting needs its own standing point. A point in a private room
+/// cannot serve the rest of the floor. Count only unavoidable omissions
+/// here; the circulation trial still settles which proposals actually fit.
+fn minimum_cost(floor: &TownFloor, paths: &Circulation<'_>, program: &Program) -> i32 {
+    let Some(wash) = floor.rooms.iter().find(|r| r.kind == RoomKind::Bath) else {
+        return 0;
+    };
+    let mut inside = 0;
+    let mut outside = 0;
+    for (i, n) in paths.plate.nodes.iter().enumerate() {
+        if paths.is_free(i) {
+            if wash.contains(n.local) {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
         }
+    }
+    let count = program.wash_fittings();
+    let essentials = program
+        .requests
+        .iter()
+        .filter(|r| r.ordinal == 0 && matches!(r.kind, Shower | Vanity | Toilet))
+        .count();
+    let missing = essentials.saturating_sub(inside);
+    let repeats = count.saturating_sub(inside) - missing;
+    let rest = (program.requests.len() - count).saturating_sub(outside);
+    MISSING_ESSENTIAL * missing as i32 + OMIT_REPEAT * (repeats + rest) as i32
+}
+
+fn furnish(
+    base: &TownFloor,
+    connected: Circulation<'_>,
+    role: NonGridBuildingRole,
+    program: &Program,
+    order: &[Request],
+    penalty: i32,
+    mut lowest: i32,
+) -> Option<(TownFloor, i32)> {
+    let mut best = None;
+    // A cramped service bay may only have one viable position for a
+    // particular appliance. Refit that demand first, with a small,
+    // fixed retry budget. No random resampling or relaxed clearance.
+    let mut sequence = order.to_vec();
+    for attempt in 0..6 {
+        let mut floor = base.clone();
+        let mut paths = connected.clone();
+        let mut cost = penalty;
+        let mut missed = None;
+        for (index, request) in sequence.iter().enumerate() {
+            let target = program.destination(request);
+            if let Some(item) = place(
+                &floor,
+                &mut paths,
+                role,
+                request,
+                Assignment::Prefer(target),
+                attempt >= 2,
+            ) {
+                if item.compact {
+                    cost += 1;
+                }
+                if floor.rooms[item.room].kind != target {
+                    cost += match request.kind {
+                        Bed if request.ordinal == 0 && program.prioritize_enclosure => {
+                            MISSING_SERVICE
+                        }
+                        Bed => 24,
+                        _ => 4,
+                    };
+                }
+                floor.fixtures.push(item);
+            } else {
+                if missed.is_none() {
+                    missed = Some(index);
+                }
+                cost += if request.ordinal != 0 {
+                    OMIT_REPEAT
+                } else if matches!(
+                    request.kind,
+                    Toilet | Vanity | Shower | Bed | Stove | Workstation | RetailShelf
+                ) {
+                    MISSING_ESSENTIAL
+                } else {
+                    MISSING_SERVICE
+                };
+            }
+            if cost >= lowest {
+                break;
+            }
+        }
+        if cost < lowest {
+            for r in 1..floor.rooms.len() {
+                if !floor.fixtures.iter().any(|f| f.room == r) {
+                    cost += 80;
+                }
+            }
+            if cost < lowest {
+                floor.exits = paths.links;
+                best = Some(floor);
+                lowest = cost;
+            }
+        }
+        if lowest < 24
+            || best
+                .as_ref()
+                .is_some_and(|p| p.fixtures.len() == order.len())
+        {
+            break;
+        }
+        let Some(i) = missed else {
+            break;
+        };
+        if i == 0 || attempt > 2 && sequence[i].ordinal > 0 {
+            break;
+        }
+        sequence[..=i].rotate_right(1);
+    }
+
+    best.map(|floor| (floor, lowest))
+}
+
+pub(super) fn prepare<'a>(p: &'a Plate, floor: &TownFloor) -> Option<Circulation<'a>> {
+    let mut paths = Circulation::new(p);
+    if !paths.reserve_all(floor.obstacles(), None) {
+        return None;
     }
     for gap in &floor.openings {
         let index = |point| p.nodes.iter().position(|n| n.point == point);
@@ -181,7 +289,52 @@ fn prepare<'a>(p: &'a Plate, floor: &TownFloor) -> Option<Circulation<'a>> {
             return None;
         }
     }
+    // Refining a furnished plan must preserve every existing use.
+    for item in &floor.fixtures {
+        if !paths.protect(p.index(item.point)) {
+            return None;
+        }
+    }
     Some(paths)
+}
+
+pub(super) fn install(
+    floor: &mut TownFloor,
+    paths: &mut Circulation<'_>,
+    role: NonGridBuildingRole,
+    room: usize,
+    kind: NonGridFixtureKind,
+    target: Local,
+) -> bool {
+    install_facing(floor, paths, role, room, kind, target, None)
+}
+
+pub(super) fn install_facing(
+    floor: &mut TownFloor,
+    paths: &mut Circulation<'_>,
+    role: NonGridBuildingRole,
+    room: usize,
+    kind: NonGridFixtureKind,
+    target: Local,
+    turn: Option<u8>,
+) -> bool {
+    let req = Request {
+        kind,
+        target,
+        ordinal: 0,
+    };
+    if let Some(item) = place(
+        floor,
+        paths,
+        role,
+        &req,
+        Assignment::Fixed { room, turn },
+        false,
+    ) {
+        floor.fixtures.push(item);
+        return true;
+    }
+    false
 }
 
 /// A use point faces a fitting. Test the back against the room wall first,
@@ -218,24 +371,47 @@ fn candidate(room: FloorRect, at: Local, size: Local, turn: u8) -> Option<(Floor
     Some((bounds, penalty))
 }
 
+// Order also breaks ties on the use point and local orientation so
+// mirrored placements agree across workers and independent cold loads.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Pose {
+    score: i64,
+    index: usize,
+    turn: u8,
+    compact: bool,
+    orientation: u8,
+    room: usize,
+    min: Local,
+    max: Local,
+}
+
+enum Assignment {
+    Prefer(RoomKind),
+    Fixed { room: usize, turn: Option<u8> },
+}
+
 fn place(
-    p: &Plate,
     floor: &TownFloor,
     paths: &mut Circulation<'_>,
     role: NonGridBuildingRole,
     req: &Request,
-    target: RoomKind,
+    assignment: Assignment,
     prefer_compact: bool,
 ) -> Option<FixturePlacement> {
+    let p = paths.plate;
     let rooms = &floor.rooms;
     let kind = req.kind;
-    let desired = rooms.iter().enumerate().filter(|(_, r)| r.kind == target);
-    let n = desired.clone().count();
-    let preferred = desired
-        .clone()
-        .nth(req.ordinal % n.max(1))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+    let (target, preferred, fixed, turn) = match assignment {
+        Assignment::Fixed { room, turn } => (rooms[room].kind, room, true, turn),
+        Assignment::Prefer(kind) => {
+            let mut rooms_of_kind = rooms.iter().enumerate().filter(|(_, r)| r.kind == kind);
+            let n = rooms_of_kind.clone().count();
+            let index = rooms_of_kind
+                .nth(req.ordinal % n.max(1))
+                .map_or(0, |(i, _)| i);
+            (kind, index, false, None)
+        }
+    };
     let mut points = vec![];
     for (i, node) in p.nodes.iter().enumerate() {
         if !paths.is_free(i) {
@@ -244,6 +420,9 @@ fn place(
         let Some(room) = rooms.iter().position(|r| r.contains(node.local)) else {
             continue;
         };
+        if fixed && preferred != room {
+            continue;
+        }
         let assigned = room == preferred;
         if !assigned && rooms[room].kind != target && (room != 0 || target == RoomKind::Bath) {
             continue;
@@ -260,64 +439,83 @@ fn place(
             + if paths.is_threshold(i) { 9_000_000 } else { 0 };
         points.push((cost, i, room));
     }
-    let mut alternatives = Vec::new();
-    for compact in [false, true] {
-        if compact
-            && (kind == Toilet || (kind == Bed && role == NonGridBuildingRole::ClinicApothecary))
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    // A node's distance is a lower bound on every pose at that node.
+    // Expand nearby positions first. A pose becomes final as soon as the
+    // next untested node cannot beat its rank.
+    points.sort_unstable();
+    let mut nodes = points.into_iter().peekable();
+    let mut pending = BinaryHeap::<Reverse<Pose>>::new();
+    let full = FixturePlacement::size_mm(kind, role, false);
+    let compact = FixturePlacement::size_mm(kind, role, true);
+    let angles = if matches!(kind, Bed | DiningSeat | EntertainmentSeat) {
+        8
+    } else {
+        4
+    };
+    loop {
+        let next = pending.peek().map_or(i64::MAX, |Reverse(k)| k.score);
+        if let Some(&(distance, i, room)) = nodes.peek()
+            && distance <= next
         {
-            break;
-        }
-        let size = FixturePlacement::size_mm(kind, role, compact);
-        for &(distance, i, room) in &points {
+            nodes.next();
             let at = p.nodes[i].local;
-            let angles = if matches!(kind, Bed | DiningSeat | EntertainmentSeat) {
-                8
-            } else {
-                4
-            };
-            for orientation in 0..angles {
-                let side = orientation >= 4;
-                let turn = orientation % 4;
-                let space = if side { [size[1], size[0]] } else { size };
-                let Some((bounds, penalty)) = candidate(rooms[room].bounds, at, space, turn) else {
+            for (small, size) in [(false, full), (true, compact)] {
+                if small && full == compact {
                     continue;
+                }
+                let bias = if small != prefer_compact {
+                    12_000_000
+                } else {
+                    0
                 };
-                let turn = if side { (turn + 1) % 4 } else { turn };
-                if floor.obstacles().any(|r| r.expanded(12).intersects(bounds)) {
-                    continue;
-                }
-                if !rooms[room].encloses(bounds) || p.blocks_entrance(bounds) {
-                    continue;
-                }
-                let score = distance
-                    + i64::from(penalty) * 3000
-                    + if side && kind != Bed { 3_000_000 } else { 0 }
-                    + if compact != prefer_compact {
-                        12_000_000
-                    } else {
-                        0
+                for orientation in 0..angles {
+                    if turn.is_some_and(|d| d != orientation) {
+                        continue;
+                    }
+                    let side = orientation >= 4;
+                    let turn = orientation % 4;
+                    let usable = if side { [size[1], size[0]] } else { size };
+                    let Some((bounds, penalty)) = candidate(rooms[room].bounds, at, usable, turn)
+                    else {
+                        continue;
                     };
-                alternatives.push((score, i, turn, room, compact, bounds));
+                    let turn = if side { (turn + 1) % 4 } else { turn };
+                    if !rooms[room].encloses(bounds)
+                        || p.blocks_entrance(bounds)
+                        || floor.obstacles().any(|r| r.expanded(12).intersects(bounds))
+                    {
+                        continue;
+                    }
+                    let score = distance
+                        + bias
+                        + i64::from(penalty) * 3000
+                        + if side && kind != Bed { 3_000_000 } else { 0 };
+                    pending.push(Reverse(Pose {
+                        score,
+                        index: i,
+                        turn,
+                        compact: small,
+                        orientation,
+                        room,
+                        min: bounds.min,
+                        max: bounds.max,
+                    }));
+                }
             }
-        }
-    }
-    alternatives.sort_unstable_by_key(|&(score, i, turn, _, compact, _)| (score, i, turn, compact));
-    for (_, i, quarter_turns, room, compact, bounds) in alternatives {
-        // Keep the hand reach from standing position to fitting clear in
-        // both directions, even for a shallow shelf in a narrow recess.
-        if floor
-            .obstacles()
-            .any(|r| r.crosses(p.nodes[i].local, bounds.center()))
-            || floor.fixtures.iter().any(|f| {
-                bounds.crosses(
-                    p.nodes[floor_point_index(p, f.point)].local,
-                    f.bounds.center(),
-                )
-            })
-        {
             continue;
         }
-        if paths.reserve(bounds, Some(i)) {
+        let Reverse(Pose {
+            index: i,
+            turn: quarter_turns,
+            compact,
+            room,
+            min,
+            max,
+            ..
+        }) = pending.pop()?;
+        let bounds = FloorRect { min, max };
+        if reserve(floor, paths, i, bounds) {
             return Some(FixturePlacement {
                 kind,
                 point: p.nodes[i].point,
@@ -328,11 +526,26 @@ fn place(
             });
         }
     }
-    None
 }
 
-fn floor_point_index(p: &Plate, q: Point) -> usize {
-    p.nodes
-        .binary_search_by_key(&(q.y, q.x), |n| (n.point.y, n.point.x))
-        .expect("use point on plate")
+pub(super) fn reserve(
+    floor: &TownFloor,
+    paths: &mut Circulation<'_>,
+    i: usize,
+    bounds: FloorRect,
+) -> bool {
+    let p = paths.plate;
+    // Keep the hand reach from standing position to fitting clear in
+    // both directions, even for a shallow shelf in a narrow recess.
+    if floor
+        .obstacles()
+        .any(|r| r.crosses(p.nodes[i].local, bounds.center()))
+        || floor
+            .fixtures
+            .iter()
+            .any(|f| bounds.crosses(p.nodes[p.index(f.point)].local, f.bounds.center()))
+    {
+        return false;
+    }
+    paths.reserve(bounds, Some(i))
 }

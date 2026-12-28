@@ -264,7 +264,9 @@ impl ActionClass {
             | AtomicKind::WorkShift
             | AtomicKind::ClockOut
             | AtomicKind::RecreationBreak => Self::Work,
-            AtomicKind::LeisureActivity(_) => Self::Leisure,
+            AtomicKind::LeisureActivity(_) | AtomicKind::WatchShow | AtomicKind::SitQuietly => {
+                Self::Leisure
+            }
             AtomicKind::TreatInjury | AtomicKind::WarmUp => Self::EmergencyAid,
             AtomicKind::MakeCoffeeMokaPot | AtomicKind::DrinkTea | AtomicKind::DrinkWater => {
                 Self::Other
@@ -294,6 +296,8 @@ pub const fn atomic_tag(kind: AtomicKind) -> &'static str {
         AtomicKind::LunchBreak => "LunchBreak",
         AtomicKind::ClockOut => "ClockOut",
         AtomicKind::LeisureActivity(_) => "LeisureActivity",
+        AtomicKind::WatchShow => "WatchShow",
+        AtomicKind::SitQuietly => "SitQuietly",
         AtomicKind::BrushTeeth => "BrushTeeth",
         AtomicKind::SetAlarm => "SetAlarm",
         AtomicKind::Sleep => "Sleep",

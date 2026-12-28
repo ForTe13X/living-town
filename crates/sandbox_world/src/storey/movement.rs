@@ -47,7 +47,7 @@ impl Sandbox {
         }
     }
 
-    pub(super) fn with_floor_plan<T>(
+    pub(crate) fn with_floor_plan<T>(
         &self,
         pos: StoreyPosition,
         query: impl FnOnce(&BuildingStoreys) -> Option<T>,
@@ -288,7 +288,11 @@ impl Sandbox {
                 fx.interior_tiles.len() + 2,
                 1,
                 None,
-                |from, to| fx.allows_step(at.level, from, to).then_some(1),
+                |from, to| {
+                    (fx.allows_step(at.level, from, to)
+                        && self.guest_may_cross(Some(agent), from, to, at.level))
+                    .then_some(1)
+                },
             )?;
             if let Some(&next) = path.first() {
                 self.actor_step_cost(agent, at.point, next, goal)?;
@@ -316,6 +320,9 @@ impl Sandbox {
         level: i8,
     ) -> Option<crate::tiers::StepPlan> {
         let gate = self.passage_gate(from, to, level)?;
+        if !self.guest_may_cross(agent, from, to, level) {
+            return None;
+        }
         if let Gate::Door { at } = gate
             && !self.door_open_at(at)
         {

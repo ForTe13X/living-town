@@ -210,12 +210,15 @@ pub mod gameplay_loop;
 pub mod gastronomy;
 pub mod households;
 pub mod houseplants;
+mod housing;
 pub mod inhabitants;
 pub mod laundry;
 pub mod library_print;
 pub mod lifetime_track;
 pub mod memory;
 mod mobility;
+mod population;
+pub mod town_business;
 pub use mobility::CurbAccess;
 pub mod names;
 pub mod nav;
@@ -508,7 +511,7 @@ pub struct Sandbox {
     opened_doors: BTreeSet<Point>,
     opened_storey_doors: BTreeSet<StoreyPosition>,
     changed_door_locks: BTreeSet<StoreyPosition>,
-    hotel_stays: BTreeMap<Point, StoreyPosition>,
+    hotel_register: hotel_reception::Register,
     closed_curtains: BTreeSet<StoreyPosition>,
     televisions: BTreeMap<StoreyPosition, television::TelevisionState>,
     radios: BTreeMap<StoreyPosition, radio::RadioState>,
@@ -982,7 +985,10 @@ impl Sandbox {
         }
         match region.building_id_at(point) {
             Some(id) => self.is_suppressed_legacy_building_id(id),
-            None => region.point_inside_non_grid_town_core(point),
+            None => {
+                region.point_inside_non_grid_town_core(point)
+                    || region.rail_reserves_point(point, 0.)
+            }
         }
     }
 
@@ -1005,7 +1011,7 @@ impl Sandbox {
                         continue;
                     }
                     let point = Point::new(target.x + dx, target.y + dy);
-                    if self.generator.building_id_at(point).is_none()
+                    if self.effective_building_id_at(point).is_none()
                         && !self.is_non_grid_door_or_interior(point)
                         && self.restore_position(StoreyPosition { point, level: 0 })
                     {
@@ -1088,7 +1094,7 @@ impl Sandbox {
             opened_doors: BTreeSet::new(),
             opened_storey_doors: BTreeSet::new(),
             changed_door_locks: BTreeSet::new(),
-            hotel_stays: BTreeMap::new(),
+            hotel_register: hotel_reception::Register::default(),
             closed_curtains: BTreeSet::new(),
             televisions: BTreeMap::new(),
             radios: BTreeMap::new(),
@@ -1265,8 +1271,9 @@ impl Sandbox {
                 .household_of(old_id)
                 .map(|h| h.home.point)
                 .or_else(|| {
-                    self.routines
-                        .available_dwellings
+                    self.economy
+                        .labor_market
+                        .vacant_dwellings
                         .iter()
                         .min_by_key(|d| {
                             d.building
@@ -1332,7 +1339,7 @@ impl Sandbox {
                 st.active_procedure = None;
                 st.active_player_fixture = None;
             }
-            self.routines.detour_paths.remove(&target_id);
+            self.routines.journeys.remove(&target_id);
             self.tiers.invalidate_agent_path(target_id);
             if let Some(km) = self.agents.get_kinematic_mut(target_id) {
                 km.goal_x = km.pos_x;
@@ -1701,12 +1708,14 @@ impl Sandbox {
             filtered.flora_v2 = habitat.flora_v2;
             habitat = filtered;
         }
-        self.clear_log_yards(coord, &mut habitat.canopy);
+        habitat.canopy = self.retain_available_canopy(coord, habitat.canopy);
         if let WorldSource::Region(region) = self.worldgen() {
             let commons = region.corner_commons_in_chunk(coord);
             let outside = |point| commons.iter().all(|site| site.tile(point).is_none());
             habitat.vegetation.retain(|plant| outside(plant.at));
-            habitat.canopy.retain(|stem| outside(stem.at));
+            habitat
+                .flora_v2
+                .retain(|plant| !region.rail_reserves_point(plant.at, 3.6));
         }
         habitat
     }
@@ -1751,7 +1760,10 @@ impl Sandbox {
             && let WorldSource::Region(region) = self.worldgen()
         {
             let commons = region.corner_commons_in_chunk(coord);
-            stems.retain(|stem| commons.iter().all(|site| site.tile(stem.at).is_none()));
+            stems.retain(|stem| {
+                !region.rail_reserves_point(stem.at, 4.8)
+                    && commons.iter().all(|site| site.tile(stem.at).is_none())
+            });
         }
         stems
     }
@@ -1777,7 +1789,18 @@ impl Sandbox {
         {
             return None;
         }
-        Some(self.raw_base_tile(p))
+        let raw = self.raw_base_tile(p);
+        if let WorldSource::Region(region) = self.worldgen()
+            && raw.terrain != Terrain::Water
+            && region.rail_reserves_point(p, 0.48)
+        {
+            return Some(Tile {
+                terrain: Terrain::Pavement,
+                feature: None,
+                ..raw
+            });
+        }
+        Some(raw)
     }
 
     pub fn civic_sites(&self) -> &[CivicSite] {
@@ -2056,6 +2079,10 @@ impl Sandbox {
                 self.player
             }
             VehicleCutawayKind::Car => {
+                if matches!(self.worldgen(), WorldSource::Region(r) if r.features().non_grid_towns)
+                {
+                    return self.approach_street_car().unwrap_or(self.player);
+                }
                 if let Some(v) = self
                     .parking
                     .vehicles
@@ -2117,7 +2144,31 @@ impl Sandbox {
 
     /// Deterministically start/board or inspect a vehicle cutaway for any of the 7 vehicle types.
     pub fn board_showcase_vehicle(&mut self, kind: VehicleCutawayKind) -> bool {
+        if kind == VehicleCutawayKind::SurfaceRail
+            && matches!(self.worldgen(),WorldSource::Region(w) if !w.passenger_services().is_empty())
+        {
+            return self.nearby_surface_rail().is_some_and(|(line, _)| {
+                self.board_surface_rail(line) == SurfaceRailAction::Boarded
+            });
+        }
         let active = self.ensure_player_agent();
+        if kind == VehicleCutawayKind::Car
+            && matches!(self.worldgen(), WorldSource::Region(r) if r.features().non_grid_towns)
+        {
+            if self.active_car().is_some() {
+                return true;
+            }
+            if !self.activity().is_free() {
+                return false;
+            }
+            let Some(at) = self.approach_street_car() else {
+                return false;
+            };
+            let Some(id) = self.parking.vehicle_at(at).map(|v| v.id) else {
+                return false;
+            };
+            return self.board_vehicle_for(active, id);
+        }
         if self.driving_vehicle().is_some() {
             let _ = self.alight_vehicle_for(active, None);
         }
@@ -2849,6 +2900,12 @@ impl Sandbox {
     }
 
     fn ground_is_walkable_without_stretcher(&self, point: Point) -> bool {
+        self.footing_clear(point, false) && !self.parked_vehicle_blocks(point)
+    }
+
+    /// Check the underlying surface and fixed obstructions independently
+    /// of vehicle occupancy. A vehicle's side door can be inside its OBB.
+    fn footing_clear(&self, point: Point, crossing_car: bool) -> bool {
         if !point.in_bounds()
             || self.airport_blocks_ground(point)
             || self.subway_blocks_walk(StoreyPosition { point, level: 0 })
@@ -2862,9 +2919,14 @@ impl Sandbox {
         if let WorldSource::Region(region) = self.worldgen()
             && let Some(deck) = region.fitted_deck_at(point)
         {
-            return deck.walkable() && !self.parked_vehicle_blocks(point);
+            return deck.walkable();
         }
-        let tile = self.tile(point);
+        let mut tile = self.tile(point);
+        let ng_cleared = self.in_non_grid_cleared_area(point);
+        if tile.feature == Some(Feature::ParkedVehicle) && (crossing_car || ng_cleared) {
+            // Presence and footprint come from the live parking index.
+            tile.feature = None;
+        }
         if tile.terrain != Terrain::Floor
             && self.is_raised_plaza_obstacle([point.x as f32, point.y as f32])
         {
@@ -2883,18 +2945,11 @@ impl Sandbox {
         {
             return false;
         }
-        let ng_cleared = self.in_non_grid_cleared_area(point);
         let base_walkable = if bridged && tile.terrain == Terrain::Water {
             !matches!(
                 tile.feature,
                 Some(Feature::Wall | Feature::Door | Feature::ParkedVehicle)
             )
-        } else if ng_cleared && tile.feature == Some(Feature::ParkedVehicle) {
-            Tile {
-                feature: None,
-                ..tile
-            }
-            .walkable()
         } else {
             tile.walkable()
         };
@@ -2902,12 +2957,12 @@ impl Sandbox {
             && match tile.terrain {
                 Terrain::Floor => !self.ground_detail_blocks(point),
                 Terrain::Grass => {
-                    !self.outdoor_fixture_blocks(point)
+                    !self.fixed_outdoor_fixture_blocks(point)
                         && (ng_cleared
                             || !matches!(self.worldgen(), WorldSource::Region(region)
                                 if region.public_tree_at(point).is_some()))
                 }
-                _ => !self.outdoor_fixture_blocks(point),
+                _ => !self.fixed_outdoor_fixture_blocks(point),
             }
     }
 
@@ -2955,6 +3010,9 @@ impl Sandbox {
         match self.town_passage(from, to, level) {
             TownPassage::Blocked => return false,
             TownPassage::Inside | TownPassage::Enter(_) | TownPassage::Exit => {
+                if !self.guest_may_cross(Some(self.active_protagonist_id()), from, to, level) {
+                    return false;
+                }
                 return if level == 0 {
                     self.ground_is_walkable_without_stretcher(to)
                 } else {
@@ -3022,8 +3080,21 @@ impl Sandbox {
         true
     }
 
+    /// Release the seat or other service on a committed movement edge.
+    /// A refused input must leave both posture and capacity unchanged.
+    fn leave_player_fixture(&mut self) {
+        if self.player_bed_rest().is_some() && self.active_non_grid.is_some() {
+            self.leave_bed();
+        }
+        if self.player_active_fixture_action().is_some() {
+            self.abort_agent_atomic(self.active_protagonist_id(), true);
+        }
+    }
+
     fn move_player_to(&mut self, target: Point) {
+        self.leave_player_fixture();
         self.end_conversation();
+        let previous = self.player;
         self.player = target;
         if matches!(
             self.activity,
@@ -3033,6 +3104,19 @@ impl Sandbox {
         }
         if self.player_level == 0 {
             self.refresh_ground_interior();
+            if let Some(plan) = self.active_building_plan()
+                && (previous == plan.door || target == plan.door)
+                && let Some(shop) = self.shop_program(plan)
+            {
+                self.open_grid_shop(shop);
+            }
+            if let Some((_, fx)) = self.active_non_grid.as_ref()
+                && target == fx.entry
+                && previous == fx.door
+            {
+                let site = std::sync::Arc::clone(fx);
+                self.open_town_business(&site);
+            }
         }
         self.update_hall_sight(true);
         self.sync_player_to_agent();
@@ -3253,125 +3337,6 @@ impl Sandbox {
             self.tiers.doors.mark_opened_by_npc(door_pos);
         }
         res
-    }
-
-    fn try_open_door_point_inner(&mut self, pt: Point, allow_home_unlock: bool) -> bool {
-        if !pt.in_bounds() {
-            return false;
-        }
-        let anchor = self.ground_door_anchor(pt);
-        let at = StoreyPosition {
-            point: anchor,
-            level: 0,
-        };
-        if self.door_locked_at(at) {
-            if !allow_home_unlock {
-                return false;
-            }
-            if !self.changed_door_locks.insert(at) {
-                self.changed_door_locks.remove(&at);
-            }
-        }
-        if self.opened_doors.contains(&anchor) {
-            return false;
-        }
-        self.opened_doors.insert(anchor);
-        true
-    }
-
-    fn try_open_door_pos_inner(&mut self, at: StoreyPosition, allow_home_unlock: bool) -> bool {
-        if at.level == 0 {
-            return self.try_open_door_point_inner(at.point, allow_home_unlock);
-        }
-        if !at.point.in_bounds() {
-            return false;
-        }
-        if self.door_locked_at(at) {
-            if !allow_home_unlock {
-                return false;
-            }
-            if !self.changed_door_locks.insert(at) {
-                self.changed_door_locks.remove(&at);
-            }
-        }
-        if self.opened_storey_doors.contains(&at) {
-            return false;
-        }
-        self.opened_storey_doors.insert(at);
-        true
-    }
-
-    /// Per-door opening for an adjacent (`dist <= 1`) Tier 0/1 actor navigating through a door
-    /// threshold (retires the legacy floor-wide `opened_home_floors`/`opened_interior_floors`
-    /// batch opener!). Opens only doors immediately adjacent to `pos`, unlocking ONLY the actor's
-    /// own home door (`home_building`) or when exiting from inside, and marks opened doors with
-    /// `DoorwayQueueManager` for polite auto-close once clear.
-    pub(crate) fn open_unlocked_doors_for_agent(
-        &mut self,
-        pos: StoreyPosition,
-        nav_target: StoreyPosition,
-        home_building: Point,
-    ) -> bool {
-        let mut opened_any = false;
-        let cur_bldg = self.effective_building_id_at(pos.point);
-        let near_home = cur_bldg == Some(home_building)
-            || self.effective_building_id_at(nav_target.point) == Some(home_building)
-            || pos
-                .point
-                .x
-                .abs_diff(home_building.x)
-                .saturating_add(pos.point.y.abs_diff(home_building.y))
-                <= 6;
-
-        if pos.level == 0 && self.tile(pos.point).feature == Some(Feature::Door) {
-            let anchor = self.ground_door_anchor(pos.point);
-            let door_at = StoreyPosition {
-                point: anchor,
-                level: 0,
-            };
-            let is_home_or_exit =
-                near_home || cur_bldg == Some(home_building) || cur_bldg.is_some();
-            if self.try_open_door_point_inner(pos.point, is_home_or_exit) {
-                self.tiers.doors.mark_opened_by_npc(door_at);
-                opened_any = true;
-            }
-        }
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let nb = Point::new(pos.point.x + dx, pos.point.y + dy);
-            let nb_bldg = self.effective_building_id_at(nb);
-            let is_home_or_exit = near_home
-                || nb_bldg == Some(home_building)
-                || cur_bldg == Some(home_building)
-                || (cur_bldg.is_some() && cur_bldg == nb_bldg);
-            if pos.level == 0 && self.tile(nb).feature == Some(Feature::Door) {
-                let anchor = self.ground_door_anchor(nb);
-                let door_at = StoreyPosition {
-                    point: anchor,
-                    level: 0,
-                };
-                if self.try_open_door_point_inner(nb, is_home_or_exit) {
-                    self.tiers.doors.mark_opened_by_npc(door_at);
-                    opened_any = true;
-                }
-            }
-            if let Some(FloorEdgeKind::Door { anchor }) =
-                self.floor_edge(pos.point, nb, pos.level).map(|e| e.kind)
-            {
-                let door_at = StoreyPosition {
-                    point: anchor,
-                    level: pos.level,
-                };
-                if self.try_open_door_pos_inner(door_at, is_home_or_exit) {
-                    self.tiers.doors.mark_opened_by_npc(door_at);
-                    opened_any = true;
-                }
-            }
-        }
-
-        if opened_any {
-            self.nav_grid.bump_epoch();
-        }
-        opened_any
     }
 
     /// Keep chunks inside a square around the player's chunk. Eviction is immediate,
@@ -3617,10 +3582,6 @@ impl Sandbox {
 
     /// Shared ground-floor pedestrian step cost used consistently by BOTH `step_crowd_tiers`
     /// and routine routing (guarantees 1:1 agreement across building thresholds).
-    pub(crate) fn agent_ground_step_cost(&self, from: Point, to: Point) -> Option<u32> {
-        self.agent_ground_step_cost_for_goal(from, to, to)
-    }
-
     fn pedestrian_cost(terrain: Terrain, lane: bool, bridged: bool, crossing: bool) -> u32 {
         if !bridged && (terrain == Terrain::Road || lane) {
             if crossing {
@@ -3690,7 +3651,8 @@ impl Sandbox {
             }
         }
         if let Some(allowed) = self.non_grid_entry_allowed(from, to, goal) {
-            return allowed.then_some(StepPlan::walk(nav::SIDEWALK_BASE_STEP_COST));
+            return (allowed && self.guest_may_cross(agent, from, to, 0))
+                .then_some(StepPlan::walk(nav::SIDEWALK_BASE_STEP_COST));
         }
         let from_bldg = self.effective_building_id_at(from);
         let to_bldg = self.effective_building_id_at(to);
@@ -3971,7 +3933,7 @@ impl Sandbox {
     }
 
     /// Collect live moving vehicle velocity obstacles near `focus` for continuous 2D ORCA avoidance.
-    fn collect_dynamic_vehicle_vos(&self, focus: Point) -> Vec<nav::DynamicVehicleVo> {
+    fn collect_dynamic_vehicle_vos(&mut self, focus: Point) -> Vec<nav::DynamicVehicleVo> {
         let mut vos = Vec::new();
         let near_focus = |p: [f32; 2]| -> bool {
             (p[0] - focus.x as f32).abs() <= 128.0 && (p[1] - focus.y as f32).abs() <= 128.0
@@ -4035,8 +3997,8 @@ impl Sandbox {
                 }
             }
         }
-        for v in self.parking.active_vehicles() {
-            let pos = [v.parked_at.x as f32 + 0.5, v.parked_at.y as f32 + 0.5];
+        for (v, vel) in self.parking.sample_motion() {
+            let pos = [v.parked_at.x as f32, v.parked_at.y as f32];
             if !near_focus(pos) {
                 continue;
             }
@@ -4046,7 +4008,7 @@ impl Sandbox {
                 2 => [0.0, 1.0],
                 _ => [-1.0, 0.0],
             };
-            let speed = f32::from(v.kind.speed_tiles_per_tick());
+            let speed = vel[0].hypot(vel[1]);
             let (hl, hw) = match v.kind {
                 nav::VehicleKind::Bicycle => (0.9, 0.4),
                 nav::VehicleKind::Rv => (3.5, 1.2),
@@ -4054,7 +4016,7 @@ impl Sandbox {
             };
             vos.push(nav::DynamicVehicleVo {
                 pos,
-                vel: [fwd[0] * speed, fwd[1] * speed],
+                vel,
                 forward: fwd,
                 half_length: hl,
                 half_width: hw,
@@ -4166,8 +4128,16 @@ impl Sandbox {
         }
         let door_deltas = std::cell::RefCell::new(DoorDeltaBuffer::default());
 
+        self.align_controlled_position();
         let mut tiers = std::mem::take(&mut self.tiers);
         let mut agents = std::mem::take(&mut self.agents);
+        tiers.controlled_actor = agents
+            .get_warm(self.active_protagonist_id)
+            .filter(|w| w.flags & crate::agents::WARM_FLAG_INPUT_CONTROLLER != 0)
+            .map(|_| self.active_protagonist_id);
+        if let Some(id) = tiers.controlled_actor {
+            tiers.cancel_reservation(id);
+        }
         tiers.set_nav_epoch(self.nav_grid.nav_epoch());
         tiers
             .clearance
@@ -4215,6 +4185,7 @@ impl Sandbox {
                 hints.map(|s| s.blocks_agent(to)),
             )
         };
+        let flights: smallvec::SmallVec<[_; 16]> = tiers.stair_reservations().collect();
         let summary = tiers.step_with_access(
             &mut agents,
             focus,
@@ -4279,6 +4250,15 @@ impl Sandbox {
         self.agents = agents;
         self.tiers = tiers;
 
+        for (id, to) in flights {
+            if self.agent_position(id) == to {
+                let _ = self.release_stretcher_for(id);
+                if let Some(state) = self.routines.agents.get_mut(&id) {
+                    state.last_stair_transition_tick = tick;
+                    state.transit_stall_ticks = 0;
+                }
+            }
+        }
         let deltas = door_deltas.into_inner();
         let mut doors_changed = false;
         for pos in deltas.opened {
@@ -4339,1768 +4319,6 @@ impl Sandbox {
 
     pub fn social_ledger(&self) -> &relations::SocialLedger {
         &self.social
-    }
-
-    /// Populate a regional living world with multi-person households (`>= target_agents`)
-    /// placed strictly inside real residential buildings (scanning all district, tract,
-    /// settlement, and non-grid chunks with distinct interior room/bed/chair member slots and
-    /// zero phantom grassland fabrication), off-site factories, grocery retailers, `LitterBin`s,
-    /// closed-loop `i64` accounts, seeded daily routine chains, and wildlife.
-    pub fn populate_regional_living_world(&mut self, target_agents: usize) {
-        self.ensure_player_agent();
-        let seed = self.seed();
-        struct DwellingLot {
-            building: Point,
-            home: StoreyPosition,
-            slots: Vec<StoreyPosition>,
-            district: Point,
-            beds: u8,
-        }
-        let mut dwellings: Vec<DwellingLot> = Vec::new();
-        let mut seen_units: rustc_hash::FxHashSet<(Point, i8)> = rustc_hash::FxHashSet::default();
-        let mut workplaces: Vec<Point> = Vec::new();
-        let mut groceries: Vec<Point> = Vec::new();
-        let mut schools: Vec<Point> = Vec::new();
-        let mut clinics: Vec<Point> = Vec::new();
-        let mut third_places: Vec<Point> = Vec::new();
-        let mut parks: Vec<Point> = Vec::new();
-        let mut diners: Vec<Point> = Vec::new();
-        let mut entertainment_venues: Vec<Point> = Vec::new();
-        let mut public_restrooms: Vec<Point> = Vec::new();
-        let mut warehouses: Vec<Point> = Vec::new();
-        let mut typed_facilities: Vec<(Point, economy::FacilityRole)> = Vec::new();
-        let mut local_interiors = Vec::new();
-        let mut legacy_buildings_to_index: Vec<Point> = Vec::new();
-        let mut settlements_meta: Vec<(
-            Point,
-            i32,
-            worldgen::region::SettlementKind,
-            worldgen::regional::EconomicBase,
-        )> = Vec::new();
-        let mut urban_planning = false;
-        let mut upstream_survey_priors: Option<pseudo_survey::SettlementSurveyPriors> = None;
-        let mut survey_density_budget: Option<worldgen::regional::SettlementSurveyDensityBudget> =
-            None;
-        let mut desired_dwellings = (target_agents.saturating_mul(2) / 3 + 96).max(320);
-
-        if let WorldSource::Region(region) = self.worldgen() {
-            let focus = self.player;
-            if let Some((anchor_idx, _)) = region
-                .atlas()
-                .settlements()
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| {
-                    let dx = i64::from(s.center.x) - i64::from(focus.x);
-                    let dy = i64::from(s.center.y) - i64::from(focus.y);
-                    dx * dx + dy * dy
-                })
-            {
-                survey_density_budget =
-                    region.settlement_survey_density_budget(anchor_idx, target_agents);
-                upstream_survey_priors =
-                    pseudo_survey::settlement_survey_priors(region, anchor_idx);
-            }
-        }
-        if let Some(budget) = survey_density_budget {
-            let mut steered = budget.desired_dwellings;
-            if let Some(priors) = upstream_survey_priors.as_ref() {
-                let hh_from_survey = ((target_agents as f64
-                    / f64::from(priors.survey_mean_household_size.clamp(1.85, 3.40)))
-                .ceil() as usize)
-                    .saturating_add(96);
-                steered = ((steered + hh_from_survey) / 2)
-                    .clamp(
-                        desired_dwellings.saturating_sub(48).max(256),
-                        desired_dwellings.saturating_add(128),
-                    )
-                    .max(320);
-            }
-            desired_dwellings = steered;
-        }
-        let target_grocery_budget =
-            survey_density_budget.map_or(3usize, |b| b.target_grocery_sites);
-        let grocery_store_share_pct = survey_density_budget
-            .map_or(60u32, |b| (b.grocery_store_share_01 * 100.0).round() as u32)
-            .clamp(40, 75);
-        let retail_stock_scale = {
-            let base = survey_density_budget.map_or(1.0_f32, |b| b.retail_stock_scale);
-            let prior_adj = upstream_survey_priors.as_ref().map_or(1.0_f32, |p| {
-                (0.90 + (p.retail_demand_share_01 as f32) * 0.35).clamp(0.90, 1.15)
-            });
-            ((base + prior_adj) * 0.5).clamp(0.85, 1.25)
-        };
-
-        let push_plan_units =
-            |b: &BuildingPlan,
-             district: Point,
-             allow_non_res: bool,
-             dwellings: &mut Vec<DwellingLot>,
-             seen_units: &mut rustc_hash::FxHashSet<(Point, i8)>,
-             workplaces: &mut Vec<Point>,
-             groceries: &mut Vec<Point>,
-             clinics: &mut Vec<Point>,
-             entertainment_venues: &mut Vec<Point>,
-             public_restrooms: &mut Vec<Point>,
-             typed_facilities: &mut Vec<(Point, economy::FacilityRole)>,
-             legacy_buildings_to_index: &mut Vec<Point>| {
-                if legacy_buildings_to_index.len() < 256 {
-                    legacy_buildings_to_index.push(b.id);
-                }
-                if households::is_residential_kind(b.kind) || allow_non_res {
-                    let beds = households::estimate_bedrooms_in_plan(b);
-                    let max_levels = if b.kind == BuildingKind::Apartment {
-                        b.storeys.clamp(1, 5) as i8
-                    } else {
-                        1i8
-                    };
-                    for level in 0..max_levels {
-                        if !seen_units.insert((b.id, level)) {
-                            continue;
-                        }
-                        let anchor = StoreyPosition {
-                            point: b.door,
-                            level,
-                        };
-                        let slots = households::extract_household_member_slots(b, anchor, 5);
-                        let home = slots.first().copied().unwrap_or(anchor);
-                        dwellings.push(DwellingLot {
-                            building: b.id,
-                            home,
-                            slots,
-                            district,
-                            beds,
-                        });
-                    }
-                }
-                match b.kind {
-                    BuildingKind::Workshop => {
-                        workplaces.push(b.id);
-                        public_restrooms.push(b.id);
-                        let h = (b.id.x.wrapping_mul(31) ^ b.id.y).unsigned_abs() % 8;
-                        let role = match h {
-                            0 => economy::FacilityRole::Mill,
-                            1 => economy::FacilityRole::Bakery,
-                            2 => economy::FacilityRole::Dairy,
-                            3 => economy::FacilityRole::SoapPaperWorks,
-                            4 => economy::FacilityRole::TextileApparelWorks,
-                            5 => economy::FacilityRole::UtilityPlant,
-                            6 => economy::FacilityRole::SanitationDepot,
-                            _ => economy::FacilityRole::Factory,
-                        };
-                        typed_facilities.push((b.id, role));
-                    }
-                    BuildingKind::Civic => {
-                        workplaces.push(b.id);
-                        public_restrooms.push(b.id);
-                        entertainment_venues.push(b.id);
-                        let h = (b.id.x.wrapping_mul(17) ^ b.id.y).unsigned_abs() % 4;
-                        let role = match h {
-                            0 => economy::FacilityRole::Library,
-                            1 => economy::FacilityRole::CivicBankPost,
-                            2 => economy::FacilityRole::School,
-                            _ => economy::FacilityRole::PublicRestroom,
-                        };
-                        typed_facilities.push((b.id, role));
-                    }
-                    BuildingKind::Hospital => {
-                        workplaces.push(b.id);
-                        clinics.push(b.id);
-                        public_restrooms.push(b.id);
-                        typed_facilities.push((b.id, economy::FacilityRole::Clinic));
-                    }
-                    BuildingKind::Hotel => {
-                        workplaces.push(b.id);
-                        public_restrooms.push(b.id);
-                        entertainment_venues.push(b.id);
-                        typed_facilities.push((b.id, economy::FacilityRole::PublicRestroom));
-                    }
-                    BuildingKind::Shop => {
-                        workplaces.push(b.id);
-                        public_restrooms.push(b.id);
-                        let h = (b.id.x.wrapping_mul(29) ^ b.id.y).unsigned_abs() % 100;
-                        let role = if groceries.len() < target_grocery_budget
-                            || h < grocery_store_share_pct
-                        {
-                            groceries.push(b.id);
-                            economy::FacilityRole::Grocery
-                        } else if h < grocery_store_share_pct.saturating_add(20).min(90) {
-                            economy::FacilityRole::ClothingShop
-                        } else {
-                            economy::FacilityRole::Laundromat
-                        };
-                        typed_facilities.push((b.id, role));
-                    }
-                    _ => {}
-                }
-            };
-
-        let mut scanned_chunks: rustc_hash::FxHashSet<ChunkCoord> =
-            rustc_hash::FxHashSet::default();
-
-        if let WorldSource::Region(region) = self.worldgen() {
-            urban_planning = region.features().urban_planning_v1;
-            let non_grid = region.features().non_grid_towns;
-            let pinned = self.pinned_legacy_building;
-            let focus = self.player;
-            let dist_sq_to_focus = |p: Point| -> i64 {
-                let dx = i64::from(p.x) - i64::from(focus.x);
-                let dy = i64::from(p.y) - i64::from(focus.y);
-                dx * dx + dy * dy
-            };
-            let max_chunk_scans = desired_dwellings.saturating_mul(2).clamp(256, 2_048);
-            let mut chunk_scans = 0usize;
-
-            // 1. Collect precomputed regional metadata (settlements, farms, estates, third-places,
-            //    venues_v2, parks, schools) with zero chunk generation so every supply-chain role
-            //    and demographic venue target is live from tick 0.
-            for farm in region.livestock_farms() {
-                workplaces.push(farm.id);
-                let role = if (farm.id.x.wrapping_add(farm.id.y)).rem_euclid(2) == 0 {
-                    economy::FacilityRole::Farm
-                } else {
-                    economy::FacilityRole::Dairy
-                };
-                typed_facilities.push((farm.id, role));
-            }
-            for estate in region.employment_estates() {
-                workplaces.push(estate.id);
-                warehouses.push(estate.id);
-                typed_facilities.push((estate.id, economy::FacilityRole::Warehouse));
-            }
-            for tp in region.third_places() {
-                third_places.push(tp.id);
-                public_restrooms.push(tp.id);
-                match tp.kind {
-                    worldgen::regional::ThirdPlaceKind::Cafe => {
-                        diners.push(tp.id);
-                        workplaces.push(tp.id);
-                        typed_facilities.push((tp.id, economy::FacilityRole::Cafe));
-                    }
-                    worldgen::regional::ThirdPlaceKind::TavernPub => {
-                        entertainment_venues.push(tp.id);
-                        diners.push(tp.id);
-                        workplaces.push(tp.id);
-                        typed_facilities.push((tp.id, economy::FacilityRole::Entertainment));
-                    }
-                    worldgen::regional::ThirdPlaceKind::CivicPlaza => {
-                        parks.push(tp.id);
-                        entertainment_venues.push(tp.id);
-                        typed_facilities.push((tp.id, economy::FacilityRole::PublicRestroom));
-                    }
-                }
-            }
-            for v in region.venues_v2() {
-                public_restrooms.push(v.id);
-                match v.category {
-                    worldgen::regional::VenueCategory::Civic(
-                        worldgen::config::CivicArchetypeKind::School,
-                    ) => {
-                        schools.push(v.id);
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::School));
-                    }
-                    worldgen::regional::VenueCategory::Civic(
-                        worldgen::config::CivicArchetypeKind::Substation,
-                    ) => {
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::UtilityPlant));
-                    }
-                    worldgen::regional::VenueCategory::Civic(
-                        worldgen::config::CivicArchetypeKind::FireStation,
-                    ) => {
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::SanitationDepot));
-                    }
-                    worldgen::regional::VenueCategory::Civic(
-                        worldgen::config::CivicArchetypeKind::Church,
-                    ) => {
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::CivicBankPost));
-                    }
-                    worldgen::regional::VenueCategory::Civic(
-                        worldgen::config::CivicArchetypeKind::Supermarket,
-                    ) => {
-                        groceries.push(v.id);
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::Grocery));
-                    }
-                    worldgen::regional::VenueCategory::R2(
-                        worldgen::config::R2VenueKind::Restaurant,
-                    ) => {
-                        diners.push(v.id);
-                        third_places.push(v.id);
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::Diner));
-                    }
-                    worldgen::regional::VenueCategory::R2(
-                        worldgen::config::R2VenueKind::Gym
-                        | worldgen::config::R2VenueKind::SportsCourt
-                        | worldgen::config::R2VenueKind::KaraokeLounge
-                        | worldgen::config::R2VenueKind::PartyHall,
-                    ) => {
-                        entertainment_venues.push(v.id);
-                        third_places.push(v.id);
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::Entertainment));
-                    }
-                    _ => {
-                        workplaces.push(v.id);
-                        typed_facilities.push((v.id, economy::FacilityRole::PublicRestroom));
-                    }
-                }
-            }
-            for sf in region.survey_facilities() {
-                public_restrooms.push(sf.id);
-                match sf.kind {
-                    worldgen::regional::SurveyFacilityKind::CommunityClinic => {
-                        clinics.push(sf.id);
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::Clinic));
-                    }
-                    worldgen::regional::SurveyFacilityKind::PrimarySchool => {
-                        schools.push(sf.id);
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::School));
-                    }
-                    worldgen::regional::SurveyFacilityKind::ReadingAnnex => {
-                        schools.push(sf.id);
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::Library));
-                    }
-                    worldgen::regional::SurveyFacilityKind::TownTavern
-                    | worldgen::regional::SurveyFacilityKind::VillageInn => {
-                        diners.push(sf.id);
-                        third_places.push(sf.id);
-                        entertainment_venues.push(sf.id);
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::Diner));
-                    }
-                    worldgen::regional::SurveyFacilityKind::NeighborhoodCafe => {
-                        diners.push(sf.id);
-                        third_places.push(sf.id);
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::Cafe));
-                    }
-                    worldgen::regional::SurveyFacilityKind::TownTransitDepot => {
-                        warehouses.push(sf.id);
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::Warehouse));
-                    }
-                    worldgen::regional::SurveyFacilityKind::NeighborhoodGrocer => {
-                        groceries.push(sf.id);
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::Grocery));
-                    }
-                    worldgen::regional::SurveyFacilityKind::TownCivicPlaza => {
-                        parks.push(sf.id);
-                        third_places.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::PublicRestroom));
-                    }
-                    worldgen::regional::SurveyFacilityKind::TownWorkshop => {
-                        workplaces.push(sf.id);
-                        typed_facilities.push((sf.id, economy::FacilityRole::Factory));
-                    }
-                    worldgen::regional::SurveyFacilityKind::MidRiseApartment => {
-                        let anchor = StoreyPosition {
-                            point: sf.id,
-                            level: 0,
-                        };
-                        let slots =
-                            households::extract_household_member_slots(sf.plan(), anchor, 4);
-                        let home = slots.first().copied().unwrap_or(anchor);
-                        dwellings.push(DwellingLot {
-                            building: sf.id,
-                            home,
-                            slots,
-                            district: sf.id,
-                            beds: 2,
-                        });
-                    }
-                }
-            }
-            if urban_planning {
-                for s in region.atlas().settlements() {
-                    let base = region
-                        .settlement_profile(s.id)
-                        .map_or(worldgen::regional::EconomicBase::AgriculturalMarket, |p| {
-                            p.economic_base
-                        });
-                    settlements_meta.push((s.center, s.radius.max(120), s.kind, base));
-                }
-            }
-
-            // 2. When `--non-grid-towns` is active, harvest precomputed `NonGridTownPlan` buildings
-            //    FIRST (nearest town to `focus` first!) using real `NonGridInteriorFixtures`
-            //    (100% indoor bed/toilet/shower/kitchen/workstation/shelf/seat slots; ZERO `approach_world`!).
-            if non_grid {
-                let mut towns: Vec<_> = region.non_grid_towns().iter().collect();
-                towns.sort_by_key(|t| dist_sq_to_focus(t.center));
-                for town in towns {
-                    for b in &town.buildings {
-                        if self
-                            .pinned_legacy_building()
-                            .is_some_and(|id| region.non_grid_building_overlaps_legacy(b, id))
-                        {
-                            continue;
-                        }
-                        // Materialise only nearby public interaction candidates and
-                        // the households actually assigned during this pass.
-                        let fixtures_opt = if local_interiors.len() < 512 {
-                            let fx = region.shared_town_interior(b.id);
-                            if let Some(fx) = &fx {
-                                local_interiors.push(std::sync::Arc::clone(fx));
-                            }
-                            fx
-                        } else if dwellings.len() < desired_dwellings
-                            && matches!(
-                                b.role(),
-                                worldgen::regional::NonGridBuildingRole::ResidentialHouse
-                                    | worldgen::regional::NonGridBuildingRole::ApartmentBlock
-                            )
-                        {
-                            region.shared_town_interior(b.id)
-                        } else {
-                            None
-                        };
-                        if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
-                            parks.push(b.door_world);
-                            entertainment_venues.push(b.door_world);
-                            public_restrooms.push(b.door_world);
-                            typed_facilities
-                                .push((b.door_world, economy::FacilityRole::PublicRestroom));
-                            continue;
-                        }
-                        match b.role() {
-                            worldgen::regional::NonGridBuildingRole::ResidentialHouse
-                            | worldgen::regional::NonGridBuildingRole::ApartmentBlock => {
-                                if dwellings.len() < desired_dwellings
-                                    && seen_units.insert((b.door_world, 0))
-                                {
-                                    let mut slots: Vec<StoreyPosition> = Vec::with_capacity(5);
-                                    let beds = if let Some(fx) = fixtures_opt.as_ref() {
-                                        for anchor in &fx.beds {
-                                            let sp = StoreyPosition {
-                                                point: anchor.point,
-                                                level: anchor.level,
-                                            };
-                                            if !slots.contains(&sp) && slots.len() < 5 {
-                                                slots.push(sp);
-                                            }
-                                        }
-                                        for anchor in
-                                            fx.dining_seats.iter().chain(fx.kitchens.iter())
-                                        {
-                                            let sp = StoreyPosition {
-                                                point: anchor.point,
-                                                level: anchor.level,
-                                            };
-                                            if !slots.contains(&sp) && slots.len() < 5 {
-                                                slots.push(sp);
-                                            }
-                                        }
-                                        let storeys = fx.storey_count.clamp(1, 5) as i8;
-                                        for lvl in 0..storeys {
-                                            if slots.len() == 5 {
-                                                break;
-                                            }
-                                            for pt in fx.reachable_tiles(lvl) {
-                                                if slots.len() == 5 {
-                                                    break;
-                                                }
-                                                let sp = StoreyPosition {
-                                                    point: pt,
-                                                    level: lvl,
-                                                };
-                                                if !slots.contains(&sp) && slots.len() < 5 {
-                                                    slots.push(sp);
-                                                }
-                                            }
-                                        }
-                                        let entry_sp = StoreyPosition {
-                                            point: fx.entry,
-                                            level: 0,
-                                        };
-                                        if !slots.contains(&entry_sp) && slots.len() < 5 {
-                                            slots.push(entry_sp);
-                                        }
-                                        fx.beds.len().clamp(1, 4) as u8
-                                    } else {
-                                        let area =
-                                            b.obb.half_extents[0] * b.obb.half_extents[1] * 4.0;
-                                        ((area / 36.0).round() as i32).clamp(1, 4) as u8
-                                    };
-                                    if slots.is_empty() {
-                                        let slot_levels = b.storeys.clamp(1, 5) as i8;
-                                        for lvl in 0..slot_levels {
-                                            slots.push(StoreyPosition {
-                                                point: b.door_world,
-                                                level: lvl,
-                                            });
-                                        }
-                                    }
-                                    let home = slots[0];
-                                    dwellings.push(DwellingLot {
-                                        building: b.door_world,
-                                        home,
-                                        slots,
-                                        district: town.center,
-                                        beds,
-                                    });
-                                }
-                            }
-                            worldgen::regional::NonGridBuildingRole::GroceryShop => {
-                                workplaces.push(b.door_world);
-                                public_restrooms.push(b.door_world);
-                                let bucket = (b.id % 100) as u32;
-                                let role = if groceries.len() < target_grocery_budget
-                                    || bucket < grocery_store_share_pct
-                                {
-                                    groceries.push(b.door_world);
-                                    economy::FacilityRole::Grocery
-                                } else if bucket
-                                    < grocery_store_share_pct.saturating_add(20).min(90)
-                                {
-                                    economy::FacilityRole::ClothingShop
-                                } else {
-                                    economy::FacilityRole::Laundromat
-                                };
-                                typed_facilities.push((b.door_world, role));
-                            }
-                            worldgen::regional::NonGridBuildingRole::DinerCafe => {
-                                let role = if (b.id & 1) == 0 {
-                                    economy::FacilityRole::Diner
-                                } else {
-                                    economy::FacilityRole::Cafe
-                                };
-                                diners.push(b.door_world);
-                                third_places.push(b.door_world);
-                                workplaces.push(b.door_world);
-                                public_restrooms.push(b.door_world);
-                                typed_facilities.push((b.door_world, role));
-                            }
-                            worldgen::regional::NonGridBuildingRole::BarLounge
-                            | worldgen::regional::NonGridBuildingRole::CinemaEntertainment => {
-                                entertainment_venues.push(b.door_world);
-                                third_places.push(b.door_world);
-                                workplaces.push(b.door_world);
-                                public_restrooms.push(b.door_world);
-                                typed_facilities
-                                    .push((b.door_world, economy::FacilityRole::Entertainment));
-                            }
-                            worldgen::regional::NonGridBuildingRole::WorkshopIndustrial => {
-                                let role = match b.id % 8 {
-                                    0 => economy::FacilityRole::Mill,
-                                    1 => economy::FacilityRole::Bakery,
-                                    2 => economy::FacilityRole::Dairy,
-                                    3 => economy::FacilityRole::SoapPaperWorks,
-                                    4 => economy::FacilityRole::TextileApparelWorks,
-                                    5 => economy::FacilityRole::UtilityPlant,
-                                    6 => economy::FacilityRole::SanitationDepot,
-                                    _ => economy::FacilityRole::Factory,
-                                };
-                                workplaces.push(b.door_world);
-                                public_restrooms.push(b.door_world);
-                                typed_facilities.push((b.door_world, role));
-                            }
-                            worldgen::regional::NonGridBuildingRole::WarehouseDepot => {
-                                warehouses.push(b.door_world);
-                                workplaces.push(b.door_world);
-                                typed_facilities
-                                    .push((b.door_world, economy::FacilityRole::Warehouse));
-                            }
-                            worldgen::regional::NonGridBuildingRole::CivicHall => {
-                                let role = match b.id % 4 {
-                                    0 => {
-                                        schools.push(b.door_world);
-                                        economy::FacilityRole::School
-                                    }
-                                    1 => economy::FacilityRole::Library,
-                                    2 => economy::FacilityRole::CivicBankPost,
-                                    _ => economy::FacilityRole::PublicRestroom,
-                                };
-                                workplaces.push(b.door_world);
-                                public_restrooms.push(b.door_world);
-                                third_places.push(b.door_world);
-                                entertainment_venues.push(b.door_world);
-                                typed_facilities.push((b.door_world, role));
-                            }
-                            worldgen::regional::NonGridBuildingRole::HotelLodging => {
-                                workplaces.push(b.door_world);
-                                public_restrooms.push(b.door_world);
-                                third_places.push(b.door_world);
-                                entertainment_venues.push(b.door_world);
-                                typed_facilities
-                                    .push((b.door_world, economy::FacilityRole::PublicRestroom));
-                            }
-                            worldgen::regional::NonGridBuildingRole::ClinicApothecary => {
-                                clinics.push(b.door_world);
-                                workplaces.push(b.door_world);
-                                public_restrooms.push(b.door_world);
-                                typed_facilities
-                                    .push((b.door_world, economy::FacilityRole::Clinic));
-                            }
-                        }
-                    }
-                    if dwellings.len() >= desired_dwellings
-                        && !workplaces.is_empty()
-                        && !groceries.is_empty()
-                    {
-                        break;
-                    }
-                }
-            }
-
-            // 3. Collect `UrbanDistrict` workplaces/groceries and residential lots (nearest first,
-            //    stopping chunk generation immediately once `desired_dwellings` is reached).
-            let mut districts: Vec<_> = region.urban_districts().iter().collect();
-            districts.sort_by_key(|d| dist_sq_to_focus(d.id));
-            for d in districts {
-                workplaces.push(d.id);
-                groceries.push(d.id);
-                if dwellings.len() >= desired_dwellings {
-                    continue;
-                }
-                for parcel in &d.parcels {
-                    if dwellings.len() >= desired_dwellings {
-                        break;
-                    }
-                    if let Some(plan) = parcel.plan()
-                        && (!non_grid || !region.is_legacy_building_suppressed(plan.id, pinned))
-                    {
-                        push_plan_units(
-                            &plan,
-                            d.id,
-                            false,
-                            &mut dwellings,
-                            &mut seen_units,
-                            &mut workplaces,
-                            &mut groceries,
-                            &mut clinics,
-                            &mut entertainment_venues,
-                            &mut public_restrooms,
-                            &mut typed_facilities,
-                            &mut legacy_buildings_to_index,
-                        );
-                    }
-                }
-                if dwellings.len() >= desired_dwellings || chunk_scans >= max_chunk_scans {
-                    continue;
-                }
-                let cmin = d.min.chunk();
-                let cmax = Point::new(d.max.x - 1, d.max.y - 1).chunk();
-                'district_chunks: for cy in cmin.y..=cmax.y {
-                    for cx in cmin.x..=cmax.x {
-                        if dwellings.len() >= desired_dwellings || chunk_scans >= max_chunk_scans {
-                            break 'district_chunks;
-                        }
-                        let coord = ChunkCoord::new(cx, cy);
-                        if !scanned_chunks.insert(coord) {
-                            continue;
-                        }
-                        chunk_scans += 1;
-                        for b in region.buildings_in_chunk(coord) {
-                            if non_grid && region.is_legacy_building_suppressed(b.id, pinned) {
-                                continue;
-                            }
-                            push_plan_units(
-                                &b,
-                                d.id,
-                                false,
-                                &mut dwellings,
-                                &mut seen_units,
-                                &mut workplaces,
-                                &mut groceries,
-                                &mut clinics,
-                                &mut entertainment_venues,
-                                &mut public_restrooms,
-                                &mut typed_facilities,
-                                &mut legacy_buildings_to_index,
-                            );
-                        }
-                    }
-                }
-            }
-
-            // 4. Collect `SettlementTract` lots (nearest first, bounded & early-exiting).
-            let mut tracts: Vec<_> = region.settlement_tracts().iter().collect();
-            tracts.sort_by_key(|t| dist_sq_to_focus(t.id));
-            for t in tracts {
-                workplaces.push(t.id);
-                if groceries.is_empty() {
-                    groceries.push(t.id);
-                }
-                if dwellings.len() >= desired_dwellings {
-                    continue;
-                }
-                for parcel in &t.parcels {
-                    if dwellings.len() >= desired_dwellings {
-                        break;
-                    }
-                    if let Some(plan) = parcel.plan()
-                        && (!non_grid || !region.is_legacy_building_suppressed(plan.id, pinned))
-                    {
-                        push_plan_units(
-                            &plan,
-                            t.id,
-                            false,
-                            &mut dwellings,
-                            &mut seen_units,
-                            &mut workplaces,
-                            &mut groceries,
-                            &mut clinics,
-                            &mut entertainment_venues,
-                            &mut public_restrooms,
-                            &mut typed_facilities,
-                            &mut legacy_buildings_to_index,
-                        );
-                    }
-                }
-                if dwellings.len() >= desired_dwellings || chunk_scans >= max_chunk_scans {
-                    continue;
-                }
-                let cmin = t.min.chunk();
-                let cmax = Point::new(t.max.x - 1, t.max.y - 1).chunk();
-                'tract_chunks: for cy in cmin.y..=cmax.y {
-                    for cx in cmin.x..=cmax.x {
-                        if dwellings.len() >= desired_dwellings || chunk_scans >= max_chunk_scans {
-                            break 'tract_chunks;
-                        }
-                        let coord = ChunkCoord::new(cx, cy);
-                        if !scanned_chunks.insert(coord) {
-                            continue;
-                        }
-                        chunk_scans += 1;
-                        for b in region.buildings_in_chunk(coord) {
-                            if non_grid && region.is_legacy_building_suppressed(b.id, pinned) {
-                                continue;
-                            }
-                            push_plan_units(
-                                &b,
-                                t.id,
-                                false,
-                                &mut dwellings,
-                                &mut seen_units,
-                                &mut workplaces,
-                                &mut groceries,
-                                &mut clinics,
-                                &mut entertainment_venues,
-                                &mut public_restrooms,
-                                &mut typed_facilities,
-                                &mut legacy_buildings_to_index,
-                            );
-                        }
-                    }
-                }
-            }
-
-            // 5. If more dwellings are still needed, scan settlements closest to `focus` outward
-            //    ring-by-ring within the bounded chunk budget so startup stays fast (`< 500 ms`).
-            if dwellings.len() < desired_dwellings && chunk_scans < max_chunk_scans {
-                let mut settlements: Vec<_> = region.atlas().settlements().iter().collect();
-                settlements.sort_by_key(|s| dist_sq_to_focus(s.center));
-                'settle_rings: for ring in 0..=6i32 {
-                    for s in &settlements {
-                        if dwellings.len() >= desired_dwellings || chunk_scans >= max_chunk_scans {
-                            break 'settle_rings;
-                        }
-                        let max_r = (s.radius / CHUNK_SIZE).clamp(1, 6);
-                        if ring > max_r {
-                            continue;
-                        }
-                        let cc = s.center.chunk();
-                        for dy in -ring..=ring {
-                            for dx in -ring..=ring {
-                                if dx.abs().max(dy.abs()) != ring {
-                                    continue;
-                                }
-                                if dwellings.len() >= desired_dwellings
-                                    || chunk_scans >= max_chunk_scans
-                                {
-                                    break 'settle_rings;
-                                }
-                                let coord = ChunkCoord::new(cc.x + dx, cc.y + dy);
-                                if !scanned_chunks.insert(coord) {
-                                    continue;
-                                }
-                                chunk_scans += 1;
-                                for b in region.buildings_in_chunk(coord) {
-                                    if non_grid
-                                        && region.is_legacy_building_suppressed(b.id, pinned)
-                                    {
-                                        continue;
-                                    }
-                                    push_plan_units(
-                                        &b,
-                                        s.center,
-                                        false,
-                                        &mut dwellings,
-                                        &mut seen_units,
-                                        &mut workplaces,
-                                        &mut groceries,
-                                        &mut clinics,
-                                        &mut entertainment_venues,
-                                        &mut public_restrooms,
-                                        &mut typed_facilities,
-                                        &mut legacy_buildings_to_index,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if schools.is_empty() && !workplaces.is_empty() {
-                schools.extend(workplaces.iter().copied().step_by(7).take(16));
-            }
-        } else {
-            // `WorldSource::Expedition` (compact test worlds): scan real outpost/shelter buildings
-            // around the player chunk without ever fabricating phantom grassland lots.
-            let center_c = self.player.chunk();
-            for ring in 0..=28i32 {
-                if dwellings.len() >= desired_dwellings {
-                    break;
-                }
-                for dy in -ring..=ring {
-                    for dx in -ring..=ring {
-                        if dx.abs().max(dy.abs()) != ring {
-                            continue;
-                        }
-                        let coord = ChunkCoord::new(center_c.x + dx, center_c.y + dy);
-                        if !self.generator.contains_chunk(coord.origin())
-                            || !scanned_chunks.insert(coord)
-                        {
-                            continue;
-                        }
-                        for b in self.generator.buildings_in_chunk(coord) {
-                            push_plan_units(
-                                &b,
-                                self.player,
-                                true,
-                                &mut dwellings,
-                                &mut seen_units,
-                                &mut workplaces,
-                                &mut groceries,
-                                &mut clinics,
-                                &mut entertainment_venues,
-                                &mut public_restrooms,
-                                &mut typed_facilities,
-                                &mut legacy_buildings_to_index,
-                            );
-                        }
-                    }
-                }
-            }
-            // If an Expedition test requests more agents than ground-floor shelters exist,
-            // assign upper residential storey units inside real discovered buildings.
-            let base_count = dwellings.len();
-            if base_count > 0 && dwellings.len() < desired_dwellings {
-                let mut lvl = 1i8;
-                while dwellings.len() < desired_dwellings && lvl <= 16 {
-                    for i in 0..base_count {
-                        if dwellings.len() >= desired_dwellings {
-                            break;
-                        }
-                        let b_pt = dwellings[i].building;
-                        if !seen_units.insert((b_pt, lvl)) {
-                            continue;
-                        }
-                        let slots: Vec<StoreyPosition> = dwellings[i]
-                            .slots
-                            .iter()
-                            .map(|s| StoreyPosition {
-                                point: s.point,
-                                level: lvl,
-                            })
-                            .collect();
-                        let home = slots.first().copied().unwrap_or(StoreyPosition {
-                            point: b_pt,
-                            level: lvl,
-                        });
-                        dwellings.push(DwellingLot {
-                            building: b_pt,
-                            home,
-                            slots,
-                            district: dwellings[i].district,
-                            beds: dwellings[i].beds,
-                        });
-                    }
-                    lvl += 1;
-                }
-            }
-        }
-
-        if workplaces.is_empty() {
-            workplaces.push(self.player);
-        }
-        if groceries.is_empty() {
-            groceries.push(self.player);
-        }
-
-        if urban_planning {
-            let spec = urban_demographics::demographics_spec();
-            let mut pool = dwellings;
-            let mut district_cultures: rustc_hash::FxHashMap<Point, [u32; 5]> =
-                rustc_hash::FxHashMap::default();
-            let mut draw_idx = 0u64;
-            while self.agents.len() < target_agents && !pool.is_empty() && draw_idx < 50_000 {
-                let mut h = seed ^ draw_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                h ^= h >> 30;
-                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                h ^= h >> 27;
-                draw_idx += 1;
-
-                let sample_pt = pool[(h as usize) % pool.len()].building;
-                let (s_center, s_rad, s_kind, s_base) = settlements_meta
-                    .iter()
-                    .copied()
-                    .min_by_key(|(c, _, _, _)| {
-                        let dx = i64::from(c.x - sample_pt.x);
-                        let dy = i64::from(c.y - sample_pt.y);
-                        dx * dx + dy * dy
-                    })
-                    .unwrap_or((
-                        sample_pt,
-                        400,
-                        worldgen::region::SettlementKind::Town,
-                        worldgen::regional::EconomicBase::AgriculturalMarket,
-                    ));
-                let (sub_kind, quintile) =
-                    urban_demographics::sample_ipf_household(h, s_kind, s_base);
-                let monthly_income = spec.quintile_income_usd[(quintile.clamp(1, 5) - 1) as usize];
-                let ages = sub_kind.sample_member_ages(h.rotate_left(19));
-                let desired_beds = sub_kind.desired_bedrooms(ages.len());
-                let has_kids = sub_kind.has_youth();
-                let hh_culture = ((h >> 40) % 5) as u8;
-                let provisional_dist =
-                    f64::from(sample_pt.x - s_center.x).hypot(f64::from(sample_pt.y - s_center.y));
-                let provisional_val = worldgen::regional::bid_rent_value(
-                    provisional_dist,
-                    f64::from(s_rad),
-                    provisional_dist,
-                    provisional_dist,
-                    0.5,
-                    900.0,
-                );
-                let provisional_t =
-                    worldgen::regional::TransectZone::from_bid_rent(provisional_val);
-                let (owns_home, has_car) = urban_demographics::sample_tenure_and_car(
-                    h.rotate_left(33),
-                    sub_kind,
-                    quintile,
-                    provisional_t,
-                );
-
-                let window = pool.len().min(12);
-                let mut best_pos = 0usize;
-                let mut best_score = f64::NEG_INFINITY;
-                for (wi, lot) in pool.iter().enumerate().take(window) {
-                    let b_pt = lot.building;
-                    let d_pt = lot.district;
-                    let beds = lot.beds;
-                    let dist_cbd =
-                        f64::from(b_pt.x - s_center.x).hypot(f64::from(b_pt.y - s_center.y));
-                    let val = worldgen::regional::bid_rent_value(
-                        dist_cbd,
-                        f64::from(s_rad),
-                        dist_cbd,
-                        urban_demographics::nearest_school(b_pt, &parks).map_or(500.0, |p| {
-                            f64::from(p.x - b_pt.x).hypot(f64::from(p.y - b_pt.y))
-                        }),
-                        0.45,
-                        900.0,
-                    );
-                    let transect = worldgen::regional::TransectZone::from_bid_rent(val);
-                    let dist_school = urban_demographics::nearest_school(b_pt, &schools)
-                        .map_or(900.0, |s| {
-                            f64::from(s.x - b_pt.x).hypot(f64::from(s.y - b_pt.y))
-                        });
-                    let dist_park = urban_demographics::nearest_school(b_pt, &parks)
-                        .map_or(420.0, |p| {
-                            f64::from(p.x - b_pt.x).hypot(f64::from(p.y - b_pt.y))
-                        });
-                    let monthly_rent_usd = 520.0 + val * 1_650.0 + f64::from(beds) * 290.0;
-                    let counts = district_cultures.get(&d_pt).copied().unwrap_or([0; 5]);
-                    let total: u32 = counts.iter().sum();
-                    let same_share = if total > 0 {
-                        f64::from(counts[hh_culture as usize]) / f64::from(total)
-                    } else {
-                        0.50
-                    };
-                    let offer = urban_demographics::DwellingOffer {
-                        building: b_pt,
-                        bedrooms: beds,
-                        monthly_rent_usd,
-                        transect,
-                        dist_transit_m: dist_cbd,
-                        dist_school_m: dist_school,
-                        dist_park_m: dist_park,
-                        culture_tag: ((b_pt.x.wrapping_mul(31) ^ b_pt.y) as u64 % 5) as u8,
-                    };
-                    let jitter = (((h.wrapping_add(wi as u64 * 17) & 0xff) as f64) / 255.0) - 0.5;
-                    let score = urban_demographics::score_dwelling_bid_rent(
-                        monthly_income,
-                        desired_beds,
-                        has_kids,
-                        has_car,
-                        hh_culture,
-                        same_share,
-                        &offer,
-                        jitter,
-                    );
-                    if score > best_score {
-                        best_score = score;
-                        best_pos = wi;
-                    }
-                }
-                let lot = pool.swap_remove(best_pos);
-                let school = if has_kids {
-                    urban_demographics::nearest_school(lot.building, &schools)
-                } else {
-                    None
-                };
-                let fav_third: Vec<Point> = third_places
-                    .iter()
-                    .copied()
-                    .skip((draw_idx as usize) % third_places.len().max(1))
-                    .take(3)
-                    .collect();
-                if self
-                    .households
-                    .generate_ipf_household_with_slots(
-                        seed,
-                        lot.building,
-                        lot.home,
-                        &lot.slots,
-                        lot.district,
-                        lot.beds,
-                        sub_kind,
-                        quintile,
-                        monthly_income,
-                        &ages,
-                        owns_home,
-                        has_car,
-                        hh_culture,
-                        school,
-                        &workplaces,
-                        fav_third,
-                        &mut self.agents,
-                        &mut self.social,
-                    )
-                    .is_some()
-                {
-                    let entry = district_cultures.entry(lot.district).or_insert([0; 5]);
-                    entry[hh_culture as usize] += 1;
-                }
-            }
-            self.community.seed_community_ties(
-                seed,
-                &self.households,
-                &self.agents,
-                &mut self.social,
-                &third_places,
-                &clinics,
-            );
-            for lot in pool.into_iter().take(64) {
-                let offer = urban_demographics::DwellingOffer {
-                    building: lot.building,
-                    bedrooms: lot.beds,
-                    monthly_rent_usd: 520.0 + f64::from(lot.beds) * 290.0,
-                    transect: worldgen::regional::TransectZone::T4GeneralUrban,
-                    dist_transit_m: 260.0,
-                    dist_school_m: 340.0,
-                    dist_park_m: 240.0,
-                    culture_tag: ((lot.building.x.wrapping_mul(31) ^ lot.building.y) as u64 % 5)
-                        as u8,
-                };
-                self.economy.labor_market.register_vacant_dwelling(offer);
-                self.routines.available_dwellings.push(offer);
-            }
-        } else {
-            let mut leftover_dwellings = Vec::new();
-            for lot in dwellings {
-                if self.agents.len() >= target_agents {
-                    if leftover_dwellings.len() < 64 {
-                        leftover_dwellings.push(lot);
-                    }
-                    continue;
-                }
-                self.households.generate_household_with_slots(
-                    seed,
-                    lot.building,
-                    lot.home,
-                    &lot.slots,
-                    lot.district,
-                    lot.beds,
-                    &workplaces,
-                    &mut self.agents,
-                    &mut self.social,
-                );
-            }
-            for lot in leftover_dwellings {
-                let offer = urban_demographics::DwellingOffer {
-                    building: lot.building,
-                    bedrooms: lot.beds,
-                    monthly_rent_usd: 520.0 + f64::from(lot.beds) * 290.0,
-                    transect: worldgen::regional::TransectZone::T3SubUrban,
-                    dist_transit_m: 280.0,
-                    dist_school_m: 360.0,
-                    dist_park_m: 260.0,
-                    culture_tag: ((lot.building.x.wrapping_mul(31) ^ lot.building.y) as u64 % 5)
-                        as u8,
-                };
-                self.economy.labor_market.register_vacant_dwelling(offer);
-                self.routines.available_dwellings.push(offer);
-            }
-        }
-
-        // Index real building & non-grid interior affordances (beds, toilets, showers, vanities,
-        // kitchens, workstations, retail shelves, entertainment seats) + stair portals.
-        let mut indexed_doors = rustc_hash::FxHashSet::default();
-        for fixtures in local_interiors {
-            indexed_doors.insert(fixtures.door);
-            self.index_town_fixtures(&fixtures);
-        }
-        for &bid in &legacy_buildings_to_index {
-            self.index_building_affordances(bid);
-        }
-
-        // Deduplicate venue registries & register real typed worldgen facilities (replacing the
-        // old universal Bread factory loop with full Farms -> Mills/Bakeries/Dairies/SoapPaperWorks
-        // -> Warehouses -> Groceries/Diners/Cafes/Entertainment/Clinics/PublicRestrooms supply chain).
-        let primary_grocery = groceries.first().copied();
-        let primary_warehouse = warehouses.first().copied().or(primary_grocery);
-
-        let scale_stock = |base: u16| -> u16 {
-            ((f64::from(base) * f64::from(retail_stock_scale)).round() as u32)
-                .clamp(1, u32::from(u16::MAX)) as u16
-        };
-        let grocery_seed_cents =
-            ((500_000.0 * f64::from(retail_stock_scale)).round() as i64).clamp(400_000, 650_000);
-        for &shop in &groceries {
-            if !self.economy.grocery_sites.contains(&shop) {
-                self.economy.grocery_sites.push(shop);
-                self.economy.accounts.seed_account(
-                    economy::accounts::AccountId::Business(shop),
-                    grocery_seed_cents,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::Bread,
-                    scale_stock(400),
-                    false,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::Milk,
-                    scale_stock(300),
-                    true,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::Apple,
-                    scale_stock(300),
-                    false,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::Egg,
-                    scale_stock(160),
-                    true,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::SaladGreens,
-                    scale_stock(160),
-                    true,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::Soap,
-                    scale_stock(100),
-                    false,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::BlankPaper,
-                    scale_stock(120),
-                    false,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::Bandage,
-                    scale_stock(40),
-                    false,
-                );
-                self.economy.spoilage.seed_site_item(
-                    shop,
-                    stock::ItemKind::Tea,
-                    scale_stock(40),
-                    false,
-                );
-            }
-            self.routines
-                .facility_roles
-                .entry(shop)
-                .or_insert(economy::FacilityRole::Grocery);
-            self.register_economy_facility(shop, economy::FacilityRole::Grocery, None);
-        }
-
-        for &(site, role) in &typed_facilities {
-            self.routines.facility_roles.entry(site).or_insert(role);
-            let dest = match role {
-                economy::FacilityRole::Farm => primary_warehouse,
-                economy::FacilityRole::Mill
-                | economy::FacilityRole::Bakery
-                | economy::FacilityRole::Dairy
-                | economy::FacilityRole::SoapPaperWorks
-                | economy::FacilityRole::TextileApparelWorks
-                | economy::FacilityRole::Factory => primary_warehouse,
-                economy::FacilityRole::Warehouse => primary_grocery,
-                economy::FacilityRole::Grocery
-                | economy::FacilityRole::ClothingShop
-                | economy::FacilityRole::Laundromat
-                | economy::FacilityRole::Diner
-                | economy::FacilityRole::Cafe
-                | economy::FacilityRole::Entertainment
-                | economy::FacilityRole::Clinic
-                | economy::FacilityRole::PublicRestroom
-                | economy::FacilityRole::School
-                | economy::FacilityRole::Library
-                | economy::FacilityRole::CivicBankPost
-                | economy::FacilityRole::UtilityPlant
-                | economy::FacilityRole::SanitationDepot => None,
-            };
-            if !self
-                .economy
-                .accounts
-                .balances
-                .contains_key(&economy::accounts::AccountId::Business(site))
-            {
-                let seed_bal = match role {
-                    economy::FacilityRole::Farm
-                    | economy::FacilityRole::Mill
-                    | economy::FacilityRole::Bakery
-                    | economy::FacilityRole::Dairy
-                    | economy::FacilityRole::SoapPaperWorks
-                    | economy::FacilityRole::TextileApparelWorks
-                    | economy::FacilityRole::Factory
-                    | economy::FacilityRole::Warehouse => 1_000_000,
-                    economy::FacilityRole::Grocery | economy::FacilityRole::ClothingShop => 500_000,
-                    _ => 250_000,
-                };
-                self.economy
-                    .accounts
-                    .seed_account(economy::accounts::AccountId::Business(site), seed_bal);
-            }
-            self.register_economy_facility(site, role, dest);
-        }
-
-        // Ensure every essential Wave 6 service role has at least 1 real discovered building
-        // even on compact towns, and populate typed venue registries on `self.routines`.
-        let required_roles = [
-            economy::FacilityRole::Clinic,
-            economy::FacilityRole::ClothingShop,
-            economy::FacilityRole::Laundromat,
-            economy::FacilityRole::School,
-            economy::FacilityRole::Library,
-            economy::FacilityRole::CivicBankPost,
-            economy::FacilityRole::UtilityPlant,
-            economy::FacilityRole::SanitationDepot,
-            economy::FacilityRole::TextileApparelWorks,
-        ];
-        for req_role in required_roles {
-            let has_any = self
-                .routines
-                .facility_roles
-                .values()
-                .any(|&r| r == req_role);
-            if !has_any
-                && let Some(&cand) = workplaces.iter().find(|&&p| {
-                    matches!(
-                        self.routines.facility_roles.get(&p),
-                        None | Some(
-                            economy::FacilityRole::Factory
-                                | economy::FacilityRole::PublicRestroom
-                                | economy::FacilityRole::Mill
-                        )
-                    )
-                })
-            {
-                self.routines.facility_roles.insert(cand, req_role);
-                self.economy
-                    .accounts
-                    .ensure_account(economy::accounts::AccountId::Business(cand), 350_000);
-                let dest = if req_role == economy::FacilityRole::TextileApparelWorks {
-                    primary_warehouse
-                } else {
-                    None
-                };
-                self.register_economy_facility(cand, req_role, dest);
-            }
-        }
-
-        let sector_weights = upstream_survey_priors.as_ref().map(|p| {
-            let h = p.worldgen_hint;
-            (
-                h.primary_sector_share_01,
-                h.secondary_sector_share_01,
-                h.tertiary_retail_share_01,
-                h.civic_service_share_01,
-            )
-        });
-        for &wp in &workplaces {
-            if !self
-                .economy
-                .accounts
-                .balances
-                .contains_key(&economy::accounts::AccountId::Business(wp))
-            {
-                self.economy
-                    .accounts
-                    .seed_account(economy::accounts::AccountId::Business(wp), 1_000_000);
-            }
-            let new_role = match self.routines.facility_roles.entry(wp) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let h = (wp.x.wrapping_mul(31) ^ wp.y).unsigned_abs() % 100;
-                    let role = if let Some((prim, sec, _tert, civic)) = sector_weights {
-                        let p_cut = ((prim * 100.0).round() as u32).clamp(10, 45);
-                        let s_cut =
-                            p_cut.saturating_add(((sec * 100.0).round() as u32).clamp(20, 55));
-                        let c_cut =
-                            s_cut.saturating_add(((civic * 100.0).round() as u32).clamp(10, 30));
-                        if h < p_cut {
-                            if (h & 1) == 0 {
-                                economy::FacilityRole::Mill
-                            } else {
-                                economy::FacilityRole::Dairy
-                            }
-                        } else if h < s_cut {
-                            match h % 4 {
-                                0 => economy::FacilityRole::Bakery,
-                                1 => economy::FacilityRole::SoapPaperWorks,
-                                2 => economy::FacilityRole::TextileApparelWorks,
-                                _ => economy::FacilityRole::Factory,
-                            }
-                        } else if h < c_cut {
-                            if (h & 1) == 0 {
-                                economy::FacilityRole::UtilityPlant
-                            } else {
-                                economy::FacilityRole::SanitationDepot
-                            }
-                        } else {
-                            economy::FacilityRole::Factory
-                        }
-                    } else {
-                        match h % 8 {
-                            0 => economy::FacilityRole::Mill,
-                            1 => economy::FacilityRole::Bakery,
-                            2 => economy::FacilityRole::Dairy,
-                            3 => economy::FacilityRole::SoapPaperWorks,
-                            4 => economy::FacilityRole::TextileApparelWorks,
-                            5 => economy::FacilityRole::UtilityPlant,
-                            6 => economy::FacilityRole::SanitationDepot,
-                            _ => economy::FacilityRole::Factory,
-                        }
-                    };
-                    e.insert(role);
-                    Some(role)
-                }
-                std::collections::hash_map::Entry::Occupied(_) => None,
-            };
-            if let Some(role) = new_role {
-                let dest = if role.is_upstream_producer() {
-                    primary_warehouse
-                } else {
-                    None
-                };
-                self.register_economy_facility(wp, role, dest);
-            }
-        }
-
-        // Harvest typed service sites & seed initial role-appropriate stock.
-        let facility_entries: Vec<(Point, economy::FacilityRole)> = self
-            .routines
-            .facility_roles
-            .iter()
-            .map(|(&p, &r)| (p, r))
-            .collect();
-        for (site, role) in facility_entries {
-            match role {
-                economy::FacilityRole::Clinic => {
-                    if !clinics.contains(&site) {
-                        clinics.push(site);
-                    }
-                    if !self.routines.clinics.contains(&site) {
-                        self.routines.clinics.push(site);
-                    }
-                }
-                economy::FacilityRole::ClothingShop => {
-                    if !self.routines.clothing_shops.contains(&site) {
-                        self.routines.clothing_shops.push(site);
-                    }
-                    self.economy
-                        .spoilage
-                        .seed_site_item(site, stock::ItemKind::Cloth, 60, false);
-                    self.economy
-                        .spoilage
-                        .seed_site_item(site, stock::ItemKind::Soap, 20, false);
-                    self.seed_venue_toiletry_stock(site, 12, 24);
-                }
-                economy::FacilityRole::TextileApparelWorks => {
-                    self.economy
-                        .spoilage
-                        .seed_site_item(site, stock::ItemKind::Cloth, 40, false);
-                }
-                economy::FacilityRole::Laundromat => {
-                    if !self.routines.laundromats.contains(&site) {
-                        self.routines.laundromats.push(site);
-                    }
-                    self.economy
-                        .spoilage
-                        .seed_site_item(site, stock::ItemKind::Soap, 40, false);
-                    self.seed_venue_toiletry_stock(site, 12, 24);
-                }
-                economy::FacilityRole::School => {
-                    if !self.routines.schools.contains(&site) {
-                        self.routines.schools.push(site);
-                    }
-                    self.seed_venue_toiletry_stock(site, 12, 24);
-                }
-                economy::FacilityRole::Library => {
-                    if !self.routines.libraries.contains(&site) {
-                        self.routines.libraries.push(site);
-                    }
-                    self.seed_venue_toiletry_stock(site, 12, 24);
-                }
-                economy::FacilityRole::CivicBankPost => {
-                    if !self.routines.civic_bank_posts.contains(&site) {
-                        self.routines.civic_bank_posts.push(site);
-                    }
-                    self.seed_venue_toiletry_stock(site, 12, 24);
-                }
-                economy::FacilityRole::UtilityPlant => {
-                    if !self.routines.utility_plants.contains(&site) {
-                        self.routines.utility_plants.push(site);
-                    }
-                }
-                economy::FacilityRole::SanitationDepot => {
-                    if !self.routines.sanitation_depots.contains(&site) {
-                        self.routines.sanitation_depots.push(site);
-                    }
-                    self.economy
-                        .spoilage
-                        .seed_site_item(site, stock::ItemKind::Soap, 40, false);
-                    self.economy.spoilage.seed_site_item(
-                        site,
-                        stock::ItemKind::BlankPaper,
-                        60,
-                        false,
-                    );
-                    self.seed_venue_toiletry_stock(site, 16, 32);
-                }
-                _ => {}
-            }
-        }
-        for &sch in &schools {
-            if !self.routines.schools.contains(&sch) {
-                self.routines.schools.push(sch);
-            }
-        }
-
-        for &diner in &diners {
-            if !self.routines.diners.contains(&diner) {
-                self.routines.diners.push(diner);
-                self.economy
-                    .spoilage
-                    .seed_site_item(diner, stock::ItemKind::Bread, 60, false);
-                self.economy
-                    .spoilage
-                    .seed_site_item(diner, stock::ItemKind::Egg, 60, true);
-                self.economy
-                    .spoilage
-                    .seed_site_item(diner, stock::ItemKind::Ham, 40, true);
-                self.economy
-                    .spoilage
-                    .seed_site_item(diner, stock::ItemKind::SaladGreens, 50, true);
-                self.economy
-                    .spoilage
-                    .seed_site_item(diner, stock::ItemKind::Milk, 50, true);
-                self.economy
-                    .spoilage
-                    .seed_site_item(diner, stock::ItemKind::Meat, 40, true);
-                self.seed_venue_toiletry_stock(diner, 12, 24);
-            }
-        }
-        for &ent in &entertainment_venues {
-            if !self.routines.entertainment_venues.contains(&ent) {
-                self.routines.entertainment_venues.push(ent);
-                self.seed_venue_toiletry_stock(ent, 12, 24);
-            }
-        }
-        for &clinic in &clinics {
-            self.economy
-                .spoilage
-                .seed_site_item(clinic, stock::ItemKind::Bandage, 60, false);
-            self.economy
-                .spoilage
-                .seed_site_item(clinic, stock::ItemKind::Antiseptic, 40, false);
-            self.economy
-                .spoilage
-                .seed_site_item(clinic, stock::ItemKind::Soap, 40, false);
-            self.seed_venue_toiletry_stock(clinic, 12, 24);
-        }
-        for &rr in &public_restrooms {
-            if self.is_indoor_or_building_tile(rr) && !self.routines.public_restrooms.contains(&rr)
-            {
-                self.routines.public_restrooms.push(rr);
-                self.seed_venue_toiletry_stock(rr, 12, 24);
-            }
-        }
-
-        // Seed economy pantries, bath toiletries, personal domestic items, per-agent wallets,
-        // litter bins, adult-only workplace rosters (strictly ZERO Youth/Retiree factory jobs!),
-        // AND live circadian daily routine chains aligned to FacilityRole::open_hours!
-        type ChainSeed = (
-            agents::AgentId,
-            Point,
-            Option<Point>,
-            Option<Point>,
-            Option<economy::FacilityRole>,
-        );
-        type JobAssignment = (
-            agents::AgentId,
-            Option<Point>,
-            Option<economy::FacilityRole>,
-            i64,
-        );
-        let mut chain_seeds: Vec<ChainSeed> = Vec::new();
-        let mut job_assignments: Vec<JobAssignment> = Vec::new();
-        let mut home_toiletry_sites: Vec<Point> = Vec::new();
-        let mut member_wallets: Vec<(u64, i64)> = Vec::new();
-        let mut home_buildings_to_index: Vec<Point> = Vec::new();
-        let mut remaining_priority_sites: Vec<(Point, economy::FacilityRole)> = self
-            .routines
-            .clinics
-            .iter()
-            .take(2)
-            .map(|&p| (p, economy::FacilityRole::Clinic))
-            .chain(
-                self.routines
-                    .sanitation_depots
-                    .iter()
-                    .take(2)
-                    .map(|&p| (p, economy::FacilityRole::SanitationDepot)),
-            )
-            .chain(
-                self.routines
-                    .utility_plants
-                    .iter()
-                    .take(2)
-                    .map(|&p| (p, economy::FacilityRole::UtilityPlant)),
-            )
-            .chain(
-                self.routines
-                    .clothing_shops
-                    .iter()
-                    .take(2)
-                    .map(|&p| (p, economy::FacilityRole::ClothingShop)),
-            )
-            .chain(
-                self.routines
-                    .schools
-                    .iter()
-                    .take(2)
-                    .map(|&p| (p, economy::FacilityRole::School)),
-            )
-            .chain(
-                self.routines
-                    .libraries
-                    .iter()
-                    .take(1)
-                    .map(|&p| (p, economy::FacilityRole::Library)),
-            )
-            .collect();
-        let priority_site_total = remaining_priority_sites.len();
-        // Steer working-age adult employment ratio directly from the P19 upstream survey prior
-        // & worldgen density budget (clamped cleanly so LaborMarketState always retains a live
-        // 10%..30% hiring reserve while matching survey labor participation).
-        let target_lfp = match (upstream_survey_priors.as_ref(), survey_density_budget) {
-            (Some(p), Some(b)) => {
-                ((p.survey_labor_participation_01 * 0.70 + b.target_labor_participation_01 * 0.30)
-                    .clamp(0.70, 0.88)) as f64
-            }
-            (Some(p), None) => f64::from(p.survey_labor_participation_01.clamp(0.70, 0.88)),
-            (None, Some(b)) => f64::from(b.target_labor_participation_01.clamp(0.70, 0.88)),
-            (None, None) => 0.875,
-        };
-        let mut adult_seen_count = 0usize;
-        let mut adult_employed_count = 0usize;
-        for h in &self.households.households {
-            self.economy.waste.register_bin(h.home, h.building, 24);
-            for &(item, qty, refrig) in &households::STARTER_PANTRY_ITEMS {
-                self.economy
-                    .spoilage
-                    .seed_site_item(h.home.point, item, qty, refrig);
-            }
-            home_toiletry_sites.push(h.home.point);
-            if home_buildings_to_index.len() < 128 && !home_buildings_to_index.contains(&h.building)
-            {
-                home_buildings_to_index.push(h.building);
-            }
-            households::seed_household_starter_items(&mut self.agents, h);
-            let demo = self.households.demographics.get(&h.id);
-            let third = demo
-                .and_then(|d| d.third_places.first().copied())
-                .or_else(|| {
-                    entertainment_venues
-                        .iter()
-                        .chain(diners.iter())
-                        .chain(parks.iter())
-                        .chain(third_places.iter())
-                        .chain(groceries.iter())
-                        .copied()
-                        .min_by_key(|&p| {
-                            p.x.abs_diff(h.home.point.x) + p.y.abs_diff(h.home.point.y)
-                        })
-                });
-            for (m_idx, m) in h.members.iter().enumerate() {
-                let start_wallet = match m.bracket {
-                    households::AgeBracket::Youth => 2_000,
-                    households::AgeBracket::Adult => 6_000,
-                    households::AgeBracket::Retiree => 8_000,
-                };
-                member_wallets.push((m.stable_id.max(1), start_wallet));
-                let own_home = h.slot_for_member(m_idx).point;
-                match m.bracket {
-                    households::AgeBracket::Youth | households::AgeBracket::Retiree => {
-                        // Youth (<18) attend school; Retirees (>=65) live on pension 閳?ZERO factory jobs!
-                        job_assignments.push((m.agent, None, None, 0));
-                        chain_seeds.push((m.agent, own_home, None, third, None));
-                    }
-                    households::AgeBracket::Adult => {
-                        let cur_adult_idx = adult_seen_count;
-                        adult_seen_count += 1;
-                        let local_priority_pos =
-                            remaining_priority_sites.iter().position(|&(p, _)| {
-                                p.x.abs_diff(own_home.x)
-                                    .saturating_add(p.y.abs_diff(own_home.y))
-                                    <= 240
-                            });
-                        // Steer adult employment ratio toward the P19 survey labor participation
-                        // prior while leaving a dynamic hiring reserve for LaborMarketState.
-                        let target_employed_so_far =
-                            ((adult_seen_count as f64) * target_lfp).round() as usize;
-                        let defer_to_hiring_pool = local_priority_pos.is_none()
-                            && cur_adult_idx >= priority_site_total
-                            && adult_employed_count >= target_employed_so_far;
-                        if defer_to_hiring_pool {
-                            job_assignments.push((m.agent, None, None, 0));
-                            chain_seeds.push((m.agent, own_home, None, third, None));
-                        } else {
-                            let (assigned_wp, assigned_role) = if let Some(pos) = local_priority_pos
-                            {
-                                let (p, r) = remaining_priority_sites.remove(pos);
-                                (Some(p), Some(r))
-                            } else {
-                                let wp_opt = m
-                                    .workplace
-                                    .filter(|&w| {
-                                        w.x.abs_diff(own_home.x)
-                                            .saturating_add(w.y.abs_diff(own_home.y))
-                                            <= 240
-                                    })
-                                    .or_else(|| {
-                                        workplaces
-                                            .iter()
-                                            .copied()
-                                            .filter(|&w| {
-                                                w.x.abs_diff(own_home.x)
-                                                    .saturating_add(w.y.abs_diff(own_home.y))
-                                                    <= 240
-                                            })
-                                            .min_by_key(|&w| {
-                                                w.x.abs_diff(own_home.x)
-                                                    .saturating_add(w.y.abs_diff(own_home.y))
-                                            })
-                                    });
-                                let role_opt = wp_opt
-                                    .and_then(|wp| self.routines.facility_roles.get(&wp).copied());
-                                (wp_opt, role_opt)
-                            };
-                            if let Some(wp) = assigned_wp {
-                                adult_employed_count += 1;
-                                self.economy
-                                    .production
-                                    .assign_worker(wp, m.agent, Some(h.id));
-                            }
-                            let wage = assigned_role.map_or(0, |r| r.hourly_wage_cents());
-                            job_assignments.push((m.agent, assigned_wp, assigned_role, wage));
-                            chain_seeds.push((
-                                m.agent,
-                                own_home,
-                                assigned_wp,
-                                third,
-                                assigned_role,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        for (agent, wp, role, wage) in job_assignments {
-            let _ = self.households.assign_member_job(agent, wp, role, wage);
-        }
-        for hp in home_toiletry_sites {
-            self.seed_venue_toiletry_stock(
-                hp,
-                households::STARTER_HOME_TOILET_PAPER_ROLLS,
-                households::STARTER_HOME_SOAP_USES,
-            );
-        }
-        for (sid, wallet_cents) in member_wallets {
-            self.ensure_agent_wallet(sid, wallet_cents);
-        }
-        for hb in home_buildings_to_index {
-            if !indexed_doors.insert(hb) {
-                continue;
-            }
-            if let Some((_, fx)) = self.resolve_non_grid_at(hb) {
-                self.index_town_fixtures(&fx);
-            } else {
-                self.index_building_affordances(hb);
-            }
-        }
-        for (agent, home_pt, day_dest, third_pt, role_opt) in chain_seeds {
-            self.init_seeded_daily_chain(agent, home_pt, day_dest);
-            if let Some(st) = self.routines.agents.get_mut(&agent) {
-                st.third_place = third_pt;
-                // Align shift template with FacilityRole::open_hours so daytime-only venues
-                // (schools, shops, libraries, offices, farms, mills) don't run phantom night shifts!
-                if let (Some(chain), Some(role)) = (st.chain.as_mut(), role_opt) {
-                    let (open_m, close_m) = role.open_hours();
-                    if close_m <= 22 * 60 && open_m >= 6 * 60 {
-                        chain.shift = if (u64::from(agent.0) & 1) == 0 {
-                            clock::ShiftTemplate::Day
-                        } else {
-                            clock::ShiftTemplate::Early
-                        };
-                        chain.alarm_minute = chain.shift.wake_minute();
-                        chain.bedtime_minute = chain.shift.bedtime_minute();
-                        st.alarm_minute = Some(chain.alarm_minute);
-                    }
-                }
-            }
-        }
-        self.seed_economy_baseline(25_000);
-        self.spawn_household_commute_vehicles();
-        self.seed_wildlife_around(self.player);
-        if matches!(self.worldgen(), WorldSource::Region(_)) {
-            self.ensure_farcamp_wave();
-        }
-        self.survey_priors = upstream_survey_priors;
-        self.survey_quota_verification = self.verify_survey_demographic_quotas();
     }
 
     /// Read-only access to the attached `P21` *Farcamp* reversible wilderness wave-ecology field
@@ -6502,9 +4720,16 @@ impl Sandbox {
     /// Spawn physical household-owned `ParkedVehicle`s (`Car` for `has_car` households and
     /// `Bicycle` for selected car-free adult households) at valid residential curb/road/driveway
     /// bays strictly clear of doors so NPC commuters drive real vehicles on the road network.
-    fn spawn_household_commute_vehicles(&mut self) {
-        let mut spawned_cars = 0usize;
-        let mut spawned_bikes = 0usize;
+    fn spawn_household_commute_vehicles(&mut self, first: usize) {
+        let owned = |kind| {
+            self.parking
+                .vehicles
+                .values()
+                .filter(|v| v.owner_household.is_some() && v.kind == kind)
+                .count()
+        };
+        let mut spawned_cars = owned(nav::VehicleKind::Car);
+        let mut spawned_bikes = owned(nav::VehicleKind::Bicycle);
         let mut owned_households: rustc_hash::FxHashSet<u64> = self
             .parking
             .vehicles
@@ -6521,6 +4746,7 @@ impl Sandbox {
             .households
             .households
             .iter()
+            .skip(first)
             .filter_map(|h| {
                 let has_adult = h
                     .members
@@ -6603,8 +4829,12 @@ impl Sandbox {
                                 }
                                 _ => !self.is_restricted_vehicle_zone(pt),
                             };
-                            if ok_surface && self.ground_is_walkable_without_stretcher(pt) {
-                                spot = Some((pt, ((hh_id % 4) as u8)));
+                            let facing = (hh_id % 4) as u8;
+                            if ok_surface
+                                && self.ground_is_walkable_without_stretcher(pt)
+                                && self.parking_exit(pt, kind, facing, true).is_some()
+                            {
+                                spot = Some((pt, facing));
                                 break 'scan;
                             }
                         }
@@ -6754,78 +4984,14 @@ impl Sandbox {
         }
 
         // Periodic household relocation toward closer jobs / better bid-rent fit (every 360 ticks).
-        if tick >= self.routines.last_relocation_tick.saturating_add(360)
-            && !self.routines.available_dwellings.is_empty()
-        {
-            self.routines.last_relocation_tick = tick;
-            let candidates = self.routines.available_dwellings.clone();
-            let moved = self.evaluate_household_relocations(&candidates);
-            if moved > 0 {
-                let mut relocated_agents: Vec<(agents::AgentId, Point)> = Vec::new();
-                for h_idx in 0..self.households.households.len() {
-                    let bldg = self.households.households[h_idx].building;
-                    let home_sp = self.households.households[h_idx].home;
-                    let slots_stale = self.households.households[h_idx]
-                        .member_slots
-                        .first()
-                        .is_none_or(|s| {
-                            s.point
-                                .x
-                                .abs_diff(bldg.x)
-                                .saturating_add(s.point.y.abs_diff(bldg.y))
-                                > 24
-                        });
-                    if slots_stale {
-                        let new_slots = if let Some((_, fx)) = self.resolve_non_grid_at(bldg) {
-                            let mut s: Vec<StoreyPosition> = fx
-                                .beds
-                                .iter()
-                                .chain(fx.dining_seats.iter())
-                                .map(|a| StoreyPosition {
-                                    point: a.point,
-                                    level: a.level,
-                                })
-                                .take(5)
-                                .collect();
-                            if s.is_empty() {
-                                s.push(StoreyPosition {
-                                    point: fx.entry,
-                                    level: 0,
-                                });
-                            }
-                            s
-                        } else {
-                            vec![home_sp]
-                        };
-                        let h = &mut self.households.households[h_idx];
-                        h.home = new_slots[0];
-                        h.member_slots = new_slots;
-                    }
-                    let h = &self.households.households[h_idx];
-                    for (i, m) in h.members.iter().enumerate() {
-                        relocated_agents.push((m.agent, h.slot_for_member(i).point));
-                    }
-                }
-                for (agent, home_pt) in relocated_agents {
-                    if let Some(st) = self.routines.agents.get_mut(&agent)
-                        && let Some(chain) = st.chain.as_mut()
-                        && chain.home != home_pt
-                    {
-                        chain.home = home_pt;
-                        self.routines.circuits.remove(&agent);
-                    }
-                }
-            }
-        }
-
-        self.households.step_family_dinners_with_pantry(
+        self.households.step_family_dinners_inner(
             day,
             clock.minute_of_day,
             tick,
             &mut self.agents,
             &mut self.social,
-            &mut self.economy.spoilage,
-            &mut self.economy.waste,
+            Some((&mut self.economy.spoilage, &mut self.economy.waste)),
+            Some(&self.routines.home_floors),
         );
         if tick.is_multiple_of(360) || (slice > 1 && tick / 360 > tick.saturating_sub(slice) / 360)
         {

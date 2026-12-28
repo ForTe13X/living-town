@@ -211,7 +211,21 @@ impl Axis {
             ));
         }
         for track in world.rail_segments_in_chunk(c) {
-            axes.push(Self::new(at(track.from), at(track.to), 2.0));
+            axes.push(Self::new(at(track.from), at(track.to), 3.));
+        }
+        let center = at(c.origin()).map(|x| x + 0.5 * f64::from(CHUNK_SIZE - 1));
+        for a in world.station_accesses() {
+            let station = a.station;
+            let [x, z] = at(station.id);
+            if (center[0] - x).abs().max((center[1] - z).abs()) > 128. {
+                continue;
+            }
+            axes.push(Self::new(
+                at(station.at(-23, 0)),
+                at(station.at(23, 0)),
+                5.5,
+            ));
+            axes.push(Self::new(at(a.boarding), at(a.street), 1.10));
         }
         let mut line = |points: &[Xz], hw| {
             axes.extend(points.windows(2).map(|p| Self::new(p[0], p[1], hw)));

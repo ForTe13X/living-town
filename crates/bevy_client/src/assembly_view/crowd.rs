@@ -4861,7 +4861,6 @@ pub(crate) fn sync(
             agents_scratch,
             agent_ground_speeds,
             plan_scratch,
-            lod_tier_memory,
             prev_vat_positions,
             lod0_heroes,
             lod1_mid_rigs,
@@ -5202,15 +5201,17 @@ pub(crate) fn sync(
         );
 
         if !deferred_to_vat.is_empty() {
-            plan_scratch
-                .lod0_ids
-                .retain(|id| !deferred_to_vat.contains(id));
+            // A queued spawn is a temporary draw substitution, not movement
+            // across a distance band. Keep the planner's hysteresis state:
+            // otherwise stationary actors at the far side of the band never
+            // regain their tier when the rig budget becomes available.
+            let deferred: rustc_hash::FxHashSet<_> = deferred_to_vat.iter().copied().collect();
+            plan_scratch.lod0_ids.retain(|id| !deferred.contains(id));
             plan_scratch
                 .lod1_mid_ids
-                .retain(|id| !deferred_to_vat.contains(id));
+                .retain(|id| !deferred.contains(id));
             plan_scratch.lod1_mid_count = plan_scratch.lod1_mid_ids.len();
             for &id in &deferred_to_vat {
-                lod_tier_memory.insert(id, CrowdTier::Lod2Vat);
                 if let Some(&agent) = agent_by_id.get(&id) {
                     let inst = build_crowd_instance(
                         agent,

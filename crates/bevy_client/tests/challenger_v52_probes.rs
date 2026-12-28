@@ -13,7 +13,7 @@ use bevy_client::{
         LegacyClerkBody,
         crowd::{
             CrowdAgentInput, CrowdBatch, CrowdClip, CrowdFeed, CrowdState, MAX_LOD0_HERO_ENTITIES,
-            MAX_LOD1_MID_ENTITIES, MAX_VISIBLE_CROWD_INSTANCES,
+            MAX_LOD1_MID_ENTITIES, MAX_SKELETAL_RIG_SPAWNS_PER_FRAME, MAX_VISIBLE_CROWD_INSTANCES,
         },
     },
     character_cast::ResidentMeshAssembler,
@@ -132,7 +132,9 @@ fn probe_five_tier_crowd_4000_plus_and_zero_legacy_clerk_capsules() {
     app.cleanup();
 
     // Populate 6,000 agents spanning all 5 LOD tiers (including > 4,000 VAT citizens)
-    let focus = Vec3::ZERO;
+    // Feed positions share the player's rebased render frame. The chunk
+    // origin can be tens of metres from the centre of the distance bands.
+    let focus = bevy_client::assembly_view::crowd::focus_for(app.world().resource::<Expedition>());
     let mut agents = Vec::with_capacity(6_000);
     for i in 0..6_000usize {
         let radius = if i < 40 {
@@ -162,8 +164,25 @@ fn probe_five_tier_crowd_4000_plus_and_zero_legacy_clerk_capsules() {
         });
     }
     app.world_mut().resource_mut::<CrowdFeed>().agents = agents;
-    for _ in 0..3 {
+    // Runtime streams a bounded number of skeletal rigs per frame. Every
+    // citizen awaiting a rig must still be visible in an instanced batch.
+    let capacity = MAX_LOD0_HERO_ENTITIES + MAX_LOD1_MID_ENTITIES;
+    let mut previous = 0;
+    for frame in 1..=capacity.div_ceil(MAX_SKELETAL_RIG_SPAWNS_PER_FRAME) {
         app.update();
+        let t = &app.world().resource::<CrowdState>().telemetry;
+        let rigs = t.lod0_hero_count + t.lod1_mid_count;
+        assert_eq!(
+            rigs,
+            (previous + MAX_SKELETAL_RIG_SPAWNS_PER_FRAME).min(capacity),
+            "rig budget at frame {frame}"
+        );
+        assert_eq!(
+            rigs + t.lod1_vat_count + t.lod2_impostor_count,
+            t.total_visible,
+            "visible population at frame {frame}"
+        );
+        previous = rigs;
     }
 
     let world = app.world_mut();

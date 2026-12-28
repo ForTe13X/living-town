@@ -2,6 +2,8 @@
 
 #![warn(clippy::unwrap_used)]
 
+mod offers;
+
 use crate::agents::{
     AgentId, FLAG_IN_TRANSIT, FLAG_SLEEPING, TrajectorySample, atomic_code, venue_tag,
 };
@@ -53,10 +55,11 @@ pub enum PlayerFixtureActionKind {
     WardrobeChange,
     CleanRestroom,
     RepairUtility,
+    HotelReception,
 }
 
 impl PlayerFixtureActionKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Toilet,
         Self::Shower,
         Self::Vanity,
@@ -73,6 +76,7 @@ impl PlayerFixtureActionKind {
         Self::WardrobeChange,
         Self::CleanRestroom,
         Self::RepairUtility,
+        Self::HotelReception,
     ];
 
     pub const fn prompt_label(self) -> &'static str {
@@ -89,6 +93,7 @@ impl PlayerFixtureActionKind {
             Self::ClinicTreatment => "Visit Clinic",
             Self::LaundryWash => "Wash Laundry",
             Self::BankPostal => "Bank / Post",
+            Self::HotelReception => "Hotel Reception",
             Self::LibraryStudy => "Study",
             Self::WardrobeChange => "Change Clothes",
             Self::CleanRestroom => "Clean Restroom",
@@ -109,7 +114,7 @@ impl PlayerFixtureActionKind {
             Self::Workstation => atomic_code::WORK_SHIFT,
             Self::ClinicTreatment => atomic_code::SEEK_MEDICAL,
             Self::LaundryWash => atomic_code::DO_LAUNDRY,
-            Self::BankPostal => atomic_code::CIVIC_ERRAND,
+            Self::BankPostal | Self::HotelReception => atomic_code::CIVIC_ERRAND,
             Self::LibraryStudy => atomic_code::VISIT_LIBRARY,
             Self::WardrobeChange => atomic_code::CHANGE_CLOTHES,
             Self::CleanRestroom => atomic_code::CLEAN_RESTROOM,
@@ -184,7 +189,7 @@ pub struct InspectedAgentLiveSnapshot {
     pub work_role_code: u8,
 }
 
-const RETAIL_PRIORITY_ITEMS: [ItemKind; 26] = [
+const RETAIL_PRIORITY_ITEMS: [ItemKind; 27] = [
     ItemKind::Bread,
     ItemKind::Milk,
     ItemKind::Apple,
@@ -211,6 +216,7 @@ const RETAIL_PRIORITY_ITEMS: [ItemKind; 26] = [
     ItemKind::BatteryPack,
     ItemKind::CastIronPan,
     ItemKind::CutFlowers,
+    ItemKind::Paperback,
 ];
 
 const HOME_COOK_ITEMS: [ItemKind; 15] = [
@@ -307,7 +313,10 @@ fn map_affordance_to_player_fixture(
     })
 }
 
-fn default_fixture_cost_cents(kind: PlayerFixtureActionKind, role: Option<FacilityRole>) -> i64 {
+pub(super) fn default_fixture_cost_cents(
+    kind: PlayerFixtureActionKind,
+    role: Option<FacilityRole>,
+) -> i64 {
     match kind {
         PlayerFixtureActionKind::DinerSeat => match role {
             Some(FacilityRole::Cafe) => 450,
@@ -341,53 +350,37 @@ impl Sandbox {
         role: Option<FacilityRole>,
     ) -> Option<PlayerUsableFixture> {
         let kind = map_affordance_to_player_fixture(kind, role)?;
-        let cost = default_fixture_cost_cents(kind, role);
-        let cost_cents = if kind == PlayerFixtureActionKind::ShopShelf {
-            self.cheapest_stocked_retail_price(building).unwrap_or(cost)
-        } else {
-            cost
-        };
-        Some(PlayerUsableFixture {
+        Some(self.price_fixture(kind, at, building, role))
+    }
+
+    fn price_fixture(
+        &self,
+        kind: PlayerFixtureActionKind,
+        at: StoreyPosition,
+        building: Point,
+        role: Option<FacilityRole>,
+    ) -> PlayerUsableFixture {
+        let mut result = PlayerUsableFixture {
             kind,
             at,
             building,
             label: kind.prompt_label(),
-            cost_cents,
-        })
+            cost_cents: default_fixture_cost_cents(kind, role),
+        };
+        if kind == PlayerFixtureActionKind::ShopShelf {
+            if let Some(item) = self.first_stocked_retail_item(building) {
+                result.label = item.label();
+                result.cost_cents = self.economy.prices.price_cents(building, item);
+            } else {
+                result.label = "Sold out";
+                result.cost_cents = 0;
+            }
+        }
+        result
     }
 
     /// Resolve unindexed and indexed interiors identically. A blocked
     /// fitting or a wall cannot be bypassed by the facility at its address.
-    fn town_prompt(
-        &self,
-        fx: &NonGridInteriorFixtures,
-        from: StoreyPosition,
-        at: StoreyPosition,
-        agent: AgentId,
-    ) -> Option<PlayerUsableFixture> {
-        if from.level != at.level
-            || !fx.walkable(from.level, from.point)
-            || (at != from && !fx.allows_step(at.level, from.point, at.point))
-        {
-            return None;
-        }
-        let service = AffordanceKind::town_service(fx, at)?;
-        if self.ai_state.affordances.at_position(at).any(|a| {
-            a.building == fx.door
-                && a.kind == service
-                && !a.is_available_at(self.inhabitant_tick(), Some(agent))
-        }) {
-            return None;
-        }
-        let role = if fx.role.use_on_floor(at.level) != fx.role {
-            None
-        } else {
-            self.routines.facility_roles.get(&fx.door).copied()
-        };
-        self.fixture_prompt(service, at, fx.door, role)
-    }
-
-    /// Discover a player-usable fixture at or next to the given position.
     pub fn player_usable_fixture_at(&self, point: Point) -> Option<PlayerUsableFixture> {
         self.player_usable_fixture_at_storey(StoreyPosition {
             point,
@@ -421,13 +414,17 @@ impl Sandbox {
         ];
 
         if let Some((_, fx)) = self.resolve_non_grid_at(at.point) {
-            return probes
-                .into_iter()
-                .find_map(|probe| self.town_prompt(&fx, at, probe, self.active_protagonist_id));
+            return probes.into_iter().find_map(|probe| {
+                self.town_offer(&fx, at, probe, self.active_protagonist_id)
+                    .map(|offer| offer.prompt)
+            });
         }
 
         // Only query this storey and the four adjacent cells. A global
         // nearest-by-kind query can select the wrong side of a partition.
+        if let Some(offer) = self.counter_offer(at, self.active_protagonist_id) {
+            return Some(offer.prompt);
+        }
         let reachable = |p: &StoreyPosition| !self.is_non_grid_door_or_interior(p.point);
         if let Some(fixture) = probes
             .iter()
@@ -435,6 +432,18 @@ impl Sandbox {
             .flat_map(|&probe| self.ai_state.affordances.at_position(probe))
             .filter(|a| a.is_available_at(self.inhabitant_tick(), Some(self.active_protagonist_id)))
             .filter_map(|a| {
+                if self.has_checkout(a.building)
+                    && (matches!(
+                        a.kind,
+                        AffordanceKind::CafeTable
+                            | AffordanceKind::ShopCounter
+                            | AffordanceKind::RetailShelf
+                            | AffordanceKind::ApparelRack
+                            | AffordanceKind::ToiletryShelf
+                    ) || !self.touches_service(at, a.at, a.building))
+                {
+                    return None;
+                }
                 let role = self.routines.facility_roles.get(&a.building).copied();
                 let prompt = self.fixture_prompt(a.kind, a.at, a.building, role)?;
                 Some(((a.at != at, a.kind, a.id), prompt))
@@ -444,37 +453,36 @@ impl Sandbox {
         {
             return Some(fixture);
         }
-        if let WorldSource::Region(region) = self.worldgen() {
-            if at.level == 0 {
-                for probe in probes {
-                    if let Some(bid) = self.effective_building_id_at(probe.point)
-                        && let Some(plan) = region
-                            .buildings_in_chunk(bid.chunk())
-                            .into_iter()
-                            .find(|p| p.id == bid)
-                    {
-                        let role = self.routines.facility_roles.get(&bid).copied();
-                        for slot in region.building_fixtures(&plan) {
-                            let dist = slot
-                                .point
-                                .x
-                                .abs_diff(at.point.x)
-                                .saturating_add(slot.point.y.abs_diff(at.point.y));
-                            if dist <= 1
-                                && let Some(ak) = AffordanceKind::from_fixture(slot.kind)
-                                && let Some(pkind) = map_affordance_to_player_fixture(ak, role)
-                            {
-                                return Some(PlayerUsableFixture {
-                                    kind: pkind,
-                                    at: StoreyPosition {
-                                        point: slot.point,
-                                        level: 0,
-                                    },
-                                    building: bid,
-                                    label: pkind.prompt_label(),
-                                    cost_cents: default_fixture_cost_cents(pkind, role),
-                                });
-                            }
+        if let WorldSource::Region(region) = self.worldgen()
+            && at.level == 0
+        {
+            for probe in probes {
+                if let Some(bid) = self.effective_building_id_at(probe.point)
+                    && let Some(plan) = region
+                        .buildings_in_chunk(bid.chunk())
+                        .into_iter()
+                        .find(|p| p.id == bid)
+                {
+                    let role = self.routines.facility_roles.get(&bid).copied();
+                    for slot in region.building_fixtures(&plan) {
+                        let dist = slot
+                            .point
+                            .x
+                            .abs_diff(at.point.x)
+                            .saturating_add(slot.point.y.abs_diff(at.point.y));
+                        if dist <= 1
+                            && let Some(ak) = AffordanceKind::from_fixture(slot.kind)
+                            && let Some(pkind) = map_affordance_to_player_fixture(ak, role)
+                        {
+                            return Some(self.price_fixture(
+                                pkind,
+                                StoreyPosition {
+                                    point: slot.point,
+                                    level: 0,
+                                },
+                                bid,
+                                role,
+                            ));
                         }
                     }
                 }
@@ -483,9 +491,14 @@ impl Sandbox {
 
         // Standalone economy stops have no fitted floor.
         for probe in probes.into_iter().filter(reachable) {
+            if self.has_checkout(probe.point) {
+                continue;
+            }
             if let Some(&role) = self.routines.facility_roles.get(&probe.point) {
                 let pkind = match role {
-                    FacilityRole::Grocery => PlayerFixtureActionKind::ShopShelf,
+                    FacilityRole::HardwareStore
+                    | FacilityRole::Bookshop
+                    | FacilityRole::Grocery => PlayerFixtureActionKind::ShopShelf,
                     FacilityRole::ClothingShop => PlayerFixtureActionKind::WardrobeChange,
                     FacilityRole::Laundromat => PlayerFixtureActionKind::LaundryWash,
                     FacilityRole::Diner | FacilityRole::Cafe => PlayerFixtureActionKind::DinerSeat,
@@ -505,29 +518,21 @@ impl Sandbox {
                     | FacilityRole::SoapPaperWorks
                     | FacilityRole::TextileApparelWorks
                     | FacilityRole::Factory
+                    | FacilityRole::Hotel
                     | FacilityRole::Warehouse => PlayerFixtureActionKind::Workstation,
                 };
-                return Some(PlayerUsableFixture {
-                    kind: pkind,
-                    at: probe,
-                    building: probe.point,
-                    label: pkind.prompt_label(),
-                    cost_cents: default_fixture_cost_cents(pkind, Some(role)),
-                });
+                return Some(self.price_fixture(pkind, probe, probe.point, Some(role)));
             }
         }
         None
     }
 
-    fn cheapest_stocked_retail_price(&self, shop: Point) -> Option<i64> {
+    fn first_stocked_retail_item(&self, shop: Point) -> Option<ItemKind> {
         RETAIL_PRIORITY_ITEMS
-            .iter()
-            .filter(|&&item| self.economy.spoilage.site_qty(shop, item) > 0)
-            .map(|&item| self.economy.prices.price_cents(shop, item))
-            .min()
+            .into_iter()
+            .find(|&item| self.economy.spoilage.site_qty(shop, item) > 0)
     }
 
-    /// Currently active fixture action for the active protagonist, if any.
     pub fn player_active_fixture_action(&self) -> Option<PlayerFixtureActionKind> {
         let active = self.active_protagonist_id;
         self.routines
@@ -569,33 +574,56 @@ impl Sandbox {
         }
         // Prompts can outlive a step, a stair transition or another user's
         // claim. Validate before interrupting work or touching anyone's wallet.
+        let denied = |reason: &str| PlayerFixtureActionOutcome {
+            kind: fixture.kind,
+            at: fixture.at,
+            accepted: false,
+            cost_cents: 0,
+            earned_cents: 0,
+            summary: reason.to_owned(),
+        };
         let mut claim = None;
-        let fixture = if let Some((_, fx)) =
+        let here = self.agent_position(agent);
+        let offer = if let Some((_, fx)) =
             self.resolve_non_grid_at(fixture.at.point).or_else(|| {
                 self.resolve_non_grid_at(fixture.building)
                     .filter(|(_, fx)| fx.door == fixture.building)
             }) {
-            let checked = self
-                .town_prompt(&fx, self.agent_position(agent), fixture.at, agent)
-                .filter(|p| p.building == fixture.building && p.kind == fixture.kind);
-            let denied = |reason: &str| PlayerFixtureActionOutcome {
-                kind: fixture.kind,
-                at: fixture.at,
-                accepted: false,
-                cost_cents: 0,
-                earned_cents: 0,
-                summary: reason.to_owned(),
-            };
-            let Some(checked) = checked else {
+            let Some(offer) = self.town_offer(&fx, here, fixture.at, agent) else {
                 return denied("Fixture is unavailable or out of reach");
             };
-            let service = AffordanceKind::town_service(&fx, fixture.at);
             self.index_town_fixtures(&fx);
+            Some(offer)
+        } else if self.has_checkout(fixture.building)
+            && matches!(
+                fixture.kind,
+                PlayerFixtureActionKind::ShopShelf
+                    | PlayerFixtureActionKind::DinerSeat
+                    | PlayerFixtureActionKind::WardrobeChange
+            )
+        {
+            let Some(offer) = self.counter_offer(here, agent) else {
+                return denied("Stand at an available counter");
+            };
+            Some(offer)
+        } else {
+            None
+        };
+        if let Some(offer) = offer {
+            if offer.prompt != fixture {
+                return denied("The offer changed. Check the current item and price.");
+            }
+            if let Some(reason) = offer.unavailable {
+                return denied(reason);
+            }
+            if fixture.cost_cents > 0 && self.register_closed(fixture.building) {
+                return denied("This business is closed");
+            }
             let Some(binding) = self
                 .ai_state
                 .affordances
                 .at_position(fixture.at)
-                .find(|a| a.building == fx.door && Some(a.kind) == service)
+                .find(|a| a.building == fixture.building && a.kind == offer.service)
             else {
                 return denied("Fixture is no longer installed");
             };
@@ -606,17 +634,38 @@ impl Sandbox {
                 return denied("No power at this fixture");
             }
             claim = Some(binding.id);
-            checked
-        } else {
-            fixture
-        };
+        }
         let econ_sid = self.economy_agent_id(agent);
-        let payer_account = AccountId::for_agent(econ_sid);
         if econ_sid == 0 {
             self.economy.ensure_player_account(25_000);
         } else {
             self.ensure_agent_wallet(econ_sid, 2_000);
         }
+        if offer.is_some()
+            && fixture.cost_cents > 0
+            && self
+                .resolve_payer_account(econ_sid, fixture.cost_cents)
+                .is_none()
+        {
+            return denied("Insufficient funds");
+        }
+        if fixture.kind == PlayerFixtureActionKind::Bed
+            && ((offer.is_some() && !self.can_take_town_bed(agent, fixture.at))
+                || (offer.is_none() && self.resolve_non_grid_at(here.point).is_some()))
+        {
+            return denied("Bed is unavailable");
+        }
+        let reception = if fixture.kind == PlayerFixtureActionKind::HotelReception {
+            let Some(room) = offer.and_then(|o| o.room) else {
+                return denied("Stand at a hotel reception terminal");
+            };
+            match self.sign_register(agent, fixture.building, room) {
+                Ok(message) => Some(message),
+                Err(reason) => return denied(reason),
+            }
+        } else {
+            None
+        };
         let now = self.inhabitant_tick();
         let mut needs = self.agents.needs_of(agent);
         let mut drives = self.agents.drives_of(agent);
@@ -632,6 +681,7 @@ impl Sandbox {
         let mut vtag = venue_tag::HOME;
         let mut fx_verb = InteractionVerb::EquipUse;
         let mut fx_item: Option<ItemKind> = None;
+        let mut emitted_by_ledger = false;
 
         match fixture.kind {
             PlayerFixtureActionKind::Toilet => {
@@ -694,7 +744,9 @@ impl Sandbox {
                 }
             }
             PlayerFixtureActionKind::Bed => {
-                let _ = self.rest_on_bed_for(agent, fixture.at.point);
+                if !self.rest_on_bed_for(agent, fixture.at.point) && offer.is_some() {
+                    return denied("Could not reach the bed");
+                }
                 needs.fatigue = needs.fatigue.saturating_sub(30);
                 needs.stress = needs.stress.saturating_sub(8);
                 drives.record_sleep_recovery(30);
@@ -752,10 +804,8 @@ impl Sandbox {
                 match self.record_dining_visit(fixture.building, econ_sid, 2) {
                     Ok(paid) => {
                         cost_cents = paid;
-                        needs.hunger = needs.hunger.saturating_sub(42);
-                        needs.thirst = needs.thirst.saturating_sub(18);
-                        needs.morale = needs.morale.saturating_add(8).min(100);
-                        needs.stress = needs.stress.saturating_sub(6);
+                        emitted_by_ledger = true;
+                        needs = self.agents.needs_of(agent);
                         drives.apply_social(10);
                         drives.apply_entertainment(8, 5);
                         if let Some(w) = self.agents.get_warm_mut(agent) {
@@ -765,8 +815,6 @@ impl Sandbox {
                         atomic_u8 = atomic_code::DINE_OUT;
                         desire = DesireTag::DineOut;
                         vtag = venue_tag::DINER;
-                        fx_verb = InteractionVerb::ConsumeEat;
-                        fx_item = Some(ItemKind::PreparedBreakfast);
                         summary = format!("Ordered meal (${:.2})", paid as f64 / 100.0);
                     }
                     Err(_) => {
@@ -776,26 +824,49 @@ impl Sandbox {
                 }
             }
             PlayerFixtureActionKind::EntertainmentSeat => {
-                let fee = fixture.cost_cents.max(0);
-                match self.record_entertainment_visit(fixture.building, econ_sid, fee) {
+                let fee = offer.map_or(fixture.cost_cents.max(0), |o| o.base_admission);
+                let returning = fee > 0 && self.has_venue_ticket(agent, fixture.building);
+                let admission = if fee > 0 {
+                    self.admit_guest(agent, fixture.building, fee)
+                } else {
+                    Ok(0)
+                };
+                match admission {
                     Ok(paid) => {
                         cost_cents = paid;
-                        drives.apply_entertainment(28, 12);
-                        drives.apply_social(16);
-                        needs.morale = needs.morale.saturating_add(10).min(100);
-                        needs.stress = needs.stress.saturating_sub(12);
-                        atomic_kind = AtomicKind::LeisureActivity(LeisureActivity::Gaming);
-                        atomic_u8 = atomic_code::ENTERTAINMENT;
+                        if !returning {
+                            drives.apply_entertainment(28, 12);
+                            drives.apply_social(16);
+                            needs.morale = needs.morale.saturating_add(10).min(100);
+                            needs.stress = needs.stress.saturating_sub(12);
+                        }
+                        atomic_kind = offer
+                            .and_then(|o| super::admission::seat_activity(o.service))
+                            .unwrap_or(AtomicKind::LeisureActivity(LeisureActivity::Gaming));
+                        atomic_u8 = if offer.is_some() {
+                            atomic_code::from_atomic_kind(atomic_kind)
+                        } else {
+                            atomic_code::ENTERTAINMENT
+                        };
                         desire = DesireTag::Entertainment;
                         vtag = venue_tag::ENTERTAINMENT;
                         fx_verb = InteractionVerb::EquipUse;
-                        fx_item = Some(ItemKind::GamingHandheld);
-                        let st = self.routines.agents.entry(agent).or_default();
-                        st.entertainment_visits = st.entertainment_visits.saturating_add(1);
-                        summary = if paid > 0 {
-                            format!("Enjoyed venue (${:.2})", paid as f64 / 100.0)
+                        fx_item = match atomic_kind {
+                            AtomicKind::WatchShow | AtomicKind::SitQuietly => {
+                                (paid > 0).then_some(ItemKind::AdmissionTicket)
+                            }
+                            _ => Some(ItemKind::GamingHandheld),
+                        };
+                        if fee == 0 {
+                            let st = self.routines.agents.entry(agent).or_default();
+                            st.entertainment_visits = st.entertainment_visits.saturating_add(1);
+                        }
+                        summary = if returning {
+                            "Day ticket valid · no extra charge".to_string()
+                        } else if paid > 0 {
+                            format!("Day ticket purchased (${:.2})", paid as f64 / 100.0)
                         } else {
-                            "Enjoyed public venue".to_string()
+                            "Taking a seat".to_string()
                         };
                     }
                     Err(_) => {
@@ -805,14 +876,15 @@ impl Sandbox {
                 }
             }
             PlayerFixtureActionKind::ShopShelf => {
-                let chosen = RETAIL_PRIORITY_ITEMS
-                    .iter()
-                    .copied()
-                    .find(|&item| self.economy.spoilage.site_qty(fixture.building, item) > 0);
+                let chosen = match offer {
+                    Some(offer) => offer.sale.map(|line| line.item),
+                    None => self.first_stocked_retail_item(fixture.building),
+                };
                 if let Some(item) = chosen {
                     match self.purchase_retail_item_for_agent(fixture.building, econ_sid, item, 1) {
                         Ok(paid) => {
                             cost_cents = paid;
+                            emitted_by_ledger = true;
                             if is_protag {
                                 self.sync_pocket_from_protagonist_bag();
                             }
@@ -890,11 +962,8 @@ impl Sandbox {
                     Ok(res) => {
                         cost_cents = res.copay_cents;
                         needs = self.agents.needs_of(agent);
-                        let mut conds = self.agents.conditions_of(agent);
-                        if conds.any_medical() {
-                            let _ = needs.apply_medical_treatment(&mut conds);
-                            self.agents.set_conditions(agent, conds);
-                        }
+                        emitted_by_ledger = true;
+                        drives = self.agents.drives_of(agent);
                         atomic_kind = AtomicKind::TreatInjury;
                         atomic_u8 = atomic_code::SEEK_MEDICAL;
                         desire = DesireTag::SeekMedical;
@@ -910,77 +979,48 @@ impl Sandbox {
                         );
                     }
                     Err(_) => {
-                        let mut conds = self.agents.conditions_of(agent);
-                        let healed = needs.apply_medical_treatment(&mut conds);
-                        self.agents.set_conditions(agent, conds);
-                        atomic_kind = AtomicKind::TreatInjury;
+                        // A legacy desk can record a check-in, but cannot
+                        // provide unstaffed treatment or a free dose.
+                        if offer.is_some() {
+                            return denied("Clinic unavailable");
+                        }
+                        atomic_kind = AtomicKind::RecreationBreak;
                         atomic_u8 = atomic_code::SEEK_MEDICAL;
                         desire = DesireTag::SeekMedical;
                         vtag = venue_tag::CLINIC;
-                        fx_verb = InteractionVerb::Treat;
-                        fx_item = Some(ItemKind::Bandage);
-                        summary = if healed > 0 {
-                            format!("Applied first aid (+{healed} health)")
-                        } else {
-                            "Checked in at clinic".to_string()
-                        };
+                        summary = "Checked in. No treatment available.".to_owned();
                     }
                 }
             }
             PlayerFixtureActionKind::LaundryWash => {
-                use crate::laundry::ResidentLaundryOutcome;
-                let role = self.routines.facility_roles.get(&fixture.building).copied();
-                if role == Some(FacilityRole::Laundromat) && fixture.cost_cents > 0 {
-                    let fee = fixture.cost_cents;
-                    if self
-                        .economy
-                        .accounts
-                        .transfer(payer_account, AccountId::Business(fixture.building), fee)
-                        .is_ok()
-                    {
-                        cost_cents = fee;
-                    }
-                }
-                match self.wash_resident_garment(agent, fixture.building) {
-                    ResidentLaundryOutcome::NoWater => {
-                        accepted = false;
-                        summary = "No running water for laundry".to_string();
-                    }
-                    ResidentLaundryOutcome::Washed { hygiene_gain, .. } => {
-                        needs = self.agents.needs_of(agent);
-                        drives.set_flag(CharacterDrivesPacked::DRIVE_FLAG_LAUNDRY_NEEDED, false);
-                        atomic_kind = AtomicKind::ChangeClothes;
-                        atomic_u8 = atomic_code::DO_LAUNDRY;
-                        desire = DesireTag::DoLaundry;
-                        vtag = if role == Some(FacilityRole::Laundromat) {
-                            venue_tag::SHOP
-                        } else {
-                            venue_tag::HOME
-                        };
-                        fx_verb = InteractionVerb::Wash;
-                        fx_item = Some(ItemKind::Detergent);
-                        let st = self.routines.agents.entry(agent).or_default();
-                        st.laundry_washes_completed = st.laundry_washes_completed.saturating_add(1);
-                        summary = format!("Washed clothes (+{hygiene_gain} hygiene)");
-                    }
-                    ResidentLaundryOutcome::NotSoiled | ResidentLaundryOutcome::UnknownAgent => {
-                        let mut apparel = self.agents.apparel_of(agent);
-                        apparel.wash_clean(now);
-                        self.agents.set_apparel(agent, apparel);
-                        needs.hygiene = needs.hygiene.saturating_add(4).min(100);
-                        needs.morale = needs.morale.saturating_add(3).min(100);
-                        drives.set_flag(CharacterDrivesPacked::DRIVE_FLAG_LAUNDRY_NEEDED, false);
-                        atomic_kind = AtomicKind::ChangeClothes;
-                        atomic_u8 = atomic_code::DO_LAUNDRY;
-                        desire = DesireTag::DoLaundry;
-                        vtag = venue_tag::HOME;
-                        fx_verb = InteractionVerb::Wash;
-                        fx_item = Some(ItemKind::Detergent);
-                        let st = self.routines.agents.entry(agent).or_default();
-                        st.laundry_washes_completed = st.laundry_washes_completed.saturating_add(1);
-                        summary = "Refreshed laundry".to_string();
-                    }
-                }
+                let (fee, hygiene_gain) = match self.laundry_service(agent, fixture.building) {
+                    Ok(receipt) => receipt,
+                    Err(reason) => return denied(reason),
+                };
+                cost_cents = fee;
+                needs = self.agents.needs_of(agent);
+                drives = self.agents.drives_of(agent);
+                drives.set_flag(CharacterDrivesPacked::DRIVE_FLAG_LAUNDRY_NEEDED, false);
+                atomic_kind = AtomicKind::ChangeClothes;
+                atomic_u8 = atomic_code::DO_LAUNDRY;
+                desire = DesireTag::DoLaundry;
+                vtag = if fee > 0 {
+                    venue_tag::SHOP
+                } else {
+                    venue_tag::HOME
+                };
+                fx_verb = InteractionVerb::Wash;
+                fx_item = Some(ItemKind::Detergent);
+                summary = format!("Washed clothes (+{hygiene_gain} hygiene)");
+            }
+            PlayerFixtureActionKind::HotelReception => {
+                summary = reception.expect("validated reception");
+                cost_cents = fixture.cost_cents;
+                atomic_kind = AtomicKind::LeisureActivity(LeisureActivity::Reading);
+                desire = DesireTag::CivicErrand;
+                vtag = venue_tag::CIVIC_PARK;
+                fx_verb = InteractionVerb::ReadFlip;
+                fx_item = Some(ItemKind::BedLinens);
             }
             PlayerFixtureActionKind::BankPostal => {
                 needs.stress = needs.stress.saturating_sub(6);
@@ -1029,6 +1069,8 @@ impl Sandbox {
                     ) {
                         Ok(res) => {
                             cost_cents = res.cost_cents;
+                            emitted_by_ledger = true;
+                            drives = self.agents.drives_of(agent);
                             apparel
                                 .buy_replacement(res.winter_coat_acquired, res.rain_gear_acquired);
                             if res.rain_gear_acquired {
@@ -1092,7 +1134,7 @@ impl Sandbox {
                 fx_item = Some(purchased_item);
             }
             PlayerFixtureActionKind::CleanRestroom => {
-                let stock = self.clean_and_restock_restroom(fixture.building, econ_sid);
+                let stock = self.perform_cleaning(fixture.building);
                 let wage = self
                     .pay_work_shift_wage(
                         fixture.building,
@@ -1116,15 +1158,12 @@ impl Sandbox {
                 let st = self.routines.agents.entry(agent).or_default();
                 st.restrooms_cleaned = st.restrooms_cleaned.saturating_add(1);
                 summary = format!(
-                    "Cleaned & restocked restroom (TP {}, soap {})",
+                    "Cleaned restroom (TP {}, soap {})",
                     stock.toilet_paper_rolls, stock.soap_uses
                 );
             }
             PlayerFixtureActionKind::RepairUtility => {
-                let district = self.district_anchor_at(fixture.building);
-                let rep_sim = self.repair_district_utility(district);
-                let rep_econ = self.record_utility_repair_for_agent(district, econ_sid);
-                if rep_sim || rep_econ {
+                if self.perform_repair(fixture.building) {
                     earned_cents = self
                         .pay_work_shift_wage(
                             fixture.building,
@@ -1176,9 +1215,7 @@ impl Sandbox {
             if claim.is_some() {
                 st.claimed_affordance = claim;
             }
-            if is_protag {
-                st.active_player_fixture = Some(fixture.kind);
-            }
+            st.active_player_fixture = Some(fixture.kind);
             st.active_atomic = Some(ActiveAtomic {
                 kind: atomic_kind,
                 started_tick: now,
@@ -1188,7 +1225,7 @@ impl Sandbox {
                 outputs: Vec::new(),
                 interrupt: spec.interrupt,
                 allows_concurrent_media: spec.allows_concurrent_media,
-                requires_power: false,
+                requires_power: claim.is_some() && spec.requires_power,
                 requires_water: false,
                 used_water_measure: false,
                 atomic_code_override: Some(atomic_u8),
@@ -1207,16 +1244,22 @@ impl Sandbox {
             );
             let net_cents = earned_cents.saturating_sub(cost_cents);
             let clamped_cents = net_cents.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            self.push_interaction_fx(SkuInteractionEvent {
-                tick: now,
-                actor: agent,
-                target_actor: None,
-                pos: fixture.at,
-                verb: fx_verb,
-                item: fx_item,
-                hs_family: None,
-                cents_delta: clamped_cents,
-            });
+            let just_sitting =
+                matches!(atomic_kind, AtomicKind::SitQuietly | AtomicKind::WatchShow)
+                    && fx_item.is_none()
+                    && clamped_cents == 0;
+            if !emitted_by_ledger && !just_sitting {
+                self.push_interaction_fx(SkuInteractionEvent {
+                    tick: now,
+                    actor: agent,
+                    target_actor: None,
+                    pos: fixture.at,
+                    verb: fx_verb,
+                    item: fx_item,
+                    hs_family: None,
+                    cents_delta: clamped_cents,
+                });
+            }
         }
 
         PlayerFixtureActionOutcome {

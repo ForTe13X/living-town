@@ -92,6 +92,9 @@ impl UtilitiesPass {
         point: Point,
         sp: &UtilitySpacingsConfig,
     ) -> Option<StreetUtility> {
+        if world.rail_reserves_point(point, 0.88) {
+            return None;
+        }
         let tile = world.unfitted_corner_tile(point);
         if tile.feature.is_some() || world.building_id_at(point).is_some() {
             return None;

@@ -159,6 +159,7 @@ pub enum AiGoal {
     RestockShelf,
     TreatPatient,
     DispatchFreight,
+    ReturnHome,
 }
 
 impl AiGoal {
@@ -182,7 +183,7 @@ impl AiGoal {
             Self::PrepareBreakfast | Self::EatMeal => DesireTag::Eat,
             Self::DrinkWater => DesireTag::Drink,
             Self::UseRestroom => DesireTag::Restroom,
-            Self::CommuteToWork => DesireTag::Commute,
+            Self::CommuteToWork | Self::ReturnHome => DesireTag::Commute,
             Self::WorkShift | Self::BlackboardJob(_) => DesireTag::Work,
             Self::ShopGroceries => DesireTag::ShopFood,
             Self::ShopToiletries => DesireTag::ShopToiletry,

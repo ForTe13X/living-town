@@ -633,7 +633,31 @@ fn p5_8_wildlife_flee_raccoon_litter_and_conserved_livestock() {
     assert_eq!(world.fauna_agents().len(), 12);
 
     // 1. Deer flees approaching player or moving vehicle
-    let deer_start = Point::new(p.x + 4, p.y);
+    // Search the generated road network for a verge that really borders
+    // habitat. Require two consecutive escape steps away from the car.
+    let mut verge = None;
+    'search: for r in 0i32..=128 {
+        for k in -r..=r {
+            for (x, y) in [(k, r), (-k, -r), (r, -k), (-r, k)] {
+                let road = Point::new(p.x + x, p.y + y);
+                if world.tile(road).terrain != worldgen::Terrain::Road || !world.is_walkable(road) {
+                    continue;
+                }
+                for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+                    let along = |i| Point::new(road.x + i * dx, road.y + i * dy);
+                    if let Some(i) = (4..=10)
+                        .find(|&i| (i..=i + 2).all(|d| world.is_wild_fauna_tile_allowed(along(d))))
+                        && world.move_near_outdoor(road, 0)
+                    {
+                        verge = Some((road, along(i), dx, dy));
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let (p, deer_start, dx, dy) = verge.expect("rural verge within the threat radius");
+    assert_eq!(world.player(), p);
     let deer_id = world.spawn_animal(AnimalSpecies::Deer, deer_start);
     let bay = world.parking.register_bay(p, 0, VehicleKind::Car);
     let car = world
@@ -649,7 +673,11 @@ fn p5_8_wildlife_flee_raccoon_litter_and_conserved_livestock() {
         .expect("deer");
     assert_eq!(deer.activity, AnimalActivity::Fleeing);
     assert!(deer.needs.fear >= 70);
-    assert!(deer.pos.x > deer_start.x);
+    assert_eq!(
+        deer.pos,
+        Point::new(deer_start.x + 2 * dx, deer_start.y + 2 * dy)
+    );
+    assert!(world.is_wild_fauna_tile_allowed(deer.pos));
     let _ = world.alight_vehicle_for(AgentId(0), Some(bay));
 
     // 2. Raccoon visits unemptied LitterBin at night

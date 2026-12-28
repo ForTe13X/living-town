@@ -605,6 +605,14 @@ pub const fn sku_fx_for_item(
         }
 
         // 7. BookPaperMediaFlip (12 items)
+        I::AdmissionTicket if matches!(verb, V::EquipUse) => {
+            // Validate a ticket at entry. A spectator keeps both hands free.
+            let mut b = archetype_base_profile(SkuFxArchetype::BookPaperMediaFlip);
+            b.cue = Cue::BankPaper;
+            b.prop = None;
+            b.gesture = SkuGestureKind::None;
+            b
+        }
         I::Notebook
         | I::Pencil
         | I::DepositSlip

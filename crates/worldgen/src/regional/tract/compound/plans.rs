@@ -93,6 +93,7 @@ fn building(
 }
 
 pub(super) fn shop(
+    version: u32,
     frame: ParcelFrame,
     rect: &Rect,
     door_x: i32,
@@ -127,7 +128,10 @@ pub(super) fn shop(
             frame.at(right - 1, REAR_WALL - 2),
         ),
     ];
-    if kind == TractShopKind::Produce && right - 1 > door_x {
+    let washroom = crate::regional::fitted_public_washrooms(version)
+        && kind == TractShopKind::Produce
+        && right - 1 > door_x;
+    if washroom {
         props.push(slot(
             frame.at(right, REAR_WALL - 3),
             PropRole::Shelf,
@@ -159,11 +163,7 @@ pub(super) fn shop(
                 Cell::Wall
             } else if v < divider {
                 Cell::Room(RoomKind::Retail)
-            } else if kind == TractShopKind::Produce
-                && v == REAR_WALL - 3
-                && u >= right - 1
-                && u > door_x
-            {
+            } else if washroom && v == REAR_WALL - 3 && u >= right - 1 && u > door_x {
                 Cell::Room(RoomKind::Bath)
             } else if u >= right - 1 && v >= REAR_WALL - 2 {
                 // Two staff work sides face the receiving aisle. The aisle

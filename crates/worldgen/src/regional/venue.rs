@@ -86,14 +86,19 @@ impl RegionalWorld {
             if let Some(&kind) = selected.get(&p.id) {
                 let forward = p.forward;
                 if let Some(plan) = p.plan.as_mut() {
-                    fit(plan, forward, kind);
+                    fit(
+                        plan,
+                        forward,
+                        kind,
+                        super::fitted_public_washrooms(self.version),
+                    );
                 }
             }
         }
     }
 }
 
-fn fit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], venue: CivicVenue) {
+fn fit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], venue: CivicVenue, washrooms: bool) {
     use FloorCellKind::{Door, Room, Wall};
     use PropRole::{Chair, CinemaScreen, Counter, DepositBox, Shelf, Table};
     use RoomKind::{Bath, Meeting, Reading, Service, Staff, Storage};
@@ -147,7 +152,7 @@ fn fit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], venue: CivicVenue) {
             } else if x == 0 {
                 Wall
             } else if x < 0 {
-                if x == -1 && (y == divider + 1 || y == divider + 2) && left < -1 {
+                if washrooms && x == -1 && (y == divider + 1 || y == divider + 2) && left < -1 {
                     Room(Bath)
                 } else {
                     Room(Staff)
@@ -186,7 +191,7 @@ fn fit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], venue: CivicVenue) {
             add(left + 1, back - 1, Table, 0, -1);
             add(-2, back - 1, Chair, 0, -1);
             add(left + 1, back - 2, Shelf, 1, 0);
-            if left < -1 {
+            if washrooms && left < -1 {
                 add(-1, divider + 1, Counter, -1, 0);
                 add(-1, divider + 2, Shelf, -1, 0);
             }
@@ -196,7 +201,9 @@ fn fit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], venue: CivicVenue) {
         }
         CivicVenue::Cinema => {
             add(left + 1, 1, Counter, 0, 1);
-            add(left + 2, 1, Shelf, 0, 1);
+            if washrooms {
+                add(left + 2, 1, Shelf, 0, 1);
+            }
             add(right - 1, 1, Table, 0, 1);
             add(right - 1, 2, Shelf, -1, 0);
             add(right - 1, divider + 1, Table, -1, 0);

@@ -707,13 +707,11 @@ fn buy_loaf(
     Ok(format!("Bought bread for ${:.2}", cost as f64 / 100.0))
 }
 
-/// Purchase any stocked item from a retail fixture (or non-grid retail site) through the
-/// closed-loop economy (`buy_displayed_item` on an active shelf or `purchase_retail_item_for_agent`
-/// for non-grid/off-shelf retail).
+/// The world resolves the transfer and its one purchase event. Here
+/// the selected display supplies the target for the character's reach.
 fn buy_retail_shelf_item(
     expedition: &mut Expedition,
     fixture: StoreyPosition,
-    shop_pt: Option<Point>,
     item: ItemKind,
 ) -> Result<String, String> {
     if expedition.bread.busy() {
@@ -726,69 +724,38 @@ fn buy_retail_shelf_item(
     {
         return Err("Finish reaching for the shelf first.".into());
     }
-    if expedition.world.active_building_plan().is_some() {
-        let (bin, cost) = expedition
-            .world
-            .buy_displayed_item(Some(fixture), item)
-            .map_err(str::to_owned)?;
-        if bin.display_capacity.is_some() {
-            expedition.shelf_reach = assembly_view::shelf_grip(&expedition.world, &bin, item)
-                .map(|grip| explorer_figure::ShelfReach::new(&expedition.world, grip, &bin));
-        }
-        let actor = expedition.world.active_protagonist_id();
-        let tick = expedition.world.inhabitant_tick();
-        expedition
-            .world
-            .push_interaction_fx(sandbox_world::interaction_fx::SkuInteractionEvent {
-                tick,
-                actor,
-                target_actor: None,
-                pos: fixture,
-                verb: sandbox_world::interaction_fx::InteractionVerb::Purchase,
-                item: Some(item),
-                hs_family: None,
-                cents_delta: -(cost as i32),
-            });
+    // An outpost kiosk has no regional display containers. Bind its
+    // order to the registered address within reach, just like a shelf.
+    let world = &mut expedition.world;
+    if matches!(world.worldgen(), sandbox_world::WorldSource::Expedition(_))
+        && world.active_building_plan().is_none()
+        && fixture.level == world.player_level()
+        && fixture.level == 0
+        && crate::manhattan(fixture.point, world.player()) <= 2
+        && world.economy().grocery_sites.contains(&fixture.point)
+    {
+        let cost = world
+            .purchase_retail_item_for_agent(fixture.point, world.protagonist_economy_id(), item, 1)
+            .map_err(|e| format!("Unable to purchase {} ({e:?})", item.label()))?;
         return Ok(format!(
             "Bought {} for ${:.2}",
             item.label().to_lowercase(),
             cost as f64 / 100.0
         ));
     }
-    let Some(shop) = shop_pt else {
-        return Err("Enter a shop to buy retail goods.".into());
-    };
-    let econ_actor_id = expedition.world.protagonist_economy_id();
-    match expedition
+    let (bin, cost) = expedition
         .world
-        .purchase_retail_item_for_agent(shop, econ_actor_id, item, 1)
-    {
-        Ok(cost) => {
-            let actor = expedition.world.active_protagonist_id();
-            let tick = expedition.world.inhabitant_tick();
-            expedition.world.push_interaction_fx(
-                sandbox_world::interaction_fx::SkuInteractionEvent {
-                    tick,
-                    actor,
-                    target_actor: None,
-                    pos: fixture,
-                    verb: sandbox_world::interaction_fx::InteractionVerb::Purchase,
-                    item: Some(item),
-                    hs_family: None,
-                    cents_delta: -(cost as i32),
-                },
-            );
-            Ok(format!(
-                "Bought {} for ${:.2}",
-                item.label().to_lowercase(),
-                cost as f64 / 100.0
-            ))
-        }
-        Err(sandbox_world::economy::accounts::EconomyError::InsufficientFunds) => {
-            Err("Insufficient funds.".into())
-        }
-        Err(_) => Err("Item is out of stock.".into()),
+        .buy_displayed_item(Some(fixture), item)
+        .map_err(str::to_owned)?;
+    if bin.display_capacity.is_some() {
+        expedition.shelf_reach = assembly_view::shelf_grip(&expedition.world, &bin, item)
+            .map(|grip| explorer_figure::ShelfReach::new(&expedition.world, grip, &bin));
     }
+    Ok(format!(
+        "Bought {} for ${:.2}",
+        item.label().to_lowercase(),
+        cost as f64 / 100.0
+    ))
 }
 
 pub(super) fn counter_action(
@@ -979,12 +946,7 @@ fn controls(
                 let res = if row.item == ItemKind::Bread {
                     buy_loaf(&mut expedition, Some(s.at), &shelves).map_err(str::to_owned)
                 } else {
-                    let shop_pt = expedition
-                        .world
-                        .active_building_plan()
-                        .map(|b| b.id)
-                        .or(Some(s.at.point));
-                    buy_retail_shelf_item(&mut expedition, s.at, shop_pt, row.item)
+                    buy_retail_shelf_item(&mut expedition, s.at, row.item)
                 };
                 match res {
                     Ok(msg) => {
@@ -1561,7 +1523,7 @@ mod tests {
             ItemKind::Bandage,
             ItemKind::Tea,
         ] {
-            let msg = buy_retail_shelf_item(&mut exp, fixture, Some(shop), item)
+            let msg = buy_retail_shelf_item(&mut exp, fixture, item)
                 .expect("non-bread retail purchase must succeed");
             assert!(msg.starts_with("Bought "), "{msg}");
             assert!(

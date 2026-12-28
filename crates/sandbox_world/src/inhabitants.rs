@@ -903,15 +903,7 @@ impl Sandbox {
             guard.world.advance_agriculture_since(clock, clock);
         }
         drop(guard);
-        if self.utility_power_available() {
-            self.advance_hospital_lifts();
-            self.advance_subway_lifts();
-            self.advance_hotel_escalator();
-            self.advance_train_service();
-            self.advance_surface_rail_service();
-        }
-        self.advance_ferry_service();
-        self.advance_airport_ground_services(previous);
+        self.advance_transport_since(previous);
     }
 
     fn run_life_tick(&mut self, life: &mut LifeState) {

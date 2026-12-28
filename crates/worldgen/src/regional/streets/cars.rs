@@ -66,11 +66,15 @@ impl PlannedCar {
         Self::obstacle_at(self.cell, self.center, self.angle_rad)
     }
 
+    pub const fn obstacle_id(cell: Point) -> u64 {
+        ((cell.x as u32 as u64) << 32) | (cell.y as u32 as u64)
+    }
+
     pub fn obstacle_at(cell: Point, center: [f64; 2], angle_rad: f64) -> StaticObstacle2D {
         // Tile ownership also identifies moved cars. Original curb IDs do
         // not cover painted bays and may repeat in different settlements.
         StaticObstacle2D {
-            id: (u64::from(cell.x as u32) << 32) | u64::from(cell.y as u32),
+            id: Self::obstacle_id(cell),
             kind: StaticObstacleKind::CurbCarObb,
             shape: StaticObstacleShape2D::Obb {
                 center,

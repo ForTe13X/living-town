@@ -135,7 +135,11 @@ impl DoorwayQueueManager {
                 let Some(k) = local.and_then(|i| kinematics.get(i)) else {
                     return false;
                 };
-                if k.flags & FLAG_ALIVE == 0 || k.level != door.level {
+                if k.flags & FLAG_ALIVE == 0
+                    || k.level != door.level
+                    || k.flags & (FLAG_SEATED | FLAG_SLEEPING) != 0
+                    || (k.pos_x == k.goal_x && k.pos_y == k.goal_y)
+                {
                     return false;
                 }
                 let dist = k.pos_x.abs_diff(door.point.x) + k.pos_y.abs_diff(door.point.y);
@@ -219,7 +223,8 @@ fn occ_fib_slot(key: u64, shift: u32) -> usize {
 /// Interleaved 16-byte single-cache-line slot (`val` + `key` co-located in the same 64 B line).
 ///
 /// `val` packs:
-/// - bits `0..16`: `first_idx` (`u16`, supports all `MAX_SIM_AGENTS = 65,536` slots)
+/// - bits `0..16`: XOR of occupant indices. When a crowd thins to one, this is
+///   the remaining slot regardless of departure order. One shard has at most 65,536 slots.
 /// - bits `16..32`: `count` (`u16`; `0` = tombstone within the current `epoch_gen`)
 /// - bits `32..64`: `epoch_gen` (`u32` frame epoch; `!= self.epoch_gen` means empty slot!)
 #[repr(C)]
@@ -252,8 +257,8 @@ impl FlatTileOccTable {
     }
 
     #[inline(always)]
-    fn pack_val(epoch_gen: u32, count: u16, first_idx: usize) -> u64 {
-        (u64::from(epoch_gen) << 32) | (u64::from(count) << 16) | ((first_idx as u64) & 0xFFFF)
+    fn pack_val(epoch_gen: u32, count: u16, occupant_xor: usize) -> u64 {
+        (u64::from(epoch_gen) << 32) | (u64::from(count) << 16) | ((occupant_xor as u64) & 0xFFFF)
     }
 
     #[inline(always)]
@@ -274,9 +279,9 @@ impl FlatTileOccTable {
                 return slot as u32;
             }
             if entry.key == key {
-                let first = (entry.val & 0xFFFF) as usize;
+                let occupants = (entry.val & 0xFFFF) as usize ^ slot_idx;
                 let cnt = (((entry.val >> 16) & 0xFFFF) as u16).saturating_add(1);
-                self.slots[slot].val = Self::pack_val(cur_gen, cnt, first);
+                self.slots[slot].val = Self::pack_val(cur_gen, cnt, occupants);
                 return slot as u32;
             }
             slot = (slot + 1) & mask;
@@ -284,7 +289,7 @@ impl FlatTileOccTable {
     }
 
     #[inline(always)]
-    fn decrement_at_slot(&mut self, slot: usize) {
+    fn decrement_at_slot(&mut self, slot: usize, slot_idx: usize) {
         let entry = self.slots[slot];
         let cur_gen = self.epoch_gen;
         if ((entry.val >> 32) as u32) == cur_gen {
@@ -292,8 +297,8 @@ impl FlatTileOccTable {
             if cnt <= 1 {
                 self.slots[slot].val = Self::pack_val(cur_gen, 0, 0);
             } else {
-                let first = (entry.val & 0xFFFF) as usize;
-                self.slots[slot].val = Self::pack_val(cur_gen, cnt - 1, first);
+                let occupants = (entry.val & 0xFFFF) as usize ^ slot_idx;
+                self.slots[slot].val = Self::pack_val(cur_gen, cnt - 1, occupants);
             }
         }
     }
@@ -400,6 +405,74 @@ impl CrowdSteerScratch {
         s
     }
 
+    /// After empty tiles and head-on pairs have cleared, a whole file
+    /// can still be waiting on itself around a corner. In a component of
+    /// single-occupant tiles each mover has at most one successor. Commit
+    /// just the closed chain, keeping any queue feeding it in place.
+    fn rotate_waiting_routes(
+        &mut self,
+        kinematics: &mut [AgentKinematic],
+        mut finish: impl FnMut(usize, StoreyPosition, StoreyPosition),
+    ) -> usize {
+        let epoch = self.epoch;
+        let mut moves = 0;
+        if self.active_movers.len() < 3 {
+            return 0;
+        }
+        // Reuse the vacancy sweep's spare buffer for visitation marks.
+        self.next_movers.clear();
+        self.next_movers.resize(kinematics.len(), u32::MAX);
+        for &start in &self.active_movers {
+            let mut index = start as usize;
+            while self.moved_epoch[index] != epoch
+                && self.desired_keys[index] != 0
+                && self.tile_occ.slot_count(self.home_occ_slot[index]) == 1
+            {
+                let mark = self.next_movers[index];
+                if mark == start {
+                    let first = index;
+                    loop {
+                        // Every edge was accepted individually above. Each
+                        // destination still holds its original occupant up
+                        // to the instant that occupant is visited here.
+                        let key = self.desired_keys[index];
+                        let (slot, next, _) = self
+                            .tile_occ
+                            .get_key_slot(key)
+                            .expect("closed chain retains a destination");
+                        let who = &mut kinematics[index];
+                        let from = StoreyPosition {
+                            point: Point::new(who.pos_x, who.pos_y),
+                            level: who.level,
+                        };
+                        let to = unpack_storey_occ_key(key);
+                        finish(index, from, to);
+                        self.tile_occ.set_slot_single(slot, index);
+                        self.home_occ_slot[index] = slot;
+                        self.moved_epoch[index] = epoch;
+                        apply_move(who, to);
+                        moves += 1;
+                        if next == first {
+                            break;
+                        }
+                        index = next;
+                    }
+                    break;
+                }
+                if mark != u32::MAX {
+                    break;
+                }
+                self.next_movers[index] = start;
+                let Some((_, next, 1)) = self.tile_occ.get_key_slot(self.desired_keys[index])
+                else {
+                    break;
+                };
+                index = next;
+            }
+        }
+        moves
+    }
+
     /// Current heap capacity in bytes held by this scratch instance (`0` reallocation growth check).
     pub fn heap_capacity_bytes(&self) -> usize {
         self.tile_occ.slots.capacity() * std::mem::size_of::<OccSlot>()
@@ -500,6 +573,8 @@ where
         doors,
         vehicle_tiles,
         scratch,
+        None,
+        |_| None,
         |_, from, to| can_traverse(from, to),
         |_, to| is_doorway(to).map(|open| DoorState { anchor: to, open }),
         |_, _, anchor| open_door(anchor),
@@ -515,6 +590,15 @@ pub(crate) struct DoorState {
     pub open: bool,
 }
 
+/// A route may cross a real stair flight. Its origin and destination
+/// are validated together by the owner's movement plan.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RouteEdge {
+    pub from: StoreyPosition,
+    pub to: StoreyPosition,
+    pub may_pass_idle: bool,
+}
+
 /// The local slice is dense. The optional ordered slot map keeps household
 /// access and queue reservations tied to the original actor through LOD changes.
 #[allow(clippy::too_many_arguments)]
@@ -524,6 +608,8 @@ pub(crate) fn step_resident_movements(
     doors: &mut DoorwayQueueManager,
     vehicle_tiles: &[Point],
     scratch: &mut CrowdSteerScratch,
+    controlled: Option<AgentId>,
+    route: impl Fn(AgentId) -> Option<RouteEdge>,
     mut can_traverse: impl FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
     mut doorway: impl FnMut(StoreyPosition, StoreyPosition) -> Option<DoorState>,
     mut open_door: impl FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
@@ -574,7 +660,7 @@ pub(crate) fn step_resident_movements(
 
     // Compute desired next tile for each alive, unseated agent (ORCA / greedy cardinal + sidestep).
     for (idx, k) in kinematics.iter_mut().enumerate() {
-        if k.flags & FLAG_ALIVE == 0 {
+        if k.flags & FLAG_ALIVE == 0 || Some(actor(idx)) == controlled {
             scratch.desired_keys[idx] = 0;
             continue;
         }
@@ -589,6 +675,19 @@ pub(crate) fn step_resident_movements(
         }
         let here = Point::new(k.pos_x, k.pos_y);
         let goal = Point::new(k.goal_x, k.goal_y);
+        if let Some(edge) = route(actor(idx))
+            && edge.from.level != edge.to.level
+        {
+            // A stair can end at the same (x,y) on another floor, or
+            // at the far end of a flight. Reserve its signed landing.
+            if edge.from.point == here && edge.from.level == k.level && edge.to.point == goal {
+                scratch.desired_keys[idx] = pack_storey_occ_key(edge.to);
+                scratch.active_movers.push(idx as u32);
+            } else {
+                scratch.desired_keys[idx] = 0;
+            }
+            continue;
+        }
         if here == goal {
             scratch.desired_keys[idx] = 0;
             k.blocked_ticks = 0;
@@ -724,23 +823,6 @@ pub(crate) fn step_resident_movements(
                 stats.yields += 1;
                 continue;
             }
-            let agent_id = actor(idx);
-            if !can_traverse(agent_id, cur_pos, next_pos) {
-                continue;
-            }
-            if let Some(door) = doorway(cur_pos, next_pos) {
-                if !doors.request_slot(door.anchor, agent_id) {
-                    continue;
-                }
-                if !door.open {
-                    if !open_door(agent_id, cur_pos, door.anchor) {
-                        doors.release_slot(door.anchor, agent_id);
-                        continue;
-                    }
-                    doors.mark_opened_by_npc(door.anchor);
-                    stats.doors_opened += 1;
-                }
-            }
             let md_next =
                 i64::from(next_pt.x.abs_diff(goal.x)) + i64::from(next_pt.y.abs_diff(goal.y));
             let step_x = next_pt.x - here.x;
@@ -774,6 +856,30 @@ pub(crate) fn step_resident_movements(
                 {
                     continue;
                 }
+            }
+            // A closed gate may itself be the only reason the edge is
+            // impassable. Acquire its queue slot and ask the actor-aware latch
+            // first, then revalidate the complete step against all obstacles.
+            let agent_id = actor(idx);
+            let gate = doorway(cur_pos, next_pos);
+            if let Some(door) = gate {
+                if !doors.request_slot(door.anchor, agent_id) {
+                    continue;
+                }
+                if !door.open {
+                    if !open_door(agent_id, cur_pos, door.anchor) {
+                        doors.release_slot(door.anchor, agent_id);
+                        continue;
+                    }
+                    doors.mark_opened_by_npc(door.anchor);
+                    stats.doors_opened += 1;
+                }
+            }
+            if !can_traverse(agent_id, cur_pos, next_pos) {
+                if let Some(door) = gate {
+                    doors.release_slot(door.anchor, agent_id);
+                }
+                continue;
             }
             let next_key = pack_storey_occ_key(next_pos);
             if !scratch.tile_occ.contains_key(next_key) {
@@ -826,7 +932,7 @@ pub(crate) fn step_resident_movements(
                 }
                 scratch
                     .tile_occ
-                    .decrement_at_slot(scratch.home_occ_slot[idx] as usize);
+                    .decrement_at_slot(scratch.home_occ_slot[idx] as usize, idx);
                 scratch.home_occ_slot[idx] = new_slot;
                 apply_move(&mut kinematics[idx], unpack_storey_occ_key(target_key));
                 scratch.moved_epoch[idx] = epoch;
@@ -866,6 +972,7 @@ pub(crate) fn step_resident_movements(
         if target_count != 1
             || scratch.moved_epoch[other_idx] == epoch
             || other_idx == idx
+            || Some(actor(other_idx)) == controlled
             || kinematics[other_idx].flags & FLAG_ALIVE == 0
             || kinematics[other_idx].flags & (FLAG_SEATED | FLAG_SLEEPING) != 0
         {
@@ -911,18 +1018,31 @@ pub(crate) fn step_resident_movements(
             && kinematics[other_idx].pos_y == kinematics[other_idx].goal_y;
         // Only swap past an idle-at-goal agent when `idx` is passing *beyond* `target` along its
         // movement axis (never swapping directly onto a shared final goal tile, which oscillates!).
-        let passing_beyond_target = step_dx * (kinematics[idx].goal_x - target.point.x)
-            + step_dy * (kinematics[idx].goal_y - target.point.y)
-            > 0;
+        let passing_beyond_target = route(actor(idx)).is_some_and(|edge| edge.may_pass_idle)
+            || step_dx * (kinematics[idx].goal_x - target.point.x)
+                + step_dy * (kinematics[idx].goal_y - target.point.y)
+                > 0;
         let allow_idle_swap = other_idle_at_goal
+            && route(actor(other_idx)).is_none()
             && passing_beyond_target
             && kinematics[idx].blocked_ticks >= 1
             && here_door.is_none()
             && target_door.is_none();
-        if (other_wants_here || opposing_goals || allow_idle_swap)
-            && can_traverse(actor(idx), here, target)
-            && can_traverse(actor(other_idx), target, here)
-        {
+        // A queued resident may only take the reverse edge they actually
+        // planned. Another resident's request is never authority to move
+        // them onto a different floor or through an unrequested door.
+        let other_is_walking_back = opposing_goals
+            && route(actor(other_idx)).is_none_or(|e| e.from == target && e.to == here);
+        let allowed = if target.level != here.level {
+            other_wants_here
+                && route(actor(other_idx))
+                    .is_some_and(|edge| edge.from == target && edge.to == here)
+        } else {
+            (other_wants_here || other_is_walking_back || allow_idle_swap)
+                && can_traverse(actor(idx), here, target)
+                && can_traverse(actor(other_idx), target, here)
+        };
+        if allowed {
             if let Some(door) = here_door {
                 doors.release_slot(door.anchor, actor(idx));
             }
@@ -943,6 +1063,18 @@ pub(crate) fn step_resident_movements(
 
     // Pass 3: Increment `blocked_ticks` ONLY for remaining unmoved candidates in `active_movers`
     // (arrived, seated, and zero-candidate agents were already updated in-place during Loop 2!).
+    stats.moves += scratch.rotate_waiting_routes(kinematics, |i, from, to| {
+        if has_doors {
+            if let Some(door) = doorway(from, from) {
+                doors.release_slot(door.anchor, actor(i));
+            }
+            if let Some(door) = doorway(from, to)
+                && door.anchor != to
+            {
+                doors.release_slot(door.anchor, actor(i));
+            }
+        }
+    });
     for &raw_idx in &scratch.active_movers {
         let idx = raw_idx as usize;
         if scratch.moved_epoch[idx] != epoch {
@@ -964,6 +1096,17 @@ pub(crate) fn step_resident_movements(
 
 #[inline]
 fn apply_move(k: &mut AgentKinematic, target: StoreyPosition) {
+    if target.level != k.level {
+        k.pos_x = target.point.x;
+        k.pos_y = target.point.y;
+        k.level = target.level;
+        k.sub_x = 0;
+        k.sub_y = 0;
+        k.vel_x = 0;
+        k.vel_y = 0;
+        k.blocked_ticks = 0;
+        return;
+    }
     let dx = target.point.x - k.pos_x;
     let dy = target.point.y - k.pos_y;
     k.facing = match (dx, dy) {
@@ -1042,6 +1185,59 @@ mod tests {
     use worldgen::RoadTier;
 
     #[test]
+    fn departures_keep_the_remaining_occupant_identifiable() {
+        let mut grid = FlatTileOccTable::default();
+        grid.prepare(3);
+        let at = StoreyPosition {
+            point: Point::new(-333, 944),
+            level: -1,
+        };
+        let slot = grid.add_occupant(at, 0);
+        grid.add_occupant(at, 31);
+        grid.add_occupant(at, 65_535);
+        grid.decrement_at_slot(slot as usize, 0);
+        grid.decrement_at_slot(slot as usize, 31);
+        assert_eq!(
+            grid.get_key_slot(pack_storey_occ_key(at)),
+            Some((slot, 65_535, 1))
+        );
+    }
+
+    #[test]
+    fn a_closed_chain_moves_once_and_a_feeding_queue_waits() {
+        let mut queue = DoorwayQueueManager::default();
+        let actor = |x, y, u, v| AgentKinematic {
+            pos_x: x,
+            pos_y: y,
+            goal_x: u,
+            goal_y: v,
+            flags: FLAG_ALIVE,
+            ..Default::default()
+        };
+        let mut walkers = [
+            actor(-1, 0, 0, 0),
+            actor(0, 0, 1, 0),
+            actor(1, 0, 1, 1),
+            actor(1, 1, 0, 1),
+            actor(0, 1, 0, 0),
+        ];
+        let result = step_crowd_movements(
+            &mut walkers,
+            &mut queue,
+            &[],
+            |_, _| true,
+            |_| None,
+            |_| false,
+            |_| {},
+        );
+        assert_eq!((result.moves, result.swaps), (4, 0));
+        assert_eq!(walkers[0].pos_x, -1);
+        for w in &walkers[1..] {
+            assert_eq!((w.pos_x, w.pos_y), (w.goal_x, w.goal_y));
+        }
+    }
+
+    #[test]
     fn walking_npc_with_flag_in_transit_yields_to_vehicle_and_triggers_crosswalk_yield() {
         let walker = AgentKinematic {
             pos_x: 5,
@@ -1101,6 +1297,69 @@ mod tests {
             &[cw],
             &[crossing_ped]
         ));
+    }
+
+    #[test]
+    fn a_working_position_is_not_an_idle_swap_until_released() {
+        let spot = |x| StoreyPosition {
+            point: Point::new(x, 8),
+            level: 0,
+        };
+        let approach = spot(8);
+        let seat = spot(9);
+        let mut agents = [
+            AgentKinematic {
+                pos_x: 8,
+                pos_y: 8,
+                goal_x: 9,
+                goal_y: 8,
+                flags: FLAG_ALIVE | FLAG_IN_TRANSIT,
+                blocked_ticks: 2,
+                ..Default::default()
+            },
+            AgentKinematic {
+                pos_x: 9,
+                pos_y: 8,
+                goal_x: 9,
+                goal_y: 8,
+                flags: FLAG_ALIVE,
+                ..Default::default()
+            },
+        ];
+        let mut doors = DoorwayQueueManager::default();
+        let mut scratch = CrowdSteerScratch::default();
+        for held in [true, true, false] {
+            let stats = step_resident_movements(
+                &mut agents,
+                None,
+                &mut doors,
+                &[],
+                &mut scratch,
+                None,
+                |id| {
+                    if id.0 == 0 {
+                        Some(RouteEdge {
+                            from: approach,
+                            to: seat,
+                            may_pass_idle: true,
+                        })
+                    } else {
+                        held.then_some(RouteEdge {
+                            from: seat,
+                            to: seat,
+                            may_pass_idle: false,
+                        })
+                    }
+                },
+                |_, a, b| a.point.y == 8 && b.point.y == 8,
+                |_, _| None,
+                |_, _, _| false,
+                |_| {},
+            );
+            assert_eq!(agents[1].pos_x, if held { 9 } else { 8 });
+            assert_eq!(agents[0].pos_x, if held { 8 } else { 9 });
+            assert_eq!(stats.swaps, usize::from(!held));
+        }
     }
 
     #[test]

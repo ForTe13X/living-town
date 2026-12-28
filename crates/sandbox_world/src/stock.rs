@@ -2640,45 +2640,6 @@ impl Sandbox {
     /// Synchronize a retail purchase (`delta < 0`) or freight replenishment (`delta > 0`) onto a
     /// live ground-floor retail `StockContainer` when `shop_pt` is the currently active building,
     /// bumping `stock.revision` so visible shelves reflect live economy state 1:1.
-    pub(crate) fn adjust_active_retail_shelf(
-        &mut self,
-        shop_pt: Point,
-        item: ItemKind,
-        delta: i16,
-    ) -> bool {
-        if delta == 0 || self.active_building_plan().map(|p| p.id) != Some(shop_pt) {
-            return false;
-        }
-        let target_at = self.stock_on_floor(0).into_iter().find_map(|bin| {
-            if bin.room != RoomKind::Retail || !bin.admits(item) {
-                return None;
-            }
-            if delta < 0 {
-                let want = delta.unsigned_abs();
-                bin.stacks
-                    .iter()
-                    .any(|s| s.item == item && s.quantity >= want)
-                    .then_some(bin.at)
-            } else {
-                let add = delta as u16;
-                let occupied: u32 = bin.stacks.iter().map(|s| u32::from(s.quantity)).sum();
-                let fits_count =
-                    occupied.saturating_add(u32::from(add)) <= u32::from(bin.capacity());
-                let fits_weight = bin.weight_capacity().is_none_or(|limit| {
-                    bin.contents_weight_hundredths()
-                        .saturating_add(u32::from(add) * u32::from(item.weight_hundredths()))
-                        <= u32::from(limit) * 100
-                });
-                (fits_count && fits_weight).then_some(bin.at)
-            }
-        });
-        let Some(at) = target_at else {
-            return false;
-        };
-        self.stock.change((shop_pt, at), item, delta);
-        true
-    }
-
     pub fn eat_item(&mut self, item: ItemKind) -> bool {
         let active = self.active_protagonist_id();
         if self.stock.meals < u32::MAX && self.take_carried_food(item) {

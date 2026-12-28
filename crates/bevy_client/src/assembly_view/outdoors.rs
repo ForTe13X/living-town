@@ -748,6 +748,10 @@ impl FoliageExclusionGrid {
             for lx in -EXCLUSION_GRID_PAD_M..(CHUNK_SIZE + EXCLUSION_GRID_PAD_M) {
                 let pt = Point::new(origin.x + lx, origin.y + lz);
                 let tile = world.tile(pt);
+                if matches!(world.worldgen(),WorldSource::Region(r) if r.rail_reserves_point(pt,0.45))
+                {
+                    grid.stamp_tile_flags_local(lx, lz, EXCLUSION_ROAD, 0.22);
+                }
                 match tile.terrain {
                     Terrain::Road | Terrain::Pavement | Terrain::Bridge => {
                         grid.stamp_tile_flags_local(lx, lz, EXCLUSION_ROAD, 0.22);
@@ -2949,9 +2953,10 @@ fn sync(
         let chunk_origin = coord.origin();
         let ng_mask_bits = prep.ng_mask_bits;
         let is_non_grid_blocked = |point: Point| {
-            ng_mask_bits
-                .as_ref()
-                .is_some_and(|bits| super::chunk::chunk_bitset_contains(bits, chunk_origin, point))
+            matches!(world.worldgen(),WorldSource::Region(r) if r.rail_reserves_point(point, 3.7))
+                || ng_mask_bits.as_ref().is_some_and(|bits| {
+                    super::chunk::chunk_bitset_contains(bits, chunk_origin, point)
+                })
         };
         let fitted_parks = world.generation_version() >= PARK_PLANTING_FIT_REGION_GENERATOR_VERSION;
         for (park, plant) in parks
@@ -3575,72 +3580,18 @@ fn plan_non_grid_urban_canopy(
     use super::civic::{
         BloomPalette, emit_fallen_leaf_scatter, emit_hydrangea_cluster, emit_ornamental_grass_tuft,
     };
-    use worldgen::regional::{
-        NonGridTypology, ParcelUse, ParkPlant, ParkPlantKind, ThirdPlaceKind,
-        nav_topology::StreetFixtureKind2D,
-    };
+    use worldgen::regional::{ThirdPlaceKind, streets::TreeSite};
 
-    let mut nearby_buildings = Vec::new();
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            nearby_buildings.extend(region.solid_non_grid_buildings_in_chunk(
-                ChunkCoord::new(coord.x + dx, coord.y + dy),
-                pinned,
-            ));
-        }
-    }
     let origin = coord.origin();
-    let f = region.features();
-    let street = region.street_plan(coord, pinned);
-    let nearby_sites: Vec<_> = region
-        .nearby_site_entrances(coord, pinned)
-        .map(|s| {
-            (
-                f64::from(s.min.x),
-                f64::from(s.min.y),
-                f64::from(s.max.x),
-                f64::from(s.max.y),
-            )
-        })
-        .collect();
-    let hits_site = |wx: f64, wz: f64, pad: f64| {
-        nearby_sites.iter().any(|&(x0, z0, x1, z1)| {
-            wx >= x0 - pad && wx <= x1 + pad && wz >= z0 - pad && wz <= z1 + pad
-        })
-    };
-    let hits_bldg = |wx: f64, wz: f64, pad: f64| {
-        hits_site(wx, wz, pad)
-            || nearby_buildings
-                .iter()
-                .any(|b| b.contains_padded(wx, wz, pad))
-    };
-    let mut road_segs: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
-    for edge in region.non_grid_road_edges_iter_in_chunk(coord) {
-        let ehw = f64::from(edge.tier.half_width_m());
-        for seg in edge.points.windows(2) {
-            road_segs.push((seg[0], seg[1], ehw));
-        }
-    }
-    let seg_dist_lt = |a: [f64; 2], b: [f64; 2], wx: f64, wz: f64, lim: f64| {
-        let vx = b[0] - a[0];
-        let vz = b[1] - a[1];
-        let l2 = vx * vx + vz * vz;
-        let t = if l2 > 1e-6 {
-            (((wx - a[0]) * vx + (wz - a[1]) * vz) / l2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let px = a[0] + vx * t;
-        let pz = a[1] + vz * t;
-        (wx - px) * (wx - px) + (wz - pz) * (wz - pz) < lim * lim
-    };
-    let hits_any_road = |wx: f64, wz: f64, pad: f64| {
-        road_segs
+    let survey = region.town_planting(coord, pinned);
+    let mut plan = NonGridCanopyPlan {
+        trees: survey
+            .trees
             .iter()
-            .any(|&(a, b, ehw)| seg_dist_lt(a, b, wx, wz, ehw + pad))
+            .map(|t| (t.plant, t.site == TreeSite::Courtyard))
+            .collect(),
+        ..Default::default()
     };
-    let mut planted_pts: Vec<Point> = Vec::new();
-    let mut plan = NonGridCanopyPlan::default();
     let mut flora_batch = Batch::default();
     let mut bollard_bulbs = Batch::default();
     let sedge_tint = color([0.50, 0.76, 0.44], 1.0);
@@ -3649,159 +3600,10 @@ fn plan_non_grid_urban_canopy(
             super::terrain_surface_y(surface, fx_local, fz_local)
         })
     };
-    let mut try_plant = |wx: f64, wz: f64, hash: usize, is_elm: bool, compact: bool| {
-        let pt = Point::new(wx.round() as i32, wz.round() as i32);
-        if pt.chunk() != coord
-            || street
-                .clearance
-                .iter()
-                .any(|p| (p[0] - f64::from(pt.x)).hypot(p[1] - f64::from(pt.y)) < 2.0)
-        {
-            return;
-        }
-        for dz in -2..=2 {
-            for dx in -2..=2 {
-                if region
-                    .building_id_at(Point::new(pt.x + dx, pt.y + dz))
-                    .is_some_and(|id| !region.is_legacy_building_suppressed(id, pinned))
-                {
-                    return;
-                }
-            }
-        }
-        let min_sep = if compact || is_elm { 3 } else { 5 };
-        if planted_pts
-            .iter()
-            .any(|p| (p.x - pt.x).abs() < min_sep && (p.y - pt.y).abs() < min_sep)
-        {
-            return;
-        }
-        planted_pts.push(pt);
-        let (kind, radius_dm, height_dm) = if is_elm {
-            (
-                ParkPlantKind::Elm,
-                22 + (hash % 9) as u8,
-                64 + ((hash >> 3) % 21) as u8,
-            )
-        } else if compact {
-            (
-                ParkPlantKind::Birch,
-                22 + (hash % 9) as u8,
-                56 + ((hash >> 3) % 18) as u8,
-            )
-        } else {
-            let k = match hash % 3 {
-                0 => ParkPlantKind::Elm,
-                1 => ParkPlantKind::Oak,
-                _ => ParkPlantKind::Birch,
-            };
-            (k, 34 + (hash % 15) as u8, 78 + ((hash >> 3) % 34) as u8)
-        };
-        plan.trees.push((
-            ParkPlant {
-                at: pt,
-                kind,
-                variant: (hash % 8) as u8,
-                yaw: ((hash.wrapping_mul(53)) & 0xff) as u8,
-                radius_dm,
-                height_dm,
-            },
-            compact,
-        ));
-    };
-
-    // 1. Rhythmic curbside avenue street elms driven 1:1 by shared `nav_topology` `TreePit`s
-    //    so trunks land dead-center inside `chunk.rs` tree-pits across every tier (incl. 9m Collectors).
-    for fix in &street.fixtures {
-        if fix.kind != StreetFixtureKind2D::TreePit {
-            continue;
-        }
-        let wx = fix.center[0];
-        let wz = fix.center[1];
-        if !hits_site(wx, wz, 2.4) {
-            let hash = (fix.id as usize).wrapping_mul(31) ^ usize::from(fix.variant);
-            try_plant(wx, wz, hash, true, false);
-        }
-    }
-
-    // 2. Lush broad-leaf elm/oak/birch park groves placed cleanly inside the 4 vegetated quadrants
-    // framing each open interior courtyard park's gravel cross-paths (Velora Ep. 9 P1/P2).
-    for parcel in region.non_grid_parcels_in_chunk(coord) {
-        let hw = parcel.obb.half_extents[0];
-        let hd = parcel.obb.half_extents[1];
-        if hw < 4.4 || hd < 4.4 {
-            continue;
-        }
-        let ca = parcel.obb.angle_rad.cos();
-        let sa = parcel.obb.angle_rad.sin();
-        let is_park = parcel.use_kind == ParcelUse::PocketPark;
-        let quads: &[(f64, f64)] = if is_park {
-            &[
-                (-0.56, -0.54),
-                (0.56, -0.52),
-                (-0.54, 0.56),
-                (0.54, 0.54),
-                (-0.34, -0.68),
-                (0.68, 0.30),
-                (-0.68, 0.28),
-                (0.32, 0.68),
-            ]
-        } else {
-            &[
-                (-0.55, -0.52),
-                (0.54, -0.54),
-                (-0.52, 0.55),
-                (0.56, 0.52),
-                (0.0, -0.66),
-                (0.0, 0.66),
-            ]
-        };
-        for (qi, &(fx, fz)) in quads.iter().enumerate() {
-            let h = parcel.id.wrapping_mul(29) ^ qi.wrapping_mul(17);
-            if !is_park && qi >= 4 && !h.is_multiple_of(2) {
-                continue;
-            }
-            let jx = ((h % 11) as f64 / 10.0 - 0.5) * 1.6;
-            let jz = (((h >> 4) % 11) as f64 / 10.0 - 0.5) * 1.6;
-            let lx = hw * fx + jx;
-            let lz = hd * fz + jz;
-            // Stay clear of the 1.85 m cruciform gravel cross-paths on open courtyard parks.
-            if lx.abs() < 2.2 || lz.abs() < 2.2 {
-                continue;
-            }
-            let wx = parcel.obb.center[0] + lx * ca - lz * sa;
-            let wz = parcel.obb.center[1] + lx * sa + lz * ca;
-            if !hits_bldg(wx, wz, 2.85) && !hits_any_road(wx, wz, 2.85) {
-                try_plant(wx, wz, h, false, false);
-            }
-        }
-        // `v12b`: replace blocky courtyard cuboid shrubs with sculpted GLB flowering botanical clumps.
-        for (fi, &(fx, fz)) in [
-            (-0.30_f64, -0.28_f64),
-            (0.30, 0.28),
-            (-0.56, 0.50),
-            (0.56, -0.50),
-        ]
-        .iter()
-        .enumerate()
-        {
-            if !(parcel.id + fi).is_multiple_of(2) {
-                continue;
-            }
-            let h = parcel.id.wrapping_mul(43) ^ fi.wrapping_mul(23);
-            let jx = ((h & 0x3f) as f64 / 63.0 - 0.5) * 0.90;
-            let jz = (((h >> 6) & 0x3f) as f64 / 63.0 - 0.5) * 0.90;
-            let lx = hw * fx + jx;
-            let lz = hd * fz + jz;
-            if lx.abs() < 1.85 || lz.abs() < 1.85 {
-                continue;
-            }
-            let wx = parcel.obb.center[0] + lx * ca - lz * sa;
-            let wz = parcel.obb.center[1] + lx * sa + lz * ca;
-            let pt = Point::new(wx.round() as i32, wz.round() as i32);
-            if pt.chunk() != coord || hits_bldg(wx, wz, 2.15) || hits_any_road(wx, wz, 2.35) {
-                continue;
-            }
+    for bed in &survey.beds {
+        let [wx, wz] = bed.center;
+        if let Some(border) = bed.border {
+            let h = bed.seed as usize;
             let scale = 0.72 + ((h % 16) as f32) * 0.036;
             let sx = scale * (0.88 + (((h >> 12) & 0xf) as f32 / 15.0) * 0.26);
             let sy = scale * (0.82 + (((h >> 16) & 0xf) as f32 / 15.0) * 0.36);
@@ -3817,8 +3619,7 @@ fn plan_non_grid_urban_canopy(
                     .with_rotation(Quat::from_rotation_y(yaw))
                     .with_scale(Vec3::new(sx, sy, sz)),
             );
-            // Pair courtyard flowering clumps with layered blue-violet, blush & lavender borders!
-            let pal = match (parcel.id + fi) % 5 {
+            let pal = match border {
                 0 | 2 => BloomPalette::HydrangeaBlue,
                 1 => BloomPalette::HydrangeaViolet,
                 3 => BloomPalette::BlushBlossom,
@@ -3845,84 +3646,62 @@ fn plan_non_grid_urban_canopy(
                     (h as u64) ^ 0x1EAF_4400,
                 );
             }
-        }
-    }
-
-    // 3. Graceful compact silver birch + sheltered hydrangea garden beds inside `PerimeterL`/`PerimeterU` courts.
-    for b in region.non_grid_buildings_in_chunk(coord) {
-        let (lx, lz) = match b.typology {
-            NonGridTypology::PerimeterU if b.front_side == 3 && b.obb.half_extents[0] >= 5.8 => {
-                (0.0, b.obb.half_extents[1] * 0.48)
-            }
-            NonGridTypology::PerimeterL if b.front_side == 3 && b.obb.half_extents[0] >= 4.8 => {
-                let s = if (b.style_hash >> 17).is_multiple_of(2) {
-                    1.0
-                } else {
-                    -1.0
-                };
-                (
-                    s * b.obb.half_extents[0] * 0.46,
-                    b.obb.half_extents[1] * 0.54,
-                )
-            }
-            _ => continue,
-        };
-        let ca = b.obb.angle_rad.cos();
-        let sa = b.obb.angle_rad.sin();
-        let wx = b.obb.center[0] + lx * ca - lz * sa;
-        let wz = b.obb.center[1] + lx * sa + lz * ca;
-        if !hits_any_road(wx, wz, 2.0) && !hits_site(wx, wz, 2.2) {
-            try_plant(wx, wz, (b.style_hash & 0xffff) as usize, false, true);
-            let pt = Point::new(wx.round() as i32, wz.round() as i32);
-            if pt.chunk() == coord {
-                let fx = (wx - f64::from(origin.x)) as f32;
-                let fz = (wz - f64::from(origin.y)) as f32;
-                let fy = sample_fy(fx, fz);
-                for (ci, &(ox, oz, h_m, pal)) in [
-                    (-0.98_f32, 0.55_f32, 0.56_f32, BloomPalette::HydrangeaBlue),
-                    (0.98, 0.55, 0.62, BloomPalette::HydrangeaViolet),
-                    (0.0, 0.92, 0.48, BloomPalette::BlushBlossom),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    emit_hydrangea_cluster(
-                        &mut flora_batch,
-                        Vec3::new(fx + ox, fy, fz + oz),
-                        0.46,
-                        h_m,
-                        pal,
-                        lod,
-                        b.style_hash ^ (ci as u64 * 97),
-                    );
-                }
-                emit_ornamental_grass_tuft(
+        } else {
+            let fx = (wx - f64::from(origin.x)) as f32;
+            let fz = (wz - f64::from(origin.y)) as f32;
+            let fy = sample_fy(fx, fz);
+            for (ci, &(ox, oz, h_m, pal)) in [
+                (-0.98_f32, 0.55_f32, 0.56_f32, BloomPalette::HydrangeaBlue),
+                (0.98, 0.55, 0.62, BloomPalette::HydrangeaViolet),
+                (0.0, 0.92, 0.48, BloomPalette::BlushBlossom),
+            ]
+            .iter()
+            .enumerate()
+            {
+                emit_hydrangea_cluster(
                     &mut flora_batch,
-                    Vec3::new(fx, fy, fz + 0.72),
-                    0.36,
-                    0.38,
-                    sedge_tint,
+                    Vec3::new(fx + ox, fy, fz + oz),
+                    0.46,
+                    h_m,
+                    pal,
                     lod,
-                    b.style_hash ^ 0x7711,
+                    bed.seed ^ (ci as u64 * 97),
                 );
-                if season != sandbox_world::Season::Spring {
-                    emit_fallen_leaf_scatter(
-                        &mut flora_batch,
-                        Vec3::new(fx, fy + 0.012, fz),
-                        1.65,
-                        1.65,
-                        if lod == Lod::Near { 14 } else { 5 },
-                        false,
-                        super::Surface::ClinicalPlaster,
-                        b.style_hash ^ 0x1EAF_7700,
-                    );
-                }
+            }
+            emit_ornamental_grass_tuft(
+                &mut flora_batch,
+                Vec3::new(fx, fy, fz + 0.72),
+                0.36,
+                0.38,
+                sedge_tint,
+                lod,
+                bed.seed ^ 0x7711,
+            );
+            if season != sandbox_world::Season::Spring {
+                emit_fallen_leaf_scatter(
+                    &mut flora_batch,
+                    Vec3::new(fx, fy + 0.012, fz),
+                    1.65,
+                    1.65,
+                    if lod == Lod::Near { 14 } else { 5 },
+                    false,
+                    super::Surface::ClinicalPlaster,
+                    bed.seed ^ 0x1EAF_7700,
+                );
             }
         }
     }
 
-    // 4. Outer grass-verge flowering hydrangea & ornamental grass borders framing nearby `CivicPlaza`s.
-    if f.urban_planning_v1 {
+    if region.features().urban_planning_v1 {
+        let mut nearby_buildings = Vec::new();
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                nearby_buildings.extend(region.solid_non_grid_buildings_in_chunk(
+                    ChunkCoord::new(coord.x + dx, coord.y + dy),
+                    pinned,
+                ));
+            }
+        }
         for s in region.third_places() {
             if s.kind != ThirdPlaceKind::CivicPlaza {
                 continue;
@@ -3948,7 +3727,8 @@ fn plan_non_grid_urban_canopy(
                     nearby_buildings
                         .iter()
                         .any(|b| b.contains_padded(wx, wz, 1.35))
-                        || hits_any_road(wx, wz, 1.65)
+                        || region.rail_space_reserved([wx, wz], 1.65)
+                        || region.street_contact(wx, wz, pinned).is_some()
                 },
             );
             if lod != Lod::Far {

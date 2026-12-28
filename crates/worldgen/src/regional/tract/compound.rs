@@ -512,9 +512,15 @@ fn assemble(
     let lobby_rect = Rect::new(produce_width..stationery_left, 1..REAR_WALL + 1);
     let stationery_rect = Rect::new(stationery_left..lane, stationery_front..REAR_WALL + 1);
     let [pd, ld, sd] = program.entrances();
-    let (produce, mut produce_plan) = plans::shop(frame, &produce_rect, pd, TractShopKind::Produce);
-    let (stationery, mut stationery_plan) =
-        plans::shop(frame, &stationery_rect, sd, TractShopKind::Stationery);
+    let (produce, mut produce_plan) =
+        plans::shop(version, frame, &produce_rect, pd, TractShopKind::Produce);
+    let (stationery, mut stationery_plan) = plans::shop(
+        version,
+        frame,
+        &stationery_rect,
+        sd,
+        TractShopKind::Stationery,
+    );
     let (mut displays, produce_window) = fit_displays(
         version,
         seed,

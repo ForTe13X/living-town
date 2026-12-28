@@ -1,7 +1,12 @@
 //! Check-in uses a signed reception and the ordinary private suite latch.
+mod town;
+pub(crate) use town::RoomOffer;
+#[cfg(test)]
+mod tests;
+
 use crate::{Sandbox, WorldSource};
 use serde::{Deserialize, Serialize};
-use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 use worldgen::{
     BuildingPlan, Point,
     furnishing::lodging::{GuestAccess, GuestRoom, HotelReception, guest_rooms, reception},
@@ -14,6 +19,52 @@ use worldgen::{
 pub struct HotelStay {
     pub hotel: Point,
     pub suite: StoreyPosition,
+}
+
+/// Stays are canonical. The signed edges are built on check-in or load,
+/// so a rented room never adds a building lookup to every actor's step.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Register {
+    stays: BTreeMap<(Point, Option<u64>), StoreyPosition>,
+    entrances: BTreeMap<(i8, Point, Point), (u64, StoreyPosition)>,
+}
+
+impl Register {
+    fn issue(&mut self, stay: SavedStay, edges: Vec<(Point, Point)>) {
+        self.stays.insert((stay.hotel, stay.guest), stay.suite);
+        if let Some(guest) = stay.guest {
+            for (outside, inside) in edges {
+                self.entrances
+                    .insert((stay.suite.level, outside, inside), (guest, stay.suite));
+            }
+        }
+    }
+
+    fn release(&mut self, hotel: Point, guest: u64) {
+        if let Some(suite) = self.stays.remove(&(hotel, Some(guest))) {
+            self.entrances.retain(|_, &mut (_, held)| held != suite);
+        }
+    }
+}
+
+/// Pre-existing grid hotels use a single player key. Fitted suites
+/// belong to a stable guest, independently of which actor is controlled.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedStay {
+    hotel: Point,
+    suite: StoreyPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest: Option<u64>,
+}
+
+impl SavedStay {
+    pub(crate) fn stay(self) -> HotelStay {
+        HotelStay {
+            hotel: self.hotel,
+            suite: self.suite,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,14 +96,34 @@ impl Sandbox {
     }
 
     pub fn hotel_stay(&self, hotel: Point) -> Option<HotelStay> {
-        let suite = *self.hotel_stays.get(&hotel)?;
+        self.stay_for(hotel, self.protagonist_economy_id())
+    }
+
+    pub(crate) fn stay_for(&self, hotel: Point, guest: u64) -> Option<HotelStay> {
+        let suite = *self
+            .hotel_register
+            .stays
+            .get(&(hotel, Some(guest)))
+            .or_else(|| self.hotel_register.stays.get(&(hotel, None)))?;
         Some(HotelStay { hotel, suite })
     }
 
     pub fn hotel_stays(&self) -> impl Iterator<Item = HotelStay> + '_ {
-        self.hotel_stays
+        let owner = self.protagonist_economy_id();
+        self.saved_stays()
+            .filter(move |s| s.guest.is_none_or(|id| id == owner))
+            .map(SavedStay::stay)
+    }
+
+    pub(crate) fn saved_stays(&self) -> impl Iterator<Item = SavedStay> + '_ {
+        self.hotel_register
+            .stays
             .iter()
-            .map(|(&hotel, &suite)| HotelStay { hotel, suite })
+            .map(|(&(hotel, guest), &suite)| SavedStay {
+                hotel,
+                guest,
+                suite,
+            })
     }
 
     pub(super) fn check_in_at(&mut self, target: Point) -> Option<CheckIn> {
@@ -89,7 +160,7 @@ impl Sandbox {
         let Some(suite) = suite else {
             return Some(CheckIn::NoVacancy);
         };
-        self.hotel_stays.insert(hotel, suite);
+        self.hotel_register.stays.insert((hotel, None), suite);
         Some(CheckIn::Assigned(HotelStay { hotel, suite }))
     }
 
@@ -130,23 +201,56 @@ impl Sandbox {
         .then_some(room)
     }
 
-    pub(super) fn restore_hotel_stay(&mut self, stay: HotelStay) -> bool {
+    pub(super) fn restore_hotel_stay(&mut self, stay: SavedStay) -> bool {
         if self
-            .booked_property(stay.hotel)
-            .and_then(|plan| self.bookable_suite(plan, stay.suite))
-            .is_none()
+            .hotel_register
+            .stays
+            .contains_key(&(stay.hotel, stay.guest))
+            || self
+                .hotel_register
+                .stays
+                .values()
+                .any(|&held| held == stay.suite)
         {
             return false;
         }
-        let Entry::Vacant(room) = self.hotel_stays.entry(stay.hotel) else {
+        let thresholds = if stay.guest.is_some() {
+            self.town_thresholds(stay.stay())
+        } else {
+            self.booked_property(stay.hotel)
+                .and_then(|plan| self.bookable_suite(plan, stay.suite))
+                .map(|_| Vec::new())
+        };
+        let Some(edges) = thresholds else {
             return false;
         };
-        room.insert(stay.suite);
+        self.hotel_register.issue(stay, edges);
         true
+    }
+
+    /// Named bookings are issued to a registered wallet even when a
+    /// household paid the bill. Deferred agents still have ledger entries.
+    pub(super) fn validate_lodging(&self) -> Result<(), crate::SaveError> {
+        use crate::economy::AccountId;
+        for stay in self.saved_stays() {
+            if let Some(id) = stay.guest
+                && !self
+                    .economy
+                    .accounts
+                    .balances
+                    .contains_key(&AccountId::for_agent(id))
+            {
+                return Err(crate::SaveError::InvalidHotelStay(stay.stay()));
+            }
+        }
+        self.validate_bed_owner()
     }
 
     /// An issued room key fits one exact suite edge, approached from the hall.
     pub fn hotel_key_opens(&self, suite: StoreyPosition, from: Point) -> bool {
+        if self.held_town_key_opens(suite, from) {
+            return true;
+        }
         self.hotel_stays()
             .find(|stay| stay.suite == suite)
             .and_then(|stay| self.booked_property(stay.hotel))

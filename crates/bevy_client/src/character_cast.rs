@@ -2678,8 +2678,10 @@ impl LaborWorkwearProfile {
                 Self::ManufacturingWorkshop
             }
             FR::Warehouse => Self::LogisticsFreight,
-            FR::Grocery | FR::ClothingShop | FR::Laundromat => Self::RetailClerk,
-            FR::Diner | FR::Cafe | FR::Bakery => Self::KitchenHospitality,
+            FR::Grocery | FR::ClothingShop | FR::Bookshop | FR::HardwareStore | FR::Laundromat => {
+                Self::RetailClerk
+            }
+            FR::Diner | FR::Cafe | FR::Bakery | FR::Hotel => Self::KitchenHospitality,
             FR::Clinic => Self::HealthcareClinic,
             FR::PublicRestroom | FR::SanitationDepot | FR::UtilityPlant => Self::SanitationUtility,
             FR::School | FR::Library | FR::CivicBankPost => Self::CivicEducation,

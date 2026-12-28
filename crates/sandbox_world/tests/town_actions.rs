@@ -38,7 +38,7 @@ fn current_region(seed: u64) -> RegionalWorld {
         "current region: seed={seed}, v{version}, feature key {:x}",
         features.features_tag()
     );
-    RegionalWorld::load_or_build_cached_with_features(seed, version, features, "local/cache")
+    RegionalWorld::load_or_build_cached_features(seed, version, features)
         .expect("current regional world")
 }
 
@@ -204,7 +204,8 @@ pub(crate) fn verify_purchase(seed: u64, current: bool, mut observe: impl FnMut(
     let bytes = world.to_binary_serial().expect("save");
     let quick = world.restore_matching_binary(&bytes).expect("quick load");
     let cold = (seed == 42 && !current).then(|| {
-        Sandbox::from_binary_cached(&bytes, std::path::Path::new("local/cache")).expect("cold load")
+        let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cache");
+        Sandbox::from_binary_cached(&bytes, &cache).expect("cold load")
     });
     for w in [&world, &quick].into_iter().chain(cold.iter()) {
         assert_eq!(w.player_cents(), 12000 - cost);

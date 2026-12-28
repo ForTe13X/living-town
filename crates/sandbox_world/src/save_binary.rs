@@ -25,7 +25,7 @@ use crate::ownership::{CrimeReport, OwnershipZone, UnseenTheft};
 use crate::perception::SoundEvent;
 use crate::relations::RichRelationMap;
 use crate::routines::{AgentRoutineState, UtilityDistrictState};
-use crate::save::{SAVE_SCHEMA_VERSION, SaveError, Snapshot};
+use crate::save::{SAVE_SCHEMA_VERSION, SaveError, Snapshot, TownLayout};
 use crate::stock::{ItemKind, ItemStack, PastureYieldTotals, StockSnapshot};
 use crate::tiers::{TIER1_DEMOTE_M, TierSim};
 use crate::utilities_sim::{DistrictUtilityOverride, UtilityOutageReason};
@@ -57,7 +57,7 @@ pub struct LazyChunkBlock {
     pub block: (i32, i32),
     // Deferred payloads are copied unchanged when resaving. Track which
     // resident positions still use the layout predating fitted town rooms.
-    refit_town: bool,
+    refit_town: Option<TownLayout>,
     pub agent_count: u32,
     pub uncompressed_len: u32,
     pub chunk_blake3: [u8; 32],
@@ -73,11 +73,20 @@ struct DirtyTileBlock {
     emptied_caches: Vec<Point>,
 }
 
+/// The global header can be newer than an unpromoted actor block.
+/// Earlier files recorded just [x,y] for a block from a rectangular lot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct DeferredLayout(
+    i32,
+    i32,
+    #[serde(default, skip_serializing_if = "TownLayout::is_unfitted")] TownLayout,
+);
+
 #[derive(Serialize)]
 struct GlobalBinarySnapshot<'a> {
     snapshot: GlobalSnapshotBody<'a>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    unfitted_blocks: BTreeSet<(i32, i32)>,
+    unfitted_blocks: BTreeSet<DeferredLayout>,
     parking: &'a ParkingLedger,
     tiers: &'a TierSim,
     #[serde(default)]
@@ -90,7 +99,7 @@ struct GlobalBinarySnapshot<'a> {
 struct GlobalBinarySnapshotOwned {
     snapshot: Snapshot,
     #[serde(default)]
-    unfitted_blocks: BTreeSet<(i32, i32)>,
+    unfitted_blocks: BTreeSet<DeferredLayout>,
     parking: ParkingLedger,
     tiers: TierSim,
     #[serde(default)]
@@ -358,7 +367,6 @@ impl AgentStoreJsonSnapshot {
                 );
             }
         }
-        s.agents.rebuild_spatial();
         Ok(())
     }
 }
@@ -399,10 +407,17 @@ impl TierSimSnapshot {
     }
 }
 
+// Older snapshots recorded a boolean when departments were first added.
+// Their missing revision triggers a refresh of the existing fittings.
+const TOWN_SERVICE_REVISION: u8 = 2;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct LivingWorldBinarySnapshot {
     npc_custody: NpcCustodySnapshot,
+    // Independent of TownLayout. Service changes do not move residents
+    // or force decoding distant blocks whose geometry is unchanged.
+    department_revision: u8,
     aff_next_id: u64,
     affordances: Vec<AdvertisedAffordance>,
     bb_next_id: u64,
@@ -491,6 +506,12 @@ pub(crate) struct LivingWorldBinarySnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     routine_facility_roles: Vec<(Point, crate::economy::FacilityRole)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    businesses: Option<Box<crate::save::BusinessSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    venues: Option<Box<crate::routines::VenueDirectory>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_ticks: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_protagonist_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     actor_fixture_pockets: Vec<(AgentId, Vec<crate::stock::ItemStack>)>,
@@ -557,7 +578,18 @@ impl LivingWorldBinarySnapshot {
             .map(|(&k, &v)| (k, v))
             .collect();
         routine_facility_roles.sort_unstable_by_key(|(p, _)| (p.x, p.y));
-        let is_empty = s.npc_custody.hospital_lifts.is_empty()
+        let businesses = crate::save::BusinessSnapshot::capture(&s.economy);
+        let venues =
+            (s.routines.venues != Default::default()).then(|| Box::new(s.routines.venues.clone()));
+        let ticks = (
+            s.routines.last_labor_pulse_tick,
+            s.routines.last_utility_fault_tick,
+        );
+        let service_ticks = (ticks != (0, 0)).then_some(ticks);
+        let is_empty = venues.is_none()
+            && service_ticks.is_none()
+            && businesses.is_none()
+            && s.npc_custody.hospital_lifts.is_empty()
             && s.npc_custody.subway_lifts.is_empty()
             && s.npc_custody.escalators.is_empty()
             && s.npc_custody.trains.is_empty()
@@ -900,6 +932,7 @@ impl LivingWorldBinarySnapshot {
                 inventories,
                 player_vehicle: s.npc_custody.player_vehicle,
             },
+            department_revision: TOWN_SERVICE_REVISION,
             aff_next_id,
             affordances,
             bb_next_id,
@@ -1023,12 +1056,19 @@ impl LivingWorldBinarySnapshot {
             player_apparel,
             toiletry_stocks,
             routine_facility_roles,
+            businesses,
+            venues,
+            service_ticks,
             active_protagonist_id,
             actor_fixture_pockets,
         }))
     }
 
-    pub(crate) fn apply_to_sandbox(self, s: &mut crate::Sandbox) -> Result<(), SaveError> {
+    pub(crate) fn apply_to_sandbox(
+        self,
+        s: &mut crate::Sandbox,
+        layout: TownLayout,
+    ) -> Result<(), SaveError> {
         let decoded_county_shards = match self.county_shards {
             Some(cs) => {
                 let store = cs.into_store()?;
@@ -1168,11 +1208,49 @@ impl LivingWorldBinarySnapshot {
         if !self.routine_facility_roles.is_empty() {
             s.routines.facility_roles = self.routine_facility_roles.into_iter().collect();
         }
+        crate::save::BusinessSnapshot::restore(self.businesses, s)?;
+        if let Some(directory) = self.venues {
+            if !directory.valid() {
+                return Err(SaveError::InvalidLife(
+                    "invalid or repeated service address".into(),
+                ));
+            }
+            s.routines.venues = *directory;
+        } else {
+            // Before the ordered directory was stored we only kept each
+            // address and role. Rebuild lookups without opening stock.
+            let mut roles: Vec<_> = s
+                .routines
+                .facility_roles
+                .iter()
+                .map(|(&site, &role)| (site, role))
+                .collect();
+            roles.sort_unstable_by_key(|&(site, _)| site);
+            for (site, role) in roles {
+                s.routines.venues.publish(site, role);
+                if role.is_retail_or_service()
+                    && s.economy.toiletry_stocks.contains_key(&site)
+                    && s.is_indoor_or_building_tile(site)
+                    && s.is_non_grid_door_street_connected(site)
+                {
+                    s.routines.venues.public_restrooms.push(site);
+                }
+            }
+        }
+        if let Some((labor, utility)) = self.service_ticks {
+            s.routines.last_labor_pulse_tick = labor;
+            s.routines.last_utility_fault_tick = utility;
+        }
         if let Some(active_id) = self.active_protagonist_id {
             s.set_active_protagonist_id_for_restore(active_id);
         }
         if !self.actor_fixture_pockets.is_empty() {
             s.restore_actor_fixture_pockets(self.actor_fixture_pockets);
+        }
+        if layout.needs_refit(s)
+            || (self.department_revision < TOWN_SERVICE_REVISION && !s.town_layout().is_unfitted())
+        {
+            s.refit_town_bindings(layout);
         }
         Ok(())
     }
@@ -1232,7 +1310,7 @@ struct GlobalSnapshotBody<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     changed_door_locks: Vec<StoreyPosition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    hotel_stays: Vec<crate::hotel_reception::HotelStay>,
+    hotel_stays: Vec<crate::hotel_reception::SavedStay>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     closed_curtains: Vec<StoreyPosition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1667,7 +1745,7 @@ fn read_block_table(
         let compressed_bytes = cur.take(compressed_len)?.to_vec();
         let block = LazyChunkBlock {
             block: (bx, by),
-            refit_town: false,
+            refit_town: None,
             agent_count,
             uncompressed_len,
             chunk_blake3,
@@ -1901,9 +1979,9 @@ fn decode_chunk_block(
     if cur.pos != raw.len() {
         return Err(SaveError::Binary("trailing bytes in chunk block".into()));
     }
-    if block.refit_town {
+    if let Some(source) = block.refit_town {
         for agent in &mut agents {
-            if world.refit_resident(&mut agent.kinematic) {
+            if world.refit_resident(&mut agent.kinematic, source) {
                 agent.cold_path = None;
             }
         }
@@ -1992,7 +2070,7 @@ impl crate::Sandbox {
             opened_doors: self.opened_doors.iter().copied().collect(),
             opened_storey_doors: self.opened_storey_doors.iter().copied().collect(),
             changed_door_locks: self.changed_door_locks.iter().copied().collect(),
-            hotel_stays: self.hotel_stays().collect(),
+            hotel_stays: self.saved_stays().collect(),
             closed_curtains: self.closed_curtains.iter().copied().collect(),
             televisions: self
                 .televisions
@@ -2025,8 +2103,11 @@ impl crate::Sandbox {
             unfitted_blocks: self
                 .lazy_chunks
                 .values()
-                .filter(|block| block.refit_town)
-                .map(|block| block.block)
+                .filter_map(|block| {
+                    block
+                        .refit_town
+                        .map(|layout| DeferredLayout(block.block.0, block.block.1, layout))
+                })
                 .collect(),
             parking: &self.parking,
             tiers: &self.tiers,
@@ -2307,7 +2388,7 @@ impl crate::Sandbox {
             return Err(SaveError::CorruptChecksum);
         }
 
-        let global_owned: GlobalBinarySnapshotOwned = serde_json::from_slice(&global_raw)?;
+        let mut global_owned: GlobalBinarySnapshotOwned = serde_json::from_slice(&global_raw)?;
         if existing.is_some_and(|world| !global_owned.snapshot.same_source(world)) {
             return Err(SaveError::Binary(
                 "This save belongs to another world. Use a different slot.".into(),
@@ -2327,9 +2408,10 @@ impl crate::Sandbox {
         }
         let blocks = read_block_table(&mut cur, chunk_count, total_slots)?;
         let layout = global_owned.snapshot.town_layout;
+        // Parked bodies and vacated generated bays both affect player footing.
+        // The binary envelope carries the same ledger outside the JSON snapshot.
+        global_owned.snapshot.parking = Some(global_owned.parking);
         let mut sandbox = Self::decode_snapshot(global_owned.snapshot, existing, cache)?;
-        let refit = layout.needs_refit(&sandbox);
-        sandbox.parking = global_owned.parking;
         sandbox.tiers = global_owned.tiers;
         sandbox
             .agents
@@ -2339,10 +2421,7 @@ impl crate::Sandbox {
             .as_ref()
             .and_then(|lw| lw.player_apparel);
         if let Some(lw) = global_owned.living_world {
-            lw.apply_to_sandbox(&mut sandbox)?;
-            if refit {
-                sandbox.refit_town_bindings();
-            }
+            lw.apply_to_sandbox(&mut sandbox, layout)?;
         }
 
         let player = sandbox.player();
@@ -2354,8 +2433,18 @@ impl crate::Sandbox {
         let mut eager_curtains = BTreeSet::new();
         let mut eager_caches = BTreeSet::new();
 
+        let passengers = sandbox.rail_passenger_blocks();
+        let mut pending = FxHashMap::default();
+        for DeferredLayout(x, y, source) in global_owned.unfitted_blocks {
+            if pending.insert((x, y), source).is_some() {
+                return Err(SaveError::Binary(
+                    "conflicting deferred town layouts".into(),
+                ));
+            }
+        }
         for mut block in blocks {
-            block.refit_town = refit || global_owned.unfitted_blocks.contains(&block.block);
+            let source = pending.remove(&block.block).unwrap_or(layout);
+            block.refit_town = source.needs_refit(&sandbox).then_some(source);
             let (bx, by) = block.block;
             let cx = i64::from(bx) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
             let cy = i64::from(by) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
@@ -2363,7 +2452,7 @@ impl crate::Sandbox {
             let dy = cy - i64::from(player.y);
             let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
 
-            if dist_sq <= active_limit_sq {
+            if dist_sq <= active_limit_sq || passengers.contains(&block.block) {
                 let decoded = decode_chunk_block(&block, &sandbox)?;
                 sandbox.apply_decoded_chunk(
                     decoded,
@@ -2409,6 +2498,7 @@ impl crate::Sandbox {
             sandbox.closed_curtains.insert(wall);
         }
         sandbox.lazy_chunks = lazy_chunks;
+        sandbox.recover_deferred_controller()?;
         if let Some(pa) = pending_player_apparel {
             sandbox.agents.set_apparel(AgentId(0), pa);
         }
@@ -2416,8 +2506,40 @@ impl crate::Sandbox {
         if sandbox.agents.is_alive(active_protag) {
             sandbox.agents.set_input_controller(active_protag);
         }
+        sandbox.align_controlled_position();
+        sandbox.restore_rail_passengers()?;
         sandbox.agents.rebuild_spatial();
+        sandbox.validate_lodging()?;
         Ok(sandbox)
+    }
+
+    // In old files a relocation could leave the controlled slot in a
+    // different block from the player. Reuse that actor, including their
+    // bag and needs. Normal saves find the controller in the eager radius.
+    fn recover_deferred_controller(&mut self) -> Result<(), SaveError> {
+        let id = self.active_protagonist_id();
+        if self.agents.is_alive(id) || id.0 as usize >= self.agents.slot_len() {
+            return Ok(());
+        }
+        let mut keys: Vec<_> = self
+            .lazy_chunks
+            .values()
+            .filter(|b| b.agent_count > 0)
+            .map(|b| b.block)
+            .collect();
+        keys.sort_unstable();
+        for key in keys {
+            let decoded = decode_chunk_block(&self.lazy_chunks[&key], self)?;
+            if decoded.agents.iter().any(|a| {
+                a.slot_id == id.0
+                    && (id != AgentId(0)
+                        || a.warm.flags & crate::agents::WARM_FLAG_INPUT_CONTROLLER != 0)
+            }) {
+                self.try_promote_lazy_chunk(key)?;
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn apply_decoded_chunk(
@@ -2669,10 +2791,27 @@ mod tests {
     use crate::needs::DesireTag;
 
     #[test]
+    fn earlier_deferred_blocks_default_to_the_original_parcel_domain() {
+        let old = serde_json::from_str::<DeferredLayout>("[-7,4]")
+            .expect("read the original two-field layout");
+        assert_eq!(old, DeferredLayout(-7, 4, TownLayout::Unfitted));
+        assert_eq!(
+            serde_json::to_string(&old).expect("re-encode an unchanged layout"),
+            "[-7,4]"
+        );
+        let tagged = DeferredLayout(1, -3, TownLayout::FittedV2);
+        let saved = serde_json::to_string(&tagged).expect("serialize the floor revision");
+        assert_eq!(
+            serde_json::from_str::<DeferredLayout>(&saved).expect("read the same floor revision"),
+            tagged
+        );
+    }
+
+    #[test]
     fn deferred_town_positions_survive_resave_and_json_export_without_loading_the_live_world() {
         let mut world =
             crate::Sandbox::new_region_version(42, worldgen::PCG_V3_REGION_GENERATOR_VERSION)
-                .unwrap();
+                .expect("regional save fixture");
         let handle = world.shared_worldgen();
         let crate::WorldSource::Region(region) = handle.as_ref() else {
             unreachable!()
@@ -2684,11 +2823,13 @@ mod tests {
             .filter(|b| b.storeys > 1 && b.door_world.x.abs_diff(world.player().x) > 2000)
             .find_map(|b| {
                 let fx = region.shared_town_interior(b.id)?;
-                fx.interior_tiles
-                    .iter()
-                    .find_map(|&p| world.refit_point(p, 1).map(|free| (p, free)))
+                fx.interior_tiles.iter().find_map(|&p| {
+                    world
+                        .refit_point(p, 1, TownLayout::FittedV2)
+                        .map(|free| (p, free))
+                })
             })
-            .unwrap();
+            .expect("blocked upper-storey point requiring a refit");
         world.ensure_player_agent();
         let npc = world
             .agents
@@ -2703,20 +2844,35 @@ mod tests {
                 },
                 Default::default(),
             )
-            .unwrap();
+            .expect("spawn the displaced actor");
         let mut deferred = world
-            .restore_matching_binary(&world.to_binary().unwrap())
-            .unwrap();
+            .restore_matching_binary(&world.to_binary().expect("save the distant actor"))
+            .expect("defer the chunk");
         let coord = block_coord(blocked);
-        deferred.lazy_chunks.get_mut(&coord).unwrap().refit_town = true;
-        let data = deferred.to_binary().unwrap();
-        let mut loaded = world.restore_matching_binary(&data).unwrap();
+        deferred
+            .lazy_chunks
+            .get_mut(&coord)
+            .expect("unloaded actor block")
+            .refit_town = Some(TownLayout::FittedV2);
+        let data = deferred.to_binary().expect("resave without promoting");
+        let mut loaded = world
+            .restore_matching_binary(&data)
+            .expect("reload without promoting");
         assert!(!loaded.agents.is_alive(npc));
-        assert!(loaded.lazy_chunks[&coord].refit_town);
-        let json = loaded.to_json().unwrap();
-        let exported = world.restore_matching_json(&json).unwrap();
+        assert_eq!(
+            loaded.lazy_chunks[&coord].refit_town,
+            Some(TownLayout::FittedV2)
+        );
+        let json = loaded.to_json().expect("export to JSON");
+        let exported = world
+            .restore_matching_json(&json)
+            .expect("read the exported world");
         assert!(!loaded.agents.is_alive(npc));
-        assert!(loaded.promote_lazy_chunk(coord).unwrap());
+        assert!(
+            loaded
+                .promote_lazy_chunk(coord)
+                .expect("promote the previously deferred block")
+        );
         for w in [&loaded, &exported] {
             assert_eq!(
                 w.agent_position(npc),

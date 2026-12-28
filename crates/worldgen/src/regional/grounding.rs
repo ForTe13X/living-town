@@ -45,6 +45,7 @@ impl BridgeContact {
 pub(super) struct GroundCache {
     patches: SharedPlanCache<(ChunkCoord, Option<Point>), GroundPatch>,
     roads: SharedPlanCache<ChunkCoord, [RoadDeck]>,
+    pub(super) rail: SharedPlanCache<ChunkCoord, super::rail_surface::RailPatch>,
     profiles: SharedPlanCache<[u64; 6], [span::Section]>,
     cables: CableNetwork,
 }
@@ -55,6 +56,7 @@ impl Default for GroundCache {
             patches: SharedPlanCache::new(256),
             roads: SharedPlanCache::new(512),
             profiles: SharedPlanCache::new(512),
+            rail: SharedPlanCache::new(256),
             cables: CableNetwork::default(),
         }
     }
@@ -64,6 +66,7 @@ pub struct GroundPatch {
     origin: Point,
     terrain: Option<Arc<TerrainSurface>>,
     street: Option<Arc<StreetSurface>>,
+    rail: Option<Arc<super::rail_surface::RailPatch>>,
     pads: Arc<Vec<ParcelPad>>,
     roads: Arc<[RoadDeck]>,
     cables: Option<Arc<CableChunk>>,
@@ -126,10 +129,40 @@ impl RegionalWorld {
     /// Ordinary slab bridges only. The cable-stayed deck has its own
     /// surveyed profile and must never also acquire a flat midspan slab.
     pub fn road_decks_in_chunk(&self, coord: ChunkCoord) -> Arc<[RoadDeck]> {
+        let decks = self.transport_decks_in_chunk(coord);
+        if !decks.iter().any(|d| d.railway) {
+            return decks;
+        }
+        decks.iter().filter(|d| !d.railway).cloned().collect()
+    }
+
+    /// Give adjacent highway and rail spans the same bank controls,
+    /// joint clipping, support and height samples. Keep their traffic
+    /// permissions distinct even when the corridors meet over water.
+    pub fn transport_decks_in_chunk(&self, coord: ChunkCoord) -> Arc<[RoadDeck]> {
         self.ground_cache.roads.get_or_init(coord, || {
+            let first = coord.origin();
+            let last = Point::new(first.x + crate::CHUNK_SIZE, first.y + crate::CHUNK_SIZE);
+            let rail = self
+                .surface_rail
+                .spans_in_window(first, last)
+                .into_iter()
+                .filter_map(|span| {
+                    let center = |i: usize| (span.start[i] + span.end[i]) * 0.5;
+                    let y = self.road_survey_y(center(0), center(1))? + RoadDeck::SURFACING_M;
+                    let crossing = super::BridgeCrossing {
+                        span,
+                        is_county: false,
+                        deck_cm: (y * 100.).round() as i32,
+                    };
+                    let mut deck = RoadDeck::fit(self, crossing)?;
+                    deck.railway = true;
+                    Some(deck)
+                });
             self.road_crossings_in_chunk(coord)
                 .into_iter()
                 .filter_map(|span| RoadDeck::fit(self, span))
+                .chain(rail)
                 .collect()
         })
     }
@@ -172,12 +205,13 @@ impl RegionalWorld {
         }
         if !self.features().non_grid_towns
             || !(self.stitched.as_ref().is_some_and(|s| s.near_deck(p))
-                || self.county_bridges.near_deck(p))
+                || self.county_bridges.near_deck(p)
+                || self.surface_rail.near_deck(p))
         {
             return None;
         }
         slab_contact(
-            &self.road_decks_in_chunk(p.chunk()),
+            &self.transport_decks_in_chunk(p.chunk()),
             f64::from(p.x),
             f64::from(p.y),
         )
@@ -187,6 +221,9 @@ impl RegionalWorld {
     /// median end. Ground underneath is a different elevation, even when
     /// it has a road tile or an approach spur directly below the deck.
     pub fn deck_step(&self, from: Point, to: Point) -> Option<bool> {
+        if let Some(allowed) = self.platform_step(from, to) {
+            return Some(allowed);
+        }
         let (a, b) = (self.fitted_deck_at(from), self.fitted_deck_at(to));
         match (a, b) {
             (None, None) => None,
@@ -232,10 +269,11 @@ impl RegionalWorld {
             Arc::new(GroundPatch {
                 origin: coord.origin(),
                 terrain: self.terrain_surface(coord),
+                rail: (active && self.features().non_grid_towns).then(|| self.rail_patch(coord)),
                 street: (active && self.features().non_grid_towns)
                     .then(|| self.street_surface(coord, pinned)),
                 roads: if active {
-                    self.road_decks_in_chunk(coord)
+                    self.transport_decks_in_chunk(coord)
                 } else {
                     Arc::default()
                 },
@@ -271,12 +309,23 @@ impl GroundPatch {
     pub fn support(&self, x: f64, z: f64, tile_offset_m: f32) -> (f32, bool) {
         debug_assert_eq!(self.origin, contact_chunk(x, z).origin());
         let ground = self.terrain_y(x, z);
+        let rail = self.rail.as_ref().and_then(|r| r.height(x, z));
         if let Some(deck) = self.bridge(x, z) {
-            return (deck.height_m.max(ground), deck.walkable());
+            return (
+                deck.height_m
+                    .max(ground)
+                    .max(rail.unwrap_or(f32::NEG_INFINITY)),
+                deck.walkable(),
+            );
         }
         let (u, v) = local(self.origin, x, z);
         let street = self.street.as_ref().and_then(|s| s.contact_local(u, v));
         let mut y = ground + street.map_or(tile_offset_m, |c| c.height_m);
+        if let Some(h) = rail {
+            // A projected pad beneath a reserved transport corridor is
+            // not a second floor or a higher landing.
+            return (y.max(h), true);
+        }
         let p = contact_tile(x, z);
         for pad in self.pads.iter().filter(|pad| pad.contains_pad(p)) {
             let floor = pad.pad_cm as f32 * 0.01;

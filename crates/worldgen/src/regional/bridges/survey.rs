@@ -177,8 +177,15 @@ fn county(atlas: &RegionAtlas, h: &Hydrography) -> BridgeIndex {
 }
 
 impl RegionalWorld {
-    pub(in crate::regional) fn fit_road_crossings(&mut self) {
+    pub(in crate::regional) fn fit_transport_crossings(&mut self) {
         let hydro = Hydrography::new(self.atlas.rivers(), self.atlas.inland_water_bodies());
+        let rail = self
+            .surface_rail
+            .tracks()
+            .iter()
+            .map(|s| (Axis::new(coordinates(s.from), coordinates(s.to)), 2.45))
+            .collect();
+        self.surface_rail.set_crossings(hydro.compile(rail));
         let mut seen = FxHashSet::default();
         let mut axes = Vec::new();
         let mut add = |a: [f64; 2], b: [f64; 2], half: f64| {

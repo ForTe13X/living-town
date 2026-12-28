@@ -86,7 +86,6 @@ impl SkuAtlasBatch {
         }
     }
 
-    #[cfg(test)]
     pub fn sku_count(&self) -> usize {
         self.sku_count
     }

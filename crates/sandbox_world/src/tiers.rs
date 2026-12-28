@@ -7,7 +7,7 @@
 use crate::agents::{
     AgentId, AgentKinematic, AgentStore, FLAG_ALIVE, FLAG_IN_TRANSIT, FLAG_SEATED, FLAG_SLEEPING,
 };
-use crate::nav::crowd_steer::{DoorState, step_resident_movements};
+use crate::nav::crowd_steer::{DoorState, RouteEdge, step_resident_movements};
 use crate::nav::{
     AStarBudget, BoundedLru, CachedPath, ChunkClearanceCache, CrowdSteerScratch, CrowdStepStats,
     DoorwayQueueManager, DynamicVehicleVo, FUNNEL_MIN_CLEARANCE_M, FlowFieldCache, HpaGraph,
@@ -600,6 +600,12 @@ pub struct TierSim {
     crowd_scratch: CrowdSteerScratch,
     #[serde(skip)]
     goal_fanin_scratch: FxHashMap<StoreyPosition, u16>,
+    /// All residents with a reserved edge join one occupancy pass,
+    /// including both ends of a flight and both sides of a tier boundary.
+    #[serde(skip)]
+    route_edges: FxHashMap<AgentId, RouteEdge>,
+    #[serde(skip)]
+    pub(crate) controlled_actor: Option<AgentId>,
     #[serde(skip)]
     saved_goals_scratch: Vec<(usize, i32, i32)>,
     #[serde(skip)]
@@ -650,6 +656,8 @@ impl Default for TierSim {
             active_spatial_scratch: Vec::new(),
             crowd_scratch: CrowdSteerScratch::default(),
             goal_fanin_scratch: FxHashMap::default(),
+            route_edges: FxHashMap::default(),
+            controlled_actor: None,
             saved_goals_scratch: Vec::new(),
             tier0_orig_pos_scratch: Vec::new(),
             tier0_discrete_new_scratch: Vec::new(),
@@ -739,6 +747,58 @@ impl TierSim {
         }));
     }
 
+    pub(crate) fn reserve_route_edge(
+        &mut self,
+        agents: &mut AgentStore,
+        id: AgentId,
+        next: StoreyPosition,
+        may_pass_idle: bool,
+        tick: u64,
+    ) {
+        self.schedule_agent_goal(agents, id, next, tick, 1);
+        if let Some(k) = agents.get_kinematic(id) {
+            let from = StoreyPosition {
+                point: Point::new(k.pos_x, k.pos_y),
+                level: k.level,
+            };
+            self.route_edges.insert(
+                id,
+                RouteEdge {
+                    from,
+                    to: next,
+                    may_pass_idle,
+                },
+            );
+        }
+    }
+
+    /// An actor using a service owns its working position for this tick.
+    /// Treat the stay as an edge so another path cannot swap the reader,
+    /// clerk or patient away from the device they are using.
+    pub(crate) fn hold_position(&mut self, id: AgentId, at: StoreyPosition) {
+        self.route_edges.insert(
+            id,
+            RouteEdge {
+                from: at,
+                to: at,
+                may_pass_idle: false,
+            },
+        );
+    }
+
+    pub(crate) fn cancel_reservation(&mut self, id: AgentId) {
+        self.route_edges.remove(&id);
+    }
+
+    pub(crate) fn stair_reservations(
+        &self,
+    ) -> impl Iterator<Item = (AgentId, StoreyPosition)> + '_ {
+        self.route_edges
+            .iter()
+            .filter(|(_, e)| e.from.level != e.to.level)
+            .map(|(&id, e)| (id, e.to))
+    }
+
     /// Assign a new walkable destination `dest` to `id`, invalidating stale cached paths and
     /// scheduling a Tier-2 `ArriveWaypoint` event when the agent is currently in `Tier2`.
     pub fn schedule_agent_goal(
@@ -765,9 +825,7 @@ impl TierSim {
         if changed {
             k.blocked_ticks = 0;
             self.cached_paths.take(&id);
-            if tier == SimTier::Tier2
-                && !(self.routines_manage_needs && (k.flags & FLAG_SLEEPING) != 0)
-            {
+            if tier == SimTier::Tier2 && !self.routines_manage_needs {
                 self.tier2_since.entry(id).or_insert(now_tick);
                 self.schedule_event(
                     now_tick.saturating_add(travel_ticks.max(1)),
@@ -1128,9 +1186,14 @@ impl TierSim {
         let mut promotions = 0usize;
         let mut demotions = 0usize;
         let bucket = (tick & 7) as u32;
+        let mut routed_tier1 = 0;
+        let mut has_remote_walkers = false;
+        if self.routines_manage_needs {
+            has_remote_walkers = self.route_edges.iter().any(|(&id, e)| {
+                e.from != e.to && agents.get_kinematic(id).is_some_and(|k| k.tier == 2)
+            });
+        }
 
-        // Single fused scan across `agents.kinematics`: updates hysteresis rings and classifies
-        // Tier-0 / staggered 1/8 Tier-1 / Tier-2 buckets in one cache pass (halving tick DRAM read).
         for idx in 0..agents.kinematics.len() {
             let k = &agents.kinematics[idx];
             if k.flags & FLAG_ALIVE == 0 {
@@ -1156,6 +1219,12 @@ impl TierSim {
                     demotions += 1;
                 }
             }
+            let reserved = self
+                .route_edges
+                .get(&AgentId(idx as u32))
+                .is_some_and(|e| e.from != e.to);
+            let neighbor = self.routines_manage_needs
+                && agents.kinematics[idx].flags & crate::agents::FLAG_HOUSEHOLD != 0;
             match new_tier {
                 SimTier::Tier0 => {
                     tier0_count += 1;
@@ -1165,12 +1234,18 @@ impl TierSim {
                 SimTier::Tier1 => {
                     tier1_count += 1;
                     active_spatial.push(idx);
-                    if (idx as u32 & 7) == bucket {
+                    if reserved || neighbor {
+                        tier0_indices.push(idx);
+                        routed_tier1 += usize::from(reserved);
+                    } else if (idx as u32 & 7) == bucket {
                         tier1_bucket.push(idx);
                     }
                 }
                 SimTier::Tier2 => {
                     tier2_count += 1;
+                    if reserved || (has_remote_walkers && neighbor) {
+                        tier0_indices.push(idx);
+                    }
                 }
             }
         }
@@ -1228,7 +1303,33 @@ impl TierSim {
                 let cur_pos = StoreyPosition { point: here, level };
                 let goal_pos = StoreyPosition { point: goal, level };
 
-                // 1. Reuse active CachedPath if still valid and traversable.
+                if let Some(edge) = self.route_edges.get(&id) {
+                    if edge.from.level == edge.to.level && k.tier == 0 {
+                        if level == 0
+                            && !vehicle_vos.is_empty()
+                            && crate::nav::orca::wait_at_curb(
+                                &k,
+                                self.clearance.is_in_crosswalk(
+                                    region,
+                                    goal.x as f32,
+                                    goal.y as f32,
+                                ),
+                                vehicle_vos,
+                            )
+                        {
+                            saved_goals.push((slot, k.goal_x, k.goal_y));
+                            let stopped = &mut agents.kinematics[slot];
+                            stopped.goal_x = here.x;
+                            stopped.goal_y = here.y;
+                            stopped.vel_x = 0;
+                            stopped.vel_y = 0;
+                            continue;
+                        }
+                        tier0_orig_pos.push((slot, here, level));
+                        tier0_prev_cont.push((slot, kinematic_world_pos_2d(&k)));
+                    }
+                    continue;
+                }
                 let mut guided_next: Option<(Point, bool)> = None;
                 let mut needs_cached_replan = false;
                 if let Some(path) = self.cached_paths.get_mut(&id) {
@@ -1252,7 +1353,7 @@ impl TierSim {
 
                 // 2. Consult already-cached FlowField in O(1).
                 if guided_next.is_none()
-                    && let Some(field) = self.flow_fields.get(goal_pos, nav_epoch)
+                    && let Some(field) = self.flow_fields.get_weighted(goal_pos, nav_epoch)
                     && let Some(step) = field.next_step(here)
                     && step_cost_t0(id, cur_pos, StoreyPosition { point: step, level }, goal_pos)
                         .is_some()
@@ -1477,6 +1578,8 @@ impl TierSim {
                     &mut self.doors,
                     vehicle_tiles,
                     &mut self.crowd_scratch,
+                    self.controlled_actor,
+                    |id| self.route_edges.get(&id).copied(),
                     |id, from, to| step_cost_t0(id, from, to, to).is_some(),
                     &mut is_doorway,
                     &mut open_door,
@@ -1492,6 +1595,8 @@ impl TierSim {
                     &mut self.doors,
                     vehicle_tiles,
                     &mut self.crowd_scratch,
+                    self.controlled_actor,
+                    |id| self.route_edges.get(&id).copied(),
                     |id, from, to| step_cost_t0(id, from, to, to).is_some(),
                     &mut is_doorway,
                     &mut open_door,
@@ -1691,6 +1796,10 @@ impl TierSim {
                 if km.level != orig_lvl {
                     continue;
                 }
+                if self.route_edges.contains_key(&AgentId(slot as u32)) {
+                    crate::nav::orca::align_reserved_tile(km, discrete_new_pt);
+                    continue;
+                }
                 let new_pt = Point::new(km.pos_x, km.pos_y);
                 let orig_pos = StoreyPosition {
                     point: orig_pt,
@@ -1807,7 +1916,7 @@ impl TierSim {
 
         // Tier 1: staggered 1/8 bucket parallel graph step via rayon with deterministic collect-and-sort,
         // followed by deterministic sequential FlowField / local A* replanning for blocked agents.
-        let tier1_stepped = tier1_bucket.len();
+        let tier1_stepped = tier1_bucket.len() + routed_tier1;
         if !tier1_bucket.is_empty() {
             let mut deltas = std::mem::take(&mut self.deltas_scratch);
             deltas.clear();
@@ -1841,7 +1950,7 @@ impl TierSim {
                                 && usize::from(p.cursor) < p.waypoints.len()
                         });
                         let mut path_cursor = cached.map_or(0usize, |p| usize::from(p.cursor));
-                        let flow_field = flow_fields_ref.peek(goal_pos, nav_epoch);
+                        let flow_field = flow_fields_ref.peek_weighted(goal_pos, nav_epoch);
 
                         // 8-tick staggered step: follow CachedPath -> FlowField -> greedy Manhattan.
                         for _ in 0..8 {
@@ -2077,7 +2186,10 @@ impl TierSim {
                     .abs_diff(goal.x)
                     .saturating_add(here.y.abs_diff(goal.y));
                 let fanin = goal_fanin.get(&goal_pos).copied().unwrap_or(0);
-                let mut has_flow = self.flow_fields.peek(goal_pos, nav_epoch).is_some();
+                let mut has_flow = self
+                    .flow_fields
+                    .peek_weighted(goal_pos, nav_epoch)
+                    .is_some_and(|field| field.covers(here));
                 if !has_flow
                     && fanin >= FLOW_FIELD_FANIN_THRESHOLD
                     && manhattan <= FLOW_FIELD_MAX_RADIUS as u32
@@ -2105,7 +2217,8 @@ impl TierSim {
                 let mut flow_steps = 0u64;
                 let mut stopped_at_door = false;
 
-                if has_flow && let Some(field) = self.flow_fields.get(goal_pos, nav_epoch) {
+                if has_flow && let Some(field) = self.flow_fields.get_weighted(goal_pos, nav_epoch)
+                {
                     for _ in 0..remaining_steps {
                         if nx == goal.x && ny == goal.y {
                             break;
@@ -2276,79 +2389,7 @@ impl TierSim {
             self.deltas_scratch = deltas;
         }
 
-        // Tier 2: O(1) hashed timing wheel drain (bit-exact firing order with BinaryHeap).
-        let mut tier2_events_fired = 0usize;
-        let mut due_events = std::mem::take(&mut self.tier2_due_scratch);
-        self.heap.drain_due_sorted(tick, &mut due_events);
-        for ev in due_events.drain(..) {
-            let slot = ev.agent.0 as usize;
-            if !agents.is_alive(ev.agent)
-                || SimTier::from_u8(agents.kinematics[slot].tier) != SimTier::Tier2
-            {
-                continue;
-            }
-            tier2_events_fired += 1;
-            match ev.kind {
-                SimEventKind::ArriveWaypoint {
-                    dest_x,
-                    dest_y,
-                    level,
-                } => {
-                    let k = &mut agents.kinematics[slot];
-                    if self.routines_manage_needs {
-                        if (k.flags & FLAG_SLEEPING) != 0
-                            || k.goal_x != dest_x
-                            || k.goal_y != dest_y
-                        {
-                            continue;
-                        }
-                        let dx = dest_x.saturating_sub(k.pos_x);
-                        let dy = dest_y.saturating_sub(k.pos_y);
-                        let dist = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
-                        let budget = 24u32;
-                        if dist <= budget {
-                            k.pos_x = dest_x;
-                            k.pos_y = dest_y;
-                            k.level = level;
-                        } else {
-                            let sx = dx.clamp(-(budget as i32), budget as i32);
-                            let rem = (budget as i32).saturating_sub(sx.abs());
-                            let sy = dy.clamp(-rem, rem);
-                            k.pos_x = k.pos_x.saturating_add(sx);
-                            k.pos_y = k.pos_y.saturating_add(sy);
-                        }
-                    } else {
-                        k.pos_x = dest_x;
-                        k.pos_y = dest_y;
-                        k.level = level;
-                    }
-                    if k.pos_x == k.goal_x && k.pos_y == k.goal_y {
-                        k.flags &= !FLAG_IN_TRANSIT;
-                    }
-                    agents.warm[slot].jobs = agents.warm[slot].jobs.saturating_add(1);
-                }
-                SimEventKind::CompleteWorkOrder => {
-                    if let Some(order) = agents.work_order(ev.agent).cloned()
-                        && order.due_tick <= tick
-                    {
-                        for stack in &order.work_buffer {
-                            agents.add_bag_item(ev.agent, stack.item, stack.quantity);
-                        }
-                        agents.set_work_order(ev.agent, None);
-                        agents.warm[slot].jobs = agents.warm[slot].jobs.saturating_add(1);
-                    }
-                }
-                SimEventKind::PeriodicNeedsUpdate => {
-                    if !self.routines_manage_needs {
-                        let sleeping = (agents.kinematics[slot].flags & FLAG_SLEEPING) != 0;
-                        let mut n = agents.needs_of(ev.agent);
-                        n.advance_analytical(15, sleeping);
-                        agents.set_needs(ev.agent, n);
-                    }
-                }
-            }
-        }
-        self.tier2_due_scratch = due_events;
+        let tier2_events_fired = self.fast_forward_tier2(agents, tick);
 
         // Rebuild Tier 0/1 spatial hash only (skipping far Tier 2 agents via O(active) slot list!).
         if !active_spatial.is_empty() && (tier0_count > 0 || tier1_stepped > 0) {
@@ -2357,6 +2398,7 @@ impl TierSim {
         self.tier0_scratch = tier0_indices;
         self.tier1_scratch = tier1_bucket;
         self.active_spatial_scratch = active_spatial;
+        self.route_edges.clear();
 
         TierTickSummary {
             tier0_count,
@@ -2369,7 +2411,7 @@ impl TierSim {
         }
     }
 
-    /// Fast-forward analytical jump across `ticks` for Tier 2 when no Tier 0/1 work runs.
+    /// Drain events once in deterministic order, also during fast-forward.
     pub fn fast_forward_tier2(&mut self, agents: &mut AgentStore, target_tick: u64) -> usize {
         let mut fired = 0usize;
         let mut due_events = std::mem::take(&mut self.tier2_due_scratch);
@@ -2388,34 +2430,15 @@ impl TierSim {
                     dest_y,
                     level,
                 } => {
-                    let k = &mut agents.kinematics[slot];
+                    // Old snapshots can contain events from before routines took
+                    // over travel. Only the signed journey may advance those actors.
                     if self.routines_manage_needs {
-                        if (k.flags & FLAG_SLEEPING) != 0
-                            || k.goal_x != dest_x
-                            || k.goal_y != dest_y
-                        {
-                            continue;
-                        }
-                        let dx = dest_x.saturating_sub(k.pos_x);
-                        let dy = dest_y.saturating_sub(k.pos_y);
-                        let dist = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
-                        let budget = 24u32;
-                        if dist <= budget {
-                            k.pos_x = dest_x;
-                            k.pos_y = dest_y;
-                            k.level = level;
-                        } else {
-                            let sx = dx.clamp(-(budget as i32), budget as i32);
-                            let rem = (budget as i32).saturating_sub(sx.abs());
-                            let sy = dy.clamp(-rem, rem);
-                            k.pos_x = k.pos_x.saturating_add(sx);
-                            k.pos_y = k.pos_y.saturating_add(sy);
-                        }
-                    } else {
-                        k.pos_x = dest_x;
-                        k.pos_y = dest_y;
-                        k.level = level;
+                        continue;
                     }
+                    let k = &mut agents.kinematics[slot];
+                    k.pos_x = dest_x;
+                    k.pos_y = dest_y;
+                    k.level = level;
                     if k.pos_x == k.goal_x && k.pos_y == k.goal_y {
                         k.flags &= !FLAG_IN_TRANSIT;
                     }

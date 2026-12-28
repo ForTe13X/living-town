@@ -122,7 +122,10 @@ mod primary_plot;
 pub use primary_plot::{PrimaryCrop, PrimaryPlot};
 mod public_courts;
 pub mod rail_surface;
-pub use rail_surface::{RailLineKind, RailSegment, RailStation, RailTileKind, SurfaceRailNetwork};
+pub use rail_surface::{
+    PassengerService, RailLineKind, RailPosition, RailSegment, RailStation, RailTileKind,
+    StationAccess, SurfaceRailNetwork,
+};
 mod residential_walks;
 mod riparian_frontages;
 mod river_street_ends;
@@ -130,6 +133,7 @@ pub mod road_inventory;
 pub use residential_walks::{ResidentialWalkCell, ResidentialWalkFinish};
 pub use river_street_ends::{RiverStreetEnd, RiverStreetEndTile};
 mod roads;
+pub use roads::{CountyJunction, HighwayAlignment};
 pub mod rural_parcels;
 pub use rural_parcels::{RuralFeatureKind, RuralParcelsPass};
 mod sites;
@@ -218,6 +222,7 @@ pub use nav_topology::{
     non_grid_curb_car_slots_in_chunk, non_grid_static_obstacles_in_chunk,
     non_grid_street_fixtures_in_chunk,
 };
+mod housing;
 pub mod survey_facilities;
 pub use survey_facilities::{
     PlacedSurveyFacility, SurveyCalibratedFacilityAtlas, SurveyFacilityKind,
@@ -543,6 +548,13 @@ pub const RIVER_STREET_END_REGION_GENERATOR_VERSION: u32 = 215;
 /// - Post-v215 changes (`>= SHOP_HARDWARE_REGION_GENERATOR_VERSION` / `v300` PCG v2) must be
 ///   explicitly gated behind `version >= 216` / `WorldFeatures`.
 pub const REGION_GENERATOR_VERSION: u32 = RIVER_STREET_END_REGION_GENERATOR_VERSION;
+/// Commercial refits change room areas, props and sometimes the public door graph.
+/// Archived plans through v215 predate these washrooms. Use this on both
+/// the cold planning path and the reconstruction of cached sites.
+pub(crate) const fn fitted_public_washrooms(version: u32) -> bool {
+    version > REGION_GENERATOR_VERSION
+}
+
 /// Version threshold enabling `ShopGoods::Hardware` and unsigned coordinate hashing in `ShopGoods::at_version`.
 pub const SHOP_HARDWARE_REGION_GENERATOR_VERSION: u32 = 216;
 /// Version threshold enabling full 1:1 mainstream commercial transit corridors (2200×45 m runways w/ 48 m dual
@@ -1046,6 +1058,21 @@ pub struct SettlementSurveyPriorHint {
     pub transit_access_01: f32,
 }
 
+impl SettlementSurveyPriorHint {
+    pub fn retail_stock_scale(&self) -> f32 {
+        (0.88 + 0.45 * self.tertiary_retail_share_01 + 0.16 * self.transit_access_01)
+            .clamp(0.85, 1.25)
+    }
+
+    /// Share of general retail premises trading as food stores. The same
+    /// local estimate governs both census targets and permanent tenants.
+    pub fn grocery_store_share(&self) -> f32 {
+        (0.48 + 0.22 * self.arable_context_01 + 0.14 * self.tertiary_retail_share_01
+            - 0.08 * self.civic_service_share_01)
+            .clamp(0.40, 0.72)
+    }
+}
+
 /// Bounded initial household, retail, and workforce density steering budget actively derived from
 /// [`SettlementSurveyPriorHint`] for downstream regional living-world population.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1294,6 +1321,10 @@ impl RegionalWorld {
         features: WorldFeatures,
     ) -> PathBuf {
         let mut name = format!("region-{seed}-v{version}");
+        // Exclude old snapshots that applied modern fittings to v1 parcels.
+        if !fitted_public_washrooms(version) {
+            name.push_str("-archive");
+        }
         if features != WorldFeatures::for_version(version) {
             name.push_str(&format!("-f{:08x}", features.features_tag()));
         }
@@ -1640,7 +1671,7 @@ impl RegionalWorld {
             (false, false) => {}
         }
         if since_epoch(version, CIVIC_REGION_GENERATOR_VERSION) {
-            world.civic = CivicAtlas::plan(&world);
+            world.civic = CivicAtlas::plan(&world).for_version(version);
         }
         if since_epoch(version, FRINGE_REGION_GENERATOR_VERSION) {
             world.fringe = FringeAtlas::plan(&world);
@@ -2232,7 +2263,7 @@ impl RegionalWorld {
             livestock_farms: snap.livestock_farms,
             market_receivers: snap.market_receivers,
             works: snap.works,
-            civic: snap.civic,
+            civic: snap.civic.for_version(version),
             fringe: snap.fringe,
             estates: snap.estates,
             tracts: snap.tracts,
@@ -2353,7 +2384,8 @@ impl RegionalWorld {
         // generation and restoration both start the final grade here,
         // after every connector and building reservation is in place.
         if self.features.non_grid_towns {
-            self.fit_road_crossings();
+            self.fit_railway();
+            self.fit_transport_crossings();
             self.terrain_surfaces = surface_height::TerrainCache::fitted();
         }
         self.fit_bridge_approaches();
@@ -3678,10 +3710,7 @@ impl RegionalWorld {
             .clamp(0.01, 1.0);
         let target_retail_sites =
             ((f64::from(hint.target_retail_sites) * pop_scale).ceil() as usize).clamp(2, 64);
-        let grocery_store_share_01 =
-            (0.48 + 0.22 * hint.arable_context_01 + 0.14 * hint.tertiary_retail_share_01
-                - 0.08 * hint.civic_service_share_01)
-                .clamp(0.40, 0.72);
+        let grocery_store_share_01 = hint.grocery_store_share();
         let target_grocery_sites =
             ((target_retail_sites as f64 * f64::from(grocery_store_share_01)).ceil() as usize)
                 .max(1);
@@ -3811,9 +3840,7 @@ impl RegionalWorld {
         let target_labor_participation_01 = ((raw_work_share / 0.61) as f32
             + (hint.transit_access_01 - 0.45) * 0.08)
             .clamp(0.70, 0.86);
-        let retail_stock_scale =
-            (0.88 + 0.45 * hint.tertiary_retail_share_01 + 0.16 * hint.transit_access_01)
-                .clamp(0.85, 1.25);
+        let retail_stock_scale = hint.retail_stock_scale();
 
         Some(SettlementSurveyDensityBudget {
             settlement_idx,
@@ -4973,6 +5000,12 @@ impl RegionalWorld {
 
     /// Bin-backed O(1) lookup returning the [`NonGridBuilding`] whose `door_world` or walkable
     /// interior floor occupies `point` (zero chunk-seam misses; never matches exterior `approach_world`).
+    /// Original cadastral lookup, including the interior of a subsequently
+    /// opened yard. Only for rebinding positions saved under older layouts.
+    pub fn town_lot_at(&self, point: Point) -> Option<NonGridBuilding> {
+        self.non_grid_towns.survey_owner_at(point)
+    }
+
     pub fn non_grid_building_at_door_or_interior(&self, point: Point) -> Option<NonGridBuilding> {
         if !self.features.non_grid_towns {
             return None;
@@ -5036,7 +5069,7 @@ impl RegionalWorld {
         {
             return false;
         }
-        self.non_grid_towns.point_inside_town_core(id, 4.0)
+        self.non_grid_towns.point_inside_town_core(id, 4.0) || self.rail_uses_legacy_lot(id)
     }
 
     fn cached_legacy_overlaps(&self, legacy_id: Point) -> Arc<FxHashSet<u64>> {

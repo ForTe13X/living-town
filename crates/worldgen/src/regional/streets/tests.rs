@@ -70,6 +70,7 @@ fn street_cars_keep_one_owner_and_clear_entrances_on_both_sides_of_seams() {
                 angle_rad: car.angle_rad,
                 half_extents: [2.30, 1.],
             };
+            assert!(!world.obstructs_entrance(envelope, None), "{seed} {car:?}");
             for cw in &crossings {
                 assert!(
                     !cw.overlaps_vehicle(envelope, 0.50),

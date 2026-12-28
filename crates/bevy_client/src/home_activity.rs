@@ -50,6 +50,8 @@ pub const fn atomic_code_to_kind(code: u8) -> Option<AtomicKind> {
         ac::LUNCH_BREAK => Some(AtomicKind::LunchBreak),
         ac::CLOCK_OUT => Some(AtomicKind::ClockOut),
         ac::LEISURE_GAMING => Some(AtomicKind::LeisureActivity(LeisureActivity::Gaming)),
+        ac::WATCH_SHOW => Some(AtomicKind::WatchShow),
+        ac::SIT_QUIETLY => Some(AtomicKind::SitQuietly),
         ac::LEISURE_PARTYING | ac::ENTERTAINMENT | ac::SOCIALIZE | ac::RELIEVE_STRESS => {
             Some(AtomicKind::LeisureActivity(LeisureActivity::Partying))
         }
@@ -91,7 +93,7 @@ pub const fn player_fixture_kind_to_atomic(kind: PlayerFixtureActionKind) -> Ato
         PlayerFixtureActionKind::ClinicTreatment => AtomicKind::TreatInjury,
         PlayerFixtureActionKind::LaundryWash => AtomicKind::TakeShower,
         PlayerFixtureActionKind::BankPostal => AtomicKind::WorkShift,
-        PlayerFixtureActionKind::LibraryStudy => {
+        PlayerFixtureActionKind::HotelReception | PlayerFixtureActionKind::LibraryStudy => {
             AtomicKind::LeisureActivity(LeisureActivity::Reading)
         }
         PlayerFixtureActionKind::WardrobeChange => AtomicKind::ChangeClothes,
@@ -121,12 +123,19 @@ pub(crate) fn atomic_to_cue(kind: AtomicKind, changed: bool) -> Option<Cue> {
         AtomicKind::LeisureActivity(LeisureActivity::Reading) => Some(Cue::PageTurn),
         AtomicKind::LeisureActivity(LeisureActivity::Shopping) if changed => Some(Cue::BagRustle),
         AtomicKind::LeisureActivity(_) if changed => Some(Cue::DialogueMurmur),
-        AtomicKind::ChangeClothes | AtomicKind::Sleep if changed => Some(Cue::ClothRustle),
+        AtomicKind::WatchShow
+        | AtomicKind::SitQuietly
+        | AtomicKind::ChangeClothes
+        | AtomicKind::Sleep
+            if changed =>
+        {
+            Some(Cue::ClothRustle)
+        }
         _ => None,
     }
 }
 
-/// Map a compact `atomic_code` (`0..=49`) onto its grounded `footfall_audio::Cue`, distinguishing
+/// Map a compact `atomic_code` onto its grounded `footfall_audio::Cue`, distinguishing
 /// sink `WASH_HANDS` / `DO_LAUNDRY` water spray and industrial / freight / repair foley.
 pub(crate) fn atomic_code_to_cue(code: u8, changed: bool) -> Option<Cue> {
     match code {

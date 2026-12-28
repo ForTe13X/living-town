@@ -46,6 +46,16 @@ const REQUIRED_CONVERGED_PROBES: u32 = 2;
 /// Maximum valid 3D center-viewport probes before accepting a highly dynamic scene (e.g. moving
 /// traffic/rain) so convergence never deadlocks live captures.
 const MAX_DYNAMIC_VALID_PROBES: u32 = 6;
+
+/// A readback can disappear with the target that requested it. Count
+/// rendered frames, since a busy main thread can run ahead of the GPU.
+const PROBE_LEASE_FRAMES: u64 = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Probe {
+    generation: u64,
+    frame: u64,
+}
 #[derive(Default)]
 struct PipelineReadinessCounters {
     render_app_installed: AtomicBool,
@@ -259,6 +269,8 @@ pub(crate) fn evaluate_scene_center_frame(
 pub(crate) struct SceneReadinessTracker {
     post_chunk_frames: u32,
     probe_generation: u64,
+    pending: Option<Probe>,
+    retries: u32,
     last_render_frame: Option<u64>,
     last_ready_pipelines: usize,
     pipeline_stable_streak: u32,
@@ -269,6 +281,32 @@ pub(crate) struct SceneReadinessTracker {
 }
 
 impl SceneReadinessTracker {
+    fn request_probe(&mut self) -> Option<Probe> {
+        if !self.pipelines_settled || self.converged() {
+            return None;
+        }
+        let frame = self.last_render_frame.unwrap_or_default();
+        if let Some(active) = self.pending {
+            if frame.saturating_sub(active.frame) < PROBE_LEASE_FRAMES {
+                return None;
+            }
+            self.retries = self.retries.saturating_add(1);
+        }
+        self.pending = Some(Probe {
+            generation: self.probe_generation,
+            frame,
+        });
+        self.pending
+    }
+
+    fn receive_probe(&mut self, probe: Probe) -> bool {
+        if self.pending != Some(probe) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
     /// A late readback cannot qualify a newer scene. Invalidate the entire
     /// streak together if either the visible ring or the material set changes.
     fn invalidate_probes(&mut self) {
@@ -276,6 +314,7 @@ impl SceneReadinessTracker {
             self.probe_generation = self.probe_generation.wrapping_add(1);
         }
         self.pipelines_settled = false;
+        self.pending = None;
         self.last_valid_metrics = None;
         self.converged_probe_streak = 0;
         self.valid_probe_count = 0;
@@ -771,11 +810,33 @@ struct ProfileFrame {
 
 #[derive(SystemParam)]
 struct ObservationView<'w, 's> {
+    players: Query<'w, 's, &'static crate::explorer_figure::ExplorerCc0Player>,
     wall_time: Res<'w, Time<Real>>,
     storeys: Res<'w, ActiveStoreyView>,
+    interior: Option<Res<'w, crate::assembly_view::ActiveNonGridInterior>>,
+    screenings: Query<'w, 's, &'static crate::assembly_view::TownProjection>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     adapter: Option<Res<'w, RenderAdapterInfo>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
+}
+
+impl ObservationView<'_, '_> {
+    fn record_fittings(&self, sample: &mut Value) {
+        let Some(interior) = &self.interior else {
+            return;
+        };
+        if let Some(key) = interior.key {
+            sample["town_interior"] = json!({
+                "address":key.building_id, "floor":key.level,
+                "fixtures":interior.fixture_count, "displayed_units":interior.displayed_units()
+            });
+            if let Ok(show) = self.screenings.single() {
+                sample["town_interior"]["projection"] = json!({
+                    "panels":show.panels, "running":show.running, "frame":show.frame
+                });
+            }
+        }
+    }
 }
 
 impl RouteProfile {
@@ -888,7 +949,6 @@ pub(crate) struct Observation {
     started: SystemTime,
     first_frame_at: Option<Instant>,
     render_ready: bool,
-    probe_pending: bool,
     timeout_probe: Option<(Option<SceneCenterMetrics>, Image)>,
     readiness: SceneReadinessTracker,
     start_tick: Option<u64>,
@@ -1004,7 +1064,6 @@ pub(super) fn install(
             started: SystemTime::now(),
             first_frame_at: None,
             render_ready: false,
-            probe_pending: false,
             timeout_probe: None,
             readiness: SceneReadinessTracker::default(),
             start_tick: None,
@@ -1242,9 +1301,10 @@ fn record(
                 .as_deref()
                 .map(ObservationPipelineStatus::snapshot);
             eprintln!(
-                "Timed out waiting for a rendered scene before starting the observation. Loaded {}/{} chunks. Pipeline {snapshot:?}. Probes {:?}",
+                "Timed out waiting for a rendered scene before starting the observation. Loaded {}/{} chunks. Unresolved explorer rigs {}. Pipeline {snapshot:?}. Probes {:?}",
                 exp.views.len(),
                 exp.world.resident().len(),
+                view.players.iter().filter(|p| !p.sockets_ready()).count(),
                 obs.readiness,
             );
             if let Some((metrics, probe)) = obs.timeout_probe.take() {
@@ -1263,7 +1323,12 @@ fn record(
             obs.render_ready = profile.warmup_ready(&exp, view.wall_time.elapsed());
             return;
         }
-        let chunks_ready = loading.as_deref().is_none_or(|l| l.ready)
+        // The player renderer keeps a temporary stand-in visible until
+        // its skinned rig has resolved. Start the material warmup after
+        // the swap. Clients using the rigid model have no such component.
+        let player_ready = view.players.iter().all(|player| player.sockets_ready());
+        let chunks_ready = player_ready
+            && loading.as_deref().is_none_or(|l| l.ready)
             && (exp.proc_interior.is_some() || crate::streaming::initial_chunk_ring_settled(&exp));
         let snap = pipeline_status
             .as_deref()
@@ -1278,8 +1343,7 @@ fn record(
             obs.timeout_probe = None;
             return;
         }
-        if !obs.probe_pending {
-            let generation = obs.readiness.probe_generation;
+        if let Some(probe) = obs.readiness.request_probe() {
             let target = exp
                 .capture_image
                 .as_ref()
@@ -1289,6 +1353,9 @@ fn record(
             commands.spawn(target).observe(
                 move |shot: On<bevy::render::view::screenshot::ScreenshotCaptured>,
                       mut observer: ResMut<Observation>| {
+                    if !observer.readiness.receive_probe(probe) {
+                        return;
+                    }
                     let bgra = matches!(
                         shot.image.texture_descriptor.format,
                         TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
@@ -1301,10 +1368,6 @@ fn record(
                             bgra,
                         )
                     });
-                    if generation != observer.readiness.probe_generation {
-                        observer.probe_pending = false;
-                        return;
-                    }
                     let converged = observer.readiness.observe_probe_metrics(metrics);
                     // Keep at most one late probe to diagnose a rejected view.
                     if !converged
@@ -1313,10 +1376,8 @@ fn record(
                     {
                         observer.timeout_probe = Some((metrics, shot.image.clone()));
                     }
-                    observer.probe_pending = false;
                 },
             );
-            obs.probe_pending = true;
         }
         return;
     }
@@ -1382,7 +1443,9 @@ fn record(
     if elapsed >= 2 && obs.arrival.is_none() {
         capture_frame(&mut commands, &exp, ARRIVAL);
         obs.pending_pose_shot = Some(ARRIVAL);
-        obs.arrival = Some(sample(world, section));
+        let mut arrival = sample(world, section);
+        view.record_fittings(&mut arrival);
+        obs.arrival = Some(arrival);
     } else if obs.arrival.is_some()
         && itinerary.as_ref().map_or_else(
             || {
@@ -1399,7 +1462,7 @@ fn record(
             |i| i.finished(),
         )
     {
-        let after = sample(world, section);
+        let mut after = sample(world, section);
         let result = (|| -> Result<(), String> {
             let saved = world.to_json().map_err(|e| e.to_string())?;
             let restored = world.restore_json(&saved).map_err(|e| e.to_string())?;
@@ -1408,6 +1471,7 @@ fn record(
             {
                 return Err("Restoring the observation changed the world state".into());
             }
+            view.record_fittings(&mut after);
             let report = json!({"seed":world.seed(),"generator":world.generation_version(),"arrival":obs.arrival,"later":after,"save_round_trip":true,"shots":[ARRIVAL,LATER]});
             if let Some(walk) = &walk {
                 walk.write_report(&exp.capture_dir)?;
@@ -1576,6 +1640,32 @@ mod tests {
             before_json, after_json,
             "observer-only InterestFieldFrustumScorer must never mutate worldgen or sandbox state"
         );
+    }
+
+    #[test]
+    fn abandoned_and_late_readbacks_cannot_block_or_satisfy_a_new_view() {
+        let mut t = SceneReadinessTracker {
+            pipelines_settled: true,
+            last_render_frame: Some(40),
+            ..default()
+        };
+        let first = t.request_probe().expect("settled");
+        for _ in 0..100 {
+            assert_eq!(t.request_probe(), None);
+        }
+        t.last_render_frame = Some(40 + PROBE_LEASE_FRAMES);
+        let retry = t.request_probe().expect("lost readback retried");
+        assert_eq!(t.retries, 1);
+        assert!(!t.receive_probe(first));
+        assert_eq!(t.request_probe(), None);
+        t.invalidate_probes();
+        assert_eq!(t.request_probe(), None);
+        t.pipelines_settled = true;
+        let fresh = t.request_probe().expect("new pipeline generation");
+        assert!(!t.receive_probe(retry));
+        assert!(t.receive_probe(fresh));
+        assert!(!t.receive_probe(fresh));
+        assert!(!t.converged());
     }
 
     #[test]

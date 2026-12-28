@@ -537,6 +537,21 @@ impl LayerRegistry {
     }
 
     pub fn tile_at(&self, world: &RegionalWorld, point: Point, elevation_m: u16) -> Option<Tile> {
+        self.before_rail(world, point, elevation_m)
+            .or_else(|| SurfaceRailLayer.tile_at(world, point, elevation_m))
+            .or_else(|| RuralParcelsLayer.tile_at(world, point, elevation_m))
+            .or_else(|| UtilitiesLayer.tile_at(world, point, elevation_m))
+    }
+
+    /// Streets within a fitted site can replace the old district grid.
+    /// The rail survey needs the same ordered projection without recursing
+    /// through its own tile layer.
+    pub(super) fn before_rail(
+        &self,
+        world: &RegionalWorld,
+        point: Point,
+        elevation_m: u16,
+    ) -> Option<Tile> {
         macro_rules! try_tile {
             ($($layer:ident),* $(,)?) => {
                 $(
@@ -580,9 +595,6 @@ impl LayerRegistry {
             NtsMicroLayer,
             UrbanThirdPlacesLayer,
             ModularVariantsLayer,
-            SurfaceRailLayer,
-            RuralParcelsLayer,
-            UtilitiesLayer,
         );
         None
     }
@@ -1541,7 +1553,7 @@ impl SiteLayer for SurfaceRailLayer {
         4
     }
     fn tile_at(&self, w: &RegionalWorld, p: Point, e: u16) -> Option<Tile> {
-        w.surface_rail.tile_at(p, e)
+        w.rail_ground_tile(p, e)
     }
     fn building_at(&self, _w: &RegionalWorld, _p: Point) -> Option<Point> {
         None

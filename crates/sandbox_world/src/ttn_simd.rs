@@ -354,9 +354,9 @@ mod tests {
         let mut rpsi = [[0.0_f64; 4]; 4];
         let mut w_reg = [[0.0_f64; 4]; 4];
         for sr in 0..4 {
-            for s0 in 0..4 {
-                for j in 0..4 {
-                    prev[sr][s0][j] = 0.1 + 0.07 * ((sr * 16 + s0 * 4 + j) as f64).sin().abs();
+            for (s0, row) in prev[sr].iter_mut().enumerate() {
+                for (j, value) in row.iter_mut().enumerate() {
+                    *value = 0.1 + 0.07 * ((sr * 16 + s0 * 4 + j) as f64).sin().abs();
                 }
             }
             for j in 0..4 {

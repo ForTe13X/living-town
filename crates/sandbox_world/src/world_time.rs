@@ -34,6 +34,21 @@ impl TickPhase {
 }
 
 impl Sandbox {
+    /// Interior steps and outdoor time skips settle every passenger
+    /// against the same clock. Regional trains have their own traction.
+    /// A local building outage must not strand a rider on a stale anchor.
+    pub(super) fn advance_transport_since(&mut self, previous: u64) {
+        if self.utility_power_available() {
+            self.advance_hospital_lifts();
+            self.advance_subway_lifts();
+            self.advance_hotel_escalator();
+            self.advance_train_service();
+        }
+        self.advance_surface_rail_service();
+        self.advance_ferry_service();
+        self.advance_airport_ground_services(previous);
+    }
+
     /// Fraction of the current simulation tick, used to interpolate visible motion.
     pub fn tick_fraction(&self) -> f32 {
         self.tick_phase.0 as f32 / WORLD_TICK.as_nanos() as f32
@@ -60,15 +75,7 @@ impl Sandbox {
             if previous < self.inhabitant_tick() {
                 self.advance_agriculture_since(first, self.inhabitant_tick());
             }
-            if self.utility_power_available() {
-                self.advance_hospital_lifts();
-                self.advance_subway_lifts();
-                self.advance_hotel_escalator();
-                self.advance_train_service();
-                self.advance_surface_rail_service();
-            }
-            self.advance_ferry_service();
-            self.advance_airport_ground_services(previous);
+            self.advance_transport_since(previous);
             if !self.agents.is_empty() {
                 let tick = self.inhabitant_tick();
                 self.tiers.fast_forward_tier2(&mut self.agents, tick);

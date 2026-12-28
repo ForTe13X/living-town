@@ -61,14 +61,14 @@ fn visit_promenade(w: &mut Sandbox, deck: CableDeck) {
                 let other = region(w).cable_at(next);
                 if other.is_none_or(|hit| !hit.walkable()) {
                     assert!(!w.can_step_terrain(pos, next));
-                    assert!(w.agent_ground_step_cost(pos, next).is_none());
+                    assert!(w.agent_ground_step_cost_for_goal(pos, next, next).is_none());
                     rail = true;
                 } else if !walked && other.is_some_and(|hit| hit.promenade) {
                     assert!(w.restore_position(StoreyPosition {
                         point: pos,
                         level: 0
                     }));
-                    assert!(w.agent_ground_step_cost(pos, next).is_some());
+                    assert!(w.agent_ground_step_cost_for_goal(pos, next, next).is_some());
                     assert!(w.step(dx, dz) && w.player() == next);
                     walked = true;
                 }

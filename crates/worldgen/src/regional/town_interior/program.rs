@@ -11,7 +11,9 @@ pub(super) struct Request {
     pub ordinal: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Program {
+    pub prioritize_enclosure: bool,
     pub hall: RoomKind,
     pub wing: Option<RoomKind>,
     pub requests: Vec<Request>,
@@ -35,8 +37,15 @@ impl Program {
             use RoomKind::*;
             let belongs = match room {
                 Rest | Ward | Examination => k == Bed,
-                Kitchen => matches!(k, Stove | Fridge | Workstation),
+                Kitchen => {
+                    matches!(k, Stove | Fridge)
+                        || (k == Workstation && (self.hall != Reception || request.ordinal > 0))
+                }
                 Storage => matches!(k, RetailShelf | Fridge),
+                Service if self.hall == Meeting => matches!(
+                    k,
+                    Workstation | RetailShelf | EntertainmentSeat | ArcadeCabinet
+                ),
                 Service => {
                     matches!(k, Workstation | Fridge)
                         && !(self.hall == Retail && k == Workstation && request.ordinal == 0)
@@ -81,16 +90,18 @@ impl Program {
             }
         };
         let mut result = Self {
+            prioritize_enclosure: false,
             hall,
             wing,
             requests: vec![],
         };
-        let [w, d] = shell.max;
+        let [w, d] = shell.size();
+        let [cx, cz] = shell.center();
         let mut add = |kind, x: i32, z: i32| {
             let ordinal = result.count(kind);
             result.requests.push(Request {
                 kind,
-                target: [x * w / 100, z * d / 100],
+                target: [cx + x * w / 200, cz + z * d / 200],
                 ordinal,
             });
         };

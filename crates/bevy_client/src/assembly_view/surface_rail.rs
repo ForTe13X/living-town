@@ -45,6 +45,9 @@ pub(super) fn active_line(world: &Sandbox) -> Option<Point> {
         return Some(ride.line);
     }
     let player = world.player();
+    if let Some(line) = world.surface_train_near(player, VIEW_METRES) {
+        return Some(line);
+    }
     if let WorldSource::Region(region) = world.worldgen()
         && let Some(stop) = region
             .surface_rail_stops()
@@ -53,7 +56,7 @@ pub(super) fn active_line(world: &Sandbox) -> Option<Point> {
         && (s_dist(stop.id, player) <= VIEW_METRES
             || world.inspect_vehicle_cutaway() == Some(VehicleCutawayKind::SurfaceRail))
     {
-        return Some(stop.id);
+        return world.next_surface_rail_at(stop.id).map(|(line, _)| line);
     }
     (world.inspect_vehicle_cutaway() == Some(VehicleCutawayKind::SurfaceRail)).then_some(player)
 }
@@ -62,10 +65,21 @@ fn s_dist(a: Point, b: Point) -> u32 {
     a.x.abs_diff(b.x) + a.y.abs_diff(b.y)
 }
 
-fn body_pose(world: &Sandbox, pose: &SurfaceRailPose, origin: Point) -> Transform {
-    let [x, z] = pose.position;
-    let dx = x - origin.x as f32;
-    let dz = z - origin.y as f32;
+pub(super) fn body_pose(world: &Sandbox, pose: &SurfaceRailPose, origin: Point) -> Transform {
+    if let (Some(bogies), WorldSource::Region(r)) = (pose.bogies, world.worldgen()) {
+        let [rear, front] = bogies.map(|p| {
+            Vec3::new(
+                (p[0] - f64::from(origin.x)) as f32,
+                r.rail_head_y(p)
+                    .expect("fitted service runs on surveyed rails") as f32,
+                (p[1] - f64::from(origin.y)) as f32,
+            )
+        });
+        return Transform::from_translation((rear + front) * 0.5).looking_to(front - rear, Vec3::Y);
+    }
+    let [x, z] = pose.world_position;
+    let dx = (x - f64::from(origin.x)) as f32;
+    let dz = (z - f64::from(origin.y)) as f32;
     let ground_y = terrain_y(world, origin, dx, dz);
     Transform::from_xyz(dx, ground_y + RAIL_HEIGHT, dz).with_rotation(rotation(pose.forward))
 }
@@ -88,7 +102,14 @@ pub(crate) fn rider_forward(world: &Sandbox) -> Option<[f32; 2]> {
         return None;
     }
     let line = active_line(world)?;
-    Some(world.surface_rail_pose(line)?.forward)
+    let pose = world.surface_rail_pose(line)?;
+    if let Some([a, b]) = pose.bogies {
+        let dx = b[0] - a[0];
+        let dz = b[1] - a[1];
+        let len = dx.hypot(dz);
+        return Some([(dx / len) as f32, (dz / len) as f32]);
+    }
+    Some(pose.forward)
 }
 
 fn eta_seconds(world: &Sandbox, ticks: u64) -> u64 {
@@ -144,7 +165,7 @@ pub(crate) fn hint(world: &Sandbox) -> Option<String> {
         return Some(if world.can_alight_surface_rail() {
             "Surface train   /   E steps onto the platform".into()
         } else if pose.berth.is_some() {
-            "Surface train   /   Preparing to depart".into()
+            "Surface train   /   Waiting for a clear platform".into()
         } else {
             format!(
                 "Surface train   /   Next station in {}",
@@ -154,7 +175,9 @@ pub(crate) fn hint(world: &Sandbox) -> Option<String> {
     }
     let (line, stop) = world.nearby_surface_rail_within(4)?;
     let pose = world.surface_rail_pose(line)?;
-    let instruction = if pose.berth == Some(stop) {
+    let instruction = if world.nearby_surface_rail() != Some((line, stop)) {
+        "Move to the boarding strip".into()
+    } else if pose.berth == Some(stop) {
         if pose.passengers >= pose.capacity {
             "Carriage full".into()
         } else {
@@ -163,7 +186,7 @@ pub(crate) fn hint(world: &Sandbox) -> Option<String> {
     } else {
         format!(
             "Arriving in {}",
-            format_eta(eta_seconds(world, pose.ticks_until_stop))
+            format_eta(eta_seconds(world, world.surface_rail_eta(line, stop)?))
         )
     };
     Some(format!("Rail platform   /   {instruction}"))
@@ -201,12 +224,12 @@ impl RailcarView {
         registry: Option<&CharacterAssetRegistry>,
         line: Point,
         root_pose: Transform,
-        pose: &SurfaceRailPose,
     ) -> [Option<Entity>; 4] {
         let Some(reg) = registry else {
             return [None; 4];
         };
-        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
+        let cab = root_pose.rotation * Vec3::NEG_Z;
+        let yaw = grocery_clerk::forward_yaw_rad([cab.x, cab.z]);
         std::array::from_fn(|idx| {
             let actor_id = 0x5241_494C_0000_0000_u64
                 ^ (((line.x as i64 as u64) & 0xFFFF_FFFF) << 16)
@@ -387,13 +410,8 @@ pub(crate) fn sync(
                 ChildOf(root),
             ));
         }
-        let occupants = RailcarView::spawn_occupants(
-            &mut commands,
-            registry.as_deref(),
-            line,
-            root_pose,
-            &pose,
-        );
+        let occupants =
+            RailcarView::spawn_occupants(&mut commands, registry.as_deref(), line, root_pose);
         let needs_spur = !matches!(
             world.worldgen(),
             WorldSource::Region(r) if r.features().pcg_v2
@@ -427,7 +445,6 @@ pub(crate) fn sync(
                 registry.as_deref(),
                 view.line,
                 root_pose,
-                &pose,
             );
             view.occupant_visible = [true, false, false, false];
         }
@@ -451,7 +468,8 @@ pub(crate) fn sync(
         } else {
             Visibility::Inherited
         });
-        let yaw = grocery_clerk::forward_yaw_rad(pose.forward);
+        let cab = root_pose.rotation * Vec3::NEG_Z;
+        let yaw = grocery_clerk::forward_yaw_rad([cab.x, cab.z]);
         for (idx, seat) in SURFACE_RAIL_CABIN_SEATS.iter().copied().enumerate() {
             let Some(ent) = view.occupants[idx] else {
                 continue;
@@ -531,10 +549,91 @@ mod tests {
     }
 
     #[test]
+    fn live_train_keeps_both_wheelsets_and_seats_aligned_during_the_round_trip() {
+        use worldgen::regional::PassengerService;
+        let span = PassengerService::HALF_WHEELBASE_M as f32;
+        for seed in [42, 573114, 99173] {
+            let mut w = crate::StartSite::VehicleCutaway(VehicleCutawayKind::SurfaceRail)
+                .start_with_options(seed, true, true, true)
+                .expect("boarding");
+            let line = active_line(&w).expect("service");
+            let half = w.surface_rail_eta(line, 1).expect("return stop");
+            let mut previous = 0;
+            let mut samples = 0;
+            let mut worst = 0.0_f32;
+            let mut terminal = None;
+            let mut peak_pitch = 0.0_f32;
+            for t in [
+                0,
+                10,
+                20,
+                half / 4,
+                half / 2,
+                3 * half / 4,
+                half - 20,
+                half - 2,
+                half,
+                half + 6,
+                half + 12,
+                half + half / 2,
+                2 * half,
+            ] {
+                while previous < t {
+                    let n = (t - previous).min(2048);
+                    w.advance_time(WORLD_TICK * n as u32);
+                    previous += n;
+                }
+                assert_eq!(w.inhabitant_tick(), t);
+                assert_eq!(active_line(&w), Some(line));
+                let pose = w.surface_rail_pose(line).expect("scheduled train");
+                let origin = pose.anchor.chunk().origin();
+                let tf = body_pose(&w, &pose, origin);
+                let WorldSource::Region(r) = w.worldgen() else {
+                    panic!("region")
+                };
+                for (p, z) in pose.bogies.expect("survey").into_iter().zip([span, -span]) {
+                    let wheel = tf.transform_point(Vec3::Z * z);
+                    let survey = Vec3::new(
+                        (p[0] - f64::from(origin.x)) as f32,
+                        r.rail_head_y(p).expect("survey") as f32,
+                        (p[1] - f64::from(origin.y)) as f32,
+                    );
+                    let error = wheel.distance(survey);
+                    assert!(error < 0.028, "{seed} {t} wheel deviation {error}");
+                    worst = worst.max(error);
+                    samples += 1;
+                }
+                let axis = tf.rotation * Vec3::NEG_Z;
+                peak_pitch = peak_pitch.max(axis.y.abs());
+                assert!(axis.y.abs() < 0.09);
+                let seat = rider_position(&w, origin).expect("riding");
+                assert!(seat.distance(tf.transform_point(SEAT_LOCAL)) < 0.001);
+                let shift = Point::new(origin.x + 72, origin.y - 24);
+                let rebased = rider_position(&w, shift).expect("riding") + Vec3::new(72., 0., -24.);
+                assert!(seat.distance(rebased) < 0.001);
+                if t == half - 2 {
+                    terminal = Some(axis);
+                }
+                if t == half || t == half + 6 {
+                    assert!(
+                        terminal.expect("arrival").dot(axis) > 0.9999,
+                        "train flipped in berth"
+                    );
+                    assert!(w.can_alight_surface_rail());
+                }
+            }
+            eprintln!(
+                "seed {seed} {samples} bogie contacts, max error {worst:.4}m, vertical component {peak_pitch:.4}"
+            );
+            assert_eq!(w.alight_surface_rail(), SurfaceRailAction::Alighted);
+        }
+    }
+
+    #[test]
     fn surface_rail_body_aligns_parallel_to_station_platform_tangent_and_formats_eta() {
         let world = crate::StartSite::VehicleCutaway(VehicleCutawayKind::SurfaceRail)
             .start_with_options(573_114, true, true, true)
-            .expect("v300 surface rail cutaway sandbox");
+            .expect("fitted surface rail cutaway sandbox");
         let WorldSource::Region(region) = world.worldgen() else {
             panic!("expected regional world");
         };

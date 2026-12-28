@@ -5,7 +5,10 @@ use worldgen::{
     Feature, GENERATOR_VERSION, Point, regional::RegionalWorld, storeys::StoreyPosition,
 };
 
+mod economy;
+pub(crate) mod pairs;
 mod town_layout;
+pub(crate) use economy::BusinessSnapshot;
 pub(crate) use town_layout::TownLayout;
 
 pub const SAVE_SCHEMA_VERSION: u32 = 1;
@@ -274,7 +277,7 @@ pub(crate) struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     changed_door_locks: Vec<StoreyPosition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    hotel_stays: Vec<crate::hotel_reception::HotelStay>,
+    hotel_stays: Vec<crate::hotel_reception::SavedStay>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed_curtains: Vec<StoreyPosition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -311,7 +314,7 @@ pub(crate) struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     resident_dna: Vec<(u64, crate::resident_dna::ResidentDNA)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    parking: Option<crate::nav::ParkingLedger>,
+    pub(crate) parking: Option<crate::nav::ParkingLedger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tiers: Option<crate::save_binary::TierSimSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,7 +376,7 @@ struct SnapshotRef<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     changed_door_locks: Vec<StoreyPosition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    hotel_stays: Vec<crate::hotel_reception::HotelStay>,
+    hotel_stays: Vec<crate::hotel_reception::SavedStay>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     closed_curtains: Vec<StoreyPosition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -435,7 +438,7 @@ impl Sandbox {
                 "This save belongs to another world. Use a different slot.".into(),
             ));
         }
-        Self::decode_snapshot(snapshot, Some(self), None)
+        Self::decode_complete_snapshot(snapshot, Some(self), None)
     }
 
     /// Encode the seed and durable edits. The stream cache is rebuilt after load.
@@ -519,7 +522,7 @@ impl Sandbox {
             opened_doors: self.opened_doors.iter().copied().collect(),
             opened_storey_doors: self.opened_storey_doors.iter().copied().collect(),
             changed_door_locks: self.changed_door_locks.iter().copied().collect(),
-            hotel_stays: self.hotel_stays().collect(),
+            hotel_stays: self.saved_stays().collect(),
             emptied_caches: self.emptied_caches.iter().copied().collect(),
             relay_active: self.relay_active,
             closed_curtains: self.closed_curtains.iter().copied().collect(),
@@ -544,18 +547,28 @@ impl Sandbox {
 
     /// Validate the whole snapshot against its generator before returning a playable world.
     pub fn from_json(json: &str) -> Result<Self, SaveError> {
-        Self::decode_snapshot(serde_json::from_str(json)?, None, None)
+        Self::decode_complete_snapshot(serde_json::from_str(json)?, None, None)
     }
 
     /// An interactive cold load may use the same versioned atlas cache as a new game.
     pub fn from_json_cached(json: &str, cache: &std::path::Path) -> Result<Self, SaveError> {
-        Self::decode_snapshot(serde_json::from_str(json)?, None, Some(cache))
+        Self::decode_complete_snapshot(serde_json::from_str(json)?, None, Some(cache))
     }
 
     /// Restore all mutable state from the snapshot. A matching seed and version
     /// can share the immutable generator with this session.
     pub fn restore_json(&self, json: &str) -> Result<Self, SaveError> {
-        Self::decode_snapshot(serde_json::from_str(json)?, Some(self), None)
+        Self::decode_complete_snapshot(serde_json::from_str(json)?, Some(self), None)
+    }
+
+    fn decode_complete_snapshot(
+        snapshot: Snapshot,
+        existing: Option<&Self>,
+        cache: Option<&std::path::Path>,
+    ) -> Result<Self, SaveError> {
+        let world = Self::decode_snapshot(snapshot, existing, cache)?;
+        world.validate_lodging()?;
+        Ok(world)
     }
 
     pub(crate) fn decode_snapshot(
@@ -641,7 +654,7 @@ impl Sandbox {
         }
         for stay in snapshot.hotel_stays {
             if !sandbox.restore_hotel_stay(stay) {
-                return Err(SaveError::InvalidHotelStay(stay));
+                return Err(SaveError::InvalidHotelStay(stay.stay()));
             }
         }
         let open_ground = sandbox
@@ -669,7 +682,8 @@ impl Sandbox {
         for record in snapshot.seen_hall_rooms {
             sandbox.restore_hall_rooms(record)?;
         }
-        let refit = snapshot.town_layout.needs_refit(&sandbox);
+        let source_layout = snapshot.town_layout;
+        let refit = source_layout.needs_refit(&sandbox);
         let position = StoreyPosition {
             point: snapshot.player,
             level: snapshot.player_level,
@@ -784,13 +798,18 @@ impl Sandbox {
         } else if !riding
             && snapshot.airport_link.rider.is_none()
             && snapshot.airport_coach.rider().is_none()
-            && !sandbox.restore_position(position)
-            && !(refit
-                && sandbox
-                    .refit_point(position.point, position.level)
-                    .is_some_and(|point| {
-                        sandbox.restore_position(StoreyPosition { point, ..position })
-                    }))
+            && !sandbox.restore_saved_position(if refit {
+                // A previous room can now be walkable outdoor ground.
+                // Resolve the saved indoor address before accepting that tile.
+                StoreyPosition {
+                    point: sandbox
+                        .refit_point(position.point, position.level, source_layout)
+                        .unwrap_or(position.point),
+                    ..position
+                }
+            } else {
+                position
+            })
         {
             return Err(if position.level == 0 {
                 SaveError::UnwalkablePlayer(position.point)
@@ -847,7 +866,7 @@ impl Sandbox {
         if let Some(mut agents) = snapshot.agents {
             if refit {
                 for rec in &mut agents.records {
-                    if sandbox.refit_resident(&mut rec.kinematic) {
+                    if sandbox.refit_resident(&mut rec.kinematic, source_layout) {
                         rec.cold_path = None;
                     }
                 }
@@ -855,11 +874,11 @@ impl Sandbox {
             agents.apply_to_sandbox(&mut sandbox)?;
         }
         if let Some(living_world) = snapshot.living_world {
-            living_world.apply_to_sandbox(&mut sandbox)?;
-            if refit {
-                sandbox.refit_town_bindings();
-            }
+            living_world.apply_to_sandbox(&mut sandbox, source_layout)?;
+            sandbox.restore_rail_passengers()?;
         }
+        sandbox.align_controlled_position();
+        sandbox.agents.rebuild_spatial();
         if !sandbox.restore_postal(snapshot.postal) {
             return Err(SaveError::InvalidPostal);
         }

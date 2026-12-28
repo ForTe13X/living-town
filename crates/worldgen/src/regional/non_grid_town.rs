@@ -234,10 +234,12 @@ pub struct NonGridInteriorFixtures {
     pub door: Point,
     pub approach: Point,
     pub entry: Point,
+    /// Sorted ground-floor survey inside the physical building. Consult
+    /// reachable_tiles(level) for occupied, obstructed or stepped floors.
     pub interior_tiles: Vec<Point>,
     pub storey_count: u8,
     pub stair_tile: Point,
-    /// Fitted ground and repeatable upper floor, with their own access graphs.
+    /// First storey of each distinct floor layout and its access graph.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floors: Vec<super::town_interior::TownFloor>,
     pub anchors: Vec<NonGridFixtureAnchor>,
@@ -894,6 +896,11 @@ impl NonGridTownPlan {
     /// walkable interior floor tile (never matches an exterior `approach_world`).
     #[inline]
     pub fn building_at_door_or_interior(&self, point: Point) -> Option<NonGridBuilding> {
+        self.survey_owner_at(point)
+            .filter(|b| b.door_world == point || !b.open_yard(point, 0))
+    }
+
+    fn survey_owner_at(&self, point: Point) -> Option<NonGridBuilding> {
         self.door_or_interior_owner
             .get(&point)
             .and_then(|&idx| self.buildings.get(idx).copied())
@@ -905,7 +912,7 @@ impl NonGridTownPlan {
         exclude: &mut impl FnMut(&NonGridBuilding) -> bool,
     ) -> bool {
         if self.walkable_door_and_approach.contains(&point)
-            || self.door_or_interior_owner.contains_key(&point)
+            || self.building_at_door_or_interior(point).is_some()
         {
             return false;
         }
@@ -920,7 +927,7 @@ impl NonGridTownPlan {
             if point == b.door_world || point == b.approach_world {
                 continue;
             }
-            if !b.contains_padded(wx, wz, 0.15) {
+            if !b.contains_padded(wx, wz, 0.15) || b.open_yard(point, 240) {
                 continue;
             }
             if exclude(b) {
@@ -1345,10 +1352,15 @@ impl NonGridTownAtlas {
     /// Bin-backed O(1) lookup returning the [`NonGridBuilding`] whose `door_world` or walkable
     /// interior floor occupies `point` (zero chunk-seam misses; never matches exterior `approach_world`).
     pub fn building_at_door_or_interior(&self, point: Point) -> Option<NonGridBuilding> {
+        self.survey_owner_at(point)
+            .filter(|b| b.door_world == point || !b.open_yard(point, 0))
+    }
+
+    pub(super) fn survey_owner_at(&self, point: Point) -> Option<NonGridBuilding> {
         let bin = bin_point(point.x, point.y);
         let indices = self.chunk_towns.get(&bin)?;
         for &t_idx in indices {
-            if let Some(b) = self.towns[t_idx].building_at_door_or_interior(point) {
+            if let Some(b) = self.towns[t_idx].survey_owner_at(point) {
                 return Some(b);
             }
         }
@@ -2359,7 +2371,11 @@ fn compute_walkable_interior_tiles(b: NonGridBuilding) -> (Point, Vec<Point>) {
 /// The shell raster owns the address. Preserve the entrance and stair landing
 /// when refitting rooms so a new interior cannot move either end of a trip.
 pub fn build_non_grid_interior_fixtures(b: NonGridBuilding) -> NonGridInteriorFixtures {
-    let (entry, interior_tiles) = compute_walkable_interior_tiles(b);
+    let (entry, mut interior_tiles) = compute_walkable_interior_tiles(b);
+    let ground = b.structure().ground();
+    if ground.court().is_some() {
+        interior_tiles.retain(|&p| p == entry || ground.covers(b.interior_point_mm(p), 0));
+    }
     let [hx, hz] = b.obb.half_extents.map(|v| (v - 1.0).max(0.8));
     let [x, z] = obb_to_world(b.obb, hx * 0.55, -hz * 0.35);
     let stair_tile = interior_tiles

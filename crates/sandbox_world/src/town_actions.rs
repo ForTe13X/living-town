@@ -2,7 +2,7 @@
 //! Keep the synthetic economy probe and its restocking rules out of ordinary inputs.
 use crate::{
     Sandbox,
-    economy::{FacilityRole, SupplySkuFamily, accounts::AccountId, spoilage::TICKS_PER_DAY},
+    economy::{FacilityRole, accounts::AccountId, spoilage::TICKS_PER_DAY},
     gameplay_loop::DailyLedgerEntry,
     inhabitants::{MealReply, Resident},
     interaction_fx::{InteractionVerb, SkuInteractionEvent},
@@ -73,10 +73,9 @@ impl Sandbox {
         self.buy_displayed_item(fixture, ItemKind::Bread)
     }
 
-    /// Generalized physical player purchase across ALL stocked daily-life retail items
-    /// (`Bread`, `Milk`, `Apple`, `SaladGreens`, `Soap`, `BlankPaper`, `Bandage`, etc.).
-    /// Atomically updates shelf `StockContainer`, player `inventory()`, `AccountLedger`,
-    /// `SpoilageLedger`, `FourTierSkuCustodyLedger`, `VenueDemandLedger`, and freight reorders.
+    /// A display sale transfers one specific object, including its identity and
+    /// provenance. Both sales channels use the same price, till and demand
+    /// account. Counter orders draw separately from the perishable reserve.
     pub fn buy_displayed_item(
         &mut self,
         fixture: Option<StoreyPosition>,
@@ -86,6 +85,9 @@ impl Sandbox {
             .active_building_plan()
             .ok_or("Enter a shop to buy goods.")?
             .id;
+        if self.register_closed(shop) {
+            return Err("The shop is closed.");
+        }
         let bin = self
             .displayed_item(fixture, item)
             .ok_or("Stand beside a stocked retail display.")?;
@@ -129,13 +131,6 @@ impl Sandbox {
             -SkuInteractionEvent::clamp_cents(price),
         ));
 
-        // Synchronize SpoilageLedger, 4-tier SKU custody, and VenueDemandLedger (without
-        // mutating DynamicPriceTable mid-transaction so consecutive counter purchases keep
-        // consistent unit pricing until the next economy tick!).
-        if self.economy.spoilage.site_qty(shop, item) > 0 {
-            let _ = self.economy.spoilage.consume_from_site(shop, item, 1);
-        }
-        let _ = self.sync_economy_trade_to_sku_custody(shop, item, 1, false);
         let day = (self.inhabitant_tick() / TICKS_PER_DAY) as u32;
         let role = self
             .economy
@@ -145,12 +140,6 @@ impl Sandbox {
         self.economy
             .venue_demand
             .record_visit(shop, role, day, price);
-        let sku = SupplySkuFamily::from_item_kind(item);
-        if self.economy.grocery_sites.contains(&shop)
-            && self.economy.spoilage.site_qty(shop, item) < role.reorder_threshold(sku)
-        {
-            let _ = self.maybe_enqueue_replenishment(shop, role, sku);
-        }
 
         self.record_counter_action(
             format!("Bought {} for ${:.2}", item.label(), price as f64 / 100.0),

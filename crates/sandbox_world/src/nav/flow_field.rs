@@ -53,6 +53,12 @@ pub const fn step_cost_with_crosswalk(base_cost: u32, is_crosswalk: bool) -> u32
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Metric {
+    Steps,
+    Weighted,
+}
+
 #[derive(Clone, Debug)]
 pub struct FlowField {
     pub goal: StoreyPosition,
@@ -60,6 +66,7 @@ pub struct FlowField {
     pub width: usize,
     pub height: usize,
     pub nav_epoch: u64,
+    metric: Metric,
     distances: Vec<u16>,
     dirs: Vec<u8>,
 }
@@ -155,21 +162,35 @@ impl FlowField {
             width: side,
             height: side,
             nav_epoch,
+            metric: Metric::Weighted,
             distances,
             dirs,
         }
     }
 
-    /// Build a uniform-cost flow field centered around `goal` spanning `radius` tiles.
+    /// Unit steps are independent of the cost used for sidewalks in
+    /// weighted pedestrian routing.
     pub fn build(
         goal: StoreyPosition,
         radius: i32,
         nav_epoch: u64,
         mut can_enter: impl FnMut(Point, Point) -> bool,
     ) -> Self {
-        Self::build_weighted(goal, radius, nav_epoch, |from, to| {
-            can_enter(from, to).then_some(SIDEWALK_BASE_STEP_COST)
-        })
+        let mut field = Self::build_weighted(goal, radius, nav_epoch, |from, to| {
+            can_enter(from, to).then_some(1)
+        });
+        field.metric = Metric::Steps;
+        field
+    }
+
+    fn supports(&self, metric: Metric, radius: i32, epoch: u64) -> bool {
+        self.nav_epoch == epoch
+            && self.metric == metric
+            && self.width / 2 >= radius.clamp(4, 128) as usize
+    }
+
+    pub(crate) fn covers(&self, p: Point) -> bool {
+        self.index(p).is_some()
     }
 
     #[inline]
@@ -190,6 +211,8 @@ impl FlowField {
         Some(Point::new(from.x + dx, from.y + dy))
     }
 
+    /// Shortest step count for a uniform field, or total edge cost for
+    /// a weighted field. The goal has distance zero in either metric.
     #[inline]
     pub fn distance(&self, from: Point) -> Option<u16> {
         let d = self.distances[self.index(from)?];
@@ -250,6 +273,18 @@ impl FlowFieldCache {
     }
 
     /// Fetch or build a weighted Dial's Dijkstra flow field respecting sidewalk/crosswalk/road costs.
+    pub(crate) fn peek_weighted(&self, goal: StoreyPosition, epoch: u64) -> Option<&FlowField> {
+        self.peek(goal, epoch)
+            .filter(|f| f.metric == Metric::Weighted)
+    }
+
+    pub(crate) fn get_weighted(&mut self, goal: StoreyPosition, epoch: u64) -> Option<&FlowField> {
+        self.get(goal, epoch)
+            .filter(|f| f.metric == Metric::Weighted)
+    }
+
+    /// A wider field remains usable as actors converge on a goal.
+    /// Advance the epoch whenever the supplied edge costs change.
     pub fn get_or_build_weighted(
         &mut self,
         goal: StoreyPosition,
@@ -259,7 +294,7 @@ impl FlowFieldCache {
     ) -> &FlowField {
         self.fields.get_or_replace_with(
             goal,
-            |f| f.nav_epoch == nav_epoch,
+            |f| f.supports(Metric::Weighted, radius, nav_epoch),
             || FlowField::build_weighted(goal, radius, nav_epoch, step_cost),
         )
     }
@@ -269,11 +304,13 @@ impl FlowFieldCache {
         goal: StoreyPosition,
         radius: i32,
         nav_epoch: u64,
-        mut can_enter: impl FnMut(Point, Point) -> bool,
+        can_enter: impl FnMut(Point, Point) -> bool,
     ) -> &FlowField {
-        self.get_or_build_weighted(goal, radius, nav_epoch, |from, to| {
-            can_enter(from, to).then_some(SIDEWALK_BASE_STEP_COST)
-        })
+        self.fields.get_or_replace_with(
+            goal,
+            |f| f.supports(Metric::Steps, radius, nav_epoch),
+            || FlowField::build(goal, radius, nav_epoch, can_enter),
+        )
     }
 }
 
@@ -281,6 +318,37 @@ impl FlowFieldCache {
 mod tests {
     use super::*;
     use crate::nav::grid::ROADWAY_PENALTY_STEP_COST;
+
+    #[test]
+    fn shared_goal_never_reuses_a_short_field_or_the_wrong_distance_metric() {
+        let goal = StoreyPosition {
+            point: Point::new(-20, 7),
+            level: 1,
+        };
+        let near = Point::new(-23, 7);
+        let far = Point::new(-36, 7);
+        let mut cache = FlowFieldCache::new();
+        let narrow = cache.get_or_build(goal, 4, 7, |_, _| true);
+        assert_eq!(narrow.distance(near), Some(3));
+        assert!(!narrow.covers(far));
+        assert!(cache.peek_weighted(goal, 7).is_none());
+        let wider = cache.get_or_build(goal, 18, 7, |_, _| true);
+        assert_eq!(wider.distance(far), Some(16));
+        let road = cache.get_or_build_weighted(goal, 18, 7, |_, _| Some(ROADWAY_PENALTY_STEP_COST));
+        assert_eq!(road.distance(near), Some(15));
+        assert_eq!(road.distance(far), Some(80));
+        let reused =
+            cache.get_or_build_weighted(goal, 5, 7, |_, _| panic!("cold despite coverage"));
+        assert!(reused.covers(far));
+        let changed = cache.get_or_build_weighted(goal, 18, 8, |_, _| None);
+        assert!(changed.covers(far));
+        assert!(changed.next_step(near).is_none());
+        assert_eq!(
+            cache.get_or_build(goal, 18, 8, |_, _| true).distance(far),
+            Some(16)
+        );
+        assert_eq!(cache.len(), 1);
+    }
 
     #[test]
     fn dial_weighted_flow_field_prefers_sidewalk_and_crosswalk_over_jaywalking_roadway() {

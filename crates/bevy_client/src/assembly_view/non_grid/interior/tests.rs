@@ -14,6 +14,7 @@ fn all_models_fit_their_clearance_envelopes_after_rotation_and_rebase() {
         rot: Quat::from_rotation_y(0.853),
     };
     let mut count = 0;
+    let finishes = kit::Finishes::styled([0.3; 3], [0.6; 3], [0.8; 3], ArchitecturalGenre::ArtDeco);
     for kind in [
         Bed,
         Toilet,
@@ -50,7 +51,9 @@ fn all_models_fit_their_clearance_envelopes_after_rotation_and_rebase() {
                         compact,
                     };
                     let mut batch = Batch::default();
-                    fixtures::emit(&mut batch, frame, model, role, 42);
+                    let department = (role == ClinicApothecary)
+                        .then_some(worldgen::regional::town_interior::TownDepartment::Ward);
+                    fixtures::emit(&mut batch, frame, model, role, department, false, &finishes);
                     assert!(batch.has_geometry());
                     for vertex in batch.positions {
                         let p = local_mm(frame, vertex);
@@ -221,4 +224,250 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
         );
     }
     assert!(flights.iter().all(|&n| n > 0), "{flights:?}");
+}
+
+/// A real cardinal walk sweeps an axis-aligned strip through the mesh.
+/// Transform no semantic aperture bounds into this check. Intersect the
+/// actual projected triangles with the strip at standing body heights.
+fn intrudes(v: [Vec3; 3], y: f32, a: Vec2, b: Vec2) -> bool {
+    if v.iter().all(|p| p.y <= y + 0.045) || v.iter().all(|p| p.y >= y + 2.03) {
+        return false;
+    }
+    let center = (a + b) * 0.5;
+    let half = (a - b).abs() * 0.5 + Vec2::splat(0.215);
+    let triangle = v.map(|p| Vec2::new(p.x, p.z) - center);
+    let separates = |n: Vec2| {
+        let r = n.abs().dot(half);
+        triangle.iter().all(|p| n.dot(*p) > r) || triangle.iter().all(|p| n.dot(*p) < -r)
+    };
+    !separates(Vec2::X)
+        && !separates(Vec2::Y)
+        && !(0..3).any(|i| separates((triangle[(i + 1) % 3] - triangle[i]).perp()))
+}
+
+#[test]
+fn outer_walls_clear_the_signed_walk_and_support_all_lower_storeys() {
+    for seed in [42, 573114, 99173] {
+        let region = RegionalWorld::load_or_build_cached(
+            seed,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        )
+        .unwrap();
+        let origin = region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|t| &t.buildings)
+            .next()
+            .unwrap()
+            .approach_world;
+        let world = Sandbox::from_region_near_outdoor(region, origin, 32).unwrap();
+        let sandbox_world::WorldSource::Region(r) = world.worldgen() else {
+            unreachable!()
+        };
+        let (mut count, mut corners, mut wrong_front, mut lower) = (0, 0, 0, 0);
+        for b in r
+            .non_grid_towns()
+            .iter()
+            .flat_map(|t| &t.buildings)
+            .filter(|b| b.storeys > 0)
+            .step_by(7)
+        {
+            let portal = b.entrance();
+            let corner = portal.openings.iter().flatten().count() > 1;
+            let side = portal.side != b.front_side;
+            if count >= 30 && !(corner && corners < 24 || side && wrong_front < 24) {
+                continue;
+            }
+            let Some(fx) = r.shared_town_interior(b.id) else {
+                continue;
+            };
+            let section = section(&world, b);
+            let anchor = Point::new(b.approach_world.x + 25, b.approach_world.y - 39);
+            let loc = |p: Point| Vec2::new((p.x - anchor.x) as f32, (p.y - anchor.y) as f32);
+            let path = [fx.entry, b.door_world, b.approach_world].map(loc);
+            let frame = Frame {
+                origin: Vec3::new(
+                    (b.obb.center[0] - f64::from(anchor.x)) as f32,
+                    section.finish(0),
+                    (b.obb.center[1] - f64::from(anchor.y)) as f32,
+                ),
+                rot: Quat::from_rotation_y(-(b.obb.angle_rad as f32)),
+            };
+            for archviz in [false, true] {
+                let finish = Finish::new(b, 0, section.rise, archviz);
+                let mut batch = Batch::default();
+                perimeter::Perimeter::survey(b, section, anchor, &envelope(&world, b))
+                    .emit(&mut batch, frame, &finish, 0);
+                for tri in batch.indices.chunks_exact(3) {
+                    let v = [tri[0], tri[1], tri[2]]
+                        .map(|i| Vec3::from_array(batch.positions[i as usize]));
+                    for pair in path.windows(2) {
+                        assert!(
+                            !intrudes(v, frame.origin.y, pair[0], pair[1]),
+                            "{seed} {} {archviz} {portal:?} {pair:?} {v:?}",
+                            b.id
+                        );
+                    }
+                }
+            }
+            if b.storeys >= 2 && lower < 40 {
+                let level = (b.storeys - 1) as i8;
+                let (batch, _) = build(&world, b, &fx, level, anchor, false, false);
+                assert!(batch.positions.iter().any(|v| v[1] < section.low - 0.4));
+                for i in 0..level {
+                    let floor = section.finish(i);
+                    // Each facade needs an outer pier extending from the
+                    // finished floor to the underside of the next slab.
+                    let soffit = section.finish(i + 1) - SLAB;
+                    let walls = fx.floor(i).unwrap().plate.walls();
+                    let mut faces = vec![false; walls.len()];
+                    for tri in batch.indices.chunks_exact(3) {
+                        let local = [tri[0], tri[1], tri[2]].map(|j| {
+                            let v = Vec3::from_array(batch.positions[j as usize]);
+                            frame.rot.conjugate() * (v - frame.origin.with_y(0.))
+                        });
+                        if !local.iter().any(|v| (v.y - floor).abs() < 0.003)
+                            || !local.iter().any(|v| (v.y - soffit).abs() < 0.003)
+                        {
+                            continue;
+                        }
+                        for (run, seen) in walls.iter().zip(&mut faces) {
+                            let face = run.face() as f32 * MM;
+                            let t = 1 - run.axis();
+                            *seen |= local.iter().all(|v| {
+                                (v[run.axis() * 2] - face).abs() < 0.003
+                                    && v[t * 2] >= run.bounds.min[t] as f32 * MM - 0.003
+                                    && v[t * 2] <= run.bounds.max[t] as f32 * MM + 0.003
+                            });
+                        }
+                    }
+                    assert!(
+                        faces.iter().all(|&x| x),
+                        "{seed} {} enclosure at {i} {faces:?}",
+                        b.id
+                    );
+                    lower += 1;
+                }
+            }
+            count += 1;
+            corners += usize::from(corner);
+            wrong_front += usize::from(side);
+            if count >= 30 && corners >= 24 && wrong_front >= 24 {
+                break;
+            }
+        }
+        assert!(corners >= 24 && wrong_front >= 24 && lower >= 8);
+        eprintln!(
+            "{seed} {count} mesh entrances, {corners} returns, {wrong_front} side entrances, {lower} lower storeys"
+        );
+    }
+}
+
+#[test]
+fn the_rest_surface_and_seat_follow_every_fitted_turn_instead_of_the_service_tile() {
+    use NonGridBuildingRole::*;
+    use worldgen::regional::town_interior::TownDepartment as D;
+    let frame = Frame {
+        origin: Vec3::new(-87.1, 0., 39.5),
+        rot: Quat::from_rotation_y(-1.294),
+    };
+    let mut count = 0;
+    for (role, dept, kind, y, back) in [
+        (HotelLodging, D::GuestRoom, Bed, 608, false),
+        (CinemaEntertainment, D::Auditorium, StageSeat, 512, false),
+        (
+            ApartmentBlock,
+            D::GuestLounge,
+            EntertainmentSeat,
+            515,
+            false,
+        ),
+        (ClinicApothecary, D::Ward, EntertainmentSeat, 512, false),
+        (DinerCafe, D::Dining, DiningSeat, 498, true),
+    ] {
+        for compact in [false, true] {
+            for quarter_turns in 0..4 {
+                let mut size = FixturePlacement::size_mm(kind, role, compact);
+                if quarter_turns % 2 == 1 {
+                    size.swap(0, 1);
+                }
+                let bounds = FloorRect {
+                    min: [-986, 775],
+                    max: [size[0] - 986, size[1] + 775],
+                };
+                let fitting = FixturePlacement {
+                    kind,
+                    point: Point::new(11, -6),
+                    bounds,
+                    room: 0,
+                    quarter_turns,
+                    compact,
+                };
+                let fit = kit::Fitted::at(frame, fitting, Some(dept), false).unwrap();
+                let contact = fit.contact(37, 1).unwrap();
+                let expected = fit.frame.rot * if back { Vec3::NEG_Z } else { Vec3::Z };
+                let facing = Quat::from_rotation_y(contact.yaw) * Vec3::Z;
+                assert!(expected.distance(facing) < 0.00001);
+                assert_eq!(contact.sleep, kind == Bed);
+                assert!(bounds.contains(local_mm(frame, contact.offset.to_array())));
+                assert!((contact.offset.y - y as f32 * MM).abs() < 0.0001);
+                assert_eq!((contact.address, contact.level), (37, 1));
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 40);
+}
+
+#[test]
+fn ordinary_sitting_and_an_upstairs_stay_use_the_claimed_fitting() {
+    use sandbox_world::PlayerFixtureActionKind as A;
+    for (seed, site, action) in [
+        (42, "town-hotel", A::HotelReception),
+        (573114, "town-cinema", A::EntertainmentSeat),
+        (99173, "town-diner", A::DinerSeat),
+    ] {
+        let mut w = crate::StartSite::parse(site).unwrap().start(seed).unwrap();
+        let player = w.ensure_player_agent();
+        w.economy_mut().ensure_player_account(50_000);
+        assert!(town_contact(&w).is_none());
+        let offer = w.player_usable_fixture_at(w.player()).unwrap();
+        assert_eq!(offer.kind, action);
+        let result = w.start_player_fixture_action(offer);
+        assert!(result.accepted, "{result:?}");
+        let walk = |w: &mut Sandbox, goal| {
+            for to in w.local_actor_path(player, goal).unwrap() {
+                let p = w.player();
+                assert!(w.step(to.x - p.x, to.y - p.y));
+            }
+        };
+        if action == A::HotelReception {
+            assert!(town_contact(&w).is_none());
+            let room = w.booked_town_suite(offer.building).unwrap();
+            for _ in 0..room.level {
+                let stairs = w.active_non_grid_fixtures().unwrap().stair_tile;
+                walk(&mut w, stairs);
+                assert!(w.use_stairs(true));
+            }
+            walk(&mut w, room.bedside);
+            let bed = w.player_usable_fixture_at(w.player()).unwrap();
+            assert!(w.start_player_fixture_action(bed).accepted);
+        }
+        let contact = town_contact(&w).expect("live contact");
+        assert!(contact.current_floor(&w));
+        assert_eq!(contact.sleep, action == A::HotelReception);
+        assert!(contact.horizontal().length() > 0.25);
+        let restored = w.restore_matching_binary(&w.to_binary().unwrap()).unwrap();
+        let reloaded = town_contact(&restored).expect("same contact on reload");
+        assert_eq!(
+            (contact.yaw, contact.offset),
+            (reloaded.yaw, reloaded.offset)
+        );
+        if contact.sleep {
+            assert!(w.leave_bed());
+        } else {
+            assert!(w.abort_agent_atomic(player, true));
+        }
+        assert!(town_contact(&w).is_none());
+    }
 }

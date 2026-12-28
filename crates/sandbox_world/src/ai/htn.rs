@@ -113,12 +113,16 @@ impl HtnPlanner {
                 steps.push(HtnPrimitive::MoveTo(AffordanceKind::Vanity));
                 steps.push(HtnPrimitive::RunAtomic(AtomicKind::DrinkWater));
             }
-            AiGoal::CommuteToWork => {
+            AiGoal::CommuteToWork | AiGoal::ReturnHome => {
                 if needs_commute {
                     steps.push(HtnPrimitive::BoardTransitOrVehicle);
                     steps.push(HtnPrimitive::AlightTransitOrVehicle);
                 }
-                steps.push(HtnPrimitive::MoveTo(AffordanceKind::Workstation));
+                steps.push(HtnPrimitive::MoveTo(if goal == AiGoal::ReturnHome {
+                    AffordanceKind::Stove
+                } else {
+                    AffordanceKind::Workstation
+                }));
             }
             AiGoal::WorkShift => {
                 if needs_commute {

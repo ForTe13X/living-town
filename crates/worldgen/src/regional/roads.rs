@@ -11,6 +11,9 @@ use crate::{
 
 use super::{BridgeSpan, RoadSpan, bridges::BridgeIndex, distance_squared};
 
+mod junctions;
+pub use junctions::{CountyJunction, HighwayAlignment};
+
 const BIN_METRES: i32 = 2_048;
 
 pub(super) struct StitchedRoads {

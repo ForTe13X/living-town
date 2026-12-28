@@ -1,4 +1,5 @@
 use super::*;
+mod clearance;
 mod crossings;
 use crate::{VehicleBoardAction, agents::AgentId, nav::LongRouteMode};
 use worldgen::{ChunkCoord, PCG_V3_REGION_GENERATOR_VERSION as V3, regional::RegionalWorld};
@@ -183,4 +184,64 @@ fn ordinary_drive_reaches_street_from_both_highway_directions() {
             );
         }
     }
+}
+
+#[test]
+fn station_stops_have_an_incoming_road_and_a_walk_after_parking() {
+    let mut isolated = 0;
+    let kind = VehicleKind::Car;
+    for seed in [42, 573114, 99173] {
+        let mut w = Sandbox::new_region_version(seed, V3).unwrap();
+        let portals: Vec<_> = region(&w)
+            .landmarks()
+            .all()
+            .iter()
+            .filter(|l| l.kind == worldgen::LandmarkKind::SurfaceRailStation)
+            .map(|l| l.arrival_portal)
+            .collect();
+        let (start, _) = w
+            .nearest_curb(region(&w).non_grid_start_point(), 96, kind)
+            .expect("town road");
+        let mut reached = 0;
+        for portal in portals {
+            if !w.is_walkable(portal) {
+                continue;
+            }
+            let Some((end, access)) =
+                w.trip_curb(portal, 64, kind, Some(portal), |_, _| Some((0, ())))
+            else {
+                continue;
+            };
+            assert!(w.road_endpoints_open(start, end, kind));
+            assert_eq!(w.curb_access(end, kind), Some(access));
+            reached += 1;
+
+            // A driveway may admit a local manoeuvre while having no
+            // incoming road. Keep local controls legal and reject the trip.
+            let local = (0..=14i32).find_map(|r| {
+                (-r..=r).find_map(|dy| {
+                    (-r..=r)
+                        .filter(|dx| dx.abs().max(dy.abs()) == r)
+                        .find_map(|dx| {
+                            let p = Point::new(portal.x + dx, portal.y + dy);
+                            w.curb_access(p, kind).map(|_| p)
+                        })
+                })
+            });
+            if let Some(local) = local
+                && local != end
+                && start.x.abs_diff(local.x) + start.y.abs_diff(local.y) > 512
+                && !w.road_endpoints_open(start, local, kind)
+            {
+                isolated += 1;
+                assert!(
+                    w.plan_long_horizon_route(start, local, LongRouteMode::Car)
+                        .is_none()
+                );
+            }
+        }
+        eprintln!("seed {seed} connected station arrivals {reached}");
+        assert!(reached >= 3);
+    }
+    assert!(isolated > 0, "sample at least one isolated driveway");
 }

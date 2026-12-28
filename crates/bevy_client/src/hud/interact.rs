@@ -31,7 +31,7 @@ use crate::{
     native_movie,
 };
 
-pub(crate) const INTERACT_RADIUS_M: i32 = 4;
+pub(crate) const INTERACT_RADIUS_M: i32 = sandbox_world::dialogue::TRADE_RADIUS_M;
 const MAX_VISIBLE_ACTIONS: usize = 6;
 pub const HIGH_STRESS_BADGE_THRESHOLD: u8 = 68;
 
@@ -377,14 +377,22 @@ fn mood_label(morale: u8) -> &'static str {
 /// `"E Take Shower"`, `"E Wash Up"`, `"E Order Meal ($12.00)"`, `"E Enjoy Venue"`,
 /// `"E Clock In Shift"`, `"E Buy Goods"`).
 pub fn format_player_fixture_prompt(fixture: PlayerUsableFixture) -> String {
+    if fixture.kind == sandbox_world::PlayerFixtureActionKind::ShopShelf {
+        if fixture.cost_cents > 0 {
+            return format!(
+                "E Buy {} ({})   / Browse",
+                fixture.label,
+                format_cents(fixture.cost_cents)
+            );
+        }
+        if fixture.label == "Sold out" {
+            return fixture.label.to_owned();
+        }
+    }
     if fixture.cost_cents > 0 {
-        format!(
-            "E {} ({})",
-            fixture.kind.prompt_label(),
-            format_cents(fixture.cost_cents)
-        )
+        format!("E {} ({})", fixture.label, format_cents(fixture.cost_cents))
     } else {
-        format!("E {}", fixture.kind.prompt_label())
+        format!("E {}", fixture.label)
     }
 }
 
@@ -492,6 +500,8 @@ pub fn human_atomic_label(kind: AtomicKind) -> String {
         AtomicKind::BrushTeeth => "Brushing teeth & toiletry".into(),
         AtomicKind::SetAlarm => "Setting morning alarm".into(),
         AtomicKind::Sleep => "Sleeping soundly".into(),
+        AtomicKind::WatchShow => "Watching the show".into(),
+        AtomicKind::SitQuietly => "Taking a seat".into(),
         AtomicKind::WarmUp => "Warming up indoors".into(),
         AtomicKind::TreatInjury => "Treating minor injury".into(),
     }
@@ -563,9 +573,11 @@ pub fn infer_stage_at(kind: AtomicKind, minute_of_day: u16) -> LifeCycleStage {
         | AtomicKind::RecreationBreak
         | AtomicKind::LunchBreak
         | AtomicKind::ClockOut => LifeCycleStage::WorkdayAndReturn,
-        AtomicKind::LeisureActivity(_) | AtomicKind::WarmUp | AtomicKind::TreatInjury => {
-            LifeCycleStage::EveningLeisure
-        }
+        AtomicKind::WatchShow
+        | AtomicKind::SitQuietly
+        | AtomicKind::LeisureActivity(_)
+        | AtomicKind::WarmUp
+        | AtomicKind::TreatInjury => LifeCycleStage::EveningLeisure,
         AtomicKind::BrushTeeth | AtomicKind::SetAlarm | AtomicKind::Sleep => {
             LifeCycleStage::BedtimeAndSleep
         }
@@ -735,6 +747,15 @@ pub fn collect_interact_entries(menu: &InteractionMenu) -> Vec<InteractEntry> {
     let mut entries = Vec::new();
     for offer in &menu.offers {
         match offer {
+            DialogueOffer::CounterOrder(order) => entries.push(InteractEntry {
+                label: format!(
+                    "Order {} at the counter ({})",
+                    order.item.label(),
+                    format_cents(order.price_cents)
+                ),
+                action: DialogueAction::Order(*order),
+                enabled: menu.player_cents >= order.price_cents,
+            }),
             DialogueOffer::BuySell(quotes) => {
                 for q in quotes {
                     entries.push(InteractEntry {
@@ -1059,9 +1080,9 @@ pub fn interact_controls(
         }
         let outcome = expedition.world.execute_dialogue_action(menu.npc, action);
         let cue = match action {
-            DialogueAction::BuyItem { .. } | DialogueAction::SellItem { .. } => {
-                crate::footfall_audio::Cue::TradeChime
-            }
+            DialogueAction::Order(_)
+            | DialogueAction::BuyItem { .. }
+            | DialogueAction::SellItem { .. } => crate::footfall_audio::Cue::TradeChime,
             DialogueAction::Converse | DialogueAction::AskRumors => {
                 crate::footfall_audio::Cue::DialogueMurmur
             }
@@ -1810,7 +1831,7 @@ struct InteractHudKey {
     needs: [u8; 8],
     drives: [u8; 5],
     cond_bits: u16,
-    fixture_prompt: Option<(u8, i64)>,
+    fixture_prompt: Option<(u8, &'static str, i64)>,
     npc_live_sig: Option<(u8, u8, u8, u8, u16, i64)>,
     routine_sig: (u8, Option<u16>, u16, u8, u8),
 }
@@ -1910,7 +1931,7 @@ fn sync_interact_hud(
         ],
         drives: [d.bladder, d.fun, d.social, d.comfort, d.desire_tag],
         cond_bits: cond.0,
-        fixture_prompt: usable_fixture.map(|f| (f.kind as u8, f.cost_cents)),
+        fixture_prompt: usable_fixture.map(|f| (f.kind as u8, f.label, f.cost_cents)),
         npc_live_sig,
         routine_sig,
     };

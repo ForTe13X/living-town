@@ -18,6 +18,8 @@ use worldgen::{
     storeys::StoreyPosition,
 };
 
+mod county;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct HpaOpenState {
     f: u32,
@@ -233,6 +235,53 @@ pub struct HpaGraph {
 impl HpaGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Passenger stops are transfer portals on the actual boarding
+    /// strip. Freight sidings, survey waypoints and track centres cannot
+    /// serve as additional stops or shortcuts through the road graph.
+    fn connect_passenger_rail(&mut self, region: &RegionalWorld) -> Vec<u32> {
+        let mut ports = FxHashMap::default();
+        let mut transfers = Vec::new();
+        for st in region.surface_rail_stops() {
+            let point = region
+                .station_accesses()
+                .iter()
+                .find(|a| a.station.id == st.id)
+                .map_or(st.id, |a| a.boarding);
+            let node = self.add_portal(
+                StoreyPosition { point, level: 0 },
+                PortalKind::SurfaceRailStation,
+            );
+            transfers.push(node);
+            ports.insert(st.id, node);
+            if let Some(hub) = self.settlement_portal(st.settlement_id) {
+                let d = manhattan_pt(point, self.nodes[hub as usize].pos.point);
+                self.connect_non_motor_leg(node, hub, d);
+            }
+        }
+        let mut connect = |[a, b]: [Point; 2], cost: u32| {
+            if let (Some(&u), Some(&v)) = (ports.get(&a), ports.get(&b)) {
+                self.connect_bidir(u, v, cost, TravelMode::Rail);
+            }
+        };
+        let services = region.passenger_services();
+        if services.is_empty() {
+            for seg in region.surface_rail_showcase_segments() {
+                if seg.kind == worldgen::regional::RailLineKind::Mainline {
+                    connect(
+                        [seg.from, seg.to],
+                        (manhattan_pt(seg.from, seg.to) / 12).max(6),
+                    );
+                }
+            }
+        } else {
+            for route in services {
+                let ticks = crate::surface_rail::service_ticks(route.length_m, services.len());
+                connect(route.stops, ticks as u32);
+            }
+        }
+        transfers
     }
 
     pub fn node_count(&self) -> usize {
@@ -465,20 +514,14 @@ impl HpaGraph {
         // 2. Inter-settlement trunk / collector / local stitched road routes (falling back to `link.points`).
         //    Using the realized `StitchedRoads` centerline ensures every `HighwayJunction` sits directly on
         //    painted `Terrain::Road` / `Terrain::Bridge` tiles (including town approach `start->turn->gate->merge`).
+        let mut county = county::CountyNetwork::default();
         for link in atlas.roads() {
             let start_node = graph.settlement_portal(link.from);
             let end_node = graph.settlement_portal(link.to);
-            if let Some(stitched_pts) = region.road_link_route(link.from, link.to)
-                && !stitched_pts.is_empty()
+            if let Some(road) = region.highway_alignment(link.from, link.to)
+                && !road.tiles.is_empty()
             {
-                graph.connect_polyline_chain(
-                    start_node,
-                    end_node,
-                    &stitched_pts,
-                    160,
-                    PortalKind::HighwayJunction,
-                    Some(link.class),
-                );
+                county.highway(&mut graph, road, start_node, end_node, link.class);
             } else {
                 graph.connect_polyline_chain(
                     start_node,
@@ -507,90 +550,10 @@ impl HpaGraph {
         }
 
         // 4. Served `CountyConnection` approaches + collector county grid spines (`7.5 km` pitch).
-        let mut county_anchor_bins: FxHashSet<(i32, i32)> = FxHashSet::default();
-        for conn in region.county_connections() {
-            if matches!(
-                conn.status,
-                worldgen::regional::CountyJoinStatus::Direct
-                    | worldgen::regional::CountyJoinStatus::Shifted
-            ) {
-                let out_node = graph.add_portal(
-                    StoreyPosition {
-                        point: conn.outside,
-                        level: 0,
-                    },
-                    PortalKind::HighwayJunction,
-                );
-                let ent_node = graph.add_portal(
-                    StoreyPosition {
-                        point: conn.entry,
-                        level: 0,
-                    },
-                    PortalKind::StreetBoundary,
-                );
-                if let Some(conn_pts) = conn.route()
-                    && !conn_pts.is_empty()
-                {
-                    graph.connect_polyline_chain(
-                        Some(out_node),
-                        Some(ent_node),
-                        &conn_pts,
-                        96,
-                        PortalKind::HighwayJunction,
-                        Some(RoadClass::Local),
-                    );
-                } else {
-                    let d_approach = manhattan_pt(conn.outside, conn.entry);
-                    graph.connect_road_leg(out_node, ent_node, d_approach, RoadClass::Local);
-                }
-                if let Some(s_node) = graph.settlement_portal(conn.settlement) {
-                    let s_pt = graph.nodes[s_node as usize].pos.point;
-                    graph.connect_road_leg(
-                        ent_node,
-                        s_node,
-                        manhattan_pt(conn.entry, s_pt),
-                        RoadClass::Local,
-                    );
-                }
-                county_anchor_bins.insert(county_anchor_bin(conn.outside));
-            }
-        }
-        const COLLECTOR_SPINE_M: i32 = 7_500;
-        const SPINE_TOL_M: i32 = 420;
-        let on_collector_spine = |p: Point| -> bool {
-            let rx = (p.x - REGION_MIN_X).rem_euclid(COLLECTOR_SPINE_M);
-            let ry = (p.y - REGION_MIN_Y).rem_euclid(COLLECTOR_SPINE_M);
-            rx <= SPINE_TOL_M
-                || rx >= COLLECTOR_SPINE_M - SPINE_TOL_M
-                || ry <= SPINE_TOL_M
-                || ry >= COLLECTOR_SPINE_M - SPINE_TOL_M
-        };
-        for seg in atlas.county_segments() {
-            let near_join = county_anchor_bins.contains(&county_anchor_bin(seg.from))
-                || county_anchor_bins.contains(&county_anchor_bin(seg.to));
-            if !near_join && !(on_collector_spine(seg.from) && on_collector_spine(seg.to)) {
-                continue;
-            }
-            let a = graph.add_portal(
-                StoreyPosition {
-                    point: seg.from,
-                    level: 0,
-                },
-                PortalKind::HighwayJunction,
-            );
-            let b = graph.add_portal(
-                StoreyPosition {
-                    point: seg.to,
-                    level: 0,
-                },
-                PortalKind::HighwayJunction,
-            );
-            graph.connect_road_leg(a, b, manhattan_pt(seg.from, seg.to), RoadClass::Local);
-        }
+        county.close(&mut graph, region);
 
-        // 5. `NonGridTownPlan` macro street corridors (`Arterial | Collector` ONLY at `128 m` spacing;
-        //    `Local` & `Alley` streets are meso-level handled by `UnifiedPathRouter`/`local_astar_weighted`
-        //    so continental `HpaGraph` stays lean at `~5k` nodes and `< 5 µs` portal lookups).
+        // Town arterials and collectors supply the coarser graph. Local
+        // streets and alleys are resolved inside the active corridor.
         for town in region.non_grid_towns() {
             let s_hub = graph.settlement_portal(town.settlement_id);
             let mut closest_town_node: Option<(u32, u32)> = None;
@@ -823,74 +786,8 @@ impl HpaGraph {
             }
         }
 
-        // 8. `SurfaceRailNetwork` regional passenger/freight stations & mainline segments.
-        let mut rail_by_pt: FxHashMap<Point, u32> = FxHashMap::default();
-        let mut rail_station_nodes: Vec<(u32, Point)> = Vec::new();
-        for st in region
-            .rail_stations()
-            .iter()
-            .chain(region.surface_rail_stops().iter())
-        {
-            let node = graph.add_portal(
-                StoreyPosition {
-                    point: st.id,
-                    level: 0,
-                },
-                PortalKind::SurfaceRailStation,
-            );
-            if rail_by_pt.insert(st.id, node).is_none() {
-                rail_station_nodes.push((node, st.id));
-            }
-            if let Some(hub) = graph.settlement_portal(st.settlement_id) {
-                let d = manhattan_pt(st.id, graph.nodes[hub as usize].pos.point);
-                graph.connect_road_leg(node, hub, d, RoadClass::Local);
-            }
-        }
-        // Connect all regional surface-rail stations along their minimum-spanning mainline.
-        if rail_station_nodes.len() >= 2 {
-            let mut connected = vec![rail_station_nodes[0]];
-            let mut remaining = rail_station_nodes[1..].to_vec();
-            while !remaining.is_empty() {
-                let mut best: Option<(u32, usize, u32)> = None;
-                for (r_idx, &(_, r_pt)) in remaining.iter().enumerate() {
-                    for &(c_id, c_pt) in &connected {
-                        let d = manhattan_pt(c_pt, r_pt);
-                        if best.is_none_or(|(bd, _, _)| d < bd) {
-                            best = Some((d, r_idx, c_id));
-                        }
-                    }
-                }
-                if let Some((d, r_idx, c_id)) = best {
-                    let (r_id, r_pt) = remaining.swap_remove(r_idx);
-                    graph.connect_bidir(c_id, r_id, (d / 12).max(6), TravelMode::Rail);
-                    connected.push((r_id, r_pt));
-                } else {
-                    break;
-                }
-            }
-        }
-        for seg in region.surface_rail_showcase_segments() {
-            let a = rail_by_pt.get(&seg.from).copied().unwrap_or_else(|| {
-                graph.add_portal(
-                    StoreyPosition {
-                        point: seg.from,
-                        level: 0,
-                    },
-                    PortalKind::SurfaceRailStation,
-                )
-            });
-            let b = rail_by_pt.get(&seg.to).copied().unwrap_or_else(|| {
-                graph.add_portal(
-                    StoreyPosition {
-                        point: seg.to,
-                        level: 0,
-                    },
-                    PortalKind::SurfaceRailStation,
-                )
-            });
-            let d = manhattan_pt(seg.from, seg.to);
-            graph.connect_bidir(a, b, (d / 12).max(6), TravelMode::Rail);
-        }
+        // 8. Surface passenger rail.
+        let mut transit_ground_hubs = graph.connect_passenger_rail(region);
 
         // 9. `FerryRouteCandidate` piers & water channels.
         for ferry in region.ferry_routes() {
@@ -924,7 +821,6 @@ impl HpaGraph {
         }
 
         // 10. Local urban transit: Bus loops, Airport links, Subway stations & Subway rail lines.
-        let mut transit_ground_hubs: Vec<u32> = Vec::new();
         for line in region.bus_loops() {
             let s0 = graph.add_portal(
                 StoreyPosition {
@@ -1032,7 +928,10 @@ impl HpaGraph {
                 if dist <= 1_500 {
                     graph.connect_bidir(a, b, (dist / 3).max(1), TravelMode::Bicycle);
                 }
-                if dist <= 160 {
+                if dist <= 160
+                    && graph.nodes[a as usize].kind != PortalKind::SurfaceRailStation
+                    && graph.nodes[b as usize].kind != PortalKind::SurfaceRailStation
+                {
                     graph.connect_bidir(a, b, (dist / 10).max(1), TravelMode::Car);
                     graph.connect_bidir(a, b, (dist / 8).max(1), TravelMode::Rv);
                 }

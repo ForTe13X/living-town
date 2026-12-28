@@ -76,7 +76,9 @@ pub(super) fn draw_crossing(
     let axis = BridgeAxis::new(span, origin);
     let deck_thickness = if crossing.is_county { 0.28 } else { 0.36 };
 
-    let road = if crossing.is_county {
+    let road = if deck.railway {
+        color([0.42, 0.41, 0.37], 1.)
+    } else if crossing.is_county {
         mix_color(road_color, [0.36, 0.35, 0.32], 0.80)
     } else {
         mix_color(road_color, [0.31, 0.32, 0.31], 0.84)
@@ -207,7 +209,7 @@ pub(super) fn draw_crossing(
             );
         }
     }
-    if !crossing.is_county && lod != Lod::Far {
+    if !deck.railway && !crossing.is_county && lod != Lod::Far {
         for s in axis.repeats(8., 3.) {
             let end = (s + 2.7).min(length);
             if end > s && exposed(s, 0.) {
@@ -347,65 +349,8 @@ impl ChunkSection<'_> {
     }
 
     fn face<const N: usize>(&mut self, corners: [DVec3; N], tint: Tint) {
-        let normal = (corners[1] - corners[0])
-            .cross(corners[2] - corners[0])
-            .normalize_or_zero();
-        if normal == DVec3::ZERO {
-            return;
-        }
-        let polygon = clip_to_chunk(corners);
-        if polygon.len() < 3 {
-            return;
-        }
-        let start = self.batch.positions.len() as u32;
-        for point in &polygon {
-            self.batch.positions.push(point.as_vec3().to_array());
-            self.batch.normals.push(normal.as_vec3().to_array());
-            self.batch.colors.push(tint);
-        }
-        for i in 1..polygon.len() as u32 - 1 {
-            let [a, b, c] = [polygon[0], polygon[i as usize], polygon[i as usize + 1]];
-            if (b - a).cross(c - a).length_squared() > 1.0e-16 {
-                self.batch.indices.extend([start, start + i, start + i + 1]);
-            }
-        }
+        self.batch.clipped_face(corners, tint);
     }
-}
-
-/// Clip only the real bridge faces. A chunk boundary creates no artificial
-/// end cap or railing post. Integer tile centers put each boundary at n-.5.
-fn clip_to_chunk<const N: usize>(corners: [DVec3; N]) -> Vec<DVec3> {
-    let lo = -0.5;
-    let hi = f64::from(CHUNK_SIZE) + lo;
-    let mut polygon = corners.to_vec();
-    let mut buffer = Vec::with_capacity(8);
-    for (axis, clip, keep_above) in [(0, lo, true), (0, hi, false), (2, lo, true), (2, hi, false)] {
-        let Some(&last) = polygon.last() else {
-            break;
-        };
-        let inside = |point: DVec3| {
-            if keep_above {
-                point[axis] >= clip
-            } else {
-                point[axis] <= clip
-            }
-        };
-        let mut a = last;
-        for &b in &polygon {
-            if inside(a) != inside(b) {
-                let mut edge = a.lerp(b, (clip - a[axis]) / (b[axis] - a[axis]));
-                edge[axis] = clip;
-                buffer.push(edge);
-            }
-            if inside(b) {
-                buffer.push(b);
-            }
-            a = b;
-        }
-        std::mem::swap(&mut polygon, &mut buffer);
-        buffer.clear();
-    }
-    polygon
 }
 
 #[cfg(test)]

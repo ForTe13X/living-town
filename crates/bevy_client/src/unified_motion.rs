@@ -2585,11 +2585,11 @@ mod tests {
             if trigs[1].heel_strike {
                 right_hs += 1;
             }
-            for i in 0..2 {
-                assert!(trigs[i].sole_clearance_mm >= 0.45);
+            for (i, trigger) in trigs.iter().enumerate() {
+                assert!(trigger.sole_clearance_mm >= 0.45);
                 assert_eq!(loco.last_foot_plant[i].ankle_sink_mm, 0.0);
                 assert_eq!(loco.last_foot_plant[i].knee_hyperextension_deg, 0.0);
-                max_slip = max_slip.max(trigs[i].stance_slip_pct);
+                max_slip = max_slip.max(trigger.stance_slip_pct);
                 max_roll = max_roll.max(loco.foot_ground_roll[i].abs());
             }
         }

@@ -1,5 +1,19 @@
 //! P3.5 Surface freight/passenger rail network & industrial spurs.
 
+mod alignment;
+mod crossings;
+mod plan;
+mod platform;
+mod profile;
+mod reservation;
+mod stations;
+#[cfg(test)]
+mod tests;
+mod track;
+pub use alignment::{PassengerService, RailPosition};
+pub use profile::{RailFinish, RailPatch, RailPlate};
+pub use stations::StationAccess;
+
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -34,6 +48,9 @@ pub struct RailStation {
 impl RailStation {
     /// Accessible public comfort-station tile on the station platform (strictly off the track).
     pub const fn comfort_station_tile(self) -> Point {
+        if self.vertical() {
+            return self.at(-17, -3);
+        }
         let x = self.platform_min.x + 2;
         let y = if self.platform_min.y != self.id.y {
             self.platform_min.y
@@ -54,7 +71,11 @@ impl RailStation {
                 room: RoomKind::Bath,
             },
             FixtureSlot {
-                point: Point::new(base.x + 1, base.y),
+                point: if self.vertical() {
+                    Point::new(base.x, base.y + 1)
+                } else {
+                    Point::new(base.x + 1, base.y)
+                },
                 kind: FixtureKind::Vanity,
                 facing: 2,
                 room: RoomKind::Bath,
@@ -76,6 +97,10 @@ pub struct SurfaceRailNetwork {
     segments: Vec<RailSegment>,
     stations: Vec<RailStation>,
     bins: FxHashMap<Point, Vec<usize>>,
+    // Derived after siting, including on warm loads. Never serialize a
+    // fitted path as the demand network for the next projection.
+    #[serde(skip)]
+    fitted: Option<Box<plan::Railway>>,
 }
 
 impl SurfaceRailNetwork {
@@ -176,18 +201,22 @@ impl SurfaceRailNetwork {
             segments,
             stations,
             bins,
+            fitted: None,
         }
     }
 
     pub fn segments(&self) -> &[RailSegment] {
-        &self.segments
+        self.fitted.as_ref().map_or(&self.segments, |f| &f.links)
     }
 
     pub fn stations(&self) -> &[RailStation] {
-        &self.stations
+        self.fitted.as_ref().map_or(&self.stations, |f| &f.stations)
     }
 
     pub fn segments_in_chunk(&self, coord: ChunkCoord) -> Vec<RailSegment> {
+        if let Some(fitted) = &self.fitted {
+            return fitted.in_chunk(coord);
+        }
         let origin = coord.origin();
         let min = bin_at(Point::new(origin.x - 4, origin.y - 4));
         let max = bin_at(Point::new(
@@ -217,6 +246,9 @@ impl SurfaceRailNetwork {
     }
 
     pub fn role_at(&self, point: Point) -> Option<RailTileKind> {
+        if let Some(fitted) = &self.fitted {
+            return fitted.role(point);
+        }
         for station in &self.stations {
             if point.x >= station.platform_min.x
                 && point.x < station.platform_max.x

@@ -180,6 +180,8 @@ fn atomic_name(kind: AtomicKind) -> &'static str {
         AtomicKind::LunchBreak => "LunchBreak",
         AtomicKind::ClockOut => "ClockOut",
         AtomicKind::LeisureActivity(_) => "LeisureActivity",
+        AtomicKind::WatchShow => "WatchShow",
+        AtomicKind::SitQuietly => "SitQuietly",
         AtomicKind::BrushTeeth => "BrushTeeth",
         AtomicKind::SetAlarm => "SetAlarm",
         AtomicKind::Sleep => "Sleep",

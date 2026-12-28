@@ -1081,7 +1081,6 @@ mod tests {
 
             let mut spawned_shells = Vec::new();
             let p_chunk = player.chunk();
-            let kit = super::super::Kit::default();
             let pinned = exp.world.pinned_legacy_building();
             if let sandbox_world::WorldSource::Region(region) = exp.world.worldgen() {
                 for dz in -2..=2 {
@@ -1103,7 +1102,6 @@ mod tests {
                             cc,
                             cc_lod,
                             pinned,
-                            &kit,
                             false,
                         );
                         let chunk_origin = super::super::ground_rel(cc.origin(), origin);

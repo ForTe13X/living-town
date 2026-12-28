@@ -1,8 +1,12 @@
 //! Active storeys are a view of the same surveyed floor that drives movement.
 //! Millimetres stay local until the final rotation and render-origin rebase.
 
+pub(super) mod display;
 mod fixtures;
+mod kit;
+pub(crate) use kit::{TownContact, town_contact};
 mod perimeter;
+pub(in crate::assembly_view) mod projection;
 pub(super) mod stairs;
 #[cfg(test)]
 mod tests;
@@ -31,6 +35,17 @@ struct Frame {
 }
 
 impl Frame {
+    fn storey(b: &NonGridBuilding, top: f32, anchor_origin: Point) -> Self {
+        Self {
+            origin: Vec3::new(
+                (b.obb.center[0] - f64::from(anchor_origin.x)) as f32,
+                top,
+                (b.obb.center[1] - f64::from(anchor_origin.y)) as f32,
+            ),
+            rot: Quat::from_rotation_y(-(b.obb.angle_rad as f32)),
+        }
+    }
+
     fn point(self, p: Vec3) -> Vec3 {
         self.origin + self.rot * p
     }
@@ -201,7 +216,13 @@ pub(in crate::assembly_view) fn ceiling_mounts(floor: &TownFloor) -> Vec<Ceiling
     let mut mounts = Vec::with_capacity(floor.rooms.len());
     for room in &floor.rooms {
         let shaft = floor.core.map(|core| core.bounds);
-        let panels = plates(room.bounds, room.cutout.into_iter().chain(shaft));
+        let hanging = floor
+            .auditorium
+            .iter()
+            .flat_map(|h| &h.screens)
+            .filter(|p| p.suspended)
+            .map(|p| p.bounds.expanded(65));
+        let panels = plates(room.bounds, room.cutouts().chain(shaft).chain(hanging));
         let area = |r: &FloorRect| {
             let [w, d] = r.size();
             i64::from(w) * i64::from(d)
@@ -237,23 +258,15 @@ pub(in crate::assembly_view) fn ceiling_mounts(floor: &TownFloor) -> Vec<Ceiling
     mounts
 }
 
-fn deck(
-    batch: &mut Batch,
-    frame: Frame,
-    finish: &Finish,
-    floor: &TownFloor,
-    shell: FloorRect,
-    down: bool,
-    up: bool,
-) {
+fn deck(batch: &mut Batch, frame: Frame, finish: &Finish, floor: &TownFloor, down: bool, up: bool) {
     let shaft = floor.core.map(|core| core.bounds);
     let opening = shaft.filter(|_| down);
-    for rect in plates(shell, opening) {
+    for rect in floor.plate.slabs().flat_map(|r| plates(r, opening)) {
         frame.plate(batch, rect, -SLAB, -FINISH, finish.floor);
     }
     for room in &floor.rooms {
         let material = finish.room(room.kind);
-        for panel in plates(room.bounds, room.cutout.into_iter().chain(opening)) {
+        for panel in plates(room.bounds, room.cutouts().chain(opening)) {
             frame.plate(batch, panel, -FINISH, 0., material);
         }
     }
@@ -283,19 +296,35 @@ fn deck(
         );
     }
     let plaster = (Surface::UpperLimewash, color([0.95, 0.94, 0.91], 1.));
-    for rect in plates(shell, shaft.filter(|_| up)) {
+    for rect in floor
+        .plate
+        .slabs()
+        .flat_map(|r| plates(r, shaft.filter(|_| up)))
+    {
         frame.plate(batch, rect, finish.height, finish.height + SLAB, plaster);
         frame.soffit(batch, rect, finish.height, plaster);
     }
 }
 fn partitions(batch: &mut Batch, frame: Frame, finish: &Finish, floor: &TownFloor) {
     let h = if finish.archviz { finish.height } else { 0.86 };
+    // Trim on a return or intersecting partition can overhang the
+    // adjacent opening. Cut every casing against the same clear spans.
+    let trim = |batch: &mut Batch, r: FloorRect, lo: f32, hi: f32, material: Material| {
+        let openings = floor
+            .openings
+            .iter()
+            .map(|o| o.gap)
+            .filter(|g| g.intersects(r));
+        for part in plates(r, openings) {
+            frame.plate(batch, part, lo, hi, material);
+        }
+    };
     for &wall in &floor.partitions {
         frame.plate(batch, wall, -FINISH, h, finish.wall);
-        frame.plate(batch, wall.expanded(10), 0., 0.11, finish.trim);
-        frame.plate(batch, wall.expanded(5), 0.74, 0.78, finish.accent);
+        trim(batch, wall.expanded(10), 0., 0.11, finish.trim);
+        trim(batch, wall.expanded(5), 0.74, 0.78, finish.accent);
         if !finish.archviz {
-            frame.plate(
+            trim(
                 batch,
                 wall.expanded(8),
                 h,
@@ -320,7 +349,7 @@ fn partitions(batch: &mut Batch, frame: Frame, finish: &Finish, floor: &TownFloo
                 jamb.min[axis] = gap.max[axis];
                 jamb.max[axis] = gap.max[axis] + 70;
             }
-            frame.plate(batch, jamb, 0., (h + 0.05).min(lintel), finish.trim);
+            trim(batch, jamb, 0., (h + 0.05).min(lintel), finish.trim);
         }
         if finish.archviz {
             let mut casing = gap.expanded(16);
@@ -346,43 +375,90 @@ pub(super) fn build(
     let Some(floor) = fixtures.floor(level) else {
         return (batch, 0);
     };
-    let rise = non_grid_storey_height(b);
-    let (min_ty, max_ty) = non_grid_obb_terrain_minmax(world, b);
-    let top = structural_floor_y(max_ty, b, level) + FLOOR_BUILDUP;
-    let frame = Frame {
-        origin: Vec3::new(
-            (b.obb.center[0] - f64::from(anchor_origin.x)) as f32,
-            top,
-            (b.obb.center[1] - f64::from(anchor_origin.y)) as f32,
-        ),
-        rot: Quat::from_rotation_y(-(b.obb.angle_rad as f32)),
-    };
+    let section = section(world, b);
+    let exposure = envelope(world, b);
+    let perimeter = perimeter::Perimeter::survey(b, section, anchor_origin, &exposure);
+    let rise = section.rise;
+    let top = section.finish(level);
+    let frame = Frame::storey(b, top, anchor_origin);
     let mut finish = Finish::new(b, level, rise, archviz);
     finish.travelling = travelling;
-    let max = b.obb.half_extents.map(|m| (m * 1000.).round() as i32);
-    let shell = FloorRect {
-        min: max.map(|v| -v),
-        max,
-    };
     let down = level > 0;
     let up = (level as u8) + 1 < fixtures.storey_count;
-    if !down {
+    // The cut passes through the current storey, not the foundation.
+    // Keep lower exterior walls, floor edges and flights. Each flight
+    // belongs to its arrival level, so stair openings remain continuous.
+    let base = section.finish(0);
+    for r in fixtures.floors[0].plate.slabs() {
         frame.plate(
             &mut batch,
-            shell.expanded(-20),
-            min_ty - 0.50 - top,
-            -SLAB,
+            r,
+            section.low - 0.50 - top,
+            base - top - SLAB,
             (Surface::TowerDressedStone, color([0.56, 0.55, 0.52], 1.)),
         );
     }
-    deck(&mut batch, frame, &finish, floor, shell, down, up);
-    perimeter::emit(&mut batch, frame, b, &finish, !down);
+    for lower in 0..level {
+        let Some(plan) = fixtures.floor(lower) else {
+            continue;
+        };
+        let frame = Frame {
+            origin: frame.origin.with_y(section.finish(lower)),
+            ..frame
+        };
+        let finish = Finish::new(b, lower, rise, true);
+        let shaft = plan.core.filter(|_| lower > 0);
+        for plate in plan
+            .plate
+            .slabs()
+            .flat_map(|r| plates(r, shaft.map(|c| c.bounds)))
+        {
+            frame.plate(&mut batch, plate, -SLAB, 0., finish.floor);
+        }
+        perimeter.emit(&mut batch, frame, &finish, lower);
+        // A shorter wing or a podium below the active storey needs its
+        // own exposed roof. Never draw it under the next occupied slab.
+        let above = fixtures.floor(lower + 1).unwrap().plate;
+        for roof in plan.plate.slabs().flat_map(|r| plates(r, above.slabs())) {
+            frame.plate(
+                &mut batch,
+                roof,
+                finish.height,
+                rise,
+                (Surface::ShopConcrete, color([0.55, 0.54, 0.5], 1.)),
+            );
+        }
+        if let Some(core) = shaft {
+            stairs::emit(&mut batch, frame, &finish, core, true, false);
+        }
+    }
+    deck(&mut batch, frame, &finish, floor, down, up);
+    perimeter.emit(&mut batch, frame, &finish, level);
     partitions(&mut batch, frame, &finish, floor);
     if let Some(core) = floor.core {
         stairs::emit(&mut batch, frame, &finish, core, down, up);
     }
+    let finishes = kit::Finishes::new(b);
+    if let Some(show) = &floor.auditorium {
+        projection::cases(&mut batch, frame, &finish, &finishes, show);
+    }
+    let stock = world.town_stock(fixtures);
     for &fitting in &floor.fixtures {
-        fixtures::emit(&mut batch, frame, fitting, fixtures.role, b.style_hash);
+        let public = stock
+            .shelf_at(worldgen::storeys::StoreyPosition {
+                point: fitting.point,
+                level,
+            })
+            .is_some_and(|rack| rack.public);
+        fixtures::emit(
+            &mut batch,
+            frame,
+            fitting,
+            fixtures.role.use_on_floor(level),
+            floor.fitting_department(fixtures.role, &fitting),
+            public,
+            &finishes,
+        );
     }
     (batch, floor.fixtures.len())
 }

@@ -20,7 +20,8 @@ use crate::economy::production::{
 use crate::economy::spoilage::SpoilageLedger;
 use crate::economy::venue_demand::VenueDemandLedger;
 use crate::economy::waste::WasteLedger;
-use crate::households::{AgeBracket, HouseholdLedger, fallback_member_slot};
+use crate::households::{AgeBracket, HouseholdLedger};
+use crate::housing::Listing;
 use crate::stock::ItemKind;
 use crate::urban_demographics::{DwellingOffer, score_relocation_dwelling};
 use crate::utilities_sim::UtilitiesSimState;
@@ -193,13 +194,17 @@ pub struct LaborMarketAdjustmentSummary {
 
 /// Self-adjusting labor market ledger tracking per-facility dynamic wage offers, openings,
 /// blackboard work ticket deduplication, hiring/transfer counters, and housing relocations.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaborMarketState {
     pub openings: Vec<JobOpening>,
+    #[serde(with = "crate::save::pairs::ordered")]
     pub facility_wage_bps: BTreeMap<Point, u16>,
+    #[serde(with = "crate::save::pairs::ordered")]
     pub facility_urgency_01: BTreeMap<Point, f32>,
     pub vacant_dwellings: Vec<DwellingOffer>,
+    #[serde(with = "crate::save::pairs::hashed")]
     pub last_relocation_tick: FxHashMap<u64, u64>,
+    #[serde(with = "crate::save::pairs::hashed")]
     pub active_tickets: FxHashMap<(Point, u8), u64>,
     pub transfer_cursor: usize,
     pub last_pulse_tick: u64,
@@ -616,14 +621,7 @@ impl LaborMarketState {
         for (site, role) in facilities {
             let current_staff =
                 Self::count_facility_staff(site, households, production, agents).min(255) as u8;
-            let mut target_staff = venue_demand
-                .venues
-                .get(&site)
-                .map_or(role.default_target_staff_shifts_per_day(), |v| {
-                    v.target_staff_shifts_per_day
-                })
-                .max(1);
-
+            let mut target_staff = venue_demand.staffing_target(site, role);
             let (visits_7d, stockouts_7d, margin_7d) =
                 venue_demand.venues.get(&site).map_or((0, 0, 0), |v| {
                     let (vis, so, _, _, margin) = v.rolling_7d_totals(current_day);
@@ -740,7 +738,11 @@ impl LaborMarketState {
                         );
                     }
                 }
-                FacilityRole::Grocery | FacilityRole::Diner | FacilityRole::Cafe => {
+                FacilityRole::Bookshop
+                | FacilityRole::HardwareStore
+                | FacilityRole::Grocery
+                | FacilityRole::Diner
+                | FacilityRole::Cafe => {
                     if stockouts_7d > 0 || stock_ratio < 0.38 {
                         let sev = stockouts_7d + u32::from(stock_ratio < 0.38) * 2;
                         bonus_bps += (2_200 + (sev as i32) * 900).min(7_500);
@@ -792,7 +794,7 @@ impl LaborMarketState {
                         urgency = (urgency + 0.25 + (sev as f32) * 0.12).min(1.0);
                     }
                 }
-                FacilityRole::Entertainment => {
+                FacilityRole::Hotel | FacilityRole::Entertainment => {
                     if visits_7d > 10 && current_staff < target_staff {
                         bonus_bps += 1_600;
                         urgency = (urgency + 0.25).min(1.0);
@@ -1066,32 +1068,23 @@ impl LaborMarketState {
     /// `score_dwelling_bid_rent` + `DistrictHousingPressure`. Conserves pantry & toiletry
     /// inventory 1:1 on move and NEVER teleports living agents (routines walk to the new home).
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_household_relocations(
+    pub(crate) fn evaluate_household_relocations(
         &mut self,
         now_tick: u64,
-        candidate_dwellings: &[DwellingOffer],
+        mut pool: Vec<Listing>,
         households: &mut HouseholdLedger,
         venue_demand: &VenueDemandLedger,
         spoilage: &mut SpoilageLedger,
         toiletry_stocks: &mut BTreeMap<Point, ToiletryStock>,
-    ) -> usize {
-        let mut pool: Vec<DwellingOffer> = if candidate_dwellings.is_empty() {
-            self.vacant_dwellings.clone()
-        } else {
-            candidate_dwellings.to_vec()
-        };
+    ) -> Vec<usize> {
+        let mut relocated = Vec::new();
         if pool.is_empty() || households.households.is_empty() {
-            return 0;
+            return relocated;
         }
-
-        let mut occupied_buildings: FxHashSet<Point> =
-            households.households.iter().map(|h| h.building).collect();
-
-        let mut relocated = 0usize;
         let max_moves_per_pulse = 8usize;
 
         for h_idx in 0..households.households.len() {
-            if relocated >= max_moves_per_pulse {
+            if relocated.len() >= max_moves_per_pulse || pool.is_empty() {
                 break;
             }
             let hh_id = households.households[h_idx].id;
@@ -1161,12 +1154,30 @@ impl LaborMarketState {
             );
 
             let mut best_cand: Option<(usize, f64, Point)> = None;
-            for (c_idx, offer) in pool.iter().enumerate() {
-                if offer.building == cur_building || occupied_buildings.contains(&offer.building) {
+            for (c_idx, Listing { offer, unit }) in pool.iter().enumerate() {
+                if offer.building == cur_building
+                    || !unit.fits(member_count)
+                    || households.home_to_household.contains_key(&unit.home)
+                    || spoilage
+                        .site_stocks
+                        .get(&unit.home.point)
+                        .is_some_and(|s| s.values().any(|&q| q > 0))
+                    || toiletry_stocks
+                        .get(&unit.home.point)
+                        .is_some_and(|s| s.soap_uses > 0 || s.toilet_paper_rolls > 0)
+                {
                     continue;
                 }
-                let cand_district =
-                    nearest_district_anchor(offer.building, venue_demand, cur_district);
+                let cand_district = unit.district;
+                // A distant relocation includes moving costs, expressed in
+                // the same travel units as the ongoing commute.
+                // A move is paid once. Compare it with the daily commute
+                // over one rent period, not another daily round trip.
+                let commute_scale = if has_car { 550.0 } else { 220.0 };
+                const COMMUTE_LEGS_PER_MONTH: f64 = 2.0 * 22.0;
+                let move_cost = f64::from(cur_home.point.x - unit.home.point.x)
+                    .hypot(f64::from(cur_home.point.y - unit.home.point.y))
+                    / (commute_scale * COMMUTE_LEGS_PER_MONTH);
                 let cand_rent_bps = venue_demand.rent_multiplier_bps_for_district(cand_district);
                 let cand_score = score_relocation_dwelling(
                     monthly_income,
@@ -1179,7 +1190,7 @@ impl LaborMarketState {
                     cand_rent_bps,
                     primary_workplace,
                     0.0,
-                );
+                ) - move_cost;
                 if cand_score >= current_score + 0.75
                     && best_cand.is_none_or(|(_, s, _)| cand_score > s)
                 {
@@ -1188,14 +1199,12 @@ impl LaborMarketState {
             }
 
             if let Some((c_idx, _, new_district)) = best_cand {
-                let chosen = pool.swap_remove(c_idx);
-                let new_home = StoreyPosition {
-                    point: chosen.building,
-                    level: 0,
-                };
-                let new_slots: Vec<StoreyPosition> = (0..member_count)
-                    .map(|slot| fallback_member_slot(new_home, slot))
-                    .collect();
+                let Listing {
+                    offer: chosen,
+                    unit,
+                } = pool.swap_remove(c_idx);
+                let new_home = unit.home;
+                let new_slots = unit.slots.into_iter().take(member_count).collect();
 
                 // Update household records cleanly without teleporting agent kinematic positions.
                 households.home_to_household.remove(&cur_home);
@@ -1217,49 +1226,38 @@ impl LaborMarketState {
                         .saturating_add(chosen.building.y.abs_diff(wp.y));
                 }
 
-                // Transfer pantry & bathroom toiletries 1:1 to new home (strictly item-conserving).
-                for item in [
-                    ItemKind::Bread,
-                    ItemKind::Milk,
-                    ItemKind::Apple,
-                    ItemKind::Egg,
-                    ItemKind::SaladGreens,
-                    ItemKind::PreparedBreakfast,
-                    ItemKind::Meat,
-                    ItemKind::Beans,
-                    ItemKind::Soap,
-                    ItemKind::BlankPaper,
-                ] {
-                    let qty = spoilage.site_qty(cur_home.point, item);
-                    if qty > 0 {
-                        let refrig = SupplySkuFamily::from_item_kind(item).is_refrigerated();
-                        let _ = spoilage.transfer_site_item(
+                // Move every SKU, including commodities introduced after
+                // the household was formed. Preserve the spoilage ledger.
+                if let Some(pantry) = spoilage.site_stocks.get(&cur_home.point).cloned() {
+                    for (item, qty) in pantry {
+                        let refrigerated = SupplySkuFamily::from_item_kind(item).is_refrigerated();
+                        let moved = spoilage.transfer_site_item(
                             cur_home.point,
                             new_home.point,
                             item,
                             qty,
-                            refrig,
+                            refrigerated,
                         );
+                        debug_assert_eq!(moved, qty);
                     }
                 }
                 if let Some(ts) = toiletry_stocks.remove(&cur_home.point) {
                     toiletry_stocks.insert(new_home.point, ts);
                 }
-
-                occupied_buildings.remove(&cur_building);
-                occupied_buildings.insert(chosen.building);
-                pool.push(current_offer);
+                // The previous unit goes back on the market next pulse.
+                if !pool.iter().any(|l| l.offer.building == chosen.building) {
+                    self.vacant_dwellings
+                        .retain(|o| o.building != chosen.building);
+                }
+                self.register_vacant_dwelling(current_offer);
 
                 self.last_relocation_tick.insert(hh_id, now_tick);
                 self.total_household_relocations =
                     self.total_household_relocations.saturating_add(1);
-                relocated = relocated.saturating_add(1);
+                relocated.push(h_idx);
             }
         }
 
-        if candidate_dwellings.is_empty() {
-            self.vacant_dwellings = pool;
-        }
         relocated
     }
 
@@ -1421,17 +1419,4 @@ impl LaborMarketState {
             active_deliveries_count,
         }
     }
-}
-
-fn nearest_district_anchor(
-    point: Point,
-    venue_demand: &VenueDemandLedger,
-    fallback: Point,
-) -> Point {
-    venue_demand
-        .district_housing
-        .keys()
-        .copied()
-        .min_by_key(|d| d.x.abs_diff(point.x).saturating_add(d.y.abs_diff(point.y)))
-        .unwrap_or(fallback)
 }

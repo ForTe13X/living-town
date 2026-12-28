@@ -1,3 +1,4 @@
+mod town;
 use super::{PlayerActivity, Point, Sandbox, StoreyPosition, cardinal_neighbors};
 use serde::{Deserialize, Serialize};
 use worldgen::{
@@ -80,6 +81,9 @@ impl Sandbox {
     /// Use the adjacent part of the chosen mattress. Both the clicked tile and
     /// any resident's claim resolve back to the same generated bed.
     pub fn rest_on_bed(&mut self, tile: Point) -> bool {
+        if self.active_non_grid_fixtures().is_some() {
+            return self.take_town_bed(self.active_protagonist_id(), tile);
+        }
         if !self.activity.is_free() || !self.seat_open_to(tile, self.player) {
             return false;
         }
@@ -113,6 +117,10 @@ impl Sandbox {
             return false;
         }
         let pos = self.agent_position(agent);
+        if self.resolve_non_grid_at(pos.point).is_some() || self.resolve_non_grid_at(tile).is_some()
+        {
+            return self.take_town_bed(agent, tile);
+        }
         if pos
             .point
             .x
@@ -176,6 +184,11 @@ impl Sandbox {
     /// keyboard shortcut. Keep mouse selection and recorded input tile-specific.
     pub fn rest_on_adjacent_bed(&mut self) -> bool {
         let from = self.player;
+        if self.active_non_grid_fixtures().is_some() {
+            return [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)]
+                .into_iter()
+                .any(|(dx, dy)| self.rest_on_bed(Point::new(from.x + dx, from.y + dy)));
+        }
         let mut choices: Vec<_> = self
             .guest_beds()
             .flat_map(|b| {
@@ -198,6 +211,13 @@ impl Sandbox {
             return false;
         };
         let at = self.player;
+        if self.active_non_grid_fixtures().is_some() {
+            self.activity = PlayerActivity::Free;
+            if self.player_active_fixture_action() == Some(crate::PlayerFixtureActionKind::Bed) {
+                self.abort_agent_atomic(self.active_protagonist_id(), true);
+            }
+            return true;
+        }
         let exits = [
             rest.approach,
             Point::new(at.x, at.y - 1),
@@ -215,6 +235,9 @@ impl Sandbox {
     }
 
     pub(super) fn restore_bed_position(&mut self, at: StoreyPosition, rest: BedRest) -> bool {
+        if self.resolve_non_grid_at(at.point).is_some() {
+            return self.restore_town_bed(at, rest);
+        }
         if !self.activity.is_free()
             || rest.head.level != at.level
             || !rest.approach.in_bounds()

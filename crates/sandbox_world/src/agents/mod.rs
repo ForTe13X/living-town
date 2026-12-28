@@ -75,6 +75,8 @@ pub mod atomic_code {
     pub const TREAT_PATIENT: u8 = 47;
     pub const DISPATCH_FREIGHT: u8 = 48;
     pub const COOK_STOVE: u8 = 49;
+    pub const WATCH_SHOW: u8 = 50;
+    pub const SIT_QUIETLY: u8 = 51;
 
     #[allow(unreachable_patterns)]
     pub fn from_atomic_kind(kind: crate::routines::atomic::AtomicKind) -> u8 {
@@ -109,6 +111,8 @@ pub mod atomic_code {
             AtomicKind::Sleep => SLEEP,
             AtomicKind::WarmUp => WARM_UP,
             AtomicKind::TreatInjury => TREAT_INJURY,
+            AtomicKind::WatchShow => WATCH_SHOW,
+            AtomicKind::SitQuietly => SIT_QUIETLY,
             _ => NONE,
         }
     }
@@ -165,6 +169,8 @@ pub mod atomic_code {
             TREAT_PATIENT => "Treating Patient",
             DISPATCH_FREIGHT => "Dispatching Freight",
             COOK_STOVE => "Cooking at Stove",
+            WATCH_SHOW => "Watching a show",
+            SIT_QUIETLY => "Seated",
             _ => "Idle",
         }
     }
@@ -190,9 +196,8 @@ pub mod atomic_code {
             ENTERTAINMENT | LEISURE_GAMING | LEISURE_KARAOKE | LEISURE_PARTYING => {
                 ActorPosture::EntertainCheer
             }
-            EAT_MEAL | DINE_OUT | LEISURE_RESTAURANT | LUNCH_BREAK | DRINK_TEA => {
-                ActorPosture::SitTable
-            }
+            WATCH_SHOW | SIT_QUIETLY | EAT_MEAL | DINE_OUT | LEISURE_RESTAURANT | LUNCH_BREAK
+            | DRINK_TEA => ActorPosture::SitTable,
             LEISURE_READING | ATTEND_SCHOOL | VISIT_LIBRARY => ActorPosture::SitReading,
             SOCIALIZE | RECREATION_BREAK | CIVIC_ERRAND => ActorPosture::ConverseNatural,
             COMMUTE => ActorPosture::WalkNatural,
@@ -218,6 +223,7 @@ pub mod venue_tag {
     pub const TRANSIT: u8 = 7;
     pub const CIVIC_PARK: u8 = 8;
     pub const CLINIC: u8 = 9;
+    pub const HOTEL: u8 = 10;
 
     pub const fn label(tag: u8) -> &'static str {
         match tag {
@@ -231,6 +237,7 @@ pub mod venue_tag {
             TRANSIT => "Transit",
             CIVIC_PARK => "Park / Plaza",
             CLINIC => "Clinic",
+            HOTEL => "Hotel",
             _ => "Outdoor",
         }
     }
@@ -444,6 +451,23 @@ pub struct AgentKinematic {
 }
 
 const _: () = assert!(std::mem::size_of::<AgentKinematic>() == 32);
+
+impl AgentKinematic {
+    /// Input controls the whole pose. An old destination must not make a
+    /// second version of this character walk away during a crowd tick.
+    pub(crate) fn anchor_controller(&mut self, at: worldgen::Point, level: i8) {
+        self.pos_x = at.x;
+        self.pos_y = at.y;
+        self.level = level;
+        self.goal_x = at.x;
+        self.goal_y = at.y;
+        self.sub_x = 0;
+        self.sub_y = 0;
+        self.vel_x = 0;
+        self.vel_y = 0;
+        self.blocked_ticks = 0;
+    }
+}
 
 impl Default for AgentKinematic {
     fn default() -> Self {

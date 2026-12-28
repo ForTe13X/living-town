@@ -24,7 +24,7 @@ const MIN_WIDTH: i32 = 1_280;
 
 impl NonGridBuilding {
     pub fn entrance(&self) -> TownEntrance {
-        let half = self.obb.half_extents.map(|x| (x * 1000.).round() as i32);
+        let half = self.lot_half_mm();
         let d = self.interior_point_mm(self.door_world);
         let a = self.interior_point_mm(self.approach_world);
         let v = [a[0] - d[0], a[1] - d[1]];
@@ -117,7 +117,7 @@ mod tests {
                 let portal = b.entrance();
                 let d = b.interior_point_mm(b.door_world);
                 let a = b.interior_point_mm(b.approach_world);
-                let half = b.obb.half_extents.map(|h| (h * 1000.).round() as i32);
+                let half = b.structure().ground().bounds().max;
                 assert!(portal.openings[usize::from(portal.side)].is_some());
                 returns += usize::from(portal.side != b.front_side);
                 corners += usize::from(portal.openings.iter().flatten().count() > 1);

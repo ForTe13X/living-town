@@ -1,6 +1,10 @@
 use super::*;
+mod compact;
+mod suites;
+pub(super) use compact::infill;
+pub(super) use suites::private_rooms;
 
-/// Fit once for both templates. Both flights start and end at the same
+/// Fit once for every band. Both flights start and end at the same
 /// landing. A compact winding stair serves narrow rowhouse bays.
 pub(super) fn stair_options(p: &Plate) -> impl Iterator<Item = StairCore> + '_ {
     let landing = p.nodes[p.stair.unwrap_or(p.entry)].local;
@@ -20,17 +24,17 @@ pub(super) fn stair_options(p: &Plate) -> impl Iterator<Item = StairCore> + '_ {
                 if !p.shell.encloses(bounds) || p.blocks_entrance(bounds) {
                     continue;
                 }
-                let [x, z] = bounds.center();
-                let [w, d] = bounds.size();
-                let margin =
-                    (p.shell.max[0] - x.abs() - w / 2).min(p.shell.max[1] - z.abs() - d / 2);
+                let margin = (0..2)
+                    .map(|i| (p.shell.max[i] - bounds.max[i]).min(bounds.min[i] - p.shell.min[i]))
+                    .min()
+                    .unwrap();
                 // Prefer a stair against an exterior wall and a clear rear
                 // service band. Avoid forcing a full flight into a small bay.
                 let compact = p.nodes.len() < 52;
                 let key = i32::from(spiral != compact) * 1500
                     + margin
                     + i32::from(size[0] == 1540) * 2500
-                    + bounds.max[1] / 2
+                    + (bounds.max[1] - p.shell.center()[1]) / 2
                     + shift.abs() / 3;
                 options.push((
                     key,
@@ -82,7 +86,7 @@ pub(super) fn layouts(p: &Plate, core: Option<StairCore>, program: &Program) -> 
         let span = shell.size()[1 - axis];
         let full = shell.size()[axis];
         for sign in [1, -1] {
-            let outer = shell.max[axis];
+            let outer = shell.boundary(axis, sign) * sign;
             let entry = p.nodes[p.entry].local[axis] * sign;
             let mut limit = outer - entry - 920;
             if let Some(landing) = p.stair {
@@ -157,7 +161,7 @@ pub(super) fn layouts(p: &Plate, core: Option<StairCore>, program: &Program) -> 
             }
         }
     }
-    layouts.push(TownFloor::open(program.hall, shell, core));
+    layouts.push(TownFloor::open(p, program.hall, shell, core));
     layouts
 }
 
@@ -173,7 +177,7 @@ impl Band {
         } = *self;
         let lateral = 1 - axis;
         let shell = p.shell;
-        let boundary = sign * (shell.max[axis] - depth);
+        let boundary = shell.boundary(axis, sign) - sign * depth;
         let mut hall = shell;
         let mut suite = shell;
         let r = PARTITION_MM / 2;
@@ -184,7 +188,7 @@ impl Band {
             hall.min[axis] = boundary + r;
             suite.max[axis] = boundary - r;
         }
-        let mut plan = TownFloor::open(program.hall, hall, core);
+        let mut plan = TownFloor::open(p, program.hall, hall, core);
         let width = shell.size()[lateral];
         let mut start = shell.min[lateral];
         let total = bays + i32::from(wash_width > 0);
@@ -216,9 +220,9 @@ impl Band {
             plan.rooms.push(TownRoom {
                 kind,
                 bounds: room,
-                cutout: None,
+                cutouts: [None; 4],
             });
-            let opening = self.opening(p, core, room, wall, index)?;
+            let opening = self.opening(p, &plan, room, wall, index)?;
             let mut left = wall;
             left.max[lateral] = opening.gap.min[lateral];
             let mut right = wall;
@@ -238,55 +242,86 @@ impl Band {
         sign: Local,
     ) -> Option<TownFloor> {
         let shell = p.shell;
-        let mut room = shell;
         let mut cut = shell;
-        let mut walls = [shell; 2];
-        for i in 0..2 {
+        for (i, direction) in sign.into_iter().enumerate() {
             let extent = if self.axis == i {
                 self.depth
             } else {
                 self.wash_width
             };
-            let extent = extent.min(shell.size()[i] - 2420);
-            if extent < 2120 {
+            if extent > shell.size()[i] - 1600 || extent < 980 {
                 return None;
             }
-            let edge = sign[i] * (shell.max[i] - extent);
-            if sign[i] > 0 {
-                room.min[i] = edge;
-                cut.min[i] = edge - PARTITION_MM;
-                walls[i].min[i] = edge - PARTITION_MM;
-                walls[i].max[i] = edge;
-            } else {
-                room.max[i] = edge;
-                cut.max[i] = edge + PARTITION_MM;
-                walls[i].min[i] = edge;
-                walls[i].max[i] = edge + PARTITION_MM;
-            }
+            cut.set_boundary(
+                i,
+                -direction,
+                shell.boundary(i, direction) - direction * (extent + PARTITION_MM),
+            );
         }
-        if p.blocks_entrance(cut) || core.is_some_and(|s| cut.intersects(s.bounds)) {
+        let plan = TownFloor::open(p, program.hall, p.shell, core);
+        self.add_room(p, &plan, cut, RoomKind::Bath)
+    }
+
+    /// Carve a bay against an existing outside wall. The other three
+    /// sides only need partitions where they face the common area.
+    fn add_room(
+        &self,
+        p: &Plate,
+        base: &TownFloor,
+        cut: FloorRect,
+        kind: RoomKind,
+    ) -> Option<TownFloor> {
+        let hall = &base.rooms[0];
+        let slot = hall.cutouts.iter().position(Option::is_none)?;
+        if !hall.encloses(cut)
+            || p.blocks_entrance(cut)
+            || base.obstacles().any(|r| cut.intersects(r))
+        {
             return None;
         }
-        let mut plan = TownFloor::open(program.hall, shell, core);
-        plan.rooms[0].cutout = Some(cut);
+        let local = |q: Point| p.nodes[p.index(q)].local;
+        if base.openings.iter().any(|g| cut.contains(local(g.outside)))
+            || base
+                .fixtures
+                .iter()
+                .any(|f| cut.crosses(local(f.point), f.bounds.center()))
+        {
+            return None;
+        }
+        let mut plan = base.clone();
+        plan.rooms[0].cutouts[slot] = Some(cut);
+        let mut room = cut;
+        let n = self.axis;
+        let t = 1 - n;
+        let rear = cut.boundary(n, self.sign);
+        debug_assert_eq!(rear, hall.bounds.boundary(n, self.sign));
+        let edge = cut.boundary(n, -self.sign) + self.sign * PARTITION_MM;
+        room.set_boundary(n, -self.sign, edge);
+        let mut front = cut;
+        front.set_boundary(n, self.sign, edge);
+        for side in [-1, 1] {
+            let bound = cut.boundary(t, side);
+            if bound == hall.bounds.boundary(t, side) {
+                continue;
+            }
+            let mut wall = room;
+            let jamb = bound - side * PARTITION_MM;
+            wall.set_boundary(t, -side, jamb);
+            room.set_boundary(t, side, jamb);
+            plan.partitions.push(wall);
+        }
+        let index = plan.rooms.len();
         plan.rooms.push(TownRoom {
-            kind: RoomKind::Bath,
+            kind,
             bounds: room,
-            cutout: None,
+            cutouts: [None; 4],
         });
-        let t = 1 - self.axis;
-        let mut back = walls[t];
-        back.min[self.axis] = room.min[self.axis];
-        back.max[self.axis] = room.max[self.axis];
-        let mut front = walls[self.axis];
-        front.min[t] = cut.min[t];
-        front.max[t] = cut.max[t];
-        let opening = self.opening(p, core, room, front, 1)?;
+        let opening = self.opening(p, &plan, room, front, index)?;
         let mut left = front;
         left.max[t] = opening.gap.min[t];
         let mut right = front;
         right.min[t] = opening.gap.max[t];
-        plan.partitions.extend([back, left, right]);
+        plan.partitions.extend([left, right]);
         plan.openings.push(opening);
         Some(plan)
     }
@@ -294,7 +329,7 @@ impl Band {
     fn opening(
         &self,
         p: &Plate,
-        core: Option<StairCore>,
+        plan: &TownFloor,
         room: FloorRect,
         wall: FloorRect,
         index: usize,
@@ -313,8 +348,11 @@ impl Band {
                 };
             let (u, v) = (inside.local, outside.local);
             if !room.contains(u)
+                || !plan.rooms[0].contains(v)
                 || (v[self.axis] - mid) * self.sign > -PARTITION_MM / 2
-                || core.is_some_and(|s| s.bounds.expanded(WALK_CLEARANCE_MM).crosses(u, v))
+                || plan
+                    .core
+                    .is_some_and(|s| s.bounds.expanded(WALK_CLEARANCE_MM).crosses(u, v))
             {
                 continue;
             }
@@ -322,7 +360,7 @@ impl Band {
             let center = (u[t] + v[t]) / 2;
             let half = (u[t] - v[t]).abs() / 2 + WALK_CLEARANCE_MM + 60;
             let half = half.max(560);
-            if center - half < room.min[t] + 170 || center + half > room.max[t] - 170 {
+            if center - half < room.min[t] + 115 || center + half > room.max[t] - 115 {
                 continue;
             }
             let cost = (center - room.center()[t]).abs() + (u[t] - v[t]).abs() / 2;
