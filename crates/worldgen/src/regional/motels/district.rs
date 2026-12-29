@@ -6,17 +6,14 @@ pub use measure::MotelDistrictMeasurements;
 use measure::NeighborSurvey;
 
 impl MotelDistrictFit {
-    fn error(self, m: MotelDistrictMeasurements) -> u32 {
+    fn error(self, distance_squared: u32, nearby: usize, district: usize) -> u32 {
         let (road, near, far) = match self {
             Self::TownCollector => (3.598, 15, 65),
             Self::SparseCollector => (30., 1, 1),
         };
-        let road_error = (f64::from(m.road_distance_squared).sqrt() - road).abs();
-        (100.
-            * (road_error
-                + m.neighbors_within_50.abs_diff(near) as f64
-                + m.neighbors_within_150.abs_diff(far) as f64))
-            .round() as u32
+        let road_error = (f64::from(distance_squared).sqrt() - road).abs();
+        (100. * (road_error + nearby.abs_diff(near) as f64 + district.abs_diff(far) as f64)).round()
+            as u32
     }
 }
 
@@ -26,7 +23,9 @@ impl MotelAtlas {
         w: &RegionalWorld,
         protected: &ProtectedIndex,
     ) {
-        let Some(roads) = &w.stitched else { return };
+        if w.stitched.is_none() {
+            return;
+        }
         let mut anchors: Vec<_> = w
             .atlas
             .settlements()
@@ -58,270 +57,187 @@ impl MotelAtlas {
             .collect();
         anchors.sort_unstable_by_key(|a| a.0);
 
-        type DistrictProgramCandidates = (MotelDistrictFit, Vec<(usize, MotelBuilding, u32)>);
+        // Distant frontages cannot affect each other's survey. Reserve in
+        // seeded order and check proximity again after each earlier choice.
         let empty = Self::default();
-        struct PreparedAnchor {
-            ordinal: usize,
-            route: Vec<Point>,
-            exit: usize,
-            adjacent_industry: Vec<Point>,
-            programs: Vec<DistrictProgramCandidates>,
-        }
-        let evaluate_anchor = |ordinal: usize,
-                               a: Settlement,
-                               other: u32|
-         -> Option<PreparedAnchor> {
-            let adjacent_industry: Vec<_> = w
-                .industrial_sites()
-                .iter()
-                .filter(|s| {
-                    distance_squared(s.access, a.center) < i64::from(a.radius + 1800).pow(2)
-                        && w.road_link_covers(a.id, other, s.access)
-                })
-                .map(|s| s.access)
-                .collect();
-            if ordinal >= 12 && adjacent_industry.is_empty() {
-                return None;
-            }
-            let route = roads.route(a.id, other, (2 * a.radius + 2400) as usize)?;
-            let exit = route
-                .iter()
-                .position(|&p| distance_squared(a.center, p) >= i64::from(a.radius).pow(2))?;
-            let mut town = TownLots::new(w, a);
-            let mut programs = Vec::new();
-            for program in [
-                MotelDistrictFit::TownCollector,
-                MotelDistrictFit::SparseCollector,
-            ] {
-                let (start, end, stride, rooms) = match program {
-                    MotelDistrictFit::TownCollector if ordinal < 12 => (80, exit, 31, (6, 6)),
-                    MotelDistrictFit::SparseCollector if !adjacent_industry.is_empty() => {
-                        (exit + 32, exit + 1550, 9, (7, 7))
-                    }
-                    _ => continue,
-                };
-                if start >= route.len().saturating_sub(12) {
-                    continue;
-                }
-                let indices: Vec<usize> = (start..end.min(route.len().saturating_sub(12)))
-                    .step_by(stride)
-                    .filter(|&i| {
-                        program != MotelDistrictFit::SparseCollector
-                            || adjacent_industry
-                                .iter()
-                                .any(|&p| distance_squared(p, route[i]) <= 125 * 125)
-                    })
-                    .collect();
-                let mut candidates = Vec::new();
-                for i in indices {
-                    let street = route[i];
-                    let before = route[i - 10];
-                    let after = route[i + 10];
-                    let horizontal = after.x.abs_diff(before.x) >= after.y.abs_diff(before.y);
-                    for sign in [-1, 1] {
-                        let inward = if horizontal {
-                            Point::new(0, sign)
-                        } else {
-                            Point::new(sign, 0)
-                        };
-                        let frontage = Frontage {
-                            a,
-                            other,
-                            class: RoadClass::Collector,
-                            street,
-                            inward,
-                            distance: i,
-                            rooms,
-                        };
-                        let neighborhood =
-                            (program == MotelDistrictFit::TownCollector).then_some(&mut town);
-                        if let Some(m) =
-                            empty.fit_program(w, protected, neighborhood, frontage, Some(program))
-                        {
-                            candidates.push((i, m));
-                        }
-                    }
-                }
-                let mut survey = NeighborSurvey::default();
-                let refs: Vec<&(usize, MotelBuilding)> = candidates.iter().collect();
-                survey.preload_for_candidates(w, &refs);
-                let scored: Vec<(usize, MotelBuilding, u32)> = candidates
-                    .into_par_iter()
-                    .filter_map(|(i, m)| {
-                        let measurement = survey.measure_preloaded(w, &m, &[]);
-                        let viable = match program {
-                            MotelDistrictFit::TownCollector => {
-                                measurement.neighbors_within_50 >= 6
-                                    && measurement.neighbors_within_150 >= 25
-                            }
-                            MotelDistrictFit::SparseCollector => {
-                                measurement.neighbors_within_50 == 1
-                                    && measurement.neighbors_within_150 <= 3
-                            }
-                        };
-                        viable.then(|| (i, m, program.error(measurement)))
-                    })
-                    .collect();
-                programs.push((program, scored));
-            }
-            Some(PreparedAnchor {
-                ordinal,
-                route,
-                exit,
-                adjacent_industry,
-                programs,
+        let mut sparse = 0;
+        let mut offset = 0;
+        while offset < anchors.len() && sparse < SPARSE_LIMIT {
+            let end = (if offset == 0 {
+                TOWN_SEARCHES
+            } else {
+                offset + 16
             })
-        };
-
-        let mut sparse_sites = 0;
-        let first_end = anchors.len().min(12);
-        let first_batch: Vec<Option<PreparedAnchor>> = anchors[..first_end]
-            .par_iter()
-            .enumerate()
-            .map(|(ordinal, &(_, a, other))| evaluate_anchor(ordinal, a, other))
-            .collect();
-        let mut accept_prepared = |a: Settlement,
-                                   other: u32,
-                                   prep: Option<PreparedAnchor>,
-                                   sparse_sites: &mut usize| {
-            let Some(prep) = prep else {
-                return;
-            };
-            let near_existing = self.sites.iter().any(|existing| {
-                distance_squared(existing.site.entrance, a.center)
-                    < i64::from(a.radius + 2200).pow(2)
-            });
-            if !near_existing {
-                for (program, candidates) in prep.programs {
-                    if program == MotelDistrictFit::SparseCollector && *sparse_sites >= 8 {
-                        continue;
-                    }
-                    let best = candidates
-                        .into_iter()
-                        .min_by_key(|(_, m, err)| (*err, m.site.entrance))
-                        .map(|(_, m, err)| (err, m));
-                    if let Some((_, m)) = best {
-                        self.insert(m);
-                        *sparse_sites += usize::from(program == MotelDistrictFit::SparseCollector);
-                    }
-                }
-                return;
-            }
-            let mut town = TownLots::new(w, a);
-            for program in [
-                MotelDistrictFit::TownCollector,
-                MotelDistrictFit::SparseCollector,
-            ] {
-                let (start, end, stride, rooms) = match program {
-                    MotelDistrictFit::TownCollector if prep.ordinal < 12 => {
-                        (80, prep.exit, 31, (6, 6))
-                    }
-                    MotelDistrictFit::SparseCollector
-                        if !prep.adjacent_industry.is_empty() && *sparse_sites < 8 =>
-                    {
-                        (prep.exit + 32, prep.exit + 1550, 9, (7, 7))
-                    }
-                    _ => continue,
-                };
-                if start >= prep.route.len().saturating_sub(12) {
-                    continue;
-                }
-                let mut candidates = Vec::new();
-                for i in (start..end.min(prep.route.len().saturating_sub(12))).step_by(stride) {
-                    let street = prep.route[i];
-                    if program == MotelDistrictFit::SparseCollector
-                        && !prep
-                            .adjacent_industry
-                            .iter()
-                            .any(|&p| distance_squared(p, street) <= 125 * 125)
-                    {
-                        continue;
-                    }
-                    if self
-                        .sites
-                        .iter()
-                        .any(|m| distance_squared(m.site.entrance, street) < 230 * 230)
-                    {
-                        continue;
-                    }
-                    let before = prep.route[i - 10];
-                    let after = prep.route[i + 10];
-                    let horizontal = after.x.abs_diff(before.x) >= after.y.abs_diff(before.y);
-                    for sign in [-1, 1] {
-                        let inward = if horizontal {
-                            Point::new(0, sign)
-                        } else {
-                            Point::new(sign, 0)
-                        };
-                        let frontage = Frontage {
-                            a,
-                            other,
-                            class: RoadClass::Collector,
-                            street,
-                            inward,
-                            distance: i,
-                            rooms,
-                        };
-                        let neighborhood =
-                            (program == MotelDistrictFit::TownCollector).then_some(&mut town);
-                        if let Some(m) =
-                            self.fit_program(w, protected, neighborhood, frontage, Some(program))
-                        {
-                            candidates.push(m);
-                        }
-                    }
-                }
-                let mut survey = NeighborSurvey::default();
-                let best = candidates
-                    .into_iter()
-                    .filter_map(|m| {
-                        let measurement = survey.measure(w, &m, &self.sites);
-                        let viable = match program {
-                            MotelDistrictFit::TownCollector => {
-                                measurement.neighbors_within_50 >= 6
-                                    && measurement.neighbors_within_150 >= 25
-                            }
-                            MotelDistrictFit::SparseCollector => {
-                                measurement.neighbors_within_50 == 1
-                                    && measurement.neighbors_within_150 <= 3
-                            }
-                        };
-                        viable.then(|| ((program.error(measurement), m.site.entrance), m))
-                    })
-                    .min_by_key(|(rank, _)| *rank);
-                if let Some((_, m)) = best {
-                    self.insert(m);
-                    *sparse_sites += usize::from(program == MotelDistrictFit::SparseCollector);
-                }
-            }
-        };
-
-        for (ordinal, prep) in first_batch.into_iter().enumerate() {
-            accept_prepared(
-                anchors[ordinal].1,
-                anchors[ordinal].2,
-                prep,
-                &mut sparse_sites,
-            );
-        }
-        let mut offset = first_end;
-        while offset < anchors.len() && sparse_sites < 8 {
-            let end = (offset + 16).min(anchors.len());
-            let batch: Vec<Option<PreparedAnchor>> = (offset..end)
-                .into_par_iter()
-                .map(|ordinal| {
-                    let &(_, a, other) = &anchors[ordinal];
-                    evaluate_anchor(ordinal, a, other)
+            .min(anchors.len());
+            let batch: Vec<_> = anchors[offset..end]
+                .par_iter()
+                .enumerate()
+                .filter_map(|(i, &(_, a, other))| {
+                    let approach = Approach::survey(w, a, other, offset + i)?;
+                    // A growing catalogue can only add nearby sites. Leave
+                    // a contested approach for its turn in the ordered pass.
+                    let prepared = if approach.near(self) {
+                        PROGRAMS.map(|_| None)
+                    } else {
+                        PROGRAMS.map(|program| approach.best(w, protected, &empty, program))
+                    };
+                    Some((approach, prepared))
                 })
                 .collect();
-            for (i, prep) in batch.into_iter().enumerate() {
-                if sparse_sites >= 8 {
+            for (approach, prepared) in batch {
+                // The town frontage and its rural extension can both qualify.
+                // Once contested, evaluate against the live catalogue in order.
+                let contested = approach.near(self);
+                for (program, choice) in PROGRAMS.into_iter().zip(prepared) {
+                    let rural = program == MotelDistrictFit::SparseCollector;
+                    if rural && sparse >= SPARSE_LIMIT {
+                        continue;
+                    }
+                    let site = if contested {
+                        approach.best(w, protected, self, program)
+                    } else {
+                        choice
+                    };
+                    if let Some(site) = site {
+                        self.insert(site);
+                        sparse += usize::from(rural);
+                    }
+                }
+                if offset >= TOWN_SEARCHES && sparse >= SPARSE_LIMIT {
                     break;
                 }
-                let entry = anchors[offset + i];
-                accept_prepared(entry.1, entry.2, prep, &mut sparse_sites);
             }
             offset = end;
         }
+    }
+}
+
+const TOWN_SEARCHES: usize = 12;
+const SPARSE_LIMIT: usize = 8;
+const PROGRAMS: [MotelDistrictFit; 2] = [
+    MotelDistrictFit::TownCollector,
+    MotelDistrictFit::SparseCollector,
+];
+
+struct Approach {
+    a: Settlement,
+    other: u32,
+    route: Vec<Point>,
+    exit: usize,
+    town: bool,
+    industry: Vec<Point>,
+}
+
+impl Approach {
+    fn survey(w: &RegionalWorld, a: Settlement, other: u32, ordinal: usize) -> Option<Self> {
+        let industry: Vec<_> = w
+            .industrial_sites()
+            .iter()
+            .filter(|s| {
+                distance_squared(s.access, a.center) < i64::from(a.radius + 1800).pow(2)
+                    && w.road_link_covers(a.id, other, s.access)
+            })
+            .map(|s| s.access)
+            .collect();
+        let town = ordinal < TOWN_SEARCHES;
+        if !town && industry.is_empty() {
+            return None;
+        }
+        let route = w
+            .stitched
+            .as_ref()?
+            .route(a.id, other, (2 * a.radius + 2400) as usize)?;
+        let exit = route
+            .iter()
+            .position(|&p| distance_squared(a.center, p) >= i64::from(a.radius).pow(2))?;
+        Some(Self {
+            a,
+            other,
+            route,
+            exit,
+            town,
+            industry,
+        })
+    }
+
+    fn near(&self, catalogue: &MotelAtlas) -> bool {
+        catalogue.sites.iter().any(|m| {
+            distance_squared(m.site.entrance, self.a.center)
+                < i64::from(self.a.radius + 2200).pow(2)
+        })
+    }
+
+    fn best(
+        &self,
+        w: &RegionalWorld,
+        protected: &ProtectedIndex,
+        catalogue: &MotelAtlas,
+        program: MotelDistrictFit,
+    ) -> Option<MotelBuilding> {
+        let (start, end, stride, rooms) = match program {
+            MotelDistrictFit::TownCollector if self.town => (80, self.exit, 31, (6, 6)),
+            MotelDistrictFit::SparseCollector if !self.industry.is_empty() => {
+                (self.exit + 32, self.exit + 1550, 9, (7, 7))
+            }
+            _ => return None,
+        };
+        let mut town = TownLots::new(w, self.a);
+        let mut candidates = Vec::new();
+        for i in (start..end.min(self.route.len().saturating_sub(12))).step_by(stride) {
+            let street = self.route[i];
+            if program == MotelDistrictFit::SparseCollector
+                && !self
+                    .industry
+                    .iter()
+                    .any(|&p| distance_squared(p, street) <= 125 * 125)
+            {
+                continue;
+            }
+            if catalogue
+                .sites
+                .iter()
+                .any(|m| distance_squared(m.site.entrance, street) < 230 * 230)
+            {
+                continue;
+            }
+            let before = self.route[i - 10];
+            let after = self.route[i + 10];
+            let horizontal = after.x.abs_diff(before.x) >= after.y.abs_diff(before.y);
+            for sign in [-1, 1] {
+                let inward = if horizontal {
+                    Point::new(0, sign)
+                } else {
+                    Point::new(sign, 0)
+                };
+                let frontage = Frontage {
+                    a: self.a,
+                    other: self.other,
+                    class: RoadClass::Collector,
+                    street,
+                    inward,
+                    distance: i,
+                    rooms,
+                };
+                let neighborhood =
+                    (program == MotelDistrictFit::TownCollector).then_some(&mut town);
+                if let Some(m) =
+                    catalogue.fit_program(w, protected, neighborhood, frontage, Some(program))
+                {
+                    candidates.push(m);
+                }
+            }
+        }
+        let survey = NeighborSurvey::for_sites(w, &candidates);
+        let scores: Vec<_> = candidates
+            .into_par_iter()
+            .filter_map(|m| {
+                let error = survey.error(w, &m, &catalogue.sites, program)?;
+                Some(((error, m.site.entrance), m))
+            })
+            .collect();
+        scores
+            .into_iter()
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, site)| site)
     }
 }

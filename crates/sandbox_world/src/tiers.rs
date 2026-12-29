@@ -4,6 +4,9 @@
 
 #![warn(clippy::unwrap_used)]
 
+mod walking;
+pub(crate) use walking::RouteMinute;
+
 use crate::agents::{
     AgentId, AgentKinematic, AgentStore, FLAG_ALIVE, FLAG_IN_TRANSIT, FLAG_SEATED, FLAG_SLEEPING,
 };
@@ -605,6 +608,10 @@ pub struct TierSim {
     #[serde(skip)]
     route_edges: FxHashMap<AgentId, RouteEdge>,
     #[serde(skip)]
+    continuations: FxHashMap<AgentId, walking::Continuation>,
+    #[serde(skip)]
+    walking_scratch: Vec<(usize, AgentId)>,
+    #[serde(skip)]
     pub(crate) controlled_actor: Option<AgentId>,
     #[serde(skip)]
     saved_goals_scratch: Vec<(usize, i32, i32)>,
@@ -657,6 +664,8 @@ impl Default for TierSim {
             crowd_scratch: CrowdSteerScratch::default(),
             goal_fanin_scratch: FxHashMap::default(),
             route_edges: FxHashMap::default(),
+            continuations: FxHashMap::default(),
+            walking_scratch: Vec::new(),
             controlled_actor: None,
             saved_goals_scratch: Vec::new(),
             tier0_orig_pos_scratch: Vec::new(),
@@ -755,6 +764,7 @@ impl TierSim {
         may_pass_idle: bool,
         tick: u64,
     ) {
+        self.continuations.remove(&id);
         self.schedule_agent_goal(agents, id, next, tick, 1);
         if let Some(k) = agents.get_kinematic(id) {
             let from = StoreyPosition {
@@ -776,6 +786,7 @@ impl TierSim {
     /// Treat the stay as an edge so another path cannot swap the reader,
     /// clerk or patient away from the device they are using.
     pub(crate) fn hold_position(&mut self, id: AgentId, at: StoreyPosition) {
+        self.continuations.remove(&id);
         self.route_edges.insert(
             id,
             RouteEdge {
@@ -788,15 +799,21 @@ impl TierSim {
 
     pub(crate) fn cancel_reservation(&mut self, id: AgentId) {
         self.route_edges.remove(&id);
+        self.continuations.remove(&id);
     }
 
-    pub(crate) fn stair_reservations(
-        &self,
-    ) -> impl Iterator<Item = (AgentId, StoreyPosition)> + '_ {
-        self.route_edges
-            .iter()
-            .filter(|(_, e)| e.from.level != e.to.level)
-            .map(|(&id, e)| (id, e.to))
+    /// An accelerated walk can cross a flight after its first edge
+    /// and walk away from the landing in the same update. Each prefix
+    /// is monotone until it reaches grade or the destination level.
+    pub(crate) fn stair_reservations(&self) -> impl Iterator<Item = (AgentId, i8)> + '_ {
+        self.route_edges.iter().filter_map(|(&id, edge)| {
+            let end = self
+                .continuations
+                .get(&id)
+                .and_then(|run| run.following.last())
+                .map_or(edge.to, |step| step.to);
+            (edge.from.level != end.level).then_some((id, edge.from.level))
+        })
     }
 
     /// Assign a new walkable destination `dest` to `id`, invalidating stale cached paths and
@@ -1865,6 +1882,17 @@ impl TierSim {
                     }
                 }
             }
+            self.walk_remaining_minutes(
+                agents,
+                &tier0_indices,
+                vehicle_tiles,
+                vehicle_vos,
+                region,
+                &mut step_cost_t0,
+                &mut is_doorway,
+                &mut open_door,
+                &mut close_door,
+            );
             for &slot in &tier0_indices {
                 let km = &mut agents.kinematics[slot];
                 if (km.pos_x == km.goal_x && km.pos_y == km.goal_y) || km.blocked_ticks >= 6 {
@@ -2445,7 +2473,11 @@ impl TierSim {
                     agents.warm[slot].jobs = agents.warm[slot].jobs.saturating_add(1);
                 }
                 SimEventKind::CompleteWorkOrder => {
-                    if let Some(order) = agents.work_order(ev.agent).cloned()
+                    // The routine owns both settlement and the refund of a
+                    // reserved input. A distance event cannot return it to
+                    // the bag under a recipe still using the same item.
+                    if !self.routines_manage_needs
+                        && let Some(order) = agents.work_order(ev.agent).cloned()
                         && order.due_tick <= target_tick
                     {
                         for stack in &order.work_buffer {

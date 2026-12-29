@@ -43,6 +43,13 @@ fn generated_door_approaches_stay_clear_for_town_and_grid_residents() {
                         "{seed} {version} {at:?} {kind:?}"
                     );
                     assert!(w.parking_exit(at, kind, 1, false).is_none());
+                    for (dx, dy, _) in crate::nav::DIRS {
+                        let from = Point::new(at.x + dx, at.y + dy);
+                        assert!(
+                            w.commute_step_cost(from, at, kind).is_none(),
+                            "{seed} {version} {from:?} -> {at:?} {kind:?}"
+                        );
+                    }
                 }
             }
             eprintln!(
@@ -100,6 +107,8 @@ fn parking_a_bicycle_on_the_only_approach_keeps_driver_and_ledger_together() {
         .parking
         .spawn_vehicle_with_facing(kind, None, Some(bay), park, facing);
     assert!(w.board_vehicle_for(rider, bike));
+    let approach = Point::new(park.x - dx, park.y - dy);
+    assert!(w.commute_step_cost(approach, p, kind).is_none());
     for _ in 0..2 {
         assert!(w.drive_vehicle_step_for(rider, -dx, -dy).moved());
     }
@@ -116,4 +125,111 @@ fn parking_a_bicycle_on_the_only_approach_keeps_driver_and_ledger_together() {
     assert_eq!(w.agent_position(rider).point, exit);
     assert_eq!(w.parking.vehicle_at(park).unwrap().id, bike);
     assert!(w.is_walkable(p));
+}
+
+#[test]
+fn a_busy_door_redirects_the_driver_without_crossing_the_queue() {
+    use worldgen::storeys::StoreyPosition;
+    let mut cases = 0;
+    let mut intermediate = 0;
+    for (seed, version) in [(42, 300), (99173, V3), (573114, 300)] {
+        for kind in [VehicleKind::Bicycle, VehicleKind::Car, VehicleKind::Rv] {
+            let mut w = Sandbox::new_region_version(seed, version).expect("region");
+            w.ensure_player_agent();
+            let home = w.player();
+            let mut pair = None;
+            'survey: for d in 3..=52 {
+                for step in -d..=d {
+                    for (dx, dy) in [(d, step), (step, d), (-d, step), (step, -d)] {
+                        let at = Point::new(home.x + dx, home.y + dy);
+                        if !w.is_motor_drivable_surface_for_route(at, kind) {
+                            continue;
+                        }
+                        for facing in [0, 1] {
+                            let Some(first) = w.parking_exit(at, kind, facing, true) else {
+                                continue;
+                            };
+                            let ground = StoreyPosition {
+                                point: first,
+                                level: 0,
+                            };
+                            w.set_resident_presence(ground, true);
+                            let alternative = w.parking_exit(at, kind, facing, true);
+                            w.set_resident_presence(ground, false);
+                            if let Some(other) = alternative {
+                                pair = Some((at, facing, first, other));
+                                break 'survey;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((at, facing, first, other)) = pair else {
+                continue;
+            };
+            let driver = w
+                .agents
+                .spawn(
+                    AgentKinematic {
+                        pos_x: first.x,
+                        pos_y: first.y,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                )
+                .expect("driver");
+            let bay = w.parking.register_bay(at, facing, kind);
+            let vehicle = w
+                .parking
+                .spawn_vehicle_with_facing(kind, None, Some(bay), at, facing);
+            assert!(w.board_vehicle_for(driver, vehicle));
+            let pedestrian = w
+                .agents
+                .spawn(
+                    AgentKinematic {
+                        pos_x: first.x,
+                        pos_y: first.y,
+                        level: 1,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                )
+                .expect("neighbor");
+            let exit = |w: &Sandbox| w.parking_exit_for(at, kind, facing, true, Some(driver));
+            assert_eq!(exit(&w), Some(first));
+            w.agents.get_kinematic_mut(pedestrian).unwrap().level = 0;
+            assert_eq!(exit(&w), Some(other));
+            assert!(w.alight_vehicle_for(driver, Some(bay)));
+            assert_eq!(w.agent_position(driver).point, other);
+            assert_eq!(w.agent_position(pedestrian).point, first);
+            assert_eq!(w.parking.vehicle_at(at).unwrap().id, vehicle);
+            assert!(w.board_vehicle_for(driver, vehicle));
+            // Compare each possible intermediate step to the same obstruction
+            // reported by the background population instead of a live actor.
+            for (dx, dy, _) in crate::nav::DIRS {
+                let via = Point::new(at.x + dx, at.y + dy);
+                if via == first || via == other {
+                    continue;
+                }
+                let k = w.agents.get_kinematic_mut(pedestrian).unwrap();
+                (k.pos_x, k.pos_y) = (via.x, via.y);
+                let ground = StoreyPosition {
+                    point: via,
+                    level: 0,
+                };
+                if w.resident_at(ground) {
+                    continue;
+                }
+                let actual = exit(&w);
+                w.set_resident_presence(ground, true);
+                let expected = w.parking_exit(at, kind, facing, true);
+                w.set_resident_presence(ground, false);
+                assert_eq!(actual, expected);
+                intermediate += usize::from(expected != Some(first));
+            }
+            cases += 1;
+        }
+    }
+    eprintln!("{cases} vehicle and road pairs, {intermediate} blocked intermediate steps");
+    assert!(cases >= 6 && intermediate > 0);
 }

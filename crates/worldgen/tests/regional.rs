@@ -1,3 +1,5 @@
+#[path = "../build/inputs.rs"]
+mod cache_inputs;
 #[cfg(feature = "legacy-worldgen")]
 #[path = "regional/civic_forecourts.rs"]
 mod civic_forecourts;

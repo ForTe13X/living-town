@@ -103,7 +103,13 @@ fn regional_frontages_respect_real_doors_and_reserve_cross_chunk_paths() {
             .expect("region with urban sites");
         let mut entrances = Vec::new();
         for s in world.third_places().iter().take(3) {
-            entrances.push((s.min, s.id, (s.plan.door, 0)));
+            let door = if s.kind.is_open_air() {
+                assert!(!s.contains(s.plan.door));
+                Point::new(s.center().x, s.max.y - 1)
+            } else {
+                s.plan.door
+            };
+            entrances.push((s.min, s.id, (door, 0)));
         }
         for s in world.modular_variants().iter().take(5) {
             entrances.push((s.min, s.id, (s.plan.door, s.facing)));

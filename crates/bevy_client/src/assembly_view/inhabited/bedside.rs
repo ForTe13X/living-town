@@ -19,6 +19,11 @@ const INN_MATTRESS_DROP_Y: f32 = 0.087;
 pub(super) fn cc0_supine_root_y(centerline_y: f32, height_scale: f32) -> f32 {
     centerline_y - CC0_SUPINE_HIPS_Y * height_scale.clamp(0.72, 1.15)
 }
+/// Convert a measured hip contact to the root of the relaxed supine rig.
+pub(super) fn at_hips(hips: Vec3, yaw: f32, scale: f32) -> Vec3 {
+    let h = scale.clamp(0.72, 1.15);
+    hips - Quat::from_rotation_y(yaw) * Vec3::new(0., CC0_SUPINE_HIPS_Y, CC0_SUPINE_HIPS_Z) * h
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Mattress {

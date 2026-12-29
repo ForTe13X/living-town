@@ -4,9 +4,19 @@
 use crate::{
     Sandbox, WorldSource,
     actions::facing_to_forward,
+    agents::AgentId,
     nav::{ParkedVehicle, VehicleKind},
 };
 use worldgen::{Point, Terrain, storeys::StoreyPosition};
+
+/// A survey has no arrival time or actor. When an actor actually crosses,
+/// test the whole passage against live traffic before ranking the doors.
+#[derive(Clone, Copy)]
+pub(super) enum Crossing {
+    Survey,
+    Board(Point, AgentId),
+    Alight(AgentId),
+}
 
 impl Sandbox {
     pub fn vehicle_entrance(&self, car: ParkedVehicle) -> Option<Point> {
@@ -15,10 +25,15 @@ impl Sandbox {
         }
         let (center, forward) =
             self.curb_frame(car.parked_at, car.kind, car.facing, car.bay_id.is_some());
-        self.side_exit(car.parked_at, car.kind, center, forward)
+        self.door_passage(car.parked_at, car.kind, center, forward, Crossing::Survey)
     }
 
-    pub(crate) fn can_reach_vehicle_door(&self, from: Point, car: ParkedVehicle) -> bool {
+    pub(crate) fn can_reach_vehicle_door(
+        &self,
+        agent: AgentId,
+        from: Point,
+        car: ParkedVehicle,
+    ) -> bool {
         // A vehicle can be delivered to an actor's exact cell, including
         // a bike or an older save whose actor already occupies the seat.
         if from == car.parked_at {
@@ -26,8 +41,14 @@ impl Sandbox {
         }
         let (center, forward) =
             self.curb_frame(car.parked_at, car.kind, car.facing, car.bay_id.is_some());
-        self.door_passage(car.parked_at, car.kind, center, forward, Some(from))
-            .is_some()
+        self.door_passage(
+            car.parked_at,
+            car.kind,
+            center,
+            forward,
+            Crossing::Board(from, agent),
+        )
+        .is_some()
     }
 
     /// A car can be delivered directly to a waiting player. Preserve this
@@ -68,24 +89,19 @@ impl Sandbox {
 
     /// Use the same side-door reach for stopping decisions and the
     /// actual action, including a parked car's sub-tile bay alignment.
-    pub(crate) fn side_exit(
+    pub(super) fn door_passage(
         &self,
         park_at: Point,
         kind: VehicleKind,
         center: [f64; 2],
         forward: [f64; 2],
+        crossing: Crossing,
     ) -> Option<Point> {
-        self.door_passage(park_at, kind, center, forward, None)
-    }
-
-    fn door_passage(
-        &self,
-        park_at: Point,
-        kind: VehicleKind,
-        center: [f64; 2],
-        forward: [f64; 2],
-        boarding: Option<Point>,
-    ) -> Option<Point> {
+        let (boarding, actor) = match crossing {
+            Crossing::Survey => (None, None),
+            Crossing::Board(p, id) => (Some(p), Some(id)),
+            Crossing::Alight(id) => (None, Some(id)),
+        };
         let half_width = kind.road_half_extents()[1];
         let clear = |p: Point, via: bool| -> bool {
             p != park_at
@@ -94,6 +110,9 @@ impl Sandbox {
                     self.clear_door_step(p, park_at)
                 } else {
                     self.ground_is_walkable(p)
+                        && !self
+                            .street_obstacles(p.chunk())
+                            .another_vehicle_blocks(p, park_at)
                 })
                 && self.effective_building_id_at(p).is_none()
                 && self.base_tile(p).terrain != Terrain::Floor
@@ -101,6 +120,7 @@ impl Sandbox {
                 && !self.airport_link_blocks_ground(p)
                 && !self.airport_coach_blocks_ground(p)
                 && (Some(p) == boarding || !self.resident_at(StoreyPosition { point: p, level: 0 }))
+                && actor.is_none_or(|id| !self.traffic_occupied(p, id))
         };
         // Prefer a side door facing a pavement. Every candidate must be in
         // boarding range, outside the vehicle and reachable without jumping

@@ -36,6 +36,13 @@ import tempfile
 import time
 from typing import Any
 
+if __package__:
+    from .pipeline_process import run_command
+    from .qa_plan import StepSpec, build_verify_steps, build_bench_steps, focus_steps, measure_tests
+else:
+    from pipeline_process import run_command
+    from qa_plan import StepSpec, build_verify_steps, build_bench_steps, focus_steps, measure_tests
+
 
 # ---------------------------------------------------------------------------
 # Pure-Python stdlib BLAKE3 (official specification, zero third-party deps)
@@ -476,21 +483,44 @@ _QA_METRIC_RE = re.compile(
     r"unit=([^\s]+)(?:\s+pass=(true|false))?"
 )
 
-# Regression floors for `bench` and `qa` Tier 2 evaluation:
-# (op, threshold, unit, description) where op is "le" (value <= threshold) or "ge" (value >= threshold)
-REGRESSION_FLOORS: dict[str, tuple[str, float, str, str]] = {
-    "acoustics_simd_64x64_us": ("le", 10.0, "us", "AVX-512F/AVX2 64x64 ray acoustics packet"),
-    "slisp_policy_102k_us": ("le", 150.0, "us", "SLISP01 102.4k-resident AVX-512F policy lowering"),
-    "hybrid_ring_ttn_420_kb": ("le", 128.0, "KB", "HybridRingTtn 420-node memory ceiling"),
-    "ttn_simd_15k_steps_us": ("le", 300.0, "us", "16-lane AVX2+FMA HybridRingTtn 15k steps"),
-    "sim_event_wheel_50k_ms": ("le", 25.0, "ms", "4096-slot SimEventWheel 50k event drain"),
-    "p19_survey_overall_fit": ("ge", 0.90, "ratio", "P19 UN-guided survey 12/12 balanced fit"),
-    "p7_wirecost_cut_pct": ("le", 20.0, "pct", "P7 Euclidean wire-cost Compact-KL cut"),
-    "slgi01_packed_bytes": ("le", 3072.0, "B", "SLGI01 chi=6 TT-SVD container size"),
-    "slgi01_compression_ratio": ("ge", 16.0, "x", "SLGI01 compression vs dense f16"),
-    "slgi01_amortized_fmas": ("le", 6.0, "fma", "SLGI01 per-frame amortized FMA budget"),
-    "movie_vbmi_gbps": ("ge", 20.0, "GB/s", "AVX-512VBMI RGBA8->RGB24 frame compactor"),
+# The benchmark producers name resident storage in bytes. Seed-specific
+# compression measurements share limits but retain their own identity.
+_FLOORS = {
+    "QA_T2_METRIC": {
+        "acoustics_simd_64x64_us": ("le", 10.0, "us", "64x64 ray acoustics packet"),
+        "slisp01_policy_102k_us": ("le", 150.0, "us", "102.4k-resident policy lowering"),
+        "hybrid_ring_ttn_420_ram_bytes": ("le", 128 * 1024, "bytes", "HybridRingTtn 420-node memory"),
+        "ttn_simd_15k_steps_us": ("le", 300.0, "us", "16-lane HybridRingTtn 15k steps"),
+        "sim_event_wheel_50k_drain_ms": ("le", 25.0, "ms", "SimEventWheel 50k event drain"),
+        "p19_seed42_overall_fit": ("ge", 0.90, "ratio", "P19 survey fit"),
+        "p7_seed42_wire_cost_cut_pct": ("le", 20.0, "pct", "P7 Euclidean wire cost cut"),
+    },
+    "QA_T1_METRIC": {
+        "slgi01_packed_bytes": ("le", 3072.0, "bytes", "SLGI01 compressed size"),
+        "slgi01_compression_ratio": ("ge", 16.0, "x", "SLGI01 compression vs dense f16"),
+        "slgi01_amortized_fmas": ("le", 6.0, "fmas", "SLGI01 amortized FMA budget"),
+    },
 }
+REGRESSION_FLOORS = {key: rule for group in _FLOORS.values() for key, rule in group.items()}
+REGRESSION_FLOORS["movie_vbmi_gbps"] = ("ge", 20.0, "GB/s", "RGBA8 to RGB24 throughput")
+
+
+def metric_key(name: str) -> str:
+    return re.sub(r"^slgi01_seed\d+_", "slgi01_", name)
+
+
+def missing_metrics(tag: str, metrics: list[dict[str, Any]]) -> str:
+    if not tag:
+        return ""
+    seen = {row["name"] for row in metrics if row["tag"] == tag}
+    expected = set(_FLOORS[tag])
+    if tag == "QA_T1_METRIC":
+        seeds = {match[1] for name in seen if (match := re.match(r"slgi01_seed(\d+)_", name))}
+        if not seeds:
+            return "No seeded SLGI01 metrics"
+        expected = {key.replace("slgi01_", f"slgi01_seed{seed}_") for key in expected for seed in seeds}
+    missing = sorted(expected - seen)
+    return "Missing benchmark metrics " + ", ".join(missing) if missing else ""
 
 
 def parse_qa_metrics(output: str) -> list[dict[str, Any]]:
@@ -505,10 +535,11 @@ def parse_qa_metrics(output: str) -> list[dict[str, Any]]:
             "unit": unit,
             "reported_pass": (pass_s != "false") if pass_s is not None else True,
         }
-        floor = REGRESSION_FLOORS.get(name)
+        floor = REGRESSION_FLOORS.get(metric_key(name))
         if floor is not None:
-            op, thr, _, desc = floor
-            floor_ok = (val <= thr) if op == "le" else (val >= thr)
+            op, thr, expected_unit, desc = floor
+            floor_ok = unit == expected_unit and (val <= thr if op == "le" else val >= thr)
+            rec["floor_unit"] = expected_unit
             rec["floor_op"] = op
             rec["floor_threshold"] = thr
             rec["floor_desc"] = desc
@@ -529,9 +560,10 @@ def evaluate_regression_floors(metrics: list[dict[str, Any]]) -> dict[str, Any]:
             if not rec["floor_pass"]:
                 op_sym = "<=" if rec["floor_op"] == "le" else ">="
                 failed.append(
-                    f"{rec['name']}={rec['value']}{rec['unit']} violates {op_sym} {rec['floor_threshold']}"
+                    f"{rec['name']}={rec['value']}{rec['unit']} violates {op_sym} {rec['floor_threshold']}{rec.get('floor_unit', '')}"
                 )
-        elif not rec.get("pass", True):
+                continue
+        if not rec.get("reported_pass", rec.get("pass", True)):
             failed.append(f"{rec['name']} reported pass=false")
     return {"checked": checked, "failed_count": len(failed), "failures": failed, "ok": len(failed) == 0}
 
@@ -539,16 +571,6 @@ def evaluate_regression_floors(metrics: list[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Execution engine & step model
 # ---------------------------------------------------------------------------
-
-@dataclass
-class StepSpec:
-    step_id: str
-    tier: int
-    name: str
-    cmd: list[str]
-    optional_path: str | None = None
-    timeout_s: float = 600.0
-
 
 @dataclass
 class StepResult:
@@ -563,6 +585,7 @@ class StepResult:
     stderr_tail: str = ""
     metrics: list[dict[str, Any]] = field(default_factory=list)
     note: str = ""
+    tests: dict[str, Any] = field(default_factory=dict)
 
 
 def _tail_lines(text: str, max_lines: int = 20) -> str:
@@ -578,19 +601,8 @@ def run_step(
     repo: Path,
     env: dict[str, str],
     dry_run: bool,
+    transcript: Path | None = None,
 ) -> StepResult:
-    if spec.optional_path is not None and not (repo / spec.optional_path).exists():
-        return StepResult(
-            step_id=spec.step_id,
-            tier=spec.tier,
-            name=spec.name,
-            cmd=spec.cmd,
-            status="planned" if dry_run else "skip",
-            exit_code=0,
-            duration_s=0.0,
-            note=f"optional target not present in checkout: {spec.optional_path}",
-        )
-
     if dry_run:
         return StepResult(
             step_id=spec.step_id,
@@ -605,34 +617,28 @@ def run_step(
 
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            spec.cmd,
-            cwd=str(repo),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=spec.timeout_s,
-            check=False,
-        )
+        proc = run_command(spec.cmd, cwd=repo, env=env, timeout=spec.timeout_s, transcript=transcript)
         dt = time.perf_counter() - t0
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
         metrics = parse_qa_metrics(combined)
-        status = "pass" if proc.returncode == 0 else "fail"
+        tests, missing = measure_tests(spec, combined)
+        missing = missing or missing_metrics(spec.metric_tag, metrics)
+        status = "pass" if proc.returncode == 0 and not missing else "fail"
         return StepResult(
             step_id=spec.step_id,
             tier=spec.tier,
             name=spec.name,
             cmd=spec.cmd,
             status=status,
-            exit_code=proc.returncode,
+            exit_code=proc.returncode or int(bool(missing)),
             duration_s=round(dt, 3),
             stdout_tail=_tail_lines(proc.stdout or ""),
             stderr_tail=_tail_lines(proc.stderr or ""),
             metrics=metrics,
+            tests=tests,
+            note=missing if proc.returncode == 0 else "",
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         dt = time.perf_counter() - t0
         return StepResult(
             step_id=spec.step_id,
@@ -642,6 +648,8 @@ def run_step(
             status="fail",
             exit_code=124,
             duration_s=round(dt, 3),
+            stdout_tail=_tail_lines(exc.stdout or ""),
+            stderr_tail=_tail_lines(exc.stderr or ""),
             note=f"timed out after {spec.timeout_s:.0f}s",
         )
     except FileNotFoundError as exc:
@@ -673,7 +681,9 @@ def build_bake_steps(
             step_id="bake.art_baker_tests",
             tier=0,
             name="art_baker unit & Fab taxonomy tests",
-            cmd=["cargo", "test", "-p", "art_baker"],
+            cmd=["cargo", "test", "--locked", "-p", "art_baker", "--", "--format=pretty"]
+                  + (["--show-output"] if fortran else []),
+            filters=("fortran_gi",) if fortran else (),
         ),
         StepSpec(
             step_id="bake.ontology_parity",
@@ -691,15 +701,6 @@ def build_bake_steps(
             ],
         ),
     ]
-    if fortran:
-        steps.append(
-            StepSpec(
-                step_id="bake.fortran_gi",
-                tier=0,
-                name="Optional Fortran 2018 radiosity & SLGI01 bridge tests",
-                cmd=["cargo", "test", "-p", "art_baker", "--lib", "fortran_gi", "--", "--nocapture"],
-            )
-        )
     steps.append(
         StepSpec(
             step_id="bake.fab_audit",
@@ -714,236 +715,6 @@ def build_bake_steps(
         )
     )
     return steps
-
-
-def build_verify_steps(
-    *,
-    tier: int,
-    python_exe: str,
-    fab_out: Path,
-) -> list[StepSpec]:
-    steps: list[StepSpec] = [
-        StepSpec("t0.fmt", 0, "Workspace cargo fmt --check", ["cargo", "fmt", "--all", "--", "--check"]),
-        StepSpec(
-            "t0.clippy_lib",
-            0,
-            "Workspace cargo clippy --lib -D warnings",
-            ["cargo", "clippy", "--workspace", "--lib", "--", "-D", "warnings"],
-        ),
-        StepSpec("t0.art_baker", 0, "art_baker unit tests", ["cargo", "test", "-p", "art_baker"]),
-        StepSpec(
-            "t0.acoustics_simd",
-            0,
-            "sandbox_world AVX-512F acoustics_simd unit tests",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "acoustics_simd"],
-        ),
-        StepSpec(
-            "t0.policy_simd",
-            0,
-            "sandbox_world AVX-512F policy_simd unit tests",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "policy_simd"],
-        ),
-        StepSpec(
-            "t0.slisp01",
-            0,
-            "sandbox_world SLISP01 compiler & sandbox tests",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "survival_lisp"],
-        ),
-        StepSpec(
-            "t0.tensor_network",
-            0,
-            "sandbox_world ChristallerTtn + HybridRingTtn tests",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "tensor_network"],
-        ),
-        StepSpec(
-            "t0.ttn_simd",
-            0,
-            "sandbox_world 16-lane ttn_simd tests",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "ttn_simd"],
-        ),
-        StepSpec(
-            "t0.timing_wheel",
-            0,
-            "sandbox_world 4096-slot SimEventWheel tests",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "tiers"],
-        ),
-        StepSpec(
-            "t0.smooth_gi_tt",
-            0,
-            "bevy_client SLGI01 SmoothGiTensorTrain SIMD tests",
-            ["cargo", "test", "-p", "bevy_client", "--lib", "smooth_gi_tt"],
-        ),
-        StepSpec(
-            "t0.movie_vbmi",
-            0,
-            "bevy_client AVX-512VBMI frame compactor tests",
-            ["cargo", "test", "-p", "bevy_client", "--lib", "native_movie::simd"],
-        ),
-        StepSpec(
-            "t0.fab_audit",
-            0,
-            "Asset library 8 CI gates + 9-dim UE Fab audit",
-            [python_exe, "tools/validate_asset_library.py", "--fab-audit", str(fab_out)],
-        ),
-        StepSpec(
-            "t0.visual_diff_selftest",
-            0,
-            "Dual-GPU visual diff / CIE Lab / prepass truth self-test",
-            [python_exe, "tools/ci_dual_gpu_visual_diff.py", "--self-test"],
-        ),
-    ]
-
-    if tier >= 1:
-        steps.extend([
-            StepSpec(
-                "t1.gates_g1_g8",
-                1,
-                "bevy_client G1-G8 + P24/W15 live-wiring integration gates",
-                ["cargo", "test", "-p", "bevy_client", "--test", "advanced_critic_gates_g1_g8"],
-            ),
-            StepSpec(
-                "t1.animation_critic",
-                1,
-                "sandbox_world embodied locomotion A1-A36 critic & biomech_v12",
-                ["cargo", "test", "-p", "sandbox_world", "--lib", "animation_critic"],
-            ),
-            StepSpec(
-                "t1.consolidated_gates",
-                1,
-                "bevy_client T1 consolidated SIMD/TN/Movie gates",
-                ["cargo", "test", "-p", "bevy_client", "--test", "qa_tier1_consolidated_gates", "--", "--nocapture"],
-                optional_path="crates/bevy_client/tests/qa_tier1_consolidated_gates.rs",
-            ),
-            StepSpec(
-                "t1.domain_ontology",
-                1,
-                "sandbox_world domain-knowledge & A01-A08 axiomatic ontology",
-                ["cargo", "test", "-p", "sandbox_world", "--lib", "axiomatic_ontology"],
-            ),
-            StepSpec(
-                "t1.roads_passages",
-                1,
-                "worldgen civil road cross-sections & passage topology",
-                ["cargo", "test", "-p", "worldgen", "--lib", "urban_v3_ribbons"],
-            ),
-            StepSpec(
-                "t1.passage_audit",
-                1,
-                "worldgen continuous exterior-to-interior PassageTopologyAudit",
-                ["cargo", "test", "-p", "worldgen", "--lib", "passage_audit"],
-                optional_path="crates/worldgen/src/regional/passage_audit.rs",
-            ),
-            StepSpec(
-                "t1.save_unification",
-                1,
-                "sandbox_world SLSAVE01 + JSON save unification",
-                ["cargo", "test", "-p", "sandbox_world", "--test", "save_unification_v54"],
-            ),
-            StepSpec(
-                "t1.locomotion_driving",
-                1,
-                "sandbox_world driving, transit & plaza locomotion",
-                ["cargo", "test", "-p", "sandbox_world", "--test", "driving_transit_plaza_snapshot_v54"],
-            ),
-            StepSpec(
-                "t1.headless_plugins",
-                1,
-                "bevy_client headless ECS plugins & schedule ambiguity guard",
-                ["cargo", "test", "-p", "bevy_client", "--test", "headless_plugins"],
-            ),
-        ])
-
-    if tier >= 2:
-        steps.extend([
-            StepSpec(
-                "t2.polyglot_roofline",
-                2,
-                "sandbox_world T2 release polyglot/SIMD/TN/TimingWheel roofline",
-                [
-                    "cargo",
-                    "test",
-                    "-p",
-                    "sandbox_world",
-                    "--test",
-                    "qa_tier2_polyglot_roofline",
-                    "--release",
-                    "--",
-                    "--nocapture",
-                ],
-                optional_path="crates/sandbox_world/tests/qa_tier2_polyglot_roofline.rs",
-            ),
-            StepSpec(
-                "t2.client_t1_release",
-                2,
-                "bevy_client T1 consolidated gates (--release telemetry)",
-                [
-                    "cargo",
-                    "test",
-                    "-p",
-                    "bevy_client",
-                    "--test",
-                    "qa_tier1_consolidated_gates",
-                    "--release",
-                    "--",
-                    "--nocapture",
-                ],
-                optional_path="crates/bevy_client/tests/qa_tier1_consolidated_gates.rs",
-            ),
-        ])
-
-    return steps
-
-
-def build_bench_steps() -> list[StepSpec]:
-    return [
-        StepSpec(
-            "bench.polyglot_roofline",
-            2,
-            "Release T2 polyglot + TN + TimingWheel roofline suite",
-            [
-                "cargo",
-                "test",
-                "-p",
-                "sandbox_world",
-                "--test",
-                "qa_tier2_polyglot_roofline",
-                "--release",
-                "--",
-                "--nocapture",
-            ],
-            optional_path="crates/sandbox_world/tests/qa_tier2_polyglot_roofline.rs",
-        ),
-        StepSpec(
-            "bench.acoustics_simd",
-            2,
-            "Release AVX-512F acoustics packet benchmark",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "acoustics_simd", "--release", "--", "--nocapture"],
-        ),
-        StepSpec(
-            "bench.ttn_simd",
-            2,
-            "Release 16-lane AVX2+FMA HybridRingTtn benchmark",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "ttn_simd", "--release", "--", "--nocapture"],
-        ),
-        StepSpec(
-            "bench.timing_wheel",
-            2,
-            "Release 4096-slot SimEventWheel benchmark",
-            ["cargo", "test", "-p", "sandbox_world", "--lib", "tiers", "--release", "--", "--nocapture"],
-        ),
-        StepSpec(
-            "bench.movie_vbmi",
-            2,
-            "Release AVX-512VBMI RGBA8->RGB24 compactor benchmark",
-            ["cargo", "test", "-p", "bevy_client", "--lib", "native_movie::simd", "--release", "--", "--nocapture"],
-        ),
-        StepSpec(
-            "bench.smooth_gi_tt",
-            2,
-            "Release SLGI01 SmoothGiTensorTrain SIMD benchmark",
-            ["cargo", "test", "-p", "bevy_client", "--lib", "smooth_gi_tt_simd", "--release", "--", "--nocapture"],
-        ),
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -963,7 +734,7 @@ def audit_mp4_ffprobe_and_black_frames(mp4_path: Path) -> dict[str, Any]:
             "bytes": mp4_path.stat().st_size,
         }
 
-    probe = subprocess.run(
+    probe = run_command(
         [
             ffprobe,
             "-v",
@@ -974,12 +745,7 @@ def audit_mp4_ffprobe_and_black_frames(mp4_path: Path) -> dict[str, Any]:
             "-show_streams",
             str(mp4_path),
         ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=60,
-        check=False,
     )
     if probe.returncode != 0:
         return {"ok": False, "error": f"ffprobe failed: {probe.stderr.strip()}"}
@@ -989,7 +755,7 @@ def audit_mp4_ffprobe_and_black_frames(mp4_path: Path) -> dict[str, Any]:
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
-    black = subprocess.run(
+    black = run_command(
         [
             ffmpeg,
             "-v",
@@ -1002,12 +768,7 @@ def audit_mp4_ffprobe_and_black_frames(mp4_path: Path) -> dict[str, Any]:
             "null",
             "-",
         ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=120,
-        check=False,
     )
     black_events = re.findall(r"black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)", black.stderr)
     black_count = len(black_events)
@@ -1258,6 +1019,9 @@ def render_qa_scorecard_html(report: dict[str, Any]) -> str:
         st = str(s.get("status", "unknown"))
         cmd_str = " ".join(str(x) for x in s.get("cmd", []))
         note = str(s.get("note", ""))
+        if tests := s.get("tests"):
+            matches = ", ".join(f"{k} ({v})" for k, v in tests["matches"].items())
+            note = " ".join(filter(None, [note, f"{tests['passed']} passed, {tests.get('failed', 0)} failed.", matches]))
         step_rows.append(
             f"<tr>"
             f"<td><span class='pill tier'>T{int(s.get('tier', 0))}</span></td>"
@@ -1406,8 +1170,8 @@ def write_unified_qa_artifacts(out_dir: Path, report: dict[str, Any]) -> tuple[P
 
 def build_arg_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--dry-run", "--plan-only", dest="dry_run", action="store_true", default=False, help="Print exact plan without executing commands")
-    common.add_argument("--repo", type=Path, default=None, help="Repository root (defaults to parent of tools/)")
+    common.add_argument("--dry-run", "--plan-only", dest="dry_run", action="store_true", default=argparse.SUPPRESS, help="Print exact plan without executing commands")
+    common.add_argument("--repo", type=Path, default=argparse.SUPPRESS, help="Repository root (defaults to parent of tools/)")
 
     ap = argparse.ArgumentParser(
         prog="sl_pipeline.py",
@@ -1419,12 +1183,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="subcommand")
 
     p_bake = sub.add_parser("bake", parents=[common], help="Incremental BLAKE3 check + art_baker + 9-dim UE Fab audit")
-    p_bake.add_argument("--fortran", action="store_true", default=False, help="Include optional Fortran 2018 GI bridge check")
+    p_bake.add_argument("--fortran", action="store_true", default=False, help="Show and require Fortran GI bridge test results")
     p_bake.add_argument("--manifest", type=Path, default=Path("local/evidence/qa/bake_blake3_manifest.json"))
     p_bake.add_argument("--fab-out", type=Path, default=Path("local/evidence/qa/fab_asset_scorecard.json"))
 
-    p_ver = sub.add_parser("verify", parents=[common], help="Auto-routed parallel fmt/clippy + Tier 0/1/2 verification")
-    p_ver.add_argument("--tier", type=int, choices=(0, 1, 2), default=0)
+    p_ver = sub.add_parser("verify", parents=[common], help="Run a test selection or a verification tier")
+    scope = p_ver.add_mutually_exclusive_group()
+    scope.add_argument("--tier", type=int, choices=(0, 1, 2), default=0)
+    scope.add_argument("--focus", nargs="+", metavar="CRATE::FILTER",
+                       help="Run just the named library test filters, grouped by crate")
     p_ver.add_argument("--workers", type=int, default=None, help="Override auto-scaled build/rayon workers")
     p_ver.add_argument("--out-dir", type=Path, default=Path("local/evidence/qa"))
 
@@ -1440,6 +1207,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_qa = sub.add_parser("qa", parents=[common], help="Execute Tiers 0..N and write unified qa_report.json + qa_scorecard.html")
     p_qa.add_argument("--tier", type=int, choices=(0, 1, 2, 3), default=0)
+    p_qa.add_argument("--workspace", action="store_true", help="Run workspace Clippy and tests once in place of the debug subset")
     p_qa.add_argument("--workers", type=int, default=None)
     p_qa.add_argument("--out-dir", type=Path, default=Path("local/evidence/qa"))
     p_qa.add_argument("--seed", type=int, default=573114)
@@ -1508,9 +1276,9 @@ def run_self_test() -> int:
         # Metric parser & regression floor evaluation (both passing and failing probe)
         sample_out = (
             "QA_T2_METRIC name=acoustics_simd_64x64_us value=0.88 unit=us pass=true\n"
-            "QA_T2_METRIC name=slisp_policy_102k_us value=22.0 unit=us pass=true\n"
-            "QA_T2_METRIC name=hybrid_ring_ttn_420_kb value=114.95 unit=KB pass=true\n"
-            "QA_T1_METRIC name=slgi01_amortized_fmas value=6 unit=fma pass=true\n"
+            "QA_T2_METRIC name=slisp01_policy_102k_us value=22.0 unit=us pass=true\n"
+            "QA_T2_METRIC name=hybrid_ring_ttn_420_ram_bytes value=117712 unit=bytes pass=true\n"
+            "QA_T1_METRIC name=slgi01_seed42_amortized_fmas value=6 unit=fmas pass=true\n"
         )
         parsed_metrics = parse_qa_metrics(sample_out)
         assert len(parsed_metrics) == 4
@@ -1601,8 +1369,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.print_help()
         return 0
 
-    repo = (args.repo or Path(__file__).resolve().parent.parent).resolve()
-    dry_run = bool(args.dry_run)
+    repo = (getattr(args,"repo",None) or Path(__file__).resolve().parent.parent).resolve()
+    dry_run = getattr(args, "dry_run", False)
     python_exe = sys.executable or "python"
     workers = getattr(args, "workers", None)
     if args.subcommand == "cleanup":
@@ -1633,7 +1401,13 @@ def main(argv: list[str] | None = None) -> int:
     elif args.subcommand == "verify":
         out_dir = (repo / args.out_dir) if not args.out_dir.is_absolute() else args.out_dir
         fab_out = out_dir / "fab_asset_scorecard.json"
-        steps = build_verify_steps(tier=tier, python_exe=python_exe, fab_out=fab_out)
+        if args.focus:
+            try:
+                steps = focus_steps(args.focus)
+            except ValueError as exc:
+                ap.error(str(exc))
+        else:
+            steps = build_verify_steps(tier=tier, python_exe=python_exe, fab_out=fab_out)
 
     elif args.subcommand == "bench":
         tier = 2
@@ -1650,7 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.subcommand == "qa":
         out_dir = (repo / args.out_dir) if not args.out_dir.is_absolute() else args.out_dir
         fab_out = out_dir / "fab_asset_scorecard.json"
-        steps = build_verify_steps(tier=min(tier, 2), python_exe=python_exe, fab_out=fab_out)
+        steps = build_verify_steps(tier=min(tier, 2), python_exe=python_exe, fab_out=fab_out, workspace=args.workspace)
         if tier >= 3:
             cap_steps, capture_mp4 = build_capture_steps(
                 out_dir=out_dir / "capture", seed=int(args.seed), duration_s=8, fps=30
@@ -1660,13 +1434,28 @@ def main(argv: list[str] | None = None) -> int:
     results: list[StepResult] = []
     all_metrics: list[dict[str, Any]] = []
     for spec in steps:
-        res = run_step(spec, repo=repo, env=env, dry_run=dry_run)
+        transcript = None
+        if not dry_run:
+            print(f"[RUN    ] {subprocess.list2cmdline(spec.cmd)}", flush=True)
+            if spec.step_id == "workspace":
+                out_dir.mkdir(parents=True, exist_ok=True)
+                transcript = out_dir / "workspace.log"
+        res = run_step(spec, repo=repo, env=env, dry_run=dry_run, transcript=transcript)
         results.append(res)
         all_metrics.extend(res.metrics)
         print(
             f"[{res.status.upper():7s}] T{res.tier} {res.step_id} ({res.duration_s:.2f}s) - {res.name}"
             + (f" [{res.note}]" if res.note else "")
         )
+        if res.tests:
+            print(f"  {res.tests['passed']} passed, {res.tests['failed']} failed, "
+                  f"{res.tests['ignored']} ignored", flush=True)
+            for suite in res.tests.get("suites", [])[:5]:
+                print(f"    {suite['target']} ({suite['seconds']}s)")
+            for pattern, count in res.tests["matches"].items():
+                print(f"    {pattern} ({count})")
+        if res.status == "fail" and res.stdout_tail:
+            print(res.stdout_tail)
         if res.status == "fail" and res.stderr_tail:
             print(f"  stderr tail: {res.stderr_tail.splitlines()[-1]}")
 
@@ -1687,7 +1476,8 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest_current, indent=2) + "\n", encoding="utf-8")
 
-    fab_summary = _load_fab_summary(fab_out) if (fab_out and not dry_run) else None
+    fab_ran = any(r.step_id.endswith(".fab_audit") and r.status == "pass" for r in results)
+    fab_summary = _load_fab_summary(fab_out) if (fab_out and fab_ran) else None
 
     report: dict[str, Any] = {
         "schema_version": 1,

@@ -354,16 +354,29 @@ fn challenger_concurrent_media_and_tier_demotion_mid_action_conservation() {
     world.agents.add_bag_item(npc, ItemKind::GamingHandheld, 1);
 
     let baseline = world.agents.conserved_item_totals();
+    // Account for the portion eaten during the media check separately
+    // from the durable items and coffee ingredients under test.
+    world
+        .agents
+        .add_bag_item(npc, ItemKind::PreparedBreakfast, 1);
 
     // Concurrent WatchTv/ListenRadio during EatMeal; Headphones/HandheldGame during CommuteTravel.
     world.start_agent_procedure(
         npc,
         eat_meal_with_media_procedure(false, TelevisionChannel::Weather, RadioStation::LocalNews),
     );
-    for _ in 0..12 {
+    // The resident first has to walk to the chair. Let the meal finish
+    // before checking conservation or switching to a commute.
+    for _ in 0..24 {
         world.step_agent_routine_tick(npc);
+        if world.agent_routine(npc).unwrap().active_procedure.is_none() {
+            break;
+        }
     }
-    assert!(world.agent_routine(npc).unwrap().media.ticks_engaged > 0);
+    let meal = world.agent_routine(npc).unwrap();
+    assert!(meal.active_procedure.is_none() && meal.active_atomic.is_none());
+    assert_eq!(meal.media.ticks_engaged, 8);
+    assert_eq!(world.agents.conserved_item_totals(), baseline);
 
     for (mode, pref, expect_engaged) in [
         (VehicleMode::Bus, TransitMediaPreference::Headphones, true),

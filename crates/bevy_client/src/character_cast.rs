@@ -22,6 +22,8 @@
 #![warn(clippy::unwrap_used)]
 #![allow(deprecated)]
 
+mod tailoring;
+
 use std::collections::HashMap;
 
 use bevy::{
@@ -118,8 +120,8 @@ pub const GARMENT_DARK_ALBEDO_LINEAR_FLOOR: f32 = 0.048;
 /// shirt collars or winter coats.
 pub const HAIR_ALPHA_MASK_CUTOFF: f32 = 0.52;
 
-/// Waistband tuck separation plane (`m`) culling `WardrobeInnerTop` below `1.012 m` when
-/// `!has_closed_outer` so trouser/jean waistbands form a crisp sawtooth-free horizontal seam.
+/// Waistband plane in the published wardrobe. A shirt extends below
+/// this height so the waistband can cover it throughout a bend.
 pub const WAISTBAND_TUCK_CULL_Y_M: f32 = 1.012;
 
 /// Apothem (`m`) of the central `CivicPlaza` reflecting water basin octagon omitted from
@@ -1448,6 +1450,7 @@ pub struct ObservedLivingResident {
 pub struct LivingResidentCastBridge {
     pub active: bool,
     pub residents: Vec<ObservedLivingResident>,
+    pub(crate) contacts: rustc_hash::FxHashMap<u64, crate::explorer_figure::PlayerCc0Pose>,
 }
 
 /// Marker identifying canonical sculpted CC0 v3 (`72j`/`38j`) procedural character rigs.
@@ -3460,7 +3463,7 @@ fn step_unified_actor_locomotion_and_gestures(
 
     // Step dt-invariant integrated stride phase & gesture envelopes for every visible CC0 rig!
     let outdoor_plaza_reconcile = exp_ref.and_then(|e| {
-        (e.world.active_building_plan().is_none() && e.world.player_level() == 0)
+        (!e.world.is_indoors() && e.world.player_level() == 0)
             .then(|| (&e.world, e.render_origin, ground(e.render_origin)))
     });
     for (
@@ -3922,7 +3925,7 @@ fn step_group_social_circles(
     }
 
     let outdoor_ctx = expedition.as_deref().and_then(|e| {
-        (e.world.active_building_plan().is_none() && e.world.player_level() == 0)
+        (!e.world.is_indoors() && e.world.player_level() == 0)
             .then(|| (&e.world, e.render_origin, ground(e.render_origin)))
     });
 
@@ -5590,10 +5593,7 @@ fn sync_peak_castle_cast_anchor(
         let sandbox_world::WorldSource::Region(region) = exp.world.worldgen() else {
             return None;
         };
-        if !region.features().geology_v3 {
-            return None;
-        }
-        let castle = worldgen::citadel::peak_castle_for_seed(region.seed());
+        let castle = region.citadel()?;
         let p = exp.world.player();
         if (p.x - castle.anchor.x)
             .abs()
@@ -6414,11 +6414,16 @@ fn sync_living_resident_actors(
     let mut claimed_chairs: Vec<Entity> = Vec::new();
 
     let outdoor_grounding_ctx = expedition.as_deref().and_then(|e| {
-        (e.world.active_building_plan().is_none() && e.world.player_level() == 0)
+        (!e.world.is_indoors() && e.world.player_level() == 0)
             .then(|| (&e.world, e.render_origin, ground(e.render_origin)))
     });
     for (idx, obs) in bridge.residents.iter().enumerate() {
         let is_supine = obs.sleeping || obs.posture == ActorPosture::SupineBed;
+        let fitted = bridge.contacts.contains_key(&obs.resident_id);
+        // A high isometric camera can be several floors away from the
+        // hands at the centre of the image. Keep the articulated fingers
+        // on visible contacts in the current floor's near-to-far budget.
+        let needs_hands = in_shop || (fitted && obs.visible && idx < MAX_LOD0_HERO_ENTITIES);
         let resolved_override = obs.wardrobe_override.clone().or_else(|| {
             obs.is_patient
                 .then(|| clinical_patient_wardrobe_spec(obs.dna))
@@ -6466,7 +6471,7 @@ fn sync_living_resident_actors(
             };
             let dist_sq = obs_world_pos.distance_squared(cam_pos);
             let lod0_r = LOD0_MAX_DISTANCE_M + if is_lod0_rig { 2.0 } else { -2.0 };
-            let want_lod0 = in_shop
+            let want_lod0 = needs_hands
                 || (obs.visible && idx < MAX_LOD0_HERO_ENTITIES && dist_sq <= lod0_r * lod0_r);
             let want_lod = if want_lod0 {
                 Cc0RigLod::Lod0
@@ -6519,9 +6524,9 @@ fn sync_living_resident_actors(
                 }
                 actor.is_lod0 = want_lod0;
 
-                if is_supine {
-                    // Preserve exact mattress elevation & yaw verbatim (no organic jitter, breath
-                    // tilt, or furniture corridor deflection) for `bedside::Mattress` alignment.
+                if is_supine || fitted {
+                    // The surveyed seat, bed or panel fixes the actor's
+                    // position and yaw in the frame of the fitting.
                     actor.sit_elapsed_s = 0.0;
                     actor.prev_speed_mps = 0.0;
                     actor.move_speed_mps = 0.0;
@@ -6530,7 +6535,11 @@ fn sync_living_resident_actors(
                     actor.prev_pos = obs_world_pos;
                     actor.seat_affordance = None;
                     actor.nearby_furn_sdfs = obs.nearby_furn_sdfs.clone();
-                    actor.desired_posture = ActorPosture::SupineBed;
+                    actor.desired_posture = if is_supine {
+                        ActorPosture::SupineBed
+                    } else {
+                        obs.posture
+                    };
                     actor.desired_held_prop = ActorHeldProp::None;
                     tf.translation = obs_world_pos;
                     tf.rotation = Quat::from_rotation_y(obs.yaw_rad);
@@ -6689,7 +6698,7 @@ fn sync_living_resident_actors(
             let tint = living_wardrobe_tint(obs.dna.seed);
             let archetype = archetype_for_dna(obs.dna);
             let h_scale = living_height_scale(obs.dna.seed);
-            let rig_lod = if in_shop {
+            let rig_lod = if needs_hands {
                 Cc0RigLod::Lod0
             } else {
                 select_cc0_rig_lod(obs_world_pos.distance(cam_pos), obs.visible, idx)
@@ -6697,6 +6706,7 @@ fn sync_living_resident_actors(
             let is_lod0 = rig_lod == Cc0RigLod::Lod0;
             let scene = assets.cc0_scene_for_lod(rig_lod);
             let init_yaw = if is_supine
+                || fitted
                 || matches!(
                     obs.posture,
                     ActorPosture::SitTable | ActorPosture::UseToilet
@@ -6712,7 +6722,7 @@ fn sync_living_resident_actors(
             } else {
                 obs.posture
             };
-            let init_prop = if is_supine {
+            let init_prop = if is_supine || fitted {
                 ActorHeldProp::None
             } else if obs.held_prop != ActorHeldProp::None {
                 obs.held_prop
@@ -7065,8 +7075,6 @@ fn assemble_resident_wardrobe_meshes(
             ),
         )> = Vec::with_capacity(5);
         if !has_closed_outer {
-            let tuck_any = true;
-            let tuck_bucket = 1_u8;
             slots.push((
                 "WardrobeInnerTop",
                 spec.inner_top_mesh_idx,
@@ -7076,15 +7084,7 @@ fn assemble_resident_wardrobe_meshes(
                 false,
                 if actor.is_lod0 { 0.0045 } else { 0.0070 },
                 (0.96, 1.52),
-                (
-                    tuck_bucket,
-                    Some((0.0, WAISTBAND_TUCK_CULL_Y_M)),
-                    tuck_any,
-                    None,
-                    0.0,
-                    0.0,
-                    None,
-                ),
+                (1, None, false, None, 0.0, 0.0, None),
             ));
         }
         let bottom_inflate_m = if has_long_coat {
@@ -7264,6 +7264,7 @@ fn assemble_resident_wardrobe_meshes(
                     hair_collar_clearance_m,
                     seated_lumbar_inflate_m,
                 );
+                tailoring::fit(&raw_mesh, &mut ogc_src, slot_name == "WardrobeInnerTop");
                 if let Some(data) =
                     build_ogc_cloth_data_from_mesh(&ogc_src, (actor.dna.seed & 0xffff) as u32)
                 {
@@ -7304,6 +7305,11 @@ fn assemble_resident_wardrobe_meshes(
                         seated_lumbar_inflate_m,
                     );
                 }
+                if is_hair {
+                    tailoring::line_roots(&mut clean);
+                } else if !is_shoe {
+                    tailoring::fit(&raw_mesh, &mut clean, slot_name == "WardrobeInnerTop");
+                }
                 if let Some((clip_y, tuck_start_y, inward_tuck_m, back_cull_y, is_legs)) =
                     bottom_hem_clip
                 {
@@ -7318,6 +7324,13 @@ fn assemble_resident_wardrobe_meshes(
                 }
                 if !is_hair && !is_shoe {
                     bake_garment_tailoring_ao_colors(&mut clean, mesh_idx);
+                }
+                // Fitting a hem or a collar changes the mesh after import.
+                // Compute the joint bounds once for this tailored variant.
+                // The new child entities below don't inherit the bounds
+                // policy of the body that supplied the skeleton.
+                if let Err(e) = clean.generate_skinned_mesh_bounds() {
+                    warn_once!("Wardrobe slot {mesh_idx} lacks skin bounds: {e:?}");
                 }
                 let h = meshes.add(clean);
                 assets.wardrobe_clean_cache.insert(cache_key, h.clone());
@@ -7366,6 +7379,7 @@ fn assemble_resident_wardrobe_meshes(
                     Mesh3d(clean_handle.clone()),
                     MeshMaterial3d(ogc_mat),
                     skinned.clone(),
+                    bevy::camera::visibility::DynamicSkinnedMeshBounds,
                     job,
                     CastMaterialPolished,
                     ModularWardrobeAttached,
@@ -7400,6 +7414,7 @@ fn assemble_resident_wardrobe_meshes(
                     Mesh3d(clean_handle),
                     MeshMaterial3d(mat_handle),
                     skinned.clone(),
+                    bevy::camera::visibility::DynamicSkinnedMeshBounds,
                     CastMaterialPolished,
                     ModularWardrobeAttached,
                     WardrobeAttachedGarment,
@@ -7885,6 +7900,15 @@ fn sync_social_micro_acting_and_facs(
         };
         dir.facs_24[0] = dir.facs_24[0].max(smooth_blink);
         dir.facs_24[1] = dir.facs_24[1].max(smooth_blink);
+        let meal = source.and_then(|(world, id, _)| crate::assembly_view::eating_for(world, id));
+        if let Some(bite) = meal {
+            dir.facs_24[12] += (bite.jaw - dir.facs_24[12]) * bite.reach;
+        }
+        let resting = source
+            .and_then(|(world, id, _)| crate::assembly_view::sleep_phase(world, id))
+            .map_or(0., |phase| ((phase - 0.55) / 0.35).clamp(0., 1.));
+        dir.facs_24[0] = dir.facs_24[0].max(resting);
+        dir.facs_24[1] = dir.facs_24[1].max(resting);
         let wrinkle_4 =
             evaluate_facs_micro_wrinkle_zones_4(&dir.facs_24, f32::from(actor.dna.age_years));
         if let Some(ref mut g) = groups {
@@ -7941,10 +7965,13 @@ fn sync_social_micro_acting_and_facs(
             }
         });
         let reading = actor.desired_posture == ActorPosture::SitReading;
-        bridge.attention.insert(
-            actor_ent,
-            crate::character_gaze::attention(angles, reading, actor.vor_head_yaw_rad),
-        );
+        let mut focus = crate::character_gaze::attention(angles, reading, actor.vor_head_yaw_rad);
+        if let Some(bite) = meal {
+            focus = focus.follow_contact(Vec2::new(-0.04, -0.15 + 0.06 * bite.lift), bite.reach);
+        }
+        bridge
+            .attention
+            .insert(actor_ent, focus.follow_contact(Vec2::ZERO, resting));
         actor.micro_acting = dir;
     }
 
@@ -10180,7 +10207,7 @@ fn sample_dual_foot_ground_deltas(
     let Some(exp) = expedition else {
         return (0.0, 0.0, [0.0, 0.0], 0.0);
     };
-    if exp.world.active_building_plan().is_some() || exp.world.player_level() != 0 {
+    if exp.world.is_indoors() || exp.world.player_level() != 0 {
         return (0.0, 0.0, [0.0, 0.0], 0.0);
     }
     let ro = ground(exp.render_origin);
@@ -10520,6 +10547,7 @@ fn drive_cc0_skeletal_biomech(
         ),
     >,
     mut bones: Query<(Entity, &mut Cc0BoneRest, &mut Transform), Without<SimCastActor>>,
+    living: Option<Res<LivingResidentCastBridge>>,
 ) {
     *frame_tick = frame_tick.wrapping_add(1);
     let tick_n = *frame_tick;
@@ -10628,6 +10656,7 @@ fn drive_cc0_skeletal_biomech(
             grounding_cache.2.clear();
         }
     }
+    let mut fitted = rustc_hash::FxHashMap::default();
     let grounding_scratch = &mut grounding_cache.2;
     eval_cache.clear();
 
@@ -10728,6 +10757,13 @@ fn drive_cc0_skeletal_biomech(
         // M6: Remove choppy `cadence = 4/8` (`7.5 Hz`) stutter on visible moving `LOD1` rigs!
         // Every visible moving `LOD1` rig updates every frame (`~0.4 µs/actor`, `< 0.10 ms` total).
         let is_moving = actor.move_speed_mps > 0.05 || actor.desired_posture.is_locomotion();
+        if let Some(resident) = res_opt
+            && let Some(pose) = living.as_deref().and_then(|b| b.contacts.get(&resident.0))
+        {
+            let jaw = (actor.micro_acting.facs_24[12] * 0.26).clamp(0., 0.32);
+            fitted.insert(actor_ent, (pose, jaw));
+            continue;
+        }
         let cadence = if !is_crowd || actor.is_lod0 || is_moving {
             1_u32
         } else if let Some((cam_pos, cam_fwd)) = cam_pose {
@@ -10768,6 +10804,18 @@ fn drive_cc0_skeletal_biomech(
     }
 
     for (_, mut rest, mut tf) in &mut bones {
+        if let Some(&(pose, jaw)) = fitted.get(&rest.actor_ent) {
+            let (offset, delta, character_space) =
+                crate::explorer_figure::evaluate_player_cc0_bone_char_rot(rest.role, pose, jaw);
+            tf.translation = rest.pos + offset;
+            tf.rotation = if character_space {
+                apply_char_space_bone_delta(rest.rot, rest.rest_world_rot, delta)
+            } else {
+                (rest.rot * delta).normalize()
+            };
+            rest.posed_once = true;
+            continue;
+        }
         let (eval, blended) = match eval_cache.get(&rest.actor_ent).copied() {
             Some(Some(entry)) => entry,
             Some(None) if rest.posed_once => continue,
@@ -13328,6 +13376,34 @@ mod tests {
             eye_tf.rotation, eye_rest,
             "CC0 L_Eye must rotate toward social attention target"
         );
+
+        // Pull the camera back. Nearby fitted residents still need the
+        // finger joints for their contacts, including on a new spawn.
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::from_xyz(0., 32., 0.)));
+        let on_floor = |app: &mut App| {
+            let w = app.world_mut();
+            let mut q = w.query::<(&LivingResidentActorRoot, Has<Cc0Lod0Rig>)>();
+            let mut rows = q.iter(w).map(|(r, high)| (r.0, high)).collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        app.update();
+        assert_eq!(on_floor(&mut app), [(9001, false), (9002, false)]);
+        app.world_mut()
+            .resource_mut::<LivingResidentCastBridge>()
+            .contacts
+            .insert(9001, crate::explorer_figure::PlayerCc0Pose::default());
+        for _ in 0..3 {
+            app.update();
+            assert_eq!(on_floor(&mut app), [(9001, true), (9002, false)]);
+        }
+        app.world_mut()
+            .resource_mut::<LivingResidentCastBridge>()
+            .contacts
+            .clear();
+        app.update();
+        assert_eq!(on_floor(&mut app), [(9001, false), (9002, false)]);
 
         // 4. `spawn_canonical_cc0_actor`, `rebind_canonical_cc0_wardrobe` & `Cc0PoseHint` biomech.
         let driver_dna = ResidentDNA::from_stable_id(9_003, 38, Temperament::Industrious);

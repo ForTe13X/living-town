@@ -1,6 +1,6 @@
 mod curtains;
 mod movement;
-pub(crate) use movement::FloorLeg;
+pub use movement::FloorLeg;
 use std::{collections::HashSet, sync::OnceLock};
 use worldgen::{
     regional::{
@@ -211,7 +211,11 @@ impl Sandbox {
         self.stair_destination_at(pos, ascending)
     }
 
-    fn stair_destination_at(&self, pos: StoreyPosition, ascending: bool) -> Option<StoreyPosition> {
+    pub(crate) fn stair_destination_at(
+        &self,
+        pos: StoreyPosition,
+        ascending: bool,
+    ) -> Option<StoreyPosition> {
         if let Some((destination, walkable)) = self.with_floor_plan(pos, |plan| {
             let destination = plan.stair_at(pos, ascending)?;
             let walkable = if destination.level == 0 {
@@ -280,17 +284,33 @@ impl Sandbox {
         let Some(destination) = self.stair_destination_for(agent, ascending) else {
             return false;
         };
-        let _ = self.release_stretcher_for(agent);
-        if let Some(km) = self.agents.get_kinematic_mut(agent) {
-            km.pos_x = destination.point.x;
-            km.pos_y = destination.point.y;
-            km.level = destination.level;
-            km.sub_x = 0;
-            km.sub_y = 0;
-            km.blocked_ticks = 0;
-            return true;
+        self.commit_actor_step(agent, destination)
+    }
+
+    /// Finish one explicit, already validated NPC step. Failed attempts
+    /// must leave the actor's route, posture and fixture claim untouched.
+    pub(crate) fn commit_actor_step(
+        &mut self,
+        agent: crate::agents::AgentId,
+        destination: StoreyPosition,
+    ) -> bool {
+        debug_assert!(!self.is_active_protagonist(agent));
+        let from = self.agent_position(agent);
+        self.abort_agent_atomic(agent, true);
+        self.release_stretcher_for(agent);
+        self.leave_bed_for(agent);
+        self.leave_home_activity_for(agent);
+        self.rest_at_current_position(agent);
+        let Some(k) = self.agents.get_kinematic_mut(agent) else {
+            return false;
+        };
+        if from.level == destination.level
+            && let Some(facing) = worldgen::geom::facing_between(from.point, destination.point)
+        {
+            k.facing = facing;
         }
-        false
+        k.anchor_controller(destination.point, destination.level);
+        true
     }
 
     /// Relocate the observer/player directly onto a valid indoor or outdoor storey position.
@@ -673,26 +693,7 @@ impl Sandbox {
         to: Point,
         level: i8,
     ) -> bool {
-        let dx = to.x - from.x;
-        let dy = to.y - from.y;
-        let floor = interior.floor(level);
-        if floor
-            .and_then(|f| f.edge_between(from, to))
-            .is_some_and(|e| matches!(e.kind, FloorEdgeKind::Door { .. }))
-        {
-            return false;
-        }
-        interior.stairs.iter().any(|flight| {
-            if flight.lower.level != level {
-                return false;
-            }
-            if !flight.treads.contains(&from) && !flight.treads.contains(&to) {
-                return false;
-            }
-            let ax = (flight.treads[0].x - flight.lower.point.x).signum();
-            let ay = (flight.treads[0].y - flight.lower.point.y).signum();
-            dx * ay - dy * ax != 0
-        })
+        interior.stair_side_blocks(from, to, level)
     }
 
     pub fn mill_guard_between(&self, from: Point, to: Point) -> bool {

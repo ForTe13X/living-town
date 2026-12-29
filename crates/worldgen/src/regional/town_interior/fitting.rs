@@ -175,6 +175,9 @@ pub(super) fn fit(b: NonGridBuilding, fx: &mut NonGridInteriorFixtures) {
     }
     for floor in &mut fx.floors {
         departments::equip(&survey, floor, fx.role);
+        if fx.role == NonGridBuildingRole::WorkshopIndustrial {
+            floor.benches = workshop::plan(&survey, floor);
+        }
         if fx.role == NonGridBuildingRole::CinemaEntertainment {
             let entry = (floor.start_level == 0).then(|| b.interior_point_mm(fx.entry));
             let ceiling_mm = (1000. * b.storey_height_m()).round() as i32 - 120;

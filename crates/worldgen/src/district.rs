@@ -1401,11 +1401,23 @@ impl BuildingLot {
         matches!(self.program, Some(LotProgram::StreetShop(layout)) if layout.display_island(point))
     }
 
-    pub(crate) fn shop_fixture_blocks(self, point: Point) -> Option<bool> {
+    pub(crate) fn street_washroom(self, version: u32) -> Option<[PropSlot; 2]> {
+        if crate::regional::fitted_public_washrooms(version)
+            && let Some(LotProgram::StreetShop(layout)) = self.program
+        {
+            return layout.washroom();
+        }
+        None
+    }
+
+    pub(crate) fn shop_fixture_blocks(self, point: Point, version: u32) -> Option<bool> {
         match self.program {
-            Some(LotProgram::StreetShop(layout)) => {
-                Some(layout.fixtures().any(|p| p.point == point))
-            }
+            Some(LotProgram::StreetShop(layout)) => Some(
+                layout
+                    .fixtures()
+                    .chain(self.street_washroom(version).into_iter().flatten())
+                    .any(|p| p.point == point),
+            ),
             Some(LotProgram::MixedUse(layout)) => {
                 Some(layout.ground_fixture(point, self.service).is_some())
             }

@@ -476,6 +476,54 @@ pub const REGIONAL_STAGE_SPECS: &[StageSpec] = &[
     },
 ];
 
+// Registration, ownership, collision and the surface survey share one
+// order. Expand it statically on the hot path. The rail survey must
+// stop before the layers that consume its own result.
+macro_rules! built_sites {
+    ($visit:ident) => {
+        $visit!(
+            PreservesMarketLayer,
+            AirportLinkLayer,
+            AirportLayer,
+            SubwayLayer,
+            SubwayTransferLayer,
+            AirportCoachLayer,
+            BusLayer,
+            CivicCrossingMarkerLayer,
+            PostalLayer,
+            LivestockFarmLayer,
+            FeedMillLayer,
+            OilseedPressLayer,
+            ConstructionLayer,
+            GrainElevatorLayer,
+            WorksDistrictLayer,
+            ParkingLayer,
+            HighStreetLayer,
+            HallHotelLayer,
+            HotelLayer,
+            MotelLayer,
+            MedicalCampusLayer,
+            MarketReceivingLayer,
+            PublicCourtsLayer,
+            IndustryLayer,
+            CivicLayer,
+            FringeLayer,
+            EstateLayer,
+            TractLayer,
+            UrbanLayer,
+            VenuesV2Layer,
+            NtsMicroLayer,
+        );
+    };
+}
+
+macro_rules! remaining_layers {
+    ($visit:ident) => {
+        built_sites!($visit);
+        $visit!(SurfaceRailLayer, RuralParcelsLayer, UtilitiesLayer);
+    };
+}
+
 /// Ordered registry of `SiteLayer` implementations evaluated uniformly by `resolve_tile`,
 /// `building_id_at`, `buildings_in_chunk`, and `ground_detail_blocks_at`.
 pub struct LayerRegistry {
@@ -490,46 +538,17 @@ impl Default for LayerRegistry {
 
 impl LayerRegistry {
     pub fn standard() -> Self {
-        Self {
-            layers: vec![
-                Box::new(PreservesMarketLayer),
-                Box::new(AirportLinkLayer),
-                Box::new(AirportLayer),
-                Box::new(SubwayLayer),
-                Box::new(SubwayTransferLayer),
-                Box::new(AirportCoachLayer),
-                Box::new(BusLayer),
-                Box::new(CivicCrossingMarkerLayer),
-                Box::new(PostalLayer),
-                Box::new(LivestockFarmLayer),
-                Box::new(FeedMillLayer),
-                Box::new(OilseedPressLayer),
-                Box::new(ConstructionLayer),
-                Box::new(GrainElevatorLayer),
-                Box::new(WorksDistrictLayer),
-                Box::new(ParkingLayer),
-                Box::new(HighStreetLayer),
-                Box::new(HallHotelLayer),
-                Box::new(HotelLayer),
-                Box::new(MotelLayer),
-                Box::new(MedicalCampusLayer),
-                Box::new(MarketReceivingLayer),
-                Box::new(PublicCourtsLayer),
-                Box::new(IndustryLayer),
-                Box::new(CivicLayer),
-                Box::new(FringeLayer),
-                Box::new(EstateLayer),
-                Box::new(TractLayer),
-                Box::new(UrbanLayer),
-                Box::new(VenuesV2Layer),
-                Box::new(NtsMicroLayer),
-                Box::new(UrbanThirdPlacesLayer),
-                Box::new(ModularVariantsLayer),
-                Box::new(SurfaceRailLayer),
-                Box::new(RuralParcelsLayer),
-                Box::new(UtilitiesLayer),
-            ],
+        let mut layers: Vec<Box<dyn SiteLayer>> = vec![
+            Box::new(UrbanThirdPlacesLayer),
+            Box::new(ModularVariantsLayer),
+        ];
+        macro_rules! register {
+            ($($layer:ident),* $(,)?) => {
+                $(layers.push(Box::new($layer));)*
+            };
         }
+        remaining_layers!(register);
+        Self { layers }
     }
 
     pub fn layers(&self) -> &[Box<dyn SiteLayer>] {
@@ -537,7 +556,19 @@ impl LayerRegistry {
     }
 
     pub fn tile_at(&self, world: &RegionalWorld, point: Point, elevation_m: u16) -> Option<Tile> {
-        self.before_rail(world, point, elevation_m)
+        world
+            .venue_ground(point)
+            .map(|ground| ground.tile(point, elevation_m))
+            .or_else(|| self.remaining_tile(world, point, elevation_m))
+    }
+
+    pub(super) fn remaining_tile(
+        &self,
+        world: &RegionalWorld,
+        point: Point,
+        elevation_m: u16,
+    ) -> Option<Tile> {
+        self.remaining_before_rail(world, point, elevation_m)
             .or_else(|| SurfaceRailLayer.tile_at(world, point, elevation_m))
             .or_else(|| RuralParcelsLayer.tile_at(world, point, elevation_m))
             .or_else(|| UtilitiesLayer.tile_at(world, point, elevation_m))
@@ -552,6 +583,18 @@ impl LayerRegistry {
         point: Point,
         elevation_m: u16,
     ) -> Option<Tile> {
+        world
+            .venue_ground(point)
+            .map(|ground| ground.tile(point, elevation_m))
+            .or_else(|| self.remaining_before_rail(world, point, elevation_m))
+    }
+
+    fn remaining_before_rail(
+        &self,
+        world: &RegionalWorld,
+        point: Point,
+        elevation_m: u16,
+    ) -> Option<Tile> {
         macro_rules! try_tile {
             ($($layer:ident),* $(,)?) => {
                 $(
@@ -561,45 +604,18 @@ impl LayerRegistry {
                 )*
             };
         }
-        try_tile!(
-            PreservesMarketLayer,
-            AirportLinkLayer,
-            AirportLayer,
-            SubwayLayer,
-            SubwayTransferLayer,
-            AirportCoachLayer,
-            BusLayer,
-            CivicCrossingMarkerLayer,
-            PostalLayer,
-            LivestockFarmLayer,
-            FeedMillLayer,
-            OilseedPressLayer,
-            ConstructionLayer,
-            GrainElevatorLayer,
-            WorksDistrictLayer,
-            ParkingLayer,
-            HighStreetLayer,
-            HallHotelLayer,
-            HotelLayer,
-            MotelLayer,
-            MedicalCampusLayer,
-            MarketReceivingLayer,
-            PublicCourtsLayer,
-            IndustryLayer,
-            CivicLayer,
-            FringeLayer,
-            EstateLayer,
-            TractLayer,
-            UrbanLayer,
-            VenuesV2Layer,
-            NtsMicroLayer,
-            UrbanThirdPlacesLayer,
-            ModularVariantsLayer,
-        );
+        built_sites!(try_tile);
         None
     }
 
     pub fn building_at(&self, world: &RegionalWorld, point: Point) -> Option<Point> {
+        if let Some(ground) = world.venue_ground(point) {
+            return ground.owner();
+        }
+        self.remaining_building(world, point)
+    }
+
+    pub(super) fn remaining_building(&self, world: &RegionalWorld, point: Point) -> Option<Point> {
         macro_rules! try_bldg {
             ($($layer:ident),* $(,)?) => {
                 $(
@@ -609,48 +625,18 @@ impl LayerRegistry {
                 )*
             };
         }
-        try_bldg!(
-            PreservesMarketLayer,
-            AirportLinkLayer,
-            AirportLayer,
-            SubwayLayer,
-            SubwayTransferLayer,
-            AirportCoachLayer,
-            BusLayer,
-            CivicCrossingMarkerLayer,
-            PostalLayer,
-            LivestockFarmLayer,
-            FeedMillLayer,
-            OilseedPressLayer,
-            ConstructionLayer,
-            GrainElevatorLayer,
-            WorksDistrictLayer,
-            ParkingLayer,
-            HighStreetLayer,
-            HallHotelLayer,
-            HotelLayer,
-            MotelLayer,
-            MedicalCampusLayer,
-            MarketReceivingLayer,
-            PublicCourtsLayer,
-            IndustryLayer,
-            CivicLayer,
-            FringeLayer,
-            EstateLayer,
-            TractLayer,
-            UrbanLayer,
-            VenuesV2Layer,
-            NtsMicroLayer,
-            UrbanThirdPlacesLayer,
-            ModularVariantsLayer,
-            SurfaceRailLayer,
-            RuralParcelsLayer,
-            UtilitiesLayer,
-        );
+        remaining_layers!(try_bldg);
         None
     }
 
     pub fn blocks_ground(&self, world: &RegionalWorld, point: Point) -> bool {
+        if let Some(ground) = world.venue_ground(point) {
+            return ground.blocks(point);
+        }
+        self.remaining_blocks(world, point)
+    }
+
+    pub(super) fn remaining_blocks(&self, world: &RegionalWorld, point: Point) -> bool {
         macro_rules! try_block {
             ($($layer:ident),* $(,)?) => {
                 $(
@@ -660,44 +646,7 @@ impl LayerRegistry {
                 )*
             };
         }
-        try_block!(
-            PreservesMarketLayer,
-            AirportLinkLayer,
-            AirportLayer,
-            SubwayLayer,
-            SubwayTransferLayer,
-            AirportCoachLayer,
-            BusLayer,
-            CivicCrossingMarkerLayer,
-            PostalLayer,
-            LivestockFarmLayer,
-            FeedMillLayer,
-            OilseedPressLayer,
-            ConstructionLayer,
-            GrainElevatorLayer,
-            WorksDistrictLayer,
-            ParkingLayer,
-            HighStreetLayer,
-            HallHotelLayer,
-            HotelLayer,
-            MotelLayer,
-            MedicalCampusLayer,
-            MarketReceivingLayer,
-            PublicCourtsLayer,
-            IndustryLayer,
-            CivicLayer,
-            FringeLayer,
-            EstateLayer,
-            TractLayer,
-            UrbanLayer,
-            VenuesV2Layer,
-            NtsMicroLayer,
-            UrbanThirdPlacesLayer,
-            ModularVariantsLayer,
-            SurfaceRailLayer,
-            RuralParcelsLayer,
-            UtilitiesLayer,
-        );
+        remaining_layers!(try_block);
         false
     }
 
@@ -1500,6 +1449,57 @@ impl SiteLayer for NtsMicroLayer {
     }
 }
 
+/// A claimed lot replaces the entire previous ground use. Empty pavement
+/// has no owner, and clear floor has no obstacle. Neither answer should
+/// make a query continue down into a retired building or studio.
+pub(super) enum VenueGround<'a> {
+    Public(&'a super::ThirdPlaceSite),
+    Modular(&'a super::PlacedVariantSite),
+    Open(Terrain),
+}
+
+impl VenueGround<'_> {
+    pub(super) fn tile(&self, point: Point, elevation_m: u16) -> Tile {
+        let elevation = elevation_m.min(255) as u8;
+        match self {
+            Self::Public(site) => site.building_tile(point, elevation),
+            Self::Modular(site) => site.building_tile(point, elevation),
+            Self::Open(terrain) => Tile {
+                terrain: *terrain,
+                feature: None,
+                elevation,
+            },
+        }
+    }
+
+    pub(super) fn owner(&self) -> Option<Point> {
+        match self {
+            Self::Public(site) => Some(site.plan.id),
+            Self::Modular(site) => Some(site.plan.id),
+            Self::Open(_) => None,
+        }
+    }
+
+    pub(super) fn blocks(&self, point: Point) -> bool {
+        let slots = match self {
+            Self::Public(site) => &site.fixtures,
+            Self::Modular(site) => &site.fixtures,
+            Self::Open(_) => return false,
+        };
+        slots
+            .iter()
+            .any(|s| s.point == point && s.kind.plumbing().is_some())
+    }
+}
+
+impl RegionalWorld {
+    pub(super) fn venue_ground(&self, point: Point) -> Option<VenueGround<'_>> {
+        self.urban_plan
+            .ground_at(point)
+            .or_else(|| self.modular_variants.ground_at(point))
+    }
+}
+
 struct UrbanThirdPlacesLayer;
 impl SiteLayer for UrbanThirdPlacesLayer {
     fn id(&self) -> &'static str {
@@ -1517,8 +1517,10 @@ impl SiteLayer for UrbanThirdPlacesLayer {
     fn buildings_in_chunk(&self, w: &RegionalWorld, c: ChunkCoord, out: &mut Vec<BuildingPlan>) {
         w.urban_plan.append_buildings_in_chunk(c, out);
     }
-    fn blocks_ground(&self, _w: &RegionalWorld, _p: Point) -> bool {
-        false
+    fn blocks_ground(&self, w: &RegionalWorld, p: Point) -> bool {
+        w.urban_plan
+            .ground_at(p)
+            .is_some_and(|ground| ground.blocks(p))
     }
 }
 
@@ -1531,16 +1533,22 @@ impl SiteLayer for ModularVariantsLayer {
         16
     }
     fn tile_at(&self, w: &RegionalWorld, p: Point, e: u16) -> Option<Tile> {
-        w.modular_variants.tile_at(p, e)
+        w.modular_variants
+            .ground_at(p)
+            .map(|ground| ground.tile(p, e))
     }
     fn building_at(&self, w: &RegionalWorld, p: Point) -> Option<Point> {
-        w.modular_variants.building_at(p)
+        w.modular_variants
+            .ground_at(p)
+            .and_then(|ground| ground.owner())
     }
     fn buildings_in_chunk(&self, w: &RegionalWorld, c: ChunkCoord, out: &mut Vec<BuildingPlan>) {
         w.modular_variants.append_buildings_in_chunk(c, out);
     }
-    fn blocks_ground(&self, _w: &RegionalWorld, _p: Point) -> bool {
-        false
+    fn blocks_ground(&self, w: &RegionalWorld, p: Point) -> bool {
+        w.modular_variants
+            .ground_at(p)
+            .is_some_and(|ground| ground.blocks(p))
     }
 }
 
@@ -1612,6 +1620,7 @@ impl SiteLayer for UtilitiesLayer {
 
 #[cfg(test)]
 mod tests {
+    mod parcels;
     use super::*;
 
     #[test]

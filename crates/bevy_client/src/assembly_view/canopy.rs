@@ -1,6 +1,6 @@
 //! Meter-scale deciduous trees for ordinary streamed habitat. Branches and
 //! generated leaf sprays share the same attachment points at each level of detail.
-use super::{Batch, Lod, color, ground_rel, terrain_y, weathering};
+use super::{Batch, Lod, color, ground_rel, grove, terrain_y, weathering};
 use crate::Expedition;
 use bevy::{
     asset::RenderAssetUsages,
@@ -34,6 +34,88 @@ const CROWN_TILE_SIDE: usize = (CHUNK_SIZE + 2 * CROWN_HALO) as usize;
 struct TreeModel {
     trunk: Handle<Mesh>,
     crown: Handle<Mesh>,
+    foliage_floor: f32,
+    extent: Vec2,
+}
+
+impl TreeModel {
+    fn new(meshes: &mut Assets<Mesh>, trunk: Mesh, crown: Mesh) -> Self {
+        let Some(VertexAttributeValues::Float32x3(points)) =
+            crown.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            unreachable!("generated crowns have positions");
+        };
+        let foliage_floor = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let extent = projected_extent(&trunk).max(projected_extent(&crown));
+        Self {
+            extent,
+            foliage_floor,
+            trunk: meshes.add(trunk),
+            crown: meshes.add(crown),
+        }
+    }
+}
+
+/// All fitted, natural and specialist trees share these transforms and bounds.
+struct TreeInstance<'a> {
+    mesh: &'a TreeModel,
+    surface: &'a TreeSurface,
+    fade: Option<&'a [Handle<StandardMaterial>; 3]>,
+    pose: Transform,
+    at: Point,
+    offset: Vec2,
+    sway: Option<f32>,
+}
+
+impl TreeInstance<'_> {
+    fn plant(self, commands: &mut Commands, parent: Entity, lod: Lod) {
+        let Self {
+            mesh,
+            surface,
+            fade,
+            pose,
+            at,
+            offset,
+            sway,
+        } = self;
+        let radius = mesh.extent.x * pose.scale.x;
+        let height = mesh.extent.y * pose.scale.y;
+        let mut trunk = commands.spawn((
+            Mesh3d(mesh.trunk.clone()),
+            MeshMaterial3d(surface.bark.clone()),
+            pose,
+            ChildOf(parent),
+        ));
+        if lod != Lod::Far {
+            trunk.insert(SightlineTrunk {
+                source: TrunkSource::World { at, offset },
+                radius: (radius * 0.4).clamp(0.45, 1.15),
+                bottom: -0.20,
+                top: height,
+                solid: surface.bark.clone(),
+            });
+        }
+        let mut crown = commands.spawn((
+            Mesh3d(mesh.crown.clone()),
+            MeshMaterial3d(surface.foliage.clone()),
+            pose,
+            ChildOf(parent),
+        ));
+        if lod != Lod::Far {
+            crown.insert(Crown {
+                at,
+                offset,
+                sway,
+                radius,
+                bottom: mesh.foliage_floor * pose.scale.y,
+                top: height,
+                fade: fade.map(|steps| CrownFade {
+                    solid: surface.foliage.clone(),
+                    steps: steps.clone(),
+                }),
+            });
+        }
+    }
 }
 
 pub(super) struct TreeAssets {
@@ -44,12 +126,11 @@ pub(super) struct TreeAssets {
     compact_birches: [[TreeModel; FORMS]; 3],
     compact_extents: [Vec2; FORMS],
     street_elms: [[TreeModel; FORMS]; 3],
-    elm_extents: [(Vec2, f32); FORMS],
+    elm_extents: [Vec2; FORMS],
     elm_surface: TreeSurface,
     elm_fade: [Handle<StandardMaterial>; 3],
     /// v18 Whittaker biome specialty species: [MontanePine, Spruce, AlpineFir, DesertJuniper, RiparianWillow].
     biome_models: [[[TreeModel; FORMS]; 3]; 5],
-    biome_extents: [[Vec2; FORMS]; 5],
     maple_surface: TreeSurface,
     maple_fade: [Handle<StandardMaterial>; 3],
     /// `v38` Region-wide botanical conifer needle spray (`alpine-conifer-spray-{Diffuse,nor_gl,arm}.ktx2`).
@@ -166,6 +247,26 @@ fn tree_surface(
 }
 
 impl TreeAssets {
+    /// Record the shared generated models before their CPU buffers are released.
+    pub(super) fn catalogue_costs(
+        &self,
+        index: &mut super::vegetation_cost::Catalogue,
+        meshes: &Assets<Mesh>,
+    ) {
+        use super::vegetation_cost::Layer;
+        let regular = [&self.classic, &self.refined, &self.grounded, &self.woodland]
+            .into_iter()
+            .flat_map(|catalog| catalog.models.iter());
+        for model in regular
+            .chain(self.compact_birches.iter().flatten())
+            .chain(self.street_elms.iter().flatten())
+            .chain(self.biome_models.iter().flatten().flatten())
+        {
+            index.remember(Layer::Bark, meshes, &model.trunk);
+            index.remember(Layer::Leaves, meshes, &model.crown);
+        }
+    }
+
     pub fn load(
         server: &AssetServer,
         meshes: &mut Assets<Mesh>,
@@ -212,31 +313,20 @@ impl TreeAssets {
         let compact_birches = [Lod::Near, Lod::Mid, Lod::Far].map(|lod| {
             std::array::from_fn(|variant| {
                 let (trunk, crown) = refined::compact_birch(variant, lod);
-                compact_extents[variant] = compact_extents[variant]
-                    .max(projected_extent(&trunk))
-                    .max(projected_extent(&crown));
-                TreeModel {
-                    trunk: meshes.add(trunk),
-                    crown: meshes.add(crown),
-                }
+                let model = TreeModel::new(meshes, trunk, crown);
+                compact_extents[variant] = compact_extents[variant].max(model.extent);
+                model
             })
         });
-        let mut elm_extents = [(Vec2::ZERO, f32::INFINITY); FORMS];
+        let mut elm_extents = [Vec2::ZERO; FORMS];
         let street_elms = [Lod::Near, Lod::Mid, Lod::Far].map(|lod| {
             std::array::from_fn(|variant| {
-                let (trunk, crown, crown_floor) = refined::street_elm(variant, lod);
-                let (extent, lowest_crown) = &mut elm_extents[variant];
-                *extent = extent
-                    .max(projected_extent(&trunk))
-                    .max(projected_extent(&crown));
-                *lowest_crown = lowest_crown.min(crown_floor);
-                TreeModel {
-                    trunk: meshes.add(trunk),
-                    crown: meshes.add(crown),
-                }
+                let (trunk, crown, _) = refined::street_elm(variant, lod);
+                let model = TreeModel::new(meshes, trunk, crown);
+                elm_extents[variant] = elm_extents[variant].max(model.extent);
+                model
             })
         });
-        let mut biome_extents = [[Vec2::ZERO; FORMS]; 5];
         let biome_models: [[[TreeModel; FORMS]; 3]; 5] = std::array::from_fn(|species_idx| {
             [Lod::Near, Lod::Mid, Lod::Far].map(|lod| {
                 std::array::from_fn(|variant| {
@@ -247,13 +337,7 @@ impl TreeAssets {
                         3 => refined::arid_tree_model(0, variant, lod),
                         _ => refined::arid_tree_model(1, variant, lod),
                     };
-                    biome_extents[species_idx][variant] = biome_extents[species_idx][variant]
-                        .max(projected_extent(&trunk))
-                        .max(projected_extent(&crown));
-                    TreeModel {
-                        trunk: meshes.add(trunk),
-                        crown: meshes.add(crown),
-                    }
+                    TreeModel::new(meshes, trunk, crown)
                 })
             })
         });
@@ -321,7 +405,6 @@ impl TreeAssets {
             elm_surface,
             elm_fade,
             biome_models,
-            biome_extents,
             maple_surface,
             maple_fade,
             conifer_surface,
@@ -358,7 +441,6 @@ impl TreeAssets {
                 &self.grounded.surfaces[1],
                 self.compact_extents[variant],
             ),
-            0.34,
             Some(&self.grounded.fades[1]),
         );
     }
@@ -372,7 +454,6 @@ impl TreeAssets {
         lod: Lod,
     ) {
         let variant = usize::from(plant.variant) % FORMS;
-        let (bound, crown_floor) = self.elm_extents[variant];
         plant_signed(
             commands,
             plant,
@@ -381,9 +462,8 @@ impl TreeAssets {
             (
                 &self.street_elms[detail_index(lod)][variant],
                 &self.elm_surface,
-                bound,
+                self.elm_extents[variant],
             ),
-            crown_floor / bound.y,
             Some(&self.elm_fade),
         );
     }
@@ -403,7 +483,6 @@ fn plant_signed(
     (coord, parent): (ChunkCoord, Entity),
     lod: Lod,
     (mesh, surface, bound): (&TreeModel, &TreeSurface, Vec2),
-    crown_base_ratio: f32,
     faded: Option<&[Handle<StandardMaterial>; 3]>,
 ) {
     let radius = f32::from(plant.radius_dm) * 0.1;
@@ -412,44 +491,16 @@ fn plant_signed(
     let pose = Transform::from_translation(ground_rel(plant.at, coord.origin()))
         .with_rotation(Quat::from_rotation_y(f32::from(plant.yaw) * TAU / 256.))
         .with_scale(Vec3::new(width_scale, height / bound.y, width_scale));
-    let mut trunk = commands.spawn((
-        Mesh3d(mesh.trunk.clone()),
-        MeshMaterial3d(surface.bark.clone()),
+    TreeInstance {
+        mesh,
+        surface,
+        fade: faded,
         pose,
-        ChildOf(parent),
-    ));
-    if lod != Lod::Far {
-        trunk.insert(SightlineTrunk {
-            source: TrunkSource::World {
-                at: plant.at,
-                offset: Vec2::ZERO,
-            },
-            radius: (radius * 0.42).clamp(0.45, 1.15),
-            bottom: -0.20,
-            top: height,
-            solid: surface.bark.clone(),
-        });
+        at: plant.at,
+        offset: Vec2::ZERO,
+        sway: None,
     }
-    let mut crown = commands.spawn((
-        Mesh3d(mesh.crown.clone()),
-        MeshMaterial3d(surface.foliage.clone()),
-        pose,
-        ChildOf(parent),
-    ));
-    if lod != Lod::Far {
-        crown.insert(Crown {
-            at: plant.at,
-            offset: Vec2::ZERO,
-            sway: None,
-            radius,
-            bottom: height * crown_base_ratio,
-            top: height,
-            fade: faded.map(|steps| CrownFade {
-                solid: surface.foliage.clone(),
-                steps: steps.clone(),
-            }),
-        });
-    }
+    .plant(commands, parent, lod);
 }
 
 impl Catalog {
@@ -469,13 +520,9 @@ impl Catalog {
             for lod in [Lod::Near, Lod::Mid, Lod::Far] {
                 for (variant, extent) in extents[species].iter_mut().enumerate() {
                     let (bark, leaves) = geometry(kind, variant, lod);
-                    *extent = extent
-                        .max(projected_extent(&bark))
-                        .max(projected_extent(&leaves));
-                    models.push(TreeModel {
-                        trunk: meshes.add(bark),
-                        crown: meshes.add(leaves),
-                    });
+                    let model = TreeModel::new(meshes, bark, leaves);
+                    *extent = extent.max(model.extent);
+                    models.push(model);
                 }
             }
         }
@@ -512,7 +559,6 @@ impl Catalog {
                 &self.surfaces[species],
                 self.extents[species][variant],
             ),
-            0.34,
             Some(&self.fades[species]),
         );
     }
@@ -523,6 +569,7 @@ impl Catalog {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PreparedNaturalStem {
     pub(super) stem: CanopyStem,
+    species: grove::Species,
     pub(super) pose: Transform,
     pub(super) corner_xz: Vec2,
     pub(super) mature: bool,
@@ -545,6 +592,7 @@ pub(super) fn prepare_natural_stems(
     blocked: impl Fn(Point) -> bool,
 ) -> Vec<PreparedNaturalStem> {
     let origin = coord.origin();
+    let geology = matches!(world.worldgen(), sandbox_world::WorldSource::Region(r) if r.features().geology_v3);
     let use_mature_canopy =
         world.generation_version() >= DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION;
     let mut forest = [[None; CROWN_TILE_SIDE]; CROWN_TILE_SIDE];
@@ -583,9 +631,11 @@ pub(super) fn prepare_natural_stems(
         }) {
             continue;
         }
-        let v = usize::from(stem.variant);
-        let form = usize::from(stem.kind == CanopyKind::Birch);
-        let variant = v % FORMS;
+        let Some(species) = grove::Species::select(world.seed(), geology, &stem) else {
+            continue;
+        };
+        let form = usize::from(species == grove::Species::Birch);
+        let variant = usize::from(stem.variant) % FORMS;
         let mut pose = placement(&stem, coord);
         pose.translation.y = terrain_height(pose.translation.x, pose.translation.z);
         let scale = pose.scale.x;
@@ -600,7 +650,9 @@ pub(super) fn prepare_natural_stems(
                     tile.terrain == Terrain::Forest && tile.feature.is_none()
                 })
             });
+        pose.scale.y *= species.growth(&stem, mature);
         out.push(PreparedNaturalStem {
+            species,
             stem,
             pose,
             corner_xz: corner.xz(),
@@ -629,186 +681,47 @@ impl TreeAssets {
         parent: Entity,
         lod: Lod,
     ) {
-        let normal = self.catalog(world.generation_version());
-        let geology_v3 = matches!(
-            world.worldgen(),
-            sandbox_world::WorldSource::Region(r) if r.features().geology_v3
-        );
+        use grove::Species;
+        let regular = self.catalog(world.generation_version());
         for item in prepared {
             let stem = &item.stem;
-            let v = usize::from(stem.variant);
-            let form = usize::from(stem.kind == CanopyKind::Birch);
-            let variant = v % FORMS;
-            let pose = item.pose;
-            let scale = pose.scale.x;
-            let yaw = f32::from(stem.variant) * TAU / 256.;
-            let corner_xz = item.corner_xz;
-
-            if geology_v3 {
-                use worldgen::region::geology::{WhittakerBiome, sample_geology};
-                let g = sample_geology(world.seed(), stem.at);
-                if g.elevation_m > 1_540.0 || g.biome == WhittakerBiome::AlpineGlacier {
-                    continue;
+            let variant = usize::from(stem.variant) % FORMS;
+            let detail = detail_index(lod);
+            let special = |index: usize| {
+                let mesh = &self.biome_models[index][detail][variant];
+                if item.species.conifer() {
+                    (mesh, &self.conifer_surface, &self.conifer_fade)
+                } else {
+                    (mesh, &self.elm_surface, &self.elm_fade)
                 }
-                let specialty: Option<(usize, &TreeSurface, &[Handle<StandardMaterial>; 3], f32)> =
-                    match g.biome {
-                        WhittakerBiome::SubalpineConifer => {
-                            let idx = if v.is_multiple_of(3) { 2 } else { 1 };
-                            Some((idx, &self.conifer_surface, &self.conifer_fade, 1.15))
-                        }
-                        WhittakerBiome::MontanePine => {
-                            let idx = if v.is_multiple_of(3) { 1 } else { 0 };
-                            Some((idx, &self.conifer_surface, &self.conifer_fade, 1.22))
-                        }
-                        WhittakerBiome::RiparianBottomland if v.is_multiple_of(2) => {
-                            Some((4, &self.elm_surface, &self.elm_fade, 1.0))
-                        }
-                        WhittakerBiome::SandDesert
-                        | WhittakerBiome::RedrockBadlands
-                        | WhittakerBiome::AridSteppe => {
-                            if !v.is_multiple_of(4) {
-                                continue;
-                            }
-                            Some((3, &self.elm_surface, &self.elm_fade, 0.90))
-                        }
-                        WhittakerBiome::TemperateBroadleaf if v.is_multiple_of(5) => {
-                            let mesh = self.woodland.model(0, variant, lod);
-                            let mut trunk = commands.spawn((
-                                Mesh3d(mesh.trunk.clone()),
-                                MeshMaterial3d(self.maple_surface.bark.clone()),
-                                pose,
-                                ChildOf(parent),
-                            ));
-                            if lod != Lod::Far {
-                                trunk.insert(SightlineTrunk {
-                                    source: TrunkSource::World {
-                                        at: stem.at,
-                                        offset: corner_xz,
-                                    },
-                                    radius: (0.72 * scale).clamp(0.45, 1.15),
-                                    bottom: -0.20,
-                                    top: 5.1 * scale,
-                                    solid: self.maple_surface.bark.clone(),
-                                });
-                            }
-                            let mut crown = commands.spawn((
-                                Mesh3d(mesh.crown.clone()),
-                                MeshMaterial3d(self.maple_surface.foliage.clone()),
-                                pose,
-                                ChildOf(parent),
-                            ));
-                            if lod != Lod::Far {
-                                crown.insert(Crown {
-                                    at: stem.at,
-                                    offset: corner_xz,
-                                    sway: (lod == Lod::Near).then_some(yaw),
-                                    radius: 2.05 * scale,
-                                    bottom: 1.72 * scale,
-                                    top: 5.1 * scale,
-                                    fade: Some(CrownFade {
-                                        solid: self.maple_surface.foliage.clone(),
-                                        steps: self.maple_fade.clone(),
-                                    }),
-                                });
-                            }
-                            continue;
-                        }
-                        _ => None,
-                    };
-                if let Some((species_idx, surface, fade_steps, height_mul)) = specialty {
-                    let mesh = &self.biome_models[species_idx][detail_index(lod)][variant];
-                    let ext = self.biome_extents[species_idx][variant];
-                    let mut bpose = pose;
-                    bpose.scale = Vec3::new(scale, scale * height_mul, scale);
-                    let mut trunk = commands.spawn((
-                        Mesh3d(mesh.trunk.clone()),
-                        MeshMaterial3d(surface.bark.clone()),
-                        bpose,
-                        ChildOf(parent),
-                    ));
-                    if lod != Lod::Far {
-                        trunk.insert(SightlineTrunk {
-                            source: TrunkSource::World {
-                                at: stem.at,
-                                offset: corner_xz,
-                            },
-                            radius: (ext.x * scale * 0.40).clamp(0.45, 1.15),
-                            bottom: -0.20,
-                            top: ext.y * scale * height_mul,
-                            solid: surface.bark.clone(),
-                        });
-                    }
-                    let mut crown = commands.spawn((
-                        Mesh3d(mesh.crown.clone()),
-                        MeshMaterial3d(surface.foliage.clone()),
-                        bpose,
-                        ChildOf(parent),
-                    ));
-                    if lod != Lod::Far {
-                        crown.insert(Crown {
-                            at: stem.at,
-                            offset: corner_xz,
-                            sway: (lod == Lod::Near).then_some(yaw),
-                            radius: ext.x * scale,
-                            bottom: ext.y * scale * height_mul * 0.22,
-                            top: ext.y * scale * height_mul,
-                            fade: Some(CrownFade {
-                                solid: surface.foliage.clone(),
-                                steps: fade_steps.clone(),
-                            }),
-                        });
-                    }
-                    continue;
-                }
-            }
-
-            let catalog = if item.mature { &self.woodland } else { normal };
-            let mesh = catalog.model(form, variant, lod);
-            let surface = &catalog.surfaces[form];
-            let mut trunk = commands.spawn((
-                Mesh3d(mesh.trunk.clone()),
-                MeshMaterial3d(surface.bark.clone()),
-                pose,
-                ChildOf(parent),
-            ));
-            if lod != Lod::Far {
-                trunk.insert(SightlineTrunk {
-                    source: TrunkSource::World {
-                        at: stem.at,
-                        offset: corner_xz,
-                    },
-                    radius: (0.72 * scale).clamp(0.45, 1.15),
-                    bottom: -0.20,
-                    top: if form == 0 { 5.1 * scale } else { 6.0 * scale },
-                    solid: surface.bark.clone(),
-                });
-            }
-            let mut crown = commands.spawn((
-                Mesh3d(mesh.crown.clone()),
-                MeshMaterial3d(surface.foliage.clone()),
-                pose,
-                ChildOf(parent),
-            ));
-            if lod != Lod::Far {
-                crown.insert(Crown {
-                    at: stem.at,
-                    offset: corner_xz,
-                    sway: (lod == Lod::Near).then_some(yaw),
-                    radius: if item.mature {
-                        item.woodland_radius
-                    } else if form == 0 {
-                        2.05 * scale
+            };
+            let (mesh, surface, fade) = match item.species {
+                Species::Oak | Species::Birch | Species::Maple => {
+                    let form = usize::from(item.species == Species::Birch);
+                    let catalog = if item.mature { &self.woodland } else { regular };
+                    let mesh = catalog.model(form, variant, lod);
+                    if item.species == Species::Maple {
+                        (mesh, &self.maple_surface, &self.maple_fade)
                     } else {
-                        1.48 * scale
-                    },
-                    bottom: if form == 0 { 1.72 * scale } else { 2.1 * scale },
-                    top: if form == 0 { 5.1 * scale } else { 6.0 * scale },
-                    fade: Some(CrownFade {
-                        solid: surface.foliage.clone(),
-                        steps: catalog.fades[form].clone(),
-                    }),
-                });
+                        (mesh, &catalog.surfaces[form], &catalog.fades[form])
+                    }
+                }
+                Species::Pine => special(0),
+                Species::Spruce => special(1),
+                Species::Fir => special(2),
+                Species::Dryland => special(3),
+                Species::Willow => special(4),
+            };
+            TreeInstance {
+                mesh,
+                surface,
+                fade: Some(fade),
+                pose: item.pose,
+                at: stem.at,
+                offset: item.corner_xz,
+                sway: (lod == Lod::Near).then_some(f32::from(stem.variant) * TAU / 256.),
             }
+            .plant(commands, parent, lod);
         }
     }
 
@@ -889,72 +802,72 @@ fn supplemental_canopy_stems(
                 continue;
             }
             let tile = world.tile(p);
-            if tile.feature.is_some() {
+            if tile.terrain != Terrain::Forest || tile.feature.is_some() {
                 continue;
             }
             let h = super::visual_sample(seed, p);
-            match tile.terrain {
-                Terrain::Forest => {
-                    // Fill woodland mid-story gaps with smaller oak/birch saplings while keeping
-                    // clear walking paths and zero overlap with existing trunks.
-                    if !h.is_multiple_of(5) || !far_from_trees(p, 9, &added) {
-                        continue;
-                    }
-                    let clear_3x3 = (-1..=1).all(|dz| {
-                        (-1..=1).all(|dx| {
-                            let np = Point::new(p.x + dx, p.y + dz);
-                            let n = world.tile(np);
-                            !blocked(np)
-                                && n.feature.is_none()
-                                && matches!(n.terrain, Terrain::Forest | Terrain::Grass)
-                        })
-                    });
-                    if !clear_3x3 {
-                        continue;
-                    }
-                    added.push(CanopyStem {
-                        at: p,
-                        kind: if (h >> 8).is_multiple_of(3) {
-                            CanopyKind::Birch
-                        } else {
-                            CanopyKind::Oak
-                        },
-                        variant: ((h >> 16) & 0xff) as u8,
-                        maturity: 70 + ((h >> 24) % 120) as u8,
-                    });
-                }
-                Terrain::Grass => {
-                    // Organic shade-tree groves on wide open grass / park / rural stretches only
-                    // (strict 5x5 clearance from roads, sidewalks, buildings, water, and doors).
-                    let grove = (p.x as f32 * 0.085 + p.y as f32 * 0.062).sin()
-                        + (p.x as f32 * 0.048 - p.y as f32 * 0.091).cos();
-                    if grove < 0.25 || !h.is_multiple_of(11) || !far_from_trees(p, 25, &added) {
-                        continue;
-                    }
-                    let clear_5x5 = (-2..=2).all(|dz| {
-                        (-2..=2).all(|dx| {
-                            let np = Point::new(p.x + dx, p.y + dz);
-                            let n = world.tile(np);
-                            !blocked(np)
-                                && n.feature.is_none()
-                                && matches!(n.terrain, Terrain::Grass | Terrain::Forest)
-                        })
-                    });
-                    if !clear_5x5 {
-                        continue;
-                    }
-                    added.push(CanopyStem {
-                        at: p,
-                        kind: if (h >> 8) & 1 == 0 {
-                            CanopyKind::Oak
-                        } else {
-                            CanopyKind::Birch
-                        },
-                        variant: ((h >> 16) & 0xff) as u8,
-                        maturity: 110 + ((h >> 24) % 130) as u8,
-                    });
-                }
-                _ => {}
+            // Fill woodland mid-story gaps with smaller oak/birch saplings while keeping
+            // clear walking paths and zero overlap with existing trunks.
+            if !h.is_multiple_of(5) || !far_from_trees(p, 9, &added) {
+                continue;
+            }
+            let clear_3x3 = (-1..=1).all(|dz| {
+                (-1..=1).all(|dx| {
+                    let np = Point::new(p.x + dx, p.y + dz);
+                    let n = world.tile(np);
+                    !blocked(np)
+                        && n.feature.is_none()
+                        && matches!(n.terrain, Terrain::Forest | Terrain::Grass)
+                })
+            });
+            if !clear_3x3 {
+                continue;
+            }
+            added.push(CanopyStem {
+                at: p,
+                kind: if (h >> 8).is_multiple_of(3) {
+                    CanopyKind::Birch
+                } else {
+                    CanopyKind::Oak
+                },
+                variant: ((h >> 16) & 0xff) as u8,
+                maturity: 70 + ((h >> 24) % 120) as u8,
+            });
+        }
+    }
+    // Pasture trees join the woodland fringe, leaving a clear radius around
+    // existing stems, doors, roads and fittings. Check the finished surface.
+    for z in (grove::PITCH / 2..CHUNK_SIZE).step_by(grove::PITCH as usize) {
+        for x in (grove::PITCH / 2..CHUNK_SIZE).step_by(grove::PITCH as usize) {
+            let center = Point::new(origin.x + x, origin.y + z);
+            let Some(stem) = grove::candidate(world.seed(), center) else {
+                continue;
+            };
+            let p = stem.at;
+            if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+                && !region.atlas().sample(center).is_some_and(|s| {
+                    !s.water
+                        && s.road.is_none()
+                        && s.terrain == Terrain::Grass
+                        && s.land_use == worldgen::region::LandUse::Pasture
+                })
+            {
+                continue;
+            }
+            if world.tile(p).terrain != Terrain::Grass || !far_from_trees(p, 25, &added) {
+                continue;
+            }
+            let clear = (-2..=2).all(|dz| {
+                (-2..=2).all(|dx| {
+                    let at = Point::new(p.x + dx, p.y + dz);
+                    let tile = world.tile(at);
+                    tile.feature.is_none()
+                        && !blocked(at)
+                        && matches!(tile.terrain, Terrain::Grass | Terrain::Forest)
+                })
+            });
+            if clear {
+                added.push(stem);
             }
         }
     }
@@ -963,14 +876,11 @@ fn supplemental_canopy_stems(
 
 pub(super) fn placement(stem: &CanopyStem, coord: ChunkCoord) -> Transform {
     let v = stem.variant;
-    let corner = Vec3::new(
-        if v & 1 == 0 { 0.29 } else { -0.29 },
-        0.,
-        if v & 2 == 0 { 0.29 } else { -0.29 },
-    );
+    let offset = grove::root_offset(v);
+    let corner = Vec3::new(offset.x, 0., offset.y);
     Transform::from_translation(ground_rel(stem.at, coord.origin()) + corner)
         .with_rotation(Quat::from_rotation_y(f32::from(v) * TAU / 256.))
-        .with_scale(Vec3::splat(0.84 + 0.56 * f32::from(stem.maturity) / 255.))
+        .with_scale(Vec3::splat(grove::stem_scale(stem.maturity)))
 }
 
 #[derive(Component)]
@@ -1028,8 +938,17 @@ pub fn eval_sightline_fade_step(
     archviz: bool,
 ) -> (f32, usize) {
     let along = delta_xz.dot(heading_xz);
-    let altitude = eye_y + along * ray_y / ray_len_xz - base_y;
-    let perp = delta_xz.perp_dot(heading_xz).abs();
+    // Test the finite camera segment. A canopy can enclose the lens even
+    // when its trunk lies beyond it. Clamp the height on steep views too.
+    let length = ray_len_xz.max(0.01);
+    let closest = along.clamp(0., length);
+    let altitude = eye_y + closest * ray_y / length - base_y;
+    let across = delta_xz.perp_dot(heading_xz).abs();
+    let perp = if is_trunk {
+        across
+    } else {
+        across.hypot(along - closest)
+    };
     let (clear_r, feather_band, in_span, in_alt) = if is_trunk {
         if archviz {
             let cone = (along.max(0.0) * 0.06).min(0.65);
@@ -1052,7 +971,7 @@ pub fn eval_sightline_fade_step(
         (
             radius + 1.35 + cone_expand,
             2.6_f32,
-            along > -1.35 && along < ray_len_xz,
+            along > -radius && along < length + radius,
             altitude > bottom - 1.15 && altitude < top + 1.10,
         )
     };
@@ -1481,6 +1400,30 @@ fn clear_sight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crown_over_the_lens_fades_but_trees_behind_it_stay_solid() {
+        let step = |x, z, bottom| {
+            eval_sightline_fade_step(
+                Vec2::new(x, z),
+                Vec2::X,
+                4.,
+                2.,
+                1.5,
+                0.,
+                2.4,
+                bottom,
+                11.,
+                false,
+                true,
+            )
+            .1
+        };
+        assert_eq!(step(5.5, 0., 1.), 0);
+        assert_eq!(step(7., 0., 1.), 3);
+        assert_eq!(step(5.5, 0., 6.), 3);
+        assert_eq!(step(5.5, 8., 1.), 3);
+    }
 
     #[test]
     fn mature_woodland_adds_crown_area_at_the_existing_tree_budget() {

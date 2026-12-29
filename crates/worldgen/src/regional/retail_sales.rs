@@ -72,7 +72,7 @@ impl RegionalWorld {
             })
             .collect();
         let lot = (self.version() >= STREET_SHOP_SALES_REGION_GENERATOR_VERSION)
-            .then(|| self.lot_at(plan.door, self.atlas.sample(plan.door)?.settlement?))
+            .then(|| self.district_lot_at(plan.door))
             .flatten()
             .filter(|lot| lot.door == plan.door);
         (!slots.is_empty()).then(|| RetailSalesShelves {

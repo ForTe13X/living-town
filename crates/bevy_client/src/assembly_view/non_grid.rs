@@ -9,13 +9,14 @@ mod bays;
 pub(crate) mod camera;
 pub(in crate::assembly_view) mod elevations;
 mod entry;
+mod front_walk;
 pub(super) mod interior;
 pub(in crate::assembly_view) mod roofscape;
 mod shopfront;
 pub(in crate::assembly_view) mod skyline;
 mod windows;
 pub(crate) use interior::stairs::TownFlight;
-pub(crate) use interior::{TownContact, town_contact};
+pub(crate) use interior::town_contact_for;
 use std::f32::consts::FRAC_PI_2;
 
 use super::ImportedFixture;
@@ -265,9 +266,7 @@ pub(super) fn parcel_owner_chunk(parcel: &NonGridParcel) -> ChunkCoord {
     .chunk()
 }
 
-fn mul_tint(t: Tint, f: f32) -> Tint {
-    [t[0] * f, t[1] * f, t[2] * f, t[3]]
-}
+use super::fittings::mul_tint;
 
 fn draw_projected_prism(
     batch: &mut Batch,
@@ -933,22 +932,11 @@ pub(super) fn emit_non_grid_buildings(
             roofscape::draw(&mut sinks, mass, &b, &st);
             site.draw(&mut sinks, accent_tint, trim_tint);
         }
-        let edges_here = region.non_grid_road_edges_arc_in_chunk(coord);
         let snow_here = evaluate_active_winter_snow(world, 24.0, b.id);
-        emit_building_frontage_walk(
-            &mut geom.foundation,
-            world,
-            origin,
-            geom.relief.as_deref(),
-            &edges_here,
-            ox,
-            oz,
-            site,
-            mass,
-            base_y,
-            b.typology.is_streetwall(),
-            snow_here,
-        );
+        let walk = region.front_walk(&b, pinned_legacy);
+        if walk.owner == b.id {
+            front_walk::draw(&mut geom.foundation, origin, &walk, accent_tint, snow_here);
+        }
         if snow_here.active {
             let snow_tint = color([0.94, 0.96, 0.99], 1.0);
             if mass.structure.tower || roofscape::flat(&b) {
@@ -1021,254 +1009,6 @@ pub(super) fn emit_non_grid_buildings(
                 });
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_building_frontage_walk(
-    batch: &mut Batch,
-    world: &Sandbox,
-    origin: Point,
-    relief: Option<&worldgen::regional::TerrainSurface>,
-    edges: &[worldgen::regional::NonGridRoadEdge],
-    ox: f64,
-    oz: f64,
-    site: entry::Site<'_>,
-    mass: elevations::Mass,
-    base_y: f32,
-    is_streetwall: bool,
-    snow: worldgen::WinterSnowDriftProfile,
-) {
-    let sidewalk_datum = worldgen::regional::nav_topology::NON_GRID_SIDEWALK_SURFACE_OFFSET_M;
-    let apron = color([0.74, 0.72, 0.67], 1.0);
-    let joint_seam = color([0.26, 0.25, 0.23], 0.95);
-    let curb = color([0.84, 0.82, 0.77], 1.0);
-    let runner = color([0.62, 0.45, 0.35], 1.0);
-    let slab = mass.slab(mass.structure.ground().main);
-    let span_w = slab.hw * 2.;
-    let (start_local, frot) = if is_streetwall {
-        (
-            slab.center - mass.street * Vec3::Z * slab.hd,
-            mass.street * Quat::from_rotation_y(std::f32::consts::PI),
-        )
-    } else {
-        let Some((threshold, rot, _)) = site.doorway(usize::from(site.portal.side)) else {
-            return;
-        };
-        (threshold, rot)
-    };
-    let fwd = frot * Vec3::Z;
-    let sample_ground_y = |lx: f32, lz: f32| -> f32 {
-        if let Some(surface) = relief {
-            let span = worldgen::CHUNK_SIZE as f32;
-            if (0.0..=span).contains(&lx) && (0.0..=span).contains(&lz) {
-                return terrain_surface_y(surface, lx, lz);
-            }
-            return terrain_y(world, origin, lx, lz);
-        }
-        0.0
-    };
-    let raycast_curb_distance = |start_local: Vec3| -> Option<f32> {
-        let swx = ox + f64::from(start_local.x);
-        let swz = oz + f64::from(start_local.z);
-        let mut best_d = f64::INFINITY;
-        for edge in edges {
-            let ehw = f64::from(edge.tier.half_width_m()) + 0.6;
-            for seg in edge.points.windows(2) {
-                let ax = seg[0][0] - swx;
-                let az = seg[0][1] - swz;
-                let bx = seg[1][0] - swx;
-                let bz = seg[1][1] - swz;
-                let vx = bx - ax;
-                let vz = bz - az;
-                let denom = f64::from(fwd.x) * vz - f64::from(fwd.z) * vx;
-                if denom.abs() < 1e-4 {
-                    continue;
-                }
-                let t = (ax * vz - az * vx) / denom;
-                let u = (ax * f64::from(fwd.z) - az * f64::from(fwd.x)) / denom;
-                if t > 0.15 && t <= 8.5 && (-0.05..=1.05).contains(&u) {
-                    let d_curb = (t - ehw).max(0.8);
-                    if d_curb < best_d {
-                        best_d = d_curb;
-                    }
-                }
-            }
-        }
-        best_d.is_finite().then_some(best_d as f32)
-    };
-    if is_streetwall {
-        // Raycast full-width sidewalk seam apron straight to curved street curbs (clamped
-        // `1.20..=4.50 m`) and subdivide into terrain-graded strips so slopes never leave ledges.
-        let strip_d = raycast_curb_distance(start_local).map_or(1.75_f32, |d| d.clamp(1.20, 4.50));
-        let total_w = span_w + 0.35;
-        let depth_steps = (strip_d / 1.15).ceil().max(1.0) as usize;
-        let width_steps = if relief.is_some() {
-            (total_w / 2.25).ceil().max(1.0) as usize
-        } else {
-            1
-        };
-        let sub_d = strip_d / depth_steps as f32;
-        let sub_w = total_w / width_steps as f32;
-        for di in 0..depth_steps {
-            let frac = (di as f32 + 0.5) / depth_steps as f32;
-            let along = (di as f32 + 0.5) * sub_d;
-            for wi in 0..width_steps {
-                let lat = -total_w * 0.5 + (wi as f32 + 0.5) * sub_w;
-                let p_xz = start_local + frot * Vec3::new(lat, 0.0, along);
-                let (mid_y, thick) = if relief.is_some() {
-                    let mut min_c = sample_ground_y(p_xz.x, p_xz.z);
-                    let mut max_c = min_c;
-                    let c_ty = min_c;
-                    for (dx_c, dz_c) in [
-                        (-sub_w * 0.5, -sub_d * 0.5),
-                        (sub_w * 0.5, -sub_d * 0.5),
-                        (-sub_w * 0.5, sub_d * 0.5),
-                        (sub_w * 0.5, sub_d * 0.5),
-                    ] {
-                        let q = p_xz + frot * Vec3::new(dx_c, 0.0, dz_c);
-                        let qy = sample_ground_y(q.x, q.z);
-                        min_c = min_c.min(qy);
-                        max_c = max_c.max(qy);
-                    }
-                    let top_y = ((base_y + 0.036) * (1.0 - frac) + (c_ty + sidewalk_datum) * frac)
-                        .max(max_c + 0.02);
-                    let skirt_bot = min_c - 0.38;
-                    let t = (top_y - skirt_bot).clamp(0.12, 4.5);
-                    (top_y - t * 0.5, t)
-                } else {
-                    (base_y + 0.050, 0.10)
-                };
-                // Per-slab tonal warmth + plinth contact AO near the building threshold.
-                let slab_ao = if di == 0 {
-                    0.88
-                } else {
-                    0.96 + 0.04 * ((wi + di) % 2) as f32
-                };
-                draw_box_projected(
-                    batch,
-                    Vec3::new(p_xz.x, mid_y, p_xz.z),
-                    frot,
-                    Vec3::new(sub_w + 0.04, thick, sub_d + 0.04),
-                    mul_tint(apron, slab_ao),
-                    Surface::FrontageBroomConcrete,
-                );
-                if wi > 0 {
-                    batch.oriented_box(
-                        Vec3::new(p_xz.x, mid_y + thick * 0.5 + 0.002, p_xz.z)
-                            + frot * Vec3::new(-sub_w * 0.5, 0.0, 0.0),
-                        Vec3::new(0.038, 0.004, sub_d),
-                        frot,
-                        joint_seam,
-                    );
-                }
-            }
-        }
-        return;
-    }
-    let walk_len = raycast_curb_distance(start_local).map_or(2.6_f32, |d| d.clamp(1.0, 7.5));
-    let steps = (walk_len / 1.15).ceil().max(1.0) as usize;
-    let sub_l = walk_len / steps as f32;
-    for si in 0..steps {
-        let frac = (si as f32 + 0.5) / steps as f32;
-        let along = (si as f32 + 0.5) * sub_l;
-        let p_xz = start_local + fwd * along;
-        let (top_y, thick) = if relief.is_some() {
-            let mut min_c = sample_ground_y(p_xz.x, p_xz.z);
-            let mut max_c = min_c;
-            let c_ty = min_c;
-            for (dx_c, dz_c) in [
-                (-0.92, -sub_l * 0.5),
-                (0.92, -sub_l * 0.5),
-                (-0.92, sub_l * 0.5),
-                (0.92, sub_l * 0.5),
-            ] {
-                let q = p_xz + frot * Vec3::new(dx_c, 0.0, dz_c);
-                let qy = sample_ground_y(q.x, q.z);
-                min_c = min_c.min(qy);
-                max_c = max_c.max(qy);
-            }
-            let top = ((base_y + 0.036) * (1.0 - frac) + (c_ty + sidewalk_datum) * frac)
-                .max(max_c + 0.02);
-            let t = (top - (min_c - 0.38)).clamp(0.12, 4.5);
-            (top, t)
-        } else {
-            (base_y + sidewalk_datum, sidewalk_datum)
-        };
-        let slab_pos = Vec3::new(p_xz.x, top_y - thick * 0.5, p_xz.z);
-        draw_box_projected(
-            batch,
-            slab_pos,
-            frot,
-            Vec3::new(1.85, thick, sub_l + 0.12),
-            apron,
-            Surface::FrontageBroomConcrete,
-        );
-        draw_box_projected(
-            batch,
-            Vec3::new(p_xz.x, top_y + 0.008, p_xz.z),
-            frot,
-            Vec3::new(0.96, 0.020, sub_l + 0.08),
-            runner,
-            Surface::CornerClaySetts,
-        );
-        for side in [-1.0_f32, 1.0] {
-            let curb_pos =
-                Vec3::new(p_xz.x, top_y + 0.018, p_xz.z) + frot * Vec3::new(side * 1.32, 0.0, 0.0);
-            draw_box_projected(
-                batch,
-                curb_pos,
-                frot,
-                Vec3::new(0.14, 0.052, sub_l + 0.14),
-                curb,
-                Surface::Concrete,
-            );
-            if snow.active {
-                let berm_h = snow.footpath_trench_berm_height_m.clamp(0.18, 0.44);
-                let clear_half = (snow.footpath_trench_cleared_width_m * 0.5).clamp(0.55, 0.75);
-                let berm_xz = p_xz + frot * Vec3::new(side * (clear_half + 0.42), 0.0, 0.0);
-                let (b_top, b_thick) = if relief.is_some() {
-                    let mut b_min = sample_ground_y(berm_xz.x, berm_xz.z);
-                    let mut b_max = b_min;
-                    for (dx_b, dz_b) in [
-                        (-0.42, -sub_l * 0.5),
-                        (0.42, -sub_l * 0.5),
-                        (-0.42, sub_l * 0.5),
-                        (0.42, sub_l * 0.5),
-                    ] {
-                        let q = berm_xz + frot * Vec3::new(dx_b, 0.0, dz_b);
-                        let qy = sample_ground_y(q.x, q.z);
-                        b_min = b_min.min(qy);
-                        b_max = b_max.max(qy);
-                    }
-                    let bt = (b_max + berm_h * 0.75).max(top_y + berm_h * 0.40);
-                    (bt, (bt - (b_min - 0.35)).clamp(berm_h, 3.2))
-                } else {
-                    (top_y + berm_h * 0.80, berm_h)
-                };
-                draw_box_projected(
-                    batch,
-                    Vec3::new(berm_xz.x, b_top - b_thick * 0.5, berm_xz.z),
-                    frot,
-                    Vec3::new(0.84, b_thick, sub_l + 0.14),
-                    color([0.94, 0.96, 0.99], 1.0),
-                    Surface::UpperLimewash,
-                );
-            }
-        }
-    }
-    for side in [-1.0_f32, 1.0] {
-        let shrub_xz = start_local + frot * Vec3::new(side * 2.15, 0.0, 0.45);
-        let shrub_y = if relief.is_some() {
-            sample_ground_y(shrub_xz.x, shrub_xz.z) + 0.03
-        } else {
-            base_y + 0.03
-        };
-        super::site_frontage::emit_layered_shrub(
-            batch,
-            Vec3::new(shrub_xz.x, shrub_y, shrub_xz.z),
-            0.48,
-        );
     }
 }
 
@@ -7067,6 +6807,15 @@ pub(crate) fn sync_active_non_grid_interior(
     active.anchor_origin = Some(anchor_origin);
     active.fixture_count = fixture_count;
     if let Some(key) = desired_key {
+        interior::install_live(world, key, (root, anchor_origin), &mut commands);
+        interior::drives::install(
+            world,
+            key,
+            (root, anchor_origin),
+            &mut commands,
+            &mut meshes,
+            &assets,
+        );
         active.display.sync(
             world,
             key,
@@ -7079,7 +6828,7 @@ pub(crate) fn sync_active_non_grid_interior(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use sandbox_world::{WeatherKind, WorldSource};
 
@@ -7251,7 +7000,7 @@ mod tests {
         );
     }
 
-    pub(super) fn interior_app(world: Sandbox) -> App {
+    pub(in crate::assembly_view) fn interior_app(world: Sandbox) -> App {
         let mut app = App::new();
         app.init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>()

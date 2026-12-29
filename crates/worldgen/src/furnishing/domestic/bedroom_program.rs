@@ -94,6 +94,12 @@ pub struct BedroomStorage {
     pub reused: bool,
 }
 
+impl BedroomStorage {
+    /// The crown holds the room's original decor even when the decks
+    /// move up to make space for another installation in the same bay.
+    pub const CROWN_MM: u16 = 2020;
+}
+
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
 )]
@@ -540,7 +546,7 @@ impl<'a> RoomFit<'a> {
                 mount: BedroomDecorMount::Surface {
                     support: bay.slot,
                     offset_mm: [-190, 95],
-                    height_mm: 2020,
+                    height_mm: BedroomStorage::CROWN_MM,
                 },
             });
         print.into_iter().chain(set).collect()

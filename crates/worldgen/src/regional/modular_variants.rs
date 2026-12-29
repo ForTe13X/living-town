@@ -6,6 +6,8 @@
 //! Strictly inactive when `WorldFeatures::modular_variants_v1 == false` (default on generator
 //! versions `<= 400`), preserving byte-exact frozen `v215` atlas determinism (`3717faedb8f96c1d`).
 
+mod washroom;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1071,6 +1073,24 @@ impl PlacedVariantSite {
     pub fn contains(&self, p: Point) -> bool {
         p.x >= self.min.x && p.x < self.max.x && p.y >= self.min.y && p.y < self.max.y
     }
+    pub(super) fn building_tile(&self, point: Point, elevation: u8) -> Tile {
+        let perimeter = point.x == self.min.x
+            || point.x + 1 == self.max.x
+            || point.y == self.min.y
+            || point.y + 1 == self.max.y;
+        let feature = if point == self.plan.door {
+            Some(Feature::Door)
+        } else if perimeter {
+            Some(Feature::Wall)
+        } else {
+            None
+        };
+        Tile {
+            terrain: Terrain::Floor,
+            feature,
+            elevation,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1102,7 +1122,7 @@ impl VariantAtlas {
                         .urban_plan
                         .third_places()
                         .iter()
-                        .map(|s| (s.min, s.max)),
+                        .map(super::ThirdPlaceSite::parcel_bounds),
                 )
                 .collect();
             let Some(min) = world
@@ -1172,7 +1192,7 @@ impl VariantAtlas {
                             .urban_plan
                             .third_places()
                             .iter()
-                            .map(|s| (s.min, s.max)),
+                            .map(super::ThirdPlaceSite::parcel_bounds),
                     )
                     .collect();
                 if let Some(min) = world
@@ -1231,43 +1251,17 @@ impl VariantAtlas {
         self.by_slug.get(slug).map(|&i| &self.sites[i])
     }
 
-    pub(crate) fn tile_at(&self, point: Point, elevation_m: u16) -> Option<Tile> {
-        let list = self.by_chunk.get(&point.chunk())?;
-        for &idx in list {
-            let site = &self.sites[idx];
-            if !site.contains(point) {
-                continue;
-            }
-            let perimeter = !site.is_open_air
-                && (point.x == site.min.x
-                    || point.x + 1 == site.max.x
-                    || point.y == site.min.y
-                    || point.y + 1 == site.max.y);
-            let feature = if !site.is_open_air && point == site.plan.door {
-                Some(Feature::Door)
-            } else if perimeter {
-                Some(Feature::Wall)
-            } else {
-                None
-            };
-            return Some(Tile {
-                terrain: Terrain::Floor,
-                feature,
-                elevation: elevation_m.min(255) as u8,
-            });
-        }
-        None
-    }
-
-    pub(crate) fn building_at(&self, point: Point) -> Option<Point> {
-        let list = self.by_chunk.get(&point.chunk())?;
-        for &idx in list {
-            let site = &self.sites[idx];
-            if !site.is_open_air && site.contains(point) {
-                return Some(site.id);
-            }
-        }
-        None
+    pub(super) fn ground_at(&self, point: Point) -> Option<super::layer::VenueGround<'_>> {
+        use super::layer::VenueGround;
+        self.iter_in_chunk(point.chunk())
+            .find(|site| site.contains(point))
+            .map(|site| {
+                if site.is_open_air {
+                    VenueGround::Open(Terrain::Floor)
+                } else {
+                    VenueGround::Modular(site)
+                }
+            })
     }
 
     pub(crate) fn append_buildings_in_chunk(&self, coord: ChunkCoord, out: &mut Vec<BuildingPlan>) {
@@ -1554,22 +1548,18 @@ fn build_variant_site(
             door.y.clamp(min.y + 1, max.y - 2),
         ),
     };
-    // Carve an accessible walled restroom (`RoomKind::Bath`) corner inside enclosed buildings
-    // (avoiding `door`, `spawn_point`, and upper stair landing `(min.x + 2..=min.x + 5, min.y + 2)`).
-    let has_bath = !is_open_air && w >= 6 && d >= 6;
-    let bath_w = if w >= 10 { 3 } else { 2 };
-    let bath_d = if d >= 10 && w >= 10 { 3 } else { 2 };
-    // Place the restroom at the back-right corner opposite the door's edge.
-    let (bath_x0, bath_y0) = match facing {
-        0 => (max.x - bath_w, min.y),
-        1 => (max.x - bath_w, max.y - bath_d),
-        2 => (max.x - bath_w, max.y - bath_d),
-        _ => (min.x, max.y - bath_d),
+    let sleeping = matches!(
+        tier.typology,
+        BuildingTypology::Residential | BuildingTypology::Lodging
+    );
+    let shower = sleeping || tier.typology == BuildingTypology::Industrial;
+    let bathroom = if is_open_air {
+        None
+    } else {
+        washroom::Washroom::fit(min, max, facing, shower)
     };
-    let bath_x1 = bath_x0 + bath_w;
-    let bath_y1 = bath_y0 + bath_d;
-    let in_bath =
-        |x: i32, y: i32| has_bath && x >= bath_x0 && x < bath_x1 && y >= bath_y0 && y < bath_y1;
+    let in_bath = |x, y| bathroom.is_some_and(|b| b.contains(Point::new(x, y)));
+    let threshold = |p| bathroom.is_some_and(|b| b.threshold(p));
     let mut tiles = Vec::with_capacity((w * d) as usize);
     let mut room_tiles = Vec::with_capacity((w * d) as usize);
     let mut cells = Vec::with_capacity((w * d) as usize);
@@ -1645,35 +1635,11 @@ fn build_variant_site(
                     };
                     edges.push(FloorEdge::new(p, Point::new(max.x, y), ek));
                 }
-                // Interior partition enclosing the Bath corner with a 1-tile accessible doorway.
-                if has_bath {
-                    if bath_x0 > min.x && x + 1 == bath_x0 && y >= bath_y0 && y < bath_y1 {
-                        let right = Point::new(x + 1, y);
-                        let ek = if y == bath_y0 + bath_d / 2 {
-                            FloorEdgeKind::Door { anchor: right }
-                        } else {
-                            FloorEdgeKind::Wall
-                        };
-                        edges.push(FloorEdge::new(p, right, ek));
-                    }
-                    if bath_x1 < max.x && x == bath_x1 - 1 && y >= bath_y0 && y < bath_y1 {
-                        let right = Point::new(x + 1, y);
-                        let ek = if y == bath_y0 + bath_d / 2 {
-                            FloorEdgeKind::Door { anchor: p }
-                        } else {
-                            FloorEdgeKind::Wall
-                        };
-                        edges.push(FloorEdge::new(p, right, ek));
-                    }
-                    if bath_y0 > min.y && y + 1 == bath_y0 && x >= bath_x0 && x < bath_x1 {
-                        edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
-                    }
-                    if bath_y1 < max.y && y == bath_y1 - 1 && x >= bath_x0 && x < bath_x1 {
-                        edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
-                    }
-                }
             }
         }
+    }
+    if let Some(bath) = bathroom {
+        bath.partition(&mut edges);
     }
     cells.sort_unstable_by_key(|c| c.point);
     edges.sort_unstable();
@@ -1702,6 +1668,7 @@ fn build_variant_site(
             || pt == door
             || pt == spawn_point
             || on_stair(pt)
+            || threshold(pt)
             || (!is_bath_fx && in_bath(pt.x, pt.y))
             || ground_props.iter().any(|p| p.point == pt)
         {
@@ -1725,22 +1692,9 @@ fn build_variant_site(
         true
     };
 
-    // Place accessible restroom fixtures inside `Bath` first.
-    if has_bath {
-        let toilet_pt = Point::new(bath_x1 - 1, bath_y0);
-        let vanity_pt = Point::new(bath_x0, bath_y1 - 1);
-        push_ground_fx(toilet_pt, FixtureKind::Toilet, 3);
-        push_ground_fx(vanity_pt, FixtureKind::Vanity, 0);
-        if matches!(
-            tier.typology,
-            BuildingTypology::Residential
-                | BuildingTypology::Lodging
-                | BuildingTypology::Industrial
-        ) && bath_w >= 2
-            && bath_d >= 2
-        {
-            let shower_pt = Point::new(bath_x1 - 1, bath_y1 - 1);
-            push_ground_fx(shower_pt, FixtureKind::Shower, 3);
+    if let Some(bath) = bathroom {
+        for (at, kind, direction) in bath.fittings(shower) {
+            push_ground_fx(at, kind, direction);
         }
     }
 
@@ -1938,28 +1892,24 @@ fn build_variant_site(
             }
             upper_cells.sort_unstable_by_key(|c| c.point);
             let mut upper_props = Vec::new();
-            if has_bath {
-                upper_props.push(PropSlot {
-                    point: Point::new(bath_x1 - 1, bath_y0),
-                    role: super::venues_v2::prop_role_for_fixture(FixtureKind::Toilet),
-                    facing: 3,
-                });
-                upper_props.push(PropSlot {
-                    point: Point::new(bath_x0, bath_y1 - 1),
-                    role: super::venues_v2::prop_role_for_fixture(FixtureKind::Vanity),
-                    facing: 0,
-                });
-                if matches!(
-                    tier.typology,
-                    BuildingTypology::Residential | BuildingTypology::Lodging
-                ) {
+            if let Some(bath) = bathroom {
+                bath.partition(&mut upper_edges);
+                // Upper floors use the generic prop conventions. There is
+                // no separate programme of typed ground-floor fixtures.
+                for (point, kind, facing) in bath.fittings(sleeping) {
+                    let role = if kind == FixtureKind::Shower {
+                        crate::PropRole::Chair
+                    } else {
+                        super::venues_v2::prop_role_for_fixture(kind)
+                    };
                     upper_props.push(PropSlot {
-                        point: Point::new(bath_x1 - 1, bath_y1 - 1),
-                        role: super::venues_v2::prop_role_for_fixture(FixtureKind::Shower),
-                        facing: 3,
+                        point,
+                        role,
+                        facing,
                     });
                 }
             }
+            upper_edges.sort_unstable();
             if matches!(
                 tier.typology,
                 BuildingTypology::Residential | BuildingTypology::Lodging
@@ -1972,6 +1922,7 @@ fn build_variant_site(
                         && pt.y < max.y
                         && !on_stair(pt)
                         && !in_bath(pt.x, pt.y)
+                        && !threshold(pt)
                         && upper_props.iter().all(|p| p.point != pt)
                     {
                         upper_props.push(PropSlot {
@@ -2351,6 +2302,96 @@ mod tests {
             1,
         );
         assert!(cafe_site.is_some());
+    }
+
+    #[test]
+    fn modular_washrooms_keep_both_thresholds_and_fit_the_program_on_every_storey() {
+        use crate::furnishing::service::ServiceFloor;
+        let reg = core_variant_registry();
+        let mut seen = BTreeSet::new();
+        let mut raised = 0;
+        for (id, tier) in reg.tiers().iter().filter(|(_, t)| !t.is_mobile) {
+            let Some(theme) = reg.themes().values().find(|t| t.matches_tier(tier)) else {
+                continue;
+            };
+            for (seed, origin) in [(42, Point::new(-113, 234)), (573114, Point::new(98, -121))] {
+                let variant = reg
+                    .resolve_explicit(seed, origin, id, &theme.id, None)
+                    .expect("compatible theme");
+                for face in 0..4 {
+                    let site = build_variant_site(1, origin, tier, face, variant.clone());
+                    let plan = &site.plan;
+                    let storeys = plan.resolved_storeys.as_ref().unwrap();
+                    for floor in &storeys.floors {
+                        let context =
+                            || format!("{id} face {face} floor {} seed {seed}", floor.level);
+                        let survey = ServiceFloor::new(plan, storeys, floor);
+                        let eq = if floor.level == 0 {
+                            plan.declared_services(&site.fixtures)
+                        } else {
+                            raised += 1;
+                            plan.fitted_services(floor.level, seed, 400)
+                        };
+                        let mut approaches = BTreeSet::new();
+                        let mut services = Vec::new();
+                        for slot in &eq.slots {
+                            if !matches!(
+                                slot.kind,
+                                FixtureKind::Toilet | FixtureKind::Vanity | FixtureKind::Shower
+                            ) {
+                                continue;
+                            }
+                            let (side, _) =
+                                eq.installation_for(slot).expect("mounted wash service");
+                            assert_eq!(side.at.level, floor.level);
+                            assert!(
+                                floor.props.iter().any(|p| p.point == slot.point),
+                                "{}",
+                                context()
+                            );
+                            assert_eq!(
+                                floor.cell(side.approach),
+                                Some(FloorCellKind::Room(RoomKind::Bath)),
+                                "{}",
+                                context()
+                            );
+                            assert!(
+                                survey.can_stand(side.approach) && !survey.landing(side.approach),
+                                "{}",
+                                context()
+                            );
+                            assert!(
+                                approaches.insert(side.approach),
+                                "{} shared {:?}",
+                                context(),
+                                side
+                            );
+                            services.push(slot.kind);
+                        }
+                        for required in [FixtureKind::Toilet, FixtureKind::Vanity] {
+                            assert!(
+                                services.contains(&required),
+                                "{} missing {required:?}",
+                                context()
+                            );
+                        }
+                        if matches!(
+                            tier.typology,
+                            BuildingTypology::Lodging | BuildingTypology::Residential
+                        ) || floor.level == 0 && tier.typology == BuildingTypology::Industrial
+                        {
+                            assert!(
+                                services.contains(&FixtureKind::Shower),
+                                "{} missing shower",
+                                context()
+                            );
+                        }
+                        seen.insert(id);
+                    }
+                }
+            }
+        }
+        assert!(seen.len() >= 15 && raised > 0);
     }
 
     #[test]

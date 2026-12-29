@@ -9,6 +9,7 @@ use worldgen::furnishing::domestic::{BedroomAccent, BedroomAccentRole, bedroom_a
 use worldgen::furnishing::dressing::{DressingKind, DressingMount, RoomDressing, room_dressings};
 use worldgen::furnishing::living::LivingRoomPlan;
 use worldgen::furnishing::seating::{SeatingGroup, seating_groups};
+use worldgen::furnishing::service::{DiningSurface, FloorFixtures, WashFitting};
 use worldgen::regional::{
     COURT_DISTRICT_REGION_GENERATOR_VERSION, DOMESTIC_ACCENT_REGION_GENERATOR_VERSION,
     FOCAL_FURNITURE_REGION_GENERATOR_VERSION, OfficeStation, PostalAmenityKind,
@@ -76,10 +77,33 @@ type Marks = Arc<[RoomDressing]>;
 #[derive(Clone, Default)]
 struct FloorFit {
     marks: Marks,
+    equipment: Arc<FloorFixtures>,
     lounges: Arc<[SeatingGroup]>,
     upper: Arc<[UpperRoom]>,
     living: Arc<[LivingRoomPlan]>,
     domestic_accents: Arc<[BedroomAccent]>,
+}
+
+/// Loose goods and old dressing marks must leave a fitted seat, linked
+/// table and the full length of wet furniture clear, including both ends.
+fn occupied_surfaces(floor: &FloorFixtures) -> impl Iterator<Item = Point> + '_ {
+    floor
+        .dining
+        .iter()
+        .flat_map(|d| std::iter::once(d.side.at.point).chain(d.table()))
+        .chain(
+            floor
+                .beds
+                .iter()
+                .flat_map(|b| [b.side.at.point, b.side.approach]),
+        )
+        .chain(floor.washing.iter().flat_map(|s| {
+            let end = match s.fitting {
+                WashFitting::Tub { other } => Some(other),
+                _ => None,
+            };
+            std::iter::once(s.side.at.point).chain(end)
+        }))
 }
 const DRESSING_CACHE_CAP: usize = 64;
 const LRU_NONE: usize = usize::MAX;
@@ -203,9 +227,8 @@ pub(super) struct Binding<'a> {
     pub(super) service_corridor: Option<&'a worldgen::hotel::HotelServiceCorridor>,
     exam: &'a [worldgen::regional::MedicalExamWorkgroup],
     regional_design: Option<&'a RegionalWorld>,
-    // Fitted sales displays predate domestic accents. Only query the
-    // immutable layout here. A sale cannot invalidate the dressing cache.
-    shop: Option<&'a Sandbox>,
+    // Only immutable layout queries are allowed in the cached survey.
+    world: Option<&'a Sandbox>,
     seed: u64,
     version: u32,
     pub level: i8,
@@ -244,7 +267,7 @@ impl<'a> Binding<'a> {
                 },
                 service_corridor: super::hotel::fitted_service(world, plan.id),
                 exam: exam::groups(world, plan),
-                shop: (plan.kind == BuildingKind::Shop).then_some(world),
+                world: Some(world),
                 regional_design: match world.worldgen() {
                     WorldSource::Region(region)
                         if region.version() >= DOMESTIC_ACCENT_REGION_GENERATOR_VERSION
@@ -306,7 +329,32 @@ impl<'a> Binding<'a> {
                     })
                     .collect();
                 let mut marks = room_dressings(self.seed, self.version, self.plan, floor);
-                if let Some(world) = self.shop.filter(|_| floor.level == 0) {
+                let equipment = match self.world.map(Sandbox::worldgen) {
+                    Some(WorldSource::Region(r))
+                        if self.plan.residential_floor(self.level)
+                            || floor.props.iter().any(|p| {
+                                matches!(
+                                    p.role,
+                                    PropRole::Counter | PropRole::Shelf | PropRole::Chair
+                                ) && matches!(
+                                    floor.cell(p.point),
+                                    Some(FloorCellKind::Room(RoomKind::Kitchen | RoomKind::Bath))
+                                )
+                            }) =>
+                    {
+                        r.floor_fixtures(self.plan, self.level)
+                    }
+                    _ => Default::default(),
+                };
+                marks.retain(|m| {
+                    m.mount == DressingMount::Wall
+                        || equipment.counter_at(m.anchor).is_none()
+                            && !occupied_surfaces(&equipment).any(|p| p == m.anchor)
+                });
+                if self.plan.kind == BuildingKind::Shop
+                    && floor.level == 0
+                    && let Some(world) = self.world
+                {
                     // The floor plan still calls a fitted stall a table. Its sales
                     // decks and fascia occupy the volume of the generic ornament.
                     let grocer = super::compound_grocery::fit(world, self.plan);
@@ -432,6 +480,7 @@ impl<'a> Binding<'a> {
                 }
                 FloorFit {
                     marks: marks.into(),
+                    equipment: Arc::new(equipment),
                     lounges,
                     upper: upper_rooms(self.seed, self.version, self.plan, floor).into(),
                     living: self
@@ -501,6 +550,10 @@ impl<'a> Binding<'a> {
             ) || self.level > 0
                 && self.plan.kind == BuildingKind::Shop
                 && !self.plan.dwellings.is_empty())
+    }
+    pub(super) fn installed_service(self, p: Point) -> bool {
+        let fit = self.fit();
+        fit.equipment.counter_at(p).is_some() || occupied_surfaces(&fit.equipment).any(|q| q == p)
     }
     pub(super) fn activity_slot(self, point: Point) -> bool {
         activity::replaces(self.plan, self.level, point)
@@ -639,6 +692,24 @@ impl<'a> Binding<'a> {
         }
         for room in lodging::rooms(self.plan, self.level) {
             lodging::stock_trays(room, &mut trays);
+        }
+        for &bank in fit.equipment.counters.iter() {
+            let at = bank.side.at.point;
+            trays.retain(|(p, _)| *p != at);
+            trays.push((at, inhabited::stock::FittedTop::Cabinet(bank)));
+        }
+        for at in occupied_surfaces(&fit.equipment) {
+            trays.retain(|(p, _)| *p != at);
+            let top = if fit
+                .equipment
+                .bed_at(at)
+                .is_some_and(|b| b.overhead.is_some())
+            {
+                inhabited::stock::FittedTop::LinenBridge
+            } else {
+                inhabited::stock::FittedTop::Occupied
+            };
+            trays.push((at, top));
         }
         trays
     }
@@ -1079,6 +1150,7 @@ pub(crate) fn update(
                 section,
                 floor,
                 plan,
+                equipment: &fit.equipment,
                 accents: &fit.domestic_accents,
                 assets: &assets,
                 meshes: &mut meshes,
@@ -1169,33 +1241,78 @@ pub(crate) fn update(
                         },
                     },
                     root,
-                    |p| section.base(StoreyPosition { point: p, level }, plan.kind),
+                    |p| section.finished(StoreyPosition { point: p, level }, plan.kind),
                     &mut state.items,
                 );
             }
         }
-        if !plan.kitchen_runs(level).is_empty() {
+        let kitchen_run =
+            !plan.kitchen_runs(level).is_empty() || !fit.equipment.counters.is_empty();
+        let plumbed = !fit.equipment.washing.is_empty();
+        let installed = plumbed
+            || !fit.equipment.counters.is_empty()
+            || !fit.equipment.dining.is_empty()
+            || !fit.equipment.beds.is_empty();
+        if kitchen_run || installed {
             let mut view = activity::View {
                 root,
-                base: &|point| section.base(StoreyPosition { point, level }, plan.kind),
+                base: &|point| section.finished(StoreyPosition { point, level }, plan.kind),
                 server: &server,
                 items: &mut state.items,
                 playback: &mut state.playback,
                 level,
             };
-            activity::kitchen(&mut cmd, &mut view, plan);
-            kitchen::accents(
-                &mut cmd,
-                (root, section),
-                (plan, floor, world.seed()),
-                (&assets, &mut meshes, &server),
-                &mut state.items,
-            );
+            if installed {
+                let run = fittings::Run::new(plan.id, design::school(world, plan.id));
+                for &bed in &fit.equipment.beds {
+                    let parent = view.mount(&mut cmd, bed.side.at.point, 0);
+                    run.install_bed(&mut cmd, &mut meshes, &assets, parent, bed);
+                }
+                for &station in &fit.equipment.washing {
+                    let parent = view.mount(&mut cmd, station.side.at.point, 0);
+                    run.install_plumbing(&mut cmd, &mut meshes, &assets, parent, station);
+                }
+                for &bank in fit.equipment.counters.iter() {
+                    let parent = view.mount(&mut cmd, bank.side.at.point, 0);
+                    run.install_counter(&mut cmd, &mut meshes, &assets, parent, bank);
+                }
+                let mut tables = BTreeSet::new();
+                for &d in fit.equipment.dining.iter() {
+                    let chair = view.mount(&mut cmd, d.side.at.point, 0);
+                    let top = if let DiningSurface::Group(point) | DiningSurface::Table(point) =
+                        d.surface
+                    {
+                        let parent = view.mount(&mut cmd, point, 0);
+                        if matches!(d.surface, DiningSurface::Table(_)) && tables.insert(point) {
+                            view.model(
+                                &mut cmd,
+                                parent,
+                                "home-activity-round-table",
+                                Transform::IDENTITY,
+                            );
+                        }
+                        parent
+                    } else {
+                        chair
+                    };
+                    run.install_place(&mut cmd, &mut meshes, &assets, chair, top, d);
+                }
+            }
+            if kitchen_run {
+                activity::kitchen(&mut cmd, &mut view, plan, &fit.equipment.counters);
+                kitchen::accents(
+                    &mut cmd,
+                    (root, section),
+                    (plan, floor, world.seed()),
+                    (&assets, &mut meshes, &server),
+                    &mut state.items,
+                );
+            }
         }
         for room in &*fit.upper {
             let mut view = activity::View {
                 root,
-                base: &|point| section.base(StoreyPosition { point, level }, plan.kind),
+                base: &|point| section.finished(StoreyPosition { point, level }, plan.kind),
                 server: &server,
                 items: &mut state.items,
                 playback: &mut state.playback,
@@ -1206,10 +1323,13 @@ pub(crate) fn update(
                     &mut cmd,
                     &mut view,
                     group,
+                    &fit.equipment.dining,
                     room.program == worldgen::furnishing::upper_home::UpperProgram::ShopStudy,
                 );
             }
-            if let Some(cupboard) = &room.pantry {
+            if let Some(cupboard) = &room.pantry
+                && !binding.installed_service(cupboard.point)
+            {
                 activity::pantry(&mut cmd, &mut view, cupboard);
             }
             for shelf in &room.shelves {
@@ -1278,7 +1398,13 @@ pub(crate) fn update(
             if binding.replaces_living_chairs() {
                 for slot in &floor.props {
                     if slot.role == PropRole::Chair
+                        && !binding.installed_service(slot.point)
                         && !activity::replaces(plan, level, slot.point)
+                        && !fit
+                            .equipment
+                            .dining
+                            .iter()
+                            .any(|d| d.side.at.point == slot.point)
                         && floor.cell(slot.point) == Some(FloorCellKind::Room(RoomKind::Living))
                         && !fit
                             .lounges
@@ -1872,7 +1998,7 @@ mod bank_waiting_tests {
             plan: &plan,
             gallery: None,
             regional_design: None,
-            shop: None,
+            world: None,
             bank: Some(bank),
             pottery: None,
             nursing: &[],
@@ -1936,7 +2062,7 @@ mod bedroom_accent_tests {
                 service_corridor: None,
                 exam: &[],
                 regional_design: Some(&region),
-                shop: None,
+                world: None,
                 seed,
                 version,
                 level,

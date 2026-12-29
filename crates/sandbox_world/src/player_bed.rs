@@ -26,8 +26,74 @@ impl Sandbox {
         }
     }
 
+    fn sleeping_at(&self, actor: crate::agents::AgentId, head: StoreyPosition) -> bool {
+        self.agent_fixture_use(actor).is_some_and(|a| {
+            a.at == head
+                && a.service == crate::ai::affordances::AffordanceKind::Bed
+                && a.activity == crate::routines::atomic::AtomicKind::Sleep
+        })
+    }
+
     pub fn player_resting_on(&self, head: StoreyPosition) -> bool {
         self.player_bed_rest().is_some_and(|rest| rest.head == head)
+            || self.sleeping_at(self.active_protagonist_id(), head)
+    }
+
+    /// Continuous rest (the bed shortcut) can outlive a timed routine.
+    /// A physical mattress remains occupied across a change of protagonist.
+    pub fn bed_occupied(&self, head: StoreyPosition) -> bool {
+        self.player_bed_rest().is_some_and(|rest| rest.head == head)
+            || self.actor_custody.beds.values().any(|b| b.head == head)
+            || self.ai_affordances().at_position(head).any(|ad| {
+                ad.kind == crate::ai::affordances::AffordanceKind::Bed
+                    && ad.claimed_by.iter().any(|&id| self.sleeping_at(id, head))
+            })
+    }
+
+    /// Private beds use the same signed lease cells as meal preparation.
+    /// An unoccupied unit has no tenant to displace.
+    pub(crate) fn may_rest_at_home(
+        &self,
+        actor: crate::agents::AgentId,
+        site: Point,
+        at: StoreyPosition,
+    ) -> bool {
+        if self.resident_at_home(actor, at) {
+            return self
+                .household_of(actor)
+                .is_some_and(|hh| hh.building == site);
+        }
+        !self.households().iter().any(|h| {
+            h.building == site
+                && h.members
+                    .first()
+                    .is_some_and(|m| self.resident_at_home(m.agent, at))
+        })
+    }
+
+    pub(crate) fn bed_allows(
+        &self,
+        actor: crate::agents::AgentId,
+        bed: &crate::ai::affordances::AdvertisedAffordance,
+    ) -> bool {
+        if self.bed_occupied(bed.at) {
+            return false;
+        }
+        if let Some(side) = bed.standing() {
+            return self.may_rest_at_home(actor, bed.building, side);
+        }
+        self.resolve_non_grid_at(bed.at.point)
+            .is_none_or(|(_, fx)| self.can_use_town_bed(actor, &fx, bed.at))
+    }
+
+    fn take_fitted_bed(&mut self, actor: crate::agents::AgentId, head: StoreyPosition) -> bool {
+        if self.agent_position(actor).level != head.level {
+            return false;
+        }
+        self.control_for_action(actor, head, crate::PlayerFixtureActionKind::Bed)
+            .is_some_and(|offer| {
+                offer.at == head && self.start_fixture_action(actor, offer).accepted
+            })
     }
 
     fn guest_beds(&self) -> impl Iterator<Item = &GuestBed> {
@@ -87,14 +153,46 @@ impl Sandbox {
         if !self.activity.is_free() || !self.seat_open_to(tile, self.player) {
             return false;
         }
-        let Some(point) = self.rest_target(tile, self.player) else {
+        let actor = self.active_protagonist_id();
+        let at = StoreyPosition {
+            point: tile,
+            level: self.player_level,
+        };
+        // Keep continuous rest and its saved position on existing
+        // mattresses. A fitted extension also reserves its clear aisle.
+        let installed = self.ai_affordances().at_position(at).find(|a| {
+            a.kind == crate::ai::affordances::AffordanceKind::Bed && a.standing().is_some()
+        });
+        if installed.is_some_and(|bed| {
+            bed.destination().point != self.player
+                || !self
+                    .ai_affordances()
+                    .available(bed, self.inhabitant_tick(), None)
+                || !self.bed_allows(actor, bed)
+        }) {
             return false;
+        }
+        let Some(point) = self.rest_target(tile, self.player) else {
+            return installed.is_some() && self.take_fitted_bed(actor, at);
         };
         let head = StoreyPosition {
             point,
             level: self.player_level,
         };
-        if self.bed_has_resident(head) {
+        if self.bed_has_resident(head)
+            || self.bed_occupied(head)
+            || self.active_building_plan().is_some_and(|plan| {
+                plan.residential_floor(head.level)
+                    && !self.may_rest_at_home(
+                        actor,
+                        plan.id,
+                        StoreyPosition {
+                            point: self.player,
+                            level: head.level,
+                        },
+                    )
+            })
+        {
             return false;
         }
         self.activity = PlayerActivity::BedRest(BedRest {
@@ -121,45 +219,27 @@ impl Sandbox {
         {
             return self.take_town_bed(agent, tile);
         }
-        if pos
-            .point
-            .x
-            .abs_diff(tile.x)
-            .saturating_add(pos.point.y.abs_diff(tile.y))
-            > 2
-        {
-            return false;
-        }
-        let head = StoreyPosition {
-            point: tile,
-            level: pos.level,
-        };
-        if self.actor_custody.beds.values().any(|b| b.head == head) || self.player_resting_on(head)
-        {
-            return false;
-        }
-        let rest = BedRest {
-            head,
-            approach: pos.point,
-        };
-        self.actor_custody.beds.insert(agent, rest);
-        self.actor_custody
-            .activities
-            .insert(agent, PlayerActivity::BedRest(rest));
-        if let Some(km) = self.agents.get_kinematic_mut(agent) {
-            km.pos_x = tile.x;
-            km.pos_y = tile.y;
-            km.sub_x = 0;
-            km.sub_y = 0;
-            km.flags |= crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING;
-        }
-        true
+        // An NPC must resolve the same control as a local player. A
+        // nearby wall or arbitrary floor tile cannot become a mattress.
+        self.take_fitted_bed(
+            agent,
+            StoreyPosition {
+                point: tile,
+                level: pos.level,
+            },
+        )
     }
 
     /// Unified leave-bed verb for both active protagonist and autonomous NPCs.
     pub fn leave_bed_for(&mut self, agent: crate::agents::AgentId) -> bool {
         if self.is_active_protagonist(agent) {
             return self.leave_bed();
+        }
+        if self
+            .agent_routine(agent)
+            .is_some_and(|a| a.active_player_fixture == Some(crate::PlayerFixtureActionKind::Bed))
+        {
+            return self.abort_agent_atomic(agent, true);
         }
         let Some(rest) = self.actor_custody.beds.remove(&agent) else {
             if let Some(km) = self.agents.get_kinematic_mut(agent)
@@ -184,7 +264,26 @@ impl Sandbox {
     /// keyboard shortcut. Keep mouse selection and recorded input tile-specific.
     pub fn rest_on_adjacent_bed(&mut self) -> bool {
         let from = self.player;
-        if self.active_non_grid_fixtures().is_some() {
+        let town = self.active_non_grid_fixtures().is_some();
+        let at = StoreyPosition {
+            point: from,
+            level: self.player_level,
+        };
+        // Both keyboard controls use the registered service when standing
+        // at its control. A hotel guest can still select either adjacent twin.
+        let bed = self
+            .ai_affordances()
+            .at_destination(at)
+            .find(|a| {
+                a.kind == crate::ai::affordances::AffordanceKind::Bed
+                    && (town || a.standing() == Some(at))
+            })
+            .map(|a| a.at);
+        if let Some(head) = bed {
+            return self.activity.is_free()
+                && self.take_fitted_bed(self.active_protagonist_id(), head);
+        }
+        if town {
             return [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)]
                 .into_iter()
                 .any(|(dx, dy)| self.rest_on_bed(Point::new(from.x + dx, from.y + dy)));
@@ -208,7 +307,9 @@ impl Sandbox {
 
     pub fn leave_bed(&mut self) -> bool {
         let PlayerActivity::BedRest(rest) = self.activity else {
-            return false;
+            return self.player_active_fixture_action()
+                == Some(crate::PlayerFixtureActionKind::Bed)
+                && self.abort_agent_atomic(self.active_protagonist_id(), true);
         };
         let at = self.player;
         if self.active_non_grid_fixtures().is_some() {

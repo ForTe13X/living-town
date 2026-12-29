@@ -38,6 +38,10 @@ impl Profile {
         self.width.min(self.depth) * 0.5 - 0.03
     }
 
+    pub fn walk_radius(self) -> f32 {
+        self.radius() * 0.63
+    }
+
     pub fn arc(t: f32, r: f32, y: f32) -> Vec3 {
         let a = 0.18 + t * (std::f32::consts::TAU - 0.36);
         let (s, c) = a.sin_cos();
@@ -61,7 +65,7 @@ impl Profile {
         if self.spiral {
             return Self::arc(
                 (i as f32 + 0.5) / count as f32,
-                self.radius() * 0.63,
+                self.walk_radius(),
                 self.rise * (i + 1) as f32 / count as f32,
             );
         }

@@ -924,14 +924,6 @@ pub fn build_odyssey_tour(
     duration_secs: f32,
 ) -> Result<(Expedition, ExpeditionTourState, HorizonNavState), String> {
     let mut expedition = crate::build_ordinary_expedition(options)?;
-    if options.start_hour.is_none() {
-        // Begin in crisp morning light (08:30) so the multi-leg odyssey progresses smoothly
-        // through midday town stop into golden late-afternoon landmark arrival.
-        expedition.world.set_clock_minute_of_day(8 * 60 + 30);
-    }
-    if expedition.world.agent_store().len() <= 1 {
-        expedition.world.populate_regional_living_world(64);
-    }
     let plan = plan_odyssey_tour(&mut expedition.world, options.geology_v3)?;
     let start_pt = expedition.world.player();
     expedition.render_origin = start_pt.chunk().origin();

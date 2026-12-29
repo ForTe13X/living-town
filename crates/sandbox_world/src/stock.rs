@@ -236,6 +236,51 @@ impl ItemKind {
             Self::Timber => "Cut timber",
         }
     }
+    /// Pantry and shopping decisions must distinguish immediate portions
+    /// from food which still needs heat. Bread and ham support both uses.
+    pub(crate) const READY_MEALS: [Self; 10] = [
+        Self::PreparedBreakfast,
+        Self::Bread,
+        Self::Ham,
+        Self::SaladGreens,
+        Self::Apple,
+        Self::Milk,
+        Self::ConvenienceSandwich,
+        Self::PastryBox,
+        Self::Orange,
+        Self::Preserves,
+    ];
+
+    pub(crate) const STOVE_INPUTS: [Self; 9] = [
+        Self::Egg,
+        Self::FishFillet,
+        Self::Meat,
+        Self::Bacon,
+        Self::Mushrooms,
+        Self::Ham,
+        Self::PastaPack,
+        Self::Beans,
+        Self::Bread,
+    ];
+
+    pub(crate) fn ready_to_eat(self) -> bool {
+        Self::READY_MEALS.contains(&self)
+    }
+
+    pub(crate) fn supplies_meal(self) -> bool {
+        self.ready_to_eat() || Self::STOVE_INPUTS.contains(&self)
+    }
+
+    /// Prefer ready food when filling a shared pantry. Each ingredient
+    /// has one stock balance even when it has both uses.
+    pub(crate) fn meal_items() -> impl Iterator<Item = Self> {
+        Self::READY_MEALS.into_iter().chain(
+            Self::STOVE_INPUTS
+                .into_iter()
+                .filter(|item| !item.ready_to_eat()),
+        )
+    }
+
     pub const fn is_food(self) -> bool {
         matches!(
             self,
@@ -337,16 +382,52 @@ fn kitchen_module(b: &BuildingPlan, at: StoreyPosition) -> Option<&KitchenModule
         .find(|module| module.point == at.point)
 }
 
+/// A stock container and every actor using it must agree on the same
+/// approach. Existing shelves retain their original quantities and limits.
 pub(crate) fn fitted_bedroom_storage(
+    source: &crate::WorldSource,
     building: &BuildingPlan,
-    level: i8,
-) -> impl Iterator<Item = &worldgen::furnishing::domestic::BedroomStorage> {
-    building
+    floor: &FloorPlan,
+) -> BTreeMap<Point, worldgen::furnishing::domestic::BedroomStorage> {
+    use worldgen::furnishing::domestic::BedroomStorage;
+    let level = floor.level;
+    let mut fitted: BTreeMap<_, _> = building
         .domestic_rooms(level)
         .iter()
         .flat_map(|room| &room.bedroom)
         .flat_map(|room| &room.storage)
-        .filter(|bay| !bay.reused)
+        .map(|&bay| (bay.slot.point, bay))
+        .collect();
+    // Loose shelves may be raised without a separate bedroom programme.
+    // Only survey the affected floors, once when the floor is stocked.
+    if let crate::WorldSource::Region(r) = source
+        && building.residential_floor(level)
+        && floor.props.iter().any(|p| p.role == PropRole::Cot)
+        && floor.props.iter().any(|p| {
+            p.role == PropRole::Shelf
+                && !fitted.contains_key(&p.point)
+                && floor.cell(p.point) == Some(FloorCellKind::Room(RoomKind::Rest))
+        })
+    {
+        for cabinet in r
+            .floor_fixtures(building, level)
+            .beds
+            .into_iter()
+            .filter_map(|b| b.overhead)
+        {
+            let point = cabinet.at.point;
+            fitted.entry(point).or_insert(BedroomStorage {
+                slot: PropSlot {
+                    point,
+                    facing: cabinet.facing,
+                    role: PropRole::Shelf,
+                },
+                stand: cabinet.approach,
+                reused: true,
+            });
+        }
+    }
+    fitted
 }
 
 fn kitchen_worktop(bin: &mut StockContainer, module: &KitchenModule) {
@@ -580,7 +661,13 @@ impl SupplyList {
 }
 
 type FloorStock = BTreeMap<Point, StockContainer>;
-pub(super) type FloorStockCache = OnceLock<BTreeMap<i8, OnceLock<FloorStock>>>;
+#[derive(Clone, Debug)]
+pub(super) struct StockLayout {
+    bins: FloorStock,
+    bedroom: BTreeMap<Point, worldgen::furnishing::domestic::BedroomStorage>,
+}
+
+pub(super) type FloorStockCache = OnceLock<BTreeMap<i8, OnceLock<StockLayout>>>;
 
 fn laundry_accepts(
     source: &crate::WorldSource,
@@ -603,6 +690,15 @@ fn floor_stock(
     floor: &FloorPlan,
     recipe: RecipeVersion,
 ) -> FloorStock {
+    stock_layout(source, b, floor, recipe).bins
+}
+
+fn stock_layout(
+    source: &crate::WorldSource,
+    b: &BuildingPlan,
+    floor: &FloorPlan,
+    recipe: RecipeVersion,
+) -> StockLayout {
     let seed = source.seed();
     let owner = |point: Point| {
         b.dwellings
@@ -1559,11 +1655,17 @@ fn floor_stock(
             kitchen_worktop(bin, module);
         }
     }
-    for bay in fitted_bedroom_storage(b, floor.level) {
-        if let Some(bin) = stock.get_mut(&bay.slot.point) {
-            bin.display_capacity = Some(6);
-            for stack in &mut bin.stacks {
-                stack.quantity = stack.quantity.min(2);
+    let bedroom = fitted_bedroom_storage(source, b, floor);
+    for (&point, bay) in &bedroom {
+        if let Some(bin) = stock.get_mut(&point) {
+            bin.facing = bay.slot.facing;
+            if bay.reused {
+                bin.display_capacity = Some(bin.capacity());
+            } else {
+                bin.display_capacity = Some(6);
+                for stack in &mut bin.stacks {
+                    stack.quantity = stack.quantity.min(2);
+                }
             }
         }
     }
@@ -1587,7 +1689,10 @@ fn floor_stock(
         bin.stacks.clear();
         bin.display_capacity = Some(crate::preserves_market::SALES_CAPACITY);
     }
-    stock
+    StockLayout {
+        bins: stock,
+        bedroom,
+    }
 }
 
 fn generated(
@@ -1742,6 +1847,10 @@ impl Sandbox {
     }
 
     fn base_stock(&self, level: i8) -> Option<&FloorStock> {
+        Some(&self.stock_layout(level)?.bins)
+    }
+
+    fn stock_layout(&self, level: i8) -> Option<&StockLayout> {
         let cache = &self.interior.as_ref()?.stock_floors;
         let plan = self.active_building_plan()?;
         let storeys = self.active_interior()?;
@@ -1756,7 +1865,7 @@ impl Sandbox {
         Some(
             floors
                 .get(&level)?
-                .get_or_init(|| floor_stock(self.worldgen(), plan, floor, self.stock.recipe)),
+                .get_or_init(|| stock_layout(self.worldgen(), plan, floor, self.stock.recipe)),
         )
     }
 
@@ -2123,6 +2232,19 @@ impl Sandbox {
     }
 
     fn allowed_bin_stand(&self, bin: &StockContainer, stand: StoreyPosition) -> bool {
+        // Unfolding a bed beneath a shelf takes the storage bay out of
+        // service, whether the two fronts coincide or face different aisles.
+        // Both the hand prompt and transfers from a cached bin go through here.
+        if bin.role == PropRole::Shelf
+            && bin.room == RoomKind::Rest
+            && let Some(bay) = self
+                .stock_layout(bin.at.level)
+                .and_then(|f| f.bedroom.get(&bin.at.point))
+        {
+            return stand.level == bin.at.level
+                && bay.stand == stand.point
+                && !self.bed_occupied(bin.at);
+        }
         if let Some(plan) = self.active_building_plan() {
             if bin.at.level == 0
                 && let Some(site) = self.preserves_market_for(plan.id)
@@ -2159,13 +2281,6 @@ impl Sandbox {
             && let Some(contact) = compound_grocery::fixture_stand(&grocery, bin.at.point)
         {
             return stand.point == contact && stand.level == bin.at.level;
-        }
-        if bin.room == RoomKind::Rest && bin.role == PropRole::Shelf {
-            return self.active_building_plan().is_none_or(|building| {
-                fitted_bedroom_storage(building, bin.at.level)
-                    .find(|bay| bay.slot.point == bin.at.point)
-                    .is_none_or(|bay| stand.level == bin.at.level && bay.stand == stand.point)
-            });
         }
         if bin.room != RoomKind::Kitchen {
             return true;

@@ -16,6 +16,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use worldgen::storeys::StoreyPosition;
+#[path = "site_observation/controls.rs"]
+mod controls;
 #[path = "site_observation/daily_showcase.rs"]
 pub(crate) mod daily_showcase;
 #[path = "site_observation/lifetime_track.rs"]
@@ -267,6 +269,9 @@ pub(crate) fn evaluate_scene_center_frame(
 ///    missing-pipeline silhouettes).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SceneReadinessTracker {
+    // Failure timing is separate from evidence of a ready scene.
+    progress: [usize; 5],
+    last_progress: Duration,
     post_chunk_frames: u32,
     probe_generation: u64,
     pending: Option<Probe>,
@@ -281,6 +286,33 @@ pub(crate) struct SceneReadinessTracker {
 }
 
 impl SceneReadinessTracker {
+    /// Large loads can finish their last chunk just as the initial
+    /// budget expires. Renew only on new work completed. Repeating a
+    /// frame, invalid readback or compile cycle cannot keep us alive.
+    fn failure_deadline(
+        &mut self,
+        elapsed: Duration,
+        budget: Duration,
+        chunks: usize,
+        ready: usize,
+    ) -> Duration {
+        let reached = [
+            chunks,
+            ready,
+            self.post_chunk_frames.min(POST_CHUNK_WARMUP_FRAMES) as usize,
+            self.pipeline_stable_streak
+                .min(PIPELINE_SETTLE_STREAK_FRAMES) as usize,
+            self.valid_probe_count.min(MAX_DYNAMIC_VALID_PROBES) as usize,
+        ];
+        for (high, value) in self.progress.iter_mut().zip(reached) {
+            if value > *high {
+                *high = value;
+                self.last_progress = elapsed;
+            }
+        }
+        (self.last_progress + budget).min(budget * 3)
+    }
+
     fn request_probe(&mut self) -> Option<Probe> {
         if !self.pipelines_settled || self.converged() {
             return None;
@@ -792,6 +824,64 @@ impl InterestFieldFrustumScorer {
     }
 }
 
+/// These intervals measure wall time between schedule boundaries. Stage
+/// times include overlapping work from other systems and are not GPU timers.
+#[derive(Resource, Default)]
+struct RouteStages {
+    previous: Option<Instant>,
+    intervals: BTreeMap<&'static str, Vec<u64>>,
+}
+
+impl RouteStages {
+    fn report(&self) -> Value {
+        let stages: BTreeMap<_, _> = self
+            .intervals
+            .iter()
+            .map(|(&label, values)| (label, interval_percentiles(&mut values.clone())))
+            .collect();
+        json!(stages)
+    }
+}
+
+fn stage(label: &'static str) -> impl FnMut(ResMut<RouteStages>, Res<Observation>) {
+    move |mut stages: ResMut<RouteStages>, observation: Res<Observation>| {
+        if !observation.render_ready() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(previous) = stages.previous.replace(now) {
+            stages
+                .intervals
+                .entry(label)
+                .or_default()
+                .push(now.duration_since(previous).as_micros() as u64);
+        }
+    }
+}
+
+fn install_route_profile(app: &mut App) {
+    assembly_view::vegetation_cost::install(app);
+    app.init_resource::<RouteStages>()
+        .add_systems(First, stage("between_updates"))
+        .add_systems(
+            Update,
+            (
+                stage("before_input").before(SimSet::Input),
+                stage("input_and_sim")
+                    .after(SimSet::SimClock)
+                    .before(SimSet::Rebase),
+                stage("rebase_and_stream")
+                    .after(SimSet::Stream)
+                    .before(SimSet::SyncViews),
+                stage("view_and_hud").after(SimSet::Hud),
+            ),
+        )
+        .add_systems(
+            Last,
+            stage("post_update").before(assembly_view::vegetation_cost::Collection),
+        );
+}
+
 #[derive(Default)]
 struct RouteProfile {
     stream_ready_at: Option<Duration>,
@@ -814,10 +904,22 @@ struct ObservationView<'w, 's> {
     wall_time: Res<'w, Time<Real>>,
     storeys: Res<'w, ActiveStoreyView>,
     interior: Option<Res<'w, crate::assembly_view::ActiveNonGridInterior>>,
+    machines: Query<
+        'w,
+        's,
+        (
+            &'static crate::assembly_view::TownDrive,
+            &'static bevy::prelude::Transform,
+        ),
+    >,
     screenings: Query<'w, 's, &'static crate::assembly_view::TownProjection>,
+    outlets: Query<'w, 's, &'static crate::assembly_view::TownWater>,
+    courses: Query<'w, 's, &'static crate::assembly_view::TownCourse>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     adapter: Option<Res<'w, RenderAdapterInfo>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
+    stages: Option<Res<'w, RouteStages>>,
+    vegetation: Option<Res<'w, assembly_view::vegetation_cost::Census>>,
 }
 
 impl ObservationView<'_, '_> {
@@ -830,6 +932,23 @@ impl ObservationView<'_, '_> {
                 "address":key.building_id, "floor":key.level,
                 "fixtures":interior.fixture_count, "displayed_units":interior.displayed_units()
             });
+            if !self.outlets.is_empty() {
+                sample["town_interior"]["outlets"]=json!(self.outlets.iter().map(|water|
+                        json!({"position":water.at,"jets":water.count(),"running":water.running()})).collect::<Vec<_>>());
+            }
+            if !self.courses.is_empty() {
+                sample["town_interior"]["courses"] = json!(
+                    self.courses
+                        .iter()
+                        .filter(|course| course.running())
+                        .map(|course| course.at)
+                        .collect::<Vec<_>>()
+                );
+            }
+            if !self.machines.is_empty() {
+                sample["town_interior"]["machines"]=json!(self.machines.iter().map(|(drive,pose)|
+                    json!({"position":drive.at,"rpm":drive.rpm,"angle_rad":drive.rest.angle_between(pose.rotation)})).collect::<Vec<_>>());
+            }
             if let Ok(show) = self.screenings.single() {
                 sample["town_interior"]["projection"] = json!({
                     "panels":show.panels, "running":show.running, "frame":show.frame
@@ -918,9 +1037,23 @@ impl RouteProfile {
             "warmup_seconds":PROFILE_WARMUP.as_secs(),
             "metric":"wall interval between game updates",
             "frame_interval_us":intervals, "unfocused_samples":unfocused,
+            // Keep wall intervals paired with focus. A different refresh
+            // target can be evaluated without walking the route again.
+            "focused_intervals_us": self.frames.iter().filter(|f| f.focused).map(|f| f.interval_us).collect::<Vec<_>>(),
+            "camera_settings": {
+                "mode": format!("{:?}", exp.camera_mode),
+                "walk_distance_m": exp.archviz_walk_distance_m,
+                "eye_height_m": exp.archviz_eye_height_m,
+                "fov_deg": exp.archviz_fov_deg,
+                "yaw_deg": exp.archviz_yaw_deg,
+                "pitch_deg": exp.archviz_pitch_deg,
+                "orbit_deg": exp.camera_orbit_deg,
+            },
             "stream_view_cpu_us":stream,
             "outdoor_chunk_cpu_us":outdoors,
             "gpu_passes_us":gpu_passes_us,
+            "stage_us":view.stages.as_deref().map(RouteStages::report),
+            "vegetation":view.vegetation.as_deref().map(|v|v.report()),
             "first_sample_at":first, "last_sample_at":last, "slowest_frames":slowest,
             "window":window, "render_adapter":adapter, "save_round_trip":true,
         });
@@ -997,6 +1130,9 @@ pub(super) fn install(
     routine_act: Option<daily_showcase::RoutineAct>,
     lifetime_track_count: Option<usize>,
 ) {
+    if profile_route {
+        install_route_profile(app);
+    }
     if profile_route
         && app.is_plugin_added::<bevy::render::RenderPlugin>()
         && !app.is_plugin_added::<RenderDiagnosticsPlugin>()
@@ -1060,6 +1196,15 @@ pub(super) fn install(
     app.init_resource::<telemetry::ShowcaseTelemetry>()
         .init_resource::<ExplorerMotionOverride>()
         .insert_resource(pipeline_status)
+        .init_resource::<controls::Controls>()
+        .add_systems(
+            PostUpdate,
+            controls::measure
+                .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+                .after(bevy::transform::TransformSystems::Propagate)
+                .run_if(crate::native_movie::fixed::gameplay_step)
+                .run_if(resource_exists::<Expedition>),
+        )
         .insert_resource(Observation {
             started: SystemTime::now(),
             first_frame_at: None,
@@ -1091,6 +1236,40 @@ pub(super) fn install(
     }
 }
 
+/// Housemates at home on the observer's floor. Derive the roster from
+/// simulation state so a missing or culled mesh remains measurable.
+fn housemates(w: &Sandbox) -> impl Iterator<Item = (sandbox_world::agents::AgentId, u64)> + '_ {
+    let viewer = w.active_protagonist_id();
+    w.household_of(viewer)
+        .filter(|_| w.is_indoors() && w.resident_at_home(viewer, w.agent_position(viewer)))
+        .into_iter()
+        .flat_map(|h| &h.members)
+        .filter_map(move |m| {
+            let actor = m.agent;
+            let actors = w.agent_store();
+            if actor == viewer || !actors.is_alive(actor) {
+                return None;
+            }
+            let at = w.agent_position(actor);
+            if at.level != w.player_level() || !w.resident_at_home(actor, at) {
+                return None;
+            }
+            Some((actor, actors.warm().get(actor.0 as usize)?.stable_id))
+        })
+}
+
+fn household_sample(w: &Sandbox) -> Vec<Value> {
+    housemates(w).map(|(id,sid)| {
+        let at = w.agent_position(id);
+        let task = w.agent_fixture_use(id).map(|u| json!({
+            "at":u.at, "service":u.service, "activity":u.activity,
+            "remaining":u.remaining_ticks, "duration":u.total_ticks
+        }));
+        json!({"resident":sid.to_string(), "at":at, "atomic":w.agent_store().current_atomic_of(id),
+            "using":task})
+    }).collect()
+}
+
 fn sample(world: &Sandbox, storey: Option<StoreySceneKey>) -> Value {
     let bins:Vec<_> = world.active_stock().into_iter().map(|b| {
         json!({"position":b.at, "room":format!("{:?}",b.room), "fixture":format!("{:?}",b.role), "stacks":b.stacks})
@@ -1109,6 +1288,10 @@ fn sample(world: &Sandbox, storey: Option<StoreySceneKey>) -> Value {
            "outdoors":if world.active_building_plan().is_none() {Some(surroundings(world))} else {None},
            "building":building, "exposed_fixtures":assembly_view::inhabited::exposed_fixtures(world,storey),
            "inventory":world.inventory(), "meals":world.meals_eaten(), "fixtures": bins, "people":world.inhabitants()});
+    let home = household_sample(world);
+    if !home.is_empty() {
+        observation["housemates"] = json!(home);
+    }
     if world.player_level() == 0
         && let sandbox_world::WorldSource::Region(region) = world.worldgen()
         && let Some(operation) = region.frontage_operation_at(world.player())
@@ -1280,6 +1463,7 @@ fn record(
     lifetime: Option<Res<lifetime_track::LifetimeTrackDriver>>,
     telemetry: Option<Res<telemetry::ShowcaseTelemetry>>,
     view: ObservationView,
+    controls: Res<controls::Controls>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1291,15 +1475,26 @@ fn record(
             .get_or_insert_with(Instant::now)
             .elapsed();
         let dx12 = dx12_compat.as_deref().is_some_and(|c| c.0);
-        let ready_timeout = if dx12 {
+        let stall_budget = if dx12 {
             Duration::from_secs(180)
         } else {
             Duration::from_secs(90)
         };
+        let snapshot = pipeline_status
+            .as_deref()
+            .map(ObservationPipelineStatus::snapshot);
+        let snap = snapshot.unwrap_or_default();
+        let ready_timeout = if obs.route_profile.is_some() {
+            stall_budget
+        } else {
+            obs.readiness.failure_deadline(
+                first_frame_elapsed,
+                stall_budget,
+                exp.views.len(),
+                snap.ready_pipelines,
+            )
+        };
         if first_frame_elapsed > ready_timeout {
-            let snapshot = pipeline_status
-                .as_deref()
-                .map(ObservationPipelineStatus::snapshot);
             eprintln!(
                 "Timed out waiting for a rendered scene before starting the observation. Loaded {}/{} chunks. Unresolved explorer rigs {}. Pipeline {snapshot:?}. Probes {:?}",
                 exp.views.len(),
@@ -1330,10 +1525,6 @@ fn record(
         let chunks_ready = player_ready
             && loading.as_deref().is_none_or(|l| l.ready)
             && (exp.proc_interior.is_some() || crate::streaming::initial_chunk_ring_settled(&exp));
-        let snap = pipeline_status
-            .as_deref()
-            .map(ObservationPipelineStatus::snapshot)
-            .unwrap_or_default();
         if !obs.readiness.update_pipeline_gate(snap, chunks_ready) {
             return;
         }
@@ -1472,7 +1663,8 @@ fn record(
                 return Err("Restoring the observation changed the world state".into());
             }
             view.record_fittings(&mut after);
-            let report = json!({"seed":world.seed(),"generator":world.generation_version(),"arrival":obs.arrival,"later":after,"save_round_trip":true,"shots":[ARRIVAL,LATER]});
+            let mut report = json!({"seed":world.seed(),"generator":world.generation_version(),"arrival":obs.arrival,"later":after,"save_round_trip":true,"shots":[ARRIVAL,LATER]});
+            controls.report(&mut report);
             if let Some(walk) = &walk {
                 walk.write_report(&exp.capture_dir)?;
             }
@@ -1507,6 +1699,40 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn household_roster_follows_the_player_and_the_lease() {
+        for (seed, visit) in [
+            (42, "grid-household"),
+            (573114, "town-household"),
+            (99173, "grid-household --classic-atlas"),
+        ] {
+            let args = format!("--region --visit {visit} --seed {seed} --hour 7 --weather clear");
+            let options = Options::parse_args(args.split_whitespace().map(str::to_owned)).unwrap();
+            let mut exp = crate::build_ordinary_expedition(&options).expect("occupied home");
+            let w = &mut exp.world;
+            let observer = w.active_protagonist_id();
+            let here = w.household_of(observer).unwrap();
+            assert!(here.size() >= 2);
+            assert_eq!(
+                w.active_non_grid_building().is_some(),
+                visit.starts_with("town-")
+            );
+            let roster = housemates(w).collect::<Vec<_>>();
+            assert!(!roster.is_empty());
+            for &(member, id) in &roster {
+                assert_ne!(observer, member);
+                assert_eq!(w.household_of(member).unwrap().id, here.id);
+                assert_eq!(w.agent_position(member).level, w.player_level());
+                assert_eq!(w.agent_store().slot_for_stable_id(id), Some(member));
+            }
+            assert_eq!(household_sample(w).len(), roster.len());
+            let switch = roster[0].0;
+            w.set_active_protagonist(switch).unwrap();
+            assert!(housemates(w).any(|(id, _)| id == observer));
+            assert!(!housemates(w).any(|(id, _)| id == switch));
+        }
+    }
 
     #[test]
     fn route_profile_uses_nearest_rank_wall_intervals() {
@@ -1666,6 +1892,49 @@ mod tests {
         assert!(t.receive_probe(fresh));
         assert!(!t.receive_probe(fresh));
         assert!(!t.converged());
+    }
+
+    #[test]
+    fn slow_chunk_arrival_earns_time_but_never_a_valid_frame() {
+        let mut t = SceneReadinessTracker::default();
+        let seconds = Duration::from_secs;
+        let budget = seconds(90);
+        assert_eq!(t.failure_deadline(seconds(0), budget, 0, 0), seconds(90));
+        assert_eq!(
+            t.failure_deadline(seconds(77), budget, 5, 140),
+            seconds(167)
+        );
+        assert_eq!(
+            t.failure_deadline(seconds(90), budget, 25, 140),
+            seconds(180)
+        );
+        // Re-loading previously seen chunks or pipelines cannot postpone a stall.
+        assert_eq!(
+            t.failure_deadline(seconds(145), budget, 4, 116),
+            seconds(180)
+        );
+        assert_eq!(
+            t.failure_deadline(seconds(178), budget, 25, 140),
+            seconds(180)
+        );
+        assert!(!t.converged());
+        t.post_chunk_frames = POST_CHUNK_WARMUP_FRAMES;
+        assert_eq!(
+            t.failure_deadline(seconds(179), budget, 25, 140),
+            seconds(269)
+        );
+        t.post_chunk_frames += 1;
+        assert_eq!(
+            t.failure_deadline(seconds(220), budget, 25, 140),
+            seconds(269)
+        );
+        // A scene with continuously changing materials still has an absolute deadline.
+        assert_eq!(
+            t.failure_deadline(seconds(261), budget, 25, 150),
+            seconds(270)
+        );
+        assert!(!t.converged());
+        assert!(t.request_probe().is_none());
     }
 
     #[test]

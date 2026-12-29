@@ -2,6 +2,8 @@
 //! host settlement's survey and the building's permanent identity. Neither
 //! the visitor's starting point nor the order of streaming chooses the trade.
 
+mod bins;
+pub use bins::WorkshopCapacity;
 mod grid;
 pub use grid::{SalesDesk, ShopProgram};
 mod service;

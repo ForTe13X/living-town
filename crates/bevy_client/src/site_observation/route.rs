@@ -96,11 +96,6 @@ struct Stop {
     clinical_supply: Option<SupplyWatch>,
     bank_service: Option<BankWatch>,
     hotel_check_in: Option<hotel::Watch>,
-    hotel_escalator: Option<hotel_escalator::Watch>,
-    hospital_lift: Option<hospital_lift::Watch>,
-    subway_lift: Option<subway_lift::Watch>,
-    subway_transfer: Option<subway_transfer::Watch>,
-    interior_door: Option<interior_door::Watch>,
     pottery: Option<PotteryWatch>,
     shop_stock: Option<shop_stock::Watch>,
     cinema: Option<cinema::Watch>,
@@ -114,20 +109,184 @@ struct Stop {
     curtain: Option<curtain::Watch>,
     stretcher: Option<stretcher::Watch>,
     teaching: Option<teaching::Watch>,
-    bus: Option<transit::Watch>,
-    rail: Option<rail::Watch>,
+    #[serde(flatten)]
+    frames: FrameWatches,
+}
+
+// Every frame-driven watch is optional on disk. Keep them separate through
+// validation so a stop containing two instructions is rejected, even when
+// one of the watches follows a moving character or vehicle.
+#[derive(Clone, Copy, Deserialize)]
+struct FrameWatches {
+    subway_transfer: Option<subway_transfer::Watch>,
+    subway_lift: Option<subway_lift::Watch>,
     airport: Option<airport::Watch>,
     airport_coach: Option<airport_coach::Watch>,
     airport_hall: Option<airport_hall::Watch>,
     airport_link: Option<airport_link::Watch>,
     coach_service: Option<coach_service::Watch>,
-    construction: Option<construction::Watch>,
     corrugated: Option<corrugated::Watch>,
     preserves_market: Option<preserves_market::Watch>,
+    construction: Option<construction::Watch>,
     oilseed: Option<oilseed::Watch>,
     postal: Option<postal::Watch>,
     laundry: Option<laundry::Watch>,
     library_print: Option<library_print::Watch>,
+    rail: Option<rail::Watch>,
+    bus: Option<transit::Watch>,
+    hotel_escalator: Option<hotel_escalator::Watch>,
+    hospital_lift: Option<hospital_lift::Watch>,
+    interior_door: Option<interior_door::Watch>,
+}
+
+type FrameObservation = (&'static str, Result<Option<Value>, String>);
+
+impl FrameWatches {
+    fn invalid_at(&self, world: &Sandbox, at: Position) -> bool {
+        self.hotel_escalator.is_some_and(|w| !w.valid_at(at))
+            || self.hospital_lift.is_some_and(|w| !w.valid_at(at))
+            || self.subway_lift.is_some_and(|w| !w.valid_at(world, at))
+            || self.subway_transfer.is_some_and(|w| !w.valid_at(world, at))
+            || self.bus.is_some_and(|w| !w.valid_at(world, at))
+            || self.rail.is_some_and(|w| !w.valid_at(world, at))
+            || self.airport.is_some_and(|w| !w.valid_at(world, at))
+            || self.airport_coach.is_some_and(|w| !w.valid_at(world, at))
+            || self.airport_hall.is_some_and(|w| !w.valid_at(world, at))
+            || self.airport_link.is_some_and(|w| !w.valid_at(world, at))
+            || self.coach_service.is_some_and(|w| !w.valid_at(world, at))
+            || self.construction.is_some_and(|w| !w.valid_at(world, at))
+            || self.corrugated.is_some_and(|w| !w.valid_at(world, at))
+            || self
+                .preserves_market
+                .is_some_and(|w| !w.valid_at(world, at))
+            || self.oilseed.is_some_and(|w| !w.valid_at(world, at))
+            || self.postal.is_some_and(|w| !w.valid_at(world, at))
+            || self.laundry.is_some_and(|w| !w.valid_at(world, at))
+            || self.library_print.is_some_and(|w| !w.valid_at(world, at))
+            || self.interior_door.is_some_and(|w| !w.valid_at(at))
+    }
+
+    fn follows(&self, world: &Sandbox, here: Position, action_sent: bool) -> bool {
+        let following_lift = self
+            .hospital_lift
+            .is_some_and(|watch| watch.follows(here, action_sent));
+        let following_escalator = self
+            .hotel_escalator
+            .is_some_and(|watch| watch.follows(here));
+        following_lift
+            || following_escalator
+            || self
+                .subway_lift
+                .is_some_and(|watch| watch.follows(world, action_sent))
+            || self.bus.is_some_and(|watch| watch.follows(world))
+            || self
+                .rail
+                .is_some_and(|watch| watch.follows(world, action_sent))
+            || self
+                .airport
+                .is_some_and(|watch| watch.follows(world, action_sent))
+            || self
+                .airport_link
+                .is_some_and(|watch| watch.follows(world, action_sent))
+            || self
+                .coach_service
+                .is_some_and(|watch| watch.follows(world, action_sent))
+    }
+
+    fn can_move_player(&self) -> bool {
+        self.bus.is_some()
+            || self.rail.is_some()
+            || self.subway_lift.is_some()
+            || self.airport.is_some()
+            || self.airport_link.is_some()
+            || self.coach_service.is_some()
+            || self.postal.is_some()
+            || self.laundry.is_some()
+            || self.library_print.is_some()
+    }
+
+    fn settling(&self, elapsed: f32) -> bool {
+        elapsed < 0.85
+            && (self.subway_transfer.is_some()
+                || self.airport_coach.is_some()
+                || self.airport_hall.is_some())
+    }
+
+    fn sample(
+        &self,
+        visit: &mut Itinerary,
+        exp: &mut Expedition,
+        here: Position,
+        since: f32,
+    ) -> Option<FrameObservation> {
+        let elapsed = visit.elapsed - since;
+        if let Some(watch) = self.subway_transfer {
+            return Some(("subway_transfer", watch.observe(&exp.world).map(Some)));
+        }
+        if let Some(watch) = self.subway_lift {
+            return Some((
+                "subway_lift",
+                watch.observe(exp, elapsed, &mut visit.action_sent),
+            ));
+        }
+        if let Some(watch) = self.airport {
+            return Some(("airport", watch.observe(visit, exp, elapsed)));
+        }
+        if let Some(watch) = self.airport_coach {
+            return Some(("airport_coach", watch.observe(&exp.world).map(Some)));
+        }
+        if let Some(watch) = self.airport_hall {
+            return Some(("airport_hall", watch.observe(&exp.world).map(Some)));
+        }
+        if let Some(watch) = self.airport_link {
+            return Some(("airport_link", watch.observe(visit, exp)));
+        }
+        if let Some(watch) = self.coach_service {
+            return Some(("coach_service", watch.observe(visit, exp)));
+        }
+        if let Some(watch) = self.corrugated {
+            return Some(("corrugated", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.preserves_market {
+            return Some(("preserves_market", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.construction {
+            return Some(("construction", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.oilseed {
+            return Some(("oilseed", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.postal {
+            return Some(("postal", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.laundry {
+            return Some(("laundry", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.library_print {
+            return Some(("library_print", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.rail {
+            return Some(("rail", watch.observe(visit, exp, elapsed)));
+        }
+        if let Some(watch) = self.bus {
+            return Some(("bus", watch.observe(exp, elapsed)));
+        }
+        if let Some(watch) = self.hotel_escalator {
+            return Some(("hotel_escalator", watch.observe(visit, exp, here, since)));
+        }
+        if let Some(watch) = self.hospital_lift {
+            return Some(("hospital_lift", watch.observe(visit, exp, here, since)));
+        }
+        if let Some(watch) = self.interior_door {
+            return Some((
+                "interior_door",
+                watch
+                    .sample(exp, here, elapsed, &mut visit.action_sent)
+                    .map_err(String::from),
+            ));
+        }
+        None
+    }
 }
 
 impl Stop {
@@ -136,11 +295,11 @@ impl Stop {
             self.clinical_supply.is_some(),
             self.bank_service.is_some(),
             self.hotel_check_in.is_some(),
-            self.hotel_escalator.is_some(),
-            self.hospital_lift.is_some(),
-            self.subway_lift.is_some(),
-            self.subway_transfer.is_some(),
-            self.interior_door.is_some(),
+            self.frames.hotel_escalator.is_some(),
+            self.frames.hospital_lift.is_some(),
+            self.frames.subway_lift.is_some(),
+            self.frames.subway_transfer.is_some(),
+            self.frames.interior_door.is_some(),
             self.pottery.is_some(),
             self.shop_stock.is_some(),
             self.cinema.is_some(),
@@ -154,20 +313,20 @@ impl Stop {
             self.curtain.is_some(),
             self.stretcher.is_some(),
             self.teaching.is_some(),
-            self.bus.is_some(),
-            self.rail.is_some(),
-            self.airport.is_some(),
-            self.airport_coach.is_some(),
-            self.airport_hall.is_some(),
-            self.airport_link.is_some(),
-            self.coach_service.is_some(),
-            self.construction.is_some(),
-            self.corrugated.is_some(),
-            self.preserves_market.is_some(),
-            self.oilseed.is_some(),
-            self.postal.is_some(),
-            self.laundry.is_some(),
-            self.library_print.is_some(),
+            self.frames.bus.is_some(),
+            self.frames.rail.is_some(),
+            self.frames.airport.is_some(),
+            self.frames.airport_coach.is_some(),
+            self.frames.airport_hall.is_some(),
+            self.frames.airport_link.is_some(),
+            self.frames.coach_service.is_some(),
+            self.frames.construction.is_some(),
+            self.frames.corrugated.is_some(),
+            self.frames.preserves_market.is_some(),
+            self.frames.oilseed.is_some(),
+            self.frames.postal.is_some(),
+            self.frames.laundry.is_some(),
+            self.frames.library_print.is_some(),
         ]
         .into_iter()
         .filter(|present| *present)
@@ -228,43 +387,7 @@ pub(crate) fn install(app: &mut App, path: &Path, world: &Sandbox) -> Result<(),
             || stop.pottery.is_some_and(|s| !s.valid())
             || stop.bank_service.is_some_and(|s| !s.valid())
             || stop.hotel_check_in.is_some_and(|w| !w.valid_at(stop.at))
-            || stop.hotel_escalator.is_some_and(|w| !w.valid_at(stop.at))
-            || stop.hospital_lift.is_some_and(|w| !w.valid_at(stop.at))
-            || stop
-                .subway_lift
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .subway_transfer
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.bus.is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.rail.is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.airport.is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .airport_coach
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .airport_hall
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .airport_link
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .coach_service
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .construction
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.corrugated.is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .preserves_market
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.oilseed.is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.postal.is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.laundry.is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop
-                .library_print
-                .is_some_and(|w| !w.valid_at(world, stop.at))
-            || stop.interior_door.is_some_and(|w| !w.valid_at(stop.at))
+            || stop.frames.invalid_at(world, stop.at)
             || stop.clinical_supply.is_some_and(|s| !s.valid_at(stop.at))
             || stop.teaching.is_some_and(|s| !s.valid_at(stop.at))
             || stop.curtain.is_some_and(|s| !s.valid_at(stop.at))
@@ -442,30 +565,8 @@ fn drive(
     let Some(stop) = visit.plan.stops.get(visit.next) else {
         return;
     };
-    let following_lift = stop
-        .hospital_lift
-        .is_some_and(|watch| watch.follows(here, visit.action_sent));
-    let following_escalator = stop
-        .hotel_escalator
-        .is_some_and(|watch| watch.follows(here));
-    let target = if following_lift
-        || following_escalator
-        || stop
-            .subway_lift
-            .is_some_and(|watch| watch.follows(&exp.world, visit.action_sent))
-        || stop.bus.is_some_and(|watch| watch.follows(&exp.world))
-        || stop
-            .rail
-            .is_some_and(|watch| watch.follows(&exp.world, visit.action_sent))
-        || stop
-            .airport
-            .is_some_and(|watch| watch.follows(&exp.world, visit.action_sent))
-        || stop
-            .airport_link
-            .is_some_and(|watch| watch.follows(&exp.world, visit.action_sent))
-        || stop
-            .coach_service
-            .is_some_and(|watch| watch.follows(&exp.world, visit.action_sent))
+    let frames = stop.frames;
+    let target = if frames.follows(&exp.world, here, visit.action_sent)
         || (stop.stretcher.is_some() && visit.stretcher_input > 0)
     {
         here
@@ -499,25 +600,6 @@ fn drive(
         let watch = stop.clinical_supply;
         let bank = stop.bank_service;
         let hotel = stop.hotel_check_in;
-        let escalator = stop.hotel_escalator;
-        let lift = stop.hospital_lift;
-        let subway_lift = stop.subway_lift;
-        let subway_transfer = stop.subway_transfer;
-        let bus = stop.bus;
-        let rail = stop.rail;
-        let airport = stop.airport;
-        let airport_coach = stop.airport_coach;
-        let airport_hall = stop.airport_hall;
-        let airport_link = stop.airport_link;
-        let coach_service = stop.coach_service;
-        let construction = stop.construction;
-        let corrugated = stop.corrugated;
-        let preserves_market = stop.preserves_market;
-        let oilseed = stop.oilseed;
-        let postal = stop.postal;
-        let laundry = stop.laundry;
-        let library_print = stop.library_print;
-        let interior_door = stop.interior_door;
         let pottery = stop.pottery;
         let teaching = stop.teaching;
         let shop_stock = stop.shop_stock;
@@ -539,7 +621,8 @@ fn drive(
         });
         let watching = stop.watches() > 0;
         let since = *visit.arrived.get_or_insert(now);
-        if bank.is_some_and(|s| !s.input_due(now - since))
+        if frames.settling(now - since)
+            || bank.is_some_and(|s| !s.input_due(now - since))
             || pottery.is_some_and(|s| !s.input_due(now - since))
         {
             return;
@@ -590,254 +673,15 @@ fn drive(
                 json!({"site":site,"step":expected,"center":pose.at,
                 "heading":pose.heading,"held":pose.held,"finished":pose.finished}),
             ));
-        } else if let Some(watch) = subway_transfer {
-            if now - since < 0.85 {
-                return;
-            }
-            match watch.observe(&exp.world) {
-                Ok(state) => handoff = Some(("subway_transfer", state)),
-                Err(error) => {
-                    eprintln!("Subway information board observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain subway information board observation: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(watch) = subway_lift {
-            match watch.observe(&mut exp, now - since, &mut visit.action_sent) {
-                Ok(Some(state)) => handoff = Some(("subway_lift", state)),
+        } else if let Some((label, observation)) = frames.sample(&mut visit, &mut exp, here, since)
+        {
+            match observation {
+                Ok(Some(state)) => handoff = Some((label, state)),
                 Ok(None) => return,
                 Err(error) => {
-                    eprintln!("Station lift observation failed at {here:?}: {error}");
+                    eprintln!("{label} observation failed at {here:?}: {error}");
                     if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain station lift observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(airport) = airport {
-            match airport.observe(&mut visit, &mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("airport", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Airport observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain airport observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(watch) = airport_coach {
-            if now - since < 0.85 {
-                return;
-            }
-            match watch.observe(&exp.world) {
-                Ok(state) => handoff = Some(("airport_coach", state)),
-                Err(error) => {
-                    eprintln!("Town interchange observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain town interchange observation: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(watch) = airport_hall {
-            if now - since < 0.85 {
-                return;
-            }
-            match watch.observe(&exp.world) {
-                Ok(state) => handoff = Some(("airport_hall", state)),
-                Err(error) => {
-                    eprintln!("Airport hall observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain airport hall observation: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(airport_link) = airport_link {
-            match airport_link.observe(&mut visit, &mut exp) {
-                Ok(Some(state)) => handoff = Some(("airport_link", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Airport shuttle observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain airport shuttle observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(coach) = coach_service {
-            match coach.observe(&mut visit, &mut exp) {
-                Ok(Some(state)) => handoff = Some(("coach_service", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Regional coach observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain regional coach observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(watch) = corrugated {
-            match watch.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("corrugated", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Corrugated observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain corrugated observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(watch) = preserves_market {
-            match watch.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("preserves_market", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Preserves observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain preserves observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(watch) = construction {
-            match watch.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("construction", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Construction observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain construction observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(watch) = oilseed {
-            match watch.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("oilseed", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Oilseed observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain oilseed observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(postal) = postal {
-            match postal.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("postal", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Postal observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain postal observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(laundry) = laundry {
-            match laundry.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("laundry", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Laundry observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain laundry observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(print) = library_print {
-            match print.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("library_print", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Library print observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain library print observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(rail) = rail {
-            match rail.observe(&mut visit, &mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("rail", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Rail observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain rail observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(bus) = bus {
-            match bus.observe(&mut exp, now - since) {
-                Ok(Some(state)) => handoff = Some(("bus", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Bus observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain bus observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(escalator) = escalator {
-            match escalator.observe(&mut visit, &mut exp, here, since) {
-                Ok(Some(state)) => handoff = Some(("hotel_escalator", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Hotel escalator observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain hotel escalator observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(lift) = lift {
-            match lift.observe(&mut visit, &mut exp, here, since) {
-                Ok(Some(state)) => handoff = Some(("hospital_lift", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Hospital lift observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain hospital lift observations: {err}");
-                    }
-                    exit.write(AppExit::error());
-                    return;
-                }
-            }
-        } else if let Some(door) = interior_door {
-            match door.sample(&mut exp, here, now - since, &mut visit.action_sent) {
-                Ok(Some(state)) => handoff = Some(("interior_door", state)),
-                Ok(None) => return,
-                Err(error) => {
-                    eprintln!("Interior door observation failed at {here:?}: {error}");
-                    if let Err(err) = visit.write_report(&exp.capture_dir) {
-                        eprintln!("Cannot retain door observations: {err}");
+                        eprintln!("Cannot retain {label} observations: {err}");
                     }
                     exit.write(AppExit::error());
                     return;
@@ -954,16 +798,7 @@ fn drive(
         if !observer.profiling() {
             capture_frame(&mut commands, &exp, &shots_name(stop));
         }
-        let here = if bus.is_some()
-            || rail.is_some()
-            || subway_lift.is_some()
-            || airport.is_some()
-            || airport_link.is_some()
-            || coach_service.is_some()
-            || postal.is_some()
-            || laundry.is_some()
-            || library_print.is_some()
-        {
+        let here = if frames.can_move_player() {
             player(&exp.world)
         } else {
             here
@@ -1130,4 +965,33 @@ fn take_walking_step(
         visit.path.clear();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_observations_keep_the_flat_route_format_and_exclusivity() {
+        let p = json!({"x": -12, "y": 4});
+        let mut stop = json!({"name": "field", "at": {"point":p, "level":0}});
+        let read = |s: &Value| serde_json::from_value::<Stop>(s.clone()).expect("valid stop");
+        assert_eq!(read(&stop).watches(), 0);
+        stop["subway_transfer"] = json!({"station":p});
+        let sign = read(&stop);
+        assert_eq!(sign.watches(), 1);
+        assert!(sign.frames.settling(0.8));
+        assert!(!sign.frames.settling(0.85));
+        assert!(!sign.frames.can_move_player());
+        stop["bus"] = json!({"line":p, "index":1, "stage":"board"});
+        assert_eq!(read(&stop).watches(), 2);
+        stop.as_object_mut()
+            .expect("stop")
+            .remove("subway_transfer");
+        let ride = read(&stop);
+        assert!(ride.frames.can_move_player());
+        assert!(!ride.frames.settling(0.0));
+        stop["bus"]["stage"] = json!("invalid");
+        assert!(serde_json::from_value::<Stop>(stop).is_err());
+    }
 }

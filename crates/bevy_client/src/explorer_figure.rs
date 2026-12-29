@@ -3,7 +3,12 @@
 use super::{Expedition, ExplorerView, IndustryActor, explorer_position};
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
 use worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION;
+mod fittings;
+pub(crate) use fittings::resident_pose;
+pub(crate) use skin::{PlayerCc0BoneRest, evaluate_player_cc0_bone_char_rot};
 
+mod operator;
+pub(crate) use operator::{CROWN, OCCIPUT, bite_offset, crown_offset};
 #[path = "explorer_skin.rs"]
 mod skin;
 pub(super) use skin::sync as sync_skin;
@@ -15,6 +20,7 @@ pub use skin::{
     player_wardrobe_spec_for_clothing, routine_prop_cubic_smoothstep_scale,
     should_wear_explorer_daypack, solve_cc0_arm_deltas,
 };
+pub(crate) mod footing;
 #[path = "explorer_walk.rs"]
 mod walk;
 pub use walk::CC0_PLAYER_HEIGHT_M;
@@ -1015,6 +1021,11 @@ pub(super) fn active_routine_props_with_variant(
         ai::utility::LeisureActivity,
         routines::atomic::{AtomicKind, BreakfastVariant, MediaChannel},
     };
+    if crate::assembly_view::station_pose(world).is_some()
+        || crate::assembly_view::eating_for(world, world.active_protagonist_id()).is_some()
+    {
+        return [None; 4];
+    }
     let protagonist_id = world.active_protagonist_id();
     let mut left = None;
     let mut right = None;
@@ -1124,6 +1135,8 @@ pub(super) fn active_routine_props_with_variant(
                         | AtomicKind::TakeShower
                         | AtomicKind::UseToilet
                         | AtomicKind::BrushTeeth
+                        | AtomicKind::WashHands
+                        | AtomicKind::WashGarment
                         | AtomicKind::ChangeClothes
                         | AtomicKind::EatMeal
                         | AtomicKind::LunchBreak
@@ -2597,7 +2610,7 @@ pub(super) struct Gait {
     driver_steer_rad: f32,
     prev_vehicle_heading: Option<f32>,
     seat_heading: f32,
-    town_contact: Option<crate::assembly_view::non_grid::TownContact>,
+    body_contact: Option<crate::assembly_view::BodyContact>,
     seated: f32,
     sleep_blend: f32,
     toilet_blend: f32,
@@ -3146,10 +3159,15 @@ pub(super) fn animate(
         gait.prev_vehicle_heading = None;
         gait.driver_steer_rad *= (-elapsed * 10.0).exp();
     }
-    let active_contact = crate::assembly_view::non_grid::town_contact(&expedition.world);
+    let active_contact = crate::assembly_view::body_contact(&expedition.world);
+    let reclining = crate::assembly_view::bed_motion(
+        &expedition.world,
+        expedition.world.active_protagonist_id(),
+    );
+    let station = crate::assembly_view::station_pose(&expedition.world);
     // Keep the old support only during stand-up, never across a floor change.
-    gait.town_contact = active_contact.or_else(|| {
-        gait.town_contact.filter(|p| {
+    gait.body_contact = active_contact.or_else(|| {
+        gait.body_contact.filter(|p| {
             p.current_floor(&expedition.world)
                 && if p.sleep {
                     gait.sleep_blend > 0.
@@ -3158,8 +3176,8 @@ pub(super) fn animate(
                 }
         })
     });
-    let fitted_bed = gait.town_contact.filter(|p| p.sleep);
-    let fitted_seat = gait.town_contact.filter(|p| !p.sleep);
+    let fitted_bed = gait.body_contact.filter(|p| p.sleep);
+    let fitted_seat = gait.body_contact.filter(|p| !p.sleep);
     let seat_heading = active_contact
         .map(|p| p.yaw)
         .or_else(|| {
@@ -3286,7 +3304,9 @@ pub(super) fn animate(
     };
     let swing = gait.phase.sin() * gait.strength;
     let beat = time.elapsed_secs();
-    let target_heading = if gait.seated > 0.05 && seat_heading.is_some() {
+    let target_heading = if let Some(panel) = station {
+        panel.yaw
+    } else if gait.seated > 0.05 && seat_heading.is_some() {
         gait.seat_heading
     } else if gait.strength < 0.08
         && let Some(face_yaw) = motion_override.as_deref().and_then(|m| m.standing_facing)
@@ -3321,7 +3341,8 @@ pub(super) fn animate(
     let (sim_atomic_kind, is_wash_hands) = resolve_player_live_atomic_and_wash(&expedition.world);
     let live_wave6_pose = resolve_player_wave6_fixture_pose(&expedition.world);
     let active_atomic_kind = sim_atomic_kind.or(gait.fixture_event_atomic);
-    let is_sleeping = gait.strength < 0.08
+    let is_sleeping = reclining.is_none()
+        && gait.strength < 0.08
         && working.is_none()
         && (expedition.world.player_bed_rest().is_some()
             || matches!(
@@ -3412,6 +3433,7 @@ pub(super) fn animate(
             active_atomic_kind.and_then(|k| match k {
                 AtomicKind::WakeUp => Some(1),
                 AtomicKind::ChangeClothes => Some(2),
+                AtomicKind::WashHands | AtomicKind::WashGarment => Some(13),
                 AtomicKind::BrushTeeth if is_wash_hands => Some(13),
                 AtomicKind::BrushTeeth => Some(3),
                 AtomicKind::MakeCoffeeMokaPot => Some(4),
@@ -3807,7 +3829,7 @@ pub(super) fn animate(
                 Some(10) => Some(AtomicKind::LeisureActivity(LeisureActivity::Gyms)),
                 Some(11) => Some(AtomicKind::LeisureActivity(LeisureActivity::Partying)),
                 Some(12) => Some(AtomicKind::TakeShower),
-                Some(13) => Some(AtomicKind::BrushTeeth),
+                Some(13) => Some(AtomicKind::WashHands),
                 Some(14) => Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping)),
                 _ => None,
             });
@@ -4085,7 +4107,7 @@ pub(super) fn animate(
                             _ => {}
                         }
                     }
-                    AtomicKind::BrushTeeth if washing_hands_pose => {
+                    AtomicKind::WashHands | AtomicKind::BrushTeeth if washing_hands_pose => {
                         let lather = (act_beat * 7.4).sin();
                         let rinse = (act_beat * 7.4).cos();
                         match *joint {
@@ -5106,6 +5128,21 @@ pub(super) fn animate(
             is_working,
             sim_posture,
         };
+        if let Some(bed) = reclining {
+            operator::recline(&mut cc0_pose, bed, 1.);
+        } else if let Some(panel) = station {
+            operator::operate(&mut cc0_pose, panel);
+        } else if let Some(meal) =
+            crate::assembly_view::eating_for(&expedition.world, protagonist_id)
+        {
+            operator::dine(&mut cc0_pose, meal, 1.);
+        } else if let Some(hand) = expedition
+            .shelf_reach
+            .as_ref()
+            .and_then(|r| r.contact(&expedition.world))
+        {
+            operator::reach_unit(&mut cc0_pose, hand);
+        }
     }
 
     // Gently lift and fade/scale warm steam wisps above mugs, moka pots, skillets & shower.
@@ -5485,7 +5522,7 @@ mod tests {
         // WashHands resolves to wash pose WITHOUT a toothbrush in hand.
         world.agents.set_current_atomic(AgentId(0), ac::WASH_HANDS);
         let (kind, wash) = resolve_player_live_atomic_and_wash(&world);
-        assert_eq!(kind, Some(AtomicKind::BrushTeeth));
+        assert_eq!(kind, Some(AtomicKind::WashHands));
         assert!(wash);
         let wash_props = active_routine_props_with_variant(&world, None);
         assert_eq!(wash_props[1], None);

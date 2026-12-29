@@ -142,6 +142,28 @@ fn two_ordinary_loops_keep_a_player_and_commuter_through_a_midride_save() {
 }
 
 #[test]
+fn only_an_arriving_or_departing_footprint_needs_a_yield_decision() {
+    // Cover stationary, arriving, departing and clear tiles without
+    // needing another generated region. Exercise both yielding outcomes.
+    for origin in [false, true] {
+        for destination in [false, true] {
+            for progress in [0.0, 0.125, 0.75] {
+                let covers = |at: f32| if at == 0.0 { origin } else { destination };
+                for held in [false, true] {
+                    let mut queried = false;
+                    let blocked = vehicle_blocks(progress, covers, || {
+                        queried = true;
+                        held
+                    });
+                    assert_eq!(blocked, covers(if held { 0. } else { progress }));
+                    assert_eq!(queried, progress != 0. && origin != destination);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_occupied_swept_cell_holds_the_bus_across_chunks_of_elapsed_time_and_restores() {
     let (mut world, id, contacts) = setup(42);
     let source = world.generator.clone();

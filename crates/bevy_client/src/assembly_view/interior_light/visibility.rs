@@ -543,7 +543,8 @@ mod tests {
     use super::{
         LINDEN_ROTATED_OBB_PAD_M, LINDEN_ROTATED_SURROUND_DIM_ALPHA,
         LINDEN_ROTATED_SURROUND_FEATHER_M, LINDEN_SURROUND_DIM_ALPHA, LINDEN_UNSEEN_ROOM_ALPHA,
-        Mask, RoomShade, RotatedFocalMask, active_rotated_focal_obb, update_targets,
+        Mask, RoomShade, RotatedFocalMask, active_rotated_focal_obb, tavern_with_patio,
+        update_targets,
     };
     use bevy::prelude::*;
     use worldgen::{
@@ -694,21 +695,8 @@ mod tests {
 
         let region = RegionalWorld::with_version(42, PCG_V3_REGION_GENERATOR_VERSION)
             .expect("v400 regional world");
-        let patio_pt = Point::new(55358, -270028);
-        let tavern = region
-            .urban_ribbon_atlas()
-            .interiors()
-            .iter()
-            .filter(|u| u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern)
-            .min_by(|a, b| {
-                let da = (f64::from(patio_pt.x) - a.frame.obb.center[0])
-                    .hypot(f64::from(patio_pt.y) - a.frame.obb.center[1]);
-                let db = (f64::from(patio_pt.x) - b.frame.obb.center[0])
-                    .hypot(f64::from(patio_pt.y) - b.frame.obb.center[1]);
-                da.total_cmp(&db)
-            })
-            .expect("Seed 42 Plate A OakAndBrassTavern")
-            .clone();
+        let (tavern, patio_pt) = tavern_with_patio(&region);
+        let tavern = tavern.clone();
         let inside_pt = Point::new(
             tavern.frame.obb.center[0].floor() as i32,
             tavern.frame.obb.center[1].floor() as i32,
@@ -750,8 +738,9 @@ mod tests {
             point: patio_pt,
             level: 0,
         }));
+        assert_eq!(world.player(), patio_pt);
         let focal_patio = active_rotated_focal_obb(&world, false, false)
-            .expect("Plate A tavern patio vantage must activate OakAndBrassTavern OBB focal mask");
+            .expect("the outdoor patio must activate its own tavern mask");
         assert_eq!(focal_patio.id, tavern.id);
         assert!(active_rotated_focal_obb(&world, false, true).is_none());
 

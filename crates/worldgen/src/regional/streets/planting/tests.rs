@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    PCG_V3_REGION_GENERATOR_VERSION as V3, Terrain,
+    CHUNK_SIZE, PCG_V3_REGION_GENERATOR_VERSION as V3, Terrain,
     regional::nav_topology::{self, StaticObstacleKind},
 };
 use std::collections::BTreeSet;
@@ -18,7 +18,23 @@ fn trunks_share_navigation_clearance_and_do_not_compete_over_chunk_borders() {
         for dz in -5..=5 {
             for dx in -5..=5 {
                 let key = ChunkCoord::new(c.x + dx, c.y + dz);
+                let candidates = w.planting_candidates(key, None);
+                let walks = w.walks_touching(key, None);
+                for t in &candidates.trees {
+                    let at = t.plant.at;
+                    assert_eq!(
+                        w.walk_touches_tile(at, None),
+                        walks.iter().any(|walk| walk.reaches(at, 0.5))
+                    );
+                }
                 let planting = w.town_planting(key, None);
+                let o = key.origin();
+                for y in 0..CHUNK_SIZE {
+                    for x in 0..CHUNK_SIZE {
+                        let q = Point::new(o.x + x, o.y + y);
+                        assert_eq!(w.town_trunk_at(q, None), planting.trunk_at(q));
+                    }
+                }
                 assert!(Arc::ptr_eq(&planting, &w.town_planting(key, None)));
                 if planting.trees.is_empty() {
                     beds += planting.beds.len();

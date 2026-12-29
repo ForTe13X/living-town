@@ -10,6 +10,17 @@ pub(crate) struct Attention {
     pub eyes: Vec2,
 }
 
+impl Attention {
+    /// A fitted task that controls the head leaves eye motion available.
+    /// Blend out the social turn for as long as the contact owns the pose.
+    pub(crate) fn follow_contact(mut self, eyes: Vec2, weight: f32) -> Self {
+        let w = weight.clamp(0., 1.);
+        self.head *= 1. - w;
+        self.eyes = self.eyes.lerp(eyes, w);
+        self
+    }
+}
+
 /// Canonical skeletal joint role for two-stage head + eyeball VOR gaze on CC0 v3 rigs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GazeJointKind {
@@ -142,6 +153,18 @@ pub(crate) fn pivot_translation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_eases_out_social_turns_and_keeps_the_eye_target() {
+        let social = attention(Some(Vec2::new(-0.71, 0.34)), false, 0.04);
+        assert_ne!(social.head, Vec2::ZERO);
+        let dish = Vec2::new(-0.04, -0.15);
+        assert_eq!(social.follow_contact(dish, 0.), social);
+        assert_eq!(social.follow_contact(dish, 0.5).head, social.head * 0.5);
+        let held = social.follow_contact(dish, 1.);
+        assert_eq!(held.head, Vec2::ZERO);
+        assert!(held.eyes.distance(dish) < 1e-6);
+    }
 
     #[test]
     fn attention_rejects_targets_behind_on_other_floors_or_out_of_range() {

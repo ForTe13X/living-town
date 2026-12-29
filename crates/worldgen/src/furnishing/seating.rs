@@ -6,7 +6,7 @@ use crate::{
     BuildingKind, BuildingPlan, Point, PropRole, PropSlot, RoomKind,
     regional::SEATING_GROUP_REGION_GENERATOR_VERSION as SINCE,
     sample,
-    storeys::{FloorCellKind, FloorEdgeKind, FloorPlan},
+    storeys::{FloorCellKind, FloorEdgeKind, FloorPlan, Passages, StairFlight},
 };
 use screen_wall::ScreenWall;
 use std::collections::{BTreeMap, BTreeSet};
@@ -317,8 +317,20 @@ pub fn seating_groups(
                 let chosen = rug_rooms.entry(anchor).or_insert(candidate);
                 *chosen = (*chosen).min(candidate);
             }
-            let additional = companion(seed, building.kind, floor, &room, &main, row.table, None)
-                .filter(|s| s.seats.iter().all(|p| !claimed.contains(p)));
+            let stairs = building
+                .resolved_storeys
+                .as_deref()
+                .map_or(&[][..], |s| s.stairs.as_slice());
+            let additional = companion(
+                seed,
+                building.kind,
+                floor.passages(stairs),
+                &room,
+                &main,
+                row.table,
+                None,
+            )
+            .filter(|s| s.seats.iter().all(|p| !claimed.contains(p)));
             groups.push(main);
             if let Some(s) = additional {
                 claimed.extend(s.seats.iter().copied());
@@ -384,12 +396,13 @@ pub fn seating_groups(
 fn companion(
     seed: u64,
     kind: BuildingKind,
-    f: &FloorPlan,
+    routes: Passages<'_>,
     room: &BTreeSet<Point>,
     primary: &SeatingGroup,
     layout_anchor: Point,
     reserved: Option<&BTreeSet<Point>>,
 ) -> Option<SeatingGroup> {
+    let f = routes.floor;
     let roll = sample(seed, SALT ^ 0x99ad, layout_anchor.x, layout_anchor.y);
     let apartment = kind == BuildingKind::Apartment;
     if primary.seats.len() != 2
@@ -482,7 +495,7 @@ fn companion(
         .map(|(_, r)| r)
         .find(|r| {
             let added: BTreeSet<_> = r.seats().filter(|p| !solid.contains(p)).collect();
-            added.is_empty() || super::room_fit::contacts_connected(f, r.left, &solid, &added)
+            added.is_empty() || super::room_fit::contacts_connected(routes, r.left, &solid, &added)
         })
         .map(|r| SeatingGroup {
             seats: r.seats().collect(),
@@ -502,12 +515,13 @@ fn companion(
 
 fn choose(
     seed: u64,
-    f: &FloorPlan,
+    routes: Passages<'_>,
     room: &BTreeSet<Point>,
     occupied: &BTreeMap<Point, PropRole>,
     protected: &BTreeSet<Point>,
     program: Option<focal::Program<'_>>,
 ) -> Option<Row> {
+    let f = routes.floor;
     let with_cabinet = program.is_none_or(|p| p.cabinet);
     let mut candidates = Vec::new();
     for &left in room {
@@ -593,7 +607,7 @@ fn choose(
             .filter(|p| !occupied.contains(p))
             .collect();
         newly_blocked.is_empty()
-            || super::room_fit::contacts_connected(f, row.left, &occupied, &newly_blocked)
+            || super::room_fit::contacts_connected(routes, row.left, &occupied, &newly_blocked)
     })
 }
 
@@ -732,7 +746,14 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
                 p.fit_sitting_room();
                 p.screen_wall = screen_wall;
             }
-            let Some(row) = choose(seed, f, &room, &occupied, &reserved, program) else {
+            let Some(row) = choose(
+                seed,
+                f.passages(&storeys.stairs),
+                &room,
+                &occupied,
+                &reserved,
+                program,
+            ) else {
                 continue;
             };
             let place = |slot: PropSlot,
@@ -757,13 +778,32 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
             // Reserve the television sightline and the low work surface before
             // looking for a secondary chair in a fitted upper sitting room.
             if let Some(p) = program.filter(|p| p.screen_wall.is_some()) {
-                p.furnish(f, &room, &mut main, &mut occupied, &mut reserved);
+                p.furnish(
+                    f,
+                    &storeys.stairs,
+                    &room,
+                    &mut main,
+                    &mut occupied,
+                    &mut reserved,
+                );
                 reserved.extend(main.viewing_lane());
             }
             let extra = screen_wall
                 .zip(chair_bays.as_ref())
-                .and_then(|(wall, eligible)| wall.window_chair(seed, f, &room, &main, eligible))
-                .or_else(|| companion(seed, b.kind, f, &room, &main, row.table, Some(&reserved)));
+                .and_then(|(wall, eligible)| {
+                    wall.window_chair(seed, f.passages(&storeys.stairs), &room, &main, eligible)
+                })
+                .or_else(|| {
+                    companion(
+                        seed,
+                        b.kind,
+                        f.passages(&storeys.stairs),
+                        &room,
+                        &main,
+                        row.table,
+                        Some(&reserved),
+                    )
+                });
             if let Some(extra) = &extra {
                 for &point in &extra.seats {
                     place(
@@ -783,7 +823,14 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
                     main.fit_rug();
                 }
                 if program.screen_wall.is_none() {
-                    program.furnish(f, &room, &mut main, &mut occupied, &mut reserved);
+                    program.furnish(
+                        f,
+                        &storeys.stairs,
+                        &room,
+                        &mut main,
+                        &mut occupied,
+                        &mut reserved,
+                    );
                 }
                 if version >= crate::regional::HOUSEPLANT_REGION_GENERATOR_VERSION {
                     main.extend_rug(f, &occupied, &reserved);

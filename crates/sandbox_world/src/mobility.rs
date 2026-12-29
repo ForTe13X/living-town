@@ -7,6 +7,7 @@ use worldgen::{
 };
 
 mod arrival;
+mod bays;
 mod doors;
 #[cfg(test)]
 mod tests;
@@ -180,6 +181,42 @@ impl Sandbox {
         })
     }
 
+    fn moving_footprint(&self, from: Point, to: Point, kind: VehicleKind) -> OrientedBox {
+        // The visible heading follows the street on oblique roads,
+        // even while cardinal inputs alternate from step to step.
+        let hint = [f64::from(to.x - from.x), f64::from(to.y - from.y)];
+        let [tx, tz] = match self.worldgen() {
+            WorldSource::Region(region) => region.road_tangent_at(to, hint).unwrap_or(hint),
+            WorldSource::Expedition(_) => hint,
+        };
+        OrientedBox {
+            center: [f64::from(to.x), f64::from(to.y)],
+            half_extents: kind.road_half_extents(),
+            angle_rad: tz.atan2(tx),
+        }
+    }
+
+    /// A commute can pause on any edge, even while looking for a bay.
+    /// Keep the walk from the frontage to the street open to the next
+    /// person. A manually controlled vehicle can still be backed out.
+    pub(crate) fn commute_step_cost(
+        &self,
+        from: Point,
+        to: Point,
+        kind: VehicleKind,
+    ) -> Option<u32> {
+        let cost = self.drive_step_cost_at_ground(from, to, kind).ok()?;
+        if let WorldSource::Region(region) = self.worldgen()
+            && region.obstructs_entrance(
+                self.moving_footprint(from, to, kind),
+                self.pinned_legacy_building(),
+            )
+        {
+            return None;
+        }
+        Some(cost)
+    }
+
     fn vehicle_clearance_cost(
         &self,
         from: Point,
@@ -187,9 +224,6 @@ impl Sandbox {
         kind: VehicleKind,
         surface: DriveSurface,
     ) -> Result<u32, DriveStepResult> {
-        let WorldSource::Region(region) = self.worldgen() else {
-            return Ok(surface.cost());
-        };
         let [length, width] = kind.road_half_extents();
         let x = f64::from(to.x);
         let z = f64::from(to.y);
@@ -199,15 +233,7 @@ impl Sandbox {
             return Err(DriveStepResult::BlockedObstacle);
         }
         if gap < length.hypot(width) + 0.05 {
-            // The visible heading follows the street on oblique roads,
-            // even while cardinal inputs alternate from step to step.
-            let hint = [f64::from(to.x - from.x), f64::from(to.y - from.y)];
-            let [tx, tz] = region.road_tangent_at(to, hint).unwrap_or(hint);
-            let body = OrientedBox {
-                center: [x, z],
-                half_extents: [length, width],
-                angle_rad: tz.atan2(tx),
-            };
+            let body = self.moving_footprint(from, to, kind);
             if obstacles.overlaps_vehicle(body, 0.04) {
                 return Err(DriveStepResult::BlockedObstacle);
             }
@@ -369,6 +395,17 @@ impl Sandbox {
         facing: u8,
         marked: bool,
     ) -> Option<Point> {
+        self.parking_exit_for(at, kind, facing, marked, None)
+    }
+
+    pub(crate) fn parking_exit_for(
+        &self,
+        at: Point,
+        kind: VehicleKind,
+        facing: u8,
+        marked: bool,
+        driver: Option<crate::agents::AgentId>,
+    ) -> Option<Point> {
         if !kind.is_player_drivable() || self.parking.vehicle_at(at).is_some() {
             return None;
         }
@@ -379,7 +416,7 @@ impl Sandbox {
             angle_rad: forward[1].atan2(forward[0]),
         };
         let street = self.street_obstacles(at.chunk());
-        if street.blocks_crossing(body, 0.3) || street.overlaps_vehicle(body, 0.08) {
+        if street.blocks_crossing(body, 0.3) || street.obstructs_stop(body) {
             return None;
         }
         if let WorldSource::Region(region) = self.worldgen()
@@ -389,31 +426,11 @@ impl Sandbox {
         {
             return None;
         }
-        // Bicycles and campers have no generated car proxy. Include
-        // their live footprint when placing the next vehicle.
-        for other in self.parking.index().parked_near(at, 9) {
-            if other.kind == VehicleKind::Car || !other.kind.is_player_drivable() {
-                continue;
-            }
-            let (c, f) = self.curb_frame(
-                other.parked_at,
-                other.kind,
-                other.facing,
-                other.bay_id.is_some(),
-            );
-            let occupied = OrientedBox {
-                center: c,
-                half_extents: other.kind.road_half_extents(),
-                angle_rad: f[1].atan2(f[0]),
-            };
-            if worldgen::obb_overlaps_sat(body, occupied, 0.25) {
-                return None;
-            }
-        }
         if kind == VehicleKind::Bicycle && !self.bike_leaves_passage(at) {
             return None;
         }
-        self.side_exit(at, kind, center, forward)
+        let crossing = driver.map_or(doors::Crossing::Survey, doors::Crossing::Alight);
+        self.door_passage(at, kind, center, forward, crossing)
     }
 
     /// The last driving edge fixes the parked body unless a marked bay

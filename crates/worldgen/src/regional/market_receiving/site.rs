@@ -64,7 +64,7 @@ pub(super) fn fit(
     market: &MarketPavilion,
     accepted: &MarketReceivingAtlas,
 ) -> Option<MarketReceiving> {
-    let anchor = world.atlas().sample(market.court.id)?.settlement?;
+    let anchor = world.atlas().catchment_at(market.court.id)?;
     let rank = sample(
         world.seed(),
         SITE_SALT,

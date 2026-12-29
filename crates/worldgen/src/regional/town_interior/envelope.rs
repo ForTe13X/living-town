@@ -50,6 +50,18 @@ impl TownSection {
             low = low.min(y);
             high = high.max(y);
         }
+        // A common street landing needs one finish height. Survey
+        // foundations directly; asking town_section for a neighbour
+        // here would re-enter the same lazy section cache.
+        for &id in world.non_grid_towns.common_entry(b.approach_world) {
+            if id != b.id
+                && let Some(other) = world.non_grid_towns.building_by_id(id)
+            {
+                for [x, z] in other.sample_points() {
+                    high = high.max(world.terrain_y_at(x, z));
+                }
+            }
+        }
         Self {
             low,
             high,

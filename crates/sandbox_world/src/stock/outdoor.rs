@@ -231,10 +231,13 @@ impl Sandbox {
         self.parked_vehicle_blocks(point) || self.fixed_outdoor_fixture_blocks(point)
     }
 
+    pub(crate) fn town_trunk_at(&self, point: Point) -> bool {
+        matches!(self.worldgen(), crate::WorldSource::Region(r)
+            if r.features().non_grid_towns && r.town_trunk_at(point,self.pinned_legacy_building()))
+    }
+
     pub(crate) fn fixed_outdoor_fixture_blocks(&self, point: Point) -> bool {
-        if matches!(self.worldgen(), crate::WorldSource::Region(r)
-                if r.features().non_grid_towns && r.town_planting(point.chunk(),self.pinned_legacy_building()).trunk_at(point))
-        {
+        if self.town_trunk_at(point) {
             return true;
         }
         if self.in_non_grid_cleared_area(point)

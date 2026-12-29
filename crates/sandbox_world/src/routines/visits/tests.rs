@@ -178,7 +178,7 @@ fn a_closed_kitchen_does_not_feed_the_waiting_customer() {
 fn a_meal_requires_one_real_portion_and_refunds_it_on_interruption() {
     let mut w = Sandbox::new(731);
     let id = w.ensure_player_agent();
-    for item in PANTRY_FOOD_PRIORITY {
+    for item in ItemKind::meal_items() {
         w.remove_agent_bag_item(id, item, u16::MAX);
     }
     assert!(w.start_agent_atomic(id, AtomicKind::EatMeal).is_err());
@@ -292,7 +292,7 @@ fn a_library_cannot_mark_attendance_or_clear_an_errand_at_a_closed_bank() {
 }
 
 fn end_shift(w: &mut Sandbox, id: AgentId) -> Vec<SkuInteractionEvent> {
-    for _ in 0..16 {
+    for _ in 0..60 {
         w.advance_inhabitants();
         w.step_agent_routine_tick(id);
     }
@@ -304,8 +304,16 @@ fn end_shift(w: &mut Sandbox, id: AgentId) -> Vec<SkuInteractionEvent> {
 }
 
 fn staffed_shop(seed: u64) -> (Sandbox, AgentId, Arc<NonGridInteriorFixtures>) {
-    let role = FacilityRole::Grocery;
-    let (mut w, _, fx) = customer(seed, Role::GroceryShop, role);
+    staffed_site(seed, Role::GroceryShop, FacilityRole::Grocery)
+}
+
+fn staffed_site(
+    seed: u64,
+    use_kind: Role,
+    role: FacilityRole,
+) -> (Sandbox, AgentId, Arc<NonGridInteriorFixtures>) {
+    let (mut w, _, fx) = customer(seed, use_kind, role);
+    w.set_clock_minute_of_day(9 * 60);
     let id = w
         .households
         .households
@@ -342,7 +350,7 @@ fn staffed_shop(seed: u64) -> (Sandbox, AgentId, Arc<NonGridInteriorFixtures>) {
         st.chain.as_ref().expect("new routine chain").workplace,
         Some(fx.door)
     );
-    st.active_goal = Some(AiGoal::RestockShelf);
+    st.active_goal = Some(employment::duty(role));
     st.active_venue_target = Some(fx.door);
     let work = AtomicKind::WorkShift;
     assert!(w.start_agent_atomic(id, work).is_err(), "remote shift");
@@ -358,7 +366,7 @@ fn staffed_shop(seed: u64) -> (Sandbox, AgentId, Arc<NonGridInteriorFixtures>) {
             .is_err()
     );
     w.start_agent_atomic(id, work)
-        .expect("start shift at the shop");
+        .expect("clock in at the assigned post");
 
     (w, id, fx)
 }
@@ -546,4 +554,141 @@ fn a_cinema_charges_one_admission_per_evening_and_lost_seats_give_no_credit() {
         assert!(routine(&reload, id).last_admission_day.is_some());
         assert!(reload.start_agent_atomic(id, action).is_err());
     }
+}
+
+#[test]
+fn hired_machine_operators_work_the_whole_hour_and_must_retain_their_tools() {
+    use FacilityRole::*;
+    for (seed, role) in [
+        (42, Bakery),
+        (573114, Factory),
+        (99173, TextileApparelWorks),
+        (42, Mill),
+        (573114, SoapPaperWorks),
+        (99173, Dairy),
+    ] {
+        let (mut w, id, fx) = staffed_site(seed, Role::WorkshopIndustrial, role);
+        let clock = |w: &Sandbox| w.agent_work_session(id).expect("live shift");
+        let terms = clock(&w);
+        let service = crate::town_business::TownService::at(&fx, terms.post).expect("machine");
+        assert!(service.is_machine(), "{seed} {role:?} {service:?}");
+        assert_eq!(terms.total_ticks, 60);
+        assert_eq!(terms.site, fx.door);
+        let payee = AccountId::for_agent(w.economy_agent_id(id));
+        let cash = w.economy.accounts.balance(payee);
+        let tick = |w: &mut Sandbox| {
+            w.advance_inhabitants();
+            w.step_agent_routine_tick(id);
+        };
+        for _ in 0..41 {
+            tick(&mut w);
+        }
+        assert_eq!(clock(&w).remaining_ticks, 19);
+        let save = w.to_binary().expect("save employed worker");
+        for reason in ["power", "lease", "materials"] {
+            let mut interrupted = w.restore_matching_binary(&save).expect("load");
+            match reason {
+                "power" => interrupted.set_district_power(Some(fx.door), false),
+                "lease" => {
+                    let key = routine(&interrupted, id).claimed_affordance.expect("claim");
+                    interrupted.ai_affordances_mut().release_affordance(id, key);
+                }
+                _ => {
+                    let input = role.production_line().expect("industrial producer").inputs[0]
+                        .to_item_kind();
+                    interrupted
+                        .economy
+                        .spoilage
+                        .consume_from_site(fx.door, input, u16::MAX);
+                }
+            }
+            tick(&mut interrupted);
+            assert!(
+                routine(&interrupted, id).active_shift.is_none(),
+                "{role:?} {reason}"
+            );
+            for _ in 0..18 {
+                tick(&mut interrupted);
+            }
+            assert_eq!(interrupted.economy.accounts.balance(payee), cash);
+        }
+        let mut w = w.restore_matching_binary(&save).expect("resume staff");
+        for _ in 0..18 {
+            tick(&mut w);
+        }
+        assert_eq!(clock(&w).remaining_ticks, 1);
+        assert_eq!(w.economy.accounts.balance(payee), cash);
+        tick(&mut w);
+        assert!(w.agent_work_session(id).is_none());
+        assert_eq!(w.economy.accounts.balance(payee), cash + terms.wage_cents);
+        assert_eq!(
+            w.economy.production.facility_work_hours.get(&fx.door),
+            Some(&1.0)
+        );
+        w.step_economy_ticks(1);
+        assert_eq!(w.economy.production.factories[&fx.door].total_produced, 4);
+        eprintln!(
+            "{seed} {role:?} rostered {id:?} at {:?}, {} cents",
+            terms.post, terms.wage_cents
+        );
+    }
+}
+
+#[test]
+fn a_shopper_can_reduce_the_order_but_cannot_combine_two_short_balances() {
+    // Change the budget after selecting a shelf. The visit still quotes
+    // the same item and has to settle against one payer at the till.
+    let mut large_shelves = 0;
+    for (seed, affordable) in [(42, true), (573114, false), (99173, true)] {
+        let (mut w, id, fx) = customer(seed, Role::GroceryShop, FacilityRole::Grocery);
+        let goal = AiGoal::ShopGroceries;
+        let order = arrive(
+            &mut w,
+            id,
+            goal,
+            fx.door,
+            AtomicKind::LeisureActivity(LeisureActivity::Shopping),
+        );
+        let item = order.item.expect("bound shelf item");
+        let unit = w.economy.prices.price_cents(fx.door, item);
+        assert!(unit > 1);
+        if affordable && w.displayed_units(order, item) > 1 {
+            large_shelves += 1;
+        }
+        let before = w.economy.spoilage.site_qty(fx.door, item);
+        let personal = AccountId::for_agent(w.economy_agent_id(id));
+        let family = AccountId::Household(w.household_of(id).expect("buyer").id);
+        let till = AccountId::Business(fx.door);
+        let cash = w.economy.accounts.balance(till);
+        for (account, limit) in [
+            (personal, unit - 1),
+            (family, unit - i64::from(!affordable)),
+        ] {
+            let excess = w.economy.accounts.balance(account) - limit;
+            w.economy
+                .accounts
+                .transfer(account, AccountId::Player, excess)
+                .expect("other expenses");
+        }
+        let sum = w.economy.accounts.sum_all_balances();
+        let _ = w.drain_interaction_fx().count();
+        let bills = finish(&mut w, id);
+        let quantity = u16::from(affordable);
+        assert_eq!(bills.len(), usize::from(quantity));
+        assert_eq!(
+            before - w.economy.spoilage.site_qty(fx.door, item),
+            quantity
+        );
+        assert_eq!(
+            w.economy.accounts.balance(till) - cash,
+            i64::from(quantity) * unit
+        );
+        assert_eq!(w.economy.accounts.balance(personal), unit - 1);
+        assert_eq!(
+            w.economy.accounts.balance(family),
+            if affordable { 0 } else { unit - 1 }
+        );
+        assert_eq!(w.economy.accounts.sum_all_balances(), sum);
+    }
+    assert!(large_shelves > 0);
 }

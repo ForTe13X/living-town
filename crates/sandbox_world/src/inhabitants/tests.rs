@@ -369,6 +369,38 @@ fn public_reception_seats_cannot_restore_a_domestic_break() {
 }
 
 #[test]
+fn site_staff_do_not_take_a_second_step_in_the_crowd() {
+    let mut world = shop(42, Point::new(73542, -187609));
+    let mut previous = std::collections::BTreeMap::new();
+    let mut moves = 0;
+    for tick in 0..80 {
+        world.advance_inhabitants();
+        let staff = world.inhabitants();
+        for resident in &staff {
+            let id = world.agents.slot_for_stable_id(resident.id).unwrap();
+            assert_eq!(world.agent_position(id), resident.at);
+            let k = world.agents.get_kinematic_mut(id).unwrap();
+            if let Some(old) = previous.insert(id, resident.at)
+                && old != resident.at
+            {
+                moves += 1;
+                // Mimic a pre-existing goal left behind after a site step.
+                k.goal_x = old.point.x;
+                k.goal_y = old.point.y;
+            }
+        }
+        world.step_crowd_tiers(tick % 2 == 0);
+        for resident in &staff {
+            let id = world.agents.slot_for_stable_id(resident.id).unwrap();
+            assert_eq!(world.agent_position(id), resident.at);
+            let k = world.agents.get_kinematic(id).unwrap();
+            assert_eq!(Point::new(k.goal_x, k.goal_y), resident.at.point);
+        }
+    }
+    assert!(moves > 0);
+}
+
+#[test]
 fn shop_staff_walk_work_and_conserve_parcels_across_a_cold_load() {
     let mut world = shop(42, Point::new(73542, -187609));
     let initial = units(&world.active_stock());
@@ -1542,4 +1574,88 @@ fn lower_floor_workshop_can_supply_its_bench_across_a_cellar_door() {
     );
     let restored = Sandbox::from_json(&world.to_json().unwrap()).unwrap();
     assert_eq!(restored.inhabitants(), staff);
+}
+
+#[test]
+fn a_visit_and_a_lease_share_one_signed_residential_address() {
+    use crate::urban_demographics::DwellingOffer;
+
+    let mut private_stairs = 0;
+    for (seed, version) in [(42, 300), (731, 300), (573114, 300), (99173, 215)] {
+        let mut leased = Sandbox::new_region_version(seed, version).unwrap();
+        let mut visited = Sandbox::new_region_version(seed, version).unwrap();
+        leased.populate_regional_living_world(128);
+        let mut homes = Vec::new();
+        for hh in leased.households() {
+            homes.push((hh.building, hh.home, hh.home));
+            if let Some((_, bed)) = leased.home_service(
+                hh.members[0].agent,
+                crate::ai::affordances::AffordanceKind::Bed,
+            ) && bed.level != hh.home.level
+            {
+                homes.push((hh.building, hh.home, bed));
+            }
+        }
+        homes.sort_by_key(|(_, home, at)| home.level == at.level);
+        let mut known = Vec::new();
+        for (building, home, at) in homes {
+            if !visited.teleport_to_storey(at) {
+                continue;
+            }
+            let Some(key) = Address::current(&visited) else {
+                continue;
+            };
+            let offer = DwellingOffer {
+                building,
+                bedrooms: 2,
+                monthly_rent_usd: 600.,
+                transect: worldgen::regional::TransectZone::T4GeneralUrban,
+                dist_transit_m: 60.,
+                dist_school_m: 100.,
+                dist_park_m: 80.,
+                culture_tag: 0,
+            };
+            let has_listing = |w: &mut Sandbox| {
+                w.listings(std::slice::from_ref(&offer))
+                    .iter()
+                    .any(|listing| listing.unit.lease.contains(home))
+            };
+            if !has_listing(&mut visited) {
+                continue;
+            }
+            visited.advance_inhabitants();
+            if !visited.life.has_occupants(key) {
+                continue;
+            }
+            assert!(!has_listing(&mut visited));
+            assert!(leased.teleport_to_storey(at));
+            assert_eq!(Address::current(&leased), Some(key));
+            leased.advance_inhabitants();
+            assert!(key.leased(&leased));
+            assert!(!leased.life.has_occupants(key));
+            private_stairs += usize::from(at.level != home.level);
+            known.push((building, home, at, key, visited.resident_count_here()));
+            if known.len() >= 4 && known.iter().any(|(_, h, p, _, _)| h == p && p.level > 0) {
+                break;
+            }
+        }
+        assert!(
+            !known.is_empty(),
+            "no matching residential rosters for {seed}"
+        );
+        visited.populate_regional_living_world(160);
+        for (building, home, at, key, size) in known {
+            assert!(visited.teleport_to_storey(at));
+            assert!(!visited.households().iter().any(|h| h.home == home));
+            assert_eq!(visited.resident_count_here(), size);
+            assert!(
+                !key.leased(&visited),
+                "duplicate at {seed} {building:?} {home:?}"
+            );
+        }
+    }
+    assert!(
+        private_stairs > 0,
+        "must exercise more than the pantry floor"
+    );
 }

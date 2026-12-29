@@ -121,10 +121,15 @@ impl DoorwayQueueManager {
     /// Remove stale queue entries for agents that are no longer alive or no longer
     /// within doorway approach range (`<= 2` tiles to accommodate `1.2 m` exterior standoff).
     pub fn prune_stale(&mut self, kinematics: &[AgentKinematic]) {
-        self.prune_subset(kinematics, None);
+        self.prune_subset(kinematics, None, |_, _, _| true);
     }
 
-    fn prune_subset(&mut self, kinematics: &[AgentKinematic], slots: Option<&[usize]>) {
+    fn prune_subset(
+        &mut self,
+        kinematics: &[AgentKinematic],
+        slots: Option<&[usize]>,
+        mut keep: impl FnMut(AgentId, &AgentKinematic, StoreyPosition) -> bool,
+    ) {
         if self.queues.is_empty() {
             return;
         }
@@ -143,7 +148,7 @@ impl DoorwayQueueManager {
                     return false;
                 }
                 let dist = k.pos_x.abs_diff(door.point.x) + k.pos_y.abs_diff(door.point.y);
-                dist <= 2
+                dist <= 2 && keep(*id, k, door)
             });
             state
                 .exiting_agents
@@ -237,6 +242,7 @@ struct OccSlot {
 #[derive(Clone, Debug, Default)]
 struct FlatTileOccTable {
     slots: Vec<OccSlot>,
+    next_in_line: Vec<u32>,
     epoch_gen: u32,
 }
 
@@ -246,6 +252,7 @@ impl FlatTileOccTable {
         if self.slots.len() < needed {
             self.slots.clear();
             self.slots.resize(needed, OccSlot::default());
+            self.next_in_line.resize(needed, u32::MAX);
             self.epoch_gen = 1;
             return;
         }
@@ -263,7 +270,18 @@ impl FlatTileOccTable {
 
     #[inline(always)]
     fn add_occupant(&mut self, pos: StoreyPosition, slot_idx: usize) -> u32 {
-        let key = pack_storey_occ_key(pos);
+        let slot = self.slot_for(pack_storey_occ_key(pos));
+        let val = self.slots[slot].val;
+        let occupants = (val & 0xFFFF) as usize ^ slot_idx;
+        let count = ((val >> 16) as u16).saturating_add(1);
+        self.slots[slot].val = Self::pack_val(self.epoch_gen, count, occupants);
+        slot as u32
+    }
+
+    /// Slots keep their keys for the whole minute. Origins and proposed
+    /// destinations together take at most half the table.
+    #[inline(always)]
+    fn slot_for(&mut self, key: u64) -> usize {
         let len = self.slots.len();
         let mask = len - 1;
         let shift = 64 - len.trailing_zeros();
@@ -273,16 +291,14 @@ impl FlatTileOccTable {
             let entry = self.slots[slot];
             if ((entry.val >> 32) as u32) != cur_gen {
                 self.slots[slot] = OccSlot {
-                    val: Self::pack_val(cur_gen, 1, slot_idx),
+                    val: Self::pack_val(cur_gen, 0, 0),
                     key,
                 };
-                return slot as u32;
+                self.next_in_line[slot] = u32::MAX;
+                return slot;
             }
             if entry.key == key {
-                let occupants = (entry.val & 0xFFFF) as usize ^ slot_idx;
-                let cnt = (((entry.val >> 16) & 0xFFFF) as u16).saturating_add(1);
-                self.slots[slot].val = Self::pack_val(cur_gen, cnt, occupants);
-                return slot as u32;
+                return slot;
             }
             slot = (slot + 1) & mask;
         }
@@ -300,38 +316,6 @@ impl FlatTileOccTable {
                 let occupants = (entry.val & 0xFFFF) as usize ^ slot_idx;
                 self.slots[slot].val = Self::pack_val(cur_gen, cnt - 1, occupants);
             }
-        }
-    }
-
-    /// Single-probe check-and-insert for Pass 1: inserts `(key, slot_idx)` and returns `Some(slot)`
-    /// if and only if `key` is currently unoccupied, avoiding double probing (`contains` + `insert`).
-    #[inline(always)]
-    fn try_insert_if_vacant(&mut self, key: u64, slot_idx: usize) -> Option<u32> {
-        let len = self.slots.len();
-        let mask = len - 1;
-        let shift = 64 - len.trailing_zeros();
-        let cur_gen = self.epoch_gen;
-        let mut slot = occ_fib_slot(key, shift) & mask;
-        let mut tombstone: Option<usize> = None;
-        loop {
-            let entry = self.slots[slot];
-            if ((entry.val >> 32) as u32) != cur_gen {
-                let target = tombstone.unwrap_or(slot);
-                self.slots[target] = OccSlot {
-                    val: Self::pack_val(cur_gen, 1, slot_idx),
-                    key,
-                };
-                return Some(target as u32);
-            }
-            let cnt = ((entry.val >> 16) & 0xFFFF) as u16;
-            if cnt == 0 {
-                if tombstone.is_none() {
-                    tombstone = Some(slot);
-                }
-            } else if entry.key == key {
-                return None;
-            }
-            slot = (slot + 1) & mask;
         }
     }
 
@@ -405,6 +389,68 @@ impl CrowdSteerScratch {
         s
     }
 
+    /// A legal proposal lost the destination to another occupant.
+    /// A denied latch or a failed clearance check never made a proposal.
+    pub(crate) fn waiting_for_space(&self, index: usize) -> bool {
+        self.desired_keys[index] != 0 && self.moved_epoch[index] != self.epoch
+    }
+
+    /// Each admitted step competes for exactly one place, including
+    /// vertical moves. A newly vacated place releases its own follower.
+    /// Each person can move once, independent of crowd size or ID order.
+    fn advance_lines(
+        &mut self,
+        kinematics: &mut [AgentKinematic],
+        mut finish: impl FnMut(usize, StoreyPosition, StoreyPosition),
+    ) -> usize {
+        let occ = &mut self.tile_occ;
+        self.next_movers.clear();
+        for &id in &self.active_movers {
+            let idx = id as usize;
+            let slot = occ.slot_for(self.desired_keys[idx]);
+            let first = occ.next_in_line[slot];
+            if first == u32::MAX {
+                if occ.slot_count(slot as u32) == 0 {
+                    self.next_movers.push(slot as u32);
+                }
+            } else if kinematics[first as usize].blocked_ticks >= kinematics[idx].blocked_ticks {
+                // Equal waits preserve the store's stable actor order.
+                continue;
+            }
+            occ.next_in_line[slot] = id;
+        }
+        let mut n = 0;
+        while let Some(target) = self.next_movers.pop() {
+            let idx = occ.next_in_line[target as usize] as usize;
+            debug_assert_ne!(self.moved_epoch[idx], self.epoch);
+            debug_assert_eq!(occ.slot_count(target), 0);
+            let from = self.home_occ_slot[idx];
+            let k = &mut kinematics[idx];
+            let to = unpack_storey_occ_key(self.desired_keys[idx]);
+            finish(
+                idx,
+                StoreyPosition {
+                    point: Point::new(k.pos_x, k.pos_y),
+                    level: k.level,
+                },
+                to,
+            );
+            occ.set_slot_single(target, idx);
+            self.home_occ_slot[idx] = target;
+            self.moved_epoch[idx] = self.epoch;
+            apply_move(k, to);
+            n += 1;
+
+            occ.decrement_at_slot(from as usize, idx);
+            if occ.slot_count(from) == 0 && occ.next_in_line[from as usize] != u32::MAX {
+                self.next_movers.push(from);
+            }
+        }
+        self.active_movers
+            .retain(|&id| self.moved_epoch[id as usize] != self.epoch);
+        n
+    }
+
     /// After empty tiles and head-on pairs have cleared, a whole file
     /// can still be waiting on itself around a corner. In a component of
     /// single-occupant tiles each mover has at most one successor. Commit
@@ -476,6 +522,7 @@ impl CrowdSteerScratch {
     /// Current heap capacity in bytes held by this scratch instance (`0` reallocation growth check).
     pub fn heap_capacity_bytes(&self) -> usize {
         self.tile_occ.slots.capacity() * std::mem::size_of::<OccSlot>()
+            + self.tile_occ.next_in_line.capacity() * 4
             + self.home_occ_slot.capacity() * 4
             + self.desired_keys.capacity() * 8
             + self.moved_epoch.capacity() * 4
@@ -625,7 +672,33 @@ pub(crate) fn step_resident_movements(
     if count == 0 {
         return stats;
     }
-    doors.prune_subset(kinematics, slots);
+    doors.prune_subset(kinematics, slots, |id, k, door| {
+        if Some(id) == controlled {
+            return false;
+        }
+        let from = StoreyPosition {
+            point: Point::new(k.pos_x, k.pos_y),
+            level: k.level,
+        };
+        // A tile threshold remains occupied until the move succeeds. Its
+        // previous entrant no longer needs priority for entering it. The
+        // vacancy pass below can let the next person follow on that tick.
+        if from == door && doorway(from, from).is_some_and(|d| d.anchor == door) {
+            return false;
+        }
+        // A reserved leg can change while the walker is still within two
+        // tiles. Do not let an abandoned request keep a live queue waiting.
+        let goal = StoreyPosition {
+            point: Point::new(k.goal_x, k.goal_y),
+            level: k.level,
+        };
+        let next = route(id).map_or(goal, |edge| edge.to);
+        if next.level != from.level {
+            return false;
+        }
+        !crate::cardinal_neighbors(from.point, next.point)
+            || doorway(from, next).is_some_and(|d| d.anchor == door)
+    });
 
     scratch.tile_occ.prepare(count);
     if scratch.home_occ_slot.len() < count {
@@ -902,54 +975,20 @@ pub(crate) fn step_resident_movements(
         }
     }
 
-    // Pass 1: Worklist-compacted moves into unoccupied tiles (advances trains in ascending `idx` order).
+    // Propagate each available space once through its waiting line.
     let has_doors = !doors.queues.is_empty();
-    let max_sweeps = if count > 256 { 2 } else { count.min(16) };
-    for _sweep in 0..max_sweeps {
-        let mut moved_this_sweep = 0_usize;
-        scratch.next_movers.clear();
-        for i in 0..scratch.active_movers.len() {
-            let idx = scratch.active_movers[i] as usize;
-            let target_key = scratch.desired_keys[idx];
-            if target_key == 0 {
-                continue;
+    stats.moves += scratch.advance_lines(kinematics, |i, from, to| {
+        if has_doors {
+            if let Some(door) = doorway(from, from) {
+                doors.release_slot(door.anchor, actor(i));
             }
-            if let Some(new_slot) = scratch.tile_occ.try_insert_if_vacant(target_key, idx) {
-                if has_doors {
-                    let from = StoreyPosition {
-                        point: Point::new(kinematics[idx].pos_x, kinematics[idx].pos_y),
-                        level: kinematics[idx].level,
-                    };
-                    let to = unpack_storey_occ_key(target_key);
-                    if let Some(door) = doorway(from, from) {
-                        doors.release_slot(door.anchor, actor(idx));
-                    }
-                    if let Some(door) = doorway(from, to)
-                        && door.anchor != to
-                    {
-                        doors.release_slot(door.anchor, actor(idx));
-                    }
-                }
-                scratch
-                    .tile_occ
-                    .decrement_at_slot(scratch.home_occ_slot[idx] as usize, idx);
-                scratch.home_occ_slot[idx] = new_slot;
-                apply_move(&mut kinematics[idx], unpack_storey_occ_key(target_key));
-                scratch.moved_epoch[idx] = epoch;
-                stats.moves += 1;
-                moved_this_sweep += 1;
-            } else {
-                scratch.next_movers.push(idx as u32);
+            if let Some(door) = doorway(from, to)
+                && door.anchor != to
+            {
+                doors.release_slot(door.anchor, actor(i));
             }
         }
-        std::mem::swap(&mut scratch.active_movers, &mut scratch.next_movers);
-        if moved_this_sweep == 0
-            || scratch.active_movers.is_empty()
-            || (count > 256 && moved_this_sweep * 16 < scratch.active_movers.len())
-        {
-            break;
-        }
-    }
+    });
 
     // Pass 2: Corridor swap-move ONLY over remaining unmoved candidates in ascending `idx` order.
     for i in 0..scratch.active_movers.len() {
@@ -1016,16 +1055,21 @@ pub(crate) fn step_resident_movements(
         let other_idle_at_goal = scratch.desired_keys[other_idx] == 0
             && kinematics[other_idx].pos_x == kinematics[other_idx].goal_x
             && kinematics[other_idx].pos_y == kinematics[other_idx].goal_y;
-        // Only swap past an idle-at-goal agent when `idx` is passing *beyond* `target` along its
-        // movement axis (never swapping directly onto a shared final goal tile, which oscillates!).
-        let passing_beyond_target = route(actor(idx)).is_some_and(|edge| edge.may_pass_idle)
-            || step_dx * (kinematics[idx].goal_x - target.point.x)
-                + step_dy * (kinematics[idx].goal_y - target.point.y)
-                > 0;
+        // A reserved route has already waited and tried a detour before
+        // asking to pass. Its one-step goal can reset between slices. For
+        // unplanned travel, require a prior wait and a goal past this tile.
+        let can_pass = route(actor(idx)).map_or_else(
+            || {
+                kinematics[idx].blocked_ticks > 0
+                    && step_dx * (kinematics[idx].goal_x - target.point.x)
+                        + step_dy * (kinematics[idx].goal_y - target.point.y)
+                        > 0
+            },
+            |edge| edge.may_pass_idle,
+        );
         let allow_idle_swap = other_idle_at_goal
             && route(actor(other_idx)).is_none()
-            && passing_beyond_target
-            && kinematics[idx].blocked_ticks >= 1
+            && can_pass
             && here_door.is_none()
             && target_door.is_none();
         // A queued resident may only take the reverse edge they actually
@@ -1183,6 +1227,161 @@ mod tests {
     use super::*;
     use crate::agents::FLAG_IN_TRANSIT;
     use worldgen::RoadTier;
+
+    #[test]
+    fn a_changed_route_and_a_refused_latch_cede_the_front_without_granting_access() {
+        use std::cell::Cell;
+
+        for level in [-1, 0, 4] {
+            let at = |x, y| StoreyPosition {
+                point: Point::new(x, y),
+                level,
+            };
+            let door = at(0, 0);
+            let queue = [AgentId(4), AgentId(24), AgentId(38)];
+            let steps = [(at(-1, 0), at(-2, 0)), (at(0, -1), door), (at(1, 0), door)];
+            let mut local = steps.map(|(from, to)| AgentKinematic {
+                flags: FLAG_ALIVE | FLAG_IN_TRANSIT,
+                pos_x: from.point.x,
+                pos_y: from.point.y,
+                goal_x: to.point.x,
+                goal_y: to.point.y,
+                level,
+                ..Default::default()
+            });
+            let mut gates = DoorwayQueueManager::default();
+            for id in queue {
+                gates.request_slot(door, id);
+            }
+            let index = |id| {
+                queue
+                    .iter()
+                    .position(|&x| x == id)
+                    .expect("registered actor")
+            };
+            let opened = Cell::new(false);
+            let mut requests = Vec::new();
+            let stats = step_resident_movements(
+                &mut local,
+                Some(&[4, 24, 38]),
+                &mut gates,
+                &[],
+                &mut CrowdSteerScratch::default(),
+                None,
+                |id| {
+                    let (from, to) = steps[index(id)];
+                    Some(RouteEdge {
+                        from,
+                        to,
+                        may_pass_idle: false,
+                    })
+                },
+                |id, from, to| id != queue[1] && steps[index(id)] == (from, to),
+                |_, to| {
+                    (to == door).then_some(DoorState {
+                        anchor: door,
+                        open: opened.get(),
+                    })
+                },
+                |id, _, at| {
+                    assert_eq!(at, door);
+                    requests.push(id);
+                    opened.set(id == queue[2]);
+                    opened.get()
+                },
+                |_| panic!("occupied threshold"),
+            );
+            assert_eq!(stats.moves, 2);
+            assert_eq!(stats.doors_opened, 1);
+            assert_eq!(requests, [queue[1], queue[2]]);
+            assert_eq!(gates.queue_position(door, queue[0]), None);
+            assert_eq!(gates.queue_position(door, queue[1]), None);
+            assert_eq!(gates.queue_position(door, queue[2]), Some(0));
+            assert_eq!(
+                local.map(|k| at(k.pos_x, k.pos_y)),
+                [steps[0].1, steps[1].0, door]
+            );
+        }
+    }
+
+    #[test]
+    fn vacancy_reaches_the_back_of_a_line_in_one_minute_at_any_crowd_size() {
+        let mut scratch = CrowdSteerScratch::with_capacity(4096);
+        let bytes = scratch.heap_capacity_bytes();
+        for (count, level) in [(9, -1), (256, 0), (257, 7), (4096, 1)] {
+            for reverse in [false, true] {
+                let mut line: Vec<_> = (0..count)
+                    .map(|x| AgentKinematic {
+                        flags: FLAG_ALIVE,
+                        pos_x: x,
+                        pos_y: 4,
+                        goal_x: x + 1,
+                        goal_y: 4,
+                        level,
+                        ..Default::default()
+                    })
+                    .collect();
+                if reverse {
+                    line.reverse();
+                }
+                let stats = step_resident_movements(
+                    &mut line,
+                    None,
+                    &mut DoorwayQueueManager::default(),
+                    &[],
+                    &mut scratch,
+                    None,
+                    |_| None,
+                    |_, _, _| true,
+                    |_, _| None,
+                    |_, _, _| false,
+                    |_| {},
+                );
+                assert_eq!(stats.moves, count as usize, "{count} {level} {reverse}");
+                assert!(line.iter().all(|k| k.pos_x == k.goal_x && k.level == level));
+                assert_eq!(scratch.heap_capacity_bytes(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn older_wait_wins_a_merge_and_a_shared_cell_is_vacant_only_after_the_last_exit() {
+        let walker = |x, y, dx, dy, wait| AgentKinematic {
+            flags: FLAG_ALIVE,
+            pos_x: x,
+            pos_y: y,
+            goal_x: x + dx,
+            goal_y: y + dy,
+            blocked_ticks: wait,
+            ..Default::default()
+        };
+        for locked in [false, true] {
+            let mut line = [
+                walker(-1, 0, 1, 0, 0),
+                walker(0, -1, 0, 1, 4),
+                walker(0, 0, 1, 0, 1),
+                walker(0, 0, 0, 1, 0),
+                walker(0, -2, 0, 1, 1),
+            ];
+            let stats = step_resident_movements(
+                &mut line,
+                None,
+                &mut DoorwayQueueManager::default(),
+                &[],
+                &mut CrowdSteerScratch::default(),
+                None,
+                |_| None,
+                |id, _, _| !locked || id != AgentId(3),
+                |_, _| None,
+                |_, _, _| false,
+                |_| {},
+            );
+            assert_eq!(stats.moves, if locked { 1 } else { 4 });
+            assert_eq!(line[0].pos_x, -1);
+            assert_eq!(line[1].pos_y, if locked { -1 } else { 0 });
+            assert_eq!(line[4].pos_y, if locked { -2 } else { -1 });
+        }
+    }
 
     #[test]
     fn departures_keep_the_remaining_occupant_identifiable() {

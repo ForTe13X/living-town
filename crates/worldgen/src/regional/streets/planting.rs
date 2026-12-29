@@ -3,7 +3,7 @@
 //! independently of which side of a chunk boundary streams first.
 use super::{RegionalWorld, point_to_seg_dist_sq_2d};
 use crate::{
-    CHUNK_SIZE, ChunkCoord, Point,
+    ChunkCoord, Point,
     regional::{ParcelUse, ParkPlant, ParkPlantKind, nav_topology::StreetFixtureKind2D},
 };
 use std::sync::Arc;
@@ -32,19 +32,18 @@ impl TownTree {
         )
     }
 
+    fn radius(self) -> u32 {
+        match self.site {
+            TreeSite::StreetPit | TreeSite::Courtyard => 2,
+            TreeSite::Park | TreeSite::Garden => 4,
+        }
+    }
+
     fn crowded_by(self, other: Self) -> bool {
-        let a = self.plant;
-        let b = other.plant;
-        let dx = a.at.x.abs_diff(b.at.x);
-        let dz = a.at.y.abs_diff(b.at.y);
-        let clearance = if matches!(self.site, TreeSite::StreetPit | TreeSite::Courtyard)
-            || matches!(other.site, TreeSite::StreetPit | TreeSite::Courtyard)
-        {
-            3
-        } else {
-            5
-        };
-        dx < clearance && dz < clearance && other.rank() < self.rank()
+        let a = self.plant.at;
+        let b = other.plant.at;
+        let r = self.radius().min(other.radius());
+        a.x.abs_diff(b.x) <= r && a.y.abs_diff(b.y) <= r && other.rank() < self.rank()
     }
 }
 
@@ -71,43 +70,52 @@ impl RegionalWorld {
             })
     }
 
+    /// Most queried tiles never had a tree candidate. In particular, testing
+    /// an entrance must not build all adjacent gardens and their front walks.
+    pub fn town_trunk_at(&self, p: Point, pinned: Option<Point>) -> bool {
+        self.planting_candidates(p.chunk(), pinned).trunk_at(p)
+            && self.town_planting(p.chunk(), pinned).trunk_at(p)
+    }
+
+    fn tree_fits(&self, tree: TownTree, pinned: Option<Point>, here: &TownPlanting) -> bool {
+        let p = tree.plant.at;
+        if self.walk_touches_tile(p, pinned) {
+            return false;
+        }
+        // Competition uses the eligible raw candidates, never a neighbour's
+        // winners. That breaks recursive loads and resolves seams in either order.
+        let blocks = |other: &TownTree| {
+            tree.crowded_by(*other) && !self.walk_touches_tile(other.plant.at, pinned)
+        };
+        if here.trees.iter().any(blocks) {
+            return false;
+        }
+        let margin = tree.radius() as i32;
+        let lo = Point::new(p.x - margin, p.y - margin).chunk();
+        let hi = Point::new(p.x + margin, p.y + margin).chunk();
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let c = ChunkCoord::new(x, y);
+                if c != p.chunk() && self.planting_candidates(c, pinned).trees.iter().any(blocks) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn town_planting(&self, c: ChunkCoord, pinned: Option<Point>) -> Arc<TownPlanting> {
         self.street_cache.planting.get_or_init((c, pinned), || {
             let here = self.planting_candidates(c, pinned);
             if here.trees.is_empty() {
                 return here;
             }
-            let mut selected = Vec::new();
-            let mut border = Vec::new();
-            let origin = c.origin();
-            for &tree in &here.trees {
-                let p = tree.plant.at;
-                if here.trees.iter().any(|&t| tree.crowded_by(t)) {
-                    continue;
-                }
-                let margin = |d: i32| !(4..CHUNK_SIZE - 4).contains(&d);
-                if margin(p.x - origin.x) || margin(p.y - origin.y) {
-                    if border.is_empty() {
-                        for dy in -1..=1 {
-                            for dx in -1..=1 {
-                                if (dx, dy) != (0, 0) {
-                                    border.push(self.planting_candidates(
-                                        ChunkCoord::new(c.x + dx, c.y + dy),
-                                        pinned,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if border
-                        .iter()
-                        .any(|plan| plan.trees.iter().any(|&t| tree.crowded_by(t)))
-                    {
-                        continue;
-                    }
-                }
-                selected.push(tree);
-            }
+            let selected: Vec<_> = here
+                .trees
+                .iter()
+                .copied()
+                .filter(|&tree| self.tree_fits(tree, pinned, &here))
+                .collect();
             if selected.len() == here.trees.len() {
                 return here;
             }

@@ -770,8 +770,7 @@ impl OuterRuralVillageAtlas {
         for (town_idx, town) in towns.into_iter().enumerate() {
             let before_interiors = out.rural_interiors.len();
             let chain_ok = build_outer_rural_ring_for_town(
-                world.seed,
-                &world.atlas,
+                world,
                 urban,
                 town_idx as u8,
                 town,
@@ -953,8 +952,7 @@ impl OuterRuralVillageAtlas {
 
 #[allow(clippy::too_many_arguments)]
 fn build_outer_rural_ring_for_town(
-    seed: u64,
-    atlas_ref: &RegionAtlas,
+    world: &RegionalWorld,
     urban: &UrbanRibbonAtlas,
     town_index: u8,
     town: Settlement,
@@ -964,6 +962,8 @@ fn build_outer_rural_ring_for_town(
     next_building_id: &mut u64,
     next_socket_id: &mut u64,
 ) -> bool {
+    let seed = world.seed;
+    let atlas_ref = &world.atlas;
     let cx = f64::from(town.center.x);
     let cz = f64::from(town.center.y);
     let base_radius = f64::from(town.radius).clamp(110.0, 420.0) * 0.42;
@@ -1172,7 +1172,7 @@ fn build_outer_rural_ring_for_town(
                             storeys,
                             porch_d,
                             porch_raise_m,
-                            atlas_ref,
+                            world,
                             &placed_obbs,
                             &urban_ribbons,
                             &town_lanes,
@@ -1215,7 +1215,7 @@ fn build_outer_rural_ring_for_town(
                         storeys,
                         porch_d,
                         porch_raise_m,
-                        atlas_ref,
+                        world,
                         &placed_obbs,
                         &urban_ribbons,
                         &town_lanes,
@@ -1272,7 +1272,7 @@ fn build_outer_rural_ring_for_town(
                 intake_sock,
                 p_slot,
                 base_radius,
-                atlas_ref,
+                world,
                 &placed_obbs,
                 &urban_ribbons,
                 &town_lanes,
@@ -1319,11 +1319,12 @@ fn try_place_outer_rural_compound(
     storeys: u8,
     porch_depth: f64,
     porch_raise_m: f32,
-    atlas_ref: &RegionAtlas,
+    world: &RegionalWorld,
     placed_obbs: &[OrientedBox],
     urban_ribbons: &[&SplineRoadRibbon],
     rural_lanes: &[SplineRoadRibbon],
 ) -> Option<OuterRuralInteriorPlan> {
+    let atlas_ref = &world.atlas;
     let obb = OrientedBox {
         center,
         half_extents: [half_w, half_d],
@@ -1362,7 +1363,10 @@ fn try_place_outer_rural_compound(
         obb_overlaps_sat(obb, other, 1.25)
             || porch_obb.is_some_and(|p| obb_overlaps_sat(p, other, 0.85))
     });
-    if overlaps {
+    if overlaps
+        || !world.town_land_available(obb)
+        || porch_obb.is_some_and(|p| !world.town_land_available(p))
+    {
         return None;
     }
 
@@ -1406,6 +1410,11 @@ fn try_place_outer_rural_compound(
         storeys,
         min_clearance,
     );
+    if let Some(cellar) = &plan.root_cellar
+        && !world.town_land_available(cellar.stairwell_obb)
+    {
+        return None;
+    }
     plan.verify_interior_corner_rounding().then_some(plan)
 }
 
@@ -2203,11 +2212,12 @@ fn try_place_outer_rural_crop_plot(
     intake_socket_id: u64,
     plot_slot: usize,
     base_radius: f64,
-    atlas_ref: &RegionAtlas,
+    world: &RegionalWorld,
     placed_obbs: &[OrientedBox],
     urban_ribbons: &[&SplineRoadRibbon],
     rural_lanes: &[SplineRoadRibbon],
 ) -> Option<OuterRuralCropPlot> {
+    let atlas_ref = &world.atlas;
     let half_w = 4.6_f64;
     let half_d = 3.2_f64;
     let [hx, hz] = host.frame.obb.half_extents;
@@ -2222,7 +2232,7 @@ fn try_place_outer_rural_crop_plot(
             angle_rad,
         };
         let pf = RigidInteriorFrame::new(obb);
-        if !is_dry_world_pt(atlas_ref, center) {
+        if !is_dry_world_pt(atlas_ref, center) || !world.town_land_available(obb) {
             return None;
         }
         let mut min_h = f32::INFINITY;

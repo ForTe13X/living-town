@@ -1512,6 +1512,24 @@ impl ActorPostureInertializer {
         self.initialized = false;
     }
 
+    /// Fitted actions ease into their own moving contacts. Keep their exact
+    /// pose as the departure point for the next free movement.
+    pub(crate) fn follow_contact(
+        &mut self,
+        posture_id: u16,
+        hips: Vec3,
+        bones: &[Quat; POSTURE_INERTIAL_BONE_COUNT],
+    ) -> (Vec3, [Quat; POSTURE_INERTIAL_BONE_COUNT]) {
+        if !self.initialized || self.inner.is_active() || self.inner.active_posture_id != posture_id
+        {
+            self.inner.reset(posture_id);
+        }
+        self.prev_hips_pos = hips.to_array();
+        self.prev_bones_xyzw = std::array::from_fn(|i| bones[i].normalize().to_array());
+        self.initialized = true;
+        (hips, *bones)
+    }
+
     /// Snapshot and smooth a full 24-bone character-space target pose (`0` heap allocs).
     /// Returns `(blended_hips_pos, blended_bones_xyzw)`.
     pub fn evaluate_and_blend(
@@ -1521,17 +1539,12 @@ impl ActorPostureInertializer {
         target_hips: Vec3,
         target_bones: &[Quat; POSTURE_INERTIAL_BONE_COUNT],
     ) -> (Vec3, [Quat; POSTURE_INERTIAL_BONE_COUNT]) {
+        if !self.initialized {
+            return self.follow_contact(posture_id, target_hips, target_bones);
+        }
         let target_hips_arr = target_hips.to_array();
         let target_xyzw: [[f32; 4]; POSTURE_INERTIAL_BONE_COUNT] =
             std::array::from_fn(|i| target_bones[i].normalize().to_array());
-
-        if !self.initialized {
-            self.inner.reset(posture_id);
-            self.prev_hips_pos = target_hips_arr;
-            self.prev_bones_xyzw = target_xyzw;
-            self.initialized = true;
-            return (target_hips, *target_bones);
-        }
 
         if posture_id != self.inner.active_posture_id {
             let dur = posture_transition_duration_s(self.inner.active_posture_id, posture_id);
@@ -2330,6 +2343,32 @@ pub const fn canonical_cc0_standing_height_m() -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contact_supersedes_the_free_blend_and_seeds_the_departure() {
+        let mut blend = ActorPostureInertializer::default();
+        let rest = [Quat::IDENTITY; POSTURE_INERTIAL_BONE_COUNT];
+        let pose_id = |p| posture_state_id(p, SkuGestureKind::None, false);
+        let walk = pose_id(ActorPosture::WalkNatural);
+        let reach = pose_id(ActorPosture::ShopBrowse);
+        blend.evaluate_and_blend(walk, 0.016, Vec3::ZERO, &rest);
+        let bones = [Quat::from_rotation_x(0.42); POSTURE_INERTIAL_BONE_COUNT];
+        let at = Vec3::Z * -0.06;
+        let (hips, _) = blend.evaluate_and_blend(reach, 0.016, at, &bones);
+        assert!(blend.inner.is_active() && hips.distance(at) > 0.01);
+        assert_eq!(blend.follow_contact(reach, at, &bones), (at, bones));
+        let final_bones = [Quat::from_rotation_z(0.65); POSTURE_INERTIAL_BONE_COUNT];
+        let released = at * 0.8;
+        assert_eq!(
+            blend.follow_contact(reach, released, &final_bones),
+            (released, final_bones)
+        );
+        assert!(!blend.inner.is_active());
+        let (exit, turn) = blend.evaluate_and_blend(walk, 0.016, Vec3::ZERO, &rest);
+        assert!(blend.inner.is_active());
+        assert!(exit.distance(released) < 0.003);
+        assert!(turn[18].angle_between(final_bones[18]) < 0.04);
+    }
 
     #[test]
     fn m1_unified_locomotion_sweeps_planted_foot_backward_and_swings_lifted_foot_forward() {

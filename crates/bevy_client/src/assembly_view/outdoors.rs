@@ -90,6 +90,8 @@ mod batched_cards;
 mod habitat_cover;
 #[path = "outdoors/highstreet_cover.rs"]
 mod highstreet_cover;
+#[path = "outdoors/swath.rs"]
+mod swath;
 
 pub(crate) fn tile_is_paved_hardscape(
     region: &worldgen::regional::RegionalWorld,
@@ -143,6 +145,7 @@ fn load(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut wind_materials: ResMut<Assets<GrassWindMaterial>>,
+    catalogue: Option<ResMut<super::vegetation_cost::Catalogue>>,
 ) {
     let plants = std::array::from_fn(|i| meshes.add(batched_cards::prototype(i)));
     let fauna = [Species::Hare, Species::Grouse, Species::Mallard]
@@ -170,7 +173,7 @@ fn load(
     );
     let understory_arm = has_understory_arm.then(|| load_understory("arm", false));
 
-    commands.insert_resource(FieldAssets {
+    let assets = FieldAssets {
         trees: canopy::TreeAssets::load(&server, &mut meshes, &mut materials),
         plants,
         fauna,
@@ -196,7 +199,7 @@ fn load(
                 ..default()
             },
             extension: GrassWindExt {
-                wind_params: Vec4::new(0.0, 0.052, 2.15, 0.0),
+                wind_params: Vec4::ZERO,
             },
         }),
         highstreet_cover: wind_materials.add(ExtendedMaterial {
@@ -212,7 +215,7 @@ fn load(
                 ..default()
             },
             extension: GrassWindExt {
-                wind_params: Vec4::new(0.0, 0.056, 2.20, 0.0),
+                wind_params: Vec4::ZERO,
             },
         }),
         coat: materials.add(StandardMaterial {
@@ -227,7 +230,15 @@ fn load(
             cull_mode: None,
             ..default()
         }),
-    });
+    };
+    if let Some(mut index) = catalogue {
+        assets.trees.catalogue_costs(&mut index, &meshes);
+        for plant in &assets.plants {
+            index.remember(super::vegetation_cost::Layer::Cards, &meshes, plant);
+        }
+        index.blade_material(&assets.highstreet_cover);
+    }
+    commands.insert_resource(assets);
 }
 
 #[derive(Component)]
@@ -922,10 +933,7 @@ fn plant_chunk(
         let h = visual_sample(u64::from(p.variant) ^ 0x51A7_9E37, p.at);
         let drift = fbm2(p.at.x as f32 * 0.17, p.at.y as f32 * 0.17, 0x7331_C0DE);
         // Organic fBM drift thinning breaks up regular 1 m polka-dot turf repetition.
-        if matches!(p.kind, PlantKind::MeadowGrass | PlantKind::Fern)
-            && drift < 0.34
-            && !h.is_multiple_of(3)
-        {
+        if p.kind == PlantKind::Fern && drift < 0.34 && !h.is_multiple_of(3) {
             continue;
         }
         let jx = (((h >> 19) & 0x7f) as f32 / 127.0 - 0.5) * 0.82;
@@ -967,11 +975,11 @@ fn plant_chunk(
         let index = plant_index(p.kind);
         let size_var = 0.72 + ((h & 0x3f) as f32 / 63.0) * 0.58;
         let aspect_var = 0.84 + (((h >> 6) & 0x1f) as f32 / 31.0) * 0.34;
-        let height = [0.44, 0.80, 1.24, 0.58][index]
+        let height = [0.44, 0.48, 1.06, 0.48][index]
             * (0.76 + 0.46 * variant)
             * size_var
             * profile.height_scale;
-        let width_x = [0.78, 0.78, 0.84, 0.90][index]
+        let width_x = [0.78, 0.48, 0.73, 0.71][index]
             * (0.86 + 0.14 * f32::from(p.density))
             * size_var
             * aspect_var;
@@ -1072,22 +1080,22 @@ pub(crate) struct SeasonalTurfPalette {
 pub(crate) fn seasonal_turf_palette(season: sandbox_world::Season) -> SeasonalTurfPalette {
     match season {
         sandbox_world::Season::Spring => SeasonalTurfPalette {
-            cool_root: [0.31, 0.43, 0.26],
-            warm_root: [0.36, 0.46, 0.28],
-            cool_tip: [0.43, 0.56, 0.33],
-            warm_tip: [0.49, 0.59, 0.35],
-            spire_ref: [0.56, 0.63, 0.39],
-            forest_root: [0.29, 0.41, 0.25],
-            forest_tip: [0.41, 0.53, 0.32],
+            cool_root: [0.090, 0.170, 0.086],
+            warm_root: [0.162, 0.215, 0.075],
+            cool_tip: [0.280, 0.505, 0.196],
+            warm_tip: [0.428, 0.582, 0.236],
+            spire_ref: [0.56, 0.65, 0.30],
+            forest_root: [0.135, 0.210, 0.130],
+            forest_tip: [0.265, 0.420, 0.239],
         },
         sandbox_world::Season::Summer => SeasonalTurfPalette {
-            cool_root: [0.34, 0.42, 0.28],
-            warm_root: [0.39, 0.45, 0.30],
-            cool_tip: [0.44, 0.55, 0.35],
-            warm_tip: [0.50, 0.57, 0.38],
-            spire_ref: [0.56, 0.61, 0.43],
-            forest_root: [0.32, 0.41, 0.27],
-            forest_tip: [0.43, 0.53, 0.34],
+            cool_root: [0.084, 0.156, 0.075],
+            warm_root: [0.160, 0.190, 0.070],
+            cool_tip: [0.262, 0.469, 0.166],
+            warm_tip: [0.455, 0.542, 0.225],
+            spire_ref: [0.58, 0.615, 0.32],
+            forest_root: [0.122, 0.195, 0.114],
+            forest_tip: [0.28, 0.423, 0.239],
         },
         sandbox_world::Season::Autumn => SeasonalTurfPalette {
             cool_root: [0.42, 0.39, 0.25],
@@ -1112,12 +1120,35 @@ pub(crate) fn seasonal_turf_palette(season: sandbox_world::Season) -> SeasonalTu
     }
 }
 
+// The untextured ground cover uses UV0 for signed bend data. Textured cards
+// reserve UV0 for their atlas and keep wind in UV1. Keep positions as f32 for
+// root contact on slopes and continuity at chunk edges.
+fn pack_blades(mesh: &mut Mesh) {
+    use bevy::mesh::AttributeQuantization;
+    mesh.compress_normals().expect("blade normals");
+    mesh.quantize_colors(AttributeQuantization::Unorm8)
+        .expect("blade pigment");
+    mesh.quantize_float32_attribute(Mesh::ATTRIBUTE_UV_0, AttributeQuantization::Float16)
+        .expect("signed blade rise");
+    mesh.compress_indices();
+}
+
+fn blade_mesh(batch: Batch, wind: Vec<[f32; 2]>) -> Mesh {
+    let mut mesh = batch
+        .into_mesh()
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, wind);
+    pack_blades(&mut mesh);
+    mesh
+}
+
 fn meadow_carpet_mesh(
     world: &sandbox_world::Sandbox,
     coord: ChunkCoord,
     lod: Lod,
     terrain_height: impl Fn(f32, f32) -> f32,
     exclusion: &FoliageExclusionGrid,
+    season: sandbox_world::Season,
+    roots: &swath::GrassRoots,
 ) -> (Option<Mesh>, Option<Mesh>) {
     use worldgen::{CHUNK_SIZE, Terrain};
     if lod == Lod::Far {
@@ -1138,7 +1169,7 @@ fn meadow_carpet_mesh(
     };
     // Sample regional climate moisture bilinearly at the 4 chunk corners (only 4 lookups/chunk,
     // 100% seamless across chunk boundaries).
-    let season_day: u16 = match world.season() {
+    let season_day: u16 = match season {
         sandbox_world::Season::Spring => 105,
         sandbox_world::Season::Summer => 195,
         sandbox_world::Season::Autumn => 285,
@@ -1232,8 +1263,8 @@ fn meadow_carpet_mesh(
         let left = (cell % 2) as f32 * 0.5 + 0.0015;
         let top = (cell / 2) as f32 * 0.5 + 0.0015;
         let half_w = width * 0.5;
-        let root_c = color(root_rgb, 0.80);
-        let tip_c = color(tip_rgb, 1.02);
+        let root_c = habitat_cover::botanical_card_vertex_tint(root_rgb, 0.74);
+        let tip_c = habitat_cover::botanical_card_vertex_tint(tip_rgb, 1.02);
         let sway_t = (height / 0.45).clamp(0.25, 1.0);
         for ang in [yaw, yaw + FRAC_PI_2] {
             let side = Vec3::new(ang.cos(), 0.0, ang.sin()) * half_w;
@@ -1386,11 +1417,9 @@ fn meadow_carpet_mesh(
     };
 
     let near = lod == Lod::Near;
-    let safe_height = |bx: f32, bz: f32| -> f32 {
-        let cx = bx.clamp(0.0, (CHUNK_SIZE - 1) as f32);
-        let cz = bz.clamp(0.0, (CHUNK_SIZE - 1) as f32);
-        terrain_height(cx, cz)
-    };
+    // TerrainSurface includes a one-metre halo. Use the same triangular surface
+    // as the ground, even when the root falls beyond the outermost tile centre.
+    let safe_height = &terrain_height;
     // Keep every plant root strictly clear of water AND hardscape edges (driveways, sidewalks,
     // roads, building slabs) so no grass roots or leaning tips poke through residential drives.
     let is_hard_edge = |t: Terrain| {
@@ -1423,9 +1452,7 @@ fn meadow_carpet_mesh(
         if is_hard_edge(at_grid(tx, tz - 1).0) {
             bz = bz.max(tile_c.z - 0.24);
         }
-        let tile_y = safe_height(tile_c.x, tile_c.z);
-        let h_y = safe_height(bx, bz).max(tile_y - 0.03);
-        Vec3::new(bx, h_y, bz)
+        Vec3::new(bx, safe_height(bx, bz), bz)
     };
 
     for lz in 0..CHUNK_SIZE {
@@ -1435,15 +1462,13 @@ fn meadow_carpet_mesh(
                 continue;
             }
             let p = Point::new(origin.x + lx, origin.y + lz);
-            let wx = p.x as f32;
-            let wz = p.y as f32;
             let h = visual_sample(seed, p);
             let tile_center = ground(p) - origin_w;
 
-            // Continuous multi-octave world-space noise (zero seams across signed chunks).
-            let drift_n = fbm2(wx * 0.14, wz * 0.14, seed ^ 0x1111_2222);
-            let warm_n = fbm2(wx * 0.085 + 31.4, wz * 0.085 - 14.2, seed ^ 0x3333_4444);
-            let flower_n = fbm2(wx * 0.24 - 19.0, wz * 0.24 + 42.5, seed ^ 0x5555_6666);
+            let field = roots.apply(p, super::sward::sample(world.seed(), p));
+            let drift_n = field.stand;
+            let warm_n = field.warmth;
+            let flower_n = field.bloom;
 
             // Evaluate finished-habitat ecological micro-site (`moisture`, `slope`, `canopy_shade`,
             // `altitude`) to drive ForestTools-inspired `HabitatClusterKind` density & species balance.
@@ -1492,7 +1517,6 @@ fn meadow_carpet_mesh(
             let cluster_kind = HabitatClusterKind::classify(hab_sample, drift_n);
             let cluster_profile = cluster_kind.profile(hab_sample);
 
-            let season = world.season();
             match terrain {
                 Terrain::Grass => {
                     // Check borders next to hardscape/pavers/trees/water for crisp natural edging.
@@ -1532,110 +1556,26 @@ fn meadow_carpet_mesh(
                         shade_t * 0.85,
                     );
 
+                    swath::Meadow {
+                        batch: &mut batch,
+                        wind: &mut uv_b,
+                        mask: exclusion,
+                    }
+                    .grow(
+                        swath::Patch {
+                            hash: h,
+                            field,
+                            grade: Vec2::new(hx, hz),
+                            habitat: cluster_profile,
+                            season,
+                            verge: border_adj,
+                            root: root_rgb,
+                            tip: tip_rgb,
+                        },
+                        near,
+                        |x, z| clamp_dry(tile_center, x, z),
+                    );
                     if near {
-                        // Layer 0: Organic clustered botanical meadow cards (fBM-gated & varied in
-                        // scale/position so lawns never form a uniform repeating polka-dot grid).
-                        if drift_n > 0.44 || (border_adj && !h.is_multiple_of(3)) {
-                            let c_ox = ((h & 0xff) as f32 / 255.0 - 0.5) * 0.92;
-                            let c_oz = (((h >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.92;
-                            let mut c_base = clamp_dry(tile_center, c_ox, c_oz);
-                            c_base.y -= 0.008;
-                            let c_yaw = (((h >> 16) & 0xff) as f32 / 255.0) * TAU;
-                            let c_var = (((h >> 24) & 0x3f) as f32) / 63.0;
-                            let card_root = lerp3(root_rgb, tip_rgb, 0.25);
-                            let card_cell = match cluster_kind {
-                                HabitatClusterKind::MotherTreeUnderstory => 3,
-                                HabitatClusterKind::RiparianSedgeCluster => 2,
-                                HabitatClusterKind::MeadowWildflowerDrift
-                                | HabitatClusterKind::WoodlandEdgeShrubs => 0,
-                            };
-                            push_meadow_card(
-                                &mut card_positions,
-                                &mut card_normals,
-                                &mut card_uvs,
-                                &mut card_uv_b,
-                                &mut card_colors,
-                                &mut card_indices,
-                                c_base,
-                                card_cell,
-                                c_yaw,
-                                0.42 + 0.34 * c_var + 0.14 * drift_n,
-                                (0.18 + 0.16 * c_var + 0.10 * drift_n)
-                                    * cluster_profile.height_scale,
-                                card_root,
-                                tip_rgb,
-                            );
-                        }
-                        // Layer 1: Slender curved overlapping blades with staggered roots
-                        // (`0.024..0.044 m` wide, density & height modulated by `HabitatClusterKind`).
-                        let base_clusters = 6 + ((drift_n * 3.0) as usize).min(3);
-                        let clusters = ((base_clusters as f32) * cluster_profile.grass_density_mul)
-                            .round()
-                            .clamp(2.0, 10.0) as usize;
-                        for t in 0..clusters {
-                            let th = h.rotate_left((t as u32) * 11 + 3);
-                            let ox = ((th & 0x1ff) as f32 / 511.0 - 0.5) * 1.06;
-                            let oz = (((th >> 9) & 0x1ff) as f32 / 511.0 - 0.5) * 1.06;
-                            let mut base = clamp_dry(tile_center, ox, oz);
-                            base.y -= 0.010;
-                            let base_yaw = (((th >> 18) & 0xff) as f32 / 255.0) * TAU;
-                            let v = (((th >> 26) & 0x3f) as f32) / 63.0;
-                            let tall = (0.11 + 0.12 * v + 0.08 * drift_n)
-                                * cluster_profile.height_scale
-                                * if border_adj && t < 3 { 1.35 } else { 1.0 };
-                            let tint_shift = (((th >> 32) & 0x1f) as f32 / 31.0 - 0.5) * 0.28;
-                            let c_root =
-                                lerp3(root_rgb, warm_root, (0.5 + tint_shift).clamp(0.0, 1.0));
-                            let c_tip =
-                                lerp3(tip_rgb, warm_tip, (0.5 + tint_shift).clamp(0.0, 1.0));
-                            for b in 0..3 {
-                                let bh_hash = th.rotate_right((b as u32) * 7 + 13);
-                                let jitter_yaw = ((bh_hash & 0x3f) as f32 / 63.0 - 0.5) * 0.92;
-                                let byaw = base_yaw + b as f32 * 2.094 + jitter_yaw;
-                                let jx = (((bh_hash >> 6) & 0x1f) as f32 / 31.0 - 0.5) * 0.18;
-                                let jz = (((bh_hash >> 11) & 0x1f) as f32 / 31.0 - 0.5) * 0.18;
-                                let bpos = base + Vec3::new(jx, 0.0, jz);
-                                let bw = 0.024 + ((bh_hash >> 16) & 0x1f) as f32 / 31.0 * 0.018;
-                                let bh =
-                                    tall * (0.72 + ((bh_hash >> 21) & 0x1f) as f32 / 31.0 * 0.44);
-                                let blean =
-                                    bh * (0.48 + ((bh_hash >> 26) & 0x1f) as f32 / 31.0 * 0.44);
-                                push_blade(
-                                    &mut batch, &mut uv_b, bpos, byaw, bw, bh, blean, 0.72, c_root,
-                                    c_tip,
-                                );
-                            }
-                        }
-                        // Layer 2: Taller waving meadow/edge grass spires inside lush fBM drifts.
-                        if drift_n > 0.44 || border_adj {
-                            let tall_n = if border_adj { 3 } else { 2 };
-                            for t in 0..tall_n {
-                                let th = h.rotate_right((t as u32) * 13 + 7);
-                                let ox = ((th & 0xff) as f32 / 255.0 - 0.5) * 0.96;
-                                let oz = (((th >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.96;
-                                let mut base = clamp_dry(tile_center, ox, oz);
-                                base.y -= 0.008;
-                                let yaw = (((th >> 16) & 0xff) as f32 / 255.0) * TAU;
-                                let tall = 0.24
-                                    + 0.15 * drift_n
-                                    + (((th >> 24) & 15) as f32 / 15.0) * 0.08;
-                                let spire_tip = lerp3(tip_rgb, spire_ref, 0.38);
-                                for b in 0..2 {
-                                    push_blade(
-                                        &mut batch,
-                                        &mut uv_b,
-                                        base,
-                                        yaw + b as f32 * 2.35,
-                                        0.032,
-                                        tall * (0.88 + 0.16 * b as f32),
-                                        tall * 0.62,
-                                        1.15,
-                                        root_rgb,
-                                        spire_tip,
-                                    );
-                                }
-                            }
-                        }
                         // Layer 2b: Crisp natural lawn-to-paver edge tufts & seasonal fallen leaf
                         // accents strictly pulled back on the dry turf side (`clamp_dry`).
                         if paver_adj {
@@ -1746,73 +1686,6 @@ fn meadow_carpet_mesh(
                                 );
                             }
                         }
-                        // Layer 3: Natural clustered wildflower & clover drifts (dormant in Winter,
-                        // peaking in sunlit `MeadowWildflowerDrift` and receding under heavy shade).
-                        let flower_thresh =
-                            (0.76 - 0.21 * cluster_profile.wildflower_weight).clamp(0.54, 0.80);
-                        if season != sandbox_world::Season::Winter
-                            && flower_n > flower_thresh
-                            && !h.is_multiple_of(3)
-                        {
-                            let species = ((wx * 0.09 + wz * 0.07).sin() * 2.0 + 2.0) as usize % 4;
-                            let petal = match species {
-                                0 => [0.97, 0.87, 0.40], // buttercup / dandelion
-                                1 => [0.96, 0.95, 0.87], // daisy / white clover
-                                2 => [0.82, 0.74, 0.94], // wild lavender
-                                _ => [0.76, 0.87, 0.96], // meadow forget-me-not
-                            };
-                            let heads = 1 + usize::from(
-                                flower_n > flower_thresh + 0.09
-                                    && cluster_profile.wildflower_weight > 0.55,
-                            );
-                            for f in 0..heads {
-                                let fh = h.rotate_left((f as u32) * 19 + 41);
-                                let ox = ((fh & 0x7f) as f32 / 127.0 - 0.5) * 0.84;
-                                let oz = (((fh >> 7) & 0x7f) as f32 / 127.0 - 0.5) * 0.84;
-                                let base = clamp_dry(tile_center, ox, oz);
-                                let stem_h = 0.21 + ((fh >> 14) & 15) as f32 * 0.011;
-                                let yaw = ((fh >> 20) & 255) as f32 * TAU / 256.0;
-                                for b in 0..3 {
-                                    push_blade(
-                                        &mut batch,
-                                        &mut uv_b,
-                                        base + Vec3::Y * (stem_h - 0.05),
-                                        yaw + b as f32 * (TAU / 3.0),
-                                        0.044,
-                                        0.076,
-                                        0.048,
-                                        0.95,
-                                        [0.52, 0.68, 0.34],
-                                        petal,
-                                    );
-                                }
-                            }
-                        }
-                    } else if drift_n > 0.42 && !h.is_multiple_of(3) {
-                        // Mid LOD: organic clustered botanical meadow cards (breaks up uniform tile dots).
-                        let th = h.rotate_left(5);
-                        let ox = ((th & 0xff) as f32 / 255.0 - 0.5) * 0.94;
-                        let oz = (((th >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.94;
-                        let mut base = clamp_dry(tile_center, ox, oz);
-                        base.y -= 0.01;
-                        let yaw = (((th >> 16) & 0xff) as f32 / 255.0) * TAU;
-                        let s_var = (((th >> 24) & 0x3f) as f32) / 63.0;
-                        let card_root = lerp3(root_rgb, tip_rgb, 0.28);
-                        push_meadow_card(
-                            &mut card_positions,
-                            &mut card_normals,
-                            &mut card_uvs,
-                            &mut card_uv_b,
-                            &mut card_colors,
-                            &mut card_indices,
-                            base,
-                            0,
-                            yaw,
-                            0.46 + 0.36 * s_var,
-                            0.18 + 0.16 * s_var + 0.08 * drift_n,
-                            card_root,
-                            tip_rgb,
-                        );
                     }
                 }
                 Terrain::Forest => {
@@ -2236,12 +2109,7 @@ fn meadow_carpet_mesh(
             }
         }
     }
-    let blades_mesh = (!batch.indices.is_empty()).then(|| {
-        batch
-            .into_mesh()
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv_b.clone())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b)
-    });
+    let blades_mesh = (!batch.indices.is_empty()).then(|| blade_mesh(batch, uv_b));
     let cards_mesh = (!card_indices.is_empty()).then(|| {
         Mesh::new(
             bevy::mesh::PrimitiveTopology::TriangleList,
@@ -2455,11 +2323,19 @@ fn sway(
 ) {
     let t = clock(&expedition);
     let seasonal_tint = seasonal_foliage_base_color(expedition.world.season());
+    let phases = super::sward::phases(
+        expedition.render_origin,
+        super::substrate::compute_soil_wind_time_secs(&expedition.world),
+    );
     for handle in [&assets.botanical, &assets.highstreet_cover] {
         if let Some(mut mat) = wind_materials.get_mut(handle) {
-            let prev = mat.extension.wind_params.x;
-            mat.extension.wind_params.w = if prev == 0.0 && t > 1.0 { t } else { prev };
-            mat.extension.wind_params.x = t;
+            let params = mat.extension.wind_params;
+            let prev = if params == Vec4::ZERO {
+                phases
+            } else {
+                params.xy()
+            };
+            mat.extension.wind_params = Vec4::new(phases.x, phases.y, prev.x, prev.y);
             if mat.base.base_color != seasonal_tint {
                 mat.base.base_color = seasonal_tint;
             }
@@ -2682,7 +2558,7 @@ fn build_outdoor_prep_cpu(
     //    (roads/sidewalk splines + shoulders, buildings/doorways/porches, water basins, public canopy).
     let mut exclusion_grid = FoliageExclusionGrid::build_for_chunk(world, coord);
 
-    let habitat = if lod == Lod::Far {
+    let mut habitat = if lod == Lod::Far {
         None
     } else {
         Some(
@@ -2762,15 +2638,14 @@ fn build_outdoor_prep_cpu(
     let excluded_tile =
         |point: Point| in_front_garden(point) || exclusion_grid.is_excluded_point(point);
 
-    let lower_cover = incoming_prebuilt
+    let mut lower_cover = incoming_prebuilt
         .as_mut()
         .and_then(|p| p.lower_cover.take())
         .or_else(|| {
             (world.generation_version() >= HABITAT_COVER_REGION_GENERATOR_VERSION)
                 .then(|| world.habitat_cover_in_chunk(coord))
         });
-    // Replace untextured opaque shard tufts (`habitat-cover-v210.bin`) with unified alpha-masked
-    // botanical meadow cards (`prairie-understory-Diffuse.ktx2`, `AlphaMode::Mask(0.45)`).
+    let roots = swath::GrassRoots::gather(habitat.as_mut(), lower_cover.as_mut());
     let lower_cover_mesh = lower_cover.as_ref().and_then(|cover| {
         habitat_cover::botanical_card_mesh(cover, coord, lod, season, excluded_tile, terrain_height)
     });
@@ -2797,10 +2672,18 @@ fn build_outdoor_prep_cpu(
         });
     if let Some(mesh) = highstreet_cover_mesh.as_mut() {
         polish_grass_cover_mesh(mesh, season);
+        pack_blades(mesh);
     }
 
-    let (meadow_carpet, meadow_cards) =
-        meadow_carpet_mesh(world, coord, lod, terrain_height, &exclusion_grid);
+    let (meadow_carpet, meadow_cards) = meadow_carpet_mesh(
+        world,
+        coord,
+        lod,
+        terrain_height,
+        &exclusion_grid,
+        season,
+        &roots,
+    );
 
     OutdoorAsyncPrep {
         key,
@@ -4233,7 +4116,15 @@ mod tests {
         // Stamp an explicit exclusion road + building slab across the middle of the live chunk.
         live_grid.stamp_road_capsule_local(Vec2::new(2.0, 12.0), Vec2::new(22.0, 12.0), 2.5);
         live_grid.stamp_building_aabb_local(Vec2::new(8.0, 2.0), Vec2::new(14.0, 7.0), 0.5);
-        let (blades_opt, _) = meadow_carpet_mesh(&world, coord, Lod::Near, |_, _| 0.0, &live_grid);
+        let (blades_opt, _) = meadow_carpet_mesh(
+            &world,
+            coord,
+            Lod::Near,
+            |_, _| 0.0,
+            &live_grid,
+            world.season(),
+            &swath::GrassRoots::gather(None, None),
+        );
         if let Some(blades) = blades_opt
             && let Some(VertexAttributeValues::Float32x3(pos)) =
                 blades.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -4253,7 +4144,7 @@ mod tests {
                         "meadow blade root ({root_x:.2}, {root_z:.2}) poked into FoliageExclusionGrid zone"
                     );
                     checked_roots += 1;
-                    i += 7;
+                    i += 2;
                 } else {
                     i += 1;
                 }

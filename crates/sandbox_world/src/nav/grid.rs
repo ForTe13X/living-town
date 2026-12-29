@@ -518,6 +518,60 @@ thread_local! {
         RefCell::new(WeightedAStarScratch::default());
 }
 
+fn with_scratch<T>(search: impl FnOnce(&mut WeightedAStarScratch) -> T) -> T {
+    DEFAULT_ASTAR_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => search(&mut scratch),
+        // A terrain callback may itself request a path.
+        Err(_) => search(&mut WeightedAStarScratch::default()),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Horizon {
+    ordinary: usize,
+    detour: usize,
+}
+
+impl Horizon {
+    fn fixed(limit: usize) -> Self {
+        Self {
+            ordinary: limit,
+            detour: limit,
+        }
+    }
+}
+
+/// Walk one ground segment. Keep the normal frontier for long trips. At
+/// a concave wall the closest point can be the walker, even when there
+/// is a street all the way around the block. Only then keep the open
+/// set and follow the detour, up to the cost of a 3 by 3 chunk search.
+pub(crate) fn street_leg(
+    start: Point,
+    goal: Point,
+    ordinary: usize,
+    min_step_cost: u32,
+    step_cost: impl FnMut(Point, Point) -> Option<u32>,
+) -> Option<SmallVec<[Point; 16]>> {
+    with_scratch(|scratch| {
+        search_weighted::<true>(
+            start,
+            goal,
+            false,
+            None,
+            Horizon {
+                ordinary,
+                detour: ordinary.max(9 * CHUNK_TILES),
+            },
+            min_step_cost,
+            1,
+            1,
+            None,
+            scratch,
+            step_cost,
+        )
+    })
+}
+
 /// Zero-allocation generation-stamped weighted local A* with explicit heuristic weight `w = w_num / w_den`.
 #[allow(clippy::too_many_arguments)]
 pub fn local_astar_weighted_with_scratch(
@@ -538,7 +592,7 @@ pub fn local_astar_weighted_with_scratch(
         goal,
         adjacent,
         corridor_bounds,
-        max_expansions,
+        Horizon::fixed(max_expansions),
         min_step_cost,
         w_num,
         w_den,
@@ -568,7 +622,7 @@ pub fn local_astar_toward_weighted_with_scratch(
         goal,
         adjacent,
         corridor_bounds,
-        max_expansions,
+        Horizon::fixed(max_expansions),
         min_step_cost,
         w_num,
         w_den,
@@ -584,7 +638,7 @@ fn search_weighted<const PARTIAL: bool>(
     goal: Point,
     adjacent: bool,
     corridor_bounds: Option<[i32; 4]>,
-    max_expansions: usize,
+    horizon: Horizon,
     min_step_cost: u32,
     w_num: u32,
     w_den: u32,
@@ -625,6 +679,7 @@ fn search_weighted<const PARTIAL: bool>(
     let mut best_h = start_h;
     let mut best_g = 0u32;
     let mut expansions = 0usize;
+    let mut limit = horizon.ordinary;
 
     while let Some(Reverse(OpenNode { g, pt, .. })) = scratch.open.pop() {
         if pt == goal || (adjacent && manhattan(pt, goal) == 1) {
@@ -642,10 +697,14 @@ fn search_weighted<const PARTIAL: bool>(
             }
         }
         expansions += 1;
-        if expansions > max_expansions {
-            return (PARTIAL && best_node != start && best_h < start_h)
-                .then(|| scratch.reconstruct(start, best_node))
-                .flatten();
+        if expansions > limit {
+            if PARTIAL && best_h < start_h {
+                return scratch.reconstruct(start, best_node);
+            }
+            if expansions > horizon.detour {
+                return None;
+            }
+            limit = horizon.detour;
         }
         for (dx, dy, _) in DIRS {
             let next = Point::new(pt.x + dx, pt.y + dy);
@@ -687,37 +746,20 @@ pub fn local_astar_weighted(
     budget: Option<&mut AStarBudget>,
     step_cost: impl FnMut(Point, Point) -> Option<u32>,
 ) -> Option<SmallVec<[Point; 16]>> {
-    DEFAULT_ASTAR_SCRATCH.with(|cell| {
-        if let Ok(mut scratch) = cell.try_borrow_mut() {
-            local_astar_weighted_with_scratch(
-                start,
-                goal,
-                adjacent,
-                corridor_bounds,
-                max_expansions,
-                min_step_cost,
-                1,
-                1,
-                budget,
-                &mut scratch,
-                step_cost,
-            )
-        } else {
-            let mut fallback = WeightedAStarScratch::default();
-            local_astar_weighted_with_scratch(
-                start,
-                goal,
-                adjacent,
-                corridor_bounds,
-                max_expansions,
-                min_step_cost,
-                1,
-                1,
-                budget,
-                &mut fallback,
-                step_cost,
-            )
-        }
+    with_scratch(|scratch| {
+        local_astar_weighted_with_scratch(
+            start,
+            goal,
+            adjacent,
+            corridor_bounds,
+            max_expansions,
+            min_step_cost,
+            1,
+            1,
+            budget,
+            scratch,
+            step_cost,
+        )
     })
 }
 
@@ -741,6 +783,9 @@ pub fn local_astar(
     )
 }
 
+#[cfg(test)]
+mod tests;
+
 /// Weighted, optionally corridor-bounded local A* pathfinder that falls back to the best
 /// frontier waypoint making progress toward `goal` when `max_expansions` is reached.
 #[allow(clippy::too_many_arguments)]
@@ -754,37 +799,20 @@ pub fn local_astar_toward_weighted(
     budget: Option<&mut AStarBudget>,
     step_cost: impl FnMut(Point, Point) -> Option<u32>,
 ) -> Option<SmallVec<[Point; 16]>> {
-    DEFAULT_ASTAR_SCRATCH.with(|cell| {
-        if let Ok(mut scratch) = cell.try_borrow_mut() {
-            local_astar_toward_weighted_with_scratch(
-                start,
-                goal,
-                adjacent,
-                corridor_bounds,
-                max_expansions,
-                min_step_cost,
-                1,
-                1,
-                budget,
-                &mut scratch,
-                step_cost,
-            )
-        } else {
-            let mut fallback = WeightedAStarScratch::default();
-            local_astar_toward_weighted_with_scratch(
-                start,
-                goal,
-                adjacent,
-                corridor_bounds,
-                max_expansions,
-                min_step_cost,
-                1,
-                1,
-                budget,
-                &mut fallback,
-                step_cost,
-            )
-        }
+    with_scratch(|scratch| {
+        local_astar_toward_weighted_with_scratch(
+            start,
+            goal,
+            adjacent,
+            corridor_bounds,
+            max_expansions,
+            min_step_cost,
+            1,
+            1,
+            budget,
+            scratch,
+            step_cost,
+        )
     })
 }
 

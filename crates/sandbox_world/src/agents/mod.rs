@@ -77,6 +77,7 @@ pub mod atomic_code {
     pub const COOK_STOVE: u8 = 49;
     pub const WATCH_SHOW: u8 = 50;
     pub const SIT_QUIETLY: u8 = 51;
+    pub const COLLECT_INGREDIENT: u8 = 52;
 
     #[allow(unreachable_patterns)]
     pub fn from_atomic_kind(kind: crate::routines::atomic::AtomicKind) -> u8 {
@@ -90,6 +91,7 @@ pub mod atomic_code {
             AtomicKind::DrinkTea => DRINK_TEA,
             AtomicKind::DrinkWater => DRINK_WATER,
             AtomicKind::PrepareBreakfast | AtomicKind::PrepareBreakfastVariant(_) => PREPARE_MEAL,
+            AtomicKind::Kitchen(task) => task.code(),
             AtomicKind::EatMeal => EAT_MEAL,
             AtomicKind::ChangeClothes => CHANGE_CLOTHES,
             AtomicKind::CommuteTravel => COMMUTE,
@@ -106,6 +108,8 @@ pub mod atomic_code {
             AtomicKind::LeisureActivity(LeisureActivity::Shopping) => LEISURE_SHOPPING,
             AtomicKind::LeisureActivity(LeisureActivity::Karaoke) => LEISURE_KARAOKE,
             AtomicKind::LeisureActivity(LeisureActivity::Restaurants) => LEISURE_RESTAURANT,
+            AtomicKind::WashHands => WASH_HANDS,
+            AtomicKind::WashGarment => DO_LAUNDRY,
             AtomicKind::BrushTeeth => BRUSH_TEETH,
             AtomicKind::SetAlarm => SET_ALARM,
             AtomicKind::Sleep => SLEEP,
@@ -127,6 +131,7 @@ pub mod atomic_code {
             DRINK_TEA => "Drinking Tea",
             DRINK_WATER => "Drinking Water",
             PREPARE_MEAL => "Preparing Meal",
+            COLLECT_INGREDIENT => "Taking food from fridge",
             EAT_MEAL => "Eating Meal",
             CHANGE_CLOTHES => "Changing Clothes",
             COMMUTE => "Commuting",
@@ -189,9 +194,8 @@ pub mod atomic_code {
             WORK_SHIFT | CLOCK_IN | CLOCK_OUT | MAKE_COFFEE | PREPARE_MEAL | DO_LAUNDRY => {
                 ActorPosture::WorkTending
             }
-            SHOP_GROCERIES | SHOP_TOILETRIES | LEISURE_SHOPPING | BUY_APPAREL => {
-                ActorPosture::ShopBrowse
-            }
+            COLLECT_INGREDIENT | SHOP_GROCERIES | SHOP_TOILETRIES | LEISURE_SHOPPING
+            | BUY_APPAREL => ActorPosture::ShopBrowse,
             RESTOCK_SHELF | DISPATCH_FREIGHT => ActorPosture::CarryBag,
             ENTERTAINMENT | LEISURE_GAMING | LEISURE_KARAOKE | LEISURE_PARTYING => {
                 ActorPosture::EntertainCheer
@@ -601,7 +605,9 @@ impl ApparelWearState {
     pub const LAUNDRY_SOIL_THRESHOLD: f32 = 0.65;
     pub const REPLACEMENT_WEAR_THRESHOLD: f32 = 0.72;
 
-    /// Advance garment wear and soiling for one simulation tick (1 minute).
+    /// Advance by one world minute. Dirt accumulates over a few days of
+    /// ordinary use or a shift of exposed manual work. Fabric abrasion and
+    /// washing are cumulative over many changes of clothes.
     pub fn tick_wear(
         &mut self,
         working: bool,
@@ -610,23 +616,23 @@ impl ApparelWearState {
         sleeping: bool,
     ) {
         let (mut wear_delta, mut soil_delta) = if sleeping {
-            (0.000_05_f32, 0.000_10_f32)
+            (0.000_001_f32, 0.000_035_f32)
         } else {
-            (0.000_25_f32, 0.000_60_f32)
+            (0.000_004_f32, 0.000_215_f32)
         };
         if !sleeping {
             if working {
-                wear_delta += 0.000_35;
-                soil_delta += 0.000_90;
+                wear_delta += 0.000_003_5;
+                soil_delta += 0.000_375;
             }
             if heavy_labor {
-                wear_delta += 0.000_65;
-                soil_delta += 0.001_80;
+                wear_delta += 0.000_010;
+                soil_delta += 0.001_30;
             }
             if raining_outdoors {
                 let rain_mult = if self.has_rain_gear { 0.35 } else { 1.0 };
-                wear_delta += 0.000_30 * rain_mult;
-                soil_delta += 0.002_20 * rain_mult;
+                wear_delta += 0.000_003 * rain_mult;
+                soil_delta += 0.001_50 * rain_mult;
             }
         }
         self.wear_01 = (self.wear_01 + wear_delta).clamp(0.0, 1.0);
@@ -636,7 +642,7 @@ impl ApparelWearState {
     /// Wash garments clean at a home washer or laundromat, resetting soiling and recording tick.
     pub fn wash_clean(&mut self, tick: u64) {
         self.soil_01 = 0.0;
-        self.wear_01 = (self.wear_01 + 0.015).clamp(0.0, 1.0);
+        self.wear_01 = (self.wear_01 + 0.0015).clamp(0.0, 1.0);
         self.last_wash_tick = tick;
     }
 
@@ -1455,6 +1461,28 @@ impl AgentStore {
         }
     }
 
+    /// New residents arrive with clothes of different ages. Seed once. A
+    /// restored state (even a brand-new outfit) always takes precedence.
+    pub(crate) fn seed_apparel(&mut self, id: AgentId, draw: u64) {
+        let Some(warm) = self.get_warm(id) else {
+            return;
+        };
+        if self.apparel_wear.contains_key(&id)
+            || self.restored_stable_apparel.contains_key(&warm.stable_id)
+        {
+            return;
+        }
+        let fraction = |bits: u64| (bits & 0xffff) as f32 / 65536.;
+        self.set_apparel(
+            id,
+            ApparelWearState {
+                wear_01: fraction(draw) * ApparelWearState::REPLACEMENT_WEAR_THRESHOLD,
+                soil_01: fraction(draw >> 32) * 0.8 * ApparelWearState::LAUNDRY_SOIL_THRESHOLD,
+                ..Default::default()
+            },
+        );
+    }
+
     /// Cold apparel wear & weather-gear state for `id` (defaults to clean everyday wear if absent).
     pub fn apparel_of(&self, id: AgentId) -> ApparelWearState {
         if !self.is_alive(id) {
@@ -2063,6 +2091,43 @@ mod tests {
             store.trajectory_of(player).map(TrajectoryRing24h::len),
             Some(0)
         );
+    }
+
+    #[test]
+    fn wet_work_soils_clothes_in_a_shift_but_washing_does_not_replace_them() {
+        let expose = |work, labor, rain, gear| {
+            let mut a = ApparelWearState {
+                has_rain_gear: gear,
+                ..Default::default()
+            };
+            for _ in 0..480 {
+                a.tick_wear(work, labor, rain, false);
+            }
+            a
+        };
+        let leisure = expose(false, false, false, false);
+        let desk = expose(true, false, false, false);
+        let trade = expose(true, true, false, false);
+        let coat = expose(true, false, true, true);
+        let wet = expose(true, false, true, false);
+        assert!(leisure.soil_01 < desk.soil_01 && !desk.needs_laundry());
+        assert!(trade.needs_laundry() && trade.wear_01 > desk.wear_01);
+        assert!(coat.soil_01 < wet.soil_01 && coat.wear_01 < wet.wear_01);
+        let mut outfit = ApparelWearState::default();
+        for day in 1..=14 {
+            for minute in 0..1440 {
+                outfit.tick_wear(minute < 480, minute < 480, false, minute >= 960);
+            }
+            assert!(outfit.needs_laundry());
+            let before = outfit.wear_01;
+            outfit.wash_clean(day * 1440);
+            assert!(outfit.wear_01 > before && !outfit.needs_laundry());
+        }
+        assert!(!outfit.needs_replacement());
+        for _ in 0..(90 * 480) {
+            outfit.tick_wear(true, true, false, false);
+        }
+        assert!(outfit.needs_replacement());
     }
 
     #[test]

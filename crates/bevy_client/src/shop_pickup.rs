@@ -60,8 +60,11 @@ impl Pickup {
             player,
             t,
             dir: horizontal.normalize(),
-            foot: foot + crate::shop_encounter::sole_offset(e),
-            target: foot + grip + Vec3::Y * crate::assembly_view::FLOOR,
+            foot,
+            // Fixed shelf stock is still measured from the structural slab.
+            target: foot
+                + grip
+                + Vec3::Y * (crate::assembly_view::FLOOR - crate::assembly_view::FINISHED_FLOOR),
             bag,
             roll,
         })

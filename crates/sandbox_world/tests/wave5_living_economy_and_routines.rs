@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use sandbox_world::{
-    PlayerFixtureActionKind, PlayerUsableFixture, Sandbox, WORLD_TICK,
+    PlayerFixtureActionKind, Sandbox, WORLD_TICK,
     agents::{AgentId, FLAG_SLEEPING, atomic_code},
     ai::affordances::AffordanceKind,
     economy::FacilityRole,
@@ -319,32 +319,22 @@ fn wave5_player_agent_zero_fixture_parity_and_budgeted_live_tick() {
 
     let origin = world.player();
     let bldg = origin;
-    // Register a complete home + neighborhood test fixture set around the player.
-    let fixtures: [(AffordanceKind, i32, i32); 9] = [
-        (AffordanceKind::Toilet, 1, 0),
-        (AffordanceKind::Shower, 2, 0),
-        (AffordanceKind::Vanity, 3, 0),
-        (AffordanceKind::Bed, 4, 0),
-        (AffordanceKind::Stove, 5, 0),
-        (AffordanceKind::RestaurantTable, 6, 0),
-        (AffordanceKind::CinemaSeat, 7, 0),
-        (AffordanceKind::RetailShelf, 8, 0),
-        (AffordanceKind::Workstation, 9, 0),
-    ];
-    for (kind, dx, dy) in fixtures {
-        world.ai_affordances_mut().register(
-            kind,
-            StoreyPosition {
-                point: Point::new(origin.x + dx, origin.y + dy),
-                level: 0,
-            },
-            bldg,
-            false,
-            false,
-            100,
-            2,
-        );
-    }
+    let local = StoreyPosition {
+        point: origin,
+        level: 0,
+    };
+    // Change just the supported service at this test station. The actor
+    // must use a live quote, including for the completely free actions.
+    let install = |w: &mut Sandbox, service, expected| {
+        w.abort_agent_atomic(AgentId(0), true);
+        w.ai_affordances_mut().clear();
+        w.ai_affordances_mut()
+            .register(service, local, bldg, false, false, 100, 1);
+        let prompt = w.usable_fixture_for(AgentId(0)).expect("installed service");
+        assert_eq!(w.player_usable_fixture_at(origin), Some(prompt));
+        assert_eq!(prompt.kind, expected);
+        prompt
+    };
 
     // Seed site pantry, toiletries, diner kitchen, business account, and facility role.
     world
@@ -383,13 +373,14 @@ fn wave5_player_agent_zero_fixture_parity_and_budgeted_live_tick() {
     needs.hygiene = 30;
     world.set_player_needs(needs);
 
-    let toilet = world
-        .player_usable_fixture_at(origin)
-        .expect("adjacent Toilet discovered via player_usable_fixture_at");
-    assert_eq!(toilet.kind, PlayerFixtureActionKind::Toilet);
+    let toilet = install(
+        &mut world,
+        AffordanceKind::Toilet,
+        PlayerFixtureActionKind::Toilet,
+    );
     let toilet_out = world.start_player_fixture_action(toilet);
     assert!(toilet_out.accepted);
-    assert_eq!(world.agents.drives_of(AgentId(0)).bladder, 0);
+    assert_eq!(world.agents.drives_of(AgentId(0)).bladder, 90);
     assert_eq!(
         world.agents.current_atomic_of(AgentId(0)),
         atomic_code::USE_TOILET
@@ -399,31 +390,54 @@ fn wave5_player_agent_zero_fixture_parity_and_budgeted_live_tick() {
         DesireTag::Restroom
     );
 
-    // 2. Exercise remaining 8 PlayerFixtureActionKind variants directly with grounded effects.
-    let make_fx = |kind: PlayerFixtureActionKind, dx: i32, cost: i64| PlayerUsableFixture {
-        kind,
-        at: StoreyPosition {
-            point: Point::new(origin.x + dx, origin.y),
-            level: 0,
-        },
-        building: bldg,
-        label: kind.prompt_label(),
-        cost_cents: cost,
+    let advance = |w: &mut Sandbox, count: u32| {
+        assert_eq!(
+            w.advance_time_budgeted(WORLD_TICK * count, u64::from(count)),
+            u64::from(count)
+        );
     };
+    advance(&mut world, 3);
+    assert_eq!(world.agents.drives_of(AgentId(0)).bladder, 0);
+    assert!(world.agent_routine(AgentId(0)).unwrap().pending_wash_hands);
+    let (paper, soap) = world.venue_toiletry_units(bldg);
+    assert_eq!((paper, soap), (9, 20));
 
-    let shower_out =
-        world.start_player_fixture_action(make_fx(PlayerFixtureActionKind::Shower, 2, 0));
-    assert!(shower_out.accepted);
-    assert!(world.agent_needs(AgentId(0)).hygiene > 30);
+    let vanity = install(
+        &mut world,
+        AffordanceKind::Vanity,
+        PlayerFixtureActionKind::Vanity,
+    );
+    let before = world.agent_needs(AgentId(0));
+    assert!(world.start_player_fixture_action(vanity).accepted);
+    advance(&mut world, 3);
+    let washed = world.agent_needs(AgentId(0));
+    assert!(washed.hygiene > before.hygiene && washed.thirst >= before.thirst);
+    assert_eq!(world.venue_toiletry_units(bldg), (paper, soap - 1));
+    assert!(!world.agent_routine(AgentId(0)).unwrap().pending_wash_hands);
 
-    let vanity_out =
-        world.start_player_fixture_action(make_fx(PlayerFixtureActionKind::Vanity, 3, 0));
-    assert!(vanity_out.accepted);
-    assert!(world.agent_needs(AgentId(0)).thirst < 70);
+    let shower = install(
+        &mut world,
+        AffordanceKind::Shower,
+        PlayerFixtureActionKind::Shower,
+    );
+    assert!(world.start_player_fixture_action(shower).accepted);
+    advance(&mut world, 8);
+    assert!(world.agent_needs(AgentId(0)).hygiene > washed.hygiene);
+    assert_eq!(world.venue_toiletry_units(bldg), (paper, soap - 3));
 
-    let bed_out = world.start_player_fixture_action(make_fx(PlayerFixtureActionKind::Bed, 4, 0));
+    let bed = install(
+        &mut world,
+        AffordanceKind::Bed,
+        PlayerFixtureActionKind::Bed,
+    );
+    let tired = world.agent_needs(AgentId(0)).fatigue;
+    let bed_out = world.start_player_fixture_action(bed);
     assert!(bed_out.accepted);
-    assert!(world.agent_needs(AgentId(0)).fatigue < 75);
+    assert_eq!(world.agent_needs(AgentId(0)).fatigue, tired);
+    assert!(!world.start_player_fixture_action(bed).accepted);
+    assert_eq!(world.agent_needs(AgentId(0)).fatigue, tired);
+    advance(&mut world, 3);
+    assert!(world.agent_needs(AgentId(0)).fatigue < tired);
     assert_ne!(
         world
             .agents
@@ -434,28 +448,70 @@ fn wave5_player_agent_zero_fixture_parity_and_budgeted_live_tick() {
         0
     );
 
-    let stove_out =
-        world.start_player_fixture_action(make_fx(PlayerFixtureActionKind::Stove, 5, 0));
+    let stove = install(
+        &mut world,
+        AffordanceKind::Stove,
+        PlayerFixtureActionKind::Stove,
+    );
+    assert!(!world.start_player_fixture_action(bed).accepted);
+    let owner_stock = world.economy().spoilage.site_qty(bldg, ItemKind::Egg);
+    assert!(!world.start_player_fixture_action(stove).accepted);
+    world.agents.add_bag_item(AgentId(0), ItemKind::Egg, 1);
+    let stove = world.player_usable_fixture_at(origin).unwrap();
+    let stove_out = world.start_player_fixture_action(stove);
     assert!(stove_out.accepted);
+    advance(&mut world, 8);
+    assert_eq!(
+        world.economy().spoilage.site_qty(bldg, ItemKind::Egg),
+        owner_stock
+    );
+    assert_eq!(world.protagonist_item_count(ItemKind::PreparedBreakfast), 1);
+    assert!(world.agent_needs(AgentId(0)).hunger >= 80);
+    let table = install(
+        &mut world,
+        AffordanceKind::DiningChair,
+        PlayerFixtureActionKind::DiningChair,
+    );
+    assert!(world.start_player_fixture_action(table).accepted);
+    advance(&mut world, 8);
+    assert_eq!(world.protagonist_item_count(ItemKind::PreparedBreakfast), 0);
     assert!(world.agent_needs(AgentId(0)).hunger < 80);
 
     let cents_pre_dine = world.player_cents();
-    let diner_out =
-        world.start_player_fixture_action(make_fx(PlayerFixtureActionKind::DinerSeat, 6, 850));
+    let seat = install(
+        &mut world,
+        AffordanceKind::RestaurantTable,
+        PlayerFixtureActionKind::DinerSeat,
+    );
+    assert!(seat.cost_cents > 0);
+    let forged = sandbox_world::PlayerUsableFixture {
+        cost_cents: 0,
+        ..seat
+    };
+    assert!(!world.start_player_fixture_action(forged).accepted);
+    assert_eq!(world.player_cents(), cents_pre_dine);
+    let diner_out = world.start_player_fixture_action(seat);
+    assert_eq!(diner_out.cost_cents, seat.cost_cents);
     assert!(diner_out.accepted);
     assert!(diner_out.cost_cents > 0 && world.player_cents() < cents_pre_dine);
 
     let fun_pre = world.agents.drives_of(AgentId(0)).fun;
-    let ent_out = world.start_player_fixture_action(make_fx(
+    let chair = install(
+        &mut world,
+        AffordanceKind::CinemaSeat,
         PlayerFixtureActionKind::EntertainmentSeat,
-        7,
-        500,
-    ));
+    );
+    let ent_out = world.start_player_fixture_action(chair);
     assert!(ent_out.accepted);
     assert!(world.agents.drives_of(AgentId(0)).fun > fun_pre);
 
-    let shop_out =
-        world.start_player_fixture_action(make_fx(PlayerFixtureActionKind::ShopShelf, 8, 250));
+    let shelf = install(
+        &mut world,
+        AffordanceKind::RetailShelf,
+        PlayerFixtureActionKind::ShopShelf,
+    );
+    let shop_out = world.start_player_fixture_action(shelf);
+    assert_eq!(shop_out.cost_cents, shelf.cost_cents);
     assert!(shop_out.accepted);
     assert!(
         world
@@ -466,10 +522,34 @@ fn wave5_player_agent_zero_fixture_parity_and_budgeted_live_tick() {
     );
 
     let cents_pre_work = world.player_cents();
-    let work_out =
-        world.start_player_fixture_action(make_fx(PlayerFixtureActionKind::Workstation, 9, 0));
-    assert!(work_out.accepted);
-    assert!(work_out.earned_cents > 0 && world.player_cents() > cents_pre_work);
+    world.set_clock_minute_of_day(9 * 60);
+    let post = install(
+        &mut world,
+        AffordanceKind::Workstation,
+        PlayerFixtureActionKind::Workstation,
+    );
+    let mut remote = post;
+    remote.at.point.x += 9;
+    world.ai_affordances_mut().register(
+        AffordanceKind::Workstation,
+        remote.at,
+        bldg,
+        false,
+        false,
+        100,
+        1,
+    );
+    let invalid = world.start_player_fixture_action(remote);
+    assert!(!invalid.accepted && invalid.earned_cents == 0);
+    assert_eq!(world.player_cents(), cents_pre_work);
+    let wage = world.shift_wage_offer(post).expect("shift rate");
+    assert!(wage > 0);
+    let work_out = world.start_player_fixture_action(post);
+    assert!(work_out.accepted && work_out.earned_cents == 0);
+    assert_eq!(world.advance_time_budgeted(WORLD_TICK * 59, 59), 59);
+    assert_eq!(world.player_cents(), cents_pre_work);
+    assert_eq!(world.advance_time_budgeted(WORLD_TICK, 1), 1);
+    assert_eq!(world.player_cents(), cents_pre_work + wage);
 
     // 3. Budgeted interactive tick (`advance_time_budgeted` -> `step_living_world_budgeted`)
     //    must run cleanly without recursion or panic, and live player snapshot must contain trajectory.

@@ -47,12 +47,15 @@ pub mod pottery;
 pub mod preserves_market;
 pub mod rain;
 pub mod region_map_ui;
+mod room_camera;
 mod session_keys;
 mod shop_bread;
 mod shop_encounter;
 mod shop_menu;
 mod shop_surface;
+mod town_population;
 mod town_visit;
+pub use town_visit::{HomeVisit, WashVisit};
 mod visit_region;
 use session_keys::{Shortcut, shortcut};
 use visit_region::{VisitMap, VisitRegion};
@@ -951,6 +954,8 @@ pub enum CameraMode {
     ArchVizPerspective,
 }
 
+pub(crate) const WALK_CAMERA_DISTANCE_M: f32 = 2.8;
+
 impl CameraMode {
     pub const fn badge(self) -> &'static str {
         match self {
@@ -1058,6 +1063,8 @@ pub struct Expedition {
     pub camera_mode: CameraMode,
     pub archviz_fov_deg: f32,
     pub archviz_eye_height_m: f32,
+    /// Requested outdoor follow distance. Zero places the lens above the player.
+    pub archviz_walk_distance_m: f32,
     pub archviz_yaw_deg: Option<f32>,
     pub archviz_pitch_deg: f32,
     pub foreground_cutaways_enabled: bool,
@@ -1562,6 +1569,7 @@ impl Expedition {
             camera_mode: CameraMode::Orthographic,
             archviz_fov_deg: 46.0,
             archviz_eye_height_m: 1.55,
+            archviz_walk_distance_m: WALK_CAMERA_DISTANCE_M,
             archviz_yaw_deg: None,
             archviz_pitch_deg: 0.0,
             foreground_cutaways_enabled: true,
@@ -1637,6 +1645,9 @@ pub(crate) fn archviz_camera_pose_with_vehicle_heading(
         && let Some(storeys) = expedition.world.active_interior()
         && let Some(floor) = storeys.floor(expedition.world.player_level())
     {
+        if let Some(pose) = room_camera::occupied(expedition, cam_anchor, None, None) {
+            return pose;
+        }
         let player_tile = expedition.world.player();
         let room_kind = floor.cell(player_tile);
         let is_stair_or_prop = |pt: Point| -> bool {
@@ -1907,9 +1918,8 @@ pub(crate) fn archviz_camera_pose_with_vehicle_heading(
         // v20 Alpine Peak Castle Citadel bespoke ArchViz camera framing (Viaduct Approach,
         // Outer Bailey Courtyard, and Double-Height Ribbed-Vault Great Hall interior!).
         if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
-            && region.features().geology_v3
+            && let Some(castle) = region.citadel()
         {
-            let castle = worldgen::citadel::peak_castle_for_seed(region.seed());
             let p0 = expedition.world.player();
             let dist_hall = (p0.x - castle.great_hall_center.x)
                 .abs()
@@ -2288,7 +2298,7 @@ pub(crate) fn archviz_camera_pose_with_vehicle_heading(
         } else if vehicle_yaw.is_some() {
             5.4
         } else {
-            2.8
+            expedition.archviz_walk_distance_m
         };
         let chase_eye_h = if sedan {
             eye_h.max(2.72)
@@ -2501,6 +2511,7 @@ pub enum MarketMode {
 pub enum StartSite {
     Building(SiteKind),
     Outdoors(OutdoorSite),
+    WoodlandEdge,
     Works(worldgen::regional::WorksDistrictKind),
     Primary(worldgen::regional::PrimaryCrop),
     R2Venue(worldgen::config::R2VenueKind),
@@ -2508,8 +2519,17 @@ pub enum StartSite {
     NtsMicro(worldgen::regional::NtsMicroKind),
     ThirdPlace(worldgen::regional::ThirdPlaceKind),
     ModularVariant(&'static str),
+    TownShift,
+    TownHome(HomeVisit, Option<u8>),
+    GridHome(HomeVisit, Option<u8>),
     TownRoom(worldgen::NonGridBuildingRole, u8),
+    TownFitting(
+        worldgen::NonGridBuildingRole,
+        worldgen::NonGridFixtureKind,
+        u8,
+    ),
     TownForm(worldgen::NonGridTypology, u8),
+    TownIndustry(sandbox_world::economy::FacilityRole, u8),
     CableBridge,
     MegaWonder(worldgen::regional::MegaKind),
     VehicleCutaway(sandbox_world::VehicleCutawayKind),
@@ -2607,7 +2627,9 @@ impl StartSite {
                     return Some(Self::ModularVariant(matched));
                 }
             }
-            name if name.starts_with("town-") => return town_visit::parse(name),
+            name if name.starts_with("town-") || name.starts_with("grid-") => {
+                return town_visit::parse(name);
+            }
             "cable-bridge" => return Some(Self::CableBridge),
             "grand-station" => {
                 return Some(Self::MegaWonder(
@@ -2634,6 +2656,7 @@ impl StartSite {
                     worldgen::region::GeologyShowcaseKind::RiverCanyon,
                 ));
             }
+            "woodland-edge" => return Some(Self::WoodlandEdge),
             "conifer-forest" => {
                 return Some(Self::GeologyShowcase(
                     worldgen::region::GeologyShowcaseKind::ConiferForest,
@@ -2941,8 +2964,20 @@ impl StartSite {
                 let spawn_pt = region.modular_variant_by_slug(slug)?.spawn_point;
                 Sandbox::from_region_at(region, spawn_pt)
             }),
+            Self::GridHome(..) => trip.with_required_layers(true,false).enter(VisitMap::Ordinary,|region|{
+                let start=region.spawn();
+                Sandbox::from_region_at(region,start)
+            }),
+            Self::TownShift | Self::TownHome(..) => trip.with_required_layers(true,true).enter(VisitMap::Ordinary,|region|{
+                let start = region.non_grid_start_point();
+                Sandbox::from_region_at(region,start)
+            }),
             Self::TownRoom(role, level) => trip.with_required_layers(true, true)
                 .enter(VisitMap::Ordinary, |region| town_visit::enter(region, level, |b| b.role() == role)),
+            Self::TownFitting(role, fixture, level) => trip.with_required_layers(true, true)
+                .enter(VisitMap::Ordinary, |region| town_visit::fitting(region, level, role, fixture)),
+            Self::TownIndustry(trade, level) => trip.with_required_layers(true, true)
+                .enter(VisitMap::Ordinary, |region| town_visit::workshop(region, level, trade)),
             Self::TownForm(form, level) => trip.with_required_layers(true, true)
                 .enter(VisitMap::Ordinary, |region| town_visit::enter(region, level, |b| b.typology == form)),
             Self::CableBridge => trip.enter(VisitMap::Megaprojects, |region| {
@@ -3054,7 +3089,10 @@ impl StartSite {
                 }
             }
             Self::Works(kind) => Sandbox::new_region_at(seed, |r| Some(r.works_visit(kind)?.road)),
-            Self::Outdoors(kind) => Sandbox::new_outdoor_visit(seed, kind),
+            Self::WoodlandEdge => trip.enter(VisitMap::Ordinary, visit_region::woodland::enter),
+            Self::Outdoors(kind) => trip.enter(VisitMap::Ordinary, |region| {
+                Sandbox::from_outdoor_region(region, kind)
+            }),
             Self::Primary(crop) => Sandbox::new_region(seed)?.fresh_primary_visit(crop),
             Self::Airport => Sandbox::new_region_at(seed, |region| {
                 let start = region.spawn();
@@ -3245,14 +3283,14 @@ impl StartSite {
                 Some(world)
             }),
             Self::GeologyShowcase(kind) => trip.enter(VisitMap::Geology, |region| {
-                let raw_target = worldgen::region::geology::find_showcase_site(seed, kind);
                 // Offset AlpinePeak onto the natural glaciated ridge shoulder (~190 m SE of the
                 // Peak Castle anchor) so `--visit alpine-peak` frames pristine snow peaks and
                 // glacial valleys rather than staring into the castle's masonry basement.
                 let target = if kind == worldgen::region::GeologyShowcaseKind::AlpinePeak {
-                    Point::new(raw_target.x + 150, raw_target.y + 115)
+                    let peak = region.citadel()?.anchor;
+                    Point::new(peak.x + 150, peak.y + 115)
                 } else {
-                    raw_target
+                    worldgen::region::geology::find_showcase_site(seed, kind)
                 };
                 Sandbox::from_region_near_outdoor(region, target, 48)
             }),
@@ -3262,7 +3300,7 @@ impl StartSite {
             | Self::PeakCastleArrival
             | Self::PeakCastleSpa
             | Self::PeakCastleSuite => trip.enter(VisitMap::Geology, |region| {
-                let plan = worldgen::citadel::peak_castle_for_seed(seed);
+                let plan = region.citadel()?;
                 let anchor = match self {
                     Self::PeakCastle => plan.approach_bridge_start,
                     Self::PeakCastleCourtyard => plan.courtyard_center,
@@ -3974,9 +4012,11 @@ pub struct Options {
     pub plan_mode: bool,
     pub archviz_fov: f32,
     pub archviz_eye_height: f32,
+    pub archviz_walk_distance_m: f32,
     pub archviz_yaw: Option<f32>,
     pub archviz_pitch: f32,
     pub crowd: Option<usize>,
+    pub residents: Option<usize>,
     pub kit: String,
     pub(crate) fixture_tier: FixtureTier,
     pub allow_adapter_fallback: bool,
@@ -4050,7 +4090,7 @@ pub struct Options {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
 
-pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-LEVEL]|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--world-version N | --classic-atlas] [--pcg-v2] [--geology-v3] [--venues-v2] [--non-grid-towns] [--residents N] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-FIXTURE][-LEVEL]|town-TRADE[-LEVEL]|town-shift|town-{breakfast,household,bed,bedroll,toilet,basin,shower,laundry}[-LEVEL]|grid-{breakfast,tray,household,bed,bedroll,wardrobe,laundry,toilet,basin,suite,shower,bath}[-LEVEL]|grid-public-basin|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|woodland-edge|wetland|conifer-forest] [--camera-mode archviz|iso|plan] [--camera-distance METRES] [--eye-height METRES] [--fov DEGREES] [--day-of-year N] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
 
 impl Options {
     pub fn parse() -> Result<Self, String> {
@@ -4131,9 +4171,11 @@ impl Options {
             plan_mode: false,
             archviz_fov: 46.0,
             archviz_eye_height: 1.55,
+            archviz_walk_distance_m: WALK_CAMERA_DISTANCE_M,
             archviz_yaw: None,
             archviz_pitch: 0.0,
             crowd: None,
+            residents: None,
             kit: "coastal".into(),
             fixture_tier: FixtureTier::default(),
             allow_adapter_fallback: false,
@@ -4410,6 +4452,18 @@ impl Options {
                     }
                     options.archviz_eye_height = h;
                 }
+                "--camera-distance" => {
+                    let expected = "--camera-distance expects metres in 0..=8";
+                    let distance = iter
+                        .next()
+                        .ok_or(expected)?
+                        .parse::<f32>()
+                        .map_err(|_| expected)?;
+                    if !(0.0..=8.0).contains(&distance) {
+                        return Err(expected.into());
+                    }
+                    options.archviz_walk_distance_m = distance;
+                }
                 "--camera-yaw" => {
                     let raw = iter
                         .next()
@@ -4658,6 +4712,12 @@ impl Options {
                         .ok_or("--dump-commonsense-trace requires a file path")?;
                     options.dump_commonsense_trace = Some(PathBuf::from(path));
                 }
+                "--residents" => {
+                    if options.residents.is_some() {
+                        return Err("Choose a single district population".into());
+                    }
+                    options.residents = Some(town_population::target(iter.next())?);
+                }
                 "--crowd" => {
                     let count = if let Some(next) = iter.peek()
                         && !next.starts_with('-')
@@ -4712,6 +4772,7 @@ impl Options {
             }
         }
         Self::finalize_options(&mut options, supplied_seed, selected_region)?;
+        options.check_population()?;
         Ok(options)
     }
 
@@ -5002,6 +5063,10 @@ impl Options {
             } else if ver >= worldgen::regional::PCG_V2_REGION_GENERATOR_VERSION {
                 options.pcg_v2 = true;
             }
+        } else if matches!(starting_site, Some(StartSite::GridHome(..))) && !options.classic_atlas {
+            // The grid visit needs a district populated from grid leases.
+            // Explicit layers and version pins still take precedence.
+            options.pcg_v2 = true;
         } else if options.region
             && !options.classic_atlas
             && !is_historical_real_scale_visit
@@ -5339,7 +5404,11 @@ fn ordinary_status(options: &Options) -> &'static str {
         "Follow a park path to the sidewalk and a neighboring building."
     } else if matches!(options.visit, Some(StartSite::Works(_))) && !options.resume {
         "Follow the public path to the workplace entrance or the service lane to receiving."
-    } else if matches!(options.visit, Some(StartSite::Outdoors(_))) && !options.resume {
+    } else if matches!(
+        options.visit,
+        Some(StartSite::Outdoors(_) | StartSite::WoodlandEdge)
+    ) && !options.resume
+    {
         "Walk the habitat. Use the wheel to look more closely."
     } else if options.visit == Some(StartSite::Airport) && !options.resume {
         "Follow the covered curb to the public entrance."
@@ -5418,6 +5487,9 @@ pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition,
         // Seed a missing wallet once. An empty wallet is still an existing account.
         world.economy_mut().ensure_player_account(12_000);
     }
+    if options.odyssey.is_some() && options.start_hour.is_none() && !options.resume {
+        world.set_clock_minute_of_day(8 * 60 + 30);
+    }
     if let Some(hour) = options.start_hour {
         let minute = (hour.rem_euclid(24.0) * 60.0).round() as u16 % 1_440;
         world.set_clock_minute_of_day(minute);
@@ -5428,6 +5500,7 @@ pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition,
     if let Some(weather) = options.weather_override {
         world.set_weather_override(Some(weather));
     }
+    town_population::settle(options, &mut world)?;
     let status = ordinary_status(options);
     let zoom = options.camera_zoom.unwrap_or_else(|| {
         if options.overview {
@@ -5441,8 +5514,24 @@ pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition,
         }
     });
     let render_origin = world.player().chunk().origin();
+    let camera_focus = if !options.resume && options.visit == Some(StartSite::TownShift) {
+        town_visit::shift_subject(&world).map(|s| {
+            // Orthographic cameras use the full point. The bench lives on
+            // the same surveyed storey as the observer, often far above sea level.
+            ground_rel(s.post.point, render_origin) + Vec3::Y * (explorer_position(&world).y + 1.)
+        })
+    } else {
+        None
+    };
     let visited = [world.player().chunk()].into();
     let initial_turn = preferred_visit_camera_turn(&world, options.visit);
+    let initial_yaw = options.archviz_yaw.or_else(|| {
+        if !options.resume && options.visit == Some(StartSite::WoodlandEdge) {
+            visit_region::woodland::yaw(&world)
+        } else {
+            None
+        }
+    });
     Ok(Expedition {
         view_restore_epoch: u64::from(options.resume),
         desk_draft: None,
@@ -5469,7 +5558,7 @@ pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition,
         status: status.into(),
         step_cooldown: 0.0,
         camera_scale: zoom,
-        camera_focus: None,
+        camera_focus,
         studio_camera_offset: None,
         room_camera_turn: initial_turn.unwrap_or(0),
         camera_turn_override: options.camera_turn.or(initial_turn),
@@ -5478,7 +5567,8 @@ pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition,
         camera_mode: options.camera_mode,
         archviz_fov_deg: options.archviz_fov,
         archviz_eye_height_m: options.archviz_eye_height,
-        archviz_yaw_deg: options.archviz_yaw,
+        archviz_walk_distance_m: options.archviz_walk_distance_m,
+        archviz_yaw_deg: initial_yaw,
         archviz_pitch_deg: options.archviz_pitch,
         foreground_cutaways_enabled: !options.exterior
             && options.camera_mode != CameraMode::ArchVizPerspective,
@@ -5965,6 +6055,14 @@ pub fn run_sandbox(options: Options) -> AppExit {
             ..default()
         });
     }
+    if options.visit == Some(StartSite::TownShift) && !options.resume {
+        app.init_resource::<town_visit::ShiftWatch>();
+    }
+    if !options.resume
+        && let Some(StartSite::TownHome(plan, _) | StartSite::GridHome(plan, _)) = options.visit
+    {
+        app.insert_resource(plan);
+    }
     if let Some(target) = options.crowd {
         app.insert_resource(assembly_view::crowd::CrowdTargetCount(target));
     }
@@ -6432,6 +6530,7 @@ fn setup_demo_world(app: &mut App, options: &Options) -> Option<AppExit> {
         camera_mode: options.camera_mode,
         archviz_fov_deg: options.archviz_fov,
         archviz_eye_height_m: options.archviz_eye_height,
+        archviz_walk_distance_m: options.archviz_walk_distance_m,
         archviz_yaw_deg: options.archviz_yaw,
         archviz_pitch_deg: options.archviz_pitch,
         foreground_cutaways_enabled: options.camera_mode != CameraMode::ArchVizPerspective,
@@ -7465,6 +7564,7 @@ pub(crate) fn archviz_camera_occlusion_clear(
 
 #[derive(SystemParam)]
 pub struct CameraFeelParams<'w> {
+    room_aim: Option<ResMut<'w, room_camera::RoomAim>>,
     accessibility: Option<Res<'w, crate::hud::AccessibilitySettings>>,
     hud_vis: Option<Res<'w, HudVisibility>>,
     horizon_nav: Option<ResMut<'w, HorizonNavState>>,
@@ -7777,13 +7877,11 @@ use home_activity::player_fixture_kind_to_atomic as fixture_kind_to_atomic;
 fn try_player_fixture_interact(
     expedition: &mut Expedition,
     camera_trauma: Option<&mut CameraTrauma>,
-) -> bool {
+) -> Option<sandbox_world::PlayerFixtureActionOutcome> {
     let player_pt = expedition.world.player();
-    let Some(fixture) = expedition.world.player_usable_fixture_at(player_pt) else {
-        return false;
-    };
+    let fixture = expedition.world.player_usable_fixture_at(player_pt)?;
     let outcome = expedition.world.start_player_fixture_action(fixture);
-    expedition.status = outcome.summary;
+    expedition.status.clone_from(&outcome.summary);
     if outcome.accepted {
         expedition.path.clear();
         let actor = expedition.world.active_protagonist_id();
@@ -7800,7 +7898,7 @@ fn try_player_fixture_interact(
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.012, 0.0), 0.12);
         }
     }
-    true
+    Some(outcome)
 }
 
 fn trajectory_venue_gizmo_color(tag: u8) -> Color {
@@ -7906,11 +8004,48 @@ fn draw_inspected_npc_trajectory_gizmos(
     }
 }
 
+/// Observers and buffered input use the same priority order as the
+/// interact key. A door or boarding action can consume the interaction
+/// even when there is a usable service nearby.
+#[derive(Debug)]
+enum Interaction {
+    Fixture(sandbox_world::PlayerFixtureActionOutcome),
+    Other,
+}
+
+/// The household offers either the surveyed spread here or a fixed
+/// bed nearby. Inspection and use both run at the current storey.
+fn toggle_rest(expedition: &mut Expedition) -> bool {
+    expedition.path.clear();
+    let w = &mut expedition.world;
+    let (accepted, text) = if w.player_bed_rest().is_some()
+        || w.player_active_fixture_action() == Some(sandbox_world::PlayerFixtureActionKind::Bed)
+    {
+        if w.leave_bed() {
+            (true, "Stood up.")
+        } else {
+            (false, "The aisle is occupied.")
+        }
+    } else if let Some(span) = w.player_bedroll_offer() {
+        if w.rest_on_bedroll(span) {
+            (true, "Resting on the bedroll.")
+        } else {
+            (false, "The floor is occupied.")
+        }
+    } else if w.rest_on_adjacent_bed() {
+        (true, "Resting on the bed.")
+    } else {
+        (false, "Stand by a free bed or at a bedroll space at home.")
+    };
+    expedition.status = text.into();
+    accepted
+}
+
 fn try_world_interact(
     expedition: &mut Expedition,
     nav: Option<&mut HorizonNavState>,
     mut camera_trauma: Option<&mut CameraTrauma>,
-) -> bool {
+) -> Option<Interaction> {
     if airport_link::interact(expedition).is_some()
         || airport::interact(expedition).is_some()
         || transit::interact(expedition).is_some()
@@ -7934,7 +8069,7 @@ fn try_world_interact(
         if let Some(trauma) = camera_trauma {
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.014, 0.0), 0.12);
         }
-        return true;
+        return Some(Interaction::Other);
     }
     let player = expedition.world.player();
     let level = expedition.world.player_level();
@@ -7980,8 +8115,10 @@ fn try_world_interact(
 
     let target_pt = if let Some(point) = priority_target_pt {
         Some(point)
-    } else if try_player_fixture_interact(expedition, camera_trauma.as_deref_mut()) {
-        return true;
+    } else if let Some(outcome) =
+        try_player_fixture_interact(expedition, camera_trauma.as_deref_mut())
+    {
+        return Some(Interaction::Fixture(outcome));
     } else {
         open_door_pt
     };
@@ -8011,14 +8148,14 @@ fn try_world_interact(
                 _ => {}
             }
         }
-        true
+        Some(Interaction::Other)
     } else if try_board_personal_vehicle(expedition, nav) {
         if let Some(trauma) = camera_trauma {
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.014, 0.0), 0.12);
         }
-        true
+        Some(Interaction::Other)
     } else {
-        false
+        None
     }
 }
 
@@ -8051,7 +8188,7 @@ fn try_flush_buffered_world_actions(
         }
     }
     if buffer.has_pending(BufferedAction::Interact, now_secs)
-        && try_world_interact(expedition, nav, camera_trauma)
+        && try_world_interact(expedition, nav, camera_trauma).is_some()
     {
         buffer.consume(BufferedAction::Interact, now_secs);
     }
@@ -8412,25 +8549,13 @@ pub(crate) fn input(
     }
     if keys.just_pressed(KeyCode::Slash)
         && !context.inventory.as_deref().is_some_and(|panel| panel.open)
-        && let Some(quote) = expedition.world.cycle_player_shelf()
+        && let Some(quote) = expedition.world.cycle_player_fixture()
     {
         expedition.status = hud::interact::format_player_fixture_prompt(quote);
         return;
     }
     if keys.just_pressed(KeyCode::KeyJ) {
-        expedition.path.clear();
-        expedition.status = if expedition.world.player_bed_rest().is_some() {
-            if expedition.world.leave_bed() {
-                "Stood up."
-            } else {
-                "The aisle is occupied."
-            }
-        } else if expedition.world.rest_on_adjacent_bed() {
-            "Resting on the bed."
-        } else {
-            "Stand beside a free guest bed to sit down."
-        }
-        .into();
+        toggle_rest(&mut expedition);
     }
     if keys.just_pressed(KeyCode::KeyG)
         && !context.inventory.as_deref().is_some_and(|panel| panel.open)
@@ -8440,11 +8565,12 @@ pub(crate) fn input(
         stretcher::toggle_grip(&mut expedition);
     }
     if keys.just_pressed(KeyCode::KeyE)
-        && !try_world_interact(
+        && try_world_interact(
             &mut expedition,
             horizon_nav.as_deref_mut(),
             camera_trauma.as_deref_mut(),
         )
+        .is_none()
     {
         if (expedition.step_cooldown > 0.0 || !expedition.path.is_empty())
             && let Some(buf) = input_buffer.as_deref_mut()
@@ -8850,6 +8976,15 @@ pub fn explorer_position(world: &Sandbox) -> Vec3 {
                     at.y.max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y);
             }
         }
+    }
+    // Storey elevation describes the slab. Keep the controlled actor, other
+    // residents and mounted services on the same finished surface. Town
+    // interiors, railway platforms and lifts supply their own heights.
+    if world.active_building_plan().is_some()
+        && world.hospital_lift_rider().is_none()
+        && assembly_view::subway::elevation(world).is_none()
+    {
+        at.y += assembly_view::FINISHED_FLOOR;
     }
     if let Some(work) = world.player_home_activity() {
         use worldgen::furnishing::activity::ActivityKind;
@@ -9468,15 +9603,16 @@ pub(crate) fn possess_npc_in_client(
     >,
 ) -> Result<f32, sandbox_world::ProtagonistSwitchError> {
     let old_pt = expedition.world.player();
-    let target_pt = expedition.world.agent_position(target_id).point;
+    // A direct switch can load a distant saved character. Use the
+    // validated destination for both the camera cut and the name.
+    expedition.world.set_active_protagonist(target_id)?;
+    let target_pt = expedition.world.player();
     let dist_m = ((target_pt.x - old_pt.x) as f32).hypot((target_pt.y - old_pt.y) as f32);
     let target_name = expedition
         .world
         .inspected_agent_live_snapshot(target_id)
         .map(|snap| snap.display_name)
         .unwrap_or_else(|| format!("Resident #{}", target_id.0));
-
-    expedition.world.set_active_protagonist(target_id)?;
 
     // Clear all transient protagonist action/motion buffers and advance restore epoch.
     expedition.path.clear();
@@ -10319,7 +10455,14 @@ pub fn follow_explorer(
     visuals: Option<Res<LaunchVisuals>>,
     motion_override: Option<Res<ExplorerMotionOverride>>,
     mut feel: CameraFeelParams,
-    mut player: Query<(&mut Transform, Option<&mut Visibility>), ExplorerOnly>,
+    mut player: Query<
+        (
+            &mut Transform,
+            Option<&mut Visibility>,
+            Option<&explorer_figure::PlayerCc0Pose>,
+        ),
+        ExplorerOnly,
+    >,
     mut camera: Query<(&mut Transform, &mut Projection), CameraOnly>,
     mut shadow_cascades: Query<&mut CascadeShadowConfig, With<DirectionalLight>>,
     mut beacon: Query<
@@ -10383,22 +10526,20 @@ pub fn follow_explorer(
         let done = transfer.advance(time.delta_secs());
         (transfer.position() - offset, done)
     });
-    let walking = door.is_none() && ride.is_none() && expedition.stair_motion.is_none();
-    let desired = if let Some((position, _)) = door {
-        position
-    } else if let Some(rider) = ride {
-        rider
-    } else if let Some(motion) = expedition.stair_motion.as_mut() {
-        let end = if motion.frame_at_half { 0.5 } else { 1.0 };
-        motion.progress = (motion.progress + time.delta_secs() / motion.seconds()).min(end);
-        let point = motion.position();
-        if motion.progress >= 1.0 {
-            expedition.stair_motion = None;
-        }
-        point - offset
+    let on_foot = door.is_none() && ride.is_none();
+    let stairs = if on_foot {
+        assembly_view::stairwell::advance(&mut expedition, time.delta_secs())
     } else {
-        explorer_position(&expedition.world) - offset
+        None
     };
+    let crossing = assembly_view::stairwell::crossing(&expedition);
+    let walking = on_foot && stairs.is_none();
+    let landed = stairs.is_some() && expedition.stair_motion.is_none();
+    let desired = door
+        .map(|(position, _)| position)
+        .or(ride)
+        .or_else(|| stairs.map(|p| p - offset))
+        .unwrap_or_else(|| explorer_position(&expedition.world) - offset);
     let fixed_photo =
         expedition.studio_camera_offset.is_some() && expedition.camera_focus.is_some();
     let smooth_walk_rebase = origin_rebased
@@ -10422,7 +10563,7 @@ pub fn follow_explorer(
     } else {
         1.0 - (-time.delta_secs() * 6.8).exp()
     };
-    if let Ok((mut transform, visibility)) = player.single_mut() {
+    if let Ok((mut transform, visibility, _)) = player.single_mut() {
         if let Some(mut visibility) = visibility {
             visibility.set_if_neq(Visibility::Inherited);
         }
@@ -10475,30 +10616,31 @@ pub fn follow_explorer(
             }
         }
         let target_v3 = Vec3::new(next_xz_target.x, smooth_target.y, next_xz_target.y);
-        let mut moved = if fixed_photo || ride.is_some() || door.is_some() {
-            desired
-        } else if expedition.camera_snap && !smooth_walk_rebase {
-            smooth_target
-        } else if walking
-            && let Some(mps) = motion_override.as_deref().and_then(|m| m.smooth_walk_mps)
-        {
-            let diff = target_v3 - previous;
-            let horiz = diff.xz().length();
-            if horiz > 3.5 || diff.y.abs() > 1.8 {
+        let mut moved =
+            if fixed_photo || ride.is_some() || door.is_some() || crossing.is_some() || landed {
+                desired
+            } else if expedition.camera_snap && !smooth_walk_rebase {
                 smooth_target
-            } else {
-                let step = (mps.max(0.35) * time.delta_secs()).min(horiz);
-                let xz = if horiz > 1e-4 {
-                    previous.xz() + diff.xz() * (step / horiz)
+            } else if walking
+                && let Some(mps) = motion_override.as_deref().and_then(|m| m.smooth_walk_mps)
+            {
+                let diff = target_v3 - previous;
+                let horiz = diff.xz().length();
+                if horiz > 3.5 || diff.y.abs() > 1.8 {
+                    smooth_target
                 } else {
-                    target_v3.xz()
-                };
-                let ny = previous.y + (smooth_target.y - previous.y) * amount;
-                Vec3::new(xz.x, ny, xz.y)
-            }
-        } else {
-            previous.lerp(target_v3, amount)
-        };
+                    let step = (mps.max(0.35) * time.delta_secs()).min(horiz);
+                    let xz = if horiz > 1e-4 {
+                        previous.xz() + diff.xz() * (step / horiz)
+                    } else {
+                        target_v3.xz()
+                    };
+                    let ny = previous.y + (smooth_target.y - previous.y) * amount;
+                    Vec3::new(xz.x, ny, xz.y)
+                }
+            } else {
+                previous.lerp(target_v3, amount)
+            };
         if free_walk && !(expedition.camera_snap && !smooth_walk_rebase) {
             let clamped = clamp_walk_xz(
                 &expedition.world,
@@ -10553,12 +10695,15 @@ pub fn follow_explorer(
             }
         }
     }
+    if let Some(pending) = feel.room_aim.as_deref_mut() {
+        pending.roll = None;
+    }
     let mut cam_pos_world = desired;
     if let Ok((mut transform, mut projection)) = camera.single_mut() {
         // Always anchor the orthographic camera onto the smoothly interpolated explorer
         // translation while walking (not only under `smooth_walk_mps`), eliminating the
         // 10-14 px per-tile sawtooth recoil whenever the logical tile snaps forward.
-        let cam_anchor = if walking && let Ok((ptf, _)) = player.single() {
+        let cam_anchor = if walking && let Ok((ptf, ..)) = player.single() {
             ptf.translation
         } else {
             desired
@@ -10606,7 +10751,47 @@ pub fn follow_explorer(
             } else {
                 None
             };
-            let mut pose = aisle.or(civic_pose).unwrap_or_else(|| {
+            let street = if walking
+                && !fixed_photo
+                && aisle.is_none()
+                && civic_pose.is_none()
+                && expedition.proc_interior.is_none()
+                && expedition.castle_focus.is_none()
+            {
+                assembly_view::non_grid::camera::passage::street(&expedition)
+            } else {
+                None
+            };
+            let room = if (walking || crossing.is_some() || landed)
+                && !fixed_photo
+                && aisle.is_none()
+                && civic_pose.is_none()
+                && street.is_none()
+                && ride.is_none()
+            {
+                let previous = (!expedition.camera_snap && !reduce_motion)
+                    .then(|| (base_translation, archviz_smooth_factor(time.delta_secs())));
+                let actor = player.single().ok().and_then(|(_, _, pose)| pose);
+                if let Some(flight) = crossing {
+                    room_camera::crossing(&expedition, flight, cam_anchor)
+                } else {
+                    room_camera::occupied(&expedition, cam_anchor, previous, actor)
+                }
+            } else {
+                None
+            };
+            let frame_town = on_foot
+                && !fixed_photo
+                && aisle.is_none()
+                && civic_pose.is_none()
+                && street.is_none()
+                && room_camera::follows_town_user(&expedition);
+            if (room.is_some() || frame_town)
+                && let Some(pending) = feel.room_aim.as_deref_mut()
+            {
+                pending.roll = Some(shake_roll);
+            }
+            let mut pose = aisle.or(civic_pose).or(street).or(room).unwrap_or_else(|| {
                 archviz_camera_pose_with_vehicle_heading(
                     &expedition,
                     cam_anchor,
@@ -10626,6 +10811,8 @@ pub fn follow_explorer(
             if !fixed_photo
                 && aisle.is_none()
                 && civic_pose.is_none()
+                && street.is_none()
+                && room.is_none()
                 && (!expedition.force_exterior || sedan_center.is_some())
                 && expedition.proc_interior.is_none()
                 && expedition.castle_focus.is_none()
@@ -10681,16 +10868,20 @@ pub fn follow_explorer(
             };
             // Under deterministic `--capture-fixed`, smooth orbit, aisle view, or `reduce_motion`,
             // apply the exact pose directly so orbit motion has zero lag jitter and reduce-motion cuts cleanly.
+            let eased_eye = base_translation.lerp(pose.translation, archviz_smooth);
             let direct_pose = fixed_photo
                 || sedan_center.is_some()
                 || expedition.camera_snap
                 || orbiting
                 || aisle.is_some()
-                || reduce_motion;
+                || street.is_some()
+                || room.is_some()
+                || reduce_motion
+                || !assembly_view::non_grid::camera::passage::permits_blend(&expedition, eased_eye);
             let next_pos = if direct_pose {
                 pose.translation
             } else {
-                base_translation.lerp(pose.translation, archviz_smooth)
+                eased_eye
             };
             let next_rot = if direct_pose || base_rotation.dot(pose.rotation).abs() >= 0.999999 {
                 pose.rotation
@@ -10735,8 +10926,14 @@ pub fn follow_explorer(
                 }
             }
             let hide_radius = archviz_avatar_hide_radius(&expedition, fixed_photo);
-            if let Ok((ptf, Some(mut pvis))) = player.single_mut() {
-                let d_xz = (ptf.translation.xz() - transform.translation.xz()).length();
+            if let Ok((ptf, Some(mut pvis), actor)) = player.single_mut() {
+                let mut position = ptf.translation;
+                let mut hide_radius = hide_radius;
+                if room.is_some() {
+                    position += actor.map_or(Vec3::ZERO, |p| p.root_offset);
+                    hide_radius = hide_radius.min(0.62);
+                }
+                let d_xz = (position.xz() - transform.translation.xz()).length();
                 if d_xz < hide_radius {
                     pvis.set_if_neq(Visibility::Hidden);
                 }
@@ -10747,7 +10944,7 @@ pub fn follow_explorer(
             .is_some_and(|h| h.plan_mode_active)
         {
             if expedition.proc_interior.is_some()
-                && let Ok((_, Some(mut pvis))) = player.single_mut()
+                && let Ok((_, Some(mut pvis), _)) = player.single_mut()
             {
                 pvis.set_if_neq(Visibility::Hidden);
             }
@@ -10796,7 +10993,7 @@ pub fn follow_explorer(
             }
         } else {
             if expedition.proc_interior.is_some()
-                && let Ok((_, Some(mut pvis))) = player.single_mut()
+                && let Ok((_, Some(mut pvis), _)) = player.single_mut()
             {
                 pvis.set_if_neq(Visibility::Hidden);
             }
@@ -11504,7 +11701,7 @@ mod tests {
                 Sandbox::from_region_near_outdoor(region, start, 32)
             })
             .expect("non-grid regional world");
-        let exp = Expedition::test_instance(world);
+        let mut exp = Expedition::test_instance(world);
         let player = exp.world.player();
         let cam_anchor = ground(player) - ground(exp.render_origin);
         let desired = cam_anchor + Vec3::new(0.0, 1.65, 2.8);
@@ -11516,6 +11713,30 @@ mod tests {
         // Outdoor ArchViz walking/driving uses `1.15 m` hide radius, never `24.0 m`.
         assert!((archviz_avatar_hide_radius(&exp, false) - 1.15).abs() < 1e-6);
         assert!((archviz_avatar_hide_radius(&exp, true) - 24.0).abs() < 1e-6);
+
+        let parse = |raw: &str| {
+            Options::parse_args(
+                ["--camera-mode", "archviz", "--camera-distance", raw]
+                    .into_iter()
+                    .map(String::from),
+            )
+        };
+        for invalid in ["-1", "NaN", "8.1"] {
+            assert!(parse(invalid).is_err());
+        }
+        exp.force_exterior = true;
+        exp.archviz_yaw_deg = Some(0.);
+        for (arg, expected) in [("0", 0.), ("4.5", 4.5)] {
+            exp.archviz_walk_distance_m =
+                parse(arg).expect("walk distance").archviz_walk_distance_m;
+            let pose = archviz_camera_pose(&exp, cam_anchor);
+            assert!(pose.translation.is_finite());
+            assert!(((pose.translation - cam_anchor).xz().length() - expected).abs() < 0.001);
+            assert_eq!(
+                expected == 0.,
+                expected < archviz_avatar_hide_radius(&exp, false)
+            );
+        }
 
         // ArchViz driving yaw aligns with vehicle_seat_heading (+PI for Bevy -Z forward).
         let mut car_world = Sandbox::new_region(DEFAULT_SEED).expect("regional world");
@@ -11978,7 +12199,7 @@ mod tests {
         assert_eq!(fixture_kind_to_atomic(F::DinerSeat), A::EatMeal);
         assert_eq!(fixture_kind_to_atomic(F::Workstation), A::WorkShift);
         assert_eq!(fixture_kind_to_atomic(F::ClinicTreatment), A::TreatInjury);
-        assert_eq!(fixture_kind_to_atomic(F::LaundryWash), A::TakeShower);
+        assert_eq!(fixture_kind_to_atomic(F::LaundryWash), A::WashGarment);
         assert_eq!(fixture_kind_to_atomic(F::BankPostal), A::WorkShift);
         assert_eq!(
             fixture_kind_to_atomic(F::LibraryStudy),

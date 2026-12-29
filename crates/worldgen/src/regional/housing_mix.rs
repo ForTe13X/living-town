@@ -109,7 +109,7 @@ impl RegionalWorld {
     /// The fitted pair for a point owned by an affected ordinary district block.
     pub fn housing_mix_at(&self, point: Point) -> Option<HousingMixPair> {
         self.housing_mix.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         self.housing_mix_fit(district, district.block_at(point), anchor)
             .map(|fit| fit.description)

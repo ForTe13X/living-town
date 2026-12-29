@@ -2011,18 +2011,17 @@ pub(crate) fn sync(
             let bloom = 0.09 + 0.020 * golden + 0.055 * dusk;
             (temp, sat, mid_c, sh_c, sh_g, sh_s, bloom)
         };
-        // Bevy applies contrast around 0.5 *before* gain/lift. At 1.06 this
-        // otherwise discards the first 0.028 of linear radiance, including
-        // almost all moonlit pavement. Re-anchor black without adding a grey
-        // veil. Ease in at twilight and leave daytime and interiors unchanged.
-        let night_vision = if indoors || below_street {
-            0.0
+        // A contrast curve pivoted at 0.5 subtracts (contrast - 1) / 2
+        // from black. Keep that endpoint fixed outdoors. Otherwise a backlit
+        // blade or a bark crease can lose all its diffuse sky response.
+        let (shadow_lift, night_vision) = if indoors || below_street {
+            (0.0, 0.0)
         } else {
-            // The clock is a full-day cosine. Dusk only reaches 1 at
-            // 01:00. Finish the transition when daylight drops below 26%.
-            smoothstep_f32(0.45, 0.74, dusk)
+            (
+                0.5 * (target_shadow_contrast - 1.0) * target_shadow_gain,
+                smoothstep_f32(0.45, 0.74, dusk),
+            )
         };
-        let shadow_lift = 0.5 * (target_shadow_contrast - 1.0) * target_shadow_gain * night_vision;
         for (exposure, fog, ibl, grading, bloom, _, vol_fog) in &mut camera_query {
             if let Some(mut exp) = exposure
                 && (exp.ev100 - target_ev).abs() > 1e-3

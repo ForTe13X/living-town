@@ -1238,8 +1238,11 @@ fn drain_and_dispatch_sku_fx(
 
     for ev in events_buf[..event_count].iter().flatten().copied() {
         let profile = resolve_event_profile(ev, rain);
-        // Dispatch gesture / prop / two-actor handoff onto Track 6 unified rig.
-        if let Some(queue) = gesture_queue.as_deref_mut() {
+        // Continuous services own the body and props until release. Their
+        // closing event still reaches the spatial sound channel below.
+        if !ev.settled_service
+            && let Some(queue) = gesture_queue.as_deref_mut()
+        {
             queue.push_sku_interaction(
                 ev.actor,
                 ev.target_actor,
@@ -1277,7 +1280,9 @@ fn drain_and_dispatch_sku_fx(
         };
         let dist_sq = actor_pos.distance_squared(listener_pos);
 
-        if dist_sq <= INTERACTION_VFX_CULL_DISTANCE_M * INTERACTION_VFX_CULL_DISTANCE_M {
+        if !ev.settled_service
+            && dist_sq <= INTERACTION_VFX_CULL_DISTANCE_M * INTERACTION_VFX_CULL_DISTANCE_M
+        {
             let seed = ev
                 .tick
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -1508,6 +1513,63 @@ mod tests {
     }
 
     #[test]
+    fn settling_a_service_keeps_the_cue_without_restarting_the_same_gesture() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_message::<SpatialInteractionCue>()
+            .add_plugins(SkuInteractionFxPlugin);
+        let mut w = Sandbox::new(42);
+        let event = SkuInteractionEvent::for_item(
+            1,
+            AgentId(0),
+            None,
+            StoreyPosition {
+                point: w.player(),
+                level: 0,
+            },
+            InteractionVerb::Cook,
+            ItemKind::Egg,
+            0,
+        );
+        w.push_interaction_fx(SkuInteractionEvent {
+            settled_service: true,
+            ..event
+        });
+        app.insert_resource(Expedition::test_instance(w));
+        app.update();
+        assert!(
+            app.world()
+                .resource::<SkuGestureOverlayQueue>()
+                .pending
+                .is_empty()
+        );
+        assert_eq!(
+            app.world().resource::<SkuVfxPool>().pooled_particle_count(),
+            0
+        );
+        assert_eq!(
+            app.world()
+                .resource::<bevy::prelude::Messages<SpatialInteractionCue>>()
+                .len(),
+            1
+        );
+        app.world_mut()
+            .resource_mut::<Expedition>()
+            .world
+            .push_interaction_fx(event);
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<SkuGestureOverlayQueue>()
+                .pending
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn sku_vfx_pool_caps_at_96_particles_4_lights_and_zero_steady_state_asset_growth() {
         let mut app = App::new();
         app.init_resource::<Time>()
@@ -1545,6 +1607,7 @@ mod tests {
                 verb,
                 item: Some(item),
                 hs_family: None,
+                settled_service: false,
                 cents_delta: 0,
             });
         }
@@ -1590,6 +1653,7 @@ mod tests {
                     verb,
                     item: Some(item),
                     hs_family: None,
+                    settled_service: false,
                     cents_delta: 0,
                 });
             app.world_mut()
@@ -1672,6 +1736,7 @@ mod tests {
             verb: InteractionVerb::ConsumeDrink,
             item: Some(ItemKind::CraftSoda),
             hs_family: None,
+            settled_service: false,
             cents_delta: 0,
         });
         let mut exp = Expedition::test_instance(world);

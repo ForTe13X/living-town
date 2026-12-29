@@ -4,9 +4,15 @@
 use crate::{Sandbox, storey::FloorLeg};
 use worldgen::{Point, storeys::StoreyPosition};
 
+/// Estimate a short fixture trip on either floor plan. The return to a
+/// known kitchen can use the measured entrance and stair route below.
+pub(super) fn fixture_ticks(from: StoreyPosition, to: StoreyPosition) -> u32 {
+    walk(from.point, to.point).saturating_add(u32::from(from.level.abs_diff(to.level)) * 15)
+}
+
 fn walk(a: Point, b: Point) -> u32 {
-    let d = a.x.abs_diff(b.x) + a.y.abs_diff(b.y);
-    d + d / 2
+    let d = a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y));
+    d.saturating_add(d / 2)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +85,14 @@ impl HomeApproach {
         walk(here.point, self.entrance) + self.indoor_ticks + u32::from(here.level.unsigned_abs())
     }
 
+    pub(super) fn outbound_ticks(self, here: StoreyPosition, site: Point, at_home: bool) -> u32 {
+        if at_home {
+            self.indoor_ticks + walk(self.entrance, site) + 16
+        } else {
+            Self::service_ticks(here, site)
+        }
+    }
+
     /// Include the trip through the dining room and placing the order.
     pub(super) fn service_ticks(from: StoreyPosition, site: Point) -> u32 {
         walk(from.point, site) + 16 + u32::from(from.level.unsigned_abs())
@@ -114,7 +128,9 @@ impl HomeApproach {
     }
 
     pub(super) fn meal_due(ticks: u32, hunger: u8, at_home: bool) -> bool {
-        let projected = ticks.saturating_add(60).div_ceil(15);
+        let projected = ticks
+            .saturating_add(60)
+            .div_ceil(crate::needs::NeedsPacked::HUNGER_TICKS as u32);
         hunger >= 50 && (u32::from(hunger) + projected >= 82 || (at_home && hunger >= 65))
     }
 }

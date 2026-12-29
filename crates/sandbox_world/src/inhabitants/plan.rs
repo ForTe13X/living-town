@@ -385,9 +385,7 @@ impl Plan {
         let branch = crate::bank::branch(world.worldgen(), b.id)
             .filter(|branch| key.home.is_none() && key.level == branch.level)
             .cloned();
-        let bedroom_storage: BTreeSet<_> = crate::stock::fitted_bedroom_storage(b, floor.level)
-            .map(|bay| bay.slot.point)
-            .collect();
+        let bedroom_storage = crate::stock::fitted_bedroom_storage(world.worldgen(), b, floor);
         let metal_freight = (floor.level == 0)
             .then(|| world.machine_shop_link(b.id))
             .flatten();
@@ -446,13 +444,14 @@ impl Plan {
             let metal_rack = p.role == PropRole::Shelf
                 && metal_freight
                     .is_some_and(|link| [link.receiving, link.dispatch].contains(&p.point));
-            let sides = if metal_rack || bedroom_storage.contains(&p.point) {
+            let storage = bedroom_storage.get(&p.point);
+            let sides = if metal_rack || storage.is_some() {
                 1
             } else {
                 4
             };
             for i in 0..sides {
-                let side = (p.facing + i) % 4;
+                let side = storage.map_or((p.facing + i) % 4, |bay| bay.slot.facing);
                 let stand = offset(p.point, side);
                 if print_room.is_some_and(|plan| {
                     plan.fixtures

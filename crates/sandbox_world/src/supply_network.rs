@@ -346,6 +346,8 @@ impl RegionalSupplyEngine {
             .iter()
             .position(|m| m.sku.hs_family() == hs_family)
             .unwrap_or(match hs_family {
+                6 => 1,                      // grain, meal and bagged feed
+                12 | 14 => 5,                // fibre and steel
                 29..=31 => 5, // Soap/Tissue/OTC packaging -> industrial pulp/timber wholesale pool
                 32 => 2,      // Fresh Dairy -> dairy market pool
                 33 => 1,      // Milled Flour -> wheat/grain pool
@@ -378,9 +380,26 @@ impl RegionalSupplyEngine {
         debug_assert_eq!(drawn, f32::from(count));
         count
     }
+    pub(crate) fn return_packages(&mut self, hs_family: u8, quantity: u16) {
+        let bucket = self.market_bucket(hs_family);
+        if let Some(balance) = self.inv.get_mut(bucket) {
+            *balance += f32::from(quantity);
+        }
+    }
 
     /// Advance the regional supply network by one simulated day.
     pub fn step_day(&mut self, shock: Option<&SupplyShockConfig>) -> DailyMarketSnapshot {
+        self.step_day_for_district(shock, &[])
+    }
+
+    /// Live retail orders draw directly from inventory at dispatch. Include
+    /// them once in the production and freight plan, leaving end-of-day
+    /// consumption exclusively to the background market.
+    pub(crate) fn step_day_for_district(
+        &mut self,
+        shock: Option<&SupplyShockConfig>,
+        retail: &[(u8, f32)],
+    ) -> DailyMarketSnapshot {
         self.day = self.day.saturating_add(1);
         let day = self.day;
         let n = self.defs.len();
@@ -396,13 +415,21 @@ impl RegionalSupplyEngine {
 
         // Precompute steady-state downstream BoM demand per upstream commodity index so domestic
         // primary farms size capacity to cover BOTH direct consumer demand AND downstream bakeries/dairies!
+        let mut forecast: Vec<_> = self
+            .defs
+            .iter()
+            .map(|d| d.base_demand * self.demand_scale)
+            .collect();
+        for &(family, units) in retail {
+            let bucket = self.market_bucket(family);
+            forecast[bucket] += units;
+        }
         let mut upstream_bom_demand = vec![0.0_f32; n];
-        for d in &self.defs {
+        for (d, &eff_dem) in self.defs.iter().zip(&forecast) {
             if let Some(recipe) = REGIONAL_BOM_RECIPES
                 .iter()
                 .find(|r| r.output_family == d.sku.hs_family())
             {
-                let eff_dem = d.base_demand * self.demand_scale;
                 for &(in_fam, units_per_batch) in recipe.inputs {
                     // Normalize recipe batch of 8 finished units into per-unit physical input ratio.
                     let per_unit = (units_per_batch as f32) / 8.0;
@@ -419,7 +446,7 @@ impl RegionalSupplyEngine {
         for (idx, &upstream_bom) in upstream_bom_demand.iter().enumerate() {
             let def = self.defs[idx];
             let spec = decode_sku(def.sku);
-            let eff_dem = def.base_demand * self.demand_scale;
+            let eff_dem = forecast[idx];
 
             match spec.sourcing {
                 SourcingMode::DomesticPrimary => {
@@ -529,7 +556,7 @@ impl RegionalSupplyEngine {
             let def = self.defs[idx];
             let eff_dem = def.base_demand * self.demand_scale;
             let landed = landed_sku_cost_cents(def.sku, shock, day);
-            let days_cover = self.inv[idx] / eff_dem.max(1.0);
+            let days_cover = self.inv[idx] / forecast[idx].max(1.0);
             let scarcity_mult = if days_cover < 3.0 {
                 (1.0 + 0.22 * (3.0 - days_cover)).min(1.66)
             } else if days_cover > 7.5 {
@@ -912,5 +939,29 @@ mod tests {
         if let Some(slot) = book.get(coffee_sku) {
             assert!(slot.cleared_price_cents > slot.base_price_cents);
         }
+    }
+}
+
+#[cfg(test)]
+mod live_orders {
+    use super::*;
+
+    #[test]
+    fn shop_demand_expands_production_without_drawing_the_same_goods_again() {
+        let mut regional = RegionalSupplyEngine::new_default();
+        let mut district = regional.clone();
+        let mut empty = regional.clone();
+        regional.step_day(None);
+        empty.step_day_for_district(None, &[]);
+        assert_eq!(empty, regional);
+        let grain = district.market_bucket(6);
+        district.step_day_for_district(None, &[(6, 720.)]);
+        let extra = district.dom_units[grain] - regional.dom_units[grain];
+        let held = district.inv[grain] - regional.inv[grain];
+        assert!(extra > 0. && held > 0.);
+        let available = district.inventory_of(grain);
+        assert_eq!(district.take_packages(6, 48), 48);
+        assert_eq!(district.inventory_of(grain), available - 48.);
+        assert!(district.valid_snapshot());
     }
 }

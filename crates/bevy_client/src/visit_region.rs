@@ -2,6 +2,8 @@
 //! owned world in the selected placement call. Reserving a world in every
 //! arm of StartSite can exhaust a Windows main stack in unoptimized builds.
 
+pub(super) mod woodland;
+
 use sandbox_world::Sandbox;
 use worldgen::regional::{
     PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION,
@@ -289,6 +291,7 @@ mod tests {
             ("--visit civic-plaza", VisitMap::ThirdPlaces),
             ("--visit cable-bridge", VisitMap::Megaprojects),
             ("--visit car-cutaway", VisitMap::Ordinary),
+            ("--visit woodland-edge", VisitMap::Ordinary),
             ("--visit winter-snow", VisitMap::Ordinary),
         ] {
             let opts = parse(cli);
@@ -298,6 +301,22 @@ mod tests {
                 PCG_V3_REGION_GENERATOR_VERSION,
                 "`{cli}` must promote to modern v400 instead of falling back to v215"
             );
+        }
+
+        for (cli, expected) in [
+            ("--visit grid-breakfast-1", PCG_V2_REGION_GENERATOR_VERSION),
+            ("--visit grid-bath-1", PCG_V2_REGION_GENERATOR_VERSION),
+            (
+                "--visit grid-breakfast --world-version 400",
+                PCG_V3_REGION_GENERATOR_VERSION,
+            ),
+            (
+                "--visit grid-breakfast --classic-atlas",
+                REGION_GENERATOR_VERSION,
+            ),
+        ] {
+            let trip = VisitRegion::from_options(&parse(cli));
+            assert_eq!(trip.resolve_version(VisitMap::Ordinary), expected, "{cli}");
         }
 
         // Explicit `--world-version` and `--classic-atlas` are strictly honored without overriding.

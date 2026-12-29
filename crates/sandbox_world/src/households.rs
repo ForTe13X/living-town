@@ -190,6 +190,9 @@ pub struct HouseholdLedger {
     pub households: Vec<Household>,
     pub agent_to_household: FxHashMap<AgentId, usize>,
     pub home_to_household: FxHashMap<StoreyPosition, usize>,
+    // Housing assigns each pantry a distinct planar stock key. Resolve
+    // bins and utility circuits through the current signed lease.
+    pub(crate) pantry_to_household: FxHashMap<Point, usize>,
     pub workplace_rosters: FxHashMap<Point, Vec<AgentId>>,
     pub demographics: FxHashMap<u64, crate::urban_demographics::DemographicProfile>,
     pub last_aged_year: u32,
@@ -405,6 +408,7 @@ pub const fn member_receives_starter_umbrella(member: &HouseholdMember) -> bool 
 /// into every member's bag in `household` without duplicating existing items.
 pub fn seed_household_starter_items(agents: &mut AgentStore, household: &Household) {
     for member in &household.members {
+        agents.seed_apparel(member.agent, mix(member.stable_id ^ 0x636c_6f74_6865_7301));
         for &(item, want_qty) in &STARTER_DOMESTIC_BAG_ITEMS {
             let have: u16 = agents
                 .bag_of(member.agent)
@@ -545,6 +549,12 @@ pub fn sample_household_composition(draw: u64, bedroom_count: u8) -> (HouseholdK
 }
 
 impl HouseholdLedger {
+    pub(crate) fn pantry_at(&self, site: Point) -> Option<&Household> {
+        self.households
+            .get(*self.pantry_to_household.get(&site)?)
+            .filter(|h| h.home.point == site)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn generate_household(
         &mut self,
@@ -688,6 +698,7 @@ impl HouseholdLedger {
         }
         self.home_to_household.insert(home, idx);
         self.home_to_household.entry(primary_home).or_insert(idx);
+        self.pantry_to_household.insert(primary_home.point, idx);
         self.households.push(Household {
             id: hid,
             building,
@@ -869,6 +880,7 @@ impl HouseholdLedger {
         }
         self.home_to_household.insert(home, idx);
         self.home_to_household.entry(primary_home).or_insert(idx);
+        self.pantry_to_household.insert(primary_home.point, idx);
         self.demographics.insert(
             hid,
             crate::urban_demographics::DemographicProfile {
@@ -1049,7 +1061,7 @@ impl HouseholdLedger {
         agents: &mut AgentStore,
         social: &mut SocialLedger,
         mut economy_io: Option<(&mut SpoilageLedger, &mut WasteLedger)>,
-        homes: Option<&FxHashMap<StoreyPosition, crate::housing::HomeFloor>>,
+        homes: Option<&FxHashMap<StoreyPosition, crate::housing::HomeLease>>,
     ) -> usize {
         const PANTRY_DINNER_FOODS: [ItemKind; 11] = [
             ItemKind::PreparedBreakfast,
@@ -1092,7 +1104,7 @@ impl HouseholdLedger {
                 };
                 if floor.map_or_else(
                     || at == h.home || h.member_slots.contains(&at),
-                    |f| f.contains(at),
+                    |lease| lease.entry().contains(at),
                 ) {
                     present_members.push(m_idx);
                 }
@@ -1493,8 +1505,24 @@ mod tests {
         };
 
         seed_household_starter_items(&mut agents, &household);
+        let seeded = agents.saved_apparel();
+        assert!(seeded.windows(2).any(|pair| pair[0].1 != pair[1].1));
+        for (_, a) in &seeded {
+            assert!(!a.needs_replacement() && !a.needs_laundry());
+        }
+        let first = household.members[0].agent;
+        agents.set_apparel(first, Default::default());
         // Calling a second time must be idempotent (never stacks 2 umbrellas).
         seed_household_starter_items(&mut agents, &household);
+        assert_eq!(agents.apparel_of(first), Default::default());
+        for m in &household.members[1..] {
+            let state = seeded
+                .iter()
+                .find(|a| a.0 == m.stable_id)
+                .expect("seeded resident")
+                .1;
+            assert_eq!(agents.apparel_of(m.agent), state);
+        }
 
         let mut youth_with_umbrella = 0usize;
         let mut adult_retiree_with_umbrella = 0usize;

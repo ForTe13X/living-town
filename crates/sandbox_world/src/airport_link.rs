@@ -1,5 +1,6 @@
 //! Clocked ground transport between a settlement gateway and its airport curb.
 
+use crate::transit::watch::Line;
 use crate::{BusAction, BusPose, PlayerActivity, Sandbox, WorldSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -503,10 +504,9 @@ impl Sandbox {
         region(self.worldgen()).is_some_and(|region| {
             region.airport_links().any(|line| {
                 let run = Circuit::new(line);
-                let phase = run.phase(
-                    self.airport_link
-                        .served_ticks(line.id, self.inhabitant_tick()),
-                );
+                let clock = self.inhabitant_tick();
+                let served = self.airport_link.served_ticks(line.id, clock);
+                let phase = run.phase(served);
                 // One tick of travel plus the largest body radius.
                 if !within(
                     run.anchor(phase),
@@ -515,15 +515,13 @@ impl Sandbox {
                 ) {
                     return false;
                 }
-                let served = self
-                    .airport_link
-                    .served_ticks(line.id, self.inhabitant_tick());
-                let holding = self.airport_link_yields_to_any_pedestrian(run, phase)
-                    || self.airport_link_holds_for_coach(run, served, self.inhabitant_tick());
-                run.covers(
-                    phase,
-                    if holding { 0.0 } else { self.tick_fraction() },
-                    point,
+                crate::transit::vehicle_blocks(
+                    self.tick_fraction(),
+                    |progress| run.covers(phase, progress, point),
+                    || {
+                        self.airport_link_yields_to_any_pedestrian(run, phase)
+                            || self.airport_link_holds_for_coach(run, served, clock)
+                    },
                 )
             })
         })
@@ -603,38 +601,9 @@ impl Sandbox {
             && self.active_interior().is_none()
             && self.activity.can_step();
 
-        // Collect ALL alive ground-level non-seated pedestrians (protagonist + NPCs) once!
-        let mut road_peds: smallvec::SmallVec<[Point; 16]> = smallvec::SmallVec::new();
-        let mut outdoor_peds: smallvec::SmallVec<[Point; 16]> = smallvec::SmallVec::new();
-        if bus_pedestrian {
-            road_peds.push(player);
-        }
-        if link_pedestrian || coach_pedestrian {
-            outdoor_peds.push(player);
-        }
-        for (idx, k) in self.agents.kinematics().iter().enumerate() {
-            if idx == self.active_protagonist_id.0 as usize
-                || (k.flags & crate::agents::FLAG_ALIVE) == 0
-                || k.level != 0
-                || (k.flags & (crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING)) != 0
-            {
-                continue;
-            }
-            let pt = Point::new(k.pos_x, k.pos_y);
-            let terrain = self.base_tile(pt).terrain;
-            if matches!(terrain, Terrain::Road | Terrain::Bridge) {
-                if !road_peds.contains(&pt) {
-                    road_peds.push(pt);
-                }
-                if !outdoor_peds.contains(&pt) {
-                    outdoor_peds.push(pt);
-                }
-            } else if terrain != Terrain::Floor && !outdoor_peds.contains(&pt) {
-                outdoor_peds.push(pt);
-            }
-        }
+        let mut pedestrians =
+            self.watch_routes(region, bus_pedestrian, link_pedestrian || coach_pedestrian);
 
-        // Precompute cached circuits and nearby ground pedestrians (protagonist + NPCs) per lane.
         struct CachedBus<'a> {
             id: Point,
             line: &'a worldgen::regional::BusLoop,
@@ -659,15 +628,7 @@ impl Sandbox {
         let mut buses: Vec<CachedBus<'_>> = region
             .bus_loops()
             .map(|line| {
-                let near_peds: smallvec::SmallVec<[Point; 8]> = road_peds
-                    .iter()
-                    .copied()
-                    .filter(|&ped| {
-                        line.lane
-                            .iter()
-                            .any(|p| p.x.abs_diff(ped.x) <= 6 && p.y.abs_diff(ped.y) <= 6)
-                    })
-                    .collect();
+                let near_peds = pedestrians.take(Line::Bus(line.id));
                 let delay = self.transit.delay_of(line.id);
                 CachedBus {
                     id: line.id,
@@ -682,11 +643,7 @@ impl Sandbox {
             .airport_links()
             .map(|line| {
                 let run = Circuit::new(line);
-                let near_peds: smallvec::SmallVec<[Point; 8]> = outdoor_peds
-                    .iter()
-                    .copied()
-                    .filter(|&ped| line.lane.iter().any(|&p| within(p, ped, 6)))
-                    .collect();
+                let near_peds = pedestrians.take(Line::Link(line.id));
                 let delay = self.airport_link.delays.get(&line.id).copied().unwrap_or(0);
                 CachedLink {
                     run,
@@ -700,16 +657,7 @@ impl Sandbox {
             .airport_coach_circuits()
             .filter_map(|line| {
                 let schedule = crate::airport_coach_service::coach_schedule_for_line(line)?;
-                let near_peds: smallvec::SmallVec<[Point; 8]> = outdoor_peds
-                    .iter()
-                    .copied()
-                    .filter(|&ped| {
-                        (0..=line.length_mm()).step_by(8_000).any(|dist| {
-                            let [x, y] = line.pose(dist as f64).position;
-                            (x - ped.x as f32).abs() <= 16.0 && (y - ped.y as f32).abs() <= 16.0
-                        })
-                    })
-                    .collect();
+                let near_peds = pedestrians.take(Line::Coach(line.airport));
                 let delay = self.airport_coach_service.delay_of(line.airport);
                 Some(CachedCoach {
                     airport: line.airport,
@@ -723,11 +671,11 @@ impl Sandbox {
             })
             .collect();
 
-        let any_near_player = buses.iter().any(|b| !b.near_peds.is_empty())
+        let any_nearby_pedestrian = buses.iter().any(|b| !b.near_peds.is_empty())
             || links.iter().any(|l| !l.near_peds.is_empty())
             || coaches.iter().any(|c| !c.near_peds.is_empty());
 
-        // Step event-by-event with zero-alloc cycle detection when player is away.
+        // Delay cycles are reusable only in the absence of pedestrians.
         type CycleSnapshot = (
             u64,
             smallvec::SmallVec<[u64; 16]>,
@@ -736,7 +684,7 @@ impl Sandbox {
         let mut seen: rustc_hash::FxHashMap<u64, CycleSnapshot> = Default::default();
         let mut tick = previous;
         while tick < now {
-            if !any_near_player && now - tick > 16 {
+            if !any_nearby_pedestrian && now - tick > 16 {
                 let mut h = 0xcbf2_9ce4_8422_2325u64;
                 let mut phases = smallvec::SmallVec::<[u64; 16]>::new();
                 for b in &buses {
@@ -967,32 +915,10 @@ impl Sandbox {
         let Some(region) = region(&source) else {
             return;
         };
-        let mut peds: smallvec::SmallVec<[Point; 16]> = smallvec::SmallVec::new();
-        if self.airport_link_ground_pedestrian() {
-            peds.push(self.player);
-        }
-        for (idx, k) in self.agents.kinematics().iter().enumerate() {
-            if idx == self.active_protagonist_id.0 as usize
-                || (k.flags & crate::agents::FLAG_ALIVE) == 0
-                || k.level != 0
-                || (k.flags & (crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING)) != 0
-            {
-                continue;
-            }
-            let pt = Point::new(k.pos_x, k.pos_y);
-            if self.base_tile(pt).terrain != Terrain::Floor && !peds.contains(&pt) {
-                peds.push(pt);
-            }
-        }
-        if peds.is_empty() {
-            return;
-        }
+        let mut pedestrians =
+            self.watch_routes(region, false, self.airport_link_ground_pedestrian());
         for line in region.airport_links() {
-            let near_peds: smallvec::SmallVec<[Point; 8]> = peds
-                .iter()
-                .copied()
-                .filter(|&ped| line.lane.iter().any(|&sample| within(sample, ped, 6)))
-                .collect();
+            let near_peds = pedestrians.take(Line::Link(line.id));
             if near_peds.is_empty() {
                 continue;
             }

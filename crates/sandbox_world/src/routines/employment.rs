@@ -2,9 +2,64 @@
 //! Household membership owns the assignment. Cached commutes and working
 //! positions are disposable even when the old business remains open.
 use super::*;
+pub(super) mod callout;
+mod counter;
+pub use counter::WorkSession;
+
+impl AgentRoutineState {
+    /// A new employee needs an opportunity to finish a paid hour before
+    /// the next employer can bid. The review follows the shift end, even
+    /// for a night shift that crosses midnight.
+    pub(crate) fn accept_post(
+        &mut self,
+        id: AgentId,
+        role: Option<FacilityRole>,
+        clock: crate::clock::WorldClock,
+    ) {
+        self.first_shift_end = None;
+        let (Some(chain), Some(role)) = (&mut self.chain, role) else {
+            return;
+        };
+        let (open, close) = role.open_hours();
+        if close <= 22 * 60 && open >= 6 * 60 {
+            chain.shift = if id.0.is_multiple_of(2) {
+                crate::clock::ShiftTemplate::Day
+            } else {
+                crate::clock::ShiftTemplate::Early
+            };
+            chain.alarm_minute = chain.shift.wake_minute();
+            chain.bedtime_minute = chain.shift.bedtime_minute();
+            self.alarm_minute = Some(chain.alarm_minute);
+        }
+        let until = u64::from(clock.ticks_until_minute(chain.shift.end_minute()));
+        let extra = if until < 60 {
+            crate::economy::TICKS_PER_DAY
+        } else {
+            0
+        };
+        self.first_shift_end = Some(clock.total_ticks.saturating_add(until + extra));
+    }
+
+    pub(crate) fn available_to_transfer(
+        &self,
+        clock: crate::clock::WorldClock,
+        closed: bool,
+    ) -> bool {
+        self.active_shift.is_none()
+            && (closed
+                || (self
+                    .first_shift_end
+                    .is_none_or(|end| clock.total_ticks >= end)
+                    && self
+                        .chain
+                        .as_ref()
+                        .is_none_or(|c| !c.shift.is_work_window(clock.minute_of_day))))
+    }
+}
 
 impl Sandbox {
     pub(crate) fn sync_employment_routes(&mut self) {
+        let clock = self.world_clock();
         let mut changes = Vec::new();
         let mut affected = FxHashSet::default();
         for h in &self.households.households {
@@ -20,11 +75,11 @@ impl Sandbox {
                 if chain.workplace != m.workplace {
                     affected.extend(chain.workplace);
                     affected.extend(m.workplace);
-                    changes.push((m.agent, m.workplace));
+                    changes.push((m.agent, m.workplace, m.occupation_role));
                 }
             }
         }
-        for (id, workplace) in changes {
+        for (id, workplace, role) in changes {
             // Never charge a new employer for part of a previous shift.
             if self.routines.agents.get(&id).is_some_and(|s| {
                 s.active_player_fixture.is_none()
@@ -39,6 +94,7 @@ impl Sandbox {
                 if let Some(chain) = state.chain.as_mut() {
                     chain.workplace = workplace;
                 }
+                state.accept_post(id, role, clock);
                 if state.active_goal.is_some_and(on_duty) {
                     state.active_goal = None;
                     state.active_venue_target = None;
@@ -82,6 +138,35 @@ pub(super) struct Shift {
     standing: StoreyPosition,
     post: Option<stops::Post>,
     pub code: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    callout: Option<callout::Callout>,
+    /// Rates are agreed at clock-in. Old saves only recorded the worker and post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wage: Option<crate::economy::WageHold>,
+}
+
+impl Shift {
+    pub(super) fn strenuous(self) -> bool {
+        use crate::economy::labor_market::LaborSector;
+        matches!(
+            self.role.labor_sector(),
+            LaborSector::AgricultureFood
+                | LaborSector::ManufacturingApparel
+                | LaborSector::LogisticsFreight
+                | LaborSector::SanitationUtilities
+        )
+    }
+
+    pub(super) fn reserve(self, ledger: &mut crate::economy::AccountLedger) -> bool {
+        self.wage
+            .is_some_and(|w| w.reserve(ledger, self.role.payroll_account(self.employer)))
+    }
+
+    pub(super) fn cancel(self, ledger: &mut crate::economy::AccountLedger) {
+        if let Some(w) = self.wage {
+            w.cancel(ledger, self.role.payroll_account(self.employer));
+        }
+    }
 }
 
 pub(super) type WorkEffect = (InteractionVerb, Option<ItemKind>, Option<AgentId>, i32);
@@ -168,6 +253,14 @@ impl Sandbox {
         if kind != AtomicKind::WorkShift {
             return Ok(None);
         }
+        if let Some(call) = self.relief_call(id)
+            && self.agent_routine(id).is_some_and(|s| {
+                s.active_goal == Some(AiGoal::RepairUtility)
+                    && s.active_venue_target == Some(call.work)
+            })
+        {
+            return self.begin_callout(id, call).map(Some).ok_or(unavailable);
+        }
         let (employer, role) = self.employment_contract(id).ok_or(unavailable)?;
         let state = self.routines.agents.get(&id);
         let site = state
@@ -197,8 +290,9 @@ impl Sandbox {
         let standing = self.agent_position(id);
         let post = self.venue_post(id, site, goal);
         if let Some(p) = post {
-            if !self.resident_in_reach(id, standing, p.at)
-                || !self.touches_service(standing, p.at, site)
+            if standing != p.at
+                || !self.resident_in_reach(id, standing, p.fixture)
+                || !self.touches_service(standing, p.fixture, site)
             {
                 return Err(unavailable);
             }
@@ -211,7 +305,15 @@ impl Sandbox {
             // require reaching the site itself.
             return Err(unavailable);
         }
+        if let Some(line) = role.production_line() {
+            self.offer_line_hour(site, line).map_err(|_| unavailable)?;
+        }
+        let wage = self
+            .quote_hour(employer, role, self.economy_agent_id(id))
+            .ok_or(unavailable)?;
         Ok(Some(Shift {
+            callout: None,
+            wage: Some(wage),
             employer,
             role,
             site,
@@ -247,31 +349,92 @@ impl Sandbox {
         {
             return Err(unavailable);
         }
-        Ok(Some((ad.id, post.at)))
+        // The worker occupies the reserved side. The claim and any work
+        // order still name the actual fixture, including after a reload.
+        Ok(Some((ad.id, post.fixture)))
+    }
+
+    /// Keep the actual work surface exclusively leased throughout a job.
+    /// Availability alone also includes an empty or recently released post.
+    pub(super) fn shift_continues(&self, id: AgentId, s: Shift, casual: bool, now: u64) -> bool {
+        if self.agent_position(id) != s.standing
+            || !self.agents.is_alive(id)
+            || self.driving_vehicle_for(id).is_some()
+            || !self.is_adult_worker(id)
+        {
+            return false;
+        }
+        if s.callout.is_some() {
+            return !casual && s.live_callout(self, id);
+        }
+        if casual {
+            if self.economy.production.role_of(s.site) != Some(s.role)
+                || s.post.is_none()
+                || (s.code == atomic_code::CLEAN_RESTROOM
+                    && !self.dirty_restrooms().contains(&s.site))
+                || (s.code == atomic_code::REPAIR_UTILITY
+                    && self.district_utilities_at(s.site).outage_reason.is_none())
+            {
+                return false;
+            }
+        } else if self.employment_contract(id) != Some((s.employer, s.role)) {
+            return false;
+        }
+        // At settlement, count work already paid but still awaiting the
+        // production tick. An unearned later booking cannot displace this
+        // worker when some stock has spoiled during the hour.
+        if let Some(line) = s.role.production_line()
+            && self.line_ready(s.site, line, 0).is_err()
+        {
+            return false;
+        }
+        match self.shift_binding(id, s, now) {
+            Ok(None) => !casual && s.standing.point == s.site && s.standing.level == 0,
+            Ok(Some((key, at))) => {
+                self.agent_routine(id)
+                    .is_some_and(|r| r.claimed_affordance == Some(key))
+                    && self
+                        .ai_affordances()
+                        .get(key)
+                        .is_some_and(|ad| ad.claimed_by.contains(&id))
+                    && self.touches_service(s.standing, at, s.site)
+                    && self.resident_in_reach(id, s.standing, at)
+            }
+            Err(_) => false,
+        }
     }
 
     pub(super) fn finish_shift(&mut self, id: AgentId, now: u64) -> Option<WorkEffect> {
-        let s = self.routines.agents.get_mut(&id)?.active_shift.take()?;
-        if self.employment_contract(id) != Some((s.employer, s.role))
-            || self.agent_position(id) != s.standing
-            || s.post
-                .is_some_and(|post| !self.touches_service(s.standing, post.at, s.site))
-            || self.shift_binding(id, s, now).is_err()
-        {
-            return None;
+        let state = self.routines.agents.get_mut(&id)?;
+        let s = state.active_shift.take()?;
+        let casual = state.active_player_fixture.take().is_some();
+        if casual {
+            self.agents.set_current_atomic(id, atomic_code::NONE);
         }
         let cleaned = s.code == atomic_code::CLEAN_RESTROOM;
         let repaired = s.code == atomic_code::REPAIR_UTILITY;
-        if repaired && !self.perform_repair(s.site) {
+        if !self.shift_continues(id, s, casual, now)
+            || (repaired && self.district_utilities_at(s.site).outage_reason.is_none())
+        {
+            s.cancel(&mut self.economy.accounts);
             return None;
+        }
+        let sid = self.economy_agent_id(id);
+        let pay = if s.callout.is_some() {
+            self.settle_field_hour(sid, s.wage)
+        } else {
+            self.settle_work_hours(s.employer, sid, 1.0, s.role, s.wage)
+        };
+        let Ok(wage) = pay else {
+            s.cancel(&mut self.economy.accounts);
+            return None;
+        };
+        if repaired {
+            self.perform_repair(s.site);
         }
         if cleaned {
             self.perform_cleaning(s.site);
         }
-        let sid = self.economy_agent_id(id);
-        let wage = self
-            .pay_work_shift_wage(s.employer, sid, 2.0, s.role)
-            .ok()?;
         if let Some(st) = self.routines.agents.get_mut(&id) {
             if cleaned {
                 st.restrooms_cleaned = st.restrooms_cleaned.saturating_add(1);
@@ -316,10 +479,7 @@ impl Sandbox {
                     || shift.employer != site
                     || shift.standing != at
                     || here.level != at.level
-                    || self.employment_contract(id) != Some((site, shift.role))
-                    || self
-                        .shift_binding(id, shift, self.inhabitant_tick())
-                        .is_err()
+                    || !self.shift_continues(id, shift, false, self.inhabitant_tick())
                 {
                     return None;
                 }

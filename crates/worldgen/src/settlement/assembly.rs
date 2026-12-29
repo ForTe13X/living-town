@@ -183,6 +183,30 @@ pub(crate) fn plans_in_chunk(seed: u64, chunk: ChunkCoord) -> Vec<BuildingPlan> 
     plans
 }
 
+impl crate::WorldGen {
+    /// Visit each expedition outpost once in expanding road-sector rings.
+    /// A straddling plot has a single sector even when its floor spans four
+    /// chunks. Use the same assembly as streaming, including clipped borders.
+    pub fn nearby_outposts(self, focus: Point) -> impl Iterator<Item = BuildingPlan> {
+        let here = RoadPosition::at(self.seed(), focus);
+        let limit = WORLD_LIMIT / ROAD_SPACING + 1;
+        (0..=2 * limit).flat_map(move |r| {
+            let x = here.sector_x;
+            let y = here.row;
+            (-r..=r).flat_map(move |dy| {
+                // The top and bottom include the corners. Other rows visit
+                // only the first and last sector, in the same scan order.
+                let step = if dy.abs() == r { 1 } else { (2 * r) as usize };
+                (-r..=r).step_by(step).filter_map(move |dx| {
+                    let plot = Plot::in_sector(self.seed(), x + dx, y + dy)?;
+                    (plot.door().in_bounds() && plot.supply().in_bounds())
+                        .then(|| plot.assemble(self.seed()))
+                })
+            })
+        })
+    }
+}
+
 impl Plot {
     fn point(self, x: i32, depth: i32) -> Point {
         Point::new(self.center_x + x, self.frontage_y + self.facing * depth)

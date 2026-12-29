@@ -13,7 +13,7 @@ mod tests;
 /// The next leg of a trip lives entirely on the actor's current floor.
 /// Only the stair action can traverse a link to a different floor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FloorLeg {
+pub enum FloorLeg {
     Walk(Point),
     Stairs { landing: Point, ascending: bool },
 }
@@ -65,7 +65,10 @@ impl Sandbox {
     /// Leave the current building before approaching a different building,
     /// even for two apartments on the same numbered floor. From the street,
     /// use the destination's plan to find the first real landing.
-    pub(crate) fn floor_leg(&self, from: StoreyPosition, goal: StoreyPosition) -> Option<FloorLeg> {
+    /// Select the next landing or destination using the same building links
+    /// as everyday routines. Occupancy can change along the route.
+    /// Use local_actor_path to reach it and use_stairs at the landing.
+    pub fn floor_leg(&self, from: StoreyPosition, goal: StoreyPosition) -> Option<FloorLeg> {
         if from.level == 0 && goal.level == 0 {
             return Some(FloorLeg::Walk(goal.point));
         }
@@ -290,6 +293,7 @@ impl Sandbox {
                 None,
                 |from, to| {
                     (fx.allows_step(at.level, from, to)
+                        && !self.floor_in_use(to, at.level)
                         && self.guest_may_cross(Some(agent), from, to, at.level))
                     .then_some(1)
                 },
@@ -299,6 +303,10 @@ impl Sandbox {
             }
             return Some(path);
         }
+        let cost = |from, to| self.actor_step_cost(agent, from, to, goal);
+        if at.level == 0 {
+            return nav::grid::street_leg(at.point, goal, 512, nav::SIDEWALK_BASE_STEP_COST, cost);
+        }
         nav::local_astar_toward_weighted(
             at.point,
             goal,
@@ -307,7 +315,7 @@ impl Sandbox {
             512,
             nav::SIDEWALK_BASE_STEP_COST,
             None,
-            |from, to| self.actor_step_cost(agent, from, to, goal),
+            cost,
         )
     }
 
@@ -320,7 +328,7 @@ impl Sandbox {
         level: i8,
     ) -> Option<crate::tiers::StepPlan> {
         let gate = self.passage_gate(from, to, level)?;
-        if !self.guest_may_cross(agent, from, to, level) {
+        if self.floor_in_use(to, level) || !self.guest_may_cross(agent, from, to, level) {
             return None;
         }
         if let Gate::Door { at } = gate

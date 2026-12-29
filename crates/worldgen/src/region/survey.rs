@@ -1,0 +1,394 @@
+//! A point can be queried for siting, farming or a fully resolved tile.
+//! Keep water, cover and terrain in that order. In particular, a catchment or a
+//! footprint test never needs to survey four slopes for cliff rendering.
+use super::*;
+
+enum Column<'a> {
+    Pool(u16),
+    Ground(Ground<'a>),
+}
+
+pub(crate) struct Ground<'a> {
+    atlas: &'a RegionAtlas,
+    point: Point,
+    bin: &'a Bin,
+    water: Water,
+    reach: Option<usize>,
+}
+
+struct Cover {
+    land_use: LandUse,
+    elevation_m: u16,
+    cliff_candidate: bool,
+    biome: Option<WhittakerBiome>,
+}
+
+impl RegionAtlas {
+    #[inline]
+    fn pool_elevation(&self, point: Point) -> Option<u16> {
+        if let Some(lake) = self.lake_at(point) {
+            return Some(lake.surface_elevation_m);
+        }
+        let body = self.inland_body_at(point)?;
+        Some((body.pool_stage_cm / 100).max(0) as u16)
+    }
+
+    /// District ownership, including river crossings. A permanent pool
+    /// interrupts the district. A river inside its radius does not.
+    #[inline]
+    pub(crate) fn catchment_at(&self, point: Point) -> Option<Settlement> {
+        if !Self::contains(point) {
+            return None;
+        }
+        let town = self.settlement_at(point, self.bin(point))?;
+        self.pool_elevation(point).is_none().then_some(town)
+    }
+
+    #[inline]
+    fn column(&self, point: Point) -> Option<Column<'_>> {
+        if !Self::contains(point) {
+            return None;
+        }
+        if let Some(level) = self.pool_elevation(point) {
+            return Some(Column::Pool(level));
+        }
+        let bin = self.bin(point);
+        let (water, reach) = self.water_reach_at(point, bin);
+        Some(Column::Ground(Ground {
+            atlas: self,
+            point,
+            bin,
+            water,
+            reach,
+        }))
+    }
+
+    /// The non-water subset of `sample`. Floodplains and banks still count as
+    /// land. Some uses, including runways, need the stronger dry-ground test.
+    #[inline]
+    pub(crate) fn land_at(&self, point: Point) -> Option<Ground<'_>> {
+        match self.column(point)? {
+            Column::Ground(g) if g.water != Water::Channel => Some(g),
+            _ => None,
+        }
+    }
+
+    pub fn sample(&self, point: Point) -> Option<RegionSample> {
+        Some(match self.column(point)? {
+            Column::Pool(elevation_m) => RegionSample {
+                terrain: Terrain::Water,
+                land_use: LandUse::Water,
+                settlement: None,
+                road: None,
+                water: true,
+                elevation_m,
+            },
+            Column::Ground(g) => g.sample(),
+        })
+    }
+
+    /// Dry terrain outside river floodplains and lake banks, even in settlements.
+    pub fn is_dry_ground(&self, point: Point) -> bool {
+        self.land_at(point).is_some_and(|g| g.is_dry())
+    }
+
+    /// Pasture or cropland, clear of roads, water, floodplains and settlements.
+    pub(crate) fn sample_pasture_elevation(&self, point: Point) -> Option<u16> {
+        let site = self.land_at(point)?;
+        if site.settlement().is_some() || !site.is_dry() || !site.off_road() {
+            return None;
+        }
+        let c = site.cover(None);
+        matches!(c.land_use, LandUse::Cropland | LandUse::Pasture).then_some(c.elevation_m)
+    }
+
+    /// Unsettled land including floodplain. Farm access can cross a county
+    /// shoulder, and the parcel checks the individual road reservations.
+    pub(crate) fn rural_cover(&self, point: Point) -> Option<(LandUse, u16)> {
+        let ground = self.land_at(point)?;
+        if ground.settlement().is_some() {
+            return None;
+        }
+        let c = ground.cover(None);
+        Some((c.land_use, c.elevation_m))
+    }
+}
+
+impl Ground<'_> {
+    #[inline]
+    pub(crate) fn settlement(&self) -> Option<Settlement> {
+        self.atlas.settlement_at(self.point, self.bin)
+    }
+
+    #[inline]
+    pub(crate) fn road(&self) -> Option<RoadClass> {
+        self.bin
+            .roads
+            .iter()
+            .filter_map(|&index| {
+                let (from, to, class) = self.atlas.road_segments[index];
+                in_corridor(self.point, from, to, class.half_width_metres()).then_some(class)
+            })
+            .max()
+    }
+
+    #[inline]
+    fn on_bank(&self) -> bool {
+        self.atlas.lakes.iter().any(|lake| lake.bank_at(self.point))
+            || self.atlas.inland_body_bank_at(self.point).is_some()
+    }
+
+    fn is_dry(&self) -> bool {
+        self.water == Water::Dry && !self.on_bank()
+    }
+
+    fn off_road(&self) -> bool {
+        self.road().is_none() && !county::covers(self.atlas, self.point)
+    }
+
+    /// Same tile as a full sample, with the venue exclusion tests applied
+    /// before asking for the height and surface material.
+    pub(crate) fn dry_off_road_sample(&self) -> Option<RegionSample> {
+        (self.is_dry() && self.off_road()).then(|| self.finish(None))
+    }
+
+    fn cover(&self, settlement: Option<Settlement>) -> Cover {
+        let a = self.atlas;
+        let point = self.point;
+        let water = self.water;
+        if !a.pcg_v2 {
+            return self.historical_cover(settlement);
+        }
+        let (cm, cliff_possible) = a.base_height_cm_with_cliff_hint(point);
+        let elevation_m = (cm / 100).max(0) as u16;
+        let mut biome = None;
+        let land_use = if water == Water::Channel {
+            LandUse::Water
+        } else if let Some(town) = settlement
+            && (!a.macro_v2
+                || distance_squared(point, town.center)
+                    <= i64::from(warped_settlement_radius_m(a.seed, town, point)).pow(2))
+        {
+            settlement_land_macro(a.seed, a.macro_v2, point, town)
+        } else if self.on_bank() {
+            LandUse::Wetland
+        } else if a.geology_v3 {
+            use WhittakerBiome::*;
+            let b = geology::sample_geology(a.seed, point).biome;
+            biome = Some(b);
+            match b {
+                AlpineGlacier | AridSteppe | PrairieSavanna => LandUse::Pasture,
+                SubalpineConifer | MontanePine | TemperateBroadleaf => LandUse::Woodland,
+                RiparianBottomland | CoastalHeath | SandDesert | RedrockBadlands => {
+                    LandUse::Wetland
+                }
+            }
+        } else {
+            let climate = a.climate_grid().sample(point);
+            if a.macro_v2 {
+                countryside_macro_v2(a.seed, point, elevation_m, water, &climate)
+            } else {
+                countryside_with_climate(a.seed, point, elevation_m, water, &climate)
+            }
+        };
+        let cutoff = if a.geology_v3 {
+            26_000
+        } else if a.macro_v2 {
+            19_000
+        } else {
+            3_800
+        };
+        Cover {
+            land_use,
+            elevation_m,
+            cliff_candidate: cliff_possible && cm > cutoff,
+            biome,
+        }
+    }
+
+    fn historical_cover(&self, settlement: Option<Settlement>) -> Cover {
+        let a = self.atlas;
+        let point = self.point;
+        let water = self.water;
+        let reach = self.reach;
+
+        let base_elevation = elevation(a.seed, point, water != Water::Dry);
+        let elevation_m = a.lake_drainage.as_ref().map_or(base_elevation, |drainage| {
+            let connected = reach.is_some_and(|index| drainage.connects(index));
+            if water == Water::Channel {
+                return if connected {
+                    drainage.stage(point.y)
+                } else {
+                    base_elevation
+                };
+            }
+            let bank = if connected && drainage.adjusts(point.y) {
+                drainage.stage(point.y) + 1
+            } else {
+                base_elevation
+            };
+            a.lakes[0].grade_shore(point, bank)
+        });
+        let land_use = if water == Water::Channel {
+            LandUse::Water
+        } else if let Some(settlement) = settlement {
+            settlement_land(point, settlement)
+        } else if a.lakes.iter().any(|lake| lake.bank_at(point)) {
+            LandUse::Wetland
+        } else {
+            countryside(a.seed, point, base_elevation, water)
+        };
+        Cover {
+            land_use,
+            elevation_m,
+            cliff_candidate: false,
+            biome: None,
+        }
+    }
+
+    fn sample(&self) -> RegionSample {
+        self.finish(self.road())
+    }
+
+    fn finish(&self, road: Option<RoadClass>) -> RegionSample {
+        let settlement = self.settlement();
+        let cover = self.cover(settlement);
+        let open = self.water == Water::Dry && settlement.is_none();
+        let terrain = if road.is_some() {
+            Terrain::Road
+        } else if open
+            && cover.cliff_candidate
+            && self.atlas.terrain_slope_permille(self.point) >= ROCK_CLIFF_SLOPE_PERMILLE
+        {
+            Terrain::Rock
+        } else if open
+            && self.atlas.geology_v3
+            && matches!(
+                cover
+                    .biome
+                    .unwrap_or_else(|| geology::sample_geology(self.atlas.seed, self.point).biome),
+                WhittakerBiome::AlpineGlacier
+                    | WhittakerBiome::RedrockBadlands
+                    | WhittakerBiome::SandDesert
+            )
+        {
+            Terrain::Sand
+        } else {
+            match cover.land_use {
+                LandUse::Water => Terrain::Water,
+                LandUse::Woodland => Terrain::Forest,
+                LandUse::Wetland => Terrain::Sand,
+                _ => Terrain::Grass,
+            }
+        };
+        RegionSample {
+            terrain,
+            land_use: cover.land_use,
+            settlement,
+            road,
+            water: self.water == Water::Channel,
+            elevation_m: cover.elevation_m,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn siting_queries_equal_their_full_surface_predicates_on_edges_and_interiors() {
+        for (seed, make) in [
+            (
+                42,
+                RegionAtlas::with_connected_lakes as fn(u64) -> RegionAtlas,
+            ),
+            (573114, RegionAtlas::new_v2),
+            (99173, RegionAtlas::new_macro_v2),
+            (42, RegionAtlas::new_geology_v3),
+        ] {
+            let atlas = make(seed);
+            let mut observations = [0; 5];
+            let mut check = |p: Point| {
+                let s = atlas.sample(p);
+                assert_eq!(
+                    atlas.catchment_at(p),
+                    s.and_then(|s| s.settlement),
+                    "{seed} {p:?}"
+                );
+                let land = s.filter(|sample| !sample.water);
+                let dry = atlas.is_dry_ground(p);
+                let away = land.filter(|s| dry && s.road.is_none() && !atlas.county_road(p));
+                let rural = land.filter(|s| s.settlement.is_none());
+                let pasture = away.filter(|s| {
+                    s.settlement.is_none()
+                        && matches!(s.land_use, LandUse::Pasture | LandUse::Cropland)
+                });
+                let point = atlas.land_at(p);
+                assert_eq!(point.is_some(), land.is_some(), "{seed} {p:?}");
+                if let Some(ground) = point.as_ref() {
+                    let full = land.unwrap();
+                    assert_eq!(ground.settlement(), full.settlement);
+                    assert_eq!(ground.road(), full.road);
+                }
+                assert_eq!(
+                    point.and_then(|g| g.dry_off_road_sample()),
+                    away,
+                    "{seed} {p:?}"
+                );
+                assert_eq!(
+                    atlas.rural_cover(p),
+                    rural.map(|s| (s.land_use, s.elevation_m)),
+                    "{seed} {p:?}"
+                );
+                assert_eq!(
+                    atlas.sample_pasture_elevation(p),
+                    pasture.map(|s| s.elevation_m),
+                    "{seed} {p:?}"
+                );
+                for (n, b) in observations.iter_mut().zip([
+                    s.is_none(),
+                    s.is_some_and(|s| s.water),
+                    s.is_some_and(|s| s.road.is_some()),
+                    land.is_some_and(|s| s.settlement.is_some()),
+                    pasture.is_some(),
+                ]) {
+                    *n += usize::from(b);
+                }
+            };
+            check(Point::new(REGION_MIN_X - 1, REGION_MIN_Y));
+            check(Point::new(REGION_MIN_X, REGION_MIN_Y + REGION_HEIGHT));
+            for town in atlas.settlements().iter().take(48) {
+                for offset in [-1, 0, 1, town.radius - 1, town.radius, town.radius + 1] {
+                    check(Point::new(town.center.x + offset, town.center.y));
+                }
+            }
+            for r in atlas.rivers().iter().take(80) {
+                for dx in [0, r.half_width_metres(), r.half_width_metres() + 1, 160] {
+                    check(Point::new(r.from.x + dx, r.from.y));
+                }
+            }
+            for b in atlas.inland_water_bodies().iter().take(64) {
+                for dx in [0, b.radius_m, b.radius_m + 10, b.radius_m + 180] {
+                    check(Point::new(b.center.x + dx, b.center.y));
+                }
+            }
+            for road in atlas.roads().iter().take(64) {
+                for &p in &road.points {
+                    check(p);
+                }
+            }
+            for i in 0..2048 {
+                let h = sample(seed, 0x4103, i, 0);
+                check(Point::new(
+                    REGION_MIN_X + (h % REGION_WIDTH as u64) as i32,
+                    REGION_MIN_Y + ((h >> 24) % REGION_HEIGHT as u64) as i32,
+                ));
+            }
+            assert!(
+                observations.into_iter().all(|n| n > 0),
+                "{seed}: {observations:?}"
+            );
+        }
+    }
+}

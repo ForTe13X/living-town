@@ -93,7 +93,7 @@ const LAUNDRY: &[ItemKind] = &[Detergent, Soap];
 fn range_for(tenant: Option<FacilityRole>) -> &'static [ItemKind] {
     match tenant {
         Some(FacilityRole::Grocery) => GROCER,
-        Some(FacilityRole::HardwareStore) => &[LightBulb, CastIronPan, BatteryPack],
+        Some(FacilityRole::HardwareStore) => &[LightBulb, CastIronPan, BatteryPack, BearingSleeve],
         Some(FacilityRole::Bookshop) => &[Paperback],
         Some(FacilityRole::ClothingShop) => CLOTHIER,
         Some(FacilityRole::Clinic) => PHARMACY,
@@ -152,10 +152,16 @@ impl Sandbox {
             shelves,
             reserve: vec![],
         };
-        if let Some(inventory) = self.economy.spoilage.site_stocks.get(&site.door) {
-            stock.distribute(inventory, catalogue, |item| {
-                self.economy.prices.price_cents(site.door, item)
-            });
+        let inventory = self.economy.spoilage.site_stocks.get(&site.door);
+        let price = |item| self.economy.prices.price_cents(site.door, item);
+        if site.role == worldgen::NonGridBuildingRole::WorkshopIndustrial
+            && let Some(role) = tenant
+        {
+            let mut remaining = inventory.cloned().unwrap_or_default();
+            stock.stage_workshop(site, role, &mut remaining, &price);
+            stock.keep_reserve(remaining, price);
+        } else if let Some(inventory) = inventory {
+            stock.distribute(inventory, catalogue, price);
         }
         stock
     }
@@ -183,18 +189,24 @@ impl TownStock {
                         .iter()
                         .map(|sku| sku.to_item_kind()),
                 );
-                picking_list.extend(
-                    tenant
-                        .bom_inputs()
-                        .iter()
-                        .map(|(sku, _)| sku.to_item_kind()),
-                );
-                picking_list.push(tenant.default_output_item());
+                if let Some(recipe) = tenant.production_line() {
+                    picking_list.extend(recipe.outputs().map(|(item, _)| item));
+                } else {
+                    picking_list.push(tenant.default_output_item());
+                }
             }
             picking_list.sort_unstable();
             picking_list.dedup();
             allocate(back, &picking_list, &mut remaining, 72, &price);
         }
+        self.keep_reserve(remaining, price);
+    }
+
+    fn keep_reserve(
+        &mut self,
+        remaining: BTreeMap<ItemKind, u16>,
+        price: impl Fn(ItemKind) -> i64,
+    ) {
         self.reserve = remaining
             .into_iter()
             .filter(|(_, qty)| *qty > 0)

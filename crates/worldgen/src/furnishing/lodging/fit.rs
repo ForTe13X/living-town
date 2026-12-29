@@ -121,7 +121,7 @@ pub(crate) fn fit(
                 protect.extend(s.treads);
             }
         }
-        let service = service_shelf(f, &protect, profile);
+        let service = service_shelf(f, &model.stairs, &protect, profile);
         let property = if property == Property::MotorCourt && f.level == 1 {
             match profile % 100 {
                 0..55 => Property::GalleryLampCourt,
@@ -190,7 +190,12 @@ pub(crate) fn fit(
     }
 }
 
-fn service_shelf(f: &mut FloorPlan, protected: &BTreeSet<Point>, seed: u64) -> Option<PropSlot> {
+fn service_shelf(
+    f: &mut FloorPlan,
+    stairs: &[crate::storeys::StairFlight],
+    protected: &BTreeSet<Point>,
+    seed: u64,
+) -> Option<PropSlot> {
     let blocked: BTreeSet<_> = f.props.iter().map(|s| s.point).collect();
     let eligible = |p| {
         matches!(
@@ -237,7 +242,12 @@ fn service_shelf(f: &mut FloorPlan, protected: &BTreeSet<Point>, seed: u64) -> O
     }
     choices.sort_unstable();
     let (_, _, p, d) = choices.into_iter().find(|&(_, _, p, _)| {
-        super::super::room_fit::contacts_connected(f, p, &blocked, &BTreeSet::from([p]))
+        super::super::room_fit::contacts_connected(
+            f.passages(stairs),
+            p,
+            &blocked,
+            &BTreeSet::from([p]),
+        )
     })?;
     let s = slot(p, d, PropRole::Shelf);
     f.props.push(s);

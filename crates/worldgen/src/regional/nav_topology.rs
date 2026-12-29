@@ -1115,7 +1115,7 @@ fn exclusive_site_bounds_to_obb(min: Point, max: Point) -> Option<OrientedBox> {
 }
 
 #[inline]
-fn building_plan_footprint_obb(plan: &BuildingPlan) -> Option<OrientedBox> {
+pub(super) fn building_plan_footprint_obb(plan: &BuildingPlan) -> Option<OrientedBox> {
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
     let mut min_z = i32::MAX;

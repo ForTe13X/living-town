@@ -1,22 +1,18 @@
 //! Fitted equipment is a rigid, local assembly. The plan supplies the
 //! footprint and facing. Occupants and prices always remain in Sandbox.
-mod models;
+mod operator;
 use super::*;
-use crate::assembly_view::mix_color;
-use models::{Model, Template, library};
+use crate::assembly_view::fittings::contact::{BodyContact, Site};
+use crate::assembly_view::fittings::models::{Model, library};
+pub(super) use crate::assembly_view::fittings::{Finishes, Fitted};
+pub(in crate::assembly_view) use operator::town_installation;
 use worldgen::{
     NonGridFixtureKind as Kind,
     regional::town_interior::{FixturePlacement, TownDepartment as D},
 };
 
-/// Apply the site's finish schedule to the authored material slots.
-/// Hardware, paper, screens and safety markings retain their purpose.
-pub(super) struct Finishes {
-    colors: Vec<Tint>,
-}
-
 impl Finishes {
-    pub(super) fn new(b: &NonGridBuilding) -> Self {
+    pub(in crate::assembly_view) fn new(b: &NonGridBuilding) -> Self {
         let style = genre_style(b);
         Self::styled(
             style.trim_rgb,
@@ -25,41 +21,11 @@ impl Finishes {
             b.identity.genre,
         )
     }
-
-    pub(super) fn styled(
-        trim: [f32; 3],
-        accent: [f32; 3],
-        wall: [f32; 3],
-        genre: ArchitecturalGenre,
-    ) -> Self {
-        use ArchitecturalGenre::*;
-        let light = matches!(
-            genre,
-            NordicTimberBrick | JapaneseMinimalConcrete | MassTimberContemporary
-        );
-        let dark = matches!(genre, ArtsAndCrafts | MachiyaTimber | IndustrialHeritage);
-        let colors = library()
-            .swatches
-            .iter()
-            .map(|(name, base)| match name.as_str() {
-                "timber" if light => mix_color(*base, [0.87, 0.71, 0.50], 0.65),
-                "timber" if dark => mix_color(*base, trim, 0.4),
-                "stain" => mix_color(*base, trim, 0.46),
-                "coat" => mix_color(*base, accent, 0.70),
-                "band" if genre == ArtDeco => color([0.84, 0.65, 0.32], 1.),
-                "band" => mix_color(*base, trim, 0.36),
-                "wool" => mix_color(*base, accent, 0.68),
-                "ivory" => mix_color(*base, wall, 0.26),
-                _ => color(*base, 1.),
-            })
-            .collect();
-        Self { colors }
-    }
 }
 
-fn select(f: FixturePlacement, d: Option<D>, public: bool) -> Option<Model> {
+fn select(f: FixturePlacement, d: Option<D>, public: bool) -> Model {
     use Kind::*;
-    Some(match (f.kind, d) {
+    match (f.kind, d) {
         (RetailShelf, _) if !public => Model::Pallet,
         (RetailShelf, Some(D::Dispensary)) => Model::Dispensary,
         (RetailShelf, _) => Model::Market,
@@ -82,25 +48,86 @@ fn select(f: FixturePlacement, d: Option<D>, public: bool) -> Option<Model> {
         (BookshopShelf, _) => Model::Archive,
         (ArcadeCabinet, _) => Model::Arcade,
         (DiningSeat, _) => Model::Dining,
-        (Toilet | Vanity | Stove | Fridge | Shower, _) => return None,
-    })
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Fitted {
-    pub frame: Frame,
-    pub scale: Vec3,
-    model: &'static Template,
+        (Toilet, _) => Model::Closet,
+        (Shower, _) => Model::Rain,
+        (Vanity, _) => Model::Basin,
+        (Stove, _) => Model::Cooker,
+        (Fridge, _) => Model::Icebox,
+    }
 }
 
 impl Fitted {
-    pub(super) fn at(
+    pub(super) fn at(frame: Frame, f: FixturePlacement, d: Option<D>, public: bool) -> Self {
+        Self::place(frame, f, select(f, d, public))
+    }
+
+    pub(super) fn installed(
         frame: Frame,
         f: FixturePlacement,
-        d: Option<D>,
+        floor: &TownFloor,
+        role: NonGridBuildingRole,
         public: bool,
+        tenant: Option<sandbox_world::economy::FacilityRole>,
+    ) -> Self {
+        let department = floor.fitting_department(role, &f);
+        Self::handling(frame, f, floor.bench_use(f.point))
+            .or_else(|| Self::machine(frame, f, department, tenant))
+            .unwrap_or_else(|| Self::at(frame, f, department, public))
+    }
+
+    pub(super) fn handling(
+        frame: Frame,
+        f: FixturePlacement,
+        usage: Option<worldgen::regional::town_interior::BenchUse>,
     ) -> Option<Self> {
-        let model = &library().pieces[&select(f, d, public)?];
+        use worldgen::regional::town_interior::BenchUse;
+        if f.kind != Kind::Workstation {
+            return None;
+        }
+        let name = match usage? {
+            BenchUse::Intake => Model::Intake,
+            BenchUse::Packing => Model::Packing,
+            BenchUse::Processing => return None,
+        };
+        Some(Self::place(frame, f, name))
+    }
+
+    pub(super) fn machine(
+        frame: Frame,
+        f: FixturePlacement,
+        dept: Option<D>,
+        tenant: Option<sandbox_world::economy::FacilityRole>,
+    ) -> Option<Self> {
+        use sandbox_world::economy::FacilityRole as F;
+        if f.kind != Kind::Workstation || dept != Some(D::Workshop) {
+            return None;
+        }
+        let name = match tenant? {
+            F::Mill => Model::Mill,
+            F::Bakery => Model::Baker,
+            F::Factory => Model::Lathe,
+            F::TextileApparelWorks => Model::Loom,
+            F::Dairy => Model::Dairy,
+            F::SoapPaperWorks => Model::Soap,
+            F::UtilityPlant => Model::Relay,
+            F::SanitationDepot => Model::Wash,
+            _ => return None,
+        };
+        let mut fit = Self::place(frame, f, name);
+        // Uniform scale preserves round bores, shafts and bearing clearances.
+        fit.scale = Vec3::splat(fit.scale.min_element());
+        // Put a smaller machine on a raised base in a narrow bay.
+        // Keep the controls at the nominal working height.
+        fit.frame.origin.y += fit.base_height();
+        Some(fit)
+    }
+
+    fn base_height(self) -> f32 {
+        (1. - self.scale.x) * 1.24
+    }
+
+    fn place(frame: Frame, f: FixturePlacement, name: Model) -> Self {
+        let model = &library().pieces[&name];
         let [w, h] = model.footprint.map(f32::from);
         let mut size = f.bounds.size();
         if f.quarter_turns % 2 == 1 {
@@ -113,11 +140,44 @@ impl Fitted {
             1.,
             (size[1] as f32 / h).min(1.),
         );
-        Some(Self {
+        Self {
             frame: frame.aligned(f.bounds, f.quarter_turns),
             scale,
             model,
-        })
+        }
+    }
+
+    /// A single copy of each moving assembly, centred on the axle in
+    /// drawing space. All the corresponding workstations share this mesh.
+    pub(super) fn spindle(self) -> Option<(Transform, Vec3, i16)> {
+        let drive = self.model.drive?;
+        let pivot = Vec3::from_array(drive.pivot.map(|a| f32::from(a) * MM));
+        Some((
+            Transform::from_translation(self.frame.point(self.scale * pivot))
+                .with_rotation(self.frame.rot)
+                .with_scale(self.scale),
+            [Vec3::X, Vec3::Y, Vec3::Z][drive.axis],
+            drive.rpm,
+        ))
+    }
+
+    pub(super) fn rotor(self, finishes: &Finishes) -> Mesh {
+        let drive = self.model.drive.expect("moving equipment");
+        let pivot = Vec3::from_array(drive.pivot.map(|a| f32::from(a) * MM));
+        let mut moving = Batch::default();
+        for v in &self.model.vertices[drive.split.vertex..] {
+            moving.positions.push((v.xyz - pivot).to_array());
+            moving.normals.push(v.normal.to_array());
+            moving
+                .colors
+                .push(mul_tint(finishes.colors[v.finish], v.exposure));
+        }
+        moving.indices.extend(
+            self.model.indices[drive.split.triangle * 3..]
+                .iter()
+                .map(|&i| u32::from(i) - drive.split.vertex as u32),
+        );
+        moving.into_mesh()
     }
 
     pub(super) fn projection(
@@ -149,122 +209,78 @@ impl Fitted {
             .map(|[x, y]| self.frame.point(self.scale * Vec3::new(x, y, z)))
     }
 
-    pub(super) fn trays(self) -> &'static [models::Tray] {
-        &self.model.trays
-    }
-
-    pub(super) fn emit(self, batch: &mut Batch, finishes: &Finishes) {
-        let base = batch.positions.len() as u32;
-        let normal_scale = self.scale.recip();
-        batch.positions.reserve(self.model.vertices.len());
-        batch.normals.reserve(self.model.vertices.len());
-        batch.colors.reserve(self.model.vertices.len());
-        for v in &self.model.vertices {
-            batch
-                .positions
-                .push(self.frame.point(self.scale * v.xyz).to_array());
-            let normal = self.frame.rot * (normal_scale * v.normal).normalize();
-            batch.normals.push(normal.to_array());
-            batch
-                .colors
-                .push(mul_tint(finishes.colors[v.finish], v.exposure));
+    pub(super) fn emit_mounted(self, batch: &mut Batch, finishes: &Finishes) {
+        let lift = self.base_height();
+        if self.model.controls.is_some() && lift > 0.001 {
+            self.frame.block(
+                batch,
+                Vec3::NEG_Y * (0.5 * lift),
+                Vec3::new(1.25 * self.scale.x, lift, 0.69 * self.scale.z),
+                color([0.28, 0.31, 0.31], 1.),
+                Surface::Concrete,
+            );
         }
-        batch
-            .indices
-            .extend(self.model.indices.iter().map(|&n| base + u32::from(n)));
+        self.emit(batch, finishes);
     }
 }
 
-/// Body contact relative to the standing tile and finished floor. Use the
-/// same local transform as the fitting to avoid precision loss on rebase.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TownContact {
-    pub offset: Vec3,
-    pub yaw: f32,
-    pub sleep: bool,
-    /// Centre of the picture relative to the standing tile, if assigned.
-    pub picture: Option<(Point, Vec3)>,
-    pub address: u64,
-    pub level: i8,
+pub(crate) fn town_contact_for(
+    world: &Sandbox,
+    id: sandbox_world::agents::AgentId,
+) -> Option<BodyContact> {
+    town_body(world, id).map(|(body, _, _)| body)
 }
 
-impl TownContact {
-    pub fn horizontal(self) -> Vec3 {
-        self.offset.with_y(0.)
-    }
-    pub fn watching(self) -> Option<(f32, f32)> {
-        let d = Quat::from_rotation_y(-self.yaw)
-            * (self.picture?.1 - self.horizontal() - Vec3::Y * 1.28);
-        let yaw = d.x.atan2(d.z).clamp(-0.72, 0.72);
-        let pitch = -d.y.atan2(d.x.hypot(d.z)).clamp(-0.22, 0.45);
-        Some((yaw, pitch))
-    }
-
-    pub fn hips_y(self) -> f32 {
-        self.offset.y + if self.sleep { 0.113 } else { 0.095 }
-    }
-    pub fn current_floor(self, world: &Sandbox) -> bool {
-        self.level == world.player_level()
-            && world
-                .active_non_grid_building()
-                .is_some_and(|b| b.id == self.address)
-    }
-}
-
-impl Fitted {
-    pub(super) fn contact(self, address: u64, level: i8) -> Option<TownContact> {
-        let models::Contact(purpose, x, y, z, turns) = self.model.contact?;
-        let local = Vec3::new(f32::from(x), f32::from(y), f32::from(z)) * MM;
-        let forward =
-            self.frame.rot * Quat::from_rotation_y(f32::from(turns) * FRAC_PI_2) * Vec3::Z;
-        Some(TownContact {
-            offset: self.frame.point(self.scale * local),
-            yaw: forward.x.atan2(forward.z),
-            sleep: purpose == models::Purpose::Sleep,
-            picture: None,
-            address,
-            level,
-        })
-    }
-}
-
-pub(crate) fn town_contact(world: &Sandbox) -> Option<TownContact> {
+/// Resolve one installation in the actor's frame. A working side can be
+/// distinct from the service cell, including across a rotated floor.
+pub(in crate::assembly_view) fn town_body(
+    world: &Sandbox,
+    id: sandbox_world::agents::AgentId,
+) -> Option<(BodyContact, Fitted, Vec3)> {
     use sandbox_world::PlayerFixtureActionKind as Action;
     let fx = world.active_non_grid_fixtures()?;
     let b = world.active_non_grid_building()?;
-    let (at, sleep) = if let Some(rest) = world.player_bed_rest() {
-        (rest.head, true)
-    } else {
-        if !matches!(
-            world.player_active_fixture_action()?,
-            Action::DinerSeat | Action::EntertainmentSeat
-        ) {
-            return None;
-        }
-        let claim = world
-            .agent_routine(world.active_protagonist_id())?
-            .claimed_affordance?;
-        let ad = world.ai_affordances().get(claim)?;
-        if ad.building != fx.door {
-            return None;
-        }
-        (ad.at, false)
-    };
-    let p = world.player();
-    if at.level != world.player_level() || (at.point != p && !fx.allows_step(at.level, p, at.point))
-    {
+    let player = id == world.active_protagonist_id();
+    let (at, sleep) =
+        if let sandbox_world::PlayerActivity::BedRest(rest) = world.actor_activity_of(id) {
+            (rest.head, true)
+        } else {
+            if player
+                && !matches!(
+                    world.player_active_fixture_action()?,
+                    Action::DiningChair
+                        | Action::DinerSeat
+                        | Action::EntertainmentSeat
+                        | Action::Toilet
+                )
+            {
+                return None;
+            }
+            let session = world.agent_fixture_use(id)?;
+            if session.site != fx.door {
+                return None;
+            }
+            (
+                session.at,
+                session.activity == sandbox_world::routines::atomic::AtomicKind::Sleep,
+            )
+        };
+    let actor = world.agent_position(id);
+    let p = actor.point;
+    if at.level != actor.level || (at.point != p && !fx.allows_step(at.level, p, at.point)) {
         return None;
     }
     let floor = fx.floor(at.level)?;
     let f = *floor.fitting_at(at.point)?;
     let frame = Frame::storey(&b, 0., p);
-    let fit = Fitted::at(frame, f, floor.fitting_department(fx.role, &f), false)?;
+    let fit = Fitted::at(frame, f, floor.fitting_department(fx.role, &f), false);
     let mut contact = fit
-        .contact(b.id, at.level)
+        .contact(Site::Town(b.id), at.level)
         .filter(|contact| contact.sleep == sleep)?;
     if let Some(panel) = floor.screen_at(at.point) {
         let [left, _, right, _] = Fitted::projection(frame, panel).aperture();
         contact.picture = Some((at.point, left.lerp(right, 0.5)));
     }
-    Some(contact)
+    let access = frame.point(planar(b.interior_point_mm(at.point)));
+    Some((contact, fit, access))
 }

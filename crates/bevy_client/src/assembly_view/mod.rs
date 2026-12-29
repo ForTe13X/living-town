@@ -77,6 +77,11 @@ mod farm_work_court;
 pub(crate) mod feed_mill;
 mod fenestration;
 pub(crate) mod ferry;
+mod fittings;
+pub(crate) use fittings::bedding::{BedMotion, bed_motion, sleep_phase};
+pub(crate) use fittings::contact::{BodyContact, body_contact, body_contact_for};
+pub(crate) use fittings::eating::{Eating, eating_for};
+pub(crate) use fittings::operation::{StationPose, StationTask, station_pose, station_pose_for};
 mod foreground;
 pub mod forest_aggregate;
 mod fringe;
@@ -109,12 +114,16 @@ mod modular_venues;
 mod motel;
 mod neighborhood_hall;
 pub(crate) mod non_grid;
+pub(crate) use fittings::water::Water as TownWater;
+pub(crate) use non_grid::interior::drives::Drive as TownDrive;
 pub(crate) use non_grid::interior::projection::Projection as TownProjection;
+pub(crate) type TownCourse = fittings::live::Live<fittings::cook::Cooking>;
 pub use non_grid::{
     ActiveNonGridInterior, ActiveNonGridInteriorRoot, NON_GRID_WALL_THICKNESS_M,
     NonGridInteriorKey, NonGridShellPiece, effective_crop_day_of_year, non_grid_floor_y,
     non_grid_storey_height, set_crop_day_of_year_override,
 };
+mod grove;
 mod nts_micro;
 mod occlusion;
 pub(crate) mod oilseed_press;
@@ -148,6 +157,7 @@ mod site_frontage;
 pub(crate) mod sku_atlas;
 #[cfg(feature = "solari")]
 pub mod solari;
+pub(crate) mod stairwell;
 mod storefront;
 mod storeys;
 mod studio;
@@ -156,6 +166,7 @@ pub mod subway;
 pub(crate) mod subway_transfer;
 pub(crate) mod surface_rail;
 pub(crate) mod surfaces;
+mod sward;
 mod third_places;
 mod tower;
 mod tract;
@@ -163,6 +174,7 @@ mod tract_trade;
 pub(crate) mod transit;
 mod twin_cinema_front;
 pub(crate) mod upper_windows;
+pub(crate) mod vegetation_cost;
 mod vocational;
 pub(crate) mod weathering;
 mod wildlife_models;
@@ -821,7 +833,7 @@ pub(crate) fn update_cutaway(
     } else {
         expedition.world.active_non_grid_building().map(|b| b.id)
     };
-    let level = expedition.world.player_level();
+    let level = stairwell::level(&expedition);
     let grocery = if expedition.force_exterior {
         None
     } else {
@@ -936,12 +948,13 @@ pub fn sync_storey_view(
 ) {
     let eye = expedition.view_offset().unwrap_or(crate::CAMERA_OFFSET);
     let view_sign = Point::new(eye.x.signum() as i32, eye.z.signum() as i32);
+    let level = stairwell::level(&expedition);
     let quick_sig = StoreyQuickSignature {
         force_exterior: expedition.force_exterior,
         render_origin: expedition.render_origin,
         restore_epoch: expedition.view_restore_epoch,
         player: expedition.world.player(),
-        level: expedition.world.player_level(),
+        level,
         view_sign,
         seed: expedition.world.seed(),
         version: expedition.world.generation_version(),
@@ -993,21 +1006,19 @@ pub fn sync_storey_view(
             .filter(|site| site.id == plan.id)
     });
     let shop_access = storeys
-        .filter(|_| expedition.world.player_level() > 0)
+        .filter(|_| level > 0)
         .and_then(|_| expedition.world.active_shop_access());
-    let estate_building = storeys
-        .filter(|_| expedition.world.player_level() > 0)
-        .and_then(|plan| {
-            expedition
-                .world
-                .employment_estate_at(plan.id)?
-                .building_at(plan.id)
-        });
+    let estate_building = storeys.filter(|_| level > 0).and_then(|plan| {
+        expedition
+            .world
+            .employment_estate_at(plan.id)?
+            .building_at(plan.id)
+    });
     let tract_parcel = storeys
-        .filter(|_| expedition.world.player_level() > 0)
+        .filter(|_| level > 0)
         .and_then(|plan| tract::parcel(&expedition.world, plan.id));
     let attached = storeys
-        .filter(|_| expedition.world.player_level() > 0)
+        .filter(|_| level > 0)
         .and_then(|plan| expedition.world.attached_bay_at(plan.id));
     let fitted_grade_lighting = hotel.is_some()
         && expedition.world.player_level() == 0
@@ -1044,7 +1055,7 @@ pub fn sync_storey_view(
         seed: expedition.world.seed(),
         version: expedition.world.generation_version(),
         building: plan.id,
-        level: expedition.world.player_level(),
+        level,
         fringe_doors: fringe
             .filter(|site| site.compact_family().is_some())
             .map_or([false; 2], |site| {
@@ -1058,7 +1069,7 @@ pub fn sync_storey_view(
             [access.shop_entrance, access.resident_entrance]
                 .map(|door| expedition.world.door_open(door))
         }),
-        apartment_grade_door_open: expedition.world.player_level() > 0
+        apartment_grade_door_open: level > 0
             && expedition.world.generation_version()
                 >= worldgen::regional::RESIDENTIAL_FRONT_WALK_REGION_GENERATOR_VERSION
             && active_building
@@ -1246,6 +1257,9 @@ pub(crate) fn install_room_view(app: &mut App) {
             upper_windows::update,
             // A restore can change identities, poses and stock in this frame.
             inhabited::sync.before(crate::character_cast::CharacterCastPostSet),
+            fittings::bedroll::sync
+                .after(inhabited::sync)
+                .run_if(resource_exists::<ViewAssets>),
             dressing::update,
         )
             .before(bevy::transform::TransformSystems::Propagate)
@@ -1312,6 +1326,7 @@ impl Plugin for AssemblyViewPlugin {
             .init_resource::<CutawayEpoch>()
             .init_resource::<LiveMovingVehicles>()
             .init_resource::<parking::ActiveVehicleSmoothPose>()
+            .init_resource::<crate::room_camera::RoomAim>()
             .init_resource::<occlusion::OcclusionCache>()
             .init_resource::<inhabited::CharacterAssetPool>()
             .init_resource::<livestock_farm::FaunaPool>()
@@ -1371,6 +1386,7 @@ impl Plugin for AssemblyViewPlugin {
                     parking::sync,
                     crate::explorer_figure::animate,
                     crate::explorer_figure::sync_skin,
+                    crate::room_camera::finish_aim,
                     crate::houseplants::carry_model,
                     crate::postal::sync,
                     crate::laundry::carry_model,
@@ -1388,6 +1404,10 @@ impl Plugin for AssemblyViewPlugin {
                     (
                         non_grid::sync_active_non_grid_interior,
                         non_grid::interior::projection::play,
+                        non_grid::interior::drives::run,
+                        fittings::live::run::<fittings::water::Outlet>,
+                        fittings::live::run::<fittings::cook::Cooking>,
+                        fittings::live::run::<fittings::trundle::Trundle>,
                     )
                         .chain(),
                     sync_hall_windows.run_if(any_with_component::<HallPane>),

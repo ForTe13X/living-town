@@ -113,6 +113,22 @@ pub fn player_resident_dna(world_seed: u64) -> ResidentDNA {
     )
 }
 
+/// Initial spawn and every later fitting must use the same person. A
+/// resident whose appearance hasn't been materialized yet still has a
+/// stable identity. Slot zero keeps the explorer's default if uncustomized.
+fn controlled_identity(
+    store: &sandbox_world::agents::AgentStore,
+    id: AgentId,
+    seed: u64,
+) -> ResidentDNA {
+    let saved = if id == AgentId(0) {
+        store.dna_of(id)
+    } else {
+        store.dna_or_derive(id)
+    };
+    saved.unwrap_or_else(|| player_resident_dna(seed))
+}
+
 /// Canonical `ClothingState` + indoor/outdoor threshold + precipitation mapping onto
 /// `modular_wardrobe_v3_sculpt.glb` (`100` primitives: `0..36` garments, `36..84` hair, `84..100` shoes).
 ///
@@ -533,6 +549,18 @@ pub fn solve_cc0_arm_deltas(
     u_cc0: Vec3,
     f_cc0: Vec3,
 ) -> (Quat, Quat) {
+    let (upper, fore, _) = aim_arm(is_right, clavicle_lift, u_cc0, f_cc0);
+    (upper, fore)
+}
+
+/// Local deltas and the resulting forearm frame in torso coordinates.
+/// Use the same frame when placing a fingertip on a physical control.
+pub(super) fn aim_arm(
+    is_right: bool,
+    clavicle_lift: f32,
+    u_cc0: Vec3,
+    f_cc0: Vec3,
+) -> (Quat, Quat, Quat) {
     let sgn = if is_right { 1.0_f32 } else { -1.0_f32 };
     let u = u_cc0.normalize_or(Vec3::NEG_Y);
     let f = f_cc0.normalize_or(u);
@@ -565,7 +593,7 @@ pub fn solve_cc0_arm_deltas(
     let f_cur_y = (f_cur_w * Vec3::Y).normalize_or(u);
     let q_fore_w = (Quat::from_rotation_arc(f_cur_y, f) * f_cur_w).normalize();
     let delta_fore = (f_cur_w.inverse() * q_fore_w).normalize();
-    (delta_upper, delta_fore)
+    (delta_upper, delta_fore, q_fore_w)
 }
 
 /// Evaluate exact `(delta_pos, rot, use_char_conjugate)` for any bone in the unified CC0 v3 `72j`
@@ -1143,7 +1171,7 @@ pub(crate) fn sync(
     )> = None;
 
     if let Some((explorer_pos, mut pose)) = explorer_sample {
-        let world_pos = explorer_pos + crate::shop_encounter::sole_offset(&expedition);
+        let world_pos = explorer_pos;
         let cam_too_close = expedition.is_archviz()
             && !shop_controls_yaw
             && q.cameras.iter().next().is_some_and(|cam_tf| {
@@ -1203,21 +1231,11 @@ pub(crate) fn sync(
                     }
                 }
                 if outfit_changed {
-                    let dna = if active_protagonist != AgentId(0) {
-                        expedition
-                            .world
-                            .agent_store()
-                            .dna_or_derive(active_protagonist)
-                            .unwrap_or_else(|| player_resident_dna(seed))
-                    } else if seed_changed || protagonist_changed {
-                        expedition
-                            .world
-                            .agent_store()
-                            .dna_of(active_protagonist)
-                            .unwrap_or_else(|| player_resident_dna(seed))
-                    } else {
-                        actor.dna
-                    };
+                    let dna = controlled_identity(
+                        expedition.world.agent_store(),
+                        active_protagonist,
+                        seed,
+                    );
                     let spec = player_wardrobe_spec_for_clothing(dna, clothing, outdoors, precip);
                     rebind_canonical_cc0_wardrobe(
                         &mut commands,
@@ -1253,6 +1271,18 @@ pub(crate) fn sync(
                 // Overlay active per-SKU gesture (`SipTilt`, `HoldUmbrella`, `ApplyMedicine`,
                 // `InstallBulb`, `HoldBouquet`, `PageFlip`, etc.) onto protagonist arms/head/jaw!
                 let mut jaw_rad = (actor.micro_acting.facs_24[12] * 0.26).clamp(0.0, 0.32);
+                // A live fixture owns the hands until the claim is released.
+                let world = &expedition.world;
+                let fitted = crate::assembly_view::station_pose(world).is_some()
+                    || expedition
+                        .shelf_reach
+                        .as_ref()
+                        .is_some_and(|r| r.contact(world).is_some())
+                    || crate::assembly_view::bed_motion(world, world.active_protagonist_id())
+                        .is_some()
+                    || crate::assembly_view::eating_for(world, world.active_protagonist_id())
+                        .is_some();
+                let gesture_opt = gesture_opt.filter(|_| !fitted);
                 let gesture_kind = gesture_opt
                     .filter(|g| g.active)
                     .map_or(crate::unified_motion::SkuGestureKind::None, |g| g.kind);
@@ -1415,7 +1445,11 @@ pub(crate) fn sync(
                         evaluate_player_cc0_bone_char_rot(core_roles[i], &pose, jaw_rad).1
                     });
                     let pid = posture_state_id(pose.sim_posture, gesture_kind, pose.is_driving);
-                    inert.evaluate_and_blend(pid, dt, pose.hips_delta_pos, &target_bones)
+                    if fitted {
+                        inert.follow_contact(pid, pose.hips_delta_pos, &target_bones)
+                    } else {
+                        inert.evaluate_and_blend(pid, dt, pose.hips_delta_pos, &target_bones)
+                    }
                 });
 
                 let sockets_ready = p_state.sockets_ready();
@@ -1435,11 +1469,8 @@ pub(crate) fn sync(
             } else {
                 // Spawn the ONE unified CC0 v3 LOD0 (`72j`, `1.72 m`) player actor from `CharacterAssetRegistry`.
                 let seed = expedition.world.seed();
-                let dna = expedition
-                    .world
-                    .agent_store()
-                    .dna_of(active_protagonist)
-                    .unwrap_or_else(|| player_resident_dna(seed));
+                let dna =
+                    controlled_identity(expedition.world.agent_store(), active_protagonist, seed);
                 let wardrobe_spec =
                     player_wardrobe_spec_for_clothing(dna, clothing, outdoors, precip);
                 let spawn_spec = Cc0ActorSpawnSpec::new(
@@ -1704,6 +1735,48 @@ mod tests {
     use super::*;
     use crate::explorer_figure::walk::CC0_HIPS_REST_Y;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_change_of_clothes_keeps_the_person_who_entered_the_room() {
+        use sandbox_world::agents::{AgentStore, AgentWarm};
+        let mut store = AgentStore::new();
+        let explorer = store.spawn(default(), default()).expect("explorer");
+        assert_eq!(explorer, AgentId(0));
+        assert_eq!(
+            controlled_identity(&store, explorer, 42),
+            player_resident_dna(42)
+        );
+        for stable_id in [471, 19, 2293] {
+            let id = store
+                .spawn(
+                    default(),
+                    AgentWarm {
+                        stable_id,
+                        ..default()
+                    },
+                )
+                .expect("resident");
+            assert_eq!(store.dna_of(id), None);
+            let dna = controlled_identity(&store, id, 42);
+            assert_eq!(Some(dna), store.dna_or_derive(id));
+            assert_eq!(controlled_identity(&store, id, 99173), dna);
+            let look = |state| {
+                player_wardrobe_spec_for_clothing(dna, state, false, PrecipitationState::None)
+            };
+            let everyday = look(ClothingState::Everyday);
+            for state in ClothingState::ALL {
+                let changed = look(state);
+                assert_eq!(changed.hair_mesh_idx, everyday.hair_mesh_idx);
+                assert_eq!(changed.hair_color, everyday.hair_color);
+                assert_eq!(changed.face_pca_weights, everyday.face_pca_weights);
+            }
+            let custom = player_resident_dna(stable_id);
+            store.set_dna(id, custom);
+            assert_eq!(controlled_identity(&store, id, 42), custom);
+            store.set_dna(explorer, custom);
+            assert_eq!(controlled_identity(&store, explorer, 42), custom);
+        }
+    }
 
     #[test]
     fn canonical_cc0_player_height_has_zero_jump_between_iso_and_archviz() {

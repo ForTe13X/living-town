@@ -1,13 +1,6 @@
-//! Wave 17 P33 — Chlorophyll Engine-inspired Hierarchical Voxel-Aggregate Forest Proxy Tiles.
-//!
-//! Replaces sparse flat distant boxes and bald Ring-2/Ring-3 woodland terrain carpets with a
-//! 3-level hierarchical voxel canopy tree (`16×16 -> 8×8 -> 4×4`), screen-footprint instance
-//! eviction threshold (`<= 12 px` or `>= 60 m` outside Ring-1), bounded LRU VRAM streaming
-//! arena (`<= 256` resident tiles capable of representing `>= 10,000,000` trees across `15 km²`),
-//! and multi-species seasonal crown meshing (`VoxelCluster3D` + adaptive `CanopyRelief2D`).
-//!
-//! All geometry emits into the shared `distant_lod.rs` textured PBR `Batch` (zero standalone
-//! material literals).
+//! Distant canopy is indexed into the same terrain meshes as the hills.
+//! The active forest ledger follows those meshes until they leave the world.
+//! Estimated stems for a dense stand describe coverage, not live instances.
 #![warn(clippy::unwrap_used)]
 
 use bevy::prelude::*;
@@ -17,7 +10,37 @@ use worldgen::region::LandUse;
 use worldgen::regional::RegionalWorld;
 use worldgen::{ChunkCoord, Point, Terrain};
 
+use super::grove;
 use super::{Batch, Tint, color, visual_sample};
+mod crown;
+mod silhouette;
+pub(super) use crown::CoverMap;
+pub(super) const SHARED_SILHOUETTE_BYTES: usize = silhouette::BYTES;
+
+pub(super) fn crown_atlas() -> Image {
+    use bevy::{
+        asset::RenderAssetUsages,
+        image::{ImageSampler, ImageSamplerDescriptor},
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width: silhouette::SIZE,
+            height: silhouette::SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.mip_level_count = silhouette::LEVELS;
+    image.data = Some(silhouette::bake());
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        lod_max_clamp: (silhouette::LEVELS - 1) as f32,
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
+}
 
 /// Base mip level grid dimension (`16×16 = 256` voxels per tile).
 pub const FOREST_TILE_GRID_L0: usize = 16;
@@ -39,28 +62,41 @@ pub const DEFAULT_MAX_RESIDENT_FOREST_TILES: usize = 256;
 /// Default VRAM budget ceiling (bytes) for resident forest proxy tiles (`64 MiB`).
 pub const DEFAULT_FOREST_VRAM_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// GPU vertex byte stride for `Batch` meshes (`POSITION[12] + NORMAL[12] + COLOR[16]`).
-pub const FOREST_VERTEX_STRIDE_BYTES: usize = 40;
+/// GPU vertex byte stride for `Batch` meshes (`POSITION[12] + NORMAL[12] + UV[4] + COLOR[4]`).
+pub const FOREST_VERTEX_STRIDE_BYTES: usize = 32;
 /// GPU index byte stride (`u32`).
 pub const FOREST_INDEX_STRIDE_BYTES: usize = 4;
-/// Compact hierarchical voxel metadata footprint per tile (`(256 + 64 + 16) * 16 B = 5,376 B`).
+/// Conservative per-tile allowance in addition to the emitted vertex and
+/// index bytes. The temporary CPU hierarchy is dropped after meshing.
 pub const FOREST_HIERARCHY_TILE_BYTES: usize = (FOREST_TILE_GRID_L0 * FOREST_TILE_GRID_L0
     + FOREST_TILE_GRID_L1 * FOREST_TILE_GRID_L1
     + FOREST_TILE_GRID_L2 * FOREST_TILE_GRID_L2)
     * 16;
 
-/// Minimum vertical skirt penetration (metres) below local terrain elevation to eliminate
-/// floating canopy bases on rolling and steep hilly slopes.
+pub(super) const fn max_terrain_forest_triangles(dimension: usize) -> usize {
+    dimension * dimension * crown::MAX_INDICES / 3
+}
+
+/// Worst case per terrain tile, including a conservative hierarchy allowance.
+pub(super) const fn max_terrain_forest_bytes(dimension: usize) -> usize {
+    let n = dimension * dimension;
+    estimate_forest_tile_vram_bytes(
+        (n * crown::MAX_VERTICES) as u32,
+        (n * crown::MAX_INDICES) as u32,
+        n as u32,
+    )
+}
+
+/// Minimum vertical skirt penetration below ground on slopes, in metres.
 pub const CANOPY_SKIRT_DEPTH_M: f32 = 0.65;
 
 /// Adaptive hardware quality tier for distant forest voxel-aggregate proxy tiles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ForestProxyQualityTier {
-    /// Full multi-tier 3D sculpted hierarchical voxel crown clusters (tiered conifer spires
-    /// and stepped rounded broadleaf mounds with grounded understory shadow skirts).
+    /// Rooted branch profiles with a pitched overhead canopy.
     #[default]
     VoxelCluster3D,
-    /// Lightweight lower-end 2.5D draped canopy relief blanket (`~5×` fewer triangles).
+    /// Lightweight lower-end 2.5D draped canopy relief blanket (`4×` fewer triangles).
     CanopyRelief2D,
 }
 
@@ -148,6 +184,8 @@ pub struct ForestVoxelNode {
     pub gz: u8,
     /// Mip level (`0` = 16×16, `1` = 8×8, `2` = 4×4).
     pub mip_level: u8,
+    /// Offset from the cell centre, in fractions of this cell's span.
+    pub offset: Vec2,
     /// Whether this aggregate node carries live forest canopy.
     pub occupied: bool,
     /// Total individual tree stems represented by this aggregate cell (conserved across mips).
@@ -174,6 +212,8 @@ pub struct ForestVoxelNode {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ForestBaseVoxelInput {
     pub occupied: bool,
+    /// An isolated tree has one known root. Larger stands are sampled as coverage.
+    pub stem_offset_m: Option<Vec2>,
     pub ground_y_m: f32,
     pub slope_drop_m: f32,
     pub slope_01: f32,
@@ -267,10 +307,11 @@ pub struct ForestArenaEntry {
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct ForestAggregateTelemetry {
     pub resident_tiles: usize,
+    /// Density model in stem equivalents. Instances and draw submissions are separate.
     pub represented_trees_total: u64,
     pub vram_bytes: usize,
     pub evicted_tiles_total: u64,
-    pub draw_calls_saved_estimate: u64,
+    pub occupied_nodes: u64,
     pub area_km2_covered: f64,
     pub max_resident_tiles: usize,
     pub vram_budget_bytes: usize,
@@ -287,7 +328,7 @@ impl Default for ForestAggregateTelemetry {
             represented_trees_total: 0,
             vram_bytes: 0,
             evicted_tiles_total: 0,
-            draw_calls_saved_estimate: 0,
+            occupied_nodes: 0,
             area_km2_covered: 0.0,
             max_resident_tiles: DEFAULT_MAX_RESIDENT_FOREST_TILES,
             vram_budget_bytes: DEFAULT_FOREST_VRAM_BUDGET_BYTES,
@@ -311,6 +352,7 @@ pub struct ForestAggregateArena {
     tick_counter: u64,
     entries: FxHashMap<ForestAggregateTileId, ForestArenaEntry>,
     represented_trees_total: u64,
+    occupied_nodes: u64,
     vram_bytes: usize,
     evicted_tiles_total: u64,
     area_m2_total: u64,
@@ -342,6 +384,7 @@ impl ForestAggregateArena {
                 Default::default(),
             ),
             represented_trees_total: 0,
+            occupied_nodes: 0,
             vram_bytes: 0,
             evicted_tiles_total: 0,
             area_m2_total: 0,
@@ -442,6 +485,7 @@ impl ForestAggregateArena {
         let cleared = self.entries.len() as u64;
         self.entries.clear();
         self.represented_trees_total = 0;
+        self.occupied_nodes = 0;
         self.vram_bytes = 0;
         self.area_m2_total = 0;
         self.ring2_resident_tiles = 0;
@@ -486,15 +530,12 @@ impl ForestAggregateArena {
     /// O(1) allocation-free snapshot of live forest proxy streaming telemetry.
     pub fn telemetry(&self) -> ForestAggregateTelemetry {
         let resident_tiles = self.entries.len();
-        let draw_calls_saved_estimate = self
-            .represented_trees_total
-            .saturating_sub(resident_tiles as u64);
         ForestAggregateTelemetry {
             resident_tiles,
             represented_trees_total: self.represented_trees_total,
             vram_bytes: self.vram_bytes,
             evicted_tiles_total: self.evicted_tiles_total,
-            draw_calls_saved_estimate,
+            occupied_nodes: self.occupied_nodes,
             area_km2_covered: (self.area_m2_total as f64) * 1e-6,
             max_resident_tiles: self.max_resident_tiles,
             vram_budget_bytes: self.vram_budget_bytes,
@@ -509,6 +550,7 @@ impl ForestAggregateArena {
         self.represented_trees_total = self
             .represented_trees_total
             .saturating_add(u64::from(s.represented_trees));
+        self.occupied_nodes += u64::from(s.occupied_nodes);
         self.vram_bytes = self.vram_bytes.saturating_add(s.vram_bytes);
         let span = u64::from(s.cell_span_m.max(0) as u32);
         self.area_m2_total = self.area_m2_total.saturating_add(span.saturating_mul(span));
@@ -523,6 +565,7 @@ impl ForestAggregateArena {
         self.represented_trees_total = self
             .represented_trees_total
             .saturating_sub(u64::from(s.represented_trees));
+        self.occupied_nodes -= u64::from(s.occupied_nodes);
         self.vram_bytes = self.vram_bytes.saturating_sub(s.vram_bytes);
         let span = u64::from(s.cell_span_m.max(0) as u32);
         self.area_m2_total = self.area_m2_total.saturating_sub(span.saturating_mul(span));
@@ -536,8 +579,8 @@ impl ForestAggregateArena {
 
 /// Estimates individual tree stems represented by one base L0 voxel of footprint `voxel_span_m²`.
 ///
-/// Calibrated to dense temperate/boreal forest regeneration & canopy density (`~0.50..0.90`
-/// stems/m², mirroring Chlorophyll Engine's `10M trees / 15 km² ≈ 0.67 trees/m²` benchmark).
+/// A saturated stand is modelled in stem equivalents, including regeneration.
+/// This is a rendering heuristic. It cannot count simulated trees or GPU draws.
 #[inline]
 pub fn estimate_voxel_tree_count(
     voxel_span_m: f32,
@@ -583,6 +626,7 @@ fn merge_four_nodes(
     let mut total_trees: u32 = 0;
     let mut occupied_count: u32 = 0;
     let mut sum_ground_y: f32 = 0.0;
+    let mut sum_offset = Vec2::ZERO;
     let mut max_slope_drop: f32 = 0.0;
     let mut max_slope: f32 = 0.0;
     let mut sum_height: f32 = 0.0;
@@ -603,6 +647,9 @@ fn merge_four_nodes(
         occupied_count += 1;
         total_trees = total_trees.saturating_add(c.represented_trees);
         let w = c.represented_trees as f32;
+        // Convert a child's local offset to the parent frame before reducing.
+        let quadrant = Vec2::new((idx & 1) as f32, (idx >> 1) as f32) - Vec2::splat(0.5);
+        sum_offset += (quadrant + c.offset) * (0.5 * w);
         sum_ground_y += c.ground_y_m * w;
         sum_height += c.mean_canopy_height_m * w;
         sum_conifer += c.conifer_share_01 * w;
@@ -637,6 +684,7 @@ fn merge_four_nodes(
         gx,
         gz,
         mip_level,
+        offset: sum_offset * inv_w,
         occupied: true,
         represented_trees: total_trees,
         ground_y_m: avg_ground_y,
@@ -748,7 +796,10 @@ impl ForestVoxelAggregateTile {
                 } else {
                     0.5
                 };
-                let trees = if inp.occupied {
+                let offset = inp.stem_offset_m.filter(|v| v.is_finite());
+                let trees = if inp.occupied && offset.is_some() {
+                    1
+                } else if inp.occupied {
                     estimate_voxel_tree_count(voxel_span_m, safe_density, safe_conifer)
                 } else {
                     0
@@ -763,6 +814,16 @@ impl ForestVoxelAggregateTile {
                     gz: gz as u8,
                     mip_level: 0,
                     occupied,
+                    offset: offset.map_or_else(
+                        || {
+                            (Vec2::new(
+                                hash_unit_01(inp.variation_hash, 4),
+                                hash_unit_01(inp.variation_hash, 12),
+                            ) - Vec2::splat(0.5))
+                                * 0.24
+                        },
+                        |o| (o / voxel_span_m).clamp(Vec2::splat(-0.49), Vec2::splat(0.49)),
+                    ),
                     represented_trees: trees,
                     ground_y_m: safe_ground,
                     slope_drop_m: safe_drop,
@@ -901,8 +962,31 @@ impl ForestVoxelAggregateTile {
             }
             let is_woodland =
                 sample.land_use == LandUse::Woodland || sample.terrain == Terrain::Forest;
+            let mut stem_offset_m = None;
+            let mut open_tree = None;
             if !is_woodland {
-                return ForestBaseVoxelInput::default();
+                if sample.land_use != LandUse::Pasture || sample.terrain != Terrain::Grass {
+                    return ForestBaseVoxelInput::default();
+                }
+                if span == grove::PITCH * FOREST_TILE_GRID_L0 as i32 {
+                    let Some(stem) = grove::candidate(seed, p) else {
+                        return ForestBaseVoxelInput::default();
+                    };
+                    let tile = region.tile(stem.at);
+                    if tile.terrain != Terrain::Grass || tile.feature.is_some() {
+                        return ForestBaseVoxelInput::default();
+                    }
+                    stem_offset_m = Some(
+                        Vec2::new((stem.at.x - wx) as f32 + 0.5, (stem.at.y - wz) as f32 + 0.5)
+                            + grove::root_offset(stem.variant),
+                    );
+                    let Some(species) = grove::Species::select(seed, geology_v3, &stem) else {
+                        return ForestBaseVoxelInput::default();
+                    };
+                    open_tree = Some((stem, species));
+                } else if grove::cover(seed, p) < 0.76 {
+                    return ForestBaseVoxelInput::default();
+                }
             }
             if non_grid && region.point_inside_non_grid_town_core(p) {
                 return ForestBaseVoxelInput::default();
@@ -914,6 +998,8 @@ impl ForestVoxelAggregateTile {
             }
 
             // Evaluate terrain height and local slope directly against the rendered terrain mesh.
+            let offset = stem_offset_m.unwrap_or_default();
+            let (lx, lz) = (lx + offset.x, lz + offset.y);
             let h_c = sample_ground_y(lx, lz);
             if geology_v3 && h_c >= 1_420.0 {
                 return ForestBaseVoxelInput::default();
@@ -956,19 +1042,43 @@ impl ForestVoxelAggregateTile {
                 let elev_conifer =
                     ((f32::from(sample.elevation_m) - 85.0) / 180.0).clamp(0.0, 0.55);
                 let cool_conifer = ((0.58 - base_temp_01) * 0.75).clamp(-0.15, 0.35);
-                let conifer = (0.34 + elev_conifer + cool_conifer + stand_bias).clamp(0.05, 0.96);
-                let base_h = 10.5 + base_moisture_01 * 4.5 + conifer * 2.2;
+                // The ordinary regional canopy consists of deciduous oak and birch.
+                let conifer = (0.12 + elev_conifer * 0.34 + cool_conifer * 0.23 + stand_bias)
+                    .clamp(0.02, 0.46);
+                let base_h = 6.7 + base_moisture_01 * 2.0;
                 (conifer, base_moisture_01, base_h)
             };
 
-            let mean_canopy_height_m =
-                (base_height_m * (0.78 + 0.42 * micro_var) * (1.0 - slope_01 * 0.18))
-                    .clamp(5.5, 24.0);
-            let crown_density_01 = ((0.62 + 0.28 * moisture_01 + 0.14 * hash_unit_01(vhash, 16))
-                * (1.0 - slope_01 * 0.35))
-                .clamp(0.32, 0.98);
+            let mut conifer_share = conifer_share;
+            let (mean_canopy_height_m, crown_density_01) = if let Some((stem, species)) = open_tree
+            {
+                let (radius, height) = species.dimensions();
+                let width = grove::stem_scale(stem.maturity);
+                conifer_share = f32::from(species.conifer());
+                let closure = (radius * width / (0.65 * voxel_span_m)).powi(2);
+                (height * width * species.growth(&stem, false), closure)
+            } else {
+                let deciduous = if geology_v3 && conifer_share < 0.55 {
+                    0.64
+                } else {
+                    1.
+                };
+                let height =
+                    base_height_m * (0.78 + 0.42 * micro_var) * (1.0 - slope_01 * 0.18) * deciduous;
+                let density = (0.62 + 0.28 * moisture_01 + 0.14 * hash_unit_01(vhash, 16))
+                    * (1.0 - slope_01 * 0.35);
+                (
+                    height.clamp(5.5, 24.),
+                    if is_woodland {
+                        density.clamp(0.32, 0.98)
+                    } else {
+                        0.28
+                    },
+                )
+            };
 
             ForestBaseVoxelInput {
+                stem_offset_m,
                 occupied: true,
                 ground_y_m: h_c,
                 slope_drop_m,
@@ -1171,298 +1281,10 @@ fn shade_tint(t: Tint, factor: f32) -> Tint {
     ]
 }
 
-/// Upward-hemisphere bent foliage normal (SpeedTree / Chlorophyll convention) so outward-flaring
-/// understory skirts and away-from-sun canopy facets never point into the black lower hemisphere
-/// (`normal.y >= 0.50` across every vertex, receiving soft sky IBL bounce instead of `#000000`).
-#[inline]
-fn bent_foliage_normal(geo_normal: Vec3) -> [f32; 3] {
-    let unit = geo_normal.normalize_or(Vec3::Y);
-    let lifted = Vec3::new(unit.x, unit.y.max(0.0) + 0.82, unit.z);
-    lifted.normalize_or(Vec3::Y).to_array()
-}
-
-#[inline]
-fn emit_tri_colors(batch: &mut Batch, pts: [Vec3; 3], tints: [Tint; 3]) {
-    let base = batch.positions.len() as u32;
-    let normal = bent_foliage_normal((pts[1] - pts[0]).cross(pts[2] - pts[0]));
-    batch.positions.extend(pts.map(|p| p.to_array()));
-    batch.normals.extend([normal; 3]);
-    batch.colors.extend(tints);
-    batch.indices.extend([base, base + 1, base + 2]);
-}
-
-#[inline]
-fn emit_quad_bent_colors(batch: &mut Batch, corners: [Vec3; 4], tints: [Tint; 4]) {
-    let i = batch.positions.len() as u32;
-    let normal = bent_foliage_normal((corners[1] - corners[0]).cross(corners[2] - corners[0]));
-    batch.positions.extend(corners.map(|p| p.to_array()));
-    batch.normals.extend([normal; 4]);
-    batch.colors.extend(tints);
-    batch.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
-}
-
-#[inline]
-fn ring4_ccw(center_x: f32, y: f32, center_z: f32, rx: f32, rz: f32, yaw: f32) -> [Vec3; 4] {
-    let (sy, cy) = yaw.sin_cos();
-    let rot = |x: f32, z: f32| Vec3::new(center_x + x * cy - z * sy, y, center_z + x * sy + z * cy);
-    // CCW when viewed from +Y so side quads [lower[i], lower[next], upper[next], upper[i]] face outward.
-    [rot(-rx, -rz), rot(-rx, rz), rot(rx, rz), rot(rx, -rz)]
-}
-
-#[inline]
-fn emit_frustum_sides(
-    batch: &mut Batch,
-    lower: [Vec3; 4],
-    upper: [Vec3; 4],
-    bot_tint: Tint,
-    top_tint: Tint,
-) {
-    // Directional facet shading breaks uniformity across all four cardinal sides.
-    const FACE_SHADE: [f32; 4] = [0.92, 1.04, 1.06, 0.90];
-    for i in 0..4 {
-        let next = (i + 1) % 4;
-        let sb = shade_tint(bot_tint, FACE_SHADE[i]);
-        let st = shade_tint(top_tint, FACE_SHADE[i]);
-        emit_quad_bent_colors(
-            batch,
-            [lower[i], lower[next], upper[next], upper[i]],
-            [sb, sb, st, st],
-        );
-    }
-}
-
-#[inline]
-fn emit_pyramid_sides(
-    batch: &mut Batch,
-    base_ring: [Vec3; 4],
-    apex: Vec3,
-    bot_tint: Tint,
-    apex_tint: Tint,
-) {
-    const FACE_SHADE: [f32; 4] = [0.91, 1.05, 1.07, 0.89];
-    for i in 0..4 {
-        let next = (i + 1) % 4;
-        let sb = shade_tint(bot_tint, FACE_SHADE[i]);
-        let sa = shade_tint(apex_tint, FACE_SHADE[i]);
-        emit_tri_colors(batch, [base_ring[i], base_ring[next], apex], [sb, sb, sa]);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ClusterEmitParams {
-    cx: f32,
-    cz: f32,
-    ground_y: f32,
-    skirt_y: f32,
-    crown_h: f32,
-    radius: f32,
-    yaw: f32,
-    palette: CanopyPalette,
-    add_secondary: bool,
-    vhash: u32,
-}
-
-fn emit_conifer_cluster_3d(batch: &mut Batch, p: ClusterEmitParams) {
-    let r_skirt_bot = p.radius * 0.46;
-    let r_skirt_top = p.radius * 0.74;
-    let y_skirt_top = p.ground_y + p.crown_h * 0.22;
-
-    // Tier 0: Dark understory trunk-shadow skirt anchored >= 0.65 m below terrain surface.
-    let skirt_bot = ring4_ccw(
-        p.cx,
-        p.skirt_y,
-        p.cz,
-        r_skirt_bot,
-        r_skirt_bot * 0.94,
-        p.yaw,
-    );
-    let skirt_top = ring4_ccw(
-        p.cx,
-        y_skirt_top,
-        p.cz,
-        r_skirt_top,
-        r_skirt_top * 0.94,
-        p.yaw,
-    );
-    emit_frustum_sides(
-        batch,
-        skirt_bot,
-        skirt_top,
-        p.palette.skirt_base,
-        p.palette.skirt_top,
-    );
-
-    // Tier 1: Mid-canopy flared evergreen bough frustum.
-    let y_mid_bot = p.ground_y + p.crown_h * 0.18;
-    let y_mid_top = p.ground_y + p.crown_h * 0.60;
-    let mid_yaw = p.yaw + 0.34;
-    let mid_bot = ring4_ccw(
-        p.cx,
-        y_mid_bot,
-        p.cz,
-        p.radius * 1.02,
-        p.radius * 0.96,
-        mid_yaw,
-    );
-    let mid_top = ring4_ccw(
-        p.cx,
-        y_mid_top,
-        p.cz,
-        p.radius * 0.56,
-        p.radius * 0.52,
-        mid_yaw,
-    );
-    emit_frustum_sides(
-        batch,
-        mid_bot,
-        mid_top,
-        p.palette.mid_bottom,
-        p.palette.mid_top,
-    );
-
-    // Tier 2: Sunlit upper tiered conifer spire pyramid (rotated +0.42 rad for layered boughs).
-    let y_spire_base = p.ground_y + p.crown_h * 0.48;
-    let spire_yaw = p.yaw + 0.76;
-    let spire_ring = ring4_ccw(
-        p.cx,
-        y_spire_base,
-        p.cz,
-        p.radius * 0.72,
-        p.radius * 0.68,
-        spire_yaw,
-    );
-    let apex = Vec3::new(p.cx, p.ground_y + p.crown_h, p.cz);
-    emit_pyramid_sides(
-        batch,
-        spire_ring,
-        apex,
-        p.palette.crown_side,
-        p.palette.crown_sunlit,
-    );
-
-    // For coarser Ring-3/Ring-4 stand aggregates, add a staggered secondary evergreen crest
-    // peak so distant ridges read as organic multi-tree conifer stands instead of single cones.
-    if p.add_secondary {
-        let ang = hash_unit_01(p.vhash, 20) * std::f32::consts::TAU;
-        let off = p.radius * 0.34;
-        let sx = p.cx + ang.cos() * off;
-        let sz = p.cz + ang.sin() * off;
-        let sec_base = p.ground_y + p.crown_h * 0.38;
-        let sec_ring = ring4_ccw(
-            sx,
-            sec_base,
-            sz,
-            p.radius * 0.52,
-            p.radius * 0.48,
-            spire_yaw + 0.55,
-        );
-        let sec_apex = Vec3::new(sx, p.ground_y + p.crown_h * 0.86, sz);
-        emit_pyramid_sides(
-            batch,
-            sec_ring,
-            sec_apex,
-            p.palette.mid_top,
-            p.palette.crown_sunlit,
-        );
-    }
-}
-
-fn emit_broadleaf_cluster_3d(batch: &mut Batch, p: ClusterEmitParams) {
-    let aspect = 0.88 + 0.24 * hash_unit_01(p.vhash, 12);
-    let rx = p.radius * aspect;
-    let rz = p.radius / aspect.sqrt();
-
-    // Tier 0: Grounded sunlit-dappled understory stem taper (narrowed at base so Ring-1 sightlines
-    // breathe naturally into the distant forest floor instead of hitting a solid wall).
-    let y_skirt_top = p.ground_y + p.crown_h * 0.30;
-    let skirt_bot = ring4_ccw(p.cx, p.skirt_y, p.cz, rx * 0.48, rz * 0.48, p.yaw);
-    let skirt_top = ring4_ccw(p.cx, y_skirt_top, p.cz, rx * 0.80, rz * 0.80, p.yaw);
-    emit_frustum_sides(
-        batch,
-        skirt_bot,
-        skirt_top,
-        p.palette.skirt_base,
-        p.palette.skirt_top,
-    );
-
-    // Tier 1: Rounded outward-flaring mid-canopy shoulder bulge (avoids flat box silhouettes).
-    let y_bulge = p.ground_y + p.crown_h * 0.68;
-    let bulge_yaw = p.yaw + 0.28;
-    let mid_bot = ring4_ccw(
-        p.cx,
-        y_skirt_top - 0.15,
-        p.cz,
-        rx * 0.92,
-        rz * 0.92,
-        bulge_yaw,
-    );
-    let mid_top = ring4_ccw(p.cx, y_bulge, p.cz, rx * 1.06, rz * 1.06, bulge_yaw);
-    emit_frustum_sides(
-        batch,
-        mid_bot,
-        mid_top,
-        p.palette.mid_bottom,
-        p.palette.mid_top,
-    );
-
-    // Tier 2: Stepped sunlit broadleaf crown dome + crown top cap.
-    let y_cap = p.ground_y + p.crown_h * 0.96;
-    let cap_ring = ring4_ccw(p.cx, y_cap, p.cz, rx * 0.56, rz * 0.56, bulge_yaw);
-    emit_frustum_sides(
-        batch,
-        mid_top,
-        cap_ring,
-        p.palette.crown_side,
-        p.palette.crown_sunlit,
-    );
-    let cap_top_tint = shade_tint(p.palette.crown_sunlit, 1.04);
-    batch.face(cap_ring, cap_top_tint);
-
-    // Coarser Ring-3/Ring-4 broadleaf stands get an offset sunlit crown hummock for organic rolling silhouettes.
-    if p.add_secondary {
-        let ang = hash_unit_01(p.vhash, 22) * std::f32::consts::TAU;
-        let off = p.radius * 0.30;
-        let sx = p.cx + ang.cos() * off;
-        let sz = p.cz + ang.sin() * off;
-        let sec_base = p.ground_y + p.crown_h * 0.58;
-        let sec_ring = ring4_ccw(sx, sec_base, sz, rx * 0.62, rz * 0.62, bulge_yaw + 0.62);
-        let sec_apex = Vec3::new(sx, p.ground_y + p.crown_h * 1.04, sz);
-        emit_pyramid_sides(
-            batch,
-            sec_ring,
-            sec_apex,
-            p.palette.crown_side,
-            p.palette.crown_sunlit,
-        );
-    }
-}
-
-fn emit_canopy_relief_2d_node(batch: &mut Batch, p: ClusterEmitParams) {
-    // Lightweight single-tier 2.5D draped canopy blanket (4 triangles / node -> ~5-6x fewer tris
-    // than `VoxelCluster3D`): corners ground below terrain while center lifts to canopy crest.
-    let half_span = p.radius;
-    let ring = [
-        Vec3::new(p.cx - half_span, p.skirt_y, p.cz - half_span),
-        Vec3::new(p.cx - half_span, p.skirt_y, p.cz + half_span),
-        Vec3::new(p.cx + half_span, p.skirt_y, p.cz + half_span),
-        Vec3::new(p.cx + half_span, p.skirt_y, p.cz - half_span),
-    ];
-    let crest = Vec3::new(p.cx, p.ground_y + p.crown_h * 0.84, p.cz);
-    emit_pyramid_sides(
-        batch,
-        ring,
-        crest,
-        p.palette.skirt_base,
-        p.palette.crown_sunlit,
-    );
-}
-
-/// Emits sculpted hierarchical voxel-aggregate forest proxy geometry for `tile` at `mip_level`
-/// (`0` = `16×16` Ring-2, `1` = `8×8` Ring-3, `2` = `4×4` Ring-4) directly into `batch`.
-///
-/// Reuses the shared textured PBR material of `distant_lod.rs` (zero standalone materials).
+/// Emit the selected mip directly into the parent terrain's masked batch.
 pub(in crate::assembly_view) fn emit_forest_voxel_aggregate_into_batch(
     batch: &mut Batch,
+    uv: &mut CoverMap,
     tile: &ForestVoxelAggregateTile,
     mip_level: u8,
     quality_tier: ForestProxyQualityTier,
@@ -1471,12 +1293,12 @@ pub(in crate::assembly_view) fn emit_forest_voxel_aggregate_into_batch(
     let dim = grid_dim_for_mip(clamped_mip);
     let nodes = tile.level(clamped_mip);
     let node_span_m = tile.cell_span_m as f32 / dim as f32;
+    uv.align(batch);
     let v_before = batch.positions.len();
     let i_before = batch.indices.len();
 
     let mut occupied_nodes = 0u32;
     let mut represented_trees = 0u32;
-    let is_coarse_stand = node_span_m >= 24.0;
 
     for node in nodes {
         if !node.occupied || node.represented_trees == 0 {
@@ -1490,17 +1312,8 @@ pub(in crate::assembly_view) fn emit_forest_voxel_aggregate_into_batch(
 
         let base_lx = (f32::from(node.gx) + 0.5) * node_span_m - 0.5;
         let base_lz = (f32::from(node.gz) + 0.5) * node_span_m - 0.5;
-        let jitter_scale = node_span_m * 0.11;
-        let jx = (hash_unit_01(node.variation_hash, 4) - 0.5) * 2.0 * jitter_scale;
-        let jz = (hash_unit_01(node.variation_hash, 12) - 0.5) * 2.0 * jitter_scale;
-        let cx = (base_lx + jx).clamp(
-            node_span_m * 0.25 - 0.5,
-            tile.cell_span_m as f32 - node_span_m * 0.25 - 0.5,
-        );
-        let cz = (base_lz + jz).clamp(
-            node_span_m * 0.25 - 0.5,
-            tile.cell_span_m as f32 - node_span_m * 0.25 - 0.5,
-        );
+        let cx = base_lx + node.offset.x * node_span_m;
+        let cz = base_lz + node.offset.y * node_span_m;
 
         let wx = tile.world_origin.x + (cx + 0.5).round() as i32;
         let wz = tile.world_origin.y + (cz + 0.5).round() as i32;
@@ -1511,53 +1324,31 @@ pub(in crate::assembly_view) fn emit_forest_voxel_aggregate_into_batch(
         } else {
             1.0
         };
-        let density_scale = 0.78 + 0.26 * node.crown_density_01.clamp(0.0, 1.0);
+        let density_scale = if node.represented_trees == 1 {
+            1.
+        } else {
+            0.78 + 0.26 * node.crown_density_01.clamp(0.0, 1.0)
+        };
         let crown_h = (node.mean_canopy_height_m * dormant_scale * density_scale).clamp(3.8, 28.0);
         let skirt_penetration =
             CANOPY_SKIRT_DEPTH_M + node.slope_drop_m.clamp(0.0, node_span_m * 0.65);
         let skirt_y = node.ground_y_m - skirt_penetration;
 
-        match quality_tier {
-            ForestProxyQualityTier::CanopyRelief2D => {
-                let half_span = node_span_m * (0.50 + 0.08 * node.crown_density_01);
-                emit_canopy_relief_2d_node(
-                    batch,
-                    ClusterEmitParams {
-                        cx,
-                        cz,
-                        ground_y: node.ground_y_m,
-                        skirt_y,
-                        crown_h,
-                        radius: half_span,
-                        yaw: 0.0,
-                        palette,
-                        add_secondary: false,
-                        vhash: node.variation_hash,
-                    },
-                );
-            }
-            ForestProxyQualityTier::VoxelCluster3D => {
-                let radius = node_span_m * (0.44 + 0.14 * node.crown_density_01);
-                let yaw = hash_unit_01(node.variation_hash, 16) * std::f32::consts::TAU;
-                let params = ClusterEmitParams {
-                    cx,
-                    cz,
-                    ground_y: node.ground_y_m,
-                    skirt_y,
-                    crown_h,
-                    radius,
-                    yaw,
-                    palette,
-                    add_secondary: is_coarse_stand,
-                    vhash: node.variation_hash,
-                };
-                if node.conifer_share_01 >= 0.55 {
-                    emit_conifer_cluster_3d(batch, params);
-                } else {
-                    emit_broadleaf_cluster_3d(batch, params);
-                }
-            }
-        }
+        let radius = node_span_m * (0.65 * node.crown_density_01.sqrt()).clamp(0.15, 0.63);
+        let crown = crown::Crown {
+            base: Vec3::new(cx, node.ground_y_m, cz),
+            skirt: skirt_y,
+            height: crown_h,
+            radius,
+            conifer: node.conifer_share_01 >= 0.55,
+            colors: palette,
+            hash: node.variation_hash,
+        };
+        crown.emit(
+            batch,
+            uv,
+            quality_tier == ForestProxyQualityTier::CanopyRelief2D,
+        );
     }
 
     let vertices_emitted = batch.positions.len().saturating_sub(v_before) as u32;
@@ -1583,8 +1374,10 @@ pub fn build_forest_aggregate_mesh(
     quality_tier: ForestProxyQualityTier,
 ) -> (Option<Mesh>, ForestAggregateEmitStats) {
     let mut batch = Batch::default();
-    let stats = emit_forest_voxel_aggregate_into_batch(&mut batch, tile, mip_level, quality_tier);
-    let mesh = (!batch.indices.is_empty()).then(|| batch.into_mesh());
+    let mut uv = CoverMap::default();
+    let stats =
+        emit_forest_voxel_aggregate_into_batch(&mut batch, &mut uv, tile, mip_level, quality_tier);
+    let mesh = (!batch.indices.is_empty()).then(|| uv.finish(batch));
     (mesh, stats)
 }
 
@@ -1617,8 +1410,45 @@ mod tests {
                 crown_density_01: 0.78 + hash_unit_01(h, 8) * 0.18,
                 moisture_01: 0.65,
                 variation_hash: h,
+                stem_offset_m: None,
             }
         })
+    }
+
+    #[test]
+    fn isolated_pasture_tree_does_not_slide_to_a_coarser_cell_center() {
+        let root = Vec2::new(0.79, -0.21);
+        for x in 0..4 {
+            for z in 0..4 {
+                let tile = ForestVoxelAggregateTile::from_base_sampler(
+                    Point::new(-96, 0),
+                    96,
+                    Season::Spring,
+                    |gx, gz| ForestBaseVoxelInput {
+                        occupied: gx == x && gz == z,
+                        stem_offset_m: Some(root),
+                        mean_canopy_height_m: 6.5,
+                        crown_density_01: 0.38,
+                        ..Default::default()
+                    },
+                );
+                let expected = (Vec2::new(x as f32, z as f32) + Vec2::splat(0.5)) * 6. + root;
+                for mip in 0..=2 {
+                    let width = 96. / grid_dim_for_mip(mip) as f32;
+                    let mut nodes = tile.level(mip).iter().filter(|n| n.occupied);
+                    let node = nodes.next().expect("one live canopy");
+                    assert_eq!(node.represented_trees, 1);
+                    assert!(nodes.next().is_none());
+                    let center =
+                        Vec2::new(f32::from(node.gx), f32::from(node.gz)) + Vec2::splat(0.5);
+                    let actual = (center + node.offset) * width;
+                    assert!(
+                        actual.distance(expected) < 0.001,
+                        "mip {mip} {actual:?} != {expected:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1699,6 +1529,7 @@ mod tests {
                     crown_density_01: 0.60 + (gx as f32) * 0.02,
                     moisture_01: 0.55,
                     variation_hash: h,
+                    stem_offset_m: None,
                 }
             },
         );
@@ -1741,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn ten_million_trees_across_15km2_bounded_lru_vram_arena_proof() {
+    fn dense_stand_projection_uses_emitted_geometry_and_respects_tile_eviction() {
         // 102 Ring-3 tiles (384 m × 384 m = 0.147456 km² each) = 15.0405 km² forested region!
         let mut arena = ForestAggregateArena::default();
         assert_eq!(
@@ -1750,12 +1581,14 @@ mod tests {
         );
         assert_eq!(arena.vram_budget_bytes(), DEFAULT_FOREST_VRAM_BUDGET_BYTES);
 
-        // Build one representative dense Ring-3 tile mesh to measure real VRAM & tree metrics.
+        // Measure one dense tile and replicate its summary by area. This estimates
+        // population and storage. A draw count requires a renderer trace.
         let template_tile =
             make_dense_test_tile(Point::new(0, 0), RING3_CELL_M, Season::Summer, 0.72);
         let mut scratch_batch = Batch::default();
         let template_stats = emit_forest_voxel_aggregate_into_batch(
             &mut scratch_batch,
+            &mut CoverMap::default(),
             &template_tile,
             1,
             ForestProxyQualityTier::VoxelCluster3D,
@@ -1780,23 +1613,21 @@ mod tests {
         );
         assert!(
             t15.represented_trees_total >= 10_000_000,
-            "15 km² forested region must represent >= 10,000,000 trees, got {}",
+            "dense template should model >= 10,000,000 stem equivalents, got {}",
             t15.represented_trees_total
         );
         assert_eq!(t15.resident_tiles, 102);
         assert!(t15.resident_tiles < DEFAULT_MAX_RESIDENT_FOREST_TILES);
-        assert!(
-            t15.vram_bytes <= t15.vram_budget_bytes,
-            "VRAM {} must stay within budget {}",
-            t15.vram_bytes,
-            t15.vram_budget_bytes
+        assert_eq!(
+            t15.occupied_nodes,
+            (102 * FOREST_TILE_GRID_L1.pow(2)) as u64
         );
-        let reduction_ratio = t15.represented_trees_total / t15.resident_tiles.max(1) as u64;
-        assert!(
-            reduction_ratio > 39_000,
-            "expected > 39,000:1 draw-call reduction, got {reduction_ratio}:1"
+        assert_eq!(
+            scratch_batch.indices.len() / 3,
+            max_terrain_forest_triangles(FOREST_TILE_GRID_L1)
         );
-        assert!(t15.draw_calls_saved_estimate >= 10_000_000 - 256);
+        assert_eq!(t15.vram_bytes, 102 * template_summary.vram_bytes);
+        assert!(t15.vram_bytes + SHARED_SILHOUETTE_BYTES <= t15.vram_budget_bytes);
 
         // Now touch tile (0, 0) so it becomes hot, and stream up to 320 tiles total ->
         // strictly bounded at <= 256 resident tiles with 64 clean deterministic LRU evictions!
@@ -1821,6 +1652,10 @@ mod tests {
         assert_eq!(t320.resident_tiles, DEFAULT_MAX_RESIDENT_FOREST_TILES);
         assert_eq!(t320.evicted_tiles_total, 64);
         assert!(t320.represented_trees_total >= 10_000_000);
+        assert_eq!(
+            t320.occupied_nodes,
+            t320.resident_tiles as u64 * u64::from(template_summary.occupied_nodes)
+        );
         assert!(t320.vram_bytes <= t320.vram_budget_bytes);
         assert!(
             arena.contains(hot_tile),
@@ -1861,7 +1696,7 @@ mod tests {
             else {
                 panic!("missing normals");
             };
-            let Some(VertexAttributeValues::Float32x4(col)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            let Some(VertexAttributeValues::Unorm8x4(col)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
             else {
                 panic!("missing colors");
             };
@@ -1871,6 +1706,13 @@ mod tests {
             assert!(!pos.is_empty());
             assert_eq!(pos.len(), nrm.len());
             assert_eq!(pos.len(), col.len());
+            assert_eq!(mesh.get_vertex_size() as usize, FOREST_VERTEX_STRIDE_BYTES);
+            assert_eq!(
+                mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+                    .expect("leaf atlas")
+                    .len(),
+                pos.len()
+            );
             assert!(!idx.is_empty() && idx.len().is_multiple_of(3));
             for &i in idx {
                 assert!((i as usize) < pos.len(), "index out of bounds");
@@ -1880,13 +1722,13 @@ mod tests {
             for ((p, n), c) in pos.iter().zip(nrm.iter()).zip(col.iter()) {
                 assert!(p.iter().all(|v| v.is_finite()), "NaN/inf vertex: {p:?}");
                 assert!(n.iter().all(|v| v.is_finite()), "NaN/inf normal: {n:?}");
-                assert!(c.iter().all(|v| v.is_finite()), "NaN/inf color: {c:?}");
+                assert!(c[3] < 112, "crown routed through terrain shader");
                 min_y = min_y.min(p[1]);
                 rgb_sum[0] += f64::from(c[0]);
                 rgb_sum[1] += f64::from(c[1]);
                 rgb_sum[2] += f64::from(c[2]);
             }
-            let inv = 1.0 / pos.len() as f64;
+            let inv = 1.0 / (255.0 * pos.len() as f64);
             (
                 idx.len() / 3,
                 min_y,
@@ -1911,7 +1753,22 @@ mod tests {
             let (mesh_2d, stats_2d) =
                 build_forest_aggregate_mesh(&tile, 0, ForestProxyQualityTier::CanopyRelief2D);
 
-            let (tris_3d, min_y_3d, _) = validate_mesh(mesh_3d.as_ref().expect("3D mesh"));
+            let full = mesh_3d.as_ref().expect("3D mesh");
+            let (tris_3d, min_y_3d, _) = validate_mesh(full);
+            let Some(VertexAttributeValues::Float32x3(vertices)) =
+                full.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                unreachable!()
+            };
+            for tree in vertices.chunks_exact(crown::MAX_VERTICES) {
+                let [root, tip] = [tree[0][1], tree[1][1]];
+                for v in &tree[8..] {
+                    assert!(
+                        v[1] > root && v[1] < tip,
+                        "overhead layer obscures branch silhouette"
+                    );
+                }
+            }
             let (tris_2d, min_y_2d, _) = validate_mesh(mesh_2d.as_ref().expect("2D mesh"));
 
             assert!(tris_3d > 0 && tris_2d > 0);
@@ -2000,7 +1857,7 @@ mod tests {
                 ] {
                     let (mesh, _) = build_forest_aggregate_mesh(&tile, 0, tier);
                     let mesh = mesh.expect("dense forest tile mesh");
-                    let Some(VertexAttributeValues::Float32x4(cols)) =
+                    let Some(VertexAttributeValues::Unorm8x4(cols)) =
                         mesh.attribute(Mesh::ATTRIBUTE_COLOR)
                     else {
                         panic!("missing vertex colors");
@@ -2012,7 +1869,12 @@ mod tests {
                     };
                     let min_luma = cols
                         .iter()
-                        .map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+                        .map(|c| {
+                            (0.2126 * f32::from(c[0])
+                                + 0.7152 * f32::from(c[1])
+                                + 0.0722 * f32::from(c[2]))
+                                / 255.0
+                        })
                         .fold(f32::INFINITY, f32::min);
                     let min_ny = nrms.iter().map(|n| n[1]).fold(f32::INFINITY, f32::min);
                     assert!(

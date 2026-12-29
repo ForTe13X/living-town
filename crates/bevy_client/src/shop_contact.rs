@@ -140,9 +140,12 @@ pub(super) fn ground(
         >,
     )>,
 ) {
-    let enabled = exp
-        .as_deref()
-        .is_some_and(|e| e.is_archviz() && crate::shop_encounter::sole_offset(e).y > 0.);
+    let enabled = exp.as_deref().is_some_and(|e| {
+        e.is_archviz()
+            && crate::shop_encounter::in_shop(e)
+            && e.world.player_level() == 0
+            && !e.force_exterior
+    });
     if !enabled && !*active {
         return;
     }

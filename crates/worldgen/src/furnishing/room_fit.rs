@@ -2,7 +2,7 @@
 //! Every insertion preserves the walkable contacts of the cell that it occupies.
 use crate::{
     BuildingPlan, Point, PropRole, PropSlot, RoomKind, sample,
-    storeys::{FloorCellKind, FloorEdgeKind, FloorPlan},
+    storeys::{FloorCellKind, FloorEdgeKind, FloorPlan, Passages, StairFlight},
 };
 use std::collections::{BTreeSet, VecDeque};
 
@@ -20,21 +20,20 @@ fn neighbors(p: Point) -> [Point; 4] {
     ]
 }
 
-fn pass(floor: &FloorPlan, a: Point, b: Point) -> bool {
-    floor
-        .edge_between(a, b)
-        .is_none_or(|e| matches!(e.kind, FloorEdgeKind::Door { .. }))
-}
-
 pub(super) fn contacts_connected(
-    floor: &FloorPlan,
+    routes: Passages<'_>,
     p: Point,
     occupied: &BTreeSet<Point>,
     removed: &BTreeSet<Point>,
 ) -> bool {
+    let floor = routes.floor;
     let contacts: BTreeSet<_> = removed
         .iter()
-        .flat_map(|&q| neighbors(q).into_iter().filter(move |&n| pass(floor, q, n)))
+        .flat_map(|&q| {
+            neighbors(q)
+                .into_iter()
+                .filter(move |&n| routes.connected(q, n))
+        })
         .filter(|q| {
             !removed.contains(q)
                 && !occupied.contains(q)
@@ -56,7 +55,7 @@ pub(super) fn contacts_connected(
                 && !removed.contains(&n)
                 && !occupied.contains(&n)
                 && floor.cell(n).is_some_and(FloorCellKind::walkable)
-                && pass(floor, at, n)
+                && routes.connected(at, n)
                 && reached.insert(n)
             {
                 queue.push_back(n);
@@ -68,6 +67,7 @@ pub(super) fn contacts_connected(
 
 fn add_closet(
     floor: &mut FloorPlan,
+    stairs: &[StairFlight],
     region: &BTreeSet<Point>,
     reserved: &BTreeSet<Point>,
     occupied: &BTreeSet<Point>,
@@ -100,7 +100,7 @@ fn add_closet(
                     || !footprint.into_iter().chain([at(1, 2)]).all(|p| {
                         region.contains(&p) && !reserved.contains(&p) && !occupied.contains(&p)
                     })
-                    || !contacts_connected(floor, origin, occupied, &walls)
+                    || !contacts_connected(floor.passages(stairs), origin, occupied, &walls)
                 {
                     continue;
                 }
@@ -149,6 +149,7 @@ fn program(kind: RoomKind) -> Option<(usize, &'static [PropRole])> {
 
 fn add_group(
     floor: &mut FloorPlan,
+    stairs: &[StairFlight],
     region: &BTreeSet<Point>,
     kind: RoomKind,
     seed: u64,
@@ -202,7 +203,11 @@ fn add_group(
             let mut sides: Vec<_> = neighbors(p)
                 .into_iter()
                 .enumerate()
-                .filter(|(_, n)| region.contains(n) && !occupied.contains(n) && pass(floor, p, *n))
+                .filter(|(_, n)| {
+                    region.contains(n)
+                        && !occupied.contains(n)
+                        && floor.passages(stairs).connected(p, *n)
+                })
                 .collect();
             sides.sort_by_key(|(_, n)| {
                 neighbors(*n)
@@ -213,7 +218,7 @@ fn add_group(
             let Some((facing, stand)) = sides.pop() else {
                 continue;
             };
-            if !contacts_connected(floor, p, occupied, &BTreeSet::from([p])) {
+            if !contacts_connected(floor.passages(stairs), p, occupied, &BTreeSet::from([p])) {
                 continue;
             }
             floor.props.push(PropSlot {
@@ -292,7 +297,7 @@ pub(crate) fn furnish(
                 && !sample(seed, PLACE, p.x, p.y).is_multiple_of(3)
             {
                 let before = floor.props.len();
-                add_closet(floor, &region, &reserved, &occupied, seed);
+                add_closet(floor, &storeys.stairs, &region, &reserved, &occupied, seed);
                 if let Some(s) = floor.props.get(before) {
                     occupied.insert(s.point);
                     reserved.insert(neighbors(s.point)[usize::from(s.facing)]);
@@ -327,7 +332,15 @@ pub(crate) fn furnish(
                     }));
                 }
             }
-            add_group(floor, &region, kind, seed, &mut reserved, &mut occupied);
+            add_group(
+                floor,
+                &storeys.stairs,
+                &region,
+                kind,
+                seed,
+                &mut reserved,
+                &mut occupied,
+            );
         }
         floor.props.sort_unstable_by_key(|p| p.point);
     }

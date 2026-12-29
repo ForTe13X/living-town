@@ -25,7 +25,9 @@ pub(super) struct AccessCache {
 impl Default for AccessCache {
     fn default() -> Self {
         Self {
-            floors: SharedPlanCache::new(128),
+            // A regional crowd can revisit several hundred distinct signed chunks
+            // in one movement tick. Keep that working set across storey queries.
+            floors: SharedPlanCache::new(512),
             fixtures: SharedPlanCache::new(512),
             sections: SharedPlanCache::new(2048),
             envelopes: SharedPlanCache::new(512),

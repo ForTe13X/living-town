@@ -602,15 +602,20 @@ impl MotelAtlas {
     ) -> Option<MotelBuilding> {
         let allowed = town.as_ref().map(|_| f.a.id);
         let at = |x, z| frame(f.street, f.inward, x, z);
-        let mut shoulders = [0; 7];
+        let mut shoulders = [0; LANES.len()];
+        let mut heights = [0; LANES.len()];
         for (i, &x) in LANES.iter().enumerate() {
             // This common transversal must be on the same stitched road. Its seven
             // distinct curb depths follow the real pixelated verge of an oblique road.
-            if !is_road(w, at(x, 0), allowed) {
-                return None;
-            }
-            let edge = (1..=26).find(|&z| !is_road(w, at(x, z), allowed))? - 1;
-            shoulders[i] = edge;
+            heights[i] = road_level(w, at(x, 0), allowed)?;
+            shoulders[i] = (1..=26).find(|&z| {
+                if let Some(height) = road_level(w, at(x, z), allowed) {
+                    heights[i] = height;
+                    false
+                } else {
+                    true
+                }
+            })? - 1;
         }
         let curb = *shoulders.iter().max()?;
         let setbacks: &[i32] = match district_fit {
@@ -677,9 +682,7 @@ impl MotelAtlas {
                 continue;
             }
             let lanes = LANES.into_iter().enumerate().all(|(i, x)| {
-                let Some(mut h) = w.atlas.sample(at(x, shoulders[i])).map(|s| s.elevation_m) else {
-                    return false;
-                };
+                let mut h = heights[i];
                 (shoulders[i] + 1..=apron_depth).all(|z| {
                     let Some(n) = vacant(w, at(x, z), allowed, true) else {
                         return false;
@@ -697,11 +700,9 @@ impl MotelAtlas {
                 continue;
             }
             let nearby_ordinary = if let Some(t) = town.as_deref_mut() {
-                if !w
-                    .atlas
-                    .sample(entrance)
-                    .and_then(|s| s.settlement)
-                    .is_some_and(|s| s.id == f.a.id)
+                if w.atlas
+                    .catchment_at(entrance)
+                    .is_none_or(|s| s.id != f.a.id)
                     || !t.preserves_ordinary(w, bounds)
                 {
                     continue;
@@ -808,14 +809,16 @@ struct Frontage {
     distance: usize,
     rooms: (u8, u8),
 }
-fn is_road(w: &RegionalWorld, p: Point, allowed: Option<u32>) -> bool {
-    w.atlas.sample(p).is_some_and(|s| {
-        !s.water
-            && s.settlement.is_none_or(|a| Some(a.id) == allowed)
-            && w.stitched.as_ref().is_some_and(|r| r.covers(p))
-            && w.site_tile(p, s.elevation_m).is_none()
-            && w.compose(p, s, None).terrain == Terrain::Road
-    })
+fn road_level(w: &RegionalWorld, p: Point, allowed: Option<u32>) -> Option<u16> {
+    if !w.stitched.as_ref()?.covers(p) {
+        return None;
+    }
+    let s = w.atlas.sample(p)?;
+    (!s.water
+        && s.settlement.is_none_or(|a| Some(a.id) == allowed)
+        && w.site_tile(p, s.elevation_m).is_none()
+        && w.compose(p, s, None).terrain == Terrain::Road)
+        .then_some(s.elevation_m)
 }
 fn vacant(w: &RegionalWorld, p: Point, allowed: Option<u32>, crossing: bool) -> Option<u16> {
     let s = w.atlas.sample(p)?;

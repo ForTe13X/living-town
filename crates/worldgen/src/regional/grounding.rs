@@ -4,12 +4,14 @@
 
 mod approach;
 mod cable;
+mod front_walk;
 mod span;
 #[cfg(test)]
 mod tests;
 
 pub use approach::{ApproachSection, ApproachStation};
 pub use cable::CableDeck;
+pub use front_walk::{FrontWalk, WalkCourse, WalkFinish};
 pub use span::RoadDeck;
 
 use super::{
@@ -44,6 +46,7 @@ impl BridgeContact {
 
 pub(super) struct GroundCache {
     patches: SharedPlanCache<(ChunkCoord, Option<Point>), GroundPatch>,
+    walks: SharedPlanCache<(u64, Option<Point>), FrontWalk>,
     roads: SharedPlanCache<ChunkCoord, [RoadDeck]>,
     pub(super) rail: SharedPlanCache<ChunkCoord, super::rail_surface::RailPatch>,
     profiles: SharedPlanCache<[u64; 6], [span::Section]>,
@@ -54,6 +57,7 @@ impl Default for GroundCache {
     fn default() -> Self {
         Self {
             patches: SharedPlanCache::new(256),
+            walks: SharedPlanCache::new(1536),
             roads: SharedPlanCache::new(512),
             profiles: SharedPlanCache::new(512),
             rail: SharedPlanCache::new(256),
@@ -67,6 +71,7 @@ pub struct GroundPatch {
     terrain: Option<Arc<TerrainSurface>>,
     street: Option<Arc<StreetSurface>>,
     rail: Option<Arc<super::rail_surface::RailPatch>>,
+    walks: Vec<Arc<FrontWalk>>,
     pads: Arc<Vec<ParcelPad>>,
     roads: Arc<[RoadDeck]>,
     cables: Option<Arc<CableChunk>>,
@@ -115,6 +120,11 @@ impl RegionalWorld {
         if self.features().megaprojects {
             self.ground_cache.cables = CableNetwork::fit(self);
         }
+    }
+
+    #[inline]
+    pub(super) fn cable_uses_legacy_lot(&self, id: Point) -> bool {
+        self.features().megaprojects && self.ground_cache.cables.displaced.contains(&id)
     }
 
     /// The immutable terrain mesh without roads, decks or building floors.
@@ -270,6 +280,11 @@ impl RegionalWorld {
                 origin: coord.origin(),
                 terrain: self.terrain_surface(coord),
                 rail: (active && self.features().non_grid_towns).then(|| self.rail_patch(coord)),
+                walks: if active {
+                    self.walks_touching(coord, pinned)
+                } else {
+                    Vec::new()
+                },
                 street: (active && self.features().non_grid_towns)
                     .then(|| self.street_surface(coord, pinned)),
                 roads: if active {
@@ -331,6 +346,11 @@ impl GroundPatch {
             let floor = pad.pad_cm as f32 * 0.01;
             if (0.02..=6.0).contains(&(floor - ground)) {
                 y = y.max(floor);
+            }
+        }
+        for plan in &self.walks {
+            if let Some(top) = plan.height(x, z) {
+                y = y.max(top);
             }
         }
         (y, true)

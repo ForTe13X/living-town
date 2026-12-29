@@ -507,9 +507,29 @@ pub(crate) fn advance_clock(
             return;
         }
         let riding = expedition.world.riding_hotel_escalator();
+        let actor = expedition.world.active_protagonist_id();
+        let earning = expedition.world.agent_work_session(actor).and_then(|job| {
+            Some((
+                job.wage_cents,
+                expedition.world.agent_routine(actor)?.work_shifts_completed,
+            ))
+        });
         expedition
             .world
             .advance_scaled_time(clamp_frame_delta(time.delta()));
+        if let Some((wage, prior)) = earning
+            && expedition.world.agent_work_session(actor).is_none()
+        {
+            expedition.status = if expedition
+                .world
+                .agent_routine(actor)
+                .is_some_and(|r| r.work_shifts_completed > prior)
+            {
+                format!("Shift complete. Earned ${}.{:02}.", wage / 100, wage % 100)
+            } else {
+                "Shift interrupted. Check the post before clocking in again.".into()
+            };
+        }
         if riding && !expedition.world.riding_hotel_escalator() {
             expedition.status = "Reached the transfer concourse.".into();
         }
@@ -1022,6 +1042,7 @@ fn controls(
                         verb,
                         item: Some(item),
                         hs_family: None,
+                        settled_service: false,
                         cents_delta: 0,
                     },
                 );

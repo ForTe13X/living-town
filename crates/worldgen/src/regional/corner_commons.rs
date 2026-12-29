@@ -79,7 +79,7 @@ impl RegionalWorld {
         point: Point,
     ) -> Option<(Arc<CornerCommons>, CornerCommonsTile)> {
         let cache = self.corner_commons.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         let block = district.block_at(point);
         if !near_corner(block, point) || district.ground(block, point) != Ground::Yard {

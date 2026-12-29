@@ -121,6 +121,21 @@ impl Sandbox {
         true
     }
 
+    /// A temporary callout can pay a worker without opening a new venue or
+    /// adding production capacity at the damaged street connection.
+    pub(crate) fn settle_field_hour(
+        &mut self,
+        worker: u64,
+        hold: Option<WageHold>,
+    ) -> Result<i64, EconomyError> {
+        let wage = hold.ok_or(EconomyError::InvalidAmount)?;
+        wage.pay(&mut self.economy.accounts, worker)?;
+        let ledger = &mut self.economy.production;
+        ledger.total_wages_paid_cents = ledger.total_wages_paid_cents.saturating_add(wage.cents);
+        ledger.total_shift_hours_logged += 1.0;
+        Ok(wage.cents)
+    }
+
     fn settle_callout(&mut self, site: Point, agent: u64, role: FacilityRole, fee: i64) {
         if agent != 0
             && self

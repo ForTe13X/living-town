@@ -169,7 +169,7 @@ impl RegionalWorld {
         if self.version < COMPACT_ATTACHED_REGION_GENERATOR_VERSION {
             return None;
         }
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         self.attached_fit(district, district.block_at(point), anchor)
     }
@@ -219,7 +219,7 @@ impl RegionalWorld {
     /// One fitted street frontage, returned for any point in its parent block.
     pub fn attached_homes_at(&self, point: Point) -> Option<AttachedHomes> {
         self.attached.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         self.attached_fit(district, district.block_at(point), anchor)
             .map(|f| f.description.clone())
@@ -228,7 +228,7 @@ impl RegionalWorld {
     /// The individual private bay for a building's own street door.
     pub fn attached_bay_at(&self, door: Point) -> Option<AttachedBay> {
         self.attached.as_ref()?;
-        let anchor = self.atlas.sample(door)?.settlement?;
+        let anchor = self.atlas.catchment_at(door)?;
         let district = self.district(anchor);
         self.attached_fit(district, district.block_at(door), anchor)?
             .description

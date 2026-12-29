@@ -58,6 +58,12 @@ impl TownService {
         })
     }
 
+    pub fn is_machine(self) -> bool {
+        self.use_kind == Role::WorkshopIndustrial
+            && self.department == D::Workshop
+            && self.kind == Service::Workstation
+    }
+
     pub fn is_sale_rack(self) -> bool {
         matches!(self.kind, Service::RetailShelf | Service::ToiletryShelf)
             && matches!(

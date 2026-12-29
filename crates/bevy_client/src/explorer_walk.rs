@@ -219,14 +219,7 @@ impl WalkCycle {
                     let down = height - ANKLE_Y - target.y;
                     let reach = target.x.hypot(down);
                     let axis = -target.x.atan2(down);
-                    let thigh = axis
-                        - ((reach * reach + THIGH * THIGH - SHIN * SHIN) / (2. * reach * THIGH))
-                            .clamp(-1., 1.)
-                            .acos();
-                    let shin = axis
-                        + ((reach * reach + SHIN * SHIN - THIGH * THIGH) / (2. * reach * SHIN))
-                            .clamp(-1., 1.)
-                            .acos();
+                    let (thigh, shin) = leg_angles(axis, reach, THIGH, SHIN);
                     [thigh, shin - thigh, -shin]
                 }),
             };
@@ -275,14 +268,7 @@ impl WalkCycle {
                 let down = (height - ANKLE_Y - target.y).max(0.06);
                 let reach = target.x.hypot(down).clamp(min_leg_span, max_leg_span);
                 let axis = -target.x.atan2(down);
-                let thigh = axis
-                    - ((reach * reach + THIGH * THIGH - SHIN * SHIN) / (2. * reach * THIGH))
-                        .clamp(-1., 1.)
-                        .acos();
-                let shin = axis
-                    + ((reach * reach + SHIN * SHIN - THIGH * THIGH) / (2. * reach * SHIN))
-                        .clamp(-1., 1.)
-                        .acos();
+                let (thigh, shin) = leg_angles(axis, reach, THIGH, SHIN);
                 let sole_comp = if phases[leg] < 0.5 && self.foot_ground_dy[leg] > 0.02 {
                     -slope_pitch
                 } else {
@@ -315,10 +301,7 @@ impl WalkCycle {
 
         let max_leg_span = CC0_THIGH_LEN + CC0_SHIN_LEN - 0.008 * self.blend;
         let min_leg_span = (CC0_THIGH_LEN - CC0_SHIN_LEN).abs() + 0.016;
-        let height = targets.into_iter().fold(CC0_HIP_Y, |upper, target| {
-            let horiz_sq = (target.x * target.x).min(max_leg_span * max_leg_span - 0.015);
-            upper.min(CC0_ANKLE_Y + target.y + (max_leg_span * max_leg_span - horiz_sq).sqrt())
-        });
+        let height = support_height(targets, CC0_HIP_Y, max_leg_span);
         let phase_rad = self.phase * std::f32::consts::TAU;
         let (phase_sin, phase_cos) = phase_rad.sin_cos();
         let arm_amp = 1.0 + 0.42 * self.sprint_01;
@@ -381,18 +364,7 @@ impl WalkCycle {
                 let down = (height - CC0_ANKLE_Y - target.y).max(0.08);
                 let reach = target.x.hypot(down).clamp(min_leg_span, max_leg_span);
                 let axis = -target.x.atan2(down);
-                let thigh = axis
-                    - ((reach * reach + CC0_THIGH_LEN * CC0_THIGH_LEN
-                        - CC0_SHIN_LEN * CC0_SHIN_LEN)
-                        / (2. * reach * CC0_THIGH_LEN))
-                        .clamp(-1., 1.)
-                        .acos();
-                let shin = axis
-                    + ((reach * reach + CC0_SHIN_LEN * CC0_SHIN_LEN
-                        - CC0_THIGH_LEN * CC0_THIGH_LEN)
-                        / (2. * reach * CC0_SHIN_LEN))
-                        .clamp(-1., 1.)
-                        .acos();
+                let (thigh, shin) = leg_angles(axis, reach, CC0_THIGH_LEN, CC0_SHIN_LEN);
                 let knee_bend = (shin - thigh).max(0.0);
                 let sole_comp = if phases[leg] < 0.5 && self.foot_ground_dy[leg] > 0.02 {
                     -slope_pitch
@@ -414,6 +386,25 @@ impl WalkCycle {
             }),
         }
     }
+}
+
+/// Maximum pelvis height with both boots still in reach.
+pub(super) fn support_height(targets: [Vec2; 2], limit: f32, max_leg_span: f32) -> f32 {
+    targets.into_iter().fold(limit, |upper, target| {
+        let horiz_sq = (target.x * target.x).min(max_leg_span * max_leg_span - 0.015);
+        upper.min(CC0_ANKLE_Y + target.y + (max_leg_span * max_leg_span - horiz_sq).sqrt())
+    })
+}
+
+/// Signed thigh and shin headings for a foot target in the sagittal
+/// plane. The caller bounds the span for the gait or working posture.
+pub(super) fn leg_angles(axis: f32, reach: f32, upper: f32, lower: f32) -> (f32, f32) {
+    let angle = |near: f32, far: f32| {
+        ((reach * reach + near * near - far * far) / (2. * reach * near))
+            .clamp(-1., 1.)
+            .acos()
+    };
+    (axis - angle(upper, lower), axis + angle(lower, upper))
 }
 
 fn foot_path(phase: f32) -> Vec2 {

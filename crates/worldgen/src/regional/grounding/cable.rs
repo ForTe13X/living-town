@@ -5,7 +5,7 @@
 use super::super::{MegaKind, MegaStructurePlan};
 use super::{ApproachSection, BridgeContact, RegionalWorld, approach};
 use crate::{ChunkCoord, Point};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +113,7 @@ impl CableChunk {
 
 #[derive(Default)]
 pub(super) struct CableNetwork {
+    pub(super) displaced: FxHashSet<Point>,
     bins: FxHashMap<ChunkCoord, Arc<CableChunk>>,
     pub(super) banks: FxHashMap<u64, [super::ApproachStation; 2]>,
 }
@@ -146,10 +147,32 @@ impl CableNetwork {
                 }
             }
         }
-        Self {
+        let mut network = Self {
+            displaced: FxHashSet::default(),
             banks,
             bins: bins.into_iter().map(|(cc, c)| (cc, Arc::new(c))).collect(),
-        }
+        };
+        // Reserve lots by identity. Editing only the struck tiles would
+        // leave a partial building with rooms or doors on the carriageway.
+        network.displaced = network
+            .footprint()
+            .filter_map(|p| region.building_id_at(p))
+            .collect();
+        network
+    }
+
+    /// Include the median, footways and tapered landings. These have a
+    /// different footprint from the stitched road used for lot admission.
+    pub(super) fn footprint(&self) -> impl Iterator<Item = Point> + '_ {
+        self.bins.iter().flat_map(|(coord, chunk)| {
+            let origin = coord.origin();
+            (0..crate::CHUNK_SIZE).flat_map(move |dy| {
+                (0..crate::CHUNK_SIZE).filter_map(move |dx| {
+                    let p = Point::new(origin.x + dx, origin.y + dy);
+                    chunk.contact(f64::from(p.x), f64::from(p.y)).map(|_| p)
+                })
+            })
+        })
     }
 
     #[inline]

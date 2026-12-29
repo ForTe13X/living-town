@@ -3,8 +3,8 @@
 use crate::{
     BuildingKind, BuildingPlan, Feature, Point, PropRole, PropSlot, RoomKind, sample,
     storeys::{
-        BuildingStoreys, DwellingPlan, FloorCell, FloorCellKind, FloorPlan, StairFlight,
-        StoreyPosition,
+        BuildingStoreys, DwellingPlan, FloorCell, FloorCellKind, FloorEdge, FloorEdgeKind,
+        FloorPlan, StairFlight, StoreyPosition,
     },
 };
 
@@ -283,6 +283,19 @@ impl DetachedLayout {
         )
     }
 
+    /// When a threshold opens onto the guard of the first tread, return
+    /// the wall beside it to form a level approach from the stair foot.
+    /// Keep the door and both landings at their original addresses.
+    fn stair_return(self) -> Option<Point> {
+        let Ground::Center {
+            hall, living_door, ..
+        } = self.ground
+        else {
+            return None;
+        };
+        (living_door == self.stair.y + 1).then(|| Point::new(hall - 1, self.stair.y))
+    }
+
     fn ground_cell(self, p: Point) -> FloorCellKind {
         use FloorCellKind::{Door, Room, Wall};
 
@@ -315,7 +328,11 @@ impl DetachedLayout {
                 if p.x < hall - 1 {
                     Room(RoomKind::Living)
                 } else if p.x == hall - 1 {
-                    portal(p.y == living_door)
+                    if self.stair_return() == Some(p) {
+                        Room(RoomKind::Circulation)
+                    } else {
+                        portal(p.y == living_door)
+                    }
                 } else if p.x < hall + 2 {
                     Room(RoomKind::Circulation)
                 } else if p.y == depth - 4 {
@@ -427,7 +444,18 @@ impl DetachedLayout {
             .collect::<Vec<_>>();
         cells.sort_unstable_by_key(|cell| cell.point);
         FloorPlan {
-            edges: Vec::new(),
+            edges: self
+                .stair_return()
+                .filter(|_| level == 0)
+                .map(|p| {
+                    FloorEdge::new(
+                        self.world(p),
+                        self.world(offset(p, -1, 0)),
+                        FloorEdgeKind::Wall,
+                    )
+                })
+                .into_iter()
+                .collect(),
             level,
             cells,
             props: Vec::new(),
@@ -511,7 +539,9 @@ fn fixture_fits(floor: &FloorPlan, point: Point) -> bool {
         match floor.cell(next) {
             // Leave the immediate door approaches free.
             Some(FloorCellKind::Door) => return false,
-            Some(FloorCellKind::Room(_)) if !occupied(next) => {
+            Some(FloorCellKind::Room(_))
+                if !occupied(next) && floor.edge_between(point, next).is_none() =>
+            {
                 let Some((px, py)) = exit.replace((dx, dy)) else {
                     continue;
                 };
@@ -521,6 +551,8 @@ fn fixture_fits(floor: &FloorPlan, point: Point) -> bool {
                 if px * dx + py * dy != 0
                     || occupied(around)
                     || !matches!(floor.cell(around), Some(FloorCellKind::Room(_)))
+                    || floor.edge_between(around, next).is_some()
+                    || floor.edge_between(around, offset(point, px, py)).is_some()
                 {
                     return false;
                 }
@@ -573,7 +605,7 @@ mod tests {
                                     .collect::<Vec<_>>()
                             )
                         );
-                        let common = walk(lower, lot.door, |door| door == lot.door);
+                        let common = walk(&building, lower, lot.door, |door| door == lot.door);
                         let reaches_living = common.iter().any(|&point| {
                             lower.cell(point) == Some(FloorCellKind::Room(RoomKind::Living))
                         });
@@ -589,6 +621,50 @@ mod tests {
                     }
                 }
                 assert_eq!(families.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lounge_door_beside_a_flight_has_a_level_approach_and_still_closes() {
+        for facing in [-1, 1] {
+            for depth in [11, 14, 17] {
+                let lot = lot(12, depth, facing, true);
+                let mut returns = BTreeSet::new();
+                for seed in 0..16 {
+                    let layout =
+                        DetachedLayout::fit(seed, lot, Some(DetachedHouseFamily::CenterHall))
+                            .unwrap();
+                    let Ground::Center {
+                        hall, living_door, ..
+                    } = layout.ground
+                    else {
+                        panic!("center hall fits the lot");
+                    };
+                    returns.insert(layout.stair_return().is_some());
+                    let door = layout.world(Point::new(hall - 1, living_door));
+                    let (storeys, _) = verify_layout(lot, layout);
+                    for plan in [&storeys, &storeys.to_thin_edge_topology()] {
+                        let floor = plan.floor(0).unwrap();
+                        let step = plan.stairs[0].treads[0];
+                        let landing = plan.stairs[0].lower.point;
+                        let lounge = layout.world(Point::new(hall - 2, living_door));
+                        assert_eq!(floor.cell(door), Some(FloorCellKind::Door));
+                        let closed = walk(plan, floor, lot.door, |p| p != door);
+                        assert!(closed.contains(&landing));
+                        assert!(!closed.contains(&lounge));
+                        let open = walk(plan, floor, landing, |_| true);
+                        assert!(open.contains(&lounge));
+                        if let Some(p) = layout.stair_return() {
+                            let p = layout.world(p);
+                            assert!(closed.contains(&p));
+                            assert!(plan.connected_on(floor, landing, p));
+                            assert!(plan.connected_on(floor, p, door));
+                            assert!(plan.stair_side_blocks(step, door, 0));
+                        }
+                    }
+                }
+                assert_eq!(returns.len(), 2);
             }
         }
     }
@@ -689,9 +765,13 @@ mod tests {
                 .iter()
                 .filter(|cell| cell.kind == FloorCellKind::Room(RoomKind::Bath))
             {
-                assert!(walk(floor, cell.point, |_| false).iter().all(|&point| {
-                    floor.cell(point) == Some(FloorCellKind::Room(RoomKind::Bath))
-                }));
+                assert!(
+                    walk(&building, floor, cell.point, |_| false)
+                        .iter()
+                        .all(|&point| {
+                            floor.cell(point) == Some(FloorCellKind::Room(RoomKind::Bath))
+                        })
+                );
             }
         }
         assert!(
@@ -700,10 +780,10 @@ mod tests {
                 .iter()
                 .all(|&point| upper.cell(point) == Some(FloorCellKind::Opening))
         );
-        let lower_walk = check_walk(lower, lot.door);
+        let lower_walk = check_walk(&building, lower, lot.door);
         assert!(lower_walk.contains(&stair.lower.point));
-        check_walk(upper, stair.upper.point);
-        let landing = walk(upper, stair.upper.point, |_| false);
+        check_walk(&building, upper, stair.upper.point);
+        let landing = walk(&building, upper, stair.upper.point, |_| false);
         assert!(upper.cells.iter().any(|&cell| {
             cell.kind == FloorCellKind::Door
                 && SIDES
@@ -725,8 +805,8 @@ mod tests {
         (building, dwellings)
     }
 
-    fn check_walk(floor: &FloorPlan, start: Point) -> BTreeSet<Point> {
-        let reached = walk(floor, start, |_| true);
+    fn check_walk(plan: &BuildingStoreys, floor: &FloorPlan, start: Point) -> BTreeSet<Point> {
+        let reached = walk(plan, floor, start, |_| true);
         let walkable = floor
             .cells
             .iter()
@@ -739,7 +819,12 @@ mod tests {
         reached
     }
 
-    fn walk(floor: &FloorPlan, start: Point, door_open: impl Fn(Point) -> bool) -> BTreeSet<Point> {
+    fn walk(
+        plan: &BuildingStoreys,
+        floor: &FloorPlan,
+        start: Point,
+        door_open: impl Fn(Point) -> bool,
+    ) -> BTreeSet<Point> {
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::from([start]);
         while let Some(point) = queue.pop_front() {
@@ -749,7 +834,12 @@ mod tests {
             });
             if walkable && !floor.props.iter().any(|prop| prop.point == point) && seen.insert(point)
             {
-                queue.extend(SIDES.map(|(dx, dy)| offset(point, dx, dy)));
+                queue.extend(
+                    SIDES
+                        .map(|(dx, dy)| offset(point, dx, dy))
+                        .into_iter()
+                        .filter(|&q| plan.connected_on(floor, point, q)),
+                );
             }
         }
         seen

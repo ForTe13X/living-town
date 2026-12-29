@@ -1,0 +1,166 @@
+use super::*;
+use crate::assembly_view::non_grid::{ActiveNonGridInterior, sync_active_non_grid_interior};
+use bevy::{asset::AssetPlugin, time::TimeUpdateStrategy};
+use sandbox_world::WORLD_TICK;
+use std::time::Duration;
+use worldgen::storeys::StoreyPosition;
+
+fn check(app: &mut App, at: StoreyPosition, count: usize, running: bool) -> Entity {
+    let world = app.world_mut();
+    let mut query = world.query::<(Entity, &Water, Option<&Mesh3d>, &Visibility)>();
+    let mut current = None;
+    for (id, outlet, mesh, visible) in query.iter(world) {
+        let wet = at == outlet.at && running;
+        assert_eq!(*visible != Visibility::Hidden, wet);
+        assert_eq!(outlet.running(), wet);
+        if at == outlet.at {
+            assert!(current.replace(id).is_none());
+            assert_eq!(outlet.count(), count);
+            if wet {
+                let assets = world.resource::<Assets<Mesh>>();
+                let shape = assets.get(&mesh.expect("water mesh").0).expect("geometry");
+                let coords = shape
+                    .attribute(Mesh::ATTRIBUTE_POSITION)
+                    .and_then(|data| data.as_float3())
+                    .expect("stream positions");
+                for jet in &outlet.effect.spans {
+                    let near = |p: Vec3| {
+                        coords.iter().any(|&x| {
+                            let d = Vec3::from(x) - p;
+                            d.y.abs() < 1e-4 && d.with_y(0.).length() <= 1.5 * jet.radius
+                        })
+                    };
+                    assert!(near(jet.origin));
+                    assert!(near(jet.origin - Vec3::Y * jet.drop));
+                }
+            }
+        }
+    }
+    current.expect("faucet or shower")
+}
+
+#[test]
+fn streams_start_and_end_on_the_signed_fitting_and_stop_when_water_is_lost() {
+    for (seed, name, count) in [
+        (42, "town-clinic-basin", 1),
+        (573114, "town-apartment-shower-1", 9),
+        (99173, "town-grocery-basin", 1),
+        (42, "town-hotel-shower-1", 9),
+    ] {
+        let mut w = crate::StartSite::parse(name)
+            .expect("visit")
+            .start(seed)
+            .expect("town");
+        w.ensure_player_agent();
+        w.set_district_utilities(true, true);
+        let f = w
+            .player_usable_fixture_at(w.player())
+            .expect("fitted approach");
+        assert_eq!(f.at, w.agent_position(w.active_protagonist_id()));
+        let mut app = crate::assembly_view::non_grid::tests::interior_app(w);
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                33,
+            )))
+            .add_systems(
+                Update,
+                live::run::<Outlet>.after(sync_active_non_grid_interior),
+            );
+        app.update();
+        let outlet = check(&mut app, f.at, count, false);
+        let root = app.world().resource::<ActiveNonGridInterior>().entity;
+        {
+            let mut exp = app.world_mut().resource_mut::<crate::Expedition>();
+            let action = exp.world.start_player_fixture_action(f);
+            assert!(action.accepted, "{name} {action:?}");
+            exp.world.advance_time(WORLD_TICK + WORLD_TICK / 3);
+            assert_eq!(exp.world.fixture_users(f.building, f.at).count(), 1);
+            assert_eq!(
+                exp.world
+                    .fixture_users(
+                        f.building,
+                        StoreyPosition {
+                            level: f.at.level + 1,
+                            ..f.at
+                        }
+                    )
+                    .count(),
+                0
+            );
+            exp.render_origin.x -= 96;
+            exp.render_origin.y += 48;
+        }
+        app.update();
+        assert_eq!(outlet, check(&mut app, f.at, count, true));
+        let meshes = app.world().resource::<Assets<Mesh>>().len();
+        app.world_mut()
+            .resource_mut::<crate::Expedition>()
+            .world
+            .advance_time(WORLD_TICK / 3);
+        app.update();
+        assert_eq!(meshes, app.world().resource::<Assets<Mesh>>().len());
+        app.world_mut()
+            .resource_mut::<crate::Expedition>()
+            .world
+            .set_district_water(None, false);
+        app.update();
+        assert_eq!(outlet, check(&mut app, f.at, count, false));
+        assert_eq!(root, app.world().resource::<ActiveNonGridInterior>().entity);
+        {
+            let mut exp = app.world_mut().resource_mut::<crate::Expedition>();
+            exp.world.advance_time(WORLD_TICK);
+            assert!(exp.world.player_active_fixture_action().is_none());
+            assert!(!exp.world.start_player_fixture_action(f).accepted);
+            exp.world.set_district_water(None, true);
+            exp.force_exterior = true;
+        }
+        for _ in 0..5 {
+            app.update();
+        }
+        assert!(app.world().get_entity(outlet).is_err());
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 0);
+        eprintln!(
+            "{seed} {name} {count} jets at {:?}, rebase, shutoff and unload",
+            f.at
+        );
+    }
+}
+
+#[test]
+fn one_shared_service_wall_has_two_independent_outlets() {
+    use super::live::Effect;
+    use crate::assembly_view::fittings::washroom::fitting;
+    use worldgen::{Point, furnishing::service::WashFitting as W};
+    for base in [W::Combined, W::Basin] {
+        for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let at = Point::new(-241465, 310841);
+            let feet = Point::new(at.x + dx, at.y + dy);
+            let supply = |form| Outlet::new(fitting(at, feet, form)).unwrap();
+            let tap = supply(base);
+            let rose = supply(W::RinseRail);
+            assert_eq!((tap.spans.len(), rose.spans.len()), (1, 9));
+            for task in [
+                AtomicKind::DrinkWater,
+                AtomicKind::WashHands,
+                AtomicKind::WashGarment,
+                AtomicKind::BrushTeeth,
+            ] {
+                assert!(tap.accepts(task));
+                assert!(!rose.accepts(task));
+            }
+            for task in [AtomicKind::UseToilet, AtomicKind::SitQuietly] {
+                assert!(!tap.accepts(task) && !rose.accepts(task));
+            }
+            assert!(rose.accepts(AtomicKind::TakeShower));
+            assert!(!tap.accepts(AtomicKind::TakeShower));
+            let ground = Vec3::new(dx as f32, 0., dy as f32);
+            for j in &rose.spans {
+                let end = j.origin - Vec3::Y * j.drop;
+                assert!((end.y - 0.008).abs() < 0.001);
+                assert!(end.with_y(0.).distance(ground) < 0.19);
+            }
+        }
+    }
+}

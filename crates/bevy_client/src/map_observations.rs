@@ -229,7 +229,10 @@ pub(crate) const fn trajectory_venue_rgb(tag: u8) -> [u8; 3] {
 
 const fn supply_sku_rgb(sku: SupplySkuFamily) -> [u8; 3] {
     match sku {
-        SupplySkuFamily::Flour
+        SupplySkuFamily::SoyMeal
+        | SupplySkuFamily::Feed
+        | SupplySkuFamily::PlantOil
+        | SupplySkuFamily::Flour
         | SupplySkuFamily::Bread
         | SupplySkuFamily::Milk
         | SupplySkuFamily::FreshProduce
@@ -246,10 +249,12 @@ const fn supply_sku_rgb(sku: SupplySkuFamily) -> [u8; 3] {
         SupplySkuFamily::ApparelFootwear
         | SupplySkuFamily::HomewareLinens
         | SupplySkuFamily::Bedding => [186, 126, 246],
-        SupplySkuFamily::HardwareElectrical => [236, 152, 64],
+        SupplySkuFamily::MachineParts
+        | SupplySkuFamily::Steel
+        | SupplySkuFamily::HardwareElectrical => [236, 152, 64],
         SupplySkuFamily::MediaLeisure => [98, 168, 248],
         SupplySkuFamily::FloristGarden => [118, 218, 96],
-        SupplySkuFamily::GeneralGoods => [146, 132, 248],
+        SupplySkuFamily::Fibre | SupplySkuFamily::GeneralGoods => [146, 132, 248],
     }
 }
 

@@ -53,7 +53,7 @@ fn all_models_fit_their_clearance_envelopes_after_rotation_and_rebase() {
                     let mut batch = Batch::default();
                     let department = (role == ClinicApothecary)
                         .then_some(worldgen::regional::town_interior::TownDepartment::Ward);
-                    fixtures::emit(&mut batch, frame, model, role, department, false, &finishes);
+                    kit::Fitted::at(frame, model, department, false).emit(&mut batch, &finishes);
                     assert!(batch.has_geometry());
                     for vertex in batch.positions {
                         let p = local_mm(frame, vertex);
@@ -94,6 +94,58 @@ fn shaft_and_reentrant_room_cuts_do_not_leave_caps_or_double_skins() {
         assert!(shell.encloses(*p) && !p.intersects(core) && !p.intersects(corner));
         assert!(parts[..i].iter().all(|q| !p.intersects(*q)));
     }
+}
+
+// Check the actual triangles, including rotated, rebased cores. The rear
+// and sides have a lining all the way to the ceiling, the front is open.
+fn check_core(
+    flight: &Batch,
+    frame: Frame,
+    core: worldgen::regional::town_interior::StairCore,
+    h: f32,
+) {
+    let mut extent = core.bounds.size();
+    if core.quarter_turns % 2 == 1 {
+        extent.swap(0, 1);
+    }
+    let [x, z] = extent.map(|s| s as f32 * MM * 0.5);
+    let frame = frame.aligned(core.bounds, core.quarter_turns);
+    let mut covered = [false; 4];
+    for tri in flight.indices.chunks_exact(3) {
+        let local = [tri[0], tri[1], tri[2]].map(|i| {
+            frame.rot.inverse() * (Vec3::from_array(flight.positions[i as usize]) - frame.origin)
+        });
+        if !local.iter().any(|p| p.y >= h - 0.001) || !local.iter().any(|p| p.y <= 0.79) {
+            continue;
+        }
+        for (i, (j, side)) in [(0, -x), (0, x), (2, -z), (2, z)].into_iter().enumerate() {
+            // Ignore the 8 mm exposed end caps of the side linings.
+            // Test the central half of each face for actual coverage.
+            let clear = if j == 0 { z } else { x } * 0.5;
+            covered[i] |= local.iter().all(|p| (p[j] - side).abs() < 0.001)
+                && local.iter().any(|p| p[2 - j] < clear)
+                && local.iter().any(|p| p[2 - j] > -clear);
+        }
+    }
+    assert_eq!(covered, [true, true, true, false], "{core:?}");
+}
+
+fn roof_over_core(batch: &Batch, frame: Frame, at: Vec3, expected_y: f32) {
+    let at = frame.point(at).xz();
+    // A triangle on the underside of the last slab covers a point inside
+    // the shaft. With only the immediate ceiling this test sees open sky.
+    assert!(
+        batch.indices.chunks_exact(3).any(|tri| {
+            let v = [tri[0], tri[1], tri[2]].map(|i| Vec3::from_array(batch.positions[i as usize]));
+            if !v.iter().all(|p| (p.y - expected_y).abs() < 0.003) {
+                return false;
+            }
+            let d = v.map(|p| p.xz() - at);
+            let sign = [0, 1, 2].map(|i| d[i].perp_dot(d[(i + 1) % 3]));
+            sign.iter().all(|&s| s >= 0.) || sign.iter().all(|&s| s <= 0.)
+        }),
+        "roof at {at:?} y={expected_y}"
+    );
 }
 
 #[test]
@@ -146,12 +198,51 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
                     rot: Quat::from_rotation_y(-(b.obb.angle_rad as f32)),
                 };
                 let path = TownFlight::plan(b, fx.stair_tile, core, rise, level);
+                let up = level + 1 < fx.storey_count as i8;
+                let lights: Vec<_> = stairs::lights(frame, core, rise, up, true).collect();
+                assert_eq!(lights.len(), if up { 3 } else { 1 });
+                let mut shades = Vec::new();
+                for fit in &lights {
+                    let bounds = core.bounds;
+                    let mut wall = i32::MAX;
+                    assert_eq!(fit.model.lights.len(), 1);
+                    for v in &fit.model.vertices {
+                        let p = local_mm(frame, fit.frame.point(v.xyz).to_array());
+                        assert!(bounds.contains(p), "housing outside shaft at {p:?}");
+                        for axis in [0, 1] {
+                            wall = wall
+                                .min((p[axis] - bounds.min[axis]).min(bounds.max[axis] - p[axis]));
+                        }
+                    }
+                    // The iron back plate meets the inside of the wall lining.
+                    assert!((7..=9).contains(&wall), "{core:?} gap {wall} mm");
+                    shades.push(fit.frame.point(Vec3::Y * 0.154));
+                }
                 let mut prev = path.sample(0.);
                 assert!(prev.length() < 0.001);
                 let landing = frame.point(planar(b.interior_point_mm(fx.stair_tile)));
                 for i in 1..=160 {
                     let q = path.sample(i as f32 / 160.);
                     assert!(q.y >= prev.y - 0.0001 && q.distance(prev) < 0.12);
+                    if up {
+                        let chest = landing + q + Vec3::Y * 1.22;
+                        assert!(
+                            shades.iter().any(|&p| p.distance(chest) < 4.25),
+                            "unlit climb {core:?} {i}"
+                        );
+                        for fit in &lights {
+                            let local = fit.frame.rot.inverse() * (landing + q - fit.frame.origin);
+                            // Expand the lamp housing by the actor's shoulder radius
+                            // and test the full height through the turn.
+                            let [x, z] = fit.model.footprint.map(|mm| f32::from(mm) * MM * 0.5);
+                            let dx = (local.x.abs() - x).max(0.);
+                            let dz = (local.z.abs() - z).max(0.);
+                            assert!(
+                                local.y > 0.31 || local.y < -1.97 || dx.hypot(dz) > 0.25,
+                                "body hits light {core:?} {i} {local:?}"
+                            );
+                        }
+                    }
                     let mm = local_mm(frame, (landing + q).to_array());
                     if (24..136).contains(&i) {
                         assert!(core.bounds.contains(mm), "flight {core:?} point {mm:?}");
@@ -179,7 +270,10 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
                         apertures += 1;
                     }
                     let mut flight = Batch::default();
-                    stairs::emit(&mut flight, frame, &finish, core, false, true);
+                    stairs::emit(&mut flight, frame, &finish, core, true);
+                    if archviz {
+                        check_core(&flight, frame, core, rise);
+                    }
                     for &vertex in &flight.positions {
                         let p = local_mm(frame, vertex);
                         assert!(core.bounds.expanded(1).contains(p), "{core:?} at {p:?}");
@@ -195,6 +289,11 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
                         assert!(flight.positions.iter().all(|v| v[1] <= top + 1.16));
                     }
                     let (batch, n) = build(&world, b, &fx, level, anchor, archviz, false);
+                    if archviz {
+                        let last = (b.storeys - 1) as i8;
+                        let roof_y = non_grid_floor_y(&world, b, last) + rise - SLAB;
+                        roof_over_core(&batch, frame, planar(core.bounds.center()), roof_y);
+                    }
                     assert_eq!(n, floor.fixtures.len());
                     assert!(batch.positions.iter().flatten().all(|p| p.is_finite()));
                     assert!(
@@ -296,8 +395,13 @@ fn outer_walls_clear_the_signed_walk_and_support_all_lower_storeys() {
             for archviz in [false, true] {
                 let finish = Finish::new(b, 0, section.rise, archviz);
                 let mut batch = Batch::default();
-                perimeter::Perimeter::survey(b, section, anchor, &envelope(&world, b))
-                    .emit(&mut batch, frame, &finish, 0);
+                perimeter::Perimeter::survey(b, section, anchor, &envelope(&world, b)).emit(
+                    &mut batch,
+                    frame,
+                    &finish,
+                    0,
+                    fx.floor(0).unwrap(),
+                );
                 for tri in batch.indices.chunks_exact(3) {
                     let v = [tri[0], tri[1], tri[2]]
                         .map(|i| Vec3::from_array(batch.positions[i as usize]));
@@ -373,6 +477,7 @@ fn the_rest_surface_and_seat_follow_every_fitted_turn_instead_of_the_service_til
     };
     let mut count = 0;
     for (role, dept, kind, y, back) in [
+        (CivicHall, D::Washroom, Toilet, 450, false),
         (HotelLodging, D::GuestRoom, Bed, 608, false),
         (CinemaEntertainment, D::Auditorium, StageSeat, 512, false),
         (
@@ -403,20 +508,21 @@ fn the_rest_surface_and_seat_follow_every_fitted_turn_instead_of_the_service_til
                     quarter_turns,
                     compact,
                 };
-                let fit = kit::Fitted::at(frame, fitting, Some(dept), false).unwrap();
-                let contact = fit.contact(37, 1).unwrap();
+                let fit = kit::Fitted::at(frame, fitting, Some(dept), false);
+                use crate::assembly_view::fittings::contact::Site;
+                let contact = fit.contact(Site::Town(37), 1).unwrap();
                 let expected = fit.frame.rot * if back { Vec3::NEG_Z } else { Vec3::Z };
                 let facing = Quat::from_rotation_y(contact.yaw) * Vec3::Z;
                 assert!(expected.distance(facing) < 0.00001);
                 assert_eq!(contact.sleep, kind == Bed);
                 assert!(bounds.contains(local_mm(frame, contact.offset.to_array())));
                 assert!((contact.offset.y - y as f32 * MM).abs() < 0.0001);
-                assert_eq!((contact.address, contact.level), (37, 1));
+                assert_eq!((contact.address, contact.level), (Site::Town(37), 1));
                 count += 1;
             }
         }
     }
-    assert_eq!(count, 40);
+    assert_eq!(count, 48);
 }
 
 #[test]

@@ -187,7 +187,7 @@ pub struct Resident {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct Address {
+pub(crate) struct Address {
     building: Point,
     level: i8,
     home: Option<Point>,
@@ -266,6 +266,68 @@ pub(crate) fn potter_id(seed: u64, shop: &worldgen::regional::PotteryShop) -> u6
 }
 
 impl Address {
+    /// The room entrance identifies a private unit even when its
+    /// household's pantry and every bed are elsewhere in the room.
+    pub(crate) fn dwelling(building: Point, level: i8, entrance: Option<Point>) -> Self {
+        Self {
+            building,
+            level,
+            home: entrance,
+        }
+    }
+
+    fn leased(self, world: &Sandbox) -> bool {
+        let Some(plan) = world
+            .active_building_plan()
+            .filter(|p| p.id == self.building)
+        else {
+            return false;
+        };
+        // A pantry can be downstairs from the room we just entered.
+        // Use the same private-floor survey that keeps an existing local
+        // household off the rental market. Shared stairs confer no rights.
+        if self.home.is_none()
+            && self.level != 0
+            && world.households().iter().any(|hh| {
+                hh.building == self.building
+                    && world
+                        .leased_home(hh.building, hh.home)
+                        .is_some_and(|lease| {
+                            lease
+                                .additional_sites(self.building)
+                                .any(|site| site == self)
+                        })
+            })
+        {
+            return true;
+        }
+        let unit = match self.home {
+            Some(entrance) => {
+                let Some(u) = plan
+                    .dwellings
+                    .iter()
+                    .find(|u| u.entrance.level == self.level && u.entrance.point == entrance)
+                else {
+                    // A patient room has its own occupants.
+                    return false;
+                };
+                Some(u)
+            }
+            None if plan.dwellings.is_empty()
+                && crate::households::is_residential_kind(plan.kind) =>
+            {
+                None
+            }
+            // The shop, reception or shared landing may have its own staff.
+            None => return false,
+        };
+        world.households().iter().any(|hh| {
+            hh.building == self.building
+                && hh.home.level == self.level
+                && unit.is_none_or(|u| u.cells.binary_search(&hh.home.point).is_ok())
+        })
+    }
+
     fn current(world: &Sandbox) -> Option<Self> {
         if world.active_subway_station().is_some() {
             return None;
@@ -358,6 +420,13 @@ impl Person {
         k.pos_x = at.point.x;
         k.pos_y = at.point.y;
         k.level = at.level;
+        k.goal_x = k.pos_x;
+        k.goal_y = k.pos_y;
+        k.blocked_ticks = 0;
+        k.sub_x = 0;
+        k.sub_y = 0;
+        k.vel_x = 0;
+        k.vel_y = 0;
         k.facing = self.facing;
         k.activity = self.activity as u8;
         k.hold = self.hold;
@@ -462,6 +531,38 @@ impl LifeState {
         self.lodging_floors.clear();
     }
 
+    /// A resident on a local roster has already taken a step in `run_shift`.
+    /// The crowd can see that occupant but cannot exchange places with them.
+    /// Use the stable identity, since promotion, loading and possession change slots.
+    pub(super) fn hold_site_positions(
+        &self,
+        seed: u64,
+        agents: &mut crate::agents::AgentStore,
+        tiers: &mut crate::tiers::TierSim,
+    ) {
+        for site in &self.sites {
+            for (slot, person) in site.people.iter().enumerate() {
+                let Some(id) = agents.slot_for_stable_id(identity(seed, site.address, slot)) else {
+                    continue;
+                };
+                if Some(id) == tiers.controlled_actor {
+                    continue;
+                }
+                let Some(k) = agents.get_kinematic_mut(id) else {
+                    continue;
+                };
+                if k.flags & crate::agents::FLAG_IN_TRANSIT != 0 {
+                    continue;
+                }
+                let at = person.at(site.address);
+                // Old saves can still contain the goal recorded when the slot spawned.
+                k.goal_x = at.point.x;
+                k.goal_y = at.point.y;
+                tiers.hold_position(id, at);
+            }
+        }
+    }
+
     // An old slot-zero resident may have inherited the player's location,
     // inventory indicator and meal count before the save was written.
     pub(super) fn recover_site_resident(
@@ -503,6 +604,11 @@ impl LifeState {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.clock == 0 && self.sites.is_empty()
+    }
+
+    pub(crate) fn has_occupants(&self, key: Address) -> bool {
+        self.index(key)
+            .is_ok_and(|i| !self.sites[i].people.is_empty())
     }
 
     fn index(&self, at: Address) -> Result<usize, usize> {
@@ -1044,6 +1150,16 @@ impl Sandbox {
         let site_idx = match life.sites.binary_search_by_key(&key, |s| s.address) {
             Ok(i) => i,
             Err(i) => {
+                // Keep existing rosters and histories. A leased address
+                // already has residents, and a standalone washroom has
+                // no sales or work posts to staff.
+                if key.leased(self)
+                    || self.active_building_plan().is_some_and(|building| {
+                        building.id == key.building && building.standalone_washroom()
+                    })
+                {
+                    return;
+                }
                 let Some(people) = plan.spawn(self, &life.occupied) else {
                     return;
                 };

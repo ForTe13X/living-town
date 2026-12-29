@@ -10,6 +10,7 @@ pub mod living;
 pub mod lodging;
 pub(crate) mod room_fit;
 pub mod seating;
+pub mod service;
 pub mod service_landing;
 pub mod upper_home;
 pub mod wall_groups;

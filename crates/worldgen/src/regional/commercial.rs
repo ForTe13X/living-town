@@ -84,6 +84,13 @@ pub(super) struct CommercialBlocks {
 }
 
 impl CommercialBlocks {
+    pub(super) fn clear_plans(&mut self) {
+        self.blocks.clear();
+        if self.staff.is_some() {
+            self.enable_staff_access();
+        }
+    }
+
     pub(super) fn enable_staff_access(&mut self) {
         self.staff = Some(StaffAccesses::default());
     }
@@ -300,7 +307,7 @@ impl RegionalWorld {
 
     pub fn commercial_service_at(&self, door: Point) -> Option<CommercialService> {
         let atlas = self.commercial.as_ref()?;
-        let town = self.atlas.sample(door)?.settlement?;
+        let town = self.atlas.catchment_at(door)?;
         let district = self.district(town);
         let block = district.block_at(door);
         let sites = atlas.block(self, district, block, town)?;

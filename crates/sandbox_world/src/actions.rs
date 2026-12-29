@@ -1043,7 +1043,7 @@ impl Sandbox {
         }
         self.parking
             .nearest_matching_vehicle(self.player, max_manhattan, |v| {
-                self.can_reach_vehicle_door(self.player, *v)
+                self.can_reach_vehicle_door(self.active_protagonist_id, self.player, *v)
             })
             .copied()
     }
@@ -1221,12 +1221,13 @@ impl Sandbox {
         let facing = bay
             .and_then(|id| self.parking.bays.get(&id))
             .map_or(vehicle.facing, |b| b.facing);
-        self.parking_exit(park_at, vehicle.kind, facing, bay.is_some())
-            .filter(|exit| {
-                vehicle
-                    .in_use_by
-                    .is_none_or(|id| !self.traffic_occupied(*exit, id))
-            })
+        self.parking_exit_for(
+            park_at,
+            vehicle.kind,
+            facing,
+            bay.is_some(),
+            Some(vehicle.in_use_by?),
+        )
     }
 
     /// Board the nearest unboarded personal vehicle (`Bicycle`, `Car`, or `Rv`) within `max_manhattan` tiles.
@@ -1354,7 +1355,7 @@ impl Sandbox {
                 .abs_diff(pos.point.x)
                 .saturating_add(v.parked_at.y.abs_diff(pos.point.y))
                 > max_manhattan
-            || !self.can_reach_vehicle_door(pos.point, v)
+            || !self.can_reach_vehicle_door(agent, pos.point, v)
         {
             return false;
         }
@@ -1622,26 +1623,29 @@ impl Sandbox {
                     if !matches!((dx, dy), (1, 0) | (-1, 0) | (0, 1) | (0, -1)) {
                         return ActionOutcome::Rejected(ActionRejectReason::NotAllowed);
                     }
-                    let Some(k) = self.agents.get_kinematic(agent) else {
-                        return ActionOutcome::Rejected(ActionRejectReason::InvalidAgent);
-                    };
-                    let target = Point::new(k.pos_x + dx, k.pos_y + dy);
+                    if !self.actor_activity_of(agent).can_step() {
+                        return ActionOutcome::Rejected(ActionRejectReason::NotAllowed);
+                    }
+                    let here = self.agent_position(agent);
+                    let target = Point::new(here.point.x + dx, here.point.y + dy);
                     if !target.in_bounds() {
                         return ActionOutcome::Rejected(ActionRejectReason::OutOfReach);
                     }
-                    let saved_p = self.player;
-                    let saved_l = self.player_level;
-                    self.player = Point::new(k.pos_x, k.pos_y);
-                    self.player_level = k.level;
-                    let ok = self.terrain_step_between(self.player, target);
-                    self.player = saved_p;
-                    self.player_level = saved_l;
-                    if !ok {
+                    let step = if here.level == 0 {
+                        self.ground_step_plan(Some(agent), here.point, target, target, None, None)
+                    } else {
+                        self.signed_step_plan(Some(agent), here.point, target, here.level)
+                    };
+                    // Opening a door is its own action, even if the actor has a key.
+                    let destination = StoreyPosition {
+                        point: target,
+                        ..here
+                    };
+                    if step.is_none_or(|s| s.closed_door.is_some())
+                        || self.resident_at(destination)
+                        || !self.commit_actor_step(agent, destination)
+                    {
                         return ActionOutcome::Rejected(ActionRejectReason::Occupied);
-                    }
-                    if let Some(km) = self.agents.get_kinematic_mut(agent) {
-                        km.pos_x = target.x;
-                        km.pos_y = target.y;
                     }
                     ActionOutcome::Moved(target)
                 }
@@ -1679,6 +1683,7 @@ impl Sandbox {
                             verb: InteractionVerb::Pickup,
                             item: Some(item),
                             hs_family: None,
+                            settled_service: false,
                             cents_delta: 0,
                         });
                         ActionOutcome::Ok
@@ -1715,6 +1720,7 @@ impl Sandbox {
                         verb: InteractionVerb::Pickup,
                         item: Some(item),
                         hs_family: None,
+                        settled_service: false,
                         cents_delta: 0,
                     });
                     self.record_assemblage_event(ActorObjectAssemblage {
@@ -1743,6 +1749,7 @@ impl Sandbox {
                             verb: InteractionVerb::Pickup,
                             item: Some(item),
                             hs_family: None,
+                            settled_service: false,
                             cents_delta: 0,
                         });
                         ActionOutcome::Ok
@@ -1775,6 +1782,7 @@ impl Sandbox {
                         verb: InteractionVerb::Pickup,
                         item: Some(item),
                         hs_family: None,
+                        settled_service: false,
                         cents_delta: 0,
                     });
                     ActionOutcome::Ok
@@ -1805,6 +1813,7 @@ impl Sandbox {
                             verb: fx_verb,
                             item: Some(item),
                             hs_family: None,
+                            settled_service: false,
                             cents_delta: 0,
                         });
                         self.record_assemblage_event(ActorObjectAssemblage {
@@ -1843,6 +1852,7 @@ impl Sandbox {
                         verb: fx_verb,
                         item: Some(item),
                         hs_family: None,
+                        settled_service: false,
                         cents_delta: 0,
                     });
                     self.record_assemblage_event(ActorObjectAssemblage {
@@ -2175,6 +2185,7 @@ impl Sandbox {
                         verb: InteractionVerb::EquipUse,
                         item: None,
                         hs_family: None,
+                        settled_service: false,
                         cents_delta: 0,
                     });
                     ActionOutcome::StateChanged
@@ -2194,6 +2205,7 @@ impl Sandbox {
                         verb: InteractionVerb::EquipUse,
                         item: Some(item),
                         hs_family: None,
+                        settled_service: false,
                         cents_delta: 0,
                     });
                     ActionOutcome::StateChanged

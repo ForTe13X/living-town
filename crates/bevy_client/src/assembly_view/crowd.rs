@@ -2300,6 +2300,17 @@ fn gather_outdoor_agents(
     let focus_v = ground_rel(world.player(), origin);
     let max_crowd_dist_sq = LOD3_MAX_DISTANCE_M * LOD3_MAX_DISTANCE_M;
     let active_building = world.active_building_plan().map(|p| p.id);
+    // Ground-floor occupants are drawn by the same interior cast that
+    // handles the upper rooms. Count them in neither outdoor pass.
+    let in_cast = |p| {
+        world
+            .active_non_grid_fixtures()
+            .is_some_and(|fx| fx.walkable(0, p))
+            || super::inhabited::on_active_floor(
+                world,
+                worldgen::storeys::StoreyPosition { point: p, level: 0 },
+            )
+    };
 
     // Distant outdoor bus commuters within regional draw horizon (> 35 m..1,600 m).
     // Skip `Aboard` commuters because `transit.rs` renders seated riders inside the bus cabin.
@@ -2547,6 +2558,9 @@ fn gather_outdoor_agents(
                 continue;
             }
             let pt = Point::new(k.pos_x, k.pos_y);
+            if in_cast(pt) {
+                continue;
+            }
             let c = tile_occ_counts.entry(pt).or_insert(0);
             *c = c.saturating_add(1);
         }
@@ -2578,6 +2592,9 @@ fn gather_outdoor_agents(
             }
 
             let pt = Point::new(k.pos_x, k.pos_y);
+            if in_cast(pt) {
+                continue;
+            }
             let is_indoor_floor = world.tile(pt).terrain == Terrain::Floor;
             let has_continuous_orca = k.sub_x != 0 || k.sub_y != 0 || k.vel_x != 0 || k.vel_y != 0;
             let facing_yaw =

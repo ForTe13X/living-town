@@ -21,7 +21,7 @@ use crate::economy::spoilage::SpoilageLedger;
 use crate::economy::venue_demand::VenueDemandLedger;
 use crate::economy::waste::WasteLedger;
 use crate::households::{AgeBracket, HouseholdLedger};
-use crate::housing::Listing;
+use crate::housing::{HousingMarket, Listing};
 use crate::stock::ItemKind;
 use crate::urban_demographics::{DwellingOffer, score_relocation_dwelling};
 use crate::utilities_sim::UtilitiesSimState;
@@ -38,9 +38,9 @@ pub const DEFAULT_DAILY_RETIREE_PENSION_CENTS: i64 = 1_200;
 const MAX_TRANSFER_SAMPLE_PER_PULSE: usize = 32;
 /// Minimum net utility improvement (`$3.50/hr`) required to transfer an employed adult.
 const TRANSFER_HYSTERESIS_CENTS: i64 = 350;
-/// Maximum Manhattan commute distance (`280` tiles) allowed for hiring or job transfers so
-/// working-age adults only accept jobs within their own town/settlement.
-pub const MAX_HIRING_COMMUTE_TILES: u32 = 280;
+/// The same distance bound governs initial offers, later moves and
+/// the routines that dispatch the employee from their home.
+pub const MAX_HIRING_COMMUTE_TILES: u32 = 220;
 /// Cooldown between household relocations (`1` circadian day = `1440` ticks).
 const RELOCATION_COOLDOWN_TICKS: u64 = 1_440;
 
@@ -619,6 +619,13 @@ impl LaborMarketState {
         let mut facility_count = 0u64;
 
         for (site, role) in facilities {
+            if venue_demand
+                .venues
+                .get(&site)
+                .is_some_and(|v| v.manual_closed)
+            {
+                continue;
+            }
             let current_staff =
                 Self::count_facility_staff(site, households, production, agents).min(255) as u8;
             let mut target_staff = venue_demand.staffing_target(site, role);
@@ -897,6 +904,16 @@ impl LaborMarketState {
         agents: &AgentStore,
         production: &mut ProductionAndClinicLedger,
     ) -> (usize, usize) {
+        self.fill_openings(households, agents, production, |_, _| true)
+    }
+
+    pub(super) fn fill_openings(
+        &mut self,
+        households: &mut HouseholdLedger,
+        agents: &AgentStore,
+        production: &mut ProductionAndClinicLedger,
+        ready: impl Fn(AgentId, Point) -> bool,
+    ) -> (usize, usize) {
         // Strict demographic guard: zero child/retiree paid shifts + backfill employed roles.
         self.enforce_demographics_and_sync_roles(households, production);
 
@@ -911,10 +928,12 @@ impl LaborMarketState {
                 if m.bracket != AgeBracket::Adult || !agent_is_live(agents, m.agent) {
                     continue;
                 }
-                if m.workplace.is_none() {
-                    unemployed.push((h_idx, m_idx));
+                if let Some(site) = m.workplace {
+                    if ready(m.agent, site) {
+                        employed.push((h_idx, m_idx));
+                    }
                 } else {
-                    employed.push((h_idx, m_idx));
+                    unemployed.push((h_idx, m_idx));
                 }
             }
         }
@@ -931,7 +950,7 @@ impl LaborMarketState {
                     .demographics
                     .get(&hh.id)
                     .is_some_and(|d| d.has_car);
-                (hh.building, hh.id, has_car, m.agent, m.stable_id)
+                (hh.home.point, hh.id, has_car, m.agent, m.stable_id)
             };
 
             let mut best: Option<(usize, i64)> = None;
@@ -987,7 +1006,7 @@ impl LaborMarketState {
                         .demographics
                         .get(&hh.id)
                         .is_some_and(|d| d.has_car);
-                    (hh.building, hh.id, has_car, hh.members[m_idx])
+                    (hh.home.point, hh.id, has_car, hh.members[m_idx])
                 };
                 let Some(cur_wp) = m.workplace else {
                     continue;
@@ -1071,13 +1090,14 @@ impl LaborMarketState {
     pub(crate) fn evaluate_household_relocations(
         &mut self,
         now_tick: u64,
-        mut pool: Vec<Listing>,
+        market: HousingMarket,
         households: &mut HouseholdLedger,
         venue_demand: &VenueDemandLedger,
         spoilage: &mut SpoilageLedger,
         toiletry_stocks: &mut BTreeMap<Point, ToiletryStock>,
     ) -> Vec<usize> {
         let mut relocated = Vec::new();
+        let HousingMarket { mut pool, in_use } = market;
         if pool.is_empty() || households.households.is_empty() {
             return relocated;
         }
@@ -1096,6 +1116,9 @@ impl LaborMarketState {
 
             let cur_building = households.households[h_idx].building;
             let cur_home = households.households[h_idx].home;
+            if in_use.contains(&cur_home) {
+                continue;
+            }
             let cur_district = households.households[h_idx].district;
             let cur_beds = households.households[h_idx].bedroom_count.max(1);
             let member_count = households.households[h_idx].members.len().max(1);
@@ -1133,7 +1156,9 @@ impl LaborMarketState {
             let current_offer = DwellingOffer {
                 building: cur_building,
                 bedrooms: cur_beds,
-                monthly_rent_usd: (f64::from(monthly_income) * 0.28).max(650.0),
+                // Quote the rent in cents first. Multiplication by 0.28
+                // can leave a sub-cent residue in the vacant unit's save.
+                monthly_rent_usd: (f64::from(monthly_income) * 28.0).max(65_000.0) / 100.0,
                 transect: TransectZone::T4GeneralUrban,
                 dist_transit_m: 220.0,
                 dist_school_m: 320.0,
@@ -1156,6 +1181,7 @@ impl LaborMarketState {
             let mut best_cand: Option<(usize, f64, Point)> = None;
             for (c_idx, Listing { offer, unit }) in pool.iter().enumerate() {
                 if offer.building == cur_building
+                    || in_use.contains(&unit.home)
                     || !unit.fits(member_count)
                     || households.home_to_household.contains_key(&unit.home)
                     || spoilage
@@ -1209,6 +1235,8 @@ impl LaborMarketState {
                 // Update household records cleanly without teleporting agent kinematic positions.
                 households.home_to_household.remove(&cur_home);
                 households.home_to_household.insert(new_home, h_idx);
+                households.pantry_to_household.remove(&cur_home.point);
+                households.pantry_to_household.insert(new_home.point, h_idx);
                 let hh = &mut households.households[h_idx];
                 hh.building = chosen.building;
                 hh.home = new_home;

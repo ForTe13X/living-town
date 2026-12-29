@@ -21,6 +21,11 @@ pub(super) struct SideStreets {
 }
 
 impl SideStreets {
+    pub(super) fn clear_plans(&self) {
+        self.blocks.clear();
+        self.frontages.clear();
+    }
+
     pub(super) fn new(world: &RegionalWorld) -> Self {
         let mut result = Self::default();
         let institutions = world

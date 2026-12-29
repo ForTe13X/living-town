@@ -440,7 +440,7 @@ fn hang_prints(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_archviz_shell(
     b: &BuildingPlan,
-    f: &FloorPlan,
+    deck: stairwell::Deck<'_>,
     seed: u64,
     height: f32,
     center: impl Fn(Point) -> Vec3,
@@ -449,6 +449,7 @@ pub(super) fn build_archviz_shell(
     market_till: Option<Point>,
 ) -> Batch {
     let mut shell = Batch::default();
+    let f = deck.floor;
     let mut piers = Vec::new();
     let ceiling_tint = color([0.93, 0.92, 0.89], 1.0);
     let wall_tint = match b.kind {
@@ -465,11 +466,17 @@ pub(super) fn build_archviz_shell(
     let trim_tint = color([0.74, 0.65, 0.54], 1.0);
     let crown_tint = color([0.95, 0.94, 0.91], 1.0);
 
-    // 1. Visible PBR ceiling slabs (y = height - 0.05..height + 0.06) spanning every indoor room run.
+    // The top of a lower ceiling must stay below the finished upper floor.
+    // The ordinary grade mesh already closes the bottom of the building.
+    if deck.below_view && f.level > 0 {
+        for c in f.cells.iter().filter(|c| !exterior(c.point)) {
+            shell.horizontal(center(c.point), Vec2::ONE, color([0.45, 0.37, 0.30], 1.0));
+        }
+    }
     let mut roof_run: Option<(Point, Point)> = None;
     let mut finish_ceiling = |first: Point, last: Point| {
         let span = last.y - first.y + 1;
-        let middle = (center(first) + center(last)) * 0.5 + Vec3::Y * (height - 0.01);
+        let middle = (center(first) + center(last)) * 0.5 + Vec3::Y * (height - 0.075);
         shell.surface_box(
             middle,
             Vec3::new(1.02, 0.10, span as f32 + 0.02),
@@ -480,7 +487,7 @@ pub(super) fn build_archviz_shell(
     for p in f
         .cells
         .iter()
-        .filter(|c| c.kind != FloorCellKind::Opening && !exterior(c.point))
+        .filter(|c| deck.ceiling(c.point) && !exterior(c.point))
         .map(|c| c.point)
     {
         if let Some((first, last)) = roof_run {
@@ -1122,7 +1129,11 @@ mod shop_tests {
             let shell = |till| {
                 build_archviz_shell(
                     &plan,
-                    &floor,
+                    stairwell::Deck {
+                        floor: &floor,
+                        above: None,
+                        below_view: false,
+                    },
                     seed,
                     3.07,
                     |p| Vec3::new(p.x as f32, 0., p.y as f32),

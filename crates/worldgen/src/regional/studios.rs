@@ -357,7 +357,7 @@ impl RegionalWorld {
         if !matches!(units, 52 | 66) {
             return None;
         }
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         let block = district.block_at(point);
         let pair = self.housing_mix_fit(district, block, anchor)?.description;

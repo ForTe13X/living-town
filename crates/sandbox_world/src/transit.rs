@@ -1,6 +1,7 @@
 //! Clock-driven local bus service on signed, closed street circuits.
 
 mod commuter;
+pub(crate) mod watch;
 pub use commuter::{BusCommuter, BusCommuterActivity};
 #[cfg(test)]
 mod tests;
@@ -223,6 +224,27 @@ impl<'a> Circuit<'a> {
             }
         }
         cells
+    }
+}
+
+/// A pedestrian only needs one bit of the vehicle pose. If holding and
+/// advancing cover the same tile, no crowd scan can change that bit. Always
+/// query the current service and occupants when the two footprints differ.
+#[inline]
+pub(super) fn vehicle_blocks(
+    fraction: f32,
+    covers: impl Fn(f32) -> bool,
+    held: impl FnOnce() -> bool,
+) -> bool {
+    let stopped = covers(0.);
+    if fraction == 0. {
+        return stopped;
+    }
+    let moving = covers(fraction);
+    if stopped == moving || held() {
+        stopped
+    } else {
+        moving
     }
 }
 
@@ -509,11 +531,10 @@ impl Sandbox {
             region.bus_loops().any(|line| {
                 let run = Circuit::new(line);
                 let phase = self.transit.phase(run, self.inhabitant_tick());
-                let holding = self.bus_yields_to_any_pedestrian(run, phase);
-                run.covers(
-                    phase,
-                    if holding { 0.0 } else { self.tick_fraction() },
-                    target,
+                vehicle_blocks(
+                    self.tick_fraction(),
+                    |progress| run.covers(phase, progress, target),
+                    || self.bus_yields_to_any_pedestrian(run, phase),
                 )
             })
         })
@@ -556,45 +577,14 @@ impl Sandbox {
         let Some(region) = region(&source) else {
             return;
         };
-        let mut ground_peds: smallvec::SmallVec<[Point; 16]> = smallvec::SmallVec::new();
-        if self.player_level == 0
+        let on_road = self.player_level == 0
             && matches!(
                 self.base_tile(self.player).terrain,
                 Terrain::Road | Terrain::Bridge
-            )
-        {
-            ground_peds.push(self.player);
-        }
-        for (idx, k) in self.agents.kinematics().iter().enumerate() {
-            if (k.flags & crate::agents::FLAG_ALIVE) == 0
-                || k.level != 0
-                || (k.flags & (crate::agents::FLAG_SEATED | crate::agents::FLAG_SLEEPING)) != 0
-            {
-                continue;
-            }
-            if idx == self.active_protagonist_id.0 as usize {
-                continue;
-            }
-            let pt = Point::new(k.pos_x, k.pos_y);
-            if matches!(self.base_tile(pt).terrain, Terrain::Road | Terrain::Bridge)
-                && !ground_peds.contains(&pt)
-            {
-                ground_peds.push(pt);
-            }
-        }
-        if ground_peds.is_empty() {
-            return;
-        }
+            );
+        let mut pedestrians = self.watch_routes(region, on_road, false);
         for line in region.bus_loops() {
-            let near_peds: smallvec::SmallVec<[Point; 8]> = ground_peds
-                .iter()
-                .copied()
-                .filter(|&ped| {
-                    line.lane
-                        .iter()
-                        .any(|p| p.x.abs_diff(ped.x) <= 6 && p.y.abs_diff(ped.y) <= 6)
-                })
-                .collect();
+            let near_peds = pedestrians.take(watch::Line::Bus(line.id));
             if near_peds.is_empty() {
                 continue;
             }

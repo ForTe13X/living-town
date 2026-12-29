@@ -4,7 +4,14 @@ The nominal widths and depths follow FixturePlacement. The workshops
 receive no parcel, world coordinate, building id, showcase or save data.
 """
 
+from bedroll import bedroll
+from breakfast import kitchen
+from cookware import cookware
+from handling import intake, packing
+from household import equipment as household
 from joinery import Drawing
+from machines import equipment
+from trundle import trundle
 
 
 def shelf(mode):
@@ -163,7 +170,7 @@ def counter(mode):
         )
         m.turned(
             "lampshade",
-            "ivory",
+            "frost",
             (-445, 1181, -68),
             [(0, 143), (8, 143), (188, 92), (200, 90)],
             16,
@@ -274,6 +281,7 @@ def hospital():
     m.box("cushion", "porcelain", (0, 566, 0), (897, 180, 1764), 38)
     m.box("coverlet", "mint", (0, 663, 246), (921, 81, 1237), 32)
     m.box("fold", "teal", (0, 703, -257), (924, 62, 182), 18)
+    m.sleep_surface(0, 704, 24, -599)
     m.box("pillow", "linen", (0, 731, -599), (623, 174, 361), 59, pitch=8)
     for s in (-1, 1):
         x = 479 * s
@@ -323,14 +331,16 @@ def sleeping(single):
         )
     m.box("mattress", "linen", (x, 417, 32), (width - 28, 207, 1700), 38)
     m.box("duvet", "wool", (x, 539, 297), (width, 138, 1224), 39)
-    m.contact = ("sleep", x if single else x + 235, 608, 40, 0)
+    m.sleep_surface(x if single else x + 235, 608, 76, -547)
     m.box("turnback", "linen", (x, 594, -201), (width + 8, 91, 205), 31)
     m.box("runner", "band", (x, 606, 570), (width + 17, 49, 261), 14)
     for z in (465, 672):
         m.box("piping", "ivory", (x, 632, z), (width - 20, 7, 18))
     for px in [0] if single else [-281, 281]:
-        m.box("pillow", "linen", (x + px, 609, -547), (534, 188, 391), 58, pitch=10)
-    if not single:
+        m.box("pillow", "linen", (x + px, 625, -547), (534, 188, 391), 58, pitch=10)
+    if single:
+        m.reading_light(387, 909, -781)
+    else:
         m.box("bedside", "timber", (629, 293, -600), (377, 586, 449), 13)
         drawers(m, 629, 178, -364, 328, 2, "stain", 210)
         m.turned(
@@ -341,7 +351,7 @@ def sleeping(single):
         )
         m.turned(
             "shade",
-            "ivory",
+            "opal",
             (629, 814, -624),
             [(0, 148), (11, 148), (188, 102), (196, 99)],
             16,
@@ -511,9 +521,91 @@ def bar():
     return m
 
 
-def table():
-    m = Drawing("dining", 870, 1110)
-    m.contact = ("sit", 0, 498, 284, 2)
+def place_chair(m, z, domestic):
+    """The seat faces local -Z. Its contact travels with the actual cushion."""
+    m.contact = ("sit", 0, 498, z - 26, 2)
+    for x in (-193, 193):
+        for t in (-132, 154):
+            m.tube("foot", "rubber", (x, 0, z + t), (x, 17, z + t), 25)
+            m.tube("leg", "stain", (x, 13, z + t), (x * 0.87, 432, z + t), 23)
+        m.tube("rail", "stain", (x, 420, z + 137), (x, 869, z + 208), 26)
+    m.box("cushion", "mint" if domestic else "wool", (0, 449, z), (449, 98, 425), 27)
+    if domestic:
+        m.box("apron", "stain", (0, 402, z), (442, 54, 397), 8)
+        m.box("inlay", "band", (0, 405, z), (448, 10, 402), 3)
+        for x in (-120, -60, 0, 60, 120):
+            m.box("spindle", "timber", (x, 654, z + 171), (32, 350, 28), 7, pitch=8)
+        m.box("crest", "stain", (0, 838, z + 203), (444, 97, 60), 17, pitch=8)
+        m.box("lozenge", "brass", (0, 838, z + 171), (45, 45, 6), 2, pitch=8, roll=45)
+    else:
+        m.box("crest", "stain", (0, 786, z + 182), (442, 193, 55), 19, pitch=8)
+
+
+def side_chair():
+    m = Drawing("side_chair", 480, 500)
+    place_chair(m, 0, True)
+    return m
+
+
+def setting():
+    """One place on a round or trestle table, including the full utensil envelope."""
+    m = Drawing("place_setting", 318, 262)
+    m.pads.append(("food", 0, 0, 72))
+    m.turned(
+        "plate",
+        "porcelain",
+        (0, 6, 0),
+        [(0, 84), (12, 119), (22, 124), (24, 116), (15, 88)],
+        24,
+    )
+    m.turned(
+        "stripe",
+        "teal",
+        (0, 6, 0),
+        [(17, 122), (21, 124), (21, 120), (17, 118)],
+        24,
+        wrap=True,
+    )
+    m.box("linen", "linen", (0, 3, 0), (304, 6, 235), 2)
+    m.box("fold", "band", (0, 6, 107), (304, 2, 7))
+    for side in (-1, 1):
+        x = side * 140
+        m.box("handle", "stain", (x, 10, 44), (16, 8, 113), 3)
+        m.box("tang", "chrome", (x, 11, -33), (10, 6, 68), 2)
+    for x in (-147, -140, -133):
+        m.box("tine", "chrome", (x, 12, -78), (4, 4, 42), 1)
+    m.box("neck", "chrome", (-140, 12, -57), (20, 6, 16), 2)
+    m.box("blade", "chrome", (138, 11, -60), (18, 6, 88), 2)
+    return m
+
+
+def lap_tray():
+    """A padded lap board for a seated diner. The china lifts off as one place."""
+    m = Drawing("lap_tray", 478, 338)
+    # Two upholstered bolsters put the load over the thighs, clear of the arms.
+    for side in (-1, 1):
+        x = side * 96
+        m.box("bolster", "teal", (x, 18, 0), (142, 36, 216), 15)
+        m.box("welt", "mint", (x, 19, 0), (144, 4, 218), 1)
+    m.box("board", "timber", (0, 44, 0), (472, 16, 332), 7)
+    m.box("inset", "veneer", (0, 53, 0), (392, 2, 290))
+    for side in (-1, 1):
+        x = side * 224
+        m.box("lip", "stain", (0, 60, side * 157), (433, 19, 16), 5)
+        m.box("end", "stain", (x, 61, 0), (19, 24, 322), 6)
+        for z in (-67, 67):
+            m.tube("post", "brass", (x, 72, z), (x, 99, z), 7)
+        m.tube("pull", "leather", (x, 98, -76), (x, 98, 76), 10)
+        for z in (-79, 79):
+            m.tube("button", "brass", (x, 98, z - 3), (x, 98, z + 3), 11)
+    m.pads.append(("place_setting", 0, 0, 130))
+    return m
+
+
+def table(domestic=False):
+    m = Drawing("breakfast_table" if domestic else "dining", 870, 1110)
+    place_chair(m, 310, domestic)
+    m.pads.append(("food", 33, -109, 72))
     m.turned(
         "pedestal",
         "iron",
@@ -522,13 +614,6 @@ def table():
         12,
     )
     m.box("tabletop", "timber", (0, 731, -202), (842, 81, 655), 24)
-    for x in (-193, 193):
-        for z in (178, 464):
-            m.tube("foot", "rubber", (x, 0, z), (x, 17, z), 25)
-            m.tube("leg", "stain", (x, 13, z), (x * 0.87, 432, z), 23)
-        m.tube("rail", "stain", (x, 420, 447), (x, 869, 518), 26)
-    m.box("cushion", "wool", (0, 449, 310), (449, 98, 425), 27)
-    m.box("crest", "stain", (0, 786, 492), (442, 193, 55), 19, pitch=8)
     m.turned(
         "plate",
         "porcelain",
@@ -537,13 +622,28 @@ def table():
         16,
     )
     m.turned(
-        "cup", "ivory", (-266, 772, -284), [(0, 44), (111, 53), (111, 43), (22, 34)]
+        "cup",
+        "ivory",
+        (-266, 778 if domestic else 772, -284),
+        [(0, 44), (111, 53), (111, 43), (22, 34)],
     )
     m.box("napkin", "linen", (254, 781, -113), (114, 18, 219), 5, yaw=-12)
     m.box("cutlery", "chrome", (268, 796, -113), (22, 12, 184), 3, yaw=-12)
-    m.turned("holder", "coat", (138, 772, -403), [(0, 63), (160, 41)], 8)
-    m.box("menu", "paper", (138, 993, -403), (163, 194, 21), 6)
-    m.box("motif", "band", (138, 1024, -390), (58, 58, 6), roll=45)
+    if domestic:
+        for i, x in enumerate((-57, 45)):
+            m.turned(
+                "shaker",
+                ("teal", "ivory")[i],
+                (x, 772, -411),
+                [(0, 33), (18, 39), (81, 29), (88, 23)],
+                12,
+            )
+            m.turned("cap", "chrome", (x, 860, -411), [(0, 23), (11, 25), (18, 19)], 12)
+        m.box("runner", "linen", (-267, 775, -271), (181, 6, 408), 2)
+    else:
+        m.turned("holder", "coat", (138, 772, -403), [(0, 63), (160, 41)], 8)
+        m.box("menu", "paper", (138, 993, -403), (163, 194, 21), 6)
+        m.box("motif", "band", (138, 1024, -390), (58, 58, 6), roll=45)
     return m
 
 
@@ -571,6 +671,36 @@ def projection():
     return m
 
 
+def stair_light():
+    """A shallow guarded shade recessed against the inside of the shaft."""
+    m = Drawing("stair_light", 248, 96)
+    m.box("wall plate", "iron", (0, 154, -38), (234, 308, 20), 9)
+    m.box("case", "coat", (0, 154, -19), (218, 296, 34), 16)
+    m.box("reflector", "brass", (0, 154, -6), (194, 254, 26), 12)
+    m.box("glass", "etched", (0, 154, 12), (174, 228, 48), 21)
+    for sign in (-1, 1):
+        y = 154 + sign * 126
+        m.box("cap", "coat", (0, y, 5), (204, 33, 73), 13)
+        m.box("line", "band", (0, y, 41), (155, 5, 4), 1)
+        x = sign * 100
+        m.box("stile", "dark", (x, 154, 6), (20, 237, 62), 9)
+        m.box("bead", "brass", (x, 154, 34), (7, 232, 9), 3)
+        for end in (28, 280):
+            m.turned(
+                "stud",
+                "steel",
+                (sign * 87, end, 35),
+                [(0, 6), (5, 6), (9, 4)],
+                8,
+                (0, 0, 1),
+            )
+    for y in (87, 154, 221):
+        m.box("guard", "iron", (0, y, 40), (204, 8, 12), 3)
+        for x in (-96, 96):
+            m.box("clip", "brass", (x, y, 39), (13, 16, 16), 3)
+    return m
+
+
 def catalogue():
     return [
         *(shelf(name) for name in ("market", "dispensary", "pallet")),
@@ -588,4 +718,17 @@ def catalogue():
         bar(),
         table(),
         projection(),
+        *equipment(),
+        intake(),
+        *household(),
+        packing(),
+        *cookware(),
+        *kitchen(),
+        table(True),
+        side_chair(),
+        setting(),
+        lap_tray(),
+        *trundle(),
+        bedroll(),
+        stair_light(),
     ]

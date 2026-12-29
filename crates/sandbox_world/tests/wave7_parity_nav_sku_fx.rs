@@ -420,69 +420,146 @@ fn wave7_unified_16_fixture_npc_driving_and_sku_interaction_fx_parity() {
     // Drain any bootstrap FX events before starting our parity assertions.
     let _ = world.drain_interaction_fx().count();
 
-    // Seed retail & clinic inventory with new Wave 7 SKUs so ShopShelf -> Stove works seamlessly.
+    use sandbox_world::economy::{FacilityRole, TICKS_PER_DAY};
+    use worldgen::{NonGridBuildingRole as Role, NonGridFixtureKind as F};
     let anchor = world.player();
-    world
-        .economy_mut()
-        .spoilage
-        .seed_site_item(anchor, ItemKind::FishFillet, 6, true);
-    world
-        .economy_mut()
-        .spoilage
-        .seed_site_item(anchor, ItemKind::CraftSoda, 6, true);
-    world
-        .economy_mut()
-        .spoilage
-        .seed_site_item(anchor, ItemKind::ColdMedicine, 6, false);
+    let source = world.shared_worldgen();
+    let WorldSource::Region(region) = source.as_ref() else {
+        unreachable!()
+    };
+    world.set_clock_minute_of_day(12 * 60);
+    world.set_district_utilities(true, true);
+    world.seed_economy_baseline(50_000);
+    let account = world.economy_agent_id(npc);
+    world.ensure_agent_wallet(account, 25_000);
 
-    // Execute identical fixtures & actions for BOTH protagonist AND NPC!
+    // Survey one real address for each service. Both people take the
+    // indoor route from the lobby and request their own quote.
+    for (role, fixture, expected) in [
+        (
+            Role::GroceryShop,
+            F::RetailShelf,
+            PlayerFixtureActionKind::ShopShelf,
+        ),
+        (
+            Role::ResidentialHouse,
+            F::Stove,
+            PlayerFixtureActionKind::Stove,
+        ),
+        (
+            Role::ClinicApothecary,
+            F::Bed,
+            PlayerFixtureActionKind::ClinicTreatment,
+        ),
+    ] {
+        let (fx, at) = region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|town| &town.buildings)
+            .filter(|b| b.role() == role)
+            .find_map(|b| {
+                let fx = region.shared_town_interior(b.id)?;
+                if role == Role::GroceryShop
+                    && world.town_tenant(&fx) != Some(FacilityRole::Grocery)
+                {
+                    return None;
+                }
+                let point = fx
+                    .floor(0)?
+                    .fixtures
+                    .iter()
+                    .find(|f| f.kind == fixture)?
+                    .point;
+                if !world.move_near_outdoor(fx.approach, 0) {
+                    return None;
+                }
+                Some((fx, StoreyPosition { point, level: 0 }))
+            })
+            .expect("generated ground floor service");
+        for next in [fx.door, fx.entry] {
+            let p = world.player();
+            assert!(world.step(next.x - p.x, next.y - p.y));
+        }
+        if role == Role::ResidentialHouse {
+            world
+                .economy_mut()
+                .spoilage
+                .seed_site_item(fx.door, ItemKind::FishFillet, 6, true);
+        }
+        if role == Role::ClinicApothecary {
+            world
+                .economy_mut()
+                .spoilage
+                .seed_site_item(fx.door, ItemKind::ColdMedicine, 6, false);
+            let day = (world.inhabitant_tick() / TICKS_PER_DAY) as u32;
+            world.economy_mut().venue_demand.record_staff_shift(
+                fx.door,
+                FacilityRole::Clinic,
+                day,
+                25,
+            );
+        }
+        for actor in [protag, npc] {
+            if role == Role::ResidentialHouse {
+                world.agents.add_bag_item(actor, ItemKind::FishFillet, 1);
+            }
+            if actor == npc {
+                let k = world.agents.get_kinematic_mut(npc).expect("NPC");
+                k.pos_x = fx.entry.x;
+                k.pos_y = fx.entry.y;
+                k.level = 0;
+                k.flags &= !(FLAG_SEATED | FLAG_IN_TRANSIT);
+            }
+            for next in world
+                .local_actor_path(actor, at.point)
+                .expect("indoor route")
+            {
+                let p = world.agent_position(actor).point;
+                let step = world.execute_actor_action(
+                    actor,
+                    ActionVerb::MoveStep {
+                        dx: next.x - p.x,
+                        dy: next.y - p.y,
+                    },
+                );
+                assert_eq!(step, ActionOutcome::Moved(next));
+            }
+            let offer = world.usable_fixture_for(actor).expect("local offer");
+            assert_eq!(
+                (offer.kind, offer.at, offer.building),
+                (expected, at, fx.door)
+            );
+            let forged = PlayerUsableFixture {
+                cost_cents: offer.cost_cents + 1,
+                ..offer
+            };
+            assert!(!world.start_fixture_action(actor, forged).accepted);
+            let outcome = world.start_fixture_action(actor, offer);
+            assert!(outcome.accepted, "{actor:?} {offer:?} {outcome:?}");
+            assert_eq!(outcome.cost_cents, offer.cost_cents);
+            if role == Role::ResidentialHouse {
+                for _ in 0..8 {
+                    world.step_agent_routine_tick(actor);
+                }
+                assert_eq!(
+                    world
+                        .economy()
+                        .spoilage
+                        .site_qty(fx.door, ItemKind::FishFillet),
+                    6
+                );
+                assert_eq!(
+                    world.agent_bag_item_count(actor, ItemKind::PreparedBreakfast),
+                    1
+                );
+                assert!(world.agent_fixture_use(actor).is_none());
+            } else {
+                assert!(world.abort_agent_atomic(actor, true));
+            }
+        }
+    }
+
     for actor in [protag, npc] {
-        let shop_fix = PlayerUsableFixture {
-            kind: PlayerFixtureActionKind::ShopShelf,
-            at: StoreyPosition {
-                point: anchor,
-                level: 0,
-            },
-            building: anchor,
-            label: "Buy Goods",
-            cost_cents: 250,
-        };
-        let shop_out = world.start_fixture_action(actor, shop_fix);
-        assert!(
-            shop_out.accepted,
-            "ShopShelf must succeed identically for actor {:?}",
-            actor
-        );
-
-        let stove_fix = PlayerUsableFixture {
-            kind: PlayerFixtureActionKind::Stove,
-            at: StoreyPosition {
-                point: anchor,
-                level: 0,
-            },
-            building: anchor,
-            label: "Cook Meal",
-            cost_cents: 0,
-        };
-        let stove_out = world.start_fixture_action(actor, stove_fix);
-        assert!(
-            stove_out.accepted,
-            "Stove must cook purchased/stocked food identically for actor {:?}",
-            actor
-        );
-
-        let clinic_fix = PlayerUsableFixture {
-            kind: PlayerFixtureActionKind::ClinicTreatment,
-            at: StoreyPosition {
-                point: anchor,
-                level: 0,
-            },
-            building: anchor,
-            label: "Visit Clinic",
-            cost_cents: 1_200,
-        };
-        assert!(world.start_fixture_action(actor, clinic_fix).accepted);
-
         let utility_fix = PlayerUsableFixture {
             kind: PlayerFixtureActionKind::RepairUtility,
             at: StoreyPosition {
@@ -493,7 +570,11 @@ fn wave7_unified_16_fixture_npc_driving_and_sku_interaction_fx_parity() {
             label: "Repair Utility",
             cost_cents: 0,
         };
-        assert!(world.start_fixture_action(actor, utility_fix).accepted);
+        // Neither actor can invent a repair order at an arbitrary anchor.
+        let wages = world.economy().production.total_wages_paid_cents;
+        let action = world.start_fixture_action(actor, utility_fix);
+        assert!(!action.accepted && action.earned_cents == 0);
+        assert_eq!(world.economy().production.total_wages_paid_cents, wages);
 
         // Give each actor a `CraftSoda` and drink it via unified `execute_actor_action`.
         world.agents.add_bag_item(actor, ItemKind::CraftSoda, 1);
@@ -510,26 +591,21 @@ fn wave7_unified_16_fixture_npc_driving_and_sku_interaction_fx_parity() {
     }
 
     let fx: Vec<_> = world.drain_interaction_fx().collect();
-    assert!(
-        fx.iter()
-            .any(|e| e.actor == protag && e.verb == InteractionVerb::Purchase),
-        "protagonist must emit Purchase SkuInteractionEvent"
-    );
-    assert!(
-        fx.iter()
-            .any(|e| e.actor == npc && e.verb == InteractionVerb::Purchase),
-        "NPC must emit matching Purchase SkuInteractionEvent"
-    );
-    assert!(
-        fx.iter()
-            .any(|e| e.actor == protag && e.verb == InteractionVerb::Cook),
-        "protagonist must emit Cook SkuInteractionEvent"
-    );
-    assert!(
-        fx.iter()
-            .any(|e| e.actor == npc && e.verb == InteractionVerb::Cook),
-        "NPC must emit matching Cook SkuInteractionEvent"
-    );
+    for actor in [protag, npc] {
+        for verb in [
+            InteractionVerb::Purchase,
+            InteractionVerb::Cook,
+            InteractionVerb::Treat,
+        ] {
+            assert_eq!(
+                fx.iter()
+                    .filter(|e| e.actor == actor && e.verb == verb)
+                    .count(),
+                1,
+                "{actor:?} {verb:?} should settle once"
+            );
+        }
+    }
     assert!(
         fx.iter().all(|e| e.hs_family.is_none_or(|hs| hs < 58)),
         "all emitted SkuInteractionEvent hs_family values must stay within 0..58"

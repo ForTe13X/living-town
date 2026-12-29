@@ -7,8 +7,12 @@ use super::{
 };
 use bevy::prelude::Message;
 use sandbox_world::{
-    PlayerFixtureActionKind, Sandbox, agents::atomic_code as ac, ai::utility::LeisureActivity,
-    home_activity::HomeActivityResult, routines::atomic::AtomicKind, stock::ItemKind,
+    PlayerFixtureActionKind, Sandbox,
+    agents::atomic_code as ac,
+    ai::utility::LeisureActivity,
+    home_activity::HomeActivityResult,
+    routines::{MealTask, atomic::AtomicKind},
+    stock::ItemKind,
 };
 use worldgen::{furnishing::activity::ActivityKind, storeys::StoreyPosition};
 
@@ -31,11 +35,13 @@ pub const fn atomic_code_to_kind(code: u8) -> Option<AtomicKind> {
     match code {
         ac::WAKE_UP => Some(AtomicKind::WakeUp),
         ac::USE_TOILET => Some(AtomicKind::UseToilet),
-        ac::TAKE_SHOWER | ac::DO_LAUNDRY => Some(AtomicKind::TakeShower),
+        ac::TAKE_SHOWER => Some(AtomicKind::TakeShower),
+        ac::DO_LAUNDRY => Some(AtomicKind::WashGarment),
         ac::MAKE_COFFEE => Some(AtomicKind::MakeCoffeeElectric),
         ac::DRINK_TEA => Some(AtomicKind::DrinkTea),
         ac::DRINK_WATER => Some(AtomicKind::DrinkWater),
         ac::PREPARE_MEAL | ac::COOK_STOVE => Some(AtomicKind::PrepareBreakfast),
+        ac::COLLECT_INGREDIENT => Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping)),
         ac::EAT_MEAL | ac::DINE_OUT => Some(AtomicKind::EatMeal),
         ac::CHANGE_CLOTHES => Some(AtomicKind::ChangeClothes),
         ac::COMMUTE => Some(AtomicKind::CommuteTravel),
@@ -65,7 +71,8 @@ pub const fn atomic_code_to_kind(code: u8) -> Option<AtomicKind> {
         }
         ac::LEISURE_KARAOKE => Some(AtomicKind::LeisureActivity(LeisureActivity::Karaoke)),
         ac::LEISURE_RESTAURANT => Some(AtomicKind::LeisureActivity(LeisureActivity::Restaurants)),
-        ac::BRUSH_TEETH | ac::WASH_HANDS | ac::CLEAN_RESTROOM => Some(AtomicKind::BrushTeeth),
+        ac::WASH_HANDS => Some(AtomicKind::WashHands),
+        ac::BRUSH_TEETH | ac::CLEAN_RESTROOM => Some(AtomicKind::BrushTeeth),
         ac::SET_ALARM => Some(AtomicKind::SetAlarm),
         ac::SLEEP => Some(AtomicKind::Sleep),
         ac::WARM_UP | ac::SEEK_WARMTH => Some(AtomicKind::WarmUp),
@@ -79,9 +86,15 @@ pub const fn player_fixture_kind_to_atomic(kind: PlayerFixtureActionKind) -> Ato
     match kind {
         PlayerFixtureActionKind::Toilet => AtomicKind::UseToilet,
         PlayerFixtureActionKind::Shower => AtomicKind::TakeShower,
-        PlayerFixtureActionKind::Vanity => AtomicKind::BrushTeeth,
+        PlayerFixtureActionKind::Vanity => AtomicKind::WashHands,
         PlayerFixtureActionKind::Bed => AtomicKind::Sleep,
-        PlayerFixtureActionKind::Stove => AtomicKind::PrepareBreakfast,
+        PlayerFixtureActionKind::Stove | PlayerFixtureActionKind::Toaster => {
+            AtomicKind::PrepareBreakfast
+        }
+        PlayerFixtureActionKind::Fridge => AtomicKind::LeisureActivity(LeisureActivity::Shopping),
+        PlayerFixtureActionKind::DiningChair => AtomicKind::EatMeal,
+        PlayerFixtureActionKind::CoffeeMachine => AtomicKind::MakeCoffeeElectric,
+        PlayerFixtureActionKind::Heater => AtomicKind::WarmUp,
         PlayerFixtureActionKind::DinerSeat => AtomicKind::EatMeal,
         PlayerFixtureActionKind::EntertainmentSeat => {
             AtomicKind::LeisureActivity(LeisureActivity::Partying)
@@ -91,7 +104,7 @@ pub const fn player_fixture_kind_to_atomic(kind: PlayerFixtureActionKind) -> Ato
         }
         PlayerFixtureActionKind::Workstation => AtomicKind::WorkShift,
         PlayerFixtureActionKind::ClinicTreatment => AtomicKind::TreatInjury,
-        PlayerFixtureActionKind::LaundryWash => AtomicKind::TakeShower,
+        PlayerFixtureActionKind::LaundryWash => AtomicKind::WashGarment,
         PlayerFixtureActionKind::BankPostal => AtomicKind::WorkShift,
         PlayerFixtureActionKind::HotelReception | PlayerFixtureActionKind::LibraryStudy => {
             AtomicKind::LeisureActivity(LeisureActivity::Reading)
@@ -108,13 +121,19 @@ pub(crate) fn atomic_to_cue(kind: AtomicKind, changed: bool) -> Option<Cue> {
         AtomicKind::WakeUp if changed => Some(Cue::AlarmChime),
         AtomicKind::UseToilet if changed => Some(Cue::ToiletFlush),
         AtomicKind::TakeShower => Some(Cue::ShowerSpray),
+        AtomicKind::WashHands | AtomicKind::WashGarment => Some(Cue::ShowerSpray),
         AtomicKind::BrushTeeth => Some(Cue::BrushTeeth),
         AtomicKind::MakeCoffeeElectric => Some(Cue::CoffeeBrew),
         AtomicKind::MakeCoffeeMokaPot => Some(Cue::MokaPour),
+        AtomicKind::Kitchen(MealTask::Cook(_)) => Some(Cue::PanSizzle),
+        AtomicKind::Kitchen(MealTask::Toast) if changed => Some(Cue::WoodShelf),
+        AtomicKind::Kitchen(MealTask::Brew) => Some(Cue::CoffeeBrew),
+        AtomicKind::Kitchen(MealTask::Collect(_)) if changed => Some(Cue::BagRustle),
         AtomicKind::PrepareBreakfast | AtomicKind::PrepareBreakfastVariant(_) => {
             Some(Cue::PanSizzle)
         }
         AtomicKind::EatMeal
+        | AtomicKind::Kitchen(MealTask::Eat(_))
         | AtomicKind::LunchBreak
         | AtomicKind::LeisureActivity(LeisureActivity::Restaurants) => Some(Cue::CutleryClink),
         AtomicKind::DrinkTea | AtomicKind::DrinkWater => Some(Cue::MugSip),
@@ -164,8 +183,10 @@ pub const fn atomic_to_sku_gesture(
             SkuGestureKind::SipTilt
         }
         AtomicKind::EatMeal
+        | AtomicKind::Kitchen(MealTask::Eat(_))
         | AtomicKind::LunchBreak
         | AtomicKind::LeisureActivity(LeisureActivity::Restaurants) => SkuGestureKind::EatBite,
+        AtomicKind::WashHands | AtomicKind::WashGarment => SkuGestureKind::WashScrub,
         AtomicKind::BrushTeeth if is_wash_hands => SkuGestureKind::WashScrub,
         AtomicKind::TakeShower => SkuGestureKind::WashScrub,
         AtomicKind::TreatInjury => SkuGestureKind::ApplyMedicine,
@@ -278,7 +299,7 @@ mod tests {
         );
         assert_eq!(
             player_fixture_kind_to_atomic(PlayerFixtureActionKind::LaundryWash),
-            AtomicKind::TakeShower
+            AtomicKind::WashGarment
         );
         assert_eq!(
             player_fixture_kind_to_atomic(PlayerFixtureActionKind::BankPostal),

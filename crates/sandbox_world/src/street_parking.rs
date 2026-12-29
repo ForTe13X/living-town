@@ -114,9 +114,17 @@ use worldgen::{
 pub struct StreetObstacles {
     crossings: Vec<CrosswalkZone2D>,
     cars: Vec<StaticObstacle2D>,
+    // Regional cars above also occupy pedestrian space. Other road users
+    // keep their own walking rules (e.g. a bicycle occupies one tile) but
+    // need the entire body for steering, parking and side-door clearance.
+    other: Vec<StaticObstacle2D>,
 }
 
 impl StreetObstacles {
+    fn bodies(&self) -> impl Iterator<Item = &StaticObstacle2D> {
+        self.cars.iter().chain(&self.other)
+    }
+
     pub fn blocks_crossing(&self, body: OrientedBox, pad: f64) -> bool {
         self.crossings
             .iter()
@@ -124,14 +132,22 @@ impl StreetObstacles {
     }
 
     pub fn car_distance(&self, x: f64, z: f64) -> f64 {
-        self.cars
-            .iter()
+        self.bodies()
             .map(|c| c.signed_distance(x, z))
             .fold(f64::INFINITY, f64::min)
     }
 
     pub fn overlaps_vehicle(&self, body: OrientedBox, pad: f64) -> bool {
-        self.cars.iter().any(|c| match c.shape {
+        self.bodies().any(|c| Self::overlap(c, body, pad))
+    }
+
+    pub(crate) fn obstructs_stop(&self, body: OrientedBox) -> bool {
+        self.cars.iter().any(|c| Self::overlap(c, body, 0.08))
+            || self.other.iter().any(|c| Self::overlap(c, body, 0.25))
+    }
+
+    fn overlap(c: &StaticObstacle2D, body: OrientedBox, pad: f64) -> bool {
+        match c.shape {
             StaticObstacleShape2D::Obb {
                 center,
                 half_extents,
@@ -157,7 +173,7 @@ impl StreetObstacles {
                 .signed_distance(center[0], center[1])
                     <= pad + radius_m
             }
-        })
+        }
     }
 
     pub fn car_contains(&self, x: f64, z: f64, padding: f64) -> bool {
@@ -170,7 +186,7 @@ impl StreetObstacles {
     /// still block that path, including cars originating in the next chunk.
     pub(crate) fn another_vehicle_blocks(&self, point: Point, own: Point) -> bool {
         let id = worldgen::regional::streets::PlannedCar::obstacle_id(own);
-        self.cars.iter().any(|car| {
+        self.bodies().any(|car| {
             car.id != id && car.contains_padded(f64::from(point.x), f64::from(point.y), 0.12)
         })
     }
@@ -222,13 +238,39 @@ impl Sandbox {
                 return Arc::clone(hit);
             }
         }
-        let data = Arc::new(match self.worldgen() {
-            WorldSource::Region(region) => StreetObstacles {
-                crossings: region.street_plan(coord, pinned).crossings.clone(),
-                cars: index.car_obstacles(region, coord, pinned),
-            },
-            WorldSource::Expedition(_) => StreetObstacles::default(),
-        });
+        let mut obstacles = StreetObstacles::default();
+        let regional = if let WorldSource::Region(region) = self.worldgen() {
+            obstacles.crossings = region.street_plan(coord, pinned).crossings.clone();
+            obstacles.cars = index.car_obstacles(region, coord, pinned);
+            true
+        } else {
+            false
+        };
+        // One halo covers two camper half-diagonals and a door step.
+        // The cache watches all nine owning chunks, even in expeditions
+        // where every car comes from the live ledger.
+        let p = coord.origin();
+        let half = worldgen::CHUNK_SIZE / 2;
+        let middle = Point::new(p.x + half, p.y + half);
+        for vehicle in index.parked_near(middle, half as u32 + 10) {
+            if !vehicle.kind.is_player_drivable() || (regional && vehicle.kind == VehicleKind::Car)
+            {
+                continue;
+            }
+            let cell = vehicle.parked_at;
+            let (center, forward) =
+                self.curb_frame(cell, vehicle.kind, vehicle.facing, vehicle.bay_id.is_some());
+            let mut body = worldgen::regional::streets::PlannedCar::obstacle_at(
+                cell,
+                center,
+                forward[1].atan2(forward[0]),
+            );
+            if let StaticObstacleShape2D::Obb { half_extents, .. } = &mut body.shape {
+                *half_extents = vehicle.kind.road_half_extents();
+            }
+            obstacles.other.push(body);
+        }
+        let data = Arc::new(obstacles);
         self.street_nav_cache
             .lock()
             .entries

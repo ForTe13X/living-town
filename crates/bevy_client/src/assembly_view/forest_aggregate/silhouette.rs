@@ -1,0 +1,292 @@
+//! Sixteen original, deterministic projections shared by every distant tree.
+//! Bake these once at material creation. The signed normal, cavity light and
+//! coverage channels are linear data. The tree's actual colour lives on the mesh.
+//! There is no image file to regenerate when moving to a new seed or season.
+
+const N: usize = 128;
+pub(super) const SIZE: u32 = (4 * N) as u32;
+pub(super) const LEVELS: u32 = 5;
+pub(super) const BYTES: usize = 4 * (512 * 512 + 256 * 256 + 128 * 128 + 64 * 64 + 32 * 32);
+
+struct Rng(u32);
+
+impl Rng {
+    fn unit(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        let v = ((self.0 >> ((self.0 >> 28) + 4)) ^ self.0).wrapping_mul(277_803_737);
+        ((v ^ (v >> 22)) >> 8) as f32 / 16_777_216.
+    }
+
+    fn signed(&mut self) -> f32 {
+        self.unit() * 2. - 1.
+    }
+}
+
+struct Sheet {
+    rng: Rng,
+    depth: Vec<f32>,
+    wood: Vec<bool>,
+}
+
+impl Sheet {
+    // Each rounded clump hides the twigs behind it. Gaps between the smallest
+    // sprays survive all the way to the alpha-tested silhouette.
+    fn dab(&mut self, x: f32, y: f32, z: f32, rx: f32, ry: f32, bark: bool) {
+        for j in
+            ((y - ry) as usize).max(2)..=((y + ry) as usize).min(if bark { N - 1 } else { N - 3 })
+        {
+            let v = (j as f32 + 0.5 - y) / ry;
+            for i in ((x - rx) as usize).max(2)..=((x + rx) as usize).min(N - 3) {
+                let u = (i as f32 + 0.5 - x) / rx;
+                let d = 1. - u * u - v * v;
+                if d < 0. {
+                    continue;
+                }
+                let p = j * N + i;
+                let front = z + d.sqrt() * rx.min(ry);
+                if front > self.depth[p] {
+                    self.depth[p] = front;
+                    self.wood[p] = bark;
+                }
+            }
+        }
+    }
+
+    fn limb(&mut self, start: [f32; 2], end: [f32; 2], r: f32) {
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let n = (dx.hypot(dy) * 1.35).ceil().max(1.) as usize;
+        let bow = self.rng.signed() * 2.5;
+        for step in 0..=n {
+            let t = step as f32 / n as f32;
+            let x = start[0] + dx * t + t * (1. - t) * bow;
+            let y = start[1] + dy * t;
+            let w = (r * (1. - 0.76 * t)).max(0.54);
+            self.dab(x, y, -36., w, w, true);
+        }
+    }
+
+    fn spray(&mut self, x: f32, y: f32, z: f32, r: f32, aspect: f32) {
+        for _ in 0..28 {
+            let a = self.rng.unit() * std::f32::consts::TAU;
+            let offset = self.rng.unit().sqrt();
+            let u = x + r * offset * a.cos();
+            let v = y + r * offset * aspect * a.sin();
+            let d = z + r * (1. - offset * offset).sqrt() + 1.2 * self.rng.signed();
+            let size = (0.12 + self.rng.unit() * 0.24) * r;
+            self.dab(u, v, d, size, size * aspect, false);
+            for _ in 0..6 {
+                let sx = u + size * self.rng.signed() * 2.;
+                let sy = v + size * self.rng.signed() * 2. * aspect;
+                let width = 0.58 + 0.69 * self.rng.unit();
+                self.dab(sx, sy, d + 1.8, width, 0.87, false);
+            }
+        }
+    }
+
+    fn broadleaf(&mut self) {
+        let x = 64. + 6. * self.rng.signed();
+        self.limb([64., 128.], [x, 48.], 2.45);
+        let edge = 39. + 5. * self.rng.unit();
+        for i in 0..17 {
+            let a = i as f32 * 2.39996 + self.rng.signed() * 0.17;
+            let t = (i as f32 / 16.).sqrt();
+            let u = x + edge * t * a.cos();
+            let v = 51. + 33. * t * a.sin() + self.rng.signed() * 5.;
+            let fork = [0.48 * (x + u), 69. + 0.40 * (v - 51.)];
+            self.limb([x, 79.], fork, 1.65);
+            self.limb(fork, [u, v], 0.95);
+            let r = 10. + self.rng.unit() * 6.;
+            let z = (1. - t * t).sqrt() * 27. + self.rng.signed() * 6.;
+            self.spray(u, v, z, r, 0.92);
+        }
+    }
+
+    fn fir(&mut self) {
+        let x = 64. + 3. * self.rng.signed();
+        self.limb([64., 128.], [x, 4.], 2.6);
+        for i in 0..15 {
+            let t = i as f32 / 14.;
+            let y = 9. + 86. * t;
+            let cx = x + (64. - x) * t;
+            for side in [-1., 1.] {
+                let length = 5. + (32. + 16. * self.rng.unit()) * t;
+                let drop = 2. + (5. + 7. * self.rng.unit()) * t;
+                self.limb([cx, y], [cx + side * length, y + drop], 0.96);
+                for j in 0..4 {
+                    let f = j as f32 / 3.;
+                    let dx = side * f * length;
+                    let dy = f * drop + 1.8 * self.rng.signed();
+                    let z = (1. - f) * length * 0.5 + self.rng.signed() * 6.;
+                    self.spray(cx + dx, y + dy, z, 3.5 + t * 8.3 - f * 1.6, 0.63);
+                }
+            }
+        }
+    }
+
+    // A coarse cell spans several tree heights. Project a stand into its
+    // profile so distant hills retain the rhythm of many small crowns.
+    fn stand(&mut self, conifer: bool) {
+        for i in 0..9 {
+            let cx = if i == 4 {
+                64.
+            } else {
+                10. + i as f32 * 13.5 + self.rng.signed() * 2.
+            };
+            let top = 6. + self.rng.unit() * 21.;
+            let z = self.rng.signed() * 8.;
+            self.limb([cx, 128.], [cx, 43.], 0.93);
+            for j in 0..19 {
+                let t = j as f32 / 18.;
+                let span = if conifer {
+                    6. * t
+                } else {
+                    5.6 * (1. - (2. * t - 1.).powi(2)).sqrt()
+                };
+                let x = cx + self.rng.signed() * span;
+                let y = top + t * (106. - top);
+                let r = if conifer { 2.1 + 3.3 * t } else { 4.9 };
+                self.spray(x, y, z + 8. * (1. - t), r, 1.72);
+            }
+        }
+    }
+
+    fn overhead(&mut self, conifer: bool) {
+        for i in 0..36 {
+            let t = (i as f32 / 35.).sqrt();
+            let a = i as f32 * 2.39996;
+            let d = 46. * t + 3. * self.rng.signed();
+            let h = if conifer {
+                53. * (1. - t)
+            } else {
+                33. * (1. - t * t).sqrt()
+            };
+            let r = 8. + 6. * self.rng.unit();
+            self.spray(64. + d * a.cos(), 64. + d * a.sin(), h, r, 0.97);
+        }
+    }
+
+    fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
+        let p = y * N + x;
+        let z = self.depth[p];
+        if self.wood[p] {
+            return [128, 128, 0, 255];
+        }
+        if !z.is_finite() {
+            return [128, 128, 0, 0];
+        }
+        let delta = |dx: isize, dy: isize| {
+            let u = x.saturating_add_signed(dx).min(N - 1);
+            let v = y.saturating_add_signed(dy).min(N - 1);
+            (self.depth[v * N + u] - z).clamp(-5., 5.)
+        };
+        let gradient = |dx, dy| {
+            let fine = delta(dx, dy) - delta(-dx, -dy);
+            let coarse = delta(dx * 4, dy * 4) - delta(-4 * dx, -4 * dy);
+            (0.093 * fine + 0.048 * coarse).clamp(-1., 1.)
+        };
+        let cavity = (delta(0, -3) + delta(-3, -2) + delta(3, -2) + delta(0, 4)) / 20.;
+        let light = (0.47 + z * 0.009 - 0.32 * cavity).clamp(0.11, 1.);
+        [
+            (128. - 126. * gradient(1, 0)) as u8,
+            (128. + 126. * gradient(0, 1)) as u8,
+            (255. * light) as u8,
+            255,
+        ]
+    }
+}
+
+// Keep RGB unassociated in the texture. Downsample only the covered samples,
+// otherwise empty texels make every small leaf darken into a black fringe.
+fn mip(pixels: &[u8], width: usize, next: &mut [u8]) {
+    for (p, out) in next.chunks_exact_mut(4).enumerate() {
+        let origin = (p / (width / 2)) * width * 2 + p % (width / 2) * 2;
+        let mut sum = [0u32; 3];
+        let mut weight = 0u32;
+        for i in [origin, origin + 1, origin + width, origin + width + 1] {
+            let a = u32::from(pixels[i * 4 + 3]);
+            weight += a;
+            for c in 0..3 {
+                sum[c] += u32::from(pixels[i * 4 + c]) * a;
+            }
+        }
+        if let Some(sum_alpha) = std::num::NonZeroU32::new(weight) {
+            for c in 0..3 {
+                out[c] = ((sum[c] + weight / 2) / sum_alpha) as u8;
+            }
+            out[3] = ((weight + 2) / 4) as u8;
+        } else {
+            out.copy_from_slice(&[128, 128, 0, 0]);
+        }
+    }
+}
+
+pub(super) fn bake() -> Vec<u8> {
+    let mut data = vec![0; BYTES];
+    let mut width = SIZE as usize;
+    for id in 0..16 {
+        let mut sheet = Sheet {
+            rng: Rng(91_163 * (1 + id) as u32),
+            depth: vec![f32::NEG_INFINITY; N * N],
+            wood: vec![false; N * N],
+        };
+        match id {
+            0..4 => sheet.broadleaf(),
+            4..8 => sheet.stand(id >= 6),
+            8..12 => sheet.fir(),
+            _ => sheet.overhead(id >= 14),
+        }
+        for y in 0..N {
+            for x in 0..N {
+                let p = ((id / 4 * N + y) * width + id % 4 * N + x) * 4;
+                data[p..p + 4].copy_from_slice(&sheet.pixel(x, y));
+            }
+        }
+    }
+    let mut level = data.as_mut_slice();
+    for _ in 1..LEVELS {
+        let (src, dst) = level.split_at_mut(width * width * 4);
+        mip(src, width, &mut dst[..width * width]);
+        width /= 2;
+        level = dst;
+    }
+    debug_assert_eq!(level.len(), width * width * 4);
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silhouettes_keep_roots_and_canopy_gaps_at_reduced_footprints() {
+        let data = bake();
+        let mut bytes = data.as_slice();
+        let mut n = N;
+        for level in 0..LEVELS {
+            for id in 0..16 {
+                let alpha = |x: usize, y: usize| {
+                    bytes[((id / 4 * n + y) * (n * 4) + id % 4 * n + x) * 4 + 3]
+                };
+                let cover = (0..n * n).filter(|i| alpha(i % n, i / n) > 98).count();
+                assert!(
+                    (n * n / 6..n * n * 9 / 10).contains(&cover),
+                    "layer {id} mip {level}, coverage {cover}/{}",
+                    n * n
+                );
+                if level == 0 {
+                    assert_eq!(alpha(0, n / 2), 0);
+                    if id < 12 {
+                        assert_eq!(alpha(n / 2, n - 1), 255);
+                        if !(4..8).contains(&id) {
+                            assert_eq!(alpha(n / 4, n - 1), 0);
+                        }
+                    }
+                }
+            }
+            bytes = &bytes[4 * 16 * n * n..];
+            n /= 2;
+        }
+        assert!(bytes.is_empty());
+    }
+}

@@ -6,11 +6,15 @@
 #![warn(clippy::unwrap_used)]
 
 pub mod accounts;
+mod dispatch;
 mod household_orders;
 pub mod labor_market;
 mod lodging;
 mod maintenance;
 mod offers;
+mod payroll;
+mod provision;
+pub(crate) use payroll::WageHold;
 pub mod production;
 pub mod spoilage;
 pub mod venue_demand;
@@ -24,8 +28,8 @@ pub use labor_market::{
 };
 pub use production::{
     ClinicAdmission, ClinicPhase, DIRTY_CLEANLINESS_THRESHOLD, FacilityRole, FreightOrderMeta,
-    FreightReplenishmentOrder, OffsiteFactoryState, ProductionAndClinicLedger, SupplySkuFamily,
-    ToiletryConsumptionResult, ToiletryStock,
+    FreightReplenishmentOrder, OffsiteFactoryState, ProductionAndClinicLedger, ProductionLine,
+    SupplySkuFamily, ToiletryConsumptionResult, ToiletryStock,
 };
 pub use spoilage::{PerishableBatch, SpoilageLedger, TICKS_PER_DAY};
 pub use venue_demand::{
@@ -48,6 +52,16 @@ use crate::ontology::{ActorObjectAssemblage, AssemblageObject, IcatusDivision, I
 use crate::stock::ItemKind;
 use crate::supply_network::RegionalSupplyEngine;
 use worldgen::{Point, storeys::StoreyPosition};
+
+/// A combined visit is retained for callers that settle an entire
+/// bathroom trip at once. A fitted basin never spends tissue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToiletryUse {
+    Toilet,
+    Wash,
+    Shower,
+    Combined,
+}
 
 /// Outcome of a grounded clinic or OTC pharmacy treatment via `Sandbox::treat_clinic_patient_for_agent`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,9 +264,7 @@ impl Sandbox {
         self.economy
             .accounts
             .ensure_account(AccountId::BankReserve, 5_000_000);
-        self.economy
-            .accounts
-            .ensure_account(AccountId::Municipality, 2_000_000);
+        self.ensure_civic_budget();
 
         struct HouseholdSeed {
             id: u64,
@@ -386,6 +398,12 @@ impl Sandbox {
         settled_total
     }
 
+    fn ensure_civic_budget(&mut self) {
+        self.economy
+            .accounts
+            .ensure_account(AccountId::Municipality, 2_000_000);
+    }
+
     /// Register a typed physical facility (`Farm`, `Mill`, `Bakery`, `Dairy`, `SoapPaperWorks`,
     /// `Factory`, `Warehouse`, `Grocery`, `Diner`, `Cafe`, `Entertainment`, `Clinic`,
     /// `PublicRestroom`) into the closed-loop supply chain, demand ledger, and working-capital accounts.
@@ -395,6 +413,14 @@ impl Sandbox {
         role: FacilityRole,
         supply_destination: Option<Point>,
     ) {
+        let reopening = self.economy.production.role_of(site) == Some(role);
+        let workshop = role.production_line().and_then(|_| {
+            let (_, fx) = self.resolve_non_grid_at(site)?;
+            if fx.door != site {
+                return None;
+            }
+            crate::town_business::WorkshopCapacity::survey(&fx)
+        });
         self.economy.production.register_typed_facility(
             site,
             role,
@@ -403,10 +429,17 @@ impl Sandbox {
             role.hourly_wage_cents(),
             supply_destination,
         );
+        if let Some(factory) = self.economy.production.factories.get_mut(&site) {
+            factory.workshop = workshop;
+        }
         self.economy.venue_demand.register_venue(site, role);
 
-        // Ensure business operating account exists (idempotent; never mints if already funded).
-        if !role.is_municipal_employer() {
+        // A delivery or a walk through the front door can open a public
+        // facility before the first household arrives. Seed the same shared
+        // treasury once, including when the district has no bank yet.
+        if role.is_municipal_employer() {
+            self.ensure_civic_budget();
+        } else {
             let capital = match role {
                 FacilityRole::Warehouse
                 | FacilityRole::Factory
@@ -427,8 +460,11 @@ impl Sandbox {
             self.economy.grocery_sites.push(site);
         }
 
-        // Seed opening operational inventory ONLY if the site currently has zero stock so fresh
-        // worlds start playable while all ongoing replenishment comes from real freight orders.
+        // The first opening brings stock. Rebinding a venue or connecting
+        // a new customer must leave sold and already reserved goods alone.
+        if reopening {
+            return;
+        }
         match role {
             FacilityRole::Warehouse => {
                 for &sku in &SupplySkuFamily::ALL {
@@ -590,7 +626,7 @@ impl Sandbox {
                     }
                 }
             }
-            FacilityRole::TextileApparelWorks => {
+            FacilityRole::TextileApparelWorks if workshop.is_none() => {
                 for &(item, qty) in &[
                     (ItemKind::Cloth, 16u16),
                     (ItemKind::Fiber, 12),
@@ -616,12 +652,22 @@ impl Sandbox {
                     }
                 }
             }
-            FacilityRole::Bakery
-                if self.economy.spoilage.site_qty(site, ItemKind::CornGrain) == 0 =>
-            {
-                self.economy
-                    .spoilage
-                    .seed_site_item(site, ItemKind::CornGrain, 16, false);
+            role if role.is_upstream_producer() => {
+                // Starting material lives at this address, in the same stock
+                // ledger as subsequent deliveries and visible rack contents.
+                for &sku in role.stocked_families() {
+                    let item = sku.to_item_kind();
+                    if self.economy.spoilage.site_qty(site, item) == 0 {
+                        self.economy.spoilage.seed_site_item(
+                            site,
+                            item,
+                            workshop
+                                .and_then(|w| w.target(role, sku))
+                                .unwrap_or_else(|| role.target_stock(sku)),
+                            sku.is_refrigerated(),
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -639,32 +685,10 @@ impl Sandbox {
         }
     }
 
-    /// Pay real wages for completed `WorkShift` hours (`Business(business_pt) -> Agent(agent_id)`
-    /// or `Municipality -> Agent(agent_id)` for civic/sanitation/utility roles, or `Player` for
-    /// `agent_id == 0`), record completed worker-hours to drive BoM production, and update live
-    /// venue staffing & margin metrics. Strictly zero-sum! Refuses paid shifts for Youth (`< 18`)
-    /// and Retirees (`>= 65`).
-    pub fn pay_work_shift_wage(
-        &mut self,
-        business_pt: Point,
-        agent_id: u64,
-        shift_hours: f32,
-        role: FacilityRole,
-    ) -> Result<i64, EconomyError> {
-        if !shift_hours.is_finite() || shift_hours <= 0.0 {
-            return Err(EconomyError::InvalidAmount);
-        }
-        // Strict demographic labor guard: Youth (<18) and Retirees (>=65) never work paid shifts.
-        if agent_id != 0
-            && let Some(slot) = self.resolve_agent_slot(agent_id)
-            && let Some(member) = self.households.member_of_agent(slot)
-            && member.bracket != AgeBracket::Adult
-        {
-            return Err(EconomyError::InvalidAmount);
-        }
-
-        let clamped_hours = shift_hours.clamp(0.1, 16.0);
-        let hourly = if self
+    /// Offer and settlement use the same rate. An accepted shift keeps
+    /// this many cents even if the hiring market reprices before payday.
+    pub(crate) fn hourly_rate_cents(&self, business_pt: Point, role: FacilityRole) -> i64 {
+        if self
             .economy
             .labor_market
             .facility_wage_bps
@@ -679,22 +703,67 @@ impl Sandbox {
                 .factories
                 .get(&business_pt)
                 .map_or_else(|| role.hourly_wage_cents(), |f| f.wage_per_worker_cents)
+        }
+    }
+
+    /// Pay real wages for completed `WorkShift` hours (`Business(business_pt) -> Agent(agent_id)`
+    /// or `Municipality -> Agent(agent_id)` for civic/sanitation/utility roles, or `Player` for
+    /// `agent_id == 0`), record completed worker-hours to drive BoM production, and update live
+    /// venue staffing & margin metrics. Strictly zero-sum! Refuses paid shifts for Youth (`< 18`)
+    /// and Retirees (`>= 65`).
+    pub fn pay_work_shift_wage(
+        &mut self,
+        business_pt: Point,
+        agent_id: u64,
+        shift_hours: f32,
+        role: FacilityRole,
+    ) -> Result<i64, EconomyError> {
+        self.settle_work_hours(business_pt, agent_id, shift_hours, role, None)
+    }
+
+    pub(crate) fn settle_work_hours(
+        &mut self,
+        business_pt: Point,
+        agent_id: u64,
+        shift_hours: f32,
+        role: FacilityRole,
+        hold: Option<WageHold>,
+    ) -> Result<i64, EconomyError> {
+        if !shift_hours.is_finite() || shift_hours <= 0.0 {
+            return Err(EconomyError::InvalidAmount);
+        }
+        // Strict demographic labor guard: Youth (<18) and Retirees (>=65) never work paid shifts.
+        if agent_id != 0
+            && let Some(slot) = self.resolve_agent_slot(agent_id)
+            && let Some(member) = self.households.member_of_agent(slot)
+            && member.bracket != AgeBracket::Adult
+        {
+            return Err(EconomyError::InvalidAmount);
+        }
+
+        let hourly = hold.map_or_else(|| self.hourly_rate_cents(business_pt, role), |h| h.cents);
+        let clamped_hours = shift_hours.clamp(0.1, 16.0);
+        let wage_cents = if clamped_hours == 1.0 {
+            hourly
+        } else {
+            ((hourly as f64) * f64::from(clamped_hours)).round() as i64
         };
-        let wage_cents = ((hourly as f64) * f64::from(clamped_hours)).round() as i64;
         if wage_cents <= 0 {
             return Err(EconomyError::InvalidAmount);
         }
 
-        let employer = if role.is_municipal_employer() {
-            AccountId::Municipality
+        if let Some(hold) = hold {
+            if clamped_hours != 1.0 {
+                return Err(EconomyError::InvalidAmount);
+            }
+            hold.pay(&mut self.economy.accounts, agent_id)?;
         } else {
-            AccountId::Business(business_pt)
-        };
-        let payee = AccountId::for_agent(agent_id);
-
-        self.economy
-            .accounts
-            .transfer_with_reserve_credit(employer, payee, wage_cents)?;
+            self.economy.accounts.transfer_with_reserve_credit(
+                role.payroll_account(business_pt),
+                AccountId::for_agent(agent_id),
+                wage_cents,
+            )?;
+        }
 
         self.economy
             .production
@@ -907,9 +976,28 @@ impl Sandbox {
         venue_pt: Point,
         is_shower: bool,
     ) -> ToiletryConsumptionResult {
+        self.draw_toiletries(
+            venue_pt,
+            if is_shower {
+                ToiletryUse::Shower
+            } else {
+                ToiletryUse::Combined
+            },
+        )
+    }
+
+    pub(crate) fn draw_toiletries(
+        &mut self,
+        venue_pt: Point,
+        service: ToiletryUse,
+    ) -> ToiletryConsumptionResult {
         let day = self.current_economy_day();
-        let need_tp: u16 = if is_shower { 0 } else { 1 };
-        let need_soap: u16 = if is_shower { 2 } else { 1 };
+        let (need_tp, need_soap, base_decay) = match service {
+            ToiletryUse::Toilet => (1, 0, 0.075f32),
+            ToiletryUse::Wash => (0, 1, 0.025),
+            ToiletryUse::Shower => (0, 2, 0.06),
+            ToiletryUse::Combined => (1, 1, 0.10),
+        };
 
         // Unpack reserve tissue / soap from site spoilage inventory if local dispenser is empty.
         let current = self.economy.toiletry_stocks.entry(venue_pt).or_default();
@@ -945,7 +1033,6 @@ impl Sandbox {
         let stocked = tp_used == need_tp && soap_used == need_soap;
 
         // Every visit soils the restroom; unstocked visits degrade cleanliness faster.
-        let base_decay = if is_shower { 0.06f32 } else { 0.10f32 };
         let extra_decay = if stocked { 0.0f32 } else { 0.06f32 };
         current.cleanliness_01 =
             (current.cleanliness_01 - base_decay - extra_decay).clamp(0.0, 1.0);
@@ -1372,10 +1459,10 @@ impl Sandbox {
         candidate_dwellings: &[crate::urban_demographics::DwellingOffer],
     ) -> usize {
         let now = self.inhabitant_tick();
-        let listings = self.listings(candidate_dwellings);
+        let market = self.housing_market(candidate_dwellings);
         let relocated = self.economy.labor_market.evaluate_household_relocations(
             now,
-            listings,
+            market,
             &mut self.households,
             &self.economy.venue_demand,
             &mut self.economy.spoilage,
@@ -1390,6 +1477,7 @@ impl Sandbox {
     /// One labor pulse updates jobs, cash flow and available homes.
     pub fn step_labor_market_adjustment(&mut self) -> LaborMarketAdjustmentSummary {
         let now = self.inhabitant_tick();
+        let clock = self.world_clock();
         let day = self.current_economy_day();
 
         self.economy
@@ -1415,10 +1503,18 @@ impl Sandbox {
             &mut self.ai_state.blackboard,
         );
 
-        let (hires, transfers) = self.economy.labor_market.evaluate_hiring_and_transfers(
+        let venues = &self.economy.venue_demand.venues;
+        let assignments = &self.routines.agents;
+        let (hires, transfers) = self.economy.labor_market.fill_openings(
             &mut self.households,
             &self.agents,
             &mut self.economy.production,
+            |id, site| {
+                assignments.get(&id).is_none_or(|state| {
+                    let closed = venues.get(&site).is_some_and(|v| v.manual_closed);
+                    state.available_to_transfer(clock, closed)
+                })
+            },
         );
 
         self.sync_employment_routes();
@@ -1688,106 +1784,24 @@ impl Sandbox {
         snap
     }
 
-    /// Enqueue a real `FreightReplenishmentOrder` for `(dest, sku)` from the nearest stocked
-    /// local upstream producer/warehouse, or (if local inventory is absent) from the conserved
-    /// `RegionalSupplyEngine` trade gateway. Never manufactures unbacked stock!
-    pub(crate) fn maybe_enqueue_replenishment(
-        &mut self,
-        dest: Point,
-        dest_role: FacilityRole,
-        sku: SupplySkuFamily,
-    ) -> Option<FreightReplenishmentOrder> {
-        if self.economy.production.has_active_order(dest, sku) {
-            return None;
-        }
-        let item = sku.to_item_kind();
-        let batch_qty = self
-            .economy
-            .venue_demand
-            .restock_batch_for(dest, dest_role, sku);
-        let now = self.inhabitant_tick();
-        let tariff_bps = self.economy.cached_regional_tariff_bps;
-        let landed_unit_cents = ((sku.wholesale_unit_cents()
-            * i64::from(10_000 + tariff_bps.clamp(-3_000, 6_000)))
-            / 10_000)
-            .max(15);
-
-        // 1. Prefer nearest stocked local Warehouse or upstream producer with real physical units.
-        let mut best_local: Option<(u32, Point, u16)> = None;
-        let mut candidate_origins: Vec<Point> = self
-            .economy
-            .production
-            .facility_roles
-            .iter()
-            .filter_map(|(&pt, &r)| {
-                (pt != dest && (r == FacilityRole::Warehouse || r.is_upstream_producer()))
-                    .then_some(pt)
-            })
-            .collect();
-        for &pt in self.economy.production.factories.keys() {
-            if pt != dest && !candidate_origins.contains(&pt) {
-                candidate_origins.push(pt);
-            }
-        }
-        for origin in candidate_origins {
-            let avail = self.economy.spoilage.site_qty(origin, item);
-            if avail >= 4 {
-                let dist = origin
-                    .x
-                    .abs_diff(dest.x)
-                    .saturating_add(origin.y.abs_diff(dest.y));
-                let ship_qty = avail.min(batch_qty);
-                if best_local.is_none_or(|(best_d, _, _)| dist < best_d) {
-                    best_local = Some((dist, origin, ship_qty));
-                }
-            }
-        }
-
-        if let Some((_, origin, ship_qty)) = best_local {
-            let wholesale = landed_unit_cents.saturating_mul(i64::from(ship_qty));
-            return self
-                .economy
-                .production
-                .enqueue_freight_order(origin, dest, sku, ship_qty, now, wholesale, false);
-        }
-
-        // 2. Fallback: pull conserved wholesale stock from the RegionalSupplyEngine trade port!
-        let import_qty = self
-            .economy
-            .supply_engine
-            .take_packages(sku.hs_family_id(), batch_qty);
-        if import_qty == 0 {
-            return None;
-        }
-        let gateway_origin = Point::new(dest.x.saturating_sub(96), dest.y.saturating_sub(96));
-        let wholesale = landed_unit_cents.saturating_mul(i64::from(import_qty));
-        self.economy.production.enqueue_freight_order(
-            gateway_origin,
-            dest,
-            sku,
-            import_qty,
-            now,
-            wholesale,
-            true,
-        )
-    }
-
     pub fn step_offsite_factories(&mut self, elapsed_ticks: u64) -> u64 {
-        let now = self.inhabitant_tick();
         let generator = &self.generator;
         let districts = &self.utilities_sim.districts;
-        let global_power = self.routines.utilities.power_on;
-        let has_power = |pt: Point| -> bool {
-            let anchor = crate::utilities_sim::district_anchor_for(generator, pt);
-            global_power && districts.get(&anchor).is_none_or(|d| d.power_on)
-        };
+        let global = &self.routines.utilities;
+        let venues = &self.economy.venue_demand.venues;
         self.economy.production.step_factories(
             elapsed_ticks,
-            now,
             &self.agents,
             &mut self.economy.spoilage,
-            &mut self.economy.accounts,
-            has_power,
+            |site, line| {
+                let anchor = crate::utilities_sim::district_anchor_for(generator, site);
+                let local = districts.get(&anchor);
+                let water = line.is_some_and(|r| r.requires_water);
+                global.power_on
+                    && local.is_none_or(|d| d.power_on)
+                    && (!water || (global.water_on && local.is_none_or(|d| d.water_on)))
+                    && !venues.get(&site).is_some_and(|v| v.manual_closed)
+            },
         )
     }
 
@@ -1866,11 +1880,15 @@ impl Sandbox {
             self.economy
                 .supply_engine
                 .set_external_demand_scale(demand_scale);
+            let forecast = provision::GroceryDemand::survey(self).regional();
             for _ in 0..days_to_step {
                 let supply_day = self.economy.supply_engine.current_day().saturating_add(1);
                 let (net_bps, shock) = self.intertown_net_tariff_pressure_bps(supply_day);
                 self.economy.cached_regional_tariff_bps = net_bps;
-                let _snap = self.economy.supply_engine.step_day(shock.as_ref());
+                let _snap = self
+                    .economy
+                    .supply_engine
+                    .step_day_for_district(shock.as_ref(), &forecast);
             }
         }
         if self.sku_custody.is_some() && day > self.economy.last_custody_day {
@@ -1878,14 +1896,7 @@ impl Sandbox {
             let _ = self.step_sku_custody_daily_cycle();
         }
 
-        // 2. Typed facility production scaled by completed WorkShift worker-hours + BoM + power.
-        let generator = &self.generator;
-        let districts = &self.utilities_sim.districts;
-        let global_power = self.routines.utilities.power_on;
-        let has_power = |pt: Point| -> bool {
-            let anchor = crate::utilities_sim::district_anchor_for(generator, pt);
-            global_power && districts.get(&anchor).is_none_or(|d| d.power_on)
-        };
+        // Paid production and local utilities precede freight pickup.
         for blocked_shop in &self.economy.blocked_grocery_trucks {
             for f in self.economy.production.factories.values_mut() {
                 if f.supply_destination == Some(*blocked_shop) {
@@ -1893,59 +1904,35 @@ impl Sandbox {
                 }
             }
         }
-        let _produced = self.economy.production.step_factories(
-            elapsed_ticks,
-            now,
-            &self.agents,
-            &mut self.economy.spoilage,
-            &mut self.economy.accounts,
-            has_power,
-        );
-
-        // 3. Real FreightReplenishmentOrder dispatch & delivery (zero magic grocery spawning!).
-        if (crossed_interval(60) || elapsed_ticks >= 60)
-            && (!self.economy.venue_demand.venues.is_empty()
-                || !self.economy.grocery_sites.is_empty())
-        {
-            let mut reorder_targets: Vec<(Point, FacilityRole)> = self
-                .economy
-                .venue_demand
-                .venues
-                .iter()
-                .map(|(&pt, v)| (pt, v.role))
-                .collect();
-            for &shop in &self.economy.grocery_sites {
-                if !reorder_targets.iter().any(|&(p, _)| p == shop) {
-                    reorder_targets.push((shop, FacilityRole::Grocery));
-                }
-            }
-            for (dest, role) in reorder_targets {
-                if self.economy.is_grocery_truck_blocked(dest) {
-                    continue;
-                }
-                for &sku in role.stocked_families() {
-                    let threshold = role.reorder_threshold(sku);
-                    if threshold == 0 {
-                        continue;
-                    }
-                    let cur_qty = if role == FacilityRole::PublicRestroom {
-                        self.economy
-                            .toiletry_stocks
-                            .get(&dest)
-                            .map_or(0, |t| match sku {
-                                SupplySkuFamily::ToiletPaper => t.toilet_paper_rolls,
-                                SupplySkuFamily::Soap => t.soap_uses,
-                                _ => 0,
-                            })
-                    } else {
-                        self.economy.spoilage.site_qty(dest, sku.to_item_kind())
-                    };
-                    if cur_qty < threshold {
-                        let _ = self.maybe_enqueue_replenishment(dest, role, sku);
-                    }
-                }
-            }
+        // Until the handover, a reserved batch is still at the supplier.
+        // Age it under that site's actual power before making or moving
+        // goods. An expired lot cannot be charged to the recipient.
+        let generator = &self.generator;
+        let districts = &self.utilities_sim.districts;
+        let global_power = self.routines.utilities.power_on;
+        let has_power_spoil = |pt: Point| -> bool {
+            let pt = self.households.pantry_at(pt).map_or(pt, |h| h.building);
+            let anchor = crate::utilities_sim::district_anchor_for(generator, pt);
+            global_power && districts.get(&anchor).is_none_or(|d| d.power_on)
+        };
+        let spoiled = self
+            .economy
+            .spoilage
+            .advance_spoilage(elapsed_ticks, has_power_spoil);
+        for (site, _item, qty) in spoiled {
+            let (at, owner) = self.households.pantry_at(site).map_or(
+                (
+                    StoreyPosition {
+                        point: site,
+                        level: 0,
+                    },
+                    site,
+                ),
+                |h| (h.home, h.building),
+            );
+            self.economy.waste.deposit_waste(at, owner, qty);
         }
+        self.step_offsite_factories(elapsed_ticks);
 
         let blocked = self.economy.blocked_grocery_trucks.clone();
         let freight_ratio = self.economy.labor_market.compute_freight_staffing_ratio(
@@ -1961,130 +1948,15 @@ impl Sandbox {
             .production
             .advance_freight_orders_with_staffing(elapsed_ticks, &blocked, freight_speed);
         for (order, meta) in delivered {
-            if let Some(home) = meta.home {
-                self.receive_home_order(order, home, day);
-                continue;
-            }
-            let item = order.sku_family.to_item_kind();
-            let dest_role = self
-                .economy
-                .production
-                .role_of(order.dest)
-                .unwrap_or(FacilityRole::Grocery);
-            let payer = if dest_role.is_municipal_employer() {
-                AccountId::Municipality
-            } else {
-                AccountId::Business(order.dest)
-            };
-            let payee = if meta.from_regional_gateway {
-                AccountId::BankReserve
-            } else {
-                AccountId::Business(order.origin)
-            };
-
-            // Scale retail shelf restocking by clocked-in clerks once active shifts exist.
-            let dest_clerk_staffed = self
-                .economy
-                .venue_demand
-                .venues
-                .get(&order.dest)
-                .is_none_or(|v| v.is_staffed(day, self.economy.venue_demand.any_shifts_recorded));
-            let unload_qty = if !dest_clerk_staffed
-                && matches!(
-                    dest_role,
-                    FacilityRole::Grocery
-                        | FacilityRole::Bookshop
-                        | FacilityRole::HardwareStore
-                        | FacilityRole::ClothingShop
-                        | FacilityRole::Diner
-                        | FacilityRole::Cafe
-                )
-                && order.qty > 1
-            {
-                (order.qty / 2).max(1)
-            } else {
-                order.qty
-            };
-            let unload_qty =
-                unload_qty.min(self.fulfillable_units(&order, meta.from_regional_gateway));
-            if unload_qty == 0 {
-                continue;
-            }
-            let wholesale_to_pay = if unload_qty == order.qty {
-                meta.wholesale_cents
-            } else {
-                ((i128::from(meta.wholesale_cents) * i128::from(unload_qty))
-                    / i128::from(order.qty)) as i64
-            };
-            let settled_ok = if wholesale_to_pay > 0 {
-                self.economy
-                    .accounts
-                    .transfer_with_reserve_credit(payer, payee, wholesale_to_pay)
-                    .is_ok()
-            } else {
-                true
-            };
-            if !settled_ok {
-                continue;
-            }
-            let dest_powered = self.building_has_power(order.dest);
-            let refrig = order.sku_family.is_refrigerated() && dest_powered;
-            let delivered_qty = if meta.from_regional_gateway {
-                self.economy
-                    .spoilage
-                    .record_produced(order.dest, item, unload_qty, refrig);
-                unload_qty
-            } else {
-                self.economy.spoilage.transfer_site_item(
-                    order.origin,
-                    order.dest,
-                    item,
-                    unload_qty,
-                    refrig,
-                )
-            };
-            if delivered_qty == 0 {
-                continue;
-            }
-            self.economy
-                .venue_demand
-                .record_wholesale_expense(order.dest, day, wholesale_to_pay);
-
-            // Unpack toiletry deliveries directly into public restroom dispensers when destined there.
-            if dest_role == FacilityRole::PublicRestroom {
-                match order.sku_family {
-                    SupplySkuFamily::ToiletPaper => {
-                        let used = self.economy.spoilage.consume_from_site(
-                            order.dest,
-                            item,
-                            delivered_qty,
-                        );
-                        self.seed_venue_toiletry_stock(
-                            order.dest,
-                            used.saturating_mul(ROLLS_PER_TISSUE_PACK),
-                            0,
-                        );
-                    }
-                    SupplySkuFamily::Soap => {
-                        let used = self.economy.spoilage.consume_from_site(
-                            order.dest,
-                            item,
-                            delivered_qty,
-                        );
-                        self.seed_venue_toiletry_stock(
-                            order.dest,
-                            0,
-                            used.saturating_mul(USES_PER_SOAP_BAR),
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            self.receive_business_order(order, meta, day);
         }
 
-        // 4. Daily zero-sum household rent/utility/allowance settlement, retiree pensions,
-        //    and housing pressure refresh.
-        // New customer orders start now, after this slice's travel time.
+        // Finish existing journeys first. A dispatch made at the end of a
+        // long slice cannot have spent that same slice travelling.
+        if crossed_interval(60) || elapsed_ticks >= 60 {
+            self.restock_venues(now);
+        }
+
         if now / 60 > prev_tick / 60 {
             self.schedule_home_orders(now);
         }
@@ -2120,9 +1992,13 @@ impl Sandbox {
                 &self.economy.toiletry_stocks,
                 regional_with_tariff,
             );
-            if now.saturating_sub(self.economy.labor_market.last_pulse_tick) >= 60 {
-                let _ = self.step_labor_market_adjustment();
-            }
+        }
+        // One clock for household changes, prices and dedicated economy
+        // callers. A price review cannot trigger a second hiring pass.
+        if (!self.households.households.is_empty() || crossed_interval(120) || elapsed_ticks >= 120)
+            && now.saturating_sub(self.economy.labor_market.last_pulse_tick) >= 60
+        {
+            self.step_labor_market_adjustment();
         }
         let grocery_sites = self.economy.grocery_sites.clone();
         for shop in &grocery_sites {
@@ -2164,29 +2040,6 @@ impl Sandbox {
                     regional_with_tariff,
                 );
             }
-        }
-
-        // 6. Perishable spoilage (4x slower in powered fridge) -> deposits spoiled waste into LitterBin.
-        let generator = &self.generator;
-        let districts = &self.utilities_sim.districts;
-        let global_power = self.routines.utilities.power_on;
-        let has_power_spoil = |pt: Point| -> bool {
-            let anchor = crate::utilities_sim::district_anchor_for(generator, pt);
-            global_power && districts.get(&anchor).is_none_or(|d| d.power_on)
-        };
-        let spoiled = self
-            .economy
-            .spoilage
-            .advance_spoilage(elapsed_ticks, has_power_spoil);
-        for (site, _item, qty) in spoiled {
-            self.economy.waste.deposit_waste(
-                StoreyPosition {
-                    point: site,
-                    level: 0,
-                },
-                site,
-                qty,
-            );
         }
 
         // 7. Waste collection tied to active sanitation labor (keeping legacy 720-tick fallback
@@ -3123,6 +2976,10 @@ mod tests {
             .seed_site_item(far_home, ItemKind::Bread, 6, false);
         world
             .economy_mut()
+            .spoilage
+            .seed_site_item(far_home, ItemKind::Milk, 1, true);
+        world
+            .economy_mut()
             .toiletry_stocks
             .insert(far_home, ToiletryStock::new(8, 12));
 
@@ -3140,12 +2997,47 @@ mod tests {
         invalid[0].building = workplace;
         assert_eq!(world.evaluate_household_relocations(&invalid), 0);
         assert_eq!(world.households.households[0].home, far.home);
+        world.init_seeded_daily_chain(worker, far_home, Some(workplace));
+        let route_home = |w: &Sandbox| {
+            w.agent_routine(worker)
+                .expect("resident")
+                .chain
+                .as_ref()
+                .expect("assigned chain")
+                .home
+        };
+        for activity in [
+            crate::routines::atomic::AtomicKind::Sleep,
+            crate::routines::atomic::AtomicKind::ChangeClothes,
+        ] {
+            world.start_agent_atomic(worker, activity).expect("at home");
+            assert_eq!(world.evaluate_household_relocations(&offers), 0);
+            assert_eq!(world.households.households[0].home, far.home);
+            assert_eq!(route_home(&world), far_home);
+            assert_eq!(
+                world.economy().spoilage.site_qty(far_home, ItemKind::Bread),
+                6
+            );
+            assert_eq!(world.venue_toiletry_units(far_home), (8, 12));
+            assert_eq!(
+                world
+                    .agent_routine(worker)
+                    .expect("resident")
+                    .active_atomic
+                    .as_ref()
+                    .expect("move deferred until activity finishes")
+                    .kind,
+                activity
+            );
+            assert!(world.abort_agent_atomic(worker, true));
+        }
         let moved = world.evaluate_household_relocations(&offers);
         assert_eq!(
             moved, 1,
             "long-commute household must relocate closer to work"
         );
         assert_eq!(world.households.households[0].building, close_dwelling);
+        assert_eq!(route_home(&world), close.home.point);
         assert_eq!(
             world.economy().spoilage.site_qty(far_home, ItemKind::Bread),
             0
@@ -3156,6 +3048,26 @@ mod tests {
                 .spoilage
                 .site_qty(close.home.point, ItemKind::Bread),
             6
+        );
+        assert!(world.household_ledger().pantry_at(far_home).is_none());
+        assert_eq!(
+            world
+                .household_ledger()
+                .pantry_at(close.home.point)
+                .expect("new pantry")
+                .home,
+            close.home
+        );
+        let milk = world
+            .economy()
+            .spoilage
+            .batches
+            .iter()
+            .find(|b| b.site == close.home.point && b.item == ItemKind::Milk)
+            .expect("milk was moved");
+        assert!(
+            !milk.refrigerated,
+            "an outpost without a refrigerator has ambient storage"
         );
         assert_eq!(world.households.households[0].home, close.home);
         assert_eq!(world.households.households[0].member_slots, [close.home]);
@@ -3356,7 +3268,13 @@ mod tests {
 
     #[test]
     fn wave7_sku_families_everyday_use_and_unified_bag_parity() {
-        assert_eq!(SupplySkuFamily::ALL.len(), 21);
+        assert_eq!(SupplySkuFamily::ALL.len(), 27);
+        for family in SupplySkuFamily::ALL {
+            assert_eq!(
+                SupplySkuFamily::from_item_kind(family.to_item_kind()),
+                family
+            );
+        }
         assert_eq!(SupplySkuFamily::Bedding.to_item_kind(), ItemKind::BedLinens);
         assert_eq!(
             SupplySkuFamily::from_item_kind(ItemKind::BedLinens),

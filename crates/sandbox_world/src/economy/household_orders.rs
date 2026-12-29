@@ -6,30 +6,28 @@
 //! with a locked unit price. Other sales, spoilage, a move or a change in
 //! funds can reduce or cancel the delivery. No phantom business is opened
 //! at the home and retail orders never draw on the bank reserve.
+mod planning;
+
 use super::*;
+use dispatch::Outbound;
 use production::HomeDelivery;
 use rustc_hash::{FxHashMap, FxHashSet};
-
-const STAPLES: [SupplySkuFamily; 5] = [
-    SupplySkuFamily::Bread,
-    SupplySkuFamily::DryPantry,
-    SupplySkuFamily::FreshProduce,
-    SupplySkuFamily::Milk,
-    SupplySkuFamily::CookedMeal,
-];
-
-type Committed = FxHashMap<(Point, SupplySkuFamily), u32>;
 
 fn distance(from: Point, to: Point) -> u32 {
     from.x.abs_diff(to.x).saturating_add(from.y.abs_diff(to.y))
 }
 
 impl HomeDelivery {
+    pub(super) fn cargo(self, family: SupplySkuFamily) -> ItemKind {
+        self.item.unwrap_or_else(|| family.to_item_kind())
+    }
+
     pub(crate) fn agrees_with(
         self,
         order: &FreightReplenishmentOrder,
         meta: &FreightOrderMeta,
     ) -> bool {
+        let item = self.cargo(order.sku_family);
         self.address.point == order.dest
             && order.origin != order.dest
             && order.origin.in_bounds()
@@ -38,7 +36,23 @@ impl HomeDelivery {
             && meta.wholesale_cents == 0
             && self.unit_cents > 0
             && self.unit_cents.checked_mul(i64::from(order.qty)).is_some()
-            && STAPLES.contains(&order.sku_family)
+            // Older saves could put bottled oil on a household truck.
+            // Finish the manifest without counting it as a portion.
+            && (item.supplies_meal() || item == ItemKind::OliveOil)
+            && SupplySkuFamily::from_item_kind(item) == order.sku_family
+    }
+}
+
+fn closed_portions(minute: u16) -> u32 {
+    // Orders leave on the hour. If the next departure misses closing,
+    // reserve the family's meals through the next opening. The regional
+    // crop budget likewise counts two portions per person per day.
+    let role = FacilityRole::Grocery;
+    let (open, close) = role.open_hours();
+    if role.is_open_at_minute(minute) && !role.is_open_at_minute((minute / 60 + 1) * 60) {
+        (2 * u32::from(1440 + open - close)).div_ceil(1440)
+    } else {
+        0
     }
 }
 
@@ -49,14 +63,11 @@ impl Sandbox {
         }
         let minute = self.world_clock().minute_of_day;
         let mut pending = FxHashSet::default();
-        let mut promised = Committed::default();
+        let mut promised = Outbound::from_manifest(&self.economy.production);
         for o in &self.economy.production.freight_orders {
             let Some(meta) = self.economy.production.freight_meta.get(&o.id) else {
                 continue;
             };
-            if !meta.from_regional_gateway {
-                *promised.entry((o.origin, o.sku_family)).or_default() += u32::from(o.qty);
-            }
             if let Some(drop) = meta.home {
                 pending.insert(drop.household);
             }
@@ -76,6 +87,7 @@ impl Sandbox {
             return;
         }
 
+        let plan = planning::Forecast::new(self, minute, shops);
         for h in &self.households.households {
             if pending.contains(&h.id)
                 || h.members.is_empty()
@@ -84,56 +96,23 @@ impl Sandbox {
                         .agents
                         .get(&m.agent)
                         .and_then(|r| r.carried_purchase)
-                        .is_some_and(|(item, qty)| item.is_food() && qty > 0)
+                        .is_some_and(|(item, qty)| item.ready_to_eat() && qty > 0)
                 })
             {
                 continue;
             }
-            let address = h.home;
-            let dest = address.point;
-            let mouths = h.members.len() as u32;
-            let have = self.economy.spoilage.site_food_units(dest);
-            // Allow a round trip before the last shared meal runs out.
-            if have > 2 * mouths || self.economy.is_grocery_truck_blocked(dest) {
-                continue;
-            }
-            let cash = self.economy.accounts.balance(AccountId::Household(h.id));
-            if cash <= 0 {
-                continue;
-            }
-            let need = (4 * mouths).saturating_sub(have).min(24);
-            let Some((metres, origin, sku, unit_cents, qty)) = shops
-                .iter()
-                .filter_map(|&site| {
-                    if site == dest {
-                        return None;
-                    }
-                    STAPLES.into_iter().find_map(|sku| {
-                        let item = sku.to_item_kind();
-                        let stock = self.economy.spoilage.site_qty(site, item);
-                        let unassigned = u32::from(stock)
-                            .saturating_sub(promised.get(&(site, sku)).copied().unwrap_or(0));
-                        let price = self.economy.prices.price_cents(site, item);
-                        if unassigned == 0 || price <= 0 || price > cash {
-                            return None;
-                        }
-                        let units = unassigned
-                            .min(need)
-                            .min((cash / price).min(i64::from(u16::MAX)) as u32)
-                            as u16;
-                        Some((distance(site, dest), site, sku, price, units))
-                    })
-                })
-                .min_by_key(|&(d, site, ..)| (d, site))
+            let Some(planning::Basket {
+                origin,
+                item,
+                unit_cents,
+                qty,
+            }) = plan.select(self, h, &promised)
             else {
                 continue;
             };
-
-            // Give a local shopping errand the first opportunity. Order a
-            // small delivery at the last shared portion if it did not arrive.
-            if metres <= crate::routines::GROCERY_WALK_RANGE && have > mouths {
-                continue;
-            }
+            let address = h.home;
+            let dest = address.point;
+            let sku = SupplySkuFamily::from_item_kind(item);
             let ledger = &mut self.economy.production;
             if let Some(order) = ledger.enqueue_freight_order(origin, dest, sku, qty, now, 0, false)
                 && let Some(meta) = ledger.freight_meta.get_mut(&order.id)
@@ -142,19 +121,15 @@ impl Sandbox {
                     household: h.id,
                     address,
                     unit_cents,
+                    item: (sku.to_item_kind() != item).then_some(item),
                 });
-                *promised.entry((origin, sku)).or_default() += u32::from(qty);
+                promised.reserve(&order, item);
                 pending.insert(h.id);
             }
         }
     }
 
-    pub(super) fn receive_home_order(
-        &mut self,
-        order: FreightReplenishmentOrder,
-        home: HomeDelivery,
-        day: u32,
-    ) {
+    fn home_order_units(&self, order: &FreightReplenishmentOrder, home: HomeDelivery) -> u16 {
         let same_lease = self
             .households
             .home_to_household
@@ -164,13 +139,53 @@ impl Sandbox {
         if !same_lease
             || self.economy.production.role_of(order.origin) != Some(FacilityRole::Grocery)
         {
-            return;
+            return 0;
         }
+        let item = home.cargo(order.sku_family);
         let payer = AccountId::Household(home.household);
         let available = self.economy.accounts.balance(payer).max(0) / home.unit_cents;
-        let qty = self
-            .fulfillable_units(&order, false)
-            .min(available.min(i64::from(u16::MAX)) as u16);
+        self.fulfillable_units(order, item, false)
+            .min(available.min(i64::from(u16::MAX)) as u16)
+    }
+
+    /// An ETA can change a trip decision, never a stock balance. A blocked
+    /// route, lost lease, empty shelf or missing payment voids the estimate.
+    pub(crate) fn expected_pantry_orders(&self) -> FxHashMap<u64, (u32, u16)> {
+        let e = &self.economy;
+        let speed = LaborMarketState::freight_speed_multiplier(
+            e.labor_market.last_freight_staffing_ratio_01,
+        );
+        let mut orders = FxHashMap::default();
+        for order in &e.production.freight_orders {
+            let Some(meta) = e.production.freight_meta.get(&order.id) else {
+                continue;
+            };
+            let Some(home) = meta.home else { continue };
+            if !home.cargo(order.sku_family).ready_to_eat()
+                || !order.in_transit
+                || e.is_grocery_truck_blocked(order.dest)
+            {
+                continue;
+            }
+            let qty = self.home_order_units(order, home);
+            if qty != 0 {
+                let eta =
+                    ((1.0 - order.progress_01) * meta.duration_ticks as f32 / speed).ceil() as u32;
+                orders.insert(home.household, (eta, qty));
+            }
+        }
+        orders
+    }
+
+    pub(super) fn receive_home_order(
+        &mut self,
+        order: FreightReplenishmentOrder,
+        home: HomeDelivery,
+        day: u32,
+    ) {
+        let qty = self.home_order_units(&order, home);
+        let item = home.cargo(order.sku_family);
+        let payer = AccountId::Household(home.household);
         let bill = home.unit_cents * i64::from(qty);
         if qty == 0
             || self
@@ -181,9 +196,12 @@ impl Sandbox {
         {
             return;
         }
-        let item = order.sku_family.to_item_kind();
-        let refrigerated =
-            order.sku_family.is_refrigerated() && self.building_has_power(order.dest);
+        let refrigerated = order.sku_family.is_refrigerated()
+            && self
+                .households
+                .pantry_at(order.dest)
+                .and_then(|h| h.members.first())
+                .is_some_and(|m| self.has_home_fridge(m.agent));
         let moved = self.economy.spoilage.transfer_site_item(
             order.origin,
             order.dest,
@@ -195,33 +213,15 @@ impl Sandbox {
         self.economy
             .venue_demand
             .record_visit(order.origin, FacilityRole::Grocery, day, bill);
-        if self.economy.spoilage.site_qty(order.origin, item)
-            < FacilityRole::Grocery.reorder_threshold(order.sku_family)
+        if item == order.sku_family.to_item_kind()
+            && self.economy.spoilage.site_qty(order.origin, item)
+                < FacilityRole::Grocery.reorder_threshold(order.sku_family)
         {
             let _ = self.maybe_enqueue_replenishment(
                 order.origin,
                 FacilityRole::Grocery,
                 order.sku_family,
             );
-        }
-    }
-
-    /// Quantities can change during transit. Check both ends before a
-    /// transfer of funds. Stock and batch ownership then move together.
-    pub(super) fn fulfillable_units(
-        &self,
-        order: &FreightReplenishmentOrder,
-        imported: bool,
-    ) -> u16 {
-        let item = order.sku_family.to_item_kind();
-        let shelf = &self.economy.spoilage;
-        let space = u16::MAX - shelf.site_qty(order.dest, item);
-        if imported {
-            order.qty.min(space)
-        } else if order.origin == order.dest {
-            0
-        } else {
-            order.qty.min(space).min(shelf.site_qty(order.origin, item))
         }
     }
 }

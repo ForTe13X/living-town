@@ -45,6 +45,13 @@ impl Sandbox {
         fx: &NonGridInteriorFixtures,
         at: StoreyPosition,
     ) -> bool {
+        // A shop or bar on the street can have private flats above it.
+        if matches!(
+            fx.role.use_on_floor(at.level),
+            Role::ResidentialHouse | Role::ApartmentBlock
+        ) {
+            return self.may_rest_at_home(agent, fx.door, at);
+        }
         if fx.role != Role::HotelLodging {
             return true;
         }

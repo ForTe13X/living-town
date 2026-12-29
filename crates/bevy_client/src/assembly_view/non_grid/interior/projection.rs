@@ -24,17 +24,23 @@ pub(super) fn cases(
     for &panel in &hall.screens {
         let fit = kit::Fitted::projection(frame, panel);
         fit.emit(batch, palette);
-        if panel.suspended {
+        // Permanent panels can back onto a glazed bay or the low end of
+        // a partition. Keep both feet within the surveyed panel volume.
+        let (y, length, width) = if panel.suspended {
             let drop = finish.height - panel.top_mm as f32 * MM;
-            for side in [-1., 1.] {
-                fit.frame.block(
-                    batch,
-                    Vec3::new(side * fit.scale.x * 0.67, fit.scale.y + drop * 0.5, 0.),
-                    Vec3::new(0.036, drop, 0.036),
-                    color([0.28, 0.31, 0.33], 1.),
-                    finish.trim.0,
-                );
-            }
+            (fit.scale.y + drop * 0.5, drop, 0.036)
+        } else {
+            let height = panel.bottom_mm as f32 * MM;
+            (-height * 0.5, height, 0.054)
+        };
+        for side in [-1., 1.] {
+            fit.frame.block(
+                batch,
+                Vec3::new(side * fit.scale.x * 0.67, y, 0.),
+                Vec3::new(width, length, width),
+                color([0.28, 0.27, 0.25], 1.),
+                finish.trim.0,
+            );
         }
     }
 }

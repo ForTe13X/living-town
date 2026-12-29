@@ -33,7 +33,6 @@ use crate::{
     routines::atomic::AtomicKind,
 };
 
-const POSITION_WINDOW: usize = 8;
 const NAV_STALL_THRESHOLD: u16 = 10;
 const CRITICAL_NEEDS_THRESHOLD: u16 = 4;
 
@@ -169,9 +168,69 @@ pub struct ExtendedTrackMetrics {
     pub using_vehicle_or_transit: bool,
 }
 
+type Location = (Point, i8);
+
+/// A report can span several changes of venue or activity. Keep the
+/// route through those stops separate from the two timed endpoints
+/// used for distance, dwell, and sample counts.
+#[derive(Clone, Debug, Default)]
+struct DoorwayTrace {
+    recent: VecDeque<Location>,
+    detected: Option<(Location, Location)>,
+    advanced: bool,
+    resting_since: Option<(Location, u64)>,
+}
+
+impl DoorwayTrace {
+    fn record(&mut self, at: Location) {
+        if self.recent.len() == 3 {
+            let a = self.recent[0];
+            let b = self.recent[1];
+            if a == self.recent[2] && b == at && a != b {
+                self.detected.get_or_insert((a, b));
+            }
+            self.recent.pop_front();
+        }
+        self.recent.push_back(at);
+    }
+
+    fn checkpoint(&mut self, at: Location) {
+        if self.recent.back() != Some(&at) {
+            self.record(at);
+            self.advanced = true;
+        }
+    }
+
+    fn activity(&mut self, at: Location, tick: u64, walking: bool) {
+        // The simulation records both ends of an action at the actor's
+        // feet. Keep the dwell when no report falls within that interval.
+        // A series of blocked travel attempts is still one continuous trip.
+        if self
+            .resting_since
+            .is_some_and(|(p, since)| p == at && tick > since.saturating_add(1))
+        {
+            self.recent.clear();
+        }
+        self.checkpoint(at);
+        self.resting_since = (!walking).then_some((at, tick));
+    }
+
+    fn sample(&mut self, at: Location) -> Option<(Location, Location)> {
+        self.resting_since = self.resting_since.filter(|(p, _)| *p == at);
+        // A checkpoint at the endpoint describes the same arrival.
+        // Two whole reports spent standing still break an oscillation.
+        if !self.advanced || self.recent.back() != Some(&at) {
+            self.record(at);
+        }
+        self.advanced = false;
+        self.detected.take()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ResidentDetectorState {
-    recent_tiles: VecDeque<(Point, i8)>,
+    doorway: DoorwayTrace,
+    last_pos: Option<Location>,
     last_tick: Option<u64>,
     stall_streak: u16,
     critical_needs_streak: u16,
@@ -202,7 +261,8 @@ struct ResidentDetectorState {
 impl Default for ResidentDetectorState {
     fn default() -> Self {
         Self {
-            recent_tiles: VecDeque::new(),
+            doorway: DoorwayTrace::default(),
+            last_pos: None,
             last_tick: None,
             stall_streak: 0,
             critical_needs_streak: 0,
@@ -300,6 +360,24 @@ impl LifetimeTrackHarness {
                 using_vehicle_or_transit,
             };
 
+            if let Some(state) = self.states.get_mut(&rep.agent)
+                && let Some(last) = state.last_tick
+                && tick > last.saturating_add(1)
+                && let Some(track) = world.agents.trajectory_of(rep.agent)
+            {
+                for p in track
+                    .iter_chronological()
+                    // These are pre-movement samples. Include departure
+                    // at this tick before observing the resulting position.
+                    .filter(|p| p.tick > last && p.tick <= tick)
+                {
+                    state.doorway.activity(
+                        (Point::new(p.x, p.y), p.level),
+                        p.tick,
+                        p.atomic == crate::agents::atomic_code::COMMUTE,
+                    );
+                }
+            }
             let ev = self.observe_sample_extended(
                 &rep,
                 tick,
@@ -383,12 +461,8 @@ impl LifetimeTrackHarness {
         ext: ExtendedTrackMetrics,
     ) -> Vec<AnomalyEvent> {
         let st = self.states.entry(rep.agent).or_default();
-        let prev_pos = st.recent_tiles.back().copied();
+        let prev_pos = st.last_pos.replace((pos, level));
         let prev_tick = st.last_tick;
-        st.recent_tiles.push_back((pos, level));
-        if st.recent_tiles.len() > POSITION_WINDOW {
-            st.recent_tiles.pop_front();
-        }
         st.last_tick = Some(tick);
         st.distinct_tiles.insert((pos.x, pos.y, level));
         st.samples += 1;
@@ -473,23 +547,16 @@ impl LifetimeTrackHarness {
             detected.push(event);
         };
 
-        // Detector 1: DoorwayPingPong (`A -> B -> A -> B` oscillation over last 4 samples).
-        if st.recent_tiles.len() >= 4 {
-            let n = st.recent_tiles.len();
-            let a = st.recent_tiles[n - 4];
-            let b = st.recent_tiles[n - 3];
-            let c = st.recent_tiles[n - 2];
-            let d = st.recent_tiles[n - 1];
-            if a == c && b == d && a != b {
-                emit(
-                    AnomalyKind::DoorwayPingPong,
-                    format!(
-                        "oscillating between ({},{},L{}) and ({},{},L{})",
-                        a.0.x, a.0.y, a.1, b.0.x, b.0.y, b.1
-                    ),
-                    st,
-                );
-            }
+        // Detector 1 includes visits between sparse observations.
+        if let Some((a, b)) = st.doorway.sample((pos, level)) {
+            emit(
+                AnomalyKind::DoorwayPingPong,
+                format!(
+                    "oscillating between ({},{},L{}) and ({},{},L{})",
+                    a.0.x, a.0.y, a.1, b.0.x, b.0.y, b.1
+                ),
+                st,
+            );
         }
 
         // Detector 2: NavStall (stationary for >= 10 samples while actively in transit/commuting).
@@ -662,8 +729,10 @@ fn is_indoor_only_atomic(kind: AtomicKind) -> bool {
             | AtomicKind::MakeCoffeeElectric
             | AtomicKind::MakeCoffeeMokaPot
             | AtomicKind::PrepareBreakfast
+            | AtomicKind::Kitchen(_)
             | AtomicKind::PrepareBreakfastVariant(_)
             | AtomicKind::ChangeClothes
+            | AtomicKind::WashHands
             | AtomicKind::BrushTeeth
             | AtomicKind::Sleep
     )
@@ -690,6 +759,47 @@ mod tests {
             workplace: Some(Point::new(40, 40)),
             dinner_minute: 19 * 60,
         }
+    }
+
+    #[test]
+    fn an_action_between_reports_interrupts_an_oscillation_but_a_queue_does_not() {
+        let a = (Point::new(4, 3), 1);
+        let b = (Point::new(5, 3), 1);
+        for walking in [false, true] {
+            let mut trace = DoorwayTrace::default();
+            trace.sample(a);
+            trace.activity(b, 3, true);
+            trace.activity(a, 4, walking);
+            trace.activity(a, 15, true);
+            assert_eq!(trace.sample(b), walking.then_some((a, b)));
+        }
+    }
+
+    #[test]
+    fn intervening_stops_distinguish_a_return_trip_from_a_loop_between_reports() {
+        let a = (Point::new(1, 2), 0);
+        let b = (Point::new(0, 2), 0);
+        for shelter in [(Point::new(0, 3), 0), (a.0, 1)] {
+            let mut trace = DoorwayTrace::default();
+            assert_eq!(trace.sample(a), None);
+            trace.checkpoint(b);
+            trace.checkpoint(shelter);
+            assert_eq!(trace.sample(b), None);
+            assert_eq!(trace.sample(a), None);
+            assert_eq!(trace.sample(b), None);
+        }
+        let mut trace = DoorwayTrace::default();
+        trace.sample(a);
+        // An entire loop between two matching endpoints is still a fault.
+        for stop in [b, a, b, a] {
+            trace.checkpoint(stop);
+        }
+        assert_eq!(trace.sample(a), Some((a, b)));
+        assert_eq!(trace.sample(a), None);
+        for stop in [b, a] {
+            trace.sample(stop);
+        }
+        assert_eq!(trace.sample(b), Some((a, b)));
     }
 
     #[test]

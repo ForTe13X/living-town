@@ -1,14 +1,12 @@
 //! Shared costs for street searches. Entries guide the search only. Every
 //! step is checked again against the live world as the actor takes it.
+use crate::walkability::GroundLink;
 use crate::{
     Sandbox,
     agents::AgentId,
     nav::{BoundedLru, ParkingIndex},
 };
-use worldgen::{
-    CHUNK_SIZE, ChunkCoord, Point, geom::facing_between, regional::access::TownPassage,
-    storeys::StoreyPosition,
-};
+use worldgen::{CHUNK_SIZE, ChunkCoord, Point, geom::facing_between};
 
 const AREA: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
 const UNKNOWN: u8 = 0;
@@ -51,25 +49,10 @@ impl WalkingCosts {
     }
 
     fn shared_cost(world: &Sandbox, from: Point, to: Point) -> u8 {
-        // An entrance depends on the destination, and every latch has its
-        // own access rules. Never memoize permission to pass either one.
-        let ground = |point| StoreyPosition { point, level: 0 };
-        match world.town_passage(from, to, 0) {
-            TownPassage::Enter(_) => return INDIVIDUAL,
-            TownPassage::Blocked => return BLOCKED,
-            TownPassage::Inside | TownPassage::Exit => {}
-            TownPassage::Unclaimed => {
-                if (world.effective_building_id_at(from).is_some()
-                    || world.effective_building_id_at(to).is_some())
-                    && world.door_on_step(ground(from), ground(to)).is_some()
-                {
-                    return INDIVIDUAL;
-                }
-            }
-        }
-        match world.ground_step_plan(None, from, to, from, None, None) {
-            Some(edge) if edge.closed_door.is_some() => INDIVIDUAL,
-            Some(edge) => edge.cost.clamp(1, u32::from(INDIVIDUAL - 1)) as u8,
+        match world.ground_link(from, to, false, None, None) {
+            Some(GroundLink::Door { .. } | GroundLink::Entrance(_)) => INDIVIDUAL,
+            Some(GroundLink::Room) => crate::nav::SIDEWALK_BASE_STEP_COST as u8,
+            Some(GroundLink::Walk(cost)) => cost.clamp(1, u32::from(INDIVIDUAL - 1)) as u8,
             None => BLOCKED,
         }
     }
@@ -82,6 +65,9 @@ impl WalkingCosts {
         to: Point,
         goal: Point,
     ) -> Option<u32> {
+        if world.floor_in_use(to, 0) {
+            return None;
+        }
         // Keep the cached terrain cost independent of guest identities
         // and never remember a refusal after a key is handed back.
         if to == goal || !world.guest_may_cross(None, from, to, 0) {
@@ -102,6 +88,54 @@ impl WalkingCosts {
             BLOCKED => None,
             INDIVIDUAL => world.actor_step_cost(actor, from, to, goal),
             n => Some(u32::from(n)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_warm_route_never_treats_the_first_opening_as_permanent() {
+        for seed in [42, 573114, 99173] {
+            let mut world = Sandbox::new(seed);
+            let id = world.ensure_player_agent();
+            let door = world.first_outpost();
+            let (from, target) = crate::nav::DIRS
+                .iter()
+                .find_map(|&(dx, dy, _)| {
+                    let outside = Point::new(door.x + dx, door.y + dy);
+                    let inside = Point::new(door.x - dx, door.y - dy);
+                    (world.effective_building_id_at(inside) == Some(door)
+                        && world.effective_building_id_at(outside).is_none()
+                        && world.is_walkable(outside))
+                    .then_some((outside, inside))
+                })
+                .expect("both sides of the entrance");
+            assert!(world.move_near_outdoor(from, 0));
+            let mut costs = WalkingCosts::default();
+            costs.sync(&world);
+            let mut prices = Vec::new();
+            for open in [false, true, false] {
+                assert_eq!(world.door_open(door), open);
+                let now = world.actor_step_cost(id, from, door, target).expect("door");
+                assert_eq!(costs.cost(&world, id, from, door, target), Some(now));
+                prices.push(now);
+                if prices.len() < 3 {
+                    let action = world.interact(door);
+                    assert_eq!(
+                        action,
+                        if open {
+                            crate::ActionResult::DoorClosed
+                        } else {
+                            crate::ActionResult::DoorOpened
+                        }
+                    );
+                }
+            }
+            assert_eq!(prices[0], prices[1] + 1);
+            assert_eq!(prices[2], prices[0]);
         }
     }
 }

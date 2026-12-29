@@ -108,21 +108,37 @@ struct Spray {
 
 impl Spray {
     fn draw(&self, mesh: &mut Sprays, limits: Limits) {
+        self.arc(mesh, limits, 0.12, 0.18);
+    }
+
+    /// Two curved segments per leafy fan, shared between detail levels.
+    /// Adjacent forks roll in different directions, exposing the silhouette
+    /// from below while leaving gaps between the main branches.
+    fn leafy(&self, mesh: &mut Sprays, limits: Limits) {
+        let phase = (self.root.y * 1.8 + self.yaw * 2.34).sin();
+        self.arc(mesh, limits, 0.26 + 0.09 * phase, 0.40 + 0.14 * phase);
+    }
+
+    fn arc(&self, mesh: &mut Sprays, limits: Limits, arch: f32, roll: f32) {
         let out = direction(self.yaw);
         let across = direction(self.yaw + FRAC_PI_2);
         let bend = 0.09 * self.yaw.sin();
-        let twist = 0.18 * (3.0 * self.yaw).cos();
+        let twist = roll * (3.0 * self.yaw).cos();
         let first = mesh.positions.len() as u32;
         for t in [0., 0.52, 1.] {
             let arc = 4. * t * (1. - t);
             let center = self.root
                 + out * (self.reach * t)
                 + across * (bend * t * t)
-                + Vec3::Y * (self.rise * t + 0.12 * self.width * arc);
+                + Vec3::Y * (self.rise * t + arch * self.width * arc);
             for side in [-1., 1.] {
                 let edge = Vec3::Y * (twist * (0.25 + t));
                 let point = limits.keep(center + (across * 0.5 + edge) * (side * self.width));
-                let normal = (Vec3::Y - out * (self.rise * 0.38) + across * (twist + side * 0.19))
+                // Bias the outer leaves away from the branch axis to give
+                // the clump a lit shoulder without a discontinuous normal.
+                let normal = (Vec3::Y
+                    + out * (arch * (2. * t - 0.6) - 0.38 * self.rise)
+                    + across * (side * 0.29 - twist * 0.55))
                     .normalize();
                 mesh.positions.push(point.to_array());
                 mesh.uv.push([(side + 1.) * 0.5, 1. - t]);
@@ -469,8 +485,16 @@ fn build(
         } else {
             bark.tube(&bough, if near { 7 } else { 5 }, yaw, 0.91, limits);
         }
-        let leaf_width = (if oak { 0.86 } else { 0.65 }) * (1.16 - 0.33 * start) * crown_spread;
-        let leaf_reach = (if oak { 0.70 } else { 0.62 }) * crown_spread;
+        let bulk = if near {
+            1.0
+        } else if far {
+            1.32
+        } else {
+            1.17
+        };
+        let leaf_width =
+            (if oak { 1.12 } else { 0.86 }) * (1.19 - 0.32 * start) * crown_spread * bulk;
+        let leaf_reach = (if oak { 0.93 } else { 0.76 }) * crown_spread;
         for fork in [-1., 1.] {
             let twig_yaw = yaw + fork * (0.88 + 0.11 * yaw.cos());
             let crotch = elbow.lerp(tip, 0.40);
@@ -492,49 +516,45 @@ fn build(
                 Spray {
                     root: crotch,
                     yaw: yaw + fork * 1.44,
-                    width: leaf_width * 0.86,
-                    reach: leaf_reach * 0.92,
-                    rise: if oak { 0.13 } else { -0.20 },
+                    width: leaf_width * 0.93,
+                    reach: leaf_reach * 0.97,
+                    rise: if oak { -0.25 } else { -0.39 },
                     shade: 0.74,
                 }
-                .draw(&mut crown, limits);
+                .leafy(&mut crown, limits);
                 Spray {
                     root: tiplet,
                     yaw: twig_yaw - fork * 0.79,
                     width: leaf_width * 0.77,
                     reach: leaf_reach * 0.69,
-                    rise: if oak { 0.32 } else { 0.17 },
+                    rise: 0.47 + 0.21 * twig_yaw.cos(),
                     shade: 0.98,
                 }
-                .draw(&mut crown, limits);
+                .leafy(&mut crown, limits);
             } else if !far && fork > 0. {
                 bark.tube(&[(crotch, 0.026), (twig, 0.004)], 3, twig_yaw, 0.87, limits);
             }
             Spray {
                 root: twig,
                 yaw: twig_yaw + fork * 0.22,
-                width: leaf_width * if far { 1.26 } else { 1. },
-                reach: leaf_reach * 0.87,
-                rise: if matches!(form, Some(CrownForm::Spreading)) && !oak {
-                    -0.35 + 0.40 * start
-                } else if oak {
-                    0.22 + 0.21 * start
-                } else {
-                    -0.24 + 0.39 * start
-                },
+                width: leaf_width,
+                reach: leaf_reach,
+                rise: (if oak { -0.39 } else { -0.6 })
+                    + 0.48 * start
+                    + 0.29 * (yaw + fork * 1.34).sin(),
                 shade: 0.88 + 0.12 * start,
             }
-            .draw(&mut crown, limits);
+            .leafy(&mut crown, limits);
         }
         Spray {
             root: elbow.lerp(tip, 0.68),
             yaw: yaw + 0.29 * (yaw + phase).sin(),
             width: leaf_width * 1.08,
             reach: leaf_reach * 1.20,
-            rise: if oak { 0.43 } else { 0.20 },
+            rise: (if oak { 0.48 } else { 0.23 }) + 0.20 * yaw.cos(),
             shade: 1.,
         }
-        .draw(&mut crown, limits);
+        .leafy(&mut crown, limits);
         if near {
             Spray {
                 root: elbow,
@@ -544,7 +564,7 @@ fn build(
                 rise: 0.27,
                 shade: 0.76 + 0.17 * start,
             }
-            .draw(&mut crown, limits);
+            .leafy(&mut crown, limits);
         }
     }
     let crest = if near { 8 } else { 5 };
@@ -552,12 +572,12 @@ fn build(
         Spray {
             root: spine(0.84 + 0.13 * i as f32 / crest as f32),
             yaw: phase + i as f32 * 2.39996,
-            width: if oak { 0.89 } else { 0.71 },
-            reach: if oak { 0.82 } else { 0.59 },
+            width: (if oak { 1.07 } else { 0.84 }) * crown_spread,
+            reach: (if oak { 0.98 } else { 0.78 }) * crown_spread,
             rise: 0.43 + 0.17 * i as f32 / crest as f32,
             shade: 0.91 + 0.08 * i as f32 / crest as f32,
         }
-        .draw(&mut crown, limits);
+        .leafy(&mut crown, limits);
     }
     (bark.mesh(), crown.mesh())
 }

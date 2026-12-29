@@ -165,15 +165,6 @@ pub(crate) fn in_shop(exp: &Expedition) -> bool {
         && exp.world.active_building_kind() == Some(worldgen::BuildingKind::Shop)
 }
 
-/// The map explorer is placed at pad height. The skinned body uses sole height.
-pub(super) fn sole_offset(exp: &Expedition) -> Vec3 {
-    if in_shop(exp) && exp.world.player_level() == 0 && !exp.force_exterior {
-        Vec3::Y * crate::assembly_view::FINISHED_FLOOR
-    } else {
-        Vec3::ZERO
-    }
-}
-
 /// Visible panels and their actions must agree during both the reach and the reply.
 pub(crate) fn performing(exp: &Expedition) -> bool {
     exp.visit.open()

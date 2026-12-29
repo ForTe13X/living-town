@@ -170,6 +170,7 @@ fn atomic_name(kind: AtomicKind) -> &'static str {
         AtomicKind::DrinkTea => "DrinkTea",
         AtomicKind::DrinkWater => "DrinkWater",
         AtomicKind::PrepareBreakfast => "PrepareBreakfast",
+        AtomicKind::Kitchen(_) => "Kitchen",
         AtomicKind::PrepareBreakfastVariant(_) => "PrepareBreakfastVariant",
         AtomicKind::EatMeal => "EatMeal",
         AtomicKind::ChangeClothes => "ChangeClothes",
@@ -182,6 +183,8 @@ fn atomic_name(kind: AtomicKind) -> &'static str {
         AtomicKind::LeisureActivity(_) => "LeisureActivity",
         AtomicKind::WatchShow => "WatchShow",
         AtomicKind::SitQuietly => "SitQuietly",
+        AtomicKind::WashHands => "WashHands",
+        AtomicKind::WashGarment => "WashGarment",
         AtomicKind::BrushTeeth => "BrushTeeth",
         AtomicKind::SetAlarm => "SetAlarm",
         AtomicKind::Sleep => "Sleep",
@@ -201,10 +204,13 @@ fn is_stationary_atomic(kind: AtomicKind) -> bool {
             | AtomicKind::DrinkTea
             | AtomicKind::DrinkWater
             | AtomicKind::PrepareBreakfast
+            | AtomicKind::Kitchen(_)
             | AtomicKind::PrepareBreakfastVariant(_)
             | AtomicKind::EatMeal
             | AtomicKind::ChangeClothes
             | AtomicKind::LunchBreak
+            | AtomicKind::WashHands
+            | AtomicKind::WashGarment
             | AtomicKind::BrushTeeth
             | AtomicKind::SetAlarm
             | AtomicKind::Sleep

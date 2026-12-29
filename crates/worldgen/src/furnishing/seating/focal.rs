@@ -89,6 +89,7 @@ impl Program<'_> {
     pub(super) fn furnish(
         self,
         f: &mut FloorPlan,
+        stairs: &[StairFlight],
         room: &BTreeSet<Point>,
         main: &mut SeatingGroup,
         occupied: &mut BTreeMap<Point, PropRole>,
@@ -97,6 +98,7 @@ impl Program<'_> {
         let mut fit = Fit {
             program: self,
             f,
+            stairs,
             room,
             occupied,
             protected,
@@ -122,6 +124,7 @@ impl Program<'_> {
 struct Fit<'a> {
     program: Program<'a>,
     f: &'a mut FloorPlan,
+    stairs: &'a [StairFlight],
     room: &'a BTreeSet<Point>,
     main: &'a mut SeatingGroup,
     occupied: &'a mut BTreeMap<Point, PropRole>,
@@ -233,7 +236,7 @@ impl Fit<'_> {
         let (_, slot) = candidates.into_iter().find(|(_, s)| {
             solid.contains(&s.point)
                 || super::super::room_fit::contacts_connected(
-                    self.f,
+                    self.f.passages(self.stairs),
                     s.point,
                     &solid,
                     &BTreeSet::from([s.point]),

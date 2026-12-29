@@ -21,15 +21,18 @@ impl District {
             world.routines.unit_index.register(unit);
             world
                 .routines
-                .home_floors
-                .insert(unit.home, unit.floor.clone());
+                .home_leases
+                .insert(unit.home, unit.lease.clone());
         }
         let occupied: FxHashSet<_> = world.households.households.iter().map(|h| h.home).collect();
         let pantries: FxHashSet<_> = occupied.iter().map(|p| p.point).collect();
         dwellings.retain(|lot| {
             !pantries.contains(&lot.home.point)
-                && !lot.floor.positions().any(|p| occupied.contains(&p))
+                && !lot.has_local_household(world)
+                && !lot.lease.positions().any(|p| occupied.contains(&p))
         });
+        let mut openings = self.openings(world).into_iter().peekable();
+        let mut interests = rustc_hash::FxHashMap::default();
         if self.urban {
             let spec = urban_demographics::demographics_spec();
             let mut pool = dwellings;
@@ -50,7 +53,9 @@ impl District {
                 h ^= h >> 27;
                 draw_idx += 1;
 
-                let sample_pt = pool[(h as usize) % pool.len()].building;
+                let sample_pt = openings
+                    .peek()
+                    .map_or_else(|| pool[(h as usize) % pool.len()].building, |p| p.site);
                 let (s_center, s_rad, s_kind, s_base) = settlements_meta
                     .iter()
                     .copied()
@@ -91,15 +96,15 @@ impl District {
                     provisional_t,
                 );
 
-                let window = pool.len().min(12);
+                let opportunity = ages
+                    .iter()
+                    .any(|a| (18..65).contains(a))
+                    .then(|| openings.peek().copied())
+                    .flatten();
                 let mut best_pos = None;
                 let mut best_score = f64::NEG_INFINITY;
-                for (wi, lot) in pool
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, lot)| lot.fits(ages.len()))
-                    .take(window)
-                {
+                for wi in super::offers::shortlist(&pool, ages.len(), opportunity) {
+                    let lot = &pool[wi];
                     let b_pt = lot.building;
                     let d_pt = lot.district;
                     let beds = lot.beds;
@@ -171,30 +176,30 @@ impl District {
                     .skip((draw_idx as usize) % third_places.len().max(1))
                     .take(3)
                     .collect();
-                if world
-                    .households
-                    .generate_ipf_household_with_slots(
-                        seed,
-                        lot.building,
-                        lot.home,
-                        &lot.slots,
-                        lot.district,
-                        lot.beds,
-                        sub_kind,
-                        quintile,
-                        monthly_income,
-                        &ages,
-                        owns_home,
-                        has_car,
-                        hh_culture,
-                        school,
-                        workplaces,
-                        fav_third,
-                        &mut world.agents,
-                        &mut world.social,
-                    )
-                    .is_some()
-                {
+                if let Some(index) = world.households.generate_ipf_household_with_slots(
+                    seed,
+                    lot.building,
+                    lot.home,
+                    &lot.slots,
+                    lot.district,
+                    lot.beds,
+                    sub_kind,
+                    quintile,
+                    monthly_income,
+                    &ages,
+                    owns_home,
+                    has_car,
+                    hh_culture,
+                    school,
+                    workplaces,
+                    fav_third,
+                    &mut world.agents,
+                    &mut world.social,
+                ) {
+                    if let Some(plan) = opportunity {
+                        interests.insert(world.households.households[index].home, plan);
+                        openings.next();
+                    }
                     let entry = district_cultures.entry(lot.district).or_insert([0; 5]);
                     entry[hh_culture as usize] += 1;
                 }
@@ -211,7 +216,7 @@ impl District {
             } else {
                 introduce_newcomers(world, previous);
             }
-            for lot in pool.into_iter().take(64) {
+            for lot in pool.into_iter().take(super::VACANCY_BUFFER) {
                 let offer = urban_demographics::DwellingOffer {
                     building: lot.building,
                     bedrooms: lot.beds,
@@ -226,18 +231,20 @@ impl District {
                 world.economy.labor_market.register_vacant_dwelling(offer);
             }
         } else {
-            let mut leftover_dwellings = Vec::new();
-            for lot in dwellings {
-                if !lot.fits(households::planned_members(seed, lot.home, lot.beds)) {
-                    continue;
-                }
-                if world.agents.len() >= target_agents {
-                    if leftover_dwellings.len() < 64 {
-                        leftover_dwellings.push(lot);
-                    }
-                    continue;
-                }
-                world.households.generate_household_with_slots(
+            dwellings.retain(|lot| lot.planned_population(seed).is_some());
+            // Here family composition is a property of the address. Keep
+            // the opening while a retired household takes a nearby unit.
+            // Reverse once so towns without a survey of fitted employers
+            // retain their original move-in order.
+            dwellings.reverse();
+            while world.agents.len() < target_agents && !dwellings.is_empty() {
+                let lot = if let Some(&job) = openings.peek() {
+                    let index = super::offers::closest(&dwellings, job);
+                    dwellings.swap_remove(index)
+                } else {
+                    dwellings.pop().expect("available home")
+                };
+                if let Some(index) = world.households.generate_household_with_slots(
                     seed,
                     lot.building,
                     lot.home,
@@ -247,9 +254,19 @@ impl District {
                     workplaces,
                     &mut world.agents,
                     &mut world.social,
-                );
+                ) {
+                    let family = &world.households.households[index];
+                    if family
+                        .members
+                        .iter()
+                        .any(|m| m.bracket == households::AgeBracket::Adult)
+                        && let Some(job) = openings.next()
+                    {
+                        interests.insert(family.home, job);
+                    }
+                }
             }
-            for lot in leftover_dwellings {
+            for lot in dwellings.into_iter().rev().take(super::VACANCY_BUFFER) {
                 let offer = urban_demographics::DwellingOffer {
                     building: lot.building,
                     bedrooms: lot.beds,
@@ -264,6 +281,7 @@ impl District {
                 world.economy.labor_market.register_vacant_dwelling(offer);
             }
         }
+        self.interests = interests;
     }
 }
 

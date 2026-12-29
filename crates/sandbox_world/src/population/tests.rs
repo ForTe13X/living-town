@@ -65,7 +65,7 @@ fn a_repeat_or_a_larger_census_never_reopens_existing_accounts_or_stores() {
         let mut sleepers = FxHashSet::default();
         for h in &w.households.households {
             assert!(pantries.insert(h.home.point));
-            let floor = &w.routines.home_floors[&h.home];
+            let floor = &w.routines.home_leases[&h.home];
             for i in 0..h.members.len() {
                 let rest = floor.rest_for(i).expect("room for the whole family");
                 assert!(floor.contains(rest) && sleepers.insert(rest));
@@ -104,8 +104,8 @@ fn both_saves_resume_destination_order_clocks_and_unloaded_households() {
         assert_eq!(restored.agents.len(), loaded);
         assert_eq!(restored.routines.venues, w.routines.venues);
         assert_eq!(
-            restored.routines.last_labor_pulse_tick,
-            w.routines.last_labor_pulse_tick
+            restored.economy.labor_market.last_pulse_tick,
+            w.economy.labor_market.last_pulse_tick
         );
         assert_eq!(
             restored.routines.last_utility_fault_tick,
@@ -283,10 +283,16 @@ fn parallel_fitting_preserves_leases_jobs_and_the_order_of_service_ids() {
         }
         posts.sort_by_key(|p| p.0);
         assert!(posts.len() >= 160);
-        (w.households.households, posts)
+        (
+            w.households.households,
+            posts,
+            w.routines.venues.public_restrooms,
+        )
     };
-    let (single, a) = open(1);
-    let (parallel, b) = open(4);
+    let (single, a, a_sites) = open(1);
+    let (parallel, b, b_sites) = open(4);
+    assert!(!a_sites.is_empty());
+    assert_eq!(a_sites, b_sites);
     assert_eq!(single.len(), parallel.len());
     for (one, many) in single.iter().zip(&parallel) {
         assert_eq!(one, many);
@@ -295,4 +301,185 @@ fn parallel_fitting_preserves_leases_jobs_and_the_order_of_service_ids() {
     for (one, many) in a.iter().zip(&b) {
         assert_eq!(one, many);
     }
+}
+
+#[test]
+fn a_town_workday_supplies_real_jobs_that_reach_a_machine_and_settle() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use worldgen::regional::RegionalWorld;
+    for seed in [42, 573114, 99173] {
+        let region = RegionalWorld::load_or_build_cached(seed, 400).unwrap();
+        let start = region.non_grid_start_point();
+        let mut w = Sandbox::from_region_at(region, start).expect("town");
+        w.set_clock_minute_of_day(7 * 60);
+        w.populate_regional_living_world(96);
+        let mut trades = BTreeSet::new();
+        let mut workers = BTreeMap::new();
+        for h in w.households() {
+            for m in &h.members {
+                if let Some(door) = m.workplace
+                    && let Some(role) = w.economy.production.role_of(door)
+                    && role.production_line().is_some()
+                {
+                    assert_eq!(m.bracket, crate::households::AgeBracket::Adult);
+                    trades.insert(role);
+                    workers.insert(m.agent.0, door);
+                }
+            }
+        }
+        assert!(trades.len() >= 3, "{seed} {trades:?}");
+        let mut seen = BTreeMap::new();
+        let mut made = None;
+        for elapsed in 0..720 {
+            if elapsed == 60 {
+                for (&slot, &site) in &workers {
+                    let id = crate::agents::AgentId(slot);
+                    let hire = w.households.member_of_agent(id).unwrap();
+                    assert_eq!(hire.workplace, Some(site));
+                    assert!(
+                        !w.agent_routine(id)
+                            .unwrap()
+                            .available_to_transfer(w.world_clock(), false)
+                    );
+                }
+            }
+            for (&slot, &site) in &workers {
+                let worker = crate::agents::AgentId(slot);
+                if let Some(session) = w.agent_work_session(worker)
+                    && session.site == site
+                {
+                    assert_eq!(w.agent_position(worker), session.post);
+                    assert!(session.wage_cents > 0);
+                    seen.entry(slot)
+                        .or_insert_with(|| w.agent_routine(worker).unwrap().work_shifts_completed);
+                }
+                if let Some(&before) = seen.get(&slot)
+                    && w.agent_routine(worker).unwrap().work_shifts_completed > before
+                    && w.economy.production.factories[&site].total_produced > 0
+                {
+                    made = Some((slot, site));
+                    break;
+                }
+            }
+            if made.is_some() && elapsed >= 60 {
+                break;
+            }
+            w.advance_time(crate::WORLD_TICK);
+        }
+        assert!(made.is_some(), "{seed} {trades:?}, operators {seen:?}");
+        assert!(w.economy.spoilage.check_item_conservation().is_ok());
+        eprintln!(
+            "{seed} {} jobs in {} trades, first paid production {made:?}",
+            workers.len(),
+            trades.len()
+        );
+    }
+}
+
+#[test]
+fn the_first_review_survives_midnight_and_both_save_formats() {
+    use crate::{clock::ShiftTemplate, economy::FacilityRole};
+    let mut town = Sandbox::new(731);
+    town.set_clock_minute_of_day(18 * 60);
+    let id = town.ensure_player_agent();
+    town.init_seeded_daily_chain(id, town.player(), Some(Point::new(12, 8)));
+    let clock = town.world_clock();
+    let state = town.routines.agents.get_mut(&id).unwrap();
+    state.chain.as_mut().unwrap().shift = ShiftTemplate::Night;
+    state.accept_post(id, Some(FacilityRole::Hotel), clock);
+    let mut binary = town
+        .restore_matching_binary(&town.to_binary().unwrap())
+        .unwrap();
+    let mut json = town
+        .restore_matching_json(&town.to_json().unwrap())
+        .unwrap();
+    for w in [&mut town, &mut binary, &mut json] {
+        let mut time = w.world_clock();
+        let state = w.agent_routine(id).unwrap();
+        assert!(!state.available_to_transfer(time, false));
+        assert!(state.available_to_transfer(time, true));
+        time.advance_ticks(13 * 60 - 1);
+        assert!(!state.available_to_transfer(time, false));
+        time.advance_ticks(1);
+        assert!(state.available_to_transfer(time, false));
+        time.advance_ticks(16 * 60);
+        assert!(!state.available_to_transfer(time, false));
+        // A last-minute hire must receive a full opportunity tomorrow.
+        time.advance_ticks(7 * 60 + 15);
+        let state = w.routines.agents.get_mut(&id).unwrap();
+        state.accept_post(id, Some(FacilityRole::Hotel), time);
+        time.advance_ticks(45);
+        assert!(!state.available_to_transfer(time, false));
+        time.advance_ticks(24 * 60);
+        assert!(state.available_to_transfer(time, false));
+    }
+}
+
+#[test]
+fn vacancies_draw_from_the_whole_neighbourhood_in_any_survey_order() {
+    use crate::{economy::FacilityRole, households::AgeBracket};
+    let mut tested = 0;
+    for (version, seed, target) in [(215, 42, 768), (300, 573114, 160), (400, 99173, 96)] {
+        let mut w = Sandbox::new_region_version(seed, version).expect("district");
+        w.ensure_player_agent();
+        let mut district = District::survey(&w, target);
+        district.move_in(&mut w, target);
+        district.open_facilities(&mut w);
+        let roster = |d: &District| {
+            let mut hires = d
+                .recruit(&w, 0)
+                .into_iter()
+                .map(|(id, job)| (id.0, job.site, job.role))
+                .collect::<Vec<_>>();
+            hires.sort_unstable();
+            hires
+        };
+        let hires = roster(&district);
+        assert!(!hires.is_empty());
+        district.employers.reverse();
+        assert_eq!(hires, roster(&district));
+        // Advertise one shop on its own. The two closest eligible applicants
+        // may belong to households at either end of the census.
+        district.interests.clear();
+        for shop in std::mem::take(&mut district.employers)
+            .into_iter()
+            .filter(|p| p.role == FacilityRole::Grocery)
+        {
+            let mut eligible = Vec::new();
+            for h in w.households() {
+                for (i, m) in h.members.iter().enumerate() {
+                    let slot = h.slot_for_member(i);
+                    let distance = slot.point.x.abs_diff(shop.site.x)
+                        + slot.point.y.abs_diff(shop.site.y)
+                        + u32::from(slot.level.unsigned_abs());
+                    if m.bracket == AgeBracket::Adult && distance <= offers::WALK_LIMIT {
+                        eligible.push((distance, m.stable_id, m.agent.0));
+                    }
+                }
+            }
+            eligible.sort_unstable();
+            let count = usize::from(w.economy.venue_demand.staffing_target(shop.site, shop.role));
+            district.employers = vec![shop];
+            let mut expected: Vec<_> = eligible
+                .iter()
+                .take(count)
+                .map(|x| (x.2, shop.site, shop.role))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(roster(&district), expected);
+            tested += usize::from(!expected.is_empty());
+            if version == 215 {
+                let hired: Vec<_> = hires.iter().filter(|v| v.1 == shop.site).collect();
+                assert!(!hired.is_empty());
+                assert!(
+                    hired
+                        .iter()
+                        .all(|v| eligible.iter().any(|e| e.2 == v.0 && e.0 <= 80)),
+                    "neighbours overlooked at {:?} {hired:?}",
+                    shop.site
+                );
+            }
+        }
+    }
+    assert!(tested >= 5);
 }

@@ -57,11 +57,26 @@ pub(in crate::assembly_view) fn grip(
     item: ItemKind,
 ) -> Option<Vec3> {
     let plan = world.active_building_plan()?;
-    let index = plans(plan, before.at.level).find_map(|room| {
-        room.storage
-            .iter()
-            .position(|bay| bay.slot.point == before.at.point)
-    })?;
+    if before.role != PropRole::Shelf || before.room != RoomKind::Rest {
+        return None;
+    }
+    use inhabited::stock::FittedTop;
+    let top = if let sandbox_world::WorldSource::Region(r) = world.worldgen()
+        && r.floor_fixtures(plan, before.at.level)
+            .bed_at(before.at.point)
+            .is_some_and(|bed| bed.overhead.is_some())
+    {
+        FittedTop::LinenBridge
+    } else {
+        let index = plans(plan, before.at.level).find_map(|room| {
+            room.storage
+                .iter()
+                .position(|bay| bay.slot.point == before.at.point)
+        })?;
+        FittedTop::BedroomStorage {
+            hanging: index != 0,
+        }
+    };
     let after = world
         .stock_within_reach()
         .into_iter()
@@ -77,7 +92,7 @@ pub(in crate::assembly_view) fn grip(
     } else {
         &after
     };
-    let contact = inhabited::stock::bedroom_storage_grip(index != 0, &source.stacks, item)?;
+    let contact = inhabited::stock::bedroom_storage_grip(top, &source.stacks, item)?;
     Some(ground(before.at.point) - ground(world.player()) + room_turn(before.facing) * contact)
 }
 
@@ -111,6 +126,13 @@ impl RoomView<'_> {
         };
         let tier = tier_scene(bedroom.tier);
         for (index, bay) in bedroom.storage.iter().enumerate() {
+            if self
+                .equipment
+                .bed_at(bay.slot.point)
+                .is_some_and(|b| b.overhead.is_some())
+            {
+                continue;
+            }
             let root = cmd
                 .spawn((
                     Transform::from_translation(base(bay.slot.point))

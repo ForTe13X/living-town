@@ -1,7 +1,9 @@
 //! Admit complete kitchen runs against a resolved floor and its existing working sides.
+mod appliances;
 mod program;
 pub(super) mod room;
 
+pub use appliances::KitchenCounter;
 pub use program::{
     KitchenAccent, KitchenAccentKind, KitchenContact, KitchenFinishTier, KitchenLayout,
     KitchenProgram, KitchenRoomSize, KitchenZone, KitchenZoneKind,

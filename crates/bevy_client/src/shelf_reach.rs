@@ -2,6 +2,38 @@ use super::{Joint, Quat, Transform, Vec3};
 use sandbox_world::{Sandbox, agents::AgentId, stock::StockContainer};
 use worldgen::storeys::StoreyPosition;
 
+/// A hand goal on an ordinary display, in metres relative to the actor's
+/// standing cell. The dominant side follows the item across the shelf.
+#[derive(Clone, Copy)]
+pub(crate) struct ShelfContact {
+    pub grip: Vec3,
+    pub arm: usize,
+    pub phase: f32,
+}
+
+impl ShelfContact {
+    pub const HOLD: std::ops::RangeInclusive<f32> = 0.38..=0.55;
+
+    pub(crate) fn engagement(self) -> f32 {
+        (self.phase / *Self::HOLD.start())
+            .min((1. - self.phase) / (1. - *Self::HOLD.end()))
+            .clamp(0., 1.)
+    }
+
+    pub(crate) fn pressing(self) -> bool {
+        Self::HOLD.contains(&self.phase)
+    }
+
+    pub(super) fn at(grip: Vec3, toward: Vec3, phase: f32) -> Self {
+        let across = grip.x * toward.z - grip.z * toward.x;
+        Self {
+            grip,
+            arm: usize::from(across <= 0.),
+            phase,
+        }
+    }
+}
+
 /// A transient reach toward the specific unit that changed custody.
 pub(crate) struct ShelfReach {
     actor: AgentId,
@@ -19,6 +51,9 @@ pub(crate) struct ShelfReach {
 }
 
 impl ShelfReach {
+    const DISPLAY_TICKS: f32 = 0.87;
+    pub(crate) const DURATION: f32 = sandbox_world::WORLD_TICK.as_secs_f32() * Self::DISPLAY_TICKS;
+
     pub(crate) fn new(world: &Sandbox, grip: Vec3, before: &StockContainer) -> Self {
         Self {
             actor: world.active_protagonist_id(),
@@ -110,7 +145,9 @@ impl ShelfReach {
             return (age < Self::PICKUP_DURATION).then_some(age / Self::PICKUP_DURATION);
         }
         let ticks = world.inhabitant_tick().checked_sub(self.tick)?;
-        let duration = self.contact_ticks.map_or(0.87, |until| until + 0.36);
+        let duration = self
+            .contact_ticks
+            .map_or(Self::DISPLAY_TICKS, |until| until + 0.36);
         if ticks > duration.ceil() as u64 {
             return None;
         }
@@ -125,6 +162,27 @@ impl ShelfReach {
             && self.revision == world.stock_revision()
             && self.fraction(world)? < Self::CONTACT)
             .then_some(&self.before)
+    }
+
+    pub(crate) fn fixture(&self) -> StoreyPosition {
+        self.before.at
+    }
+
+    pub(crate) fn contact(&self, world: &Sandbox) -> Option<ShelfContact> {
+        // Wall work and close-view purchases have their own timings and grips.
+        if self.contact_ticks.is_some()
+            || self.pickup_seconds.is_some()
+            || self.revision != world.stock_revision()
+        {
+            return None;
+        }
+        let q = self.before.at.point;
+        let p = self.stand.point;
+        Some(ShelfContact::at(
+            self.grip,
+            Vec3::new((q.x - p.x) as f32, 0., (q.y - p.y) as f32),
+            self.fraction(world)?,
+        ))
     }
 
     pub(super) fn pose(&self, world: &Sandbox) -> Option<Pose> {

@@ -110,8 +110,11 @@ impl Furnishings<'_> {
         if !self.live {
             return false;
         }
+        // The signed installation owns its entire footprint. The original
+        // prop role can describe any supporting surface, in any room.
         if self.dressing.is_some_and(|fit| {
-            fit.activity_slot(slot.point)
+            fit.installed_service(slot.point)
+                || fit.activity_slot(slot.point)
                 || fit.guest_slot(slot)
                 || fit.domestic_slot(slot)
                 || fit.nursing_slot(slot.point)
@@ -317,7 +320,10 @@ pub(in crate::assembly_view) enum FittedTop {
     Records,
     HomeBookcase,
     KitchenPantry,
+    Cabinet(worldgen::furnishing::kitchen::KitchenCounter),
+    Occupied,
     BedroomStorage { hanging: bool },
+    LinenBridge,
     ProduceCrates,
     ShopDisplay(worldgen::regional::ShopDisplayKind),
     IndustrialRack(worldgen::regional::IndustrialRackKind),
@@ -387,12 +393,105 @@ fn bedroom_storage_trays(hanging: bool) -> [Tray; 2] {
     })
 }
 
+/// Pack arbitrary player inventory into the measured clear volumes.
+struct DisplayCase {
+    decks: [crate::assembly_view::fittings::models::Tray; 2],
+    layout: [Tray; 2],
+}
+
+impl DisplayCase {
+    fn linen_bridge() -> Self {
+        let decks = crate::assembly_view::fittings::trundle::bridge_decks();
+        let layout = decks
+            .each_ref()
+            .map(|t| Tray::deck(t.y, t.front - t.depth * 0.5, t.width, t.depth));
+        Self { decks, layout }
+    }
+
+    /// Project the same mesh for an item and for the hand that takes it.
+    /// Scaling around its measured base also handles asymmetric objects.
+    fn place(&self, mesh: &mut Batch, kind: ItemKind, slot: usize, units: usize) -> Vec3 {
+        let first = mesh.positions.len();
+        item(mesh, kind, Vec3::ZERO, 1., slot);
+        let points = &mut mesh.positions[first..];
+        let (lo, hi) = points
+            .iter()
+            .map(|&p| Vec3::from_array(p))
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p), hi.max(p))
+            });
+        let size = hi - lo;
+        let row = &self.decks[slot % self.decks.len()];
+        let (mut base, pitch) = shelf_layout::front_pocket(&self.layout, slot, units);
+        let scale = row.unit_scale(size, pitch.x, pitch.y).min(0.35);
+        // Face goods toward the standing aisle while keeping the full
+        // depth of the unit inside its own pocket.
+        base.z += size.z * scale * 0.5 - pitch.y * 0.46;
+        let pivot = lo + size * Vec3::new(0.5, 0., 0.5);
+        for p in points {
+            *p = (base + (Vec3::from_array(*p) - pivot) * scale).to_array();
+        }
+        base + Vec3::new(0., size.y, -size.z) * (scale * 0.5)
+    }
+
+    /// Closest material to the middle of the unit's front. A box alone
+    /// can put the hand in the air between two handles. Project onto
+    /// the actual triangles only on transfer, never for idle stock.
+    fn grip(&self, kind: ItemKind, slot: usize, units: usize) -> Option<Vec3> {
+        let mut mesh = Batch::default();
+        let goal = self.place(&mut mesh, kind, slot, units);
+        let mut nearest = None;
+        let mut best = f32::INFINITY;
+        let mut consider = |p: Vec3| {
+            let error = goal.distance_squared(p);
+            if error < best {
+                best = error;
+                nearest = Some(p);
+            }
+        };
+        for face in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from_array(mesh.positions[face[i] as usize]));
+            let normal = (b - a).cross(c - a);
+            let edges = [(a, b), (b, c), (c, a)];
+            if let Some(n) = normal.try_normalize()
+                && edges
+                    .iter()
+                    .all(|&(u, v)| (v - u).cross(goal - u).dot(n) >= 0.)
+            {
+                consider(goal - n * n.dot(goal - a));
+            } else {
+                for (start, end) in edges {
+                    let line = end - start;
+                    let t = line.dot(goal - start) / line.length_squared().max(1e-12);
+                    consider(start + line * t.clamp(0., 1.));
+                }
+            }
+        }
+        nearest
+    }
+}
+
 pub(in crate::assembly_view) fn bedroom_storage_grip(
-    hanging: bool,
+    top: FittedTop,
     contents: &[ItemStack],
     item: ItemKind,
 ) -> Option<Vec3> {
-    item_grip(&bedroom_storage_trays(hanging), contents, item)
+    let trays = match top {
+        FittedTop::LinenBridge => {
+            let mut count = 0;
+            let mut slot = None;
+            for stack in contents {
+                count += usize::from(stack.quantity);
+                if stack.item == item && stack.quantity != 0 {
+                    slot = Some(count - 1);
+                }
+            }
+            return DisplayCase::linen_bridge().grip(item, slot?, count);
+        }
+        FittedTop::BedroomStorage { hanging } => bedroom_storage_trays(hanging),
+        _ => return None,
+    };
+    item_grip(&trays, contents, item)
 }
 
 // A produce table has a front row for rolls and a back row for loose
@@ -545,6 +644,19 @@ pub(super) fn display_with_contact(
     fitted_tray: Option<FittedTop>,
     mut instances: Option<&mut Vec<Transform>>,
 ) -> ((Batch, Batch, Vec3), Option<Transform>) {
+    if matches!(fitted_tray, Some(FittedTop::Occupied)) {
+        return Default::default();
+    }
+    let fitted_tray = if let Some(FittedTop::Cabinet(bank)) = fitted_tray {
+        let Some(surface) =
+            crate::assembly_view::fittings::counter::Cabinet::new(bank).stock(bin.facing)
+        else {
+            return Default::default();
+        };
+        Some(FittedTop::Furniture(surface))
+    } else {
+        fitted_tray
+    };
     if matches!(fitted_tray, Some(FittedTop::HomeBookcase)) {
         return (home_bookcase(bin), None);
     }
@@ -572,6 +684,8 @@ pub(super) fn display_with_contact(
     };
     let mut fabric = Batch::default();
     let mut trays = Vec::with_capacity(2);
+    let cabinet =
+        matches!(fitted_tray, Some(FittedTop::LinenBridge)).then(DisplayCase::linen_bridge);
     if let Some(
         FittedTop::Tray((top, size))
         | FittedTop::Furniture((top, size))
@@ -587,6 +701,8 @@ pub(super) fn display_with_contact(
         for height in [0.821, 1.156] {
             trays.push(tray(height, 0.060, 0.751, 0.323));
         }
+    } else if let Some(case) = &cabinet {
+        trays.extend(case.layout);
     } else if let Some(FittedTop::BedroomStorage { hanging }) = fitted_tray {
         trays.extend(bedroom_storage_trays(hanging));
     } else if matches!(fitted_tray, Some(FittedTop::ProduceCrates)) {
@@ -664,6 +780,7 @@ pub(super) fn display_with_contact(
                     | FittedTop::Bank(_)
                     | FittedTop::KitchenPantry
                     | FittedTop::BedroomStorage { .. }
+                    | FittedTop::LinenBridge
                     | FittedTop::ProduceCrates
                     | FittedTop::ShopDisplay(_)
                     | FittedTop::IndustrialRack(_)
@@ -703,6 +820,16 @@ pub(super) fn display_with_contact(
     );
     for stack in &bin.stacks {
         for _ in 0..stack.quantity {
+            if let Some(case) = &cabinet {
+                let target = if stack.item == ItemKind::Cloth {
+                    &mut fabric
+                } else {
+                    &mut mesh
+                };
+                case.place(target, stack.item, ordinal, count);
+                ordinal += 1;
+                continue;
+            }
             if matches!(fitted_tray, Some(FittedTop::RecreationCart))
                 && stack.item == ItemKind::Basketball
             {
@@ -2623,6 +2750,166 @@ fn basketball(mesh: &mut Batch, ordinal: usize) {
 mod tests {
     use super::*;
     use sandbox_world::stock::ItemStack;
+
+    #[test]
+    fn the_raised_shelves_fit_real_stock_and_follow_the_last_unit_to_the_hand() {
+        use ItemKind::*;
+        let case = DisplayCase::linen_bridge();
+        let kit = Kit::builtin("survey").expect("standard kit");
+        let items = [
+            WinterCoat,
+            Cloth,
+            Detergent,
+            BedLinens,
+            OliveOil,
+            CutFlowers,
+            SteelStock,
+            CastIronPan,
+            MokaPot,
+            Toothbrush,
+            Umbrella,
+            Basketball,
+            LightBulb,
+        ];
+        for n in 0..=items.len() {
+            let bin = StockContainer {
+                at: worldgen::storeys::StoreyPosition {
+                    point: worldgen::Point::new(0, 0),
+                    level: 5,
+                },
+                role: PropRole::Shelf,
+                room: RoomKind::Rest,
+                facing: 2,
+                stacks: items[..n]
+                    .iter()
+                    .map(|&item| ItemStack { item, quantity: 2 })
+                    .collect(),
+                wall_mounted: false,
+                display_capacity: None,
+                weight_limit: None,
+            };
+            let top = FittedTop::LinenBridge;
+            let (mesh, fabric, _) =
+                display_with_tray(&bin, &kit, None, false, false, None, Some(top));
+            let mut regular = Batch::default();
+            let mut cloth = Batch::default();
+            for slot in 0..2 * n {
+                let kind = items[slot / 2];
+                let batch = if kind == Cloth {
+                    &mut cloth
+                } else {
+                    &mut regular
+                };
+                let start = batch.positions.len();
+                let grip = case.place(batch, kind, slot, 2 * n);
+                let t = &case.decks[slot % 2];
+                let mut bottom = f32::INFINITY;
+                let mut highest = 0.0_f32;
+                let (center, pitch) = shelf_layout::front_pocket(&case.layout, slot, 2 * n);
+                for &[x, y, z] in &batch.positions[start..] {
+                    bottom = bottom.min(y);
+                    highest = highest.max(y);
+                    assert!(
+                        (center.x - x).abs() < pitch.x * 0.5
+                            && (center.z - z).abs() < pitch.y * 0.5
+                    );
+                    assert!(y >= t.y && y <= t.y + t.room, "{kind:?} {y}");
+                }
+                assert!((bottom - t.y - 0.001).abs() < 1e-5);
+                assert!((grip.y - (bottom + highest) * 0.5).abs() < 1e-5);
+                if slot % 2 == 1 {
+                    let pad =
+                        bedroom_storage_grip(top, &bin.stacks, kind).expect("material to grip");
+                    assert!(pad.z < -0.10, "{kind:?} inaccessible point {pad:?}");
+                    assert_eq!(case.grip(kind, slot, 2 * n), Some(pad));
+                    assert!(pad.y >= bottom - 1e-6 && pad.y <= highest + 1e-6);
+                    assert!((pad.x - center.x).abs() < pitch.x * 0.5);
+                    assert!((pad.z - center.z).abs() < pitch.y * 0.5);
+                }
+            }
+            assert_eq!(mesh.positions, regular.positions);
+            assert_eq!(fabric.positions, cloth.positions);
+            assert!(bedroom_storage_grip(top, &bin.stacks, Bread).is_none());
+        }
+    }
+
+    #[test]
+    fn only_one_mesh_can_own_an_installed_surface_on_each_storey() {
+        use crate::assembly_view::dressing::{Binding, Index};
+        use worldgen::furnishing::service::WashFitting;
+        let index = Index::default();
+        let kit = Kit::builtin("survey").unwrap();
+        let (mut wet, mut dry, mut combined, mut paired) = (0, 0, 0, 0);
+        for (seed, visit) in [
+            (42, "grid-suite"),
+            (573114, "grid-bath"),
+            (99173, "grid-shower"),
+        ] {
+            let args = format!("--region --visit {visit} --seed {seed} --kit survey --hour 7");
+            let options =
+                crate::Options::parse_args(args.split_whitespace().map(str::to_owned)).unwrap();
+            let exp = crate::build_ordinary_expedition(&options).unwrap();
+            let w = &exp.world;
+            let plan = w.active_building_plan().expect("occupied floor plan");
+            let binding = Binding::with_index(&index, true, w, plan).unwrap();
+            let sandbox_world::WorldSource::Region(region) = w.worldgen() else {
+                unreachable!()
+            };
+            for floor in &w.active_interior().unwrap().floors {
+                let level = floor.level;
+                let fixtures = region.floor_fixtures(plan, level);
+                let furniture = Furnishings {
+                    kit: &kit,
+                    live: true,
+                    venue: None,
+                    school: None,
+                    clinical: None,
+                    dressing: Some(binding),
+                    workshop: false,
+                }
+                .at_floor(level, Lod::Near);
+                for f in &fixtures.washing {
+                    if f.fitting == WashFitting::Combined {
+                        combined += 1;
+                    }
+                    if let WashFitting::Tub { other } = f.fitting {
+                        assert!(furniture.dressing.unwrap().installed_service(other));
+                        paired += 1;
+                    }
+                }
+                for slot in &floor.props {
+                    let bath = fixtures
+                        .washing
+                        .iter()
+                        .any(|s| s.side.at.point == slot.point);
+                    if bath {
+                        wet += 1;
+                    } else if fixtures.counter_at(slot.point).is_some() {
+                        dry += 1;
+                    } else {
+                        continue;
+                    }
+                    let mut parts = Batch::default();
+                    let mut models = Vec::new();
+                    assert!(
+                        furniture.place(
+                            &mut parts,
+                            &mut models,
+                            floor.cell(slot.point),
+                            slot,
+                            Vec3::ZERO
+                        ),
+                        "{seed} L{level} {slot:?}"
+                    );
+                    assert!(parts.positions.is_empty() && models.is_empty());
+                }
+            }
+        }
+        eprintln!(
+            "single surface ownership: {wet} wet, {dry} kitchen, {combined} combined, {paired} tubs"
+        );
+        assert!(wet > 0 && dry > 0 && combined > 0 && paired > 0);
+    }
 
     #[test]
     fn generated_outpost_shelves_use_the_same_support_as_their_inventory_in_both_kits() {

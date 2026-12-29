@@ -120,6 +120,17 @@ impl StreetShop {
             RoomKind::Storage
         }
     }
+    /// Two bays on the rear wall leave the central door aisle open.
+    /// The same pair reserves space in the floor plan and the street grid.
+    pub(super) fn washroom(self) -> Option<[PropSlot; 2]> {
+        self.toilet.then(|| {
+            [(1, PropRole::Shelf), (3, PropRole::Counter)].map(|(x, role)| PropSlot {
+                point: self.world(x, self.depth - 2),
+                facing: if self.facing > 0 { 0 } else { 2 },
+                role,
+            })
+        })
+    }
     pub(super) fn fixtures(self) -> impl Iterator<Item = PropSlot> {
         let print = self.library_print.then(|| self.print_work_fixtures());
         let sales = self.sales_goods();

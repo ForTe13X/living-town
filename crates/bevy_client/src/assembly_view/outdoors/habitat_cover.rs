@@ -245,7 +245,7 @@ fn append_patch(
 /// Convert a palette sRGB tint into a luma-normalized linear multiplier around neutral AO so
 /// textured `FieldAssets::botanical` cards (`prairie-understory-Diffuse.ktx2`) preserve vibrant
 /// species chroma without double-multiplying linear texture albedo into black silhouettes.
-fn botanical_card_vertex_tint(srgb: [f32; 3], ao: f32) -> [f32; 4] {
+pub(super) fn botanical_card_vertex_tint(srgb: [f32; 3], ao: f32) -> [f32; 4] {
     let luma = (0.2126 * srgb[0] + 0.7152 * srgb[1] + 0.0722 * srgb[2]).max(0.18);
     let norm = [srgb[0] / luma, srgb[1] / luma, srgb[2] / luma];
     [
@@ -329,7 +329,7 @@ pub(crate) fn botanical_card_mesh(
                 [left, top],
             ]);
             let sway_top = (h / 0.45).clamp(0.25, 1.0);
-            uv_b.extend([[0.0, 0.0], [0.0, 0.0], [sway_top, 0.0], [sway_top, 0.0]]);
+            uv_b.extend([[0.0, 0.0], [0.0, 0.0], [sway_top, h], [sway_top, h]]);
             indices.extend([start, start + 1, start + 2, start, start + 2, start + 3]);
         }
     }

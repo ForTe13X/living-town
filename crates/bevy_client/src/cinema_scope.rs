@@ -1049,7 +1049,7 @@ fn apply_cinema_scope_grade_and_rail(
             cinema_scope_hero_pose(cfg.preset),
         )
     } else if let sandbox_world::WorldSource::Region(region) = exp.world.worldgen()
-        && region.features().geology_v3
+        && let Some(castle) = region.citadel()
         && matches!(
             exp.castle_focus,
             Some(
@@ -1060,7 +1060,6 @@ fn apply_cinema_scope_grade_and_rail(
             )
         )
     {
-        let castle = worldgen::citadel::peak_castle_for_seed(region.seed());
         let ro = ground(exp.render_origin);
         let base = Vec3::new(
             castle.anchor.x as f32 - ro.x,
@@ -1206,7 +1205,6 @@ fn apply_cinema_scope_grade_and_rail(
                 .unwrap_or_else(|_| {
                     crate::explorer_position(&exp.world) - ground(exp.render_origin)
                 })
-                + crate::shop_encounter::sole_offset(exp)
                 + Vec3::Y * 1.41
         } else {
             base + Vec3::Y * 1.35

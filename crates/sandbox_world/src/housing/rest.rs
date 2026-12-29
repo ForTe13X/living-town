@@ -2,7 +2,32 @@
 //! Fit the whole household together, keeping paths to the door, services
 //! and the free side of every earlier bed open throughout the night.
 use super::{HOUSEHOLD_CAPACITY, HomeFloor, Point, StoreyPosition};
-use smallvec::SmallVec;
+use worldgen::furnishing::service::Circulation;
+
+mod spans;
+mod town;
+pub(crate) use town::town_bed_sides;
+
+/// Preserve working sides before considering the surface of the room.
+/// A bedroom's clear floor is not itself a registered bed.
+#[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
+pub(super) enum Place {
+    Control,
+    Bedroom,
+    Living,
+    Other,
+}
+
+impl Place {
+    pub(super) fn in_room(room: super::RoomKind) -> Option<Self> {
+        match room {
+            super::RoomKind::Rest => Some(Self::Bedroom),
+            super::RoomKind::Living => Some(Self::Living),
+            super::RoomKind::Bath => None,
+            _ => Some(Self::Other),
+        }
+    }
+}
 
 impl HomeFloor {
     pub(crate) fn rest_for(&self, member: usize) -> Option<StoreyPosition> {
@@ -27,109 +52,56 @@ impl HomeFloor {
 
     pub(super) fn with_rest(
         mut self,
-        rank: impl Fn(Point) -> Option<u8>,
+        rank: impl Fn(Point) -> Option<Place>,
         step: impl Fn(Point, Point) -> bool,
     ) -> Self {
-        let mut graph = Vec::with_capacity(self.points.len());
-        let mut options = Vec::with_capacity(self.points.len());
-        for (i, &p) in self.points.iter().enumerate() {
-            let mut edges = SmallVec::<[usize; 4]>::new();
-            for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
-                let q = Point::new(p.x + dx, p.y + dy);
-                if let Ok(j) = self.points.binary_search(&q)
-                    && step(p, q)
-                {
-                    edges.push(j);
+        let points = self.points.clone();
+        let mut graph = Circulation::new(&points, &step);
+        let options = self.pause_options(&mut graph, &rank);
+        let mut fixed = Vec::new();
+        let mut spare = Vec::new();
+        for (class, _, p) in options {
+            if class == Place::Control {
+                if fixed.len() < HOUSEHOLD_CAPACITY && graph.reserve(p) {
+                    fixed.push(p);
                 }
-            }
-            if let Some(priority) = rank(p) {
-                options.push((priority, edges.len(), i));
-            }
-            graph.push(edges);
-        }
-        // Prefer the side of a room to its centre. Stable point order is
-        // the final tie break, including when rebuilding a loaded home.
-        // One long-lived standing position (including the pantry or a
-        // returning household member) must not sever the only passage to
-        // another room. A fixture anchor is not necessarily safe to occupy.
-        let mut graph = Circulation::new(graph);
-        self.passages = (0..self.points.len())
-            .filter(|&i| !graph.can_pause(i))
-            .map(|i| self.points[i])
-            .collect();
-
-        options.sort_unstable();
-        let mut sleepers = SmallVec::<[usize; HOUSEHOLD_CAPACITY]>::new();
-        for (_, _, i) in options {
-            if !graph.can_pause(i) {
-                continue;
-            }
-            graph.busy[i] = true;
-            if !sleepers.iter().all(|&s| graph.has_exit(s)) {
-                graph.busy[i] = false;
-                continue;
-            }
-            sleepers.push(i);
-            if sleepers.len() == HOUSEHOLD_CAPACITY {
-                break;
+            } else {
+                spare.push(p);
             }
         }
-        self.rest = sleepers.into_iter().map(|i| self.points[i]).collect();
+        self.fit_places(
+            fixed,
+            &spare,
+            |a, b| {
+                matches!(rank(a), Some(Place::Bedroom | Place::Living))
+                    && rank(a) == rank(b)
+                    && step(a, b)
+            },
+            |held| graph.can_hold(held),
+        );
         self
     }
-}
 
-/// Local articulation tests share one traversal buffer. Only neighbours of
-/// the removed vertex can lose connectivity, so stop once they meet again.
-struct Circulation {
-    edges: Vec<SmallVec<[usize; 4]>>,
-    busy: Vec<bool>,
-    seen: Vec<usize>,
-    mark: usize,
-    queue: Vec<usize>,
-}
-
-impl Circulation {
-    fn new(edges: Vec<SmallVec<[usize; 4]>>) -> Self {
-        Self {
-            busy: vec![false; edges.len()],
-            seen: vec![0; edges.len()],
-            mark: 0,
-            queue: Vec::new(),
-            edges,
-        }
-    }
-
-    fn has_exit(&self, i: usize) -> bool {
-        self.edges[i].iter().any(|&j| !self.busy[j])
-    }
-
-    fn can_pause(&mut self, i: usize) -> bool {
-        let mut exits = self.edges[i].iter().copied().filter(|&v| !self.busy[v]);
-        let Some(first) = exits.next() else {
-            return false;
-        };
-        self.mark += 1;
-        self.seen[first] = self.mark;
-        self.queue.clear();
-        self.queue.push(first);
-        let mut cursor = 0;
-        for target in exits {
-            while self.seen[target] != self.mark && cursor < self.queue.len() {
-                let here = self.queue[cursor];
-                cursor += 1;
-                for &next in &self.edges[here] {
-                    if next != i && !self.busy[next] && self.seen[next] != self.mark {
-                        self.seen[next] = self.mark;
-                        self.queue.push(next);
-                    }
-                }
-            }
-            if self.seen[target] != self.mark {
-                return false;
+    fn pause_options(
+        &mut self,
+        graph: &mut Circulation<'_>,
+        rank: impl Fn(Point) -> Option<Place>,
+    ) -> Vec<(Place, usize, Point)> {
+        // Keep long-lived resting and standing positions off the only
+        // route to a room. Choose the edge before the middle and use
+        // point order to break ties, including on a loaded lease.
+        let mut options = Vec::with_capacity(self.points.len());
+        let mut passages = Vec::new();
+        for &p in self.points.iter() {
+            if !graph.can_pause(p) {
+                passages.push(p);
+            } else if let Some(priority) = rank(p) {
+                options.push((priority, graph.degree(p), p));
             }
         }
-        true
+        options.sort_unstable();
+        self.passages = passages.into();
+        options
     }
 }
 
@@ -147,8 +119,16 @@ mod tests {
                 cells.push(Point::new(x, y));
             }
         }
-        let floor =
-            HomeFloor::from_points(3, cells).with_rest(|p| Some(u8::from(p.x != 3)), |_, _| true);
+        let floor = HomeFloor::from_points(3, cells).with_rest(
+            |p| {
+                Some(if p.x == 3 {
+                    Place::Control
+                } else {
+                    Place::Bedroom
+                })
+            },
+            |_, _| true,
+        );
         assert_eq!(floor.rest.len(), HOUSEHOLD_CAPACITY);
         assert!(!floor.rest.contains(&Point::new(3, 1)));
         assert!(floor.passages.contains(&Point::new(3, 1)));

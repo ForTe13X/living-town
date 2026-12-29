@@ -10,6 +10,7 @@ use super::lru::BoundedLru;
 use super::parking::ParkingIndex;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+use std::sync::OnceLock;
 use worldgen::{
     CHUNK_SIZE, ChunkCoord, Point,
     regional::{
@@ -56,7 +57,7 @@ pub struct ChunkClearanceData {
     pub crosswalks: SmallVec<[CrosswalkZone2D; 8]>,
     pub door_portals: SmallVec<[ChunkDoorPortal; 12]>,
     road_segments: SmallVec<[[f32; 4]; 16]>,
-    pub clearance_half_m: [u8; CLEARANCE_GRID_LEN],
+    clearance: OnceLock<Box<[u8; CLEARANCE_GRID_LEN]>>,
 }
 
 impl ChunkClearanceData {
@@ -68,46 +69,6 @@ impl ChunkClearanceData {
         crosswalks: SmallVec<[CrosswalkZone2D; 8]>,
         door_portals: SmallVec<[ChunkDoorPortal; 12]>,
     ) -> Self {
-        let mut clearance_half_m = [255u8; CLEARANCE_GRID_LEN];
-        let origin = coord.origin();
-        let ox = f64::from(origin.x);
-        let oz = f64::from(origin.y);
-
-        if !obstacles.is_empty() {
-            for iy in 0..CLEARANCE_GRID_SIDE {
-                let wz = oz + (iy as f64 + 0.5) * f64::from(CLEARANCE_CELL_M);
-                let row = iy * CLEARANCE_GRID_SIDE;
-                for ix in 0..CLEARANCE_GRID_SIDE {
-                    let wx = ox + (ix as f64 + 0.5) * f64::from(CLEARANCE_CELL_M);
-                    let mut min_sdf = CLEARANCE_MAX_M;
-                    for &obs in &obstacles {
-                        if obs.kind == StaticObstacleKind::BuildingObb
-                            && let Some(dw) = obs.door_world
-                        {
-                            let ddx = (wx - f64::from(dw.x)) as f32;
-                            let ddz = (wz - f64::from(dw.y)) as f32;
-                            if ddx * ddx + ddz * ddz
-                                <= DOORWAY_CUTOUT_RADIUS_M * DOORWAY_CUTOUT_RADIUS_M
-                            {
-                                continue;
-                            }
-                        }
-                        let d = obs.signed_distance(wx, wz) as f32;
-                        if d < min_sdf {
-                            min_sdf = d;
-                            if min_sdf <= 0.0 {
-                                min_sdf = 0.0;
-                                break;
-                            }
-                        }
-                    }
-                    let q =
-                        (min_sdf.clamp(0.0, CLEARANCE_MAX_M) * CLEARANCE_QUANT_SCALE).round() as u8;
-                    clearance_half_m[row + ix] = q;
-                }
-            }
-        }
-
         Self {
             coord,
             nav_epoch,
@@ -116,7 +77,7 @@ impl ChunkClearanceData {
             crosswalks,
             door_portals,
             road_segments: SmallVec::new(),
-            clearance_half_m,
+            clearance: OnceLock::new(),
         }
     }
 
@@ -257,6 +218,57 @@ impl ChunkClearanceData {
         best_tan
     }
 
+    /// Build the quantized field once per chunk revision. Door portals, road
+    /// directions and analytic collision resolution only need the obstacles.
+    /// They never allocate or rasterize a field on a cache miss.
+    pub fn clearance_half_m(&self) -> &[u8; CLEARANCE_GRID_LEN] {
+        self.clearance.get_or_init(|| self.rasterize())
+    }
+
+    fn rasterize(&self) -> Box<[u8; CLEARANCE_GRID_LEN]> {
+        let mut clearance_half_m = [255u8; CLEARANCE_GRID_LEN];
+        let origin = self.coord.origin();
+        let ox = f64::from(origin.x);
+        let oz = f64::from(origin.y);
+
+        if !self.obstacles.is_empty() {
+            for iy in 0..CLEARANCE_GRID_SIDE {
+                let wz = oz + (iy as f64 + 0.5) * f64::from(CLEARANCE_CELL_M);
+                let row = iy * CLEARANCE_GRID_SIDE;
+                for ix in 0..CLEARANCE_GRID_SIDE {
+                    let wx = ox + (ix as f64 + 0.5) * f64::from(CLEARANCE_CELL_M);
+                    let mut min_sdf = CLEARANCE_MAX_M;
+                    for &obs in &self.obstacles {
+                        if obs.kind == StaticObstacleKind::BuildingObb
+                            && let Some(dw) = obs.door_world
+                        {
+                            let ddx = (wx - f64::from(dw.x)) as f32;
+                            let ddz = (wz - f64::from(dw.y)) as f32;
+                            if ddx * ddx + ddz * ddz
+                                <= DOORWAY_CUTOUT_RADIUS_M * DOORWAY_CUTOUT_RADIUS_M
+                            {
+                                continue;
+                            }
+                        }
+                        let d = obs.signed_distance(wx, wz) as f32;
+                        if d < min_sdf {
+                            min_sdf = d;
+                            if min_sdf <= 0.0 {
+                                min_sdf = 0.0;
+                                break;
+                            }
+                        }
+                    }
+                    let q =
+                        (min_sdf.clamp(0.0, CLEARANCE_MAX_M) * CLEARANCE_QUANT_SCALE).round() as u8;
+                    clearance_half_m[row + ix] = q;
+                }
+            }
+        }
+
+        Box::new(clearance_half_m)
+    }
+
     /// Sample quantized `0.5 m` SDF clearance in metres at world `(wx, wz)` inside this chunk.
     #[inline]
     pub fn sample_clearance_local(&self, wx: f32, wz: f32) -> f32 {
@@ -265,7 +277,7 @@ impl ChunkClearanceData {
         let lz = ((wz - origin.y as f32) / CLEARANCE_CELL_M).floor() as isize;
         let ix = lx.clamp(0, (CLEARANCE_GRID_SIDE - 1) as isize) as usize;
         let iz = lz.clamp(0, (CLEARANCE_GRID_SIDE - 1) as isize) as usize;
-        f32::from(self.clearance_half_m[iz * CLEARANCE_GRID_SIDE + ix]) / CLEARANCE_QUANT_SCALE
+        f32::from(self.clearance_half_m()[iz * CLEARANCE_GRID_SIDE + ix]) / CLEARANCE_QUANT_SCALE
     }
 
     /// True if continuous world `(wx, wz)` falls inside any cached crosswalk zone in this chunk.
@@ -686,6 +698,25 @@ mod tests {
         assert!(
             d_tree >= 0.86,
             "tree pushout distance expected >= 0.87 m, got {d_tree:.3}"
+        );
+
+        // Analytic collision queries leave the distance raster cold.
+        assert!(
+            cache
+                .peek(coord)
+                .expect("cached car")
+                .clearance
+                .get()
+                .is_none()
+        );
+        assert_eq!(cache.sample_clearance_m(None, 10.2, 10.1), 0.0);
+        assert!(
+            cache
+                .peek(coord)
+                .expect("cached car")
+                .clearance
+                .get()
+                .is_some()
         );
 
         // Line of sight straight through the curb car is blocked, while open lane beside it is clear.

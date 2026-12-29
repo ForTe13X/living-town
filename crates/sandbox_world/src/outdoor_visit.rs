@@ -62,6 +62,12 @@ impl Sandbox {
         Self::new_region(seed)?.enter_outdoor_visit(kind)
     }
 
+    /// Discover wildlife in the caller's selected atlas, including its terrain and overlays.
+    /// Avoid moving to an unrelated starting building or initializing the same region twice.
+    pub fn from_outdoor_region(region: RegionalWorld, kind: OutdoorSite) -> Option<Self> {
+        Self::from_source(WorldSource::Region(Box::new(region))).enter_outdoor_visit(kind)
+    }
+
     pub fn fresh_outdoor_visit(&self, kind: OutdoorSite) -> Option<Self> {
         Self::from_shared_source(self.generator.clone()).enter_outdoor_visit(kind)
     }

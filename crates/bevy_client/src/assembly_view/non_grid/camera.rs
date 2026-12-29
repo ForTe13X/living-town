@@ -2,6 +2,8 @@
 //! Work in local millimetres, where the same walls, openings and circulation
 //! graph still agree at addresses hundreds of kilometres from the origin.
 
+pub(crate) mod passage;
+
 use super::*;
 use worldgen::regional::{
     NonGridFixtureKind as F,
@@ -19,19 +21,47 @@ struct Sight<'a> {
     rise: f32,
 }
 
+/// The eye changes landings as the climber's shoulders cross the slab.
+/// Neither landing has a view through the three closed sides of the core.
+fn climb(exp: &crate::Expedition) -> Option<(i8, Vec3)> {
+    let motion = exp.stair_motion.as_ref()?;
+    let flight = motion.town_flight.as_ref()?;
+    let along = if motion.start.y < motion.end.y {
+        motion.progress
+    } else {
+        1. - motion.progress
+    };
+    let mut offset = flight.sample(along);
+    let rise = flight.sample(1.).y;
+    let upper = offset.y + 1.16 >= rise;
+    if upper {
+        offset.y -= rise;
+    }
+    Some((flight.lower + i8::from(upper), offset))
+}
+
 impl<'a> Sight<'a> {
     fn new(exp: &'a crate::Expedition, b: &NonGridBuilding) -> Self {
         let world = &exp.world;
         let fx = world
             .active_non_grid_fixtures()
             .expect("active building has its fitted floor");
-        let (level, _) = exp.town_floor_view();
+        let level = climb(exp).map_or_else(|| exp.town_floor_view().0, |(l, _)| l);
         let floor = fx.floor(level).expect("player on a fitted floor");
-        let subject = if world.player() == fx.door {
-            fx.entry
-        } else {
-            world.player()
-        };
+        let focus = exp.camera_focus.and_then(|p| {
+            let point = Point::new(
+                exp.render_origin.x + p.x.round() as i32,
+                exp.render_origin.y + p.z.round() as i32,
+            );
+            floor.fitting_at(point).is_some().then_some(point)
+        });
+        let subject = focus.unwrap_or_else(|| {
+            if world.player() == fx.door {
+                fx.entry
+            } else {
+                world.player()
+            }
+        });
         let angle = b.obb.angle_rad as f32;
         let centre = Vec3::new(
             (b.obb.center[0] - f64::from(exp.render_origin.x)) as f32,
@@ -75,6 +105,15 @@ impl<'a> Sight<'a> {
         self.floor.plate.clear_segment(eye, subject, 280)
             && !self.floor.partitions.iter().copied().any(blocks)
             && !self.floor.core.is_some_and(|s| blocks(s.bounds))
+            && !self
+                .floor
+                .auditorium
+                .iter()
+                .flat_map(|h| &h.screens)
+                .any(|p| {
+                    (!p.suspended || height + 0.12 >= p.bottom_mm as f32 * 0.001)
+                        && blocks(p.bounds)
+                })
             && self.floor.fixtures.iter().all(|f| {
                 if Some(f.bounds) == ignore {
                     return true;
@@ -84,6 +123,7 @@ impl<'a> Sight<'a> {
                         f.kind,
                         F::Fridge
                             | F::RetailShelf
+                            | F::Workstation
                             | F::BookshopShelf
                             | F::ArcadeCabinet
                             | F::Shower
@@ -121,7 +161,7 @@ impl<'a> Sight<'a> {
     /// Sample both shoulders and then the seat axis. Reject a candidate
     /// if either the chair or any edge of the picture would be hidden.
     fn showing(&self, exp: &crate::Expedition) -> Option<Transform> {
-        let contact = super::town_contact(&exp.world)?;
+        let contact = crate::assembly_view::body_contact(&exp.world)?;
         let (claim, target) = contact.picture?;
         let base = ground_rel(exp.world.player(), exp.render_origin).with_y(self.centre.y);
         let at = base + contact.horizontal();
@@ -158,6 +198,16 @@ impl<'a> Sight<'a> {
                 self.floor.plate.clear_segment(p, end, 180)
                     && !self.floor.partitions.iter().any(|r| r.crosses(p, end))
                     && !self.floor.core.is_some_and(|s| s.bounds.crosses(p, end))
+                    && !self
+                        .floor
+                        .auditorium
+                        .iter()
+                        .flat_map(|h| &h.screens)
+                        .any(|other| {
+                            *other != panel
+                                && (!other.suspended || panel.suspended)
+                                && other.bounds.crosses(p, end)
+                        })
                     && !self.floor.fixtures.iter().any(|f| {
                         matches!(
                             f.kind,
@@ -176,54 +226,87 @@ impl<'a> Sight<'a> {
         None
     }
 
-    fn automatic(&self, h: f32) -> ([i32; 2], [i32; 2]) {
-        let [x, z] = self.subject;
-        let delta = |q: [i32; 2]| Vec2::new((q[0] - x) as f32, (q[1] - z) as f32);
-        let room = self.floor.room_at(self.subject);
-        let mut best = (f32::NEG_INFINITY, self.subject, self.subject);
-        for i in 0..24 {
-            let (s, c) = (std::f32::consts::TAU * i as f32 / 24.).sin_cos();
-            let eye = self.pull_in([x + (s * 3700.) as i32, z + (c * 3700.) as i32], h);
-            let v = delta(eye);
-            let distance = v.length();
-            if distance < 1. || !self.visible(eye, h) {
-                continue;
-            }
-            let unit = v / distance;
-            let mut score = distance;
-            let mut look_at = self.subject;
-            if let Some(f) = self.service {
-                let face = f.center();
-                let front = -delta(face).normalize_or_zero();
-                let facing = unit.dot(front);
-                if facing > 0.0 && self.sightline(eye, face, h, Some(f)) {
-                    // Slightly off the line between the operator and the
-                    // fitting so their shoulders do not cover the action.
-                    score += 1100. - 1800. * (facing - 0.55).abs();
-                    let t = (distance * 0.15 / delta(face).length().max(1.)).min(0.42);
-                    look_at = [
-                        x + (t * delta(face).x) as i32,
-                        z + (t * delta(face).y) as i32,
-                    ];
-                }
-            }
-            if self.floor.room_at(eye) == room {
-                score += 350.;
-            }
-            // Prefer a clear pair of shoulders over a keyhole view.
-            let dx = (unit.y * 240.) as i32;
-            let dz = (unit.x * 240.) as i32;
-            for edge in [[x + dx, z - dz], [x - dx, z + dz]] {
-                if self.sightline(eye, edge, h, None) {
-                    score += 260.;
-                }
-            }
-            if score > best.0 {
-                best = (score, eye, look_at);
-            }
-        }
-        (best.1, best.2)
+    fn stair_view(&self, exp: &crate::Expedition) -> Option<Transform> {
+        let (_, offset) = climb(exp)?;
+        let core = self.floor.core?;
+        let [x, z] = core.bounds.center();
+        let (axis, sign) = (
+            usize::from(core.quarter_turns & 1 == 0),
+            if core.quarter_turns < 2 { 1 } else { -1 },
+        );
+        let h = if offset.y < 0. { 1.52 } else { 2.14 };
+        let mut portal = [x, z];
+        portal[axis] += sign * (core.bounds.size()[axis] / 2 + 180);
+        let mut desired = portal;
+        desired[axis] += sign * 2030;
+        let eye = self.pull_in(desired, h);
+        let at = self.view(eye, h);
+        let actor = self.view(self.subject, 1.06) + offset;
+        let toward = self.view([x, z], 1.06) + Vec3::Y * offset.y;
+        let target = toward.lerp(actor, 0.67);
+        Some(Transform::from_translation(at).looking_at(target, Vec3::Y))
     }
+
+    fn local(&self, at: Vec3) -> [i32; 2] {
+        let delta = self.rotation.inverse() * (at - self.centre);
+        [
+            (delta.x * 1000.).round() as i32,
+            (delta.z * 1000.).round() as i32,
+        ]
+    }
+
+    /// The simulation has already crossed the tile boundary. Rendered
+    /// shoulders may still be turning through the previous doorway.
+    fn follow(&mut self, at: Vec3, h: f32, previous: Option<(Vec3, f32)>) -> Option<Transform> {
+        let approach = self.subject;
+        let subject = self.local(at);
+        if !self.floor.plate.clear_segment(subject, subject, 280) {
+            return None;
+        }
+        self.subject = subject;
+        let past = previous
+            .filter(|(eye, _)| (0.35..=self.rise - 0.31).contains(&(eye.y - self.centre.y)))
+            .map(|(eye, t)| (self.local(eye), t))
+            .filter(|(p, _)| self.lens_limits.contains(*p));
+        let (goal, look) = self.compose(h, approach, past.map(|p| p.0));
+        if goal == subject {
+            return None;
+        }
+        let eye = past.map_or(goal, |(old, amount)| {
+            crate::room_camera::blend(old, goal, subject, amount, |a, b| {
+                self.sightline(a, b, h, None)
+            })
+        });
+        Some(
+            Transform::from_translation(self.view(eye, h))
+                .looking_at(self.view(look, 1.04), Vec3::Y),
+        )
+    }
+
+    fn automatic(&self, h: f32) -> ([i32; 2], [i32; 2]) {
+        self.compose(h, self.subject, None)
+    }
+    fn compose(&self, h: f32, approach: [i32; 2], prior: Option<[i32; 2]>) -> ([i32; 2], [i32; 2]) {
+        let room = self.floor.room_at(self.subject);
+        crate::room_camera::select(
+            self.subject,
+            self.service.map(|f| (f, approach)),
+            prior,
+            |p| self.pull_in(p, h),
+            |eye, target, ignore| self.sightline(eye, target, h, ignore),
+            |eye| self.floor.room_at(eye) == room,
+        )
+    }
+}
+
+pub(crate) fn follow(
+    exp: &crate::Expedition,
+    at: Vec3,
+    previous: Option<(Vec3, f32)>,
+) -> Option<Transform> {
+    let b = exp.world.active_non_grid_building()?;
+    let h = exp.archviz_eye_height_m.clamp(0.6, 3.2);
+    Sight::new(exp, &b).follow(at, h, previous)
 }
 
 pub(crate) fn pose(
@@ -236,7 +319,7 @@ pub(crate) fn pose(
     if exp.archviz_yaw_deg.is_none()
         && exp.archviz_pitch_deg.abs() < 1e-4
         && orbit.abs() < 1e-4
-        && let Some(pose) = sight.showing(exp)
+        && let Some(pose) = sight.stair_view(exp).or_else(|| sight.showing(exp))
     {
         return pose;
     }

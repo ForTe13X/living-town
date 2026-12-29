@@ -5,7 +5,10 @@ use worldgen::furnishing::{
         ActivityDetailKind as Detail, ActivityFixture, ActivityGroup, ActivityKind,
         ActivityRole as Role, KitchenCupboard, activity_groups, kitchen_cupboards,
     },
-    kitchen::{KitchenFinishTier, KitchenLayout, KitchenModule, KitchenRun, KitchenRunKind},
+    kitchen::{
+        KitchenCounter, KitchenFinishTier, KitchenLayout, KitchenModule, KitchenRun, KitchenRunKind,
+    },
+    service::DiningPlace,
     upper_home::UpperProgram,
 };
 
@@ -101,7 +104,17 @@ pub(crate) fn home_worktop_grip(
     item: sandbox_world::stock::ItemKind,
 ) -> Option<Vec3> {
     let plan = world.active_building_plan()?;
-    let support = if window_study(plan, before.at) {
+    let counter = if let WorldSource::Region(region) = world.worldgen() {
+        region
+            .floor_fixtures(plan, before.at.level)
+            .counter_at(before.at.point)
+            .copied()
+    } else {
+        None
+    };
+    let support = if let Some(bank) = counter {
+        fittings::counter::Cabinet::new(bank).stock(before.facing)?
+    } else if window_study(plan, before.at) {
         WINDOW_STUDY_STOCK
     } else {
         kitchen_models(plan, before.at.level)
@@ -207,7 +220,7 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
-    fn mount(&mut self, commands: &mut Commands, at: Point, facing: u8) -> Entity {
+    pub(super) fn mount(&mut self, commands: &mut Commands, at: Point, facing: u8) -> Entity {
         let parent = commands
             .spawn((
                 Transform::from_translation((self.base)(at))
@@ -220,7 +233,7 @@ impl View<'_> {
         parent
     }
 
-    fn model(
+    pub(super) fn model(
         &self,
         commands: &mut Commands,
         parent: Entity,
@@ -257,8 +270,16 @@ fn rug(group: &ActivityGroup, at: Point, facing: u8) -> Option<Transform> {
     )
 }
 
-pub(super) fn kitchen(commands: &mut Commands, view: &mut View, plan: &BuildingPlan) {
+pub(super) fn kitchen(
+    commands: &mut Commands,
+    view: &mut View,
+    plan: &BuildingPlan,
+    counters: &[KitchenCounter],
+) {
     for (run, slot, model) in kitchen_models(plan, view.level) {
+        if counters.iter().any(|c| c.side.at.point == slot.point) {
+            continue;
+        }
         let parent = view.mount(commands, slot.point, slot.facing);
         view.model(commands, parent, model.asset(), Transform::IDENTITY);
         let Some(program) = &run.program else {
@@ -311,11 +332,15 @@ pub(super) fn spawn(
     commands: &mut Commands,
     view: &mut View,
     group: &ActivityGroup,
+    dining: &[DiningPlace],
     window_study: bool,
 ) {
     let base = |role| fixture_at(group, role).map(|f| f.point);
     for fixture in &group.fixtures {
         let role = fixture.role;
+        if role == Role::DiningChair && dining.iter().any(|d| d.side.at.point == fixture.point) {
+            continue;
+        }
         if role == Role::PianoRight || role == Role::DiningTable && fixture.point != group.anchor {
             continue;
         }
@@ -403,11 +428,9 @@ pub(super) fn spawn(
             view.model(commands, parent, rug, t);
         }
         if role == Role::DiningTable {
-            for chair in group
-                .fixtures
-                .iter()
-                .filter(|f| f.role == Role::DiningChair)
-            {
+            for chair in group.fixtures.iter().filter(|f| {
+                f.role == Role::DiningChair && !dining.iter().any(|d| d.side.at.point == f.point)
+            }) {
                 let (dx, dy) = SIDES[usize::from(chair.facing)];
                 let support = Point::new(chair.point.x + dx, chair.point.y + dy);
                 let center = turn.inverse() * ((view.base)(support) - (view.base)(fixture.point));

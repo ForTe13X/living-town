@@ -323,16 +323,20 @@ impl IcatusDivision {
             | AtomicKind::DrinkTea
             | AtomicKind::DrinkWater
             | AtomicKind::EatMeal
+            | AtomicKind::Kitchen(crate::routines::MealTask::Eat(_))
             | AtomicKind::ChangeClothes
             | AtomicKind::LunchBreak
+            | AtomicKind::WashHands
             | AtomicKind::BrushTeeth
             | AtomicKind::SetAlarm
             | AtomicKind::Sleep
             | AtomicKind::WarmUp
             | AtomicKind::TreatInjury => Self::SelfCareMaintenance,
-            AtomicKind::MakeCoffeeElectric
+            AtomicKind::WashGarment
+            | AtomicKind::MakeCoffeeElectric
             | AtomicKind::MakeCoffeeMokaPot
             | AtomicKind::PrepareBreakfast
+            | AtomicKind::Kitchen(_)
             | AtomicKind::PrepareBreakfastVariant(_) => Self::UnpaidDomestic,
             AtomicKind::CommuteTravel
             | AtomicKind::ClockIn
@@ -446,6 +450,9 @@ pub enum AssemblageObject {
     Fixture(FixtureKind),
     Item(ItemKind),
     Vehicle(VehicleMode),
+    /// A fitted service can have several physical designs. Preserve the
+    /// advertised role when the event has no unique legacy fixture kind.
+    Service(AffordanceKind),
 }
 
 /// Recorded actor–object assemblage interaction with UN ISIC/ICATUS tags and outcome metadata.

@@ -268,13 +268,17 @@ fn folded_hood(
     }
 }
 
-/// Fit the structural palette before building the walls and roof.
-pub(super) fn dress_facade(facade: &mut RegionalFacade, school: DesignSchool) {
-    let (wall, trim, frame) = match school {
+pub(super) fn palette(school: DesignSchool) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    match school {
         DesignSchool::ArtsAndCrafts => ([0.75, 0.69, 0.53], [0.32, 0.21, 0.13], [0.47, 0.30, 0.18]),
         DesignSchool::ArtDeco => ([0.72, 0.78, 0.73], [0.82, 0.64, 0.35], [0.24, 0.38, 0.35]),
         DesignSchool::Bauhaus => ([0.85, 0.85, 0.79], [0.67, 0.23, 0.15], [0.28, 0.33, 0.35]),
-    };
+    }
+}
+
+/// Fit the structural palette before building the walls and roof.
+pub(super) fn dress_facade(facade: &mut RegionalFacade, school: DesignSchool) {
+    let (wall, trim, frame) = palette(school);
     facade.school = Some(school);
     facade.skin = std::array::from_fn(|i| facade.skin[i] * 0.54 + wall[i] * 0.46);
     let paint = |old: Tint, rgb: [f32; 3]| {

@@ -3,8 +3,11 @@
 
 #![warn(clippy::unwrap_used)]
 
+mod line;
+pub use line::ProductionLine;
+
 use crate::agents::{AgentId, AgentStore, FLAG_ALIVE};
-use crate::economy::accounts::{AccountLedger, base_price_cents};
+use crate::economy::accounts::base_price_cents;
 use crate::economy::spoilage::SpoilageLedger;
 use crate::needs::ConditionFlags;
 use crate::stock::ItemKind;
@@ -75,10 +78,16 @@ pub enum SupplySkuFamily {
     MediaLeisure,
     FloristGarden,
     Bedding,
+    SoyMeal,
+    Feed,
+    PlantOil,
+    Fibre,
+    Steel,
+    MachineParts,
 }
 
 impl SupplySkuFamily {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 27] = [
         Self::Flour,
         Self::Bread,
         Self::Milk,
@@ -100,11 +109,23 @@ impl SupplySkuFamily {
         Self::MediaLeisure,
         Self::FloristGarden,
         Self::Bedding,
+        Self::SoyMeal,
+        Self::Feed,
+        Self::PlantOil,
+        Self::Fibre,
+        Self::Steel,
+        Self::MachineParts,
     ];
 
     /// Canonical `stock::ItemKind` backing this supply family.
     pub const fn to_item_kind(self) -> ItemKind {
         match self {
+            Self::SoyMeal => ItemKind::SoybeanMeal,
+            Self::Feed => ItemKind::PelletedFeed,
+            Self::PlantOil => ItemKind::CrudeSoyOil,
+            Self::Fibre => ItemKind::Fiber,
+            Self::Steel => ItemKind::SteelStock,
+            Self::MachineParts => ItemKind::BearingSleeve,
             Self::Flour => ItemKind::CornGrain,
             Self::Bread => ItemKind::Bread,
             Self::Milk => ItemKind::Milk,
@@ -132,14 +153,20 @@ impl SupplySkuFamily {
     pub const fn from_item_kind(item: ItemKind) -> Self {
         use ItemKind::*;
         match item {
-            CornGrain | SoybeanMeal | PelletedFeed => Self::Flour,
+            SoybeanMeal => Self::SoyMeal,
+            PelletedFeed => Self::Feed,
+            CrudeSoyOil => Self::PlantOil,
+            Fiber => Self::Fibre,
+            SteelStock => Self::Steel,
+            BearingSleeve => Self::MachineParts,
+            CornGrain => Self::Flour,
             Bread => Self::Bread,
             Milk | Egg => Self::Milk,
             Apple | Orange | SaladGreens | Mushrooms | Preserves | FruitMash => Self::FreshProduce,
             PreparedBreakfast | ConvenienceSandwich | Popcorn => Self::CookedMeal,
             Ham | Bacon | Meat | FishFillet => Self::ButcherSeafood,
             PastryBox => Self::BakeryPastry,
-            Beans | PastaPack | OliveOil | CrudeSoyOil => Self::DryPantry,
+            Beans | PastaPack | OliveOil => Self::DryPantry,
             Soap => Self::Soap,
             Toothbrush | Shampoo => Self::PersonalCare,
             Detergent => Self::CleaningSupplies,
@@ -149,10 +176,8 @@ impl SupplySkuFamily {
                 Self::Beverage
             }
             WinterCoat | RainBoots | Umbrella => Self::ApparelFootwear,
-            Wrench | Nails | Timber | RoughBoard | Board | SteelStock | SteelBlank
-            | TurnedSleeve | BearingSleeve | LightBulb | BatteryPack | Igniter => {
-                Self::HardwareElectrical
-            }
+            Wrench | Nails | Timber | RoughBoard | Board | SteelBlank | TurnedSleeve
+            | LightBulb | BatteryPack | Igniter => Self::HardwareElectrical,
             BedLinens => Self::Bedding,
             CastIronPan | MokaPot | StonewareMug | GlazedBowl | EarthenwareJug | CeramicPlate
             | Clay | UnfiredMug => Self::HomewareLinens,
@@ -161,7 +186,7 @@ impl SupplySkuFamily {
             | MusicDisc | Basketball | ReadingGuide | GamingHandheld | AdmissionTicket
             | FilmCan => Self::MediaLeisure,
             CutFlowers | Manure => Self::FloristGarden,
-            Cloth | Fiber | Spool | DepositSlip | CoinRoll => Self::GeneralGoods,
+            Cloth | Spool | DepositSlip | CoinRoll => Self::GeneralGoods,
         }
     }
 
@@ -172,6 +197,12 @@ impl SupplySkuFamily {
             Self::ToiletPaper => 30,
             Self::Medicine => 31,
             Self::Milk => 32,
+            Self::SoyMeal => 6,
+            Self::Feed => 6,
+            Self::PlantOil => 40,
+            Self::Fibre => 12,
+            Self::Steel => 14,
+            Self::MachineParts => 14,
             Self::Flour => 33,
             Self::Bread => 8,
             Self::FreshProduce => 3,
@@ -194,7 +225,13 @@ impl SupplySkuFamily {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Flour => "Milled Flour",
+            Self::SoyMeal => "Soy meal",
+            Self::Feed => "Livestock feed",
+            Self::PlantOil => "Soy oil",
+            Self::Fibre => "Carded fibre",
+            Self::Steel => "Steel round stock",
+            Self::MachineParts => "Bearing sleeves",
+            Self::Flour => "Grain & flour",
             Self::Bread => "Fresh Bread",
             Self::Milk => "Fresh Milk",
             Self::FreshProduce => "Fresh Produce",
@@ -382,11 +419,12 @@ impl FacilityRole {
     pub const fn default_sku_family(self) -> SupplySkuFamily {
         match self {
             Self::Farm => SupplySkuFamily::FreshProduce,
-            Self::Mill => SupplySkuFamily::Flour,
+            Self::Mill => SupplySkuFamily::Feed,
             Self::Bakery => SupplySkuFamily::Bread,
             Self::Dairy => SupplySkuFamily::Milk,
             Self::SoapPaperWorks | Self::Laundromat => SupplySkuFamily::Soap,
-            Self::Factory | Self::TextileApparelWorks | Self::ClothingShop | Self::UtilityPlant => {
+            Self::Factory => SupplySkuFamily::MachineParts,
+            Self::TextileApparelWorks | Self::ClothingShop | Self::UtilityPlant => {
                 SupplySkuFamily::GeneralGoods
             }
             Self::Warehouse => SupplySkuFamily::Bread,
@@ -438,19 +476,7 @@ impl FacilityRole {
         }
     }
 
-    /// Bill-of-Materials inputs consumed per 4 finished output units.
-    pub const fn bom_inputs(self) -> &'static [(SupplySkuFamily, u16)] {
-        match self {
-            Self::Bakery => &[(SupplySkuFamily::Flour, 1)],
-            Self::Diner => &[
-                (SupplySkuFamily::FreshProduce, 1),
-                (SupplySkuFamily::Bread, 1),
-            ],
-            _ => &[],
-        }
-    }
-
-    /// Standard operating window `(open_minute, close_minute)` in `[0, 1440]`.
+    /// Standard operating window in local minutes after midnight.
     pub const fn open_hours(self) -> (u16, u16) {
         match self {
             Self::Grocery => (7 * 60, 22 * 60),
@@ -488,16 +514,7 @@ impl FacilityRole {
     }
 
     pub const fn is_upstream_producer(self) -> bool {
-        matches!(
-            self,
-            Self::Farm
-                | Self::Mill
-                | Self::Bakery
-                | Self::Dairy
-                | Self::SoapPaperWorks
-                | Self::Factory
-                | Self::TextileApparelWorks
-        )
+        self.production_line().is_some()
     }
 
     pub const fn is_retail_or_service(self) -> bool {
@@ -524,6 +541,9 @@ impl FacilityRole {
 
     /// SKU families that this facility stocks and reorders when below threshold.
     pub const fn stocked_families(self) -> &'static [SupplySkuFamily] {
+        if let Some(line) = self.production_line() {
+            return line.inputs;
+        }
         match self {
             Self::Grocery => &[
                 SupplySkuFamily::Bread,
@@ -546,6 +566,7 @@ impl FacilityRole {
             Self::HardwareStore => &[
                 SupplySkuFamily::HardwareElectrical,
                 SupplySkuFamily::HomewareLinens,
+                SupplySkuFamily::MachineParts,
             ],
             Self::ClothingShop => &[
                 SupplySkuFamily::GeneralGoods,
@@ -605,7 +626,6 @@ impl FacilityRole {
             | Self::CivicBankPost
             | Self::UtilityPlant => &[SupplySkuFamily::ToiletPaper, SupplySkuFamily::Soap],
             Self::Warehouse => &SupplySkuFamily::ALL,
-            Self::Bakery => &[SupplySkuFamily::Flour],
             _ => &[],
         }
     }
@@ -650,7 +670,9 @@ impl FacilityRole {
                 | Self::UtilityPlant,
                 _,
             ) => 4,
-            (Self::Bakery, SupplySkuFamily::Flour) => 6,
+            (Self::Hotel, SupplySkuFamily::Bedding) => 8,
+            (Self::Hotel, _) => 4,
+            (role, _) if role.is_upstream_producer() => 8,
             (Self::Warehouse, _) => 12,
             _ => 0,
         }
@@ -688,6 +710,15 @@ pub struct FreightReplenishmentOrder {
     pub in_transit: bool,
 }
 
+impl FreightReplenishmentOrder {
+    pub(super) const MAX_TRAVEL_TICKS: u64 = 240;
+
+    pub(super) fn travel_ticks(origin: Point, dest: Point) -> u64 {
+        let dist = u64::from(origin.x.abs_diff(dest.x)) + u64::from(origin.y.abs_diff(dest.y));
+        (20 + dist / 8).clamp(20, Self::MAX_TRAVEL_TICKS)
+    }
+}
+
 /// A retail delivery is payable by one leaseholder on receipt. Saving
 /// the signed address prevents a vacated flat from receiving the order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,6 +726,10 @@ pub struct HomeDelivery {
     pub household: u64,
     pub address: StoreyPosition,
     pub unit_cents: i64,
+    /// A family selects a freight class. Older manifests and orders for
+    /// the representative item omit the optional variety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<ItemKind>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,6 +831,9 @@ pub struct OffsiteFactoryState {
     pub delivery_blocked_until_tick: u64,
     pub progress_milli_units: u64,
     pub total_produced: u64,
+    /// Installed work surfaces, retained when the building is unloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workshop: Option<crate::town_business::WorkshopCapacity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -855,6 +893,7 @@ impl ProductionAndClinicLedger {
             delivery_blocked_until_tick: 0,
             progress_milli_units: 0,
             total_produced: 0,
+            workshop: None,
         });
     }
 
@@ -883,6 +922,7 @@ impl ProductionAndClinicLedger {
                 delivery_blocked_until_tick: 0,
                 progress_milli_units: 0,
                 total_produced: 0,
+                workshop: None,
             });
             entry.output_item = output_item;
             entry.base_units_per_day = base_units_per_day.max(1);
@@ -891,6 +931,15 @@ impl ProductionAndClinicLedger {
                 entry.supply_destination = supply_destination;
             }
         }
+    }
+
+    pub(crate) fn input_target(
+        &self,
+        site: Point,
+        role: FacilityRole,
+        sku: SupplySkuFamily,
+    ) -> Option<u16> {
+        self.factories.get(&site)?.workshop?.target(role, sku)
     }
 
     pub fn role_of(&self, site: Point) -> Option<FacilityRole> {
@@ -968,8 +1017,7 @@ impl ProductionAndClinicLedger {
         }
         self.next_freight_order_id = self.next_freight_order_id.saturating_add(1);
         let id = self.next_freight_order_id;
-        let dist = u64::from(origin.x.abs_diff(dest.x)) + u64::from(origin.y.abs_diff(dest.y));
-        let duration_ticks = (20 + dist / 8).clamp(20, 240);
+        let duration_ticks = FreightReplenishmentOrder::travel_ticks(origin, dest);
         let order = FreightReplenishmentOrder {
             id,
             origin,
@@ -1056,161 +1104,6 @@ impl ProductionAndClinicLedger {
         }
         self.freight_orders = keep;
         delivered
-    }
-
-    /// Step typed facilities over `elapsed_ticks`:
-    /// - Production scales by completed `WorkShift` worker-hours + BoM inputs + power + worker health.
-    /// - Passive payroll is REMOVED (real wages flow strictly through `pay_work_shift_wage`).
-    /// - Finished goods stage at the facility site (or ship via `FreightReplenishmentOrder`).
-    pub fn step_factories(
-        &mut self,
-        elapsed_ticks: u64,
-        _now_tick: u64,
-        agents: &AgentStore,
-        spoilage: &mut SpoilageLedger,
-        _accounts: &mut AccountLedger,
-        has_power: impl Fn(Point) -> bool,
-    ) -> u64 {
-        if elapsed_ticks == 0 {
-            return 0;
-        }
-        let warehouses: Vec<Point> = self
-            .facility_roles
-            .iter()
-            .filter_map(|(&pt, &role)| (role == FacilityRole::Warehouse).then_some(pt))
-            .collect();
-
-        let mut produced_total = 0u64;
-        let site_keys: Vec<Point> = self.factories.keys().copied().collect();
-        for site in site_keys {
-            let role = self.facility_roles.get(&site).copied();
-            if role == Some(FacilityRole::Warehouse) {
-                continue;
-            }
-            if !has_power(site) {
-                continue;
-            }
-            let Some(factory) = self.factories.get_mut(&site) else {
-                continue;
-            };
-            let ratio = Self::healthy_worker_ratio(factory, agents);
-            if ratio <= 0.0 {
-                continue;
-            }
-
-            let pending_hours = self.facility_work_hours.remove(&site).unwrap_or(0.0);
-            if pending_hours > 0.0 {
-                let shift_milli = ((u64::from(factory.base_units_per_day) * 1_000) as f64
-                    * (f64::from(pending_hours) / 8.0)
-                    * f64::from(ratio))
-                .round() as u64;
-                factory.progress_milli_units = factory
-                    .progress_milli_units
-                    .saturating_add(shift_milli.max(1));
-            } else if role.is_none() || factory.assigned_workers.is_empty() {
-                // Legacy untyped factories or unassigned rural farms keep deterministic trickle.
-                let rate_milli_per_tick = ((u64::from(factory.base_units_per_day) * 1_000) as f32
-                    * ratio
-                    / 1_440.0) as u64;
-                factory.progress_milli_units = factory
-                    .progress_milli_units
-                    .saturating_add(rate_milli_per_tick.saturating_mul(elapsed_ticks));
-            } else {
-                // Typed staffed facilities await real completed WorkShift hours!
-                continue;
-            }
-
-            let mut whole = (factory.progress_milli_units / 1_000) as u16;
-            if whole == 0 {
-                continue;
-            }
-
-            // Strictly mass-conserving BoM input gating for processors (e.g. Bakery consumes Flour).
-            if let Some(r) = role {
-                let bom = r.bom_inputs();
-                if !bom.is_empty() {
-                    for &(in_sku, units_per_4) in bom {
-                        let in_item = in_sku.to_item_kind();
-                        let mut avail = u32::from(spoilage.site_qty(site, in_item));
-                        for &wh in &warehouses {
-                            avail = avail.saturating_add(u32::from(spoilage.site_qty(wh, in_item)));
-                        }
-                        let max_out = (avail.saturating_mul(4)) / u32::from(units_per_4.max(1));
-                        whole = whole.min(max_out.min(u32::from(u16::MAX)) as u16);
-                    }
-                    if whole == 0 {
-                        continue;
-                    }
-                    for &(in_sku, units_per_4) in bom {
-                        let in_item = in_sku.to_item_kind();
-                        let mut needed =
-                            ((u32::from(whole) * u32::from(units_per_4)).div_ceil(4)) as u16;
-                        let used_local = spoilage.consume_from_site(site, in_item, needed);
-                        needed = needed.saturating_sub(used_local);
-                        for &wh in &warehouses {
-                            if needed == 0 {
-                                break;
-                            }
-                            let used_wh = spoilage.consume_from_site(wh, in_item, needed);
-                            needed = needed.saturating_sub(used_wh);
-                        }
-                    }
-                }
-            }
-
-            let consumed_milli = u64::from(whole).saturating_mul(1_000);
-            factory.progress_milli_units =
-                factory.progress_milli_units.saturating_sub(consumed_milli);
-            factory.total_produced = factory.total_produced.saturating_add(u64::from(whole));
-            produced_total = produced_total.saturating_add(u64::from(whole));
-
-            let out_item = factory.output_item;
-            let refrigerated = SupplySkuFamily::from_item_kind(out_item).is_refrigerated();
-            spoilage.record_produced(site, out_item, whole, refrigerated);
-
-            // Co-products for multi-commodity primary facilities so grain/flour, toilet tissue,
-            // and Wave 7 everyday SKUs enter the regional supply chain from real staffed shifts.
-            match role {
-                Some(FacilityRole::Farm) => {
-                    spoilage.record_produced(site, ItemKind::CornGrain, whole, false);
-                    spoilage.record_produced(site, ItemKind::Apple, whole.div_ceil(2), false);
-                    spoilage.record_produced(site, ItemKind::FishFillet, whole.div_ceil(3), true);
-                    spoilage.record_produced(site, ItemKind::CutFlowers, whole.div_ceil(3), false);
-                }
-                Some(FacilityRole::Bakery) => {
-                    spoilage.record_produced(site, ItemKind::PastryBox, whole.div_ceil(2), false);
-                }
-                Some(FacilityRole::SoapPaperWorks) => {
-                    spoilage.record_produced(site, ItemKind::BlankPaper, whole, false);
-                    spoilage.record_produced(site, ItemKind::Shampoo, whole.div_ceil(2), false);
-                    spoilage.record_produced(site, ItemKind::Detergent, whole.div_ceil(2), false);
-                }
-                Some(FacilityRole::Factory) => {
-                    spoilage.record_produced(site, ItemKind::Bandage, whole.div_ceil(2), false);
-                    spoilage.record_produced(
-                        site,
-                        ItemKind::ColdMedicine,
-                        whole.div_ceil(2),
-                        false,
-                    );
-                    spoilage.record_produced(site, ItemKind::PastaPack, whole.div_ceil(2), false);
-                    spoilage.record_produced(site, ItemKind::CraftSoda, whole.div_ceil(2), false);
-                    spoilage.record_produced(site, ItemKind::OliveOil, whole.div_ceil(3), false);
-                    spoilage.record_produced(site, ItemKind::LightBulb, whole.div_ceil(2), false);
-                    spoilage.record_produced(site, ItemKind::BatteryPack, whole.div_ceil(2), false);
-                    spoilage.record_produced(site, ItemKind::CastIronPan, whole.div_ceil(3), false);
-                }
-                Some(FacilityRole::TextileApparelWorks) => {
-                    spoilage.record_produced(site, ItemKind::Spool, whole.div_ceil(2), false);
-                    spoilage.record_produced(site, ItemKind::WinterCoat, whole.div_ceil(3), false);
-                    spoilage.record_produced(site, ItemKind::RainBoots, whole.div_ceil(4), false);
-                    spoilage.record_produced(site, ItemKind::Umbrella, whole.div_ceil(4), false);
-                    spoilage.record_produced(site, ItemKind::BedLinens, whole.div_ceil(3), false);
-                }
-                _ => {}
-            }
-        }
-        produced_total
     }
 
     pub fn admit_patient(

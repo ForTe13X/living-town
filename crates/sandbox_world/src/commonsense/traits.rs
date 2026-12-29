@@ -244,6 +244,9 @@ pub enum ActionClass {
 impl ActionClass {
     pub const fn from_atomic(kind: AtomicKind) -> Self {
         match kind {
+            AtomicKind::Kitchen(crate::routines::MealTask::Eat(_)) => Self::ConsumeMeal,
+            AtomicKind::Kitchen(crate::routines::MealTask::Collect(_)) => Self::Other,
+            AtomicKind::Kitchen(_) => Self::CookMeal,
             AtomicKind::EatMeal | AtomicKind::LunchBreak => Self::ConsumeMeal,
             AtomicKind::PrepareBreakfast => Self::CookMeal,
             AtomicKind::PrepareBreakfastVariant(v) => {
@@ -255,9 +258,11 @@ impl ActionClass {
             }
             AtomicKind::MakeCoffeeElectric => Self::CookMeal,
             AtomicKind::ChangeClothes => Self::ChangeClothing,
-            AtomicKind::UseToilet | AtomicKind::TakeShower | AtomicKind::BrushTeeth => {
-                Self::Hygiene
-            }
+            AtomicKind::UseToilet
+            | AtomicKind::TakeShower
+            | AtomicKind::WashHands
+            | AtomicKind::WashGarment
+            | AtomicKind::BrushTeeth => Self::Hygiene,
             AtomicKind::WakeUp | AtomicKind::Sleep | AtomicKind::SetAlarm => Self::Rest,
             AtomicKind::CommuteTravel => Self::Commute,
             AtomicKind::ClockIn
@@ -286,6 +291,7 @@ pub const fn atomic_tag(kind: AtomicKind) -> &'static str {
         AtomicKind::DrinkTea => "DrinkTea",
         AtomicKind::DrinkWater => "DrinkWater",
         AtomicKind::PrepareBreakfast => "PrepareBreakfast",
+        AtomicKind::Kitchen(_) => "Kitchen",
         AtomicKind::PrepareBreakfastVariant(_) => "PrepareBreakfastVariant",
         AtomicKind::EatMeal => "EatMeal",
         AtomicKind::ChangeClothes => "ChangeClothes",
@@ -298,6 +304,8 @@ pub const fn atomic_tag(kind: AtomicKind) -> &'static str {
         AtomicKind::LeisureActivity(_) => "LeisureActivity",
         AtomicKind::WatchShow => "WatchShow",
         AtomicKind::SitQuietly => "SitQuietly",
+        AtomicKind::WashHands => "WashHands",
+        AtomicKind::WashGarment => "WashGarment",
         AtomicKind::BrushTeeth => "BrushTeeth",
         AtomicKind::SetAlarm => "SetAlarm",
         AtomicKind::Sleep => "Sleep",
@@ -315,11 +323,13 @@ pub const fn is_stationary_atomic(kind: AtomicKind) -> bool {
             | AtomicKind::MakeCoffeeElectric
             | AtomicKind::MakeCoffeeMokaPot
             | AtomicKind::PrepareBreakfast
+            | AtomicKind::Kitchen(_)
             | AtomicKind::PrepareBreakfastVariant(_)
             | AtomicKind::EatMeal
             | AtomicKind::ChangeClothes
             | AtomicKind::WorkShift
             | AtomicKind::LunchBreak
+            | AtomicKind::WashHands
             | AtomicKind::BrushTeeth
             | AtomicKind::SetAlarm
             | AtomicKind::Sleep

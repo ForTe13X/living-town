@@ -103,6 +103,14 @@ impl RoomView<'_> {
                     )
                 }
             };
+            if self
+                .equipment
+                .washing
+                .iter()
+                .any(|s| s.side.at.point == point && (!wall || s.side.facing == facing))
+            {
+                continue;
+            }
             let turn = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(facing));
             let parent = cmd
                 .spawn((

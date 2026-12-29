@@ -152,6 +152,8 @@ fn ordinary_bank_to_bank_driving_and_footway_access() {
                 );
                 assert_eq!(route.goal, goal);
                 if let Some(hit) = region(&w).cable_at(q) {
+                    assert_eq!(w.tile(q).terrain, worldgen::Terrain::Bridge);
+                    assert_eq!(w.effective_building_id_at(q), None);
                     let (lat, s) = deck.local(f64::from(q.x), f64::from(q.y));
                     crossed |= s.abs() < 1. && lat.abs() < deck.road_half_width();
                     if let Some((id, side)) = hit.divider {

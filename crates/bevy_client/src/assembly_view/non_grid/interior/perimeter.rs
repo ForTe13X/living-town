@@ -9,6 +9,19 @@ pub(super) struct Perimeter<'a> {
     sides: Vec<Elevation>,
 }
 
+fn audience_window(plan: &TownFloor, pane: FloorRect) -> bool {
+    plan.auditorium
+        .iter()
+        .flat_map(|h| &h.screens)
+        .any(|panel| {
+            let room = &plan.rooms[panel.room];
+            room.bounds.intersects(pane)
+                && plates(room.bounds, room.cutouts())
+                    .into_iter()
+                    .any(|p| p.intersects(pane))
+        })
+}
+
 impl<'a> Perimeter<'a> {
     pub fn survey(
         b: &'a NonGridBuilding,
@@ -31,15 +44,30 @@ impl<'a> Perimeter<'a> {
         }
     }
 
-    pub fn emit(&self, batch: &mut Batch, frame: Frame, finish: &Finish, level: i8) {
+    pub fn emit(
+        &self,
+        batch: &mut Batch,
+        frame: Frame,
+        finish: &Finish,
+        level: i8,
+        plan: &TownFloor,
+    ) {
         for &face in &self.sides {
             if (face.start..face.end).contains(&(level as u8)) {
-                self.wall(batch, frame, finish, level, face);
+                self.wall(batch, frame, finish, level, plan, face);
             }
         }
     }
 
-    fn wall(&self, batch: &mut Batch, frame: Frame, finish: &Finish, level: i8, face: Elevation) {
+    fn wall(
+        &self,
+        batch: &mut Batch,
+        frame: Frame,
+        finish: &Finish,
+        level: i8,
+        plan: &TownFloor,
+        face: Elevation,
+    ) {
         let run = face.wall;
         let n = run.axis();
         let t = 1 - n;
@@ -262,6 +290,62 @@ impl<'a> Perimeter<'a> {
                     oak_trim,
                     Surface::Oak,
                 );
+
+                // A continuous lining blocks the sun. Folded velvet and a
+                // rail sit between the mullion and the inside of the reveal.
+                // The hall can share this wall with a lobby or service room.
+                let mut pane = FloorRect {
+                    min: [0; 2],
+                    max: [0; 2],
+                };
+                pane.min[n] = run.face() + inward_sign as i32 * (run.bounds.size()[n] + 96);
+                pane.max[n] = pane.min[n] + 1;
+                pane.min[t] = (olo / MM).round() as i32;
+                pane.max[t] = (ohi / MM).round() as i32;
+                if audience_window(plan, pane) {
+                    let low = base_y + sill_h + 0.045;
+                    let high = base_y + head_h - 0.035;
+                    let depth = inward_sign * wall_t;
+                    let cloth = Surface::CinemaCloth;
+                    emit_box(
+                        batch,
+                        olo + 0.05,
+                        ohi - 0.05,
+                        low,
+                        high,
+                        depth * 0.20,
+                        0.022,
+                        color([0.30, 0.082, 0.115], 1.),
+                        cloth,
+                    );
+                    let folds = (((ohi - olo - 0.11) / 0.14).round() as i32).max(1);
+                    let step = (ohi - olo - 0.11) / folds as f32;
+                    for fold in 0..folds {
+                        let x = olo + 0.055 + fold as f32 * step;
+                        emit_box(
+                            batch,
+                            x + 0.21 * step,
+                            x + 0.79 * step,
+                            low,
+                            high,
+                            depth * 0.32,
+                            0.028,
+                            color([0.47, 0.145, 0.16], 1.),
+                            cloth,
+                        );
+                    }
+                    emit_box(
+                        batch,
+                        olo + 0.05,
+                        ohi - 0.05,
+                        high - 0.076,
+                        high,
+                        depth * 0.43,
+                        0.024,
+                        color([0.60, 0.42, 0.24], 1.),
+                        Surface::Sheet,
+                    );
+                }
             } else {
                 // Walkable doorway aligned to `b.door_world`: oak threshold & jamb casings.
                 emit_box(

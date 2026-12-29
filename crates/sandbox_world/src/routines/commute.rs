@@ -52,7 +52,7 @@ impl Sandbox {
         }
         let mut steps =
             nav::local_astar_toward_weighted(at, goal, false, None, 512, 6, None, |a, b| {
-                self.drive_step_cost_at_ground(a, b, car.kind).ok()
+                self.commute_step_cost(a, b, car.kind)
             })?;
         // Choose a legal stop on the actual path. A walk may finish the
         // trip when a road turns away from the destination.
@@ -99,7 +99,7 @@ impl Sandbox {
                 if to == origin
                     || !to.in_bounds()
                     || self.traffic_occupied(to, id)
-                    || self.drive_step_cost_at_ground(from, to, car.kind).is_err()
+                    || self.commute_step_cost(from, to, car.kind).is_none()
                 {
                     continue;
                 }
@@ -109,8 +109,8 @@ impl Sandbox {
                     .and_then(|b| self.parking.bays.get(&b))
                     .map_or(heading, |b| b.facing);
                 if self
-                    .parking_exit(to, car.kind, facing, bay.is_some())
-                    .is_some_and(|exit| !self.traffic_occupied(exit, id))
+                    .parking_exit_for(to, car.kind, facing, bay.is_some(), Some(id))
+                    .is_some()
                 {
                     let mut steps = SmallVec::new();
                     steps.push(to);

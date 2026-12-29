@@ -163,6 +163,7 @@ pub(super) struct RoomView<'a> {
     pub section: inhabited::Section,
     pub floor: &'a FloorPlan,
     pub plan: &'a BuildingPlan,
+    pub equipment: &'a FloorFixtures,
     pub accents: &'a [BedroomAccent],
     pub assets: &'a ViewAssets,
     pub meshes: &'a mut Assets<Mesh>,
@@ -190,6 +191,12 @@ impl RoomView<'_> {
                     .map(move |fixture| (fixture, room.bedroom.as_ref()))
             });
         for (fixture, bedroom) in fittings {
+            if fixture.footprint.iter().any(|p| {
+                self.equipment.washing.iter().any(|s| s.side.at.point == *p)
+                    || self.equipment.bed_at(*p).is_some()
+            }) {
+                continue;
+            }
             let asset = match fixture.role {
                 Vanity => Some(Asset::Vanity),
                 Toilet => Some(Asset::Toilet),

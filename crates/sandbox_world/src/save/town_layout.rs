@@ -3,6 +3,7 @@
 //! occupied by walls and furniture. The first fitted layout could also
 //! occupy an open courtyard or a terrace above a wing. The next layout
 //! respected setbacks but predates enclosed suites and scaled departments.
+//! The fourth reserves the swept approach to each working side.
 
 use crate::{Sandbox, WorldSource, agents::AgentKinematic, ai::affordances::AffordanceKind};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ pub(crate) enum TownLayout {
     FittedV1,
     FittedV2,
     FittedV3,
+    FittedV4,
 }
 
 impl TownLayout {
@@ -31,7 +33,7 @@ impl TownLayout {
 impl Sandbox {
     pub(crate) fn town_layout(&self) -> TownLayout {
         if matches!(self.worldgen(), WorldSource::Region(r) if r.features().non_grid_towns) {
-            TownLayout::FittedV3
+            TownLayout::FittedV4
         } else {
             TownLayout::Unfitted
         }
@@ -132,6 +134,7 @@ impl Sandbox {
         let (next, mut records) = self.ai_state.affordances.snapshot_parts();
         let mut sites = BTreeMap::new();
         let mut obsolete = BTreeSet::new();
+        let mut bed_sides = BTreeMap::new();
         records.retain_mut(|a| {
             if !matches!(a.base_score, 105 | 110) || !a.building.in_bounds() {
                 return true;
@@ -151,6 +154,15 @@ impl Sandbox {
                     if prior_lot && current == Some(a.kind) {
                         (a.requires_power, a.requires_water, a.max_users) =
                             crate::ai::town_requirements(a.kind);
+                        if a.kind == AffordanceKind::Bed {
+                            // Keep the physical address, ID and any live lease.
+                            // Upgrade only the preferred place to stand.
+                            a.working = bed_sides
+                                .entry(a.building)
+                                .or_insert_with(|| crate::housing::town_bed_sides(fx))
+                                .get(&a.at)
+                                .copied();
+                        }
                     }
                     prior_lot && current != Some(a.kind)
                 }
@@ -286,15 +298,21 @@ mod tests {
         );
         assert!(w.ai_affordances_mut().claim(retained, player));
         let mut snapshot: serde_json::Value = serde_json::from_str(&w.to_json().unwrap()).unwrap();
-        assert_eq!(snapshot["town_layout"], "FittedV3");
+        assert_eq!(snapshot["town_layout"], "FittedV4");
         snapshot["player"] = serde_json::json!(blocked);
         snapshot["player_level"] = serde_json::json!(1);
         assert!(matches!(
             w.restore_matching_json(&snapshot.to_string()),
             Err(SaveError::UnwalkableStorey(_))
         ));
+        snapshot["town_layout"] = serde_json::json!("FittedV3");
+        let before_working_sides = w.restore_matching_json(&snapshot.to_string()).unwrap();
         snapshot["town_layout"] = serde_json::json!("FittedV2");
         let previous_fit = w.restore_matching_json(&snapshot.to_string()).unwrap();
+        assert_eq!(
+            before_working_sides.to_json().unwrap(),
+            previous_fit.to_json().unwrap()
+        );
         snapshot["town_layout"] = serde_json::json!("FittedV1");
         let initial_fit = w.restore_matching_json(&snapshot.to_string()).unwrap();
         snapshot.as_object_mut().unwrap().remove("town_layout");

@@ -61,6 +61,14 @@ pub enum ResidentLaundryOutcome {
     UnknownAgent,
 }
 
+impl ApparelWearState {
+    /// Even lightly soiled or rain-soaked garments may be washed before a
+    /// resident would choose to make a separate trip for the job.
+    pub fn washable(self, flags: ConditionFlags) -> bool {
+        self.soil_01 >= 0.05 || flags.has(ConditionFlags::WET)
+    }
+}
+
 /// Wash a resident's soiled or wet garments at a home washer or neighborhood laundromat.
 /// Restores garment cleanliness, clears `ConditionFlags::WET`, and boosts hygiene/morale.
 pub fn wash_resident_garment(
@@ -73,7 +81,7 @@ pub fn wash_resident_garment(
     if !has_water {
         return ResidentLaundryOutcome::NoWater;
     }
-    if apparel.soil_01 < 0.05 && !flags.has(ConditionFlags::WET) {
+    if !apparel.washable(*flags) {
         return ResidentLaundryOutcome::NotSoiled;
     }
     let hygiene_gain = ((apparel.soil_01 * 24.0).round() as u8).clamp(4, 24);

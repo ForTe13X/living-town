@@ -409,7 +409,20 @@ impl TierSimSnapshot {
 
 // Older snapshots recorded a boolean when departments were first added.
 // Their missing revision triggers a refresh of the existing fittings.
-const TOWN_SERVICE_REVISION: u8 = 2;
+// Revision 3 refreshed the original town departments.
+// Revision 4 stopped treating every powered pantry as refrigerated.
+// Revision 5 also fits existing kitchen reservations to a working side.
+// Revision 6 binds dining places to real chairs, tables and their approaches.
+// Revision 7 separates plumbed furniture from the standing square.
+// Revision 8 binds each domestic bed to the space where it opens.
+// Revision 9 retires retail aliases in homes and fits alternate daybed bays.
+// Revision 10 preserves the storage face above a sideways bed.
+// Revision 11 fits a private bedside beside a through route when possible.
+// Revision 12 allocates alternate contacts together on both types of floor.
+// A layout can retain its structure while the working squares change.
+// Revision 13 mounts public plumbing on the fitted grid floor.
+const GRID_SERVICE_REVISION: u8 = 13;
+const TOWN_SERVICE_REVISION: u8 = 12;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -502,6 +515,8 @@ pub(crate) struct LivingWorldBinarySnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     player_apparel: Option<crate::agents::ApparelWearState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slot_apparel: Vec<(AgentId, crate::agents::ApparelWearState)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     toiletry_stocks: Vec<(Point, crate::economy::ToiletryStock)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     routine_facility_roles: Vec<(Point, crate::economy::FacilityRole)>,
@@ -526,11 +541,25 @@ impl LivingWorldBinarySnapshot {
         let mut agent_current_atomic: Vec<(AgentId, u8)> = Vec::new();
         let mut agent_current_desire: Vec<(AgentId, u8)> = Vec::new();
         let mut agent_trajectories: Vec<(AgentId, TrajectoryRing24h)> = Vec::new();
-        for (idx, k) in s.agents.kinematics.iter().enumerate() {
-            if k.flags & FLAG_ALIVE == 0 {
-                continue;
-            }
+        // The compact parallel arrays are restored before binary blocks
+        // are promoted. A deferred slot still owns its drives and history.
+        // Despawn clears these fields, so only non-default records survive.
+        let mut player_apparel = None;
+        let mut slot_apparel = Vec::new();
+        for idx in 0..s.agents.slot_len() {
             let id = AgentId(idx as u32);
+            // Stable residents keep their own identity-keyed wardrobe.
+            // An unnamed actor (including slot zero) has only a slot key.
+            if s.agents.warm[idx].stable_id == 0
+                && let Some(&wear) = s.agents.apparel_wear.get(&id)
+                && wear != crate::agents::ApparelWearState::default()
+            {
+                if idx == 0 {
+                    player_apparel = Some(wear);
+                } else {
+                    slot_apparel.push((id, wear));
+                }
+            }
             let d = s.agents.drives_of(id);
             if !is_default_drives(&d) {
                 agent_drives.push((id, d));
@@ -543,23 +572,13 @@ impl LivingWorldBinarySnapshot {
             if des != 0 {
                 agent_current_desire.push((id, des));
             }
-            if let Some(traj) = s.agents.trajectory_of(id)
+            if let Some(traj) = s.agents.trajectories.get(idx)
                 && !traj.is_empty()
             {
                 agent_trajectories.push((id, traj.clone()));
             }
         }
         let agent_apparel = s.agents.saved_apparel();
-        let player_apparel = if s.agents.is_alive(AgentId(0))
-            && s.agents
-                .get_warm(AgentId(0))
-                .is_some_and(|w| w.stable_id == 0)
-        {
-            let ap = s.agents.apparel_of(AgentId(0));
-            (ap != crate::agents::ApparelWearState::default()).then_some(ap)
-        } else {
-            None
-        };
         let active_protagonist_id = {
             let active = s.active_protagonist_id();
             (active != AgentId(0)).then_some(active)
@@ -578,11 +597,16 @@ impl LivingWorldBinarySnapshot {
             .map(|(&k, &v)| (k, v))
             .collect();
         routine_facility_roles.sort_unstable_by_key(|(p, _)| (p.x, p.y));
-        let businesses = crate::save::BusinessSnapshot::capture(&s.economy);
-        let venues =
-            (s.routines.venues != Default::default()).then(|| Box::new(s.routines.venues.clone()));
+        // An employer may have no public services or trading account.
+        // When roles exist, encode empty registries explicitly. An absent
+        // registry requests inference from roles in pre-directory saves.
+        let has_employers = !routine_facility_roles.is_empty();
+        let businesses = crate::save::BusinessSnapshot::capture(&s.economy)
+            .or_else(|| has_employers.then(Default::default));
+        let venues = (has_employers || s.routines.venues != Default::default())
+            .then(|| Box::new(s.routines.venues.clone()));
         let ticks = (
-            s.routines.last_labor_pulse_tick,
+            s.economy.labor_market.last_pulse_tick,
             s.routines.last_utility_fault_tick,
         );
         let service_ticks = (ticks != (0, 0)).then_some(ticks);
@@ -671,6 +695,7 @@ impl LivingWorldBinarySnapshot {
             && agent_trajectories.is_empty()
             && agent_apparel.is_empty()
             && player_apparel.is_none()
+            && slot_apparel.is_empty()
             && toiletry_stocks.is_empty()
             && routine_facility_roles.is_empty()
             && active_protagonist_id.is_none()
@@ -932,7 +957,7 @@ impl LivingWorldBinarySnapshot {
                 inventories,
                 player_vehicle: s.npc_custody.player_vehicle,
             },
-            department_revision: TOWN_SERVICE_REVISION,
+            department_revision: TOWN_SERVICE_REVISION.max(GRID_SERVICE_REVISION),
             aff_next_id,
             affordances,
             bb_next_id,
@@ -1054,6 +1079,7 @@ impl LivingWorldBinarySnapshot {
             agent_trajectories,
             agent_apparel,
             player_apparel,
+            slot_apparel,
             toiletry_stocks,
             routine_facility_roles,
             businesses,
@@ -1202,6 +1228,27 @@ impl LivingWorldBinarySnapshot {
         if !self.agent_apparel.is_empty() {
             s.agents.restore_stable_apparel(self.agent_apparel);
         }
+        // JSON has live actors here. Binary has reserved slots whose chunks
+        // may stay cold across several saves. Restore the original owner in
+        // both cases. The parallel drive flags already came from the save.
+        let mut previous = None;
+        for (slot, wear) in self
+            .player_apparel
+            .map(|w| (AgentId(0), w))
+            .into_iter()
+            .chain(self.slot_apparel)
+        {
+            if s.agents
+                .warm
+                .get(slot.0 as usize)
+                .is_none_or(|warm| warm.stable_id != 0)
+                || previous.is_some_and(|p| slot.0 <= p)
+            {
+                return Err(SaveError::InvalidLife("invalid apparel slot".into()));
+            }
+            s.agents.apparel_wear.insert(slot, wear);
+            previous = Some(slot.0);
+        }
         if !self.toiletry_stocks.is_empty() {
             s.economy.toiletry_stocks = self.toiletry_stocks.into_iter().collect();
         }
@@ -1238,7 +1285,8 @@ impl LivingWorldBinarySnapshot {
             }
         }
         if let Some((labor, utility)) = self.service_ticks {
-            s.routines.last_labor_pulse_tick = labor;
+            s.economy.labor_market.last_pulse_tick =
+                s.economy.labor_market.last_pulse_tick.max(labor);
             s.routines.last_utility_fault_tick = utility;
         }
         if let Some(active_id) = self.active_protagonist_id {
@@ -1252,6 +1300,22 @@ impl LivingWorldBinarySnapshot {
         {
             s.refit_town_bindings(layout);
         }
+        s.routines
+            .unit_index
+            .reserve(s.households.households.iter().map(|h| h.building));
+        s.households.pantry_to_household = s
+            .households
+            .households
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (h.home.point, i))
+            .collect();
+        if self.department_revision < GRID_SERVICE_REVISION {
+            s.refit_grid_services();
+            s.refit_public_directory();
+            s.reconcile_home_storage();
+        }
+        s.restore_spans();
         Ok(())
     }
 }
@@ -2416,10 +2480,6 @@ impl crate::Sandbox {
         sandbox
             .agents
             .reserve_dead_slots(global_owned.total_agent_slots as usize);
-        let pending_player_apparel = global_owned
-            .living_world
-            .as_ref()
-            .and_then(|lw| lw.player_apparel);
         if let Some(lw) = global_owned.living_world {
             lw.apply_to_sandbox(&mut sandbox, layout)?;
         }
@@ -2498,10 +2558,7 @@ impl crate::Sandbox {
             sandbox.closed_curtains.insert(wall);
         }
         sandbox.lazy_chunks = lazy_chunks;
-        sandbox.recover_deferred_controller()?;
-        if let Some(pa) = pending_player_apparel {
-            sandbox.agents.set_apparel(AgentId(0), pa);
-        }
+        sandbox.promote_saved_actor(sandbox.active_protagonist_id())?;
         let active_protag = sandbox.active_protagonist_id();
         if sandbox.agents.is_alive(active_protag) {
             sandbox.agents.set_input_controller(active_protag);
@@ -2513,11 +2570,12 @@ impl crate::Sandbox {
         Ok(sandbox)
     }
 
-    // In old files a relocation could leave the controlled slot in a
-    // different block from the player. Reuse that actor, including their
-    // bag and needs. Normal saves find the controller in the eager radius.
-    fn recover_deferred_controller(&mut self) -> Result<(), SaveError> {
-        let id = self.active_protagonist_id();
+    /// A reserved slot can be a distant character. Resolve only explicit
+    /// controller requests, never a polling query for an agent's status.
+    /// Old saves have no reverse index, so try the home block first and
+    /// admit only the block containing the actor. The original controller
+    /// can also be outside the eager radius after a legacy relocation.
+    pub(super) fn promote_saved_actor(&mut self, id: AgentId) -> Result<(), SaveError> {
         if self.agents.is_alive(id) || id.0 as usize >= self.agents.slot_len() {
             return Ok(());
         }
@@ -2527,19 +2585,40 @@ impl crate::Sandbox {
             .filter(|b| b.agent_count > 0)
             .map(|b| b.block)
             .collect();
-        keys.sort_unstable();
+        let home = self.household_of(id).map(|h| block_coord(h.home.point));
+        keys.sort_unstable_by_key(|&k| (Some(k) != home, k));
+        // A zero slot without the controller flag can be an old site NPC
+        // only when zero was the original input controller on load.
+        let player_on_load = id == AgentId(0) && id == self.active_protagonist_id();
+        let mut failure = None;
         for key in keys {
-            let decoded = decode_chunk_block(&self.lazy_chunks[&key], self)?;
+            if self.rejected_lazy_chunks.contains(&key) {
+                failure = Some(SaveError::Binary(format!(
+                    "Previously rejected resident block {key:?}"
+                )));
+                continue;
+            }
+            let decoded = match decode_chunk_block(&self.lazy_chunks[&key], self) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    self.rejected_lazy_chunks.insert(key);
+                    failure = Some(err);
+                    continue;
+                }
+            };
             if decoded.agents.iter().any(|a| {
                 a.slot_id == id.0
-                    && (id != AgentId(0)
+                    && (!player_on_load
                         || a.warm.flags & crate::agents::WARM_FLAG_INPUT_CONTROLLER != 0)
             }) {
-                self.try_promote_lazy_chunk(key)?;
-                break;
+                if let Err(err) = self.promote_decoded_block(key, decoded) {
+                    self.rejected_lazy_chunks.insert(key);
+                    return Err(err);
+                }
+                return Ok(());
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     fn apply_decoded_chunk(
@@ -2577,6 +2656,16 @@ impl crate::Sandbox {
                     ));
                 }
                 resident_in_player_slot = true;
+            }
+            if key != 0
+                && self
+                    .agents
+                    .apparel_wear
+                    .contains_key(&AgentId(agent.slot_id))
+            {
+                return Err(SaveError::InvalidLife(
+                    "stable resident has an anonymous wardrobe".into(),
+                ));
             }
             if key != 0
                 && (self.agents.slot_for_stable_id(key).is_some() || !identities.insert(key))
@@ -2674,6 +2763,15 @@ impl crate::Sandbox {
             return Ok(false);
         };
         let decoded = decode_chunk_block(block, self)?;
+        self.promote_decoded_block(block_coord, decoded)?;
+        Ok(true)
+    }
+
+    fn promote_decoded_block(
+        &mut self,
+        block_coord: (i32, i32),
+        decoded: DecodedChunk,
+    ) -> Result<(), SaveError> {
         // Leave the deferred bytes intact on any validation failure.
         for &d in &decoded.opened_storey_doors {
             if !self.valid_storey_door(d) {
@@ -2711,7 +2809,7 @@ impl crate::Sandbox {
         self.closed_curtains.extend(curtains);
         self.emptied_caches.extend(caches);
         self.lazy_chunks.remove(&block_coord);
-        Ok(true)
+        Ok(())
     }
 
     /// Promote and validate all lazy chunks within `radius_m` of `focus`.
@@ -2791,6 +2889,105 @@ mod tests {
     use crate::needs::DesireTag;
 
     #[test]
+    fn a_switch_loads_only_the_selected_block_and_never_hands_control_to_a_bad_record() {
+        use crate::ProtagonistSwitchError as Switch;
+        let mut w = crate::Sandbox::new(42);
+        let original = w.ensure_player_agent();
+        let here = w.player();
+        let mut spawn = |dx| {
+            let p = Point::new(here.x + dx, here.y);
+            let id = w
+                .agents
+                .spawn(
+                    AgentKinematic {
+                        pos_x: p.x,
+                        pos_y: p.y,
+                        goal_x: p.x,
+                        goal_y: p.y,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                )
+                .expect("distant actor");
+            (id, p)
+        };
+        let (a, p) = spawn(-3500);
+        let (b, q) = spawn(3500);
+        w.agents.add_bag_item(b, crate::stock::ItemKind::Cloth, 3);
+        let bytes = w.to_binary().expect("scattered population");
+        let mut loaded = w.restore_matching_binary(&bytes).expect("reload");
+        assert!(!loaded.agents.is_alive(a) && !loaded.agents.is_alive(b));
+        let deferred = loaded.lazy_chunk_count();
+        let population = loaded.total_saved_agent_count();
+        loaded
+            .set_active_protagonist(b)
+            .expect("select the far resident");
+        assert_eq!(loaded.lazy_chunk_count() + 1, deferred);
+        assert!(!loaded.agents.is_alive(a));
+        assert_eq!(loaded.total_saved_agent_count(), population);
+        assert_eq!(loaded.player(), q);
+        assert_eq!(loaded.agents.bag_of(b), w.agents.bag_of(b));
+        let bytes = loaded.to_binary().expect("resave");
+        let mut again = w
+            .restore_matching_binary(&bytes)
+            .expect("reload as the resident");
+        assert_eq!(again.active_protagonist_id(), b);
+        assert!(!again.agents.is_alive(original));
+        again
+            .set_active_protagonist(original)
+            .expect("switch back to slot zero");
+        assert_eq!(again.player(), here);
+        assert_eq!(again.total_saved_agent_count(), population);
+        assert!(again.corrupt_lazy_chunk_for_test(block_coord(p)));
+        let before = again.lazy_chunk_count();
+        for _ in 0..2 {
+            assert_eq!(
+                again.set_active_protagonist(a),
+                Err(Switch::InvalidSavedActor)
+            );
+            assert_eq!(again.active_protagonist_id(), original);
+            assert_eq!(again.player(), here);
+            assert_eq!(again.total_saved_agent_count(), population);
+            assert_eq!(again.lazy_chunk_count(), before);
+            assert_eq!(again.rejected_lazy_chunk_count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_private_employer_stays_private_but_an_old_directory_can_be_rebuilt() {
+        let mut world = crate::Sandbox::new(42);
+        let site = world.first_outpost();
+        world
+            .routines
+            .facility_roles
+            .insert(site, crate::economy::FacilityRole::Library);
+        let json = world.to_json().expect("private employer");
+        let bin = world.to_binary().expect("private employer");
+        for restored in [
+            crate::Sandbox::from_json(&json).expect("json"),
+            crate::Sandbox::from_binary(&bin).expect("binary"),
+        ] {
+            assert_eq!(
+                restored.routines.facility_roles,
+                world.routines.facility_roles
+            );
+            assert!(restored.routines.venues.libraries.is_empty());
+            assert_eq!(restored.economy.production.role_of(site), None);
+            assert_eq!(restored.to_json().expect("re-encode"), json);
+        }
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("old save");
+        let snapshot = old["living_world"].as_object_mut().expect("world");
+        snapshot.remove("venues").expect("explicit directory");
+        snapshot.remove("businesses").expect("explicit accounts");
+        let inferred = crate::Sandbox::from_json(&old.to_string()).expect("before directories");
+        assert_eq!(inferred.routines.venues.libraries, vec![site]);
+        assert_eq!(
+            inferred.economy.production.role_of(site),
+            Some(crate::economy::FacilityRole::Library)
+        );
+    }
+
+    #[test]
     fn earlier_deferred_blocks_default_to_the_original_parcel_domain() {
         let old = serde_json::from_str::<DeferredLayout>("[-7,4]")
             .expect("read the original two-field layout");
@@ -2845,6 +3042,35 @@ mod tests {
                 Default::default(),
             )
             .expect("spawn the displaced actor");
+        let clothes = crate::agents::ApparelWearState {
+            wear_01: 0.31,
+            soil_01: 0.42,
+            ..Default::default()
+        };
+        world.agents.set_apparel(npc, clothes);
+        world.agents.set_drives(
+            npc,
+            CharacterDrivesPacked {
+                social: 37,
+                ..Default::default()
+            },
+        );
+        world
+            .agents
+            .set_current_atomic(npc, atomic_code::WORK_SHIFT);
+        world.agents.set_current_desire(npc, DesireTag::Work);
+        world.agents.record_trajectory_point(
+            npc,
+            TrajectorySample {
+                tick: 77,
+                x: blocked.x,
+                y: blocked.y,
+                level: 1,
+                atomic: atomic_code::WORK_SHIFT,
+                desire: DesireTag::Work.as_u8(),
+                venue_tag: venue_tag::WORKPLACE,
+            },
+        );
         let mut deferred = world
             .restore_matching_binary(&world.to_binary().expect("save the distant actor"))
             .expect("defer the chunk");
@@ -2874,6 +3100,14 @@ mod tests {
                 .expect("promote the previously deferred block")
         );
         for w in [&loaded, &exported] {
+            assert_eq!(w.agents.apparel_of(npc), clothes);
+            assert_eq!(w.agents.drives_of(npc).social, 37);
+            assert_eq!(w.agents.current_atomic_of(npc), atomic_code::WORK_SHIFT);
+            assert_eq!(w.agents.current_desire_of(npc), DesireTag::Work);
+            assert_eq!(
+                w.agents.trajectory_of(npc).map(TrajectoryRing24h::len),
+                Some(1)
+            );
             assert_eq!(
                 w.agent_position(npc),
                 StoreyPosition {
@@ -2906,6 +3140,12 @@ mod tests {
             )
             .expect("spawn npc");
 
+        let clothes = crate::agents::ApparelWearState {
+            wear_01: 0.036,
+            soil_01: 0.09,
+            ..Default::default()
+        };
+        world.agents.set_apparel(player, clothes);
         let p_drives = CharacterDrivesPacked {
             bladder: 62,
             fun: 81,
@@ -2964,6 +3204,7 @@ mod tests {
         assert_eq!(json_restored.to_json().expect("deterministic json"), json);
 
         for restored in [bin_restored, json_restored] {
+            assert_eq!(restored.agents.apparel_of(player), clothes);
             assert_eq!(restored.agents.drives_of(player).bladder, 62);
             assert_eq!(restored.agents.drives_of(player).fun, 81);
             assert_eq!(restored.agents.drives_of(player).novelty_trace, 24);

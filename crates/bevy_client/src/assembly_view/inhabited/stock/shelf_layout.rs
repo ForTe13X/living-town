@@ -21,10 +21,14 @@ impl Tray {
         self.width - 0.06f32.min(self.width * 0.2)
     }
 
-    fn pocket(self, index: usize, count: usize) -> (Vec3, Vec2) {
+    fn pocket(self, index: usize, count: usize, single_row: bool) -> (Vec3, Vec2) {
         let usable_w = self.usable_width();
         let usable_d = self.depth - 0.055f32.min(self.depth * 0.2);
-        let cols = ((count as f32 * usable_w / usable_d).sqrt().ceil() as usize).clamp(1, count);
+        let cols = if single_row {
+            count
+        } else {
+            ((count as f32 * usable_w / usable_d).sqrt().ceil() as usize).clamp(1, count)
+        };
         let rows = count.div_ceil(cols);
         let pitch_x = usable_w / cols as f32;
         let pitch_z = usable_d / rows as f32;
@@ -38,9 +42,19 @@ impl Tray {
 }
 
 pub(super) fn stock_pocket(trays: &[Tray], ordinal: usize, count: usize) -> (Vec3, Vec2) {
+    distribute(trays, ordinal, count, false)
+}
+
+/// A deep counter supports several rows. On an elevated deck the hand
+/// must be able to lift every unit without reaching over another one.
+pub(super) fn front_pocket(trays: &[Tray], ordinal: usize, count: usize) -> (Vec3, Vec2) {
+    distribute(trays, ordinal, count, true)
+}
+
+fn distribute(trays: &[Tray], ordinal: usize, count: usize, single_row: bool) -> (Vec3, Vec2) {
     let tier = ordinal % trays.len();
     let on_tier = (count + trays.len() - 1 - tier) / trays.len();
-    trays[tier].pocket(ordinal / trays.len(), on_tier)
+    trays[tier].pocket(ordinal / trays.len(), on_tier, single_row)
 }
 
 pub(crate) const SHELF_DECKS: [f32; 2] = [0.38, 0.86];

@@ -9,7 +9,7 @@ use crate::{
         ArchitecturalEra, CivicArchetypeKind, CivicArchetypeSpec, FixtureKind, FixtureSlot,
         R2VenueKind, R2VenueSpec, WorldgenSpecs,
     },
-    geom::{LocalFrame, distance_squared},
+    geom::distance_squared,
     sample,
     storeys::{
         BuildingStoreys, FloorCell, FloorCellKind, FloorEdge, FloorEdgeKind, FloorPlan,
@@ -46,6 +46,18 @@ pub struct VenuesV2Atlas {
     chunks: FxHashMap<ChunkCoord, Vec<usize>>,
 }
 
+struct SpecEntry {
+    id: String,
+    width_m: i32,
+    depth_m: i32,
+    storeys: u8,
+    era: ArchitecturalEra,
+    rooms: Vec<RoomKind>,
+    fixtures: Vec<FixtureKind>,
+    category: VenueCategory,
+    target_count: usize,
+}
+
 impl VenuesV2Atlas {
     pub(crate) fn plan(world: &RegionalWorld, specs: &WorldgenSpecs) -> Self {
         let mut atlas = Self::default();
@@ -79,17 +91,6 @@ impl VenuesV2Atlas {
         }
         candidates.sort_unstable();
 
-        struct SpecEntry {
-            id: String,
-            width_m: i32,
-            depth_m: i32,
-            storeys: u8,
-            era: ArchitecturalEra,
-            rooms: Vec<RoomKind>,
-            fixtures: Vec<FixtureKind>,
-            category: VenueCategory,
-            target_count: usize,
-        }
         let budget = &specs.density.per_1000_km2;
         let area_scale = (crate::region::REGION_AREA_KM2 as f32 / 1000.0) / 36.0;
         let settlement_count = world.atlas.settlements().len();
@@ -162,75 +163,27 @@ impl VenuesV2Atlas {
                 if round > 0 && placed_per_kind[s_idx] >= entry.target_count {
                     continue;
                 }
-                // Adaptive parallel batching (1 -> 4 -> 16 -> 64) with zero-OnceLock eager
-                // prefilter first: avoids speculative OnceLock wakeups when an early candidate fits,
-                // while saturating all cores when scanning dense urban candidates (100% bit-exact).
-                let mut batch_len = 1usize;
+                // Keep the canonical candidate order. Only the winning
+                // parcel needs a plan, stock positions and fixtures.
+                let mut batch_len = 1;
                 while cand_idx < candidates.len() {
-                    if batch_len == 1 {
-                        let (_, pt) = candidates[cand_idx];
-                        cand_idx += 1;
-                        if Self::passes_eager_prefilter(
-                            world,
-                            &atlas,
-                            pt,
-                            entry.width_m,
-                            entry.depth_m,
-                        ) && let Some(placed) = Self::try_place_after_prefilter(
-                            world,
-                            pt,
-                            &entry.id,
-                            entry.width_m,
-                            entry.depth_m,
-                            entry.storeys,
-                            entry.era,
-                            &entry.rooms,
-                            &entry.fixtures,
-                            entry.category.clone(),
-                        ) {
-                            atlas.insert(placed);
-                            placed_per_kind[s_idx] += 1;
-                            break;
-                        }
-                        batch_len = 4;
-                        continue;
-                    }
-                    let batch_end = (cand_idx + batch_len).min(candidates.len());
-                    let batch = &candidates[cand_idx..batch_end];
-                    let found = batch
-                        .par_iter()
-                        .enumerate()
-                        .find_map_first(|(rel_i, &(_, pt))| {
-                            if !Self::passes_eager_prefilter(
-                                world,
-                                &atlas,
-                                pt,
-                                entry.width_m,
-                                entry.depth_m,
-                            ) {
-                                return None;
-                            }
-                            Self::try_place_after_prefilter(
-                                world,
-                                pt,
-                                &entry.id,
-                                entry.width_m,
-                                entry.depth_m,
-                                entry.storeys,
-                                entry.era,
-                                &entry.rooms,
-                                &entry.fixtures,
-                                entry.category.clone(),
-                            )
-                            .map(|placed| (rel_i, placed))
-                        });
-                    if let Some((rel_i, placed)) = found {
-                        cand_idx += rel_i + 1;
-                        atlas.insert(placed);
+                    let end = (cand_idx + batch_len).min(candidates.len());
+                    let batch = &candidates[cand_idx..end];
+                    let fits = |&(_, at): &(i64, Point)| {
+                        Self::site_fits(world, &atlas, at, entry.width_m, entry.depth_m)
+                    };
+                    let first = if batch.len() == 1 {
+                        fits(&batch[0]).then_some(0)
+                    } else {
+                        batch.par_iter().position_first(fits)
+                    };
+                    if let Some(i) = first {
+                        atlas.insert(Self::fit(batch[i].1, entry));
+                        cand_idx += i + 1;
                         placed_per_kind[s_idx] += 1;
                         break;
                     }
-                    cand_idx = batch_end;
+                    cand_idx = end;
                     batch_len = (batch_len * 4).min(64);
                 }
             }
@@ -238,8 +191,9 @@ impl VenuesV2Atlas {
         atlas
     }
 
-    /// Zero-OnceLock pure prefilter (100% bit-exact subset of `try_place` rejection checks).
-    fn passes_eager_prefilter(
+    /// Survey a parcel once, cheaply rejecting corners and streets
+    /// before resolving lazy lots and finally larger reservations.
+    fn site_fits(
         world: &RegionalWorld,
         existing: &Self,
         anchor: Point,
@@ -253,38 +207,6 @@ impl VenuesV2Atlas {
         }) {
             return false;
         }
-        let check_stage0 = |p: Point| -> bool {
-            let Some(sample) = world.atlas.sample(p) else {
-                return false;
-            };
-            if sample.road.is_some()
-                || sample.water
-                || !world.atlas.is_dry_ground(p)
-                || world.atlas.county_road(p)
-                || world.site_tile(p, sample.elevation_m).is_some()
-            {
-                return false;
-            }
-            match sample.settlement {
-                None => {
-                    let t = world.unfitted_base_tile_with_sample(p, sample);
-                    t.feature.is_none()
-                        && matches!(t.terrain, Terrain::Grass | Terrain::Field | Terrain::Forest)
-                }
-                Some(anchor) => {
-                    if world.district_ground_fast(p, anchor) != crate::district::Ground::Yard {
-                        let t = world.unfitted_base_tile_with_sample(p, sample);
-                        t.feature.is_none()
-                            && matches!(
-                                t.terrain,
-                                Terrain::Grass | Terrain::Field | Terrain::Forest
-                            )
-                    } else {
-                        true
-                    }
-                }
-            }
-        };
         let probe_pts = [
             min,
             Point::new(max.x - 1, min.y),
@@ -292,92 +214,56 @@ impl VenuesV2Atlas {
             Point::new(max.x - 1, max.y - 1),
             Point::new((min.x + max.x) / 2, (min.y + max.y) / 2),
         ];
-        if !probe_pts.into_iter().all(check_stage0) {
-            return false;
-        }
-        for y in min.y..max.y {
-            for x in min.x..max.x {
-                if !check_stage0(Point::new(x, y)) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_place_after_prefilter(
-        world: &RegionalWorld,
-        anchor: Point,
-        spec_id: &str,
-        width_m: i32,
-        depth_m: i32,
-        storeys: u8,
-        era: ArchitecturalEra,
-        rooms: &[RoomKind],
-        fixtures_spec: &[FixtureKind],
-        category: VenueCategory,
-    ) -> Option<PlacedVenueV2> {
-        let min = Point::new(anchor.x - width_m / 2, anchor.y);
-        let max = Point::new(min.x + width_m, min.y + depth_m);
-        let check_yard_base = |p: Point| -> bool {
-            let Some(sample) = world.atlas.sample(p) else {
-                return false;
-            };
-            let Some(anchor) = sample.settlement else {
-                return true;
-            };
-            if world.district_ground_fast(p, anchor) != crate::district::Ground::Yard {
-                return true;
-            }
-            let t = world.unfitted_base_tile_with_sample(p, sample);
+        let cells = (min.y..max.y)
+            .flat_map(|y| (min.x..max.x).map(move |x| Point::new(x, y)))
+            .filter(|p| !probe_pts.contains(p));
+        let vacant = |p, sample| {
+            let t = world.base_tile(p, sample, None);
             t.feature.is_none()
                 && matches!(t.terrain, Terrain::Grass | Terrain::Field | Terrain::Forest)
         };
-        let check_projected = |p: Point| -> bool {
-            let Some(sample) = world.atlas.sample(p) else {
+        let mut plot = Vec::new();
+        for p in probe_pts.into_iter().chain(cells) {
+            let Some(sample) = world.atlas.land_at(p).and_then(|g| g.dry_off_road_sample()) else {
                 return false;
             };
-            world.projected_site_tile(p, sample.elevation_m).is_none()
-        };
-        let check_studio = |p: Point| -> bool { world.studio_at_envelope(p).is_none() };
-        let probe_pts = [
-            min,
-            Point::new(max.x - 1, min.y),
-            Point::new(min.x, max.y - 1),
-            Point::new(max.x - 1, max.y - 1),
-            Point::new((min.x + max.x) / 2, (min.y + max.y) / 2),
-        ];
-        if !probe_pts.into_iter().all(check_yard_base) {
-            return None;
-        }
-        for y in min.y..max.y {
-            for x in min.x..max.x {
-                if !check_yard_base(Point::new(x, y)) {
-                    return None;
-                }
+            if world.site_tile(p, sample.elevation_m).is_some() {
+                return false;
             }
-        }
-        if !probe_pts.into_iter().all(check_projected) {
-            return None;
-        }
-        for y in min.y..max.y {
-            for x in min.x..max.x {
-                if !check_projected(Point::new(x, y)) {
-                    return None;
-                }
+            let yard = sample.settlement.is_some_and(|town| {
+                world.district_ground_fast(p, town) == crate::district::Ground::Yard
+            });
+            if !yard && !vacant(p, sample) {
+                return false;
             }
+            plot.push((p, sample, yard));
         }
-        if !probe_pts.into_iter().all(check_studio) {
-            return None;
-        }
-        for y in min.y..max.y {
-            for x in min.x..max.x {
-                if !check_studio(Point::new(x, y)) {
-                    return None;
-                }
-            }
-        }
+        // An occupied yard resolves to a floor. Check the entire footprint
+        // before fitting expensive neighbouring drives, parking and walks.
+        plot.iter().all(|&(p, sample, yard)| {
+            !yard
+                || sample
+                    .settlement
+                    .is_none_or(|town| world.resolve_lot_at(p, town).is_none())
+        }) && plot
+            .iter()
+            .all(|&(p, sample, yard)| !yard || vacant(p, sample))
+            && plot
+                .iter()
+                .all(|&(p, sample, _)| world.projected_site_tile(p, sample.elevation_m).is_none())
+            && plot
+                .iter()
+                .all(|&(p, _, _)| world.studio_at_envelope(p).is_none())
+    }
+
+    fn fit(anchor: Point, spec: &SpecEntry) -> PlacedVenueV2 {
+        let (width_m, depth_m) = (spec.width_m, spec.depth_m);
+        let (storeys, era) = (spec.storeys, spec.era);
+        let rooms = spec.rooms.as_slice();
+        let fixtures_spec = spec.fixtures.as_slice();
+        let category = spec.category.clone();
+        let min = Point::new(anchor.x - width_m / 2, anchor.y);
+        let max = Point::new(min.x + width_m, min.y + depth_m);
         let door = Point::new((min.x + max.x) / 2, min.y);
         let supply = Point::new(door.x + 1, door.y + 1);
         let has_bath = rooms.contains(&RoomKind::Bath) && width_m >= 10 && depth_m >= 10;
@@ -920,16 +806,16 @@ impl VenuesV2Atlas {
             storefront: None,
         };
 
-        Some(PlacedVenueV2 {
+        PlacedVenueV2 {
             id: door,
-            spec_id: spec_id.to_string(),
+            spec_id: spec.id.clone(),
             category,
             era,
             min,
             max,
             plan,
             fixtures,
-        })
+        }
     }
 
     fn insert(&mut self, venue: PlacedVenueV2) {
@@ -1007,11 +893,12 @@ impl VenuesV2Atlas {
         };
         for &idx in list {
             let v = &self.sites[idx];
-            // Interactive fixture stand tiles (restrooms, seating, dining, entertainment,
-            // beds, gym equipment, counters, appliances) stay walkable so agents and the
-            // player can step onto and interact with them directly.
+            // An interactive stop can share a walkable cell with its user.
+            // A mounted fitting instead reserves the cabinet and leaves
+            // its working side clear.
             if v.fixtures.iter().any(|f| {
                 f.point == point
+                    && f.kind.plumbing().is_none()
                     && !matches!(
                         f.kind,
                         FixtureKind::FuelPump
@@ -1045,7 +932,7 @@ pub const fn prop_role_for_fixture(kind: FixtureKind) -> PropRole {
         | FixtureKind::Headstone
         | FixtureKind::BookshopShelf => PropRole::Shelf,
         FixtureKind::Bed => PropRole::Cot,
-        FixtureKind::ChurchPew | FixtureKind::StageSeat => PropRole::Chair,
+        FixtureKind::ChurchPew | FixtureKind::StageSeat | FixtureKind::TraySeat => PropRole::Chair,
         FixtureKind::GymEquipment
         | FixtureKind::SportsGoal
         | FixtureKind::FireTruckBay
@@ -1057,12 +944,9 @@ pub const fn prop_role_for_fixture(kind: FixtureKind) -> PropRole {
     }
 }
 
-/// Derive R2 ordinary-life `FixtureSlot`s (kitchen CoffeeMachine/Stove/Toaster/Fridge/Radio,
-/// bath Vanity/Toilet/Shower, dining tables, beds, bookshop shelves, stage seats) for any `BuildingPlan`!
+/// Independent ground-floor props. Fitted cabinets contribute their own slots.
 pub(crate) fn derive_fixtures_for_plan(plan: &BuildingPlan) -> Vec<FixtureSlot> {
     let mut out = Vec::new();
-    let frame = LocalFrame::new(plan.door, [0, 1]);
-    let _ = frame;
     for prop in &plan.props {
         let room = plan
             .room_tiles
@@ -1070,25 +954,22 @@ pub(crate) fn derive_fixtures_for_plan(plan: &BuildingPlan) -> Vec<FixtureSlot> 
             .find(|&&(p, _)| p == prop.point)
             .map_or(RoomKind::Living, |&(_, r)| r);
         let kind = match (room, prop.role) {
-            (RoomKind::Kitchen, PropRole::Counter) => {
-                match (prop.point.x.abs() + prop.point.y.abs()) % 4 {
-                    0 => FixtureKind::Stove,
-                    1 => FixtureKind::CoffeeMachine,
-                    2 => FixtureKind::Toaster,
-                    _ => FixtureKind::Fridge,
-                }
+            // Residential seats and services are published only after
+            // the storey checks the furniture and its free working side.
+            (RoomKind::Kitchen | RoomKind::Living, PropRole::Table)
+                if plan.residential_floor(0) =>
+            {
+                continue;
             }
-            (RoomKind::Kitchen, PropRole::Shelf) => FixtureKind::Fridge,
-            (RoomKind::Kitchen | RoomKind::Living, PropRole::Table) => {
+            (RoomKind::Kitchen, PropRole::Table) => FixtureKind::DiningTable,
+            (RoomKind::Living, PropRole::Table) => {
                 if (prop.point.x + prop.point.y) & 1 == 0 {
                     FixtureKind::DiningTable
                 } else {
                     FixtureKind::Radio
                 }
             }
-            (RoomKind::Bath, PropRole::Counter) => FixtureKind::Vanity,
-            (RoomKind::Bath, PropRole::Shelf) => FixtureKind::Toilet,
-            (RoomKind::Bath, PropRole::Chair) => FixtureKind::Shower,
+            (RoomKind::Rest, PropRole::Cot) if plan.residential_floor(0) => continue,
             (RoomKind::Rest | RoomKind::Ward, PropRole::Cot) => FixtureKind::Bed,
             (RoomKind::Reading, PropRole::Shelf) => FixtureKind::BookshopShelf,
             (RoomKind::Meeting, PropRole::Chair) => FixtureKind::StageSeat,
@@ -1100,55 +981,6 @@ pub(crate) fn derive_fixtures_for_plan(plan: &BuildingPlan) -> Vec<FixtureSlot> 
             facing: prop.facing,
             room,
         });
-    }
-    // Ensure houses with a Kitchen room always get CoffeeMachine + Stove + Toaster + Fridge + Radio!
-    if matches!(plan.kind, BuildingKind::House | BuildingKind::Apartment)
-        && let Some((kp, _)) = plan
-            .room_tiles
-            .iter()
-            .find(|&&(_, r)| r == RoomKind::Kitchen)
-    {
-        for needed in [
-            FixtureKind::CoffeeMachine,
-            FixtureKind::Stove,
-            FixtureKind::Toaster,
-            FixtureKind::Fridge,
-            FixtureKind::Radio,
-        ] {
-            if !out.iter().any(|f| f.kind == needed) {
-                out.push(FixtureSlot {
-                    point: *kp,
-                    kind: needed,
-                    facing: 0,
-                    room: RoomKind::Kitchen,
-                });
-            }
-        }
-    }
-    // Ensure any building with a `RoomKind::Bath` exposes at least `Toilet` and `Vanity` anchors.
-    let bath_tiles: Vec<Point> = plan
-        .room_tiles
-        .iter()
-        .filter_map(|&(p, r)| (r == RoomKind::Bath).then_some(p))
-        .collect();
-    if let Some(&first_bath) = bath_tiles.first() {
-        let second_bath = bath_tiles.get(1).copied().unwrap_or(first_bath);
-        if !out.iter().any(|f| f.kind == FixtureKind::Toilet) {
-            out.push(FixtureSlot {
-                point: first_bath,
-                kind: FixtureKind::Toilet,
-                facing: 0,
-                room: RoomKind::Bath,
-            });
-        }
-        if !out.iter().any(|f| f.kind == FixtureKind::Vanity) {
-            out.push(FixtureSlot {
-                point: second_bath,
-                kind: FixtureKind::Vanity,
-                facing: 0,
-                room: RoomKind::Bath,
-            });
-        }
     }
     out
 }
@@ -1174,7 +1006,7 @@ mod tests {
     use crate::regional::{PCG_V2_REGION_GENERATOR_VERSION, RegionalWorld, WorldFeatures};
 
     #[test]
-    fn venues_v2_allocate_walled_accessible_restrooms_and_walkable_fixtures() {
+    fn venues_v2_have_solid_plumbing_and_walkable_working_sides() {
         let mut features = WorldFeatures::for_version(PCG_V2_REGION_GENERATOR_VERSION);
         features.venues_v2 = true;
         let world = RegionalWorld::with_features(42, PCG_V2_REGION_GENERATOR_VERSION, features)
@@ -1210,9 +1042,13 @@ mod tests {
                     .expect("venue vanity");
                 assert_eq!(toilet.room, RoomKind::Bath);
                 assert_eq!(vanity.room, RoomKind::Bath);
-                // Walkable fixture stand tiles must NOT be blocked in `blocks_ground`.
-                assert!(!world.venues_v2.blocks_ground(toilet.point));
-                assert!(!world.venues_v2.blocks_ground(vanity.point));
+                let installed = world.floor_fixtures(&v.plan, 0);
+                for slot in [toilet, vanity] {
+                    let (side, _) = installed.installation_for(slot).expect("fitted control");
+                    assert!(world.venues_v2.blocks_ground(slot.point));
+                    assert!(!world.venues_v2.blocks_ground(side.approach));
+                    assert_ne!(side.at.point, side.approach);
+                }
                 if matches!(
                     v.category,
                     VenueCategory::R2(R2VenueKind::Gym)

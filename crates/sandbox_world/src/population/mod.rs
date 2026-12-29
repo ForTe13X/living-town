@@ -4,6 +4,8 @@
 mod employment;
 mod facilities;
 mod households;
+mod offers;
+mod recruitment;
 mod survey;
 #[cfg(test)]
 mod tests;
@@ -18,6 +20,9 @@ use worldgen::{
     region::SettlementKind,
     regional::{EconomicBase, NonGridInteriorFixtures, SettlementSurveyDensityBudget},
 };
+
+// Keep a small choice of homes available for subsequent moves.
+const VACANCY_BUFFER: usize = 64;
 
 #[derive(Default)]
 struct District {
@@ -37,6 +42,7 @@ struct District {
     warehouses: Vec<Point>,
     bathrooms: Vec<Point>,
     interiors: Vec<Arc<NonGridInteriorFixtures>>,
+    interests: rustc_hash::FxHashMap<worldgen::storeys::StoreyPosition, Establishment>,
     grid: Vec<Point>,
     food_counters: Vec<Point>,
 }
@@ -45,6 +51,7 @@ impl Sandbox {
     /// Fill retained homes up to a minimum population, allowing the last
     /// household to move in together. Repeating a met target is a no-op.
     pub fn populate_regional_living_world(&mut self, target_agents: usize) {
+        let target_agents = target_agents.min(crate::agents::MAX_SIM_AGENTS);
         self.ensure_player_agent();
         let present = self.total_saved_agent_count();
         if present >= target_agents {

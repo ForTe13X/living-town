@@ -19,6 +19,8 @@ pub enum AccountId {
     /// Personal wallet keyed by `AgentWarm::stable_id` (appended after `BankReserve`
     /// to preserve existing `SLSAVE01` binary discriminants).
     Agent(u64),
+    /// Pay already covered for a single worker, before completion.
+    Payroll(u64),
 }
 
 impl AccountId {

@@ -9,16 +9,33 @@
 mod admission;
 mod approach;
 pub mod atomic;
+mod attendance;
 pub mod chains;
+mod fixture_use;
+mod garment;
+pub use fixture_use::FixtureUse;
+mod circuit;
+pub use circuit::AgentCircadianCircuit;
 mod commute;
 mod employment;
+mod hygiene;
+mod interval;
 mod journey;
+mod kitchen;
+pub use kitchen::MealTask;
 pub mod player_parity;
 pub mod procedures;
+mod provisions;
 mod residence;
+mod schedule;
+mod space;
 mod stops;
+pub use space::FloorSpan;
+#[cfg(test)]
+mod test_visit;
 mod venues;
 mod visits;
+pub use employment::WorkSession;
 pub use venues::VenueDirectory;
 
 pub use player_parity::{
@@ -55,37 +72,30 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use worldgen::{Point, storeys::StoreyPosition};
 
-const PANTRY_FOOD_PRIORITY: [ItemKind; 15] = [
-    ItemKind::PreparedBreakfast,
-    ItemKind::Bread,
-    ItemKind::Meat,
-    ItemKind::Ham,
-    ItemKind::Bacon,
-    ItemKind::Egg,
-    ItemKind::SaladGreens,
-    ItemKind::Apple,
-    ItemKind::Milk,
-    ItemKind::Beans,
-    ItemKind::ConvenienceSandwich,
-    ItemKind::FishFillet,
-    ItemKind::PastaPack,
-    ItemKind::PastryBox,
-    ItemKind::OliveOil,
-];
+fn settles_on_completion(kind: AtomicKind) -> bool {
+    hygiene::bathroom(kind)
+        || matches!(
+            kind,
+            AtomicKind::Kitchen(_)
+                | AtomicKind::WarmUp
+                | AtomicKind::WashGarment
+                | AtomicKind::Sleep
+        )
+}
 
 pub(crate) const GROCERY_WALK_RANGE: u32 = 240;
-const SHOP_GROCERY_ITEMS: [ItemKind; 11] = [
+// Walking to the shops for relief requires food that can be eaten on arrival.
+const SHOP_GROCERY_ITEMS: [ItemKind; 10] = [
     ItemKind::Bread,
     ItemKind::Milk,
     ItemKind::Apple,
-    ItemKind::Egg,
     ItemKind::SaladGreens,
     ItemKind::ConvenienceSandwich,
-    ItemKind::FishFillet,
-    ItemKind::PastaPack,
-    ItemKind::CraftSoda,
     ItemKind::PastryBox,
-    ItemKind::OliveOil,
+    ItemKind::Ham,
+    ItemKind::Orange,
+    ItemKind::Preserves,
+    ItemKind::PreparedBreakfast,
 ];
 
 const SHOP_TOILETRY_ITEMS: [ItemKind; 4] = [
@@ -126,6 +136,8 @@ pub struct AgentRoutineState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_affordance: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    occupied_span: Option<FloorSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_goal: Option<AiGoal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_venue_target: Option<Point>,
@@ -133,6 +145,8 @@ pub struct AgentRoutineState {
     active_visit: Option<visits::Visit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_shift: Option<employment::Shift>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_shift_end: Option<u64>,
     #[serde(default)]
     pub pending_wash_hands: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,76 +254,16 @@ impl AgentRoutineState {
     }
 }
 
-/// A resident's destinations. Schedules choose a place or a fitting.
-/// Travel follows current passages, queues and occupancy on departure.
-#[derive(Clone, Debug)]
-pub struct AgentCircadianCircuit {
-    pub home_slots: SmallVec<[StoreyPosition; 4]>,
-    pub day_venue_slots: SmallVec<[Point; 5]>,
-    pub errand_slots: SmallVec<[Point; 5]>,
-    pub home_building: Point,
-    pub home_bed: StoreyPosition,
-    pub home_toilet: StoreyPosition,
-    pub home_shower: StoreyPosition,
-    pub home_vanity: StoreyPosition,
-    pub home_kitchen: StoreyPosition,
-    home_approach: approach::HomeApproach,
-    pub work_building: Option<Point>,
-    pub work_slot: Option<StoreyPosition>,
-    pub shop_slot: Option<Point>,
-    pub diner_slot: Option<Point>,
-    pub entertainment_slot: Option<Point>,
-    pub public_restroom_slot: Option<Point>,
-    pub school_slot: Option<Point>,
-    pub clinic_slot: Option<Point>,
-    pub library_slot: Option<Point>,
-    pub civic_slot: Option<Point>,
-    pub laundromat_slot: Option<Point>,
-    pub clothing_shop_slot: Option<Point>,
-}
-
-impl Default for AgentCircadianCircuit {
-    fn default() -> Self {
-        let zero = StoreyPosition {
-            point: Point::new(0, 0),
-            level: 0,
-        };
-        Self {
-            home_slots: SmallVec::new(),
-            day_venue_slots: SmallVec::new(),
-            errand_slots: SmallVec::new(),
-            home_building: Point::new(0, 0),
-            home_bed: zero,
-            home_toilet: zero,
-            home_shower: zero,
-            home_vanity: zero,
-            home_kitchen: zero,
-            home_approach: approach::HomeApproach::ground(zero.point),
-            work_building: None,
-            work_slot: None,
-            shop_slot: None,
-            diner_slot: None,
-            entertainment_slot: None,
-            public_restroom_slot: None,
-            school_slot: None,
-            clinic_slot: None,
-            library_slot: None,
-            civic_slot: None,
-            laundromat_slot: None,
-            clothing_shop_slot: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct RoutineWorldState {
     pub utilities: UtilityDistrictState,
     pub agents: FxHashMap<AgentId, AgentRoutineState>,
     pub circuits: FxHashMap<AgentId, AgentCircadianCircuit>,
-    venue_stops: FxHashMap<Point, stops::VenueStops>,
+    venue_stops: FxHashMap<(Point, Option<AiGoal>), stops::VenueStops>,
     // A transient preference for the visible product. Never a reservation.
     shelf_selection: Option<(AgentId, StoreyPosition, ItemKind)>,
-    pub(crate) home_floors: FxHashMap<StoreyPosition, crate::housing::HomeFloor>,
+    control_selection: Option<(AgentId, StoreyPosition, PlayerUsableFixture)>,
+    pub(crate) home_leases: FxHashMap<StoreyPosition, crate::housing::HomeLease>,
     pub venues: VenueDirectory,
     pub(crate) unit_index: crate::housing::UnitIndex,
     pub facility_roles: FxHashMap<Point, FacilityRole>,
@@ -317,8 +271,10 @@ pub struct RoutineWorldState {
     pub opened_home_floors: FxHashSet<(Point, i8)>,
     pub(crate) journeys: FxHashMap<AgentId, journey::Journey>,
     drives: FxHashMap<AgentId, commute::DriveLeg>,
+    dispatch: employment::callout::Dispatch,
     walking_costs: Option<journey::WalkingCosts>,
-    pub last_labor_pulse_tick: u64,
+    stationary: FxHashSet<StoreyPosition>,
+    uses: FxHashMap<StoreyPosition, AgentId>,
     pub last_utility_fault_tick: u64,
 }
 
@@ -330,9 +286,12 @@ fn is_indoor_only_atomic_kind(kind: AtomicKind) -> bool {
             | AtomicKind::MakeCoffeeElectric
             | AtomicKind::MakeCoffeeMokaPot
             | AtomicKind::PrepareBreakfast
+            | AtomicKind::Kitchen(_)
             | AtomicKind::PrepareBreakfastVariant(_)
             | AtomicKind::ChangeClothes
             | AtomicKind::BrushTeeth
+            | AtomicKind::WashHands
+            | AtomicKind::WashGarment
             | AtomicKind::Sleep
     )
 }
@@ -357,6 +316,9 @@ impl Sandbox {
     pub fn set_district_utilities(&mut self, power_on: bool, water_on: bool) {
         self.routines.utilities.power_on = power_on;
         self.routines.utilities.water_on = water_on;
+        if !power_on || !water_on {
+            self.interrupt_unserved_actions();
+        }
     }
 
     pub fn agent_routine(&self, agent: AgentId) -> Option<&AgentRoutineState> {
@@ -409,38 +371,21 @@ impl Sandbox {
         }
     }
 
-    fn restroom_site_for_agent(&self, agent: AgentId) -> Point {
-        let here = self.agent_position(agent);
-        if self.resident_at_home(agent, here)
-            && let Some(hh) = self.household_of(agent)
+    /// Stock follows the room in use. Household dispensers live at
+    /// their pantry address even when two units share a front door.
+    fn washroom_stock(&self, id: AgentId, claimed_site: Option<Point>) -> Point {
+        let here = self.agent_position(id);
+        if let Some(hh) = self.household_of(id)
+            && self.resident_at_home(id, here)
+            && claimed_site.is_none_or(|site| site == hh.building)
         {
             return hh.home.point;
         }
-        let pos = here.point;
-        if let Some(target) = self
-            .routines
-            .agents
-            .get(&agent)
-            .and_then(|s| s.active_venue_target)
-            && pos
-                .x
-                .abs_diff(target.x)
-                .saturating_add(pos.y.abs_diff(target.y))
-                <= 12
-        {
-            return target;
-        }
-        self.routines
-            .venues
-            .public_restrooms
-            .iter()
-            .copied()
-            .min_by_key(|&p| p.x.abs_diff(pos.x).saturating_add(p.y.abs_diff(pos.y)))
-            .or_else(|| self.household_of(agent).map(|h| h.home.point))
-            .unwrap_or(pos)
+        claimed_site.unwrap_or(here.point)
     }
 
     fn release_agent_affordance_claim(&mut self, agent: AgentId) {
+        self.release_span(agent);
         if let Some(st) = self.routines.agents.get_mut(&agent)
             && let Some(key) = st.claimed_affordance.take()
         {
@@ -479,6 +424,11 @@ impl Sandbox {
             return Err(ActionRejectReason::OverlappingAction);
         }
 
+        if code_override == Some(atomic_code::DO_LAUNDRY)
+            || kind == AtomicKind::WashGarment && code_override.is_some()
+        {
+            return Err(ActionRejectReason::NotAllowed);
+        }
         let now = self.inhabitant_tick();
         let visit = self.begin_visit(agent, kind, code_override)?;
         let binding = if let Some(v) = visit {
@@ -505,25 +455,16 @@ impl Sandbox {
             return Err(ActionRejectReason::Unavailable);
         }
         let spec = atomic_spec(kind);
-        if spec.requires_power && !self.agent_power_available(agent) {
+        let kitchen = matches!(kind, AtomicKind::Kitchen(_));
+        if kitchen && code_override.is_some() {
+            return Err(ActionRejectReason::NotAllowed);
+        }
+        if !kitchen && spec.requires_power && !self.agent_power_available(agent) {
             return Err(ActionRejectReason::Unavailable);
         }
-        let mut used_water_measure = false;
-        if spec.requires_water && !self.agent_water_available(agent) {
-            let has_water_item = self
-                .agents
-                .bag_of(agent)
-                .iter()
-                .any(|s| s.item == ItemKind::WaterMeasure && s.quantity > 0);
-            if !has_water_item {
-                return Err(ActionRejectReason::Unavailable);
-            }
-            used_water_measure = true;
-        }
-
         let shift = self.begin_shift(agent, kind, code_override)?;
         let code_override = shift.map(|s| s.code).or(code_override);
-        let service = if let Some(s) = shift {
+        let mut service = if let Some(s) = shift {
             self.shift_binding(agent, s, now)?
         } else if visit.is_some() {
             binding
@@ -533,6 +474,54 @@ impl Sandbox {
                 .transpose()?
                 .flatten()
         };
+        if let AtomicKind::Kitchen(task) = kind {
+            let ad = service
+                .and_then(|(key, _)| self.ai_affordances().get(key))
+                .ok_or(ActionRejectReason::Unavailable)?;
+            if !self.meal_supplied(agent, self.agent_position(agent), ad.building, ad.at, task)
+                || (spec.requires_water || ad.requires_water)
+                    && !self.building_has_water(ad.building)
+                || (spec.requires_power || ad.requires_power)
+                    && !self.building_has_power(ad.building)
+            {
+                return Err(ActionRejectReason::Unavailable);
+            }
+        }
+        if kind == AtomicKind::WashGarment {
+            let ad = service
+                .and_then(|(key, _)| self.ai_affordances().get(key))
+                .ok_or(ActionRejectReason::Unavailable)?;
+            if !self.may_wash_garment(agent, self.agent_position(agent), ad.building)
+                || !self.building_has_water(ad.building)
+            {
+                return Err(ActionRejectReason::Unavailable);
+            }
+        }
+        let used_water_measure = if hygiene::bathroom(kind) {
+            let required = spec
+                .required_affordance
+                .ok_or(ActionRejectReason::Unavailable)?;
+            let ad = service.and_then(|(key, _)| self.ai_affordances().get(key));
+            self.needs_carried_water(agent, kind, required, ad)?
+        } else {
+            !kitchen
+                && kind != AtomicKind::WashGarment
+                && spec.requires_water
+                && !self.agent_water_available(agent)
+        };
+        if used_water_measure {
+            if !self
+                .agents
+                .bag_of(agent)
+                .iter()
+                .any(|s| s.item == ItemKind::WaterMeasure && s.quantity > 0)
+            {
+                return Err(ActionRejectReason::Unavailable);
+            }
+            if kind == AtomicKind::DrinkWater {
+                service = None;
+            }
+        }
         let target = visit.map_or_else(
             || service.map_or_else(default_target, |(_, at)| at),
             |v| v.at,
@@ -558,25 +547,33 @@ impl Sandbox {
                 .ok_or(ActionRejectReason::Unavailable)?;
             wb.push_stack(item, 1);
         }
-        let due = now.saturating_add(u64::from(spec.duration_ticks));
-        if !wb.is_empty() {
-            self.agents
-                .set_work_order(agent, Some(wb.to_work_order(now, due)));
+        if shift.is_some_and(|s| !s.reserve(&mut self.economy.accounts)) {
+            refund_work_buffer_to_agent(&mut self.agents, agent, &mut wb);
+            return Err(ActionRejectReason::Unavailable);
         }
-
-        if let Some((aff_id, _)) = service
-            && self.ai_state.affordances.claim_affordance_at(
+        let due = now.saturating_add(u64::from(spec.duration_ticks));
+        if let Some((aff_id, _)) = service {
+            if !self.ai_state.affordances.claim_affordance_at(
                 agent,
                 aff_id,
                 now,
                 due.saturating_add(4),
-            )
-        {
+            ) {
+                refund_work_buffer_to_agent(&mut self.agents, agent, &mut wb);
+                if let Some(shift) = shift {
+                    shift.cancel(&mut self.economy.accounts);
+                }
+                return Err(ActionRejectReason::Unavailable);
+            }
             self.routines
                 .agents
                 .entry(agent)
                 .or_default()
                 .claimed_affordance = Some(aff_id);
+        }
+        if !wb.is_empty() {
+            self.agents
+                .set_work_order(agent, Some(wb.to_work_order(now, due)));
         }
 
         let state = self.routines.agents.entry(agent).or_default();
@@ -606,6 +603,7 @@ impl Sandbox {
                     kind,
                     AtomicKind::UseToilet
                         | AtomicKind::EatMeal
+                        | AtomicKind::Kitchen(MealTask::Eat(_))
                         | AtomicKind::LunchBreak
                         | AtomicKind::WatchShow
                         | AtomicKind::SitQuietly
@@ -619,6 +617,7 @@ impl Sandbox {
         state.active_atomic = Some(ActiveAtomic {
             kind,
             started_tick: now,
+            started_phase: self.tick_phase,
             remaining_ticks: spec.duration_ticks,
             total_ticks: spec.duration_ticks,
             work_buffer: wb,
@@ -626,10 +625,13 @@ impl Sandbox {
             interrupt: spec.interrupt,
             allows_concurrent_media: spec.allows_concurrent_media,
             requires_power: spec.requires_power,
-            requires_water: spec.requires_water,
+            requires_water: spec.requires_water || hygiene::bathroom(kind),
             used_water_measure,
             atomic_code_override: code_override,
         });
+        if kind == AtomicKind::Sleep && service.is_none() {
+            self.deploy_bedroll(agent);
+        }
         let eff_code = code_override.unwrap_or_else(|| atomic_code::from_atomic_kind(kind));
         self.agents.set_current_atomic(agent, eff_code);
         Ok(())
@@ -654,6 +656,9 @@ impl Sandbox {
             refund_work_buffer_to_agent(&mut self.agents, agent, &mut active.work_buffer);
         }
         self.agents.set_work_order(agent, None);
+        if matches!(active.kind, AtomicKind::Kitchen(_)) {
+            state.active_procedure = None;
+        }
         if active.kind == AtomicKind::Sleep {
             state.sleeping = false;
             if let Some(k) = self.agents.get_kinematic_mut(agent) {
@@ -667,6 +672,7 @@ impl Sandbox {
                     | AtomicKind::WatchShow
                     | AtomicKind::SitQuietly
                     | AtomicKind::EatMeal
+                    | AtomicKind::Kitchen(MealTask::Eat(_))
                     | AtomicKind::LunchBreak
                     | AtomicKind::RecreationBreak
             )
@@ -674,44 +680,23 @@ impl Sandbox {
         {
             k.flags &= !FLAG_SEATED;
         }
-        let leave_bed =
-            !is_protag && state.active_player_fixture == Some(crate::PlayerFixtureActionKind::Bed);
+        let leave_bed = state.active_player_fixture == Some(crate::PlayerFixtureActionKind::Bed);
         state.active_visit = None;
-        state.active_shift = None;
+        if let Some(s) = state.active_shift.take() {
+            s.cancel(&mut self.economy.accounts);
+        }
         state.active_player_fixture = None;
-        if leave_bed {
+        if leave_bed
+            && matches!(
+                self.actor_activity_of(agent),
+                crate::PlayerActivity::BedRest(_)
+            )
+        {
             self.leave_bed_for(agent);
         }
         self.release_agent_affordance_claim(agent);
         self.agents.set_current_atomic(agent, atomic_code::NONE);
         true
-    }
-
-    fn find_stocked_grocery_near(
-        &self,
-        from: Point,
-        minute: u16,
-        items: &[ItemKind],
-    ) -> Option<(Point, ItemKind)> {
-        let mut best: Option<(u32, Point, ItemKind)> = None;
-        for &shop in &self.economy.grocery_sites {
-            if !self.is_venue_open_and_staffed(shop, minute) {
-                continue;
-            }
-            if let Some(&item) = items
-                .iter()
-                .find(|&&it| self.economy.spoilage.site_qty(shop, it) > 0)
-            {
-                let dist = shop
-                    .x
-                    .abs_diff(from.x)
-                    .saturating_add(shop.y.abs_diff(from.y));
-                if best.is_none_or(|(bd, _, _)| dist < bd) {
-                    best = Some((dist, shop, item));
-                }
-            }
-        }
-        best.map(|(_, shop, item)| (shop, item))
     }
 
     /// Do not send a resident on the outward leg of a meal trip that
@@ -739,7 +724,13 @@ impl Sandbox {
                 .is_some_and(|bill| self.resolve_payer_account(payer, bill).is_some())
     }
 
-    fn find_open_diner_near(&self, from: StoreyPosition, minute: u16, payer: u64) -> Option<Point> {
+    fn find_open_diner_near(
+        &self,
+        from: StoreyPosition,
+        minute: u16,
+        payer: u64,
+        allowed: impl Fn(Point) -> bool,
+    ) -> Option<Point> {
         let distance = |site: Point| {
             site.x
                 .abs_diff(from.point.x)
@@ -750,7 +741,9 @@ impl Sandbox {
             .diners
             .iter()
             .copied()
-            .filter(|&d| distance(d) <= 200 && self.can_dine_after_walk(d, from, minute, payer))
+            .filter(|&d| {
+                distance(d) <= 200 && allowed(d) && self.can_dine_after_walk(d, from, minute, payer)
+            })
             .min_by_key(|&d| (distance(d), d))
     }
 
@@ -790,7 +783,7 @@ impl Sandbox {
     }
 
     fn consume_grounded_meal_item_for_agent(&mut self, agent: AgentId) -> Option<ItemKind> {
-        for item in PANTRY_FOOD_PRIORITY {
+        for item in ItemKind::READY_MEALS {
             if self.remove_agent_bag_item(agent, item, 1) > 0 {
                 return Some(item);
             }
@@ -815,7 +808,7 @@ impl Sandbox {
             && (self.resident_at_home(agent, self.agent_position(agent))
                 || self.agent_position(agent) == home)
         {
-            for item in PANTRY_FOOD_PRIORITY {
+            for item in ItemKind::READY_MEALS {
                 if self.economy.spoilage.consume_from_site(home.point, item, 1) > 0 {
                     self.economy.waste.deposit_waste(home, building, 1);
                     return Some(item);
@@ -996,95 +989,13 @@ impl Sandbox {
         None
     }
 
-    /// Score only signed, advertised facilities. Upper flats over public
-    /// shops do not inherit the shop's access policy.
-    fn find_best_nearby_restroom(
-        &self,
-        id: AgentId,
-        cur: StoreyPosition,
-        circuit: &AgentCircadianCircuit,
-        excluded: Option<StoreyPosition>,
-    ) -> StoreyPosition {
-        let now = self.world_clock().total_ticks;
-        let blocked = self
-            .routines
-            .agents
-            .get(&id)
-            .map(|s| s.collect_active_blocked_venues(now))
-            .unwrap_or_default();
-        // A fitting just across a party wall can be a block away on
-        // foot. Compare trips via both front doors unless already inside.
-        let door = match self.worldgen() {
-            WorldSource::Region(region) if region.features().non_grid_towns => region
-                .active_town_building_at(cur.point, self.pinned_legacy_building())
-                .map(|b| b.door_world),
-            _ => None,
-        }
-        .or_else(|| self.effective_building_id_at(cur.point));
-        let distance = |p: Point, q: Point| p.x.abs_diff(q.x).saturating_add(p.y.abs_diff(q.y));
-        let walk = |at: StoreyPosition, site: Point| {
-            let floors = u32::from(cur.level.abs_diff(at.level));
-            if door == Some(site) || at == cur {
-                return distance(cur.point, at.point) + floors * 5;
-            }
-            let exit = door.unwrap_or(cur.point);
-            distance(cur.point, exit)
-                + distance(exit, site)
-                + distance(site, at.point)
-                + (u32::from(cur.level.unsigned_abs()) + u32::from(at.level.unsigned_abs())) * 5
-        };
-        let urgent = self.agents.drives_of(id).bladder >= 65;
-        let penalty = |site| {
-            let (paper, soap) = self.venue_toiletry_units(site);
-            let clean = self.restroom_cleanliness_at(site);
-            let dirt = if clean < 0.45 {
-                36
-            } else if clean < 0.70 {
-                10
-            } else {
-                0
-            };
-            let penalty = dirt + u32::from(paper == 0) * 16 + u32::from(soap == 0) * 8;
-            if urgent { penalty.min(6) } else { penalty }
-        };
-        let home = circuit.home_toilet;
-        let home_site = self
-            .household_of(id)
-            .map_or(circuit.home_building, |h| h.home.point);
-        let mut best = (
-            walk(home, circuit.home_building)
-                + penalty(home_site)
-                + u32::from(excluded == Some(home)) * 240,
-            home,
-        );
-        if best.0 <= 6 {
-            return home;
-        }
-        for fixture in self.ai_state.affordances.nearby(
-            AffordanceKind::Toilet,
-            cur.point,
-            best.0.min(140) as u16,
-        ) {
-            let at = fixture.at;
-            let site = fixture.building;
-            if at.level != 0
-                || walk(at, site) >= best.0
-                || excluded == Some(at)
-                || blocked.contains(&at.point)
-                || blocked.contains(&site)
-                || !fixture.is_available_at(now, Some(id))
-                || !self.routines.venues.public_restrooms.contains(&site)
-            {
-                continue;
-            }
-            best = best.min((walk(at, site) + penalty(site), at));
-        }
-        best.1
-    }
-
     /// Tick one agent's active `AtomicAction`, concurrent `MediaChannel`, `RoutineProcedure`,
     /// `NeedsPacked` thermal/condition triggers, `ApparelWearState`, and grounded completion effects.
     pub fn step_agent_routine_tick(&mut self, agent: AgentId) {
+        self.step_agent_interval(agent, 1);
+    }
+
+    fn step_agent_interval(&mut self, agent: AgentId, span: u64) {
         if !self.agents.is_alive(agent) {
             return;
         }
@@ -1092,80 +1003,7 @@ impl Sandbox {
         let weather = self.weather();
         let ambient = weather.ambient_temp_c_tenths;
         let is_protag = self.is_active_protagonist(agent);
-        let agent_pos = self.agent_position(agent);
-        let sheltered = if is_protag {
-            self.is_indoors() || self.is_indoor_or_building_tile(self.player)
-        } else {
-            agent_pos.level != 0 || self.is_indoor_or_building_tile(agent_pos.point)
-        };
-        let effective_indoor = self.effective_indoor_temp_tenths(agent_pos.point);
-        let sleeping = self.routines.agents.get(&agent).is_some_and(|s| s.sleeping);
         let econ_sid = self.economy_agent_id(agent);
-
-        let cur_active_code = self
-            .routines
-            .agents
-            .get(&agent)
-            .and_then(|s| s.active_atomic.as_ref())
-            .map_or(atomic_code::NONE, ActiveAtomic::effective_atomic_code);
-        let is_working_now = matches!(
-            cur_active_code,
-            atomic_code::WORK_SHIFT
-                | atomic_code::CLEAN_RESTROOM
-                | atomic_code::TREAT_PATIENT
-                | atomic_code::REPAIR_UTILITY
-                | atomic_code::RESTOCK_SHELF
-                | atomic_code::COOK_STOVE
-                | atomic_code::DISPATCH_FREIGHT
-        );
-        let heavy_labor = matches!(
-            cur_active_code,
-            atomic_code::WORK_SHIFT
-                | atomic_code::CLEAN_RESTROOM
-                | atomic_code::REPAIR_UTILITY
-                | atomic_code::DISPATCH_FREIGHT
-                | atomic_code::RESTOCK_SHELF
-        );
-        let raining_outdoors =
-            !sheltered && matches!(weather.kind, WeatherKind::Rain | WeatherKind::Storm);
-
-        // Tick cold ApparelWearState and adapt live weather-driven ClothingState!
-        let mut apparel = self.agents.apparel_of(agent);
-        apparel.tick_wear(is_working_now, heavy_labor, raining_outdoors, sleeping);
-        let eff_temp_for_clothes = if sheltered { effective_indoor } else { ambient };
-        let weather_clothing = apparel.select_weather_clothing_state(
-            eff_temp_for_clothes,
-            raining_outdoors,
-            is_working_now,
-            sleeping,
-        );
-        if let Some(st) = self.routines.agents.get_mut(&agent) {
-            st.clothing = weather_clothing;
-        }
-        let insulated = weather_clothing.is_insulated() || apparel.has_winter_coat;
-
-        let mut needs = self.agents.needs_of(agent);
-        let mut conds = self.agents.conditions_of(agent);
-        let mut drives = self.agents.drives_of(agent);
-        needs.tick_baseline_with_indoor_temp(
-            &mut conds,
-            now,
-            ambient,
-            effective_indoor,
-            sheltered,
-            sleeping,
-            insulated,
-        );
-        drives.set_flag(
-            CharacterDrivesPacked::DRIVE_FLAG_LAUNDRY_NEEDED,
-            apparel.needs_laundry(),
-        );
-        drives.set_flag(
-            CharacterDrivesPacked::DRIVE_FLAG_APPAREL_NEEDED,
-            apparel.needs_replacement(),
-        );
-        self.agents.set_apparel(agent, apparel);
-
         // If TierSim already settled this agent's WorkOrder while in Tier 2 (e.g. during
         // `advance_time` without routine stepping), clear active_atomic cleanly without double-refund.
         if let Some(state) = self.routines.agents.get_mut(&agent)
@@ -1175,35 +1013,27 @@ impl Sandbox {
         {
             state.active_atomic = None;
             state.active_visit = None;
-            state.active_shift = None;
+            if let Some(s) = state.active_shift.take() {
+                s.cancel(&mut self.economy.accounts);
+            }
             self.release_agent_affordance_claim(agent);
         }
 
-        let agent_power = self.agent_power_available(agent);
-        let agent_water = self.agent_water_available(agent);
-        let mut atomic_finished = false;
-        let mut utility_aborted = false;
-        if let Some(state) = self.routines.agents.get_mut(&agent)
-            && let Some(active) = &mut state.active_atomic
+        if let Some(s) = self.agent_routine(agent)
+            && let Some(shift) = s.active_shift
+            && !self.shift_continues(agent, shift, s.active_player_fixture.is_some(), now)
         {
-            if (active.requires_power && !agent_power)
-                || (active.requires_water && !active.used_water_measure && !agent_water)
-            {
-                utility_aborted = true;
-            } else {
-                let spec = atomic_spec(active.kind);
-                needs.apply(spec.need_deltas_per_tick);
-                if active.allows_concurrent_media && state.media.channel != MediaChannel::None {
-                    needs.apply(state.media.channel.need_deltas());
-                    state.media.ticks_engaged = state.media.ticks_engaged.saturating_add(1);
-                }
-                if active.remaining_ticks <= 1 {
-                    atomic_finished = true;
-                } else {
-                    active.remaining_ticks -= 1;
-                }
-            }
+            self.abort_agent_atomic(agent, true);
         }
+        let interval::Interval {
+            mut needs,
+            flags: mut conds,
+            mut drives,
+            apparel,
+            mut environment,
+            finished: atomic_finished,
+            disconnected: utility_aborted,
+        } = self.integrate_interval(agent, span, now);
 
         let commute_mode = self
             .routines
@@ -1216,13 +1046,16 @@ impl Sandbox {
         if utility_aborted {
             self.abort_agent_atomic(agent, true);
         } else if atomic_finished
-            && self
-                .routines
-                .agents
-                .get(&agent)
-                .is_some_and(|s| s.active_player_fixture.is_some())
+            && self.routines.agents.get(&agent).is_some_and(|s| {
+                s.active_player_fixture.is_some()
+                    && s.active_shift.is_none()
+                    && !s
+                        .active_atomic
+                        .as_ref()
+                        .is_some_and(|a| settles_on_completion(a.kind))
+            })
         {
-            // Direct fixture actions settle on acceptance. Their duration
+            // Direct purchases settle on acceptance. Their duration
             // holds the pose and working position, never a second sale.
             self.abort_agent_atomic(agent, true);
         } else if atomic_finished {
@@ -1241,6 +1074,12 @@ impl Sandbox {
                     self.agents.add_bag_item(agent, out_item, out_qty);
                 }
                 self.agents.set_work_order(agent, None);
+                let claimed = self
+                    .agent_routine(agent)
+                    .and_then(|s| s.claimed_affordance)
+                    .and_then(|id| self.ai_affordances().get(id))
+                    .map(|a| (a.kind, a.building, a.at));
+                let claimed_site = claimed.map(|(_, site, _)| site);
                 self.release_agent_affordance_claim(agent);
                 if !is_protag
                     && matches!(
@@ -1249,6 +1088,7 @@ impl Sandbox {
                             | AtomicKind::WatchShow
                             | AtomicKind::SitQuietly
                             | AtomicKind::EatMeal
+                            | AtomicKind::Kitchen(MealTask::Eat(_))
                             | AtomicKind::LunchBreak
                             | AtomicKind::RecreationBreak
                     )
@@ -1260,27 +1100,46 @@ impl Sandbox {
                     // A goal hold protects a journey from distractors. A
                     // completed errand no longer needs it.
                     st.goal_hold_until = 0;
+                    if settles_on_completion(finished.kind)
+                        && st.active_player_fixture.take().is_some()
+                    {
+                        self.agents.set_current_atomic(agent, atomic_code::NONE);
+                        if finished.kind == AtomicKind::Sleep
+                            && matches!(
+                                self.actor_activity_of(agent),
+                                crate::PlayerActivity::BedRest(_)
+                            )
+                        {
+                            self.leave_bed_for(agent);
+                        }
+                    }
                 }
 
                 let eff_code = finished.effective_atomic_code();
                 let spec = atomic_spec(finished.kind);
-                let aff = spec
-                    .required_affordance
+                let aff = claimed
+                    .map(|(kind, _, _)| kind)
+                    .or(spec.required_affordance)
                     .unwrap_or(AffordanceKind::Workstation);
                 let icatus = IcatusDivision::from_atomic_kind(finished.kind);
                 let isic = IsicSection::from_affordance(aff);
-                let obj = if let Some(&(item, _)) = finished.outputs.first() {
+                let obj = if finished.used_water_measure && finished.kind == AtomicKind::DrinkWater
+                {
+                    AssemblageObject::Item(ItemKind::WaterMeasure)
+                } else if claimed.is_some() || hygiene::bathroom(finished.kind) {
+                    AssemblageObject::Service(aff)
+                } else if let Some(&(item, _)) = finished.outputs.first() {
                     AssemblageObject::Item(item)
                 } else if finished.kind == AtomicKind::CommuteTravel {
                     AssemblageObject::Vehicle(commute_mode)
                 } else {
-                    AssemblageObject::Fixture(worldgen::config::FixtureKind::DiningTable)
+                    AssemblageObject::Service(aff)
                 };
                 let mut recorded_custom_event = false;
                 let agent_pt = self.agent_position(agent).point;
                 let agent_sp = self.agent_position(agent);
                 let mut fx_event: Option<employment::WorkEffect> = None;
-
+                let mut stock_delta = finished.outputs.first().map(|&(it, q)| (it, i32::from(q)));
                 // Handle specialized Wave 6 deep-need, civic, school, and physical labor completions first!
                 let mut handled_specialized = true;
                 match eff_code {
@@ -1359,25 +1218,27 @@ impl Sandbox {
                             needs.fatigue = needs.fatigue.saturating_sub(24);
                         }
                     }
-                    atomic_code::DO_LAUNDRY => {
-                        let site = visit
-                            .filter(|v| v.goal == AiGoal::DoLaundry)
-                            .map(|v| v.site)
-                            .or_else(|| self.resident_at_home(agent, agent_sp).then_some(agent_pt));
-                        if let Some(site) = site
-                            && let Ok((fee, _)) = self.laundry_service(agent, site)
+                    atomic_code::DO_LAUNDRY if finished.kind == AtomicKind::WashGarment => {
+                        let mut clothes = apparel;
+                        if let crate::laundry::ResidentLaundryOutcome::Washed { .. } =
+                            crate::laundry::wash_resident_garment(
+                                &mut clothes,
+                                &mut needs,
+                                &mut conds,
+                                now,
+                                claimed_site.is_some_and(|site| self.building_has_water(site)),
+                            )
                         {
-                            needs = self.agents.needs_of(agent);
-                            conds = self.agents.conditions_of(agent);
-                            drives = self.agents.drives_of(agent);
+                            self.agents.set_apparel(agent, clothes);
                             drives
                                 .set_flag(CharacterDrivesPacked::DRIVE_FLAG_LAUNDRY_NEEDED, false);
-                            fx_event = Some((
-                                InteractionVerb::Wash,
-                                None,
-                                None,
-                                -SkuInteractionEvent::clamp_cents(fee),
-                            ));
+                            drives.set_flag(
+                                CharacterDrivesPacked::DRIVE_FLAG_APPAREL_NEEDED,
+                                clothes.needs_replacement(),
+                            );
+                            drives.comfort = drives.comfort.saturating_add(8).min(100);
+                            self.note_laundry(agent);
+                            fx_event = Some((InteractionVerb::Wash, None, None, 0));
                         }
                     }
                     atomic_code::BUY_APPAREL => {
@@ -1493,10 +1354,19 @@ impl Sandbox {
                                 k.flags &= !FLAG_SLEEPING;
                             }
                             drives.record_sleep_recovery(25);
+                            if claimed.is_some() {
+                                fx_event = Some((
+                                    InteractionVerb::EquipUse,
+                                    Some(ItemKind::BedLinens),
+                                    None,
+                                    0,
+                                ));
+                            }
                         }
                         AtomicKind::UseToilet => {
-                            let site = self.restroom_site_for_agent(agent);
-                            let rr_res = self.consume_toiletry_supply(site, false);
+                            let site = self.washroom_stock(agent, claimed_site);
+                            let rr_res =
+                                self.draw_toiletries(site, crate::economy::ToiletryUse::Toilet);
                             if rr_res.dirty_penalty_applied {
                                 dirty_restroom_exposure = true;
                                 needs.hygiene = needs.hygiene.saturating_sub(6);
@@ -1514,30 +1384,47 @@ impl Sandbox {
                                 Some((InteractionVerb::Wash, Some(ItemKind::BlankPaper), None, 0));
                         }
                         AtomicKind::TakeShower => {
-                            let site = self.restroom_site_for_agent(agent);
-                            let _ = self.consume_toiletry_supply(site, true);
+                            let site = self.washroom_stock(agent, claimed_site);
+                            let _ = self.draw_toiletries(site, crate::economy::ToiletryUse::Shower);
                             drives.apply_shower_comfort(22);
                             if let Some(st) = self.routines.agents.get_mut(&agent) {
                                 st.toiletry_uses = st.toiletry_uses.saturating_add(1);
+                                st.last_shower_day =
+                                    Some((now / crate::economy::spoilage::TICKS_PER_DAY) as u32);
+                                st.pending_wash_hands = false;
                             }
                             fx_event =
                                 Some((InteractionVerb::Wash, Some(ItemKind::Shampoo), None, 0));
                         }
-                        AtomicKind::BrushTeeth => {
-                            let site = self.restroom_site_for_agent(agent);
-                            let _ = self.consume_toiletry_supply(site, false);
+                        AtomicKind::WashHands | AtomicKind::BrushTeeth => {
+                            let site = self.washroom_stock(agent, claimed_site);
+                            let _ = self.draw_toiletries(site, crate::economy::ToiletryUse::Wash);
                             drives.apply_wash_hands();
                             if let Some(st) = self.routines.agents.get_mut(&agent) {
+                                // A wash at the basin can stand in for a morning shower.
+                                // Hand washing after the toilet fulfils a separate need.
+                                if finished.kind == AtomicKind::WashHands && !st.pending_wash_hands
+                                {
+                                    st.last_shower_day = Some(
+                                        (now / crate::economy::spoilage::TICKS_PER_DAY) as u32,
+                                    );
+                                }
+                                st.pending_wash_hands = false;
                                 st.toiletry_uses = st.toiletry_uses.saturating_add(1);
                             }
-                            fx_event =
-                                Some((InteractionVerb::Wash, Some(ItemKind::Toothbrush), None, 0));
+                            let item = if finished.kind == AtomicKind::WashHands {
+                                ItemKind::Soap
+                            } else {
+                                ItemKind::Toothbrush
+                            };
+                            fx_event = Some((InteractionVerb::Wash, Some(item), None, 0));
                         }
                         AtomicKind::DrinkWater
                         | AtomicKind::DrinkTea
                         | AtomicKind::MakeCoffeeElectric
                         | AtomicKind::MakeCoffeeMokaPot => {
                             drives.record_drink_intake(18);
+                            self.finish_drink_trip(agent);
                             let drink_item = match finished.kind {
                                 AtomicKind::DrinkTea => ItemKind::Tea,
                                 AtomicKind::MakeCoffeeElectric | AtomicKind::MakeCoffeeMokaPot => {
@@ -1547,6 +1434,15 @@ impl Sandbox {
                             };
                             fx_event =
                                 Some((InteractionVerb::ConsumeDrink, Some(drink_item), None, 0));
+                        }
+                        AtomicKind::Kitchen(task) => {
+                            if let Some((_, site, at)) = claimed
+                                && let Some((verb, input)) =
+                                    self.settle_meal_task(agent, task, site, at, &mut needs)
+                            {
+                                stock_delta = task.output().map(|i| (i, 1)).or(Some((input, -1)));
+                                fx_event = Some((verb, Some(input), None, 0));
+                            }
                         }
                         AtomicKind::EatMeal | AtomicKind::LunchBreak => {
                             let portion = finished
@@ -1587,12 +1483,6 @@ impl Sandbox {
                             if let Some(st) = self.routines.agents.get_mut(&agent) {
                                 st.last_warmth_tick = now;
                             }
-                            fx_event = Some((
-                                InteractionVerb::ConsumeDrink,
-                                Some(ItemKind::BrewedCoffee),
-                                None,
-                                0,
-                            ));
                         }
                         AtomicKind::TreatInjury => {
                             let med_item = if conds.has(ConditionFlags::FEVER) {
@@ -1742,10 +1632,18 @@ impl Sandbox {
                         tick: now,
                         actor: agent,
                         target_actor,
-                        pos: agent_sp,
+                        pos: claimed.map_or(agent_sp, |(_, _, at)| at),
                         verb,
                         item,
                         hs_family: None,
+                        settled_service: settles_on_completion(finished.kind)
+                            || (claimed.is_some()
+                                && matches!(
+                                    finished.kind,
+                                    AtomicKind::EatMeal
+                                        | AtomicKind::LunchBreak
+                                        | AtomicKind::DrinkWater
+                                )),
                         cents_delta,
                     });
                 }
@@ -1758,7 +1656,7 @@ impl Sandbox {
                         icatus,
                         isic,
                         affordance: aff,
-                        stock_delta: finished.outputs.first().map(|&(it, q)| (it, i32::from(q))),
+                        stock_delta,
                         cents_delta: 0,
                         outcome_tag: "atomic_complete".to_string(),
                     });
@@ -1768,21 +1666,10 @@ impl Sandbox {
 
         // Evaluate live deterministic weather / labor / dirty-restroom condition triggers.
         let latest_apparel = self.agents.apparel_of(agent);
-        let _ = needs.evaluate_condition_triggers(
-            &mut conds,
-            ConditionTriggerContext {
-                tick: now,
-                stable_id: econ_sid,
-                weather_kind: weather.kind,
-                effective_temp_c_tenths: if sheltered { effective_indoor } else { ambient },
-                sheltered,
-                has_rain_gear: latest_apparel.has_rain_gear,
-                has_winter_coat: latest_apparel.has_winter_coat,
-                heavy_labor,
-                dirty_restroom_exposure,
-                medical_treatment: false,
-            },
-        );
+        environment.has_rain_gear = latest_apparel.has_rain_gear;
+        environment.has_winter_coat = latest_apparel.has_winter_coat;
+        environment.dirty_restroom_exposure = dirty_restroom_exposure;
+        needs.evaluate_condition_triggers(&mut conds, environment);
 
         if self
             .routines
@@ -1832,7 +1719,7 @@ impl Sandbox {
                 .agents
                 .bag_of(agent)
                 .iter()
-                .any(|s| s.item.is_food() && s.quantity > 0),
+                .any(|s| s.item.ready_to_eat() && s.quantity > 0),
         }
     }
 
@@ -1975,17 +1862,22 @@ impl Sandbox {
                     let pos = self.agent_position(agent);
                     let now = self.inhabitant_tick();
                     let mut progressed = false;
-                    if let Some((key, at, site)) = self
+                    if let Some((key, at, site, side)) = self
                         .procedure_service(agent, kind, now)
-                        .map(|a| (a.id, a.at, a.building))
+                        .map(|a| (a.id, a.at, a.building, a.standing()))
                     {
+                        let goal = side.unwrap_or(at);
+                        let arrived = |w: &Self, p| {
+                            side.is_none_or(|standing| standing == p)
+                                && w.touches_service(p, at, site)
+                        };
                         let managed = self
                             .routines
                             .agents
                             .get(&agent)
                             .is_some_and(|r| r.chain.is_some())
                             && !self.is_active_protagonist(agent);
-                        if !self.touches_service(pos, at, site) {
+                        if !arrived(self, pos) {
                             if managed {
                                 // Only the crowd can commit this step. A reservation
                                 // by itself is not movement and cannot reset a timeout.
@@ -1998,7 +1890,7 @@ impl Sandbox {
                                 self.advance_journey(
                                     agent,
                                     journey::Trip {
-                                        goal: at,
+                                        goal,
                                         home,
                                         venue: None,
                                         household: None,
@@ -2006,12 +1898,13 @@ impl Sandbox {
                                         ticks: 1,
                                         now,
                                     },
+                                    arrived,
                                 );
                             } else {
-                                progressed = self.step_toward_fixture(agent, at);
+                                progressed = self.step_toward_fixture(agent, goal);
                             }
                         }
-                        if self.touches_service(self.agent_position(agent), at, site)
+                        if arrived(self, self.agent_position(agent))
                             && self.ai_state.affordances.claim_affordance_at(
                                 agent,
                                 key,
@@ -2081,6 +1974,7 @@ impl Sandbox {
                         }
                         return;
                     }
+                    self.release_agent_affordance_claim(agent);
                     if let Some(state) = self.routines.agents.get_mut(&agent)
                         && let Some(proc) = &mut state.active_procedure
                     {
@@ -2124,379 +2018,6 @@ impl Sandbox {
         self.step_circadian_routines(1)
     }
 
-    fn outdoor_stop(&self, p: Point) -> bool {
-        p.in_bounds()
-            && !self.is_non_grid_door_or_interior(p)
-            && self.effective_building_id_at(p).is_none()
-            && self.ground_is_walkable(p)
-            && !self.outdoor_fixture_blocks(p)
-            && self.tile(p).terrain != worldgen::Terrain::Floor
-    }
-
-    /// Prefer the surveyed frontage. For park and street destinations,
-    /// compare the nearest patch of pavement with the closest open ground.
-    fn outdoor_stop_near(&self, anchor: Point, radius: i32) -> Point {
-        if let Some((_, approach)) = self.find_building_entrance_for_tile(anchor)
-            && self.outdoor_stop(approach)
-        {
-            return approach;
-        }
-        let mut nearest = None;
-        for r in 0..=radius {
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    if dx.abs().max(dy.abs()) != r {
-                        continue;
-                    }
-                    let p = Point::new(anchor.x + dx, anchor.y + dy);
-                    if !self.outdoor_stop(p) {
-                        continue;
-                    }
-                    if self.paved_footway(p) {
-                        return p;
-                    }
-                    nearest.get_or_insert((r, p));
-                }
-            }
-            if let Some((distance, p)) = nearest
-                && r >= distance + 2
-            {
-                return p;
-            }
-        }
-        nearest.map_or(anchor, |(_, p)| p)
-    }
-
-    fn clear_of_entrances(&self, p: Point) -> bool {
-        if let WorldSource::Region(r) = self.worldgen() {
-            // The approach is outside the parcel. Looking up a building
-            // by that tile cannot tell whether someone needs to pass.
-            return !r.obstructs_entrance(
-                worldgen::OrientedBox {
-                    center: [f64::from(p.x), f64::from(p.y)],
-                    half_extents: [0.25; 2],
-                    angle_rad: 0.,
-                },
-                self.pinned_legacy_building(),
-            );
-        }
-        crate::nav::DIRS.iter().all(|&(dx, dy, _)| {
-            let q = Point::new(p.x + dx, p.y + dy);
-            !self
-                .find_building_entrance_for_tile(q)
-                .is_some_and(|(door, approach)| door == q && approach == p)
-        })
-    }
-
-    // A place to wait needs lateral space for someone else to pass.
-    // Door approaches and narrow lanes are travel targets only.
-    fn place_to_wait(&self, p: Point) -> bool {
-        self.outdoor_stop(p)
-            && self.tile(p).terrain != worldgen::Terrain::Road
-            && self.clear_of_entrances(p)
-            && crate::nav::DIRS
-                .iter()
-                .filter(|&&(dx, dy, _)| {
-                    let next = Point::new(p.x + dx, p.y + dy);
-                    self.outdoor_stop(next) && self.ground_step_between(p, next)
-                })
-                .take(3)
-                .count()
-                == 3
-    }
-
-    fn collect_walkable_cluster(&self, center: Point, count: usize) -> SmallVec<[Point; 5]> {
-        let mut out = SmallVec::<[Point; 5]>::new();
-        let base = center;
-        if self.place_to_wait(base) {
-            out.push(base);
-        }
-        for r in 2..=14i32 {
-            for (dx, dy) in [
-                (r, 0),
-                (0, r),
-                (-r, 0),
-                (0, -r),
-                (r, r),
-                (-r, r),
-                (r, -r),
-                (-r, -r),
-            ] {
-                if out.len() >= count {
-                    return out;
-                }
-                let pt = Point::new(base.x + dx, base.y + dy);
-                if self.place_to_wait(pt) {
-                    out.push(pt);
-                }
-            }
-        }
-        out
-    }
-
-    pub(crate) fn ensure_circadian_circuit(&mut self, id: AgentId) -> AgentCircadianCircuit {
-        if let Some(existing) = self.routines.circuits.get(&id) {
-            return existing.clone();
-        }
-        let pos = self.agent_position(id);
-        let mut home_slots = SmallVec::<[StoreyPosition; 4]>::new();
-        let mut home_building = pos.point;
-        let mut member_index = 0;
-        let mut wp_hint: Option<Point> = None;
-        let mut third_hint: Option<Point> = None;
-
-        if let Some(&h_idx) = self.households.agent_to_household.get(&id)
-            && let Some(hh) = self.households.households.get(h_idx)
-        {
-            home_building = hh.building;
-            let m_pos = hh.members.iter().position(|m| m.agent == id).unwrap_or(0);
-            member_index = m_pos;
-            let own_slot = hh.slot_for_member(m_pos);
-            home_slots.push(own_slot);
-            for s in &hh.member_slots {
-                if !home_slots.contains(s)
-                    && (s.level != 0 || self.is_indoor_or_building_tile(s.point))
-                    && home_slots.len() < 4
-                {
-                    home_slots.push(*s);
-                }
-            }
-            let member_opt = hh.members.get(m_pos);
-            let is_adult = member_opt.is_none_or(|m| m.bracket == AgeBracket::Adult);
-            wp_hint = if is_adult {
-                member_opt.and_then(|m| m.workplace)
-            } else {
-                None
-            };
-            third_hint = self
-                .households
-                .demographics
-                .get(&hh.id)
-                .and_then(|d| d.third_places.first().copied());
-        }
-        if home_slots.is_empty() {
-            home_slots.push(pos);
-        }
-        if let Some(st) = self.routines.agents.get(&id) {
-            if wp_hint.is_none() && self.household_of(id).is_none() && self.is_adult_worker(id) {
-                wp_hint = st.chain.as_ref().and_then(|c| c.workplace);
-            }
-            if third_hint.is_none() {
-                third_hint = st.third_place;
-            }
-        }
-
-        let primary_home = home_slots[0];
-        let home_pt = primary_home.point;
-        let household_home = self.household_of(id).map_or(primary_home, |hh| hh.home);
-        let floor = self.home_floor(home_building, household_home);
-        for extra in floor.positions() {
-            if home_slots.len() >= 4 {
-                break;
-            }
-            if !home_slots.contains(&extra) {
-                home_slots.push(extra);
-            }
-        }
-        let fixture =
-            |kind, fallback| self.resolve_home_fixture(kind, home_building, &floor, fallback);
-        // Slots are assigned once per household in bedroom-first order.
-        // A nearest-bed query sends the entire family to the same anchor.
-        let home_bed = floor.rest_for(member_index).unwrap_or(primary_home);
-        let home_toilet = fixture(AffordanceKind::Toilet, primary_home);
-        let home_shower = fixture(AffordanceKind::Shower, home_toilet);
-        let home_vanity = fixture(AffordanceKind::Vanity, home_toilet);
-        let home_kitchen = fixture(
-            AffordanceKind::Stove,
-            home_slots.get(1).copied().unwrap_or(primary_home),
-        );
-
-        let school_slot = self
-            .households
-            .agent_to_household
-            .get(&id)
-            .and_then(|&hi| self.households.households.get(hi))
-            .and_then(|hh| self.households.demographics.get(&hh.id))
-            .and_then(|d| d.school)
-            .filter(|&s| {
-                s.x.abs_diff(home_pt.x)
-                    .saturating_add(s.y.abs_diff(home_pt.y))
-                    <= 180
-            })
-            .or_else(|| Self::find_nearest_in_list(&self.routines.venues.schools, home_pt, 180));
-        let clinic_slot = Self::find_nearest_in_list(&self.routines.venues.clinics, home_pt, 220);
-        let library_slot =
-            Self::find_nearest_in_list(&self.routines.venues.libraries, home_pt, 180);
-        let civic_slot =
-            Self::find_nearest_in_list(&self.routines.venues.civic_bank_posts, home_pt, 180);
-        let laundromat_slot =
-            Self::find_nearest_in_list(&self.routines.venues.laundromats, home_pt, 180);
-        let clothing_shop_slot =
-            Self::find_nearest_in_list(&self.routines.venues.clothing_shops, home_pt, 180);
-
-        let local_wp = wp_hint.filter(|&w| {
-            let d =
-                w.x.abs_diff(home_pt.x)
-                    .saturating_add(w.y.abs_diff(home_pt.y));
-            (12..=160).contains(&d)
-        });
-        let raw_day = local_wp
-            .or(school_slot.filter(|_| {
-                self.households
-                    .member_of_agent(id)
-                    .is_some_and(|m| m.bracket == AgeBracket::Youth)
-            }))
-            .or(library_slot.or(civic_slot).filter(|_| {
-                self.households
-                    .member_of_agent(id)
-                    .is_some_and(|m| m.bracket == AgeBracket::Retiree)
-            }))
-            .or_else(|| {
-                self.economy
-                    .grocery_sites
-                    .iter()
-                    .copied()
-                    .filter(|&s| {
-                        let d =
-                            s.x.abs_diff(home_pt.x)
-                                .saturating_add(s.y.abs_diff(home_pt.y));
-                        (12..=160).contains(&d)
-                    })
-                    .min_by_key(|&s| s.x.abs_diff(home_pt.x) + s.y.abs_diff(home_pt.y))
-            })
-            .unwrap_or_else(|| {
-                let hash = u64::from(id.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let dx = if (hash & 1) == 0 { 42 } else { -42 };
-                let dy = if (hash & 2) == 0 { 36 } else { -36 };
-                Point::new(home_pt.x + dx, home_pt.y + dy)
-            });
-
-        let work_slot = wp_hint.and_then(|wp| {
-            let task = self
-                .routines
-                .facility_roles
-                .get(&wp)
-                .copied()
-                .map_or(AiGoal::WorkShift, employment::duty);
-            self.venue_stop(id, wp, task)
-        });
-
-        let day_anchor = self.outdoor_stop_near(raw_day, 28);
-        let mut day_venue_slots = self.collect_walkable_cluster(day_anchor, 5);
-        if let Some(ws) = work_slot
-            && ws.level == 0
-            && !day_venue_slots.contains(&ws.point)
-        {
-            day_venue_slots.insert(0, ws.point);
-            day_venue_slots.truncate(5);
-        }
-        let shop_slot = self
-            .economy
-            .grocery_sites
-            .iter()
-            .copied()
-            .filter(|&s| {
-                s.x.abs_diff(home_pt.x)
-                    .saturating_add(s.y.abs_diff(home_pt.y))
-                    <= 160
-            })
-            .min_by_key(|&s| {
-                s.x.abs_diff(home_pt.x)
-                    .saturating_add(s.y.abs_diff(home_pt.y))
-            });
-        let diner_slot = self
-            .routines
-            .venues
-            .diners
-            .iter()
-            .copied()
-            .filter(|&d| {
-                d.x.abs_diff(day_anchor.x)
-                    .saturating_add(d.y.abs_diff(day_anchor.y))
-                    <= 140
-            })
-            .min_by_key(|&d| {
-                d.x.abs_diff(day_anchor.x)
-                    .saturating_add(d.y.abs_diff(day_anchor.y))
-            });
-        let entertainment_slot = self
-            .routines
-            .venues
-            .entertainment_venues
-            .iter()
-            .copied()
-            .filter(|&v| {
-                v.x.abs_diff(home_pt.x)
-                    .saturating_add(v.y.abs_diff(home_pt.y))
-                    <= 140
-            })
-            .min_by_key(|&v| {
-                v.x.abs_diff(home_pt.x)
-                    .saturating_add(v.y.abs_diff(home_pt.y))
-            })
-            .or_else(|| {
-                third_hint.filter(|&t| {
-                    t.x.abs_diff(home_pt.x)
-                        .saturating_add(t.y.abs_diff(home_pt.y))
-                        <= 140
-                })
-            });
-        let public_restroom_slot =
-            Self::find_nearest_in_list(&self.routines.venues.public_restrooms, day_anchor, 96);
-
-        let raw_errand = diner_slot
-            .or(entertainment_slot)
-            .or(third_hint)
-            .or(shop_slot)
-            .filter(|&p| {
-                let d_home = p.x.abs_diff(home_pt.x) + p.y.abs_diff(home_pt.y);
-                let d_day = p.x.abs_diff(day_anchor.x) + p.y.abs_diff(day_anchor.y);
-                (12..=280).contains(&d_home) && d_day >= 10
-            })
-            .unwrap_or_else(|| {
-                let mut dx = (day_anchor.y - home_pt.y).clamp(-48, 48);
-                let mut dy = -(day_anchor.x - home_pt.x).clamp(-48, 48);
-                if dx.abs() + dy.abs() < 24 {
-                    dx = 28;
-                    dy = -24;
-                }
-                Point::new(home_pt.x + dx, home_pt.y + dy)
-            });
-        let mut errand_anchor = self.outdoor_stop_near(raw_errand, 24);
-        if errand_anchor.x.abs_diff(day_anchor.x) + errand_anchor.y.abs_diff(day_anchor.y) < 10 {
-            let fallback = Point::new(day_anchor.x + 24, day_anchor.y - 24);
-            errand_anchor = self.outdoor_stop_near(fallback, 24);
-        }
-        let mut errand_slots = self.collect_walkable_cluster(errand_anchor, 5);
-        errand_slots.retain(|pt| !day_venue_slots.contains(pt));
-        let circuit = AgentCircadianCircuit {
-            home_slots,
-            day_venue_slots,
-            errand_slots,
-            home_building,
-            home_bed,
-            home_toilet,
-            home_shower,
-            home_vanity,
-            home_kitchen,
-            home_approach: approach::HomeApproach::survey(self, home_kitchen, home_building),
-            work_building: wp_hint,
-            work_slot,
-            shop_slot,
-            diner_slot,
-            entertainment_slot,
-            public_restroom_slot,
-            school_slot,
-            clinic_slot,
-            library_slot,
-            civic_slot,
-            laundromat_slot,
-            clothing_shop_slot,
-        };
-        self.routines.circuits.insert(id, circuit.clone());
-        circuit
-    }
-
     fn build_open_venue_availability(&self, minute: u16) -> OpenVenueAvailability {
         let has_grocery = self
             .economy
@@ -2533,85 +2054,6 @@ impl Sandbox {
             has_library: has_ent && (8 * 60..21 * 60).contains(&minute),
             has_gym: has_ent,
             has_public_restroom,
-        }
-    }
-
-    fn circadian_target_for_minute(
-        circuit: &AgentCircadianCircuit,
-        stage: LifeCycleStage,
-        minute: u16,
-        total_ticks: u64,
-        wake_min: u16,
-        dinner_min: u16,
-    ) -> StoreyPosition {
-        // Choose one stable working side for this outing. The day
-        // rotation spreads regular visitors across available spots without
-        // making an idle resident pace from one to the next.
-        let home = circuit.home_slots[0];
-        let ordinal = (home.point.x as u32)
-            .wrapping_mul(31)
-            .wrapping_add(home.point.y as u32)
-            .wrapping_add_signed(i32::from(home.level))
-            .wrapping_add((total_ticks / 1440) as u32) as usize;
-        let destination = |places: &[Point], fallback: Point| {
-            places
-                .get(ordinal % places.len().max(1))
-                .copied()
-                .unwrap_or(fallback)
-        };
-        let rel = (u32::from(minute) + 1440 - u32::from(wake_min)) % 1440;
-        match stage {
-            LifeCycleStage::MorningWakeUpHygiene => {
-                if rel < 12 {
-                    circuit.home_toilet
-                } else if rel < 28 {
-                    circuit.home_shower
-                } else if circuit.home_vanity != circuit.home_toilet {
-                    circuit.home_vanity
-                } else {
-                    circuit.home_kitchen
-                }
-            }
-            LifeCycleStage::BreakfastAndMedia => circuit.home_kitchen,
-            LifeCycleStage::DressingAndCommute if rel < 70 => circuit.home_slots[0],
-            LifeCycleStage::WorkdayAndReturn if rel >= 595 => circuit.home_kitchen,
-            LifeCycleStage::WorkdayAndReturn
-                if (280..335).contains(&rel) && !circuit.errand_slots.is_empty() =>
-            {
-                StoreyPosition {
-                    point: destination(&circuit.errand_slots, circuit.errand_slots[0]),
-                    level: 0,
-                }
-            }
-            LifeCycleStage::DressingAndCommute | LifeCycleStage::WorkdayAndReturn => {
-                circuit.work_slot.unwrap_or_else(|| {
-                    if circuit.day_venue_slots.is_empty() {
-                        home
-                    } else {
-                        StoreyPosition {
-                            point: destination(&circuit.day_venue_slots, home.point),
-                            level: 0,
-                        }
-                    }
-                })
-            }
-            LifeCycleStage::EveningLeisure => {
-                let in_dinner_window = minute.abs_diff(dinner_min) <= 30;
-                if in_dinner_window {
-                    circuit.home_kitchen
-                } else if rel < 750
-                    && !circuit.errand_slots.is_empty()
-                    && minute < dinner_min.saturating_sub(30)
-                {
-                    StoreyPosition {
-                        point: destination(&circuit.errand_slots, circuit.errand_slots[0]),
-                        level: 0,
-                    }
-                } else {
-                    home
-                }
-            }
-            LifeCycleStage::BedtimeAndSleep => circuit.home_bed,
         }
     }
 
@@ -2832,6 +2274,33 @@ impl Sandbox {
         false
     }
 
+    /// Direct interactions are timed even in a region with no populated
+    /// households. At high time scales the lease must outlive the last
+    /// tick of the action, including when a single update crosses it.
+    pub(crate) fn step_direct_fixtures(
+        &mut self,
+        elapsed_ticks: u64,
+    ) -> smallvec::SmallVec<[AgentId; 2]> {
+        // Explicit actions keep their original actor even when the player
+        // switches characters. Use stable order for simultaneous settlement.
+        let mut actors: smallvec::SmallVec<[AgentId; 2]> = self
+            .routines
+            .agents
+            .iter()
+            .filter(|(_, s)| s.active_player_fixture.is_some() && s.active_atomic.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        actors.sort_unstable_by_key(|id| id.0);
+        for &id in &actors {
+            if !self.agents.is_alive(id) {
+                self.abort_agent_atomic(id, true);
+                continue;
+            }
+            self.step_agent_interval(id, elapsed_ticks);
+        }
+        actors
+    }
+
     /// Advance live AI desires, fixture-level circadian routines, zero-teleport `TierSim`
     /// waypoint goals, grounded toiletry/pantry/dining/entertainment/wage execution,
     /// `CharacterDrivesPacked`, `current_atomic`, `current_desire`, and 24h trajectory rings.
@@ -2839,6 +2308,16 @@ impl Sandbox {
         if elapsed_ticks == 0 {
             return 0;
         }
+        // Scheduled work begins at a tick boundary. Save the fractional
+        // part of the frame for direct interactions after this interval.
+        // This also applies when callers step the simulation in whole ticks.
+        let remainder = std::mem::take(&mut self.tick_phase);
+        let stepped = self.schedule_routines(elapsed_ticks);
+        self.tick_phase = remainder;
+        stepped
+    }
+
+    fn schedule_routines(&mut self, elapsed_ticks: u64) -> usize {
         let clock = self.world_clock();
         let minute = clock.minute_of_day;
         let hour = clock.hour();
@@ -2847,10 +2326,14 @@ impl Sandbox {
         let ticket_day = self.ticket_day();
         let is_weekend = clock.is_weekend();
 
+        let direct = self.step_direct_fixtures(elapsed_ticks);
         self.ai_state.affordances.expire_claims(now_tick);
+        self.mark_standing_room();
+        let mut traffic = attendance::FixtureTraffic::survey(self);
         let open_venues = self.build_open_venue_availability(minute);
         let dirty_restrooms = self.dirty_restrooms();
         let utility_outages = self.active_utility_outage_districts();
+        self.dispatch_relief(&utility_outages, now_tick);
         let has_clinic_any = !self.routines.venues.clinics.is_empty();
         let has_laundromat_any = !self.routines.venues.laundromats.is_empty();
         let has_clothing_shop_any = !self.routines.venues.clothing_shops.is_empty();
@@ -2860,6 +2343,8 @@ impl Sandbox {
 
         let len = self.agents.kinematics().len();
         let large_crowd = self.agents.len() > 512 && elapsed_ticks > 1;
+        let shoppers = self.household_errands(clock);
+        let orders = self.expected_pantry_orders();
         let mut stepped = 0usize;
 
         for idx in 0..len {
@@ -2867,37 +2352,28 @@ impl Sandbox {
                 continue;
             }
             let id = AgentId(idx as u32);
+            if direct.contains(&id) {
+                if !self.is_active_protagonist(id) {
+                    self.tiers.hold_position(id, self.agent_position(id));
+                }
+                stepped += 1;
+                continue;
+            }
             if self.is_active_protagonist(id) {
-                // Active protagonist is player-controlled: tick active fixture/needs cleanly
-                // without overwriting player movement goals, while any former protagonist
-                // (e.g. `AgentId(0)` after `set_active_protagonist`) runs full autonomous AI!
                 if self.routines.agents.contains_key(&id) {
-                    self.step_agent_routine_tick(id);
+                    self.step_agent_interval(id, elapsed_ticks);
                     stepped += 1;
                 }
                 continue;
             }
             let tier = self.agents.kinematics()[idx].tier;
 
-            if large_crowd
-                && tier == 2
-                && !(idx as u64 + now_tick / elapsed_ticks.max(1)).is_multiple_of(3)
-            {
-                let sleeping = self.routines.agents.get(&id).is_some_and(|s| s.sleeping);
-                let mut n = self.agents.needs_of(id);
-                n.advance_analytical(elapsed_ticks, sleeping);
-                self.agents.set_needs(id, n);
-                let mut d = self.agents.drives_of(id);
-                d.advance_analytical(elapsed_ticks, sleeping);
-                self.agents.set_drives(id, d);
-                stepped += 1;
-                continue;
-            }
-
             let Some(chain_meta) = self.routines.agents.get(&id).and_then(|s| {
                 let c = s.chain.as_ref()?;
+                let rest_day = self.rest_day_for(id, clock, c);
                 Some((
-                    c.stage_for_minute(minute, is_weekend),
+                    c.stage_for_minute(minute, rest_day),
+                    rest_day,
                     c.shift,
                     c.shift.wake_minute(),
                     c.shift.lunch_minute(),
@@ -2909,26 +2385,24 @@ impl Sandbox {
                 ))
             }) else {
                 if self.routines.agents.contains_key(&id) {
-                    self.step_agent_routine_tick(id);
+                    self.step_agent_interval(id, elapsed_ticks);
                     stepped += 1;
                 }
                 continue;
             };
 
-            let (stage, shift, wake_min, lunch_min, variant, vmode, tmedia, leisure, has_wp) =
-                chain_meta;
-            let (dinner_min, hh_members_len, hh_home_pt, hh_id_opt) =
-                self.household_of(id)
-                    .map_or((18 * 60 + 30, 1usize, None, None), |h| {
-                        (
-                            h.dinner_minute,
-                            h.members.len(),
-                            Some(h.home.point),
-                            Some(h.id),
-                        )
-                    });
-            let circuit = self.ensure_circadian_circuit(id);
-            let home_pt = hh_home_pt.unwrap_or(circuit.home_slots[0].point);
+            let (
+                stage,
+                rest_day,
+                shift,
+                wake_min,
+                lunch_min,
+                variant,
+                vmode,
+                tmedia,
+                leisure,
+                has_wp,
+            ) = chain_meta;
             let cur_pos = self.agent_position(id);
             let cur_indoors = cur_pos.level != 0 || self.is_indoor_or_building_tile(cur_pos.point);
 
@@ -2951,58 +2425,47 @@ impl Sandbox {
                 .unwrap_or(atomic_code::NONE);
             let was_sleeping = self.routines.agents.get(&id).is_some_and(|s| s.sleeping)
                 || active_atomic_kind_now == Some(AtomicKind::Sleep);
-            let is_working = matches!(active_atomic_kind_now, Some(AtomicKind::WorkShift));
-            let is_socializing = matches!(
+            let mut drives = interval::drives_over(
+                self.agents.drives_of(id),
+                now_tick,
+                elapsed_ticks,
+                stage,
                 active_atomic_kind_now,
-                Some(AtomicKind::LeisureActivity(
-                    LeisureActivity::Partying
-                        | LeisureActivity::Karaoke
-                        | LeisureActivity::Restaurants
-                        | LeisureActivity::Sports
-                ))
+                was_sleeping,
+                cur_indoors,
             );
-            let mut drives = self.agents.drives_of(id);
-            let prev_bladder = drives.bladder;
-            if elapsed_ticks > 1 {
-                drives.advance_analytical(elapsed_ticks, was_sleeping);
-            } else {
-                drives.tick_drives(
-                    now_tick,
-                    was_sleeping,
-                    is_working,
-                    is_socializing,
-                    cur_indoors,
-                );
+            // A normal distant walk can batch up to three decisions. As soon
+            // as a trip has a deadline, continue on every slice, including
+            // at doors and landings where one path segment ends. Keep the
+            // movement allowance on exactly the same cadence as decisions.
+            let needs = self.agents.needs_of(id);
+            let conds = self.agents.conditions_of(id);
+            let batch_walk = large_crowd
+                && tier == 2
+                // Two people on opposite schedules cannot exchange places at
+                // a single-file exit. Rejoin the common clock after a denied
+                // step, until the route advances or the walker stops.
+                && self.agents.kinematics()[idx].blocked_ticks == 0
+                && active_atomic_kind_now.is_none()
+                && !drives.bladder_urgent()
+                && !needs.has_critical_emergency(conds)
+                && self
+                    .agent_routine(id)
+                    .is_none_or(|s| s.active_procedure.is_none() && s.committed_restroom.is_none());
+            if batch_walk && !(idx as u64 + now_tick / elapsed_ticks).is_multiple_of(3) {
+                self.agents.set_drives(id, drives);
+                self.step_agent_interval(id, elapsed_ticks);
+                stepped += 1;
+                continue;
             }
-            // During BedtimeAndSleep while settling indoors before getting into bed, apply
-            // realistic nocturnal circadian ~0.45x bladder fill so overnight bathroom transitions
-            // never spike toward 100.
-            if !was_sleeping
-                && stage == LifeCycleStage::BedtimeAndSleep
-                && cur_indoors
-                && !is_working
-                && drives.bladder > prev_bladder
-            {
-                let delta = drives.bladder.saturating_sub(prev_bladder);
-                let nocturnal_delta = if delta == 1 {
-                    u8::from((now_tick / 5) % 9 < 4)
-                } else {
-                    ((u16::from(delta) * 45) / 100) as u8
-                };
-                drives.bladder = prev_bladder.saturating_add(nocturnal_delta).min(100);
-            }
-            drives.set_flag(
-                CharacterDrivesPacked::DRIVE_FLAG_RESTROOM_URGENT,
-                drives.bladder_urgent(),
-            );
-            drives.set_flag(
-                CharacterDrivesPacked::DRIVE_FLAG_WORK_SHIFT_ACTIVE,
-                is_working,
-            );
-            drives.set_flag(
-                CharacterDrivesPacked::DRIVE_FLAG_SOCIALIZING,
-                is_socializing,
-            );
+            let (dinner_min, hh_members_len, household_home, hh_id_opt) = self
+                .household_of(id)
+                .map_or((18 * 60 + 30, 1usize, None, None), |h| {
+                    (h.dinner_minute, h.members.len(), Some(h.home), Some(h.id))
+                });
+            let circuit = self.ensure_circadian_circuit(id);
+            let pantry = household_home.unwrap_or(circuit.home_slots[0]);
+            let home_pt = pantry.point;
 
             self.put_away_purchase(id, cur_pos);
 
@@ -3010,8 +2473,6 @@ impl Sandbox {
             //    real needs, conditions, apparel wear, demographics, wallet & unmet-need duties!
             let econ_sid = self.economy_agent_id(id);
             let wallet_cents = self.agent_wallet_cents(econ_sid);
-            let needs = self.agents.needs_of(id);
-            let conds = self.agents.conditions_of(id);
             let apparel = self.agents.apparel_of(id);
             let traits = Traits::from_stable_id(econ_sid);
             let member_opt = self.households.member_of_agent(id).copied();
@@ -3031,8 +2492,10 @@ impl Sandbox {
                 None
             };
 
-            let pantry_units = self.economy.spoilage.site_food_units(home_pt);
-            let pantry_low = pantry_units < (hh_members_len as u32).saturating_mul(4).max(4);
+            let pantry_units = self.economy.spoilage.ready_servings(home_pt);
+            let coming = hh_id_opt.and_then(|key| orders.get(&key).copied());
+            let pantry_low = pantry_units + u32::from(coming.map_or(0, |(_, qty)| qty))
+                < (hh_members_len as u32).saturating_mul(4).max(4);
             let (bath_tp, bath_soap) = self.venue_toiletry_units(home_pt);
             let bath_low = bath_tp < 3 || bath_soap < 4;
             drives.set_flag(
@@ -3077,6 +2540,7 @@ impl Sandbox {
                 has_workplace: is_adult && (has_wp || member_wp.is_some()),
             };
             let profile_ext = UtilityProfileExt {
+                rest_day: Some(rest_day),
                 age_years: member_age,
                 apparel,
                 has_clinic: has_clinic_any,
@@ -3129,10 +2593,10 @@ impl Sandbox {
             // an ordinary schedule waypoint into a shop, clinic or venue.
             let mut active_goal = AiGoal::Idle;
             let mut desire_tag = desire_dec.desire;
-            let mut target_pos = Self::circadian_target_for_minute(
-                &circuit, stage, minute, now_tick, wake_min, dinner_min,
-            );
+            let scheduled = circuit.scheduled_stop(stage, minute, wake_min, dinner_min);
+            let mut target_pos = scheduled.position();
             let mut venue_override: Option<Point> = None;
+            let mut garment = None;
 
             let pending_wash = self
                 .routines
@@ -3185,33 +2649,10 @@ impl Sandbox {
                 .unwrap_or_default();
             let is_venue_blocked = |pt: Point| -> bool { active_blocked_venues.contains(&pt) };
 
-            // Distance-aware bladder preemption: `threshold = (82 - est_walk_ticks/5).clamp(48, 72)`
-            // searching ALL nearby indoor restrooms (home + workplace + shop + diner + civic + public).
+            // A long return to a private bathroom needs an earlier start.
             let committed_rr =
-                self.routines
-                    .agents
-                    .get(&id)
-                    .and_then(|s| s.committed_restroom)
-                    .filter(|rr| {
-                        !is_venue_blocked(rr.point) && !active_blocked_venues.iter().any(|&bp| {
-                            (*rr != circuit.home_toilet
-                                && bp
-                                    .x
-                                    .abs_diff(rr.point.x)
-                                    .saturating_add(bp.y.abs_diff(rr.point.y))
-                                    <= 20)
-                                || (rr.level == 0
-                                    && matches!(self.worldgen(), WorldSource::Region(r)
-                                    if r.features().non_grid_towns
-                                        && r.non_grid_building_at_door_or_interior(bp)
-                                            .map(|b| b.id)
-                                            .is_some_and(|bid| {
-                                                r.non_grid_building_at_door_or_interior(rr.point)
-                                                    .is_some_and(|rb| rb.id == bid)
-                                            })))
-                        })
-                    });
-            let best_rr_preview = committed_rr.unwrap_or_else(|| {
+                self.committed_bathroom(id, &circuit, &active_blocked_venues, &traffic);
+            let restroom = committed_rr.or_else(|| {
                 // Finish the ascent to the household bathroom on the
                 // way to a late meal. Walking back downstairs to a public
                 // fixture would require making the entire trip twice.
@@ -3228,25 +2669,19 @@ impl Sandbox {
                         || self
                             .resolve_non_grid_at(cur_pos.point)
                             .is_some_and(|(_, fx)| fx.door == circuit.home_building));
-                if drives.bladder < 40 || returning_for_food {
-                    circuit.home_toilet
+                if drives.bladder < 40 {
+                    Some(circuit.home_toilet)
+                } else if returning_for_food && self.building_has_water(circuit.home_building) {
+                    Some(self.home_wash_stop(id, &circuit, AffordanceKind::Toilet, &traffic))
                 } else {
-                    self.find_best_nearby_restroom(id, cur_pos, &circuit, None)
+                    self.find_washroom(id, cur_pos, &circuit, AffordanceKind::Toilet, &traffic)
                 }
             });
-            let distance = cur_pos
-                .point
-                .x
-                .abs_diff(best_rr_preview.point.x)
-                .saturating_add(cur_pos.point.y.abs_diff(best_rr_preview.point.y));
-            // Allow for street detours, stairs and a drink which could
-            // otherwise trigger an emergency on the way back.
-            let approach = distance
-                .saturating_add(distance / 2)
-                .saturating_add(u32::from(cur_pos.level.abs_diff(best_rr_preview.level)) * 15);
+            let best_rr_preview = restroom.unwrap_or(circuit.home_toilet);
+            let approach = approach::fixture_ticks(cur_pos, best_rr_preview);
             let drinking = needs.thirst >= 52 && !was_sleeping && approach >= 60;
             let bladder_urgent_threshold = 82u32
-                .saturating_sub(approach / 5)
+                .saturating_sub(approach / CharacterDrivesPacked::BLADDER_TICKS as u32)
                 .saturating_sub(u32::from(drinking) * 18)
                 .clamp(40, 72) as u8;
             let in_medical_care = active_atomic_kind_now == Some(AtomicKind::TreatInjury)
@@ -3257,29 +2692,121 @@ impl Sandbox {
                 active_atomic_kind_now,
                 Some(
                     AtomicKind::EatMeal
+                        | AtomicKind::Kitchen(MealTask::Eat(_))
                         | AtomicKind::LunchBreak
                         | AtomicKind::LeisureActivity(LeisureActivity::Restaurants)
                 )
             ) || (prev_goal == AiGoal::ShopGroceries
                 && active_atomic_kind_now
                     == Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping)));
-            let preempt_for_hunger = needs.hunger >= 80
-                && !matches!(
-                    active_atomic_kind_now,
-                    Some(AtomicKind::UseToilet | AtomicKind::EatMeal | AtomicKind::DrinkWater)
-                )
-                && (active_atomic_kind_now != Some(AtomicKind::Sleep)
-                    || needs.fatigue < 92
-                    || needs.hunger >= 88);
-            let preempt_for_thirst = needs.thirst >= 80
-                && !matches!(
-                    active_atomic_kind_now,
-                    Some(AtomicKind::UseToilet | AtomicKind::EatMeal | AtomicKind::DrinkWater)
-                )
-                && (active_atomic_kind_now != Some(AtomicKind::Sleep)
-                    || needs.fatigue < 92
-                    || needs.thirst >= 88);
+            let wants_to_wash = needs.hygiene < 45
+                || scored.goal == AiGoal::WashUp
+                || (prev_goal == AiGoal::WashUp && needs.hygiene < 72);
+            let wants_a_drink =
+                needs.thirst >= 62 || (prev_goal == AiGoal::DrinkWater && needs.thirst > 25);
+            let basin = if wants_to_wash || wants_a_drink || pending_wash {
+                self.basin_trip(id, cur_pos, &circuit, home_pt, &traffic)
+            } else {
+                None
+            };
+            let wash = if wants_to_wash
+                && !pending_wash
+                && d_home_now <= 48
+                && self.building_has_water(circuit.home_building)
+            {
+                let shower = self.home_wash_stop(id, &circuit, AffordanceKind::Shower, &traffic);
+                Some((shower, Some(home_pt)))
+            } else {
+                basin
+            };
+            let drink = if wants_a_drink {
+                self.drink_trip(id, cur_pos, pantry, basin)
+            } else {
+                None
+            };
+            let resting_at_home_overnight =
+                stage == LifeCycleStage::BedtimeAndSleep && self.resident_at_home(id, cur_pos);
+            let at_home = needs.hunger >= 50 && self.resident_at_home(id, cur_pos);
+            let walk_to_meal =
+                circuit
+                    .home_approach
+                    .return_ticks(cur_pos, circuit.home_kitchen, at_home);
+            let hunger_active_now = if resting_at_home_overnight || needs.fatigue >= 80 {
+                needs.hunger >= 82 || (prev_goal == AiGoal::EatMeal && needs.hunger > 30)
+            } else {
+                needs.hunger >= 78
+                    || (active_atomic_kind_now.is_none()
+                        && (needs.hunger >= 68
+                            || approach::HomeApproach::meal_due(
+                                walk_to_meal,
+                                needs.hunger,
+                                at_home,
+                            )))
+                    || (prev_goal == AiGoal::EatMeal && needs.hunger > 30)
+            };
+            let thirst_active_now = if resting_at_home_overnight || needs.fatigue >= 80 {
+                needs.thirst >= 82 || (prev_goal == AiGoal::DrinkWater && needs.thirst > 25)
+            } else {
+                needs.thirst >= 76
+                    || (needs.thirst >= 62 && active_atomic_kind_now.is_none())
+                    || (prev_goal == AiGoal::DrinkWater && needs.thirst > 25)
+            };
+            let has_bag_food = self
+                .agents
+                .bag_of(id)
+                .iter()
+                .any(|s| s.item.ready_to_eat() && s.quantity > 0);
+            let can_make_meal = (hunger_active_now || prev_goal == AiGoal::EatMeal)
+                && pantry_units == 0
+                && !has_bag_food
+                && (self.economy.spoilage.meal_units(home_pt) > 0
+                    || self
+                        .agents
+                        .bag_of(id)
+                        .iter()
+                        .any(|s| s.item.supplies_meal() && s.quantity > 0))
+                && self.plan_household_meal(id).is_some();
+            let has_home_or_bag_food = pantry_units > 0 || has_bag_food || can_make_meal;
+            let making_meal = self.making_meal(id);
+            let food = if making_meal {
+                Some(provisions::Supply::Portion(circuit.home_kitchen, home_pt))
+            } else if hunger_active_now {
+                provisions::MealRequest {
+                    here: cur_pos,
+                    indoors: cur_indoors,
+                    home: home_pt,
+                    circuit: &circuit,
+                    at_home,
+                    return_ticks: walk_to_meal,
+                    packed: has_bag_food,
+                    supplied: has_home_or_bag_food,
+                    arrival: coming
+                        .filter(|&(_, qty)| usize::from(qty) >= hh_members_len)
+                        .map(|(eta, _)| eta),
+                    blocked: &active_blocked_venues,
+                }
+                .find(self, id, minute)
+            } else {
+                None
+            };
+            // Commit the short recipe once it has a working kitchen.
+            // Unavailable or lost services still stop the procedure.
+            let supply = provisions::Supply::choose(
+                needs,
+                prev_goal,
+                food,
+                drink.filter(|_| thirst_active_now && !making_meal),
+            );
+            let drinking_now = matches!(
+                active_atomic_kind_now,
+                Some(AtomicKind::DrinkWater | AtomicKind::DrinkTea)
+            );
+            let drink_first = supply
+                .filter(|s| restroom.is_some_and(|at| s.drink_first(needs, drives, cur_pos, at)));
+            let preempt_for_supply =
+                supply.is_some_and(|s| s.interrupts(needs, active_atomic_kind_now));
             let preempt_for_hygiene = needs.hygiene <= 22
+                && wash.is_some()
                 && !in_medical_care
                 && !matches!(
                     active_atomic_kind_now,
@@ -3287,6 +2814,7 @@ impl Sandbox {
                         AtomicKind::UseToilet
                             | AtomicKind::TakeShower
                             | AtomicKind::BrushTeeth
+                            | AtomicKind::WashHands
                             | AtomicKind::EatMeal
                             | AtomicKind::DrinkWater
                     )
@@ -3294,13 +2822,13 @@ impl Sandbox {
                 && (active_atomic_kind_now != Some(AtomicKind::Sleep)
                     || needs.fatigue < 90
                     || needs.hygiene <= 14);
-            // Dry off before leaving shelter again. A simultaneous cold,
-            // wet exposure otherwise repeatedly interrupts the very trip
-            // which would remove the cause. Serious illness still wins.
-            let dry_first = conds.has(ConditionFlags::COLD)
-                && conds.has(ConditionFlags::WET)
-                && needs.health > 55
-                && !in_medical_care;
+            let dry_first = interval::dry_before_clinic(
+                needs.health,
+                conds,
+                prev_goal,
+                active_atomic_kind_now,
+                in_medical_care,
+            );
             let preempt_for_medical = !dry_first
                 && (conds.any_medical() || needs.health <= 55)
                 && !in_medical_care
@@ -3311,6 +2839,7 @@ impl Sandbox {
                             | AtomicKind::EatMeal
                             | AtomicKind::DrinkWater
                             | AtomicKind::TakeShower
+                            | AtomicKind::WashHands
                     )
                 );
             let in_exhaustion_rest = active_atomic_code_now == atomic_code::RELIEVE_STRESS
@@ -3327,10 +2856,16 @@ impl Sandbox {
                             | AtomicKind::DrinkWater
                             | AtomicKind::EatMeal
                             | AtomicKind::TakeShower
+                            | AtomicKind::WashHands
                     )
                 );
             let mut preempted_this_tick = false;
-            if drives.bladder >= bladder_urgent_threshold && !in_exhaustion_rest {
+            if restroom.is_some()
+                && drink_first.is_none()
+                && !drinking_now
+                && drives.bladder >= bladder_urgent_threshold
+                && !in_exhaustion_rest
+            {
                 if let Some(st) = self.routines.agents.get_mut(&id) {
                     st.active_procedure = None;
                 }
@@ -3338,8 +2873,9 @@ impl Sandbox {
                     preempted_this_tick = self.abort_agent_atomic(id, false);
                 }
             } else if !receiving_meal
-                && (preempt_for_hunger
-                    || preempt_for_thirst
+                && !drinking_now
+                && !making_meal
+                && (preempt_for_supply
                     || preempt_for_hygiene
                     || preempt_for_medical
                     || preempt_for_fatigue)
@@ -3372,17 +2908,14 @@ impl Sandbox {
                     && warmth_cooldown_ok)
                 || (prev_goal == AiGoal::SeekWarmth
                     && (needs.warmth < 45 || conds.has(ConditionFlags::COLD)));
-            let resting_at_home_overnight =
-                stage == LifeCycleStage::BedtimeAndSleep && self.resident_at_home(id, cur_pos);
             // Once a service is chosen, stepping closer must not cancel it
             // just because the remaining journey is shorter. Leave room
             // for acute competing needs. Also use an available fitting
             // before leaving the building on a new errand.
-            let finish_trip = committed_rr.is_some()
-                && drives.bladder >= 40
-                && needs.thirst < 88
-                && needs.hunger < 88;
-            let before_departure = !was_sleeping
+            let acute = needs.thirst >= 88 || needs.hunger >= 88;
+            let finish_trip = committed_rr.is_some() && drives.bladder >= 40 && !acute;
+            let before_departure = !acute
+                && !was_sleeping
                 && cur_indoors
                 && active_atomic_kind_now.is_none()
                 && drives.bladder >= 40
@@ -3390,43 +2923,17 @@ impl Sandbox {
                     || (drives.bladder >= 48
                         && approach <= 12
                         && cur_pos.level == best_rr_preview.level
-                        && best_rr_preview == circuit.home_toilet
+                        && self.home_wash_at(
+                            id,
+                            &circuit,
+                            AffordanceKind::Toilet,
+                            best_rr_preview,
+                        )
                         && self.resident_at_home(id, cur_pos)));
             let urgent_bladder_now =
                 drives.bladder >= bladder_urgent_threshold || finish_trip || before_departure;
             let urgent_hygiene_now =
                 needs.hygiene <= 24 && (needs.fatigue < 90 || needs.hygiene <= 14);
-            let at_home = needs.hunger >= 50 && self.resident_at_home(id, cur_pos);
-            let walk_to_meal =
-                circuit
-                    .home_approach
-                    .return_ticks(cur_pos, circuit.home_kitchen, at_home);
-            let hunger_active_now = if resting_at_home_overnight || needs.fatigue >= 80 {
-                needs.hunger >= 82 || (prev_goal == AiGoal::EatMeal && needs.hunger > 30)
-            } else {
-                needs.hunger >= 78
-                    || (active_atomic_kind_now.is_none()
-                        && (needs.hunger >= 68
-                            || approach::HomeApproach::meal_due(
-                                walk_to_meal,
-                                needs.hunger,
-                                at_home,
-                            )))
-                    || (prev_goal == AiGoal::EatMeal && needs.hunger > 30)
-            };
-            let thirst_active_now = if resting_at_home_overnight || needs.fatigue >= 80 {
-                needs.thirst >= 82 || (prev_goal == AiGoal::DrinkWater && needs.thirst > 25)
-            } else {
-                needs.thirst >= 76
-                    || (needs.thirst >= 62 && active_atomic_kind_now.is_none())
-                    || (prev_goal == AiGoal::DrinkWater && needs.thirst > 25)
-            };
-            let has_bag_food = self
-                .agents
-                .bag_of(id)
-                .iter()
-                .any(|s| s.item.is_food() && s.quantity > 0);
-            let has_home_or_bag_food = pantry_units > 0 || has_bag_food;
             // Once en route, keep the table until the kitchen closes or a
             // higher priority need intervenes. A routine break can wait.
             let dinner_in_progress = prev_goal == AiGoal::DineOut
@@ -3436,48 +2943,36 @@ impl Sandbox {
                         && self.can_dine_after_walk(site, cur_pos, minute, econ_sid)
                 });
             let mut is_urgent_goal = true;
+            let shopping_goal = if bath_low && !pantry_low {
+                AiGoal::ShopToiletries
+            } else {
+                AiGoal::ShopGroceries
+            };
 
-            if urgent_bladder_now {
+            if let Some(drink) = drink_first {
+                (active_goal, target_pos, venue_override) = drink.destination();
+                desire_tag = active_goal.to_desire_tag();
+            } else if urgent_bladder_now && let Some(chosen) = restroom {
                 active_goal = AiGoal::UseRestroom;
                 desire_tag = DesireTag::Restroom;
-                let chosen = best_rr_preview;
                 if let Some(st) = self.routines.agents.get_mut(&id) {
                     st.committed_restroom = Some(chosen);
                 }
                 target_pos = chosen;
-                venue_override = Some(if chosen == circuit.home_toilet {
-                    home_pt
-                } else {
-                    self.restroom_address(chosen)
-                });
-            } else if pending_wash {
-                let d_home_v = cur_pos
-                    .point
-                    .x
-                    .abs_diff(circuit.home_vanity.point.x)
-                    .saturating_add(cur_pos.point.y.abs_diff(circuit.home_vanity.point.y));
-                target_pos = if d_home_v <= 2 {
-                    circuit.home_vanity
-                } else {
-                    cur_pos
-                };
+                venue_override = Some(self.wash_supply(id, &circuit, home_pt, chosen));
+            } else if pending_wash
+                && needs.hunger < 84
+                && needs.thirst < 84
+                && needs.fatigue < 92
+                && let Some(tap) = basin
+            {
+                (target_pos, venue_override) = tap;
                 active_goal = AiGoal::WashUp;
                 desire_tag = DesireTag::Wash;
-            } else if urgent_hygiene_now {
+            } else if urgent_hygiene_now && let Some(water) = wash {
                 active_goal = AiGoal::WashUp;
                 desire_tag = DesireTag::Wash;
-                if d_home_now <= 40 {
-                    target_pos = circuit.home_shower;
-                    venue_override = Some(home_pt);
-                } else {
-                    let rr = self.find_best_nearby_restroom(id, cur_pos, &circuit, None);
-                    target_pos = rr;
-                    venue_override = Some(if rr == circuit.home_toilet {
-                        home_pt
-                    } else {
-                        rr.point
-                    });
-                }
+                (target_pos, venue_override) = water;
             } else if carrying_home && needs.hunger < 84 && needs.thirst < 84 && !wants_sleep_now {
                 // Carrying a purchase commits the return journey. Leaving
                 // the scored goal in place could buy again, or charge for
@@ -3486,127 +2981,27 @@ impl Sandbox {
                 target_pos = circuit.home_kitchen;
                 venue_override = Some(home_pt);
                 desire_tag = DesireTag::Commute;
-            } else if hunger_active_now {
-                // Survival food priority strictly above sleep/errands/laundry/stress so nobody
-                // starves overnight over 72h! Keep all venue targets bounded within local town!
-                let ignore_blocked = needs.hunger >= 82;
-                let near_diner =
-                    self.find_open_diner_near(cur_pos, minute, econ_sid)
-                        .filter(|&d| {
-                            (ignore_blocked || !is_venue_blocked(d))
-                                && d.x
-                                    .abs_diff(cur_pos.point.x)
-                                    .saturating_add(d.y.abs_diff(cur_pos.point.y))
-                                    <= 200
-                                && d.x
-                                    .abs_diff(home_pt.x)
-                                    .saturating_add(d.y.abs_diff(home_pt.y))
-                                    <= 260
-                        });
-                let nearer_diner = near_diner
-                    .filter(|&d| approach::HomeApproach::service_ticks(cur_pos, d) < walk_to_meal);
-                if has_bag_food && walk_to_meal > 48 && cur_indoors {
-                    active_goal = AiGoal::EatMeal;
-                    desire_tag = DesireTag::Eat;
-                    target_pos = cur_pos;
-                    venue_override = Some(cur_pos.point);
-                } else if !has_bag_food
-                    && walk_to_meal > 64
-                    && let Some(diner) = nearer_diner
-                {
-                    active_goal = AiGoal::DineOut;
-                    desire_tag = DesireTag::DineOut;
-                    target_pos = StoreyPosition {
-                        point: diner,
-                        level: 0,
-                    };
-                    venue_override = Some(diner);
-                } else if has_home_or_bag_food {
-                    active_goal = AiGoal::EatMeal;
-                    desire_tag = DesireTag::Eat;
-                    target_pos = circuit.home_kitchen;
-                    venue_override = Some(home_pt);
-                } else if let Some(diner) = near_diner {
-                    active_goal = AiGoal::DineOut;
-                    desire_tag = DesireTag::DineOut;
-                    target_pos = StoreyPosition {
-                        point: diner,
-                        level: 0,
-                    };
-                    venue_override = Some(diner);
-                } else if let Some((shop, _)) =
-                    self.find_stocked_grocery_near(cur_pos.point, minute, &SHOP_GROCERY_ITEMS)
-                    && (ignore_blocked || !is_venue_blocked(shop))
-                    && shop
-                        .x
-                        .abs_diff(cur_pos.point.x)
-                        .saturating_add(shop.y.abs_diff(cur_pos.point.y))
-                        <= GROCERY_WALK_RANGE
-                    && shop
-                        .x
-                        .abs_diff(home_pt.x)
-                        .saturating_add(shop.y.abs_diff(home_pt.y))
-                        <= 280
-                {
-                    active_goal = AiGoal::ShopGroceries;
-                    desire_tag = DesireTag::ShopFood;
-                    target_pos = StoreyPosition {
-                        point: shop,
-                        level: 0,
-                    };
-                    venue_override = Some(shop);
-                } else {
-                    active_goal = AiGoal::EatMeal;
-                    desire_tag = DesireTag::Eat;
-                    target_pos = circuit.home_kitchen;
-                    venue_override = Some(home_pt);
-                }
-            } else if thirst_active_now {
-                active_goal = AiGoal::DrinkWater;
-                desire_tag = DesireTag::Drink;
-                if cur_indoors && self.agent_water_available(id) {
-                    if resting_at_home_overnight || d_home_now > 24 {
-                        target_pos = cur_pos;
-                        venue_override = Some(if d_home_now <= 24 {
-                            home_pt
-                        } else {
-                            cur_pos.point
-                        });
-                    } else {
-                        target_pos = circuit.home_vanity;
-                        venue_override = Some(home_pt);
-                    }
-                } else {
-                    let near_diner =
-                        self.find_open_diner_near(cur_pos, minute, econ_sid)
-                            .filter(|&d| {
-                                !is_venue_blocked(d)
-                                    && d.x
-                                        .abs_diff(cur_pos.point.x)
-                                        .saturating_add(d.y.abs_diff(cur_pos.point.y))
-                                        <= 80
-                            });
-                    if let Some(diner) = near_diner
-                        && d_home_now > 32
-                    {
-                        venue_override = Some(diner);
-                        target_pos = StoreyPosition {
-                            point: diner,
-                            level: 0,
-                        };
-                    } else if d_home_now > 32 {
-                        let rr = self.find_best_nearby_restroom(id, cur_pos, &circuit, None);
-                        target_pos = rr;
-                        venue_override = Some(if rr == circuit.home_toilet {
-                            home_pt
-                        } else {
-                            rr.point
-                        });
-                    } else {
-                        target_pos = circuit.home_vanity;
-                        venue_override = Some(home_pt);
-                    }
-                }
+            } else if let Some(source) = supply {
+                (active_goal, target_pos, venue_override) = source.destination();
+                desire_tag = active_goal.to_desire_tag();
+            } else if hunger_active_now && coming.is_some() && !at_home {
+                // Meet the delivery. Only actual stock can start a meal.
+                active_goal = AiGoal::ReturnHome;
+                target_pos = circuit.home_kitchen;
+                venue_override = Some(home_pt);
+                desire_tag = DesireTag::Commute;
+            } else if let Some(call) = self.relief_call(id)
+                && !is_venue_blocked(call.work)
+                && needs.fatigue < 76
+                && !needs_medical_now
+            {
+                active_goal = AiGoal::RepairUtility;
+                desire_tag = DesireTag::RepairUtility;
+                target_pos = StoreyPosition {
+                    point: call.work,
+                    level: 0,
+                };
+                venue_override = Some(call.work);
             } else if dinner_in_progress
                 && (!wants_sleep_now
                     || needs.fatigue < 74
@@ -3624,21 +3019,17 @@ impl Sandbox {
                 active_goal = AiGoal::DineOut;
                 desire_tag = DesireTag::DineOut;
                 venue_override = prev_venue_target;
-            } else if (drives.bladder >= 54 && !wants_sleep_now)
-                || (drives.bladder >= 40 && committed_rr.is_some())
+            } else if ((drives.bladder >= 54 && !wants_sleep_now)
+                || (drives.bladder >= 40 && committed_rr.is_some()))
+                && let Some(chosen) = restroom
             {
                 active_goal = AiGoal::UseRestroom;
                 desire_tag = DesireTag::Restroom;
-                let chosen = best_rr_preview;
                 if let Some(st) = self.routines.agents.get_mut(&id) {
                     st.committed_restroom = Some(chosen);
                 }
                 target_pos = chosen;
-                venue_override = Some(if chosen == circuit.home_toilet {
-                    home_pt
-                } else {
-                    self.restroom_address(chosen)
-                });
+                venue_override = Some(self.wash_supply(id, &circuit, home_pt, chosen));
             } else if wants_sleep_now {
                 active_goal = AiGoal::Sleep;
                 desire_tag = DesireTag::Rest;
@@ -3747,25 +3138,13 @@ impl Sandbox {
                         venue_override = Some(home_pt);
                     }
                 }
-            } else if (needs.hygiene < 45
-                || scored.goal == AiGoal::WashUp
-                || (prev_goal == AiGoal::WashUp && needs.hygiene < 72))
+            } else if wants_to_wash
                 && active_atomic_kind_now.is_none()
+                && let Some(water) = wash
             {
                 active_goal = AiGoal::WashUp;
                 desire_tag = DesireTag::Wash;
-                if d_home_now <= 48 {
-                    target_pos = circuit.home_shower;
-                    venue_override = Some(home_pt);
-                } else {
-                    let rr = self.find_best_nearby_restroom(id, cur_pos, &circuit, None);
-                    target_pos = rr;
-                    venue_override = Some(if rr == circuit.home_toilet {
-                        home_pt
-                    } else {
-                        rr.point
-                    });
-                }
+                (target_pos, venue_override) = water;
             } else {
                 is_urgent_goal = false;
                 if (needs.stress >= 68
@@ -3796,43 +3175,19 @@ impl Sandbox {
                         target_pos = circuit.home_slots[0];
                         venue_override = Some(home_pt);
                     }
-                } else if (scored.goal == AiGoal::DoLaundry || apparel.needs_laundry())
+                } else if garment::due(apparel, traits)
                     && laundry_cooldown_ok
                     && active_atomic_kind_now.is_none()
                     && !matches!(stage, LifeCycleStage::WorkdayAndReturn)
+                    && let Some(stop) = self.garment_stop(id, &circuit, &traffic, is_venue_blocked)
                 {
                     active_goal = AiGoal::DoLaundry;
                     desire_tag = DesireTag::DoLaundry;
-                    if let Some(lm) = circuit.laundromat_slot
-                        && !is_venue_blocked(lm)
-                        && self.building_has_power(lm)
-                        && self.building_has_water(lm)
-                        && !self.register_closed(lm)
-                        && self
-                            .resolve_payer_account(
-                                econ_sid,
-                                player_parity::default_fixture_cost_cents(
-                                    PlayerFixtureActionKind::LaundryWash,
-                                    Some(FacilityRole::Laundromat),
-                                ),
-                            )
-                            .is_some()
-                        && lm
-                            .x
-                            .abs_diff(home_pt.x)
-                            .saturating_add(lm.y.abs_diff(home_pt.y))
-                            <= 80
-                    {
-                        target_pos = StoreyPosition {
-                            point: lm,
-                            level: 0,
-                        };
-                        venue_override = Some(lm);
-                    } else {
-                        target_pos = circuit.home_vanity;
-                        venue_override = Some(home_pt);
-                    }
+                    target_pos = stop.stand;
+                    venue_override = Some(stop.site);
+                    garment = Some(stop);
                 } else if (scored.goal == AiGoal::BuyApparel || apparel.needs_replacement())
+                    && stage != LifeCycleStage::WorkdayAndReturn
                     && apparel_cooldown_ok
                     && wallet_cents >= 2_500
                     && active_atomic_kind_now.is_none()
@@ -3872,6 +3227,7 @@ impl Sandbox {
                     };
                     venue_override = Some(cs);
                 } else if (pantry_low || bath_low)
+                    && (hh_id_opt.is_none() || shoppers.contains(&id))
                     && (shop_cooldown_ok || pantry_units == 0)
                     && (matches!(
                         stage,
@@ -3883,34 +3239,21 @@ impl Sandbox {
                                 | LifeCycleStage::BreakfastAndMedia
                         )))
                     && minute.abs_diff(dinner_min) > 25
-                    && let Some((shop, _)) = self.find_stocked_grocery_near(
-                        cur_pos.point,
-                        minute,
-                        if bath_low && !pantry_low {
-                            &SHOP_TOILETRY_ITEMS
-                        } else {
-                            &SHOP_GROCERY_ITEMS
-                        },
-                    )
-                    && !is_venue_blocked(shop)
+                    && let Some(shop) =
+                        self.find_stocked_grocery_near(id, minute, shopping_goal, |site| {
+                            !is_venue_blocked(site)
+                                && site.x.abs_diff(cur_pos.point.x)
+                                    + site.y.abs_diff(cur_pos.point.y)
+                                    <= 220
+                        })
                 {
-                    let d_shop = shop
-                        .x
-                        .abs_diff(cur_pos.point.x)
-                        .saturating_add(shop.y.abs_diff(cur_pos.point.y));
-                    if d_shop <= 220 {
-                        active_goal = if bath_low && !pantry_low {
-                            AiGoal::ShopToiletries
-                        } else {
-                            AiGoal::ShopGroceries
-                        };
-                        desire_tag = active_goal.to_desire_tag();
-                        target_pos = StoreyPosition {
-                            point: shop,
-                            level: 0,
-                        };
-                        venue_override = Some(shop);
-                    }
+                    active_goal = shopping_goal;
+                    desire_tag = active_goal.to_desire_tag();
+                    target_pos = StoreyPosition {
+                        point: shop,
+                        level: 0,
+                    };
+                    venue_override = Some(shop);
                 } else if member_bracket == AgeBracket::Youth
                     && !is_weekend
                     && (8 * 60..15 * 60 + 30).contains(&minute)
@@ -3929,6 +3272,7 @@ impl Sandbox {
                         AiGoal::VisitLibrary
                     };
                 } else if is_adult
+                    && !rest_day
                     && (stage == LifeCycleStage::WorkdayAndReturn
                         || matches!(
                             scored.goal,
@@ -3941,12 +3285,11 @@ impl Sandbox {
                     && (member_wp.is_some()
                         || matches!(scored.goal, AiGoal::CleanRestroom | AiGoal::RepairUtility))
                 {
-                    // Adult role-specific physical labor shift dispatch (strictly local <= 220m
-                    // from home so cross-town LaborMarket transfers NEVER trigger multi-km marches!).
+                    // Match the catchment used to advertise the job.
                     let local_member_wp = member_wp.filter(|&w| {
                         w.x.abs_diff(home_pt.x)
                             .saturating_add(w.y.abs_diff(home_pt.y))
-                            <= 220
+                            <= crate::economy::labor_market::MAX_HIRING_COMMUTE_TILES
                     });
                     let role = member_role.unwrap_or(FacilityRole::Factory);
                     if (scored.goal == AiGoal::CleanRestroom
@@ -4041,15 +3384,10 @@ impl Sandbox {
                                 | AiGoal::EveningLeisure(_)
                         ))
                 {
-                    let near_diner =
-                        self.find_open_diner_near(cur_pos, minute, econ_sid)
-                            .filter(|&d| {
-                                !is_venue_blocked(d)
-                                    && d.x
-                                        .abs_diff(cur_pos.point.x)
-                                        .saturating_add(d.y.abs_diff(cur_pos.point.y))
-                                        <= 140
-                            });
+                    let near_diner = self.find_open_diner_near(cur_pos, minute, econ_sid, |d| {
+                        !is_venue_blocked(d)
+                            && d.x.abs_diff(cur_pos.point.x) + d.y.abs_diff(cur_pos.point.y) <= 140
+                    });
                     if needs.hunger >= 45
                         && let Some(diner) = near_diner
                     {
@@ -4122,7 +3460,6 @@ impl Sandbox {
                         | AiGoal::RestockShelf
                         | AiGoal::DispatchFreight
                         | AiGoal::RelieveStress
-                        | AiGoal::DoLaundry
                         | AiGoal::BuyApparel
                         | AiGoal::ShopGroceries
                         | AiGoal::ShopToiletries
@@ -4215,6 +3552,15 @@ impl Sandbox {
                         ))))
                 && prev_venue_target.is_some_and(|p| !is_venue_blocked(p))
                 && let Some(journey) = self.routines.journeys.get(&id)
+                && (!matches!(active_goal, AiGoal::WashUp | AiGoal::DrinkWater)
+                    || journey.destination == target_pos
+                    || self.continuing_wash(
+                        id,
+                        journey.destination,
+                        &circuit,
+                        &active_blocked_venues,
+                        &traffic,
+                    ))
             {
                 active_goal = prev_goal;
                 desire_tag = active_goal.to_desire_tag();
@@ -4224,14 +3570,16 @@ impl Sandbox {
                 && site != home_pt
                 && target_pos.level == 0
                 && target_pos.point == site
+                && !(active_goal == AiGoal::RepairUtility && self.relief_call(id).is_some())
                 && let Some(at) = self.venue_stop(id, site, active_goal)
             {
                 target_pos = at;
             }
 
-            // Idle time belongs at a personal place. Clear shared kitchens
-            // and bathrooms as soon as the task finishes, including when
-            // another member is still completing the same scheduled stage.
+            // Use the personal rest position selected by the circulation
+            // survey. A household's address may also be its supply point.
+            // Waiting beside that marker can block every other member.
+            let mut outside = false;
             if active_goal == AiGoal::Idle
                 && stage == LifeCycleStage::EveningLeisure
                 && (shift.bedtime_minute() + 1440 - minute) % 1440 <= 45
@@ -4239,9 +3587,29 @@ impl Sandbox {
                 // Wind down at this person's own sleeping place, avoiding
                 // a detour to the shared kitchen before bedtime.
                 target_pos = circuit.home_bed;
+            } else if active_goal == AiGoal::Idle
+                && let circuit::Stop::Outside(anchor) = scheduled
+            {
+                // A scheduled walk is a fallback after work and real errands.
+                // A blocked meeting place sends the resident to a private
+                // slot, never to an arbitrary doorway.
+                target_pos = if let Some(place) = self.meeting_place(id, &circuit, anchor, day) {
+                    outside = true;
+                    place
+                } else {
+                    circuit.home_bed
+                };
             } else if active_goal == AiGoal::Idle && self.resident_at_home(id, target_pos) {
-                target_pos = circuit.home_slots[0];
+                target_pos = circuit.home_bed;
             }
+            let rest_stop = if active_goal == AiGoal::Sleep {
+                let place = self.rest_stop(id, circuit.home_bed, &traffic);
+                // A full room is a reason to wait before trying again.
+                target_pos = place.unwrap_or(cur_pos);
+                place
+            } else {
+                None
+            };
 
             let stationary_active = self
                 .routines
@@ -4263,13 +3631,32 @@ impl Sandbox {
                 st.active_venue_target = venue_override;
             }
 
-            // Accept the same working side here and at action start. An adjacent
-            // landing can be outside the lease even when both cells are indoors.
+            // An adjacent landing can be outside the lease. Arrivals must
+            // use the same unit boundary as pantry and household services.
             let domestic = active_goal == AiGoal::EatMeal && !has_bag_food
                 || venue_override == Some(home_pt)
-                    && matches!(active_goal, AiGoal::DoLaundry | AiGoal::SeekMedical);
+                    && matches!(
+                        active_goal,
+                        AiGoal::SeekMedical
+                            | AiGoal::UseRestroom
+                            | AiGoal::DrinkWater
+                            | AiGoal::WashUp
+                    );
+            // The target of a plumbed fitting is already its approach.
+            // An adjacency check here would stop one tile short of use.
+            let working_stop = matches!(
+                active_goal,
+                AiGoal::UseRestroom | AiGoal::DrinkWater | AiGoal::WashUp
+            ) && self
+                .ai_affordances()
+                .operated_from(target_pos)
+                .any(|ad| attendance::requested(active_goal, ad.kind));
             let in_reach = |world: &Sandbox, here| match active_goal {
-                AiGoal::Sleep => here == target_pos,
+                _ if working_stop => here == target_pos,
+                AiGoal::Sleep | AiGoal::DoLaundry => here == target_pos,
+                // The destination is the selected standing square. Stopping
+                // one step short can put a full shift across the only aisle.
+                goal if employment::on_duty(goal) => here == target_pos,
                 AiGoal::DineOut
                 | AiGoal::ShopGroceries
                 | AiGoal::ShopToiletries
@@ -4278,14 +3665,8 @@ impl Sandbox {
                 {
                     here == target_pos
                 }
-                AiGoal::Idle
-                    if target_pos.level == 0
-                        && Some(target_pos) != circuit.work_slot
-                        && (circuit.errand_slots.contains(&target_pos.point)
-                            || circuit.day_venue_slots.contains(&target_pos.point)) =>
-                {
-                    world.near_idle_stop(id, here, target_pos)
-                }
+                AiGoal::Idle if outside => world.near_idle_stop(id, here, target_pos),
+                AiGoal::Idle if target_pos == circuit.home_bed => here == target_pos,
                 AiGoal::ReturnHome => world.resident_at_home(id, here),
                 _ => {
                     (!domestic || world.resident_at_home(id, here))
@@ -4293,27 +3674,6 @@ impl Sandbox {
                 }
             };
             let at_fixture_reach = in_reach(self, cur_pos);
-            let home_bathroom_occupied_by_other = active_goal == AiGoal::UseRestroom
-                && target_pos == circuit.home_toilet
-                && drives.bladder < 88
-                && self
-                    .households
-                    .agent_to_household
-                    .get(&id)
-                    .and_then(|&hi| self.households.households.get(hi))
-                    .is_some_and(|hh| {
-                        hh.members.iter().any(|m| {
-                            m.agent != id
-                                && self.agents.is_alive(m.agent)
-                                && self
-                                    .routines
-                                    .agents
-                                    .get(&m.agent)
-                                    .and_then(|s| s.active_atomic.as_ref().map(|a| a.kind))
-                                    == Some(AtomicKind::UseToilet)
-                        })
-                    });
-
             let procedure_walking = self
                 .routines
                 .agents
@@ -4329,21 +3689,27 @@ impl Sandbox {
                     id,
                     journey::Trip {
                         goal: target_pos,
-                        home: StoreyPosition {
-                            point: home_pt,
-                            level: circuit.home_bed.level,
-                        },
+                        home: pantry,
                         venue: venue_override,
                         household: hh_id_opt,
                         vehicle: vmode,
-                        ticks: if large_crowd && tier == 2 {
+                        ticks: if batch_walk {
                             elapsed_ticks.saturating_mul(3)
                         } else {
                             elapsed_ticks
                         },
                         now: now_tick,
                     },
+                    in_reach,
                 );
+                if active_goal == AiGoal::DoLaundry
+                    && let Some(ad) =
+                        garment.and_then(|stop| self.ai_affordances().get(stop.service))
+                {
+                    traffic.announce(ad, id, self.agent_position(id));
+                } else if active_goal != AiGoal::Sleep || rest_stop.is_some() {
+                    traffic.approach(self, id, target_pos, active_goal);
+                }
             }
 
             let at_pos = self.agent_position(id);
@@ -4371,10 +3737,11 @@ impl Sandbox {
                 let _ = self.abort_agent_atomic(id, true);
             }
 
-            let at_home_for_sleep = agent_indoors && at_pos == circuit.home_bed;
-            let should_sleep = active_goal == AiGoal::Sleep && at_home_for_sleep;
+            let should_sleep = agent_indoors && rest_stop == Some(at_pos);
+            let at_home_for_sleep = should_sleep || agent_indoors && at_pos == circuit.home_bed;
             if let Some(st) = self.routines.agents.get_mut(&id)
                 && !should_sleep
+                && active_atomic_kind != Some(AtomicKind::Sleep)
                 && st.sleeping
             {
                 st.sleeping = false;
@@ -4390,23 +3757,12 @@ impl Sandbox {
                 .get(&id)
                 .is_some_and(|s| s.active_atomic.is_none() && s.active_procedure.is_none());
 
+            // An incidental break must not consume the next ration or
+            // cancel a reserved step during an urgent trip. A planned
+            // drink or wash uses its own arrival and settlement checks.
+            let at_break = arrived_at_target && agent_indoors && !is_urgent_goal;
             if idle_now {
-                if pending_wash && arrived_at_target && agent_indoors {
-                    let site = self.restroom_site_for_agent(id);
-                    let _ = self.consume_toiletry_supply(site, false);
-                    drives.apply_wash_hands();
-                    let mut n = self.agents.needs_of(id);
-                    n.hygiene = n.hygiene.saturating_add(8).min(100);
-                    self.agents.set_needs(id, n);
-                    if let Some(st) = self.routines.agents.get_mut(&id) {
-                        st.pending_wash_hands = false;
-                    }
-                    self.agents.set_current_atomic(id, atomic_code::WASH_HANDS);
-                } else if active_goal == AiGoal::UseRestroom
-                    && agent_indoors
-                    && arrived_at_target
-                    && !home_bathroom_occupied_by_other
-                {
+                if active_goal == AiGoal::UseRestroom && agent_indoors && arrived_at_target {
                     if self.start_agent_atomic(id, AtomicKind::UseToilet).is_ok()
                         && let Some(km) = self.agents.get_kinematic_mut(id)
                     {
@@ -4461,34 +3817,18 @@ impl Sandbox {
                         }
                     }
                 } else if active_goal == AiGoal::WashUp && agent_indoors && arrived_at_target {
-                    let started = self.agent_water_available(id)
-                        && (self.start_agent_atomic(id, AtomicKind::TakeShower).is_ok()
-                            || self.start_agent_atomic(id, AtomicKind::BrushTeeth).is_ok());
-                    if !started {
-                        // Grounded basin wash fallback if bag lacks Soap/Toothbrush or water is out
-                        // so hygiene never stalls into neglect.
-                        let site = self.restroom_site_for_agent(id);
-                        let _ = self.consume_toiletry_supply(site, false);
-                        drives.apply_wash_hands();
-                        let mut n = self.agents.needs_of(id);
-                        n.hygiene = n.hygiene.saturating_add(32).min(100);
-                        self.agents.set_needs(id, n);
-                        self.agents.set_current_atomic(id, atomic_code::WASH_HANDS);
-                    }
+                    self.wash_here(id, pending_wash);
                 } else if active_goal == AiGoal::RelieveStress && arrived_at_target {
                     let _ = self.start_agent_atomic_with_code(
                         id,
                         AtomicKind::RecreationBreak,
                         Some(atomic_code::RELIEVE_STRESS),
                     );
-                } else if active_goal == AiGoal::DoLaundry && arrived_at_target {
-                    // Use RecreationBreak carrier (not indoor-only ChangeClothes) so laundromat
-                    // threshold arrivals complete cleanly without spurious indoor-abort loops!
-                    let _ = self.start_agent_atomic_with_code(
-                        id,
-                        AtomicKind::RecreationBreak,
-                        Some(atomic_code::DO_LAUNDRY),
-                    );
+                } else if active_goal == AiGoal::DoLaundry
+                    && arrived_at_target
+                    && let Some(stop) = garment
+                {
+                    self.wash_at_stop(id, stop);
                 } else if active_goal == AiGoal::BuyApparel && arrived_at_target {
                     let _ = self.start_agent_atomic_with_code(
                         id,
@@ -4527,45 +3867,16 @@ impl Sandbox {
                 {
                     let _ = self.start_agent_atomic(id, AtomicKind::WorkShift);
                 } else if active_goal == AiGoal::EatMeal && arrived_at_target {
-                    let _ = self.start_agent_atomic(id, AtomicKind::EatMeal);
+                    if can_make_meal && let Some(meal) = self.plan_household_meal(id) {
+                        self.start_agent_procedure(id, meal);
+                    } else {
+                        let _ = self.start_agent_atomic(id, AtomicKind::EatMeal);
+                    }
                 } else if active_goal == AiGoal::DrinkWater && arrived_at_target {
-                    if self.start_agent_atomic(id, AtomicKind::DrinkWater).is_err()
-                        && self.start_agent_atomic(id, AtomicKind::DrinkTea).is_err()
-                    {
-                        // Outage beverage fallback: consume Milk/OrangeJuice/Apple from bag/pantry
-                        // or stored indoor carafe so no resident dehydrates during a water outage.
-                        let mut drank_item = false;
-                        for bev in [ItemKind::OrangeJuice, ItemKind::Milk, ItemKind::Apple] {
-                            if self.agents.remove_bag_item(id, bev, 1) > 0
-                                || (self.resident_at_home(id, at_pos)
-                                    && self.economy.spoilage.consume_from_site(home_pt, bev, 1) > 0)
-                            {
-                                drank_item = true;
-                                break;
-                            }
-                        }
-                        if drank_item || agent_indoors {
-                            drives.record_drink_intake(18);
-                            let mut n = self.agents.needs_of(id);
-                            n.thirst = n.thirst.saturating_sub(36);
-                            self.agents.set_needs(id, n);
-                            self.agents.set_current_atomic(id, atomic_code::DRINK_WATER);
-                        }
-                    }
-                } else if needs.hygiene <= 24 && agent_indoors {
-                    let started = self.agent_water_available(id)
-                        && (self.start_agent_atomic(id, AtomicKind::TakeShower).is_ok()
-                            || self.start_agent_atomic(id, AtomicKind::BrushTeeth).is_ok());
-                    if !started {
-                        let site = self.restroom_site_for_agent(id);
-                        let _ = self.consume_toiletry_supply(site, false);
-                        drives.apply_wash_hands();
-                        let mut n = self.agents.needs_of(id);
-                        n.hygiene = n.hygiene.saturating_add(32).min(100);
-                        self.agents.set_needs(id, n);
-                        self.agents.set_current_atomic(id, atomic_code::WASH_HANDS);
-                    }
-                } else if needs.thirst >= 52 && agent_indoors && self.agent_water_available(id) {
+                    self.drink_here(id, home_pt, &mut drives);
+                } else if at_break && needs.hygiene <= 24 && wash.is_some() {
+                    self.wash_here(id, pending_wash);
+                } else if at_break && needs.thirst >= 52 && self.agent_water_available(id) {
                     let _ = self.start_agent_atomic(id, AtomicKind::DrinkWater);
                 } else if matches!(active_goal, AiGoal::ShopGroceries | AiGoal::ShopToiletries)
                     && arrived_at_target
@@ -4634,26 +3945,7 @@ impl Sandbox {
                                     if drives.bladder >= 30 {
                                         let _ = self.start_agent_atomic(id, AtomicKind::UseToilet);
                                     } else if !showered_today {
-                                        if let Some(s) = self.routines.agents.get_mut(&id) {
-                                            s.last_shower_day = Some(day);
-                                        }
-                                        let started = self.agent_water_available(id)
-                                            && (self
-                                                .start_agent_atomic(id, AtomicKind::TakeShower)
-                                                .is_ok()
-                                                || self
-                                                    .start_agent_atomic(id, AtomicKind::BrushTeeth)
-                                                    .is_ok());
-                                        if !started {
-                                            let site = self.restroom_site_for_agent(id);
-                                            let _ = self.consume_toiletry_supply(site, false);
-                                            drives.apply_wash_hands();
-                                            let mut n = self.agents.needs_of(id);
-                                            n.hygiene = n.hygiene.saturating_add(28).min(100);
-                                            self.agents.set_needs(id, n);
-                                            self.agents
-                                                .set_current_atomic(id, atomic_code::WASH_HANDS);
-                                        }
+                                        self.wash_here(id, pending_wash);
                                     } else {
                                         self.start_agent_procedure(
                                             id,
@@ -4671,12 +3963,17 @@ impl Sandbox {
                                         if let Some(s) = self.routines.agents.get_mut(&id) {
                                             s.last_breakfast_day = Some(day);
                                         }
-                                        if (pantry_units > 0
+                                        if needs.hunger < 68
+                                            && self.resident_at_home(id, at_pos)
+                                            && let Some(meal) = self.plan_household_meal(id)
+                                        {
+                                            self.start_agent_procedure(id, meal);
+                                        } else if (pantry_units > 0
                                             || self
                                                 .agents
                                                 .bag_of(id)
                                                 .iter()
-                                                .any(|s| s.item.is_food() && s.quantity > 0))
+                                                .any(|s| s.item.ready_to_eat() && s.quantity > 0))
                                             && self
                                                 .start_agent_atomic(id, AtomicKind::EatMeal)
                                                 .is_err()
@@ -4745,7 +4042,7 @@ impl Sandbox {
                                 .agents
                                 .bag_of(id)
                                 .iter()
-                                .any(|s| s.item.is_food() && s.quantity > 0)
+                                .any(|s| s.item.ready_to_eat() && s.quantity > 0)
                         {
                             let _ = self.start_agent_atomic(id, AtomicKind::LunchBreak);
                         }
@@ -4756,21 +4053,7 @@ impl Sandbox {
                             .get(&id)
                             .is_some_and(|s| s.last_shower_day == Some(day));
                         if !showered_today {
-                            if let Some(s) = self.routines.agents.get_mut(&id) {
-                                s.last_shower_day = Some(day);
-                            }
-                            let started = self.agent_water_available(id)
-                                && (self.start_agent_atomic(id, AtomicKind::TakeShower).is_ok()
-                                    || self.start_agent_atomic(id, AtomicKind::BrushTeeth).is_ok());
-                            if !started {
-                                let site = self.restroom_site_for_agent(id);
-                                let _ = self.consume_toiletry_supply(site, false);
-                                drives.apply_wash_hands();
-                                let mut n = self.agents.needs_of(id);
-                                n.hygiene = n.hygiene.saturating_add(28).min(100);
-                                self.agents.set_needs(id, n);
-                                self.agents.set_current_atomic(id, atomic_code::WASH_HANDS);
-                            }
+                            self.wash_here(id, pending_wash);
                         } else if needs.hygiene < 75 && self.agent_water_available(id) {
                             let _ = self.start_agent_atomic(id, AtomicKind::BrushTeeth);
                         }
@@ -4783,32 +4066,7 @@ impl Sandbox {
             self.agents.set_drives(id, drives);
             self.agents.set_current_desire(id, desire_tag);
 
-            // Scale active atomic progress cleanly on multi-tick macro slices (`elapsed_ticks > 1`)
-            // so 5,000+ agent long-horizon soaks complete actions at exact simulated clock durations.
-            if elapsed_ticks > 1 {
-                let eff_ticks = if large_crowd && tier == 2 {
-                    elapsed_ticks.saturating_mul(3)
-                } else {
-                    elapsed_ticks
-                };
-                let pre_step = eff_ticks.saturating_sub(1).min(u64::from(u16::MAX)) as u16;
-                if pre_step > 0
-                    && let Some(st) = self.routines.agents.get_mut(&id)
-                    && let Some(active) = &mut st.active_atomic
-                    && active.remaining_ticks > 1
-                {
-                    let burn = pre_step.min(active.remaining_ticks.saturating_sub(1));
-                    let spec = atomic_spec(active.kind);
-                    let mut n = self.agents.needs_of(id);
-                    for _ in 0..burn.min(12) {
-                        n.apply(spec.need_deltas_per_tick);
-                    }
-                    self.agents.set_needs(id, n);
-                    active.remaining_ticks = active.remaining_ticks.saturating_sub(burn);
-                }
-            }
-
-            self.step_agent_routine_tick(id);
+            self.step_agent_interval(id, elapsed_ticks);
             // Completion consumes this tick too. A neighbour may pass
             // on the first free tick, after the next intent is known.
             if stationary_active
@@ -4820,14 +4078,6 @@ impl Sandbox {
                     .is_some_and(|a| !matches!(a.kind, AtomicKind::CommuteTravel))
             {
                 self.tiers.hold_position(id, self.agent_position(id));
-            }
-
-            if elapsed_ticks > 1 {
-                let extra = elapsed_ticks - 1;
-                let sleeping = self.routines.agents.get(&id).is_some_and(|s| s.sleeping);
-                let mut n = self.agents.needs_of(id);
-                n.advance_analytical(extra, sleeping);
-                self.agents.set_needs(id, n);
             }
 
             // 7. Update live `current_atomic` & record 24h trajectory checkpoint on phase/venue/move!
@@ -4949,6 +4199,7 @@ impl Sandbox {
             state.active_atomic = Some(ActiveAtomic {
                 kind,
                 started_tick: now,
+                started_phase: self.tick_phase,
                 remaining_ticks: spec.duration_ticks.max(6),
                 total_ticks: spec.duration_ticks.max(6),
                 work_buffer: atomic::WorkBuffer::default(),
@@ -5060,6 +4311,8 @@ mod street_connectivity_tests {
         let mut world = Sandbox::new(731);
         world.set_district_utilities(true, true);
         world.seed_economy_baseline(25_000);
+        // Keep the worker independent of the player at the expedition spawn.
+        world.ensure_player_agent();
         let wp = Point::new(12, 12);
         world.register_economy_facility(wp, FacilityRole::Bakery, None);
         world
@@ -5087,6 +4340,8 @@ mod street_connectivity_tests {
                 },
             )
             .expect("spawn worker");
+        assert!(!world.is_active_protagonist(worker));
+        assert_eq!(world.agent_position(worker).point, wp);
         world
             .households
             .households
@@ -5125,7 +4380,7 @@ mod street_connectivity_tests {
         world
             .start_agent_atomic(worker, AtomicKind::WorkShift)
             .expect("start work shift");
-        for _ in 0..20 {
+        for _ in 0..60 {
             world.step_agent_routine_tick(worker);
         }
         let work_fx: Vec<_> = world.drain_interaction_fx().collect();

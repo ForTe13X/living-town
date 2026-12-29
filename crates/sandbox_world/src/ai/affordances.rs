@@ -75,6 +75,10 @@ pub enum AffordanceKind {
 }
 
 impl AffordanceKind {
+    pub(crate) const fn washroom(self) -> bool {
+        matches!(self, Self::Toilet | Self::Shower | Self::Vanity)
+    }
+
     pub const fn from_fixture(kind: FixtureKind) -> Option<Self> {
         Some(match kind {
             FixtureKind::CoffeeMachine => Self::CoffeeMachine,
@@ -85,7 +89,7 @@ impl AffordanceKind {
             FixtureKind::Vanity => Self::Vanity,
             FixtureKind::Toilet => Self::Toilet,
             FixtureKind::Shower => Self::Shower,
-            FixtureKind::DiningTable => Self::DiningChair,
+            FixtureKind::DiningTable | FixtureKind::TraySeat => Self::DiningChair,
             FixtureKind::Bed => Self::Bed,
             FixtureKind::GymEquipment => Self::GymEquipment,
             FixtureKind::SportsGoal => Self::SportsCourt,
@@ -173,6 +177,15 @@ pub struct AdvertisedAffordance {
     pub id: u64,
     pub kind: AffordanceKind,
     pub at: StoreyPosition,
+    /// The aisle or approach the operator must occupy. A counter can
+    /// carry several services, all sharing this working square.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working: Option<Point>,
+    /// Linked contact, such as the table served by a chair or the far
+    /// end of a bath. A compact toilet uses its own cell, a wet floor
+    /// uses the approach with the drain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<Point>,
     pub building: Point,
     pub requires_power: bool,
     pub requires_water: bool,
@@ -184,6 +197,51 @@ pub struct AdvertisedAffordance {
 }
 
 impl AdvertisedAffordance {
+    pub fn standing(&self) -> Option<StoreyPosition> {
+        self.working
+            .map(|point| StoreyPosition { point, ..self.at })
+    }
+
+    /// Cell to route towards. Older walk-in fittings and town floor
+    /// anchors already identify the user's side of the installation.
+    pub fn destination(&self) -> StoreyPosition {
+        self.standing().unwrap_or(self.at)
+    }
+
+    /// A fitted seat with a free front, distinct from the legacy loose chair.
+    pub fn uses_lap_tray(&self) -> bool {
+        self.kind == AffordanceKind::DiningChair
+            && self.support.is_none()
+            && self
+                .working
+                .is_some_and(|side| crate::cardinal_neighbors(self.at.point, side))
+    }
+
+    /// Recover the installation from the stable addresses in a save.
+    /// The object may offer more than one control on the same footprint.
+    pub fn wash_fitting(&self) -> Option<worldgen::furnishing::service::WashFitting> {
+        use AffordanceKind::{Shower, Toilet, Vanity};
+        use worldgen::furnishing::service::WashFitting;
+        let p = self.at.point;
+        let q = self.working?;
+        if !crate::cardinal_neighbors(p, q) {
+            return None;
+        }
+        Some(match (self.kind, self.support) {
+            (Toilet | Vanity, Some(s)) if s == p => WashFitting::Combined,
+            (Toilet, None) => WashFitting::Toilet,
+            (Vanity, None) => WashFitting::Basin,
+            (Shower, None) => WashFitting::Shower,
+            (Shower, Some(drain)) if drain == q => WashFitting::RinseRail,
+            (Shower, Some(other))
+                if crate::cardinal_neighbors(p, other) && (p.x == other.x) != (p.x == q.x) =>
+            {
+                WashFitting::Tub { other }
+            }
+            _ => return None,
+        })
+    }
+
     pub fn is_available(&self) -> bool {
         self.claimed_by.len() < usize::from(self.max_users.max(1))
     }
@@ -194,17 +252,24 @@ impl AdvertisedAffordance {
         {
             return true;
         }
-        let active_users = self
-            .claimed_by
+        self.users_at(now_tick) < usize::from(self.max_users.max(1))
+    }
+    fn deadline_active(&self, actor: AgentId, now: u64) -> bool {
+        self.claim_until
             .iter()
-            .filter(|&&holder| {
-                self.claim_until
-                    .iter()
-                    .find(|&&(a, _)| a == holder)
-                    .is_none_or(|&(_, until)| until > now_tick)
-            })
-            .count();
-        active_users < usize::from(self.max_users.max(1))
+            .find(|&&(a, _)| a == actor)
+            .is_none_or(|&(_, until)| until > now)
+    }
+
+    pub(crate) fn held_at(&self, actor: AgentId, now: u64) -> bool {
+        self.claimed_by.contains(&actor) && self.deadline_active(actor, now)
+    }
+
+    pub(crate) fn users_at(&self, now_tick: u64) -> usize {
+        self.claimed_by
+            .iter()
+            .filter(|&&actor| self.deadline_active(actor, now_tick))
+            .count()
     }
 
     pub fn expire(&mut self, now_tick: u64) {
@@ -274,6 +339,7 @@ pub struct AffordanceRegistry {
     claimed: FxHashSet<u64>,
     by_building: FxHashMap<Point, Vec<u64>>,
     by_position: FxHashMap<StoreyPosition, smallvec::SmallVec<[u64; 1]>>,
+    by_standing: FxHashMap<StoreyPosition, smallvec::SmallVec<[u64; 4]>>,
 }
 
 impl AffordanceRegistry {
@@ -289,6 +355,7 @@ impl AffordanceRegistry {
         self.claimed.clear();
         self.by_building.clear();
         self.by_position.clear();
+        self.by_standing.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -302,6 +369,60 @@ impl AffordanceRegistry {
         base_score: u16,
         max_users: u8,
     ) -> u64 {
+        self.declare(
+            kind,
+            at,
+            building,
+            (None, None),
+            (requires_power, requires_water, max_users),
+            base_score,
+        )
+    }
+
+    pub(super) fn register_installed(
+        &mut self,
+        kind: AffordanceKind,
+        side: worldgen::furnishing::service::WorkingSide,
+        support: Option<Point>,
+        building: Point,
+        power: bool,
+        water: bool,
+    ) -> u64 {
+        self.declare(
+            kind,
+            side.at,
+            building,
+            (Some(side.approach), support),
+            (power, water, 1),
+            100,
+        )
+    }
+
+    /// Import only the permanent bindings. The live catalogue owns IDs
+    /// and custody, including any controls a prior survey already found.
+    pub(crate) fn install_catalogue(&mut self, site: Point, surveyed: &Self) {
+        for a in surveyed.affordances_in_building(site) {
+            self.declare(
+                a.kind,
+                a.at,
+                site,
+                (a.working, a.support),
+                (a.requires_power, a.requires_water, a.max_users),
+                a.base_score,
+            );
+        }
+    }
+
+    pub(super) fn declare(
+        &mut self,
+        kind: AffordanceKind,
+        at: StoreyPosition,
+        building: Point,
+        (working, support): (Option<Point>, Option<Point>),
+        requirements: (bool, bool, u8),
+        base_score: u16,
+    ) -> u64 {
+        let (requires_power, requires_water, max_users) = requirements;
         if let Some(existing) = self
             .at_position(at)
             .find(|a| a.kind == kind && a.building == building)
@@ -315,6 +436,8 @@ impl AffordanceRegistry {
             id,
             kind,
             at,
+            working,
+            support,
             building,
             requires_power,
             requires_water,
@@ -341,11 +464,35 @@ impl AffordanceRegistry {
         }
         self.by_building.entry(aff.building).or_default().push(id);
         self.by_position.entry(aff.at).or_default().push(id);
+        if let Some(standing) = aff.standing() {
+            self.by_standing.entry(standing).or_default().push(id);
+        }
         self.items.insert(id, aff);
     }
 
     pub fn at_position(&self, at: StoreyPosition) -> impl Iterator<Item = &AdvertisedAffordance> {
         self.by_position
+            .get(&at)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.items.get(id))
+    }
+
+    /// Follow a route back to its controls. A fitted solid is indexed
+    /// here by its working square. Unmounted stops keep their own cell.
+    pub(crate) fn at_destination(
+        &self,
+        at: StoreyPosition,
+    ) -> impl Iterator<Item = &AdvertisedAffordance> {
+        self.operated_from(at)
+            .chain(self.at_position(at).filter(|ad| ad.working.is_none()))
+    }
+
+    pub(crate) fn operated_from(
+        &self,
+        at: StoreyPosition,
+    ) -> impl Iterator<Item = &AdvertisedAffordance> {
+        self.by_standing
             .get(&at)
             .into_iter()
             .flatten()
@@ -458,11 +605,32 @@ impl AffordanceRegistry {
         from: StoreyPosition,
         building: Option<Point>,
     ) -> Option<&AdvertisedAffordance> {
-        self.nearest_matching(kind, from, building, AdvertisedAffordance::is_available)
+        self.nearest_matching(kind, from, building, |ad| self.available(ad, 0, None))
+    }
+
+    /// Check the service's lease and every control sharing its work space.
+    /// Expired leases stop blocking even before the registry's next sweep.
+    pub fn available(&self, ad: &AdvertisedAffordance, tick: u64, actor: Option<AgentId>) -> bool {
+        if !ad.is_available_at(tick, actor) {
+            return false;
+        }
+        let Some(standing) = ad.standing() else {
+            return true;
+        };
+        self.operated_from(standing)
+            .filter(|other| other.id != ad.id)
+            .all(|other| {
+                other
+                    .claimed_by
+                    .iter()
+                    .all(|&id| Some(id) == actor || !other.held_at(id, tick))
+            })
     }
 
     pub fn claim(&mut self, id: u64, agent: AgentId) -> bool {
-        self.get_mut(id).is_some_and(|a| a.claim(agent))
+        self.get(id)
+            .is_some_and(|ad| self.available(ad, 0, Some(agent)))
+            && self.get_mut(id).is_some_and(|a| a.claim(agent))
     }
 
     /// Claim affordance `key` for `agent_id` until `until_tick` (`max_users` strictly enforced).
@@ -478,8 +646,11 @@ impl AffordanceRegistry {
         now_tick: u64,
         until_tick: u64,
     ) -> bool {
-        self.get_mut(key)
-            .is_some_and(|a| a.claim_until_tick(agent_id, now_tick, until_tick))
+        self.get(key)
+            .is_some_and(|ad| self.available(ad, now_tick, Some(agent_id)))
+            && self
+                .get_mut(key)
+                .is_some_and(|a| a.claim_until_tick(agent_id, now_tick, until_tick))
     }
 
     /// Release `agent_id`'s occupancy claim on affordance `key`.
@@ -508,7 +679,7 @@ impl AffordanceRegistry {
         agent: Option<AgentId>,
     ) -> Option<&AdvertisedAffordance> {
         self.nearest_matching(kind, from, building, |item| {
-            item.is_available_at(now_tick, agent)
+            self.available(item, now_tick, agent)
         })
     }
 
@@ -556,6 +727,74 @@ impl AffordanceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_working_square_is_exclusive_across_controls_and_survives_reload() {
+        use worldgen::furnishing::service::WorkingSide;
+        let mut registry = AffordanceRegistry::default();
+        let site = Point::new(9, 19);
+        let side = WorkingSide {
+            at: StoreyPosition {
+                point: Point::new(11, 22),
+                level: 3,
+            },
+            approach: Point::new(12, 22),
+            facing: 1,
+        };
+        let fridge =
+            registry.register_installed(AffordanceKind::Fridge, side, None, site, true, false);
+        let stove =
+            registry.register_installed(AffordanceKind::Stove, side, None, site, true, false);
+        let opposite = WorkingSide {
+            at: StoreyPosition {
+                point: Point::new(13, 22),
+                ..side.at
+            },
+            facing: 3,
+            ..side
+        };
+        let toaster =
+            registry.register_installed(AffordanceKind::Toaster, opposite, None, site, true, false);
+        let upstairs = registry.register_installed(
+            AffordanceKind::Toaster,
+            WorkingSide {
+                at: StoreyPosition {
+                    level: 4,
+                    ..side.at
+                },
+                ..side
+            },
+            None,
+            site,
+            true,
+            false,
+        );
+        let first = AgentId(3);
+        let second = AgentId(8);
+        assert!(registry.claim_affordance_at(first, fridge, 9, 13));
+        let (next, records) = registry.snapshot_parts();
+        let json = serde_json::to_string(&records).expect("serialize controls");
+        registry.restore_parts(next, serde_json::from_str(&json).expect("read controls"));
+        assert!(!registry.claim_affordance_at(second, stove, 12, 24));
+        assert!(!registry.claim_affordance_at(second, toaster, 12, 24));
+        assert!(registry.claim_affordance_at(second, upstairs, 12, 24));
+        assert_eq!(
+            registry
+                .find_nearest_available(AffordanceKind::Toaster, side.at, None, 12, Some(first))
+                .expect("restored control")
+                .id,
+            toaster
+        );
+        assert!(
+            registry
+                .find_nearest_available(AffordanceKind::Stove, side.at, None, 12, Some(second))
+                .is_none()
+        );
+        assert!(registry.claim_affordance_at(second, stove, 13, 19));
+        assert!(!registry.claim_affordance_at(first, fridge, 13, 23));
+        registry.release_affordance(second, stove);
+        assert!(registry.claim_affordance_at(first, fridge, 14, 23));
+    }
 
     #[test]
     fn a_busy_counter_is_still_installed_and_keeps_its_original_role() {

@@ -169,6 +169,20 @@ pub fn evaluate_condition_triggers(
 }
 
 impl NeedsPacked {
+    // Both baseline integrators and projected trip deadlines use the
+    // same awake rates. Sleep doubles the interval between increases.
+    pub(crate) const HUNGER_TICKS: u64 = 15;
+    const THIRST_TICKS: u64 = 12;
+    const HARMFUL: u8 = 95;
+
+    pub(crate) fn hunger_deadline(self) -> u64 {
+        u64::from(Self::HARMFUL.saturating_sub(self.hunger)) * Self::HUNGER_TICKS
+    }
+
+    pub(crate) fn thirst_deadline(self) -> u64 {
+        u64::from(Self::HARMFUL.saturating_sub(self.thirst)) * Self::THIRST_TICKS
+    }
+
     #[inline]
     fn apply_sat(val: u8, delta: i8) -> u8 {
         if delta >= 0 {
@@ -201,10 +215,10 @@ impl NeedsPacked {
     ) {
         // Hunger & thirst rise gently over a 24h cycle (1440 ticks).
         if sleeping {
-            if tick.is_multiple_of(30) {
+            if tick.is_multiple_of(2 * Self::HUNGER_TICKS) {
                 self.hunger = self.hunger.saturating_add(1).min(100);
             }
-            if tick.is_multiple_of(24) {
+            if tick.is_multiple_of(2 * Self::THIRST_TICKS) {
                 self.thirst = self.thirst.saturating_add(1).min(100);
             }
             if tick.is_multiple_of(5) {
@@ -217,10 +231,10 @@ impl NeedsPacked {
                 }
             }
         } else {
-            if tick.is_multiple_of(15) {
+            if tick.is_multiple_of(Self::HUNGER_TICKS) {
                 self.hunger = self.hunger.saturating_add(1).min(100);
             }
-            if tick.is_multiple_of(12) {
+            if tick.is_multiple_of(Self::THIRST_TICKS) {
                 self.thirst = self.thirst.saturating_add(1).min(100);
             }
             if tick.is_multiple_of(14) {
@@ -267,7 +281,9 @@ impl NeedsPacked {
         }
 
         // Critical starvation/dehydration/hypothermia damages health.
-        if tick.is_multiple_of(20) && (self.hunger >= 95 || self.thirst >= 95 || self.warmth <= 5) {
+        if tick.is_multiple_of(20)
+            && (self.hunger >= Self::HARMFUL || self.thirst >= Self::HARMFUL || self.warmth <= 5)
+        {
             self.health = self.health.saturating_sub(1);
             self.morale = self.morale.saturating_sub(1);
         }
@@ -288,10 +304,10 @@ impl NeedsPacked {
         insulated_clothing: bool,
     ) {
         if sleeping {
-            if tick.is_multiple_of(30) {
+            if tick.is_multiple_of(2 * Self::HUNGER_TICKS) {
                 self.hunger = self.hunger.saturating_add(1).min(100);
             }
-            if tick.is_multiple_of(24) {
+            if tick.is_multiple_of(2 * Self::THIRST_TICKS) {
                 self.thirst = self.thirst.saturating_add(1).min(100);
             }
             if tick.is_multiple_of(5) {
@@ -304,10 +320,10 @@ impl NeedsPacked {
                 }
             }
         } else {
-            if tick.is_multiple_of(15) {
+            if tick.is_multiple_of(Self::HUNGER_TICKS) {
                 self.hunger = self.hunger.saturating_add(1).min(100);
             }
-            if tick.is_multiple_of(12) {
+            if tick.is_multiple_of(Self::THIRST_TICKS) {
                 self.thirst = self.thirst.saturating_add(1).min(100);
             }
             if tick.is_multiple_of(14) {
@@ -369,8 +385,8 @@ impl NeedsPacked {
 
         // Critical physiological states & untreated fever drain health and morale.
         if tick.is_multiple_of(20)
-            && (self.hunger >= 95
-                || self.thirst >= 95
+            && (self.hunger >= Self::HARMFUL
+                || self.thirst >= Self::HARMFUL
                 || self.warmth <= 5
                 || flags.has(ConditionFlags::FEVER))
         {
@@ -507,8 +523,9 @@ impl NeedsPacked {
         if elapsed_ticks == 0 {
             return;
         }
-        let hunger_step = if sleeping { 30 } else { 15 };
-        let thirst_step = if sleeping { 24 } else { 12 };
+        let rate = if sleeping { 2 } else { 1 };
+        let hunger_step = Self::HUNGER_TICKS * rate;
+        let thirst_step = Self::THIRST_TICKS * rate;
         let hunger_gain = (elapsed_ticks / hunger_step).min(100) as u8;
         let thirst_gain = (elapsed_ticks / thirst_step).min(100) as u8;
         self.hunger = self.hunger.saturating_add(hunger_gain).min(100);
@@ -716,6 +733,12 @@ impl Default for CharacterDrivesPacked {
 impl CharacterDrivesPacked {
     pub const BLADDER_CRITICAL_THRESHOLD: u8 = 85;
     pub const BLADDER_HIGH_THRESHOLD: u8 = 65;
+    pub(crate) const BLADDER_TICKS: u64 = 5;
+
+    pub(crate) fn bladder_deadline(self) -> u64 {
+        u64::from(Self::BLADDER_CRITICAL_THRESHOLD.saturating_sub(self.bladder))
+            * Self::BLADDER_TICKS
+    }
 
     pub const DRIVE_FLAG_NONE: u8 = 0;
     pub const DRIVE_FLAG_RESTROOM_URGENT: u8 = 1 << 0;
@@ -785,7 +808,7 @@ impl CharacterDrivesPacked {
                 self.comfort = self.comfort.saturating_add(1).min(85);
             }
         } else {
-            if tick.is_multiple_of(5) {
+            if tick.is_multiple_of(Self::BLADDER_TICKS) {
                 self.bladder = self.bladder.saturating_add(1).min(100);
             }
             let fun_period = if working { 10 } else { 18 };
@@ -841,7 +864,7 @@ impl CharacterDrivesPacked {
             let soc_loss = (elapsed_ticks / 60).min(100) as u8;
             self.social = self.social.saturating_sub(soc_loss);
         } else {
-            let bladder_gain = (elapsed_ticks / 5).min(100) as u8;
+            let bladder_gain = (elapsed_ticks / Self::BLADDER_TICKS).min(100) as u8;
             self.bladder = self.bladder.saturating_add(bladder_gain).min(100);
             let fun_loss = (elapsed_ticks / 18).min(100) as u8;
             self.fun = self.fun.saturating_sub(fun_loss);

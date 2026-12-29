@@ -400,9 +400,11 @@ impl Sandbox {
                 if !near(run.anchor(phase), point) {
                     return false;
                 }
-                let holding = self.coach_yields(run, phase, clock, clock.saturating_add(1));
-                let geometry = run.pose(phase, if holding { 0. } else { self.tick_fraction() });
-                covers(geometry, point)
+                crate::transit::vehicle_blocks(
+                    self.tick_fraction(),
+                    |progress| covers(run.pose(phase, progress), point),
+                    || self.coach_yields(run, phase, clock, clock.saturating_add(1)),
+                )
             })
     }
 

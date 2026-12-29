@@ -4,6 +4,8 @@
 //! Strictly gated behind `WorldFeatures.non_grid_towns` (default `true` for
 //! `PCG_V3_REGION_GENERATOR_VERSION = 400`, `false` for `v215` and `v300`).
 
+mod fit_grid;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     f64::consts::{PI, TAU},
@@ -1106,6 +1108,7 @@ pub struct NonGridTownAtlas {
     by_settlement: BTreeMap<u32, usize>,
     chunk_towns: BTreeMap<Point, Vec<usize>>,
     building_by_id: FxHashMap<u64, (usize, usize)>,
+    common_entries: FxHashMap<Point, Vec<u64>>,
     empty_edges_arc: Arc<[NonGridRoadEdge]>,
     arc_edge_shards: Box<[ArcEdgeShard]>,
 }
@@ -1117,6 +1120,7 @@ impl Default for NonGridTownAtlas {
             by_settlement: BTreeMap::new(),
             chunk_towns: BTreeMap::new(),
             building_by_id: FxHashMap::default(),
+            common_entries: FxHashMap::default(),
             empty_edges_arc: Arc::<[NonGridRoadEdge]>::from([]),
             arc_edge_shards: (0..EDGE_ARC_CACHE_SHARDS)
                 .map(|_| Mutex::new(FxHashMap::default()))
@@ -1144,6 +1148,10 @@ impl NonGridTownAtlas {
         let mut by_settlement = BTreeMap::new();
         let mut chunk_towns: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
         let mut building_by_id: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
+        // Only keep the rare common stoops. The approach does not
+        // identify a home: corner and party-wall doors can share it.
+        let mut first = FxHashMap::default();
+        let mut common_entries = FxHashMap::default();
         for (idx, town) in towns.iter_mut().enumerate() {
             by_settlement.insert(town.settlement_id, idx);
             let r = town.radius_m + 32;
@@ -1164,6 +1172,14 @@ impl NonGridTownAtlas {
                     }
                 }
                 building_by_id.insert(b.id, (idx, b_idx));
+                if b.use_kind != ParcelUse::PocketPark
+                    && let Some(earlier) = first.insert(b.approach_world, b.id)
+                {
+                    common_entries
+                        .entry(b.approach_world)
+                        .or_insert_with(|| vec![earlier])
+                        .push(b.id);
+                }
                 for pt in [b.door_world, b.approach_world] {
                     let pb = bin_point(pt.x, pt.y);
                     let list = chunk_towns.entry(pb).or_default();
@@ -1178,6 +1194,7 @@ impl NonGridTownAtlas {
             by_settlement,
             chunk_towns,
             building_by_id,
+            common_entries,
             ..Self::default()
         }
     }
@@ -1365,6 +1382,10 @@ impl NonGridTownAtlas {
             }
         }
         None
+    }
+
+    pub(super) fn common_entry(&self, p: Point) -> &[u64] {
+        self.common_entries.get(&p).map_or(&[], Vec::as_slice)
     }
 
     /// O(1) lookup of a [`NonGridBuilding`] by stable `building_id`.
@@ -2168,57 +2189,6 @@ fn pt_seg_dist_sq_2d(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64) -> f6
     dx * dx + dz * dz
 }
 
-fn obb_clears_town_edges(
-    obb: OrientedBox,
-    edges: &[NonGridRoadEdge],
-    edge_bins: &BTreeMap<Point, Vec<usize>>,
-) -> bool {
-    let max_rad = obb.half_extents[0].hypot(obb.half_extents[1]);
-    let pad = max_rad.ceil() as i32 + 12;
-    let cx = obb.center[0].round() as i32;
-    let cz = obb.center[1].round() as i32;
-    let b0 = bin_point(cx - pad, cz - pad);
-    let b1 = bin_point(cx + pad, cz + pad);
-    let samples = obb_samples(obb);
-    let mut tested = BTreeSet::new();
-    for by in b0.y..=b1.y {
-        for bx in b0.x..=b1.x {
-            let Some(list) = edge_bins.get(&Point::new(bx, by)) else {
-                continue;
-            };
-            for &eid in list {
-                if !tested.insert(eid) {
-                    continue;
-                }
-                let edge = &edges[eid];
-                let walk_w = if edge.tier == RoadTier::Alley {
-                    0.0
-                } else {
-                    1.45
-                };
-                let min_clear = f64::from(edge.tier.half_width_m()) + walk_w + 0.85;
-                let min_clear_sq = min_clear * min_clear;
-                let broad = min_clear + max_rad;
-                let broad_sq = broad * broad;
-                for seg in edge.points.windows(2) {
-                    let (ax, az) = (seg[0][0], seg[0][1]);
-                    let (bx, bz) = (seg[1][0], seg[1][1]);
-                    if pt_seg_dist_sq_2d(obb.center[0], obb.center[1], ax, az, bx, bz) > broad_sq {
-                        continue;
-                    }
-                    if samples
-                        .iter()
-                        .any(|&[sx, sz]| pt_seg_dist_sq_2d(sx, sz, ax, az, bx, bz) < min_clear_sq)
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
 fn front_outward_normal(obb: OrientedBox, front_side: u8) -> [f64; 2] {
     let c = obb.angle_rad.cos();
     let s = obb.angle_rad.sin();
@@ -2540,59 +2510,6 @@ fn obb_perimeter_samples(obb: OrientedBox) -> [[f64; 2]; 13] {
     ]
 }
 
-fn obb_clears_town_edges_tight(
-    obb: OrientedBox,
-    edges: &[NonGridRoadEdge],
-    edge_bins: &BTreeMap<Point, Vec<usize>>,
-    extra_margin: f64,
-) -> bool {
-    let max_rad = obb.half_extents[0].hypot(obb.half_extents[1]);
-    let pad = max_rad.ceil() as i32 + 12;
-    let cx = obb.center[0].round() as i32;
-    let cz = obb.center[1].round() as i32;
-    let b0 = bin_point(cx - pad, cz - pad);
-    let b1 = bin_point(cx + pad, cz + pad);
-    let samples = obb_perimeter_samples(obb);
-    let mut tested = BTreeSet::new();
-    for by in b0.y..=b1.y {
-        for bx in b0.x..=b1.x {
-            let Some(list) = edge_bins.get(&Point::new(bx, by)) else {
-                continue;
-            };
-            for &eid in list {
-                if !tested.insert(eid) {
-                    continue;
-                }
-                let edge = &edges[eid];
-                let min_clear = f64::from(edge.tier.half_width_m())
-                    + road_tier_walk_width_m(edge.tier)
-                    + if edge.tier == RoadTier::Alley {
-                        0.55
-                    } else {
-                        extra_margin
-                    };
-                let min_clear_sq = min_clear * min_clear;
-                let broad = min_clear + max_rad;
-                let broad_sq = broad * broad;
-                for seg in edge.points.windows(2) {
-                    let (ax, az) = (seg[0][0], seg[0][1]);
-                    let (bx, bz) = (seg[1][0], seg[1][1]);
-                    if pt_seg_dist_sq_2d(obb.center[0], obb.center[1], ax, az, bx, bz) > broad_sq {
-                        continue;
-                    }
-                    if samples
-                        .iter()
-                        .any(|&[sx, sz]| pt_seg_dist_sq_2d(sx, sz, ax, az, bx, bz) < min_clear_sq)
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
 fn nearest_edge_in_bins(
     pt: [f64; 2],
     edges: &[NonGridRoadEdge],
@@ -2643,7 +2560,7 @@ fn fit_town_buildings(
     }
 
     let mut out: Vec<NonGridBuilding> = Vec::new();
-    let mut spatial: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
+    let mut grid = fit_grid::FitGrid::new(edges);
     // Normalize density rings against actual built street-graph radius (`#597` Phase B) instead of
     // a fixed 540 m clamp so every town transitions smoothly from CBD -> mid-rise -> rowhouse -> detached.
     let core_scale = actual_graph_r.max(120.0);
@@ -2651,44 +2568,6 @@ fn fit_town_buildings(
     let town_phase = ((town_h % 360) as f64) * (PI / 180.0);
     // Coherent peripheral downwind industrial/works sector angle per town.
     let ind_sector_angle = town_phase + PI * 0.65;
-
-    let collides_existing = |cand: OrientedBox,
-                             pad_m: f64,
-                             out: &[NonGridBuilding],
-                             spatial: &BTreeMap<Point, Vec<usize>>|
-     -> bool {
-        let r = cand.half_extents[0].hypot(cand.half_extents[1]).ceil() as i32 + 3;
-        let cx = cand.center[0].round() as i32;
-        let cz = cand.center[1].round() as i32;
-        let b0 = bin_point(cx - r, cz - r);
-        let b1 = bin_point(cx + r, cz + r);
-        for by in b0.y..=b1.y {
-            for bx in b0.x..=b1.x {
-                if let Some(list) = spatial.get(&Point::new(bx, by))
-                    && list
-                        .iter()
-                        .any(|&oi| obb_overlaps(cand, out[oi].obb, pad_m))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-
-    let insert_spatial =
-        |idx: usize, obb: OrientedBox, spatial: &mut BTreeMap<Point, Vec<usize>>| {
-            let r = obb.half_extents[0].hypot(obb.half_extents[1]).ceil() as i32 + 2;
-            let cx = obb.center[0].round() as i32;
-            let cz = obb.center[1].round() as i32;
-            let b0 = bin_point(cx - r, cz - r);
-            let b1 = bin_point(cx + r, cz + r);
-            for by in b0.y..=b1.y {
-                for bx in b0.x..=b1.x {
-                    spatial.entry(Point::new(bx, by)).or_default().push(idx);
-                }
-            }
-        };
 
     // Deterministic nearest parcel id inside a block for identity/domain linkage.
     let nearest_parcel_id = |block_id: usize, pt: [f64; 2]| -> usize {
@@ -3434,7 +3313,7 @@ fn fit_town_buildings(
                         {
                             continue;
                         }
-                        if !obb_clears_town_edges_tight(cand, edges, edge_bins, 0.14) {
+                        if !grid.clears_streets(cand, 0.14) {
                             continue;
                         }
                         if reserved_obbs
@@ -3443,7 +3322,7 @@ fn fit_town_buildings(
                         {
                             continue;
                         }
-                        if collides_existing(cand, pad, &out, &spatial) {
+                        if grid.collides(cand, pad) {
                             continue;
                         }
                         let parcel_id = nearest_parcel_id(block_id, center);
@@ -3493,18 +3372,7 @@ fn fit_town_buildings(
                             typology
                         };
                         let (door_world, approach_world) =
-                            compute_cardinal_door_and_approach(cand, 3, &|pt| {
-                                let pb = bin_point(pt.x, pt.y);
-                                spatial.get(&pb).is_some_and(|list| {
-                                    list.iter().any(|&oi| {
-                                        out[oi].contains_padded(
-                                            f64::from(pt.x),
-                                            f64::from(pt.y),
-                                            0.15,
-                                        )
-                                    })
-                                })
-                            });
+                            compute_cardinal_door_and_approach(cand, 3, &|p| grid.blocked(p, None));
                         let style_hash = sample(
                             seed,
                             NON_GRID_SALT ^ 0xa53c,
@@ -3519,7 +3387,6 @@ fn fit_town_buildings(
                             use_kind,
                             district,
                         );
-                        let idx = out.len();
                         out.push(NonGridBuilding {
                             id: style_hash
                                 ^ (slot_counter as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
@@ -3561,7 +3428,7 @@ fn fit_town_buildings(
                                 is_plaza: eff_typology == NonGridTypology::CivicHall,
                             });
                         }
-                        insert_spatial(idx, cand, &mut spatial);
+                        grid.insert(cand);
                         slot_counter += 1;
                         block_placed += 1;
                         prev_storeys = storeys;
@@ -3626,35 +3493,22 @@ fn fit_town_buildings(
                     if obb_perimeter_samples(cand)
                         .iter()
                         .all(|&pt| point_in_poly_2d(pt, &ccw_poly))
-                        && obb_clears_town_edges_tight(cand, edges, edge_bins, 0.25)
+                        && grid.clears_streets(cand, 0.25)
                         && !reserved_obbs
                             .iter()
                             .any(|&res| obb_overlaps(cand, res, 4.0))
-                        && !collides_existing(cand, 0.03, &out, &spatial)
-                        && !collides_existing(
+                        && !grid.collides(cand, 0.03)
+                        && !grid.collides(
                             OrientedBox {
                                 center: [center[0] + n[0] * 3.5, center[1] + n[1] * 3.5],
                                 ..cand
                             },
                             0.2,
-                            &out,
-                            &spatial,
                         )
                     {
                         let storeys = 2 + (mi as u8 % 2);
                         let (door_world, approach_world) =
-                            compute_cardinal_door_and_approach(cand, 3, &|pt| {
-                                let pb = bin_point(pt.x, pt.y);
-                                spatial.get(&pb).is_some_and(|list| {
-                                    list.iter().any(|&oi| {
-                                        out[oi].contains_padded(
-                                            f64::from(pt.x),
-                                            f64::from(pt.y),
-                                            0.15,
-                                        )
-                                    })
-                                })
-                            });
+                            compute_cardinal_door_and_approach(cand, 3, &|p| grid.blocked(p, None));
                         let style_hash =
                             sample(seed, NON_GRID_SALT ^ 0x77b1, block_id as i32, mi as i32);
                         let identity = make_identity(
@@ -3665,7 +3519,6 @@ fn fit_town_buildings(
                             ParcelUse::Residential,
                             BlockDistrict::RowhouseTerrace,
                         );
-                        let idx = out.len();
                         out.push(NonGridBuilding {
                             id: NonGridBuilding::address_id(settlement_id, door_world),
                             settlement_id,
@@ -3682,7 +3535,7 @@ fn fit_town_buildings(
                             approach_world,
                             identity,
                         });
-                        insert_spatial(idx, cand, &mut spatial);
+                        grid.insert(cand);
                         slot_counter += 1;
                         block_placed += 1;
                         mc += w + 0.08;
@@ -3714,11 +3567,11 @@ fn fit_town_buildings(
                 if obb_perimeter_samples(cand)
                     .iter()
                     .all(|&pt| point_in_poly_2d(pt, &ccw_poly))
-                    && obb_clears_town_edges_tight(cand, edges, edge_bins, 0.25)
+                    && grid.clears_streets(cand, 0.25)
                     && !reserved_obbs
                         .iter()
                         .any(|&res| obb_overlaps(cand, res, 4.0))
-                    && !collides_existing(cand, 0.35, &out, &spatial)
+                    && !grid.collides(cand, 0.35)
                 {
                     let style_hash = hash_non_grid_parcel(seed, settlement_id, parcel);
                     let (front_side, door_world, approach_world) =
@@ -3741,7 +3594,6 @@ fn fit_town_buildings(
                         parcel.use_kind,
                         default_district,
                     );
-                    let idx = out.len();
                     out.push(NonGridBuilding {
                         id: style_hash,
                         settlement_id,
@@ -3758,7 +3610,7 @@ fn fit_town_buildings(
                         approach_world,
                         identity,
                     });
-                    insert_spatial(idx, cand, &mut spatial);
+                    grid.insert(cand);
                     slot_counter += 1;
                 }
             }
@@ -3844,167 +3696,7 @@ fn fit_town_buildings(
         }
     }
 
-    // Generation-time sealed OBB door-pocket prevention (`#597` + `#659`):
-    // verify every building's `(door_world, approach_world)` clears neighbor OBBs AND reaches
-    // an open `NonGridRoadEdge` sidewalk within a bounded 24-step cardinal BFS; relocate `front_side`
-    // or prune genuinely trapped interior pocket buildings once at build time!
-    let all_obbs: Vec<OrientedBox> = out.iter().map(|b| b.obb).collect();
-    let mut keep_bldg = vec![true; out.len()];
-    for (i, b) in out.iter_mut().enumerate() {
-        let hits_other = |pt: Point| -> bool {
-            let bp = bin_point(pt.x, pt.y);
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(list) = spatial.get(&Point::new(bp.x + dx, bp.y + dy))
-                        && list.iter().any(|&j| {
-                            j != i
-                                && contains_padded_obb(
-                                    all_obbs[j],
-                                    f64::from(pt.x),
-                                    f64::from(pt.y),
-                                    0.15,
-                                )
-                        })
-                    {
-                        return true;
-                    }
-                }
-            }
-            false
-        };
-        let reaches_street = |approach: Point| -> bool {
-            if hits_other(approach)
-                || contains_padded_obb(
-                    all_obbs[i],
-                    f64::from(approach.x),
-                    f64::from(approach.y),
-                    0.15,
-                )
-            {
-                return false;
-            }
-            let mut visited: FxHashSet<Point> = FxHashSet::default();
-            let mut q: VecDeque<Point> = VecDeque::new();
-            visited.insert(approach);
-            q.push_back(approach);
-            let mut expanded = 0usize;
-            while let Some(cur) = q.pop_front() {
-                if point_near_non_grid_street(cur, edges, edge_bins) {
-                    return true;
-                }
-                expanded += 1;
-                if expanded >= 36 {
-                    break;
-                }
-                for [dx, dy] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
-                    let nxt = Point::new(cur.x + dx, cur.y + dy);
-                    if (nxt.x - approach.x).abs() + (nxt.y - approach.y).abs() > 24
-                        || !visited.insert(nxt)
-                    {
-                        continue;
-                    }
-                    if contains_padded_obb(all_obbs[i], f64::from(nxt.x), f64::from(nxt.y), 0.15)
-                        || hits_other(nxt)
-                    {
-                        continue;
-                    }
-                    q.push_back(nxt);
-                }
-            }
-            false
-        };
-        if hits_other(b.door_world)
-            || hits_other(b.approach_world)
-            || !reaches_street(b.approach_world)
-        {
-            let mut fixed = None;
-            for rot_i in 0..4u8 {
-                let side = (b.front_side + rot_i) % 4;
-                if let Some((dw, aw)) =
-                    find_street_connected_door(b.obb, side, &hits_other, &reaches_street)
-                {
-                    fixed = Some((side, dw, aw));
-                    break;
-                }
-            }
-            if let Some((side, dw, aw)) = fixed {
-                b.front_side = side;
-                b.door_world = dw;
-                b.approach_world = aw;
-            } else {
-                keep_bldg[i] = false;
-            }
-        }
-    }
-    if keep_bldg.iter().any(|&k| !k) {
-        let mut idx = 0usize;
-        out.retain(|_| {
-            let k = keep_bldg[idx];
-            idx += 1;
-            k
-        });
-        spatial.clear();
-        for (i, b) in out.iter().enumerate() {
-            insert_spatial(i, b.obb, &mut spatial);
-        }
-    }
-
-    // O(1) hidden party-wall side culling bitmask (`bit 0 = +X`, `bit 1 = -X`) for abutting facades.
-    let snap: Vec<(OrientedBox, u8)> = out.iter().map(|b| (b.obb, b.storeys)).collect();
-    for (i, b) in out.iter_mut().enumerate() {
-        if b.typology == NonGridTypology::DetachedLCottage {
-            continue;
-        }
-        let hw = b.obb.half_extents[0];
-        let mut mask = 0u8;
-        let bp = bin_point(
-            b.obb.center[0].round() as i32,
-            b.obb.center[1].round() as i32,
-        );
-        for (bit, sign) in [(1u8, 1.0_f64), (2u8, -1.0_f64)] {
-            let probe = obb_to_world(b.obb, sign * (hw + 0.36), 0.0);
-            let probe_f = obb_to_world(b.obb, sign * (hw + 0.36), -b.obb.half_extents[1] * 0.52);
-            let mut blocked_mid = false;
-            let mut blocked_front = false;
-            'nb: for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let Some(list) = spatial.get(&Point::new(bp.x + dx, bp.y + dy)) else {
-                        continue;
-                    };
-                    for &j in list {
-                        if j == i {
-                            continue;
-                        }
-                        let (nobb, nst) = snap[j];
-                        if nst < b.storeys {
-                            continue;
-                        }
-                        let contains = |pt: [f64; 2]| {
-                            let ddx = pt[0] - nobb.center[0];
-                            let ddz = pt[1] - nobb.center[1];
-                            let c = nobb.angle_rad.cos();
-                            let s = nobb.angle_rad.sin();
-                            (ddx * c + ddz * s).abs() <= nobb.half_extents[0] + 0.28
-                                && (-ddx * s + ddz * c).abs() <= nobb.half_extents[1] + 0.28
-                        };
-                        if contains(probe) {
-                            blocked_mid = true;
-                        }
-                        if contains(probe_f) {
-                            blocked_front = true;
-                        }
-                        if blocked_mid && blocked_front {
-                            mask |= bit;
-                            break 'nb;
-                        }
-                    }
-                }
-            }
-        }
-        b.party_sides = mask;
-    }
-
-    let _ = obb_clears_town_edges;
+    grid.finish(&mut out);
     FitBuildingsOutput {
         buildings: out,
         central_parks,
@@ -4032,35 +3724,6 @@ fn compute_actual_graph_radius_m(
         }
     }
     max_r.max(120.0)
-}
-
-fn point_near_non_grid_street(
-    pt: Point,
-    edges: &[NonGridRoadEdge],
-    edge_bins: &BTreeMap<Point, Vec<usize>>,
-) -> bool {
-    let bp = bin_point(pt.x, pt.y);
-    let px = f64::from(pt.x);
-    let pz = f64::from(pt.y);
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            let Some(list) = edge_bins.get(&Point::new(bp.x + dx, bp.y + dy)) else {
-                continue;
-            };
-            for &eid in list {
-                let edge = &edges[eid];
-                let reach =
-                    f64::from(edge.tier.half_width_m()) + road_tier_walk_width_m(edge.tier) + 1.65;
-                let reach2 = reach * reach;
-                if edge.points.windows(2).any(|seg| {
-                    pt_seg_dist_sq_2d(px, pz, seg[0][0], seg[0][1], seg[1][0], seg[1][1]) <= reach2
-                }) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn find_street_connected_door(
@@ -4099,7 +3762,7 @@ fn find_street_connected_door(
         }
         let door = Point::new(sx + dx * last_k, sy + dy * last_k);
         let approach = Point::new(door.x + dx, door.y + dy);
-        if !neighbor_blocks(door) && !neighbor_blocks(approach) && reaches_street(approach) {
+        if !neighbor_blocks(door) && reaches_street(approach) {
             return Some((door, approach));
         }
     }

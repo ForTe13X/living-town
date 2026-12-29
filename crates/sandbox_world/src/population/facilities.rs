@@ -7,6 +7,7 @@ use crate::{
     economy::{FacilityRole as F, accounts::AccountId},
     stock::ItemKind,
 };
+use rayon::prelude::*;
 use worldgen::Point;
 
 impl District {
@@ -33,7 +34,7 @@ impl District {
             } else {
                 None
             };
-            world.open_establishment(plan, destination);
+            world.establish(plan, destination);
         }
         for &site in &self.food_counters {
             if world.economy.production.role_of(site) == Some(F::Grocery) {
@@ -43,19 +44,66 @@ impl District {
                 world.routines.venues.publish(site, F::Diner);
             }
         }
-        for &site in &self.bathrooms {
-            world.publish_washroom(site);
-        }
+        // Resolve access against one live street snapshot before writing
+        // the directory. The walkability proof is read-only. Preserve
+        // address order across worker counts and incremental surveys.
+        let candidates: Vec<_> = self
+            .employers
+            .iter()
+            .filter(|p| p.public)
+            .map(|p| p.site)
+            .chain(self.bathrooms.iter().copied())
+            .collect();
+        world.connect_washrooms(&candidates, &mut indexed);
         indexed
     }
 }
 
 impl Sandbox {
-    fn publish_washroom(&mut self, site: Point) {
-        if !self.routines.venues.public_restrooms.contains(&site)
+    // The room inventory is bounded separately from commercial licences.
+    // Survey a missing building once, then publish in address order so
+    // worker scheduling cannot change the IDs assigned to its controls.
+    fn connect_washrooms(&mut self, sites: &[Point], indexed: &mut FxHashSet<Point>) {
+        let ready: Vec<_> = sites
+            .par_iter()
+            .filter_map(|&site| {
+                if !self.can_publish_washroom(site) {
+                    return None;
+                }
+                use std::borrow::Cow;
+                let catalogue = self.visitor_catalogue(site, indexed.contains(&site))?;
+                Some((
+                    site,
+                    match catalogue {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(survey) => Some(survey),
+                    },
+                ))
+            })
+            .collect();
+        for (site, survey) in ready {
+            if let Some(registry) = survey
+                && indexed.insert(site)
+            {
+                self.ai_affordances_mut().install_catalogue(site, &registry);
+            }
+            self.publish_washroom(site);
+        }
+    }
+
+    pub(crate) fn refit_public_directory(&mut self) {
+        let sites = std::mem::take(&mut self.routines.venues.public_restrooms);
+        self.connect_washrooms(&sites, &mut FxHashSet::default());
+    }
+
+    fn can_publish_washroom(&self, site: Point) -> bool {
+        !self.routines.venues.public_restrooms.contains(&site)
             && self.is_indoor_or_building_tile(site)
             && self.is_non_grid_door_street_connected(site)
-        {
+    }
+
+    fn publish_washroom(&mut self, site: Point) {
+        if !self.routines.venues.public_restrooms.contains(&site) {
             self.routines.venues.public_restrooms.push(site);
             self.economy
                 .toiletry_stocks
@@ -65,10 +113,17 @@ impl Sandbox {
     }
 
     pub(crate) fn open_establishment(&mut self, plan: Establishment, destination: Option<Point>) {
+        self.establish(plan, destination);
+        if plan.public {
+            self.connect_washrooms(&[plan.site], &mut FxHashSet::default());
+        }
+    }
+
+    fn establish(&mut self, plan: Establishment, destination: Option<Point>) {
         let Establishment {
             site,
             role: planned,
-            public,
+            public: _,
             stock_scale: scale,
         } = plan;
         let mut existing = self.economy.production.role_of(site);
@@ -92,9 +147,6 @@ impl Sandbox {
                 .is_some_and(|p|p.kind==worldgen::regional::ThirdPlaceKind::TavernPub));
         if tavern {
             self.routines.venues.publish(site, F::Diner);
-        }
-        if public {
-            self.publish_washroom(site);
         }
         if existing.is_some() {
             if let Some(factory) = self.economy.production.factories.get_mut(&site)
@@ -132,7 +184,9 @@ impl Sandbox {
                 (Tea, 40, false),
             ],
             F::ClothingShop => &[(Cloth, 60, false), (Soap, 20, false)],
-            F::TextileApparelWorks => &[(Cloth, 40, false)],
+            F::TextileApparelWorks if self.resolve_non_grid_at(site).is_none() => {
+                &[(Cloth, 40, false)]
+            }
             F::Laundromat => &[(Soap, 40, false)],
             F::SanitationDepot => &[(Soap, 40, false), (BlankPaper, 60, false)],
             F::Diner | F::Cafe => KITCHEN,

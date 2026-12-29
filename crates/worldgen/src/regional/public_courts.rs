@@ -95,7 +95,7 @@ impl CourtAtlas {
             .par_iter()
             .filter(|court| court.kind == CourtKind::Market)
             .filter_map(|&court| {
-                let anchor = world.atlas.sample(court.id)?.settlement?;
+                let anchor = world.atlas.catchment_at(court.id)?;
                 let pavilion = MarketPavilion::fit(court, |point| {
                     let sample = world.atlas.sample(point)?;
                     let original = MarketPavilionTile::from(court.tile(point)?);

@@ -517,12 +517,10 @@ impl FarmParcel {
             .flat_map(points)
         {
             let point = self.frame.world(local);
-            if !atlas.sample(point).is_some_and(|sample| {
-                !sample.water
-                    && sample.land_use != LandUse::Wetland
-                    && sample.settlement.is_none()
-                    && sample.elevation_m.abs_diff(grade) <= 4
-            }) || road_is_reserved(point)
+            if !atlas
+                .rural_cover(point)
+                .is_some_and(|(land_use, h)| land_use != LandUse::Wetland && h.abs_diff(grade) <= 4)
+                || road_is_reserved(point)
                 || (local.y > 5 && county_roads.iter().any(|leg| leg.covers(point)))
             {
                 return false;

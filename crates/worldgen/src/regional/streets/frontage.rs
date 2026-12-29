@@ -114,7 +114,8 @@ impl FrontageIndex {
         };
         if features.urban_planning_v1 {
             for site in region.third_places() {
-                add(south(site.id, site.min, site.max, site.plan.door));
+                // The plaza doorway leads to the washroom. Its public frontage stays on the promenade.
+                add(south(site.id, site.min, site.max, site.id));
             }
         }
         if features.modular_variants_v1 {

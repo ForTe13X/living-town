@@ -22,6 +22,11 @@ fn package(item: ItemKind) -> (SkuShape, Vec3, u8) {
     use ItemKind::*;
     use SkuShape::*;
     let (shape, [x, y, z], label) = match item {
+        CornGrain | SoybeanMeal | PelletedFeed => (JarPouchSack, [159, 226, 155], 36),
+        CrudeSoyOil => (CylinderCanTin, [144, 218, 144], 20),
+        SteelStock => (ToolHardwarePack, [139, 232, 96], 61),
+        BearingSleeve => (CylinderCanTin, [106, 148, 106], 34),
+        Fiber => (FoldedTextileStack, [153, 146, 168], 85),
         Milk => (BoxCarton, [99, 224, 99], 10),
         CraftSoda => (TallBottle, [84, 243, 84], 43),
         OliveOil => (TallBottle, [86, 248, 86], 20),
@@ -64,6 +69,10 @@ fn tint(item: ItemKind) -> Tint {
         Orange | PastryBox | Bread => [1., 0.65, 0.29, 1.],
         SaladGreens | OliveOil => [0.37, 0.89, 0.29, 1.],
         CutFlowers => [1., 0.37, 0.6, 1.],
+        CornGrain | SoybeanMeal => [1., 0.81, 0.41, 1.],
+        PelletedFeed => [0.72, 0.51, 0.36, 1.],
+        SteelStock | BearingSleeve => [0.60, 0.69, 0.72, 1.],
+        CrudeSoyOil => [0.91, 0.42, 0.21, 1.],
         FishFillet | Milk | Antiseptic => [0.77, 0.96, 1., 1.],
         _ => [1.; 4],
     }
@@ -78,14 +87,18 @@ fn rack_goods(rack: &TownShelf, fit: kit::Fitted, batch: &mut SkuAtlasBatch) {
     for (slot, item) in rack.facings() {
         let slot = usize::from(slot);
         let layer = slot / count;
-        let row = &rows[(slot % count) / 6];
+        // Put the first cases within easy reach. A four-deck reserve
+        // rack fills from waist height outwards, then the lowest shelf.
+        let deck = (slot % count) / 6;
+        let row = &rows[if rows.len() == 4 {
+            [2, 1, 3, 0][deck]
+        } else {
+            deck
+        }];
         let pitch = row.width * fit.scale.x / 6.;
         let depth = row.depth * fit.scale.z / layers as f32;
         let (shape, nominal, atlas_slot) = package(item);
-        let s = (pitch * 0.94 / nominal.x)
-            .min(depth * 0.88 / nominal.z)
-            .min((row.room - 0.008) / nominal.y)
-            .min(1.);
+        let s = row.unit_scale(nominal, pitch, depth);
         let size = nominal * s;
         let x = ((slot % 6) as f32 - 2.5) * pitch;
         let z = row.front * fit.scale.z - layer as f32 * depth - size.z * 0.5 - 0.006;
@@ -111,19 +124,19 @@ fn arrange(
     stock: &TownStock,
 ) -> SkuAtlasBatch {
     let mut batch = SkuAtlasBatch::default();
-    for &f in floor
-        .fixtures
-        .iter()
-        .filter(|f| f.kind == NonGridFixtureKind::RetailShelf)
-    {
+    for &f in floor.fixtures.iter().filter(|f| {
+        matches!(
+            f.kind,
+            NonGridFixtureKind::RetailShelf | NonGridFixtureKind::Workstation
+        )
+    }) {
         let Some(rack) = stock.shelf_at(StoreyPosition {
             point: f.point,
             level,
         }) else {
             continue;
         };
-        let fit = kit::Fitted::at(frame, f, floor.fitting_department(role, &f), rack.public)
-            .expect("shelf template");
+        let fit = kit::Fitted::installed(frame, f, floor, role, rack.public, stock.tenant);
         rack_goods(rack, fit, &mut batch);
     }
     batch
@@ -218,10 +231,16 @@ mod tests {
             (GroceryShop, D::Market, 1, 5),
             (ClinicApothecary, D::Dispensary, 1, 5),
             (WarehouseDepot, D::Stores, 3, 4),
+            (WorkshopIndustrial, D::Receiving, 3, 1),
+            (WorkshopIndustrial, D::Dispatch, 3, 1),
         ] {
             for compact in [false, true] {
                 for quarter_turns in 0..4 {
-                    let kind = NonGridFixtureKind::RetailShelf;
+                    let kind = if role == WorkshopIndustrial {
+                        NonGridFixtureKind::Workstation
+                    } else {
+                        NonGridFixtureKind::RetailShelf
+                    };
                     let mut size = FixturePlacement::size_mm(kind, role, compact);
                     if quarter_turns % 2 == 1 {
                         size.swap(0, 1);
@@ -239,7 +258,17 @@ mod tests {
                         compact,
                     };
                     let public = layers == 1;
-                    let fit = kit::Fitted::at(frame, f, Some(dept), public).unwrap();
+                    let fit = if role == WorkshopIndustrial {
+                        use worldgen::regional::town_interior::BenchUse;
+                        let usage = if dept == D::Receiving {
+                            BenchUse::Intake
+                        } else {
+                            BenchUse::Packing
+                        };
+                        kit::Fitted::handling(frame, f, Some(usage)).unwrap()
+                    } else {
+                        kit::Fitted::at(frame, f, Some(dept), public)
+                    };
                     assert_eq!(fit.trays().len(), decks);
                     let mut rack = TownShelf {
                         at: StoreyPosition {
@@ -250,7 +279,8 @@ mod tests {
                         goods: Vec::new(),
                     };
                     for slot in 0..6 * layers * decks {
-                        let tray = &fit.trays()[slot / 6 % decks];
+                        let n = slot / 6 % decks;
+                        let tray = &fit.trays()[if decks == 4 { [2, 1, 3, 0][n] } else { n }];
                         let pitch = tray.width / 6.;
                         let left = pitch * ((slot % 6) as f32 - 3.);
                         let depth = tray.depth / layers as f32;
@@ -292,6 +322,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 1056);
+        assert_eq!(checked, 1344);
     }
 }

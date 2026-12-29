@@ -367,7 +367,66 @@ impl std::fmt::Debug for BuildingStoreys {
     }
 }
 
+/// Structural access shared by floor fitting and movement. Furniture
+/// may change between candidates, so callers supply occupied cells.
+#[derive(Clone, Copy)]
+pub(crate) struct Passages<'a> {
+    pub floor: &'a FloorPlan,
+    stairs: &'a [StairFlight],
+}
+
+impl FloorPlan {
+    pub(crate) fn passages<'a>(&'a self, stairs: &'a [StairFlight]) -> Passages<'a> {
+        Passages {
+            floor: self,
+            stairs,
+        }
+    }
+}
+
+impl Passages<'_> {
+    fn guarded(self, from: Point, to: Point) -> bool {
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        self.stairs.iter().any(|flight| {
+            if flight.lower.level != self.floor.level
+                || !(flight.treads.contains(&from) || flight.treads.contains(&to))
+            {
+                return false;
+            }
+            let ax = (flight.treads[0].x - flight.lower.point.x).signum();
+            let ay = (flight.treads[0].y - flight.lower.point.y).signum();
+            dx * ay - dy * ax != 0
+        })
+    }
+
+    pub(crate) fn connected(self, from: Point, to: Point) -> bool {
+        from.x.abs_diff(to.x).saturating_add(from.y.abs_diff(to.y)) == 1
+            && match self.floor.edge_between(from, to) {
+                Some(e) => matches!(e.kind, FloorEdgeKind::Door { .. }),
+                None => !self.guarded(from, to),
+            }
+    }
+}
+
 impl BuildingStoreys {
+    /// A tread can be crossed along the flight. Its sides are guarded,
+    /// except for a real door cut through the boundary.
+    pub fn stair_side_blocks(&self, from: Point, to: Point, level: i8) -> bool {
+        self.floor(level).is_some_and(|floor| {
+            !floor
+                .edge_between(from, to)
+                .is_some_and(|e| matches!(e.kind, FloorEdgeKind::Door { .. }))
+                && floor.passages(&self.stairs).guarded(from, to)
+        })
+    }
+
+    /// Permanent circulation, before door state or other occupants.
+    /// The caller checks that both cells actually belong to this floor.
+    pub fn connected_on(&self, floor: &FloorPlan, from: Point, to: Point) -> bool {
+        floor.passages(&self.stairs).connected(from, to)
+    }
+
     pub fn kitchen_runs(&self, level: i8) -> &[crate::furnishing::kitchen::KitchenRun] {
         self.kitchen_runs.get(&level).map_or(&[], Vec::as_slice)
     }
@@ -376,15 +435,22 @@ impl BuildingStoreys {
         self.domestic_rooms.get(&level).map_or(&[], Vec::as_slice)
     }
 
-    pub fn domestic_blocks_at(&self, level: i8, point: Point) -> bool {
-        self.domestic_rooms(level).iter().any(|room| {
-            room.fixtures
+    pub(crate) fn domestic_footprint(&self, level: i8) -> impl Iterator<Item = Point> + '_ {
+        self.domestic_rooms(level).iter().flat_map(|room| {
+            let fixtures = room
+                .fixtures
                 .iter()
-                .any(|fixture| fixture.footprint.contains(&point))
-                || room.bedroom.as_ref().is_some_and(|bedroom| {
-                    bedroom.storage.iter().any(|bay| bay.slot.point == point)
-                })
+                .flat_map(|fixture| fixture.footprint.iter().copied());
+            let storage = room
+                .bedroom
+                .iter()
+                .flat_map(|b| b.storage.iter().map(|bay| bay.slot.point));
+            fixtures.chain(storage)
         })
+    }
+
+    pub fn domestic_blocks_at(&self, level: i8, point: Point) -> bool {
+        self.domestic_footprint(level).any(|p| p == point)
     }
 
     pub fn floor(&self, level: i8) -> Option<&FloorPlan> {

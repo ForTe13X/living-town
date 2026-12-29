@@ -70,11 +70,12 @@ impl ScreenWall<'_> {
     pub fn window_chair(
         &self,
         seed: u64,
-        f: &FloorPlan,
+        routes: Passages<'_>,
         room: &BTreeSet<Point>,
         main: &SeatingGroup,
         eligible: &BTreeSet<Point>,
     ) -> Option<SeatingGroup> {
+        let f = routes.floor;
         let tv = main.television?;
         let (sx, sy) = DELTA[usize::from(tv.facing)];
         let primary_view = main.viewing_lane();
@@ -117,8 +118,12 @@ impl ScreenWall<'_> {
         }
         candidates.sort_unstable();
         let (roll, seat, facing, _) = candidates.into_iter().find(|&(_, seat, _, handle)| {
-            super::super::room_fit::contacts_connected(f, seat, &occupied, &BTreeSet::from([seat]))
-                && reachable_handle(f, self.entry, seat, handle, &occupied)
+            super::super::room_fit::contacts_connected(
+                routes,
+                seat,
+                &occupied,
+                &BTreeSet::from([seat]),
+            ) && reachable_handle(routes, self.entry, seat, handle, &occupied)
         })?;
         Some(SeatingGroup {
             seats: vec![seat],
@@ -134,12 +139,13 @@ impl ScreenWall<'_> {
 }
 
 fn reachable_handle(
-    f: &FloorPlan,
+    routes: Passages<'_>,
     entry: Point,
     seat: Point,
     handle: Point,
     occupied: &BTreeSet<Point>,
 ) -> bool {
+    let f = routes.floor;
     if seat == entry
         || occupied.contains(&entry)
         || !f.cell(entry).is_some_and(FloorCellKind::walkable)
@@ -157,8 +163,7 @@ fn reachable_handle(
             if q != seat
                 && !occupied.contains(&q)
                 && f.cell(q).is_some_and(FloorCellKind::walkable)
-                && f.edge_between(at, q)
-                    .is_none_or(|e| matches!(e.kind, FloorEdgeKind::Door { .. }))
+                && routes.connected(at, q)
                 && seen.insert(q)
             {
                 queue.push_back(q);

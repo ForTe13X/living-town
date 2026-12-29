@@ -11,6 +11,8 @@ use worldgen::{
     storeys::{FloorEdgeKind, StoreyPosition},
 };
 
+mod duty;
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct VenueStops {
     positions: Vec<Post>,
@@ -26,7 +28,7 @@ pub(super) struct Post {
 }
 
 impl VenueStops {
-    fn survey(world: &Sandbox, site: Point) -> Self {
+    fn survey(world: &Sandbox, site: Point, duty: Option<AiGoal>) -> Self {
         let mut positions = Vec::new();
         if let Some((_, fx)) = world.resolve_non_grid_at(site) {
             for a in &fx.anchors {
@@ -42,13 +44,23 @@ impl VenueStops {
                 {
                     continue;
                 }
-                if let Some(kind) = Service::town_service(&fx, at) {
+                if let Some(service) = crate::town_business::TownService::at(&fx, at) {
+                    // Administrative desks cannot run a production line.
+                    if fx.role == NonGridBuildingRole::WorkshopIndustrial
+                        && service.kind == Service::Workstation
+                        && !service.is_machine()
+                    {
+                        continue;
+                    }
                     positions.push(Post {
-                        kind,
+                        kind: service.kind,
                         at,
                         fixture: at,
                     });
                 }
+            }
+            if let Some(goal) = duty {
+                duty::stations(&fx, &mut positions, Self::preferred(goal));
             }
         } else {
             for ad in world.ai_affordances().affordances_in_building(site) {
@@ -78,6 +90,16 @@ impl VenueStops {
                             .unwrap_or(false)
                     }
                 };
+                if let Some(standing) = ad.standing() {
+                    if valid(standing) {
+                        positions.push(Post {
+                            kind: ad.kind,
+                            at: standing,
+                            fixture: at,
+                        });
+                    }
+                    continue;
+                }
                 if matches!(ad.kind, Service::ShopCounter | Service::CafeTable)
                     && world.has_checkout(site)
                 {
@@ -127,9 +149,9 @@ impl VenueStops {
         Self { positions }
     }
 
-    fn select(&self, index: usize, goal: AiGoal) -> Option<Post> {
+    fn preferred(goal: AiGoal) -> &'static [Service] {
         use Service::*;
-        let preferred: &[Service] = match goal {
+        match goal {
             AiGoal::RestockShelf => &[
                 RetailShelf,
                 ApparelRack,
@@ -172,8 +194,12 @@ impl VenueStops {
                 BarCounter,
                 DiningChair,
             ],
-            _ => return None,
-        };
+            _ => &[],
+        }
+    }
+
+    fn select(&self, index: usize, goal: AiGoal) -> Option<Post> {
+        let preferred = Self::preferred(goal);
         // A workplace can have several kinds of usable posts. The first
         // desk does not absorb the entire roster when shelves, equipment
         // or other desks can host the same operation.
@@ -210,9 +236,42 @@ impl VenueStops {
 }
 
 impl Sandbox {
+    /// Project a prospective hire onto the same post as the daily routine.
+    pub(crate) fn staff_position(
+        &self,
+        site: Point,
+        role: crate::economy::FacilityRole,
+        rank: usize,
+    ) -> Option<StoreyPosition> {
+        let goal = super::employment::duty(role);
+        VenueStops::survey(self, site, Some(goal))
+            .select(rank, goal)
+            .map(|p| p.at)
+    }
+
     /// An appliance can occupy a solid cell. Its customer stays in the
     /// aisle and must be able to touch it without crossing a partition.
     /// In fitted towns the advertised cell is already a standing position.
+    pub(crate) fn in_service_position(
+        &self,
+        here: StoreyPosition,
+        ad: &crate::ai::affordances::AdvertisedAffordance,
+    ) -> bool {
+        if ad.standing().is_some_and(|p| p != here) {
+            // A town use point is walkable. The preferred approach guides
+            // arrivals, while a player or a resident already using it can
+            // operate from any legal contact across an open edge. A solid
+            // grid fitting still requires the exact signed working square.
+            let Some((_, fx)) = self.resolve_non_grid_at(ad.at.point) else {
+                return false;
+            };
+            if fx.door != ad.building || Service::town_service(&fx, ad.at) != Some(ad.kind) {
+                return false;
+            }
+        }
+        self.touches_service(here, ad.at, ad.building)
+    }
+
     pub(crate) fn touches_service(
         &self,
         here: StoreyPosition,
@@ -264,6 +323,15 @@ impl Sandbox {
             .agents
             .get(&id)
             .and_then(|a| a.claimed_affordance);
+        // Leave a nearby bed alone when the sleeper has a chosen place
+        // of their own. Neither a planned arrival nor a portable action
+        // is a request for a control in the next cell.
+        let scheduled_rest = kind == Service::Bed
+            && preferred.is_none()
+            && (self
+                .agent_routine(id)
+                .is_some_and(|s| s.active_goal == Some(AiGoal::Sleep))
+                || self.is_active_protagonist(id) && self.player_bedroll_offer().is_some());
         let mut best = None;
         for (dx, dy) in [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)] {
             let at = StoreyPosition {
@@ -271,10 +339,15 @@ impl Sandbox {
                 ..here
             };
             for ad in self.ai_state.affordances.at_position(at) {
-                if ad.kind != kind || !self.touches_service(here, at, ad.building) {
+                if ad.kind != kind
+                    || (scheduled_rest && ad.destination() != here)
+                    || !self.in_service_position(here, ad)
+                {
                     continue;
                 }
-                if !ad.is_available_at(now, Some(id)) {
+                if kind == Service::Bed && !self.bed_allows(id, ad)
+                    || !self.ai_affordances().available(ad, now, Some(id))
+                {
                     busy = true;
                     continue;
                 }
@@ -298,7 +371,7 @@ impl Sandbox {
     pub(super) fn restroom_address(&self, at: StoreyPosition) -> Point {
         self.ai_state
             .affordances
-            .at_position(at)
+            .at_destination(at)
             .find(|ad| {
                 ad.kind == Service::Toilet
                     && self.routines.venues.public_restrooms.contains(&ad.building)
@@ -336,9 +409,11 @@ impl Sandbox {
     }
 
     pub(super) fn venue_post(&mut self, id: AgentId, site: Point, goal: AiGoal) -> Option<Post> {
-        if !self.routines.venue_stops.contains_key(&site) {
-            let positions = VenueStops::survey(self, site);
-            self.routines.venue_stops.insert(site, positions);
+        let duty = super::employment::on_duty(goal).then_some(goal);
+        let key = (site, duty);
+        if !self.routines.venue_stops.contains_key(&key) {
+            let positions = VenueStops::survey(self, site, duty);
+            self.routines.venue_stops.insert(key, positions);
         }
         let index = self
             .households
@@ -348,6 +423,6 @@ impl Sandbox {
             .map_or(id.0 as usize, |roster| {
                 roster.iter().filter(|other| other.0 < id.0).count()
             });
-        self.routines.venue_stops.get(&site)?.select(index, goal)
+        self.routines.venue_stops.get(&key)?.select(index, goal)
     }
 }

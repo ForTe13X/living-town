@@ -114,7 +114,7 @@ impl RegionalWorld {
     fn operations_on(&self, point: Point) -> Option<OperationBlock> {
         let zoning = self.zoning.as_ref()?;
         zoning.operations.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         let block = district.block_at(point);
         if district.ground(block, point) != Ground::Yard {

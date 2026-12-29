@@ -42,6 +42,62 @@ fn rack_for(
 }
 
 impl Sandbox {
+    /// The register debits one account. A small personal balance does not
+    /// limit a family purchase that the household can cover, and the two
+    /// balances cannot be added together to manufacture a larger order.
+    fn shopping_budget(&self, id: AgentId) -> i64 {
+        use crate::economy::accounts::AccountId;
+        let personal = AccountId::for_agent(self.economy_agent_id(id));
+        let balance = |key| self.economy.accounts.balance(key);
+        let home = self
+            .household_of(id)
+            .map_or(0, |h| balance(AccountId::Household(h.id)));
+        balance(personal).max(home).max(0)
+    }
+
+    fn affordable_items(
+        &self,
+        id: AgentId,
+        site: Point,
+        items: &[ItemKind],
+    ) -> SmallVec<[ItemKind; 10]> {
+        let budget = self.shopping_budget(id);
+        items
+            .iter()
+            .copied()
+            .filter(|&item| {
+                self.economy.spoilage.site_qty(site, item) > 0
+                    && (1..=budget).contains(&self.economy.prices.price_cents(site, item))
+            })
+            .collect()
+    }
+
+    pub(super) fn find_stocked_grocery_near(
+        &self,
+        id: AgentId,
+        minute: u16,
+        goal: AiGoal,
+        allowed: impl Fn(Point) -> bool,
+    ) -> Option<Point> {
+        let items = shopping_list(goal)?;
+        let from = self.agent_position(id).point;
+        // Test restrictions before ranking. A nearer shut or inaccessible
+        // register does not mask a different shop with a working shelf.
+        self.economy
+            .grocery_sites
+            .iter()
+            .copied()
+            .filter(|&site| allowed(site) && self.is_venue_open_and_staffed(site, minute))
+            .filter(|&site| {
+                if self.resolve_non_grid_at(site).is_some() {
+                    self.retail_stop(id, site, goal).is_some()
+                } else {
+                    !self.affordable_items(id, site, items).is_empty()
+                }
+            })
+            .min_by_key(|&shop| (shop.x.abs_diff(from.x) + shop.y.abs_diff(from.y), shop))
+    }
+
     pub(super) fn retail_stop(
         &self,
         id: AgentId,
@@ -50,7 +106,11 @@ impl Sandbox {
     ) -> Option<(StoreyPosition, ItemKind)> {
         let items = shopping_list(goal)?;
         let (_, fx) = self.resolve_non_grid_at(site)?;
-        rack_for(id, &self.town_stock(&fx), items)
+        rack_for(
+            id,
+            &self.town_stock(&fx),
+            &self.affordable_items(id, site, items),
+        )
     }
 
     fn supports_visit(&self, site: Point, goal: AiGoal) -> bool {
@@ -60,7 +120,6 @@ impl Sandbox {
                 self.economy.grocery_sites.contains(&site)
             }
             AiGoal::BuyApparel => venues.clothing_shops.contains(&site),
-            AiGoal::DoLaundry => venues.laundromats.contains(&site),
             AiGoal::SeekMedical => venues.clinics.contains(&site),
             AiGoal::DineOut => venues.diners.contains(&site),
             AiGoal::AttendSchool => venues.schools.contains(&site),
@@ -112,11 +171,7 @@ impl Sandbox {
             let fitted = self.resolve_non_grid_at(site).is_some();
             let item = match shopping_list(goal) {
                 Some(_) if fitted => return None,
-                Some(items) => Some(
-                    *items
-                        .iter()
-                        .find(|&&item| self.economy.spoilage.site_qty(site, item) > 0)?,
-                ),
+                Some(items) => Some(*self.affordable_items(id, site, items).first()?),
                 None => None,
             };
             let at = match self.venue_stop(id, site, goal) {
@@ -165,7 +220,6 @@ impl Sandbox {
         let intent = match (code, kind) {
             (Some(atomic_code::SEEK_MEDICAL), _) => AiGoal::SeekMedical,
             (Some(atomic_code::BUY_APPAREL), _) => AiGoal::BuyApparel,
-            (Some(atomic_code::DO_LAUNDRY), _) => AiGoal::DoLaundry,
             (Some(atomic_code::ATTEND_SCHOOL), _) => AiGoal::AttendSchool,
             (Some(atomic_code::VISIT_LIBRARY), _) => AiGoal::VisitLibrary,
             (Some(atomic_code::CIVIC_ERRAND), _) => AiGoal::CivicErrand,
@@ -192,7 +246,7 @@ impl Sandbox {
             }
             _ => return Ok(None),
         };
-        if matches!(intent, AiGoal::SeekMedical | AiGoal::DoLaundry)
+        if intent == AiGoal::SeekMedical
             && self
                 .household_of(id)
                 .is_some_and(|h| Some(h.home.point) == site)
@@ -322,7 +376,11 @@ impl Sandbox {
         if !self.agents.is_alive(id) || !self.building_has_water(site) {
             return Err("No running water for laundry");
         }
-        let role = self.routines.facility_roles.get(&site).copied();
+        let role = self
+            .economy
+            .production
+            .role_of(site)
+            .or_else(|| self.routines.facility_roles.get(&site).copied());
         let fee =
             player_parity::default_fixture_cost_cents(PlayerFixtureActionKind::LaundryWash, role);
         if fee > 0 {
@@ -356,9 +414,7 @@ impl Sandbox {
             }
             _ => unreachable!("agent and running water were checked in this transaction"),
         };
-        let st = self.routines.agents.entry(id).or_default();
-        st.laundry_washes_completed = st.laundry_washes_completed.saturating_add(1);
-        st.last_laundry_tick = now;
+        self.note_laundry(id);
         Ok((fee, hygiene_gain))
     }
 
@@ -376,10 +432,15 @@ impl Sandbox {
             4
         } else {
             let target = (h.members.len() as u32).saturating_mul(3) + 2;
-            let pantry = self.economy.spoilage.site_food_units(h.home.point);
+            let pantry = self.economy.spoilage.ready_servings(h.home.point);
             target.saturating_sub(pantry).clamp(4, 10) as u16
         };
-        let units = self.displayed_units(visit, item).min(qty);
+        let unit_price = self.economy.prices.price_cents(visit.site, item);
+        if unit_price <= 0 {
+            return false;
+        }
+        let affordable = (self.shopping_budget(agent) / unit_price).min(i64::from(qty));
+        let units = self.displayed_units(visit, item).min(affordable as u16);
         if units == 0 {
             return false;
         }
@@ -391,8 +452,9 @@ impl Sandbox {
         ) else {
             return false;
         };
-        let ate =
-            item.is_food() && needs.hunger >= 72 && self.remove_agent_bag_item(agent, item, 1) > 0;
+        let ate = item.ready_to_eat()
+            && needs.hunger >= 72
+            && self.remove_agent_bag_item(agent, item, 1) > 0;
         if ate {
             needs.hunger = needs.hunger.saturating_sub(38);
             needs.thirst = needs.thirst.saturating_sub(10);

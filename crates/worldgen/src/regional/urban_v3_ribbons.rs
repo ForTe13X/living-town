@@ -843,8 +843,7 @@ impl UrbanRibbonAtlas {
         for town in towns {
             let before_ribbons = atlas.ribbons.len();
             build_town_ribbons_and_interiors(
-                world.seed,
-                &world.atlas,
+                world,
                 town,
                 &mut atlas,
                 &mut next_ribbon_id,
@@ -1346,14 +1345,15 @@ impl UrbanRibbonAtlas {
 }
 
 fn build_town_ribbons_and_interiors(
-    seed: u64,
-    atlas_ref: &RegionAtlas,
+    world: &RegionalWorld,
     town: Settlement,
     out: &mut UrbanRibbonAtlas,
     next_ribbon_id: &mut u64,
     next_fillet_id: &mut u64,
     next_interior_id: &mut u64,
 ) {
+    let seed = world.seed;
+    let atlas_ref = &world.atlas;
     let cx = f64::from(town.center.x);
     let cz = f64::from(town.center.y);
     let base_radius = f64::from(town.radius).clamp(110.0, 420.0) * 0.42;
@@ -1525,15 +1525,28 @@ fn build_town_ribbons_and_interiors(
         }
         for frac in [0.28_f32, 0.54_f32, 0.78_f32] {
             let u = (ribbon.total_length_m as f32) * frac;
-            let Some(sample_pt) = ribbon.sample_at_u(u) else {
-                continue;
+            // A refused address can move along its own street. Keep
+            // the regular spacing on empty land, including older grids.
+            let shifts: &[f32] = if world.features().non_grid_towns {
+                &[0., 8., -8., 16., -16., 24., -24., 32., -32.]
+            } else {
+                &[0.]
             };
             let archetype = archetypes[arch_cursor % archetypes.len()];
             let (half_w, half_d, storeys, patio_depth) = archetype.footprint_spec();
 
             // Place on the outward normal side (+1 or -1); try both sides if one is wet/colliding.
             let mut accepted = None;
-            for side in [1.0_f64, -1.0_f64] {
+            let sites = shifts.iter().filter_map(|shift| {
+                let station = u + shift;
+                if *shift != 0. && !(9.0..ribbon.total_length_m as f32 - 9.0).contains(&station) {
+                    return None;
+                }
+                ribbon.sample_at_u(station)
+            });
+            for (sample_pt, side) in
+                sites.flat_map(|sample| [1.0_f64, -1.0].map(|side| (sample, side)))
+            {
                 let normal = [sample_pt.right[0] * side, sample_pt.right[1] * side];
                 // Local +X runs along the sidewalk tangent; local +Z points inward away from road.
                 // When side < 0, flip tangent so local frame stays right-handed (+X x +Z).
@@ -1590,7 +1603,10 @@ fn build_town_ribbons_and_interiors(
                     obb_overlaps_sat(obb, other, 1.2)
                         || patio_obb.is_some_and(|p| obb_overlaps_sat(p, other, 0.8))
                 });
-                if collides {
+                if collides
+                    || !world.town_land_available(obb)
+                    || patio_obb.is_some_and(|p| !world.town_land_available(p))
+                {
                     continue;
                 }
 

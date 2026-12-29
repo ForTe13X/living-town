@@ -94,6 +94,8 @@ pub(crate) struct NaturalSoil {
     weather_season: Vec4,
     #[uniform(18)]
     seasonal_turf_tint: Vec4,
+    #[uniform(19)]
+    meadow_frame: Vec4,
     appearance: SoilAppearance,
 }
 
@@ -112,13 +114,11 @@ pub(crate) fn seasonal_soil_turf_tint(season: sandbox_world::Season) -> Vec4 {
 /// bounded-time invariant and phase-locked to `outdoors.rs` (`grass_wind.wesl`).
 pub(crate) const SOIL_GRASS_WIND_TIME_WRAP_SECS: f32 = 3600.0;
 
-/// Compute the wrapped continuous wind clock (`[0.0, 3600.0)`) for `natural_soil.wesl`'s
-/// `soil_weather_season.y` channel so rolling meadow gusts (`world_xz.x * 0.43 + world_xz.y * 0.31
-/// - wind_t * 1.4`) stay phase-locked with foreground `grass_wind.wesl` blades (`t * 2.15`,
-/// where `t = ((inhabitant_tick % 4096) + tick_fraction) * 0.65`).
+/// Use a common whole-cycle period for the foreground and the soil. Reduce the
+/// integer tick first so long-running saves keep the fractional simulation step.
 pub(crate) fn compute_soil_wind_time_secs(world: &Sandbox) -> f32 {
-    let ticks = (world.inhabitant_tick() % 4096) as f32 + world.tick_fraction().clamp(0.0, 1.0);
-    (ticks * (0.65 * 2.15 / 1.4)).rem_euclid(SOIL_GRASS_WIND_TIME_WRAP_SECS)
+    let whole = world.inhabitant_tick() % SOIL_GRASS_WIND_TIME_WRAP_SECS as u64;
+    (whole as f32 + world.tick_fraction().clamp(0., 1.)) % SOIL_GRASS_WIND_TIME_WRAP_SECS
 }
 
 /// Live `(rain_wetness_01, wrapped_wind_time_s, snow_cover_01, puddle_coverage_01)` uniform vector
@@ -236,6 +236,7 @@ impl NaturalSoil {
             },
             weather_season: Vec4::ZERO,
             seasonal_turf_tint: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            meadow_frame: Vec4::ZERO,
             appearance,
         }
     }
@@ -278,6 +279,7 @@ pub(crate) fn prepare(
     let desired_params = Vec4::new(expedition.zoom, pom_steps, 0.035, 0.35);
     let desired_weather = compute_soil_weather_season_vec(world);
     let desired_turf_tint = seasonal_soil_turf_tint(world.season());
+    let meadow_frame = sward::frame(world.seed(), expedition.render_origin, desired_weather.y);
     let desired_meta = if let Some(state) = continuum.as_deref() {
         let orig = state.field.origin_cell_xz();
         let grid_n = state.field.grid_n() as i32;
@@ -313,6 +315,7 @@ pub(crate) fn prepare(
         soil.soil_params = desired_params;
         soil.weather_season = desired_weather;
         soil.seasonal_turf_tint = desired_turf_tint;
+        soil.meadow_frame = meadow_frame;
         soil.continuum_meta = desired_meta;
         let material = materials.add(soil);
         if let Some(live) = &mut assets.live {
@@ -330,12 +333,14 @@ pub(crate) fn prepare(
         let needs_update = existing.soil_params != desired_params
             || existing.weather_season != desired_weather
             || existing.seasonal_turf_tint != desired_turf_tint
+            || existing.meadow_frame != meadow_frame
             || existing.continuum_meta != desired_meta
             || cells_changed;
         if needs_update && let Some(mut soil) = materials.get_mut(handle) {
             soil.soil_params = desired_params;
             soil.weather_season = desired_weather;
             soil.seasonal_turf_tint = desired_turf_tint;
+            soil.meadow_frame = meadow_frame;
             soil.continuum_meta = desired_meta;
             if let Some(state) = continuum.as_deref()
                 && soil.continuum_cells != state.cells_buffer
@@ -962,7 +967,8 @@ mod tests {
         let detail_strength = habitat_mask * base_ramp * far_grain_keep * nyquist_keep;
         let macro_strength = habitat_mask * base_ramp * far_macro_keep;
         let wind_t = wind_time_raw.max(0.0) % SOIL_GRASS_WIND_TIME_WRAP_SECS;
-        let gust_phase = world_xz.x * 0.43 + world_xz.y * 0.31 - wind_t * 1.4;
+        let gust_phase =
+            world_xz.x * 0.43 + world_xz.y * 0.31 + sward::phases(Point::new(0, 0), wind_t).x;
         FtDistantGrassEnvelopeCpu {
             detail_strength,
             macro_strength,
@@ -982,6 +988,9 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let soil_src = fs::read_to_string(root.join("assets/shaders/natural_soil.wesl"))
             .expect("read assets/shaders/natural_soil.wesl");
+        let field_src = fs::read_to_string(root.join("assets/shaders/sward.wesl")).unwrap();
+        let horizon_src =
+            fs::read_to_string(root.join("assets/shaders/distant_cover.wesl")).unwrap();
         let grass_src = fs::read_to_string(
             root.join("crates/bevy_client/src/assembly_view/outdoors/grass_wind.wesl"),
         )
@@ -1076,7 +1085,7 @@ struct PbrInput {
     V: vec3<f32>,
     diffuse_occlusion: vec3<f32>,
 };
-struct ViewStub { world_position: vec3<f32>, mip_bias: f32 };
+struct ViewStub { world_position: vec3<f32>, mip_bias: f32, clip_from_view: mat4x4<f32> };
 struct DirectionalLightStub { direction_to_light: vec3<f32> };
 struct LightsStub {
     directional_lights: array<DirectionalLightStub, 1>,
@@ -1094,13 +1103,32 @@ fn calculate_tbn_mikktspace(_n: vec3<f32>, _t: vec4<f32>) -> mat3x3<f32> {
 fn apply_pbr_lighting(p: PbrInput) -> vec4<f32> { return p.material.base_color; }
 fn main_pass_post_lighting_processing(_p: PbrInput, c: vec4<f32>) -> vec4<f32> { return c; }
 "#;
-        let soil_body_idx = soil_src
-            .find("@group(constants::MATERIAL_BIND_GROUP)")
-            .expect("material bind group in natural_soil.wesl");
-        let standalone_soil_wesl = format!(
-            "{soil_pbr_stub}\n{}",
-            soil_src[soil_body_idx..].replace("constants::MATERIAL_BIND_GROUP", "3u")
+        let mask_src = fs::read_to_string(root.join("assets/shaders/crown_mask.wesl")).unwrap();
+        let pre_src =
+            fs::read_to_string(root.join("assets/shaders/distant_cover_prepass.wesl")).unwrap();
+        let mask_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x31a0_0005),
+        };
+        cache.set_shader(
+            mask_id,
+            Shader::from_wesl(mask_src, "shaders/crown_mask.wesl"),
         );
+        let field_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x31a0_0003),
+        };
+        cache.set_shader(field_id, Shader::from_wesl(field_src, "shaders/sward.wesl"));
+        let standalone = |src: &str| {
+            let shared = src
+                .find("import package::shaders::sward")
+                .expect("shared sward field");
+            let group = src.find("@group(constants::MATERIAL_BIND_GROUP)").unwrap();
+            format!(
+                "{}{soil_pbr_stub}\n{}",
+                &src[shared..group],
+                src[group..].replace("constants::MATERIAL_BIND_GROUP", "3u")
+            )
+        };
+        let standalone_soil_wesl = standalone(&soil_src);
         let soil_id = AssetId::Uuid {
             uuid: Uuid::from_u128(0x31a0_0001),
         };
@@ -1115,9 +1143,57 @@ fn main_pass_post_lighting_processing(_p: PbrInput, c: vec4<f32>) -> vec4<f32> {
         assert!(soil_wgsl.contains("sss_glow"));
         assert!(soil_wgsl.contains("world_px_size"));
 
+        let horizon_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x31a0_0004),
+        };
+        cache.set_shader(
+            horizon_id,
+            Shader::from_wesl(standalone(&horizon_src), "shaders/distant_cover.wesl"),
+        );
+        let horizon_wgsl = cache.get(0, horizon_id, &[]).expect("distant_cover.wesl");
+        assert!(horizon_wgsl.contains("leaf_bed"));
+        // Validate the masked prepass against the same helper as the colour
+        // pass, including depth-only and motion/normal captures.
+        let pre_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x31a0_0006),
+        };
+        let pre_stub = r#"
+struct VertexOutput {
+    uv: vec2<f32>, color: vec4<f32>, world_normal: vec3<f32>,
+    world_position: vec4<f32>, previous_world_position: vec4<f32>,
+};
+struct FragmentOutput { @location(0) normal: vec4<f32>, @location(1) motion_vector: vec2<f32> };
+struct View { unjittered_clip_from_world: mat4x4<f32> };
+var<private> view: View;
+var<private> previous_view_uniforms: View;
+"#;
+        let pre = &pre_src[pre_src.find("import package::shaders::crown_mask").unwrap()..];
+        let (imports, body) = pre.split_at(pre.find("@group").unwrap());
+        let depth = format!(
+            "{imports}{pre_stub}{}",
+            body.replace("constants::MATERIAL_BIND_GROUP", "3u")
+        );
+        cache.set_shader(
+            pre_id,
+            Shader::from_wesl(depth, "shaders/distant_cover_prepass.wesl"),
+        );
+        let defs = [
+            "PREPASS_FRAGMENT",
+            "MOTION_VECTOR_PREPASS",
+            "NORMAL_PREPASS",
+        ]
+        .map(|name| ShaderDefVal::Bool(name.into(), true));
+        let depth_wgsl = cache.get(0, pre_id, &[]).expect("depth-only foliage");
+        let motion_wgsl = cache.get(0, pre_id, &defs).expect("moving view of foliage");
+        for shader in [&horizon_wgsl, &depth_wgsl, &motion_wgsl] {
+            assert!(shader.contains("discard"));
+            assert_eq!(shader.matches("textureSampleGrad(").count(), 1);
+        }
+
         // 3. Compile `grass_wind.wesl` in BOTH Forward and PREPASS_PIPELINE modes.
         let grass_stub = r#"
-struct ViewStub { world_position: vec3<f32> };
+struct ViewStub { world_position: vec3<f32>, clip_from_view: mat4x4<f32>, view_from_world: mat4x4<f32> };
+var<private> previous_view_uniforms: ViewStub;
 var<private> view: ViewStub;
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -1158,8 +1234,8 @@ fn mesh_tangent_local_to_world(_m: mat4x4<f32>, t: vec4<f32>, _idx: u32) -> vec4
 fn position_world_to_clip(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(p, 1.0); }
 "#;
         let grass_body_idx = grass_src
-            .find("// x = current sway time")
-            .expect("wind_params comment in grass_wind.wesl");
+            .find("@group(constants::MATERIAL_BIND_GROUP)")
+            .expect("wind_params binding in grass_wind.wesl");
         let standalone_grass_wesl = format!(
             "{grass_stub}\n{}",
             grass_src[grass_body_idx..]
@@ -1194,7 +1270,7 @@ fn position_world_to_clip(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(p, 1.0);
             ShaderDefVal::Bool("VERTEX_NORMALS".into(), true),
             ShaderDefVal::Bool("NORMAL_PREPASS_OR_DEFERRED_PREPASS".into(), true),
             ShaderDefVal::Bool("MOTION_VECTOR_PREPASS".into(), true),
-            ShaderDefVal::Bool("VERTEX_UVS_B".into(), true),
+            ShaderDefVal::Bool("VERTEX_UVS_A".into(), true),
         ];
         let grass_prepass_wgsl = cache
             .get(0, grass_id, &prepass_defs)
@@ -1380,14 +1456,11 @@ fn position_world_to_clip(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(p, 1.0);
             "wrapped wind time must stay in [0, 3600), got {}",
             v0.y
         );
-        // Verify exact phase-lock with `outdoors::clock` (`t * 2.15 == wind_t * 1.4`).
-        let outdoors_t =
-            (world.inhabitant_tick() % 4096) as f32 * 0.65 + world.tick_fraction() * 0.65;
-        assert!(
-            ((v0.y * 1.4) - (outdoors_t * 2.15)).abs() < 1e-4,
-            "natural_soil wind phase must match grass_wind.wesl: soil={} outdoors={}",
-            v0.y * 1.4,
-            outdoors_t * 2.15
+        let origin = Point::new(-97_152, 294_048);
+        let soil = sward::frame(world.seed(), origin, v0.y);
+        assert_eq!(
+            soil.zw(),
+            sward::phases(origin, compute_soil_wind_time_secs(&world))
         );
 
         world.set_weather_override(Some(sandbox_world::WeatherKind::ColdSnap));

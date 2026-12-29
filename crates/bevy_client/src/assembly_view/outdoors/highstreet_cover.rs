@@ -33,8 +33,7 @@ pub(crate) fn mesh(
     Some(
         batch
             .into_mesh()
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv_b.clone())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b),
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv_b),
     )
 }
 

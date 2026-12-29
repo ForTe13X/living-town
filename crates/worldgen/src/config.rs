@@ -285,6 +285,8 @@ pub enum FixtureKind {
     ArcadeCabinet,
     BookshopShelf,
     StageSeat,
+    /// Private lounge seating with space to serve a meal on a lap tray.
+    TraySeat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

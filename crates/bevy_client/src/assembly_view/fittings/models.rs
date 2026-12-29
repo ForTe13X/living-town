@@ -1,0 +1,620 @@
+//! Read the indexed meshes and usable shelf volumes once. This is a
+//! versioned build asset, with no Houdini dependency in the game.
+use super::illumination::glass;
+use bevy::prelude::Vec3;
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::OnceLock};
+
+const ASSET: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/kits/geometry/town-fittings-v1.bin"
+));
+const VERTEX: usize = 11;
+const TRIANGLE: usize = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::assembly_view) enum Model {
+    Market,
+    Dispensary,
+    Pallet,
+    Reception,
+    Checkout,
+    Nurse,
+    Office,
+    Press,
+    Prep,
+    Tap,
+    Trolley,
+    Double,
+    Single,
+    Club,
+    Cinema,
+    Waiting,
+    Archive,
+    Arcade,
+    Dining,
+    Projection,
+    Baker,
+    Mill,
+    Lathe,
+    Loom,
+    Dairy,
+    Soap,
+    Relay,
+    Wash,
+    Intake,
+    Packing,
+    Closet,
+    Basin,
+    Rain,
+    RinseRail,
+    CompactSuite,
+    BathLeft,
+    BathRight,
+    Cooker,
+    Icebox,
+    Skillet,
+    Saucepan,
+    Turner,
+    Spoon,
+    Cupboard,
+    ColdDrawer,
+    Cooktop,
+    Refreshments,
+    BreakfastTable,
+    SideChair,
+    PlaceSetting,
+    LapTray,
+    Daybed,
+    BedSled,
+    BedLeaf,
+    LinenBridge,
+    Bedroll,
+    StairLight,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    finishes: Vec<(String, String)>,
+    models: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    name: Model,
+    #[serde(default)]
+    lights: Vec<glass::Mark>,
+    drive: Option<Spindle>,
+    slide: Option<Slide>,
+    footprint: [u16; 2],
+    vertices: usize,
+    triangles: usize,
+    trays: Vec<[i16; 5]>,
+    contact: Option<Contact>,
+    sill: Option<[i16; 3]>,
+    picture: Option<[i16; 4]>,
+    controls: Option<[[i16; 3]; 2]>,
+    #[serde(default)]
+    jets: Vec<[i16; 5]>,
+    #[serde(default)]
+    pads: Vec<Pad>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::assembly_view) enum Purpose {
+    Sit,
+    Sleep,
+    Stand,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(in crate::assembly_view) struct Contact(pub Purpose, pub i16, pub i16, pub i16, pub u8);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::assembly_view) enum PadKind {
+    Hob,
+    Food,
+    Grip,
+    Bite,
+    Lift,
+    Pillow,
+    PlaceSetting,
+    Cooktop,
+    Refreshments,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(in crate::assembly_view) struct Pad(pub PadKind, pub i16, pub i16, pub i16, pub i16);
+
+impl Pad {
+    pub fn center(self) -> Vec3 {
+        Vec3::new(self.1.into(), self.2.into(), self.3.into()) * 0.001
+    }
+
+    fn valid(self, footprint: [u16; 2]) -> bool {
+        let radius = match self.0 {
+            PadKind::Hob => 71..=160,
+            PadKind::Food => 48..=100,
+            PadKind::Grip => 5..=35,
+            PadKind::Bite => 6..=14,
+            PadKind::Lift => 12..=25,
+            PadKind::Pillow => 18..=32,
+            PadKind::PlaceSetting | PadKind::Cooktop | PadKind::Refreshments => 100..=170,
+        };
+        radius.contains(&self.4)
+            && (0..=2400).contains(&self.2)
+            && [self.1, self.3]
+                .into_iter()
+                .zip(footprint)
+                .all(|(v, width)| 2 * (i32::from(v).abs() + i32::from(self.4)) <= i32::from(width))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(in crate::assembly_view) struct Spindle {
+    pub pivot: [i16; 3],
+    pub axis: usize,
+    pub rpm: i16,
+    #[serde(flatten)]
+    pub split: Split,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(in crate::assembly_view) struct Slide {
+    pub grip: [i16; 3],
+    pub rise: i16,
+    pub extension: i16,
+    #[serde(flatten)]
+    pub split: Split,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(in crate::assembly_view) struct Split {
+    pub vertex: usize,
+    pub triangle: usize,
+}
+
+impl Split {
+    fn valid(self, vertices: &[Corner], indices: &[u16]) -> bool {
+        (1..vertices.len()).contains(&self.vertex)
+            && (1..indices.len() / 3).contains(&self.triangle)
+            && indices
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| (i < self.triangle * 3) == (usize::from(v) < self.vertex))
+    }
+}
+
+pub(in crate::assembly_view) struct Corner {
+    pub xyz: Vec3,
+    pub normal: Vec3,
+    pub finish: usize,
+    pub exposure: f32,
+}
+
+pub(in crate::assembly_view) struct Tray {
+    pub y: f32,
+    pub width: f32,
+    pub front: f32,
+    pub depth: f32,
+    pub room: f32,
+}
+
+impl Tray {
+    /// Fit the complete product to one space in a row of goods. Leave
+    /// room to lift it out. An open face alone says nothing about height.
+    pub(in crate::assembly_view) fn unit_scale(&self, size: Vec3, width: f32, depth: f32) -> f32 {
+        (width * 0.94 / size.x)
+            .min(depth * 0.88 / size.z)
+            .min((self.room - 0.008).max(0.) / size.y)
+            .min(1.)
+    }
+}
+
+pub(in crate::assembly_view) struct Template {
+    pub name: Model,
+    pub lights: Vec<glass::Source>,
+    pub drive: Option<Spindle>,
+    pub slide: Option<Slide>,
+    pub footprint: [u16; 2],
+    pub base_radius: f32,
+    pub vertices: Vec<Corner>,
+    pub indices: Vec<u16>,
+    pub trays: Vec<Tray>,
+    pub contact: Option<Contact>,
+    /// Front entry band, local near Z, far Z and maximum top above the floor (mm).
+    pub sill: Option<[i16; 3]>,
+    pub picture: Option<[i16; 4]>,
+    pub controls: Option<[[i16; 3]; 2]>,
+    pub jets: Vec<[i16; 5]>,
+    pub pads: Vec<Pad>,
+}
+
+pub(in crate::assembly_view) struct Library {
+    pub swatches: Vec<(String, [f32; 3])>,
+    pub pieces: BTreeMap<Model, Template>,
+}
+
+fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8], &'static str> {
+    let (items, rest) = data.split_at_checked(count).ok_or("truncated asset")?;
+    *data = rest;
+    Ok(items)
+}
+
+impl Library {
+    fn decode(mut data: &[u8]) -> Result<Self, &'static str> {
+        if take(&mut data, 8)? != b"SLFIT001" {
+            return Err("fittings version");
+        }
+        let length = u32::from_le_bytes(take(&mut data, 4)?.try_into().map_err(|_| "header")?);
+        let header: Manifest = serde_json::from_slice(take(&mut data, length as usize)?)
+            .map_err(|_| "fittings manifest")?;
+        let mut swatches = Vec::new();
+        for (name, rgb) in header.finishes {
+            if rgb.len() != 6 {
+                return Err("invalid swatch");
+            }
+            let bytes = u32::from_str_radix(&rgb, 16)
+                .map_err(|_| "invalid colour")?
+                .to_be_bytes();
+            swatches.push((
+                name,
+                std::array::from_fn(|i| f32::from(bytes[1 + i]) / 255.),
+            ));
+        }
+        let mut pieces = BTreeMap::new();
+        for entry in header.models {
+            if entry.footprint.contains(&0)
+                || entry.vertices > u16::MAX as usize
+                || entry.triangles == 0
+                || entry.triangles > 65535
+            {
+                return Err("invalid dimensions");
+            }
+            let mut vertices = Vec::with_capacity(entry.vertices);
+            for v in take(&mut data, entry.vertices * VERTEX)?.chunks_exact(VERTEX) {
+                let mm = |i: usize| f32::from(i16::from_le_bytes([v[i], v[i + 1]])) * 0.001;
+                let xyz = Vec3::new(mm(0), mm(2), mm(4));
+                let direction = |i: usize| f32::from(v[i] as i8);
+                let Some(normal) =
+                    Vec3::new(direction(6), direction(7), direction(8)).try_normalize()
+                else {
+                    return Err("bad normal");
+                };
+                let finish = usize::from(v[9]);
+                if finish >= swatches.len() {
+                    return Err("unknown finish");
+                }
+                vertices.push(Corner {
+                    xyz,
+                    normal,
+                    finish,
+                    exposure: f32::from(v[10]) / 255.,
+                });
+            }
+            let indices: Vec<_> = take(&mut data, entry.triangles * TRIANGLE)?
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            if indices.iter().any(|&i| usize::from(i) >= vertices.len()) {
+                return Err("invalid fitting index");
+            }
+            let trays: Vec<_> = entry
+                .trays
+                .into_iter()
+                .map(|row| {
+                    let [y, width, front, depth, room] = row.map(|v| f32::from(v) * 0.001);
+                    Tray {
+                        y,
+                        width,
+                        front,
+                        depth,
+                        room,
+                    }
+                })
+                .collect();
+            let purpose = match entry.name {
+                Model::Closet
+                | Model::CompactSuite
+                | Model::Club
+                | Model::Cinema
+                | Model::Waiting
+                | Model::Dining
+                | Model::BreakfastTable
+                | Model::SideChair => Some(Purpose::Sit),
+                Model::Single
+                | Model::Double
+                | Model::Trolley
+                | Model::Daybed
+                | Model::BedLeaf
+                | Model::Bedroll => Some(Purpose::Sleep),
+                Model::Rain | Model::RinseRail | Model::BathLeft | Model::BathRight => {
+                    Some(Purpose::Stand)
+                }
+                _ => None,
+            };
+            if entry.contact.map(|c| c.0) != purpose || entry.contact.is_some_and(|c| c.4 >= 4) {
+                return Err("invalid fitting contact");
+            }
+            let decks = match entry.name {
+                Model::Market | Model::Dispensary => 5,
+                Model::Pallet => 4,
+                Model::LinenBridge => 2,
+                Model::Intake | Model::Packing | Model::Icebox | Model::ColdDrawer => 1,
+                _ => 0,
+            };
+            if trays.len() != decks {
+                return Err("incorrect number of decks");
+            }
+            if (entry.name == Model::Projection) != entry.picture.is_some()
+                || entry.picture.is_some_and(|[half, lo, hi, z]| {
+                    entry.footprint != [2000, 64]
+                        || !(1..=875).contains(&half)
+                        || lo <= 0
+                        || hi >= 1000
+                        || i32::from(hi) - i32::from(lo) != i32::from(half)
+                        || z != 32
+                })
+            {
+                return Err("invalid picture aperture");
+            }
+            let turns = matches!(
+                entry.name,
+                Model::Baker
+                    | Model::Mill
+                    | Model::Lathe
+                    | Model::Loom
+                    | Model::Dairy
+                    | Model::Soap
+            );
+            if turns != entry.drive.is_some()
+                || entry.drive.is_some_and(|d| {
+                    d.axis >= 3
+                        || !(1..=180).contains(&d.rpm.unsigned_abs())
+                        || !d.split.valid(&vertices, &indices)
+                })
+            {
+                return Err("invalid spindle");
+            }
+            let chilled = matches!(entry.name, Model::Icebox | Model::ColdDrawer);
+            if chilled != entry.slide.is_some()
+                || entry.slide.is_some_and(|d| {
+                    let [x, y, z] = d.grip;
+                    let tray = &trays[0];
+                    let reach = match (d.rise, d.extension) {
+                        (up @ 1..=500, 0) if entry.name == Model::Icebox => {
+                            (890..=1400).contains(&y)
+                                && y + up <= 1400
+                                && f32::from(up) * 0.001 >= tray.room
+                        }
+                        (0, out @ 1..=500) if entry.name == Model::ColdDrawer => {
+                            (735..=900).contains(&y)
+                                && i32::from(z) + i32::from(out) <= 680
+                                && tray.front - tray.depth + f32::from(out) * 0.001
+                                    >= f32::from(entry.footprint[1]) * 0.0005 + 0.035
+                        }
+                        _ => false,
+                    };
+                    !d.split.valid(&vertices, &indices)
+                        || !(-240..=-55).contains(&x)
+                        || f32::from(z) * 0.001 <= tray.front
+                        || tray.depth < 0.06
+                        || tray.room < 0.15
+                        || tray.width < 0.28
+                        || !reach
+                })
+            {
+                return Err("invalid sliding panel");
+            }
+            let operated = turns || matches!(entry.name, Model::Relay | Model::Wash);
+            if operated != entry.controls.is_some()
+                || entry.controls.is_some_and(|pair| {
+                    !(180..=550).contains(&(i32::from(pair[1][0]) - i32::from(pair[0][0])))
+                        || pair.into_iter().any(|[x, y, z]| {
+                            !(-635..=635).contains(&x)
+                                || !(990..=1540).contains(&y)
+                                || !(180..=350).contains(&z)
+                        })
+                })
+            {
+                return Err("invalid operator controls");
+            }
+
+            let streams = match entry.name {
+                Model::Basin | Model::CompactSuite => 1,
+                Model::Rain | Model::RinseRail | Model::BathLeft | Model::BathRight => 9,
+                _ => 0,
+            };
+            match (entry.contact, entry.sill) {
+                (Some(Contact(Purpose::Stand, _, y, z, 0)), Some([near, far, high]))
+                    if (1..=500).contains(&high)
+                        && y > 0
+                        && y <= high
+                        && i32::from(near) > i32::from(z) + 284
+                        && (near < far || near == far && high == y)
+                        && i32::from(far) * 2 <= i32::from(entry.footprint[1])
+                        && entry.jets.iter().all(|j| j[3].abs_diff(y) <= 1) => {}
+                (_, None) if purpose != Some(Purpose::Stand) => {}
+                _ => return Err("invalid entry clearance"),
+            }
+            if entry.jets.len() != streams
+                || entry.jets.iter().copied().any(|[x, top, z, base, r]| {
+                    !(2..=12).contains(&r)
+                        || base < 0
+                        || top > 2400
+                        || i32::from(top) - i32::from(base) < 75
+                        || [x, z].into_iter().zip(entry.footprint).any(|(v, extent)| {
+                            2 * (i32::from(v).abs() + i32::from(r)) > i32::from(extent)
+                        })
+                })
+            {
+                return Err("invalid water outlet");
+            }
+            let pads: &[PadKind] = match entry.name {
+                Model::Cooker => &[PadKind::Hob; 4],
+                Model::Cooktop => &[PadKind::Hob; 2],
+                Model::LapTray => &[PadKind::PlaceSetting],
+                Model::Cupboard | Model::ColdDrawer => &[PadKind::Cooktop, PadKind::Refreshments],
+                Model::Dining | Model::BreakfastTable | Model::PlaceSetting => &[PadKind::Food],
+                Model::Saucepan | Model::Skillet => &[PadKind::Food, PadKind::Grip],
+                Model::Turner => &[PadKind::Grip],
+                Model::Spoon => &[PadKind::Bite, PadKind::Grip],
+                _ if purpose == Some(Purpose::Sleep) && entry.name != Model::BedLeaf => {
+                    &[PadKind::Pillow; 2]
+                }
+                Model::BedSled => &[PadKind::Lift],
+                _ => &[],
+            };
+            if entry.pads.len() != pads.len()
+                || entry
+                    .pads
+                    .iter()
+                    .zip(pads)
+                    .any(|(pad, purpose)| pad.0 != *purpose || !pad.valid(entry.footprint))
+            {
+                return Err("invalid appliance support");
+            }
+            if pads == [PadKind::Pillow; 2] {
+                // Read distances from the hip support, never the floor or
+                // a particular model's origin. All dimensions are mm.
+                let Contact(_, x, y, z, turns) = entry.contact.ok_or("missing support")?;
+                let [a, b] = [0, 1].map(|i| entry.pads[i]);
+                let depth = i32::from(b.3) - i32::from(a.3);
+                let drop = i32::from(a.2) - i32::from(b.2);
+                let reach_twice = 2 * i32::from(z) - i32::from(a.3) - i32::from(b.3);
+                if turns != 0
+                    || a.1 != x
+                    || b.1 != x
+                    || !(80..=130).contains(&depth)
+                    || !(1190..=1300).contains(&reach_twice)
+                    || drop < 0
+                    || drop * 100 > 28 * depth
+                    || i32::from(b.2) - i32::from(y) < 88
+                    || i32::from(a.2) - i32::from(y) > 170
+                {
+                    return Err("invalid pillow incline");
+                }
+            }
+            // Measure the quantized contact, including the small changes
+            // introduced by rounding the turned profile to millimetres.
+            let base_radius = vertices
+                .iter()
+                .filter(|v| v.xyz.y == 0.)
+                .map(|v| v.xyz.length_squared())
+                .fold(0.0f32, f32::max)
+                .sqrt();
+            if base_radius <= 0. {
+                return Err("missing support footprint");
+            }
+            let model = Template {
+                name: entry.name,
+                lights: glass::decode(&entry.lights, &swatches, &vertices, &indices)?,
+                base_radius,
+                pads: entry.pads,
+                jets: entry.jets,
+                controls: entry.controls,
+                drive: entry.drive,
+                slide: entry.slide,
+                picture: entry.picture,
+                contact: entry.contact,
+                sill: entry.sill,
+                footprint: entry.footprint,
+                vertices,
+                indices,
+                trays,
+            };
+            if pieces.insert(entry.name, model).is_some() {
+                return Err("duplicate fitting");
+            }
+        }
+        if !data.is_empty() {
+            return Err("unexpected mesh data");
+        }
+        Ok(Self { swatches, pieces })
+    }
+}
+
+pub(in crate::assembly_view) fn library() -> &'static Library {
+    static KIT: OnceLock<Library> = OnceLock::new();
+    KIT.get_or_init(|| Library::decode(ASSET).expect("invalid town fittings asset"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luminous_surfaces_require_tight_unambiguous_bounds() {
+        let length = u32::from_le_bytes(ASSET[8..12].try_into().expect("header")) as usize;
+        let header: serde_json::Value =
+            serde_json::from_slice(&ASSET[12..12 + length]).expect("manifest");
+        for fault in 0..5 {
+            let mut broken = header.clone();
+            let part = broken["models"]
+                .as_array_mut()
+                .expect("models")
+                .iter_mut()
+                .find(|e| e["name"] == "daybed")
+                .expect("daybed");
+            let lights = &mut part["lights"];
+            match fault {
+                0 => *lights = serde_json::json!([]),
+                1 => lights[0][1] = serde_json::json!(i16::MIN),
+                2 => lights[0][0] = serde_json::json!("task"),
+                3 => lights[0][2] = lights[0][5].clone(),
+                _ => *lights = serde_json::json!([lights[0], lights[0]]),
+            }
+            let changed = serde_json::to_vec(&broken).expect("changed manifest");
+            let mut bytes = ASSET[..8].to_vec();
+            bytes.extend((changed.len() as u32).to_le_bytes());
+            bytes.extend(changed);
+            bytes.extend(&ASSET[12 + length..]);
+            let Err(reason) = Library::decode(&bytes) else {
+                panic!("accepted broken light {fault}")
+            };
+            assert!(reason.contains("light"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn all_cooked_parts_are_closed_within_their_envelope_and_face_outward() {
+        assert!(Library::decode(&ASSET[1..]).is_err());
+        assert!(Library::decode(&ASSET[..ASSET.len() - 1]).is_err());
+        let kit = library();
+        assert_eq!(kit.pieces.len(), 57);
+        let mut count = 0;
+        for (name, m) in &kit.pieces {
+            let [x, z] = m.footprint.map(|v| f32::from(v) * 0.0005);
+            assert!(m.vertices.iter().any(|v| v.xyz.y == 0.));
+            for vertex in &m.vertices {
+                let p = vertex.xyz;
+                assert!(
+                    p.x.abs() <= x && p.z.abs() <= z && (0.0..=2.4).contains(&p.y),
+                    "{name:?} {p:?}"
+                );
+                assert!((0.39..=1.).contains(&vertex.exposure));
+            }
+            let mut edges = BTreeMap::<_, i32>::new();
+            for triangle in m.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|i| &m.vertices[usize::from(triangle[i])]);
+                let face = (b.xyz - a.xyz).cross(c.xyz - a.xyz);
+                for (from, to) in [(a, b), (b, c), (c, a)] {
+                    assert!(face.dot(from.normal) > 0., "{name:?} face {count}");
+                    let mut edge = [
+                        from.xyz.to_array().map(f32::to_bits),
+                        to.xyz.to_array().map(f32::to_bits),
+                    ];
+                    let direction = if edge[0] < edge[1] { 1i32 } else { -1 };
+                    edge.sort();
+                    *edges.entry(edge).or_default() += direction;
+                }
+                count += 1;
+            }
+            assert!(edges.values().all(|&e| e == 0), "{name:?} unpaired edge");
+        }
+        eprintln!("{} modules, {count} outward triangles", kit.pieces.len());
+    }
+}

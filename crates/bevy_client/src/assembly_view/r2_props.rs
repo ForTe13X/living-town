@@ -95,7 +95,12 @@ pub(super) fn populate_building(
         return;
     };
     let r2_venue = region.building_r2_venue(plan.id);
-    let fixtures = region.building_fixtures(plan);
+    let equipment = region.floor_fixtures(plan, 0);
+    let fixtures = &equipment.slots;
+    let mounted = |point| {
+        world.generation_version() >= worldgen::regional::ROOM_DRESSING_REGION_GENERATOR_VERSION
+            && equipment.working_side(point).is_some()
+    };
     let seed = world.seed();
 
     if let Some(kind) = r2_venue
@@ -113,8 +118,8 @@ pub(super) fn populate_building(
         );
     }
 
-    for slot in &fixtures {
-        if slot.point.chunk() != coord {
+    for slot in fixtures {
+        if slot.point.chunk() != coord || mounted(slot.point) {
             continue;
         }
         let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(slot.facing));
@@ -393,7 +398,9 @@ pub(super) fn populate_building(
         BuildingKind::House | BuildingKind::Apartment | BuildingKind::Motel
     ) {
         for prop in plan.props.iter().filter(|p| {
-            p.point.chunk() == coord && matches!(p.role, PropRole::Table | PropRole::Counter)
+            p.point.chunk() == coord
+                && !mounted(p.point)
+                && matches!(p.role, PropRole::Table | PropRole::Counter)
         }) {
             let room = plan
                 .room_tiles
@@ -465,7 +472,9 @@ pub(super) fn populate_building(
     // in a Civic shell) never receive duplicate tabletop clutter or oversized furniture.
     if plan.kind == BuildingKind::Civic && r2_venue.is_none() {
         for prop in plan.props.iter().filter(|p| {
-            p.point.chunk() == coord && matches!(p.role, PropRole::Table | PropRole::Counter)
+            p.point.chunk() == coord
+                && !mounted(p.point)
+                && matches!(p.role, PropRole::Table | PropRole::Counter)
         }) {
             let h = hash_point(seed ^ 0xc17c, prop.point);
             let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(prop.facing));

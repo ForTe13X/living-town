@@ -156,3 +156,32 @@ fn collector_frontages_keep_the_old_streets_and_house_two_distinct_gallery_progr
         assert_eq!(achieved, [true, true], "seed {seed}");
     }
 }
+
+#[test]
+fn a_collector_can_serve_both_a_town_and_its_rural_extension() {
+    use MotelDistrictFit::{SparseCollector, TownCollector};
+    for (seed, version) in [(99173, 300), (573114, 215)] {
+        let world = RegionalWorld::with_version(seed, version).unwrap();
+        let sites = world.motels();
+        let (town, outer) = sites
+            .iter()
+            .filter(|m| m.district_fit == Some(TownCollector))
+            .find_map(|town| {
+                sites
+                    .iter()
+                    .find(|r| r.district_fit == Some(SparseCollector) && r.road == town.road)
+                    .map(|r| (town, r))
+            })
+            .unwrap_or_else(|| panic!("missing shared collector for {seed} in v{version}"));
+        assert_eq!(town.settlement, outer.settlement);
+        assert!(town.approach_metres < outer.approach_metres);
+        for site in [town, outer] {
+            assert!(world.road_link_covers(site.road[0], site.road[1], site.street));
+            assert_eq!(world.tile(site.street).terrain, Terrain::Road);
+        }
+        let dense = world.motel_district_measurements(town);
+        let sparse = world.motel_district_measurements(outer);
+        assert!(dense.neighbors_within_50 >= 6 && dense.neighbors_within_150 >= 25);
+        assert!(sparse.neighbors_within_50 == 1 && sparse.neighbors_within_150 <= 3);
+    }
+}

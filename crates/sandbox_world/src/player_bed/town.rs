@@ -14,11 +14,7 @@ fn access(fx: &NonGridInteriorFixtures, rest: BedRest) -> bool {
 impl Sandbox {
     pub(crate) fn can_take_town_bed(&self, agent: AgentId, at: StoreyPosition) -> bool {
         let here = self.agent_position(agent);
-        if here.level != at.level
-            || self.player_resting_on(at)
-            || self.actor_custody.beds.values().any(|x| x.head == at)
-            || self.resident_at(at)
-        {
+        if here.level != at.level || self.bed_occupied(at) || self.resident_at(at) {
             return false;
         }
         let Some((_, fx)) = self.resolve_non_grid_at(here.point) else {

@@ -31,20 +31,16 @@ pub(super) fn emit_chunk_citadel(
     region: &RegionalWorld,
     coord: ChunkCoord,
 ) {
-    if !region.features().geology_v3 {
+    let Some(plan) = region.citadel().filter(|p| p.owner_chunk == coord) else {
         return;
-    }
-    let plan = worldgen::citadel::peak_castle_for_seed(region.seed());
-    if plan.owner_chunk != coord {
-        return;
-    }
+    };
     let origin = coord.origin();
     let local_anchor = Vec3::new(
         (plan.anchor.x - origin.x) as f32,
         plan.base_elevation_m,
         (plan.anchor.y - origin.y) as f32,
     );
-    build_peak_castle(geom, &plan, local_anchor);
+    build_peak_castle(geom, plan, local_anchor);
 }
 
 #[inline]

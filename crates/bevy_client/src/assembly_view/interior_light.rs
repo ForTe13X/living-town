@@ -10,6 +10,10 @@ pub(crate) use envelope::shop_window_axis;
 mod exterior;
 #[path = "interior_light/fittings.rs"]
 mod fittings;
+pub(super) mod landings;
+mod occupancy;
+#[cfg(test)]
+pub(super) use occupancy::check_sleeping_room;
 #[path = "interior_light/visibility.rs"]
 mod visibility;
 use visibility::{Mask, RoomShade};
@@ -154,6 +158,7 @@ fn tick_interaction_lights(
 
 pub(crate) fn install(app: &mut App) {
     super::storeys::install_mill_sight(app);
+    super::fittings::illumination::install(app);
     app.init_resource::<InteractionLightPool>()
         .add_plugins((
             MaterialPlugin::<RoomShade>::default(),
@@ -188,6 +193,7 @@ struct Address {
 
 struct Luminaire {
     point: Point,
+    below: Option<StoreyPosition>,
     entity: Entity,
     rect_entity: Option<Entity>,
     rect_lumens: f32,
@@ -211,6 +217,7 @@ struct NonGridLightAddress {
 }
 
 struct NonGridLuminaire {
+    beds: Vec<StoreyPosition>,
     entity: Entity,
     rect_entity: Option<Entity>,
     lumens: f32,
@@ -239,8 +246,10 @@ pub(crate) struct Interior {
     mask: Option<Mask>,
     exterior: Option<exterior::Exterior>,
     grocery_sales: Option<BTreeSet<Point>>,
-    probe: Option<Entity>,
+    probes: Vec<(i8, Entity)>,
     sleeping: bool,
+    occupied_beds: Vec<Point>,
+    lower_beds: Vec<Point>,
     venue_power_on: bool,
     venue_open: bool,
     non_grid: NonGridLightState,
@@ -292,6 +301,36 @@ fn obb_contains_padded(obb: worldgen::OrientedBox, wx: f64, wz: f64, pad_m: f64)
     let lx = dx * c + dz * s;
     let lz = -dx * s + dz * c;
     lx.abs() <= obb.half_extents[0] + pad_m && lz.abs() <= obb.half_extents[1] + pad_m
+}
+
+/// Sample a real outside tile of a generated patio. A point inside the
+/// padded dining room would also pass if all patio handling were removed.
+#[cfg(test)]
+pub(super) fn tavern_with_patio(
+    region: &worldgen::regional::RegionalWorld,
+) -> (&worldgen::RotatedInteriorPlan, Point) {
+    region
+        .urban_ribbon_atlas()
+        .interiors()
+        .iter()
+        .filter(|u| u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern)
+        .find_map(|tavern| {
+            let patio = tavern.patio_obb?;
+            let [x, y] = patio.center.map(|v| v.floor() as i32);
+            let radius = patio.half_extents[0].hypot(patio.half_extents[1]).ceil() as i32;
+            let point = (y - radius..=y + radius)
+                .flat_map(|j| (x - radius..=x + radius).map(move |i| Point::new(i, j)))
+                .filter(|p| {
+                    let a = f64::from(p.x) + 0.5;
+                    let b = f64::from(p.y) + 0.5;
+                    obb_contains_padded(patio, a, b, 0.)
+                        && !obb_contains_padded(tavern.frame.obb, a, b, 0.65)
+                        && region.active_town_building_at(*p, None).is_none()
+                })
+                .min_by_key(|p| (p.x.abs_diff(x) + p.y.abs_diff(y), *p))?;
+            Some((tavern, point))
+        })
+        .expect("tavern with a patio extending beyond the indoor mask")
 }
 
 /// Returns `true` when world horizontal coordinates `(wx, wz)` lie inside any enclosed `v400`
@@ -428,14 +467,9 @@ pub(crate) fn sync_non_grid_lights(
         let minute = world.world_clock().minute_of_day % 1440;
         let venue_open = !non_grid_role_is_commercial_or_civic(role)
             || world.is_venue_open_and_staffed(b.door_world, minute);
-        let sleeping = world.player_bed_rest().is_some()
-            || matches!(
-                world
-                    .agent_routine(world.active_protagonist_id())
-                    .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind)),
-                Some(sandbox_world::routines::atomic::AtomicKind::Sleep)
-            );
-        let scale = non_grid_lamp_intensity_scale(role, power_on, venue_open, sleeping);
+        let sleeping = occupancy::viewer_asleep(world);
+        let scale = non_grid_lamp_intensity_scale(role, power_on, venue_open, false);
+        let night = non_grid_lamp_intensity_scale(role, power_on, venue_open, true);
         let domestic = !non_grid_role_is_commercial_or_civic(role);
         let target_probe = if !power_on {
             28.0
@@ -448,7 +482,7 @@ pub(crate) fn sync_non_grid_lights(
         } else {
             380.0
         };
-        (power_on, venue_open, sleeping, scale, target_probe)
+        (power_on, venue_open, sleeping, scale, night, target_probe)
     };
 
     if ng_state.address != address {
@@ -460,7 +494,7 @@ pub(crate) fn sync_non_grid_lights(
             ..default()
         };
         if let Some(b) = ng_building {
-            let (power_on, venue_open, sleeping, scale, target_probe) = compute_env(b);
+            let (power_on, venue_open, sleeping, scale, night, target_probe) = compute_env(b);
             let root = commands
                 .spawn((
                     NonGridInteriorLight(b.id),
@@ -499,6 +533,8 @@ pub(crate) fn sync_non_grid_lights(
             };
             let shadow_budget = tier.max_shadowed_interior_lamps().min(3);
             for (slot_idx, mount) in mounts.into_iter().enumerate() {
+                let beds = occupancy::town_beds(floor, mount.room, level);
+                let scale = occupancy::town_scale(world, &beds, scale, night);
                 let pos = center + rot * (mount.local + Vec3::Y * lamp_y);
                 let coverage = (mount.area_m2 / 27.).clamp(0.23, 1.);
                 let capped_lumens = (base_lumens * coverage).min(MAX_CEILING_LAMP_LUMENS);
@@ -546,6 +582,7 @@ pub(crate) fn sync_non_grid_lights(
                     (None, 0.0)
                 };
                 ng_state.lamps.push(NonGridLuminaire {
+                    beds,
                     entity: lamp_entity,
                     rect_entity,
                     lumens: capped_lumens,
@@ -599,7 +636,7 @@ pub(crate) fn sync_non_grid_lights(
     let Some(b) = ng_building else {
         return;
     };
-    let (power_on, venue_open, sleeping, scale, target_probe) = compute_env(b);
+    let (power_on, venue_open, sleeping, scale, night, target_probe) = compute_env(b);
     let env_changed = ng_state.power_on != power_on
         || ng_state.venue_open != venue_open
         || ng_state.sleeping != sleeping;
@@ -623,6 +660,7 @@ pub(crate) fn sync_non_grid_lights(
         1.0 - (-dt * 8.0).exp()
     };
     for (rank, lamp) in ng_state.lamps.iter().enumerate() {
+        let scale = occupancy::town_scale(world, &lamp.beds, scale, night);
         if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
             let target = lamp.lumens * scale;
             if (light.intensity - target).abs() > 0.2 {
@@ -694,7 +732,7 @@ impl Interior {
         &mut self,
         commands: &mut Commands,
         root: Entity,
-        point: Point,
+        location: impl Into<landings::Location>,
         position: Vec3,
         lamp: PointLight,
         rect_strip: Option<(f32, f32)>,
@@ -734,8 +772,10 @@ impl Interior {
         } else {
             (None, 0.)
         };
+        let location = location.into();
         self.lamps.push(Luminaire {
-            point,
+            point: location.at,
+            below: location.below,
             entity,
             rect_entity,
             rect_lumens,
@@ -899,11 +939,11 @@ pub(crate) fn update(
 ) {
     let world = &expedition.world;
     let origin = expedition.render_origin;
-    let occupied = world.active_building_plan().zip(
-        world
-            .active_interior()
-            .and_then(|p| p.floor(world.player_level())),
-    );
+    let flight = stairwell::crossing(&expedition);
+    let visible_level = flight.map_or_else(|| world.player_level(), |s| s.upper.level);
+    let occupied = world
+        .active_building_plan()
+        .zip(world.active_interior().and_then(|p| p.floor(visible_level)));
     let rail = |point| {
         use worldgen::regional::LivestockTile::{Fence, Gate};
         matches!(world.worldgen(), WorldSource::Region(region)
@@ -978,12 +1018,14 @@ pub(crate) fn update(
                 .spawn((Transform::default(), Visibility::Inherited))
                 .id();
             state.root = Some(root);
-            let y = FLOOR
-                + storey_elevation(b.kind, f.level)
-                + super::cellar::parcel_pad_y(world, b.id);
-            let height = (storey_elevation(b.kind, f.level + 1)
-                - storey_elevation(b.kind, f.level))
-            .clamp(2.36, 3.85);
+            let base = FLOOR + super::cellar::parcel_pad_y(world, b.id);
+            let elevation = |level| base + storey_elevation(b.kind, level);
+            let clearance = |level| {
+                (storey_elevation(b.kind, level + 1) - storey_elevation(b.kind, level))
+                    .clamp(2.36, 3.85)
+            };
+            let y = elevation(f.level);
+            let height = clearance(f.level);
             // Hall hotels have a saved distinction between a never-seen room and a
             // remembered room behind a shut door. Their own renderer grades that floor.
             let hall = b.kind == BuildingKind::Hotel
@@ -1025,7 +1067,7 @@ pub(crate) fn update(
             }
             let center = |p: Point| Vec3::new((p.x - origin.x) as f32, y, (p.y - origin.y) as f32);
             let exterior = |p| outdoors(p, f.level);
-            let screens = match world.worldgen() {
+            let screens_at = |f: &FloorPlan| match world.worldgen() {
                 WorldSource::Region(region) if b.kind == BuildingKind::Hospital => {
                     region.medical_exam_privacy_edges(b.id, f.level).collect()
                 }
@@ -1037,40 +1079,60 @@ pub(crate) fn update(
                     .unwrap_or_default(),
                 _ => BTreeSet::new(),
             };
+            let mut active_deck = None;
+            let mut lower_deck = None;
+            let screens = screens_at(f);
             if archviz {
-                let market_till = if f.level == 0 && b.kind == BuildingKind::Shop {
-                    super::compound_grocery::fit(world, b)
-                        .map(|fit| fit.checkout.point)
-                        .or_else(|| {
-                            (world.shop_goods_at(b.id) == worldgen::regional::ShopGoods::Groceries)
-                                .then_some(b.door)
-                        })
-                } else {
-                    None
-                };
-                let mut archviz_batch = envelope::build_archviz_shell(
-                    b,
-                    f,
-                    world.seed(),
-                    height,
-                    center,
-                    (exterior, rail),
-                    &screens,
-                    market_till,
-                );
-                let archviz_surfaces = archviz_batch.extract_surfaces();
-                archviz_surfaces.spawn(
-                    &mut commands,
-                    &mut meshes,
-                    &view,
-                    root,
-                    origin,
-                    |cmd, e, _| {
-                        cmd.entity(e).insert(light_layers());
-                    },
-                );
-                if let Some(e) = archviz_batch.spawn(&mut commands, &mut meshes, &view, root) {
-                    commands.entity(e).insert(light_layers());
+                for deck in stairwell::decks(world, f, outdoors) {
+                    if deck.floor.level == f.level {
+                        active_deck = Some(deck);
+                    }
+                    if deck.below_view {
+                        lower_deck = Some(deck);
+                    }
+                    let other_screens;
+                    let screens = if deck.floor.level == f.level {
+                        &screens
+                    } else {
+                        other_screens = screens_at(deck.floor);
+                        &other_screens
+                    };
+                    let f = deck.floor;
+                    let market_till = if f.level == 0 && b.kind == BuildingKind::Shop {
+                        super::compound_grocery::fit(world, b)
+                            .map(|fit| fit.checkout.point)
+                            .or_else(|| {
+                                (world.shop_goods_at(b.id)
+                                    == worldgen::regional::ShopGoods::Groceries)
+                                    .then_some(b.door)
+                            })
+                    } else {
+                        None
+                    };
+                    let mut archviz_batch = envelope::build_archviz_shell(
+                        b,
+                        deck,
+                        world.seed(),
+                        clearance(f.level),
+                        |p| center(p).with_y(elevation(f.level)),
+                        (|p| outdoors(p, f.level), rail),
+                        screens,
+                        market_till,
+                    );
+                    let archviz_surfaces = archviz_batch.extract_surfaces();
+                    archviz_surfaces.spawn(
+                        &mut commands,
+                        &mut meshes,
+                        &view,
+                        root,
+                        origin,
+                        |cmd, e, _| {
+                            cmd.entity(e).insert(light_layers());
+                        },
+                    );
+                    if let Some(e) = archviz_batch.spawn(&mut commands, &mut meshes, &view, root) {
+                        commands.entity(e).insert(light_layers());
+                    }
                 }
             }
             let envelope = envelope::build(
@@ -1116,6 +1178,22 @@ pub(crate) fn update(
             } else {
                 None
             };
+            if let Some(deck) = lower_deck {
+                for (at, source, lamp) in landings::through(world, deck, outdoors, cinema) {
+                    let y = elevation(source.level) + clearance(source.level) - 0.29;
+                    state.add_lamp(
+                        &mut commands,
+                        root,
+                        landings::Location {
+                            at,
+                            below: Some(source),
+                        },
+                        center(source.point).with_y(y),
+                        lamp,
+                        None,
+                    );
+                }
+            }
             let fitted_hotel = super::hotel::fitted_lights(world, b, f.level);
             let landing_sconce = match world.worldgen() {
                 WorldSource::Region(region) if view.live.is_some() => {
@@ -1214,17 +1292,7 @@ pub(crate) fn update(
                     lamp.radius = 0.44;
                     lamp.range = 8.;
                 }
-                if b.domestic_rooms(f.level)
-                    .iter()
-                    .any(|room| points.contains(&room.anchor))
-                {
-                    (lamp.color, lamp.intensity) = if kind == RoomKind::Bath {
-                        (Color::srgb(0.95, 0.98, 1.0), 110_000.)
-                    } else {
-                        (Color::srgb(1.0, 0.92, 0.81), 88_000.)
-                    };
-                    lamp.radius = 0.30;
-                }
+                landings::domestic(b, f.level, kind, &points, &mut lamp);
                 if let Some(halls) = world.cinema_auditoriums() {
                     if kind == RoomKind::Meeting && f.level == 0 {
                         lamp.color = Color::srgb(1., 0.94, 0.88);
@@ -1238,7 +1306,7 @@ pub(crate) fn update(
                         lamp.range = 11.;
                     }
                 }
-                let mut lights = lamp_positions(&points, if has_strip { 6 } else { 5 });
+                let mut lights = landings::ceilings(&points, has_strip, active_deck);
                 if commons
                     .as_ref()
                     .is_some_and(|fit| points.iter().any(|&point| fit.contains(point)))
@@ -1387,8 +1455,20 @@ pub(crate) fn update(
                     None,
                 );
             }
-            // Parallax-corrected interior reflection probe bounding the active floor.
-            if let Some(first) = f.cells.first() {
+            // Bound the indirect light of each visible storey separately.
+            // Reuse the same map while preserving each deck's elevation.
+            let probe_map = bevy::light::EnvironmentMapLight::hemispherical_gradient(
+                &mut images,
+                Color::srgb(0.86, 0.84, 0.79),
+                Color::srgb(0.62, 0.59, 0.53),
+                Color::srgb(0.32, 0.29, 0.25),
+            );
+            for f in std::iter::once(f).chain(lower_deck.map(|deck| deck.floor)) {
+                let Some(first) = f.cells.first() else {
+                    continue;
+                };
+                let y = elevation(f.level);
+                let height = clearance(f.level);
                 let (min_p, max_p) =
                     f.cells
                         .iter()
@@ -1402,12 +1482,6 @@ pub(crate) fn update(
                 let cz = ((min_p.y + max_p.y) as f32 * 0.5) - origin.y as f32;
                 let sx = ((max_p.x - min_p.x + 1) as f32).max(4.0);
                 let sz = ((max_p.y - min_p.y + 1) as f32).max(4.0);
-                let probe_map = bevy::light::EnvironmentMapLight::hemispherical_gradient(
-                    &mut images,
-                    Color::srgb(0.86, 0.84, 0.79),
-                    Color::srgb(0.62, 0.59, 0.53),
-                    Color::srgb(0.32, 0.29, 0.25),
-                );
                 let probe_entity = commands
                     .spawn((
                         bevy::light::LightProbe::default(),
@@ -1417,15 +1491,15 @@ pub(crate) fn update(
                         },
                         bevy::light::ParallaxCorrection::Auto,
                         bevy::light::EnvironmentMapLight {
-                            intensity: 420.0,
-                            ..probe_map
+                            intensity: 0.,
+                            ..probe_map.clone()
                         },
                         Transform::from_xyz(cx, y + height * 0.5, cz)
                             .with_scale(Vec3::new(sx, height, sz)),
                         ChildOf(root),
                     ))
                     .id();
-                state.probe = Some(probe_entity);
+                state.probes.push((f.level, probe_entity));
             }
         }
         if had_mask != state.mask.is_some() && state.mask.is_some() {
@@ -1539,25 +1613,32 @@ pub(crate) fn update(
     let Some((building, floor)) = occupied else {
         return;
     };
-    let eye = world.player();
+    // Simulation changes storey at departure. Resolve visibility on
+    // the deck actually on screen in both directions of travel.
+    let eye = flight.map_or_else(|| world.player(), |s| s.upper.point);
     let open = |p| {
         world.door_open_at(StoreyPosition {
             level: floor.level,
             point: p,
         })
     };
-    let sleeping = world.player_bed_rest().is_some()
-        || matches!(
-            world
-                .agent_routine(world.active_protagonist_id())
-                .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind)),
-            Some(sandbox_world::routines::atomic::AtomicKind::Sleep)
-        );
+    let sleeping = occupancy::viewer_asleep(world);
     let power_on = world.district_utilities_at(building.id).power_on;
     let minute = world.world_clock().minute_of_day % 1440;
     let venue_open = !is_commercial_or_civic_venue(building.kind)
         || world.is_venue_open_and_staffed(building.id, minute);
+    let occupied_beds = occupancy::grid_beds(world, building.id, floor.level);
+    let lower = state
+        .lamps
+        .iter()
+        .find_map(|lamp| lamp.below)
+        .and_then(|s| world.active_storeys()?.floor(s.level));
+    let lower_beds = lower.map_or_else(Vec::new, |f| {
+        occupancy::grid_beds(world, building.id, f.level)
+    });
     let mut changed = restored
+        || state.lower_beds != lower_beds
+        || state.occupied_beds != occupied_beds
         || state.eye != Some(eye)
         || state.sleeping != sleeping
         || state.venue_power_on != power_on
@@ -1575,6 +1656,11 @@ pub(crate) fn update(
         *was = now;
     }
     if changed {
+        let quiet = occupancy::grid_rooms(floor, &occupied_beds);
+        state.occupied_beds = occupied_beds;
+        let quiet_below =
+            lower.map_or_else(BTreeSet::new, |f| occupancy::grid_rooms(f, &lower_beds));
+        state.lower_beds = lower_beds;
         state.eye = Some(eye);
         state.sleeping = sleeping;
         state.venue_power_on = power_on;
@@ -1595,20 +1681,40 @@ pub(crate) fn update(
                 &mut exterior_shades,
             );
         }
-        let lamp_scale = venue_lamp_intensity_scale(building.kind, power_on, venue_open, sleeping);
         let state = &mut *state;
         for lamp in &mut state.lamps {
             let in_range = lamp.point.x.abs_diff(eye.x) + lamp.point.y.abs_diff(eye.y) <= 24;
-            let grocery_fill = state
-                .grocery_sales
-                .as_ref()
-                .is_some_and(|sales| sales.contains(&lamp.point));
+            let grocery_fill = lamp.below.is_none()
+                && state
+                    .grocery_sales
+                    .as_ref()
+                    .is_some_and(|sales| sales.contains(&lamp.point));
             let base_gain = if in_range {
                 super::grocery_section::lamp_gain(seen.contains(&lamp.point), grocery_fill)
             } else {
                 0.
             };
-            lamp.gain = base_gain * lamp_scale;
+            let source = lamp.below.unwrap_or(StoreyPosition {
+                point: lamp.point,
+                level: floor.level,
+            });
+            let rooms = if lamp.below.is_some() {
+                &quiet_below
+            } else {
+                &quiet
+            };
+            let kind = if occupancy::in_dwelling(building, source.level, source.point) {
+                BuildingKind::Apartment
+            } else {
+                building.kind
+            };
+            lamp.gain = base_gain
+                * venue_lamp_intensity_scale(
+                    kind,
+                    power_on,
+                    venue_open,
+                    rooms.contains(&source.point),
+                );
             commands.entity(lamp.entity).insert(if lamp.gain > 0. {
                 Visibility::Inherited
             } else {
@@ -1636,13 +1742,35 @@ pub(crate) fn update(
         }
         for (idx, lamp) in state.lamps.iter().enumerate() {
             let cast = shadowed[idx] || lamp.base_shadow;
-            if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
+            let pcss = tier.uses_pcss();
+            let gain = lamp.gain;
+            let configure = move |light: &mut PointLight| {
                 light.shadow_maps_enabled = cast;
-                light.contact_shadows_enabled = lamp.gain > 0.;
-                light.soft_shadows_enabled = cast && tier.uses_pcss();
+                light.contact_shadows_enabled = gain > 0.;
+                light.soft_shadows_enabled = cast && pcss;
                 light.shadow_depth_bias = INTERIOR_SHADOW_DEPTH_BIAS;
                 light.shadow_normal_bias = INTERIOR_SHADOW_NORMAL_BIAS;
                 light.shadow_map_near_z = INTERIOR_SHADOW_NEAR_Z;
+            };
+            if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
+                configure(&mut light);
+            } else {
+                // A newly spawned storey is still in the command buffer.
+                // Start at its actual gain so walking across the floor
+                // boundary doesn't look like turning the power back on.
+                let (entity, lumens) = (lamp.entity, lamp.lumens);
+                let (strip, rect_lumens) = (lamp.rect_entity, lamp.rect_lumens);
+                commands.queue(move |world: &mut bevy::prelude::World| {
+                    if let Some(mut light) = world.get_mut::<PointLight>(entity) {
+                        configure(&mut light);
+                        light.intensity = lumens * gain;
+                    }
+                    if let Some(id) = strip
+                        && let Some(mut rect) = world.get_mut::<bevy::light::RectLight>(id)
+                    {
+                        rect.intensity = rect_lumens * gain;
+                    }
+                });
             }
             if cast {
                 commands.entity(lamp.entity).insert(light_layers());
@@ -1683,9 +1811,7 @@ pub(crate) fn update(
             }
         }
     }
-    if let Some(probe_entity) = state.probe
-        && let Ok(mut probe) = live_probes.get_mut(probe_entity)
-    {
+    for &(level, probe_entity) in &state.probes {
         let domestic_rest = matches!(
             building.kind,
             BuildingKind::House
@@ -1695,15 +1821,25 @@ pub(crate) fn update(
         );
         let target_probe = if !state.venue_power_on {
             45.0
-        } else if state.sleeping && domestic_rest {
+        } else if state.sleeping && level == world.player_level() && domestic_rest {
             65.0
         } else if is_commercial_or_civic_venue(building.kind) && !state.venue_open {
             115.0
         } else {
             340.0
         };
-        if (probe.intensity - target_probe).abs() > 0.5 {
-            probe.intensity += (target_probe - probe.intensity) * blend;
+        if let Ok(mut probe) = live_probes.get_mut(probe_entity) {
+            if (probe.intensity - target_probe).abs() > 0.5 {
+                probe.intensity += (target_probe - probe.intensity) * blend;
+            }
+        } else {
+            commands.queue(move |world: &mut bevy::prelude::World| {
+                if let Some(mut probe) =
+                    world.get_mut::<bevy::light::EnvironmentMapLight>(probe_entity)
+                {
+                    probe.intensity = target_probe;
+                }
+            });
         }
     }
 }
@@ -2062,12 +2198,7 @@ mod tests {
         let region =
             RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
                 .expect("v400 regional world");
-        let tavern = region
-            .urban_ribbon_atlas()
-            .interiors()
-            .iter()
-            .find(|u| u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern)
-            .expect("OakAndBrassTavern interior");
+        let (tavern, _) = tavern_with_patio(&region);
         let center_xz = tavern.frame.obb.center;
 
         // Exact Plate E (`SeatedDining`) setup: player spawns on an outdoor apron tile outside

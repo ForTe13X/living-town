@@ -9,18 +9,21 @@ use worldgen::{
     storeys::{FloorCellKind, StoreyPosition, plan_building},
 };
 
+mod lease;
+pub(crate) use lease::HomeLease;
 mod rest;
+pub(crate) use rest::town_bed_sides;
 mod vacancies;
-pub(crate) use vacancies::{Listing, UnitIndex};
+pub(crate) use vacancies::{HousingMarket, Listing, UnitIndex};
 const HOUSEHOLD_CAPACITY: usize = 5;
 
-/// Private standing positions in one unit, independent of occupancy and
-/// workplace. The same set determines spawn slots and resident services.
+/// Private standing positions and unobstructed rest places on one floor.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HomeFloor {
     level: i8,
     points: std::sync::Arc<[Point]>,
     rest: std::sync::Arc<[Point]>,
+    extensions: std::sync::Arc<[(Point, Point)]>,
     passages: std::sync::Arc<[Point]>,
 }
 
@@ -32,6 +35,7 @@ impl HomeFloor {
             level,
             points: points.into(),
             rest: Default::default(),
+            extensions: Default::default(),
             passages: Default::default(),
         }
     }
@@ -55,12 +59,27 @@ pub(super) struct DwellingLot {
     pub slots: Vec<StoreyPosition>,
     pub district: Point,
     pub beds: u8,
-    pub floor: HomeFloor,
+    pub lease: HomeLease,
+    site: Option<crate::inhabitants::Address>,
 }
 
 impl DwellingLot {
+    pub(super) fn has_local_household(&self, world: &Sandbox) -> bool {
+        self.site.is_some_and(|entry| {
+            std::iter::once(entry)
+                .chain(self.lease.additional_sites(self.building))
+                .any(|address| world.life.has_occupants(address))
+        })
+    }
+
     pub(super) fn fits(&self, members: usize) -> bool {
-        self.slots.len() >= members && self.floor.rest.len() >= members
+        self.slots.len() >= members && self.lease.capacity() >= members
+    }
+
+    /// Count a deterministic household only when the whole party fits.
+    pub(super) fn planned_population(&self, seed: u64) -> Option<usize> {
+        let n = households::planned_members(seed, self.home, self.beds);
+        self.fits(n).then_some(n)
     }
 }
 
@@ -73,16 +92,27 @@ pub(super) struct HousingStock {
     occupied: FxHashSet<StoreyPosition>,
 }
 
+fn private_floor(fx: &NonGridInteriorFixtures, level: i8) -> bool {
+    use NonGridBuildingRole::{ApartmentBlock, ResidentialHouse};
+    matches!(
+        fx.role.use_on_floor(level),
+        ApartmentBlock | ResidentialHouse
+    )
+}
+
 impl HousingStock {
     fn offer(
         &mut self,
         building: Point,
         district: Point,
-        level: i8,
+        site: Option<crate::inhabitants::Address>,
         beds: u8,
-        floor: HomeFloor,
+        lease: impl Into<HomeLease>,
         points: impl IntoIterator<Item = Point>,
     ) {
+        let lease = lease.into();
+        let floor = lease.entry();
+        let level = floor.level;
         let mut slots = Vec::with_capacity(HOUSEHOLD_CAPACITY);
         for point in points {
             let pos = StoreyPosition { point, level };
@@ -108,18 +138,24 @@ impl HousingStock {
                     slots,
                     district,
                     beds,
-                    floor,
+                    lease,
+                    site,
                 });
                 break;
             }
         }
     }
 
-    pub fn survey_town(&mut self, district: Point, fx: &NonGridInteriorFixtures) {
-        use NonGridBuildingRole::{ApartmentBlock, ResidentialHouse};
+    pub fn survey_town(
+        &mut self,
+        district: Point,
+        b: &worldgen::regional::NonGridBuilding,
+        fx: &NonGridInteriorFixtures,
+    ) {
+        use NonGridBuildingRole::ResidentialHouse;
         for level in 0..fx.storey_count as i8 {
             let role = fx.role.use_on_floor(level);
-            if !matches!(role, ApartmentBlock | ResidentialHouse) {
+            if !private_floor(fx, level) {
                 continue;
             }
             let beds = fx.beds.iter().filter(|a| a.level == level).count();
@@ -137,35 +173,9 @@ impl HousingStock {
             self.offer(
                 fx.door,
                 district,
-                level,
+                None,
                 beds.min(4) as u8,
-                HomeFloor::from_points(
-                    level,
-                    fx.reachable_tiles(level)
-                        .filter(|&p| p != fx.stair_tile && p != fx.entry && p != fx.door)
-                        .collect(),
-                )
-                .with_rest(
-                    |p| {
-                        let floor = fx.floor(level)?;
-                        if floor
-                            .openings
-                            .iter()
-                            .any(|o| p == o.inside || p == o.outside)
-                            || crate::cardinal_neighbors(fx.landing(level), p)
-                        {
-                            return None;
-                        }
-                        if fx.beds.iter().any(|a| a.point == p && a.level == level) {
-                            Some(0)
-                        } else if floor.fitting_at(p).is_some() {
-                            None
-                        } else {
-                            Some(1)
-                        }
-                    },
-                    |a, b| fx.allows_step(level, a, b),
-                ),
+                HomeLease::town(b, fx, level),
                 domestic
                     .chain(fx.reachable_tiles(level))
                     .filter(|&p| p != fx.stair_tile && p != fx.entry && fx.walkable(level, p)),
@@ -199,17 +209,15 @@ impl HousingStock {
         self.offer(
             b.id,
             district,
-            0,
+            None,
             1,
             HomeFloor::from_points(0, standing.clone()).with_rest(
                 |p| {
-                    (!crate::cardinal_neighbors(b.door, p)).then(|| {
-                        u8::from(
-                            !b.room_tiles
-                                .iter()
-                                .any(|&(q, r)| q == p && r == RoomKind::Rest),
-                        )
-                    })
+                    if crate::cardinal_neighbors(b.door, p) {
+                        return None;
+                    }
+                    let (_, room) = b.room_tiles.iter().find(|(q, _)| *q == p)?;
+                    rest::Place::in_room(*room)
                 },
                 |_, _| true,
             ),
@@ -228,13 +236,19 @@ impl HousingStock {
             owned = plan_building(b);
             &owned
         };
-        let mut collect = |level: i8, unit: Option<&[Point]>| {
+        let mut access = rustc_hash::FxHashMap::default();
+        let mut collect = |level: i8, unit: Option<&worldgen::storeys::DwellingPlan>| {
             let Some(floor) = storeys.floor(level) else {
                 return;
             };
             if level < 0 || (level > 0 && !storeys.stairs.iter().any(|s| s.upper.level == level)) {
                 return;
             }
+            let (access, beds) = access.entry(level).or_insert_with(|| {
+                let access = worldgen::furnishing::service::ServiceFloor::new(b, storeys, floor);
+                let beds = access.bed_places(world.seed(), world.generation_version());
+                (access, beds)
+            });
             let mut options = Vec::new();
             let mut rest = 0usize;
             for cell in &floor.cells {
@@ -242,21 +256,13 @@ impl HousingStock {
                     continue;
                 };
                 let point = cell.point;
-                if unit.is_some_and(|cells| cells.binary_search(&point).is_err()) {
+                if unit.is_some_and(|u| u.cells.binary_search(&point).is_err()) {
                     continue;
                 }
                 if room == RoomKind::Rest {
                     rest += 1;
                 }
-                if floor.props.iter().any(|p| p.point == point)
-                    || (level == 0 && b.props.iter().any(|p| p.point == point))
-                    || storeys.domestic_blocks_at(level, point)
-                    || b.domestic_blocks_at(level, point)
-                    || storeys
-                        .stairs
-                        .iter()
-                        .any(|s| s.upper.point == point || s.lower.point == point)
-                {
+                if !access.can_stand(point) || access.landing(point) {
                     continue;
                 }
                 options.push((households::room_slot_priority(room), point.y, point.x));
@@ -270,48 +276,23 @@ impl HousingStock {
             self.offer(
                 b.id,
                 district,
-                level,
-                bedrooms,
-                HomeFloor::from_points(
+                Some(crate::inhabitants::Address::dwelling(
+                    b.id,
                     level,
-                    options.iter().map(|&(_, y, x)| Point::new(x, y)).collect(),
-                )
-                .with_rest(
-                    |p| {
-                        if crate::cardinal_neighbors(b.door, p)
-                            || storeys.stairs.iter().any(|s| {
-                                [s.upper, s.lower].iter().any(|at| {
-                                    at.level == level && crate::cardinal_neighbors(at.point, p)
-                                })
-                            })
-                            || floor.edges.iter().any(|e| {
-                                (e.a == p || e.b == p)
-                                    && matches!(
-                                        e.kind,
-                                        worldgen::storeys::FloorEdgeKind::Door { .. }
-                                    )
-                            })
-                            || [(0, 1), (0, -1), (1, 0), (-1, 0)]
-                                .into_iter()
-                                .any(|(dx, dy)| {
-                                    floor.cell(Point::new(p.x + dx, p.y + dy))
-                                        == Some(FloorCellKind::Door)
-                                })
-                        {
-                            return None;
-                        }
-                        match floor.cell(p)? {
-                            FloorCellKind::Room(RoomKind::Rest) => Some(0),
-                            FloorCellKind::Room(RoomKind::Living) => Some(1),
-                            FloorCellKind::Room(RoomKind::Bath) => None,
-                            _ => Some(2),
-                        }
-                    },
-                    |a, b| {
-                        floor.edge_between(a, b).is_none_or(|e| {
-                            matches!(e.kind, worldgen::storeys::FloorEdgeKind::Door { .. })
-                        })
-                    },
+                    unit.map(|u| u.entrance.point),
+                )),
+                bedrooms,
+                HomeLease::grid(
+                    world,
+                    b,
+                    storeys,
+                    HomeFloor::grid(
+                        b,
+                        storeys,
+                        floor,
+                        beds,
+                        options.iter().map(|&(_, y, x)| Point::new(x, y)).collect(),
+                    ),
                 ),
                 options
                     .into_iter()
@@ -335,7 +316,7 @@ impl HousingStock {
             }
         } else {
             for unit in &b.dwellings {
-                collect(unit.entrance.level, Some(&unit.cells));
+                collect(unit.entrance.level, Some(unit));
             }
         }
     }

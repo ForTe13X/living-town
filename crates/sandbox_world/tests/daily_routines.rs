@@ -148,18 +148,9 @@ fn p5_1_player_agent_zero_parity_encumbrance_wearables_hands_and_vehicles() {
     // Bicycle & Car boarding/alighting via ParkingBay / ParkedVehicle
     let home = world.player();
     let bike_bay = world.parking.register_bay(home, 0, VehicleKind::Bicycle);
-    let work_bay =
-        world
-            .parking
-            .register_bay(Point::new(home.x + 10, home.y), 1, VehicleKind::Bicycle);
     let bike_id = world
         .parking
         .spawn_vehicle(VehicleKind::Bicycle, Some(1), Some(bike_bay), home);
-    let car_bay = world.parking.register_bay(home, 0, VehicleKind::Car);
-    let car_id = world
-        .parking
-        .spawn_vehicle(VehicleKind::Car, Some(1), Some(car_bay), home);
-
     assert_eq!(world.agent_vehicle_mode(AgentId(0)), VehicleMode::Walk);
     assert!(
         world
@@ -171,7 +162,42 @@ fn p5_1_player_agent_zero_parity_encumbrance_wearables_hands_and_vehicles() {
             )
             .is_ok()
     );
-    assert_eq!(world.agent_vehicle_mode(AgentId(0)), VehicleMode::Bicycle);
+    assert_eq!(world.agent_vehicle_mode(pid), VehicleMode::Bicycle);
+    let (dx, dy, metres) = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+        .into_iter()
+        .find_map(|(dx, dy)| {
+            let mut p = home;
+            for distance in 1..=10 {
+                let next = Point::new(p.x + dx, p.y + dy);
+                if next == start_p || !world.can_drive_vehicle_between(p, next) {
+                    break;
+                }
+                if distance >= 4 && world.curb_access(next, VehicleKind::Bicycle).is_some() {
+                    return Some((dx, dy, distance));
+                }
+                p = next;
+            }
+            None
+        })
+        .expect("ride to a clear bicycle bay");
+    let work = Point::new(home.x + dx * metres, home.y + dy * metres);
+    let work_bay = world.parking.register_bay(work, 1, VehicleKind::Bicycle);
+    assert!(
+        !world
+            .execute_action(
+                pid,
+                ActionVerb::AlightVehicle {
+                    bay_id: Some(work_bay)
+                }
+            )
+            .is_ok()
+    );
+    assert_eq!(world.driving_vehicle(), Some(bike_id));
+    assert_eq!(world.player(), home);
+    for _ in 0..metres {
+        assert!(world.drive_vehicle_step_for(pid, dx, dy).moved());
+    }
+    assert_eq!(world.agent_position(pid).point, work);
     assert!(
         world
             .execute_action(
@@ -187,7 +213,12 @@ fn p5_1_player_agent_zero_parity_encumbrance_wearables_hands_and_vehicles() {
         world.parking.vehicles.get(&bike_id).unwrap().bay_id,
         Some(work_bay)
     );
+    assert_eq!(world.parking.vehicles[&bike_id].parked_at, work);
 
+    let car_bay = world.parking.register_bay(start_p, 0, VehicleKind::Car);
+    let car_id = world
+        .parking
+        .spawn_vehicle(VehicleKind::Car, Some(1), Some(car_bay), start_p);
     assert!(
         world
             .execute_action(npc, ActionVerb::BoardVehicle { vehicle_id: car_id })
@@ -455,6 +486,20 @@ fn r2_complete_24h_six_stage_daily_life_coffee_breakfast_transit_leisure_and_con
 
     // Restore power -> test TakeShower (Soap conserved!)
     world.set_district_utilities(true, true);
+    let shower = world
+        .ai_affordances()
+        .affordances_in_building(home)
+        .find(|a| a.kind == AffordanceKind::Shower)
+        .expect("installed shower")
+        .at;
+    assert_eq!(
+        world.start_agent_atomic(agent, AtomicKind::TakeShower),
+        Err(ActionRejectReason::Unavailable)
+    );
+    let k = world.agents.get_kinematic_mut(agent).expect("resident");
+    k.pos_x = shower.point.x;
+    k.pos_y = shower.point.y;
+    k.level = shower.level;
     world
         .start_agent_atomic(agent, AtomicKind::TakeShower)
         .unwrap();
@@ -538,9 +583,18 @@ fn r2_complete_24h_six_stage_daily_life_coffee_breakfast_transit_leisure_and_con
         }
     }
     for act in LeisureActivity::ALL {
-        world
-            .start_agent_atomic(agent, AtomicKind::LeisureActivity(act))
-            .unwrap();
+        let result = world.start_agent_atomic(agent, AtomicKind::LeisureActivity(act));
+        if matches!(
+            act,
+            LeisureActivity::Shopping | LeisureActivity::Restaurants
+        ) {
+            // A home fixture is not an order at a shop or a staffed kitchen.
+            // The purchase, meal, stock and bill are exercised in visits/tests.rs.
+            assert_eq!(result, Err(ActionRejectReason::Unavailable));
+            assert!(world.agent_routine(agent).unwrap().active_atomic.is_none());
+            continue;
+        }
+        result.unwrap_or_else(|err| panic!("failed to start {act:?} with {err:?}"));
         for _ in 0..14 {
             world.step_agent_routine_tick(agent);
         }

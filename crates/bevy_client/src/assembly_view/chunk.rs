@@ -4450,8 +4450,7 @@ mod tests {
         let region =
             RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
                 .expect("v400");
-        // Seed 42 Oak & Brass Tavern (`05_tavern_dining` coordinates).
-        let pt = Point::new(55358, -270028);
+        let (_, pt) = crate::assembly_view::interior_light::tavern_with_patio(&region);
         let world = Sandbox::from_region_at(region, pt).expect("sandbox at tavern");
         let cfg = ChunkBuildConfig {
             kit: Kit::default(),

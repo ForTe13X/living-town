@@ -37,29 +37,6 @@ impl FixturePlacement {
             _ => [full[0] * 4 / 5, full[1]],
         }
     }
-
-    pub fn model_scale(self, role: NonGridBuildingRole) -> [f32; 2] {
-        if !self.compact {
-            return [1., 1.];
-        }
-        if self.kind == Bed && role != NonGridBuildingRole::ClinicApothecary {
-            return [0.75, 1.];
-        }
-        let compact = Self::size_mm(self.kind, role, true);
-        let standard = Self::size_mm(self.kind, role, false);
-        std::array::from_fn(|i| compact[i] as f32 / standard[i] as f32)
-    }
-
-    /// Origin of the detailed furniture model, relative to its reserved box.
-    pub fn model_offset_mm(self, role: NonGridBuildingRole) -> Local {
-        match self.kind {
-            Bed if !self.compact && role != NonGridBuildingRole::ClinicApothecary => [-200, 0],
-            DiningSeat => [0, -160],
-            EntertainmentSeat => [0, -220],
-            ArcadeCabinet => [0, -75],
-            _ => [0, 0],
-        }
-    }
 }
 
 // The planner may sacrifice a second chair or a shelf in a tight bay.
@@ -291,7 +268,10 @@ pub(super) fn prepare<'a>(p: &'a Plate, floor: &TownFloor) -> Option<Circulation
     }
     // Refining a furnished plan must preserve every existing use.
     for item in &floor.fixtures {
-        if !paths.protect(p.index(item.point)) {
+        let i = p.index(item.point);
+        if (item.needs_working_side() && floor.fit_side(item, p.nodes[i].local, None).is_none())
+            || !paths.protect(i)
+        {
             return None;
         }
     }
@@ -515,15 +495,16 @@ fn place(
             ..
         }) = pending.pop()?;
         let bounds = FloorRect { min, max };
-        if reserve(floor, paths, i, bounds) {
-            return Some(FixturePlacement {
-                kind,
-                point: p.nodes[i].point,
-                room,
-                quarter_turns,
-                compact,
-                bounds,
-            });
+        let fitting = FixturePlacement {
+            kind,
+            point: p.nodes[i].point,
+            room,
+            quarter_turns,
+            compact,
+            bounds,
+        };
+        if reserve(floor, paths, i, &fitting) {
+            return Some(fitting);
         }
     }
 }
@@ -532,9 +513,10 @@ pub(super) fn reserve(
     floor: &TownFloor,
     paths: &mut Circulation<'_>,
     i: usize,
-    bounds: FloorRect,
+    fitting: &FixturePlacement,
 ) -> bool {
     let p = paths.plate;
+    let bounds = fitting.bounds;
     // Keep the hand reach from standing position to fitting clear in
     // both directions, even for a shallow shelf in a narrow recess.
     if floor
@@ -547,5 +529,7 @@ pub(super) fn reserve(
     {
         return false;
     }
-    paths.reserve(bounds, Some(i))
+    (!fitting.needs_working_side() || floor.fit_side(fitting, p.nodes[i].local, None).is_some())
+        && floor.keeps_working_sides(p, bounds)
+        && paths.reserve(bounds, Some(i))
 }

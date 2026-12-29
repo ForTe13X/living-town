@@ -57,6 +57,14 @@ impl PerishableBatch {
         ((rem * 100) / self.limit_units).min(100) as u8
     }
 
+    pub(super) fn rate(cooled: bool) -> u64 {
+        if cooled { 1 } else { 4 }
+    }
+
+    pub(super) fn decay_rate(&self, has_power: impl FnOnce(Point) -> bool) -> u64 {
+        Self::rate(self.refrigerated && has_power(self.site))
+    }
+
     pub fn is_expired(&self) -> bool {
         self.decay_units >= self.limit_units
     }
@@ -87,6 +95,22 @@ impl SpoilageLedger {
             m.iter()
                 .filter(|(k, _)| k.is_food())
                 .map(|(_, &q)| u32::from(q))
+                .sum()
+        })
+    }
+
+    pub(crate) fn meal_units(&self, site: Point) -> u32 {
+        self.site_stocks.get(&site).map_or(0, |m| {
+            m.iter()
+                .filter_map(|(item, q)| item.supplies_meal().then_some(u32::from(*q)))
+                .sum()
+        })
+    }
+
+    pub(crate) fn ready_servings(&self, site: Point) -> u32 {
+        self.site_stocks.get(&site).map_or(0, |m| {
+            m.iter()
+                .filter_map(|(item, q)| item.ready_to_eat().then_some(u32::from(*q)))
                 .sum()
         })
     }
@@ -222,11 +246,7 @@ impl SpoilageLedger {
             if b.qty == 0 {
                 continue;
             }
-            let rate = if b.refrigerated && has_power(b.site) {
-                1u64
-            } else {
-                4u64
-            };
+            let rate = b.decay_rate(&has_power);
             b.decay_units = b.decay_units.saturating_add(ticks.saturating_mul(rate));
             if b.is_expired() {
                 let spoiled = b.qty;

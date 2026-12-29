@@ -174,6 +174,9 @@ pub enum AtomicKind {
     TreatInjury,
     WatchShow,
     SitQuietly,
+    WashHands,
+    Kitchen(super::MealTask),
+    WashGarment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +196,7 @@ pub struct AtomicSpec {
 pub fn atomic_spec(kind: AtomicKind) -> AtomicSpec {
     use SmallVec as SV;
     match kind {
+        AtomicKind::Kitchen(task) => task.spec(),
         AtomicKind::WakeUp => AtomicSpec {
             kind,
             duration_ticks: 1,
@@ -405,7 +409,7 @@ pub fn atomic_spec(kind: AtomicKind) -> AtomicSpec {
         },
         AtomicKind::WorkShift => AtomicSpec {
             kind,
-            duration_ticks: 15,
+            duration_ticks: 60,
             required_affordance: Some(AffordanceKind::Workstation),
             requires_power: false,
             requires_water: false,
@@ -561,6 +565,33 @@ pub fn atomic_spec(kind: AtomicKind) -> AtomicSpec {
                 ),
             }
         }
+        AtomicKind::WashGarment => AtomicSpec {
+            kind,
+            duration_ticks: crate::laundry::LAUNDRY_WASH_TICKS as u16,
+            required_affordance: Some(AffordanceKind::Vanity),
+            requires_power: false,
+            requires_water: true,
+            item_inputs: SV::new(),
+            item_outputs: SV::new(),
+            need_deltas_per_tick: NeedDeltas::ZERO,
+            interrupt: InterruptPolicy::Yieldable,
+            allows_concurrent_media: false,
+        },
+        AtomicKind::WashHands => AtomicSpec {
+            kind,
+            duration_ticks: 3,
+            required_affordance: Some(AffordanceKind::Vanity),
+            requires_power: false,
+            requires_water: true,
+            item_inputs: SV::new(),
+            item_outputs: SV::new(),
+            need_deltas_per_tick: NeedDeltas {
+                hygiene: 4,
+                ..NeedDeltas::ZERO
+            },
+            interrupt: InterruptPolicy::Yieldable,
+            allows_concurrent_media: false,
+        },
         AtomicKind::BrushTeeth => AtomicSpec {
             kind,
             duration_ticks: 3,
@@ -687,6 +718,8 @@ impl WorkBuffer {
 pub struct ActiveAtomic {
     pub kind: AtomicKind,
     pub started_tick: u64,
+    #[serde(default, skip_serializing_if = "crate::world_time::TickPhase::is_zero")]
+    pub(crate) started_phase: crate::world_time::TickPhase,
     pub remaining_ticks: u16,
     pub total_ticks: u16,
     pub work_buffer: WorkBuffer,
@@ -702,6 +735,42 @@ pub struct ActiveAtomic {
     /// `ATTEND_SCHOOL`, `VISIT_LIBRARY`, `CIVIC_ERRAND`, `DO_LAUNDRY`, `BUY_APPAREL`, `RELIEVE_STRESS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atomic_code_override: Option<u8>,
+}
+
+/// Exact interval between taking a control and completing the last
+/// simulation tick. The same fraction drives the actor, prop and HUD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionTime {
+    pub elapsed: std::time::Duration,
+    pub remaining: std::time::Duration,
+}
+
+impl ActionTime {
+    pub fn fraction(self) -> f32 {
+        let total = self.elapsed + self.remaining;
+        if total.is_zero() {
+            1.
+        } else {
+            self.elapsed.div_duration_f64(total) as f32
+        }
+    }
+}
+
+impl ActiveAtomic {
+    pub fn timing(&self, world: &crate::Sandbox) -> ActionTime {
+        use crate::WORLD_TICK;
+        // A routine can earn its first tick in the same slice that starts
+        // the job. A direct interaction can start a nanosecond before the
+        // next tick. Neither interval is time spent working at the fitting.
+        let earned = self.total_ticks.saturating_sub(self.remaining_ticks);
+        let age = world.inhabitant_tick().saturating_sub(self.started_tick);
+        let whole = age.min(u64::from(earned)) as u32;
+        let phase = world.tick_phase.duration();
+        ActionTime {
+            elapsed: (WORLD_TICK * whole + phase).saturating_sub(self.started_phase.duration()),
+            remaining: (WORLD_TICK * u32::from(self.remaining_ticks)).saturating_sub(phase),
+        }
+    }
 }
 
 impl ActiveAtomic {

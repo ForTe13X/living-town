@@ -43,6 +43,7 @@ use crate::{
 };
 
 use super::RegionalWorld;
+mod pavilion;
 
 const PLAN_SALT: u64 = 0x51a7_8a01_c3e2_9b4d;
 const MAX_GRAVITY_CHORDS: usize = 160;
@@ -264,12 +265,14 @@ impl ThirdPlaceKind {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThirdPlaceSite {
+    /// Public frontage, including the outdoor entrance to a square.
     pub id: Point,
     pub settlement_id: u32,
     pub kind: ThirdPlaceKind,
     pub min: Point,
     pub max: Point,
     pub spawn_point: Point,
+    /// The enclosed building. An open plaza has a separate service door.
     pub plan: BuildingPlan,
     #[serde(default)]
     pub fixtures: Vec<FixtureSlot>,
@@ -412,15 +415,27 @@ impl UrbanPlanAtlas {
             };
             for (slot, &kind) in kinds.iter().enumerate() {
                 let (w, d) = kind.footprint_m();
-                let used: Vec<(Point, Point)> =
-                    self.third_places.iter().map(|s| (s.min, s.max)).collect();
-                let in_block = world.claim_non_grid_venue_lot(
-                    anchor,
-                    w,
-                    d,
-                    &used,
-                    kind == ThirdPlaceKind::CivicPlaza,
-                );
+                let used: Vec<(Point, Point)> = self
+                    .third_places
+                    .iter()
+                    .map(ThirdPlaceSite::parcel_bounds)
+                    .collect();
+                // Reserve an equal margin on either side of an urban
+                // block so that its public entrance stays put.
+                let margin = if kind.is_open_air() {
+                    pavilion::DEPTH
+                } else {
+                    0
+                };
+                let in_block = world
+                    .claim_non_grid_venue_lot(
+                        anchor,
+                        w,
+                        d + 2 * margin,
+                        &used,
+                        kind == ThirdPlaceKind::CivicPlaza,
+                    )
+                    .map(|p| Point::new(p.x, p.y + margin));
                 if let Some(min) = in_block.or_else(|| {
                     find_clear_third_place_lot(
                         world,
@@ -467,56 +482,34 @@ impl UrbanPlanAtlas {
         self.tp_by_id.get(&id).map(|&i| &self.third_places[i])
     }
 
-    pub(crate) fn tile_at(&self, point: Point, elevation_m: u16) -> Option<Tile> {
+    pub(super) fn ground_at(&self, point: Point) -> Option<super::layer::VenueGround<'_>> {
+        use super::layer::VenueGround;
         let list = self.tp_by_chunk.get(&point.chunk())?;
         for &idx in list {
             let site = &self.third_places[idx];
-            if !site.contains(point) {
-                continue;
+            if site.indoors(point) {
+                return Some(VenueGround::Public(site));
             }
-            if site.kind.is_open_air() {
-                return Some(Tile {
-                    terrain: Terrain::Pavement,
-                    feature: None,
-                    elevation: elevation_m.min(255) as u8,
-                });
+            if site.kind.is_open_air() && site.contains(point) {
+                return Some(VenueGround::Open(Terrain::Pavement));
             }
-            let perimeter = point.x == site.min.x
-                || point.x + 1 == site.max.x
-                || point.y == site.min.y
-                || point.y + 1 == site.max.y;
-            let feature = if point == site.plan.door {
-                Some(Feature::Door)
-            } else if perimeter {
-                Some(Feature::Wall)
-            } else {
-                None
-            };
-            return Some(Tile {
-                terrain: Terrain::Floor,
-                feature,
-                elevation: elevation_m.min(255) as u8,
-            });
         }
         None
     }
+    pub(crate) fn tile_at(&self, point: Point, elevation_m: u16) -> Option<Tile> {
+        self.ground_at(point)
+            .map(|ground| ground.tile(point, elevation_m))
+    }
 
     pub(crate) fn building_at(&self, point: Point) -> Option<Point> {
-        let list = self.tp_by_chunk.get(&point.chunk())?;
-        for &idx in list {
-            let site = &self.third_places[idx];
-            if !site.kind.is_open_air() && site.contains(point) {
-                return Some(site.id);
-            }
-        }
-        None
+        self.ground_at(point).and_then(|ground| ground.owner())
     }
 
     pub(crate) fn append_buildings_in_chunk(&self, coord: ChunkCoord, out: &mut Vec<BuildingPlan>) {
         if let Some(list) = self.tp_by_chunk.get(&coord) {
             for &idx in list {
                 let site = &self.third_places[idx];
-                if !site.kind.is_open_air() {
+                if !site.kind.is_open_air() || site.plan.tiles.iter().any(|p| p.chunk() == coord) {
                     out.push(site.plan.clone());
                 }
             }
@@ -566,8 +559,9 @@ impl UrbanPlanAtlas {
     fn insert_third_place(&mut self, site: ThirdPlaceSite) {
         let idx = self.third_places.len();
         self.tp_by_id.insert(site.id, idx);
-        let c0 = site.min.chunk();
-        let c1 = Point::new(site.max.x - 1, site.max.y - 1).chunk();
+        let (min, max) = site.parcel_bounds();
+        let c0 = min.chunk();
+        let c1 = Point::new(max.x - 1, max.y - 1).chunk();
         for cy in c0.y..=c1.y {
             for cx in c0.x..=c1.x {
                 self.tp_by_chunk
@@ -876,16 +870,11 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
     let (w, d) = kind.footprint_m();
     let max = Point::new(min.x + w, min.y + d);
     let door = Point::new(min.x + w / 2, max.y - 1);
-    let spawn_point = if kind.is_open_air() {
-        Point::new(min.x + w / 2, min.y + d / 2 + 4)
-    } else {
-        Point::new(min.x + w / 2, min.y + d / 2 + 1)
-    };
-    // Carve an accessible walled restroom (`RoomKind::Bath`) corner in every third place.
-    let in_bath = |x: i32, y: i32| match kind {
-        ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => x >= max.x - 4 && y <= min.y + 3,
-        ThirdPlaceKind::CivicPlaza => x <= min.x + 3 && y <= min.y + 3,
-    };
+    if kind.is_open_air() {
+        let spawn = Point::new(min.x + w / 2, min.y + d / 2 + 4);
+        return pavilion::square(settlement_id, min, max, door, spawn);
+    }
+    let spawn_point = Point::new(min.x + w / 2, min.y + d / 2 + 1);
     let mut tiles = Vec::with_capacity((w * d) as usize);
     let mut room_tiles = Vec::with_capacity((w * d) as usize);
     let mut cells = Vec::with_capacity((w * d) as usize);
@@ -894,28 +883,25 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
         for x in min.x..max.x {
             let p = Point::new(x, y);
             tiles.push(p);
-            let room = if in_bath(x, y) {
-                RoomKind::Bath
+            let perimeter = x == min.x || y == min.y || x + 1 == max.x || y + 1 == max.y;
+            let cell = if p == door {
+                FloorCellKind::Door
+            } else if perimeter {
+                FloorCellKind::Wall
             } else {
-                match kind {
-                    ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => {
-                        if y <= min.y + 2 {
-                            RoomKind::Kitchen
-                        } else {
-                            RoomKind::Living
-                        }
-                    }
-                    ThirdPlaceKind::CivicPlaza => RoomKind::Circulation,
-                }
+                let room = if x >= max.x - 4 && y <= min.y + 3 {
+                    RoomKind::Bath
+                } else if y <= min.y + 2 {
+                    RoomKind::Kitchen
+                } else {
+                    RoomKind::Living
+                };
+                room_tiles.push((p, room));
+                FloorCellKind::Room(room)
             };
-            room_tiles.push((p, room));
             cells.push(FloorCell {
                 point: p,
-                kind: if p == door {
-                    FloorCellKind::Door
-                } else {
-                    FloorCellKind::Room(room)
-                },
+                kind: cell,
             });
             if y == min.y {
                 edges.push(FloorEdge::new(
@@ -942,35 +928,17 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
             if x + 1 == max.x {
                 edges.push(FloorEdge::new(p, Point::new(max.x, y), FloorEdgeKind::Wall));
             }
-            match kind {
-                ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => {
-                    if x + 1 == max.x - 4 && y <= min.y + 3 {
-                        let right = Point::new(x + 1, y);
-                        let ek = if y == min.y + 2 {
-                            FloorEdgeKind::Door { anchor: right }
-                        } else {
-                            FloorEdgeKind::Wall
-                        };
-                        edges.push(FloorEdge::new(p, right, ek));
-                    }
-                    if y == min.y + 3 && x >= max.x - 4 {
-                        edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
-                    }
-                }
-                ThirdPlaceKind::CivicPlaza => {
-                    if x == min.x + 3 && y <= min.y + 3 {
-                        let right = Point::new(x + 1, y);
-                        let ek = if y == min.y + 2 {
-                            FloorEdgeKind::Door { anchor: p }
-                        } else {
-                            FloorEdgeKind::Wall
-                        };
-                        edges.push(FloorEdge::new(p, right, ek));
-                    }
-                    if y == min.y + 3 && x <= min.x + 3 {
-                        edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
-                    }
-                }
+            if x + 1 == max.x - 4 && y <= min.y + 3 {
+                let right = Point::new(x + 1, y);
+                let ek = if y == min.y + 2 {
+                    FloorEdgeKind::Door { anchor: right }
+                } else {
+                    FloorEdgeKind::Wall
+                };
+                edges.push(FloorEdge::new(p, right, ek));
+            }
+            if y == min.y + 3 && x >= max.x - 4 {
+                edges.push(FloorEdge::new(p, Point::new(x, y + 1), FloorEdgeKind::Wall));
             }
         }
     }
@@ -1079,33 +1047,7 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
             );
             push_fx(Point::new(min.x + 1, min.y + 4), FixtureKind::Radio, 1);
         }
-        ThirdPlaceKind::CivicPlaza => {
-            push_fx(Point::new(min.x + 1, min.y + 1), FixtureKind::Toilet, 1);
-            push_fx(Point::new(min.x + 2, min.y + 1), FixtureKind::Vanity, 2);
-            push_fx(Point::new(min.x + 5, min.y + 4), FixtureKind::StageSeat, 2);
-            push_fx(Point::new(min.x + 10, min.y + 4), FixtureKind::StageSeat, 2);
-            push_fx(Point::new(min.x + 4, min.y + 11), FixtureKind::StageSeat, 0);
-            push_fx(
-                Point::new(min.x + 11, min.y + 11),
-                FixtureKind::StageSeat,
-                0,
-            );
-            push_fx(
-                Point::new(min.x + 12, min.y + 3),
-                FixtureKind::DiningTable,
-                0,
-            );
-            push_fx(
-                Point::new(min.x + 13, min.y + 8),
-                FixtureKind::DiningTable,
-                0,
-            );
-            push_fx(
-                Point::new(min.x + 2, min.y + 8),
-                FixtureKind::BookshopShelf,
-                1,
-            );
-        }
+        ThirdPlaceKind::CivicPlaza => unreachable!("outdoor programme was fitted separately"),
     }
     props.sort_unstable_by_key(|p| p.point);
 
@@ -1126,10 +1068,7 @@ fn build_third_place_site(settlement_id: u32, kind: ThirdPlaceKind, min: Point) 
     }));
     let plan = BuildingPlan {
         id: door,
-        kind: match kind {
-            ThirdPlaceKind::CivicPlaza => BuildingKind::Civic,
-            ThirdPlaceKind::Cafe | ThirdPlaceKind::TavernPub => BuildingKind::Shop,
-        },
+        kind: BuildingKind::Shop,
         storeys: 1,
         door,
         supply: Point::new(min.x + w / 2, min.y + 2),

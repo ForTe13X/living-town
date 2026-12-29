@@ -7,6 +7,8 @@
 pub mod affordances;
 pub mod blackboard;
 pub mod htn;
+pub(crate) mod positions;
+mod refit;
 pub mod social_acting;
 pub mod traits;
 pub mod utility;
@@ -25,7 +27,7 @@ use utility::{
     AiGoal, EmergencyInterrupt, EntertainmentVenue, ScoredDecision, UtilityContext,
     UtilityProfileExt, UtilityScorer,
 };
-use worldgen::{Point, PropRole, storeys::StoreyPosition};
+use worldgen::{Point, PropRole, furnishing::service::FloorFixtures, storeys::StoreyPosition};
 
 /// Snapshot of currently open & accessible venue categories around an agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +430,7 @@ fn affordance_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
     let power = matches!(
         kind,
         AffordanceKind::CoffeeMachine
+            | AffordanceKind::Stove
             | AffordanceKind::Toaster
             | AffordanceKind::Fridge
             | AffordanceKind::Television
@@ -441,6 +444,7 @@ fn affordance_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
     let water = matches!(
         kind,
         AffordanceKind::Shower
+            | AffordanceKind::CoffeeMachine
             | AffordanceKind::Toilet
             | AffordanceKind::Vanity
             | AffordanceKind::LaundryMachine
@@ -453,6 +457,10 @@ fn affordance_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
         | AffordanceKind::Shower
         | AffordanceKind::Vanity
         | AffordanceKind::Bed
+        | AffordanceKind::Stove
+        | AffordanceKind::Fridge
+        | AffordanceKind::CoffeeMachine
+        | AffordanceKind::Toaster
         | AffordanceKind::ClinicBed
         | AffordanceKind::HotelReception
         | AffordanceKind::Workstation
@@ -497,6 +505,18 @@ pub(crate) fn town_requirements(kind: AffordanceKind) -> (bool, bool, u8) {
     (power, water, if seat { 1 } else { slots })
 }
 
+/// A loose dresser or counter in a dwelling does not authorize sales
+/// or paid work. Mixed floors still have a shop outside the lease.
+fn home_furniture(plan: &worldgen::BuildingPlan, p: Point) -> bool {
+    matches!(
+        plan.kind,
+        worldgen::BuildingKind::House | worldgen::BuildingKind::Apartment
+    ) || plan
+        .dwellings
+        .iter()
+        .any(|u| u.entrance.level == 0 && u.cells.binary_search(&p).is_ok())
+}
+
 fn affordance_from_prop(role: PropRole, kind: worldgen::BuildingKind) -> Option<AffordanceKind> {
     Some(match role {
         PropRole::Cot => AffordanceKind::Bed,
@@ -520,26 +540,26 @@ fn affordance_from_prop(role: PropRole, kind: worldgen::BuildingKind) -> Option<
     })
 }
 
-fn register_fixture_slot(
-    affordances: &mut AffordanceRegistry,
+fn register_slots(
+    registry: &mut AffordanceRegistry,
     building: Point,
-    slot: worldgen::config::FixtureSlot,
     level: i8,
+    equipment: &FloorFixtures,
 ) {
-    if let Some(kind) = AffordanceKind::from_fixture(slot.kind) {
+    for slot in &equipment.slots {
+        let Some(kind) = AffordanceKind::from_fixture(slot.kind) else {
+            continue;
+        };
         let (power, water, max_users) = affordance_requirements(kind);
-        affordances.register(
-            kind,
-            StoreyPosition {
-                point: slot.point,
-                level,
-            },
-            building,
-            power,
-            water,
-            100,
-            max_users,
-        );
+        let at = StoreyPosition {
+            point: slot.point,
+            level,
+        };
+        if let Some((side, support)) = equipment.installation_for(slot) {
+            registry.register_installed(kind, side, support, building, power, water);
+        } else {
+            registry.register(kind, at, building, power, water, 100, max_users);
+        }
     }
 }
 
@@ -548,7 +568,7 @@ fn register_fixture_slot(
 fn register_plan_services(
     registry: &mut AffordanceRegistry,
     plan: &worldgen::BuildingPlan,
-    slots: &[worldgen::config::FixtureSlot],
+    equipment: &FloorFixtures,
     score: u16,
     shop: Option<crate::town_business::ShopProgram>,
 ) {
@@ -575,11 +595,24 @@ fn register_plan_services(
             }
         }
     }
-    for &slot in slots {
-        register_fixture_slot(registry, plan.id, slot, 0);
-    }
+    register_slots(registry, plan.id, 0, equipment);
     for prop in &plan.props {
-        if slots.iter().any(|slot| slot.point == prop.point) {
+        if equipment.slots.iter().any(|slot| slot.point == prop.point)
+            || matches!(
+                prop.role,
+                PropRole::Shelf
+                    | PropRole::Counter
+                    | PropRole::Table
+                    | PropRole::Chair
+                    | PropRole::Cot
+            ) && home_furniture(plan, prop.point)
+            || plan.room_tiles.iter().any(|&(p, r)| {
+                p == prop.point
+                    && (r == worldgen::RoomKind::Bath
+                        || r == worldgen::RoomKind::Kitchen
+                            && matches!(prop.role, PropRole::Counter | PropRole::Shelf))
+            })
+        {
             continue;
         }
         if let Some(kind) = affordance_from_prop(prop.role, plan.kind) {
@@ -652,65 +685,114 @@ impl Sandbox {
         let WorldSource::Region(region) = source.as_ref() else {
             return;
         };
+        if let Some((plan, program)) = self.grid_plan(region, building) {
+            Self::publish_building(&mut self.ai_state.affordances, region, &plan, program);
+        }
+    }
 
-        let mut plans = region.buildings_in_chunk(building.chunk());
-        if let Some(plan) = plans.drain(..).find(|b| b.id == building) {
-            let door = plan.door;
-            let program = self.shop_program(&plan);
-            register_plan_services(
-                &mut self.ai_state.affordances,
-                &plan,
-                &region.building_fixtures(&plan),
-                95,
-                program,
-            );
-            if let Some(storeys) = plan.resolved_storeys.as_deref() {
-                for (&level, rooms) in &storeys.domestic_rooms {
-                    for room in rooms {
-                        for fixture in &room.fixtures {
-                            if let Some(kind) = AffordanceKind::from_domestic_role(fixture.role) {
-                                let stand =
-                                    fixture.working.first().copied().unwrap_or(fixture.point);
-                                let (power, water, max_users) = affordance_requirements(kind);
-                                self.ai_state.affordances.register(
-                                    kind,
-                                    StoreyPosition {
-                                        point: stand,
-                                        level,
-                                    },
-                                    building,
-                                    power,
-                                    water,
-                                    110,
-                                    max_users,
-                                );
-                            }
-                        }
-                    }
-                }
-                for (&level, guest_rooms) in &storeys.lodging {
-                    for guest in guest_rooms {
-                        for bed in &guest.beds {
-                            self.ai_state.affordances.register(
-                                AffordanceKind::Bed,
-                                StoreyPosition {
-                                    point: bed.approach,
-                                    level,
-                                },
-                                building,
-                                false,
-                                false,
-                                110,
-                                1,
-                            );
-                        }
-                        for bath_fix in &guest.bath {
-                            let kind = AffordanceKind::from_guest_bath_kind(bath_fix.kind);
+    /// An inspection does not issue service IDs, claim a position, or
+    /// mutate the save. Opening a building publishes the same catalogue.
+    pub(crate) fn survey_grid_services(&self, building: Point) -> Option<AffordanceRegistry> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        let mut catalog = AffordanceRegistry::default();
+        if let Some((plan, program)) = self.grid_plan(region, building) {
+            Self::publish_building(&mut catalog, region, &plan, program);
+        }
+        Some(catalog)
+    }
+
+    /// A saved directory can predate a change in occupancy. Check
+    /// ground-floor tenure when connecting an address, even when there
+    /// is already a live catalogue with claims we must preserve.
+    pub(crate) fn visitor_catalogue(
+        &self,
+        site: Point,
+        indexed: bool,
+    ) -> Option<std::borrow::Cow<'_, AffordanceRegistry>> {
+        use std::borrow::Cow;
+        let live = self.ai_affordances();
+        let mut ads = live.affordances_in_building(site).peekable();
+        let existing = indexed || ads.peek().is_some();
+        if existing {
+            let installed = ads.find(|a| self.visitor_plumbing(a))?;
+            // Town interiors already resolve the use of the individual
+            // storey when identifying the installed fixture.
+            if installed.working.is_none() {
+                return Some(Cow::Borrowed(live));
+            }
+        }
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        let (plan, program) = self.grid_plan(region, site)?;
+        if plan.residential_floor(0) {
+            return None;
+        }
+        if existing {
+            return Some(Cow::Borrowed(live));
+        }
+        let mut survey = AffordanceRegistry::default();
+        Self::publish_building(&mut survey, region, &plan, program);
+        let open = survey
+            .affordances_in_building(site)
+            .any(|a| self.visitor_plumbing(a));
+        open.then_some(Cow::Owned(survey))
+    }
+
+    fn grid_plan(
+        &self,
+        region: &worldgen::regional::RegionalWorld,
+        building: Point,
+    ) -> Option<(
+        worldgen::BuildingPlan,
+        Option<crate::town_business::ShopProgram>,
+    )> {
+        // A town entrance can have the same integer address as a
+        // displaced grid lot. Use the same ownership as walking and
+        // drawing, including a session's pinned starting building.
+        let pinned = self.pinned_legacy_building();
+        if region.is_legacy_building_suppressed(building, pinned) {
+            return None;
+        }
+        let plan = region
+            .active_buildings_in_chunk(building.chunk(), pinned)
+            .into_iter()
+            .find(|p| p.id == building)?;
+        let shop = self.shop_program(&plan);
+        Some((plan, shop))
+    }
+
+    fn publish_building(
+        registry: &mut AffordanceRegistry,
+        region: &worldgen::regional::RegionalWorld,
+        plan: &worldgen::BuildingPlan,
+        program: Option<crate::town_business::ShopProgram>,
+    ) {
+        let building = plan.id;
+        let door = plan.door;
+        let equipment = region.floor_fixtures(plan, 0);
+        register_plan_services(registry, plan, &equipment, 95, program);
+        if let Some(storeys) = plan.resolved_storeys.as_deref() {
+            for floor in storeys.floors.iter().filter(|f| f.level != 0) {
+                let level = floor.level;
+                let equipment = region.floor_fixtures(plan, level);
+                register_slots(registry, building, level, &equipment);
+            }
+            for (&level, rooms) in &storeys.domestic_rooms {
+                for room in rooms {
+                    for fixture in &room.fixtures {
+                        if let Some(kind) = AffordanceKind::from_domestic_role(fixture.role)
+                            && !((kind.washroom() || kind == AffordanceKind::Bed)
+                                && plan.residential_floor(level))
+                        {
+                            let stand = fixture.working.first().copied().unwrap_or(fixture.point);
                             let (power, water, max_users) = affordance_requirements(kind);
-                            self.ai_state.affordances.register(
+                            registry.register(
                                 kind,
                                 StoreyPosition {
-                                    point: bath_fix.slot.point,
+                                    point: stand,
                                     level,
                                 },
                                 building,
@@ -720,55 +802,82 @@ impl Sandbox {
                                 max_users,
                             );
                         }
-                        if let Some(desk) = guest.desk {
-                            self.ai_state.affordances.register(
-                                AffordanceKind::DeskChair,
-                                StoreyPosition {
-                                    point: desk.point,
-                                    level,
-                                },
-                                building,
-                                false,
-                                false,
-                                90,
-                                1,
-                            );
-                        }
                     }
                 }
             }
-            if let Some(venue) = region.building_r2_venue(building) {
-                self.ai_state.affordances.register(
-                    AffordanceKind::for_r2_venue(venue),
-                    StoreyPosition {
-                        point: door,
-                        level: 0,
-                    },
-                    building,
-                    false,
-                    false,
-                    120,
-                    8,
-                );
+            for (&level, guest_rooms) in &storeys.lodging {
+                for guest in guest_rooms {
+                    for bed in &guest.beds {
+                        registry.register(
+                            AffordanceKind::Bed,
+                            StoreyPosition {
+                                point: bed.approach,
+                                level,
+                            },
+                            building,
+                            false,
+                            false,
+                            110,
+                            1,
+                        );
+                    }
+                    for bath_fix in &guest.bath {
+                        let kind = AffordanceKind::from_guest_bath_kind(bath_fix.kind);
+                        let (power, water, max_users) = affordance_requirements(kind);
+                        registry.register(
+                            kind,
+                            StoreyPosition {
+                                point: bath_fix.slot.point,
+                                level,
+                            },
+                            building,
+                            power,
+                            water,
+                            110,
+                            max_users,
+                        );
+                    }
+                    if let Some(desk) = guest.desk {
+                        registry.register(
+                            AffordanceKind::DeskChair,
+                            StoreyPosition {
+                                point: desk.point,
+                                level,
+                            },
+                            building,
+                            false,
+                            false,
+                            90,
+                            1,
+                        );
+                    }
+                }
             }
         }
-
-        // Index ThirdPlaceSite (`Cafe`, `TavernPub`, `CivicPlaza`) fixtures and props.
-        if let Some(tp) = region.third_place_at_building(building) {
-            register_plan_services(
-                &mut self.ai_state.affordances,
-                &tp.plan,
-                &tp.fixtures,
-                105,
-                None,
+        if let Some(venue) = region.building_r2_venue(building) {
+            registry.register(
+                AffordanceKind::for_r2_venue(venue),
+                StoreyPosition {
+                    point: door,
+                    level: 0,
+                },
+                building,
+                false,
+                false,
+                120,
+                8,
             );
+        }
+        // Public gathering points belong to the site. Its furniture has
+        // already passed through the same survey as every other plan.
+        if let Some(tp) = region.third_place_at_building(building) {
             let site_kind = match tp.kind {
                 worldgen::regional::ThirdPlaceKind::Cafe => AffordanceKind::CafeTable,
                 worldgen::regional::ThirdPlaceKind::TavernPub => AffordanceKind::BarCounter,
                 worldgen::regional::ThirdPlaceKind::CivicPlaza => AffordanceKind::ParkBench,
             };
             let (power, water, max_users) = affordance_requirements(site_kind);
-            self.ai_state.affordances.register(
+            registry.register(
                 site_kind,
                 StoreyPosition {
                     point: tp.spawn_point,
@@ -782,15 +891,8 @@ impl Sandbox {
             );
         }
 
-        // Index PlacedVariantSite fixtures, props, and typology anchors.
+        // The typology anchor is independent of its fitted rooms.
         if let Some(mv) = region.modular_variant_at_building(building) {
-            register_plan_services(
-                &mut self.ai_state.affordances,
-                &mv.plan,
-                &mv.fixtures,
-                105,
-                None,
-            );
             let typology_kind = match mv.variant.typology {
                 worldgen::regional::BuildingTypology::Dining => {
                     Some(AffordanceKind::RestaurantTable)
@@ -808,7 +910,7 @@ impl Sandbox {
             };
             if let Some(kind) = typology_kind {
                 let (power, water, max_users) = affordance_requirements(kind);
-                self.ai_state.affordances.register(
+                registry.register(
                     kind,
                     StoreyPosition {
                         point: mv.spawn_point,
@@ -844,6 +946,7 @@ impl Sandbox {
     ) -> usize {
         let building_key = fixtures.door;
         let before = self.ai_state.affordances.len();
+        let mut bed_sides = None;
         // Beds, sinks and shelves are views of this same anchor list.
         for anchor in &fixtures.anchors {
             let at = StoreyPosition {
@@ -854,14 +957,28 @@ impl Sandbox {
                 continue;
             };
             let (power, water, max_users) = town_requirements(kind);
-            self.ai_state.affordances.register(
+            let registry = &mut self.ai_state.affordances;
+            if registry
+                .at_position(at)
+                .any(|a| a.kind == kind && a.building == building_key)
+            {
+                continue;
+            }
+            let working = if kind == AffordanceKind::Bed {
+                bed_sides
+                    .get_or_insert_with(|| crate::housing::town_bed_sides(fixtures))
+                    .get(&at)
+                    .copied()
+            } else {
+                None
+            };
+            registry.declare(
                 kind,
                 at,
                 building_key,
-                power,
-                water,
+                (working, None),
+                (power, water, max_users),
                 110,
-                max_users,
             );
         }
 

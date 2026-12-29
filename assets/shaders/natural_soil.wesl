@@ -6,6 +6,8 @@ import bevy_pbr::render::{
     pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT,
 };
 
+import package::shaders::sward::{pcg_u32, value_noise, meadow, grass_footprint, thatch};
+
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var dry_color: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var dry_normal: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var dry_arm: texture_2d<f32>;
@@ -25,6 +27,7 @@ import bevy_pbr::render::{
 @group(constants::MATERIAL_BIND_GROUP) @binding(16) var<uniform> continuum_meta: ContinuumSoilMeta;
 @group(constants::MATERIAL_BIND_GROUP) @binding(17) var<uniform> soil_weather_season: vec4<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(18) var<uniform> seasonal_turf_tint: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(19) var<uniform> meadow_frame: vec4<f32>;
 
 struct ShorePalette {
     deep: vec4<f32>,
@@ -81,13 +84,6 @@ struct GroundLayer {
     ao_roughness: vec2<f32>,
 };
 
-// Report 59 cross-vendor bit-exact u32 PCG hash for terrain soil micro-tiling parity across NVIDIA & AMD.
-fn pcg_u32(v: u32) -> u32 {
-    let state = v * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
 fn hash22(p: vec2<f32>) -> vec2<f32> {
     let ix = bitcast<u32>(i32(p.x));
     let iy = bitcast<u32>(i32(p.y));
@@ -99,22 +95,8 @@ fn hash22(p: vec2<f32>) -> vec2<f32> {
     );
 }
 
-fn hash21(p: vec2<f32>) -> f32 {
-    let ix = bitcast<u32>(i32(p.x));
-    let iy = bitcast<u32>(i32(p.y));
-    let h = pcg_u32(ix ^ pcg_u32(iy + 0x9e3779b9u));
-    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
-}
-
-fn value_noise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2(1.0, 0.0));
-    let c = hash21(i + vec2(0.0, 1.0));
-    let d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+fn soil_noise(local: vec2<f32>, rate: f32, offset: vec2<f32>) -> f32 {
+    return value_noise(meadow_frame.xy * rate, local * rate + offset);
 }
 
 fn unpack_bc5_normal(rg: vec2<f32>) -> vec3<f32> {
@@ -134,8 +116,8 @@ fn unit_luma_chroma(c: vec3<f32>) -> vec3<f32> {
 
 // Strictly zero-mean luminance-only micro-detail modulation backed purely by integer PCG noise.
 fn pcg_zero_mean_detail_luma(world_xz: vec2<f32>, layer_height: f32) -> f32 {
-    let n_fine = value_noise(world_xz * 2.15 + vec2<f32>(31.7, -19.3)) - 0.5;
-    let n_mid = value_noise(world_xz * 0.73 + vec2<f32>(-13.1, 27.9)) - 0.5;
+    let n_fine = soil_noise(world_xz, 2.125, vec2<f32>(31.7, -19.3)) - 0.5;
+    let n_mid = soil_noise(world_xz, 0.75, vec2<f32>(-13.1, 27.9)) - 0.5;
     let h_centered = clamp(layer_height - 0.5, -0.5, 0.5);
     return clamp(0.11 * n_fine + 0.08 * n_mid + 0.09 * h_centered, -0.18, 0.18);
 }
@@ -347,14 +329,10 @@ fn cliff_axis_world_normal(n_ts: vec3<f32>, axis: u32, wn: vec3<f32>) -> vec3<f3
     return vec3(n_ts.x, n_ts.y, 0.0) * sign(wn.z);
 }
 
-// Wave 16 P31a — `@EvaFrise` `FT DistantGrass v2`-inspired single-noise distant lush grass.
-// Driven purely by our integer-PCG `value_noise` basis (`0` extra texture samplers, zero float sin-hash):
-// - Tangent-projected virtual blade-height parallax (`0.12..0.22 m`) with clump density & root-to-tip micro-AO (`0.68..1.08`).
-// - Seamless FG->Mid->BG envelope (`5..18 m` undergrowth fill -> `18..95 m` full lush relief -> `95..165 m` anti-shimmer taper).
-// - Synchronized rolling gust waves (`world_xz.x * 0.43 + world_xz.y * 0.31 - wind_t * 1.4`) matching `grass_wind.wesl`.
-// - Directional blade-tip normal tilt + live PBR radiance-gated sun-facing backlit translucency.
+// Each virtual layer uses the same tuft field. Offset it by the sightline
+// and prevailing bend so that grazing rays catch tips of the nearer tufts.
 struct FtDistantGrassResult {
-    albedo_tint: vec3<f32>,
+    canopy: vec3<f32>,
     micro_ao: f32,
     roughness_delta: f32,
     normal_tilt_xz: vec2<f32>,
@@ -377,7 +355,6 @@ fn ft_distant_grass_eval(
     rut_dep: f32,
     puddle_w: f32,
     roadside: f32,
-    wind_time_raw: f32,
 ) -> FtDistantGrassResult {
     let neutral = FtDistantGrassResult(
         vec3<f32>(1.0),
@@ -399,90 +376,38 @@ fn ft_distant_grass_eval(
     let surface_keep = (1.0 - 0.75 * clamp(rut_dep, 0.0, 1.0)) * (1.0 - smoothstep(0.15, 0.65, puddle_w));
     let habitat_mask = turf_mask * slope_keep * dry_bank_keep * arid_keep * snow_keep * surface_keep;
 
-    // Seamless FG -> Mid -> BG distance envelope & anti-shimmer filter:
-    // - 5..18 m: gentle undergrowth depth right beneath Ring-1 instanced grass tufts
-    // - 18..95 m: full lush distant grass parallax relief & tuft silhouette grain
-    // - 95..165 m: smooth anti-shimmer attenuation of high-frequency spatial grain
+    if habitat_mask <= 0.001 {
+        return neutral;
+    }
+    let field = meadow(meadow_frame.xy, world_xz);
+    let stand = field.stand;
+    let dormant = clamp(seasonal_turf_tint.a, 0.0, 0.85);
+
+    // Under the individual blades the bed already carries the roots' pigment.
+    // Keep this large-scale structure when high frequency detail falls below a pixel.
+    let turf_strength = habitat_mask * (1.0 - 0.58 * clamp(roadside, 0.0, 1.0));
     let fg_fill = smoothstep(5.0, 18.0, cam_dist);
     let mid_bloom = smoothstep(16.0, 36.0, cam_dist);
     let far_grain_keep = 1.0 - smoothstep(95.0, 165.0, cam_dist);
     let far_macro_keep = 1.0 - smoothstep(175.0, 310.0, cam_dist);
     let nyquist_keep = 1.0 - smoothstep(0.11, 0.24, world_px_size);
-
     let base_ramp = mix(0.36 * fg_fill, 1.0, mid_bloom);
     let detail_strength = habitat_mask * base_ramp * far_grain_keep * nyquist_keep;
     let macro_strength = habitat_mask * base_ramp * far_macro_keep;
-    if macro_strength <= 0.001 {
-        return neutral;
-    }
 
-    // Wrapped continuous wind clock (strictly bounded `[0, 3600)` per G4, phase-locked to `grass_wind.wesl`).
-    let wind_t = max(wind_time_raw, 0.0) % 3600.0;
-    let gust_phase = world_xz.x * 0.43 + world_xz.y * 0.31 - wind_t * 1.4;
-    let ripple_phase = world_xz.x * 1.13 - world_xz.y * 0.89 + wind_t * (1.4 * 1.6);
-    let macro_wind_band = value_noise(world_xz * 0.048 - vec2<f32>(wind_t * 0.11, wind_t * 0.08));
-    let gust_wave = (sin(gust_phase) * 0.65 + sin(ripple_phase) * 0.35) * (0.62 + 0.38 * macro_wind_band);
-    let wind_dir_xz = vec2<f32>(0.8111, 0.5849);
-
-    // Clump-modulated virtual blade canopy height (`0.12..0.22 m`), trimmed gently at verges & winter dormancy.
-    let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
-    let clump_n = value_noise(world_xz * 0.55 + vec2<f32>(7.3, -4.1));
-    let lawn_trim = mix(1.0, 0.64, clamp(roadside, 0.0, 1.0));
-    let season_h = mix(1.0, 0.74, dormant_mix);
-    let blade_height_m = mix(0.12, 0.22, clump_n) * lawn_trim * season_h;
-
-    // Tangent-projected view-ray parallax offset through the virtual grass canopy.
-    let ndotv_raw = clamp(dot(wn, view_dir), 0.0, 1.0);
-    let ndotv = max(ndotv_raw, 0.24);
-    let v_tan = view_dir - wn * dot(view_dir, wn);
-    let ray_step_xz = -v_tan.xz * min(blade_height_m / ndotv, blade_height_m * 2.5);
-    let wind_lean_xz = wind_dir_xz * (gust_wave * blade_height_m * 0.42);
-
-    // Single-noise (`value_noise`) multi-slice virtual blade stratification (`0` extra texture taps).
-    let tuft_scale = 3.35;
-    let p_mid = world_xz + ray_step_xz * 0.5 + wind_lean_xz * 0.45;
-    let p_tip = world_xz + ray_step_xz + wind_lean_xz;
-    let h_root = value_noise(world_xz * tuft_scale);
-    let h_mid = value_noise(p_mid * tuft_scale + vec2<f32>(3.1, -2.7));
-    let h_tip = value_noise(p_tip * tuft_scale + vec2<f32>(3.1, -2.7));
-    let fine_grain = value_noise(p_tip * 6.7 + vec2<f32>(-11.4, 6.2));
-    let grain_mix = mix(0.5, fine_grain, far_grain_keep * nyquist_keep);
-
-    // Volumetric parallax height-slice intersection: grazing rays catch sunlit tips; steep rays expose root thatch.
-    let raw_tip = clamp(h_tip * 0.50 + h_mid * 0.28 + grain_mix * 0.22, 0.0, 1.0);
-    let grazing_canopy = (1.0 - ndotv_raw) * 0.24;
-    let parallax_relief = (h_tip - h_root) * 0.46;
-    let tip_factor = clamp(raw_tip + grazing_canopy + parallax_relief, 0.0, 1.0);
-
-    // Root-to-tip micro-AO (`0.68..1.08`) blended smoothly by `detail_strength` (+ gentle macro clump modulation).
-    let raw_micro_ao = mix(0.68, 1.08, smoothstep(0.12, 0.88, tip_factor));
-    let macro_ao = mix(0.92, 1.04, 0.5 * clump_n + 0.5 * macro_wind_band);
-    let micro_ao = mix(mix(1.0, macro_ao, macro_strength * 0.65), raw_micro_ao, detail_strength);
-
-    // Root-to-tip lush chroma lift synced to `seasonal_turf_tint` + rolling meadow wind streaks.
-    let root_chroma = vec3<f32>(0.84, 0.87, 0.80);
-    let tip_chroma = mix(vec3<f32>(1.05, 1.11, 0.91), vec3<f32>(1.09, 1.04, 0.88), dormant_mix);
-    let blade_tint = mix(root_chroma, tip_chroma, smoothstep(0.15, 0.88, tip_factor));
-    let gust_luma_streak = 1.0 + gust_wave * 0.055 * macro_strength;
-    let albedo_tint = mix(vec3<f32>(1.0), blade_tint, detail_strength * 0.78) * gust_luma_streak;
-
-    // Directional blade-tip normal tilt: synchronized rolling gust wave + micro tuft crown relief.
-    let gust_tilt_xz = vec2<f32>(gust_wave * 0.36, gust_wave * 0.26) * macro_strength;
-    let tuft_tilt_xz = vec2<f32>(h_tip - h_root, h_mid - h_root) * (0.40 * detail_strength);
-    let normal_tilt_xz = gust_tilt_xz + tuft_tilt_xz;
-
-    // Subtle cuticle tip sheen vs matte root thatch roughness shift.
-    let roughness_delta = mix(0.06, -0.10, tip_factor) * detail_strength
-        - max(gust_wave, 0.0) * 0.04 * macro_strength;
-
+    let blade_height = (0.15 + 0.30 * stand) * (1.0 - dormant) * (1.0 - 0.4 * roadside);
+    let grass = thatch(meadow_frame, seasonal_turf_tint, world_xz, field, view_dir,
+        wn, world_px_size, blade_height);
+    let relief = grass.tip;
+    let micro_ao = 1.0 + (mix(0.69, 1.04, relief) - 1.0) * turf_strength;
     return FtDistantGrassResult(
-        albedo_tint,
+        grass.pigment,
         micro_ao,
-        roughness_delta,
-        normal_tilt_xz,
-        tip_factor,
+        (0.07 - 0.16 * relief) * detail_strength,
+        grass.sway * macro_strength + grass.slope * detail_strength,
+        relief,
         macro_strength,
-        max(detail_strength, macro_strength),
+        turf_strength,
     );
 }
 
@@ -502,7 +427,7 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let wp = vertex.world_position.xyz * cliff_scale;
     let dwp_x = dpdx(wp) * lod_bias;
     let dwp_y = dpdy(wp) * lod_bias;
-    let world_px_size = max(length(dpdx(vertex.world_position.xz)), length(dpdy(vertex.world_position.xz)));
+    let world_px_size = grass_footprint(dpdx(vertex.world_position.xz), dpdy(vertex.world_position.xz));
 
     var weights = max(vertex.color - vec4(0.003), vec4(0.0));
     weights /= max(dot(weights, vec4(1.0)), 1e-6);
@@ -512,8 +437,8 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let edge_xz = vertex.world_position.xz;
     let w_peak = max(max(weights.r, weights.g), max(weights.b, weights.a));
     if w_peak < 0.97 {
-        let edge_n = (0.62 * value_noise(edge_xz * 0.68) + 0.38 * value_noise(edge_xz * 1.95 + vec2(5.7, -11.3)) - 0.5) * 0.30;
-        let edge_m = (value_noise(edge_xz * 1.15 + vec2(-8.1, 3.4)) - 0.5) * 0.24;
+        let edge_n = (0.62 * soil_noise(edge_xz, 0.6875, vec2<f32>(0.0)) + 0.38 * soil_noise(edge_xz, 2.0, vec2<f32>(5.7, -11.3)) - 0.5) * 0.30;
+        let edge_m = (soil_noise(edge_xz, 1.125, vec2<f32>(-8.1, 3.4)) - 0.5) * 0.24;
         weights = max(
             vec4(
                 select(0.0, weights.r + edge_n, weights.r > 0.005),
@@ -641,8 +566,9 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     // macro-chrominance blend so close terrain tiles match mid/far horizon soil chroma seamlessly
     // without mip/distance chromaticity drift (pure integer PCG hash, zero extra texture taps).
     let world_xz = vertex.world_position.xz;
-    let macro_n = 0.65 * value_noise(world_xz * 0.031) + 0.35 * value_noise(world_xz * 0.097 + vec2(17.3, -9.1));
-    let cam_dist = length(view.world_position.xyz - vertex.world_position.xyz);
+    let macro_n = 0.65 * soil_noise(world_xz, 0.03125, vec2<f32>(0.0)) + 0.35 * soil_noise(world_xz, 0.09375, vec2<f32>(17.3, -9.1));
+    let cam_dist = select(length(view.world_position.xyz - vertex.world_position.xyz),
+        1.05 / max(abs(view.clip_from_view[1].y), 0.0001), view.clip_from_view[3].w == 1.0);
     let macro_rgb = shared_ring123_macro_chroma(hw, macro_n);
     let macro_luma = max(rec709_luma(macro_rgb), 1e-4);
     let macro_chroma = macro_rgb / macro_luma;
@@ -653,7 +579,7 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let locked_chroma = unit_luma_chroma(mix(scan_chroma, macro_chroma, chroma_lock));
     let base_luma = mix(scan_luma, macro_luma, smoothstep(52.0, 140.0, cam_dist) * 0.42);
     let macro_luma_mod = 1.0 + (macro_n - 0.5) * 0.14;
-    let micro_fade = smoothstep(140.0, 18.0, cam_dist);
+    let micro_fade = 1.0 - smoothstep(18.0, 140.0, cam_dist);
     let detail_luma = pcg_zero_mean_detail_luma(world_xz, ground.height);
     let final_luma = max(base_luma * macro_luma_mod * (1.0 + detail_luma * micro_fade), 0.0);
     ground.albedo = locked_chroma * final_luma;
@@ -780,9 +706,9 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
 
     // Physical wet-shore darkening and organic mossy riparian tint along banks
     if shore_dist > 0.0 && shore_dist < 6.0 && hw.b > 0.25 {
-        let bank_n = 0.6 * value_noise(world_xz * 0.21 + vec2(5.1, -3.7))
-            + 0.4 * value_noise(world_xz * 0.53 - vec2(11.4, 8.2));
-        let moss_w = smoothstep(5.8, 0.35, shore_dist) * smoothstep(0.28, 0.72, bank_n) * hw.b * 0.42;
+        let bank_n = 0.6 * soil_noise(world_xz, 0.21875, vec2<f32>(5.1, -3.7))
+            + 0.4 * soil_noise(world_xz, 0.53125, vec2<f32>(-11.4, -8.2));
+        let moss_w = (1.0 - smoothstep(0.35, 5.8, shore_dist)) * smoothstep(0.28, 0.72, bank_n) * hw.b * 0.42;
         ground.albedo = mix(ground.albedo, ground.albedo * vec3(0.76, 0.96, 0.64), moss_w);
     }
     let exposed = smoothstep(0.0, 1.65, shore_dist);
@@ -834,8 +760,8 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     // Lowland winter snow / cold-snap dusting (`soil_weather_season.z`), carved open by continuum tracks.
     let winter_snow = clamp(soil_weather_season.z, 0.0, 1.0);
     if winter_snow > 0.02 {
-        let snow_n = 0.62 * value_noise(world_xz * 0.22 + vec2<f32>(4.3, -7.1))
-            + 0.38 * value_noise(world_xz * 0.68 - vec2<f32>(12.1, 6.4));
+        let snow_n = 0.62 * soil_noise(world_xz, 0.21875, vec2<f32>(4.3, -7.1))
+            + 0.38 * soil_noise(world_xz, 0.6875, vec2<f32>(-12.1, -6.4));
         let dust_w = clamp(
             winter_snow * smoothstep(0.68, 0.90, wn.y) * (0.58 + 0.42 * snow_n) * (1.0 - 0.72 * continuum_rut_dep),
             0.0,
@@ -857,8 +783,8 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     if eff_wet > 0.01 && shore_dist >= 0.0 {
         let wet_var = 0.56 + 0.44 * macro_n;
         let damp_soil = clamp(eff_wet * wet_var, 0.0, 1.0);
-        let puddle_n = 0.62 * value_noise(world_xz * 0.28 + vec2<f32>(3.7, -5.1))
-            + 0.38 * value_noise(world_xz * 0.82 - vec2<f32>(9.3, 4.2));
+        let puddle_n = 0.62 * soil_noise(world_xz, 0.28125, vec2<f32>(3.7, -5.1))
+            + 0.38 * soil_noise(world_xz, 0.8125, vec2<f32>(-9.3, 4.2));
         let thresh = mix(0.76, 0.54, puddle_cov);
         let flat_ground = smoothstep(0.84, 0.95, wn.y);
         soil_puddle = smoothstep(thresh, thresh + 0.14, puddle_n)
@@ -898,10 +824,11 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         continuum_rut_dep,
         soil_puddle,
         vertex.uv_b.y,
-        soil_weather_season.y,
     );
     if dg.strength > 0.001 {
-        ground.albedo *= dg.albedo_tint * mix(1.0, dg.micro_ao, 0.72);
+        let bed_luma = clamp(rec709_luma(ground.albedo) * 4.0, 0.52, 1.35);
+        let through_grass = dg.canopy * mix(1.0, bed_luma, 0.36) * dg.micro_ao;
+        ground.albedo = mix(ground.albedo, through_grass, dg.strength * 0.94);
         ground.ao_roughness.x = clamp(ground.ao_roughness.x * clamp(dg.micro_ao, 0.68, 1.04), 0.12, 1.08);
         ground.ao_roughness.y = clamp(ground.ao_roughness.y + dg.roughness_delta, 0.18, 0.99);
         world_n = normalize(vec3<f32>(

@@ -125,10 +125,13 @@ fn reception_charges_one_stay_and_only_the_keyed_bed_allows_rest_even_after_relo
             w.agents.set_needs(player, needs);
             let rest = w.start_player_fixture_action(permitted);
             assert!(rest.accepted, "{}", rest.summary);
-            assert_eq!(w.agents.needs_of(player).fatigue, 58);
+            assert_eq!(w.agents.needs_of(player).fatigue, 88);
             assert!(w.player_resting_on(at));
             assert!(!w.start_player_fixture_action(permitted).accepted);
-            assert_eq!(w.agents.needs_of(player).fatigue, 58);
+            assert_eq!(w.agents.needs_of(player).fatigue, 88);
+            w.advance_time(crate::WORLD_TICK * 4);
+            let rested = w.agents.needs_of(player).fatigue;
+            assert!((70..88).contains(&rested));
             let json = w.to_json().expect("JSON");
             let packed = w.to_binary().expect("binary");
             for mut loaded in [
@@ -137,7 +140,9 @@ fn reception_charges_one_stay_and_only_the_keyed_bed_allows_rest_even_after_relo
             ] {
                 assert_eq!(loaded.booked_town_suite(hotel), Some(room));
                 assert!(loaded.player_resting_on(at));
+                assert_eq!(loaded.agents.needs_of(player).fatigue, rested);
                 assert!(loaded.leave_bed());
+                assert!(loaded.agent_fixture_use(player).is_none());
                 assert_eq!(loaded.player(), room.bedside);
                 assert!(loaded.player_bed_rest().is_none());
             }
@@ -173,6 +178,14 @@ fn reception_charges_one_stay_and_only_the_keyed_bed_allows_rest_even_after_relo
                 .is_none()
             };
             assert!(blocked(&w));
+            let enter = crate::actions::ActionVerb::MoveStep {
+                dx: room.opening.inside.x - room.opening.outside.x,
+                dy: room.opening.inside.y - room.opening.outside.y,
+            };
+            let before = w.agent_position(player);
+            assert!(!w.execute_actor_action(visitor, enter).is_ok());
+            assert_eq!(w.agent_position(visitor).point, room.opening.outside);
+            assert_eq!(w.agent_position(player), before);
             assert!(w.local_actor_path(visitor, room.bedside).is_none());
             let b = w.active_non_grid_building().expect("hotel");
             let edges = fx
@@ -194,6 +207,13 @@ fn reception_charges_one_stay_and_only_the_keyed_bed_allows_rest_even_after_relo
             assert!(w.hotel_stay(hotel).is_none());
             assert!(!blocked(&w));
             assert!(w.hotel_register.entrances.is_empty());
+            let at_desk = w.agent_position(player);
+            assert_eq!(
+                w.execute_actor_action(visitor, enter),
+                crate::actions::ActionOutcome::Moved(room.opening.inside)
+            );
+            assert_eq!(w.agent_position(visitor).level, room.level);
+            assert_eq!(w.agent_position(player), at_desk);
             assert_eq!(w.player_cents(), buyer - offer.cost_cents);
             eprintln!(
                 "seed {seed} {} storeys, room {} x{} beds, {} cents",

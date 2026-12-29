@@ -19,6 +19,7 @@ pub(crate) use figure::{CharacterPaletteMaterial, install_palette_material, outf
 mod machine_motion;
 #[path = "inhabited/metalworking.rs"]
 mod metalworking;
+mod occupants;
 #[path = "inhabited/stock.rs"]
 pub(super) mod stock;
 #[path = "inhabited/woodworks.rs"]
@@ -154,6 +155,16 @@ pub(super) struct Section {
     hotel: Option<(HotelLayout, HotelCutaway)>,
 }
 
+/// The same footprint separates interior rigs from street LODs. A storey
+/// number or a nearby address alone does not put someone in a room.
+pub(super) fn on_active_floor(world: &Sandbox, at: StoreyPosition) -> bool {
+    world
+        .active_interior()
+        .and_then(|s| s.floor(at.level))
+        .and_then(|f| f.cell(at.point))
+        .is_some_and(|c| c.walkable())
+}
+
 impl Section {
     pub(super) fn active(
         world: &Sandbox,
@@ -265,6 +276,12 @@ impl Section {
         })
     }
 
+    /// Moveable equipment, its contacts and people all stand on the
+    /// finish. Structural walls and built-in stock retain the slab origin.
+    pub(super) fn finished(&self, at: StoreyPosition, kind: BuildingKind) -> Vec3 {
+        self.base(at, kind) + Vec3::Y * super::room_floors::FINISH_HEIGHT
+    }
+
     pub(super) fn base(&self, at: StoreyPosition, kind: BuildingKind) -> Vec3 {
         Vec3::new(
             (at.point.x - self.origin.x) as f32,
@@ -338,6 +355,9 @@ pub(crate) struct Scene {
     people: BTreeMap<u64, figure::Person>,
     person_pool: Vec<figure::Person>,
     resident_positions: BTreeMap<u64, Point>,
+    site_people: std::collections::BTreeSet<u64>,
+    bed_surfaces: BTreeMap<StoreyPosition, f32>,
+    viewer: Option<sandbox_world::agents::AgentId>,
     was_cc0_cast: bool,
     resident_binds: Option<Handle<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     machinery: Vec<machine_motion::Motion>,
@@ -481,6 +501,8 @@ pub(crate) fn sync(
             );
         }
         scene.resident_positions.clear();
+        scene.site_people.clear();
+        scene.bed_surfaces.clear();
         for machine in scene.machinery.drain(..) {
             commands.entity(machine.root).try_despawn();
         }
@@ -526,11 +548,13 @@ pub(crate) fn sync(
         world,
         grocery_view,
     );
+    if let Some(ref mut bridge) = living_cast {
+        bridge.contacts.clear();
+    }
     let Some(section) = section else {
         scene.resident_positions.clear();
         if let Some(ref mut bridge) = living_cast {
-            bridge.active = false;
-            bridge.residents.clear();
+            occupants::town(&expedition, bridge);
         }
         return;
     };
@@ -845,7 +869,13 @@ pub(crate) fn sync(
     // Route ALL indoor residents (ISO, ArchViz, `proc_interior`, hospital patients, and bed-rest
     // sleepers) through canonical CC0 v3 whenever `LivingResidentCastBridge` is installed.
     let use_cc0_cast = living_cast.is_some();
-    if scene.tick != Some(tick) || refresh_goods || scene.was_cc0_cast != use_cc0_cast {
+    let viewer = world.active_protagonist_id();
+    if scene.tick != Some(tick)
+        || refresh_goods
+        || scene.was_cc0_cast != use_cc0_cast
+        || scene.viewer != Some(viewer)
+    {
+        scene.viewer = Some(viewer);
         let mut previous = std::mem::take(&mut scene.people);
         let previous_positions = std::mem::take(&mut scene.resident_positions);
         if use_cc0_cast {
@@ -887,6 +917,8 @@ pub(crate) fn sync(
             .get_warm(active_protagonist_id)
             .map(|w| w.stable_id)
             .filter(|&sid| sid != 0);
+        scene.site_people.clear();
+        scene.site_people.extend(residents.iter().map(|r| r.id));
         let mut observed: Vec<_> = residents
             .into_iter()
             .filter(|npc| {
@@ -905,6 +937,18 @@ pub(crate) fn sync(
         // categories) so `zeroclip_v14` & WGPU OGC cloth/hair collide cleanly against every seat,
         // table, bench, desk, counter, bed, and transit shelter!
         let floor_furn_sdfs = collect_floor_furn_sdfs(world, section, kind);
+        scene.bed_surfaces.clear();
+        for (point, sdf) in &floor_furn_sdfs {
+            if sdf.kind == worldgen::furnishing::affordance::FurnKind::Bed {
+                let at = StoreyPosition {
+                    point: *point,
+                    level: section.level,
+                };
+                scene
+                    .bed_surfaces
+                    .insert(at, section.base(at, kind).y + sdf.seat_surface_y);
+            }
+        }
         for resident in observed
             .into_iter()
             .take(super::crowd::MAX_LOD0_HERO_ENTITIES)
@@ -1038,6 +1082,9 @@ pub(crate) fn sync(
                 obs.visible = visibility(pt) != Visibility::Hidden;
             }
         }
+        occupants::grid(&expedition, section, kind, &scene, bridge, |p| {
+            visibility(p) != Visibility::Hidden
+        });
     } else {
         for person in scene.people.values_mut() {
             if let Ok(mut current) = visibilities.get_mut(person.root) {

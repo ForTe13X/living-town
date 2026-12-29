@@ -10,6 +10,7 @@ mod hydrology;
 mod lakes;
 pub(crate) mod network;
 mod riparian;
+mod survey;
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -39,6 +40,22 @@ pub use geology::{
 };
 pub use hydrology::RiverReachV2;
 pub use lakes::{InlandWaterBody, Lake, ShoreSite, WaterBodyKind};
+
+/// Keep one slot per cache key. The next successful build replaces stale data.
+pub(crate) fn snapshot_digest(payload: &[u8]) -> blake3::Hash {
+    digest(env!("SL_WORLDGEN_INPUTS"), payload)
+}
+
+fn atlas_digest(payload: &[u8]) -> blake3::Hash {
+    digest(env!("SL_ATLAS_INPUTS"), payload)
+}
+
+fn digest(inputs: &str, payload: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(inputs.as_bytes());
+    hasher.update(payload);
+    hasher.finalize()
+}
 
 /// A failed write, flush or rename must not leave a half-written atlas or region
 /// behind. Create exclusively so that a reused PID cannot overwrite a stale file.
@@ -551,10 +568,10 @@ impl RegionAtlas {
             Err(reason) => {
                 if path.exists() {
                     eprintln!(
-                        "[worldgen] invalid region atlas cache {}: {reason}; removing and rebuilding",
+                        "[worldgen] invalid region atlas cache {}: {reason}; rebuilding",
                         path.display()
                     );
-                    let _ = fs::remove_file(&path);
+                    // Replace on publication. A racing writer may already have refreshed it.
                 }
             }
         }
@@ -625,9 +642,9 @@ impl RegionAtlas {
         if compressed.len() as u64 != payload_len {
             return Err("truncated or trailing cache payload".into());
         }
-        let actual_hash = blake3::hash(compressed);
+        let actual_hash = atlas_digest(compressed);
         if actual_hash.as_bytes() != &expected_hash {
-            return Err("BLAKE3 integrity check failed".into());
+            return Err("generator inputs changed or atlas payload damaged".into());
         }
         let mut decoder = ZlibDecoder::new(compressed).take(MAX_ATLAS_PAYLOAD_BYTES + 1);
         let mut decompressed = Vec::new();
@@ -653,7 +670,7 @@ impl RegionAtlas {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&payload)?;
         let compressed = encoder.finish()?;
-        let hash = blake3::hash(&compressed);
+        let hash = atlas_digest(&compressed);
         static ATLAS_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = ATLAS_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tid_hasher = DefaultHasher::new();
@@ -1535,247 +1552,8 @@ impl RegionAtlas {
         }
     }
 
-    pub fn sample(&self, point: Point) -> Option<RegionSample> {
-        if !Self::contains(point) {
-            return None;
-        }
-        if let Some(lake) = self.lake_at(point) {
-            return Some(RegionSample {
-                terrain: Terrain::Water,
-                land_use: LandUse::Water,
-                settlement: None,
-                road: None,
-                water: true,
-                elevation_m: lake.surface_elevation_m,
-            });
-        }
-        if let Some(body) = self.inland_body_at(point) {
-            return Some(RegionSample {
-                terrain: Terrain::Water,
-                land_use: LandUse::Water,
-                settlement: None,
-                road: None,
-                water: true,
-                elevation_m: (body.pool_stage_cm / 100).max(0) as u16,
-            });
-        }
-        let bin = self.bin(point);
-        let settlement = self.settlement_at(point, bin);
-        let road = bin
-            .roads
-            .iter()
-            .filter_map(|&index| {
-                let (from, to, class) = self.road_segments[index];
-                in_corridor(point, from, to, class.half_width_metres()).then_some(class)
-            })
-            .max();
-        let (water, reach) = self.water_reach_at(point, bin);
-
-        if self.pcg_v2 {
-            let (elev_cm, cliff_possible) = self.base_height_cm_with_cliff_hint(point);
-            let elevation_m = (elev_cm / 100).max(0) as u16;
-            let climate_sample = self.climate_grid().sample(point);
-            let land_use = if water == Water::Channel {
-                LandUse::Water
-            } else if let Some(settlement) = settlement
-                && (!self.macro_v2
-                    || distance_squared(point, settlement.center)
-                        <= i64::from(warped_settlement_radius_m(self.seed, settlement, point))
-                            .pow(2))
-            {
-                settlement_land_macro(self.seed, self.macro_v2, point, settlement)
-            } else if self.lakes.iter().any(|lake| lake.bank_at(point))
-                || self.inland_body_bank_at(point).is_some()
-            {
-                LandUse::Wetland
-            } else if self.geology_v3 {
-                match geology::sample_geology(self.seed, point).biome {
-                    geology::WhittakerBiome::AlpineGlacier => LandUse::Pasture,
-                    geology::WhittakerBiome::SubalpineConifer
-                    | geology::WhittakerBiome::MontanePine
-                    | geology::WhittakerBiome::TemperateBroadleaf => LandUse::Woodland,
-                    geology::WhittakerBiome::RiparianBottomland
-                    | geology::WhittakerBiome::CoastalHeath => LandUse::Wetland,
-                    geology::WhittakerBiome::SandDesert
-                    | geology::WhittakerBiome::RedrockBadlands => LandUse::Wetland,
-                    geology::WhittakerBiome::AridSteppe
-                    | geology::WhittakerBiome::PrairieSavanna => LandUse::Pasture,
-                }
-            } else if self.macro_v2 {
-                countryside_macro_v2(self.seed, point, elevation_m, water, &climate_sample)
-            } else {
-                countryside_with_climate(self.seed, point, elevation_m, water, &climate_sample)
-            };
-            let cliff_min_cm = if self.geology_v3 {
-                26_000
-            } else if self.macro_v2 {
-                19_000
-            } else {
-                3_800
-            };
-            let terrain = if road.is_some() {
-                Terrain::Road
-            } else if self.geology_v3 && water == Water::Dry && settlement.is_none() {
-                let g = geology::sample_geology(self.seed, point);
-                if elev_cm > cliff_min_cm
-                    && cliff_possible
-                    && self.terrain_slope_permille(point) >= ROCK_CLIFF_SLOPE_PERMILLE
-                {
-                    Terrain::Rock
-                } else if matches!(
-                    g.biome,
-                    geology::WhittakerBiome::AlpineGlacier
-                        | geology::WhittakerBiome::RedrockBadlands
-                        | geology::WhittakerBiome::SandDesert
-                ) {
-                    Terrain::Sand
-                } else {
-                    match land_use {
-                        LandUse::Water => Terrain::Water,
-                        LandUse::Woodland => Terrain::Forest,
-                        LandUse::Wetland => Terrain::Sand,
-                        _ => Terrain::Grass,
-                    }
-                }
-            } else if water == Water::Dry
-                && settlement.is_none()
-                && elev_cm > cliff_min_cm
-                && cliff_possible
-                && self.terrain_slope_permille(point) >= ROCK_CLIFF_SLOPE_PERMILLE
-            {
-                Terrain::Rock
-            } else {
-                match land_use {
-                    LandUse::Water => Terrain::Water,
-                    LandUse::Woodland => Terrain::Forest,
-                    LandUse::Wetland => Terrain::Sand,
-                    _ => Terrain::Grass,
-                }
-            };
-            return Some(RegionSample {
-                terrain,
-                land_use,
-                settlement,
-                road,
-                water: water == Water::Channel,
-                elevation_m,
-            });
-        }
-
-        let base_elevation = elevation(self.seed, point, water != Water::Dry);
-        let elevation_m = self
-            .lake_drainage
-            .as_ref()
-            .map_or(base_elevation, |drainage| {
-                let connected = reach.is_some_and(|index| drainage.connects(index));
-                if water == Water::Channel {
-                    return if connected {
-                        drainage.stage(point.y)
-                    } else {
-                        base_elevation
-                    };
-                }
-                let bank = if connected && drainage.adjusts(point.y) {
-                    drainage.stage(point.y) + 1
-                } else {
-                    base_elevation
-                };
-                self.lakes[0].grade_shore(point, bank)
-            });
-        let land_use = if water == Water::Channel {
-            LandUse::Water
-        } else if let Some(settlement) = settlement {
-            settlement_land(point, settlement)
-        } else if self.lakes.iter().any(|lake| lake.bank_at(point)) {
-            LandUse::Wetland
-        } else {
-            countryside(self.seed, point, base_elevation, water)
-        };
-        let terrain = if road.is_some() {
-            Terrain::Road
-        } else {
-            match land_use {
-                LandUse::Water => Terrain::Water,
-                LandUse::Woodland => Terrain::Forest,
-                LandUse::Wetland => Terrain::Sand,
-                _ => Terrain::Grass,
-            }
-        };
-        Some(RegionSample {
-            terrain,
-            land_use,
-            settlement,
-            road,
-            water: water == Water::Channel,
-            elevation_m,
-        })
-    }
-
     fn bin(&self, point: Point) -> &Bin {
         &self.bins[bin_number(bin_x(point.x), bin_y(point.y))]
-    }
-
-    /// Dry terrain outside river floodplains and lake banks, even in settlements.
-    pub fn is_dry_ground(&self, point: Point) -> bool {
-        Self::contains(point)
-            && self.lake_at(point).is_none()
-            && !self.is_inland_water(point)
-            && !self.lakes.iter().any(|lake| lake.bank_at(point))
-            && self.inland_body_bank_at(point).is_none()
-            && self.water_at(point, self.bin(point)) == Water::Dry
-    }
-
-    /// Fast bit-exact pasture/cropland elevation check (equivalent to `sample(p)` + dry/road/settlement
-    /// filters without evaluating `terrain_slope_permille`). Used heavily during airfield siting.
-    pub(crate) fn sample_pasture_elevation(&self, point: Point) -> Option<u16> {
-        if !Self::contains(point)
-            || self.lake_at(point).is_some()
-            || self.is_inland_water(point)
-            || self.lakes.iter().any(|lake| lake.bank_at(point))
-            || self.inland_body_bank_at(point).is_some()
-        {
-            return None;
-        }
-        let bin = self.bin(point);
-        if self.settlement_at(point, bin).is_some() || self.water_at(point, bin) != Water::Dry {
-            return None;
-        }
-        if bin.roads.iter().any(|&index| {
-            let (from, to, class) = self.road_segments[index];
-            in_corridor(point, from, to, class.half_width_metres())
-        }) {
-            return None;
-        }
-        if county::covers(self, point) {
-            return None;
-        }
-        if self.pcg_v2 {
-            let elev_cm = self.base_height_cm(point);
-            let elevation_m = (elev_cm / 100).max(0) as u16;
-            let climate_sample = self.climate_grid().sample(point);
-            let land_use = if self.geology_v3 {
-                match geology::sample_geology(self.seed, point).biome {
-                    geology::WhittakerBiome::AlpineGlacier
-                    | geology::WhittakerBiome::AridSteppe
-                    | geology::WhittakerBiome::PrairieSavanna => LandUse::Pasture,
-                    _ => return None,
-                }
-            } else if self.macro_v2 {
-                countryside_macro_v2(self.seed, point, elevation_m, Water::Dry, &climate_sample)
-            } else {
-                countryside_with_climate(self.seed, point, elevation_m, Water::Dry, &climate_sample)
-            };
-            return matches!(land_use, LandUse::Cropland | LandUse::Pasture).then_some(elevation_m);
-        }
-        let base_elevation = elevation(self.seed, point, false);
-        let land_use = countryside(self.seed, point, base_elevation, Water::Dry);
-        if !matches!(land_use, LandUse::Cropland | LandUse::Pasture) {
-            return None;
-        }
-        let elevation_m = self.lake_drainage.as_ref().map_or(base_elevation, |_| {
-            self.lakes[0].grade_shore(point, base_elevation)
-        });
-        Some(elevation_m)
     }
 
     pub(crate) fn is_unsettled_dry_ground(&self, point: Point) -> bool {
@@ -2141,6 +1919,19 @@ mod tests {
         let loaded =
             RegionAtlas::try_load_cached(&target, 42, 300, 3).expect("reloaded cache must verify");
         assert_eq!(loaded.settlements().len(), atlas.settlements().len());
+
+        // An older producer checksummed these same intact payload bytes
+        // without the generator inputs.
+        let mut bytes = fs::read(&target).unwrap();
+        let header = 8 + 4 + 8 + 4 + 1 + 8;
+        let old = blake3::hash(&bytes[header + 32..]);
+        bytes[header..header + 32].copy_from_slice(old.as_bytes());
+        fs::write(&target, bytes).unwrap();
+        assert!(RegionAtlas::try_load_cached(&target, 42, 300, 3).is_err());
+        atlas
+            .save_cached(&target, 300, 3)
+            .expect("replace obsolete entry");
+        assert!(RegionAtlas::try_load_cached(&target, 42, 300, 3).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

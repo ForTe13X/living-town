@@ -2,7 +2,9 @@
 //! to the working side of one rack, at the current price in that shop.
 use super::*;
 use crate::town_business::{ShelfLine, TownService};
+mod controls;
 use PlayerFixtureActionKind as Action;
+mod grid;
 
 #[derive(Clone, Copy)]
 pub(super) struct FixtureOffer {
@@ -11,10 +13,13 @@ pub(super) struct FixtureOffer {
     pub sale: Option<ShelfLine>,
     pub unavailable: Option<&'static str>,
     pub base_admission: i64,
+    pub shift: Option<crate::routines::employment::Shift>,
     pub room: Option<crate::hotel_reception::RoomOffer>,
+    pub meal: Option<crate::routines::MealTask>,
 }
 
 struct QuoteRequest {
+    from: StoreyPosition,
     kind: Action,
     at: StoreyPosition,
     site: Point,
@@ -23,7 +28,75 @@ struct QuoteRequest {
     sale: Option<ShelfLine>,
 }
 
+impl Action {
+    pub(super) fn paid_work(self) -> bool {
+        matches!(
+            self,
+            Self::Workstation | Self::CleanRestroom | Self::RepairUtility
+        )
+    }
+}
+
 impl Sandbox {
+    pub(super) fn grid_work_offer(
+        &self,
+        agent: AgentId,
+        from: StoreyPosition,
+        site: Point,
+        at: StoreyPosition,
+        service: AffordanceKind,
+    ) -> Option<FixtureOffer> {
+        let role = self.economy.production.role_of(site)?;
+        let kind = map_affordance_to_player_fixture(service, Some(role))?;
+        if !kind.paid_work() || !self.touches_service(from, at, site) {
+            return None;
+        }
+        Some(self.price_offer(
+            agent,
+            QuoteRequest {
+                from,
+                kind,
+                at,
+                site,
+                service,
+                tenant: Some(role),
+                sale: None,
+            },
+        ))
+    }
+
+    /// Return the actual rate behind the current prompt. Clock-in locks
+    /// it against later labor-market changes.
+    pub fn shift_wage_offer(&self, fixture: PlayerUsableFixture) -> Option<i64> {
+        if !fixture.kind.paid_work() {
+            return None;
+        }
+        let id = self.active_protagonist_id();
+        let offer = self.offered_job_at(id, fixture)?;
+        Some(offer.shift?.wage?.cents)
+    }
+
+    pub(super) fn offered_job_at(
+        &self,
+        id: AgentId,
+        fixture: PlayerUsableFixture,
+    ) -> Option<FixtureOffer> {
+        if let Some((_, fx)) = self.resolve_non_grid_at(fixture.at.point) {
+            return self
+                .town_offer(&fx, self.agent_position(id), fixture.at, id)
+                .filter(|o| o.prompt == fixture);
+        }
+        self.ai_affordances()
+            .at_position(fixture.at)
+            .filter(|ad| {
+                ad.building == fixture.building
+                    && ad.is_available_at(self.inhabitant_tick(), Some(id))
+            })
+            .filter_map(|ad| {
+                self.grid_work_offer(id, self.agent_position(id), ad.building, ad.at, ad.kind)
+            })
+            .find(|o| o.prompt == fixture)
+    }
     pub(super) fn town_offer(
         &self,
         fx: &NonGridInteriorFixtures,
@@ -86,11 +159,14 @@ impl Sandbox {
                 unavailable: Some("Check in at reception for this room"),
                 base_admission: 0,
                 room: None,
+                shift: None,
+                meal: None,
             });
         }
         Some(self.price_offer(
             agent,
             QuoteRequest {
+                from,
                 kind,
                 at,
                 site: fx.door,
@@ -148,6 +224,7 @@ impl Sandbox {
         Some(self.price_offer(
             agent,
             QuoteRequest {
+                from: at,
                 kind,
                 at,
                 site,
@@ -160,6 +237,7 @@ impl Sandbox {
 
     fn price_offer(&self, agent: AgentId, request: QuoteRequest) -> FixtureOffer {
         let QuoteRequest {
+            from,
             kind,
             at,
             site,
@@ -170,7 +248,36 @@ impl Sandbox {
         let customer = self.economy_agent_id(agent);
         let mut base_admission = 0;
         let mut room = None;
+        let mut shift = None;
+        let mut meal = None;
         let quote = match kind {
+            Action::Stove
+            | Action::Toaster
+            | Action::Fridge
+            | Action::DiningChair
+            | Action::CoffeeMachine => {
+                self.meal_offer(agent, from, site, at, service).map(|task| {
+                    meal = Some(task);
+                    (task.prompt(), 0)
+                })
+            }
+            Action::Workstation | Action::CleanRestroom | Action::RepairUtility => {
+                if self
+                    .agent_routine(agent)
+                    .is_some_and(|s| s.active_shift.is_some())
+                {
+                    Err("Already on shift")
+                } else if !tenant
+                    .is_some_and(|r| r.is_open_at_minute(self.world_clock().minute_of_day))
+                {
+                    Err("Workplace closed")
+                } else {
+                    self.job_offer(agent, from, site, at, service).map(|job| {
+                        shift = Some(job);
+                        (job.label(), 0)
+                    })
+                }
+            }
             Action::HotelReception => self.reception_offer(agent, site).map(|offer| {
                 room = Some(offer);
                 let label = if offer.returning {
@@ -251,6 +358,8 @@ impl Sandbox {
             base_admission,
             unavailable: quote.err(),
             room,
+            shift,
+            meal,
         }
     }
 

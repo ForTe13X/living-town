@@ -575,11 +575,43 @@ fn fitted_room_routes_turn_around_walls_and_actions_recheck_floor_capacity_and_u
                     .claimed_by
                     .contains(&visitor)
             );
-            assert!(world.abort_agent_atomic(visitor, true));
+            use crate::actions::{ActionOutcome, ActionVerb::MoveStep};
+            let delta = (adjacent.x - target.point.x, adjacent.y - target.point.y);
+            assert!(
+                !world
+                    .execute_actor_action(visitor, MoveStep { dx: 0, dy: 0 })
+                    .is_ok()
+            );
+            assert_eq!(world.agent_fixture_use(visitor).unwrap().at, target);
+            assert_eq!(
+                world.execute_actor_action(
+                    visitor,
+                    MoveStep {
+                        dx: delta.0,
+                        dy: delta.1
+                    }
+                ),
+                ActionOutcome::Moved(adjacent)
+            );
+            assert!(world.agent_fixture_use(visitor).is_none());
+            assert_eq!(
+                world.execute_actor_action(
+                    visitor,
+                    MoveStep {
+                        dx: -delta.0,
+                        dy: -delta.1
+                    }
+                ),
+                ActionOutcome::Moved(target.point)
+            );
+            assert_eq!(world.agent_position(visitor), target);
+            assert_eq!((world.player(), world.player_level()), (adjacent, 1));
             assert!(world.ai_affordances().get(key).unwrap().is_available());
             let outcome = world.start_player_fixture_action(prompt);
             assert!(outcome.accepted, "{outcome:?}");
-            assert!(world.agents.drives_of(player).bladder < 85);
+            assert_eq!(world.agents.drives_of(player).bladder, 85);
+            assert_eq!(world.agent_fixture_use(player).unwrap().at, target);
+            let uses = world.agent_routine(player).unwrap().toiletry_uses;
             assert!(!world.start_fixture_action(visitor, prompt).accepted);
             for mut loaded in [
                 world
@@ -596,10 +628,21 @@ fn fitted_room_routes_turn_around_walls_and_actions_recheck_floor_capacity_and_u
                     Some(key)
                 );
                 assert!(!loaded.start_fixture_action(visitor, prompt).accepted);
-                assert!(loaded.abort_agent_atomic(player, true));
+                for _ in 0..3 {
+                    loaded.step_agent_routine_tick(player);
+                }
+                assert!(loaded.agent_fixture_use(player).is_none());
+                assert!(loaded.player_active_fixture_action().is_none());
+                assert_eq!(loaded.agents.drives_of(player).bladder, 0);
+                let state = loaded.agent_routine(player).unwrap();
+                assert_eq!(state.toiletry_uses, uses + 1);
+                assert!(state.pending_wash_hands);
+                assert!(loaded.ai_affordances().get(key).unwrap().is_available());
                 assert!(loaded.start_fixture_action(visitor, prompt).accepted);
             }
             assert!(world.abort_agent_atomic(player, true));
+            assert_eq!(world.agents.drives_of(player).bladder, 85);
+            assert_eq!(world.agent_routine(player).unwrap().toiletry_uses, uses);
             walk_to(&mut world, fx.stair_tile);
             assert!(world.use_stairs(false));
             walk_to(&mut world, fx.entry);

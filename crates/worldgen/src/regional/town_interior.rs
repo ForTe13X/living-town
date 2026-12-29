@@ -26,6 +26,10 @@ mod wings;
 pub use massing::{BuildingBand, FloorPlate, TownStructure, WallRun};
 mod program;
 mod rooms;
+mod working_side;
+pub use working_side::WorkingSide;
+mod workshop;
+pub use workshop::BenchUse;
 #[cfg(test)]
 mod tests;
 
@@ -105,6 +109,9 @@ pub struct TownFloor {
     /// tickets and power are live state, separate from the sightline plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auditorium: Option<Box<Auditorium>>,
+    /// Only industrial templates have a materials handling plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    benches: Vec<(Point, BenchUse)>,
     /// Cardinal edge bits in the shell's sorted interior_tiles order. Zero
     /// means occupied, too tight, or disconnected from the landing.
     exits: Vec<u8>,
@@ -148,6 +155,7 @@ impl TownFloor {
             core,
             fixtures: vec![],
             auditorium: None,
+            benches: vec![],
             exits: vec![],
         }
     }
@@ -168,6 +176,14 @@ impl TownFloor {
         fitting: &FixturePlacement,
     ) -> Option<TownDepartment> {
         let department = self.department(role, fitting.room)?;
+        if department == TownDepartment::Workshop && fitting.kind == NonGridFixtureKind::Workstation
+        {
+            match self.bench_use(fitting.point) {
+                Some(BenchUse::Intake) => return Some(TownDepartment::Receiving),
+                Some(BenchUse::Packing) => return Some(TownDepartment::Dispatch),
+                _ => {}
+            }
+        }
         if department == TownDepartment::Auditorium
             && fitting.kind == NonGridFixtureKind::StageSeat
             && self.screen_at(fitting.point).is_none()

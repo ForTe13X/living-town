@@ -10,7 +10,7 @@ use crate::{
 };
 use rayon::prelude::*;
 use worldgen::{
-    BuildingKind, BuildingPlan, ChunkCoord, Point,
+    BuildingKind, BuildingPlan, Point,
     config::{CivicArchetypeKind as Civic, R2VenueKind as R2},
     regional::{RegionalWorld, ThirdPlaceKind, VenueCategory},
 };
@@ -43,27 +43,33 @@ impl District {
                 }
             }
             WorldSource::Expedition(outpost) => {
-                let mut seen = rustc_hash::FxHashSet::default();
-                let c = focus.chunk();
-                for ring in 0..=28i32 {
-                    if homes.units.len() >= base {
-                        break;
-                    }
-                    for dy in -ring..=ring {
-                        for dx in -ring..=ring {
-                            if dx.abs().max(dy.abs()) != ring {
-                                continue;
+                // Outposts have one dwelling per sector at most. Count the
+                // actual household draw, excluding units leased earlier, and
+                // stop at the same vacancy reserve used for relocations.
+                let occupied: rustc_hash::FxHashSet<_> = world
+                    .households()
+                    .iter()
+                    .map(|family| family.building)
+                    .collect();
+                let mut needed = target_agents.saturating_sub(world.total_saved_agent_count());
+                let mut vacancies = 0;
+                for b in outpost.nearby_outposts(focus) {
+                    let index = homes.units.len();
+                    homes.survey_outpost(world, focus, &b);
+                    d.grid_site(world, &b);
+                    if !occupied.contains(&b.id)
+                        && let Some(n) = homes
+                            .units
+                            .get(index)
+                            .and_then(|lot| lot.planned_population(world.seed()))
+                    {
+                        if needed == 0 {
+                            vacancies += 1;
+                            if vacancies == super::VACANCY_BUFFER {
+                                break;
                             }
-                            let coord = ChunkCoord::new(c.x + dx, c.y + dy);
-                            if !world.generator.contains_chunk(coord.origin()) {
-                                continue;
-                            }
-                            for b in world.generator.buildings_in_chunk(coord) {
-                                if seen.insert(b.id) {
-                                    homes.survey_outpost(world, focus, &b);
-                                    d.grid_site(world, &b);
-                                }
-                            }
+                        } else {
+                            needed = needed.saturating_sub(n);
                         }
                     }
                 }
@@ -165,7 +171,10 @@ impl District {
             match p.kind {
                 ThirdPlaceKind::Cafe => self.employer(p.id, F::Cafe, true),
                 ThirdPlaceKind::TavernPub => self.employer(p.id, F::Entertainment, true),
-                ThirdPlaceKind::CivicPlaza => self.parks.push(p.id),
+                ThirdPlaceKind::CivicPlaza => {
+                    self.parks.push(p.id);
+                    self.bathrooms.push(p.plan.id);
+                }
             }
         }
         for v in r.venues_v2().iter().filter(|v| retained(v.id)) {
@@ -197,6 +206,12 @@ impl District {
         }
         let site = b.id;
         let hash = |scale| (site.x.wrapping_mul(scale) ^ site.y).unsigned_abs();
+        if b.standalone_washroom() {
+            if !self.bathrooms.contains(&site) {
+                self.bathrooms.push(site);
+            }
+            return;
+        }
         if let Some(shop) = world.shop_program(b) {
             self.add_employer(shop.business(world));
             if shop.checkout.is_some() && self.grid.last() != Some(&site) {
@@ -270,7 +285,9 @@ impl District {
                 let (batch, tail) = remaining.split_at(take);
                 remaining = tail;
                 let open = self.interiors.len() < WALK_IN_PLANS;
-                let need_homes = homes.units.len() < desired;
+                // Survey homes on every opened block, including the far side
+                // of the district when central towers already meet the quota.
+                let need_homes = homes.units.len() < desired || open;
                 let plans: Vec<_> = batch
                     .par_iter()
                     .map(|&&b| {
@@ -306,8 +323,10 @@ impl District {
                     }
                     let role = b.role();
                     if let Some(fx) = fitted {
-                        if domestic && homes.units.len() < desired {
-                            homes.survey_town(town.center, &fx);
+                        if domestic
+                            && (homes.units.len() < desired || self.interiors.len() < WALK_IN_PLANS)
+                        {
+                            homes.survey_town(town.center, &b, &fx);
                         }
                         if self.interiors.len() < WALK_IN_PLANS {
                             self.interiors.push(fx);

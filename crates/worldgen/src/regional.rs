@@ -49,8 +49,8 @@ pub use commercial::{CommercialService, OfficeStaffAccess};
 mod bridges;
 mod grounding;
 pub use grounding::{
-    ApproachSection, ApproachStation, BridgeContact, CableDeck, GroundPatch, RoadDeck,
-    contact_chunk,
+    ApproachSection, ApproachStation, BridgeContact, CableDeck, FrontWalk, GroundPatch, RoadDeck,
+    WalkCourse, WalkFinish, contact_chunk,
 };
 mod civic;
 pub mod landmarks;
@@ -173,6 +173,7 @@ pub use passage_audit::{
     PassageAuditCase, PassageTopologyAudit, PassageTopologyReport, PassageViolation,
     PassageViolationKind, VerticalConnector,
 };
+mod siting;
 pub mod urban_v3_ribbons;
 pub use urban_v3_ribbons::{
     ADA_MAX_CURB_CUT_SLOPE_PCT, ADA_MIN_CURB_CUT_WIDTH_M, BusBayPullout, CivilFurnitureKind,
@@ -1461,10 +1462,10 @@ impl RegionalWorld {
                 Err(reason) => {
                     if path.exists() {
                         eprintln!(
-                            "[worldgen] invalid regional cache {}: {reason}; removing and rebuilding",
+                            "[worldgen] invalid regional cache {}: {reason}; rebuilding",
                             path.display()
                         );
-                        let _ = fs::remove_file(path);
+                        // Publish over it only after rebuilding the complete snapshot.
                     }
                 }
             }
@@ -2164,7 +2165,7 @@ impl RegionalWorld {
                 .urban_plan
                 .third_places()
                 .iter()
-                .map(|s| (s.min, s.max))
+                .map(ThirdPlaceSite::parcel_bounds)
                 .chain(
                     world
                         .modular_variants
@@ -2357,10 +2358,37 @@ impl RegionalWorld {
         })
     }
 
+    /// Lots may already have been queried while siting landmarks. A
+    /// connector can change the legal frontage, attached rows, donors
+    /// and commercial access on the rest of the block. A restored region
+    /// starts with these derived plans empty. Keep both paths equivalent.
+    fn refresh_road_dependent_plans(&mut self) {
+        self.clear_lot_caches();
+        if let Some(mix) = &self.housing_mix {
+            mix.clear();
+        }
+        if let Some(rows) = &self.attached {
+            rows.clear();
+        }
+        if let Some(sides) = &self.side_streets {
+            sides.clear_plans();
+        }
+        if let Some(zones) = &self.zoning {
+            zones.clear_plans();
+        }
+        if let Some(blocks) = &mut self.commercial {
+            blocks.clear_plans();
+        }
+        self.primary_plots = Default::default();
+        self.furnished_houses = self.furnished_houses.take().map(|_| Default::default());
+        self.residential_front_walks = self
+            .residential_front_walks
+            .take()
+            .map(|_| Default::default());
+        self.corner_commons = self.corner_commons.take().map(|_| Default::default());
+    }
+
     fn finish_post_siting_layers(&mut self) -> Option<()> {
-        // Wire megaproject portal connector road legs & graded Alpine Citadel switchback road
-        // into `stitched` (strictly gated on `megaprojects` / `geology_v3` so v215/v300/v400
-        // default worlds stay 100% bit-identical!).
         let mut extra_legs: Vec<(Point, Point, i32)> = Vec::new();
         if self.features.megaprojects {
             extra_legs.extend(self.megaprojects.connector_legs());
@@ -2375,6 +2403,7 @@ impl RegionalWorld {
             && let Some(roads) = self.stitched.as_mut()
         {
             roads.extend_extra_legs(self.atlas.rivers(), extra_legs);
+            self.refresh_road_dependent_plans();
         }
 
         // Base towns and highways retain their serialized identities.
@@ -2964,17 +2993,10 @@ impl RegionalWorld {
         self.resolve_unfitted_corner_tile(point, &mut scratch)
     }
 
-    /// Bit-exact fast path when the caller already verified `studio_at_envelope(point).is_none()`
-    /// and `projected_site_tile(point, sample.elevation_m).is_none()`.
-    pub(super) fn unfitted_base_tile_with_sample(
-        &self,
-        point: Point,
-        sample: RegionSample,
-    ) -> Tile {
-        let mut scratch = TileScratch::for_point();
-        let lot = sample
-            .settlement
-            .and_then(|anchor| self.resolve_lot_at(point, anchor, &mut scratch));
+    /// Resolve the ground and its fittings after accounting for buildings,
+    /// studios and other projected sites. Parcel surveys can rule out lots
+    /// across a whole footprint before materializing its detailed surfaces.
+    fn base_tile(&self, point: Point, sample: RegionSample, lot: Option<BuildingLot>) -> Tile {
         let tile = self.finished_district_tile(point, sample, lot);
         if self.features.pcg_v2 {
             self.rural_parcels
@@ -2997,6 +3019,9 @@ impl RegionalWorld {
         sample: RegionSample,
         scratch: &mut TileScratch<'_>,
     ) -> Tile {
+        if let Some(ground) = self.venue_ground(point) {
+            return ground.tile(point, sample.elevation_m);
+        }
         if let Some(studios) = &scratch.studios {
             if let Some(tile) = studios
                 .iter()
@@ -3014,19 +3039,16 @@ impl RegionalWorld {
                 return tile;
             }
         }
-        if let Some(tile) = self.projected_site_tile(point, sample.elevation_m) {
+        if let Some(tile) = self
+            .layer_registry
+            .remaining_tile(self, point, sample.elevation_m)
+        {
             return tile;
         }
         let lot = sample
             .settlement
-            .and_then(|anchor| self.resolve_lot_at(point, anchor, scratch));
-        let tile = self.finished_district_tile(point, sample, lot);
-        if self.features.pcg_v2 {
-            self.rural_parcels
-                .apply_to_natural_tile_with_sample(&self.atlas, point, sample, tile)
-        } else {
-            tile
-        }
+            .and_then(|anchor| self.resolve_lot_at(point, anchor));
+        self.base_tile(point, sample, lot)
     }
 
     #[inline]
@@ -3054,12 +3076,7 @@ impl RegionalWorld {
         }
     }
 
-    fn resolve_lot_at(
-        &self,
-        point: Point,
-        anchor: Settlement,
-        _scratch: &mut TileScratch<'_>,
-    ) -> Option<BuildingLot> {
+    fn resolve_lot_at(&self, point: Point, anchor: Settlement) -> Option<BuildingLot> {
         let district = self.district(anchor);
         let block = district.block_at(point);
         let ground = if self.features.pcg_v2 {
@@ -3076,7 +3093,14 @@ impl RegionalWorld {
     }
 
     pub fn building_id_at(&self, point: Point) -> Option<Point> {
-        if let Some(id) = self.layer_registry.building_at(self, point) {
+        if let Some(ground) = self.venue_ground(point) {
+            return ground.owner();
+        }
+        self.unreserved_building_id(point)
+    }
+
+    fn unreserved_building_id(&self, point: Point) -> Option<Point> {
+        if let Some(id) = self.layer_registry.remaining_building(self, point) {
             return Some(id);
         }
         if let Some(studio) = self.studio_building_at(point) {
@@ -3085,10 +3109,10 @@ impl RegionalWorld {
         if self.urban.donor_at(point).is_some() || self.tracts.donor_at(point).is_some() {
             return None;
         }
-        self.atlas
-            .sample(point)?
-            .settlement
-            .and_then(|anchor| self.lot_at(point, anchor))
+        if !RegionAtlas::contains(point) {
+            return None;
+        }
+        self.district_lot_at(point)
             .map(|lot| lot.door)
             .or_else(|| self.farmsteads.as_ref()?.building_id_at(point))
     }
@@ -3096,7 +3120,7 @@ impl RegionalWorld {
     /// Access to a fitted two-storey shop and its dwelling, including shared sales entrances.
     /// A front lobby can use an existing street crossing if its sidewalk is across the road.
     pub fn shop_access_at(&self, building_door: Point) -> Option<ShopAccess> {
-        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let anchor = self.atlas.catchment_at(building_door)?;
         let lot = self.lot_at(building_door, anchor)?;
         (lot.door == building_door).then_some(())?;
         self.accessible_shop(lot, anchor)
@@ -3105,7 +3129,7 @@ impl RegionalWorld {
 
     /// District street-centerline block bounds containing a fitted shop (maximum exclusive).
     pub fn shop_block_bounds_at(&self, building_door: Point) -> Option<(Point, Point)> {
-        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let anchor = self.atlas.catchment_at(building_door)?;
         let lot = self.lot_at(building_door, anchor)?;
         if lot.door != building_door || lot.shop_access().is_none() {
             return None;
@@ -3116,7 +3140,7 @@ impl RegionalWorld {
 
     /// The v19 side-passage seed draw for a fitted shop, including archived plans.
     pub fn shop_side_passage_selected_at(&self, building_door: Point) -> Option<bool> {
-        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let anchor = self.atlas.catchment_at(building_door)?;
         let lot = self.lot_at(building_door, anchor)?;
         (lot.door == building_door).then_some(())?;
         lot.shop_side_passage_selected(self.seed)
@@ -3124,7 +3148,7 @@ impl RegionalWorld {
 
     /// Address-selected v33 candidate before the street fit; other draws keep the v19 selection.
     pub fn shop_after_hours_candidate_at(&self, building_door: Point) -> Option<ShopAccessKind> {
-        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let anchor = self.atlas.catchment_at(building_door)?;
         let lot = self.lot_at(building_door, anchor)?;
         (lot.door == building_door).then_some(())?;
         if lot.shop_access()?.is_transverse_rear_court() {
@@ -3137,7 +3161,7 @@ impl RegionalWorld {
     /// A zero mask records a seed-selected parcel whose paired floors do not fit.
     /// Older region versions can be queried to evaluate their original parcels.
     pub fn walkup_candidate_levels(&self, entrance: Point) -> Option<u16> {
-        let anchor = self.atlas.sample(entrance)?.settlement?;
+        let anchor = self.atlas.catchment_at(entrance)?;
         let lot = self.lot_at(entrance, anchor)?;
         if lot.door != entrance {
             return None;
@@ -3149,14 +3173,10 @@ impl RegionalWorld {
     pub fn detached_ground_fixture_at(&self, point: Point) -> bool {
         self.fringe.fixture_at(point)
             || (self.version >= DETACHED_HOUSE_REGION_GENERATOR_VERSION
-                && self
-                    .atlas
-                    .sample(point)
-                    .and_then(|sample| self.lot_at(point, sample.settlement?))
-                    .is_some_and(|lot| {
-                        lot.is_fitted_detached()
-                            && lot.plan().props.iter().any(|prop| prop.point == point)
-                    }))
+                && self.district_lot_at(point).is_some_and(|lot| {
+                    lot.is_fitted_detached()
+                        && lot.plan().props.iter().any(|prop| prop.point == point)
+                }))
     }
 
     /// Fitted fixtures and openings that block ground traversal.
@@ -3172,7 +3192,10 @@ impl RegionalWorld {
     }
 
     pub(super) fn unfitted_corner_ground_blocks_at(&self, point: Point) -> bool {
-        if self.layer_registry.blocks_ground(self, point) {
+        if let Some(ground) = self.venue_ground(point) {
+            return ground.blocks(point);
+        }
+        if self.layer_registry.remaining_blocks(self, point) {
             return true;
         }
         if self.frontage_operation_blocks_at(point) {
@@ -3191,11 +3214,7 @@ impl RegionalWorld {
         if self.version < CELLAR_REGION_GENERATOR_VERSION {
             return self.detached_ground_fixture_at(point);
         }
-        let Some(lot) = self
-            .atlas
-            .sample(point)
-            .and_then(|sample| self.lot_at(point, sample.settlement?))
-        else {
+        let Some(lot) = self.district_lot_at(point) else {
             return false;
         };
         if let Some(cache) = &self.furnished_houses
@@ -3229,7 +3248,7 @@ impl RegionalWorld {
                 });
         }
         if self.version >= SHOP_ACCESS_REGION_GENERATOR_VERSION
-            && let Some(blocks) = lot.shop_fixture_blocks(point)
+            && let Some(blocks) = lot.shop_fixture_blocks(point, self.version)
         {
             return blocks;
         }
@@ -3289,14 +3308,21 @@ impl RegionalWorld {
     pub fn has_fitted_workshop_at(&self, entrance: Point) -> bool {
         self.version >= FITTED_WORKSHOP_EQUIPMENT_REGION_GENERATOR_VERSION
             && self
-                .atlas
-                .sample(entrance)
-                .and_then(|sample| self.lot_at(entrance, sample.settlement?))
+                .district_lot_at(entrance)
                 .is_some_and(|lot| lot.door == entrance && lot.has_fitted_workshop())
     }
 
     fn base_lot(&self, lot: BuildingLot, cellar_selected: bool) -> BuildingPlan {
         let mut plan = lot.plan();
+        if let Some(slots) = lot.street_washroom(self.version)
+            && let Some(floor) = plan
+                .resolved_storeys
+                .as_deref_mut()
+                .and_then(|s| s.floors.iter_mut().find(|f| f.level == 0))
+        {
+            floor.props.extend(slots);
+            plan.props.extend(slots);
+        }
         if cellar_selected
             && plan
                 .tiles
@@ -3324,6 +3350,10 @@ impl RegionalWorld {
             plan.resolved_storeys = Some(Box::new(storeys.to_thin_edge_topology()));
         }
         plan
+    }
+
+    fn district_lot_at(&self, point: Point) -> Option<BuildingLot> {
+        self.lot_at(point, self.atlas.catchment_at(point)?)
     }
 
     fn lot_at(&self, point: Point, anchor: Settlement) -> Option<BuildingLot> {
@@ -3397,11 +3427,7 @@ impl RegionalWorld {
     fn invalidate_lot_caches_for_donors(&self, donors: impl IntoIterator<Item = Point>) {
         let mut evicted = FxHashSet::default();
         for donor in donors {
-            let Some(anchor) = self
-                .atlas
-                .sample(donor)
-                .and_then(|sample| sample.settlement)
-            else {
+            let Some(anchor) = self.atlas.catchment_at(donor) else {
                 continue;
             };
             let key = (anchor.id, self.district(anchor).block_at(donor).key);
@@ -3900,13 +3926,9 @@ impl RegionalWorld {
                             rect.min,
                             Point::new(rect.max.x - 1, rect.max.y - 1),
                         ];
-                        let ok = probes.into_iter().all(|pt| {
-                            self.atlas.sample(pt).is_some_and(|sample| {
-                                !sample.water
-                                    && !uses_regional_corridor(self.stitched.as_ref(), pt, sample)
-                                    && sample.settlement.is_some_and(|site| site.id == anchor.id)
-                            })
-                        });
+                        let ok = probes
+                            .into_iter()
+                            .all(|pt| lot_ground(&self.atlas, self.stitched.as_ref(), anchor, pt));
                         if !ok {
                             continue;
                         }
@@ -5061,15 +5083,19 @@ impl RegionalWorld {
     /// assembly, and Ring-2 distant LOD massing so collision and visuals stay in exact lockstep.
     #[inline]
     pub fn is_legacy_building_suppressed(&self, id: Point, extra_kept: Option<Point>) -> bool {
-        if !self.features.non_grid_towns
+        if (!self.features.non_grid_towns && !self.features.megaprojects)
             || extra_kept == Some(id)
             || self.non_grid_kept_ids.contains(&Some(id))
             || self.third_place_at_building(id).is_some()
+            || self.urban_plan.building_at(id) == Some(id)
             || self.modular_variant_at_building(id).is_some()
         {
             return false;
         }
-        self.non_grid_towns.point_inside_town_core(id, 4.0) || self.rail_uses_legacy_lot(id)
+        self.cable_uses_legacy_lot(id)
+            || (self.features.non_grid_towns
+                && (self.non_grid_towns.point_inside_town_core(id, 4.0)
+                    || self.rail_uses_legacy_lot(id)))
     }
 
     fn cached_legacy_overlaps(&self, legacy_id: Point) -> Arc<FxHashSet<u64>> {
@@ -5615,26 +5641,44 @@ impl RegionalWorld {
     }
 
     pub fn building_fixtures(&self, plan: &BuildingPlan) -> Vec<FixtureSlot> {
-        if let Some(v) = self.venues_v2.by_id(plan.id) {
-            return v.fixtures.clone();
+        self.floor_fixtures(plan, 0).slots
+    }
+
+    pub fn floor_fixtures(
+        &self,
+        plan: &BuildingPlan,
+        level: i8,
+    ) -> crate::furnishing::service::FloorFixtures {
+        if level == 0
+            && let Some(slots) = self.installed_fixtures(plan.id)
+        {
+            return plan.declared_services(slots);
         }
-        if let Some(tp) = self.urban_plan.third_place_at_building(plan.id)
+        let mut equipment = plan.fitted_services(level, self.seed(), self.version());
+        if level == 0 {
+            let mut slots = venues_v2::derive_fixtures_for_plan(plan);
+            slots.append(&mut equipment.slots);
+            equipment.slots = slots;
+        }
+        equipment
+    }
+
+    fn installed_fixtures(&self, id: Point) -> Option<&[FixtureSlot]> {
+        if let Some(v) = self.venues_v2.by_id(id) {
+            return Some(&v.fixtures);
+        }
+        if let Some(tp) = self.urban_plan.third_place_at_building(id)
             && !tp.fixtures.is_empty()
         {
-            return tp.fixtures.clone();
+            return Some(&tp.fixtures);
         }
-        if let Some(mv) = self.modular_variants.by_building_id(plan.id)
+        if let Some(mv) = self.modular_variants.by_building_id(id)
             && !mv.fixtures.is_empty()
         {
-            return mv.fixtures.clone();
+            return Some(&mv.fixtures);
         }
-        if let Some(sf) = self.survey_facilities.get().and_then(|a| a.by_id(plan.id)) {
-            let fxs = sf.fixtures();
-            if !fxs.is_empty() {
-                return fxs.to_vec();
-            }
-        }
-        venues_v2::derive_fixtures_for_plan(plan)
+        let slots = self.survey_facilities.get()?.by_id(id)?.fixtures();
+        (!slots.is_empty()).then_some(slots)
     }
 
     pub fn building_structural_grid(&self, plan: &BuildingPlan) -> StructuralGrid {
@@ -5652,7 +5696,7 @@ impl RegionalWorld {
     }
 
     pub fn urban_block_v2_features_at(&self, point: Point) -> Option<crate::UrbanBlockV2Features> {
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         let block = district.block_at(point);
         Some(district.block_v2_features(block, |p| self.atlas.base_height_cm(p)))
@@ -6188,9 +6232,9 @@ fn try_load_region_cache(
     if payload.len() as u64 != payload_len {
         return Err("truncated or trailing regional cache payload".into());
     }
-    let actual_hash = blake3::hash(payload);
+    let actual_hash = crate::region::snapshot_digest(payload);
     if actual_hash.as_bytes() != &expected_hash {
-        return Err("regional cache BLAKE3 integrity check failed".into());
+        return Err("generator inputs changed or regional payload damaged".into());
     }
     let mut cur = payload;
     let prefix_len = u64::from_le_bytes(read_cache_array::<8>(&mut cur, "prefix len")?) as usize;
@@ -6346,7 +6390,7 @@ fn save_region_cache(
     payload.extend_from_slice(&prefix);
     bin_codec::encode_into(&snap_ref, &mut payload).map_err(std::io::Error::other)?;
 
-    let hash = blake3::hash(&payload);
+    let hash = crate::region::snapshot_digest(&payload);
     let legacy_flag = u8::from(cfg!(feature = "legacy-worldgen"));
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6387,18 +6431,35 @@ fn usable_lot(
     for y in rect.min.y..rect.max.y {
         for x in rect.min.x..rect.max.x {
             let point = Point::new(x, y);
-            if lot.contains(point)
-                && !atlas.sample(point).is_some_and(|sample| {
-                    !sample.water
-                        && !uses_regional_corridor(stitched, point, sample)
-                        && sample.settlement.is_some_and(|site| site.id == anchor.id)
-                })
-            {
+            if lot.contains(point) && !lot_ground(atlas, stitched, anchor, point) {
                 return false;
             }
         }
     }
     true
+}
+
+fn lot_ground(
+    atlas: &RegionAtlas,
+    stitched: Option<&StitchedRoads>,
+    anchor: Settlement,
+    point: Point,
+) -> bool {
+    let Some(land) = atlas.land_at(point) else {
+        return false;
+    };
+    land.settlement().is_some_and(|s| s.id == anchor.id)
+        && !stitched.map_or_else(
+            || outside_hub(point, anchor) && land.road().is_some(),
+            |roads| roads.covers(point),
+        )
+}
+
+// Atlas links terminate at the same anchor. The local street grid
+// takes over around that hub so the spokes don't pave the blocks.
+fn outside_hub(point: Point, site: Settlement) -> bool {
+    let approach = i64::from((site.radius / 4).clamp(60, 320));
+    distance_squared(point, site.center) >= approach.pow(2)
 }
 
 fn uses_regional_corridor(
@@ -6411,12 +6472,9 @@ fn uses_regional_corridor(
     }
     sample.road.is_some()
         && (sample.water
-            || sample.settlement.is_none_or(|site| {
-                // Atlas links terminate at the same anchor. The local street grid
-                // takes over around that hub so the spokes don't pave the blocks.
-                let approach = i64::from((site.radius / 4).clamp(60, 320));
-                distance_squared(point, site.center) >= approach.pow(2)
-            }))
+            || sample
+                .settlement
+                .is_none_or(|site| outside_hub(point, site)))
 }
 
 fn end_of_chunk(min: Point) -> Point {
@@ -6873,11 +6931,7 @@ mod tests {
             .first()
             .expect("fringe donor site")
             .donor;
-        let anchor = world
-            .atlas
-            .sample(donor)
-            .and_then(|sample| sample.settlement)
-            .expect("donor settlement");
+        let anchor = world.atlas.catchment_at(donor).expect("donor settlement");
         let district = world.district(anchor);
         let donor_block = district.block_at(donor);
         let preserved_block = district.block(Point::new(donor_block.key.x + 1, donor_block.key.y));
@@ -6957,6 +7011,26 @@ mod tests {
         fs::remove_dir(dir).expect("remove scratch folder");
     }
 
+    /// Inspect resolved seating, bed surfaces and working sides. Equal
+    /// walls and lot ids do not establish an equal furnished plan.
+    fn sampled_interiors(world: &RegionalWorld) -> Vec<(Point, Vec<u8>)> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut sample = Vec::new();
+        for site in world.atlas().settlements().iter().take(12) {
+            for plan in world.buildings_in_chunk(site.center.chunk()) {
+                if !seen.insert(plan.id) {
+                    continue;
+                }
+                let floors = crate::storeys::plan_building(&plan);
+                let mut bytes = Vec::new();
+                bin_codec::encode_into(&floors, &mut bytes).expect("storeys");
+                sample.push((plan.id, bytes));
+            }
+        }
+        assert!(!sample.is_empty());
+        sample
+    }
+
     #[test]
     fn wave4_regional_world_cache_roundtrip_and_corruption_recovery_parity() {
         let dir = std::env::temp_dir().join(format!(
@@ -6994,6 +7068,7 @@ mod tests {
         .expect("warm v400 cache hit");
         assert_eq!(sample_world_blake3(&w_warm), h_cold);
         assert_eq!(w_warm.non_grid_start_point(), w_cold.non_grid_start_point());
+        assert_eq!(sampled_interiors(&w_cold), sampled_interiors(&w_warm));
         assert_eq!(
             w_warm.non_grid_default_kept_ids(),
             w_cold.non_grid_default_kept_ids()
@@ -7032,6 +7107,22 @@ mod tests {
         // Corrupt a payload byte inside region-*.bin and verify seamless BLAKE3 recovery.
         let mut bytes = std::fs::read(&region_file).expect("read region cache");
         assert_eq!(&bytes[..8], REGION_CACHE_MAGIC);
+        let header = 8 + 4 + 1 + 8 + 4 + 8 + 8;
+        let original = bytes[header..header + 32].to_vec();
+        let old = blake3::hash(&bytes[header + 32..]);
+        bytes[header..header + 32].copy_from_slice(old.as_bytes());
+        std::fs::write(&region_file, &bytes).expect("intact payload from a prior generator");
+        assert!(
+            try_load_region_cache(
+                &region_file,
+                42,
+                PCG_V3_REGION_GENERATOR_VERSION,
+                f400.features_tag(),
+                w_cold.atlas().rivers()
+            )
+            .is_err()
+        );
+        bytes[header..header + 32].copy_from_slice(&original);
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0x5a;
         std::fs::write(&region_file, &bytes).expect("write corrupt region cache");
@@ -7068,6 +7159,7 @@ mod tests {
         .expect("warm v215 cache hit");
         assert_eq!(sample_world_blake3(&w215_warm), h215_cold);
         assert_eq!(w215_warm.airports().len(), w215_cold.airports().len());
+        assert_eq!(sampled_interiors(&w215_cold), sampled_interiors(&w215_warm));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7465,9 +7557,13 @@ mod tests {
         // Bit-exact surgical-vs-full lot-cache parity across seeds 42, 573114, 99173 for both
         // `v215` (`REGION_GENERATOR_VERSION`) and `v300` (`PCG_V2`): every world built with
         // surgical invalidation must match a full `clear_lot_caches()` recomputation bit-for-bit,
-        // and canonical unified `seed 42 v215` (with Wave 5 universal restrooms) stays pinned.
-        const SEED42_V215_UNIFIED_DIGEST64: u64 = 0x23d1_3e4a_1c5c_3b67;
-        for seed in [42_u64, 573_114, 99_173] {
+        // including all three archived v215 digests from 3507caf5. The Wave 5
+        // washroom refit changes the plan counts only in later epochs.
+        for (seed, archived) in [
+            (42, 0xe84a_0035_57f1_031c),
+            (573_114, 0x186d_dbed_5efa_da44),
+            (99_173, 0x0fc5_f4f2_ef89_eb41),
+        ] {
             let w215 = RegionalWorld::new(seed).expect("v215");
             assert_eq!(w215.version(), REGION_GENERATOR_VERSION);
             let h215_surgical = canonical_lot_pipeline_digest64(&w215);
@@ -7477,12 +7573,10 @@ mod tests {
                 h215_surgical, h215_cleared,
                 "seed {seed} v215 surgical lot-cache parity drifted vs full cache clear: surgical=0x{h215_surgical:016x}, cleared=0x{h215_cleared:016x}"
             );
-            if seed == 42 {
-                assert_eq!(
-                    h215_surgical, SEED42_V215_UNIFIED_DIGEST64,
-                    "seed 42 v215 unified lot-cache digest drifted: got 0x{h215_surgical:016x}, expected 0x{SEED42_V215_UNIFIED_DIGEST64:016x}"
-                );
-            }
+            assert_eq!(
+                h215_surgical, archived,
+                "seed {seed} v215 lot-cache digest drifted: got 0x{h215_surgical:016x}, expected 0x{archived:016x}"
+            );
 
             let w300 = RegionalWorld::new_v2(seed).expect("v300");
             assert_eq!(w300.version(), PCG_V2_REGION_GENERATOR_VERSION);

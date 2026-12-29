@@ -295,7 +295,7 @@ impl RegionalWorld {
     }
 
     pub fn frontage_yard_at(&self, point: Point) -> Option<FrontageYard> {
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let d = self.district(anchor);
         if d.ground(d.block_at(point), point) == crate::district::Ground::Street {
             return None;

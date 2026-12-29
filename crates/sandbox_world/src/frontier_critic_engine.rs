@@ -10,6 +10,8 @@
 //! visual reverence) pulls the verdict down immediately and emits concrete engineering remediations.
 #![warn(clippy::unwrap_used)]
 
+mod shaders;
+
 use serde::Serialize;
 use worldgen::building_genome::{
     BUILDING_PROGRAMS, CulturalStyle, GridGeneratorUnit, verify_regional_grid_n1,
@@ -1323,48 +1325,25 @@ pub fn evaluate_v44_anatomy_exterior_and_sanctuary_gates(seed: u64) -> Vec<Criti
     ]
 }
 
-/// Evaluate `v45` (`2-1-3`) Report 59 Cross-Vendor `u32` PCG Shaders, Living-Town `CivicPlaza` `2K`
+/// Check procedural shader sources, CivicPlaza access, the v9c overlay,
 /// Paving + Daylight Fill, `modular_variants_v9c.json` Overlay, and `LMB` Picking + `F8` Follow-Cam (`S17`–`S20`).
 pub fn evaluate_v45_pcg_biomech_and_observatory_gates(
     seed: u64,
     civic_squares_planned: usize,
 ) -> Vec<CriticCheckItem> {
+    v45_with_shaders(seed, civic_squares_planned, &shaders::Grain::workspace())
+}
+
+fn v45_with_shaders(
+    seed: u64,
+    civic_squares_planned: usize,
+    grain: &shaders::Grain,
+) -> Vec<CriticCheckItem> {
     use crate::biomech_v12::FootwearSpecV12;
     use crate::commonsense::pack::{default_diagram, modular_variants_diagram};
     use crate::empirical_calibration::EmpiricalSurveyPriors;
 
-    // S17: Live compile-time source audit across all 5 procedural `.wesl` shaders (Report 59 `u32` PCG parity!)
-    let shaders: [(&str, &str); 5] = [
-        (
-            "facade_weathering.wesl",
-            include_str!("../../../assets/shaders/facade_weathering.wesl"),
-        ),
-        (
-            "patchy_wetness.wesl",
-            include_str!("../../../assets/shaders/patchy_wetness.wesl"),
-        ),
-        (
-            "facade_glass.wesl",
-            include_str!("../../../assets/shaders/facade_glass.wesl"),
-        ),
-        (
-            "natural_soil.wesl",
-            include_str!("../../../assets/shaders/natural_soil.wesl"),
-        ),
-        (
-            "water.wesl",
-            include_str!("../../../assets/shaders/water.wesl"),
-        ),
-    ];
-    let pcg_shaders = shaders
-        .iter()
-        .filter(|(_, src)| src.contains("fn pcg_u32("))
-        .count();
-    let fract_sin_hazards = shaders
-        .iter()
-        .filter(|(_, src)| src.contains("fract(sin("))
-        .count();
-    let s17_ok = pcg_shaders == 5 && fract_sin_hazards == 0;
+    let s17_ok = grain.pcg_users == shaders::PROCEDURAL.len() && grain.hazards.is_empty();
     let s17_score = if s17_ok { 98.4 } else { 32.0 };
 
     // S18: Living-Town `CivicPlaza` `2K` Parisian Flagstone Exterior & Daylight Sky-Bounce Fill
@@ -1403,15 +1382,15 @@ pub fn evaluate_v45_pcg_biomech_and_observatory_gates(
     vec![
         CriticCheckItem {
             id: "S17",
-            label: "v45 Report 59 Cross-Vendor u32 PCG Shader Parity (5/5 WESL, 0 fract(sin))",
+            label: "v45 Integer PCG calls in procedural shaders",
             score_0_100: s17_score,
             passed: s17_ok,
             evidence: format!(
-                "pcg_u32_shaders={}/5, fract_sin_hazards={} (NVIDIA 4090 / AMD 8060S bit-exact)",
-                pcg_shaders, fract_sin_hazards
+                "pcg_u32_shaders={}/{}, fract_sin_hazards={:?}",
+                grain.pcg_users, shaders::PROCEDURAL.len(), grain.hazards
             ),
             remediation: (!s17_ok).then(|| {
-                "Replace every fract(sin(...)) shader hash with integer u32 PCG bit-mix".into()
+                "Check PCG definitions and imports and replace floating-point sine hashes".into()
             }),
         },
         CriticCheckItem {
@@ -1462,10 +1441,14 @@ pub fn evaluate_v45_pcg_biomech_and_observatory_gates(
     ]
 }
 
-/// Evaluate `v46` (`2-1-3`) 100% Workspace-Wide Shader `u32` PCG Audit, Physical Modular `v12`
+/// Evaluate shader hash hygiene across the live asset directory, modular
 /// Footwear PBR Kits + All-3 Oldenburg Third-Place `2K` Patios, Live Tab 1/4 `v9c` Clause
 /// Evaluation, and Frame-0 Actor-Key-Locked `F8` Follow-Cam (`S21`–`S24`).
 pub fn evaluate_v46_v13_footwear_patios_and_v9c_hud_gates(seed: u64) -> Vec<CriticCheckItem> {
+    v46_with_shaders(seed, &shaders::Grain::workspace())
+}
+
+fn v46_with_shaders(seed: u64, grain: &shaders::Grain) -> Vec<CriticCheckItem> {
     use crate::biomech_v12::{FootwearSpecV12, pcg_hash_u32, pcg_unit_f32};
     use crate::commonsense::{
         pack::modular_variants_diagram,
@@ -1473,68 +1456,10 @@ pub fn evaluate_v46_v13_footwear_patios_and_v9c_hud_gates(seed: u64) -> Vec<Crit
         vm::EvalInput,
     };
 
-    // S21: 100% Workspace-Wide Shader Determinism Audit across ALL 13 `.wesl`/`.wgsl` files!
-    let all_shaders: [(&str, &str); 13] = [
-        (
-            "cinema_sight.wesl",
-            include_str!("../../../assets/shaders/cinema_sight.wesl"),
-        ),
-        (
-            "clinical_exterior.wesl",
-            include_str!("../../../assets/shaders/clinical_exterior.wesl"),
-        ),
-        (
-            "crowd_vat.wesl",
-            include_str!("../../../assets/shaders/crowd_vat.wesl"),
-        ),
-        (
-            "facade_glass.wesl",
-            include_str!("../../../assets/shaders/facade_glass.wesl"),
-        ),
-        (
-            "facade_weathering.wesl",
-            include_str!("../../../assets/shaders/facade_weathering.wesl"),
-        ),
-        (
-            "gpu_indirect_facade_vs2.wesl",
-            include_str!("../../../assets/shaders/gpu_indirect_facade_vs2.wesl"),
-        ),
-        (
-            "interior_visibility.wesl",
-            include_str!("../../../assets/shaders/interior_visibility.wesl"),
-        ),
-        (
-            "mill_gallery_sight.wesl",
-            include_str!("../../../assets/shaders/mill_gallery_sight.wesl"),
-        ),
-        (
-            "natural_soil.wesl",
-            include_str!("../../../assets/shaders/natural_soil.wesl"),
-        ),
-        (
-            "parallax_city_facade.wesl",
-            include_str!("../../../assets/shaders/parallax_city_facade.wesl"),
-        ),
-        (
-            "parallax_interior_vs1.wgsl",
-            include_str!("../../../assets/shaders/parallax_interior_vs1.wgsl"),
-        ),
-        (
-            "patchy_wetness.wesl",
-            include_str!("../../../assets/shaders/patchy_wetness.wesl"),
-        ),
-        (
-            "water.wesl",
-            include_str!("../../../assets/shaders/water.wesl"),
-        ),
-    ];
-    let total_hazards = all_shaders
-        .iter()
-        .filter(|(_, src)| src.contains("fract(sin("))
-        .count();
-    let rust_pcg_det = pcg_hash_u32(seed as u32) == pcg_hash_u32(seed as u32)
+    let rust_pcg_det = pcg_hash_u32(0) == 129_708_002
+        && pcg_hash_u32(u32::MAX) == 3_861_530_882
         && (0.0..1.0).contains(&pcg_unit_f32(seed, 19));
-    let s21_ok = all_shaders.len() == 13 && total_hazards == 0 && rust_pcg_det;
+    let s21_ok = grain.complete && grain.hazards.is_empty() && rust_pcg_det;
     let s21_score = if s21_ok { 98.6 } else { 32.0 };
 
     // S22: Report 64 Modular `v12` Footwear PBR Kits (7 Gait Classes / 16 Archetypes) & All-3 Third-Place 2K Patios
@@ -1586,16 +1511,15 @@ pub fn evaluate_v46_v13_footwear_patios_and_v9c_hud_gates(seed: u64) -> Vec<Crit
     vec![
         CriticCheckItem {
             id: "S21",
-            label: "v46 100% Workspace-Wide Shader u32 PCG Audit (13/13 Shaders, 0 fract(sin))",
+            label: "v46 Shader hash hygiene and CPU reference vectors",
             score_0_100: s21_score,
             passed: s21_ok,
             evidence: format!(
-                "audited_shaders={}/13, fract_sin_hazards={}, rust_pcg_micro_grain=true",
-                all_shaders.len(),
-                total_hazards
+                "audited_shaders={}, complete={}, fract_sin_hazards={:?}, rust_pcg_micro_grain={rust_pcg_det}",
+                grain.audited, grain.complete, grain.hazards
             ),
             remediation: (!s21_ok).then(|| {
-                "Eliminate every fract(sin(...)) hazard across all 13 assets/shaders files".into()
+                "Check required shader files, integer reference vectors and reported sine hashes".into()
             }),
         },
         CriticCheckItem {
@@ -5269,11 +5193,13 @@ pub fn run_unified_fifty_gate_critic(
     seamless_checks.extend(evaluate_v42_saga_world_gates(seed));
     seamless_checks.extend(evaluate_v43_editorial_pbr_and_setpiece_gates(seed));
     seamless_checks.extend(evaluate_v44_anatomy_exterior_and_sanctuary_gates(seed));
-    seamless_checks.extend(evaluate_v45_pcg_biomech_and_observatory_gates(
+    let grain = shaders::Grain::workspace();
+    seamless_checks.extend(v45_with_shaders(
         seed,
         city_planner.telemetry.civic_squares,
+        &grain,
     ));
-    seamless_checks.extend(evaluate_v46_v13_footwear_patios_and_v9c_hud_gates(seed));
+    seamless_checks.extend(v46_with_shaders(seed, &grain));
     seamless_checks.extend(evaluate_v47_unified_atlas_audio_and_character_gates(seed));
     seamless_checks.extend(evaluate_v52_chargen_dual_gpu_and_zeroclip_gates(seed));
     let (v48_checks, v48_gameplay) = evaluate_v48_gameplay_and_gap_closure_gates(seed);
@@ -6396,15 +6322,10 @@ pub struct ShaderHygieneAudit {
 /// - dt-invariant exponential damping & wrapped elapsed time in `ogc_cloth_xpbd.wesl`.
 pub fn audit_workspace_shaders_g4(repo_root: &std::path::Path) -> ShaderHygieneAudit {
     const TAP_BUDGET_LIMIT: usize = 20;
-    let mut shader_files = Vec::new();
-    let complete = collect_files_recursive(&repo_root.join("assets/shaders"), &mut shader_files);
-    shader_files.retain(|p| {
-        matches!(
-            p.extension().and_then(|e| e.to_str()),
-            Some("wesl" | "wgsl")
-        )
-    });
-    shader_files.sort();
+    let shaders::Sources {
+        complete,
+        files: shader_files,
+    } = shaders::Sources::read(repo_root);
 
     let mut per_shader_taps = Vec::with_capacity(shader_files.len());
     let mut max_fragment_taps = 0usize;
@@ -6413,16 +6334,8 @@ pub fn audit_workspace_shaders_g4(repo_root: &std::path::Path) -> ShaderHygieneA
     let mut crowd_vat_motion_vectors_ok = false;
     let mut ogc_cloth_dt_invariant_ok = false;
 
-    for sp in &shader_files {
-        let fname = sp
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let Some(raw) = read_scan_text(sp) else {
-            continue;
-        };
-        let (taps, t_viols) = audit_shader_source_g4(&fname, &raw);
+    for (fname, raw) in &shader_files {
+        let (taps, t_viols) = audit_shader_source_g4(fname, raw);
         max_fragment_taps = max_fragment_taps.max(taps);
         per_shader_taps.push(ShaderTapReport {
             file: fname.clone(),
@@ -6430,7 +6343,7 @@ pub fn audit_workspace_shaders_g4(repo_root: &std::path::Path) -> ShaderHygieneA
         });
         unwrapped_time_violations.extend(t_viols);
 
-        let clean = strip_wgsl_comments(&raw);
+        let clean = strip_wgsl_comments(raw);
         if fname == "crowd_vat.wesl" {
             let has_inv_xz = clean.contains("/ xz_scale")
                 || clean.contains("1.0 / xz_scale")

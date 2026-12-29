@@ -80,6 +80,13 @@ enum CivicDemand {
 }
 
 impl Zoning {
+    pub(super) fn clear_plans(&self) {
+        self.yards.clear();
+        if let Some(operations) = &self.operations {
+            operations.clear();
+        }
+    }
+
     pub(super) fn civic_connection(&self, town: u32, street: Point) -> Option<CivicRoadConnection> {
         let CivicDemand::Roads(roads) = &self.civic else {
             return None;
@@ -342,7 +349,7 @@ impl RegionalWorld {
     pub fn commercial_street_run_at(&self, point: Point) -> Option<CommercialStreetRun> {
         let zoning = self.zoning.as_ref()?;
         let runs = zoning.commercial_runs.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         let block = district.block_at(point);
         let (south, mut street) = facing_street(block, point);
@@ -370,7 +377,7 @@ impl RegionalWorld {
     /// Special campuses retain their own admitted building programs.
     pub fn frontage_zone_at(&self, point: Point) -> Option<FrontageZone> {
         let zoning = self.zoning.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         Some(zoning.zone(
             self,
@@ -385,7 +392,7 @@ impl RegionalWorld {
     /// Road connection supporting civic demand at an ordinary frontage address.
     pub fn civic_frontage_at(&self, point: Point) -> Option<CivicRoadConnection> {
         let zoning = self.zoning.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         let (_, street) = facing_street(district.block_at(point), point);
         zoning.civic_connection(anchor.id, street)
@@ -394,7 +401,7 @@ impl RegionalWorld {
     /// Public road access to the freight gateway serving this frontage.
     pub fn works_frontage_at(&self, point: Point) -> Option<WorksRoadConnection> {
         let works = self.zoning.as_ref()?.works.as_ref()?;
-        let anchor = self.atlas.sample(point)?.settlement?;
+        let anchor = self.atlas.catchment_at(point)?;
         let district = self.district(anchor);
         let (_, street) = facing_street(district.block_at(point), point);
         let street = self

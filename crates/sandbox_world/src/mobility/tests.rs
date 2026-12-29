@@ -245,3 +245,101 @@ fn station_stops_have_an_incoming_road_and_a_walk_after_parking() {
     }
     assert!(isolated > 0, "sample at least one isolated driveway");
 }
+
+#[test]
+fn successive_vehicle_visits_leave_two_distinct_reusable_bays() {
+    use crate::VehicleCutawayKind::{Car, Rv};
+    for seed in [573114, 42, 99173, 731, 13] {
+        let mut world = Sandbox::new(seed);
+        world.populate_regional_living_world(32);
+        for kind in [Car, Rv, Car, Rv] {
+            assert!(world.board_showcase_vehicle(kind), "{seed} {kind:?}");
+            assert_eq!(world.vehicle_cutaway_target(), Some(kind));
+            let active = world
+                .parking
+                .vehicles
+                .values()
+                .filter(|v| v.in_use_by.is_some())
+                .count();
+            assert_eq!(active, 1);
+        }
+        world.exit_showcase_vehicle();
+        assert_eq!(world.vehicle_cutaway_target(), None);
+        let survey: Vec<_> = world
+            .parking
+            .vehicles
+            .values()
+            .filter(|v| v.owner_household.is_none())
+            .copied()
+            .collect();
+        assert_eq!(survey.len(), 2);
+        let body = |v: &crate::nav::ParkedVehicle| {
+            let (center, forward) = world.curb_frame(v.parked_at, v.kind, v.facing, true);
+            OrientedBox {
+                center,
+                half_extents: v.kind.road_half_extents(),
+                angle_rad: forward[1].atan2(forward[0]),
+            }
+        };
+        assert!(!worldgen::obb_overlaps_sat(
+            body(&survey[0]),
+            body(&survey[1]),
+            0.25
+        ));
+        for mut loaded in [
+            world
+                .restore_matching_json(&world.to_json().unwrap())
+                .unwrap(),
+            world
+                .restore_matching_binary(&world.to_binary().unwrap())
+                .unwrap(),
+        ] {
+            for &v in &survey {
+                assert_eq!(
+                    v.bay_id.map(|id| loaded.parking.bays[&id].at),
+                    Some(v.parked_at)
+                );
+                let door = loaded.vehicle_entrance(v).expect("exit remains open");
+                assert!(loaded.move_near_outdoor(door, 0));
+                assert!(loaded.board_vehicle_for(loaded.active_protagonist_id(), v.id));
+                assert!(matches!(loaded.alight_current_vehicle(),
+                    VehicleBoardAction::Alighted { player_at, .. } if player_at == door));
+                assert_eq!(loaded.parking.vehicles[&v.id].bay_id, v.bay_id);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blocked_exit_cannot_drop_vehicle_custody_or_start_a_second_ride() {
+    use crate::VehicleCutawayKind::{Car, Rv};
+    let mut world = Sandbox::new(42);
+    assert!(world.board_showcase_vehicle(Car));
+    let driver = world.active_protagonist_id();
+    let id = world.active_car().unwrap();
+    let stop = world.player();
+    let bike = world.parking.spawn_vehicle(
+        VehicleKind::Bicycle,
+        None,
+        None,
+        Point::new(stop.x + 1, stop.y),
+    );
+    assert_eq!(
+        world.alight_current_vehicle(),
+        VehicleBoardAction::BlockedExit
+    );
+    assert!(!world.board_showcase_vehicle(Rv));
+    world.exit_showcase_vehicle();
+    assert_eq!(world.active_car(), Some(id));
+    assert_eq!(world.player(), stop);
+    assert_eq!(world.parking.vehicles[&id].in_use_by, Some(driver));
+    assert_eq!(world.parking.vehicles.len(), 2);
+    assert!(
+        world
+            .parking
+            .alight_vehicle(bike, Point::new(stop.x + 12, stop.y), None)
+    );
+    world.exit_showcase_vehicle();
+    assert_eq!(world.vehicle_cutaway_target(), None);
+    assert_eq!(world.parking.vehicles[&id].in_use_by, None);
+}

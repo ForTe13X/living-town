@@ -257,8 +257,10 @@ pub use site_cast_sim::{
 mod site_visit;
 pub mod stock;
 mod storey;
+pub use storey::FloorLeg;
 mod street_parking;
 mod stretcher;
+mod terrain_lookup;
 pub use stretcher::{StretcherMove, StretcherPose};
 pub mod sku_custody_v52;
 pub mod subway_lift;
@@ -357,6 +359,8 @@ pub enum ActionResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtagonistSwitchError {
     TargetNotAlive,
+    /// The requested character could not be validated in the deferred save.
+    InvalidSavedActor,
     AlreadyActive,
 }
 
@@ -508,6 +512,7 @@ pub struct Sandbox {
         std::sync::Arc<worldgen::regional::NonGridInteriorFixtures>,
     )>,
     resident: BTreeMap<ChunkCoord, Chunk>,
+    terrain_lookup: std::sync::Arc<terrain_lookup::TerrainLookup>,
     opened_doors: BTreeSet<Point>,
     opened_storey_doors: BTreeSet<StoreyPosition>,
     changed_door_locks: BTreeSet<StoreyPosition>,
@@ -569,8 +574,6 @@ pub struct Sandbox {
         Option<pseudo_survey::RegionalDemographicQuotaVerification>,
     scenery_edit_seq: u64,
     scenery_rev: SceneryRevTracker,
-    stepping_living_world: bool,
-    living_budget_accum: u64,
 }
 
 pub enum WorldSource {
@@ -783,6 +786,7 @@ impl Sandbox {
         let cur_rev = self.scenery_revision();
         let cur_fp = self.compute_scenery_fingerprint();
         let mut view = Self::from_shared_source(self.shared_worldgen());
+        view.terrain_lookup = std::sync::Arc::clone(&self.terrain_lookup);
         view.active_protagonist_id = self.active_protagonist_id;
         view.player = self.player;
         view.player_level = self.player_level;
@@ -919,8 +923,7 @@ impl Sandbox {
     /// `--non-grid-towns` layout.
     #[inline]
     pub fn effective_building_id_at(&self, point: Point) -> Option<Point> {
-        self.generator
-            .building_id_at(point)
+        self.generated_owner(point)
             .filter(|&id| !self.is_suppressed_legacy_building_id(id))
     }
 
@@ -928,20 +931,15 @@ impl Sandbox {
     /// (bin-backed O(1), zero chunk-seam misses, never matches exterior `approach_world`).
     #[inline]
     pub(crate) fn is_non_grid_door_or_interior(&self, point: Point) -> bool {
-        matches!(self.worldgen(), WorldSource::Region(region)
-            if region.features().non_grid_towns
-                && region.active_town_building_at(point, self.pinned_legacy_building()).is_some())
+        self.town_cell(point)
     }
 
     /// True if `point` lies on an interior building floor tile or active building threshold.
     #[inline]
     pub fn is_indoor_or_building_tile(&self, point: Point) -> bool {
-        if self.effective_building_id_at(point).is_some()
-            || self.tile(point).terrain == Terrain::Floor
-        {
-            return true;
-        }
         self.is_non_grid_door_or_interior(point)
+            || self.effective_building_id_at(point).is_some()
+            || self.tile(point).terrain == Terrain::Floor
     }
 
     /// Seed-derived major horizon & regional landmark catalog (`None` for non-regional worlds).
@@ -973,23 +971,6 @@ impl Sandbox {
     pub(crate) fn is_blocked_by_non_grid_building(&self, point: Point) -> bool {
         matches!(self.worldgen(), WorldSource::Region(region)
             if region.point_blocked_by_non_grid_building(point, self.pinned_legacy_building))
-    }
-
-    #[inline]
-    pub(crate) fn in_non_grid_cleared_area(&self, point: Point) -> bool {
-        let WorldSource::Region(region) = self.worldgen() else {
-            return false;
-        };
-        if !region.features().non_grid_towns {
-            return false;
-        }
-        match region.building_id_at(point) {
-            Some(id) => self.is_suppressed_legacy_building_id(id),
-            None => {
-                region.point_inside_non_grid_town_core(point)
-                    || region.rail_reserves_point(point, 0.)
-            }
-        }
     }
 
     /// Start on the nearest walkable outdoor ground tile within `max_radius` tiles of `target`.
@@ -1091,6 +1072,7 @@ impl Sandbox {
             active_non_grid: None,
             generator,
             resident: BTreeMap::new(),
+            terrain_lookup: Default::default(),
             opened_doors: BTreeSet::new(),
             opened_storey_doors: BTreeSet::new(),
             changed_door_locks: BTreeSet::new(),
@@ -1147,8 +1129,6 @@ impl Sandbox {
             survey_quota_verification: None,
             scenery_edit_seq: 0,
             scenery_rev: SceneryRevTracker::default(),
-            stepping_living_world: false,
-            living_budget_accum: 0,
         };
         let init_fp = world.compute_scenery_fingerprint();
         world.scenery_rev.last_fp.store(init_fp, Ordering::Relaxed);
@@ -1238,7 +1218,11 @@ impl Sandbox {
             return Err(ProtagonistSwitchError::AlreadyActive);
         }
         if !self.agents.is_alive(target_id) {
-            return Err(ProtagonistSwitchError::TargetNotAlive);
+            self.promote_saved_actor(target_id)
+                .map_err(|_| ProtagonistSwitchError::InvalidSavedActor)?;
+            if !self.agents.is_alive(target_id) {
+                return Err(ProtagonistSwitchError::TargetNotAlive);
+            }
         }
 
         // 1. Flush outgoing protagonist pose, bag/pocket, and custody into unified maps.
@@ -1321,9 +1305,9 @@ impl Sandbox {
             }
             self.init_seeded_daily_chain(old_id, home_pt, workplace_opt);
         }
-        if let Some(st) = self.routines.agents.get_mut(&old_id) {
-            st.active_player_fixture = None;
-        }
+        // Direct interactions (including leased shifts and paid orders)
+        // belong to the actor. Changing the input controller cannot turn
+        // an already purchased meal or service into a second AI action.
         self.tiers.invalidate_agent_path(old_id);
         if let Some(km) = self.agents.get_kinematic_mut(old_id) {
             km.tier = 0;
@@ -1333,11 +1317,17 @@ impl Sandbox {
         // 4. Cleanly abort in-flight foot movement on `target_id` while preserving
         //    WorkBuffer items and active vehicle/bed/transit custody.
         let target_custody = self.actor_activity_of(target_id);
-        if target_custody.is_free() {
+        // Taking control of a sleeper keeps the installed or portable
+        // support and the time already earned. The same input can end it.
+        self.take_control_of_rest(target_id);
+        if target_custody.is_free()
+            && self
+                .agent_routine(target_id)
+                .is_none_or(|s| s.active_player_fixture.is_none())
+        {
             let _ = self.abort_agent_atomic(target_id, true);
             if let Some(st) = self.routines.agents.get_mut(&target_id) {
                 st.active_procedure = None;
-                st.active_player_fixture = None;
             }
             self.routines.journeys.remove(&target_id);
             self.tiers.invalidate_agent_path(target_id);
@@ -2083,54 +2073,18 @@ impl Sandbox {
                 {
                     return self.approach_street_car().unwrap_or(self.player);
                 }
-                if let Some(v) = self
-                    .parking
-                    .vehicles
-                    .values()
-                    .find(|v| v.kind == nav::VehicleKind::Car && v.in_use_by.is_none())
-                {
-                    let pt = v.parked_at;
-                    self.player_level = 0;
-                    self.player = pt;
-                    self.refresh_ground_interior();
-                    self.sync_player_to_agent();
-                    return pt;
-                }
-                let (car_pt, car_facing) = self.find_clear_car_showcase_spot();
+                let Some(car) = self.survey_road_vehicle(nav::VehicleKind::Car) else {
+                    return self.player;
+                };
                 self.player_level = 0;
-                self.player = car_pt;
+                self.player = car.parked_at;
                 self.refresh_ground_interior();
                 self.sync_player_to_agent();
-                let bay = self
-                    .parking
-                    .register_bay(car_pt, car_facing, nav::VehicleKind::Car);
-                self.parking
-                    .spawn_vehicle(nav::VehicleKind::Car, None, Some(bay), car_pt);
-                car_pt
+                self.player
             }
-            VehicleCutawayKind::Rv => {
-                if let Some(v) = self
-                    .parking
-                    .vehicles
-                    .values()
-                    .find(|v| v.kind == nav::VehicleKind::Rv && v.in_use_by.is_none())
-                {
-                    return v.parked_at;
-                }
-                let (rv_pt, rv_facing) = if let WorldSource::Region(region) = self.worldgen()
-                    && let Some(site) = region.rv_sites().first()
-                {
-                    (site.center, forward_to_facing(site.forward))
-                } else {
-                    (self.player, 0)
-                };
-                let bay = self
-                    .parking
-                    .register_bay(rv_pt, rv_facing, nav::VehicleKind::Rv);
-                self.parking
-                    .spawn_vehicle(nav::VehicleKind::Rv, None, Some(bay), rv_pt);
-                rv_pt
-            }
+            VehicleCutawayKind::Rv => self
+                .survey_road_vehicle(nav::VehicleKind::Rv)
+                .map_or(self.player, |v| v.parked_at),
             VehicleCutawayKind::Ferry => {
                 if let WorldSource::Region(region) = self.worldgen()
                     && let Some(route) = region.ferry_routes().first()
@@ -2170,7 +2124,15 @@ impl Sandbox {
             return self.board_vehicle_for(active, id);
         }
         if self.driving_vehicle().is_some() {
-            let _ = self.alight_vehicle_for(active, None);
+            if self.vehicle_cutaway_target() == Some(kind) {
+                return true;
+            }
+            if !matches!(
+                self.alight_current_vehicle(),
+                VehicleBoardAction::Alighted { .. }
+            ) {
+                return false;
+            }
         }
         if !self.activity.is_free() {
             self.activity = PlayerActivity::Free;
@@ -2185,37 +2147,19 @@ impl Sandbox {
                 let route = self.ensure_showcase_vehicle(kind);
                 self.board_ferry_at(route, 0, true) == FerryAction::Boarded
             }
-            VehicleCutawayKind::Car => {
-                let anchor = self.ensure_showcase_vehicle(kind);
-                self.player_level = 0;
-                self.player = anchor;
-                if let Some(vid) = self
-                    .parking
-                    .vehicles
-                    .values()
-                    .find(|v| v.kind == nav::VehicleKind::Car && v.in_use_by.is_none())
-                    .map(|v| v.id)
-                {
-                    self.board_vehicle_for(active, vid)
+            VehicleCutawayKind::Car | VehicleCutawayKind::Rv => {
+                let vehicle = if kind == VehicleCutawayKind::Car {
+                    nav::VehicleKind::Car
                 } else {
-                    false
-                }
-            }
-            VehicleCutawayKind::Rv => {
-                let anchor = self.ensure_showcase_vehicle(kind);
-                self.player_level = 0;
-                self.player = anchor;
-                if let Some(vid) = self
-                    .parking
-                    .vehicles
-                    .values()
-                    .find(|v| v.kind == nav::VehicleKind::Rv && v.in_use_by.is_none())
-                    .map(|v| v.id)
-                {
-                    self.board_vehicle_for(active, vid)
-                } else {
-                    false
-                }
+                    nav::VehicleKind::Rv
+                };
+                let boarded = self.survey_road_vehicle(vehicle).is_some_and(|parked| {
+                    self.vehicle_entrance(parked)
+                        .is_some_and(|door| self.move_near_outdoor(door, 0))
+                        && self.board_vehicle_for(active, parked.id)
+                });
+                self.inspect_vehicle_cutaway = None;
+                boarded
             }
             VehicleCutawayKind::Airplane => {
                 let stand = if let WorldSource::Region(region) = self.worldgen() {
@@ -2299,8 +2243,10 @@ impl Sandbox {
     pub fn exit_showcase_vehicle(&mut self) {
         self.inspect_vehicle_cutaway = None;
         if self.driving_vehicle().is_some() {
-            let active = self.active_protagonist_id;
-            let _ = self.alight_vehicle_for(active, None);
+            // Keep custody on a blocked exit. Never turn a failed parking
+            // operation into a free pedestrian with a second active vehicle.
+            let _ = self.alight_current_vehicle();
+            return;
         }
         match self.activity {
             PlayerActivity::SurfaceRail(_) => {
@@ -2337,143 +2283,12 @@ impl Sandbox {
             PlayerActivity::AirportCoach(_) => {
                 let _ = self.alight_airport_coach();
             }
-            PlayerActivity::Flying | PlayerActivity::DrivingVehicle(_) => {
+            PlayerActivity::Flying => {
                 self.activity = PlayerActivity::Free;
             }
             _ => {}
         }
         self.sync_player_to_agent();
-    }
-
-    fn is_clear_car_footprint(&self, center: Point, facing: u8) -> bool {
-        let center_tile = self.base_tile(center);
-        if !matches!(center_tile.terrain, Terrain::Road | Terrain::Pavement)
-            || !self.ground_is_walkable_without_stretcher(center)
-        {
-            return false;
-        }
-        let fwd = match facing % 4 {
-            0 => [0, -1],
-            1 => [1, 0],
-            2 => [0, 1],
-            _ => [-1, 0],
-        };
-        let side = [-fwd[1], fwd[0]];
-        let door_tile_inner = Point::new(center.x + side[0], center.y + side[1]);
-        let door_tile_outer = Point::new(center.x + side[0] * 2, center.y + side[1] * 2);
-        if !self.ground_is_walkable_without_stretcher(door_tile_inner)
-            && !self.ground_is_walkable_without_stretcher(door_tile_outer)
-        {
-            return false;
-        }
-        for dy in -2..=2 {
-            for dx in -2..=2 {
-                let p = Point::new(center.x + dx, center.y + dy);
-                if !p.in_bounds() {
-                    return false;
-                }
-                let tile = self.base_tile(p);
-                if matches!(
-                    tile.terrain,
-                    Terrain::Floor | Terrain::Water | Terrain::Rock | Terrain::Forest
-                ) {
-                    return false;
-                }
-                if matches!(
-                    tile.feature,
-                    Some(
-                        Feature::Wall
-                            | Feature::Door
-                            | Feature::ParkedVehicle
-                            | Feature::Supply
-                            | Feature::Relay
-                    )
-                ) {
-                    return false;
-                }
-                if !self.ground_is_walkable_without_stretcher(p) {
-                    return false;
-                }
-                if let WorldSource::Region(region) = self.worldgen()
-                    && (region.building_id_at(p).is_some()
-                        || region.utility_at(p).is_some_and(|u| u.kind.blocks_ground()))
-                {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn road_facing_at(&self, center: Point) -> u8 {
-        let ew = self.base_tile(Point::new(center.x + 1, center.y)).terrain == Terrain::Road
-            || self.base_tile(Point::new(center.x - 1, center.y)).terrain == Terrain::Road;
-        if ew { 1 } else { 0 }
-    }
-
-    fn find_clear_car_showcase_spot(&self) -> (Point, u8) {
-        let origin = self.player;
-        if let WorldSource::Region(region) = self.worldgen() {
-            let center_chunk = origin.chunk();
-            let mut bays: Vec<(u32, Point, u8)> = (-2..=2)
-                .flat_map(|dy| {
-                    (-2..=2)
-                        .map(move |dx| ChunkCoord::new(center_chunk.x + dx, center_chunk.y + dy))
-                })
-                .flat_map(|coord| {
-                    region
-                        .street_plan(coord, self.pinned_legacy_building())
-                        .bays
-                        .clone()
-                })
-                .filter(|bay| bay.vehicle.is_none())
-                .map(|bay| {
-                    let dist = bay.center.x.abs_diff(origin.x) + bay.center.y.abs_diff(origin.y);
-                    (dist, bay.center, forward_to_facing(bay.forward))
-                })
-                .collect();
-            bays.sort_unstable_by_key(|&(dist, pt, _)| (dist, pt));
-            for (_, center, facing) in bays {
-                if self.is_clear_car_footprint(center, facing) {
-                    return (center, facing);
-                }
-            }
-        }
-
-        for want_road in [true, false] {
-            for r in 0..=64i32 {
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        if dx.abs().max(dy.abs()) != r {
-                            continue;
-                        }
-                        let p = Point::new(origin.x + dx, origin.y + dy);
-                        if !p.in_bounds() {
-                            continue;
-                        }
-                        let terrain = self.base_tile(p).terrain;
-                        let matches_surface = if want_road {
-                            terrain == Terrain::Road
-                        } else {
-                            terrain == Terrain::Pavement
-                        };
-                        if !matches_surface {
-                            continue;
-                        }
-                        let facing = if terrain == Terrain::Road {
-                            self.road_facing_at(p)
-                        } else {
-                            0
-                        };
-                        if self.is_clear_car_footprint(p, facing) {
-                            return (p, facing);
-                        }
-                    }
-                }
-            }
-        }
-
-        (origin, 0)
     }
 
     fn at_service_fixture(&self) -> bool {
@@ -2820,26 +2635,7 @@ impl Sandbox {
     }
 
     fn base_tile(&self, point: Point) -> Tile {
-        let raw = self.raw_base_tile(point);
-        let WorldSource::Region(region) = self.worldgen() else {
-            return raw;
-        };
-        // Approach viaducts carry the same surface as the main span.
-        // Preserve the land and water below for terrain and habitat.
-        if region.fitted_deck_at(point).is_some() && raw.terrain != Terrain::Floor {
-            return Tile {
-                terrain: Terrain::Bridge,
-                feature: raw.feature.filter(|f| *f == Feature::Relay),
-                elevation: raw.elevation,
-            };
-        }
-        let mut tile = if region.features().non_grid_towns {
-            region
-                .project_ground(point, raw, self.pinned_legacy_building())
-                .0
-        } else {
-            raw
-        };
+        let mut tile = self.projected_tile(point);
         // A painted lot can span five tile features. Clear the entire
         // original footprint once its car leaves, including across seams.
         if tile.feature == Some(Feature::ParkedVehicle)
@@ -2969,15 +2765,12 @@ impl Sandbox {
     /// Passage across the specified boundary and occupancy of the destination on the current floor.
     pub fn can_step_between(&self, from: Point, to: Point) -> bool {
         self.activity().can_step()
+            && !self.floor_in_use(to, self.player_level)
             && (self.player_level != 0
                 || (!self.bus_blocks_ground(to)
                     && !self.airport_link_blocks_ground(to)
                     && !self.airport_coach_blocks_ground(to)))
             && self.terrain_step_between(from, to)
-            && !self.resident_at(StoreyPosition {
-                point: to,
-                level: self.player_level,
-            })
     }
 
     pub(crate) fn terrain_step_between(&self, from: Point, to: Point) -> bool {
@@ -3543,314 +3336,6 @@ impl Sandbox {
         chunk
     }
 
-    /// A resident can approach a town doorway intentionally or leave a
-    /// pocket with no other exit. The actual wall edge is always enforced.
-    #[inline]
-    fn non_grid_entry_allowed(&self, from: Point, to: Point, goal: Point) -> Option<bool> {
-        use worldgen::regional::access::TownPassage;
-        let WorldSource::Region(region) = self.worldgen() else {
-            return None;
-        };
-        let pinned = self.pinned_legacy_building();
-        let target = match self.town_passage(from, to, 0) {
-            TownPassage::Unclaimed | TownPassage::Exit => return None,
-            TownPassage::Inside => return Some(true),
-            TownPassage::Blocked => return Some(false),
-            TownPassage::Enter(id) => id,
-        };
-        let goal_ng_id = region.active_town_building_at(goal, pinned).map(|b| b.id);
-        if goal_ng_id == Some(target) {
-            return Some(true);
-        }
-        // Escape guard for tight 1-tile outdoor alley pockets surrounded on 3 sides by solid
-        // OBB walls and on the 4th by a non-target building door: if `from` has 0 passable
-        // non-building cardinal exits, allow stepping through `to` so no citizen gets trapped!
-        let has_non_building_exit = nav::grid::DIRS.iter().any(|&(ox, oy, _)| {
-            let nb = Point::new(from.x + ox, from.y + oy);
-            if nb == to || !nb.in_bounds() || self.is_blocked_by_non_grid_building(nb) {
-                return false;
-            }
-            if matches!(self.base_tile(nb).terrain, Terrain::Water | Terrain::Rock) {
-                return false;
-            }
-            region
-                .active_town_building_at(nb, pinned)
-                .is_none_or(|b| goal_ng_id == Some(b.id))
-        });
-        Some(!has_non_building_exit)
-    }
-
-    /// Shared ground-floor pedestrian step cost used consistently by BOTH `step_crowd_tiers`
-    /// and routine routing (guarantees 1:1 agreement across building thresholds).
-    fn pedestrian_cost(terrain: Terrain, lane: bool, bridged: bool, crossing: bool) -> u32 {
-        if !bridged && (terrain == Terrain::Road || lane) {
-            if crossing {
-                nav::SIDEWALK_BASE_STEP_COST
-            } else {
-                nav::ROADWAY_PENALTY_STEP_COST
-            }
-        } else if bridged
-            || matches!(
-                terrain,
-                Terrain::Pavement | Terrain::Floor | Terrain::Bridge
-            )
-        {
-            nav::SIDEWALK_BASE_STEP_COST
-        } else {
-            nav::SIDEWALK_BASE_STEP_COST + 1
-        }
-    }
-
-    /// Shared by both detailed resident tiers and actor routing. Hints are
-    /// snapshots of the same crosswalks, curbs and doors used by live queries.
-    fn ground_step_plan(
-        &self,
-        agent: Option<agents::AgentId>,
-        from: Point,
-        to: Point,
-        goal: Point,
-        crosswalk_hint: Option<bool>,
-        curb_car_hint: Option<bool>,
-    ) -> Option<tiers::StepPlan> {
-        use tiers::StepPlan;
-        if !cardinal_neighbors(from, to) || self.is_blocked_by_non_grid_building(to) {
-            return None;
-        }
-        if let WorldSource::Region(region) = self.worldgen()
-            && let Some(open) = region.deck_step(from, to)
-        {
-            if !open
-                || !self.ground_is_walkable_without_stretcher(to)
-                || self.bus_blocks_ground(to)
-                || self.airport_link_blocks_ground(to)
-                || self.airport_coach_blocks_ground(to)
-            {
-                return None;
-            }
-            let footway = region.fitted_deck_at(to).is_some_and(|hit| hit.promenade);
-            return Some(StepPlan::walk(if footway {
-                nav::SIDEWALK_BASE_STEP_COST
-            } else {
-                nav::ROADWAY_PENALTY_STEP_COST
-            }));
-        }
-        // Compact outdoor tiles have no regional frontage, grade data or
-        // road markings. One terrain sample fully describes their structure.
-        if let WorldSource::Expedition(_) = self.worldgen() {
-            let tile = self.tile(to);
-            if tile.terrain != Terrain::Floor && tile.feature != Some(Feature::Door) {
-                if !tile.walkable() || self.outdoor_fixture_blocks(to) {
-                    return None;
-                }
-                return Some(StepPlan::walk(Self::pedestrian_cost(
-                    tile.terrain,
-                    false,
-                    false,
-                    false,
-                )));
-            }
-        }
-        if let Some(allowed) = self.non_grid_entry_allowed(from, to, goal) {
-            return (allowed && self.guest_may_cross(agent, from, to, 0))
-                .then_some(StepPlan::walk(nav::SIDEWALK_BASE_STEP_COST));
-        }
-        let from_bldg = self.effective_building_id_at(from);
-        let to_bldg = self.effective_building_id_at(to);
-        let outdoors_both = from_bldg.is_none()
-            && to_bldg.is_none()
-            && !self.is_non_grid_door_or_interior(from)
-            && !self.is_non_grid_door_or_interior(to);
-
-        // Enforce walkable terrain grade and raised-plaza obstacles on outdoor steps.
-        if outdoors_both {
-            let ng_cleared = self.in_non_grid_cleared_area(to);
-            if ng_cleared {
-                // Fast zero-`self.tile()` path inside `v400` non-grid cleared areas (where streets
-                // are already `<= 8%` grade-clamped by `surface_height.rs` and no legacy grid
-                // buildings/doors exist).
-                let terrain = self.base_tile(to).terrain;
-                let bridged = terrain == Terrain::Bridge || self.is_bridge_tile(to);
-                if !bridged {
-                    if matches!(terrain, Terrain::Water | Terrain::Rock) {
-                        return None;
-                    }
-                    if matches!(
-                        self.worldgen(),
-                        WorldSource::Region(region)
-                            if region.features().pcg_v2 && region.water_table_depth_cm(to) <= 0
-                    ) {
-                        return None;
-                    }
-                }
-                if self.outdoor_fixture_blocks(to)
-                    || self.is_raised_plaza_obstacle([to.x as f32, to.y as f32])
-                    || self.is_raised_plaza_obstacle([
-                        (from.x + to.x) as f32 * 0.5,
-                        (from.y + to.y) as f32 * 0.5,
-                    ])
-                    || self.bus_blocks_ground(to)
-                    || self.airport_link_blocks_ground(to)
-                    || self.airport_coach_blocks_ground(to)
-                {
-                    return None;
-                }
-                let mut escaping_vehicle = false;
-                if to != goal {
-                    if self.parking.vehicle_at(to).is_some() {
-                        self.parking.vehicle_at(from)?;
-                        escaping_vehicle = true;
-                    }
-                    let to_in_curb =
-                        curb_car_hint.unwrap_or_else(|| self.is_curb_car_point_uncached(to));
-                    if to_in_curb {
-                        if !self.is_curb_car_point_uncached(from) {
-                            return None;
-                        }
-                        escaping_vehicle = true;
-                    }
-                }
-                if escaping_vehicle {
-                    return Some(StepPlan::walk(nav::ROADWAY_PENALTY_STEP_COST));
-                }
-                let in_ng_vehicle_lane = matches!(
-                    self.worldgen(),
-                    WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to)
-                );
-                let crossing = (terrain == Terrain::Road || in_ng_vehicle_lane)
-                    && !bridged
-                    && crosswalk_hint.unwrap_or_else(|| self.is_crosswalk_point_uncached(to));
-                return Some(StepPlan::walk(Self::pedestrian_cost(
-                    terrain,
-                    in_ng_vehicle_lane,
-                    bridged,
-                    crossing,
-                )));
-            }
-            if !self.terrain_grade_allows_step(from, to) {
-                return None;
-            }
-            if self.is_raised_plaza_obstacle([to.x as f32, to.y as f32])
-                || self.is_raised_plaza_obstacle([
-                    (from.x + to.x) as f32 * 0.5,
-                    (from.y + to.y) as f32 * 0.5,
-                ])
-            {
-                return None;
-            }
-            // Enforce moving buses / airport links / coaches on ALL outdoor steps!
-            if self.bus_blocks_ground(to)
-                || self.airport_link_blocks_ground(to)
-                || self.airport_coach_blocks_ground(to)
-            {
-                return None;
-            }
-            // Enforce parked vehicles & deterministic curb-car OBBs unless targeting the car
-            // itself or already standing inside one (never imprison actors with 0 exits!).
-            let mut escaping_vehicle = false;
-            if to != goal {
-                if self.parking.vehicle_at(to).is_some() {
-                    self.parking.vehicle_at(from)?;
-                    escaping_vehicle = true;
-                }
-                let to_in_curb =
-                    curb_car_hint.unwrap_or_else(|| self.is_curb_car_point_uncached(to));
-                if to_in_curb {
-                    if !self.is_curb_car_point_uncached(from) {
-                        return None;
-                    }
-                    escaping_vehicle = true;
-                }
-            }
-            if escaping_vehicle {
-                return Some(StepPlan::walk(nav::ROADWAY_PENALTY_STEP_COST));
-            }
-        }
-
-        // Check per-door cost: open door = base cost, closed unlocked (or owner/exit) door = +1,
-        // stranger's locked door = impassable.
-        let mut closed_door = None;
-        let to_tile = self.tile(to);
-        let is_ground_door = to_tile.feature == Some(Feature::Door);
-        let edge_kind = self.floor_edge(from, to, 0).map(|e| e.kind);
-        if matches!(edge_kind, Some(FloorEdgeKind::Wall | FloorEdgeKind::Window)) {
-            return None;
-        }
-        if is_ground_door || matches!(edge_kind, Some(FloorEdgeKind::Door { .. })) {
-            let door_anchor = match edge_kind {
-                Some(FloorEdgeKind::Door { anchor }) => anchor,
-                _ => self.ground_door_anchor(to),
-            };
-            let door_sp = StoreyPosition {
-                point: door_anchor,
-                level: 0,
-            };
-            if !self.door_open_at(door_sp) {
-                if self.door_locked_at(door_sp)
-                    && !self.can_unlatch_from(
-                        agent,
-                        StoreyPosition {
-                            point: from,
-                            level: 0,
-                        },
-                        door_sp,
-                    )
-                {
-                    return None;
-                }
-                closed_door = Some(door_sp);
-            }
-        }
-
-        let passable =
-            if self.in_non_grid_cleared_area(to) && from_bldg.is_none() && to_bldg.is_none() {
-                !matches!(
-                    self.base_tile(to).terrain,
-                    worldgen::Terrain::Water | worldgen::Terrain::Rock
-                ) && !self.outdoor_fixture_blocks(to)
-            } else if from_bldg.is_none() && to_bldg.is_none() {
-                let feat_ok = to_tile.feature.is_none()
-                    || is_ground_door
-                    || (to_tile.feature == Some(Feature::ParkedVehicle)
-                        && self.in_non_grid_cleared_area(to));
-                !matches!(
-                    to_tile.terrain,
-                    worldgen::Terrain::Water | worldgen::Terrain::Floor
-                ) && feat_ok
-                    && !self.outdoor_fixture_blocks(to)
-            } else if is_ground_door || matches!(edge_kind, Some(FloorEdgeKind::Door { .. })) {
-                !self.bus_blocks_ground(to)
-                    && !self.airport_link_blocks_ground(to)
-                    && !self.airport_coach_blocks_ground(to)
-                    && !self.bank_queue_blocks(from, to)
-                    && !self
-                        .active_interior()
-                        .is_some_and(|plan| Self::stair_side_blocks_on(plan, from, to, 0))
-                    && !matches!(
-                        self.base_tile(to).terrain,
-                        worldgen::Terrain::Water | worldgen::Terrain::Rock
-                    )
-            } else {
-                !self.bus_blocks_ground(to)
-                    && !self.airport_link_blocks_ground(to)
-                    && !self.airport_coach_blocks_ground(to)
-                    && self.ground_step_between(from, to)
-            };
-        if !passable {
-            return None;
-        }
-        let terrain = to_tile.terrain;
-        let lane = matches!(self.worldgen(), WorldSource::Region(region) if region.point_inside_non_grid_vehicle_lane(to));
-        let roadway = terrain == Terrain::Road || lane;
-        let bridged = roadway && self.is_bridge_tile(to);
-        let crossing = roadway
-            && !bridged
-            && crosswalk_hint.unwrap_or_else(|| self.is_crosswalk_point_uncached(to));
-        let cost = Self::pedestrian_cost(terrain, lane, bridged, crossing);
-        Some(match closed_door {
-            Some(door) => StepPlan::open(door, cost),
-            None => StepPlan::walk(cost),
-        })
-    }
     /// Canonical actor step cost shared identically by BOTH protagonist & NPCs, enforcing
     /// OBBs, walkable grades, raised plazas, doors, parked/curb cars, moving transit, and crosswalks.
     pub fn actor_step_cost(
@@ -4138,6 +3623,8 @@ impl Sandbox {
         if let Some(id) = tiers.controlled_actor {
             tiers.cancel_reservation(id);
         }
+        self.life
+            .hold_site_positions(self.seed(), &mut agents, &mut tiers);
         tiers.set_nav_epoch(self.nav_grid.nav_epoch());
         tiers
             .clearance
@@ -4197,7 +3684,10 @@ impl Sandbox {
             protagonist_manual_vel,
             |id, from, to, goal| {
                 if from.level != to.level {
-                    return None;
+                    // Only the signed link selected by the same staircase
+                    // resolver as a direct player action can join floors.
+                    return (self.stair_destination_at(from, to.level > from.level) == Some(to))
+                        .then_some(1);
                 }
                 plan_step(id, from.point, to.point, from.level, goal.point).map(|s| s.cost)
             },
@@ -4250,8 +3740,8 @@ impl Sandbox {
         self.agents = agents;
         self.tiers = tiers;
 
-        for (id, to) in flights {
-            if self.agent_position(id) == to {
+        for (id, departure_level) in flights {
+            if self.agent_position(id).level != departure_level {
                 let _ = self.release_stretcher_for(id);
                 if let Some(state) = self.routines.agents.get_mut(&id) {
                     state.last_stair_transition_tick = tick;
@@ -4871,27 +4361,30 @@ impl Sandbox {
         self.economy_world_supply_snapshot()
     }
 
-    /// Lightweight living-world step invoked by `world_time::advance_time_budgeted` during
-    /// ordinary interactive play so walking/driving runs the exact same live ecosystem as 24h
-    /// soaks while preserving 80+ FPS frame budgets. Re-entrancy guarded (`never` calls
-    /// `advance_time_budgeted`).
+    /// Advance a whole number of world ticks, without changing the fractional
+    /// frame accumulator. An occupied district must interleave the clock with
+    /// movement, decisions and service leases, even when skipping time.
     pub fn step_living_world_budgeted(&mut self, elapsed_ticks: u64) {
-        if elapsed_ticks == 0 || self.stepping_living_world {
+        if elapsed_ticks == 0 {
             return;
         }
-        let tick = self.world_clock().total_ticks;
-        self.step_farcamp_wave_if_due(tick);
-        if self.agents.is_empty() || self.households.households.is_empty() {
+        if !self.households.households.is_empty() {
+            self.step_living_world(elapsed_ticks);
             return;
         }
-        self.stepping_living_world = true;
-        self.living_budget_accum = self.living_budget_accum.saturating_add(elapsed_ticks);
-        let parallel = self.agents.len() >= 512;
-        self.step_living_world_inner(elapsed_ticks, parallel);
-        self.stepping_living_world = false;
+        // Preserve the fast outdoor jump for worlds without households.
+        // A visitor can still operate installed equipment in an empty town.
+        self.step_environment(elapsed_ticks);
+        self.step_farcamp_wave_if_due(self.inhabitant_tick());
+        if !self.agents.is_empty() {
+            self.step_direct_fixtures(elapsed_ticks);
+            if !self.economy.venue_demand.venues.is_empty() {
+                self.step_economy_ticks(elapsed_ticks);
+            }
+        }
     }
 
-    fn step_living_world_inner(&mut self, slice: u64, parallel_tier1: bool) {
+    fn step_living_world_inner(&mut self, slice: u64) {
         let clock = self.world_clock();
         let tick = clock.total_ticks;
         let day = (tick / economy::spoilage::TICKS_PER_DAY) as u32;
@@ -4903,7 +4396,7 @@ impl Sandbox {
         }
 
         self.step_circadian_routines(slice);
-        self.step_crowd_tiers(parallel_tier1);
+        self.step_crowd_tiers(true);
         self.tiers.set_routines_manage_needs(false);
         self.step_economy_ticks(slice);
 
@@ -4952,38 +4445,6 @@ impl Sandbox {
             }
         }
 
-        // Self-adjusting LaborMarketState hiring, transfers & daily retiree pensions (every 60 ticks).
-        if tick >= self.routines.last_labor_pulse_tick.saturating_add(60) {
-            self.routines.last_labor_pulse_tick = tick;
-            let adj = self.step_labor_market_adjustment();
-            if adj.hires > 0 || adj.transfers > 0 {
-                let updated_jobs: Vec<(agents::AgentId, Option<Point>)> = self
-                    .households
-                    .households
-                    .iter()
-                    .flat_map(|h| h.members.iter())
-                    .map(|m| {
-                        let wp = if m.bracket == households::AgeBracket::Adult {
-                            m.workplace
-                        } else {
-                            None
-                        };
-                        (m.agent, wp)
-                    })
-                    .collect();
-                for (agent, wp) in updated_jobs {
-                    if let Some(st) = self.routines.agents.get_mut(&agent)
-                        && let Some(chain) = st.chain.as_mut()
-                        && chain.workplace != wp
-                    {
-                        chain.workplace = wp;
-                        self.routines.circuits.remove(&agent);
-                    }
-                }
-            }
-        }
-
-        // Periodic household relocation toward closer jobs / better bid-rent fit (every 360 ticks).
         self.households.step_family_dinners_inner(
             day,
             clock.minute_of_day,
@@ -4991,7 +4452,7 @@ impl Sandbox {
             &mut self.agents,
             &mut self.social,
             Some((&mut self.economy.spoilage, &mut self.economy.waste)),
-            Some(&self.routines.home_floors),
+            Some(&self.routines.home_leases),
         );
         if tick.is_multiple_of(360) || (slice > 1 && tick / 360 > tick.saturating_sub(slice) / 360)
         {
@@ -5048,13 +4509,8 @@ impl Sandbox {
         while remaining > 0 {
             let slice = remaining.min(max_slice);
             remaining -= slice;
-
-            // Guard `advance_time_budgeted` so its `step_living_world_budgeted` hook never
-            // double-steps inside `step_living_world`.
-            self.stepping_living_world = true;
-            self.advance_time_budgeted(WORLD_TICK.saturating_mul(slice.min(4_096) as u32), slice);
-            self.step_living_world_inner(slice, true);
-            self.stepping_living_world = false;
+            self.step_environment(slice);
+            self.step_living_world_inner(slice);
         }
     }
 }

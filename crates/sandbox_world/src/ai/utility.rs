@@ -215,6 +215,9 @@ pub struct UtilityProfileExt {
     pub has_freight_duty: bool,
     pub has_restock_duty: bool,
     pub has_clinic_staff_duty: bool,
+    /// A signed shift can put the employee's weekend on different days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_day: Option<bool>,
 }
 
 impl Default for UtilityProfileExt {
@@ -232,6 +235,7 @@ impl Default for UtilityProfileExt {
             has_freight_duty: false,
             has_restock_duty: false,
             has_clinic_staff_duty: false,
+            rest_day: None,
         }
     }
 }
@@ -586,7 +590,7 @@ impl UtilityScorer {
         let hour = (m / 60).min(23) as u8;
         let wake_m = ctx.shift.wake_minute();
         let bed_m = ctx.shift.bedtime_minute();
-        let is_weekend = ctx.clock.is_weekend();
+        let is_weekend = ext.rest_day.unwrap_or_else(|| ctx.clock.is_weekend());
         let is_youth = ext.age_years < 18;
         let is_retiree = ext.age_years >= 65;
         let in_work_window = !is_weekend

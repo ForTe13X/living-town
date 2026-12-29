@@ -1,12 +1,13 @@
 //! Circadian travel has one authority for a signed journey. A routine
 //! chooses a destination. This module resolves the next landing and walks
-//! the intervening floor. Nearby residents hand one edge to crowd steering.
-//! Distant residents consume the same edges on a larger time budget.
+//! the intervening floor. Steering resolves every proposed step, including
+//! distant residents and accelerated updates.
+mod batch;
 mod surface;
 #[cfg(test)]
 mod tests;
 use crate::{
-    ActionResult, Sandbox,
+    Sandbox,
     actions::VehicleMode,
     agents::{AgentId, FLAG_IN_TRANSIT},
     nav::{self, local_astar_toward_weighted},
@@ -14,7 +15,7 @@ use crate::{
 };
 use smallvec::SmallVec;
 pub(crate) use surface::WalkingCosts;
-use worldgen::{Point, geom::facing_between, storeys::StoreyPosition};
+use worldgen::{Point, storeys::StoreyPosition};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Journey {
@@ -35,8 +36,11 @@ impl Journey {
         if self.origin == current {
             self.waiting = self.waiting.saturating_add(1);
         } else {
-            if self.steps.get(self.cursor) == Some(&current.point) {
-                self.cursor += 1;
+            if let Some(advanced) = self.steps[self.cursor..]
+                .iter()
+                .position(|&p| p == current.point)
+            {
+                self.cursor += advanced + 1;
             } else {
                 self.steps.clear();
                 self.cursor = 0;
@@ -46,14 +50,41 @@ impl Journey {
         }
     }
 
-    pub(super) fn departed(&self, here: StoreyPosition) -> bool {
-        self.origin != here
+    /// After a rejected step, look for a clear way back onto this leg.
+    /// A long trip only needs a local repair. Require an exact rejoin so
+    /// a dead end cannot keep drawing the walker out of a real queue.
+    fn bypass(&self, world: &Sandbox, actor: AgentId) -> Option<SmallVec<[Point; 16]>> {
+        let remaining = self.steps.get(self.cursor..)?;
+        let occupied = |point| {
+            self.waiting_line.contains(&point)
+                || world.routines.stationary.contains(&StoreyPosition {
+                    point,
+                    ..self.origin
+                })
+        };
+        let window = &remaining[..remaining.len().min(12)];
+        let join = window.iter().rposition(|&p| !occupied(p))?;
+        let mut steps = nav::local_astar_weighted(
+            self.origin.point,
+            window[join],
+            false,
+            None,
+            192,
+            1,
+            None,
+            |from, to| {
+                if occupied(to) {
+                    return None;
+                }
+                world.actor_step_cost(actor, from, to, batch::waypoint(self.leg))
+            },
+        )?;
+        steps.extend_from_slice(&remaining[join + 1..]);
+        Some(steps)
     }
 
-    fn waypoint(&self) -> Point {
-        match self.leg {
-            FloorLeg::Walk(p) | FloorLeg::Stairs { landing: p, .. } => p,
-        }
+    pub(super) fn departed(&self, here: StoreyPosition) -> bool {
+        self.origin != here
     }
 }
 
@@ -69,6 +100,25 @@ pub(super) struct Trip {
 }
 
 impl Sandbox {
+    /// A blocked walker can see the other people waiting beside the
+    /// obstruction. Snapshot before assigning goals, so later actors
+    /// have the same information as the first one.
+    pub(super) fn mark_standing_room(&mut self) {
+        let room = &mut self.routines.stationary;
+        room.clear();
+        for (slot, k) in self.agents.kinematics().iter().enumerate() {
+            if k.flags & (crate::agents::FLAG_ALIVE | FLAG_IN_TRANSIT) == crate::agents::FLAG_ALIVE
+                && (k.goal_x, k.goal_y) == (k.pos_x, k.pos_y)
+                && !self.routines.journeys.contains_key(&AgentId(slot as u32))
+            {
+                room.insert(StoreyPosition {
+                    point: Point::new(k.pos_x, k.pos_y),
+                    level: k.level,
+                });
+            }
+        }
+    }
+
     /// Service range is measured along open passages. A resident in the
     /// street cannot use a fixture just inside the facade.
     pub(super) fn resident_in_reach(
@@ -85,6 +135,17 @@ impl Sandbox {
         }
         if here.level != goal.level || !crate::cardinal_neighbors(here.point, goal.point) {
             return false;
+        }
+        // Reach indoors comes from the signed room plan. An advertisement
+        // is optional until first use and cannot open a partition, a facade
+        // or the private side of a guest's door.
+        use worldgen::regional::access::TownPassage;
+        match self.town_passage(here.point, goal.point, here.level) {
+            TownPassage::Inside => {
+                return self.guest_may_cross(Some(id), here.point, goal.point, here.level);
+            }
+            TownPassage::Unclaimed => {}
+            _ => return false,
         }
         if here.level == 0
             && self.is_indoor_or_building_tile(here.point)
@@ -129,20 +190,23 @@ impl Sandbox {
             return false;
         }
         if metres == 1 {
-            return self.ground_step_between(a, b);
+            return self.outdoor_edge(a, b);
         }
         crate::nav::DIRS.iter().any(|&(dx, dy, _)| {
             let mid = Point::new(a.x + dx, a.y + dy);
             crate::cardinal_neighbors(mid, b)
                 && self.outdoor_stop(mid)
-                && self.ground_step_between(a, mid)
-                && self.ground_step_between(mid, b)
+                && self.outdoor_edge(a, mid)
+                && self.outdoor_edge(mid, b)
         })
     }
 
-    pub(super) fn rest_at_current_position(&mut self, agent: AgentId) {
+    pub(crate) fn rest_at_current_position(&mut self, agent: AgentId) {
         self.tiers.cancel_reservation(agent);
         self.routines.journeys.remove(&agent);
+        if let Some(state) = self.routines.agents.get_mut(&agent) {
+            state.transit_stall_ticks = 0;
+        }
         if let Some(k) = self.agents.get_kinematic_mut(agent) {
             k.goal_x = k.pos_x;
             k.goal_y = k.pos_y;
@@ -158,6 +222,14 @@ impl Sandbox {
         goal: Point,
         avoid: &[Point],
     ) -> SmallVec<[Point; 16]> {
+        // A short detour is preferable to moving every bystander in
+        // turn. Charge a finite cost so single-file routes remain usable.
+        let stationary = &self.routines.stationary;
+        let waiting = |point: Point| {
+            !avoid.is_empty()
+                && (avoid.contains(&point)
+                    || stationary.contains(&StoreyPosition { point, ..here }))
+        };
         // A town interior already contains an exact, clipped access graph.
         // Leaving one ends this segment at its threshold.
         if let Some((_, fx)) = self.resolve_non_grid_at(here.point)
@@ -179,8 +251,9 @@ impl Sandbox {
                 None,
                 |from, next| {
                     (fx.allows_step(here.level, from, next)
+                        && !self.floor_in_use(next, here.level)
                         && self.guest_may_cross(Some(agent), from, next, here.level))
-                    .then_some(if avoid.contains(&next) { 12 } else { 1 })
+                    .then_some(if waiting(next) { 12 } else { 1 })
                 },
             )
             .unwrap_or_default();
@@ -195,8 +268,8 @@ impl Sandbox {
                 nav::SIDEWALK_BASE_STEP_COST,
                 None,
                 |a, b| {
-                    let step = self.actor_step_cost(agent, a, b, goal)?;
-                    Some(step + if avoid.contains(&b) { 24 } else { 0 })
+                    let step = self.signed_step_cost(Some(agent), a, b, here.level)?;
+                    Some(step + if waiting(b) { 24 } else { 0 })
                 },
             )
             .unwrap_or_default();
@@ -228,14 +301,17 @@ impl Sandbox {
             .flatten();
         let mut costs = self.routines.walking_costs.take().unwrap_or_default();
         costs.sync(self);
-        let path = local_astar_toward_weighted(
+        let path = nav::grid::street_leg(
             here.point,
             target,
-            false,
-            None,
             1536,
-            2 * nav::SIDEWALK_BASE_STEP_COST,
-            None,
+            // Keep the street heuristic for long trips. A retry must
+            // compare the actual cost of taking a detour with queuing.
+            if avoid.is_empty() {
+                2 * nav::SIDEWALK_BASE_STEP_COST
+            } else {
+                nav::SIDEWALK_BASE_STEP_COST
+            },
             |a, b| {
                 // A solid appliance is a terminal, never a walking tile.
                 // Let the search reach it via a legal contact so it can
@@ -249,7 +325,7 @@ impl Sandbox {
                     )
                     .then_some(nav::SIDEWALK_BASE_STEP_COST)
                 })?;
-                Some(cost + if avoid.contains(&b) { 24 } else { 0 })
+                Some(cost + if waiting(b) { 24 } else { 0 })
             },
         );
         self.routines.walking_costs = Some(costs);
@@ -261,34 +337,6 @@ impl Sandbox {
             }
         }
         edges
-    }
-
-    fn walk_resident_edge(&mut self, id: AgentId, from: StoreyPosition, next: Point) -> bool {
-        let Some(facing) = facing_between(from.point, next) else {
-            return false;
-        };
-        let at = StoreyPosition {
-            point: next,
-            ..from
-        };
-        if let Some(door) = self.door_on_step(from, at)
-            && !self.door_open_at(door)
-            && self.operate_door_for(id, next, true) != ActionResult::DoorOpened
-        {
-            return false;
-        }
-        let Some(k) = self.agents.get_kinematic_mut(id) else {
-            return false;
-        };
-        k.pos_x = next.x;
-        k.pos_y = next.y;
-        k.goal_x = next.x;
-        k.goal_y = next.y;
-        k.sub_x = 0;
-        k.sub_y = 0;
-        k.facing = facing;
-        k.blocked_ticks = 0;
-        true
     }
 
     fn blocked_journey(&mut self, agent: AgentId, trip: Trip, mut path: Journey) {
@@ -317,13 +365,23 @@ impl Sandbox {
         self.routines.journeys.insert(agent, path);
     }
 
-    pub(super) fn advance_journey(&mut self, agent: AgentId, trip: Trip) {
-        let mut here = self.agent_position(agent);
+    pub(super) fn advance_journey(
+        &mut self,
+        agent: AgentId,
+        trip: Trip,
+        arrived: impl Fn(&Self, StoreyPosition) -> bool,
+    ) {
+        let here = self.agent_position(agent);
         let remote = self
             .agents
             .get_kinematic(agent)
             .is_some_and(|k| k.tier == 2);
         let previous = self.routines.journeys.remove(&agent);
+        if previous.as_ref().is_some_and(|p| p.departed(here))
+            && let Some(state) = self.routines.agents.get_mut(&agent)
+        {
+            state.transit_stall_ticks = 0;
+        }
         let mut path = if let Some(mut p) =
             previous.filter(|p| p.destination == trip.goal && p.origin.level == here.level)
         {
@@ -355,7 +413,7 @@ impl Sandbox {
                 waiting_line: SmallVec::new(),
             }
         };
-        let goal = path.waypoint();
+        let goal = batch::waypoint(path.leg);
         if here.level == 0
             && (!remote || self.driving_vehicle_for(agent).is_some())
             && self.step_npc_commute_transport(
@@ -375,89 +433,94 @@ impl Sandbox {
         if here != self.agent_position(agent) {
             return;
         }
-        // Long catch-up slices can consume several off-screen edges.
-        // Single-tick trips always share the same occupancy pass.
-        let batch = remote && trip.ticks > 1;
-        let budget = if batch { trip.ticks.min(15) } else { 1 };
-        for _ in 0..budget {
-            if here.point == goal {
-                self.rest_at_current_position(agent);
-                if let FloorLeg::Stairs { ascending, .. } = path.leg
-                    && let Some(to) = self.stair_destination_for(agent, ascending)
-                {
-                    self.tiers
-                        .reserve_route_edge(&mut self.agents, agent, to, false, trip.now);
-                    self.routines.journeys.insert(agent, path);
-                }
-                return;
-            }
-            if path.waiting >= 12 {
-                self.blocked_journey(agent, trip, path);
-                return;
-            }
-            // Try a side route first. Displacing a stationary neighbour
-            // on the first blocked edge makes a busy pavement churn.
-            let avoid = path.steps.get(path.cursor).copied();
-            if avoid.is_none() || matches!(path.waiting, 2 | 6) {
-                // Remember the *line*, not just its last occupied square.
-                // Otherwise two adjacent people at a counter send each new
-                // arrival back and forth between their two queues forever.
-                path.waiting_line
-                    .retain(|p| p.x.abs_diff(here.point.x) + p.y.abs_diff(here.point.y) <= 4);
-                if let Some(p) = avoid
-                    && !path.waiting_line.contains(&p)
-                {
-                    if path.waiting_line.len() == 4 {
-                        path.waiting_line.remove(0);
-                    }
-                    path.waiting_line.push(p);
-                }
-                path.steps = self.route_on_floor(agent, here, goal, &path.waiting_line);
-                path.cursor = 0;
-            }
-            let Some(&next) = path.steps.get(path.cursor) else {
-                self.blocked_journey(agent, trip, path);
-                return;
-            };
-            if self
-                .actor_step_cost(agent, here.point, next, goal)
-                .is_none()
+        if here.point == goal {
+            self.rest_at_current_position(agent);
+            if let FloorLeg::Stairs { ascending, .. } = path.leg
+                && let Some(to) = self.stair_destination_for(agent, ascending)
             {
-                // A parked car, lock or change of custody invalidated this edge.
-                if let Some(costs) = self.routines.walking_costs.as_mut() {
-                    costs.invalidate(here.point);
-                }
-                self.blocked_journey(agent, trip, path);
-                return;
+                self.tiers
+                    .reserve_route_edge(&mut self.agents, agent, to, false, trip.now);
+                self.continue_journey(agent, trip, &path, to, &arrived);
+                self.routines.journeys.insert(agent, path);
             }
-            if !batch {
-                self.tiers.reserve_route_edge(
-                    &mut self.agents,
-                    agent,
-                    StoreyPosition {
-                        point: next,
-                        ..here
-                    },
-                    path.waiting >= 2
-                        && avoid == Some(next)
-                        && (next != goal || matches!(path.leg, FloorLeg::Stairs { .. })),
-                    trip.now,
+            return;
+        }
+        if path.waiting >= 12 {
+            self.blocked_journey(agent, trip, path);
+            return;
+        }
+        // Try a side route first. Displacing a stationary neighbour
+        // on the first blocked edge makes a busy pavement churn.
+        let avoid = path.steps.get(path.cursor).copied();
+        if avoid.is_none() || matches!(path.waiting, 2 | 6) {
+            // Remember the *line*, not just its last occupied square.
+            // Otherwise two adjacent people at a counter send each new
+            // arrival back and forth between their two queues forever.
+            path.waiting_line
+                .retain(|p| p.x.abs_diff(here.point.x) + p.y.abs_diff(here.point.y) <= 4);
+            if let Some(p) = avoid
+                && !path.waiting_line.contains(&p)
+            {
+                if path.waiting_line.len() == 4 {
+                    path.waiting_line.remove(0);
+                }
+                path.waiting_line.push(p);
+            }
+            path.steps = avoid
+                .and_then(|_| path.bypass(self, agent))
+                .unwrap_or_else(|| self.route_on_floor(agent, here, goal, &path.waiting_line));
+            path.cursor = 0;
+        }
+        let Some(&next) = path.steps.get(path.cursor) else {
+            self.blocked_journey(agent, trip, path);
+            return;
+        };
+        if self
+            .actor_step_cost(agent, here.point, next, goal)
+            .is_none()
+        {
+            // A parked car, lock or change of custody invalidated this edge.
+            if let Some(costs) = self.routines.walking_costs.as_mut() {
+                costs.invalidate(here.point);
+            }
+            self.blocked_journey(agent, trip, path);
+            return;
+        }
+        let mut to = StoreyPosition {
+            point: next,
+            ..here
+        };
+        let delayed = path.waiting >= 2 && avoid == Some(next);
+        let mut passing = delayed && (next != goal || matches!(path.leg, FloorLeg::Stairs { .. }));
+        // A meeting place or home unit can be reached before the marker.
+        // Try another usable side first. Only a personal need justifies
+        // asking a bystander to vacate the last reachable service tile.
+        if delayed && arrived(self, to) {
+            passing = false;
+            if let Some(side) = nav::DIRS.iter().find_map(|&(dx, dy, _)| {
+                let point = Point::new(here.point.x + dx, here.point.y + dy);
+                let side = StoreyPosition { point, ..here };
+                (point != next
+                    && !path.waiting_line.contains(&point)
+                    && arrived(self, side)
+                    && self
+                        .actor_step_cost(agent, here.point, point, goal)
+                        .is_some())
+                .then_some(side)
+            }) {
+                to = side;
+            } else if let Some(intent) = self.agent_routine(agent).and_then(|s| s.active_goal) {
+                use super::AiGoal::*;
+                passing = matches!(
+                    intent,
+                    UseRestroom | WashUp | EatMeal | DrinkWater | Sleep | SeekMedical
                 );
-                break;
             }
-            if !self.walk_resident_edge(agent, here, next) {
-                self.blocked_journey(agent, trip, path);
-                return;
-            }
-            here.point = next;
-            path.resume(here);
-            if let Some(k) = self.agents.get_kinematic_mut(agent) {
-                if here == trip.goal {
-                    k.flags &= !FLAG_IN_TRANSIT;
-                } else {
-                    k.flags |= FLAG_IN_TRANSIT;
-                }
-            }
+        }
+        self.tiers
+            .reserve_route_edge(&mut self.agents, agent, to, passing, trip.now);
+        if to.point == next {
+            self.continue_journey(agent, trip, &path, to, &arrived);
         }
         self.routines.journeys.insert(agent, path);
     }

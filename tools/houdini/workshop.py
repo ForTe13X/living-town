@@ -1,21 +1,22 @@
-"""Cook the original town kit with hython. See README.md for the two workflows."""
+"""Cook changed town fittings with Python or hython. See README.md for scene editing."""
 
 import argparse
 import hashlib
-import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 
-import hou
+IN_HOUDINI = (
+    Path(sys.executable).stem.lower().startswith("hython") or "hou" in sys.modules
+)
+if IN_HOUDINI:
+    import hou
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
+import batch
 from fittings import catalogue
-from gauges import HEADER, MAGIC, TRIANGLE, VERTEX, validate
+from gauges import TRIANGLE, VERTEX, validate
 from joinery import FINISHES, unit
 
 # Short, fixed, cosine-weighted rays use only the current asset as the
@@ -69,29 +70,188 @@ def add_stash(node, name, geo):
     return stash
 
 
-def build():
-    for i, part in enumerate(catalogue()):
+def machining(root, parts, prefix, name):
+    merge = root.createNode("merge", prefix + "assembled")
+    for r in sorted({p.edge for p in parts}):
+        blanks = stock([p for p in parts if p.edge == r])
+        cut = add_stash(root, f"{prefix}stock_{r:02d}mm", blanks)
+        if r:
+            cut = cut.createOutputNode("polybevel::3.0", f"{prefix}ease_{r:02d}mm")
+            cut.setParms({"offset": r * 0.001, "divisions": 2 if r >= 12 else 1})
+        merge.setNextInput(cut)
+    tr = merge.createOutputNode("divide", prefix + "triangle_list")
+    tr.setParms({"convex": 1, "usemaxsides": 1, "numsides": 3})
+    normal = tr.createOutputNode("normal", prefix + "split_hard_edges")
+    normal.parm("cuspangle").set(49.0)
+    ambient = normal.createOutputNode("attribwrangle", prefix + "bake_contact")
+    ambient.setParms({"class": "vertex", "snippet": CONTACT})
+    output = ambient.createOutputNode("null", name)
+    output.setColor(hou.Color((0.21, 0.58, 0.38)))
+    return output
+
+
+def sliding_panel(root, part, shell):
+    (x, y), rise, extension, panel = part.slide
+    moving = machining(root, panel.parts, "slide_", "OUT_PANEL")
+    marker = hou.Geometry()
+    marker.addAttrib(hou.attribType.Point, "rise_mm", 0)
+    marker.addAttrib(hou.attribType.Point, "extension_mm", 0)
+    p = marker.createPoint()
+    p.setPosition((x * 0.001, y * 0.001, 0.5))
+    p.setAttribValue("rise_mm", rise)
+    p.setAttribValue("extension_mm", extension)
+    project_grips(
+        add_stash(root, "slide_handle", marker), moving, "find_handle", "OUT_SLIDE"
+    )
+    preview = moving.createOutputNode("xform", "preview_slide")
+    for channel, attribute in [("ty", "rise_mm"), ("tz", "extension_mm")]:
+        preview.parm(channel).setExpression(
+            f'point("../OUT_SLIDE",0,"{attribute}",0)*0.0005*(1-cos(180*$T))'
+        )
+    combined = root.createNode("merge", "PANEL_PREVIEW")
+    combined.setNextInput(shell)
+    combined.setNextInput(preview)
+    return combined
+
+
+def project_grips(marks, surface, task, output):
+    touch = marks.createOutputNode("attribwrangle", task)
+    touch.setInput(1, surface)
+    touch.setParms(
+        {
+            "class": "point",
+            "snippet": """
+vector p, uvw;
+int prim = intersect(1, @P, {0,0,-1}, p, uvw);
+i@hit = prim >= 0;
+if (i@hit) @P = p;
+""",
+        }
+    )
+    touch.createOutputNode("null", output)
+
+
+def assemble(root, part):
+    shell = machining(root, part.parts, "", "OUT_FITTING")
+    if part.slide:
+        return sliding_panel(root, part, shell)
+    if part.drive is None:
+        return shell
+    pivot, axis, rpm, rotor = part.drive
+    drive = hou.Geometry()
+    drive.addAttrib(hou.attribType.Point, "axis", 0)
+    drive.addAttrib(hou.attribType.Point, "rpm", 0)
+    point = drive.createPoint()
+    point.setPosition(tuple(v * 0.001 for v in pivot))
+    point.setAttribValue("axis", axis)
+    point.setAttribValue("rpm", rpm)
+    add_stash(root, "motor", drive).createOutputNode("null", "OUT_DRIVE")
+    moving = machining(root, rotor.parts, "rotor_", "OUT_SPINDLE")
+    # The preview is deliberately downstream of every export node.
+    # Scrubbing the scene never bakes a different pose into the game.
+    preview = moving.createOutputNode("xform", "preview_drive")
+    for i, c in enumerate("xyz"):
+        preview.parm("p" + c).setExpression(f'point("../OUT_DRIVE",0,"P",{i})')
+        preview.parm("r" + c).setExpression(
+            f'if(point("../OUT_DRIVE",0,"axis",0)=={i}, $T*6*point("../OUT_DRIVE",0,"rpm",0),0)'
+        )
+    combined = root.createNode("merge", "MACHINE_PREVIEW")
+    combined.setNextInput(shell)
+    combined.setNextInput(preview)
+    return combined
+
+
+def measure_entry(contact, shell, depth):
+    """Probe the full boot lane from the standing mark to the open side."""
+    measure = contact.createOutputNode("attribwrangle", "measure_step")
+    measure.setInput(1, shell)
+    measure.setParms(
+        {
+            "class": "point",
+            "snippet": """
+int outer = 0, inner = 0;
+int high = int(rint(@P.y * 1000));
+int flat = high;
+int tread = 0, extent = 0;
+vector hit, uvw;
+for (int z = int(rint(@P.z * 1000)); z <= DEPTH; z += 3) {
+    int bearing = 0;
+    for (int x = -234; x <= 234; x += 26) {
+        vector start = set(@P.x + 0.001*x, 0.68, 0.001*z);
+        if (intersect(1, start, {0, -0.70, 0}, hit, uvw) < 0) continue;
+        int top = int(rint(hit.y * 1000));
+        high = max(high, top);
+        if (top >= flat - 1) bearing++;
+        extent = z;
+        if (top > flat + 12) {
+            if (!outer) inner = z;
+            outer = z;
+        }
+    }
+    if (bearing == 19) tread = z;
+}
+// Without a raised lip the heel still has to clear the rounded
+// edge from the end of usable tread to the last porcelain.
+if (!outer) {
+    inner = tread;
+    outer = extent;
+}
+v@sill_mm = set(inner, outer, high);
+""".replace("DEPTH", str(depth // 2)),
+        }
+    )
+    measure.createOutputNode("null", "OUT_ENTRY")
+
+
+def measure_diffusers(root, drawing):
+    """Bind a light to the cooked shade, including its bevel and rotation."""
+    if not drawing.diffusers:
+        return
+    marks = hou.Geometry()
+    marks.addAttrib(hou.attribType.Point, "solid", "")
+    marks.addAttrib(hou.attribType.Point, "mode", "")
+    for label, mode in drawing.diffusers:
+        p = marks.createPoint()
+        p.setAttribValue("solid", label)
+        p.setAttribValue("mode", mode)
+    survey = add_stash(root, "light_sources", marks).createOutputNode(
+        "attribwrangle", "measure_shades"
+    )
+    survey.setInput(1, root.node("OUT_FITTING"))
+    survey.setParms(
+        {
+            "class": "point",
+            "snippet": """
+int faces[] = findattribval(1, "prim", "name", s@solid);
+i@hit = len(faces) > 0;
+vector lo = set(10,10,10), hi = -lo;
+foreach (int face; faces) {
+    foreach (int p; primpoints(1,face)) {
+        vector pos = point(1,"P",p);
+        lo = min(lo,pos);
+        hi = max(hi,pos);
+    }
+}
+@P = (lo + hi)*0.5;
+v@lower = lo;
+v@upper = hi;
+""",
+        }
+    )
+    survey.createOutputNode("null", "OUT_LIGHTS")
+
+
+def build(drawings, reused):
+    for i, part in enumerate(drawings):
+        if part.name in reused:
+            continue
         root = hou.node("/obj").createNode(
             "geo", "fit_" + part.name, run_init_scripts=False
         )
         root.setParms({"tx": (i % 4) * 2.2, "tz": (i // 4) * 2.6})
         root.setPosition(hou.Vector2((i % 4) * 3, -(i // 4) * 2))
-        merge = root.createNode("merge", "assembled")
-        for r in sorted({p.edge for p in part.parts}):
-            blanks = stock([p for p in part.parts if p.edge == r])
-            cut = add_stash(root, f"stock_{r:02d}mm", blanks)
-            if r:
-                cut = cut.createOutputNode("polybevel::3.0", f"ease_{r:02d}mm")
-                cut.setParms({"offset": r * 0.001, "divisions": 2 if r >= 12 else 1})
-            merge.setNextInput(cut)
-        tr = merge.createOutputNode("divide", "triangle_list")
-        tr.setParms({"convex": 1, "usemaxsides": 1, "numsides": 3})
-        normal = tr.createOutputNode("normal", "split_hard_edges")
-        normal.parm("cuspangle").set(49.0)
-        ambient = normal.createOutputNode("attribwrangle", "bake_contact")
-        ambient.setParms({"class": "vertex", "snippet": CONTACT})
-        output = ambient.createOutputNode("null", "OUT_FITTING")
-        output.setColor(hou.Color((0.21, 0.58, 0.38)))
+        output = assemble(root, part)
+        measure_diffusers(root, part)
         output.setDisplayFlag(True)
         output.setRenderFlag(True)
 
@@ -113,9 +273,71 @@ def build():
             point.setPosition((0.001 * x, 0.001 * y, 0.001 * z))
             point.setAttribValue("purpose", purpose)
             point.setAttribValue("quarter_turns", turns)
-        add_stash(root, "body_contact", attachment).createOutputNode(
+        body = add_stash(root, "body_contact", attachment).createOutputNode(
             "null", "OUT_CONTACT"
         )
+        if part.contact and part.contact[0] == "stand":
+            measure_entry(body, root.node("OUT_FITTING"), part.depth)
+        if part.pads:
+            probes = hou.Geometry()
+            probes.addAttrib(hou.attribType.Point, "purpose", "")
+            probes.addAttrib(hou.attribType.Point, "radius_mm", 0)
+            for role, x, z, radius in part.pads:
+                mark = probes.createPoint()
+                mark.setPosition((x * 0.001, 2.5, z * 0.001))
+                mark.setAttribValue("purpose", role)
+                mark.setAttribValue("radius_mm", radius)
+            contact = add_stash(root, "footprints", probes).createOutputNode(
+                "attribwrangle", "seat_on_finished_surface"
+            )
+            contact.setInput(1, root.node("OUT_FITTING"))
+            contact.setParms(
+                {
+                    "class": "point",
+                    "snippet": """
+vector p, uvw;
+int prim = intersect(1, @P, {0,-3,0}, p, uvw);
+i@hit = prim>=0;
+if (i@hit) @P=p;
+""",
+                }
+            )
+            contact.createOutputNode("null", "OUT_PADS")
+        if part.jets:
+            marks = hou.Geometry()
+            marks.addAttrib(hou.attribType.Point, "radius_mm", 0)
+            for x, y, z, r in part.jets:
+                point = marks.createPoint()
+                point.setPosition((x * 0.001, y * 0.001, z * 0.001))
+                point.setAttribValue("radius_mm", r)
+            plumb = add_stash(root, "streams", marks).createOutputNode(
+                "attribwrangle", "measure_drop"
+            )
+            plumb.setInput(1, root.node("OUT_FITTING"))
+            plumb.setParms(
+                {
+                    "class": "point",
+                    "snippet": """
+vector from, to, uvw;
+int tap = intersect(1, @P, {0, 2.5, 0}, from, uvw);
+int drain = intersect(1, @P, {0, -2.5, 0}, to, uvw);
+i@hit = tap >= 0 && drain >= 0;
+if (i@hit) {
+    @P = from;
+    i@end_mm = int(rint(to.y * 1000.0));
+}
+""",
+                }
+            )
+            plumb.createOutputNode("null", "OUT_WATER")
+        if part.controls:
+            clicks = hou.Geometry()
+            for x, y in part.controls:
+                clicks.createPoint().setPosition((x * 0.001, y * 0.001, 0.5))
+            marks = add_stash(root, "panel_marks", clicks)
+            project_grips(
+                marks, root.node("OUT_FITTING"), "project_onto_controls", "OUT_HANDS"
+            )
         if part.picture:
             width, low, high, z = part.picture
             gate = hou.Geometry()
@@ -140,19 +362,96 @@ def position(point):
     return tuple(round(v * 1000) for v in point.position())
 
 
+# Promote the current point positions on a private copy. The final network
+# may have artist edits after the shade bake, including topology changes.
+# This also works on existing scenes without adding or saving nodes.
+def triangle_stream(geo):
+    if geo.globPrims("@intrinsic:vertexcount!=3"):
+        raise ValueError("The fitting output must be triangulated")
+    promote = hou.sopNodeTypeCategory().nodeVerb("attribpromote")
+    promote.setParms(
+        {
+            "inclass": 2,  # point
+            "outclass": 3,  # vertex
+            "inname": "P",
+            "useoutname": 1,
+            "outname": "export_position",
+            "deletein": 0,
+        }
+    )
+    mesh = hou.Geometry()
+    promote.execute(mesh, [geo])
+    positions = mesh.vertexFloatAttribValues("export_position")
+    normals = mesh.vertexFloatAttribValues("N")
+    exposure = mesh.vertexFloatAttribValues("exposure")
+    finishes = mesh.primStringAttribValues("finish")
+    count = len(finishes) * 3
+    if not (len(positions) == len(normals) == count * 3 and len(exposure) == count):
+        raise ValueError("Invalid vertex attributes on the finished mesh")
+
+    materials = {name: i for i, name in enumerate(FINISHES)}
+
+    def corner(v, material):
+        start = 3 * v
+        x, y, z = positions[start : start + 3]
+        nx, ny, nz = unit(normals[start : start + 3])
+        return (
+            round(x * 1000),
+            round(y * 1000),
+            round(z * 1000),
+            round(nx * 127),
+            round(ny * 127),
+            round(nz * 127),
+            material,
+            round(exposure[v] * 255),
+        )
+
+    # Preserve the game winding and first-use vertex order within each
+    # movable partition. A material or shading seam needs its own vertex.
+    for i, finish in enumerate(finishes):
+        m = materials[finish]
+        v = 3 * i
+        yield corner(v + 2, m), corner(v + 1, m), corner(v, m)
+
+
 def extract(node, drawing):
-    geo = geometry(node.node("OUT_FITTING"))
-    vertices, indices = {}, []
-    materials = list(FINISHES)
-    for tri in geo.prims():
-        mat = materials.index(tri.attribValue("finish"))
-        corners = []
-        for corner in reversed(tri.vertices()):
-            p = position(corner.point())
-            n = tuple(round(v * 127) for v in unit(corner.attribValue("N")))
-            shade = round(corner.attribValue("exposure") * 255)
-            corners.append((*p, *n, mat, shade))
-        indices.append(tuple(vertices.setdefault(v, len(vertices)) for v in corners))
+    vertices, indices = [], []
+
+    def append_mesh(output):
+        geo = geometry(node.node(output))
+        start = len(vertices)
+        local = {}
+        for corners in triangle_stream(geo):
+            indices.append(
+                tuple(local.setdefault(v, start + len(local)) for v in corners)
+            )
+        vertices.extend(local)
+
+    append_mesh("OUT_FITTING")
+    drive = None
+    if drawing.drive:
+        (axis,) = geometry(node.node("OUT_DRIVE")).points()
+        drive = {
+            "pivot": position(axis),
+            "axis": axis.attribValue("axis"),
+            "rpm": axis.attribValue("rpm"),
+            "vertex": len(vertices),
+            "triangle": len(indices),
+        }
+        append_mesh("OUT_SPINDLE")
+    slide = None
+    if drawing.slide:
+        (handle,) = geometry(node.node("OUT_SLIDE")).points()
+        if not handle.attribValue("hit"):
+            raise ValueError(f"Missed slide handle in {drawing.name}")
+        slide = {
+            "grip": position(handle),
+            "rise": handle.attribValue("rise_mm"),
+            "extension": handle.attribValue("extension_mm"),
+            "vertex": len(vertices),
+            "triangle": len(indices),
+        }
+        append_mesh("OUT_PANEL")
     if len(vertices) > 65535:
         raise ValueError(f"Too many vertices in {drawing.name}")
     rows = []
@@ -187,6 +486,50 @@ def extract(node, drawing):
         "trays": rows,
         "contact": contact,
     }
+    if drawing.diffusers:
+        lights = []
+        for p in geometry(node.node("OUT_LIGHTS")).points():
+            if not p.attribValue("hit"):
+                raise ValueError(f"Missing shade in {drawing.name}")
+            lights.append(
+                [
+                    p.attribValue("mode"),
+                    *(
+                        round(v * 1000)
+                        for bound in ("lower", "upper")
+                        for v in p.attribValue(bound)
+                    ),
+                ]
+            )
+        info["lights"] = lights
+    if contact and contact[0] == "stand":
+        (mark,) = geometry(node.node("OUT_ENTRY")).points()
+        info["sill"] = [round(v) for v in mark.attribValue("sill_mm")]
+    if drive:
+        info["drive"] = drive
+    if slide:
+        info["slide"] = slide
+    if drawing.controls:
+        grips = geometry(node.node("OUT_HANDS")).points()
+        if len(grips) != 2 or not all(p.attribValue("hit") for p in grips):
+            raise ValueError(f"Missed the panel in {drawing.name}")
+        info["controls"] = [position(p) for p in grips]
+    if drawing.pads:
+        pads = geometry(node.node("OUT_PADS")).points()
+        if not all(p.attribValue("hit") for p in pads):
+            raise ValueError(f"Unsupported contact in {drawing.name}")
+        info["pads"] = [
+            [p.attribValue("purpose"), *position(p), p.attribValue("radius_mm")]
+            for p in pads
+        ]
+    if drawing.jets:
+        jets = geometry(node.node("OUT_WATER")).points()
+        if not all(p.attribValue("hit") for p in jets):
+            raise ValueError(f"Open water course in {drawing.name}")
+        info["jets"] = [
+            [*position(p), p.attribValue("end_mm"), p.attribValue("radius_mm")]
+            for p in jets
+        ]
     if drawing.picture:
         gate = geometry(node.node("OUT_PICTURE"))
         (x, lo, z), (width, hi, depth) = map(position, gate.points())
@@ -196,61 +539,119 @@ def extract(node, drawing):
     return info, data
 
 
-def compile_kit():
-    chunks = bytearray()
-    manifest = {"finishes": list(FINISHES.items()), "models": []}
-    for drawing in catalogue():
+def check_travel(root, drawing, info, data):
+    """Match the animated guide to the exact runtime travel, in metres."""
+    slide = info["slide"]
+    travel = (0, slide["rise"], slide["extension"])
+    previous = hou.time()
+
+    def coordinates(part):
+        return geometry(root.node(part)).pointFloatAttribValues("P")
+
+    try:
+        shut = coordinates("OUT_PANEL")
+        worst = 0.0
+        for t, amount in [(0, 0.0), (0.5, 0.5), (1, 1.0), (1.5, 0.5), (2, 0.0)]:
+            hou.setTime(t)
+            live = coordinates("preview_slide")
+            error = max(
+                abs(a - b - d * amount * 0.001)
+                for a, b, d in zip(live, shut, travel * (len(shut) // 3), strict=True)
+            )
+            if error > 1e-5 or not geometry(root.node("PANEL_PREVIEW")).pointCount():
+                raise ValueError(f"Guide drifts by {error} m in {drawing.name}")
+            worst = max(worst, error)
+            if extract(root, drawing) != (info, data):
+                raise ValueError(f"Animated preview contaminated {drawing.name} export")
+        print(
+            f"{drawing.name} travel {travel} mm: {len(shut) // 3} points, peak {worst * 1e6:.3f} um"
+        )
+    finally:
+        hou.setTime(previous)
+
+
+def compile_kit(drawings, reused):
+    def fitting(drawing):
+        if drawing.name in reused:
+            return reused[drawing.name]
         root = hou.node("/obj/fit_" + drawing.name)
         if root is None:
             raise ValueError(f"Missing fitting {drawing.name}")
         info, data = extract(root, drawing)
-        manifest["models"].append(info)
-        chunks.extend(data)
-        print(
-            f"{info['name']} {info['vertices']} vertices {info['triangles']} triangles {len(info['trays'])} decks"
-        )
-    header = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
-    return HEADER.pack(MAGIC, len(header)) + header + chunks
+        if "slide" in info:
+            check_travel(root, drawing, info, data)
+        return info, data
+
+    return batch.pack_parts(fitting(d) for d in drawings)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--from-scene", type=Path)
-    source.add_argument("--scene", type=Path, help="Save an editable local catalog")
-    parser.add_argument(
-        "--out", type=Path, default=ROOT / "assets/kits/geometry/town-fittings-v1.bin"
+    source.add_argument(
+        "--from-scene", type=Path, help="Read all fittings from an edited scene"
     )
-    parser.add_argument("--verify", action="store_true")
+    source.add_argument("--scene", type=Path, help="Save a complete editable catalogue")
+    parser.add_argument("--out", type=Path, default=batch.KIT)
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Recook all fittings and compare with --out",
+    )
+    parser.add_argument(
+        "--full", action="store_true", help="Recook all fittings even on cache hits"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List affected fittings without starting Houdini",
+    )
+    parser.add_argument(
+        "--hython", type=Path, help="Choose a specific Houdini installation from Python"
+    )
     args = parser.parse_args()
-    if args.from_scene:
-        hou.hipFile.load(str(args.from_scene.resolve()), suppress_save_prompt=True)
-    else:
-        build()
-    result = compile_kit()
-    validate(result, catalogue())
     out = args.out.resolve()
+    executable = (
+        Path(sys.executable).resolve() if IN_HOUDINI else batch.hython_path(args.hython)
+    )
+    drawings = catalogue()
+    keys = batch.recipe_keys(drawings, executable)
+    full = args.full or args.verify or args.from_scene or args.scene
+    result, reused = (None, {}) if full else batch.read_cache(batch.CACHE, keys)
+    names = [name for name in keys if result is None and name not in reused]
+    if args.dry_run:
+        print(f"Cook {len(names)}, reuse {len(keys) - len(names)}", *names)
+        return
+    if names and not IN_HOUDINI:
+        return batch.run_hython(executable, sys.argv[1:])
+
+    assembled = result is None
+    if assembled:
+        if args.from_scene:
+            hou.hipFile.load(str(args.from_scene.resolve()), suppress_save_prompt=True)
+        elif names:
+            build(drawings, reused)
+        result = compile_kit(drawings, reused)
+        # Validate the entire assembled catalogue, including interfaces between
+        # old and newly cooked pieces, before publishing either output.
+        validate(result, drawings)
     if args.verify:
         if out.read_bytes() != result:
             raise SystemExit(f"Fittings have drifted from {out}")
-    elif not out.exists() or out.read_bytes() != result:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as f:
-            pending = Path(f.name)
-        try:
-            pending.write_bytes(result)
-            os.replace(pending, out)
-        finally:
-            pending.unlink(missing_ok=True)
+    else:
+        batch.replace_if_changed(out, result)
+    if args.scene:
+        args.scene.parent.mkdir(parents=True, exist_ok=True)
+        hou.hipFile.save(str(args.scene.resolve()), save_to_recent_files=False)
+    if assembled and not args.from_scene:
+        batch.replace_if_changed(batch.CACHE, batch.cache_bytes(keys, result))
+    print(f"Cooked {len(names)}, reused {len(keys) - len(names)}", *names)
     print(
-        hou.applicationVersionString(),
+        hou.applicationVersionString() if IN_HOUDINI else "Local cache",
         len(result),
         hashlib.sha256(result).hexdigest(),
         out,
     )
-    if args.scene:
-        args.scene.parent.mkdir(parents=True, exist_ok=True)
-        hou.hipFile.save(str(args.scene.resolve()), save_to_recent_files=False)
 
 
 if __name__ == "__main__":

@@ -153,23 +153,16 @@ pub(super) struct NeighborSurvey {
     rooms: FxHashMap<Point, (Option<Rect>, Vec<Point>)>,
 }
 impl NeighborSurvey {
-    pub(super) fn preload_for_candidates(
-        &mut self,
-        w: &RegionalWorld,
-        candidates: &[&(usize, MotelBuilding)],
-    ) {
+    pub(super) fn for_sites(w: &RegionalWorld, candidates: &[MotelBuilding]) -> Self {
         let mut needed = BTreeSet::new();
-        for (_, m) in candidates {
+        for m in candidates {
             let f = Footprint::of(m);
             let r = grow(f.bounds, 151);
             let a = r.min.chunk();
             let b = Point::new(r.max.x - 1, r.max.y - 1).chunk();
             for y in a.y..=b.y {
                 for x in a.x..=b.x {
-                    let c = ChunkCoord::new(x, y);
-                    if !self.chunks.contains_key(&c) {
-                        needed.insert(c);
-                    }
+                    needed.insert(ChunkCoord::new(x, y));
                 }
             }
         }
@@ -189,136 +182,88 @@ impl NeighborSurvey {
                 (c, plans)
             })
             .collect();
+        let mut survey = Self::default();
         for (c, plans) in fetched {
             let mut ids = Vec::with_capacity(plans.len());
             for (id, aabb, pts) in plans {
                 ids.push(id);
-                self.rooms.entry(id).or_insert((aabb, pts));
+                survey.rooms.entry(id).or_insert((aabb, pts));
             }
-            self.chunks.insert(c, ids);
+            survey.chunks.insert(c, ids);
         }
+        survey
     }
 
-    pub(super) fn measure_preloaded(
+    fn count(
+        &self,
+        f: &Footprint,
+        m: &MotelBuilding,
+        fitting_catalogue: &[MotelBuilding],
+    ) -> (usize, usize) {
+        let r = grow(f.bounds, 151);
+        let a = r.min.chunk();
+        let b = Point::new(r.max.x - 1, r.max.y - 1).chunk();
+        let mut seen = BTreeSet::new();
+        for y in a.y..=b.y {
+            for x in a.x..=b.x {
+                let c = ChunkCoord::new(x, y);
+                seen.extend(self.chunks[&c].iter().copied());
+            }
+        }
+        seen.remove(&m.site.entrance);
+        let (mut near, mut far) = (0, 0);
+        for other in fitting_catalogue {
+            if seen.contains(&other.site.entrance) || !other.bounds.intersects(r.min, r.max) {
+                continue;
+            }
+            let gap = Footprint::of(other)
+                .spans
+                .into_iter()
+                .flat_map(points)
+                .map(|p| f.distance2(p))
+                .min()
+                .unwrap_or(u32::MAX);
+            near += usize::from(gap <= 50 * 50);
+            far += usize::from(gap <= 150 * 150);
+        }
+        for id in seen {
+            let (aabb, pts) = &self.rooms[&id];
+            if let Some(aabb) = *aabb
+                && rect_gap2(aabb, f.bounds) > 150 * 150
+            {
+                continue;
+            }
+            let gap = pts
+                .iter()
+                .map(|&p| f.distance2(p))
+                .min()
+                .unwrap_or(u32::MAX);
+            near += usize::from(gap <= 50 * 50);
+            far += usize::from(gap <= 150 * 150);
+        }
+        (near, far)
+    }
+
+    pub(super) fn error(
         &self,
         w: &RegionalWorld,
         m: &MotelBuilding,
-        fitting_catalogue: &[MotelBuilding],
-    ) -> MotelDistrictMeasurements {
+        catalogue: &[MotelBuilding],
+        program: MotelDistrictFit,
+    ) -> Option<u32> {
         let f = Footprint::of(m);
-        let r = grow(f.bounds, 151);
-        let a = r.min.chunk();
-        let b = Point::new(r.max.x - 1, r.max.y - 1).chunk();
-        let mut seen = BTreeSet::new();
-        for y in a.y..=b.y {
-            for x in a.x..=b.x {
-                let c = ChunkCoord::new(x, y);
-                if let Some(ids) = self.chunks.get(&c) {
-                    seen.extend(ids.iter().copied());
-                }
-            }
-        }
-        seen.remove(&m.site.entrance);
-        let (mut near, mut far) = (0, 0);
-        for other in fitting_catalogue {
-            if seen.contains(&other.site.entrance) || !other.bounds.intersects(r.min, r.max) {
-                continue;
-            }
-            let gap = Footprint::of(other)
-                .spans
-                .into_iter()
-                .flat_map(points)
-                .map(|p| f.distance2(p))
-                .min()
-                .unwrap_or(u32::MAX);
-            near += usize::from(gap <= 50 * 50);
-            far += usize::from(gap <= 150 * 150);
-        }
-        for id in seen {
-            let (aabb, pts) = &self.rooms[&id];
-            if let Some(aabb) = *aabb
-                && rect_gap2(aabb, f.bounds) > 150 * 150
-            {
-                continue;
-            }
-            let gap = pts
-                .iter()
-                .map(|&p| f.distance2(p))
-                .min()
-                .unwrap_or(u32::MAX);
-            near += usize::from(gap <= 50 * 50);
-            far += usize::from(gap <= 150 * 150);
-        }
-        let (road_distance_squared, access_road_distance_squared) = f.roads(w, m);
-        MotelDistrictMeasurements {
-            road_distance_squared,
-            access_road_distance_squared,
-            parking_distance_squared: f.parking(m),
-            neighbors_within_50: near,
-            neighbors_within_150: far,
-        }
+        let (near, far) = self.count(&f, m, catalogue);
+        let fits = match program {
+            MotelDistrictFit::TownCollector => near >= 6 && far >= 25,
+            MotelDistrictFit::SparseCollector => near == 1 && far <= 3,
+        };
+        // Keep the expensive road survey for sites that could actually win.
+        fits.then(|| program.error(f.roads(w, m).0, near, far))
     }
 
-    pub(super) fn measure(
-        &mut self,
-        w: &RegionalWorld,
-        m: &MotelBuilding,
-        fitting_catalogue: &[MotelBuilding],
-    ) -> MotelDistrictMeasurements {
+    fn measure(&self, w: &RegionalWorld, m: &MotelBuilding) -> MotelDistrictMeasurements {
         let f = Footprint::of(m);
-        let r = grow(f.bounds, 151);
-        let a = r.min.chunk();
-        let b = Point::new(r.max.x - 1, r.max.y - 1).chunk();
-        let mut seen = BTreeSet::new();
-        for y in a.y..=b.y {
-            for x in a.x..=b.x {
-                let c = ChunkCoord::new(x, y);
-                let ids = self.chunks.entry(c).or_insert_with(|| {
-                    let mut ids = Vec::new();
-                    for (id, pts) in w.building_room_points_in_chunk(c) {
-                        ids.push(id);
-                        self.rooms
-                            .entry(id)
-                            .or_insert_with(|| (points_aabb(&pts), pts));
-                    }
-                    ids
-                });
-                seen.extend(ids.iter().copied());
-            }
-        }
-        seen.remove(&m.site.entrance);
-        let (mut near, mut far) = (0, 0);
-        // The catalogue under construction has not yet been installed in this
-        // world. Previously accepted roadside parcels are neighbors too.
-        for other in fitting_catalogue {
-            if seen.contains(&other.site.entrance) || !other.bounds.intersects(r.min, r.max) {
-                continue;
-            }
-            let gap = Footprint::of(other)
-                .spans
-                .into_iter()
-                .flat_map(points)
-                .map(|p| f.distance2(p))
-                .min()
-                .unwrap_or(u32::MAX);
-            near += usize::from(gap <= 50 * 50);
-            far += usize::from(gap <= 150 * 150);
-        }
-        for id in seen {
-            let (aabb, pts) = &self.rooms[&id];
-            if let Some(aabb) = *aabb
-                && rect_gap2(aabb, f.bounds) > 150 * 150
-            {
-                continue;
-            }
-            let gap = pts
-                .iter()
-                .map(|&p| f.distance2(p))
-                .min()
-                .unwrap_or(u32::MAX);
-            near += usize::from(gap <= 50 * 50);
-            far += usize::from(gap <= 150 * 150);
-        }
+        let (near, far) = self.count(&f, m, &[]);
         let (road_distance_squared, access_road_distance_squared) = f.roads(w, m);
         MotelDistrictMeasurements {
             road_distance_squared,
@@ -333,6 +278,6 @@ impl RegionalWorld {
     /// Measure against the current complete registry. During siting the same
     /// calculation sees the buildings already registered before the motel.
     pub fn motel_district_measurements(&self, motel: &MotelBuilding) -> MotelDistrictMeasurements {
-        NeighborSurvey::default().measure(self, motel, &[])
+        NeighborSurvey::for_sites(self, std::slice::from_ref(motel)).measure(self, motel)
     }
 }

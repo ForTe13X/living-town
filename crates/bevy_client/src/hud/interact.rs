@@ -476,6 +476,17 @@ pub fn human_atomic_label(kind: AtomicKind) -> String {
         AtomicKind::DrinkTea => "Drinking warm tea".into(),
         AtomicKind::DrinkWater => "Drinking water".into(),
         AtomicKind::PrepareBreakfast => "Preparing breakfast".into(),
+        AtomicKind::Kitchen(task) => {
+            use sandbox_world::routines::MealTask;
+            let verb = match task {
+                MealTask::Brew => "Brewing",
+                MealTask::Collect(_) => "Taking",
+                MealTask::Eat(_) => "Eating",
+                MealTask::Toast => "Toasting",
+                MealTask::Cook(_) => "Cooking",
+            };
+            format!("{verb} {}", task.ingredient().label().to_lowercase())
+        }
         AtomicKind::PrepareBreakfastVariant(v) => match v {
             BreakfastVariant::Ham => "Pan-searing ham".into(),
             BreakfastVariant::Bacon => "Sizzling crispy bacon".into(),
@@ -497,7 +508,9 @@ pub fn human_atomic_label(kind: AtomicKind) -> String {
         AtomicKind::LeisureActivity(act) => {
             format!("Leisure: {}", camel_to_words(&format!("{act:?}")))
         }
-        AtomicKind::BrushTeeth => "Brushing teeth & toiletry".into(),
+        AtomicKind::BrushTeeth => "Brushing teeth".into(),
+        AtomicKind::WashHands => "Washing hands".into(),
+        AtomicKind::WashGarment => "Hand-washing clothes".into(),
         AtomicKind::SetAlarm => "Setting morning alarm".into(),
         AtomicKind::Sleep => "Sleeping soundly".into(),
         AtomicKind::WatchShow => "Watching the show".into(),
@@ -544,14 +557,16 @@ fn phase_dot_color(minute_of_day: u16) -> Color {
 
 pub fn infer_stage_at(kind: AtomicKind, minute_of_day: u16) -> LifeCycleStage {
     match kind {
-        AtomicKind::WakeUp | AtomicKind::UseToilet | AtomicKind::TakeShower => {
-            LifeCycleStage::MorningWakeUpHygiene
-        }
+        AtomicKind::WakeUp
+        | AtomicKind::UseToilet
+        | AtomicKind::WashHands
+        | AtomicKind::TakeShower => LifeCycleStage::MorningWakeUpHygiene,
         AtomicKind::MakeCoffeeElectric
         | AtomicKind::MakeCoffeeMokaPot
         | AtomicKind::DrinkTea
         | AtomicKind::DrinkWater
         | AtomicKind::PrepareBreakfast
+        | AtomicKind::Kitchen(_)
         | AtomicKind::PrepareBreakfastVariant(_) => LifeCycleStage::BreakfastAndMedia,
         AtomicKind::EatMeal => {
             if (minute_of_day % 1440) >= 15 * 60 {
@@ -577,6 +592,7 @@ pub fn infer_stage_at(kind: AtomicKind, minute_of_day: u16) -> LifeCycleStage {
         | AtomicKind::SitQuietly
         | AtomicKind::LeisureActivity(_)
         | AtomicKind::WarmUp
+        | AtomicKind::WashGarment
         | AtomicKind::TreatInjury => LifeCycleStage::EveningLeisure,
         AtomicKind::BrushTeeth | AtomicKind::SetAlarm | AtomicKind::Sleep => {
             LifeCycleStage::BedtimeAndSleep
@@ -871,6 +887,58 @@ pub fn active_npc_menu(
     Some((menu, entries))
 }
 
+fn fixture_hint(world: &Sandbox, fixture: PlayerUsableFixture) -> String {
+    if let Some(session) = world.agent_fixture_use(world.active_protagonist_id())
+        && matches!(session.activity, AtomicKind::Kitchen(_))
+    {
+        return format!(
+            "{}  ·  {} min  ·  Move to stop",
+            human_atomic_label(session.activity),
+            session.remaining_ticks
+        );
+    }
+    use sandbox_world::PlayerFixtureActionKind as Action;
+    if matches!(
+        fixture.kind,
+        Action::Fridge
+            | Action::DiningChair
+            | Action::Stove
+            | Action::CoffeeMachine
+            | Action::Toaster
+    ) {
+        return match world.player_meal_task(fixture) {
+            None => fixture.label.to_owned(),
+            Some(_) if matches!(fixture.kind, Action::Fridge | Action::DiningChair) => {
+                format!("E {}  ·  {}", fixture.kind.prompt_label(), fixture.label)
+            }
+            Some(_) => format_player_fixture_prompt(fixture),
+        };
+    }
+    if let Some(job) = world.agent_work_session(world.active_protagonist_id()) {
+        let task = job
+            .role
+            .production_line()
+            .map_or("Shift", |line| line.product.label());
+        return format!(
+            "{task}  ·  {} min  ·  {}  ·  Move to stop",
+            job.remaining_ticks,
+            format_cents(job.wage_cents)
+        );
+    }
+    if matches!(
+        fixture.kind,
+        sandbox_world::PlayerFixtureActionKind::Workstation
+            | sandbox_world::PlayerFixtureActionKind::CleanRestroom
+            | sandbox_world::PlayerFixtureActionKind::RepairUtility
+    ) {
+        return world.shift_wage_offer(fixture).map_or_else(
+            || fixture.label.to_owned(),
+            |pay| format!("E {}  ·  Earn {}", fixture.label, format_cents(pay)),
+        );
+    }
+    format_player_fixture_prompt(fixture)
+}
+
 pub fn format_interaction_panel(world: &Sandbox, state: &InteractPanelState) -> String {
     let mut lines = vec![
         format_clock_and_utilities(world),
@@ -878,10 +946,7 @@ pub fn format_interaction_panel(world: &Sandbox, state: &InteractPanelState) -> 
     ];
 
     if let Some(fixture) = world.player_usable_fixture_at(world.player()) {
-        lines.push(format!(
-            "Fixture: {}",
-            format_player_fixture_prompt(fixture)
-        ));
+        lines.push(format!("Fixture: {}", fixture_hint(world, fixture)));
     }
 
     let nearby = world.nearby_interactable_npcs(INTERACT_RADIUS_M);
@@ -1832,6 +1897,7 @@ struct InteractHudKey {
     drives: [u8; 5],
     cond_bits: u16,
     fixture_prompt: Option<(u8, &'static str, i64)>,
+    bedding: Option<&'static str>,
     npc_live_sig: Option<(u8, u8, u8, u8, u16, i64)>,
     routine_sig: (u8, Option<u16>, u16, u8, u8),
 }
@@ -1865,6 +1931,11 @@ fn sync_interact_hud(
     let d = world.agent_store().drives_of(protagonist_id);
     let cond = world.player_conditions();
     let usable_fixture = world.player_usable_fixture_at(pos.point);
+    let bedding = if world.agent_bedroll(protagonist_id).is_some() {
+        Some("J  Fold bedroll and stand up")
+    } else {
+        world.player_bedroll_offer().map(|_| "J  Lay out bedroll")
+    };
     let npc_live_sig = state.selected_npc.and_then(|id| {
         if !world.agent_store().is_alive(id) {
             return None;
@@ -1932,6 +2003,7 @@ fn sync_interact_hud(
         drives: [d.bladder, d.fun, d.social, d.comfort, d.desire_tag],
         cond_bits: cond.0,
         fixture_prompt: usable_fixture.map(|f| (f.kind as u8, f.label, f.cost_cents)),
+        bedding,
         npc_live_sig,
         routine_sig,
     };
@@ -1990,7 +2062,13 @@ fn sync_interact_hud(
     } else {
         MUTED
     };
-    let fixture_prompt_str = usable_fixture.map(format_player_fixture_prompt);
+    let fixture_prompt_str = match (bedding, usable_fixture) {
+        (Some(hint), Some(f)) if world.agent_bedroll(protagonist_id).is_none() => {
+            Some(format!("{}  ·  {hint}", fixture_hint(world, f)))
+        }
+        (Some(hint), _) => Some(hint.to_owned()),
+        (None, existing) => existing.map(|f| fixture_hint(world, f)),
+    };
 
     let any_condition_badge = ConditionBadgeSlot::ALL
         .into_iter()
@@ -2015,14 +2093,10 @@ fn sync_interact_hud(
                     clock.minute_of_day,
                 );
                 let (step, pct) = match &r.active_atomic {
-                    Some(a) => {
-                        let total = f32::from(a.total_ticks.max(1));
-                        let done = total - f32::from(a.remaining_ticks.min(a.total_ticks));
-                        (
-                            human_atomic_label(a.kind),
-                            (done / total * 100.0).clamp(8.0, 100.0),
-                        )
-                    }
+                    Some(a) => (
+                        human_atomic_label(a.kind),
+                        a.timing(world).fraction() * 100.,
+                    ),
                     None => {
                         let idle_label = if let Some(ref driven) = driven_vehicle {
                             format!("Driving {}", driven.kind.label())
@@ -2801,5 +2875,47 @@ mod tests {
             active_stressed, 1,
             "STRESS pill must display when stress >= 68"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wages_show_only_when_the_installed_post_can_run() {
+    for (seed, slug) in [
+        (42, "town-bakery"),
+        (573114, "town-machine-1"),
+        (99173, "town-textile"),
+    ] {
+        let mut world = crate::StartSite::parse(slug)
+            .expect("trade")
+            .start(seed)
+            .expect("workshop");
+        world.ensure_player_agent();
+        world.set_clock_minute_of_day(9 * 60);
+        let hint = |world: &Sandbox| {
+            fixture_hint(
+                world,
+                world
+                    .player_usable_fixture_at(world.player())
+                    .expect("prompt"),
+            )
+        };
+        world.set_district_power(None, false);
+        assert_eq!(hint(&world), "Machine has no power");
+        world.set_district_power(None, true);
+        let prompt = world
+            .player_usable_fixture_at(world.player())
+            .expect("post");
+        let rate = format_cents(world.shift_wage_offer(prompt).expect("terms"));
+        assert!(hint(&world).contains(&format!("Earn {rate}")));
+        assert!(world.start_player_fixture_action(prompt).accepted);
+        world.advance_time(sandbox_world::WORLD_TICK * 17);
+        let mid = hint(&world);
+        assert!(
+            mid.contains("43 min") && mid.contains(&rate) && mid.contains("Move to stop"),
+            "{mid}"
+        );
+        world.advance_time(sandbox_world::WORLD_TICK * 43);
+        assert!(hint(&world).contains(&format!("Earn {rate}")));
     }
 }

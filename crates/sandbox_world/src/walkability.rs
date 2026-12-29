@@ -1,5 +1,8 @@
 //! Terrain slope walkability, bridge traversal, foundation access, and water-table checks.
 
+mod ground;
+pub(crate) use ground::GroundLink;
+
 use crate::{Sandbox, WorldSource};
 use worldgen::{
     Feature, Point, Terrain,
@@ -239,6 +242,20 @@ impl Sandbox {
                 to_flooded,
                 to_bridged,
             );
+        }
+
+        // A continuous finished walk carries the pedestrian over the DEM.
+        // Compare the walking surfaces, including their steps. At the edge
+        // of a platform the normal access and foundation rules still apply.
+        let finish = |p: Point| {
+            let sample = region.sample_plaza_or_terrace_surface([p.x as f32, p.y as f32]);
+            (sample.walkable && sample.kind != worldgen::PlazaSurfaceKind::FlatTerrain)
+                .then_some((sample.surface_y * 100.).round() as i32)
+        };
+        if let Some(a) = finish(from)
+            && let Some(b) = finish(to)
+        {
+            return evaluate_step_grade(a, b, TerrainStepKind::Normal, to_flooded, to_bridged);
         }
 
         // Parcel pads: exterior stairs/ramps, stepped foundation skirts, and retaining walls.

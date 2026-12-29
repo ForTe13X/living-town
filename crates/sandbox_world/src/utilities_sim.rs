@@ -241,6 +241,9 @@ impl Sandbox {
                 }
             }
         }
+        if !on {
+            self.interrupt_unserved_actions();
+        }
     }
 
     pub fn set_district_water(&mut self, district: Option<Point>, on: bool) {
@@ -269,6 +272,9 @@ impl Sandbox {
                     entry.outage_reason = None;
                 }
             }
+        }
+        if !on {
+            self.interrupt_unserved_actions();
         }
     }
 
@@ -313,8 +319,13 @@ impl Sandbox {
             .iter()
             .map(|&(pt, load)| (self.district_anchor_at(pt), load))
             .collect();
-        self.utilities_sim
-            .step_weather_and_load_faults(weather, tick, &normalized)
+        let faults = self
+            .utilities_sim
+            .step_weather_and_load_faults(weather, tick, &normalized);
+        if !faults.is_empty() {
+            self.interrupt_unserved_actions();
+        }
+        faults
     }
 
     /// Utility technician repair hook restoring power & water to a district (returns `true` if repaired).
@@ -343,6 +354,68 @@ impl Sandbox {
 mod tests {
     use super::*;
     use crate::weather::WeatherKind;
+
+    #[test]
+    fn a_load_fault_refunds_the_in_flight_order_before_a_save_or_repair() {
+        use crate::{
+            WORLD_TICK, ai::affordances::AffordanceKind, routines::atomic::AtomicKind,
+            stock::ItemKind,
+        };
+        for seed in [42, 99173, 573114] {
+            let mut w = Sandbox::new(seed);
+            let id = w.ensure_player_agent();
+            let site = w.player();
+            let district = w.district_anchor_at(site);
+            let delta = (0..512)
+                .find(|offset| {
+                    utility_fault_roll_bp(district, w.inhabitant_tick() + offset, 0x07E8_10AD)
+                        < 1500
+                })
+                .expect("overload in this district");
+            w.advance_time(WORLD_TICK * (delta as u32));
+            let at = w.agent_position(id);
+            let control = w.ai_affordances_mut().register(
+                AffordanceKind::CoffeeMachine,
+                at,
+                site,
+                true,
+                true,
+                100,
+                1,
+            );
+            w.agents.add_bag_item(id, ItemKind::CoffeeGrounds, 1);
+            w.agents.add_bag_item(id, ItemKind::StonewareMug, 1);
+            let baseline = w.agents.conserved_item_totals();
+            w.start_agent_atomic(id, AtomicKind::MakeCoffeeElectric)
+                .expect("supplied coffee machine");
+            assert!(w.agents.work_order(id).is_some());
+            assert_eq!(w.agent_fixture_binding(id).expect("in use").1.id, control);
+            let faults = w.step_weather_and_load_faults(&[(site, 256)]);
+            assert_eq!(faults.len(), 1);
+            assert!(!w.building_has_power(site));
+            assert!(w.agents.work_order(id).is_none());
+            assert!(
+                w.agent_routine(id)
+                    .expect("operator")
+                    .active_atomic
+                    .is_none()
+            );
+            assert_eq!(w.agents.conserved_item_totals(), baseline);
+            assert!(
+                w.ai_affordances()
+                    .get(control)
+                    .expect("machine")
+                    .claimed_by
+                    .is_empty()
+            );
+            let mut w = w
+                .restore_matching_binary(&w.to_binary().expect("save"))
+                .expect("recover outage");
+            assert!(w.repair_district_utility(site));
+            assert!(w.agent_fixture_use(id).is_none());
+            assert_eq!(w.agents.conserved_item_totals(), baseline);
+        }
+    }
 
     #[test]
     fn storm_and_overload_faults_drop_indoor_temp_until_technician_repairs() {

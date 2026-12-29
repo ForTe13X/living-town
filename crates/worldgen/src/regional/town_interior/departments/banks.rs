@@ -169,19 +169,20 @@ impl Bank {
                 continue;
             }
             let bounds = FloorRect::centered(center, oriented_size(self.size, turn));
-            if plan.obstacles().any(|r| r.expanded(12).intersects(bounds))
-                || !furnishing::reserve(plan, paths, i, bounds)
-            {
-                continue;
-            }
-            plan.fixtures.push(FixturePlacement {
+            let fitting = FixturePlacement {
                 kind: self.kind,
                 room: self.room,
                 point: p.nodes[i].point,
                 bounds,
                 quarter_turns: turn,
                 compact: false,
-            });
+            };
+            if plan.obstacles().any(|r| r.expanded(12).intersects(bounds))
+                || !furnishing::reserve(plan, paths, i, &fitting)
+            {
+                continue;
+            }
+            plan.fixtures.push(fitting);
             neighbours +=
                 usize::from(last == Some((row, col - 1)) && !(break_run && col == cols / 2));
             last = Some((row, col));

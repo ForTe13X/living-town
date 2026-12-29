@@ -179,6 +179,7 @@ mod tests {
             camera_mode: crate::CameraMode::Orthographic,
             archviz_fov_deg: 46.0,
             archviz_eye_height_m: 1.55,
+            archviz_walk_distance_m: crate::WALK_CAMERA_DISTANCE_M,
             archviz_yaw_deg: None,
             archviz_pitch_deg: 0.0,
             foreground_cutaways_enabled: true,

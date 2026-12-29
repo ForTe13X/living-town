@@ -106,6 +106,8 @@ pub(super) fn drive(
     time: Res<Time>,
     mut exp: ResMut<Expedition>,
     routine: Option<Res<super::daily_showcase::RoutineShowcase>>,
+    watch: Option<ResMut<crate::town_visit::ShiftWatch>>,
+    home: Option<Res<crate::town_visit::HomeVisit>>,
 ) {
     if walk.finished() {
         return;
@@ -114,6 +116,37 @@ pub(super) fn drive(
         walk.locked_overview_zoom = Some(exp.zoom);
     }
     walk.elapsed += time.delta_secs();
+    if let Some(mut watch) = watch {
+        let world = &exp.world;
+        if walk.trail.is_empty() {
+            walk.trail.push(StoreyPosition {
+                point: world.player(),
+                level: world.player_level(),
+            });
+        }
+        if !watch.ended {
+            if let Some(job) = watch.job {
+                if world.agent_work_session(job.worker).is_none_or(|active| {
+                    active.post != job.post
+                        || active.site != job.site
+                        || active.remaining_ticks > job.remaining_ticks
+                }) {
+                    walk.log("resident_clock_out", town::workshop_status(world, job));
+                    watch.ended = true;
+                }
+            } else if let Some(job) = crate::town_visit::shift_subject(world) {
+                walk.log("resident_clock_in", town::workshop_status(world, job));
+                watch.job = Some(job);
+                walk.visits += 1;
+            }
+        }
+        return;
+    }
+    if let Some(home) = home
+        && walk.trail.is_empty()
+    {
+        walk.town.start_home(&exp.world, *home);
+    }
     let locked_zoom = walk.locked_overview_zoom;
     drive_inner(&mut walk, &mut exp, routine.as_deref());
     if let Some(z) = locked_zoom {
@@ -144,13 +177,15 @@ fn drive_inner(
     if walk.sampled != Some(tick) {
         walk.sampled = Some(tick);
         let people = exp.world.inhabitants();
+        let home = household_sample(&exp.world);
         let lower = if exp.world.player_level() > 0 {
             exp.world.mill_floor_workers()
         } else {
             Vec::new()
         };
-        if !people.is_empty() || !lower.is_empty() {
-            if walk.shot_until == 0.0
+        if !people.is_empty() || !lower.is_empty() || !home.is_empty() {
+            if !walk.town.visiting_home()
+                && walk.shot_until == 0.0
                 && let Some(person) = people.iter().find(|r| {
                     r.social
                         .as_ref()
@@ -186,6 +221,9 @@ fn drive_inner(
             if !lower.is_empty() {
                 sample["production_floor_workers"] = json!(lower);
             }
+            if !home.is_empty() {
+                sample["housemates"] = json!(home);
+            }
             walk.people.push(sample);
         }
     }
@@ -197,7 +235,10 @@ fn drive_inner(
     if walk.elapsed < walk.next_action || !exp.path.is_empty() {
         return;
     }
-    if walk.start.is_none() && exp.world.television_in_reach().is_some() {
+    if !walk.town.visiting_home()
+        && walk.start.is_none()
+        && exp.world.television_in_reach().is_some()
+    {
         walk.receiver_step = Some(0);
     }
     let start = *walk.start.get_or_insert(p);
@@ -217,7 +258,7 @@ fn drive_inner(
         }
         return;
     }
-    if !walk.examined_field {
+    if !walk.town.visiting_home() && !walk.examined_field {
         walk.examined_field = true;
         if let Some(load) = exp
             .world
@@ -610,4 +651,53 @@ fn watch_screen(walk: &mut Walk, exp: &mut Expedition) -> bool {
         json!({"at":at,"audience_position":exp.world.player(),"seconds":12}),
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_television_beside_the_departure_does_not_take_over_a_home_itinerary() {
+        let args =
+            "--region --visit grid-shower --seed 99173 --kit survey --hour 7 --weather clear";
+        let options =
+            crate::Options::parse_args(args.split_whitespace().map(str::to_owned)).unwrap();
+        let mut exp = crate::build_ordinary_expedition(&options).unwrap();
+        let w = &exp.world;
+        assert!(w.television_in_reach().is_some());
+        let start = w.player();
+        let mut walk = Walk::new(60);
+        walk.town.start_home(
+            w,
+            crate::town_visit::HomeVisit::Wash(crate::WashVisit::Shower),
+        );
+        for _ in 0..360 {
+            walk.elapsed += 1. / 6.;
+            drive_inner(&mut walk, &mut exp, None);
+            if let Some(next) = exp.path.pop_front() {
+                let p = exp.world.player();
+                assert!(exp.world.step(next.x - p.x, next.y - p.y));
+            }
+            exp.world
+                .advance_time(std::time::Duration::from_secs_f32(1. / 6.));
+            if walk
+                .actions
+                .last()
+                .is_some_and(|a| a["action"] == "home_return")
+            {
+                break;
+            }
+        }
+        assert_eq!(walk.visits, 1, "{:?}", walk.actions);
+        assert!(walk.receiver_step.is_none());
+        assert!(
+            walk.actions
+                .iter()
+                .any(|a| a["action"] == "fixture" && a["details"]["accepted"] == true)
+        );
+        assert_eq!(walk.actions.last().unwrap()["action"], "home_return");
+        assert_eq!(exp.world.player(), start);
+        assert!(walk.trail.len() > 2);
+    }
 }

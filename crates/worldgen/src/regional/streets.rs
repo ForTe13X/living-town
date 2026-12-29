@@ -98,8 +98,27 @@ impl RegionalWorld {
         raw: Tile,
         pinned: Option<Point>,
     ) -> (Tile, Option<Point>) {
-        let id = self.building_id_at(point);
+        // An open venue is intentionally ownerless. Its paving still
+        // belongs to the active plan and survives removal of old roads.
+        if let Some(ground) = self.venue_ground(point) {
+            return (raw, ground.owner());
+        }
+        let id = self.unreserved_building_id(point);
         let suppressed = id.is_some_and(|id| self.is_legacy_building_suppressed(id, pinned));
+        // The active surface is shared by frontage fitting, streaming
+        // and travel. Terrain and habitat keep the original ground below.
+        if (suppressed || (id.is_none() && raw.terrain != Terrain::Floor))
+            && self.fitted_deck_at(point).is_some()
+        {
+            return (
+                Tile {
+                    terrain: Terrain::Bridge,
+                    feature: raw.feature.filter(|f| *f == crate::Feature::Relay),
+                    elevation: raw.elevation,
+                },
+                None,
+            );
+        }
         if (suppressed || id.is_none())
             && self.features().non_grid_towns
             && !matches!(

@@ -27,11 +27,12 @@ use worldgen::regional::RegionalWorld;
 use worldgen::{BuildingKind, CHUNK_SIZE, ChunkCoord, Point, Terrain};
 
 use super::forest_aggregate::{
-    DEFAULT_INSTANCE_EVICT_PX_THRESHOLD, ForestAggregateArena, ForestAggregateTelemetry,
-    ForestAggregateTileId, ForestAggregateTileSummary, ForestProxyQualityTier,
-    ForestVoxelAggregateTile, emit_forest_voxel_aggregate_into_batch,
-    should_evict_instances_to_aggregate,
+    CoverMap, DEFAULT_FOREST_VRAM_BUDGET_BYTES, FOREST_TILE_GRID_L0, FOREST_TILE_GRID_L1,
+    ForestAggregateArena, ForestAggregateTelemetry, ForestAggregateTileId,
+    ForestAggregateTileSummary, ForestProxyQualityTier, ForestVoxelAggregateTile,
+    SHARED_SILHOUETTE_BYTES, emit_forest_voxel_aggregate_into_batch, max_terrain_forest_bytes,
 };
+use super::sward::DistantCover;
 use super::{Batch, Tint, color, ground_rel, subway, visual_sample};
 use crate::city_block_indirect::{HorizonFrustumHiZCuller, HorizonVisibility};
 use crate::{Expedition, SimSet, streaming::StreamingState};
@@ -533,27 +534,34 @@ impl PackedHorizonArena {
             Some(VertexAttributeValues::Float32x3(n)) => Some(n.as_slice()),
             _ => None,
         };
-        let colors = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
-            Some(VertexAttributeValues::Float32x4(c)) => Some(c.as_slice()),
-            _ => None,
-        };
+        let colors = mesh.attribute(Mesh::ATTRIBUTE_COLOR);
 
         let mut scratch = [PackedHorizonVertex::zeroed(); HORIZON_SLOT_MAX_VERTICES];
         let mut aabb_min = Vec3::splat(f32::INFINITY);
         let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
         let total = positions.len();
-        let stride = (total / self.verts_per_slot.max(1)).max(1);
-        let mut count = 0usize;
-        let mut i = 0usize;
-        while i < total && count < self.verts_per_slot {
+        // Culling must include peaks between samples. Distribute the finite
+        // vertex budget over the whole mesh, including the appended canopy.
+        for &p in positions {
+            let v = Vec3::from_array(p);
+            aabb_min = aabb_min.min(v);
+            aabb_max = aabb_max.max(v);
+        }
+        let count = total.min(self.verts_per_slot);
+        for (sample, out) in scratch[..count].iter_mut().enumerate() {
+            let i = sample * (total - 1) / (count - 1).max(1);
             let p = positions[i];
             let n = normals
                 .and_then(|ns| ns.get(i))
                 .map_or(Vec3::Y, |v| Vec3::from_array(*v));
-            let c = colors
-                .and_then(|cs| cs.get(i))
-                .copied()
-                .unwrap_or([0.35, 0.45, 0.25, 1.0]);
+            let c = match colors {
+                Some(VertexAttributeValues::Unorm8x4(data)) => {
+                    data.get(i).map(|c| c.map(|v| f32::from(v) / 255.0))
+                }
+                Some(VertexAttributeValues::Float32x4(data)) => data.get(i).copied(),
+                _ => None,
+            }
+            .unwrap_or([0.35, 0.45, 0.25, 1.0]);
             let luma = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).clamp(0.0, 1.0);
             let biome = if c[2] > c[1] && c[2] > c[0] {
                 1 // water
@@ -564,7 +572,7 @@ impl PackedHorizonArena {
             } else {
                 4 // arid/urban/rock
             };
-            scratch[count] = PackedHorizonVertex::pack(
+            *out = PackedHorizonVertex::pack(
                 Vec2::new(p[0], p[2]),
                 cell_span_m,
                 p[1],
@@ -573,11 +581,6 @@ impl PackedHorizonArena {
                 (0.5 + 0.5 * n.y.clamp(0.0, 1.0)).clamp(0.0, 1.0),
                 luma,
             );
-            let v3 = Vec3::from_array(p);
-            aabb_min = aabb_min.min(v3);
-            aabb_max = aabb_max.max(v3);
-            count += 1;
-            i += stride;
         }
         if count == 0 {
             aabb_min = Vec3::ZERO;
@@ -868,9 +871,41 @@ pub struct BuiltDistantCell {
     pub forest_summary: Option<ForestAggregateTileSummary>,
 }
 
+// The same mesh owns the terrain and the canopy. Retire a tile's counters
+// when that mesh leaves, including the hysteresis strip at the outer edge.
+const INNER_HALF: i32 = 2;
+const OUTER_HALF: i32 = 8;
+pub(super) const MAX_RING2_TILES: usize =
+    (2 * INNER_HALF * (RING3_CELL_M / RING2_CELL_M)).pow(2) as usize;
+pub(super) const MAX_RING3_TILES: usize = ((2 * (OUTER_HALF + DISTANT_LOD_UNLOAD_MARGIN_CELLS))
+    .pow(2)
+    - (2 * INNER_HALF).pow(2)) as usize;
+pub(super) const FOREST_ALL_SLOTS_BYTES: usize = SHARED_SILHOUETTE_BYTES
+    + MAX_RING2_TILES * max_terrain_forest_bytes(FOREST_TILE_GRID_L0)
+    + MAX_RING3_TILES * max_terrain_forest_bytes(FOREST_TILE_GRID_L1);
+const _: () = assert!(FOREST_ALL_SLOTS_BYTES <= DEFAULT_FOREST_VRAM_BUDGET_BYTES);
+
+struct TerrainForest {
+    arena: ForestAggregateArena,
+    inputs: Option<(Season, ForestProxyQualityTier)>,
+}
+
+impl Default for TerrainForest {
+    fn default() -> Self {
+        Self {
+            arena: ForestAggregateArena::new(
+                MAX_RING2_TILES + MAX_RING3_TILES,
+                DEFAULT_FOREST_VRAM_BUDGET_BYTES,
+            ),
+            inputs: None,
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct DistantLodState {
     request_epoch: u64,
+    horizon_epoch: u64,
     last_restore_epoch: u64,
     fast_travel_resets: u64,
     active_town_index: Option<u8>,
@@ -890,6 +925,7 @@ pub struct DistantLodState {
     ring4_ready: VecDeque<BuiltRing4Sector>,
     root: Option<Entity>,
     material: Option<Handle<StandardMaterial>>,
+    cover: Option<Handle<DistantCover>>,
     #[allow(dead_code)]
     fallback_world_key: Option<(u64, u32)>,
     #[allow(dead_code)]
@@ -899,8 +935,7 @@ pub struct DistantLodState {
     dropped_stale_tasks: u64,
     total_committed_cells: u64,
     evictions: u64,
-    forest_arena: ForestAggregateArena,
-    forest_telemetry: ForestAggregateTelemetry,
+    forest: TerrainForest,
     forest_quality: ForestProxyQualityTier,
 }
 
@@ -955,12 +990,32 @@ impl DistantLodState {
         self.active_ring3_draw_calls
     }
 
+    pub(super) fn resident_forest(
+        &self,
+    ) -> impl Iterator<Item = (LodRing, Entity, &ForestAggregateTileSummary)> {
+        self.spawned
+            .iter()
+            .filter_map(|(&(ring, cell), &(_, entity))| {
+                let id = ForestAggregateTileId {
+                    ring: match ring {
+                        LodRing::Ring2 => 2,
+                        LodRing::Ring3 => 3,
+                    },
+                    cell,
+                };
+                self.forest
+                    .arena
+                    .get(id)
+                    .map(|entry| (ring, entity, &entry.summary))
+            })
+    }
+
     pub fn forest_telemetry(&self) -> ForestAggregateTelemetry {
-        self.forest_telemetry
+        self.forest.arena.telemetry()
     }
 
     pub fn forest_arena(&self) -> &ForestAggregateArena {
-        &self.forest_arena
+        &self.forest.arena
     }
 
     pub fn forest_quality_tier(&self) -> ForestProxyQualityTier {
@@ -969,8 +1024,27 @@ impl DistantLodState {
 
     pub fn set_forest_quality_tier(&mut self, tier: ForestProxyQualityTier) {
         self.forest_quality = tier;
-        self.forest_arena.set_quality_tier(tier);
-        self.forest_telemetry = self.forest_arena.telemetry();
+        self.forest.arena.set_quality_tier(tier);
+    }
+
+    // Retain visible meshes until their replacements are ready. Terrain and
+    // canopy use one key. The distant rock horizon has no seasonal inputs.
+    fn refresh_foliage(&mut self, season: Season) {
+        let current = (season, self.forest_quality);
+        if self
+            .forest
+            .inputs
+            .replace(current)
+            .is_some_and(|previous| previous != current)
+        {
+            self.request_epoch = self.request_epoch.wrapping_add(1);
+            self.dropped_stale_tasks = self
+                .dropped_stale_tasks
+                .saturating_add((self.inflight.len() + self.ready.len()) as u64);
+            self.inflight.clear();
+            self.ready.clear();
+            self.cells_settled = false;
+        }
     }
 
     /// Updates the bounded LRU forest proxy arena & telemetry when a Ring 2/3 cell commits.
@@ -985,11 +1059,11 @@ impl DistantLodState {
         if let Some(summary) = built.forest_summary
             && summary.represented_trees > 0
         {
-            let _ = self.forest_arena.insert_or_touch(tile_id, summary);
+            let evicted = self.forest.arena.insert_or_touch(tile_id, summary);
+            debug_assert!(evicted.is_empty(), "terrain still owns {evicted:?}");
         } else {
-            let _ = self.forest_arena.remove(tile_id);
+            self.forest.arena.remove(tile_id);
         }
-        self.forest_telemetry = self.forest_arena.telemetry();
     }
 
     /// Evicts a Ring 2/3 cell from the bounded forest proxy arena & refreshes telemetry.
@@ -1001,9 +1075,7 @@ impl DistantLodState {
             },
             cell,
         };
-        if self.forest_arena.evict_tile(tile_id) {
-            self.forest_telemetry = self.forest_arena.telemetry();
-        }
+        self.forest.arena.evict_tile(tile_id);
     }
 
     pub fn spawned_keys(&self) -> impl Iterator<Item = DistantCellKey> + '_ {
@@ -1016,6 +1088,8 @@ impl DistantLodState {
 
     pub fn advance_epoch(&mut self, commands: &mut Commands, epoch: u64) {
         self.request_epoch = epoch;
+        self.horizon_epoch = epoch;
+        self.forest.inputs = None;
         self.anchor_c3 = None;
         self.last_player_cell = None;
         self.cells_settled = false;
@@ -1031,8 +1105,7 @@ impl DistantLodState {
         for (_, (_, entity)) in self.ring4_spawned.drain() {
             commands.entity(entity).try_despawn();
         }
-        self.forest_arena.clear();
-        self.forest_telemetry = self.forest_arena.telemetry();
+        self.forest.arena.clear();
     }
 
     /// Returns `true` when an already-spawned distant-LOD cell should remain resident
@@ -1048,17 +1121,17 @@ impl DistantLodState {
         let Some(anchor) = self.anchor_c3 else {
             return false;
         };
-        let r2_min_x = anchor.x - 2;
-        let r2_max_x = anchor.x + 2;
-        let r2_min_z = anchor.y - 2;
-        let r2_max_z = anchor.y + 2;
+        let r2_min_x = anchor.x - INNER_HALF;
+        let r2_max_x = anchor.x + INNER_HALF;
+        let r2_min_z = anchor.y - INNER_HALF;
+        let r2_max_z = anchor.y + INNER_HALF;
         if (r2_min_x..r2_max_x).contains(&cell.x) && (r2_min_z..r2_max_z).contains(&cell.y) {
             return false;
         }
-        let r3_min_x = anchor.x - 8 - DISTANT_LOD_UNLOAD_MARGIN_CELLS;
-        let r3_max_x = anchor.x + 8 + DISTANT_LOD_UNLOAD_MARGIN_CELLS;
-        let r3_min_z = anchor.y - 8 - DISTANT_LOD_UNLOAD_MARGIN_CELLS;
-        let r3_max_z = anchor.y + 8 + DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        let r3_min_x = anchor.x - OUTER_HALF - DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        let r3_max_x = anchor.x + OUTER_HALF + DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        let r3_min_z = anchor.y - OUTER_HALF - DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        let r3_max_z = anchor.y + OUTER_HALF + DISTANT_LOD_UNLOAD_MARGIN_CELLS;
         (r3_min_x..r3_max_x).contains(&cell.x) && (r3_min_z..r3_max_z).contains(&cell.y)
     }
 
@@ -1150,7 +1223,7 @@ impl DistantLodState {
                     .ring4_desired
                     .get(&key.sector)
                     .is_some_and(|&(rmin, rmax)| rmin == key.r3_min_c3 && rmax == key.r3_max_c3);
-                if key.request_epoch == self.request_epoch && is_desired {
+                if key.request_epoch == self.horizon_epoch && is_desired {
                     completed.push((key, built));
                 } else {
                     stale.push(key);
@@ -1180,7 +1253,7 @@ impl DistantLodState {
                     .is_some_and(|&(rmin, rmax)| {
                         rmin == next.key.r3_min_c3 && rmax == next.key.r3_max_c3
                     });
-            if next.key.request_epoch != self.request_epoch || !is_desired {
+            if next.key.request_epoch != self.horizon_epoch || !is_desired {
                 self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
                 continue;
             }
@@ -1250,7 +1323,8 @@ impl Plugin for DistantLodPlugin {
             app.init_asset::<ShaderBuffer>();
             app.allow_ambiguous_resource::<Assets<ShaderBuffer>>();
         }
-        app.init_resource::<DistantLodState>()
+        app.add_plugins(MaterialPlugin::<DistantCover>::default())
+            .init_resource::<DistantLodState>()
             .init_resource::<PackedHorizonArena>()
             .init_resource::<ForestAggregateTelemetry>()
             .add_systems(
@@ -1299,15 +1373,15 @@ pub fn desired_ring_cells_for_anchor(anchor: Point) -> Vec<(LodRing, Point, u8)>
     let c3x = anchor.x;
     let c3z = anchor.y;
 
-    let r2_min_x3 = c3x - 2;
-    let r2_max_x3 = c3x + 2; // exclusive, spans >= 576 m from anchor in all directions
-    let r2_min_z3 = c3z - 2;
-    let r2_max_z3 = c3z + 2;
+    let r2_min_x3 = c3x - INNER_HALF;
+    let r2_max_x3 = c3x + INNER_HALF; // exclusive, spans >= 576 m from anchor in all directions
+    let r2_min_z3 = c3z - INNER_HALF;
+    let r2_max_z3 = c3z + INNER_HALF;
 
-    let r3_min_x3 = c3x - 8;
-    let r3_max_x3 = c3x + 8; // exclusive, spans >= 2,880 m (> 6.14 km full horizon diameter!)
-    let r3_min_z3 = c3z - 8;
-    let r3_max_z3 = c3z + 8;
+    let r3_min_x3 = c3x - OUTER_HALF;
+    let r3_max_x3 = c3x + OUTER_HALF; // exclusive, spans >= 2,880 m (> 6.14 km full horizon diameter!)
+    let r3_min_z3 = c3z - OUTER_HALF;
+    let r3_max_z3 = c3z + OUTER_HALF;
 
     let r2_min_x = r2_min_x3 * 4;
     let r2_max_x = r2_max_x3 * 4;
@@ -1597,13 +1671,27 @@ pub fn build_distant_cell_cpu_with_options(
                     _ => color([0.44 * strata, 0.43 * strata, 0.41 * strata], 1.0),
                 };
             }
+            // Keep the surveyed grass where the local geology admits pasture.
+            // Snow, bare ridges and deserts keep their own surface.
+            if s.land_use == LandUse::Pasture
+                && s.terrain == Terrain::Grass
+                && matches!(
+                    g.biome,
+                    WhittakerBiome::TemperateBroadleaf
+                        | WhittakerBiome::MontanePine
+                        | WhittakerBiome::CoastalHeath
+                        | WhittakerBiome::RiparianBottomland
+                )
+            {
+                return super::sward::distance_tint(seed, p, season);
+            }
             return match g.biome {
                 WhittakerBiome::AlpineGlacier => color([0.84, 0.88, 0.94], 1.0),
                 WhittakerBiome::SubalpineConifer => color([0.13, 0.25, 0.18], 1.0),
                 WhittakerBiome::MontanePine => color([0.17, 0.30, 0.19], 1.0),
                 WhittakerBiome::TemperateBroadleaf => color([0.22, 0.35, 0.18], 1.0),
                 WhittakerBiome::RiparianBottomland => color([0.25, 0.40, 0.22], 1.0),
-                WhittakerBiome::PrairieSavanna => color([0.48, 0.50, 0.27], 1.0),
+                WhittakerBiome::PrairieSavanna => super::sward::distance_tint(seed, p, season),
                 WhittakerBiome::AridSteppe => color([0.56, 0.50, 0.33], 1.0),
                 WhittakerBiome::SandDesert => color([0.74, 0.65, 0.48], 1.0),
                 WhittakerBiome::RedrockBadlands => {
@@ -1616,15 +1704,15 @@ pub fn build_distant_cell_cpu_with_options(
         match s.terrain {
             Terrain::Rock => color([0.44, 0.43, 0.41], 1.0),
             Terrain::Sand => color([0.46, 0.42, 0.31], 1.0),
-            Terrain::Forest => color([0.19, 0.30, 0.17], 1.0),
+            Terrain::Forest => color([0.105, 0.184, 0.094], 1.0),
             Terrain::Road | Terrain::Bridge => color([0.28, 0.29, 0.30], 1.0),
             _ => match s.land_use {
-                LandUse::Woodland => color([0.23, 0.34, 0.19], 1.0),
+                LandUse::Woodland => color([0.130, 0.205, 0.110], 1.0),
                 LandUse::Cropland => color([0.45, 0.51, 0.29], 1.0),
                 LandUse::Wetland => color([0.36, 0.43, 0.27], 1.0),
                 LandUse::Urban | LandUse::Suburban => color([0.46, 0.54, 0.31], 1.0),
                 LandUse::Town | LandUse::Village => color([0.46, 0.54, 0.31], 1.0),
-                LandUse::Pasture => color([0.48, 0.55, 0.30], 1.0),
+                LandUse::Pasture => super::sward::distance_tint(seed, p, season),
                 LandUse::Water => color([0.29, 0.43, 0.41], 1.0),
             },
         }
@@ -1774,6 +1862,7 @@ pub fn build_distant_cell_cpu_with_options(
 
     let cell_end = Point::new(cell_origin.x + size, cell_origin.y + size);
     let mut forest_summary: Option<ForestAggregateTileSummary> = None;
+    let mut cover_map = CoverMap::default();
     let sample_terrain_y = |lx: f32, lz: f32| -> f32 { sample_grid_y(lx, lz) + TERRAIN_Y_BIAS };
     match key.ring {
         LodRing::Ring2 => {
@@ -1839,39 +1928,32 @@ pub fn build_distant_cell_cpu_with_options(
                 emit_distant_citadel_silhouette(&mut ring2_buildings, citadel, cell_origin, 2);
             }
             bldg_batch = ring2_buildings;
-            // Wave 17 P33: Ring-2 (64–500 m, beyond Ring-1 instance eviction cutoff) emits level-0
-            // 16×16 hierarchical voxel-aggregate forest crown clusters over woodland/forest tiles
-            // outside roads, water, buildings, airports, and excluded Ring-1 chunks.
-            if should_evict_instances_to_aggregate(
-                RING2_CELL_M as f32,
-                6.0,
-                60.0_f32.to_radians(),
-                1080.0,
-                DEFAULT_INSTANCE_EVICT_PX_THRESHOLD,
-            ) {
-                let tile = ForestVoxelAggregateTile::from_region(
-                    region,
-                    cell_origin,
-                    RING2_CELL_M,
-                    season,
-                    &excluded_set,
-                    &building_exclusions,
-                    &sample_terrain_y,
+            // Detailed stems belong to resident chunks. All other land here
+            // uses the first aggregate level with the same resident cutout.
+            let tile = ForestVoxelAggregateTile::from_region(
+                region,
+                cell_origin,
+                RING2_CELL_M,
+                season,
+                &excluded_set,
+                &building_exclusions,
+                &sample_terrain_y,
+            );
+            if tile.occupied_l0_voxels > 0 {
+                let stats = emit_forest_voxel_aggregate_into_batch(
+                    &mut batch,
+                    &mut cover_map,
+                    &tile,
+                    0,
+                    forest_quality,
                 );
-                if tile.occupied_l0_voxels > 0 {
-                    let stats = emit_forest_voxel_aggregate_into_batch(
-                        &mut batch,
-                        &tile,
-                        0,
-                        forest_quality,
-                    );
-                    forest_summary = Some(tile.summary_from_emit(stats));
-                }
+                forest_summary = Some(tile.summary_from_emit(stats));
             }
         }
         LodRing::Ring3 => {
             forest_summary = emit_ring3_water_and_canopy(
                 &mut batch,
+                &mut cover_map,
                 region,
                 cell_origin,
                 step,
@@ -1905,7 +1987,7 @@ pub fn build_distant_cell_cpu_with_options(
     let vertex_count = batch.positions.len() + bldg_batch.positions.len();
     let triangle_count = (batch.indices.len() + bldg_batch.indices.len()) / 3;
     let bounds = batch.bounds().or_else(|| bldg_batch.bounds());
-    let mesh = (!batch.indices.is_empty()).then(|| batch.into_mesh());
+    let mesh = (!batch.indices.is_empty()).then(|| cover_map.finish(batch));
     let building_mesh = (!bldg_batch.indices.is_empty()).then(|| bldg_batch.into_mesh());
     BuiltDistantCell {
         key,
@@ -3883,6 +3965,7 @@ pub fn build_ring4_sector_cpu(region: &RegionalWorld, key: Ring4SectorKey) -> Bu
 #[allow(clippy::too_many_arguments)]
 fn emit_ring3_water_and_canopy(
     batch: &mut Batch,
+    cover_map: &mut CoverMap,
     region: &RegionalWorld,
     cell_origin: Point,
     step: i32,
@@ -3943,7 +4026,8 @@ fn emit_ring3_water_and_canopy(
         sample_terrain_y,
     );
     if tile.occupied_l0_voxels > 0 {
-        let stats = emit_forest_voxel_aggregate_into_batch(batch, &tile, 1, forest_quality);
+        let stats =
+            emit_forest_voxel_aggregate_into_batch(batch, cover_map, &tile, 1, forest_quality);
         Some(tile.summary_from_emit(stats))
     } else {
         None
@@ -4030,6 +4114,8 @@ pub(crate) fn sync_distant_lod(
     mut lod_state: ResMut<DistantLodState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut covers: ResMut<Assets<DistantCover>>,
+    mut images: ResMut<Assets<Image>>,
     streaming: Option<Res<StreamingState>>,
     mut horizon_arena: Option<ResMut<PackedHorizonArena>>,
     mut shader_buffers: Option<ResMut<Assets<ShaderBuffer>>>,
@@ -4056,13 +4142,14 @@ pub(crate) fn sync_distant_lod(
             forest_telemetry_dirty = true;
         }
         if forest_telemetry_dirty && let Some(res) = forest_telemetry_res.as_deref_mut() {
-            *res = lod_state.forest_telemetry;
+            *res = lod_state.forest_telemetry();
         }
         return;
     }
 
     let (root, material) =
         ensure_distant_root_and_material(&mut commands, &mut lod_state, &mut materials);
+    let cover = DistantCover::prepare(&mut lod_state.cover, &mut covers, &mut images, &expedition);
     let visible = if subway::below_street(&expedition.world) || expedition.world.player_level() < 0
     {
         Visibility::Hidden
@@ -4187,6 +4274,9 @@ pub(crate) fn sync_distant_lod(
             }
         };
 
+    let active_season = expedition.world.season();
+    lod_state.refresh_foliage(active_season);
+
     // Steady-state O(1) fast path: once all Ring 2/3 cells and Ring 4 sectors are spawned and
     // idle for the current anchor & resident window, update lightweight Hi-Z slot culling and
     // sync any pending packed arena changes only.
@@ -4201,7 +4291,7 @@ pub(crate) fn sync_distant_lod(
             sync_arena_gpu_and_visibility(arena, &mut shader_buffers);
         }
         if forest_telemetry_dirty && let Some(res) = forest_telemetry_res.as_deref_mut() {
-            *res = lod_state.forest_telemetry;
+            *res = lod_state.forest_telemetry();
         }
         return;
     }
@@ -4235,12 +4325,16 @@ pub(crate) fn sync_distant_lod(
         let entity = if let Some(mesh) = built.mesh {
             let mut entity_cmd = commands.spawn((
                 Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(material.clone()),
+                MeshMaterial3d(cover.clone()),
                 Transform::from_translation(translation),
                 Visibility::Inherited,
-                NotShadowCaster,
                 ChildOf(root),
             ));
+            // Ring 2 overlaps the last cascades. Cut the same gaps in
+            // their depth maps as in the visible crown and branch profiles.
+            if built.key.ring != LodRing::Ring2 {
+                entity_cmd.insert(NotShadowCaster);
+            }
             if let Some(bounds) = built.bounds {
                 entity_cmd.insert(bounds);
             }
@@ -4365,7 +4459,6 @@ pub(crate) fn sync_distant_lod(
     // preserving exact `WorldFeatures` including `non_grid_towns`, `venues_v2`, and `megaprojects`).
     let worker_source = expedition.world.shared_worldgen();
     let excluded_chunks = Arc::clone(&lod_state.resident_chunks);
-    let active_season = expedition.world.season();
     let active_forest_quality = lod_state.forest_quality;
 
     // Synchronously seed nearby Ring-2 cells (and inner Ring-3 when zoomed far out) on frame 1 or
@@ -4457,14 +4550,14 @@ pub(crate) fn sync_distant_lod(
                     let up_to_date = lod_state.ring4_spawned.get(&sec).is_some_and(|(k, _)| {
                         k.r3_min_c3 == r3_min_c3
                             && k.r3_max_c3 == r3_max_c3
-                            && k.request_epoch == lod_state.request_epoch
+                            && k.request_epoch == lod_state.horizon_epoch
                     });
                     if !up_to_date {
                         let key = Ring4SectorKey {
                             sector: sec,
                             r3_min_c3,
                             r3_max_c3,
-                            request_epoch: lod_state.request_epoch,
+                            request_epoch: lod_state.horizon_epoch,
                         };
                         let built_r4 = build_ring4_sector_cpu(region, key);
                         lod_state.total_committed_cells += 1;
@@ -4484,7 +4577,7 @@ pub(crate) fn sync_distant_lod(
                 sync_arena_gpu_and_visibility(arena, &mut shader_buffers);
             }
             if forest_telemetry_dirty && let Some(res) = forest_telemetry_res.as_deref_mut() {
-                *res = lod_state.forest_telemetry;
+                *res = lod_state.forest_telemetry();
             }
             return;
         }
@@ -4494,7 +4587,7 @@ pub(crate) fn sync_distant_lod(
         sync_arena_gpu_and_visibility(arena, &mut shader_buffers);
     }
     if forest_telemetry_dirty && let Some(res) = forest_telemetry_res.as_deref_mut() {
-        *res = lod_state.forest_telemetry;
+        *res = lod_state.forest_telemetry();
     }
 
     // Enqueue missing or border-updated Ring 2 / Ring 3 / Ring 4 cells nearest-first onto
@@ -4534,7 +4627,7 @@ pub(crate) fn sync_distant_lod(
         let up_to_date = lod_state.ring4_spawned.get(&sector).is_some_and(|(k, _)| {
             k.r3_min_c3 == r3_min_c3
                 && k.r3_max_c3 == r3_max_c3
-                && k.request_epoch == lod_state.request_epoch
+                && k.request_epoch == lod_state.horizon_epoch
         });
         if up_to_date {
             continue;
@@ -4543,7 +4636,7 @@ pub(crate) fn sync_distant_lod(
             sector,
             r3_min_c3,
             r3_max_c3,
-            request_epoch: lod_state.request_epoch,
+            request_epoch: lod_state.horizon_epoch,
         };
         if lod_state.ring4_inflight.contains_key(&key)
             || lod_state.ring4_ready.iter().any(|b| b.key == key)
@@ -4643,7 +4736,7 @@ pub(crate) fn sync_distant_lod(
                     sector,
                     r3_min_c3,
                     r3_max_c3,
-                    request_epoch: lod_state.request_epoch,
+                    request_epoch: lod_state.horizon_epoch,
                 };
                 let source_ref = Arc::clone(&worker_source);
                 let task = pool.spawn(async move {
@@ -4669,6 +4762,87 @@ pub(crate) fn sync_distant_lod(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_retained_terrain_crowns_fit_and_only_refresh_when_inputs_change() {
+        use super::super::forest_aggregate::{ForestBaseVoxelInput, ForestVoxelAggregateTile};
+        let mut state = DistantLodState::default();
+        let here = Point::new(-12431, 89126);
+        state.update_desired_with_hysteresis(here);
+        let anchor = state.anchor_c3.expect("new anchor");
+        let mut counts = [0, 0];
+        for ring in [LodRing::Ring2, LodRing::Ring3] {
+            let inner = ring == LodRing::Ring2;
+            let mip = u8::from(!inner);
+            let span = ring.cell_size_m();
+            // Measure the real emitted geometry at maximum closure in each ring.
+            let tile = ForestVoxelAggregateTile::from_base_sampler(
+                Point::new(0, 0),
+                span,
+                Season::Summer,
+                |_, _| ForestBaseVoxelInput {
+                    occupied: true,
+                    ground_y_m: 12.,
+                    mean_canopy_height_m: 9.,
+                    crown_density_01: 1.,
+                    ..Default::default()
+                },
+            );
+            let mut mesh = Batch::default();
+            let emitted = emit_forest_voxel_aggregate_into_batch(
+                &mut mesh,
+                &mut CoverMap::default(),
+                &tile,
+                mip,
+                ForestProxyQualityTier::VoxelCluster3D,
+            );
+            let summary = tile.summary_from_emit(emitted);
+            assert_eq!(summary.vertex_count as usize, mesh.positions.len());
+            assert_eq!(summary.index_count as usize, mesh.indices.len());
+            assert_eq!(
+                summary.vram_bytes,
+                max_terrain_forest_bytes(if inner {
+                    FOREST_TILE_GRID_L0
+                } else {
+                    FOREST_TILE_GRID_L1
+                })
+            );
+            let scale = RING3_CELL_M / span;
+            for dz in -12..=12 {
+                for dx in -12..=12 {
+                    let cell = Point::new(anchor.x * scale + dx, anchor.y * scale + dz);
+                    if !state.should_retain_spawned_cell(ring, cell) {
+                        continue;
+                    }
+                    counts[mip as usize] += 1;
+                    let evicted = state.forest.arena.insert_or_touch(
+                        ForestAggregateTileId {
+                            ring: if inner { 2 } else { 3 },
+                            cell,
+                        },
+                        summary,
+                    );
+                    assert!(evicted.is_empty());
+                }
+            }
+        }
+        assert_eq!(counts, [MAX_RING2_TILES, MAX_RING3_TILES]);
+        let resident = state.forest_telemetry();
+        assert_eq!(resident.resident_tiles, counts.iter().sum::<usize>());
+        assert!(resident.vram_bytes <= DEFAULT_FOREST_VRAM_BUDGET_BYTES);
+        state.refresh_foliage(Season::Summer);
+        state.cells_settled = true;
+        state.refresh_foliage(Season::Summer);
+        assert!(state.cells_settled);
+        state.refresh_foliage(Season::Autumn);
+        assert!(!state.cells_settled);
+        assert_eq!(state.forest_telemetry().vram_bytes, resident.vram_bytes);
+        let epoch = state.request_epoch;
+        state.set_forest_quality_tier(ForestProxyQualityTier::CanopyRelief2D);
+        state.refresh_foliage(Season::Autumn);
+        assert_ne!(epoch, state.request_epoch);
+        assert_eq!(state.horizon_epoch, 0);
+    }
 
     #[test]
     fn ring2_and_ring3_cover_500m_to_1500m_with_shared_border_vertices() {
@@ -5183,6 +5357,40 @@ mod tests {
     }
 
     #[test]
+    fn packed_horizon_preserves_biomes_and_unsampled_peaks_for_both_color_formats() {
+        let mut arena = PackedHorizonArena::new(1, 3);
+        let id = HorizonArenaTileId {
+            ring: 3,
+            cell: Point::new(0, 0),
+        };
+        let patch = || {
+            let mut batch = Batch::default();
+            let mut colors = [[0., 1., 0., 1.]; 9];
+            colors[0] = [1., 0., 0., 1.];
+            colors[8] = [0., 0., 1., 1.];
+            batch.ground_patch(Vec3::new(0.5, 0., 0.5), colors);
+            batch.positions[1][1] = 27.;
+            batch
+        };
+        let mut previous = None;
+        for mesh in [patch().into_mesh(), CoverMap::default().finish(patch())] {
+            let slot = arena.pack_mesh_into_slot(id, id.cell, 1., &mesh);
+            assert_eq!(
+                arena.slot_meta(slot).expect("occupied slot").local_aabb_max,
+                Vec3::new(1., 27., 1.)
+            );
+            let samples = arena.slot_vertices(slot);
+            assert_eq!(
+                samples.iter().map(|v| v.biome_id()).collect::<Vec<_>>(),
+                [4, 3, 1]
+            );
+            if let Some(expected) = previous.replace(samples.to_vec()) {
+                assert_eq!(samples, expected);
+            }
+        }
+    }
+
+    #[test]
     fn p15_packed_horizon_vertex_8b_layout_and_16km_zero_churn_arena_reuse() {
         assert_eq!(std::mem::size_of::<PackedHorizonVertex>(), 8);
         assert_eq!(std::mem::align_of::<PackedHorizonVertex>(), 4);
@@ -5486,6 +5694,7 @@ mod tests {
         let mut direct_batch = Batch::default();
         let _ = emit_forest_voxel_aggregate_into_batch(
             &mut direct_batch,
+            &mut CoverMap::default(),
             &direct_tile,
             0,
             ForestProxyQualityTier::VoxelCluster3D,
@@ -5544,14 +5753,18 @@ mod tests {
         );
         assert!(t_live.area_km2_covered > 0.15);
         assert_eq!(
-            t_live.draw_calls_saved_estimate,
-            t_live.represented_trees_total - 2
+            t_live.occupied_nodes,
+            u64::from(r2_summary.occupied_nodes) + u64::from(r3_summary.occupied_nodes)
         );
 
         state.evict_cell_forest(LodRing::Ring2, r2_cell);
         let t_after_evict = state.forest_telemetry();
         assert_eq!(t_after_evict.resident_tiles, 1);
         assert_eq!(t_after_evict.evicted_tiles_total, 1);
+        assert_eq!(
+            t_after_evict.occupied_nodes,
+            u64::from(r3_summary.occupied_nodes)
+        );
         assert_eq!(
             t_after_evict.represented_trees_total,
             u64::from(r3_summary.represented_trees)
@@ -5562,6 +5775,7 @@ mod tests {
         state.advance_epoch(&mut cmds, 1);
         let t_reset = state.forest_telemetry();
         assert_eq!(t_reset.resident_tiles, 0);
+        assert_eq!(t_reset.occupied_nodes, 0);
         assert_eq!(t_reset.vram_bytes, 0);
         assert_eq!(t_reset.evicted_tiles_total, 2);
     }

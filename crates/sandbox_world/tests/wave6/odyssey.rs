@@ -144,6 +144,18 @@ fn discover(world: &Sandbox) -> Trip {
                 .anchors
                 .iter()
                 .filter(|a| a.level == 0)
+                .filter(|a| {
+                    if !matches!(kind, Action::RepairUtility | Action::CleanRestroom) {
+                        return true;
+                    }
+                    fx.floor(0).is_some_and(|floor| {
+                        floor.fitting_at(a.point).is_some_and(|f| {
+                            floor.fitting_department(fx.role, f)
+                                == Some(worldgen::regional::town_interior::TownDepartment::Workshop)
+                                && f.kind == worldgen::NonGridFixtureKind::Workstation
+                        })
+                    })
+                })
                 .find(|a| {
                     world.player_usable_fixture_at(a.point).is_some_and(|q| {
                         q.kind == kind && q.at.point == a.point && q.building == fx.door
@@ -369,6 +381,17 @@ fn visit(w: &mut Sandbox, stop: &Stop) -> usize {
             assert!(!w.start_player_fixture_action(quote).accepted);
         }
         walked += inside(w, at);
+        if kind == Action::RepairUtility {
+            let healthy = w.player_usable_fixture_at(at).expect("service panel");
+            assert!(!w.start_player_fixture_action(healthy).accepted);
+            w.set_district_power(Some(fx.door), false);
+            assert!(!w.building_has_power(fx.door));
+        } else if kind == Action::CleanRestroom {
+            for _ in 0..24 {
+                w.consume_toiletry_supply(fx.door, false);
+            }
+            assert!(w.restroom_cleanliness_at(fx.door) < 1.0);
+        }
         let prompt = w.player_usable_fixture_at(w.player()).unwrap();
         let mut forged = prompt;
         forged.kind = if kind == Action::ClinicTreatment {
@@ -391,10 +414,11 @@ fn visit(w: &mut Sandbox, stop: &Stop) -> usize {
             w.economy().production.total_wages_paid_cents - wages,
             out.earned_cents
         );
-        match kind {
-            Action::RepairUtility => assert_eq!(out.earned_cents, 0, "healthy panel"),
-            Action::CleanRestroom => assert!(out.earned_cents > 0),
-            _ => {}
+        if matches!(kind, Action::RepairUtility | Action::CleanRestroom) {
+            assert_eq!(out.earned_cents, 0);
+            let job = w.agent_work_session(AgentId(0)).expect("clocked in");
+            assert_eq!(job.post, prompt.at);
+            assert_eq!(job.remaining_ticks, 60);
         }
         if kind == Action::ClinicTreatment {
             assert!(!w.agent_conditions(AgentId(0)).has(ConditionFlags::CUT));
@@ -453,15 +477,36 @@ fn wave6_long_odyssey_multi_leg_non_grid_ownership_parity_and_mid_odyssey_slsave
         if i + 1 == trip.stops.len() {
             world = round_trip(world);
         }
-        if stop.action.is_some() {
-            for _ in 0..16 {
+        if let Some((kind, _)) = stop.action {
+            let work = world.agent_work_session(AgentId(0));
+            let cash = world.player_cents();
+            let wages = world.economy().production.total_wages_paid_cents;
+            let time = work.map_or(16, |job| job.remaining_ticks);
+            for minute in 0..time {
                 if world.player_active_fixture_action().is_none() {
+                    assert!(work.is_none(), "clocked out early on minute {minute}");
                     break;
                 }
-                world.advance_inhabitants();
-                world.step_agent_routine_tick(AgentId(0));
+                if work.is_some() {
+                    assert_eq!(world.player_cents(), cash);
+                }
+                world.advance_time(sandbox_world::WORLD_TICK);
             }
             assert!(world.player_active_fixture_action().is_none());
+            if let Some(job) = work {
+                assert_eq!(world.player_cents(), cash + job.wage_cents);
+                assert_eq!(
+                    world.economy().production.total_wages_paid_cents,
+                    wages + job.wage_cents
+                );
+                match kind {
+                    Action::RepairUtility => assert!(world.building_has_power(job.site)),
+                    Action::CleanRestroom => {
+                        assert_eq!(world.restroom_cleanliness_at(job.site), 1.0)
+                    }
+                    _ => panic!("unexpected shift at {kind:?}"),
+                }
+            }
         }
         walked += inside(&mut world, stop.plan.door);
         step(&mut world, stop.plan.approach);

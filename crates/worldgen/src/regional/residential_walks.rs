@@ -47,7 +47,7 @@ pub(super) type FrontWalkCache = super::block_cache::BlockCache<Arc<WalkBlock>>;
 
 impl RegionalWorld {
     pub fn residential_front_walk_at(&self, point: Point) -> Option<ResidentialWalkCell> {
-        self.residential_walk_cell(point, self.atlas.sample(point)?.settlement?)
+        self.residential_walk_cell(point, self.atlas.catchment_at(point)?)
     }
 
     pub(super) fn finished_district_tile(

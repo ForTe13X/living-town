@@ -35,42 +35,44 @@ pub(super) fn fit(world: &RegionalWorld) -> Vec<AirportTerminal> {
     let frontages = frontages(world.atlas());
     let capped = &frontages[..frontages.len().min(FRONTAGE_LIMIT)];
     let mut accepted = Vec::<AirportTerminal>::new();
-    for tier in [
-        AirportTier::Regional,
-        AirportTier::Municipal,
-        AirportTier::Regional,
-        AirportTier::Municipal,
-    ] {
-        let eligible: Vec<Frontage> = capped
-            .iter()
-            .copied()
-            .filter(|frontage| {
-                !accepted
-                    .iter()
-                    .any(|site| site.municipality == frontage.municipality)
-            })
-            .collect();
-        let mut terminal = None;
-        for batch in eligible.chunks(128) {
-            terminal = batch.par_iter().find_map_first(|frontage| {
-                let fit = SiteFit::at(world, *frontage, tier)?;
-                if accepted
-                    .iter()
-                    .any(|site| site.bounds.intersects(fit.bounds))
-                {
-                    return None;
+    // A rejection is permanent for this tier. Topography never changes
+    // during the search and the set of occupied sites can only grow.
+    // Resume after each winner, retaining the original interleaved order.
+    let mut searches = [
+        (AirportTier::Regional, capped),
+        (AirportTier::Municipal, capped),
+    ];
+    for _ in 0..2 {
+        for (tier, remaining) in &mut searches {
+            while !remaining.is_empty() {
+                let size = remaining.len().min(128);
+                let winner = remaining[..size].par_iter().enumerate().find_map_first(
+                    |(index, &frontage)| {
+                        if accepted
+                            .iter()
+                            .any(|s| s.municipality == frontage.municipality)
+                        {
+                            return None;
+                        }
+                        let site = SiteFit::at(world, frontage, *tier)?;
+                        if accepted.iter().any(|s| s.bounds.intersects(site.bounds)) {
+                            return None;
+                        }
+                        Some((index, site))
+                    },
+                );
+                if let Some((index, site)) = winner {
+                    accepted.push(site.materialize(
+                        *tier,
+                        remaining[index].municipality,
+                        world.features().real_scale_buildings,
+                    ));
+                    *remaining = &remaining[index + 1..];
+                    break;
                 }
-                Some(fit.materialize(
-                    tier,
-                    frontage.municipality,
-                    world.features().real_scale_buildings,
-                ))
-            });
-            if terminal.is_some() {
-                break;
+                *remaining = &remaining[size..];
             }
         }
-        accepted.extend(terminal);
     }
     accepted
 }

@@ -45,6 +45,9 @@ pub struct SkuInteractionEvent {
     pub item: Option<ItemKind>,
     pub hs_family: Option<u8>,
     pub cents_delta: i32,
+    /// The actor has already performed the service through a sustained
+    /// action. Consumers may signal settlement without replaying the gesture.
+    pub settled_service: bool,
 }
 
 impl SkuInteractionEvent {
@@ -67,6 +70,7 @@ impl SkuInteractionEvent {
             verb,
             item: Some(item),
             hs_family: Some(SupplySkuFamily::from_item_kind(item).hs_family_id()),
+            settled_service: false,
             cents_delta,
         }
     }
@@ -90,6 +94,7 @@ impl SkuInteractionEvent {
             verb,
             item: None,
             hs_family: Some(hs_family),
+            settled_service: false,
             cents_delta,
         }
     }

@@ -19,6 +19,7 @@ fn surveyed_decks_have_one_surface_and_meet_both_connectors() {
         let mut f = WorldFeatures::for_version(V3);
         f.megaprojects = true;
         let w = RegionalWorld::load_or_build_cached_features(seed, V3, f).unwrap();
+        check_ground(&w);
         let mut counts = (0, 0, 0);
         for mp in w.megaprojects() {
             let Some(deck) = mp.cable_deck() else {
@@ -117,5 +118,73 @@ fn surveyed_decks_have_one_surface_and_meet_both_connectors() {
             counts.0, counts.1, counts.2
         );
         assert!(counts.0 > 0);
+    }
+}
+
+fn check_ground(w: &RegionalWorld) {
+    let network = &w.ground_cache.cables;
+    for p in network.footprint() {
+        let raw = w.tile(p);
+        let (surface, owner) = w.project_ground(p, raw, None);
+        assert_eq!(owner, None, "{p:?} occupied on a fitted deck");
+        assert_eq!(surface.terrain, crate::Terrain::Bridge, "{p:?} {raw:?}");
+        assert_eq!(surface.elevation, raw.elevation);
+        assert!(!matches!(
+            surface.feature,
+            Some(crate::Feature::Door | crate::Feature::Wall)
+        ));
+    }
+    for &id in &network.displaced {
+        assert!(w.is_legacy_building_suppressed(id, None));
+        assert!(!w.is_legacy_building_suppressed(id, Some(id)));
+        let plans = w.active_buildings_in_chunk(id.chunk(), None);
+        assert!(!plans.iter().any(|b| b.id == id));
+        let kept = w.active_buildings_in_chunk(id.chunk(), Some(id));
+        let building = kept.iter().find(|b| b.id == id).expect("pinned building");
+        for &p in &building.tiles {
+            if w.building_id_at(p) != Some(id) {
+                continue;
+            }
+            let raw = w.tile(p);
+            assert_eq!(w.project_ground(p, raw, Some(id)), (raw, Some(id)));
+            assert_eq!(w.project_ground(p, raw, None).1, None);
+        }
+    }
+}
+
+#[test]
+fn connector_lots_agree_before_and_after_restoring_the_region() {
+    let mut f = WorldFeatures::for_version(V3);
+    f.megaprojects = true;
+    let dir = std::env::temp_dir().join(format!(
+        "survival-lab-connector-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let survey = || {
+        let w = RegionalWorld::load_or_build_cached_with_features(42, V3, f, &dir).unwrap();
+        // Check the raw parcels, too. Surface projection can conceal an
+        // obsolete lot that is still available to interior generators.
+        let survey: std::collections::BTreeMap<_, _> = w
+            .ground_cache
+            .cables
+            .footprint()
+            .map(|p| (p, (w.building_id_at(p), w.tile(p))))
+            .collect();
+        check_ground(&w);
+        survey
+    };
+    let cold = survey();
+    assert!(RegionalWorld::region_cache_path_with_features(&dir, 42, V3, f).is_file());
+    let warm = survey();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!cold.is_empty());
+    assert_eq!(cold.len(), warm.len());
+    for (p, parcel) in cold {
+        assert_eq!(Some(&parcel), warm.get(&p), "connector changed at {p:?}");
     }
 }
