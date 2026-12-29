@@ -21,23 +21,73 @@ pub(super) fn cover(seed: u64, at: Point) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+pub(super) const MIN_SPACING_SQ: i32 = (PITCH - 1) * (PITCH - 1);
+
+fn proposal(seed: u64, center: Point) -> (Point, u64) {
+    let h = visual_sample(seed ^ 0x7374_616e_6421, center);
+    let axis = |bits: u8| i32::from(bits) * PITCH / 256 - PITCH / 2;
+    let at = Point::new(center.x + axis(h as u8), center.y + axis((h >> 16) as u8));
+    (at, h)
+}
+
+/// Resolve spacing without consulting a loaded chunk or the order in which
+/// its neighbours arrived. Each root stays within the cell that owns it.
 pub(super) fn candidate(seed: u64, cell: Point) -> Option<CanopyStem> {
-    // Cell centres are congruent to 3 mod 6 on *both* sides of zero.
-    let h = visual_sample(seed ^ 0x7374_616e_6421, cell);
-    let at = Point::new(cell.x - (h & 1) as i32, cell.y - ((h >> 1) & 1) as i32);
-    let coverage = cover(seed, at);
-    if f32::from((h >> 8) as u8) + 0.5 >= coverage * 226. {
+    let (at, h) = proposal(seed, cell);
+    let grows = |p, hash: u64| f32::from((hash >> 8) as u8) + 0.5 < cover(seed, p) * 256.;
+    if !grows(at, h) {
         return None;
     }
+    let clear = |root: Point, primary: bool| {
+        for dy in [-PITCH, 0, PITCH] {
+            for dx in [-PITCH, 0, PITCH] {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let (p, rank) = proposal(seed, Point::new(cell.x + dx, cell.y + dy));
+                let x = p.x - root.x;
+                let y = p.y - root.y;
+                if x * x + y * y < MIN_SPACING_SQ
+                    && (!primary || (rank, p.x, p.y) < (h, at.x, at.y))
+                    && grows(p, rank)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    // Winners use the entire cell. A runner-up must avoid every original
+    // proposal. Two runners-up in the central 2×2 of neighbouring cells
+    // are at least PITCH - 1 apart without any further negotiation.
+    let at = if clear(at, true) {
+        at
+    } else {
+        (0..4)
+            .map(|i| {
+                let phase = i ^ ((h >> 26) as i32 & 3);
+                Point::new(cell.x - (phase & 1), cell.y - (phase >> 1))
+            })
+            .find(|p| clear(*p, false))?
+    };
     Some(CanopyStem {
         at,
-        kind: if (h >> 18).is_multiple_of(4) {
+        kind: if (h >> 24).is_multiple_of(4) {
             CanopyKind::Birch
         } else {
             CanopyKind::Oak
         },
         variant: (h >> 32) as u8,
         maturity: 80 + ((h >> 48) % 172) as u8,
+    })
+}
+
+pub(super) fn pasture(region: &worldgen::regional::RegionalWorld, point: Point) -> bool {
+    region.atlas().sample(point).is_some_and(|s| {
+        !s.water
+            && s.road.is_none()
+            && s.terrain == worldgen::Terrain::Grass
+            && s.land_use == worldgen::region::LandUse::Pasture
     })
 }
 
@@ -153,6 +203,7 @@ mod tests {
     fn grove_cells_have_one_owner_and_cross_negative_chunk_seams() {
         for seed in [42, 99173, 573114] {
             let mut counts = vec![];
+            let mut phases = [[false; PITCH as usize]; 2];
             for z in -7..7 {
                 for x in -7..7 {
                     let chunk = ChunkCoord::new(x, z);
@@ -167,6 +218,18 @@ mod tests {
                                 let from_at =
                                     Point::new(to_center(stem.at.x), to_center(stem.at.y));
                                 assert_eq!(candidate(seed, from_at).map(|s| s.at), Some(stem.at));
+                                for (bins, n) in phases.iter_mut().zip([stem.at.x, stem.at.y]) {
+                                    bins[n.rem_euclid(PITCH) as usize] = true;
+                                }
+                                for (dx, dy) in [(1, 0), (-1, 1), (0, 1), (1, 1)] {
+                                    let other =
+                                        Point::new(center.x + dx * PITCH, center.y + dy * PITCH);
+                                    if let Some(neighbor) = candidate(seed, other) {
+                                        let dx = neighbor.at.x - stem.at.x;
+                                        let dy = neighbor.at.y - stem.at.y;
+                                        assert!(dx * dx + dy * dy >= MIN_SPACING_SQ);
+                                    }
+                                }
                                 count += 1;
                             }
                         }
@@ -174,6 +237,7 @@ mod tests {
                     counts.push(count);
                 }
             }
+            assert!(phases.iter().flatten().all(|seen| *seen), "seed {seed}");
             assert!(
                 counts.contains(&0) && counts.iter().any(|&n| n >= 10),
                 "seed {seed}"

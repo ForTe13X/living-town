@@ -1,5 +1,5 @@
 use super::*;
-use crate::agents::AgentKinematic;
+use crate::{agents::AgentKinematic, walkability::WalkingCosts};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use worldgen::{
     BuildingPlan, PCG_V3_REGION_GENERATOR_VERSION as V3,
@@ -198,6 +198,9 @@ fn remote_hotel_hospital_mill_and_subway_routes_respect_real_floor_edges() {
     let mut signed_levels = BTreeSet::new();
     for seed in [42, 573114] {
         let mut world = Sandbox::new_region(seed).unwrap();
+        let actor = world.ensure_player_agent();
+        let mut costs = WalkingCosts::default();
+        costs.sync(&world);
         let handle = world.shared_worldgen();
         let WorldSource::Region(region) = handle.as_ref() else {
             unreachable!()
@@ -246,6 +249,16 @@ fn remote_hotel_hospital_mill_and_subway_routes_respect_real_floor_edges() {
                         let door = edge
                             .is_some_and(|e| matches!(e.kind, FloorEdgeKind::Door { .. }))
                             || floor.cell(next) == Some(FloorCellKind::Door);
+                        // Reuse one cache across buildings, chunks and signed
+                        // levels. Hits and misses must see the same legal step.
+                        let price = world.signed_step_cost(Some(actor), cell.point, next, level);
+                        for _ in 0..2 {
+                            assert_eq!(
+                                costs.floor_cost(&world, actor, cell.point, next, level),
+                                price,
+                                "{seed} {name} {start:?} to {next:?}"
+                            );
+                        }
                         let guard = Sandbox::stair_side_blocks_on(plan, cell.point, next, level);
                         let passable = world
                             .signed_step_cost(None, cell.point, next, level)
@@ -426,6 +439,12 @@ fn remote_guest_cannot_use_a_nearby_room_key_and_can_leave_from_inside() {
             Default::default(),
         )
         .unwrap();
+    let mut costs = WalkingCosts::default();
+    costs.sync(&world);
+    let price = |world: &Sandbox, costs: &mut WalkingCosts| {
+        costs.floor_cost(world, visitor, outside.point, door.point, door.level)
+    };
+    assert_eq!(price(&world, &mut costs), None);
     assert_eq!(
         world.actor_step_cost(visitor, outside.point, door.point, door.point),
         None
@@ -449,6 +468,11 @@ fn remote_guest_cannot_use_a_nearby_room_key_and_can_leave_from_inside() {
     assert!(world.door_open_at(door));
     assert!(!world.door_locked_at(door));
     assert_eq!(world.agent_position(visitor), outside);
+    // A previous rejection must not survive the genuine inside exit.
+    assert_eq!(
+        price(&world, &mut costs),
+        Some(nav::SIDEWALK_BASE_STEP_COST)
+    );
 }
 
 #[test]

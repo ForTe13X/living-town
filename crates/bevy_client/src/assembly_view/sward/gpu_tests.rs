@@ -1,0 +1,284 @@
+//! Opt-in, windowless checks of the live vegetation and rock shaders on one adapter.
+use super::{frame, sample};
+use std::fmt::Write;
+use worldgen::Point;
+
+use bevy::render::{render_resource::*, renderer::initialize_renderer, settings::WgpuSettings};
+use bevy::tasks::block_on;
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[test]
+#[ignore = "requires a local compute adapter"]
+fn meadow_gpu_tracks_habitat_and_rebasing() {
+    const SITES: [(u64, Point); 3] = [
+        (42, Point::new(-97_152, 294_048)),
+        (99_173, Point::new(5_420, -5_321)),
+        (573_114, Point::new(81_756, 115_609)),
+    ];
+    let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/shaders");
+    let read = |file| std::fs::read_to_string(shaders.join(file)).unwrap();
+    let mut src = read("sward.wesl");
+    src.push('\n');
+    src.push_str(&read("crown_mask.wesl"));
+    // The test feeds WGSL directly to the compute pipeline. Sward above
+    // already defines the value_noise function imported by bedrock.
+    let stone = read("bedrock.wesl");
+    src.push_str(
+        stone
+            .trim_start()
+            .strip_prefix("import package::shaders::sward::value_noise;")
+            .unwrap(),
+    );
+    // Send the actual floating-origin uniforms, including one wind period.
+    src.push_str("\nconst frames = array<vec4<f32>, 6>(\n");
+    for (seed, origin) in SITES {
+        for (p, t) in [
+            (origin, 12.5),
+            (Point::new(origin.x - 32, origin.y + 64), 3612.5),
+        ] {
+            let [x, y, a, b] = frame(seed, p, t).to_array();
+            writeln!(&mut src, "vec4<f32>({x:?},{y:?},{a:?},{b:?}),").unwrap();
+        }
+    }
+    src.push_str(");\n");
+    src.push_str(CASES);
+    const CASES_PER_ROW: usize = 16;
+    const GROUND: usize = 4 * 4;
+    const ROW: usize = CASES_PER_ROW * GROUND;
+    let samples = run(&src, 6 * CASES_PER_ROW * (GROUND + 4 + 4));
+    let (data, rest) = samples.split_at(6 * ROW);
+    let (profiles, widths) = rest.split_at(6 * CASES_PER_ROW * 4);
+
+    // The pixel grows along a slope at grazing angles, but its narrow axis
+    // should remain stable under camera roll, even at 31:1 anisotropy.
+    for (row, line) in widths.chunks_exact(CASES_PER_ROW * 4).enumerate() {
+        let expected = 0.005 * 4f32.powi(row as i32);
+        for values in line.chunks_exact(4) {
+            let [width, rolled, collapsed, doubled]: [f32; 4] = values.try_into().unwrap();
+            assert_eq!(collapsed, 0.);
+            for w in [width, rolled, doubled * 0.5] {
+                assert!(
+                    (w / expected - 1.).abs() < 0.001,
+                    "{values:?} at {expected}"
+                );
+            }
+        }
+    }
+
+    // Each row changes the size of the pixel, from a close view to a
+    // distant ridge. Only the angle should affect a crossed profile.
+    for row in profiles.chunks_exact(CASES_PER_ROW * 4) {
+        let mut prior = [0., 0.];
+        for (i, weights) in row.chunks_exact(4).enumerate() {
+            let [side, cap, relief, turned]: [f32; 4] = weights.try_into().unwrap();
+            assert_eq!(relief, 1.);
+            assert!((side - turned).abs() < 0.0001);
+            assert!(side >= cap && side >= prior[0] && cap >= prior[1]);
+            if i <= 2 {
+                assert_eq!([side, cap], [0.; 2]);
+            } else if i >= 10 {
+                assert_eq!([side, cap], [1.; 2]);
+            }
+            prior = [side, cap];
+        }
+    }
+    for ((seed, origin), pair) in SITES.into_iter().zip(data.chunks_exact(2 * ROW)) {
+        let (first, shifted) = pair.split_at(ROW);
+        assert!(pair.iter().all(|v| v.is_finite()));
+        for (a, b) in first.iter().zip(shifted) {
+            assert!((a - b).abs() < 0.003, "origin seam at {seed}: {a} vs {b}");
+        }
+        for (i, row) in first.chunks_exact(GROUND).enumerate() {
+            assert!(row[8..11].iter().all(|&c| c > 0. && c < 1.));
+            let [wave, dip, tilt, span]: [f32; 4] = row[12..].try_into().unwrap();
+            assert!(wave.abs() <= 1. && dip.abs() <= 1.);
+            assert!((0.94..=1.0001).contains(&tilt));
+            assert!((span - 1.).abs() < 0.0001);
+            // Gentle ground, a steep face, solid geology and partial outcrops.
+            match i {
+                0 => assert_eq!(row[11], 0.),
+                1 | 2 => assert_eq!(row[11], 1.),
+                _ => assert!((0.0..=1.0).contains(&row[11])),
+            }
+            let p = Point::new(origin.x + i as i32 - 7, origin.y + 4 - 2 * i as i32);
+            let f = sample(seed, p);
+            for (cpu, gpu) in [f.stand, f.warmth, f.bloom].into_iter().zip(row) {
+                assert!(
+                    (cpu - gpu).abs() < 0.0001,
+                    "field at {seed} {p:?}: {cpu} vs {gpu}"
+                );
+            }
+            let coverage = row[3];
+            match i {
+                0..=6 => assert_eq!(coverage, 0., "mask {i}"),
+                7 | 8 => assert!((0.1..0.5).contains(&coverage)),
+                _ => assert_eq!(coverage, 1.),
+            }
+        }
+        let weight = |i: usize| first[i * GROUND + 4];
+        assert!(0. < weight(9) && weight(9) < weight(10) && weight(10) < weight(11));
+        assert_eq!(weight(11), 1.);
+        assert!(weight(13) > 0.5 && weight(14) == 0.);
+        // Subpixel grass keeps its ground colour while detail vanishes.
+        assert_eq!(first[15 * GROUND + 5], 0.5);
+    }
+}
+
+/// Dispatch a single workgroup and read back its f32 observations.
+fn run(shader: &str, count: usize) -> Vec<f32> {
+    let options = WgpuSettings::default();
+    let resources = block_on(initialize_renderer(
+        options.backends.unwrap(),
+        None,
+        &options,
+    ));
+    let device = resources.0.wgpu_device();
+    let queue = resources.1;
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::Wgsl(shader.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&RawComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("measure"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let size = (count * size_of::<f32>()) as u64;
+    let buffer = |usage| {
+        device.create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let storage = buffer(BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+    let result = buffer(BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+    let group = device.create_bind_group(&BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[BindGroupEntry {
+            binding: 0,
+            resource: storage.as_entire_binding(),
+        }],
+    });
+    let mut commands = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = commands.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    commands.copy_buffer_to_buffer(&storage, 0, &result, 0, size);
+    queue.submit([commands.finish()]);
+    let (send, recv) = mpsc::channel();
+    result.slice(..).map_async(MapMode::Read, move |status| {
+        let _ = send.send(status);
+    });
+    device
+        .poll(PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(15)),
+        })
+        .unwrap();
+    recv.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+    let floats = result
+        .slice(..)
+        .get_mapped_range()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .collect();
+    result.unmap();
+    floats
+}
+
+const CASES: &str = r#"
+// One workgroup samples the same three slopes from two floating origins.
+// Host uploads the frames through a constant array. Every pair represents
+// the same physical sites, on either side of the 3600 second wind wrap.
+struct Observations {
+    ground: array<vec4<f32>, 384>,
+    profiles: array<vec4<f32>, 96>,
+    widths: array<vec4<f32>, 96>,
+};
+@group(0) @binding(0) var<storage, read_write> observations: Observations;
+
+@compute @workgroup_size(16, 6)
+fn measure(@builtin(local_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    let frame = frames[id.y];
+    let shift = select(vec2(0., 0.), vec2(-32., 64.), id.y % 2u == 1u);
+    let p = vec2(f32(i) - 7., 4. - 2. * f32(i)) - shift;
+    let field = meadow(frame.xy, p);
+    var range = 60.;
+    var px = 0.016;
+    var normal = vec3(0., 1., 0.);
+    var grass = 1.;
+    var rock = 0.;
+    var sand = 0.;
+    var bank = 4.;
+    var snow = 0.;
+    var rut = 0.;
+    var puddle = 0.;
+    var roadside = 0.;
+    switch i {
+        case 0u: { grass = 0.; }
+        case 1u: { normal = vec3(0.8, 0.6, 0.); }
+        case 2u: { rock = 1.; }
+        case 3u: { sand = 1.; }
+        case 4u: { bank = -1.; }
+        case 5u: { snow = 1.; }
+        case 6u: { puddle = 1.; }
+        case 7u: { rut = 1.; }
+        case 8u: { roadside = 1.; }
+        case 9u: { range = 2.; }
+        case 10u: { range = 12.; }
+        case 11u: { range = 45.; }
+        case 12u: { range = 130.; }
+        case 13u: { range = 170.; }
+        case 14u: { range = 380.; }
+        default: { px = 0.76; }
+    }
+    let eye = normalize(vec3(0.6, 0.035 + 0.080 * f32(i % 5u), -0.8));
+    let cover = ground_cover(frame, vec4(1., 1., 1., 0.), p + vec2(0.125, 0.375),
+        normal, eye, range, px, grass, rock, sand, bank, snow, rut, puddle, roadside);
+    let index = 16u * id.y + i;
+    let offset = 4u * index;
+    observations.ground[offset] = vec4(field.stand, field.warmth, field.bloom, cover.strength);
+    observations.ground[offset + 1u] = vec4(cover.sss_weight, cover.tip_factor, cover.normal_tilt_xz);
+    let height = 43.75 * f32(i);
+    let cut = outcrop(frame.xy, vec3(p.x + 0.125, height, p.y + 0.375), px);
+    let mineral = select(rock, f32(i) / 16., i >= 3u);
+    let cover_rock = rock_cover(select(1., 0.4, i == 1u), height, mineral);
+    observations.ground[offset + 2u] = vec4(cut.color, broken_edge(cover_rock, cut.exposure));
+
+    let scale = 0.005 * exp2(2. * f32(id.y));
+    let dx = vec3(scale, 0., 0.);
+    let dy = vec3(0., scale * f32(i) / 15., 0.);
+    observations.profiles[index] = vec4(
+        profile_weight(dx, dy, false, 0.22),
+        profile_weight(dx, dy, true, 0.22),
+        profile_weight(dx, dy, true, 0.),
+        profile_weight((dx + dy) * 0.7071, (dy - dx) * 0.7071, false, 0.22));
+
+    let along = vec3(0., 0.6, 0.8) * scale * (1. + 2. * f32(i));
+    let theta = vec2(0.4140625, 0.18359375);
+    let axes = vec2(0.01171875, -0.00390625);
+    let slope = normalize(vec3(-0.73, 0.14, 0.6));
+    let tilt = stone_normal(slope, 4. * cut.tilt);
+    let span = stone_span((dx + along) * 0.70710678, (dx - along) * 0.70710678);
+    observations.ground[offset + 3u] = vec4(
+        sin(6.2831853 * cycles(frame.xy, p, theta)),
+        sin(6.2831853 * cycles(frame.xy, p, axes)), dot(slope, tilt), span / stone_span(dx, along));
+    observations.widths[index] = vec4(
+        grass_footprint(dx, along),
+        grass_footprint((dx + along) * 0.70710678, (dx - along) * 0.70710678),
+        grass_footprint(dx, dx),
+        grass_footprint(dx * 2., along * 2.));
+}
+"#;

@@ -1052,86 +1052,6 @@ fn build_sculpted_boulders_mesh(boulders: &[(Vec3, Vec3, f32, [f32; 4])]) -> Mes
     mesh
 }
 
-/// Load the `v37` botanical furrowed-bark PBR material (`kits/vegetation/oak-bark.ktx2` +
-/// `oak-normal.ktx2` + `oak-arm.ktx2`, `16×` aniso) for 3D alpine conifer trunks & curved boughs.
-fn load_alpine_bark_material(
-    asset_server: &AssetServer,
-    materials: &mut Assets<StandardMaterial>,
-) -> Handle<StandardMaterial> {
-    let load_veg = |file: &str, is_srgb: bool| -> Handle<Image> {
-        asset_server
-            .load_builder()
-            .with_settings(move |s: &mut ImageLoaderSettings| {
-                s.is_srgb = is_srgb;
-                s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: ImageAddressMode::Repeat,
-                    address_mode_v: ImageAddressMode::Repeat,
-                    anisotropy_clamp: 16,
-                    ..ImageSamplerDescriptor::linear()
-                });
-            })
-            .load(format!("kits/vegetation/{file}"))
-    };
-    let diffuse = load_veg("oak-bark.ktx2", true);
-    let normal = load_veg("oak-normal.ktx2", false);
-    let arm = load_veg("oak-arm.ktx2", false);
-    materials.add(StandardMaterial {
-        base_color: Color::srgb(0.74, 0.64, 0.56),
-        base_color_texture: Some(diffuse),
-        normal_map_texture: Some(normal),
-        metallic_roughness_texture: Some(arm.clone()),
-        occlusion_texture: Some(arm),
-        metallic: 0.0,
-        perceptual_roughness: 1.0,
-        reflectance: 0.24,
-        ..default()
-    })
-}
-
-/// Load a `v37` `1024×1024` alpha-tested mip-coverage-preserved botanical conifer needle-bough PBR
-/// material with backlit subsurface diffuse transmission (`AlphaMode::Mask(0.36)`, zero plastic cones!).
-fn load_alpine_conifer_spray_material(
-    asset_server: &AssetServer,
-    materials: &mut Assets<StandardMaterial>,
-    stem: &str,
-    transmission: f32,
-) -> Handle<StandardMaterial> {
-    let load_veg = |suffix: &str, is_srgb: bool| -> Handle<Image> {
-        asset_server
-            .load_builder()
-            .with_settings(move |s: &mut ImageLoaderSettings| {
-                s.is_srgb = is_srgb;
-                s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: ImageAddressMode::ClampToEdge,
-                    address_mode_v: ImageAddressMode::ClampToEdge,
-                    anisotropy_clamp: 16,
-                    ..ImageSamplerDescriptor::linear()
-                });
-            })
-            .load(format!("kits/vegetation/{stem}-{suffix}.ktx2"))
-    };
-    let diffuse = load_veg("Diffuse", true);
-    let normal = load_veg("nor_gl", false);
-    let arm = load_veg("arm", false);
-    materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(diffuse),
-        normal_map_texture: Some(normal),
-        metallic_roughness_texture: Some(arm.clone()),
-        occlusion_texture: Some(arm),
-        alpha_mode: AlphaMode::Mask(0.36),
-        double_sided: true,
-        cull_mode: None,
-        metallic: 0.0,
-        perceptual_roughness: 0.72,
-        reflectance: 0.36,
-        diffuse_transmission: transmission.max(0.42),
-        thickness: 0.22,
-        emissive: LinearRgba::new(0.024, 0.036, 0.018, 1.0),
-        ..default()
-    })
-}
-
 #[derive(Default)]
 struct BotanicalMeshBuf {
     positions: Vec<[f32; 3]>,
@@ -1535,7 +1455,10 @@ fn spawn_botanical_alpine_forest(
         build_botanical_alpine_forest_meshes(trees, wind_sculpted_krummholz);
 
     if let Some(m) = bark_mesh {
-        let bark_mat = load_alpine_bark_material(asset_server, materials);
+        let mut oak = super::canopy::bark_material(asset_server, "oak", 0.94);
+        oak.base_color = Color::srgb(0.74, 0.64, 0.56);
+        oak.reflectance = 0.24;
+        let bark_mat = materials.add(oak);
         commands.spawn((
             Name::new(format!("{name_prefix}_Bark")),
             Mesh3d(meshes.add(m)),
@@ -1545,12 +1468,7 @@ fn spawn_botanical_alpine_forest(
         ));
     }
     if let Some(m) = foliage_mesh {
-        let fol_mat = load_alpine_conifer_spray_material(
-            asset_server,
-            materials,
-            "alpine-conifer-spray",
-            0.44,
-        );
+        let fol_mat = materials.add(super::canopy::needle_material(asset_server, false));
         commands.spawn((
             Name::new(format!("{name_prefix}_Foliage")),
             Mesh3d(meshes.add(m)),
@@ -1560,12 +1478,7 @@ fn spawn_botanical_alpine_forest(
         ));
     }
     if let Some(m) = snow_mesh {
-        let snow_mat = load_alpine_conifer_spray_material(
-            asset_server,
-            materials,
-            "alpine-conifer-snow-spray",
-            0.32,
-        );
+        let snow_mat = materials.add(super::canopy::needle_material(asset_server, true));
         commands.spawn((
             Name::new(format!("{name_prefix}_SnowFoliage")),
             Mesh3d(meshes.add(m)),

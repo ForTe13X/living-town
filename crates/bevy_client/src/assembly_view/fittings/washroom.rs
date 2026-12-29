@@ -41,9 +41,10 @@ impl Run {
         assets: &ViewAssets,
         parent: Entity,
         station: WashStation,
+        backed: impl FnOnce() -> bool,
     ) {
         let side = station.side;
-        let model = fitting(side.at.point, side.approach, station.fitting);
+        let model = fitting(side.at.point, side.approach, station.fitting).with_backing(backed);
         self.install_at(commands, meshes, assets, parent, side.at, [model]);
     }
 }

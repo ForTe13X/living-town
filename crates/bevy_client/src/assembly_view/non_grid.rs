@@ -1532,108 +1532,6 @@ fn emit_genre_roof_and_motifs(
     }
 }
 
-/// True when `pt` falls inside a `Q-011` outer rural compound OBB, porch OBB, `Q-010`/`Q-013`
-/// urban rotated interior OBB, or rural lane ribbon, keeping kit canopy trees and wild meadow
-/// grass clear of multi-room architectural cutaways and country lanes.
-pub(super) fn point_inside_q011_rural_footprint(
-    pt: Point,
-    batch_view: &worldgen::ChunkStreamingBatchView<'_>,
-) -> bool {
-    if batch_view.rural_interiors.is_empty()
-        && batch_view.rural_lanes.is_empty()
-        && batch_view.rotated_interiors.is_empty()
-    {
-        return false;
-    }
-    let wx = f64::from(pt.x) + 0.5;
-    let wz = f64::from(pt.y) + 0.5;
-    for urb in &batch_view.rotated_interiors {
-        let loc = urb.frame.world_to_local([wx, wz]);
-        if loc[0].abs() <= urb.frame.obb.half_extents[0] + 1.8
-            && loc[1].abs() <= urb.frame.obb.half_extents[1] + 1.8
-        {
-            return true;
-        }
-        if let Some(p_obb) = urb.patio_obb {
-            let ploc = worldgen::RigidInteriorFrame::new(p_obb).world_to_local([wx, wz]);
-            if ploc[0].abs() <= p_obb.half_extents[0] + 1.4
-                && ploc[1].abs() <= p_obb.half_extents[1] + 1.4
-            {
-                return true;
-            }
-        }
-    }
-    for plan in &batch_view.rural_interiors {
-        let loc = plan.frame.world_to_local([wx, wz]);
-        if loc[0].abs() <= plan.frame.obb.half_extents[0] + 2.6
-            && loc[1].abs() <= plan.frame.obb.half_extents[1] + 2.6
-        {
-            return true;
-        }
-        if let Some(p_obb) = plan.porch_obb {
-            let ploc = worldgen::RigidInteriorFrame::new(p_obb).world_to_local([wx, wz]);
-            if ploc[0].abs() <= p_obb.half_extents[0] + 2.2
-                && ploc[1].abs() <= p_obb.half_extents[1] + 2.2
-            {
-                return true;
-            }
-        }
-    }
-    for lane in &batch_view.rural_lanes {
-        let clear_r2 = f64::from(lane.curb.half_width_m + 1.35).powi(2);
-        for s in &lane.samples {
-            let dx = wx - s.pos[0];
-            let dz = wz - s.pos[2];
-            if dx * dx + dz * dz <= clear_r2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// True when `pt` falls inside a `Q-022` furrowed outer rural crop plot or standalone `Q-013`
-/// `CivicInterior` dispensary footprint in `coord` (or its 1-chunk border).
-pub(crate) fn point_inside_q022_crop_or_civic_sku_footprint(
-    pt: Point,
-    region: &RegionalWorld,
-    coord: ChunkCoord,
-) -> bool {
-    if !region.features().pcg_v2 {
-        return false;
-    }
-    let wx = f64::from(pt.x) + 0.5;
-    let wz = f64::from(pt.y) + 0.5;
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
-            if point_inside_q011_rural_footprint(pt, &region.chunk_streaming_batch_view(nc)) {
-                return true;
-            }
-            for plot in region.outer_rural_crop_plots_in_chunk(nc) {
-                let loc = worldgen::RigidInteriorFrame::new(plot.plot_obb).world_to_local([wx, wz]);
-                if loc[0].abs() <= plot.plot_obb.half_extents[0] + 1.6
-                    && loc[1].abs() <= plot.plot_obb.half_extents[1] + 1.6
-                {
-                    return true;
-                }
-            }
-            for sb in region.sku_atlas_batches_in_chunk(nc) {
-                if sb.interior_class == worldgen::DefaultTownInteriorClass::CivicInterior
-                    && (sb.building_id & 0xFFFF_FFFF) == 0xC171_C001
-                {
-                    let cx = f64::from(sb.anchor_tile.x) + 0.5;
-                    let cz = f64::from(sb.anchor_tile.y) + 0.5;
-                    if (wx - cx).abs() <= 8.2 && (wz - cz).abs() <= 6.2 {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 thread_local! {
     static TEST_CROP_DAY_OF_YEAR_OVERRIDE: std::cell::Cell<Option<u16>> =
         const { std::cell::Cell::new(None) };
@@ -1659,7 +1557,27 @@ pub fn evaluate_active_winter_snow(
     roof_pitch_deg: f32,
     seed: u64,
 ) -> worldgen::WinterSnowDriftProfile {
+    snow_drift(world, world.weather(), roof_pitch_deg, seed)
+}
+
+/// Local precipitation and the snow that actually settles at ground level.
+/// Falling flakes can melt on contact in warm air.
+pub(crate) fn surface_weather(
+    world: &Sandbox,
+) -> (
+    sandbox_world::WeatherState,
+    worldgen::WinterSnowDriftProfile,
+) {
     let weather = world.weather();
+    (weather, snow_drift(world, weather, 28., 0))
+}
+
+fn snow_drift(
+    world: &Sandbox,
+    weather: sandbox_world::WeatherState,
+    roof_pitch_deg: f32,
+    seed: u64,
+) -> worldgen::WinterSnowDriftProfile {
     let day = effective_crop_day_of_year(world);
     let temp_c = weather.ambient_temp_c();
     let wind_exposure_01 = (f32::from(weather.wind_exposure) / 1000.0).clamp(0.0, 1.0);
@@ -6784,7 +6702,7 @@ pub(crate) fn sync_active_non_grid_interior(
         b.obb.center[0].floor() as i32,
         b.obb.center[1].floor() as i32,
     );
-    let (mut batch, fixture_count) = interior::build(
+    let (mut batch, mounts) = interior::build(
         world,
         &b,
         fixtures,
@@ -6805,9 +6723,9 @@ pub(crate) fn sync_active_non_grid_interior(
     let _ = batch.spawn(&mut commands, &mut meshes, &assets, root);
     active.entity = Some(root);
     active.anchor_origin = Some(anchor_origin);
-    active.fixture_count = fixture_count;
+    active.fixture_count = mounts.len();
     if let Some(key) = desired_key {
-        interior::install_live(world, key, (root, anchor_origin), &mut commands);
+        interior::install_live(world, key, (root, anchor_origin), mounts, &mut commands);
         interior::drives::install(
             world,
             key,

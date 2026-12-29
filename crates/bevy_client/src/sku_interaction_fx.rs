@@ -1238,11 +1238,13 @@ fn drain_and_dispatch_sku_fx(
 
     for ev in events_buf[..event_count].iter().flatten().copied() {
         let profile = resolve_event_profile(ev, rain);
-        // Continuous services own the body and props until release. Their
-        // closing event still reaches the spatial sound channel below.
-        if !ev.settled_service
-            && let Some(queue) = gesture_queue.as_deref_mut()
-        {
+        // A receipt can have a sound without a physical action. In particular,
+        // validating admission leaves a seated person free of props and paper.
+        let handling = !ev.settled_service
+            && (profile.gesture != SkuGestureKind::None
+                || profile.prop.is_some()
+                || profile.trigger_handoff);
+        if handling && let Some(queue) = gesture_queue.as_deref_mut() {
             queue.push_sku_interaction(
                 ev.actor,
                 ev.target_actor,
@@ -1281,6 +1283,7 @@ fn drain_and_dispatch_sku_fx(
         let dist_sq = actor_pos.distance_squared(listener_pos);
 
         if !ev.settled_service
+            && (handling || profile.emits_light)
             && dist_sq <= INTERACTION_VFX_CULL_DISTANCE_M * INTERACTION_VFX_CULL_DISTANCE_M
         {
             let seed = ev
@@ -1537,6 +1540,16 @@ mod tests {
             settled_service: true,
             ..event
         });
+        // An admission uses the same paper category as a book. Validation
+        // should neither interrupt a seated pose nor emit a page turn.
+        let ticket = SkuInteractionEvent {
+            actor: AgentId(1),
+            item: Some(ItemKind::AdmissionTicket),
+            verb: InteractionVerb::EquipUse,
+            cents_delta: -600,
+            ..event
+        };
+        w.push_interaction_fx(ticket);
         app.insert_resource(Expedition::test_instance(w));
         app.update();
         assert!(
@@ -1549,24 +1562,32 @@ mod tests {
             app.world().resource::<SkuVfxPool>().pooled_particle_count(),
             0
         );
-        assert_eq!(
-            app.world()
-                .resource::<bevy::prelude::Messages<SpatialInteractionCue>>()
-                .len(),
-            1
+        let cues = app.world().resource::<Messages<SpatialInteractionCue>>();
+        assert_eq!(cues.len(), 2);
+        assert!(
+            cues.iter_current_update_messages()
+                .any(|s| s.cue == Cue::BankPaper)
         );
         app.world_mut()
             .resource_mut::<Expedition>()
             .world
             .push_interaction_fx(event);
+        app.world_mut()
+            .resource_mut::<Expedition>()
+            .world
+            .push_interaction_fx(SkuInteractionEvent {
+                verb: InteractionVerb::Purchase,
+                ..ticket
+            });
         app.update();
         assert_eq!(
             app.world()
                 .resource::<SkuGestureOverlayQueue>()
                 .pending
                 .len(),
-            1
+            2
         );
+        assert_eq!(app.world().resource::<SkuVfxPool>().bursts_emitted(), 2);
     }
 
     #[test]

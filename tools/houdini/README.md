@@ -148,7 +148,13 @@ directly with `hython` when working inside a configured Houdini session.
     Check the circuit in play. Occupying the bed or using the work surface
     should turn it on when the site has electricity. Landing lights work
     on the same district circuit while a person uses the stairwell.
-13. Export the edited scene with `--from-scene`. Carry permanent changes back
+13. For a vanity, keep the low splash, bowl, tap and controls upstream
+    of `OUT_FITTING`. Call `wall_mount()` before drawing the tall liner,
+    mirror and task light. They share `OUT_WALL` and the assembled preview.
+    Check the two outputs separately. The outlet must work with either
+    installation and no glowing glass may remain on the low unit. An older
+    scene without this split needs the new drawing before re-export.
+14. Export the edited scene with `--from-scene`. Carry permanent changes back
    to [fittings.py](fittings.py), [machines.py](machines.py),
    [handling.py](handling.py), [household.py](household.py), [cookware.py](cookware.py),
    [breakfast.py](breakfast.py), [trundle.py](trundle.py), [bedroll.py](bedroll.py)
@@ -171,9 +177,10 @@ lower and upper XYZ corners of a shade in millimetres.
 The entry also gives vertex and triangle counts.
 In manifest order, each mesh stores 11-byte corners
 (position i16 × 3, normal i8 × 3, finish u8, exposure u8), then triangle
-indices (u16 × 3). For a motorized fitting, `drive.vertex` and
-`drive.triangle` are the first vertex and first triangle of the moving
-part, both zero based. The two parts share no indices. Winding is converted at the Houdini boundary.
+indices (u16 × 3). At most one of `drive`, `slide` and `wall` may split a mesh.
+Its zero-based `vertex` and `triangle` indices start the spindle, panel or
+wall attachment. The two parts share no indices. Houdini winding is
+converted during export.
 [gauges.py](gauges.py) tests the final quantized geometry.
 
 ## Where the equipment goes
@@ -183,6 +190,12 @@ bounds and the room's department to choose a model. The site's architectural
 style changes the timber, upholstery and painted finishes. The game applies
 the inverse scale to the normals of compact fittings. No placement consumes
 a random number or changes a room's route or capacity.
+
+The same installed pieces feed both the room mesh and the live controls.
+A window, doorway or freestanding placement leaves the low cabinet in use
+without its upper liner, mirror or light. Town interiors check the full
+back of the cabinet against partitions and the façade's actual openings.
+Grid interiors share the glazing check with kitchen wall accessories.
 
 A water outlet follows the fixture's transform and the room's water
 supply. The live claim identifies the occupant, address, level and service.

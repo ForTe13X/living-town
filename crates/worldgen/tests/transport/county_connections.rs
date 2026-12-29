@@ -122,7 +122,7 @@ fn archived_regions_keep_their_networks_and_new_joins_repeat() {
 #[test]
 fn current_county_routes_remain_drivable_after_farm_and_lake_overlays() {
     for seed in [42, 731, 20261117] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let connections = world.county_connections();
         let mut served = 0;
         let mut visits = 0;

@@ -272,7 +272,7 @@ pub struct RoutineWorldState {
     pub(crate) journeys: FxHashMap<AgentId, journey::Journey>,
     drives: FxHashMap<AgentId, commute::DriveLeg>,
     dispatch: employment::callout::Dispatch,
-    walking_costs: Option<journey::WalkingCosts>,
+    walking_costs: Option<crate::walkability::WalkingCosts>,
     stationary: FxHashSet<StoreyPosition>,
     uses: FxHashMap<StoreyPosition, AgentId>,
     pub last_utility_fault_tick: u64,

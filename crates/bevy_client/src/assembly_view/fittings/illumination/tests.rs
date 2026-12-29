@@ -1,5 +1,5 @@
 use super::super::{
-    Frame,
+    Fitted, Frame,
     models::{Model, library},
     trundle, washroom,
 };
@@ -43,7 +43,30 @@ fn glass_follows_the_fitting_through_turns_rebasing_and_a_reduced_footprint() {
                         point: site,
                         level: 2,
                     };
-                    fit.install_lights(&mut ecs.commands(), parent, site, at);
+                    if let Some(split) = model.wall {
+                        let low = fit.with_backing(|| false);
+                        low.install_lights(&mut ecs.commands(), parent, site, at);
+                        ecs.flush();
+                        assert_eq!(ecs.query::<&Lamp>().iter(&ecs).count(), 0);
+                        let mut batch = Batch::default();
+                        low.emit(
+                            &mut batch,
+                            &super::super::Finishes {
+                                colors: vec![[1.; 4]; library().swatches.len()],
+                            },
+                        );
+                        assert_eq!(batch.positions.len(), split.vertex);
+                        assert_eq!(batch.indices.len(), split.triangle * 3);
+                        assert!(
+                            batch
+                                .positions
+                                .iter()
+                                .all(|p| p[1] <= fit.frame.origin.y + 1.1)
+                        );
+                        assert_eq!(low.fit.jets().count(), 1);
+                    }
+                    fit.with_backing(|| true)
+                        .install_lights(&mut ecs.commands(), parent, site, at);
                     ecs.flush();
                     let (mounted, pose, light) = ecs
                         .query::<(&Lamp, &Transform, &PointLight)>()
@@ -108,17 +131,28 @@ fn a_real_control_operates_its_own_glass_and_district_supply() {
             let s = WashVisit::Basin.stops(w, actor).expect("basin")[0];
             follow_to(w, s.standing);
             assert!(s.select(w));
-            (
-                s.at,
-                Some(washroom::fitting(s.at.point, s.standing.point, s.fitting)),
-            )
+            let fit = washroom::fitting(s.at.point, s.standing.point, s.fitting);
+            let mounted = fit.with_backing(|| {
+                let wall = (
+                    s.at.point.x - s.standing.point.x,
+                    s.at.point.y - s.standing.point.y,
+                );
+                crate::assembly_view::interior_light::solid_backing(
+                    w,
+                    w.active_building_plan().unwrap(),
+                    w.active_interior().unwrap().floor(s.at.level).unwrap(),
+                    s.at.point,
+                    wall,
+                )
+            });
+            (s.at, Some(mounted))
         } else {
             let s = RestStop::find(w, actor).expect("bed");
             follow_to(w, s.standing);
             assert!(s.select(w));
             (
                 s.at,
-                (!town).then(|| trundle::head(s.at.point, s.standing.point)),
+                (!town).then(|| Mounted::from(trundle::head(s.at.point, s.standing.point))),
             )
         };
         let Some(crate::Interaction::Fixture(action)) =
@@ -180,5 +214,42 @@ fn a_real_control_operates_its_own_glass_and_district_supply() {
         assert!(exp.world.abort_agent_atomic(actor, true));
         app.update();
         assert_eq!(lamp_state(&mut app, at), (light, Visibility::Hidden));
+        // A newly streamed copy of the same fitting reuses the local glass
+        // and diffuser but keeps its own light and power state.
+        if let Some(fit) = fit {
+            let counts = |app: &App| {
+                (
+                    app.world().resource::<Assets<Mesh>>().len(),
+                    app.world().resource::<Assets<StandardMaterial>>().len(),
+                    app.world().resource::<Assets<Image>>().len(),
+                )
+            };
+            let before = counts(&app);
+            assert_eq!(before.2, 1);
+            let parent = app.world_mut().spawn_empty().id();
+            fit.install_lights(&mut app.world_mut().commands(), parent, site, at);
+            app.world_mut().flush();
+            app.update();
+            assert_eq!(counts(&app), before);
+            let world = app.world_mut();
+            let mut panes = 0;
+            for (mesh, material) in world
+                .query::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>()
+                .iter(world)
+            {
+                let skin = world
+                    .resource::<Assets<Mesh>>()
+                    .get(&mesh.0)
+                    .expect("pane mesh");
+                assert!(skin.contains_attribute(Mesh::ATTRIBUTE_UV_0));
+                let lamp = world
+                    .resource::<Assets<StandardMaterial>>()
+                    .get(&material.0)
+                    .expect("diffuser");
+                assert!(lamp.emissive_texture.is_some());
+                panes += 1;
+            }
+            assert_eq!(panes, fit.lights().len() * 2);
+        }
     }
 }

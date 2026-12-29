@@ -38,6 +38,33 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(report["passed"], 2)
         self.assertEqual(report["matches"], {"counter": 2, "water": 1})
 
+    def test_only_the_focused_client_gets_the_fast_build(self):
+        client, world = focus_steps(
+            ["bevy_client::meadow_gpu", "worldgen::streets"], include_ignored=True
+        )
+        args, tests = client.cmd[:client.cmd.index("--")], client.cmd[client.cmd.index("--") + 1:]
+        self.assertIn("profile.test.package.bevy_client.opt-level=0", args)
+        self.assertIn("profile.test.package.bevy_client.debug=0", args)
+        self.assertEqual(tests, ["--format=pretty", "--include-ignored", "meadow_gpu"])
+        self.assertNotIn("--config", world.cmd)
+        self.assertNotIn("--features", client.cmd)
+        roads = next(s for s in plan(1) if s.step_id == "t1.worldgen.lib")
+        for step in (world, roads, focus_steps(["worldgen::lake_grade"])[0]):
+            cargo = step.cmd[:step.cmd.index("--")]
+            self.assertEqual(cargo[cargo.index("--features") + 1], "legacy-worldgen")
+        env = {"CARGO_BUILD_JOBS": "4"}
+        self.assertEqual(client.child_env(env, windows=True), {**env, "_LINK_": "/DEBUG:NONE"})
+        self.assertNotIn("_LINK_", env)
+        self.assertIs(client.child_env(env, windows=False), env)
+        self.assertIs(world.child_env(env, windows=True), env)
+        for custom in ({"LINK": "/MAP"}, {"_LINK_": "/DEBUG"}, {"CARGO_BUILD_TARGET": "x86_64-pc-windows-gnu"}):
+            self.assertIs(client.child_env(custom, windows=True), custom)
+        for spec in plan(2) + plan(2, True) + build_bench_steps():
+            self.assertNotIn("--config", spec.cmd)
+            self.assertNotIn("--include-ignored", spec.cmd)
+            self.assertIs(spec.child_env(env, windows=True), env)
+        self.assertNotIn("--include-ignored", focus_steps(["bevy_client::swath"])[0].cmd)
+
     def test_empty_ignored_or_renamed_tests_cannot_turn_green(self):
         step = focus_steps(["a::lights", "a::seat"])[0]
         for out in [

@@ -151,6 +151,7 @@ fn roof_over_core(batch: &Batch, frame: Frame, at: Vec3, expected_y: f32) {
 #[test]
 fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cameras() {
     let mut flights = [0; 2];
+    let mut vanities = [0; 2];
     for seed in [42, 573114, 99173] {
         let region = RegionalWorld::load_or_build_cached(
             seed,
@@ -288,13 +289,34 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
                     } else {
                         assert!(flight.positions.iter().all(|v| v[1] <= top + 1.16));
                     }
-                    let (batch, n) = build(&world, b, &fx, level, anchor, archviz, false);
+                    let (batch, mounts) = build(&world, b, &fx, level, anchor, archviz, false);
                     if archviz {
                         let last = (b.storeys - 1) as i8;
                         let roof_y = non_grid_floor_y(&world, b, last) + rise - SLAB;
                         roof_over_core(&batch, frame, planar(core.bounds.center()), roof_y);
                     }
-                    assert_eq!(n, floor.fixtures.len());
+                    assert_eq!(mounts.len(), floor.fixtures.len());
+                    if archviz {
+                        perimeter::Perimeter::survey(
+                            b,
+                            section(&world, b),
+                            anchor,
+                            &envelope(&world, b),
+                        )
+                        .emit(&mut walls, frame, &finish, level, floor);
+                        for (_, mount) in &mounts {
+                            let fit = mount.fit;
+                            if fit.model.wall.is_none() {
+                                continue;
+                            }
+                            assert_eq!(fit.jets().count(), 1);
+                            let lit = !mount.lights().is_empty();
+                            vanities[usize::from(lit)] += 1;
+                            if lit {
+                                assert_wall_behind_mirror(&walls, fit);
+                            }
+                        }
+                    }
                     assert!(batch.positions.iter().flatten().all(|p| p.is_finite()));
                     assert!(
                         batch
@@ -322,7 +344,34 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
             types.len()
         );
     }
+    assert!(vanities.iter().all(|&n| n > 0), "{vanities:?}");
     assert!(flights.iter().all(|&n| n > 0), "{flights:?}");
+}
+
+/// Project the built walls into the mirror's own frame. Both upper fixings
+/// need a face directly behind them, even on a turned or compact installation.
+fn assert_wall_behind_mirror(walls: &Batch, fit: kit::Fitted) {
+    let half = Vec2::from_array(fit.model.footprint.map(f32::from)) * fit.scale.xz() * (0.5 * MM);
+    let to_local = |i: u32| {
+        let p = Vec3::from_array(walls.positions[i as usize]);
+        fit.frame.rot.conjugate() * (p - fit.frame.origin)
+    };
+    for sign in [-1., 1.] {
+        let pin = Vec2::new(half.x * 0.76 * sign, 1.62);
+        let supported = walls.indices.chunks_exact(3).any(|tri| {
+            let v = [tri[0], tri[1], tri[2]].map(to_local);
+            if v.iter().any(|p| (p.z + half.y).abs() > 0.05) {
+                return false;
+            }
+            let q = v.map(|p| p.xy() - pin);
+            let sides = [0, 1, 2].map(|i| q[i].perp_dot(q[(i + 1) % 3]));
+            sides.iter().all(|&s| s >= -1e-5) || sides.iter().all(|&s| s <= 1e-5)
+        });
+        assert!(
+            supported,
+            "mirror fixing over a void at {pin:?} in {half:?}"
+        );
+    }
 }
 
 /// A real cardinal walk sweeps an axis-aligned strip through the mesh.

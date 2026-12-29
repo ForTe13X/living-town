@@ -1032,14 +1032,14 @@ impl RegionalWorld {
         if !self.features.pcg_v2 {
             return Vec::new();
         }
-        self.buildings_in_chunk(coord)
+        self.building_envelopes_in_chunk(coord)
             .into_iter()
             .filter(|plan| !self.is_legacy_building_suppressed(plan.id, None))
             .map(|plan| self.build_parcel_pad(&plan))
             .collect()
     }
 
-    pub(super) fn build_parcel_pad(&self, plan: &crate::BuildingPlan) -> ParcelPad {
+    pub(super) fn build_parcel_pad(&self, plan: &super::BuildingEnvelope) -> ParcelPad {
         let (min, max) = bounds(plan.tiles.iter().copied()).unwrap_or((plan.id, plan.id));
         let polygon = vec![min, Point::new(max.x, min.y), max, Point::new(min.x, max.y)];
         let mut min_h = i32::MAX;

@@ -981,7 +981,7 @@ impl Plugin for LifeSimHudPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(LifeSimHudState::new(false, 0))
             .init_resource::<ResidentFollowCamState>()
-            .add_systems(Startup, setup_life_sim_hud)
+            .add_systems(Startup, initialize_life_sim_hud)
             .add_systems(
                 Update,
                 (sync_gameplay_snapshot, handle_possess_npc_input)
@@ -997,6 +997,10 @@ impl Plugin for LifeSimHudPlugin {
                     handle_life_sim_hud_keys,
                     handle_life_sim_hud_click,
                     sync_inspected_live_resident,
+                    setup_life_sim_hud
+                        .run_if(crate::hud::needs_panel::<LifeSimHudState, LifeSimHudRoot>(
+                            |s| s.visible,
+                        )),
                     refresh_life_sim_hud,
                 )
                     .chain()
@@ -1023,10 +1027,8 @@ fn hud_text(s: &str, size: f32, color: Color) -> impl Bundle {
     )
 }
 
-fn setup_life_sim_hud(
-    mut commands: Commands,
+fn initialize_life_sim_hud(
     launch: Option<Res<LifeSimHudLaunch>>,
-    hud: Option<Res<crate::HudVisibility>>,
     mut state: ResMut<LifeSimHudState>,
     mut follow: ResMut<ResidentFollowCamState>,
 ) {
@@ -1045,6 +1047,13 @@ fn setup_life_sim_hud(
             state.dirty = true;
         }
     }
+}
+
+fn setup_life_sim_hud(
+    mut commands: Commands,
+    hud: Option<Res<crate::HudVisibility>>,
+    state: Res<LifeSimHudState>,
+) {
     let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
     let vis = if state.visible && !hud_hidden {
         Visibility::Inherited

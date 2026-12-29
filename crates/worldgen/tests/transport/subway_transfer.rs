@@ -15,7 +15,7 @@ fn shift(p: Point, [x, y]: [i32; 2]) -> Point {
 #[test]
 fn fitted_courts_connect_real_berths_and_keep_the_pedestrian_approach_open() {
     for seed in [42, 731] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         assert!(world.subway_transfer_courts().count() >= 2, "seed {seed}");
         let mut bays = BTreeSet::new();
         for court in world.subway_transfer_courts() {

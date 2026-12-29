@@ -235,18 +235,24 @@ impl RegionalWorld {
                 position_mm: [point.x * 1000, point.y * 1000],
                 forward_mm: bay.forward.map(|axis| axis * 1000),
             };
-            let survey = |start, end| {
-                if seams.iter().all(Option::is_none) {
-                    road::survey_directed(self, district, link, start, end)
-                } else {
-                    road::survey_directed_via(self, district, link, start, end, seams)
-                }
+            // All leads and handoffs see the same finished ground, including
+            // rejected cells. Keep the pavement survey local to this airport.
+            let mut pavement = rustc_hash::FxHashMap::default();
+            let mut survey = |start, end| {
+                road::survey_directed_via(self, district, link, start, end, seams, &mut pavement)
             };
             let handoffs = link.gateway_handoffs();
             let leads = self.airport_coach_street_leads(bay.bus).unwrap_or_default();
             if self.version >= AIRPORT_COACH_CIRCUIT_REGION_GENERATOR_VERSION {
                 let returning = survey_from_handoffs(&handoffs.arrival, gateway, |handoff| {
-                    survey_via_lead(self, handoff, endpoint(egress), &leads[1], false, &survey)
+                    survey_via_lead(
+                        self,
+                        handoff,
+                        endpoint(egress),
+                        &leads[1],
+                        false,
+                        &mut survey,
+                    )
                 });
                 if require_closed && returning.is_err() {
                     return None;
@@ -264,7 +270,7 @@ impl RegionalWorld {
                                     endpoint(ingress),
                                     &leads[0],
                                     true,
-                                    &survey,
+                                    &mut survey,
                                 )
                             })
                         },
@@ -274,10 +280,24 @@ impl RegionalWorld {
             }
             return Some([
                 survey_from_handoffs(&handoffs.departure, gateway, |handoff| {
-                    survey_via_lead(self, handoff, endpoint(ingress), &leads[0], true, &survey)
+                    survey_via_lead(
+                        self,
+                        handoff,
+                        endpoint(ingress),
+                        &leads[0],
+                        true,
+                        &mut survey,
+                    )
                 }),
                 survey_from_handoffs(&handoffs.arrival, gateway, |handoff| {
-                    survey_via_lead(self, handoff, endpoint(egress), &leads[1], false, &survey)
+                    survey_via_lead(
+                        self,
+                        handoff,
+                        endpoint(egress),
+                        &leads[1],
+                        false,
+                        &mut survey,
+                    )
                 }),
             ]);
         }
@@ -316,7 +336,10 @@ fn survey_via_lead(
     bay: road::RoadEndpoint,
     leads: &[CoachRoadFit],
     arriving: bool,
-    survey: &impl Fn(road::RoadEndpoint, road::RoadEndpoint) -> Result<CoachRoadFit, CoachRoadRejection>,
+    survey: &mut impl FnMut(
+        road::RoadEndpoint,
+        road::RoadEndpoint,
+    ) -> Result<CoachRoadFit, CoachRoadRejection>,
 ) -> Result<CoachRoadFit, CoachRoadRejection> {
     let mut lead_failure = None;
     for lead in leads.iter().take(3) {

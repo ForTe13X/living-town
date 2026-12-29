@@ -485,7 +485,7 @@ pub struct GameplayPanelPlugin;
 impl Plugin for GameplayPanelPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(GameplayPanelState::new(false, 0))
-            .add_systems(Startup, setup_gameplay_panel)
+            .add_systems(Startup, initialize_gameplay_panel)
             .add_systems(
                 Update,
                 handle_gameplay_panel_input
@@ -495,7 +495,14 @@ impl Plugin for GameplayPanelPlugin {
             )
             .add_systems(
                 Update,
-                (sync_gameplay_panel_hidpi_layout, refresh_gameplay_panel)
+                (
+                    setup_gameplay_panel.run_if(crate::hud::needs_panel::<
+                        GameplayPanelState,
+                        GameplayPanelRoot,
+                    >(|s| s.visible)),
+                    sync_gameplay_panel_hidpi_layout,
+                    refresh_gameplay_panel,
+                )
                     .chain()
                     .in_set(GameplayPanelHudSet)
                     .in_set(SimSet::Hud)
@@ -2513,11 +2520,8 @@ fn handle_gameplay_panel_input(
     refresh.covered = !visible;
 }
 
-fn setup_gameplay_panel(
-    mut commands: Commands,
-    ink: Res<print::Print>,
+fn initialize_gameplay_panel(
     launch: Option<Res<GameplayPanelLaunch>>,
-    hud: Option<Res<crate::HudVisibility>>,
     mut state: ResMut<GameplayPanelState>,
 ) {
     if let Some(cfg) = launch
@@ -2528,6 +2532,14 @@ fn setup_gameplay_panel(
         state.diplomacy_subpage = cfg.open_diplomacy_subpage;
         state.dirty = true;
     }
+}
+
+fn setup_gameplay_panel(
+    mut commands: Commands,
+    ink: Res<print::Print>,
+    hud: Option<Res<crate::HudVisibility>>,
+    state: Res<GameplayPanelState>,
+) {
     let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
     let vis = if state.visible && !hud_hidden {
         Visibility::Inherited

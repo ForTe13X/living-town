@@ -8,6 +8,11 @@
 //! asynchronously on `AsyncComputeTaskPool` within strict R3 in-flight and commit budgets.
 #![warn(clippy::unwrap_used)]
 
+mod ground;
+mod horizon;
+mod requests;
+use requests::Request;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -530,10 +535,7 @@ impl PackedHorizonArena {
                 Vec3::new(cell_span_m, 1.0, cell_span_m),
             );
         };
-        let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
-            Some(VertexAttributeValues::Float32x3(n)) => Some(n.as_slice()),
-            _ => None,
-        };
+        let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL);
         let colors = mesh.attribute(Mesh::ATTRIBUTE_COLOR);
 
         let mut scratch = [PackedHorizonVertex::zeroed(); HORIZON_SLOT_MAX_VERTICES];
@@ -551,9 +553,16 @@ impl PackedHorizonArena {
         for (sample, out) in scratch[..count].iter_mut().enumerate() {
             let i = sample * (total - 1) / (count - 1).max(1);
             let p = positions[i];
-            let n = normals
-                .and_then(|ns| ns.get(i))
-                .map_or(Vec3::Y, |v| Vec3::from_array(*v));
+            let n = match normals {
+                Some(VertexAttributeValues::Float32x3(ns)) => {
+                    ns.get(i).copied().map(Vec3::from_array)
+                }
+                Some(VertexAttributeValues::Snorm16x2(ns)) => {
+                    ns.get(i).copied().map(CoverMap::decode_normal)
+                }
+                _ => None,
+            }
+            .unwrap_or(Vec3::Y);
             let c = match colors {
                 Some(VertexAttributeValues::Unorm8x4(data)) => {
                     data.get(i).map(|c| c.map(|v| f32::from(v) / 255.0))
@@ -799,6 +808,8 @@ pub struct BuiltRing4Cell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ring4SectorKey {
     pub sector: Point,
+    /// The Ring 3 cutout, in cells. Both bounds are zero if the sector
+    /// neither overlaps nor touches the finer terrain.
     pub r3_min_c3: Point,
     pub r3_max_c3: Point,
     pub request_epoch: u64,
@@ -914,7 +925,7 @@ pub struct DistantLodState {
     last_player_cell: Option<Point>,
     last_render_origin: Option<Point>,
     resident_chunks: Arc<[ChunkCoord]>,
-    cells_settled: bool,
+    requests: requests::Queue,
     desired: FxHashMap<(LodRing, Point), u8>,
     spawned: FxHashMap<(LodRing, Point), (DistantCellKey, Entity)>,
     inflight: FxHashMap<DistantCellKey, Task<BuiltDistantCell>>,
@@ -1043,7 +1054,7 @@ impl DistantLodState {
                 .saturating_add((self.inflight.len() + self.ready.len()) as u64);
             self.inflight.clear();
             self.ready.clear();
-            self.cells_settled = false;
+            self.requests.invalidate();
         }
     }
 
@@ -1092,7 +1103,7 @@ impl DistantLodState {
         self.forest.inputs = None;
         self.anchor_c3 = None;
         self.last_player_cell = None;
-        self.cells_settled = false;
+        self.requests = requests::Queue::default();
         self.desired.clear();
         self.inflight.clear();
         self.ready.clear();
@@ -1143,7 +1154,7 @@ impl DistantLodState {
             return Vec::new();
         }
         self.anchor_c3 = Some(next_anchor);
-        self.cells_settled = false;
+        self.requests.invalidate();
         let next_cells = desired_ring_cells_for_anchor(next_anchor);
         self.desired.clear();
         for &(ring, cell, border_mask) in &next_cells {
@@ -1323,6 +1334,7 @@ impl Plugin for DistantLodPlugin {
             app.init_asset::<ShaderBuffer>();
             app.allow_ambiguous_resource::<Assets<ShaderBuffer>>();
         }
+        super::sward::install(app);
         app.add_plugins(MaterialPlugin::<DistantCover>::default())
             .init_resource::<DistantLodState>()
             .init_resource::<PackedHorizonArena>()
@@ -1486,8 +1498,8 @@ pub fn desired_ring4_cells(player: Point) -> Vec<Ring4CellKey> {
 /// sector set surrounding `[anchor_c3 - 8 .. anchor_c3 + 8)`. Produces `<= 64` merged GPU entities
 /// covering the full `48 km × 48 km` horizon instead of `~760` individual draw calls.
 pub fn desired_ring4_sectors_for_anchor(anchor_c3: Point) -> Vec<Ring4SectorKey> {
-    let r3_min_c3 = Point::new(anchor_c3.x - 8, anchor_c3.y - 8);
-    let r3_max_c3 = Point::new(anchor_c3.x + 8, anchor_c3.y + 8);
+    let r3_min_c3 = Point::new(anchor_c3.x - OUTER_HALF, anchor_c3.y - OUTER_HALF);
+    let r3_max_c3 = Point::new(anchor_c3.x + OUTER_HALF, anchor_c3.y + OUTER_HALF);
     let c3_per_sector = 4 * RING4_SECTOR_CELLS; // 16 Ring-3 cells = 6,144 m
     let anchor_sec = Point::new(
         anchor_c3.x.div_euclid(c3_per_sector),
@@ -1520,6 +1532,17 @@ pub fn desired_ring4_sectors_for_anchor(anchor_c3: Point) -> Vec<Ring4SectorKey>
             if dx * dx + dz * dz > max_r2 {
                 continue;
             }
+            // A moving cutout changes only sectors touching its footprint.
+            // Keep the outer cache keys stable as the player crosses a cell.
+            let touches = c3_min_x <= r3_max_c3.x
+                && c3_max_x >= r3_min_c3.x
+                && c3_min_z <= r3_max_c3.y
+                && c3_max_z >= r3_min_c3.y;
+            let (r3_min_c3, r3_max_c3) = if touches {
+                (r3_min_c3, r3_max_c3)
+            } else {
+                (Point::new(0, 0), Point::new(0, 0))
+            };
             out.push(Ring4SectorKey {
                 sector: Point::new(sx, sz),
                 r3_min_c3,
@@ -1579,188 +1602,18 @@ pub fn build_distant_cell_cpu_with_options(
     let n = (size / step) as usize; // 8
     let stride = n + 1; // 9
 
-    let mut heights_m = vec![0.0_f32; stride * stride];
-    let mut is_water_node = vec![false; stride * stride];
-    let atlas = region.atlas();
-
     let geology_v3 = region.features().geology_v3;
-    let use_relief = region.features().pcg_v2 || geology_v3;
-    for gz in 0..stride {
-        let wz = cell_origin.y + gz as i32 * step;
-        for gx in 0..stride {
-            let wx = cell_origin.x + gx as i32 * step;
-            let p = Point::new(wx, wz);
-            let h_cm = if use_relief { region.height_cm(p) } else { 0 };
-            heights_m[gz * stride + gx] = h_cm as f32 * 0.01;
-            is_water_node[gz * stride + gx] = atlas.sample(p).is_some_and(|s| s.water);
-        }
-    }
-
-    // Snap intermediate vertices on outer ring borders (Ring 2 -> Ring 3 48 m corners, and
-    // Ring 3 -> Ring 4 192 m corners) so adjacent macro-ring boundaries are 100% watertight.
-    if key.border_mask != 0 {
-        let snap_line = |heights: &mut [f32], indices: &[usize]| {
-            // Endpoints at 0, 4, 8 match the coarser outer ring's vertices; interpolate 1..=3 and 5..=7.
-            for seg_start in [0usize, 4usize] {
-                let h0 = heights[indices[seg_start]];
-                let h1 = heights[indices[seg_start + 4]];
-                for k in 1..4 {
-                    let t = k as f32 * 0.25;
-                    heights[indices[seg_start + k]] = h0 + (h1 - h0) * t;
-                }
-            }
-        };
-        if key.border_mask & (1 << 0) != 0 {
-            let row: Vec<usize> = (0..stride).collect();
-            snap_line(&mut heights_m, &row);
-        }
-        if key.border_mask & (1 << 1) != 0 {
-            let col: Vec<usize> = (0..stride).map(|gz| gz * stride + (stride - 1)).collect();
-            snap_line(&mut heights_m, &col);
-        }
-        if key.border_mask & (1 << 2) != 0 {
-            let row: Vec<usize> = (0..stride).map(|gx| (stride - 1) * stride + gx).collect();
-            snap_line(&mut heights_m, &row);
-        }
-        if key.border_mask & (1 << 3) != 0 {
-            let col: Vec<usize> = (0..stride).map(|gz| gz * stride).collect();
-            snap_line(&mut heights_m, &col);
-        }
-    }
-
+    let grid = ground::Grid::survey(
+        region,
+        cell_origin,
+        n,
+        step,
+        ground::Relief::Graded(key.border_mask),
+    );
     let mut batch = Batch::default();
     let mut bldg_batch = Batch::default();
-    let seed = region.seed();
-    let sample_terrain_tint = |p: Point, h_m: f32, nrm_y: f32| -> Tint {
-        let Some(s) = atlas.sample(p) else {
-            return color([0.22, 0.29, 0.18], 1.0);
-        };
-        if s.water || s.land_use == LandUse::Water {
-            return if geology_v3 {
-                color([0.16, 0.44, 0.48], 1.0)
-            } else {
-                color([0.29, 0.43, 0.41], 1.0)
-            };
-        }
-        if geology_v3 && s.settlement.is_none() && s.road.is_none() {
-            use worldgen::region::geology::{WhittakerBiome, sample_geology};
-            let g = sample_geology(seed, p);
-            let strata = 0.88 + 0.16 * g.strata_band;
-            // Steep alpine/canyon headwalls expose bare crystalline granite or sandstone strata.
-            if h_m >= 1_440.0 {
-                let snow_w = ((h_m - 1_420.0) / 280.0).clamp(0.0, 1.0)
-                    * ((nrm_y - 0.54) / 0.24).clamp(0.0, 1.0);
-                let rock = [0.36 * strata, 0.38 * strata, 0.42 * strata];
-                let snow = [0.90, 0.93, 0.97];
-                return color(
-                    [
-                        rock[0] + (snow[0] - rock[0]) * snow_w,
-                        rock[1] + (snow[1] - rock[1]) * snow_w,
-                        rock[2] + (snow[2] - rock[2]) * snow_w,
-                    ],
-                    1.0,
-                );
-            }
-            if nrm_y < 0.72 {
-                return match g.biome {
-                    WhittakerBiome::RedrockBadlands | WhittakerBiome::SandDesert => {
-                        let s2 =
-                            0.84 + 0.24 * ((h_m * 0.19 + g.strata_band * 3.1).sin() * 0.5 + 0.5);
-                        color([0.66 * s2, 0.49 * s2, 0.35 * s2], 1.0)
-                    }
-                    _ => color([0.44 * strata, 0.43 * strata, 0.41 * strata], 1.0),
-                };
-            }
-            // Keep the surveyed grass where the local geology admits pasture.
-            // Snow, bare ridges and deserts keep their own surface.
-            if s.land_use == LandUse::Pasture
-                && s.terrain == Terrain::Grass
-                && matches!(
-                    g.biome,
-                    WhittakerBiome::TemperateBroadleaf
-                        | WhittakerBiome::MontanePine
-                        | WhittakerBiome::CoastalHeath
-                        | WhittakerBiome::RiparianBottomland
-                )
-            {
-                return super::sward::distance_tint(seed, p, season);
-            }
-            return match g.biome {
-                WhittakerBiome::AlpineGlacier => color([0.84, 0.88, 0.94], 1.0),
-                WhittakerBiome::SubalpineConifer => color([0.13, 0.25, 0.18], 1.0),
-                WhittakerBiome::MontanePine => color([0.17, 0.30, 0.19], 1.0),
-                WhittakerBiome::TemperateBroadleaf => color([0.22, 0.35, 0.18], 1.0),
-                WhittakerBiome::RiparianBottomland => color([0.25, 0.40, 0.22], 1.0),
-                WhittakerBiome::PrairieSavanna => super::sward::distance_tint(seed, p, season),
-                WhittakerBiome::AridSteppe => color([0.56, 0.50, 0.33], 1.0),
-                WhittakerBiome::SandDesert => color([0.74, 0.65, 0.48], 1.0),
-                WhittakerBiome::RedrockBadlands => {
-                    let s2 = 0.86 + 0.22 * ((h_m * 0.19 + g.strata_band * 3.1).sin() * 0.5 + 0.5);
-                    color([0.69 * s2, 0.54 * s2, 0.39 * s2], 1.0)
-                }
-                WhittakerBiome::CoastalHeath => color([0.34, 0.41, 0.29], 1.0),
-            };
-        }
-        match s.terrain {
-            Terrain::Rock => color([0.44, 0.43, 0.41], 1.0),
-            Terrain::Sand => color([0.46, 0.42, 0.31], 1.0),
-            Terrain::Forest => color([0.105, 0.184, 0.094], 1.0),
-            Terrain::Road | Terrain::Bridge => color([0.28, 0.29, 0.30], 1.0),
-            _ => match s.land_use {
-                LandUse::Woodland => color([0.130, 0.205, 0.110], 1.0),
-                LandUse::Cropland => color([0.45, 0.51, 0.29], 1.0),
-                LandUse::Wetland => color([0.36, 0.43, 0.27], 1.0),
-                LandUse::Urban | LandUse::Suburban => color([0.46, 0.54, 0.31], 1.0),
-                LandUse::Town | LandUse::Village => color([0.46, 0.54, 0.31], 1.0),
-                LandUse::Pasture => super::sward::distance_tint(seed, p, season),
-                LandUse::Water => color([0.29, 0.43, 0.41], 1.0),
-            },
-        }
-    };
-
-    // Emit shared-corner terrain grid (computing slope normal first so distant peaks & cliffs tint physically).
-    let base_idx = batch.positions.len() as u32;
-    for gz in 0..stride {
-        let lz = (gz as i32 * step) as f32 - 0.5;
-        let wz = cell_origin.y + gz as i32 * step;
-        for gx in 0..stride {
-            let lx = (gx as i32 * step) as f32 - 0.5;
-            let wx = cell_origin.x + gx as i32 * step;
-            let idx = gz * stride + gx;
-            batch
-                .positions
-                .push([lx, heights_m[idx] + TERRAIN_Y_BIAS, lz]);
-            let hx0 = if gx > 0 {
-                heights_m[idx - 1]
-            } else {
-                heights_m[idx]
-            };
-            let hx1 = if gx + 1 < stride {
-                heights_m[idx + 1]
-            } else {
-                heights_m[idx]
-            };
-            let hz0 = if gz > 0 {
-                heights_m[idx - stride]
-            } else {
-                heights_m[idx]
-            };
-            let hz1 = if gz + 1 < stride {
-                heights_m[idx + stride]
-            } else {
-                heights_m[idx]
-            };
-            let dx = if gx > 0 && gx + 1 < stride { 2.0 } else { 1.0 } * step as f32;
-            let dz = if gz > 0 && gz + 1 < stride { 2.0 } else { 1.0 } * step as f32;
-            let nrm = Vec3::new(-(hx1 - hx0) / dx, 1.0, -(hz1 - hz0) / dz).normalize_or_zero();
-            batch.normals.push(nrm.to_array());
-            batch.colors.push(sample_terrain_tint(
-                Point::new(wx, wz),
-                heights_m[idx],
-                nrm.y,
-            ));
-        }
-    }
+    let mut cover_map = CoverMap::default();
+    let base_idx = grid.emit(region, &mut batch, Some((season, &mut cover_map)));
     let excluded_set: FxHashSet<ChunkCoord> = if key.ring == LodRing::Ring2 {
         excluded_chunks.iter().copied().collect()
     } else {
@@ -1804,6 +1657,7 @@ pub fn build_distant_cell_cpu_with_options(
             ]);
             batch.normals.extend([na, nb, nb, na]);
             batch.colors.extend([ca, cb, cb, ca]);
+            cover_map.skirt(base_idx as usize + a_idx, base_idx as usize + b_idx);
             batch.indices.extend([
                 v0,
                 v0 + 1,
@@ -1844,25 +1698,10 @@ pub fn build_distant_cell_cpu_with_options(
         }
     }
 
-    let sample_grid_y = |lx: f32, lz: f32| -> f32 {
-        let fx = ((lx + 0.5) / step as f32).clamp(0.0, n as f32);
-        let fz = ((lz + 0.5) / step as f32).clamp(0.0, n as f32);
-        let x0 = (fx.floor() as usize).min(n - 1);
-        let z0 = (fz.floor() as usize).min(n - 1);
-        let u = fx - x0 as f32;
-        let v = fz - z0 as f32;
-        let h00 = heights_m[z0 * stride + x0];
-        let h10 = heights_m[z0 * stride + x0 + 1];
-        let h01 = heights_m[(z0 + 1) * stride + x0];
-        let h11 = heights_m[(z0 + 1) * stride + x0 + 1];
-        let h0 = h00 + (h10 - h00) * u;
-        let h1 = h01 + (h11 - h01) * u;
-        h0 + (h1 - h0) * v
-    };
+    let sample_grid_y = |lx: f32, lz: f32| grid.surface_y(lx, lz);
 
     let cell_end = Point::new(cell_origin.x + size, cell_origin.y + size);
     let mut forest_summary: Option<ForestAggregateTileSummary> = None;
-    let mut cover_map = CoverMap::default();
     let sample_terrain_y = |lx: f32, lz: f32| -> f32 { sample_grid_y(lx, lz) + TERRAIN_Y_BIAS };
     match key.ring {
         LodRing::Ring2 => {
@@ -1958,7 +1797,7 @@ pub fn build_distant_cell_cpu_with_options(
                 cell_origin,
                 step,
                 n,
-                &heights_m,
+                &grid.heights,
                 stride,
                 season,
                 forest_quality,
@@ -1988,6 +1827,9 @@ pub fn build_distant_cell_cpu_with_options(
     let triangle_count = (batch.indices.len() + bldg_batch.indices.len()) / 3;
     let bounds = batch.bounds().or_else(|| bldg_batch.bounds());
     let mesh = (!batch.indices.is_empty()).then(|| cover_map.finish(batch));
+    if let (Some(summary), Some(mesh)) = (&mut forest_summary, &mesh) {
+        summary.account_mesh(mesh);
+    }
     let building_mesh = (!bldg_batch.indices.is_empty()).then(|| bldg_batch.into_mesh());
     BuiltDistantCell {
         key,
@@ -2778,7 +2620,7 @@ fn emit_ring2_buildings(
                 continue;
             }
             if has_grid_sites {
-                for plan in region.buildings_in_chunk(cc) {
+                for plan in region.building_envelopes_in_chunk(cc) {
                     if !seen_ids.insert(plan.id)
                         || region.is_legacy_building_suppressed(plan.id, None)
                     {
@@ -3392,7 +3234,7 @@ fn emit_ring3_buildings_and_skyline(
                     dx * dx + dz * dz <= dt_r2
                 });
                 if in_core {
-                    for plan in region.buildings_in_chunk(cc) {
+                    for plan in region.building_envelopes_in_chunk(cc) {
                         if plan.storeys < 4
                             || !seen_ids.insert(plan.id)
                             || region.is_legacy_building_suppressed(plan.id, None)
@@ -3551,18 +3393,18 @@ fn emit_ring3_buildings_and_skyline(
     }
 }
 
-/// Emit a deterministic 14-tower `HighRiseMassingProfile` downtown skyline cluster anchored on a
-/// `RegionalLandmark` (`0` `buildings_in_chunk` calls -> `< 0.02 ms` on worker threads!).
+/// A tower cluster shares its anchor with the destination on the map.
 fn emit_ring4_downtown_skyline_cluster(
     batch: &mut Batch,
-    seed: u64,
-    lm: &worldgen::RegionalLandmark,
+    region: &RegionalWorld,
+    lm: &worldgen::regional::landmarks::LandmarkSite,
     local_xz: Vec2,
     tower_wall: Tint,
     tower_roof: Tint,
 ) {
     let spire_h = lm.silhouette_height_m.clamp(42.0, 128.0);
-    let base_y = lm.elevation_m - 0.35;
+    let seed = region.seed();
+    let base_y = lm.elevation_m(region) - 0.35;
     let anchor = lm.anchor;
     let lx = local_xz.x;
     let lz = local_xz.y;
@@ -3629,182 +3471,10 @@ fn build_ring4_region_cpu(
     merge_landmarks_into_terrain: bool,
 ) -> Ring4BuiltGeometry {
     let cell_end = Point::new(cell_origin.x + span_m, cell_origin.y + span_m);
-    let step = span_m / subdiv as i32;
-    let n = subdiv;
-    let stride = n + 1;
-
-    let r3_min_w = Point::new(
-        r3_min_c3.x.saturating_mul(RING3_CELL_M),
-        r3_min_c3.y.saturating_mul(RING3_CELL_M),
-    );
-    let r3_max_w = Point::new(
-        r3_max_c3.x.saturating_mul(RING3_CELL_M),
-        r3_max_c3.y.saturating_mul(RING3_CELL_M),
-    );
-
-    let atlas = region.atlas();
-    let geology_v3 = region.features().geology_v3;
-    let use_relief = region.features().pcg_v2 || geology_v3;
-    let seed = region.seed();
-    let mut heights_m = vec![0.0_f32; stride * stride];
-    for gz in 0..stride {
-        let wz = cell_origin.y + gz as i32 * step;
-        for gx in 0..stride {
-            let wx = cell_origin.x + gx as i32 * step;
-            let h_cm = if use_relief {
-                region.height_cm(Point::new(wx, wz))
-            } else {
-                0
-            };
-            heights_m[gz * stride + gx] = h_cm as f32 * 0.01;
-        }
-    }
-
-    let mut batch = Batch::default();
+    let cutout = horizon::Cutout::new(r3_min_c3, r3_max_c3);
+    let mut batch = cutout.terrain(region, cell_origin, span_m, subdiv);
     let mut landmark_batch = Batch::default();
-    let base_idx = batch.positions.len() as u32;
-    for gz in 0..stride {
-        let lz = (gz as i32 * step) as f32 - 0.5;
-        let wz = cell_origin.y + gz as i32 * step;
-        for gx in 0..stride {
-            let lx = (gx as i32 * step) as f32 - 0.5;
-            let wx = cell_origin.x + gx as i32 * step;
-            let idx = gz * stride + gx;
-            batch
-                .positions
-                .push([lx, heights_m[idx] + TERRAIN_Y_BIAS - 0.08, lz]);
-            let hx0 = if gx > 0 {
-                heights_m[idx - 1]
-            } else {
-                heights_m[idx]
-            };
-            let hx1 = if gx + 1 < stride {
-                heights_m[idx + 1]
-            } else {
-                heights_m[idx]
-            };
-            let hz0 = if gz > 0 {
-                heights_m[idx - stride]
-            } else {
-                heights_m[idx]
-            };
-            let hz1 = if gz + 1 < stride {
-                heights_m[idx + stride]
-            } else {
-                heights_m[idx]
-            };
-            let dx = if gx > 0 && gx + 1 < stride { 2.0 } else { 1.0 } * step as f32;
-            let dz = if gz > 0 && gz + 1 < stride { 2.0 } else { 1.0 } * step as f32;
-            let nrm = Vec3::new(-(hx1 - hx0) / dx, 1.0, -(hz1 - hz0) / dz).normalize_or_zero();
-            batch.normals.push(nrm.to_array());
-
-            let p = Point::new(wx, wz);
-            let h_m = heights_m[idx];
-            let tint = match atlas.sample(p) {
-                None => color([0.22, 0.29, 0.18], 1.0),
-                Some(s) if s.water || s.land_use == LandUse::Water => {
-                    if geology_v3 {
-                        color([0.16, 0.44, 0.48], 1.0)
-                    } else {
-                        color([0.27, 0.42, 0.43], 1.0)
-                    }
-                }
-                Some(s) if geology_v3 && s.settlement.is_none() => {
-                    use worldgen::region::geology::{WhittakerBiome, sample_geology};
-                    let g = sample_geology(seed, p);
-                    if h_m >= 1_440.0 {
-                        let snow_w = ((h_m - 1_420.0) / 280.0).clamp(0.0, 1.0)
-                            * ((nrm.y - 0.54) / 0.24).clamp(0.0, 1.0);
-                        color(
-                            [
-                                0.38 + (0.90 - 0.38) * snow_w,
-                                0.40 + (0.93 - 0.40) * snow_w,
-                                0.44 + (0.97 - 0.44) * snow_w,
-                            ],
-                            1.0,
-                        )
-                    } else if nrm.y < 0.72 {
-                        match g.biome {
-                            WhittakerBiome::RedrockBadlands | WhittakerBiome::SandDesert => {
-                                color([0.66, 0.49, 0.35], 1.0)
-                            }
-                            _ => color([0.44, 0.43, 0.41], 1.0),
-                        }
-                    } else {
-                        match g.biome {
-                            WhittakerBiome::AlpineGlacier => color([0.84, 0.88, 0.94], 1.0),
-                            WhittakerBiome::SubalpineConifer => color([0.14, 0.26, 0.19], 1.0),
-                            WhittakerBiome::MontanePine => color([0.18, 0.31, 0.20], 1.0),
-                            WhittakerBiome::SandDesert => color([0.74, 0.65, 0.48], 1.0),
-                            WhittakerBiome::RedrockBadlands => color([0.69, 0.54, 0.39], 1.0),
-                            WhittakerBiome::AridSteppe => color([0.56, 0.50, 0.33], 1.0),
-                            _ => color([0.24, 0.36, 0.20], 1.0),
-                        }
-                    }
-                }
-                Some(s) => match s.land_use {
-                    LandUse::Woodland => color([0.21, 0.32, 0.18], 1.0),
-                    LandUse::Cropland => color([0.44, 0.50, 0.29], 1.0),
-                    LandUse::Wetland => color([0.34, 0.42, 0.27], 1.0),
-                    LandUse::Urban | LandUse::Suburban => color([0.44, 0.45, 0.42], 1.0),
-                    LandUse::Town | LandUse::Village => color([0.46, 0.51, 0.34], 1.0),
-                    LandUse::Pasture => color([0.46, 0.53, 0.30], 1.0),
-                    LandUse::Water => color([0.27, 0.42, 0.43], 1.0),
-                },
-            };
-            batch.colors.push(tint);
-        }
-    }
-
-    let water_tint = if geology_v3 {
-        color([0.16, 0.44, 0.48], 1.0)
-    } else {
-        color([0.27, 0.42, 0.43], 1.0)
-    };
-    let inside_ring3 = |pt: Point| {
-        pt.x >= r3_min_w.x && pt.x < r3_max_w.x && pt.y >= r3_min_w.y && pt.y < r3_max_w.y
-    };
-
-    for gz in 0..n {
-        let qz = cell_origin.y + gz as i32 * step + step / 2;
-        for gx in 0..n {
-            let qx = cell_origin.x + gx as i32 * step + step / 2;
-            let qp = Point::new(qx, qz);
-            if inside_ring3(qp) {
-                continue;
-            }
-            let i00 = base_idx + (gz * stride + gx) as u32;
-            let i10 = i00 + 1;
-            let i01 = i00 + stride as u32;
-            let i11 = i01 + 1;
-            batch.indices.extend([i00, i01, i11, i00, i11, i10]);
-
-            // Lake & Great Lake coast flat water horizon planes.
-            if let Some(sample) = atlas.sample(qp)
-                && (sample.water || sample.land_use == LandUse::Water)
-            {
-                let h_avg = (heights_m[gz * stride + gx]
-                    + heights_m[gz * stride + gx + 1]
-                    + heights_m[(gz + 1) * stride + gx]
-                    + heights_m[(gz + 1) * stride + gx + 1])
-                    * 0.25;
-                let water_y = if use_relief {
-                    f32::from(sample.elevation_m).max(h_avg + 0.12)
-                } else {
-                    h_avg + 0.12
-                };
-                let lx = (gx as i32 * step) as f32 + step as f32 * 0.5 - 0.5;
-                let lz = (gz as i32 * step) as f32 + step as f32 * 0.5 - 0.5;
-                batch.horizontal(
-                    Vec3::new(lx, water_y, lz),
-                    Vec2::splat(step as f32),
-                    water_tint,
-                );
-            }
-        }
-    }
-
-    // Emit major horizon landmarks from `RegionalLandmarkCatalog` outside the Ring-3 cutout window.
+    // Only sample the heights of silhouettes that actually land in this sector.
     let mut landmark_count = 0usize;
     let mut emitted_citadel = false;
     let tower_wall = color([0.56, 0.58, 0.62], 1.0);
@@ -3815,12 +3485,12 @@ fn build_ring4_region_cpu(
         &mut landmark_batch
     };
 
-    for lm in region.landmarks().all() {
+    for lm in region.landmark_sites() {
         if lm.anchor.x < cell_origin.x
             || lm.anchor.x >= cell_end.x
             || lm.anchor.y < cell_origin.y
             || lm.anchor.y >= cell_end.y
-            || inside_ring3(lm.anchor)
+            || cutout.contains(lm.anchor)
         {
             continue;
         }
@@ -3840,7 +3510,7 @@ fn build_ring4_region_cpu(
             worldgen::LandmarkKind::DowntownSkyline => {
                 emit_ring4_downtown_skyline_cluster(
                     lm_target,
-                    seed,
+                    region,
                     lm,
                     Vec2::new(lx, lz),
                     tower_wall,
@@ -3849,7 +3519,7 @@ fn build_ring4_region_cpu(
                 landmark_count += 1;
             }
             worldgen::LandmarkKind::AirTerminal => {
-                let by = lm.elevation_m - 0.25;
+                let by = lm.elevation_m(region) - 0.25;
                 let h = lm.silhouette_height_m.clamp(16.0, 36.0);
                 lm_target.box_at(
                     Vec3::new(lx, by + 5.5, lz),
@@ -3864,7 +3534,7 @@ fn build_ring4_region_cpu(
                 landmark_count += 1;
             }
             worldgen::LandmarkKind::SettlementCenter if lm.silhouette_height_m >= 18.0 => {
-                let by = lm.elevation_m - 0.25;
+                let by = lm.elevation_m(region) - 0.25;
                 let h = lm.silhouette_height_m.clamp(18.0, 48.0);
                 lm_target.box_at(
                     Vec3::new(lx, by + h * 0.5, lz),
@@ -3890,7 +3560,7 @@ fn build_ring4_region_cpu(
         && citadel.anchor.x < cell_end.x
         && citadel.anchor.y >= cell_origin.y
         && citadel.anchor.y < cell_end.y
-        && !inside_ring3(citadel.anchor)
+        && !cutout.contains(citadel.anchor)
     {
         emit_distant_citadel_silhouette(lm_target, citadel, cell_origin, 4);
         landmark_count += 1;
@@ -4071,7 +3741,7 @@ impl DistantLodState {
         self.ready.retain(|v| valid(&v.key));
         let dropped = pending - self.inflight.len() - self.ready.len();
         self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(dropped as u64);
-        self.cells_settled = false;
+        self.requests.invalidate();
         dirty
     }
 }
@@ -4115,6 +3785,7 @@ pub(crate) fn sync_distant_lod(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut covers: ResMut<Assets<DistantCover>>,
+    field: Res<super::sward::FieldBuffer>,
     mut images: ResMut<Assets<Image>>,
     streaming: Option<Res<StreamingState>>,
     mut horizon_arena: Option<ResMut<PackedHorizonArena>>,
@@ -4149,7 +3820,7 @@ pub(crate) fn sync_distant_lod(
 
     let (root, material) =
         ensure_distant_root_and_material(&mut commands, &mut lod_state, &mut materials);
-    let cover = DistantCover::prepare(&mut lod_state.cover, &mut covers, &mut images, &expedition);
+    let cover = DistantCover::prepare(&mut lod_state.cover, &mut covers, &mut images, &field);
     let visible = if subway::below_street(&expedition.world) || expedition.world.player_level() < 0
     {
         Visibility::Hidden
@@ -4280,7 +3951,7 @@ pub(crate) fn sync_distant_lod(
     // Steady-state O(1) fast path: once all Ring 2/3 cells and Ring 4 sectors are spawned and
     // idle for the current anchor & resident window, update lightweight Hi-Z slot culling and
     // sync any pending packed arena changes only.
-    if lod_state.cells_settled
+    if lod_state.queued_tiles() == Some(0)
         && !resident_changed
         && !restore_changed
         && !fast_traveled
@@ -4336,7 +4007,8 @@ pub(crate) fn sync_distant_lod(
                 entity_cmd.insert(NotShadowCaster);
             }
             if let Some(bounds) = built.bounds {
-                entity_cmd.insert(bounds);
+                // Geometry and local bounds are immutable for the lifetime of a tile.
+                entity_cmd.insert((bounds, bevy::camera::visibility::NoAutoAabb));
             }
             let parent_id = entity_cmd.id();
             if let Some(bmesh) = built.building_mesh {
@@ -4413,7 +4085,8 @@ pub(crate) fn sync_distant_lod(
                 ChildOf(root),
             ));
             if let Some(bounds) = built.bounds {
-                entity_cmd.insert(bounds);
+                // Geometry and local bounds are immutable for the lifetime of a tile.
+                entity_cmd.insert((bounds, bevy::camera::visibility::NoAutoAabb));
             }
             entity_cmd.id()
         } else {
@@ -4536,7 +4209,7 @@ pub(crate) fn sync_distant_lod(
         // Citadel, Cable-Stayed Crossings within 24 km) on initial seed so frame 1 frames 3D landmarks.
         if !only_resident {
             let mut landmark_r4_sectors: FxHashSet<Point> = FxHashSet::default();
-            for lm in region.landmarks().horizon_majors() {
+            for lm in region.horizon_sites() {
                 let sec = Point::new(
                     lm.anchor.x.div_euclid(RING4_SECTOR_M),
                     lm.anchor.y.div_euclid(RING4_SECTOR_M),
@@ -4590,118 +4263,17 @@ pub(crate) fn sync_distant_lod(
         *res = lod_state.forest_telemetry();
     }
 
-    // Enqueue missing or border-updated Ring 2 / Ring 3 / Ring 4 cells nearest-first onto
-    // `AsyncComputeTaskPool`, interleaving Ring 2, Ring 3, and Ring 4 so the full 24 km horizon
-    // streams in smoothly within `MAX_INFLIGHT_LOD_TASKS`.
-    let mut missing_r2: Vec<(i64, Point, u8)> = Vec::new();
-    let mut missing_r3: Vec<(i64, Point, u8)> = Vec::new();
-    let mut missing_r4: Vec<(i64, Point, Point, Point)> = Vec::new();
-    for (&(ring, cell), &border_mask) in &lod_state.desired {
-        let up_to_date = lod_state.spawned.get(&(ring, cell)).is_some_and(|(k, _)| {
-            k.border_mask == border_mask && k.request_epoch == lod_state.request_epoch
-        });
-        if up_to_date {
-            continue;
-        }
-        let key = DistantCellKey {
-            ring,
-            cell,
-            border_mask,
-            request_epoch: lod_state.request_epoch,
-        };
-        if lod_state.inflight.contains_key(&key) || lod_state.ready.iter().any(|b| b.key == key) {
-            continue;
-        }
-        let (min, max) = cell_world_bounds(ring, cell);
-        let cx = (min.x + max.x) / 2;
-        let cz = (min.y + max.y) / 2;
-        let dx = i64::from(cx - player.x);
-        let dz = i64::from(cz - player.y);
-        let dist_sq = dx * dx + dz * dz;
-        match ring {
-            LodRing::Ring2 => missing_r2.push((dist_sq, cell, border_mask)),
-            LodRing::Ring3 => missing_r3.push((dist_sq, cell, border_mask)),
-        }
-    }
-    for (&sector, &(r3_min_c3, r3_max_c3)) in &lod_state.ring4_desired {
-        let up_to_date = lod_state.ring4_spawned.get(&sector).is_some_and(|(k, _)| {
-            k.r3_min_c3 == r3_min_c3
-                && k.r3_max_c3 == r3_max_c3
-                && k.request_epoch == lod_state.horizon_epoch
-        });
-        if up_to_date {
-            continue;
-        }
-        let key = Ring4SectorKey {
-            sector,
-            r3_min_c3,
-            r3_max_c3,
-            request_epoch: lod_state.horizon_epoch,
-        };
-        if lod_state.ring4_inflight.contains_key(&key)
-            || lod_state.ring4_ready.iter().any(|b| b.key == key)
-        {
-            continue;
-        }
-        let (min, max) = ring4_sector_world_bounds(sector);
-        let cx = (min.x + max.x) / 2;
-        let cz = (min.y + max.y) / 2;
-        let dx = i64::from(cx - player.x);
-        let dz = i64::from(cz - player.y);
-        missing_r4.push((dx * dx + dz * dz, sector, r3_min_c3, r3_max_c3));
-    }
-    if missing_r2.is_empty() && missing_r3.is_empty() && missing_r4.is_empty() {
-        if lod_state.inflight_len() == 0 && lod_state.ready_len() == 0 {
-            lod_state.cells_settled = true;
-        }
-        return;
-    }
-    missing_r2.sort_unstable_by_key(|a| (a.0, a.1.x, a.1.y));
-    missing_r3.sort_unstable_by_key(|a| (a.0, a.1.x, a.1.y));
-    missing_r4.sort_unstable_by_key(|a| (a.0, a.1.x, a.1.y));
-
-    enum QueuedLod {
-        R23(LodRing, Point, u8),
-        R4(Point, Point, Point),
-    }
-
-    let mut missing: Vec<QueuedLod> =
-        Vec::with_capacity(missing_r2.len() + missing_r3.len() + missing_r4.len());
-    let (mut i2, mut i3, mut i4) = (0, 0, 0);
-    while i2 < missing_r2.len() || i3 < missing_r3.len() || i4 < missing_r4.len() {
-        for _ in 0..2 {
-            if i2 < missing_r2.len() {
-                let (_, cell, mask) = missing_r2[i2];
-                missing.push(QueuedLod::R23(LodRing::Ring2, cell, mask));
-                i2 += 1;
-            }
-        }
-        if i3 < missing_r3.len() {
-            let (_, cell, mask) = missing_r3[i3];
-            missing.push(QueuedLod::R23(LodRing::Ring3, cell, mask));
-            i3 += 1;
-        }
-        if i4 < missing_r4.len() {
-            let (_, cell, r3_min_c3, r3_max_c3) = missing_r4[i4];
-            missing.push(QueuedLod::R4(cell, r3_min_c3, r3_max_c3));
-            i4 += 1;
-        }
-    }
-
+    // Keep the next job across frames. On small pools an update may
+    // release only one slot, or none at all.
+    lod_state.plan_requests(player);
     let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
     let task_limit = crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS);
-    for item in missing {
-        if lod_state.inflight_len() >= task_limit {
+    while lod_state.inflight_len() < task_limit {
+        let Some(item) = lod_state.next_request() else {
             break;
-        }
-        match item {
-            QueuedLod::R23(ring, cell, border_mask) => {
-                let key = DistantCellKey {
-                    ring,
-                    cell,
-                    border_mask,
-                    request_epoch: lod_state.request_epoch,
-                };
+        };
+        let started = match item {
+            Request::Terrain(key) => {
                 let source_ref = Arc::clone(&worker_source);
                 let excluded = Arc::clone(&excluded_chunks);
                 let task = pool.spawn(async move {
@@ -4720,7 +4292,7 @@ pub(crate) fn sync_distant_lod(
                     build_distant_cell_cpu_with_options(
                         region,
                         key,
-                        if ring == LodRing::Ring2 {
+                        if key.ring == LodRing::Ring2 {
                             &excluded
                         } else {
                             &[]
@@ -4729,15 +4301,9 @@ pub(crate) fn sync_distant_lod(
                         active_forest_quality,
                     )
                 });
-                let _ = lod_state.try_spawn_cell_future(key, task);
+                lod_state.try_spawn_cell_future(key, task)
             }
-            QueuedLod::R4(sector, r3_min_c3, r3_max_c3) => {
-                let key = Ring4SectorKey {
-                    sector,
-                    r3_min_c3,
-                    r3_max_c3,
-                    request_epoch: lod_state.horizon_epoch,
-                };
+            Request::Horizon(key) => {
                 let source_ref = Arc::clone(&worker_source);
                 let task = pool.spawn(async move {
                     let WorldSource::Region(region) = source_ref.as_ref() else {
@@ -4753,8 +4319,13 @@ pub(crate) fn sync_distant_lod(
                     };
                     build_ring4_sector_cpu(region, key)
                 });
-                let _ = lod_state.try_spawn_ring4_future(key, task);
+                lod_state.try_spawn_ring4_future(key, task)
             }
+        };
+        if !started {
+            // Reconcile with any work submitted through another producer.
+            lod_state.requests.invalidate();
+            break;
         }
     }
 }
@@ -4831,11 +4402,12 @@ mod tests {
         assert_eq!(resident.resident_tiles, counts.iter().sum::<usize>());
         assert!(resident.vram_bytes <= DEFAULT_FOREST_VRAM_BUDGET_BYTES);
         state.refresh_foliage(Season::Summer);
-        state.cells_settled = true;
+        state.plan_requests(here);
+        let queued = state.desired.len() + state.ring4_desired.len();
         state.refresh_foliage(Season::Summer);
-        assert!(state.cells_settled);
+        assert_eq!(state.queued_tiles(), Some(queued));
         state.refresh_foliage(Season::Autumn);
-        assert!(!state.cells_settled);
+        assert_eq!(state.queued_tiles(), None);
         assert_eq!(state.forest_telemetry().vram_bytes, resident.vram_bytes);
         let epoch = state.request_epoch;
         state.set_forest_quality_tier(ForestProxyQualityTier::CanopyRelief2D);
@@ -4970,7 +4542,9 @@ mod tests {
         assert_eq!(first.len(), 2);
         assert!(first.contains(&Point::new(-1, -1)));
         assert!(first.contains(&Point::new(0, -1)));
+        state.plan_requests(Point::new(0, 0));
         assert!(state.refresh_residents([at(-1)].into_iter()).is_empty());
+        assert_eq!(state.queued_tiles(), Some(0));
 
         for (ring, x) in [
             (LodRing::Ring2, -1),
@@ -4998,6 +4572,7 @@ mod tests {
         let moved = state.refresh_residents([at(5)].into_iter());
         assert_eq!(moved.len(), 3);
         assert!(moved.contains(&Point::new(-1, -1)) && moved.contains(&Point::new(1, -1)));
+        assert_eq!(state.queued_tiles(), None);
         assert_eq!(state.dropped_stale_tasks(), 2);
         assert_eq!(state.ready.len(), 2);
         assert_eq!(state.ready[0].key.cell.x, 2);
@@ -5175,8 +4750,20 @@ mod tests {
         // Stepping past `edge_x` (`241`) shifts anchor once to `(1, 0)`, then 10x oscillation
         // `240 <-> 241` triggers 0 further shifts and 0 evictions, while outer Ring-3 margin
         // retains the 1-cell trailing Ring-3 border without overlapping Ring 2.
+        let old_sky = state.ring4_desired.clone();
         let shifted = state.update_desired_with_hysteresis(Point::new(edge_x + 1, 0));
         assert_eq!(state.anchor_c3(), Some(Point::new(1, 0)));
+        // The cutout straddles four sectors on both sides of the step.
+        // Shared sectors farther away keep their exact cache keys.
+        let mut changed = 0;
+        for (sector, cutout) in &state.ring4_desired {
+            if let Some(previous) = old_sky.get(sector) {
+                let intersects = [-1, 0].contains(&sector.x) && [-1, 0].contains(&sector.y);
+                assert_eq!(previous != cutout, intersects);
+                changed += usize::from(previous != cutout);
+            }
+        }
+        assert_eq!(changed, 4);
         assert!(!shifted.is_empty());
         for id in &shifted {
             state.spawned.remove(id);
@@ -5222,6 +4809,7 @@ mod tests {
             features,
         )
         .expect("geology_v3 regional world");
+        horizon::check_seam(&region);
 
         // 1. Ring 3 at the Metro downtown core emits real HighRiseMassingProfile skyline geometry.
         let metro = region
@@ -5370,6 +4958,7 @@ mod tests {
             colors[8] = [0., 0., 1., 1.];
             batch.ground_patch(Vec3::new(0.5, 0., 0.5), colors);
             batch.positions[1][1] = 27.;
+            batch.normals[0] = [0.6, 0.8, 0.];
             batch
         };
         let mut previous = None;

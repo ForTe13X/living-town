@@ -180,17 +180,6 @@ pub(super) fn survey(
     signed_route(&route, |point| read_surface(world, &mut surface, point))
 }
 
-/// Survey an existing carriageway between signed vehicle handoffs.
-pub(super) fn survey_directed(
-    world: &RegionalWorld,
-    district: &UrbanDistrict,
-    gateway: &AirportLinkLine,
-    start: RoadEndpoint,
-    finish: RoadEndpoint,
-) -> Result<RoadFit, RoadRejection> {
-    survey_directed_via(world, district, gateway, start, finish, [None, None])
-}
-
 /// Survey paved approaches and fit over an optional measured district seam.
 /// Each seam is signed from the county approach toward the district, whether the trip enters or leaves it.
 pub(super) fn survey_directed_via(
@@ -200,6 +189,7 @@ pub(super) fn survey_directed_via(
     start: RoadEndpoint,
     finish: RoadEndpoint,
     assisted: [Option<&RoadFit>; 2],
+    surface: &mut FxHashMap<Point, Result<u16, RoadFailure>>,
 ) -> Result<RoadFit, RoadRejection> {
     let disconnected = RoadRejection {
         at: finish.point,
@@ -218,15 +208,14 @@ pub(super) fn survey_directed_via(
     }
     let mut network = Network::build(world, district, gateway, start.point, finish.point, true)
         .ok_or(outside_bounds)?;
-    let mut surface = FxHashMap::default();
     for at in [start.point, finish.point] {
-        read_surface(world, &mut surface, at).map_err(|reason| RoadRejection {
+        read_surface(world, surface, at).map_err(|reason| RoadRejection {
             at,
             reason,
             ..disconnected
         })?;
     }
-    let mut read = |point| read_surface(world, &mut surface, point);
+    let mut read = |point| read_surface(world, surface, point);
     let seams = [0, 1].map(|index| {
         let approach = district.road_approach(index)?;
         let connection = district.road_connection(index)?;
@@ -302,9 +291,9 @@ fn retry_paved_alignment(
     }
     let extra_points = clearance_cost
         .keys()
-        .filter(|point| !network.points.contains(point))
+        .filter(|point| !network.points.contains(**point))
         .count();
-    if network.points.len() + extra_points > MAX_GRAPH_POINTS {
+    if network.points.count + extra_points > MAX_GRAPH_POINTS {
         return None;
     }
     network.add(clearance_cost.keys().copied())?;
@@ -447,6 +436,9 @@ fn survey_network(
 ) -> Option<Result<RoadFit, RoadRejection>> {
     let mut best = None;
     let mut failed_at = None;
+    // Only the middle section of a seam is independent of the terminal
+    // leads. Keep both successes and failures until the network can grow.
+    let mut sections = FxHashMap::default();
     for run in HANDOFF_METRES {
         let leads = [start.lead(run), finish.lead(-run)];
         let [from, to] = leads.map(tile_at);
@@ -466,8 +458,9 @@ fn survey_network(
                 RouteChoice::Ease => RouteChoice::Avoid(failed_at),
                 other => other,
             };
-            let Some(route) = network.candidate(from, to, choice, |point| surface(point).is_ok())
-            else {
+            let Some(route) = network.candidate(from, to, choice, &mut sections, |point| {
+                surface(point).is_ok()
+            }) else {
                 continue;
             };
             if route.len().saturating_sub(1) + 2 * run as usize > MAX_ROUTE_METRES as usize {
@@ -521,9 +514,39 @@ enum RouteChoice {
     Avoid(Option<Point>),
 }
 
+/// Most of the route rectangle is countryside. Store just the occupied
+/// blocks of the metre raster, keeping a separate count for the survey cap.
+#[derive(Default)]
+struct RoadCells {
+    blocks: FxHashMap<Point, u64>,
+    count: usize,
+}
+
+impl RoadCells {
+    fn address(p: Point) -> (Point, u64) {
+        let block = Point::new(p.x.div_euclid(8), p.y.div_euclid(8));
+        let bit = p.x.rem_euclid(8) + p.y.rem_euclid(8) * 8;
+        (block, 1_u64 << bit)
+    }
+
+    fn insert(&mut self, p: Point) {
+        let (block, bit) = Self::address(p);
+        let cells = self.blocks.entry(block).or_default();
+        self.count += usize::from(*cells & bit == 0);
+        *cells |= bit;
+    }
+
+    fn contains(&self, p: Point) -> bool {
+        let (block, bit) = Self::address(p);
+        self.blocks
+            .get(&block)
+            .is_some_and(|cells| cells & bit != 0)
+    }
+}
+
 struct Network {
     bounds: [Point; 2],
-    points: FxHashSet<Point>,
+    points: RoadCells,
 }
 
 impl Network {
@@ -538,7 +561,7 @@ impl Network {
         let bounds = bounds(start, finish, SEARCH_MARGIN);
         let mut network = Self {
             bounds,
-            points: FxHashSet::default(),
+            points: RoadCells::default(),
         };
         let mut raster = Vec::new();
         const ROAD_BIN: i32 = 2_048;
@@ -613,12 +636,12 @@ impl Network {
 
     fn add(&mut self, points: impl IntoIterator<Item = Point>) -> Option<()> {
         let [low, high] = self.bounds;
-        self.points.extend(
-            points
-                .into_iter()
-                .filter(|p| p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y),
-        );
-        (self.points.len() <= MAX_GRAPH_POINTS).then_some(())
+        for point in points {
+            if point.x >= low.x && point.x <= high.x && point.y >= low.y && point.y <= high.y {
+                self.points.insert(point);
+            }
+        }
+        (self.points.count <= MAX_GRAPH_POINTS).then_some(())
     }
 
     fn shortest(
@@ -635,6 +658,7 @@ impl Network {
         start: Point,
         finish: Point,
         choice: RouteChoice,
+        sections: &mut FxHashMap<[Point; 2], Option<Vec<Point>>>,
         mut open: impl FnMut(Point) -> bool,
     ) -> Option<Vec<Point>> {
         match choice {
@@ -649,9 +673,18 @@ impl Network {
                     [outside, inside]
                 };
                 let mut result = self.shortest(start, first, &mut open)?;
-                let middle = self.shortest(first, second, &mut open)?;
+                let middle = sections
+                    .entry([first, second])
+                    .or_insert_with(|| self.shortest(first, second, &mut open))
+                    .as_ref()?;
                 let tail = self.shortest(second, finish, &mut open)?;
-                result.extend(middle.into_iter().skip(1).chain(tail.into_iter().skip(1)));
+                result.extend(
+                    middle
+                        .iter()
+                        .copied()
+                        .skip(1)
+                        .chain(tail.into_iter().skip(1)),
+                );
                 let mut visited = FxHashSet::default();
                 let no_backtracking = result.iter().all(|&point| visited.insert(point));
                 no_backtracking.then_some(result)
@@ -692,7 +725,7 @@ impl Network {
                 let remaining = manhattan(next, finish);
                 let next_cost = cost + 1 + penalty(next);
                 if metres + 1 + remaining > MAX_ROUTE_METRES
-                    || !self.points.contains(&next)
+                    || !self.points.contains(next)
                     || previous
                         .get(&next)
                         .is_some_and(|&(earlier, _)| earlier <= next_cost)
@@ -1219,6 +1252,25 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_roads_count_once_across_signed_block_boundaries() {
+        let mut roads = RoadCells::default();
+        let mut reference = BTreeSet::new();
+        for i in -27..=28 {
+            for point in [Point::new(i, -i), Point::new(i, -8), Point::new(8, i)] {
+                roads.insert(point);
+                reference.insert(point);
+            }
+        }
+        assert_eq!(roads.count, reference.len());
+        for y in -30..=30 {
+            for x in -30..=30 {
+                let p = Point::new(x, y);
+                assert_eq!(roads.contains(p), reference.contains(&p), "{p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn signed_handoff_preserves_fractional_centres_and_tangents() {
         let start = RoadEndpoint {
             point: Point::new(0, 0),
@@ -1232,7 +1284,7 @@ mod tests {
         };
         let mut network = Network {
             bounds: bounds(start.point, end.point, 10),
-            points: FxHashSet::default(),
+            points: RoadCells::default(),
         };
         let mut diagonal = Vec::new();
         append_route(
@@ -1269,7 +1321,7 @@ mod tests {
         let blocked = Point::new(32, 1);
         let mut network = Network {
             bounds: bounds(Point::new(0, 0), Point::new(80, 0), 20),
-            points: FxHashSet::default(),
+            points: RoadCells::default(),
         };
         let mut routes = Vec::new();
         let alternate = [(0, 0), (15, 0), (15, 16), (65, 16), (65, 0), (80, 0)];
@@ -1341,7 +1393,7 @@ mod tests {
     fn assembled_seam_checks_grades_across_either_direction_of_a_handoff() {
         let mut network = Network {
             bounds: bounds(Point::new(0, 0), Point::new(100, 0), 20),
-            points: FxHashSet::default(),
+            points: RoadCells::default(),
         };
         network.add((0..=100).map(|x| Point::new(x, 0))).unwrap();
         let grade = |point: Point| Ok(100 + ((point.x - 20).div_euclid(5)).clamp(0, 4) as u16);
@@ -1399,7 +1451,7 @@ mod tests {
         );
         let mut network = Network {
             bounds: bounds(start.point, finish.point, 18),
-            points: FxHashSet::default(),
+            points: RoadCells::default(),
         };
         network.add(skeleton).unwrap();
         let mut ground = |point: Point| {

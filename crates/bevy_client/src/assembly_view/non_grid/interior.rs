@@ -6,9 +6,10 @@ pub(in crate::assembly_view) mod drives;
 mod kit;
 #[cfg(test)]
 use crate::assembly_view::body_contact as town_contact;
-use crate::assembly_view::fittings::{Frame, MM, cook, live, water};
+use crate::assembly_view::fittings::{Frame, MM, Mounted, cook, live, water};
 pub(crate) use kit::town_contact_for;
 pub(in crate::assembly_view) use kit::{town_body, town_installation};
+use worldgen::storeys::StoreyPosition;
 mod perimeter;
 pub(in crate::assembly_view) mod projection;
 pub(super) mod stairs;
@@ -360,34 +361,15 @@ fn partitions(batch: &mut Batch, frame: Frame, finish: &Finish, floor: &TownFloo
     }
 }
 
-/// Batches and operating parts share the tenant, department and stock
-/// decision. A private cabinet must not turn into a shop while in use.
-fn installed<'a>(
-    world: &Sandbox,
-    fx: &NonGridInteriorFixtures,
-    floor: &'a TownFloor,
-    level: i8,
-    frame: Frame,
-) -> impl Iterator<Item = (worldgen::storeys::StoreyPosition, kit::Fitted)> + use<'a> {
-    let stock = world.town_stock(fx);
-    let role = fx.role;
-    floor.fixtures.iter().map(move |&f| {
-        let at = worldgen::storeys::StoreyPosition {
-            point: f.point,
-            level,
-        };
-        let public = stock.shelf_at(at).is_some_and(|r| r.public);
-        (
-            at,
-            kit::Fitted::installed(frame, f, floor, role, public, stock.tenant),
-        )
-    })
-}
+/// Build once. Live lights and outlets must use the very same fitted pieces
+/// as the static batch, including its decisions about openings and stock.
+pub(super) type Mounts = Vec<(StoreyPosition, Mounted)>;
 
 pub(super) fn install_live(
     world: &Sandbox,
     key: NonGridInteriorKey,
     (root, origin): (Entity, Point),
+    mounts: Mounts,
     commands: &mut Commands,
 ) {
     let Some(fx) = world.active_non_grid_fixtures() else {
@@ -409,12 +391,13 @@ pub(super) fn install_live(
         };
         let up = key.level + 1 < fx.storey_count as i8;
         for fit in stairs::lights(frame, core, non_grid_storey_height(&b), up, key.travelling) {
-            fit.install_lights(commands, root, fx.door, at);
+            Mounted::from(fit).install_lights(commands, root, fx.door, at);
         }
     }
     let mut finishes = None;
-    for (at, fit) in installed(world, fx, floor, key.level, frame) {
-        fit.install_lights(commands, root, fx.door, at);
+    for (at, mounted) in mounts {
+        mounted.install_lights(commands, root, fx.door, at);
+        let fit = mounted.fit;
         if let Some(outlet) = water::Outlet::new(fit) {
             live::install_one(commands, root, fx.door, at, outlet);
         }
@@ -436,10 +419,10 @@ pub(super) fn build(
     anchor_origin: Point,
     archviz: bool,
     travelling: bool,
-) -> (Batch, usize) {
+) -> (Batch, Mounts) {
     let mut batch = Batch::default();
     let Some(floor) = fixtures.floor(level) else {
-        return (batch, 0);
+        return (batch, Vec::new());
     };
     let section = section(world, b);
     let exposure = envelope(world, b);
@@ -523,8 +506,18 @@ pub(super) fn build(
     if let Some(show) = &floor.auditorium {
         projection::cases(&mut batch, frame, &finish, &finishes, show);
     }
-    for (_, fit) in installed(world, fixtures, floor, level, frame) {
-        fit.emit_mounted(&mut batch, &finishes);
+    let stock = world.town_stock(fixtures);
+    let mut mounts = Vec::with_capacity(floor.fixtures.len());
+    for &f in &floor.fixtures {
+        let at = StoreyPosition {
+            point: f.point,
+            level,
+        };
+        let public = stock.shelf_at(at).is_some_and(|r| r.public);
+        let fit = kit::Fitted::installed(frame, f, floor, fixtures.role, public, stock.tenant);
+        let mounted = fit.with_backing(|| perimeter.supports(floor, level, f));
+        mounted.emit_mounted(&mut batch, &finishes);
+        mounts.push((at, mounted));
     }
-    (batch, floor.fixtures.len())
+    (batch, mounts)
 }

@@ -53,6 +53,8 @@ pub use grounding::{
     WalkCourse, WalkFinish, contact_chunk,
 };
 mod civic;
+mod envelope;
+pub use envelope::BuildingEnvelope;
 pub mod landmarks;
 mod megaprojects;
 mod modular_variants;
@@ -1233,6 +1235,7 @@ pub struct RegionalWorld {
             crate::citadel::CitadelApproachRoad,
         )>,
     >,
+    landmark_sites: OnceLock<Vec<landmarks::LandmarkSite>>,
     landmarks_catalog: OnceLock<RegionalLandmarkCatalog>,
     legacy_non_grid_overlaps: RwLock<FxHashMap<Point, Arc<FxHashSet<u64>>>>,
     block_v2_ground: block_cache::BlockCache<crate::district::BlockV2GroundInfo>,
@@ -1641,6 +1644,7 @@ impl RegionalWorld {
             survey_facilities: OnceLock::new(),
             plaza_elevation_index: OnceLock::new(),
             citadel_state: None,
+            landmark_sites: OnceLock::new(),
             landmarks_catalog: OnceLock::new(),
             legacy_non_grid_overlaps: RwLock::new(FxHashMap::default()),
             block_v2_ground: Default::default(),
@@ -2202,6 +2206,15 @@ impl RegionalWorld {
             }
         }
 
+        // Commercial yards were tried while sites were still being fitted.
+        // A later frontage can cover either end of a service walk, even in
+        // another block. Drop the trial decision and its consumers together.
+        // The first survey then sees the same streets as a restored region.
+        if let Some(services) = &mut world.commercial {
+            services.clear_plans();
+            world.live_lots_cache.clear();
+        }
+
         // Persist the versioned, BLAKE3-verified `SLREGN03` full-world binary snapshot BEFORE
         // appending post-siting megaproject/citadel approach connectors into `stitched`.
         if let Some(path) = cache_path
@@ -2348,6 +2361,7 @@ impl RegionalWorld {
             survey_facilities: OnceLock::new(),
             plaza_elevation_index: OnceLock::new(),
             citadel_state: None,
+            landmark_sites: OnceLock::new(),
             landmarks_catalog: OnceLock::new(),
             legacy_non_grid_overlaps: RwLock::new(FxHashMap::default()),
             block_v2_ground: Default::default(),
@@ -4607,27 +4621,12 @@ impl RegionalWorld {
         coord: ChunkCoord,
         keep: impl Fn(Point) -> bool,
     ) -> Vec<BuildingPlan> {
-        let min = coord.origin();
-        let max = end_of_chunk(min);
-        let mut lots = Vec::new();
-        for anchor in self.atlas.settlements_in_rect(min, max) {
-            let district = self.district(anchor);
-            for block in district.blocks_in_chunk(coord) {
-                lots.extend(self.live_lots_in(district, block, anchor, min, max));
-            }
-        }
-        let mut plans: Vec<_> = lots
+        let mut plans: Vec<_> = self
+            .district_lots_in_chunk(coord)
             .into_iter()
             .filter(|lot| keep(lot.door))
             .map(|lot| self.plan_lot(lot, self.select_cellar(lot)))
-            .filter(|plan| {
-                plan.tiles.iter().any(|point| point.chunk() == coord)
-                    || plan.resolved_storeys.as_ref().is_some_and(|s| {
-                        s.floors.iter().any(|f| {
-                            !f.edges.is_empty() && f.cells.iter().any(|c| c.point.chunk() == coord)
-                        })
-                    })
-            })
+            .filter(|plan| envelope::touches(plan, coord))
             .collect();
         self.append_site_buildings(coord, &mut plans);
         plans.retain(|p| keep(p.id));
@@ -4644,16 +4643,8 @@ impl RegionalWorld {
         &self,
         coord: ChunkCoord,
     ) -> Vec<(Point, Vec<Point>)> {
-        let min = coord.origin();
-        let max = end_of_chunk(min);
-        let mut lots = Vec::new();
-        for anchor in self.atlas.settlements_in_rect(min, max) {
-            let district = self.district(anchor);
-            for block in district.blocks_in_chunk(coord) {
-                lots.extend(self.live_lots_in(district, block, anchor, min, max));
-            }
-        }
-        let mut out: Vec<(Point, Vec<Point>)> = lots
+        let mut out: Vec<_> = self
+            .district_lots_in_chunk(coord)
             .into_iter()
             .filter_map(|lot| {
                 let mut plan = lot.plan();
@@ -5168,7 +5159,14 @@ impl RegionalWorld {
         })
     }
 
-    /// Deterministically generated catalog of all major regional landmarks (zero hardcoded coords).
+    /// Anchors and silhouettes in catalogue order. Resolving destinations
+    /// is a separate operation, independent of the visible terrain.
+    pub fn landmark_sites(&self) -> &[landmarks::LandmarkSite] {
+        self.landmark_sites
+            .get_or_init(|| landmarks::LandmarkSite::plan(self))
+    }
+
+    /// Complete destinations with surveyed portals and road connections.
     pub fn landmarks(&self) -> &RegionalLandmarkCatalog {
         self.landmarks_catalog
             .get_or_init(|| RegionalLandmarkCatalog::build(self))
@@ -6531,13 +6529,22 @@ mod tests {
                 hasher.update(&[tile.feature.map_or(255, |f| f as u8)]);
                 hasher.update(&[tile.elevation]);
             }
-            for plan in world.buildings_in_chunk(coord) {
+            let plans = world.buildings_in_chunk(coord);
+            for plan in &plans {
                 hasher.update(&plan.id.x.to_le_bytes());
                 hasher.update(&plan.id.y.to_le_bytes());
                 hasher.update(format!("{:?}", plan.kind).as_bytes());
                 hasher.update(&[plan.storeys]);
                 hasher.update(&(plan.tiles.len() as u64).to_le_bytes());
             }
+            assert_eq!(
+                world.building_envelopes_in_chunk(coord),
+                plans
+                    .into_iter()
+                    .map(BuildingEnvelope::from)
+                    .collect::<Vec<_>>(),
+                "building exterior mismatch at {coord:?}",
+            );
         }
         *hasher.finalize().as_bytes()
     }
@@ -7161,6 +7168,24 @@ mod tests {
         assert_eq!(w215_warm.airports().len(), w215_cold.airports().len());
         assert_eq!(sampled_interiors(&w215_cold), sampled_interiors(&w215_warm));
 
+        // Sample the population survey itself, including dependent services
+        // well away from each chunk at the centre of town.
+        let survey = |region: &RegionalWorld| {
+            let mut sites = Vec::new();
+            region.visit_neighborhood_buildings(region.spawn(), None, |_, plan| {
+                sites.push((plan.id, plan.kind, region.commercial_service_at(plan.id)));
+                sites.len() < 512
+            });
+            assert!(sites.iter().any(|(_, _, service)| service.is_some()));
+            sites
+        };
+        let fresh = survey(&w215_cold);
+        let restored = survey(&w215_warm);
+        assert_eq!(fresh.len(), restored.len());
+        for (before, after) in fresh.iter().zip(&restored) {
+            assert_eq!(before, after, "service frontage changed across reload");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7174,8 +7199,33 @@ mod tests {
         let w2 = RegionalWorld::with_features(42, PCG_V2_REGION_GENERATOR_VERSION, feat)
             .expect("deterministic rebuild");
 
+        let sites = w1.landmark_sites();
+        assert!(w1.landmarks_catalog.get().is_none());
+        let target = sites
+            .iter()
+            .find(|s| s.kind == LandmarkKind::DowntownSkyline)
+            .expect("skyline");
+        let eye = Point::new(target.anchor.x - 1000, target.anchor.y);
+        let sighted = w1
+            .sight_landmark(eye, [1.0, 0.0], 5000.0, 0.9)
+            .expect("skyline sighting");
+        assert!(w1.landmarks_catalog.get().is_none());
+        assert_eq!(w1.landmark_destination(sighted.id), Some(sighted));
         let cat1 = w1.landmarks();
         let cat2 = w2.landmarks();
+        assert_eq!(sites.len(), cat1.len());
+        for (site, dest) in sites.iter().zip(cat1.all()) {
+            assert_eq!(site.id, dest.id);
+            assert_eq!(site.kind, dest.kind);
+            assert_eq!(site.anchor, dest.anchor);
+            assert_eq!(site.title, dest.title);
+            assert_eq!(site.elevation_m(&w1), dest.elevation_m);
+            assert_eq!(site.silhouette_height_m, dest.silhouette_height_m);
+        }
+        assert_eq!(
+            cat1.sight_along_ray(eye, [1.0, 0.0], 5000.0, 0.9),
+            Some(sighted)
+        );
         assert_eq!(
             cat1, cat2,
             "RegionalLandmarkCatalog must be bit-deterministic"

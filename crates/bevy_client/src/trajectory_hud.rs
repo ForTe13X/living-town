@@ -600,12 +600,16 @@ impl Plugin for TrajectoryHudPlugin {
         }
         app.insert_resource(TrajectoryHudState::new(false, 0))
             .init_resource::<FrameBudgetHistory>()
-            .add_systems(Startup, setup_trajectory_hud)
+            .add_systems(Startup, initialize_trajectory_hud)
             .add_systems(
                 Update,
                 (
                     handle_trajectory_hud_keys,
                     record_frame_budget_history,
+                    setup_trajectory_hud.run_if(crate::hud::needs_panel::<
+                        TrajectoryHudState,
+                        TrajectoryHudRoot,
+                    >(|s| s.visible)),
                     refresh_trajectory_hud,
                 )
                     .chain()
@@ -637,10 +641,8 @@ fn hud_text(s: &str, size: f32, color: Color) -> impl Bundle {
     )
 }
 
-fn setup_trajectory_hud(
-    mut commands: Commands,
+fn initialize_trajectory_hud(
     launch: Option<Res<TrajectoryHudLaunch>>,
-    hud: Option<Res<crate::HudVisibility>>,
     mut state: ResMut<TrajectoryHudState>,
 ) {
     if let Some(cfg) = launch
@@ -650,6 +652,13 @@ fn setup_trajectory_hud(
         state.selected_idx = cfg.initial_spotlight % 12;
         state.dirty = true;
     }
+}
+
+fn setup_trajectory_hud(
+    mut commands: Commands,
+    hud: Option<Res<crate::HudVisibility>>,
+    state: Res<TrajectoryHudState>,
+) {
     let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
     let vis = if state.visible && !hud_hidden {
         Visibility::Inherited
@@ -1208,8 +1217,19 @@ mod tests {
         assert!(app.world().contains_resource::<DiagnosticsStore>());
         assert!(app.world().contains_resource::<FrameBudgetHistory>());
 
-        // Calling setup + refresh visibly must never emit fake hardcoded dual-critic pass copy.
-        app.world_mut().resource_mut::<TrajectoryHudState>().visible = true;
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.update();
+        let world = app.world_mut();
+        assert!(
+            world
+                .query::<&TrajectoryHudRoot>()
+                .iter(world)
+                .next()
+                .is_none()
+        );
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F1);
         app.world_mut()
             .resource_mut::<FrameBudgetHistory>()
             .push_frame_ms(11.4, 2.1, 0.4);

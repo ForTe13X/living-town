@@ -87,6 +87,7 @@ struct Entry {
     lights: Vec<glass::Mark>,
     drive: Option<Spindle>,
     slide: Option<Slide>,
+    wall: Option<Split>,
     footprint: [u16; 2],
     vertices: usize,
     triangles: usize,
@@ -219,6 +220,7 @@ pub(in crate::assembly_view) struct Template {
     pub lights: Vec<glass::Source>,
     pub drive: Option<Spindle>,
     pub slide: Option<Slide>,
+    pub wall: Option<Split>,
     pub footprint: [u16; 2],
     pub base_radius: f32,
     pub vertices: Vec<Corner>,
@@ -509,9 +511,21 @@ impl Library {
             if base_radius <= 0. {
                 return Err("missing support footprint");
             }
+            let lights = glass::decode(&entry.lights, &swatches, &vertices, &indices)?;
+            let vanity = matches!(entry.name, Model::Basin | Model::CompactSuite);
+            if vanity != entry.wall.is_some()
+                || entry.wall.is_some_and(|s| {
+                    !s.valid(&vertices, &indices)
+                        || lights.is_empty()
+                        || lights.iter().any(|lamp| !lamp.starts_after(s.vertex))
+                })
+            {
+                return Err("invalid wall assembly");
+            }
             let model = Template {
                 name: entry.name,
-                lights: glass::decode(&entry.lights, &swatches, &vertices, &indices)?,
+                wall: entry.wall,
+                lights,
                 base_radius,
                 pads: entry.pads,
                 jets: entry.jets,

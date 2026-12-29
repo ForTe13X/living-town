@@ -6,6 +6,7 @@ pub(super) mod clinical_sight;
 #[path = "interior_light/envelope.rs"]
 mod envelope;
 pub(crate) use envelope::shop_window_axis;
+pub(super) use envelope::solid_backing;
 #[path = "interior_light/exterior.rs"]
 mod exterior;
 #[path = "interior_light/fittings.rs"]

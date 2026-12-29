@@ -1,8 +1,6 @@
-use worldgen::regional::RegionalWorld;
-
 #[test]
 fn seed_42_has_one_closed_coach_with_the_original_boarding_contacts() {
-    let world = RegionalWorld::new(42).unwrap();
+    let world = crate::survey(42);
     let mut services = world.airport_coach_circuits();
     let circuit = services
         .next()
@@ -45,7 +43,7 @@ fn seed_42_has_one_closed_coach_with_the_original_boarding_contacts() {
 
 #[test]
 fn a_local_bay_without_a_closed_regional_route_has_no_coach_service() {
-    let world = RegionalWorld::new(731).unwrap();
+    let world = crate::survey(731);
     assert!(world.airport_coach_bays().next().is_some());
     assert!(world.airport_coach_circuits().next().is_none());
 }

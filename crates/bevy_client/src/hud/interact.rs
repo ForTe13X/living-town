@@ -1218,7 +1218,7 @@ fn setup_interact_hud(
     existing: Query<(), With<InteractHudPanel>>,
     ink: Res<super::print::Print>,
 ) {
-    if !existing.is_empty() {
+    if visibility.0 == Visibility::Hidden || !existing.is_empty() {
         return;
     }
     let is_tour = tour_hud.as_ref().is_some_and(|t| t.active);

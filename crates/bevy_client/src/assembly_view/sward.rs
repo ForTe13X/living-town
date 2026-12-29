@@ -1,7 +1,29 @@
 //! Low-frequency pasture structure shared by the near ribbons and both terrain rings.
 //! All coordinates here are metres. Only the renderer samples this field.
-use bevy::{prelude::*, render::render_resource::AsBindGroup, shader::ShaderRef};
+use bevy::{
+    asset::RenderAssetUsages,
+    prelude::*,
+    render::{
+        render_resource::{AsBindGroup, RenderPipelineDescriptor},
+        storage::ShaderBuffer,
+    },
+    shader::{ShaderDefVal, ShaderRef},
+};
 use worldgen::Point;
+
+/// Effective reflectance of unresolved dry foliage. A sun glint from
+/// a single leaf should not whiten an entire grazing hillside.
+pub(super) const DRY_REFLECTANCE: f32 = 0.056;
+
+/// A depth pixel can contain dozens of crossing blades. A short screen-space
+/// ray then shadows the stems with themselves and leaves bands on the soil.
+/// Both materials still receive the real canopy and building shadow maps.
+pub(super) fn filter_grass_contacts(descriptor: &mut RenderPipelineDescriptor) {
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        let contact = ShaderDefVal::from("CONTACT_SHADOWS");
+        fragment.shader_defs.retain(|def| def != &contact);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Sward {
@@ -55,7 +77,7 @@ pub(super) fn sample(seed: u64, point: Point) -> Sward {
     }
 }
 
-/// Roll the large part of both spatial phases into the uniforms in double precision.
+/// Roll the large part of both spatial phases into the frame buffer in double precision.
 /// The two harmonics complete 800 and 1,280 cycles per 3,600 simulation seconds.
 /// Reducing the phase before converting it to f32 avoids a jump when the camera rebases.
 pub(super) fn phases(origin: Point, time: f32) -> Vec2 {
@@ -91,15 +113,98 @@ pub(super) fn distance_tint(seed: u64, p: Point, season: sandbox_world::Season) 
     tint
 }
 
+/// Updating a material makes Bevy re-extract every mesh using it. Keep
+/// the weather and wind in one fixed-size buffer, separate from surfaces.
+#[derive(Resource)]
+pub(crate) struct FieldBuffer {
+    pub handle: Handle<ShaderBuffer>,
+    last: Option<(u64, u64, Vec4)>,
+}
+
+impl FieldBuffer {
+    fn new(buffers: &mut Assets<ShaderBuffer>) -> Self {
+        let mut buffer = ShaderBuffer::new(vec![[0.0_f32; 4]; 4], RenderAssetUsages::default());
+        buffer.label = "meadow frame".into();
+        Self {
+            handle: buffers.add(buffer),
+            last: None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        buffers: &mut Assets<ShaderBuffer>,
+        epoch: u64,
+        seed: u64,
+        origin: Point,
+        weather: Vec4,
+        tint: Vec4,
+    ) {
+        let current = frame(seed, origin, weather.y);
+        // A render rebase needs the old origin's phases for motion vectors.
+        // A restore starts a new scene, with no previous motion to inherit.
+        let previous = match self.last {
+            Some((e, s, value)) if (e, s) == (epoch, seed) => value,
+            _ => current,
+        };
+        self.last = Some((epoch, seed, current));
+        // The wrapped time is already encoded in the two wind phases.
+        // Reuse its lane to keep the live material and both terrain
+        // shaders in step without resizing the buffer.
+        let surface = Vec4::new(weather.x, DRY_REFLECTANCE, weather.z, weather.w);
+        let bytes = [current, previous, surface, tint].map(|v| v.to_array());
+        let data = buffers
+            .get(&self.handle)
+            .and_then(|b| b.cast_slice::<[f32; 4]>());
+        if data != Some(bytes.as_slice()) {
+            let mut buffer = buffers
+                .get_mut(&self.handle)
+                .expect("resident field buffer");
+            buffer
+                .cast_slice_mut::<[f32; 4]>()
+                .unwrap()
+                .copy_from_slice(&bytes);
+        }
+    }
+}
+
+pub(super) fn install(app: &mut App) {
+    if app.world().contains_resource::<FieldBuffer>() {
+        return;
+    }
+    if !app.world().contains_resource::<Assets<ShaderBuffer>>() {
+        app.init_asset::<ShaderBuffer>();
+    }
+    let state = FieldBuffer::new(&mut app.world_mut().resource_mut::<Assets<ShaderBuffer>>());
+    app.insert_resource(state).add_systems(
+        PostUpdate,
+        sync_frame.run_if(resource_exists::<crate::Expedition>),
+    );
+}
+
+fn sync_frame(
+    mut field: ResMut<FieldBuffer>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    expedition: Res<crate::Expedition>,
+) {
+    let world = &expedition.world;
+    field.update(
+        &mut buffers,
+        expedition.view_restore_epoch,
+        world.seed(),
+        expedition.render_origin,
+        super::substrate::compute_soil_weather_season_vec(world),
+        super::substrate::seasonal_soil_turf_tint(world.season()),
+    );
+}
+
 /// One masked material for the shared Ring 2/3 terrain and forest batches.
-/// Leaf profiles use a constant marker of 0.25 in the spare fourth component.
+/// Leaf profiles encode their lighting radius below 0.44 in the fourth component.
 /// On ground triangles, 0.5 is pasture and 1.0 is unchanged substrate.
 #[derive(Asset, TypePath, AsBindGroup, Clone, PartialEq)]
 pub(crate) struct DistantCover {
-    #[uniform(0)]
-    frame: Vec4,
-    #[uniform(1)]
-    tint: Vec4,
+    #[storage(0, read_only)]
+    field: Handle<ShaderBuffer>,
     #[texture(2)]
     #[sampler(3)]
     silhouettes: Handle<Image>,
@@ -124,35 +229,52 @@ impl DistantCover {
         slot: &mut Option<Handle<Self>>,
         assets: &mut Assets<Self>,
         images: &mut Assets<Image>,
-        expedition: &crate::Expedition,
+        field: &FieldBuffer,
     ) -> Handle<Self> {
-        let world = &expedition.world;
-        let desired = Self {
-            frame: frame(
-                world.seed(),
-                expedition.render_origin,
-                super::substrate::compute_soil_wind_time_secs(world),
-            ),
-            tint: super::substrate::seasonal_soil_turf_tint(world.season()),
-            silhouettes: slot
-                .as_ref()
-                .and_then(|h| assets.get(h))
-                .map(|v| v.silhouettes.clone())
-                .unwrap_or_else(|| images.add(super::forest_aggregate::crown_atlas())),
-        };
-        let handle = slot.get_or_insert_with(|| assets.add(desired.clone()));
-        if assets.get(&*handle) != Some(&desired) {
-            assets
-                .insert(handle.id(), desired)
-                .expect("resident cover handle");
-        }
-        handle.clone()
+        slot.get_or_insert_with(|| {
+            assets.add(Self {
+                field: field.handle.clone(),
+                silhouettes: images.add(super::forest_aggregate::crown_atlas()),
+            })
+        })
+        .clone()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_buffer_follows_the_ground_and_clears_motion_on_restore() {
+        let mut buffers = Assets::<ShaderBuffer>::default();
+        let mut field = FieldBuffer::new(&mut buffers);
+        let start = Point::new(-255_991, 120_400);
+        let end = Point::new(start.x - 48, start.y + 48);
+        let weather = Vec4::new(0.75, 24.5, 0., 0.31);
+        let surface = Vec4::new(0.75, DRY_REFLECTANCE, 0., 0.31);
+        let tint = Vec4::new(1., 0.92, 0.80, 0.22);
+        let handle = field.handle.clone();
+        let read = |buffers: &Assets<ShaderBuffer>| {
+            let buffer = buffers.get(&handle).unwrap();
+            assert_eq!(buffer.buffer_size(), 64);
+            let data: &[[f32; 4]; 4] = buffer.cast_slice().unwrap().try_into().unwrap();
+            data.map(Vec4::from_array)
+        };
+        for seed in [42, 99_173, 573_114] {
+            let at = |origin| frame(seed, origin, weather.y);
+            field.update(&mut buffers, 1, seed, start, weather, tint);
+            assert_eq!(read(&buffers), [at(start), at(start), surface, tint]);
+            field.update(&mut buffers, 1, seed, end, weather, tint);
+            assert_eq!(read(&buffers), [at(end), at(start), surface, tint]);
+            field.update(&mut buffers, 2, seed, start, weather, tint);
+            assert_eq!(read(&buffers), [at(start), at(start), surface, tint]);
+        }
+        assert_eq!(buffers.len(), 1);
+    }
 
     #[test]
     fn pasture_and_wind_stay_put_across_signed_rebases_and_time_wraps() {

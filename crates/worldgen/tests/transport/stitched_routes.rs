@@ -2,17 +2,19 @@ use std::collections::HashMap;
 #[cfg(feature = "legacy-worldgen")]
 use worldgen::Feature;
 #[cfg(feature = "legacy-worldgen")]
-use worldgen::regional::{LEGACY_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION};
+use worldgen::regional::{
+    LEGACY_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION, RegionalWorld,
+};
 use worldgen::{
     Point, Terrain,
     region::{LandUse, SettlementKind},
-    regional::{JourneyStop, RegionalWorld},
+    regional::JourneyStop,
 };
 
 #[test]
 fn both_ends_of_every_atlas_link_connect_to_projected_streets() {
     for seed in [42, 731, 20261117] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let sites: HashMap<_, _> = world
             .atlas()
             .settlements()
@@ -45,7 +47,7 @@ fn both_ends_of_every_atlas_link_connect_to_projected_streets() {
 #[test]
 fn survey_runs_from_town_to_fields_and_through_a_bridge() {
     for seed in [42, 731, 20261117] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let tour = world.survey_route().unwrap();
         assert_eq!(world.survey_route(), Some(tour.clone()));
         assert_eq!(tour.points.first(), Some(&tour.start));
@@ -96,7 +98,7 @@ fn survey_runs_from_town_to_fields_and_through_a_bridge() {
 
 #[test]
 fn downtown_survey_starts_near_towers_and_has_a_continuous_road_exit() {
-    let world = RegionalWorld::new(731).unwrap();
+    let world = crate::survey(731);
     let route = world.downtown_survey_route().expect("downtown road survey");
     assert_eq!(route.points.first(), Some(&route.start));
     assert_eq!(route.points.last(), Some(&route.end));
@@ -119,7 +121,7 @@ fn downtown_survey_starts_near_towers_and_has_a_continuous_road_exit() {
 #[test]
 fn regional_journey_returns_from_the_apron_to_the_same_continuous_atlas_link() {
     for seed in [42, 731, 20261117] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let journey = world
             .regional_journey()
             .expect("connected regional journey");
@@ -226,10 +228,7 @@ fn archived_version_keeps_the_seed_731_objective_coordinates() {
         Some(Feature::Relay)
     );
     assert_eq!(archived.survey_route(), None);
-    assert_eq!(
-        RegionalWorld::new(731).unwrap().version(),
-        REGION_GENERATOR_VERSION
-    );
+    assert_eq!(crate::survey(731).version(), REGION_GENERATOR_VERSION);
     assert!(RegionalWorld::with_version(731, u32::MAX).is_none());
 }
 
@@ -237,7 +236,7 @@ fn archived_version_keeps_the_seed_731_objective_coordinates() {
 #[ignore = "full atlas road-surface audit; run explicitly in release mode"]
 fn every_atlas_link_tile_is_drivable() {
     for seed in [42, 731, 20261117] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let mut checked = 0usize;
         for link in world.atlas().roads() {
             let route = world.road_link_route(link.from, link.to).unwrap();

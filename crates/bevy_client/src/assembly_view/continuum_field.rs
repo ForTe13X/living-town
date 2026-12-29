@@ -494,6 +494,7 @@ impl Ring1ContinuumState {
 fn select_medium_and_weather(
     terrain: Terrain,
     weather: WeatherState,
+    snow_cover: bool,
 ) -> (GranularMedium, f32, f32, bool) {
     let base_precip = (f32::from(weather.precipitation) * 0.001).clamp(0.0, 1.0);
     let base_wind = (f32::from(weather.wind_exposure) * 0.016).clamp(0.8, 22.0);
@@ -504,9 +505,6 @@ fn select_medium_and_weather(
         WeatherKind::ColdSnap => (base_precip.max(0.22), base_wind.max(6.5)),
         WeatherKind::Overcast | WeatherKind::Clear => (base_precip, base_wind),
     };
-    let snow_cover = weather.precipitation_state == PrecipitationState::Snow
-        || weather.kind == WeatherKind::ColdSnap
-        || weather.ambient_temp_c() <= 0.5;
     let deformable = snow_cover
         || matches!(
             terrain,
@@ -647,14 +645,13 @@ fn compute_weather_wetness_and_daylight(
     (target_wetness, effective_precip, daylight_01)
 }
 
-fn upgrade_pending_and_plaza_wet_surfaces(
+fn upgrade_pending_surfaces(
     commands: &mut Commands,
     view: &ViewAssets,
     pending_surfaces: &Query<
         (Entity, &PendingExtendedSurfaceUpgrade),
         With<MeshMaterial3d<StandardMaterial>>,
     >,
-    plaza_2k_surfaces: &Query<(Entity, &Name), With<MeshMaterial3d<StandardMaterial>>>,
 ) {
     let Some(ext) = view
         .live
@@ -663,119 +660,51 @@ fn upgrade_pending_and_plaza_wet_surfaces(
     else {
         return;
     };
-    for (entity, pending) in pending_surfaces {
-        if let Some(wet_mat) = ext.paved_wet_handle(pending.0) {
-            commands
-                .entity(entity)
-                .remove::<(
-                    MeshMaterial3d<StandardMaterial>,
-                    PendingExtendedSurfaceUpgrade,
-                )>()
-                .insert(MeshMaterial3d(wet_mat.clone()));
-        } else if let Some(weath_mat) = ext.weathered_wall_handle(pending.0) {
-            commands
-                .entity(entity)
-                .remove::<(
-                    MeshMaterial3d<StandardMaterial>,
-                    PendingExtendedSurfaceUpgrade,
-                )>()
-                .insert(MeshMaterial3d(weath_mat.clone()));
-        }
-    }
-    for (entity, name) in plaza_2k_surfaces {
-        let replacement = match name.as_str() {
-            "CivicPlazaFlagstones2K" | "CafePatioFlagstones2K" => Some(&ext.flagstone_2k_wet),
-            "TavernTerraceCobble2K" => Some(&ext.cobble_2k_wet),
-            _ => None,
+    use PendingExtendedSurfaceUpgrade as Pending;
+    for (entity, &pending) in pending_surfaces {
+        let wet = match pending {
+            Pending::Surface(surface) => ext.paved_wet_handle(surface),
+            Pending::Flagstone => Some(&ext.flagstone_2k_wet),
+            Pending::Cobble => Some(&ext.cobble_2k_wet),
         };
-        if let Some(wet_mat) = replacement {
-            commands
-                .entity(entity)
-                .remove::<MeshMaterial3d<StandardMaterial>>()
-                .insert(MeshMaterial3d(wet_mat.clone()));
+        let mut item = commands.entity(entity);
+        if let Some(handle) = wet {
+            item.insert(MeshMaterial3d(handle.clone()));
+        } else if let Pending::Surface(surface) = pending
+            && let Some(handle) = ext.weathered_wall_handle(surface)
+        {
+            item.insert(MeshMaterial3d(handle.clone()));
+        } else {
+            continue;
         }
+        item.remove::<(MeshMaterial3d<StandardMaterial>, Pending)>();
     }
 }
 
-/// Ensure extended wet-puddle, facade-weathering, and winter snowpack materials are populated
-/// BEFORE `SimSet::Stream` spawns any initial Frame-1 chunks (eliminating the Frame-1 dry-plaza
-/// fallback race) and upgrade any pending or 2K plaza overlay entities in-place.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_extended_surface_materials(
-    mut commands: Commands,
+/// Make the shared handles and snow state available before the first
+/// streamed mesh. PostUpdate applies the final weather and field origin
+/// once, after new chunks and moving surfaces have arrived.
+fn prepare_extended_surface_materials(
     expedition: Option<Res<crate::Expedition>>,
-    view_assets: Option<Res<ViewAssets>>,
+    view: Res<ViewAssets>,
     server: Option<Res<AssetServer>>,
-    mut state: ResMut<Ring1ContinuumState>,
+    state: Res<Ring1ContinuumState>,
     mut std_materials: Option<ResMut<Assets<StandardMaterial>>>,
-    mut wet_puddle_materials: Option<ResMut<Assets<ContinuumPatchyWetnessMaterial>>>,
-    mut facade_weath_materials: Option<ResMut<Assets<FacadeWeatheringMaterial>>>,
-    pending_surfaces: Query<
-        (Entity, &PendingExtendedSurfaceUpgrade),
-        With<MeshMaterial3d<StandardMaterial>>,
-    >,
-    plaza_2k_surfaces: Query<(Entity, &Name), With<MeshMaterial3d<StandardMaterial>>>,
+    mut wet: Option<ResMut<Assets<ContinuumPatchyWetnessMaterial>>>,
+    mut walls: Option<ResMut<Assets<FacadeWeatheringMaterial>>>,
 ) {
-    let Some(view) = view_assets.as_deref() else {
-        return;
-    };
-    if let Some(srv) = server.as_deref() {
-        ensure_extended_materials(
-            view,
-            srv,
-            Some(&state),
-            wet_puddle_materials.as_deref_mut(),
-            facade_weath_materials.as_deref_mut(),
-        );
-    }
-    if let Some(exp) = expedition.as_deref() {
-        let world = &exp.world;
-        let render_origin = exp.render_origin;
-        let player_pt = world.player();
-        let weather = world.weather();
-        let tile = world.tile(player_pt);
-        let (_, precip, _, _) = select_medium_and_weather(tile.terrain, weather);
-        let wet_profile = super::non_grid::evaluate_active_wet_puddles(world);
-        let (target_wetness, effective_precip, daylight_01) =
-            compute_weather_wetness_and_daylight(world, weather, wet_profile, precip);
-        let weather_sig = (world.seed(), weather.kind, weather.precipitation_state);
-        if state.last_weather_sig != Some(weather_sig) {
-            state.last_weather_sig = Some(weather_sig);
-            state.smoothed_wetness_01 = target_wetness;
-        }
-        let local_ground_y = super::terrain_y(
-            world,
-            render_origin,
-            (player_pt.x - render_origin.x) as f32,
-            (player_pt.y - render_origin.y) as f32,
-        );
-        let curr_origin = state.field.origin_cell_xz();
-        let grid_n_i = state.field.grid_n() as i32;
-        let pitch = state.field.cell_pitch_m();
-        sync_extended_weather_materials(
-            view,
-            wet_puddle_materials.as_deref_mut(),
-            facade_weath_materials.as_deref_mut(),
-            state.smoothed_wetness_01,
-            effective_precip,
-            wet_profile.coverage_01,
-            daylight_01,
-            local_ground_y,
-            curr_origin,
-            grid_n_i,
-            pitch,
-        );
-        if let (Some(srv), Some(std_mats)) = (server.as_deref(), std_materials.as_deref_mut()) {
-            let snow = super::non_grid::evaluate_active_winter_snow(world, 28.0, 0);
-            sync_winter_snow_materials(view, srv, std_mats, snow);
-        }
-    }
-    upgrade_pending_and_plaza_wet_surfaces(
-        &mut commands,
-        view,
-        &pending_surfaces,
-        &plaza_2k_surfaces,
+    let Some(server) = server else { return };
+    ensure_extended_materials(
+        &view,
+        &server,
+        Some(&state),
+        wet.as_deref_mut(),
+        walls.as_deref_mut(),
     );
+    if let (Some(exp), Some(materials)) = (expedition, std_materials.as_deref_mut()) {
+        let (_, snow) = super::non_grid::surface_weather(&exp.world);
+        sync_winter_snow_materials(&view, &server, materials, snow);
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -783,10 +712,8 @@ pub(crate) fn sync_ring1_continuum_field(
     mut commands: Commands,
     expedition: Res<crate::Expedition>,
     time: Res<Time>,
-    server: Option<Res<AssetServer>>,
     moving_vehicles: Option<Res<LiveMovingVehicles>>,
     view_assets: Option<Res<ViewAssets>>,
-    mut std_materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut water_materials: Option<ResMut<Assets<WaterMaterial>>>,
     mut continuum_water_materials: Option<ResMut<Assets<ContinuumWaterMaterial>>>,
     mut wet_puddle_materials: Option<ResMut<Assets<ContinuumPatchyWetnessMaterial>>>,
@@ -808,7 +735,6 @@ pub(crate) fn sync_ring1_continuum_field(
         (Entity, &PendingExtendedSurfaceUpgrade),
         With<MeshMaterial3d<StandardMaterial>>,
     >,
-    plaza_2k_surfaces: Query<(Entity, &Name), With<MeshMaterial3d<StandardMaterial>>>,
     mut state: ResMut<Ring1ContinuumState>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.05);
@@ -825,16 +751,14 @@ pub(crate) fn sync_ring1_continuum_field(
     let _ = state.field.shift_window_center(player_xz);
 
     let tile = world.tile(player_pt);
-    let weather = world.weather();
+    let (weather, snow) = super::non_grid::surface_weather(world);
+    let snow_active = snow.active;
     let wet_profile = super::non_grid::evaluate_active_wet_puddles(world);
     let (medium, precip, wind, player_on_deformable) =
-        select_medium_and_weather(tile.terrain, weather);
+        select_medium_and_weather(tile.terrain, weather, snow_active);
     state.field.set_weather_and_medium(medium, precip, wind);
     let pitch = state.field.cell_pitch_m();
     let puddles_active = precip >= 0.20 || wet_profile.coverage_01 > 0.08;
-    let snow_active = weather.precipitation_state == PrecipitationState::Snow
-        || weather.kind == WeatherKind::ColdSnap
-        || weather.ambient_temp_c() <= 0.5;
 
     // 1. Player FootwearSpecV12 footfalls & wet shoreline / rain puddle wake splashes.
     if state.last_player_tile != Some(player_pt) {
@@ -1175,9 +1099,7 @@ pub(crate) fn sync_ring1_continuum_field(
         }
     }
 
-    // 6. Drive live bimodal rain puddles, sky Fresnel mirror reflections, Ring-1 continuum cell
-    //    metadata, winter snowpack materials, and rain-streak facade weathering in-place
-    //    (`0` allocations, `0` chunk rebuilds!).
+    // Apply weather once per tick, with this frame's rolling grid origin.
     let (target_wetness, effective_precip, daylight_01) =
         compute_weather_wetness_and_daylight(world, weather, wet_profile, precip);
     let weather_sig = (world.seed(), weather.kind, weather.precipitation_state);
@@ -1194,19 +1116,6 @@ pub(crate) fn sync_ring1_continuum_field(
         state.smoothed_wetness_01 += (target_wetness - state.smoothed_wetness_01) * alpha;
     }
     if let Some(view) = view_assets.as_deref() {
-        if let Some(srv) = server.as_deref() {
-            ensure_extended_materials(
-                view,
-                srv,
-                Some(&state),
-                wet_puddle_materials.as_deref_mut(),
-                facade_weath_materials.as_deref_mut(),
-            );
-            if let Some(std_mats) = std_materials.as_deref_mut() {
-                let snow = super::non_grid::evaluate_active_winter_snow(world, 28.0, 0);
-                sync_winter_snow_materials(view, srv, std_mats, snow);
-            }
-        }
         let local_ground_y = super::terrain_y(
             world,
             render_origin,
@@ -1227,12 +1136,7 @@ pub(crate) fn sync_ring1_continuum_field(
             grid_n_i,
             pitch,
         );
-        upgrade_pending_and_plaza_wet_surfaces(
-            &mut commands,
-            view,
-            &pending_surfaces,
-            &plaza_2k_surfaces,
-        );
+        upgrade_pending_surfaces(&mut commands, view, &pending_surfaces);
     }
 }
 
@@ -1578,10 +1482,6 @@ impl Plugin for Ring1ContinuumPlugin {
                     .run_if(resource_exists::<ViewAssets>),
             )
             .add_systems(
-                PreUpdate,
-                prepare_extended_surface_materials.run_if(resource_exists::<ViewAssets>),
-            )
-            .add_systems(
                 Update,
                 prepare_extended_surface_materials
                     .in_set(crate::SimSet::Stream)
@@ -1592,6 +1492,7 @@ impl Plugin for Ring1ContinuumPlugin {
             .add_systems(
                 PostUpdate,
                 sync_ring1_continuum_field
+                    .before(bevy::asset::AssetEventSystems)
                     .before(bevy::transform::TransformSystems::Propagate)
                     .run_if(resource_exists::<crate::Expedition>),
             );
@@ -1971,20 +1872,14 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
     }
 
     #[test]
-    fn patchy_wetness_and_natural_soil_wesl_pass_g4_and_continuum_binding_checks() {
+    fn patchy_wetness_compiles_with_and_without_the_continuum_grid() {
         let root = repo_root();
         let wet_src = fs::read_to_string(root.join("assets/shaders/patchy_wetness.wesl"))
             .expect("read patchy_wetness.wesl");
-        let soil_src = fs::read_to_string(root.join("assets/shaders/natural_soil.wesl"))
-            .expect("read natural_soil.wesl");
 
         assert!(!wet_src.contains("fract(sin("));
-        assert!(!soil_src.contains("fract(sin("));
         assert!(wet_src.contains("RING1_CONTINUUM_PUDDLES"));
         assert!(wet_src.contains("continuum_cells"));
-        assert!(soil_src.contains("continuum_cells"));
-        assert!(soil_src.contains("seasonal_turf_tint"));
-        assert!(soil_src.contains("soil_weather_season"));
 
         let (wet_taps, wet_time_viols) =
             sandbox_world::frontier_critic_engine::audit_shader_source_g4(
@@ -1996,12 +1891,6 @@ fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
             "patchy_wetness.wesl must stay <= 4 taps, got {wet_taps}"
         );
         assert!(wet_time_viols.is_empty());
-
-        let (_, soil_time_viols) = sandbox_world::frontier_critic_engine::audit_shader_source_g4(
-            "natural_soil.wesl",
-            &soil_src,
-        );
-        assert!(soil_time_viols.is_empty());
 
         // Compile `patchy_wetness.wesl` in BOTH default and `RING1_CONTINUUM_PUDDLES` modes.
         let mut cache: ShaderCache<String, ()> =
@@ -2151,10 +2040,25 @@ fn main_pass_post_lighting_processing(_p: PbrInput, c: vec4<f32>) -> vec4<f32> {
             .world_mut()
             .spawn((
                 MeshMaterial3d(dummy_std.clone()),
-                PendingExtendedSurfaceUpgrade(super::super::surfaces::Surface::ParkSetts),
+                PendingExtendedSurfaceUpgrade::Surface(super::super::surfaces::Surface::ParkSetts),
             ))
             .id();
         let plaza_ent = app
+            .world_mut()
+            .spawn((
+                PendingExtendedSurfaceUpgrade::Flagstone,
+                MeshMaterial3d(dummy_std.clone()),
+            ))
+            .id();
+        let cobble = app
+            .world_mut()
+            .spawn((
+                Name::new("Unrelated place name"),
+                PendingExtendedSurfaceUpgrade::Cobble,
+                MeshMaterial3d(dummy_std.clone()),
+            ))
+            .id();
+        let untouched = app
             .world_mut()
             .spawn((
                 Name::new("CivicPlazaFlagstones2K"),
@@ -2201,11 +2105,65 @@ fn main_pass_post_lighting_processing(_p: PbrInput, c: vec4<f32>) -> vec4<f32> {
                 .get::<PendingExtendedSurfaceUpgrade>(pending_ent)
                 .is_none()
         );
+        for (entity, handle) in [
+            (plaza_ent, &ext.flagstone_2k_wet),
+            (cobble, &ext.cobble_2k_wet),
+        ] {
+            let actual = app
+                .world()
+                .get::<MeshMaterial3d<ContinuumPatchyWetnessMaterial>>(entity)
+                .expect("marked paving received the wet material");
+            assert_eq!(actual.id(), handle.id());
+            assert!(
+                app.world()
+                    .get::<PendingExtendedSurfaceUpgrade>(entity)
+                    .is_none()
+            );
+        }
         assert!(
             app.world()
-                .get::<MeshMaterial3d<ContinuumPatchyWetnessMaterial>>(plaza_ent)
-                .is_some(),
-            "CivicPlazaFlagstones2K must upgrade to ContinuumPatchyWetnessMaterial"
+                .get::<MeshMaterial3d<StandardMaterial>>(untouched)
+                .is_some()
         );
+
+        // A steady storm still animates on the GPU, without invalidating
+        // every surface on the CPU. Changing weather must wake both kinds.
+        fn modifications<T: Asset>(app: &mut App) -> usize {
+            app.world_mut()
+                .resource_mut::<Messages<AssetEvent<T>>>()
+                .drain()
+                .filter(|e| matches!(e, AssetEvent::Modified { .. }))
+                .count()
+        }
+        let overlay = ext.flagstone_2k_wet.clone();
+        let counts = |app: &mut App| {
+            [
+                modifications::<ContinuumPatchyWetnessMaterial>(app),
+                modifications::<FacadeWeatheringMaterial>(app),
+            ]
+        };
+        counts(&mut app);
+        app.update();
+        assert_eq!(counts(&mut app), [0, 0]);
+        app.world_mut()
+            .resource_mut::<crate::Expedition>()
+            .world
+            .set_weather_override(Some(WeatherKind::Clear));
+        app.update();
+        assert!(counts(&mut app).iter().all(|&n| n > 0));
+        let wet = app
+            .world()
+            .resource::<Assets<ContinuumPatchyWetnessMaterial>>();
+        assert_eq!(
+            wet.get(&overlay)
+                .expect("live flagstone material")
+                .extension
+                .wet
+                .specular_params
+                .w,
+            0.0
+        );
+        app.update();
+        assert_eq!(counts(&mut app), [0, 0]);
     }
 }

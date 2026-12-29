@@ -1,246 +1,9 @@
-//! Stream the ground-contact prototypes in one mesh per signed chunk.
+//! Append non-grass habitat patches to the shared prairie atlas.
+use super::{ChunkCoord, Lod, Point, TAU, Vec3, batched_cards::CardBatch, ground};
+use worldgen::ecology::{CoverKind, HabitatCover};
 
-use super::super::{Batch, Tint};
-use super::{ChunkCoord, Lod, Mesh, Point, Quat, TAU, Vec3, ground, visual_sample};
-use crate::scene_kit::FixtureTier;
-use std::sync::OnceLock;
-use worldgen::{
-    ecology::{CoverKind, CoverPatch, HabitatCover},
-    regional::{
-        BROADER_COVER_REGION_GENERATOR_VERSION, DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION,
-    },
-};
-
-const ART: &[u8] = include_bytes!("../../../../../assets/kits/geometry/habitat-cover-v135.bin");
-const DENSE_ART: &[u8] =
-    include_bytes!("../../../../../assets/kits/geometry/habitat-cover-v210.bin");
-const NEAR_TRIANGLE_BUDGET: usize = 48_000;
-const DETAIL_SAMPLE: u64 = 0xf524_bb34_1a0c_f037;
-const VARIANTS: usize = 3;
-const LEVELS: usize = 2;
-const KINDS: usize = 7;
-const STRIDE: usize = 12;
-const BROAD_SCALE: f32 = 1.44;
 const BROAD_OFFSET: f32 = 0.25;
 const DENSE_LITTER_OFFSET: f32 = 0.90;
-
-struct Vertex {
-    position: Vec3,
-    normal: Vec3,
-    tint: Tint,
-}
-
-struct Catalog([Vec<Vertex>; KINDS * VARIANTS * LEVELS]);
-
-impl Catalog {
-    fn decode(mut data: &[u8], broad: bool) -> Option<Self> {
-        let (header, payload) = data.split_at_checked(8)?;
-        if header != b"HC35\x07\x03\x02\x0c" {
-            return None;
-        }
-        data = payload;
-        let mut forms = std::array::from_fn(|_| Vec::new());
-        for form in &mut forms {
-            let (size, payload) = data.split_at_checked(2)?;
-            let vertex_count = usize::from(u16::from_le_bytes([size[0], size[1]])) * 3;
-            let (vertices, tail) = payload.split_at_checked(vertex_count * STRIDE)?;
-            data = tail;
-            form.reserve_exact(vertex_count);
-            for v in vertices.chunks_exact(STRIDE) {
-                let position = |i| f32::from(i16::from_le_bytes([v[i], v[i + 1]])) * 0.001;
-                let normal = |i: usize| f32::from(v[i] as i8) / 127.0;
-                let color = |i: usize| {
-                    let s = f32::from(v[i]) / 255.0;
-                    // Convert baked 8-bit sRGB cover vertex colors to linear light space.
-                    s * s
-                };
-                let mut p = Vec3::new(position(0), position(2), position(4));
-                let mut n = Vec3::new(normal(6), normal(7), normal(8));
-                if broad {
-                    p.x *= BROAD_SCALE;
-                    p.z *= BROAD_SCALE;
-                    n.x /= BROAD_SCALE;
-                    n.z /= BROAD_SCALE;
-                }
-                form.push(Vertex {
-                    position: p,
-                    normal: n.normalize_or_zero(),
-                    tint: [color(9), color(10), color(11), 1.0],
-                });
-            }
-        }
-        data.is_empty().then_some(Self(forms))
-    }
-
-    fn form(&self, kind: CoverKind, variant: u8, detailed: bool) -> &[Vertex] {
-        let kind = match kind {
-            CoverKind::Bunchgrass => 0,
-            CoverKind::Straw => 1,
-            CoverKind::Fern => 2,
-            CoverKind::LeafLitter => 3,
-            CoverKind::Moss => 4,
-            CoverKind::Sedge => 5,
-            CoverKind::Rush => 6,
-        };
-        let variant = usize::from(variant) % VARIANTS;
-        &self.0[(kind * VARIANTS + variant) * LEVELS + usize::from(!detailed)]
-    }
-}
-
-pub(crate) fn mesh(
-    cover: &HabitatCover,
-    coord: ChunkCoord,
-    lod: Lod,
-    tier: FixtureTier,
-    generation_version: u32,
-    managed: impl Fn(Point) -> bool,
-    terrain_height: impl Fn(f32, f32) -> f32,
-) -> Option<Mesh> {
-    if cover.patches.is_empty() {
-        return None;
-    }
-    let detailed = lod == Lod::Near && tier == FixtureTier::Detailed;
-    if generation_version >= DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION {
-        return dense_mesh(cover, coord, detailed, managed, terrain_height);
-    }
-    static CATALOG: OnceLock<Catalog> = OnceLock::new();
-    static BROAD_CATALOG: OnceLock<Catalog> = OnceLock::new();
-    let catalog = CATALOG
-        .get_or_init(|| Catalog::decode(ART, false).expect("original habitat cover catalog"));
-    let broad_catalog = (generation_version >= BROADER_COVER_REGION_GENERATOR_VERSION).then(|| {
-        BROAD_CATALOG
-            .get_or_init(|| Catalog::decode(ART, true).expect("broader habitat cover catalog"))
-    });
-    let origin = ground(coord.origin());
-    let mut batch = Batch::default();
-    for patch in cover.patches.iter().filter(|patch| !managed(patch.at)) {
-        let broad = broad_catalog
-            .filter(|_| !matches!(patch.kind, CoverKind::Moss | CoverKind::LeafLitter));
-        // Broader plants still stay within the owned tile at every yaw.
-        let offset_scale = if broad.is_some() { BROAD_OFFSET } else { 1.0 };
-        append_patch(
-            &mut batch,
-            patch,
-            broad
-                .unwrap_or(catalog)
-                .form(patch.kind, patch.variant, detailed),
-            origin,
-            offset_scale,
-            &terrain_height,
-        );
-    }
-    finish(batch)
-}
-
-fn dense_mesh(
-    cover: &HabitatCover,
-    coord: ChunkCoord,
-    detailed: bool,
-    managed: impl Fn(Point) -> bool,
-    terrain_height: impl Fn(f32, f32) -> f32,
-) -> Option<Mesh> {
-    static DENSE_CATALOG: OnceLock<Catalog> = OnceLock::new();
-    let catalog = DENSE_CATALOG
-        .get_or_init(|| Catalog::decode(DENSE_ART, false).expect("layered habitat cover catalog"));
-    let patches: Vec<_> = cover.patches.iter().filter(|p| !managed(p.at)).collect();
-    let (detail, vertices) = detail_budget(catalog, &patches, detailed);
-    let mut batch = Batch::default();
-    batch.positions.reserve_exact(vertices);
-    batch.normals.reserve_exact(vertices);
-    batch.colors.reserve_exact(vertices);
-    let origin = ground(coord.origin());
-    for (patch, detailed) in patches.into_iter().zip(detail) {
-        let offset_scale = if matches!(patch.kind, CoverKind::Moss | CoverKind::LeafLitter) {
-            DENSE_LITTER_OFFSET
-        } else {
-            BROAD_OFFSET
-        };
-        append_patch(
-            &mut batch,
-            patch,
-            catalog.form(patch.kind, patch.variant, detailed),
-            origin,
-            offset_scale,
-            &terrain_height,
-        );
-    }
-    finish(batch)
-}
-
-fn detail_budget(catalog: &Catalog, patches: &[&CoverPatch], detailed: bool) -> (Vec<bool>, usize) {
-    let mut vertices = patches
-        .iter()
-        .map(|p| catalog.form(p.kind, p.variant, false).len())
-        .sum();
-    let mut choices = vec![false; patches.len()];
-    if detailed {
-        // Spend extra vertices by signed root address. Every root keeps at
-        // least its light form, even as the camera changes its chunk LOD.
-        let mut ranks: Vec<_> = patches
-            .iter()
-            .enumerate()
-            .map(|(index, p)| (visual_sample(DETAIL_SAMPLE, p.at), p.at, index))
-            .collect();
-        ranks.sort_unstable();
-        for (_, _, index) in ranks {
-            let p = patches[index];
-            let extra = catalog.form(p.kind, p.variant, true).len()
-                - catalog.form(p.kind, p.variant, false).len();
-            if vertices + extra <= 3 * NEAR_TRIANGLE_BUDGET {
-                vertices += extra;
-                choices[index] = true;
-            }
-        }
-    }
-    (choices, vertices)
-}
-
-fn append_patch(
-    batch: &mut Batch,
-    patch: &CoverPatch,
-    vertices: &[Vertex],
-    origin: Vec3,
-    offset_scale: f32,
-    terrain_height: &impl Fn(f32, f32) -> f32,
-) {
-    let [x, z] = patch
-        .offset_mm
-        .map(|mm| f32::from(mm) * 0.001 * offset_scale);
-    let mut base = ground(patch.at) - origin + Vec3::new(x, 0.0, z);
-    base.y = terrain_height(base.x, base.z);
-    let yaw = f32::from(patch.variant) * TAU / 256.0;
-    let rotate = Quat::from_rotation_y(yaw);
-    let scale = 0.92 + 0.11 * f32::from(patch.density);
-    for vertex in vertices {
-        let local_h = (vertex.position.y * scale / 0.52).clamp(0.0, 1.0);
-        // Ground-to-tip normal blend: keep mostly skyward so small tufts integrate smoothly
-        // into sunlit terrain rather than producing harsh dark speckles.
-        let blade_n = rotate * vertex.normal;
-        let normal = Vec3::Y.lerp(blade_n, local_h * 0.32).normalize_or(Vec3::Y);
-        // Keep natural shaded root-to-tip AO so ground-cover tufts harmonize with meadow
-        // carpet and terrain rather than popping as over-bright pastel star cutouts.
-        let tip_t = (vertex.position.y * scale / 0.28).clamp(0.0, 1.0);
-        let ao = 0.56 + 0.40 * tip_t;
-        let warm_r = 0.84 + 0.16 * tip_t;
-        let warm_g = 0.88 + 0.14 * tip_t;
-        let warm_b = 0.62 + 0.08 * tip_t;
-        let mut tint = vertex.tint;
-        if patch.kind == CoverKind::LeafLitter {
-            tint[0] = (tint[0].max(0.10) * ao * 0.96).min(1.0);
-            tint[1] = (tint[1].max(0.08) * ao * 0.88).min(1.0);
-            tint[2] = (tint[2].max(0.04) * ao * 0.78).min(1.0);
-        } else {
-            tint[0] = (tint[0].max(0.07) * ao * warm_r).min(1.0);
-            tint[1] = (tint[1].max(0.10) * ao * warm_g).min(1.0);
-            tint[2] = (tint[2].max(0.04) * ao * warm_b).min(1.0);
-        }
-        batch
-            .positions
-            .push((base + rotate * (vertex.position * scale)).to_array());
-        batch.normals.push(normal.to_array());
-        batch.colors.push(tint);
-    }
-}
 
 /// Convert a palette sRGB tint into a luma-normalized linear multiplier around neutral AO so
 /// textured `FieldAssets::botanical` cards (`prairie-understory-Diffuse.ktx2`) preserve vibrant
@@ -256,28 +19,21 @@ pub(super) fn botanical_card_vertex_tint(srgb: [f32; 3], ao: f32) -> [f32; 4] {
     ]
 }
 
-/// Build crossed alpha-masked botanical meadow cards mapped to `prairie-understory-Diffuse.ktx2`
-/// (`AlphaMode::Mask(0.45)`) instead of untextured opaque triangular shard meshes.
-pub(crate) fn botanical_card_mesh(
+/// Append unclaimed habitat patches to the chunk's prairie atlas batch.
+pub(super) fn append_cards(
+    cards: &mut CardBatch,
     cover: &HabitatCover,
     coord: ChunkCoord,
     lod: Lod,
     season: sandbox_world::Season,
     managed: impl Fn(Point) -> bool,
     terrain_height: impl Fn(f32, f32) -> f32,
-) -> Option<Mesh> {
+) {
     if cover.patches.is_empty() || lod == Lod::Far {
-        return None;
+        return;
     }
     let pal = super::seasonal_turf_palette(season);
     let origin = ground(coord.origin());
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut uv_b: Vec<[f32; 2]> = Vec::new();
-    let mut colors: Vec<[f32; 4]> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-
     for patch in cover.patches.iter().filter(|p| !managed(p.at)) {
         if lod == Lod::Mid && !patch.variant.is_multiple_of(2) {
             continue;
@@ -303,79 +59,85 @@ pub(crate) fn botanical_card_mesh(
             CoverKind::LeafLitter => (3, 0.42, 0.14, [0.36, 0.29, 0.20], [0.46, 0.38, 0.26]),
         };
         let dens = 0.86 + 0.10 * f32::from(patch.density);
-        let half_w = width * dens * 0.5;
-        let h = height * dens;
-        let left = (cell % 2) as f32 * 0.5 + 0.0015;
-        let top = (cell / 2) as f32 * 0.5 + 0.0015;
         let yaw = f32::from(patch.variant) * TAU / 256.0;
-        let root_c = botanical_card_vertex_tint(root_rgb, 0.64);
-        let tip_c = botanical_card_vertex_tint(tip_rgb, 1.04);
-
-        for angle in [yaw, yaw + std::f32::consts::FRAC_PI_2] {
-            let side = Vec3::new(angle.cos(), 0.0, angle.sin()) * half_w;
-            let start = positions.len() as u32;
-            positions.extend([
-                (base - side).to_array(),
-                (base + side).to_array(),
-                (base + side + Vec3::Y * h).to_array(),
-                (base - side + Vec3::Y * h).to_array(),
-            ]);
-            normals.extend([[0.0, 1.0, 0.0]; 4]);
-            colors.extend([root_c, root_c, tip_c, tip_c]);
-            uvs.extend([
-                [left, top + 0.497],
-                [left + 0.497, top + 0.497],
-                [left + 0.497, top],
-                [left, top],
-            ]);
-            let sway_top = (h / 0.45).clamp(0.25, 1.0);
-            uv_b.extend([[0.0, 0.0], [0.0, 0.0], [sway_top, h], [sway_top, h]]);
-            indices.extend([start, start + 1, start + 2, start, start + 2, start + 3]);
-        }
+        cards.patch(
+            cell,
+            base,
+            yaw,
+            [width * dens, height * dens],
+            [
+                botanical_card_vertex_tint(root_rgb, 0.64),
+                botanical_card_vertex_tint(tip_rgb, 1.04),
+            ],
+        );
     }
-
-    if indices.is_empty() {
-        return None;
-    }
-    Some(
-        Mesh::new(
-            bevy::mesh::PrimitiveTopology::TriangleList,
-            bevy::asset::RenderAssetUsages::default(),
-        )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-        .with_inserted_indices(bevy::mesh::Indices::U32(indices)),
-    )
-}
-
-fn finish(mut batch: Batch) -> Option<Mesh> {
-    batch.indices.extend(0..batch.positions.len() as u32);
-    if batch.indices.is_empty() {
-        return None;
-    }
-    let min_y = batch
-        .positions
-        .iter()
-        .fold(f32::INFINITY, |m, p| m.min(p[1]));
-    let uv_b: Vec<[f32; 2]> = batch
-        .positions
-        .iter()
-        .map(|p| [((p[1] - min_y) / 0.45).clamp(0.0, 1.0), 0.0])
-        .collect();
-    Some(
-        batch
-            .into_mesh()
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv_b.clone())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::mesh::{Mesh, VertexAttributeValues};
+    use worldgen::ecology::CoverPatch;
+
+    // The two original close-up catalogues are still shipped as authoring
+    // assets. Check the files here, without linking them into the client.
+    const ART: &[u8] = include_bytes!("../../../../../assets/kits/geometry/habitat-cover-v135.bin");
+    const DENSE_ART: &[u8] =
+        include_bytes!("../../../../../assets/kits/geometry/habitat-cover-v210.bin");
+    const VARIANTS: usize = 3;
+    const LEVELS: usize = 2;
+    const KINDS: usize = 7;
+    const STRIDE: usize = 12;
+    const BROAD_SCALE: f32 = 1.44;
+
+    struct Vertex {
+        position: Vec3,
+        normal: Vec3,
+        tint: [f32; 4],
+    }
+
+    struct Catalog([Vec<Vertex>; KINDS * VARIANTS * LEVELS]);
+
+    impl Catalog {
+        fn decode(mut data: &[u8], broad: bool) -> Option<Self> {
+            let (header, payload) = data.split_at_checked(8)?;
+            if header != b"HC35\x07\x03\x02\x0c" {
+                return None;
+            }
+            data = payload;
+            let mut forms = std::array::from_fn(|_| Vec::new());
+            for form in &mut forms {
+                let (size, payload) = data.split_at_checked(2)?;
+                let vertex_count = usize::from(u16::from_le_bytes([size[0], size[1]])) * 3;
+                let (vertices, tail) = payload.split_at_checked(vertex_count * STRIDE)?;
+                data = tail;
+                form.reserve_exact(vertex_count);
+                for v in vertices.chunks_exact(STRIDE) {
+                    let position = |i| f32::from(i16::from_le_bytes([v[i], v[i + 1]])) * 0.001;
+                    let normal = |i: usize| f32::from(v[i] as i8) / 127.0;
+                    let color = |i: usize| {
+                        let s = f32::from(v[i]) / 255.0;
+                        // Convert baked 8-bit sRGB cover vertex colors to linear light space.
+                        s * s
+                    };
+                    let mut p = Vec3::new(position(0), position(2), position(4));
+                    let mut n = Vec3::new(normal(6), normal(7), normal(8));
+                    if broad {
+                        p.x *= BROAD_SCALE;
+                        p.z *= BROAD_SCALE;
+                        n.x /= BROAD_SCALE;
+                        n.z /= BROAD_SCALE;
+                    }
+                    form.push(Vertex {
+                        position: p,
+                        normal: n.normalize_or_zero(),
+                        tint: [color(9), color(10), color(11), 1.0],
+                    });
+                }
+            }
+            data.is_empty().then_some(Self(forms))
+        }
+    }
 
     #[test]
     fn all_authored_shapes_fit_the_same_ground_contact_in_both_detail_levels() {
@@ -397,9 +159,7 @@ mod tests {
 
     #[test]
     fn cover_samples_the_visible_offset_root_once() {
-        use bevy::mesh::VertexAttributeValues;
         use std::cell::Cell;
-        use worldgen::ecology::CoverPatch;
 
         let coord = ChunkCoord::new(2, -3);
         let origin = coord.origin();
@@ -421,19 +181,20 @@ mod tests {
             ],
         };
         let sampled = Cell::new(None);
-        let mesh = mesh(
+        let mut cards = CardBatch::default();
+        append_cards(
+            &mut cards,
             &cover,
             coord,
             Lod::Near,
-            FixtureTier::Detailed,
-            BROADER_COVER_REGION_GENERATOR_VERSION,
+            sandbox_world::Season::Summer,
             |p| p == managed,
             |x, z| {
                 assert!(sampled.replace(Some([x, z])).is_none());
                 2.75
             },
-        )
-        .unwrap();
+        );
+        let mesh = cards.into_mesh();
 
         let [x, z] = sampled.get().unwrap();
         assert!((x - 4.045).abs() < 0.000_01 && (z - 5.975).abs() < 0.000_01);
@@ -442,8 +203,12 @@ mod tests {
         else {
             panic!("missing cover positions");
         };
-        assert!(vertices.iter().all(|p| p[1] >= 2.75));
-        assert!(vertices.iter().any(|p| p[1] == 2.75));
+        assert_eq!(vertices.len(), 8);
+        for face in vertices.chunks_exact(4) {
+            let root = Vec3::from_array(face[0]).midpoint(Vec3::from_array(face[1]));
+            assert!(root.distance(Vec3::new(x, 2.75 - 0.008, z)) < 0.00001);
+            assert!(face[2][1] > 2.75 && face[3][1] > 2.75);
+        }
     }
 
     #[test]
@@ -470,11 +235,9 @@ mod tests {
     }
 
     #[test]
-    fn dense_near_budget_keeps_every_root_and_reuses_signed_detail_choices() {
-        use std::collections::BTreeSet;
+    fn dense_cover_keeps_signed_roots_with_bounded_cost_in_either_order() {
         use worldgen::CHUNK_SIZE;
         let coord = ChunkCoord::new(-43, 8);
-        let catalog = Catalog::decode(DENSE_ART, false).unwrap();
         let origin = coord.origin();
         let patches: Vec<_> = (0..CHUNK_SIZE)
             .flat_map(|z| {
@@ -482,50 +245,64 @@ mod tests {
                     at: Point::new(origin.x + x, origin.y + z),
                     offset_mm: [180, -180],
                     kind: CoverKind::Fern,
-                    variant: 0,
+                    variant: (x + z) as u8,
                     density: 3,
                 })
             })
             .collect();
-        let ordered: Vec<_> = patches.iter().collect();
-        let reverse: Vec<_> = patches.iter().rev().collect();
-        let selected = |roots: &[&CoverPatch], choices: Vec<bool>| -> BTreeSet<Point> {
+        let mut cover = HabitatCover { patches };
+        let roots = |cover: &HabitatCover, lod| {
+            let mut cards = CardBatch::default();
+            append_cards(
+                &mut cards,
+                cover,
+                coord,
+                lod,
+                sandbox_world::Season::Summer,
+                |_| false,
+                |_, _| 0.,
+            );
+            if cards.is_empty() {
+                return Vec::new();
+            }
+            let mesh = cards.into_mesh();
+            let p = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .and_then(|p| p.as_float3())
+                .expect("positions");
+            let mut roots: Vec<_> = p
+                .chunks_exact(8)
+                .map(|c| {
+                    let root = Vec3::from_array(c[0]).midpoint(Vec3::from_array(c[1]));
+                    [
+                        (root.x.round() as i32) + origin.x,
+                        (root.z.round() as i32) + origin.y,
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                mesh.indices().expect("four triangles per clump").len(),
+                12 * roots.len()
+            );
+            roots.sort_unstable();
             roots
-                .iter()
-                .zip(choices)
-                .filter_map(|(p, detail)| detail.then_some(p.at))
-                .collect()
         };
-        let (levels, near_vertices) = detail_budget(&catalog, &ordered, true);
-        let (reversed, reverse_vertices) = detail_budget(&catalog, &reverse, true);
-        let (light, light_vertices) = detail_budget(&catalog, &ordered, false);
-        let admitted = selected(&ordered, levels);
-        assert!(!admitted.is_empty() && admitted.len() < patches.len());
-        assert_eq!(selected(&reverse, reversed), admitted);
-        assert_eq!(near_vertices, reverse_vertices);
-        assert!(near_vertices <= 3 * NEAR_TRIANGLE_BUDGET);
-        assert!(light.iter().all(|&detail| !detail));
-        assert_eq!(light_vertices, 3 * 55 * patches.len());
-
-        let cover = HabitatCover { patches };
-        let roots = std::cell::Cell::new(0);
-        let mesh = mesh(
-            &cover,
-            coord,
-            Lod::Near,
-            FixtureTier::Detailed,
-            DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION,
-            |_| false,
-            |_, _| {
-                roots.set(roots.get() + 1);
-                1.0
-            },
-        )
-        .unwrap();
-        assert_eq!(roots.get(), cover.patches.len());
-        assert_eq!(mesh.count_vertices(), near_vertices);
-        assert!(mesh.attribute(Mesh::ATTRIBUTE_UV_0).is_some());
-        assert!(mesh.attribute(Mesh::ATTRIBUTE_UV_1).is_some());
+        for lod in [Lod::Near, Lod::Mid, Lod::Far] {
+            let mut expected: Vec<_> = cover
+                .patches
+                .iter()
+                .filter(|p| match lod {
+                    Lod::Near => true,
+                    Lod::Mid => p.variant.is_multiple_of(2),
+                    Lod::Far => false,
+                })
+                .map(|p| [p.at.x, p.at.y])
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(roots(&cover, lod), expected);
+            cover.patches.reverse();
+            assert_eq!(roots(&cover, lod), expected);
+        }
     }
 
     #[test]
@@ -565,17 +342,18 @@ mod tests {
                 },
             ],
         };
-        let mesh = botanical_card_mesh(
+        let mut cards = CardBatch::default();
+        append_cards(
+            &mut cards,
             &cover,
             coord,
             Lod::Near,
             sandbox_world::Season::Summer,
             |_| false,
             |_, _| 0.0,
-        )
-        .expect("botanical card mesh");
-        let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
-            mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        );
+        let mesh = cards.into_mesh();
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
         else {
             panic!("expected Float32x4 ATTRIBUTE_COLOR");
         };

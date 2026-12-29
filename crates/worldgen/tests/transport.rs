@@ -1,3 +1,21 @@
+use parking_lot::Mutex;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
+use worldgen::regional::RegionalWorld;
+
+/// Share the finished map only within this test binary. Generation and
+/// replay checks build their own worlds. Different seeds can build in
+/// parallel, and no test holds the registry lock while exploring a site.
+fn survey(seed: u64) -> Arc<RegionalWorld> {
+    type Slot = Arc<OnceLock<Arc<RegionalWorld>>>;
+    static MAPS: Mutex<BTreeMap<u64, Slot>> = Mutex::new(BTreeMap::new());
+    let slot = MAPS.lock().entry(seed).or_default().clone();
+    slot.get_or_init(|| Arc::new(RegionalWorld::new(seed).expect("transport survey")))
+        .clone()
+}
+
 #[cfg(feature = "legacy-worldgen")]
 #[path = "transport/airport_coach_bays.rs"]
 mod airport_coach_bays;

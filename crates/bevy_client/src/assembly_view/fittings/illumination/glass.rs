@@ -4,7 +4,7 @@ use super::super::{MM, models::Corner};
 use bevy::prelude::*;
 use serde::Deserialize;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::assembly_view) enum Mode {
     Reading,
@@ -27,10 +27,17 @@ impl Mode {
 pub(in crate::assembly_view) struct Mark(Mode, i16, i16, i16, i16, i16, i16);
 
 pub(in crate::assembly_view) struct Source {
+    pub(super) slot: usize,
     pub(super) mode: Mode,
     pub(super) centre: Vec3,
     pub(super) size: Vec3,
     pub(super) triangles: Vec<u16>,
+}
+
+impl Source {
+    pub(in crate::assembly_view::fittings) fn starts_after(&self, first: usize) -> bool {
+        self.triangles.iter().all(|&v| usize::from(v) >= first)
+    }
 }
 
 impl Mark {
@@ -87,6 +94,7 @@ pub(in crate::assembly_view) fn decode(
             return Err("detached light source");
         }
         lamps.push(Source {
+            slot: i,
             mode: mark.0,
             centre: (lo + hi) * 0.5,
             size: hi - lo,

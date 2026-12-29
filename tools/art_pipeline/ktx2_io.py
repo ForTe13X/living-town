@@ -307,6 +307,30 @@ def supercompress_ktx2_zstd(path: Path, *, zstd_level: int = 9) -> None:
     write_ktx2_image(path, image, zstd_level=zstd_level)
 
 
+def queue_triplet(
+    jobs: list[dict],
+    out_dir: Path,
+    stem: str,
+    levels: dict[str, list[np.ndarray]],
+    *,
+    writer: str,
+    fast: bool = False,
+    normal_suffix: str = "nor_gl",
+) -> None:
+    """Queue the colour, tangent-space normal and packed material together."""
+    for name, fmt in (
+        ("Diffuse", "bc7-srgb"), (normal_suffix, "bc5-unorm"), ("arm", "bc7-unorm")
+    ):
+        jobs.append({
+            "format": fmt,
+            "levels": levels[name],
+            "output": out_dir / f"{stem}-{name}.ktx2",
+            "preserve_alpha": name == "Diffuse",
+            "fast": fast,
+            "writer": writer,
+        })
+
+
 def batch_encode_raw_mips(
     jobs: Sequence[dict],
     *,

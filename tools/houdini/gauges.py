@@ -138,7 +138,7 @@ def inspect_controls(name, controls, fixed, sweep):
             raise ValueError(f"Control reaches through a drive in {name}")
 
 
-def inspect_lights(drawing, lights, vertices):
+def inspect_lights(drawing, lights, vertices, wall):
     """Every piece of luminous glass owns exactly one tight local box."""
     roles = [mode for _, mode in drawing.diffusers]
     if [lamp[0] for lamp in lights] != roles:
@@ -152,9 +152,11 @@ def inspect_lights(drawing, lights, vertices):
         if any(a >= b for a, b in zip(lo, hi)):
             raise ValueError(f"Empty light in {drawing.name}")
         spans.append((mode, lo, hi, []))
-    for v in vertices:
+    for index, v in enumerate(vertices):
         if v[6] not in finishes:
             continue
+        if wall and index < wall["vertex"]:
+            raise ValueError(f"Light left on freestanding unit in {drawing.name}")
         owners = [
             points
             for mode, lower, upper, points in spans
@@ -171,7 +173,7 @@ def inspect_lights(drawing, lights, vertices):
             raise ValueError(f"Loose light bounds in {drawing.name}")
 
 
-def inspect_jets(name, jets, faces):
+def inspect_jets(name, jets, faces, wall):
     def fixed(face, x, y, z):
         return (
             all(abs(v[1] - y) <= 1 for v in face)
@@ -179,6 +181,7 @@ def inspect_jets(name, jets, faces):
             and supports(face, x, z)
         )
 
+    supports_jet = faces[: wall["triangle"]] if wall else faces
     for i, (x, top, z, low, r) in enumerate(jets):
         if (
             not 2 <= r <= 12
@@ -188,8 +191,8 @@ def inspect_jets(name, jets, faces):
             )
         ):
             raise ValueError(f"Bad water span in {name}")
-        if not any(fixed(face, x, low, z) for face in faces) or not any(
-            fixed(face[::-1], x, top, z) for face in faces
+        if not any(fixed(face, x, low, z) for face in supports_jet) or not any(
+            fixed(face[::-1], x, top, z) for face in supports_jet
         ):
             raise ValueError(f"Detached jet at {(x, top, z, low)} in {name}")
         if any(
@@ -562,13 +565,23 @@ def validate(data, drawings):
                 raise ValueError(f"Bad normal in {name}")
         drive = info.get("drive")
         slide = info.get("slide")
-        if bool(slide) != bool(drawing.slide) or bool(drive) != bool(drawing.drive):
-            raise ValueError(f"Missing or unexpected moving assembly in {name}")
-        split = drive or slide
-        if split and not (0 < split["triangle"] < m and 0 < split["vertex"] < n):
-            raise ValueError(
-                f"Invalid {'spindle' if drive else 'panel'} partition in {name}"
-            )
+        wall = info.get("wall")
+        if (
+            (slide is not None) != bool(drawing.slide)
+            or (drive is not None) != bool(drawing.drive)
+            or (wall is not None) != (drawing.wall is not None)
+            or sum(p is not None for p in (drive, slide, wall)) > 1
+        ):
+            raise ValueError(f"Missing or unexpected assembly in {name}")
+        split = drive if drive is not None else slide if slide is not None else wall
+        label = "spindle" if drive else "panel" if slide else "wall assembly"
+        if split is not None and not (
+            isinstance(split, dict)
+            and type(split.get("triangle")) is int
+            and type(split.get("vertex")) is int
+            and 0 < split["triangle"] < m and 0 < split["vertex"] < n
+        ):
+            raise ValueError(f"Invalid {label} partition in {name}")
         edges = Counter()
         faces = []
         for i in range(m):
@@ -577,9 +590,7 @@ def validate(data, drawings):
             if split and any(
                 (v < split["vertex"]) != (i < split["triangle"]) for v in ids
             ):
-                raise ValueError(
-                    f"Mixed {'spindle' if drive else 'panel'} and fixed faces in {name}"
-                )
+                raise ValueError(f"Mixed {label} and fixed faces in {name}")
             face = [vertices[j][:3] for j in ids]
             normal = cross(delta(face[1], face[0]), delta(face[2], face[0]))
             if any(dot(normal, vertices[j][3:6]) <= 0 for j in ids):
@@ -605,8 +616,16 @@ def validate(data, drawings):
         jets = info.get("jets", [])
         if len(jets) != len(drawing.jets):
             raise ValueError(f"Water outlet count changed in {name}")
-        inspect_lights(drawing, info.get("lights", []), vertices)
-        inspect_jets(name, jets, faces)
+        inspect_lights(drawing, info.get("lights", []), vertices, wall)
+        if wall:
+            # Keep the low cabinet below a normal sill, apart from the tap.
+            cut = wall["vertex"]
+            if (
+                max(v[1] for v in vertices[:cut]) > 1100
+                or min(v[1] for v in vertices[cut:]) < 850
+            ):
+                raise ValueError(f"Unusable freestanding installation in {name}")
+        inspect_jets(name, jets, faces, wall)
         inspect_pads(drawing, info.get("pads", []), faces, modules, info.get("contact"))
         contact = info.get("contact")
         inspect_entry(contact, jets, info.get("sill"), faces, d)

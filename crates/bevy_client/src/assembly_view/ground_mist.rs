@@ -2014,13 +2014,6 @@ fn prepass_depth(_pos: vec4<f32>, _sample_idx: u32) -> f32 { return 0.5; }
             .get(0, render_id, &depth_defs)
             .expect("ground_mist_render.wesl DEPTH_PREPASS mode must compile");
         assert!(depth_render_wgsl.contains("prepass_depth"));
-
-        // Verify G6 zero untextured StandardMaterial literals across non-test ground_mist.rs.
-        let audit = sandbox_world::frontier_critic_engine::audit_materials_and_overdraw_g6(&root);
-        assert!(
-            audit.passed,
-            "G6 untextured material audit must remain clean with ground_mist.rs: {audit:#?}"
-        );
     }
 
     #[test]

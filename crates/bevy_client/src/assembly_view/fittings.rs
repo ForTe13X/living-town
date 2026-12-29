@@ -86,7 +86,39 @@ pub(super) struct Fitted {
     pub model: &'static Template,
 }
 
+/// Only the fixed geometry and lights depend on the backing. Live contacts,
+/// outlets and moving parts keep the original fit in either installation.
+#[derive(Clone, Copy)]
+pub(super) struct Mounted {
+    pub fit: Fitted,
+    cutoff: Option<models::Split>,
+}
+
+impl From<Fitted> for Mounted {
+    fn from(fit: Fitted) -> Self {
+        fit.with_backing(|| false)
+    }
+}
+
+impl Mounted {
+    pub(super) fn emit(self, batch: &mut Batch, finishes: &Finishes) {
+        if let Some(end) = self.cutoff {
+            self.fit
+                .emit_section(batch, finishes, 0..end.vertex, 0..end.triangle * 3);
+        } else {
+            self.fit.emit(batch, finishes);
+        }
+    }
+}
+
 impl Fitted {
+    pub(super) fn with_backing(self, supported: impl FnOnce() -> bool) -> Mounted {
+        Mounted {
+            fit: self,
+            cutoff: self.model.wall.filter(|_| !supported()),
+        }
+    }
+
     pub(in crate::assembly_view) fn jets(self) -> impl Iterator<Item = (Vec3, f32, f32)> {
         self.model.jets.iter().copied().map(move |span| {
             let [x, top, z, base, r] = span.map(|v| f32::from(v) * MM);

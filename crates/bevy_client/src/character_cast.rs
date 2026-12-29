@@ -5975,6 +5975,7 @@ fn sync_third_place_2k_anchors(
                     };
                     commands.spawn((
                         Name::new("CivicPlazaFlagstones2K"),
+                        crate::assembly_view::surfaces::PendingExtendedSurfaceUpgrade::Flagstone,
                         Mesh3d(meshes.add(draped_mesh)),
                         MeshMaterial3d(mat),
                         Transform::IDENTITY,
@@ -6008,6 +6009,7 @@ fn sync_third_place_2k_anchors(
                         .clone();
                     commands.spawn((
                         Name::new("CafePatioFlagstones2K"),
+                        crate::assembly_view::surfaces::PendingExtendedSurfaceUpgrade::Flagstone,
                         Mesh3d(meshes.add(build_tiled_ground_mesh(
                             Vec3::new(w * 0.5, 0.156, d + 1.09),
                             w + 0.72,
@@ -6046,6 +6048,7 @@ fn sync_third_place_2k_anchors(
                         .clone();
                     commands.spawn((
                         Name::new("TavernTerraceCobble2K"),
+                        crate::assembly_view::surfaces::PendingExtendedSurfaceUpgrade::Cobble,
                         Mesh3d(meshes.add(build_tiled_ground_mesh(
                             Vec3::new(w * 0.5, 0.208, d + 1.50),
                             w + 1.40,

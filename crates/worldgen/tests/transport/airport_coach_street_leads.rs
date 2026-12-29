@@ -6,7 +6,7 @@ use worldgen::{
 #[test]
 fn bay_leads_share_an_exact_tangent_and_clear_the_retained_street() {
     for seed in [42, 731] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let bay = world.airport_coach_bays().next().unwrap();
         let leads = world.airport_coach_street_leads(bay.bus).unwrap();
         assert!(leads.iter().all(|direction| !direction.is_empty()));

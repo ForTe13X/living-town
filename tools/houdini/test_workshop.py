@@ -147,6 +147,16 @@ class WorkshopTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "light"):
                 validate(edit_model(name, edit), catalogue())
 
+    def test_optional_wall_parts_never_split_the_working_unit(self):
+        for name, edit in [
+            ("basin", lambda m: m.pop("wall")),
+            ("compact_suite", lambda m: m["wall"].update(vertex=1)),
+            ("basin", lambda m: m["wall"].update(triangle=m["triangles"])),
+            ("single", lambda m: m.update(wall={"vertex": 1, "triangle": 1})),
+        ]:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "assembly"):
+                validate(edit_model(name, edit), catalogue())
+
     def test_water_must_connect_an_outlet_to_a_real_surface(self):
         def detach(m):
             m["jets"][0][3] += 28

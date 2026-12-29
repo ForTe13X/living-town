@@ -6,4 +6,13 @@ fn main() {
     // dependency; `asm/rgba_pack_avx2.s` remains archived untouched.
     println!("cargo::rustc-check-cfg=cfg(has_avx2_asm)");
     println!("cargo::rerun-if-changed=build.rs");
+
+    // A low-optimization client can exhaust MSVC's 1 MiB main stack
+    // while registering the renderer. Bevy's worker stack settings
+    // don't affect this thread. Reserve address space only.
+    if std::env::var("PROFILE").as_deref() == Ok("debug")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo::rustc-link-arg-bin=sandbox=/STACK:16777216");
+    }
 }

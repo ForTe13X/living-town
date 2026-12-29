@@ -135,7 +135,7 @@ fn fitted_passenger_halls_keep_all_terminal_approaches_and_queue_bypass() {
     let mut programs = [false; 2];
     let mut headings = BTreeSet::new();
     for seed in [42, 731] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         assert_eq!(
             world.airport_passenger_halls().count(),
             world.airports().len()

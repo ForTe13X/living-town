@@ -40,7 +40,7 @@ impl MaterialExtension for WaterExt {
 
 pub(crate) type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterExt>;
 
-#[derive(ShaderType, Clone, Debug)]
+#[derive(ShaderType, Clone, Debug, PartialEq)]
 pub(crate) struct FacadeGlassParams {
     pub interior_params: Vec4,
     pub reflection_params: Vec4,
@@ -87,7 +87,7 @@ pub(crate) type ParallaxCityFacadeMaterial =
     ExtendedMaterial<StandardMaterial, ParallaxCityFacadeExt>;
 
 /// `v33` Report 48 Layer 3 Bimodal Patchy Rain-Puddle Wetness Uniforms (`patchy_wetness.wesl`).
-#[derive(ShaderType, Clone, Debug)]
+#[derive(ShaderType, Clone, Debug, PartialEq)]
 pub(crate) struct PatchyWetnessParams {
     /// `.x` = wetness `[0..1]`, `.y` = puddle threshold (`0.50..0.64`), `.z` = noise freq (`0.34`), `.w` = puddle albedo dark mult (`0.40`).
     pub wet_params: Vec4,
@@ -161,7 +161,7 @@ pub(crate) type ContinuumPatchyWetnessMaterial =
     ExtendedMaterial<StandardMaterial, ContinuumPatchyWetnessExt>;
 
 /// `v34` World-Space Anti-Immaculate Facade Weathering & Patina Uniforms (`facade_weathering.wesl`).
-#[derive(ShaderType, Clone, Debug)]
+#[derive(ShaderType, Clone, Debug, PartialEq)]
 pub(crate) struct FacadeWeatheringParams {
     /// `.x` = base world_y, `.y` = dirt_skirt_height_m, `.z` = dirt_skirt_strength, `.w` = rain_streak_strength.
     pub skirt_and_streaks: Vec4,
@@ -188,7 +188,7 @@ impl MaterialExtension for FacadeWeatheringExt {
 pub(crate) type FacadeWeatheringMaterial = ExtendedMaterial<StandardMaterial, FacadeWeatheringExt>;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Surface {
+pub(crate) enum Surface {
     Asphalt,
     Concrete,
     Grass,
@@ -485,11 +485,14 @@ impl Surface {
     }
 }
 
-/// Marker attached only when a chunk surface mesh had to fall back to `StandardMaterial`
-/// before `live.surfaces.extended` was ready, allowing `continuum_field` to upgrade it
-/// in-place with zero chunk rebuilds or allocations.
+/// The finish to install as soon as its shared materials exist. This also
+/// covers paved overlays spawned outside the terrain chunk builder.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PendingExtendedSurfaceUpgrade(pub(super) Surface);
+pub(crate) enum PendingExtendedSurfaceUpgrade {
+    Surface(Surface),
+    Flagstone,
+    Cobble,
+}
 
 pub(super) struct ExtendedSurfaceMaterials {
     pub(super) paved_wet: [(Surface, Handle<ContinuumPatchyWetnessMaterial>); 6],
@@ -996,11 +999,7 @@ pub(crate) fn ensure_extended_materials(
             0.5,
             bevy::material::OpaqueRendererMethod::Auto,
         );
-        let thresh = match surface {
-            Asphalt => 0.56,
-            ParkSetts | CornerClaySetts => 0.57,
-            _ => 0.58,
-        };
+        let thresh = puddle_threshold(surface);
         let noise_freq = match surface {
             Asphalt => 0.28,
             ParkSetts | CornerClaySetts => 0.36,
@@ -1090,6 +1089,14 @@ pub(crate) fn ensure_extended_materials(
     });
 }
 
+fn puddle_threshold(surface: Surface) -> f32 {
+    match surface {
+        Asphalt => 0.56,
+        ParkSetts | CornerClaySetts => 0.57,
+        _ => 0.58,
+    }
+}
+
 /// Update live rain puddles, sky Fresnel reflection tints, Ring-1 continuum cell metadata, and
 /// rain-driven facade runoff streaks in-place (`0` material allocations, `0` chunk rebuilds).
 #[allow(clippy::too_many_arguments)]
@@ -1130,51 +1137,43 @@ pub(crate) fn sync_extended_weather_materials(
     };
 
     if let Some(wet_mats) = wet_mats {
-        for (surface, handle) in &ext.paved_wet {
-            if let Some(mut mat) = wet_mats.get_mut(handle) {
-                let base_thresh = match *surface {
-                    Asphalt => 0.56,
-                    ParkSetts | CornerClaySetts => 0.57,
-                    _ => 0.58,
+        // Bevy queues a Modified event on mutable dereference. Build the
+        // complete uniform first, including the rolling field's origin.
+        let mut update =
+            |handle: &Handle<ContinuumPatchyWetnessMaterial>, base_thresh: f32, depth: f32| {
+                let Some(mut mat) = wet_mats.get_mut(handle) else {
+                    return;
                 };
-                // Heavy rain/puddle coverage forms bold organic ~30-42% mirror pools framed by
-                // deep porous wet stone rather than washing out the entire plaza in uniform sheen.
                 let thresh = (base_thresh - 0.08 * cov).clamp(0.49, 0.62);
                 let freq = mat.extension.wet.wet_params.z;
-                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.20);
-                mat.extension.wet.specular_params =
-                    Vec4::new(0.018, 0.50, fresnel_boost, ripple_amp);
-                mat.extension.wet.reflect_tint =
-                    Vec4::new(reflect_rgb.x, reflect_rgb.y, reflect_rgb.z, 0.46);
-                mat.extension.continuum_meta = next_meta;
-            }
+                let params = PatchyWetnessParams {
+                    wet_params: Vec4::new(wet, thresh, freq, 0.20),
+                    specular_params: Vec4::new(0.018, 0.50, fresnel_boost, ripple_amp),
+                    reflect_tint: reflect_rgb.extend(depth),
+                };
+                if mat.extension.wet != params || mat.extension.continuum_meta != next_meta {
+                    mat.extension.wet = params;
+                    mat.extension.continuum_meta = next_meta;
+                }
+            };
+        for (surface, handle) in &ext.paved_wet {
+            update(handle, puddle_threshold(*surface), 0.46);
         }
-        for (handle, base_thresh) in [
-            (&ext.flagstone_2k_wet, 0.57_f32),
-            (&ext.cobble_2k_wet, 0.56_f32),
-        ] {
-            if let Some(mut mat) = wet_mats.get_mut(handle) {
-                let thresh = (base_thresh - 0.08 * cov).clamp(0.49, 0.62);
-                let freq = mat.extension.wet.wet_params.z;
-                mat.extension.wet.wet_params = Vec4::new(wet, thresh, freq, 0.20);
-                mat.extension.wet.specular_params =
-                    Vec4::new(0.018, 0.50, fresnel_boost, ripple_amp);
-                mat.extension.wet.reflect_tint =
-                    Vec4::new(reflect_rgb.x, reflect_rgb.y, reflect_rgb.z, 0.48);
-                mat.extension.continuum_meta = next_meta;
-            }
-        }
+        update(&ext.flagstone_2k_wet, 0.57, 0.48);
+        update(&ext.cobble_2k_wet, 0.56, 0.48);
     }
 
     if let Some(weath_mats) = weath_mats {
         for (surface, handle) in &ext.facade_weathered {
             if let Some(mut mat) = weath_mats.get_mut(handle) {
-                let base_p = default_facade_weathering_params(*surface);
-                mat.extension.weath.skirt_and_streaks.x = local_ground_y;
-                mat.extension.weath.skirt_and_streaks.w =
-                    (base_p.skirt_and_streaks.w + 0.24 * wet).min(0.92);
-                mat.extension.weath.patina_params.w =
-                    (base_p.patina_params.w + 0.14 * wet).min(0.36);
+                let base = default_facade_weathering_params(*surface);
+                let mut next = mat.extension.weath.clone();
+                next.skirt_and_streaks.x = local_ground_y;
+                next.skirt_and_streaks.w = (base.skirt_and_streaks.w + 0.24 * wet).min(0.92);
+                next.patina_params.w = (base.patina_params.w + 0.14 * wet).min(0.36);
+                if mat.extension.weath != next {
+                    mat.extension.weath = next;
+                }
             }
         }
     }
@@ -1369,31 +1368,11 @@ pub(crate) fn apply_weather_wetness(
         if snow_active && surface.receives_winter_snow() {
             continue;
         }
-        if let Some(mut mat) = materials.get_mut(&live.surfaces.standard[surface as usize]) {
+        if let Some(mut mat) = materials.get_mut(&live.surfaces.standard[surface as usize])
+            && (mat.perceptual_roughness != rough || mat.base_color != tint)
+        {
             mat.perceptual_roughness = rough;
             mat.base_color = tint;
-        }
-    }
-}
-
-pub(crate) fn wind_on_water(
-    time: Res<Time>,
-    view: Res<ViewAssets>,
-    mut water_materials: ResMut<Assets<WaterMaterial>>,
-) {
-    if let Some(live) = &view.live {
-        let seconds = time.elapsed_secs_f64();
-        if let Some(mut water) = water_materials.get_mut(&live.surfaces.water) {
-            water.base.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
-                (seconds * 0.025).fract() as f32,
-                (seconds * 0.008).fract() as f32,
-            ));
-        }
-        if let Some(mut pool) = water_materials.get_mut(&live.surfaces.pool_water) {
-            pool.base.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
-                (seconds * 0.014).fract() as f32,
-                (seconds * 0.011).fract() as f32,
-            ));
         }
     }
 }
@@ -1425,9 +1404,14 @@ pub(crate) fn sync_facade_glass_lighting(
         0.0
     };
     let lit_share = if lamps_on { 0.36 + dusk * 0.20 } else { 0.26 };
-    mat.extension.glass.interior_params = Vec4::new(1.85, night_glow, lit_share, 0.0);
     let refl = Vec3::new(0.42, 0.56, 0.76).lerp(Vec3::new(0.06, 0.10, 0.20), dusk);
-    mat.extension.glass.reflection_params = Vec4::new(refl.x, refl.y, refl.z, 0.74 - dusk * 0.32);
+    let glass = FacadeGlassParams {
+        interior_params: Vec4::new(1.85, night_glow, lit_share, 0.0),
+        reflection_params: refl.extend(0.74 - dusk * 0.32),
+    };
+    if mat.extension.glass != glass {
+        mat.extension.glass = glass;
+    }
 }
 
 #[derive(Default)]
@@ -1633,7 +1617,7 @@ impl SurfaceBatches {
                     ChildOf(parent),
                 ));
                 if surface.uses_extended_material() {
-                    ec.insert(PendingExtendedSurfaceUpgrade(surface));
+                    ec.insert(PendingExtendedSurfaceUpgrade::Surface(surface));
                 }
                 ec.id()
             };
@@ -1715,7 +1699,7 @@ pub(super) fn spawn_prebuilt_meshes(
                         ChildOf(parent),
                     ));
                     if surface.uses_extended_material() {
-                        ec.insert(PendingExtendedSurfaceUpgrade(surface));
+                        ec.insert(PendingExtendedSurfaceUpgrade::Surface(surface));
                     }
                     ec.id()
                 }

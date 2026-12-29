@@ -85,6 +85,8 @@ class Drawing:
 
     drive: tuple | None = None
     slide: tuple | None = None
+    # Index of the first optional part fastened to the wall behind the unit.
+    wall: int | None = None
     # Two marks on the elevation in panel order. The cook intersects the
     # finished surface to recover depth, including bevels and switch caps.
     controls: tuple[tuple[int, int], tuple[int, int]] | None = None
@@ -118,11 +120,18 @@ class Drawing:
         self.box("hood", "brass", (x, y + 26, z + 19), (111, 56, 83), 16)
         self.box("lens", "opal", (x, y - 10, z + 23), (98, 27, 66), 11)
 
+    def wall_mount(self):
+        """Keep the lower cabinet and all functional contacts on the floor unit."""
+        if self.wall is not None or not self.parts or self.drive or self.slide:
+            raise ValueError(f"Invalid wall mount in {self.name}")
+        self.wall = len(self.parts)
+
     def runner(self, grip, *, rise=0, extension=0):
         """A lifting shutter or a sliding tray, with travel in millimetres."""
         if (
             self.slide
             or self.drive
+            or self.wall is not None
             or min(rise, extension) < 0
             or bool(rise) == bool(extension)
         ):
@@ -133,7 +142,13 @@ class Drawing:
 
     def spindle(self, pivot, axis, rpm):
         """One independently moving assembly in the same millimetre frame."""
-        if self.slide or self.drive or axis not in (0, 1, 2) or not 0 < abs(rpm) <= 180:
+        if (
+            self.slide
+            or self.drive
+            or self.wall is not None
+            or axis not in (0, 1, 2)
+            or not 0 < abs(rpm) <= 180
+        ):
             raise ValueError(f"Invalid drive in {self.name}")
         moving = Drawing(self.name + "_spindle", self.width, self.depth)
         self.drive = (pivot, axis, rpm, moving)

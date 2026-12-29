@@ -57,91 +57,96 @@ pub(super) enum SiteKey {
     Landmark(LandmarkId),
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct Site {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Site<'a> {
     pub key: SiteKey,
-    pub label: String,
+    pub label: &'a str,
     pub point: Point,
-    pub arrival_portal: Point,
-    pub elevation_m: f32,
-    pub silhouette_height_m: f32,
     pub kind: Option<LandmarkKind>,
-    pub road_connected: bool,
 }
 
-pub(super) fn destinations(region: &RegionalWorld) -> impl Iterator<Item = Site> + '_ {
-    let mut sites: Vec<Site> = Vec::new();
-    // 1. Seed-derived major regional landmarks (`RegionalLandmarkCatalog`): Downtown High-Rise
-    // Skyline, Alpine Citadel, Cable-Stayed Crossing, Grand Central Station, Ferry Piers,
-    // Surface Rail Hubs, and Airfield Terminals. (`SettlementCenter`s are already plotted
-    // directly by the atlas settlement layer and remain pinnable via `[P]` / Right-Click.)
-    for lm in region.landmarks().all() {
-        if lm.kind == LandmarkKind::SettlementCenter || !lm.anchor.in_bounds() {
-            continue;
+impl Site<'_> {
+    /// Resolve the portal and foundation only for a selected marker.
+    pub fn pin(self, region: &RegionalWorld) -> Option<super::PinnedLandmark> {
+        let height = match self.key {
+            SiteKey::Landmark(id) => {
+                return region
+                    .landmark_destination(id)
+                    .map(super::PinnedLandmark::from_regional);
+            }
+            SiteKey::ThirdPlace(_) => 12.0,
+            SiteKey::Infrastructure(_) => 36.0,
+        };
+        Some(super::PinnedLandmark {
+            id: None,
+            kind: self.kind,
+            title: self.label.to_owned(),
+            anchor: self.point,
+            arrival_portal: self.point,
+            elevation_m: region.height_cm(self.point) as f32 * 0.01,
+            silhouette_height_m: height,
+        })
+    }
+
+    pub fn road_connected(self, region: &RegionalWorld) -> bool {
+        match self.key {
+            SiteKey::Landmark(id) => region
+                .landmark_destination(id)
+                .is_some_and(|l| l.road_connected),
+            _ => true,
         }
-        sites.push(Site {
+    }
+}
+
+/// Markers borrow their names. Iterating them never generates arrival routes or grades terrain.
+pub(super) fn destinations(region: &RegionalWorld) -> impl Iterator<Item = Site<'_>> + '_ {
+    // Settlement centers already have a dedicated atlas layer.
+    let landmarks = region
+        .landmark_sites()
+        .iter()
+        .filter(|lm| lm.kind != LandmarkKind::SettlementCenter && lm.anchor.in_bounds())
+        .map(|lm| Site {
             key: SiteKey::Landmark(lm.id),
-            label: lm.title.clone(),
+            label: &lm.title,
             point: lm.anchor,
-            arrival_portal: lm.arrival_portal,
-            elevation_m: lm.elevation_m,
-            silhouette_height_m: lm.silhouette_height_m,
             kind: Some(lm.kind),
-            road_connected: lm.road_connected,
         });
-    }
-    // 2. Named third-place social venues.
-    for place in region.third_places() {
-        if !place.spawn_point.in_bounds() {
-            continue;
-        }
-        let elev = region.height_cm(place.spawn_point) as f32 * 0.01;
-        sites.push(Site {
-            key: SiteKey::ThirdPlace(place.id),
-            label: place.kind.title().to_owned(),
-            point: place.spawn_point,
-            arrival_portal: place.spawn_point,
-            elevation_m: elev,
-            silhouette_height_m: 12.0,
+    let venues = region
+        .third_places()
+        .iter()
+        .filter(|p| p.spawn_point.in_bounds())
+        .map(|p| Site {
+            key: SiteKey::ThirdPlace(p.id),
+            label: p.kind.title(),
+            point: p.spawn_point,
             kind: None,
-            road_connected: true,
         });
-    }
-    // 3. Operational megaproject portals not already covered by a catalog landmark.
-    for project in region
+    let existing = landmarks.clone();
+    let infrastructure = region
         .megaprojects()
         .iter()
-        .filter(|project| matches!(project.state, MegaProjectState::Operational))
-    {
-        let pt = project.portals[0].point;
-        if !pt.in_bounds() {
-            continue;
-        }
-        let already_catalogued = sites.iter().any(|existing| {
-            existing.kind.is_some()
-                && existing
-                    .point
-                    .x
-                    .abs_diff(pt.x)
-                    .max(existing.point.y.abs_diff(pt.y))
-                    <= 128
+        .filter(|p| matches!(p.state, MegaProjectState::Operational))
+        .filter_map(move |project| {
+            let point = project.portals[0].point;
+            if !point.in_bounds()
+                || existing.clone().any(|site| {
+                    site.point
+                        .x
+                        .abs_diff(point.x)
+                        .max(site.point.y.abs_diff(point.y))
+                        <= 128
+                })
+            {
+                return None;
+            }
+            Some(Site {
+                key: SiteKey::Infrastructure(project.id),
+                label: project.kind.label(),
+                point,
+                kind: None,
+            })
         });
-        if already_catalogued {
-            continue;
-        }
-        let elev = region.height_cm(pt) as f32 * 0.01;
-        sites.push(Site {
-            key: SiteKey::Infrastructure(project.id),
-            label: project.kind.label().to_owned(),
-            point: pt,
-            arrival_portal: pt,
-            elevation_m: elev,
-            silhouette_height_m: 36.0,
-            kind: None,
-            road_connected: true,
-        });
-    }
-    sites.into_iter()
+    landmarks.chain(venues).chain(infrastructure)
 }
 
 pub(super) fn blend_observed_density(
@@ -763,12 +768,21 @@ mod tests {
     #[test]
     fn destinations_include_major_regional_landmarks() {
         let region = RegionalWorld::new_v2(573_114).expect("v300 regional world");
-        let list: Vec<Site> = destinations(&region).collect();
-        assert!(
-            list.iter()
-                .any(|s| matches!(s.kind, Some(LandmarkKind::DowntownSkyline))),
-            "destinations must expose Downtown High-Rise Skyline from RegionalLandmarkCatalog"
-        );
+        let list: Vec<_> = destinations(&region).collect();
+        let skyline = list
+            .iter()
+            .find(|s| matches!(s.kind, Some(LandmarkKind::DowntownSkyline)))
+            .expect("downtown skyline");
+        let SiteKey::Landmark(id) = skyline.key else {
+            panic!("skyline marker lost its identity")
+        };
+        let pinned = skyline.pin(&region).expect("marker resolves");
+        let destination = region.landmark_destination(id).expect("landmark available");
+        assert_eq!(pinned.title, skyline.label);
+        assert_eq!(pinned.anchor, skyline.point);
+        assert_eq!(pinned.arrival_portal, destination.arrival_portal);
+        assert_eq!(pinned.elevation_m, destination.elevation_m);
+        assert_eq!(skyline.road_connected(&region), destination.road_connected);
         assert!(
             list.iter().any(|s| matches!(
                 s.kind,

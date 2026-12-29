@@ -617,7 +617,10 @@ def run_step(
 
     t0 = time.perf_counter()
     try:
-        proc = run_command(spec.cmd, cwd=repo, env=env, timeout=spec.timeout_s, transcript=transcript)
+        proc = run_command(
+            spec.cmd, cwd=repo, env=spec.child_env(env, windows=os.name == "nt"),
+            timeout=spec.timeout_s, transcript=transcript,
+        )
         dt = time.perf_counter() - t0
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
         metrics = parse_qa_metrics(combined)
@@ -1191,7 +1194,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     scope = p_ver.add_mutually_exclusive_group()
     scope.add_argument("--tier", type=int, choices=(0, 1, 2), default=0)
     scope.add_argument("--focus", nargs="+", metavar="CRATE::FILTER",
-                       help="Run just the named library test filters, grouped by crate")
+                       help="Group library tests by crate. The Bevy client uses a fast test build.")
+    p_ver.add_argument("--include-ignored", action="store_true",
+                       help="Include opt-in tests such as GPU checks within --focus")
     p_ver.add_argument("--workers", type=int, default=None, help="Override auto-scaled build/rayon workers")
     p_ver.add_argument("--out-dir", type=Path, default=Path("local/evidence/qa"))
 
@@ -1401,9 +1406,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.subcommand == "verify":
         out_dir = (repo / args.out_dir) if not args.out_dir.is_absolute() else args.out_dir
         fab_out = out_dir / "fab_asset_scorecard.json"
+        if args.include_ignored and not args.focus:
+            ap.error("--include-ignored requires --focus")
         if args.focus:
             try:
-                steps = focus_steps(args.focus)
+                steps = focus_steps(args.focus, include_ignored=args.include_ignored)
             except ValueError as exc:
                 ap.error(str(exc))
         else:

@@ -3,8 +3,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use surfaces::SurfaceBatches;
 use worldgen::furnishing::kitchen::{KitchenAccentKind, KitchenFinishTier, KitchenZoneKind};
-use worldgen::storeys::{FloorCellKind, FloorEdgeKind};
-use worldgen::windows::{compact_window_bay, upper_window_face};
+use worldgen::storeys::FloorCellKind;
 
 pub(in crate::assembly_view) fn finishes(
     building: &BuildingPlan,
@@ -45,7 +44,7 @@ pub(in crate::assembly_view) fn floor(
 pub(super) fn accents(
     cmd: &mut Commands,
     (root, section): (Entity, inhabited::Section),
-    (plan, floor, seed): (&BuildingPlan, &FloorPlan, u64),
+    (plan, floor, world): (&BuildingPlan, &FloorPlan, &sandbox_world::Sandbox),
     (assets, meshes, server): (&ViewAssets, &mut Assets<Mesh>, &AssetServer),
     items: &mut Vec<(Point, Entity)>,
 ) {
@@ -61,6 +60,9 @@ pub(super) fn accents(
             KitchenFinishTier::Premium => ([0.81, 0.77, 0.65], [0.42, 0.30, 0.20]),
         };
         for accent in &program.accents {
+            let Some(span) = opaque_span(plan, floor, world, accent.inside, accent.facing) else {
+                continue;
+            };
             let at = section.base(
                 StoreyPosition {
                     point: accent.inside,
@@ -88,7 +90,6 @@ pub(super) fn accents(
                     ChildOf(bay),
                 ))
                 .id();
-            let span = opaque_span(plan, floor, seed, accent.inside, accent.facing);
             if lined.insert((accent.facing, span.0, span.1)) {
                 let mut frame = Batch::default();
                 let centre = span.2;
@@ -132,35 +133,23 @@ pub(super) fn accents(
 fn opaque_span(
     plan: &BuildingPlan,
     floor: &FloorPlan,
-    seed: u64,
+    world: &sandbox_world::Sandbox,
     inside: Point,
     facing: u8,
-) -> (Point, Point, f32, f32) {
+) -> Option<(Point, Point, f32, f32)> {
     let side = usize::from((facing + 2) % 4);
     let (dx, dz) = SIDES[side];
     let at = |offset| Point::new(inside.x + dz * offset, inside.y - dx * offset);
     let behind = |p: Point| Point::new(p.x + dx, p.y + dz);
     let edge_backed = floor.edge_between(inside, behind(inside)).is_some();
     let solid = |p| {
-        if floor.cell(p) != Some(FloorCellKind::Room(RoomKind::Kitchen)) {
-            return false;
-        }
-        let wall = behind(p);
-        let backed = match floor.edge_between(p, wall).map(|e| e.kind) {
-            Some(FloorEdgeKind::Wall) => edge_backed,
-            None => !edge_backed && floor.cell(wall) == Some(FloorCellKind::Wall),
-            _ => false,
-        };
-        backed
-            && !upper_window_face(plan, floor.level, p, (dx, dz)).map_or_else(
-                || {
-                    floor.cell(behind(wall)).is_none()
-                        && (compact_window_bay(floor, wall, side).is_some()
-                            || plan.domestic_window_side(seed, floor, wall) == Some((dx, dz)))
-                },
-                |window| window.is_some(),
-            )
+        floor.cell(p) == Some(FloorCellKind::Room(RoomKind::Kitchen))
+            && floor.edge_between(p, behind(p)).is_some() == edge_backed
+            && interior_light::solid_backing(world, plan, floor, p, (dx, dz))
     };
+    if !solid(inside) {
+        return None;
+    }
     let reach = |sign| {
         (1..)
             .take_while(|distance| {
@@ -174,10 +163,10 @@ fn opaque_span(
     };
     let left = -reach(-1);
     let right = reach(1);
-    (
+    Some((
         at(left),
         at(right),
         0.5 * (left + right) as f32,
         (right - left) as f32 + 0.997,
-    )
+    ))
 }

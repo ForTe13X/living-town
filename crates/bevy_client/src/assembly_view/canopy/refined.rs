@@ -108,18 +108,7 @@ struct Spray {
 
 impl Spray {
     fn draw(&self, mesh: &mut Sprays, limits: Limits) {
-        self.arc(mesh, limits, 0.12, 0.18);
-    }
-
-    /// Two curved segments per leafy fan, shared between detail levels.
-    /// Adjacent forks roll in different directions, exposing the silhouette
-    /// from below while leaving gaps between the main branches.
-    fn leafy(&self, mesh: &mut Sprays, limits: Limits) {
-        let phase = (self.root.y * 1.8 + self.yaw * 2.34).sin();
-        self.arc(mesh, limits, 0.26 + 0.09 * phase, 0.40 + 0.14 * phase);
-    }
-
-    fn arc(&self, mesh: &mut Sprays, limits: Limits, arch: f32, roll: f32) {
+        let (arch, roll) = (0.12, 0.18);
         let out = direction(self.yaw);
         let across = direction(self.yaw + FRAC_PI_2);
         let bend = 0.09 * self.yaw.sin();
@@ -144,13 +133,103 @@ impl Spray {
                 mesh.uv.push([(side + 1.) * 0.5, 1. - t]);
                 mesh.normals.push(normal.to_array());
                 mesh.tints.push(color(
-                    [0.93 + 0.07 * t, 1., 0.91 - 0.05 * t],
-                    self.shade * (0.88 + 0.12 * t),
+                    [0.89 + 0.09 * t, 0.97 + 0.03 * t, 0.94 - 0.04 * t],
+                    self.shade * (0.71 + 0.29 * t),
                 ));
             }
         }
         mesh.indices
             .extend([0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4].map(|i| i + first));
+    }
+
+    // A fan of four triangles shares the twig itself. Shortening the outer
+    // veins clips the two empty corners, while their unequal drop keeps
+    // the spray visible from the side.
+    fn leafy(&self, mesh: &mut Sprays, limits: Limits, leaf: &LeafProfile) {
+        let out = direction(self.yaw);
+        let across = direction(self.yaw + FRAC_PI_2);
+        let phase = (self.root.y * 2.9 + self.yaw * 2.34).sin();
+        let twist = (3.0 * self.yaw - self.root.y).cos();
+        let peak = leaf.peak + 0.069 * phase;
+        let lean = (self.root.y * 3.7 + self.yaw).cos();
+        let first = mesh.positions.len() as u32;
+        for ((side, t), &uv) in [
+            (0.0_f32, 0.0_f32),
+            (-1., 0.12),
+            (-0.96, 0.87),
+            (0., 1.),
+            (0.96, 0.87),
+            (1., 0.12),
+        ]
+        .into_iter()
+        .zip(leaf.uv)
+        {
+            let radius = side.abs();
+            let lift = peak * (0.47 * t - radius * (0.58 + 0.23 * t))
+                + side * (0.31 * twist * t + 0.13 * phase - 0.19 * side * phase * t);
+            let tip = t * (1. + side * 0.15 * phase) + radius * 0.055 * (2. * t - 1.);
+            let point = self.root
+                + out * (self.reach * tip)
+                + across * (self.width * (side * (0.43 + 0.25 * t) + t * 0.13 * phase))
+                + Vec3::Y * (self.rise * t + lift * self.width + t * 0.45 * lean);
+            let normal = (Vec3::Y * (1. - radius * 0.35)
+                + out * (0.84 * t - 0.31 - 0.24 * self.rise)
+                + across * (side * 0.47 - 0.28 * twist))
+                .normalize();
+            mesh.positions.push(limits.keep(point).to_array());
+            mesh.uv.push(uv);
+            mesh.normals.push(normal.to_array());
+            mesh.tints.push(color(
+                [0.82 + 0.13 * t, 0.96 + 0.04 * t, 0.95],
+                self.shade * (0.68 + 0.26 * t + 0.18 * lift + 0.12 * phase),
+            ));
+        }
+        mesh.indices
+            .extend([0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 5, 4].map(|i| i + first));
+    }
+}
+
+// The source stem is off-centre in the oak. Keep it on the twig and
+// leave the cutout to describe the lobes instead of slicing them off
+// at the straight edges of the mesh. Each row follows the fan winding.
+const OAK_SPRAY: [[f32; 2]; 6] = [
+    [0.412, 0.988],
+    [0.001, 0.94],
+    [0.001, 0.001],
+    [0.427, 0.001],
+    [0.999, 0.001],
+    [0.999, 0.86],
+];
+const BIRCH_SPRAY: [[f32; 2]; 6] = [
+    [0.495, 0.989],
+    [0.086, 0.891],
+    [0.086, 0.001],
+    [0.485, 0.001],
+    [0.867, 0.001],
+    [0.867, 0.824],
+];
+
+struct LeafProfile {
+    width: f32,
+    peak: f32,
+    uv: &'static [[f32; 2]; 6],
+}
+
+impl LeafProfile {
+    fn new(oak: bool, lod: Lod) -> Self {
+        let (width, peak) = match (oak, lod) {
+            (true, Lod::Near) => (0.965, 0.238),
+            (true, Lod::Mid) => (1.497, 0.36),
+            (true, Lod::Far) => (1.390, 0.36),
+            (false, Lod::Near) => (0.768, 0.238),
+            (false, Lod::Mid) => (1.432, 0.404),
+            (false, Lod::Far) => (1.354, 0.404),
+        };
+        Self {
+            width,
+            peak,
+            uv: if oak { &OAK_SPRAY } else { &BIRCH_SPRAY },
+        }
     }
 }
 
@@ -462,6 +541,7 @@ fn build(
             );
         }
     }
+    let leaf = LeafProfile::new(oak, lod);
     for (i, &branch) in profile.iter().enumerate() {
         let yaw = phase + i as f32 * 2.39996;
         let (yaw, (start, reach, rise)) = if let Some(form) = form {
@@ -485,15 +565,8 @@ fn build(
         } else {
             bark.tube(&bough, if near { 7 } else { 5 }, yaw, 0.91, limits);
         }
-        let bulk = if near {
-            1.0
-        } else if far {
-            1.32
-        } else {
-            1.17
-        };
         let leaf_width =
-            (if oak { 1.12 } else { 0.86 }) * (1.19 - 0.32 * start) * crown_spread * bulk;
+            (if oak { 1.12 } else { 0.86 }) * (1.19 - 0.32 * start) * crown_spread * leaf.width;
         let leaf_reach = (if oak { 0.93 } else { 0.76 }) * crown_spread;
         for fork in [-1., 1.] {
             let twig_yaw = yaw + fork * (0.88 + 0.11 * yaw.cos());
@@ -521,7 +594,7 @@ fn build(
                     rise: if oak { -0.25 } else { -0.39 },
                     shade: 0.74,
                 }
-                .leafy(&mut crown, limits);
+                .leafy(&mut crown, limits, &leaf);
                 Spray {
                     root: tiplet,
                     yaw: twig_yaw - fork * 0.79,
@@ -530,7 +603,7 @@ fn build(
                     rise: 0.47 + 0.21 * twig_yaw.cos(),
                     shade: 0.98,
                 }
-                .leafy(&mut crown, limits);
+                .leafy(&mut crown, limits, &leaf);
             } else if !far && fork > 0. {
                 bark.tube(&[(crotch, 0.026), (twig, 0.004)], 3, twig_yaw, 0.87, limits);
             }
@@ -544,7 +617,7 @@ fn build(
                     + 0.29 * (yaw + fork * 1.34).sin(),
                 shade: 0.88 + 0.12 * start,
             }
-            .leafy(&mut crown, limits);
+            .leafy(&mut crown, limits, &leaf);
         }
         Spray {
             root: elbow.lerp(tip, 0.68),
@@ -554,7 +627,7 @@ fn build(
             rise: (if oak { 0.48 } else { 0.23 }) + 0.20 * yaw.cos(),
             shade: 1.,
         }
-        .leafy(&mut crown, limits);
+        .leafy(&mut crown, limits, &leaf);
         if near {
             Spray {
                 root: elbow,
@@ -564,7 +637,7 @@ fn build(
                 rise: 0.27,
                 shade: 0.76 + 0.17 * start,
             }
-            .leafy(&mut crown, limits);
+            .leafy(&mut crown, limits, &leaf);
         }
     }
     let crest = if near { 8 } else { 5 };
@@ -577,7 +650,7 @@ fn build(
             rise: 0.43 + 0.17 * i as f32 / crest as f32,
             shade: 0.91 + 0.08 * i as f32 / crest as f32,
         }
-        .leafy(&mut crown, limits);
+        .leafy(&mut crown, limits, &leaf);
     }
     (bark.mesh(), crown.mesh())
 }
@@ -844,56 +917,10 @@ pub(super) fn street_elm(variant: usize, lod: Lod) -> (Mesh, Mesh, f32) {
 /// Straight tapered reddish-brown trunk with whorled conical evergreen needle boughs.
 pub(super) fn conifer_model(style: u8, variant: usize, lod: Lod) -> (Mesh, Mesh) {
     let spread = (variant as f32 - 1.0) * 0.14;
-    let (height, base_r, crown_start, crown_r, tiers, bough_droop): (
-        f32,
-        f32,
-        f32,
-        f32,
-        usize,
-        f32,
-    ) = match style {
-        0 => (
-            8.8 + spread * 1.4,
-            0.22,
-            0.24,
-            2.55 + spread * 0.32,
-            if lod == Lod::Near {
-                11
-            } else if lod == Lod::Mid {
-                7
-            } else {
-                4
-            },
-            -0.16_f32,
-        ), // MontanePine (tall timber trunk, dense interlocking upper crown)
-        2 => (
-            7.6 + spread * 1.1,
-            0.18,
-            0.12,
-            1.65 + spread * 0.18,
-            if lod == Lod::Near {
-                13
-            } else if lod == Lod::Mid {
-                8
-            } else {
-                4
-            },
-            -0.36_f32,
-        ), // AlpineFir (full snow-shedding evergreen spire)
-        _ => (
-            8.2 + spread * 1.2,
-            0.20,
-            0.15,
-            2.18 + spread * 0.25,
-            if lod == Lod::Near {
-                12
-            } else if lod == Lod::Mid {
-                8
-            } else {
-                4
-            },
-            -0.28_f32,
-        ), // Spruce (classic full mountain conifer pyramid)
+    let (height, base_r, crown_start, crown_r, bough_droop) = match style {
+        0 => (8.8 + spread * 1.4, 0.22, 0.24, 2.55 + spread * 0.32, -0.16),
+        2 => (7.6 + spread * 1.1, 0.18, 0.12, 1.65 + spread * 0.18, -0.36),
+        _ => (8.2 + spread * 1.2, 0.20, 0.15, 2.18 + spread * 0.25, -0.28),
     };
     let limits = Limits {
         radius: crown_r * 1.25,
@@ -931,44 +958,94 @@ pub(super) fn conifer_model(style: u8, variant: usize, lod: Lod) -> (Mesh, Mesh)
         limits,
     );
 
-    let per_whorl = match lod {
-        Lod::Near => 6usize,
-        Lod::Mid => 4,
-        Lod::Far => 3,
+    // Six directions in each whorl. Keep the three load-bearing limbs at
+    // each distance and widen them slightly to cover the missing twigs.
+    const FORKS: [f32; 6] = [0., 2., 4., 1., 3., 5.];
+    let (count, segments, width) = match lod {
+        Lod::Near => (6, 2, 0.94),
+        Lod::Mid => (5, 1, 1.0),
+        Lod::Far => (3, 1, 1.16),
     };
+    let tiers = 8;
+    let phase0 = variant as f32 * 2.79 + style as f32 * 1.15;
     for tier in 0..tiers {
-        let f = tier as f32 / (tiers.saturating_sub(1).max(1)) as f32;
-        let y = height * (crown_start + f * (0.96 - crown_start));
-        // Conical taper: wide lower boughs narrowing cleanly to an apical leader spire.
-        let cone = (1.0 - f * 0.84).powf(0.88);
-        let reach = crown_r * cone;
-        let center = Vec3::new(lean_x * (y / height), y, lean_z * (y / height));
-        let whorl_phase = tier as f32 * 0.78 + variant as f32 * 0.61;
-        let count = if tier + 1 == tiers { 3 } else { per_whorl };
-        for i in 0..count {
-            let yaw = whorl_phase + i as f32 * TAU / count as f32;
-            let shade = 0.72 + 0.28 * f + 0.06 * (yaw + tier as f32).sin();
-            Spray {
-                root: center + direction(yaw) * (base_r * (1.0 - 0.6 * f)),
-                yaw,
-                width: (reach * 0.92).max(0.42),
-                reach: reach.max(0.36),
-                rise: bough_droop * reach + f * 0.28,
-                shade,
+        let f = tier as f32 / (tiers - 1) as f32;
+        let leader = f.powi(3);
+        let y = height * (crown_start + 0.068 + f * (0.805 - crown_start) + 0.183 * f * (1. - f));
+        let reach = crown_r * (1.0 - f * 0.91).powf(0.60);
+        let whorl_phase = tier as f32 * 0.765 + phase0 + (phase0 + tier as f32 * 1.7).cos() * 0.18;
+        for (i, &fork) in FORKS.iter().take(count).enumerate() {
+            let theta = whorl_phase + fork * (TAU / 6.);
+            let phase = (theta * 3.74 + tier as f32 * 5.2).sin();
+            let twist = (theta * 5.61 + tier as f32 * 1.67).cos();
+            let yaw = theta + 0.17 * phase;
+            let dir = direction(yaw);
+            let across = direction(yaw + FRAC_PI_2);
+            let secondary = i >= 3;
+            let len = reach * (1.03 + phase * 0.13) * if secondary { 0.74 } else { 1.0 };
+            let root = Vec3::new(lean_x, height, lean_z) * (y / height)
+                + Vec3::Y
+                    * ((0.21 * twist + if secondary { 0.22 } else { 0. }) * (1. - leader * 0.2));
+            let shade = 0.48 + 0.26 * f + 0.093 * phase + spread * 0.3;
+            let roll = (0.66 + 1.25 * f) * (0.91 * twist + 0.38 * phase) * (1. - leader * 0.29);
+            let wing = (across + (Vec3::Y + dir * 0.33) * roll).normalize();
+            let span =
+                width * (reach * 0.49 + 0.86 - 0.14 * leader) * if secondary { 0.75 } else { 1.0 };
+            let rise = (bough_droop + phase * 0.16 - 0.09) * len - 0.22
+                + 0.19 * twist
+                + leader * (1.48 + if i == 0 { 0.41 } else { -0.07 + 0.35 * phase });
+            // Account for the low edge of a rolled spray, not just its centre.
+            let rise = rise.max(0.25 + wing.y.abs() * span - root.y);
+            // A bent strip near the camera becomes one tilted quad at distance.
+            // Keep the stem on the trunk and mirror the UVs about the midrib.
+            let flip = if twist > 0. { 1. } else { -1. };
+            let k = leaves.positions.len() as u32;
+            for line in 0..=segments {
+                let t = line as f32 / segments as f32;
+                let bow = 4. * t * (1. - t);
+                let p = root
+                    + dir * (len * t)
+                    + Vec3::Y * (rise * t - len * (0.09 - phase * 0.05) * bow)
+                    + across * (len * t * t * 0.12 * twist);
+                let half_width = span * (0.67 + (0.23 - 0.24 * leader) * t + 0.045 * bow);
+                // Match the envelope of the needle spray. Trim empty corners
+                // in UV and model space together, keeping the midrib fixed.
+                // The close strip has a middle row to support a wider shelf.
+                let radius = if segments == 2 {
+                    0.222 + 0.06 * t + 0.085 * bow
+                } else {
+                    0.266 + 0.072 * t
+                };
+                let offset = 0.02 - 0.04 * t;
+                for side in [-1., 1.] {
+                    let sample = side * radius + flip * offset;
+                    let q = limits.keep(p + wing * (sample * (half_width / 0.35)));
+                    let normal =
+                        (Vec3::Y + dir * (0.21 + t * 0.53) + across * (side * 0.37)).normalize();
+                    leaves.positions.push(q.to_array());
+                    leaves.normals.push(normal.to_array());
+                    leaves.uv.push([0.5 + sample * flip, 0.904 - t * 0.85]);
+                    leaves
+                        .tints
+                        .push(color([0.96, 1., 0.86], shade * (0.78 + 0.33 * t)));
+                }
+                if line > 0 {
+                    let a = k + (line - 1) * 2;
+                    leaves.indices.extend([a, a + 1, a + 3, a, a + 3, a + 2]);
+                }
             }
-            .draw(&mut leaves, limits);
         }
     }
-    // Warm reddish-brown conifer bark & deep forest evergreen needle tint.
+
     for tint in &mut bark.surface.tints {
         tint[0] *= 0.82;
         tint[1] *= 0.68;
         tint[2] *= 0.58;
     }
     let needle_rgb = match style {
-        0 => [0.54, 0.74, 0.46], // Montane pine warm emerald
-        2 => [0.42, 0.62, 0.56], // Cold blue-green alpine fir
-        _ => [0.44, 0.68, 0.48], // Deep spruce green
+        0 => [0.38, 0.61, 0.39], // Montane pine warm emerald
+        2 => [0.31, 0.48, 0.47], // Cold blue-green alpine fir
+        _ => [0.32, 0.51, 0.40], // Deep spruce green
     };
     for tint in &mut leaves.tints {
         tint[0] *= needle_rgb[0];

@@ -1,6 +1,7 @@
 """Build original bark and birch leaf maps for the regional tree meshes.
 
-Regenerate with python tools/art_pipeline/build_tree_materials.py.
+For the game material run python tools/art_pipeline/compile_assets.py --birch-only.
+This script also supports rebuilding the original standalone RGBA8 maps.
 Requires NumPy, zstandard and Pillow, including for the archived oak image.
 """
 
@@ -13,6 +14,7 @@ from PIL import Image, ImageDraw
 from build_ground_soils import (
     SIZE, halve, linear_to_srgb, local_patch, noise, rgba, srgb_to_linear, write_ktx2,
 )
+from foliage_mips import spray_from_rgba
 
 
 def oak_bark():
@@ -78,7 +80,7 @@ def birch_leaf(canvas, rng, origin, direction, length, half_width):
     across = np.array([-along[1], along[0]])
     radius = length + 1.0
     x0, y0 = np.maximum(np.floor(origin - radius).astype(int), 0)
-    x1, y1 = np.minimum(np.ceil(origin + radius).astype(int), SIZE)
+    x1, y1 = np.minimum(np.ceil(origin + radius).astype(int), canvas.shape[0])
     image = canvas[y0:y1, x0:x1]
     points = np.stack(np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5), axis=-1)
     offset = points - origin
@@ -93,7 +95,7 @@ def birch_leaf(canvas, rng, origin, direction, length, half_width):
     if not alpha.any():
         return
     cross = abs(s) / half_width
-    midrib = np.exp(-(s / 0.59) ** 2) * (1 - p)
+    midrib = np.exp(-(s / (0.59 * canvas.shape[0] / 512)) ** 2) * (1 - p)
     veins = np.maximum(0, np.cos((p - 0.19 * cross) * 41.0)) ** 20 * (1 - cross.clip(0, 1))
     lamina = rng.uniform(0.86, 1.14) + 0.10 * np.sin(np.pi * p) - 0.19 * cross
     lamina += 0.072 * np.sign(s) + 0.06 * rng.random(t.shape)
@@ -108,70 +110,82 @@ def birch_leaf(canvas, rng, origin, direction, length, half_width):
     image[..., 3] = total_alpha
 
 
-def birch_spray():
+def birch_spray(size=SIZE):
+    """One hanging spray in the tree mesh's UV frame, from trunk to twigs.
+
+    Lay out the branches before shading any leaves. Pigment noise consumes a
+    different number of samples at different resolutions.
+    """
     rng = np.random.default_rng(916872)
-    trunk = Image.new("RGBA", (SIZE, SIZE))
+    scale = size / 512
+    trunk = Image.new("RGBA", (size, size))
     draw = ImageDraw.Draw(trunk)
-    stem = np.array([[256, 510], [237, 424], [246, 326], [252, 220], [239, 123], [260, 36]])
-    for i, (start, end) in enumerate(zip(stem[:-1], stem[1:])):
-        draw.line((tuple(start), tuple(end)), fill=(99, 76, 45, 255), width=7 - i)
     leaves = []
-    for branch in range(11):
-        pos = 4.70 - 0.36 * branch
+
+    def stroke(points, width, colour=(101, 86, 52, 255)):
+        draw.line([tuple(p * scale) for p in points], fill=colour, width=max(1, round(width * scale)))
+
+    def leaf(point, angle, length):
+        # Shorten shoots before crossing the sheet edge. Include the
+        # leaf's half-width and a border for the filtered cutout.
+        dx, dy = np.cos(angle), np.sin(angle)
+        x, y = point
+        length = min(
+            length,
+            (x - 54 if dx < 0 else 431 - x) / (abs(dx) + 0.32 * abs(dy)),
+            (y - 15 if dy < 0 else 431 - y) / (abs(dy) + 0.32 * abs(dx)),
+        )
+        if length > 11:
+            length *= scale
+            leaves.append((point * scale, angle, length, rng.uniform(0.23, 0.32) * length))
+
+    stem = np.array([[253, 509], [237, 424], [246, 326], [252, 220], [239, 123], [260, 36]])
+    for i, pair in enumerate(zip(stem[:-1], stem[1:])):
+        stroke(pair, 7 - i, (99, 76, 45, 255))
+
+    for branch in range(16):
+        frac = branch / 15
+        pos = 4.61 - 3.31 * frac + rng.uniform(-0.07, 0.07)
         index = int(pos)
         base = stem[index] + (pos - index) * (stem[index + 1] - stem[index])
         side = -1 if branch % 2 else 1
-        reach = (90 + 81 * np.sin(np.pi * branch / 11)) * rng.uniform(0.83, 1.13)
-        tip = base + np.array([side * reach, -rng.uniform(25, 60)])
-        elbow = base + (tip - base) * 0.50 + np.array([0, -14])
+        reach = (85 + 63 * np.sin(np.pi * frac)) * rng.uniform(0.82, 1.11)
+        tip = base + np.array([side * reach, -rng.uniform(18, 49)])
+        elbow = (base + tip) * 0.5 + np.array([0, -rng.uniform(7, 22)])
+
         def twig(t):
             return (1 - t) ** 2 * base + 2 * t * (1 - t) * elbow + t * t * tip
 
-        draw.line([tuple(twig(t)) for t in np.linspace(0, 1, 12)], fill=(101, 86, 52, 255), width=3)
-        for leaf in range(8):
-            t = 0.12 + leaf * 0.114
-            angle = (-0.78 if leaf % 2 == 0 else 0.68) + rng.uniform(-0.28, 0.28)
+        stroke((twig(t) for t in np.linspace(0, 1, 12)), 3)
+        for i in range(10):
+            t = 0.07 + i * (0.93 / 9)
+            angle = (-0.93 if i % 2 == 0 else 0.76) + rng.uniform(-0.38, 0.38)
             angle = angle if side > 0 else np.pi - angle
-            size = rng.uniform(36, 67) * (1.09 - 0.27 * t)
-            leaves.append((twig(t), angle, size, rng.uniform(0.23, 0.32) * size))
-    for index in range(4):
-        leaves.append((stem[-2] + [index * 7 - 9, -index * 23], -1.35 + 0.34 * (index % 2), 49, 14))
+            leaf(twig(t), angle, rng.uniform(38, 69) * 1.03 * (1.13 - 0.23 * t))
+
+        # Smaller shoots break the parallel comb of primary leaves.
+        for i in range(2):
+            fork = twig(0.24 + (i + rng.uniform(0.1, 0.9)) * 0.34)
+            angle = (-1.34 if (branch + i) % 2 == 0 else 1.04) + rng.uniform(-0.32, 0.32)
+            angle = angle if side > 0 else np.pi - angle
+            off = np.array([np.cos(angle), np.sin(angle)]) * rng.uniform(23, 42)
+            end = np.clip(fork + off, [57, 19], [429, 425])
+            stroke([fork, end], 1.9)
+            for turn in [-0.62, 0.05, 0.75]:
+                leaf(end, angle + turn, rng.uniform(30, 50) * 1.03)
+
+    for i in range(7):
+        start = stem[-2] + (stem[-1] - stem[-2]) * ((i + 1) / 8)
+        leaf(start, -1.57 + (-1)**i * (0.4 + 0.5 * rng.random()), rng.uniform(38, 61))
     pixels = np.asarray(trunk, dtype=np.float32) / 255
-    for leaf in leaves:
-        birch_leaf(pixels, rng, *leaf)
+    for args in leaves:
+        birch_leaf(pixels, rng, *args)
     return pixels
 
 
-def average2(values):
-    size = values.shape[0] // 2
-    return values.reshape(size, 2, size, 2, -1).mean(axis=(1, 3))
+def birch_rgba(size):
+    return np.rint(np.clip(birch_spray(size), 0.0, 1.0) * 255.0).astype(np.uint8)
 
-
-def spray_mips(pixels):
-    alpha = pixels[..., 3:4]
-    premul = srgb_to_linear(pixels[..., :3]) * alpha
-    coverage = float((alpha >= 0.38).mean())
-    levels = []
-    while True:
-        side = alpha.shape[0]
-        default = np.array([0.17, 0.22, 0.067], dtype=np.float32)
-        rgb = np.divide(premul, alpha, out=np.broadcast_to(default, premul.shape).copy(), where=alpha > 1e-6)
-        # Preserve the cutout footprint as blades approach subpixel size.
-        low, high = 0.85, 1.6
-        if 8 <= side < SIZE:
-            for _ in range(10):
-                scale = (low + high) * 0.5
-                if (alpha * scale >= 0.38).mean() < coverage:
-                    low = scale
-                else:
-                    high = scale
-        else:
-            high = 1.0
-        output = np.concatenate((linear_to_srgb(rgb), alpha * high), axis=2)
-        levels.append((output.clip(0, 1) * 255).round().astype(np.uint8))
-        if side == 1:
-            return levels
-        alpha, premul = average2(alpha), average2(premul)
 
 
 def build(output, oak_source):
@@ -190,8 +204,9 @@ def build(output, oak_source):
         oak = Image.open(oak_source).convert("RGBA")
     if oak.size != (SIZE, SIZE):
         oak = oak.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
-    for name, pixels in (("oak", np.asarray(oak, dtype=np.float32) / 255), ("birch", birch_spray())):
-        write_ktx2(output / f"{name}-spray.ktx2", spray_mips(pixels), True, writer=writer)
+    for name, pixels in (("oak", np.asarray(oak)), ("birch", birch_rgba(SIZE))):
+        levels = spray_from_rgba(pixels, 0.88, 0.36)
+        write_ktx2(output / f"{name}-spray.ktx2", levels["Diffuse"], True, writer=writer)
 
 
 if __name__ == "__main__":

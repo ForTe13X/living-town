@@ -3,7 +3,6 @@
 //! the intervening floor. Steering resolves every proposed step, including
 //! distant residents and accelerated updates.
 mod batch;
-mod surface;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -14,7 +13,6 @@ use crate::{
     storey::FloorLeg,
 };
 use smallvec::SmallVec;
-pub(crate) use surface::WalkingCosts;
 use worldgen::{Point, storeys::StoreyPosition};
 
 #[derive(Clone, Debug)]
@@ -258,8 +256,10 @@ impl Sandbox {
             )
             .unwrap_or_default();
         }
+        let mut costs = self.routines.walking_costs.take().unwrap_or_default();
+        costs.sync(self);
         if here.level != 0 {
-            return local_astar_toward_weighted(
+            let path = local_astar_toward_weighted(
                 here.point,
                 goal,
                 false,
@@ -268,11 +268,12 @@ impl Sandbox {
                 nav::SIDEWALK_BASE_STEP_COST,
                 None,
                 |a, b| {
-                    let step = self.signed_step_cost(Some(agent), a, b, here.level)?;
+                    let step = costs.floor_cost(self, agent, a, b, here.level)?;
                     Some(step + if waiting(b) { 24 } else { 0 })
                 },
-            )
-            .unwrap_or_default();
+            );
+            self.routines.walking_costs = Some(costs);
+            return path.unwrap_or_default();
         }
         // Aim at the actual threshold first. An outdoor search should not
         // spend its expansion budget exploring the outside of the back wall.
@@ -299,8 +300,6 @@ impl Sandbox {
                     .next()
             })
             .flatten();
-        let mut costs = self.routines.walking_costs.take().unwrap_or_default();
-        costs.sync(self);
         let path = nav::grid::street_leg(
             here.point,
             target,
@@ -481,7 +480,7 @@ impl Sandbox {
         {
             // A parked car, lock or change of custody invalidated this edge.
             if let Some(costs) = self.routines.walking_costs.as_mut() {
-                costs.invalidate(here.point);
+                costs.invalidate(here);
             }
             self.blocked_journey(agent, trip, path);
             return;

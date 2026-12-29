@@ -2,9 +2,7 @@
 //! queries or extra entity components run in the ordinary game.
 use super::{
     distant_lod::{self, DistantLodState, LodRing},
-    forest_aggregate::{
-        self, FOREST_INDEX_STRIDE_BYTES, FOREST_TILE_GRID_L1, FOREST_VERTEX_STRIDE_BYTES,
-    },
+    forest_aggregate::{self, FOREST_TILE_GRID_L1},
     outdoors::GrassWindMaterial,
 };
 use bevy::prelude::*;
@@ -12,7 +10,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+mod footprint;
+pub(crate) use footprint::RouteView;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Layer {
     Blades,
     Cards,
@@ -75,6 +77,7 @@ impl Totals {
 #[derive(Default, Serialize)]
 struct Sample {
     frame: u32,
+    scene: Scene,
     blades: Totals,
     cards: Totals,
     bark: Totals,
@@ -86,7 +89,19 @@ struct Sample {
     estimated_stems: u64,
     tile_area_km2: f64,
     pending_tiles: usize,
+    queued_tiles: Option<usize>,
+    horizon_sectors: usize,
     census_us: u64,
+}
+
+/// Meshes competing for the same visibility pass, including non-vegetation.
+/// Changes are for this frame only, not accumulated since the previous census.
+#[derive(Default, Serialize)]
+struct Scene {
+    meshes: u32,
+    visible: u32,
+    changed_meshes: u32,
+    changed_bounds: u32,
 }
 
 impl Sample {
@@ -144,11 +159,51 @@ fn classify(
     }
 }
 
+/// Observe the queue every rendered frame. The much heavier mesh inventory
+/// runs only four times a second and can miss both completion and refill.
+#[derive(Default, Serialize)]
+struct TerrainClock {
+    #[serde(skip)]
+    start: Option<Duration>,
+    elapsed_us: u64,
+    known_us: u64,
+    busy_us: u64,
+    first_idle_us: Option<u64>,
+    idle_since_us: Option<u64>,
+    outstanding: Option<usize>,
+    peak: usize,
+}
+
+impl TerrainClock {
+    fn record(&mut self, now: Duration, outstanding: Option<usize>) {
+        let start = *self.start.get_or_insert(now);
+        let elapsed = now.saturating_sub(start).as_micros() as u64;
+        let delta = elapsed.saturating_sub(self.elapsed_us);
+        // Attribute the interval to the queue observed at its start.
+        if let Some(previous) = self.outstanding {
+            self.known_us += delta;
+            if previous > 0 {
+                self.busy_us += delta;
+            }
+        }
+        self.elapsed_us = elapsed;
+        self.outstanding = outstanding;
+        if outstanding == Some(0) {
+            self.first_idle_us.get_or_insert(elapsed);
+            self.idle_since_us.get_or_insert(elapsed);
+        } else {
+            self.idle_since_us = None;
+            self.peak = self.peak.max(outstanding.unwrap_or_default());
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct Census {
     samples: Vec<Sample>,
     frame: u32,
     next: Duration,
+    terrain: TerrainClock,
 }
 
 impl Census {
@@ -167,6 +222,7 @@ impl Census {
                 "all_slots_bytes_with_allowance": distant_lod::FOREST_ALL_SLOTS_BYTES,
                 "budget_bytes": forest_aggregate::DEFAULT_FOREST_VRAM_BUDGET_BYTES,
             },
+            "terrain_clock":self.terrain,
             "samples":self.samples
         })
     }
@@ -177,13 +233,24 @@ fn measure(
     observation: Res<crate::site_observation::Observation>,
     clock: Res<Time<Real>>,
     plants: Query<(&Mesh3d, &Cost, &ViewVisibility)>,
-    visible: Query<&ViewVisibility>,
+    scene: Query<(
+        Ref<Mesh3d>,
+        &ViewVisibility,
+        Option<Ref<bevy::camera::primitives::Aabb>>,
+    )>,
     state: Option<Res<DistantLodState>>,
 ) {
     if !observation.render_ready() {
         return;
     }
     census.frame += 1;
+    let pending = state
+        .as_deref()
+        .map_or(0, |s| s.inflight_len() + s.ready_len());
+    let queued = state.as_deref().and_then(DistantLodState::queued_tiles);
+    census
+        .terrain
+        .record(clock.elapsed(), queued.map(|waiting| waiting + pending));
     if clock.elapsed() < census.next {
         return;
     }
@@ -193,6 +260,12 @@ fn measure(
         frame: census.frame,
         ..default()
     };
+    for (mesh, visibility, bounds) in &scene {
+        row.scene.meshes += 1;
+        row.scene.visible += u32::from(visibility.get());
+        row.scene.changed_meshes += u32::from(mesh.is_changed());
+        row.scene.changed_bounds += u32::from(bounds.is_some_and(|b| b.is_changed()));
+    }
     let mut seen = FxHashSet::default();
     for (mesh, &cost, visibility) in &plants {
         row.layer(cost.layer)
@@ -205,7 +278,9 @@ fn measure(
         row.canopy_cells = ledger.occupied_nodes;
         row.estimated_stems = ledger.represented_trees_total;
         row.tile_area_km2 = ledger.area_km2_covered;
-        row.pending_tiles = state.inflight_len() + state.ready_len();
+        row.pending_tiles = pending;
+        row.queued_tiles = queued;
+        row.horizon_sectors = state.spawned_ring4_len();
         for (ring, entity, tile) in state.resident_forest() {
             let layer = match ring {
                 LodRing::Ring2 => Layer::Inner,
@@ -215,11 +290,10 @@ fn measure(
                 layer,
                 vertices: tile.vertex_count,
                 triangles: tile.index_count / 3,
-                bytes: tile.vertex_count as usize * FOREST_VERTEX_STRIDE_BYTES
-                    + tile.index_count as usize * FOREST_INDEX_STRIDE_BYTES,
+                bytes: tile.payload_bytes(),
             };
-            row.layer(layer)
-                .add(cost, visible.get(entity).is_ok_and(|v| v.get()), true);
+            let visible = scene.get(entity).is_ok_and(|(_, v, _)| v.get());
+            row.layer(layer).add(cost, visible, true);
         }
     }
     row.census_us = started.elapsed().as_micros() as u64;
@@ -251,5 +325,30 @@ mod tests {
         assert_eq!(totals.unique_meshes, 1);
         assert_eq!(totals.mesh_bytes, cost.bytes as u64);
         assert!(cost.bytes > cost.vertices as usize * 12);
+    }
+    #[test]
+    fn terrain_time_preserves_refills_and_unknown_intervals() {
+        let mut clock = TerrainClock::default();
+        for (t, depth) in [
+            (2, None),
+            (4, Some(3)),
+            (9, Some(0)),
+            (13, Some(5)),
+            (14, None),
+            (16, Some(0)),
+            (19, Some(0)),
+        ] {
+            clock.record(Duration::from_micros(t), depth);
+        }
+        assert_eq!(
+            (clock.elapsed_us, clock.known_us, clock.busy_us),
+            (17, 13, 6)
+        );
+        assert_eq!(clock.peak, 5);
+        assert_eq!(clock.first_idle_us, Some(7));
+        assert_eq!(clock.idle_since_us, Some(14));
+        clock.record(Duration::from_micros(24), None);
+        assert_eq!(clock.idle_since_us, None);
+        assert_eq!(clock.first_idle_us, Some(7));
     }
 }

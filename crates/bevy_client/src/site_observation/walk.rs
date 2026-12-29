@@ -657,6 +657,50 @@ fn watch_screen(walk: &mut Walk, exp: &mut Expedition) -> bool {
 mod tests {
     use super::*;
 
+    use crate::WashVisit;
+    use crate::assembly_view::{StationTask, station_pose};
+    use bevy::prelude::Vec3Swizzles;
+
+    // Use the very same route, prompts, interaction and retry as a recorded
+    // walk. Only the frame clock and application of queued input are headless.
+    fn walk_home(
+        exp: &mut Expedition,
+        visit: WashVisit,
+        mut observe: impl FnMut(&Expedition, Point),
+    ) -> Walk {
+        let mut walk = Walk::new(60);
+        walk.town
+            .start_home(&exp.world, crate::town_visit::HomeVisit::Wash(visit));
+        let dt = 1. / 30.;
+        for _ in 0..1_800 {
+            walk.elapsed += dt;
+            let from = exp.world.player();
+            drive_inner(&mut walk, exp, None);
+            if let Some(next) = exp.path.pop_front() {
+                assert!(exp.world.step(next.x - from.x, next.y - from.y));
+            }
+            observe(exp, from);
+            if walk
+                .actions
+                .last()
+                .is_some_and(|a| a["action"] == "home_return")
+            {
+                break;
+            }
+            exp.world
+                .advance_time(std::time::Duration::from_secs_f32(dt));
+        }
+        assert_eq!(walk.visits, 1, "{:?}", walk.actions);
+        assert!(walk.receiver_step.is_none());
+        assert!(
+            walk.actions
+                .iter()
+                .any(|a| a["action"] == "fixture" && a["details"]["accepted"] == true)
+        );
+        assert_eq!(walk.actions.last().unwrap()["action"], "home_return");
+        walk
+    }
+
     #[test]
     fn a_television_beside_the_departure_does_not_take_over_a_home_itinerary() {
         let args =
@@ -667,37 +711,81 @@ mod tests {
         let w = &exp.world;
         assert!(w.television_in_reach().is_some());
         let start = w.player();
-        let mut walk = Walk::new(60);
-        walk.town.start_home(
-            w,
-            crate::town_visit::HomeVisit::Wash(crate::WashVisit::Shower),
-        );
-        for _ in 0..360 {
-            walk.elapsed += 1. / 6.;
-            drive_inner(&mut walk, &mut exp, None);
-            if let Some(next) = exp.path.pop_front() {
-                let p = exp.world.player();
-                assert!(exp.world.step(next.x - p.x, next.y - p.y));
-            }
-            exp.world
-                .advance_time(std::time::Duration::from_secs_f32(1. / 6.));
-            if walk
-                .actions
-                .last()
-                .is_some_and(|a| a["action"] == "home_return")
-            {
-                break;
-            }
-        }
-        assert_eq!(walk.visits, 1, "{:?}", walk.actions);
-        assert!(walk.receiver_step.is_none());
-        assert!(
-            walk.actions
-                .iter()
-                .any(|a| a["action"] == "fixture" && a["details"]["accepted"] == true)
-        );
-        assert_eq!(walk.actions.last().unwrap()["action"], "home_return");
+        let walk = walk_home(&mut exp, WashVisit::Shower, |_, _| {});
         assert_eq!(exp.world.player(), start);
         assert!(walk.trail.len() > 2);
+    }
+
+    #[test]
+    fn a_visitor_walks_to_a_basin_uses_its_soap_and_can_walk_home() {
+        for (seed, atlas) in [(42, ""), (99173, "--classic-atlas"), (573114, "")] {
+            let args = format!(
+                "--region --residents 600 --visit grid-public-basin --seed {seed} --hour 12 --weather clear {atlas}"
+            );
+            let options =
+                crate::Options::parse_args(args.split_whitespace().map(str::to_owned)).unwrap();
+            let mut exp = crate::build_ordinary_expedition(&options).expect("occupied town");
+            let w = &exp.world;
+            let id = w.active_protagonist_id();
+            let start = w.agent_position(id);
+            let visit = WashVisit::PublicBasin;
+            let stop = visit.stops(w, id).unwrap()[0];
+            assert_ne!(w.household_of(id).unwrap().building, stop.site);
+            assert!(w.resident_at_home(id, start));
+            assert_ne!(stop.standing, stop.at);
+            let path = w.local_actor_path(id, stop.standing.point).unwrap();
+            assert_eq!(path.last(), Some(&stop.standing.point));
+
+            let mut previous = None;
+            let mut supplies = None;
+            let mut finished = false;
+            let walk = walk_home(&mut exp, visit, |exp, from| {
+                let w = &exp.world;
+                if w.player() != from {
+                    let to = w.player();
+                    let end = crate::explorer_position(w) - crate::ground(exp.render_origin);
+                    let start = crate::ground(from) - crate::ground(to);
+                    for i in 0..=6 {
+                        let actor = end + start * (1. - i as f32 / 6.);
+                        let eye = crate::room_camera::occupied(exp, actor, previous, None)
+                            .unwrap_or_else(|| panic!("missing view {from:?} to {to:?} at {i}"));
+                        let arm = (actor - eye.translation).xz().length();
+                        assert!(
+                            arm >= 0.62,
+                            "{from:?} to {to:?} at {i} actor {actor:?} eye {eye:?}"
+                        );
+                        previous = Some((eye.translation, 0.16));
+                    }
+                }
+                if let Some(task) = w.agent_fixture_use(id) {
+                    assert_eq!(w.agent_position(id), stop.standing);
+                    assert_eq!((task.site, task.at), (stop.site, stop.at));
+                    if supplies.is_none() {
+                        assert!(!w.resident_at_home(id, stop.standing));
+                        assert_eq!(
+                            station_pose(w).expect("visitor pose").task,
+                            StationTask::Basin
+                        );
+                        let stock = w.venue_toiletry_units(stop.site);
+                        assert!(stock.1 > 0);
+                        supplies = Some(stock);
+                    }
+                    assert_eq!(Some(w.venue_toiletry_units(stop.site)), supplies);
+                } else if let Some((paper, soap)) = supplies.take() {
+                    assert!(station_pose(w).is_none());
+                    assert_eq!(w.venue_toiletry_units(stop.site), (paper, soap - 1));
+                    finished = true;
+                }
+            });
+            assert!(
+                finished
+                    && walk
+                        .actions
+                        .iter()
+                        .any(|a| a["action"] == "fixture" && a["details"]["action"] == "Vanity")
+            );
+            assert_eq!(exp.world.agent_position(id), start);
+            assert!(exp.world.resident_at_home(id, start));
+        }
     }
 }

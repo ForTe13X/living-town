@@ -24,11 +24,13 @@ use worldgen::{
     },
 };
 
+mod foliage;
 #[path = "canopy/refined.rs"]
 mod refined;
+use foliage::{LeafKind, Leaves};
 
 const FORMS: usize = 3;
-const CROWN_HALO: i32 = 5;
+const CROWN_HALO: i32 = 6;
 const CROWN_TILE_SIDE: usize = (CHUNK_SIZE + 2 * CROWN_HALO) as usize;
 
 struct TreeModel {
@@ -118,6 +120,7 @@ impl TreeInstance<'_> {
     }
 }
 
+#[derive(Resource)]
 pub(super) struct TreeAssets {
     classic: Catalog,
     refined: Catalog,
@@ -127,22 +130,17 @@ pub(super) struct TreeAssets {
     compact_extents: [Vec2; FORMS],
     street_elms: [[TreeModel; FORMS]; 3],
     elm_extents: [Vec2; FORMS],
-    elm_surface: TreeSurface,
-    elm_fade: [Handle<StandardMaterial>; 3],
     /// v18 Whittaker biome specialty species: [MontanePine, Spruce, AlpineFir, DesertJuniper, RiparianWillow].
     biome_models: [[[TreeModel; FORMS]; 3]; 5],
-    maple_surface: TreeSurface,
-    maple_fade: [Handle<StandardMaterial>; 3],
+    maple: Leaves,
     /// `v38` Region-wide botanical conifer needle spray (`alpine-conifer-spray-{Diffuse,nor_gl,arm}.ktx2`).
-    conifer_surface: TreeSurface,
-    conifer_fade: [Handle<StandardMaterial>; 3],
+    needles: Leaves,
 }
 
 pub(super) struct Catalog {
     models: Vec<TreeModel>,
     extents: [[Vec2; FORMS]; 2],
-    surfaces: [TreeSurface; 2],
-    fades: [[Handle<StandardMaterial>; 3]; 2],
+    leaves: [Leaves; 2],
 }
 
 #[derive(Clone)]
@@ -183,40 +181,90 @@ impl OrchardTrees {
     }
 }
 
+// Both site meshes and streamed trees request these paths. Bevy caches
+// images by path, so the first request must use the same sampler as the last.
+fn tree_image(
+    server: &AssetServer,
+    stem: &str,
+    name: &str,
+    is_srgb: bool,
+    address_mode: ImageAddressMode,
+) -> Handle<Image> {
+    server
+        .load_builder()
+        .with_settings(move |settings: &mut ImageLoaderSettings| {
+            settings.is_srgb = is_srgb;
+            settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: address_mode,
+                address_mode_v: address_mode,
+                anisotropy_clamp: 8,
+                ..ImageSamplerDescriptor::linear()
+            });
+        })
+        .load(format!("kits/vegetation/{stem}-{name}.ktx2"))
+}
+
+pub(super) fn bark_material(
+    server: &AssetServer,
+    species: &str,
+    roughness: f32,
+) -> StandardMaterial {
+    let image =
+        |name: &str, srgb| tree_image(server, species, name, srgb, ImageAddressMode::Repeat);
+    let has_arm = weathering::asset_file_exists(
+        std::path::Path::new("assets"),
+        &format!("kits/vegetation/{species}-arm.ktx2"),
+    );
+    let arm = has_arm.then(|| image("arm", false));
+    StandardMaterial {
+        base_color_texture: Some(image("bark", true)),
+        normal_map_texture: Some(image("normal", false)),
+        metallic_roughness_texture: arm.clone(),
+        occlusion_texture: arm,
+        metallic: 0.0,
+        perceptual_roughness: if has_arm { 1.0 } else { roughness },
+        reflectance: 0.28,
+        ..default()
+    }
+}
+
+pub(super) fn needle_material(server: &AssetServer, snowy: bool) -> StandardMaterial {
+    let stem = if snowy {
+        "alpine-conifer-snow-spray"
+    } else {
+        "alpine-conifer-spray"
+    };
+    let image =
+        |name: &str, srgb| tree_image(server, stem, name, srgb, ImageAddressMode::ClampToEdge);
+    let arm = image("arm", false);
+    StandardMaterial {
+        base_color_texture: Some(image("Diffuse", true)),
+        normal_map_texture: Some(image("nor_gl", false)),
+        metallic_roughness_texture: Some(arm.clone()),
+        occlusion_texture: Some(arm),
+        // This threshold is used for bilinear coverage in the conifer baker.
+        alpha_mode: AlphaMode::Mask(0.42),
+        cull_mode: None,
+        double_sided: true,
+        metallic: 0.0,
+        perceptual_roughness: 1.0,
+        reflectance: if snowy { 0.24 } else { 0.14 },
+        diffuse_transmission: if snowy { 0.32 } else { 0.44 },
+        thickness: 0.24,
+        ..default()
+    }
+}
+
 fn tree_surface(
     server: &AssetServer,
     materials: &mut Assets<StandardMaterial>,
     species: &str,
     roughness: f32,
 ) -> TreeSurface {
-    let image = |name: &str, is_srgb: bool, address_mode: ImageAddressMode| {
-        server
-            .load_builder()
-            .with_settings(move |settings: &mut ImageLoaderSettings| {
-                settings.is_srgb = is_srgb;
-                settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: address_mode,
-                    address_mode_v: address_mode,
-                    anisotropy_clamp: 8,
-                    ..ImageSamplerDescriptor::linear()
-                });
-            })
-            .load(format!("kits/vegetation/{species}-{name}.ktx2"))
-    };
+    let bark = materials.add(bark_material(server, species, roughness));
+    let image =
+        |name: &str, srgb| tree_image(server, species, name, srgb, ImageAddressMode::ClampToEdge);
     let asset_root = std::path::Path::new("assets");
-    let has_bark_arm =
-        weathering::asset_file_exists(asset_root, &format!("kits/vegetation/{species}-arm.ktx2"));
-    let bark_arm = has_bark_arm.then(|| image("arm", false, ImageAddressMode::Repeat));
-    let bark = materials.add(StandardMaterial {
-        base_color_texture: Some(image("bark", true, ImageAddressMode::Repeat)),
-        normal_map_texture: Some(image("normal", false, ImageAddressMode::Repeat)),
-        metallic_roughness_texture: bark_arm.clone(),
-        occlusion_texture: bark_arm,
-        metallic: 0.0,
-        perceptual_roughness: if has_bark_arm { 1.0 } else { roughness },
-        reflectance: 0.28,
-        ..default()
-    });
     let has_spray_norm = weathering::asset_file_exists(
         asset_root,
         &format!("kits/vegetation/{species}-spray-nor_gl.ktx2"),
@@ -225,12 +273,15 @@ fn tree_surface(
         asset_root,
         &format!("kits/vegetation/{species}-spray-arm.ktx2"),
     );
-    let spray_arm = has_spray_arm.then(|| image("spray-arm", false, ImageAddressMode::ClampToEdge));
+    let spray_arm = has_spray_arm.then(|| image("spray-arm", false));
     let foliage = materials.add(StandardMaterial {
-        base_color: Color::linear_rgb(0.86, 0.90, 0.78),
-        base_color_texture: Some(image("spray", true, ImageAddressMode::ClampToEdge)),
-        normal_map_texture: has_spray_norm
-            .then(|| image("spray-nor_gl", false, ImageAddressMode::ClampToEdge)),
+        base_color: match species {
+            "birch" => LeafKind::Birch,
+            _ => LeafKind::Oak,
+        }
+        .tint(sandbox_world::Season::Summer),
+        base_color_texture: Some(image("spray", true)),
+        normal_map_texture: has_spray_norm.then(|| image("spray-nor_gl", false)),
         metallic_roughness_texture: spray_arm.clone(),
         occlusion_texture: spray_arm,
         alpha_mode: AlphaMode::Mask(0.36),
@@ -239,7 +290,7 @@ fn tree_surface(
         metallic: 0.0,
         perceptual_roughness: if has_spray_arm { 1.0 } else { 0.72 },
         reflectance: 0.26,
-        diffuse_transmission: 0.46,
+        diffuse_transmission: 0.36,
         thickness: 0.28,
         ..default()
     });
@@ -274,7 +325,13 @@ impl TreeAssets {
     ) -> Self {
         let classic = TreeSurface {
             bark: materials.add(StandardMaterial {
-                base_color_texture: Some(server.load("kits/vegetation/oak-bark.ktx2")),
+                base_color_texture: Some(tree_image(
+                    server,
+                    "oak",
+                    "bark",
+                    true,
+                    ImageAddressMode::Repeat,
+                )),
                 perceptual_roughness: 0.99,
                 ..default()
             }),
@@ -293,22 +350,15 @@ impl TreeAssets {
         };
         let oak = tree_surface(server, materials, "oak", 0.94);
         let birch = tree_surface(server, materials, "birch", 0.84);
-        let classic = Catalog::load(meshes, materials, [classic.clone(), classic], model);
-        let refined = Catalog::load(
-            meshes,
-            materials,
-            [oak.clone(), birch.clone()],
-            refined::model,
-        );
-        let elm_surface = oak.clone();
-        let elm_fade = build_fade_steps(materials, &elm_surface.foliage);
-        let grounded = Catalog::load(
-            meshes,
-            materials,
-            [oak.clone(), birch.clone()],
-            refined::grounded_model,
-        );
-        let woodland = Catalog::load(meshes, materials, [oak, birch], refined::woodland_model);
+        let bark = oak.bark.clone();
+        let maple = Leaves::maple(materials, &oak);
+        // All sizes of one species share pigment and the same cutaway variants.
+        let classic = Leaves::new(materials, classic);
+        let broadleaf = [oak, birch].map(|pair| Leaves::new(materials, pair));
+        let classic = Catalog::load(meshes, [classic.clone(), classic], model);
+        let refined = Catalog::load(meshes, broadleaf.clone(), refined::model);
+        let grounded = Catalog::load(meshes, broadleaf.clone(), refined::grounded_model);
+        let woodland = Catalog::load(meshes, broadleaf, refined::woodland_model);
         let mut compact_extents = [Vec2::ZERO; FORMS];
         let compact_birches = [Lod::Near, Lod::Mid, Lod::Far].map(|lod| {
             std::array::from_fn(|variant| {
@@ -341,58 +391,17 @@ impl TreeAssets {
                 })
             })
         });
-        // Warm amber-russet autumn maple material variant sharing oak bark/spray PBR maps.
-        let mut maple_foliage_mat = materials
-            .get(&elm_surface.foliage)
-            .expect("elm foliage material")
-            .clone();
-        maple_foliage_mat.base_color = Color::linear_rgb(0.96, 0.56, 0.24);
-        let maple_foliage = materials.add(maple_foliage_mat);
-        let maple_fade = build_fade_steps(materials, &maple_foliage);
-        let maple_surface = TreeSurface {
-            bark: elm_surface.bark.clone(),
-            foliage: maple_foliage,
-        };
-        // `v38` Propagate v37 1024x1024 mip-coverage-preserved botanical conifer needle sprays
-        // across all regional MontanePine & SubalpineConifer biomes (replacing broadleaf oak cards!).
-        let load_conifer = |suffix: &str, is_srgb: bool| {
-            server
-                .load_builder()
-                .with_settings(move |settings: &mut ImageLoaderSettings| {
-                    settings.is_srgb = is_srgb;
-                    settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                        address_mode_u: ImageAddressMode::ClampToEdge,
-                        address_mode_v: ImageAddressMode::ClampToEdge,
-                        anisotropy_clamp: 8,
-                        ..ImageSamplerDescriptor::linear()
-                    });
-                })
-                .load(format!(
-                    "kits/vegetation/alpine-conifer-spray-{suffix}.ktx2"
-                ))
-        };
-        let conifer_arm = load_conifer("arm", false);
         let conifer_foliage = materials.add(StandardMaterial {
             base_color: Color::linear_rgb(0.92, 0.96, 0.90),
-            base_color_texture: Some(load_conifer("Diffuse", true)),
-            normal_map_texture: Some(load_conifer("nor_gl", false)),
-            metallic_roughness_texture: Some(conifer_arm.clone()),
-            occlusion_texture: Some(conifer_arm),
-            alpha_mode: AlphaMode::Mask(0.42),
-            cull_mode: None,
-            double_sided: true,
-            metallic: 0.0,
-            perceptual_roughness: 1.0,
-            reflectance: 0.24,
-            diffuse_transmission: 0.44,
-            thickness: 0.24,
-            ..default()
+            ..needle_material(server, false)
         });
-        let conifer_fade = build_fade_steps(materials, &conifer_foliage);
-        let conifer_surface = TreeSurface {
-            bark: elm_surface.bark.clone(),
-            foliage: conifer_foliage,
-        };
+        let needles = Leaves::new(
+            materials,
+            TreeSurface {
+                bark,
+                foliage: conifer_foliage,
+            },
+        );
         Self {
             classic,
             refined,
@@ -402,13 +411,9 @@ impl TreeAssets {
             compact_extents,
             street_elms,
             elm_extents,
-            elm_surface,
-            elm_fade,
             biome_models,
-            maple_surface,
-            maple_fade,
-            conifer_surface,
-            conifer_fade,
+            maple,
+            needles,
         }
     }
 
@@ -438,10 +443,10 @@ impl TreeAssets {
             lod,
             (
                 &self.compact_birches[detail_index(lod)][variant],
-                &self.grounded.surfaces[1],
+                &self.grounded.leaves[1].surface,
                 self.compact_extents[variant],
             ),
-            Some(&self.grounded.fades[1]),
+            Some(&self.grounded.leaves[1].fade),
         );
     }
 
@@ -461,10 +466,10 @@ impl TreeAssets {
             lod,
             (
                 &self.street_elms[detail_index(lod)][variant],
-                &self.elm_surface,
+                &self.grounded.leaves[0].surface,
                 self.elm_extents[variant],
             ),
-            Some(&self.elm_fade),
+            Some(&self.grounded.leaves[0].fade),
         );
     }
 }
@@ -506,14 +511,9 @@ fn plant_signed(
 impl Catalog {
     fn load(
         meshes: &mut Assets<Mesh>,
-        materials: &mut Assets<StandardMaterial>,
-        surfaces: [TreeSurface; 2],
+        leaves: [Leaves; 2],
         geometry: fn(CanopyKind, usize, Lod) -> (Mesh, Mesh),
     ) -> Self {
-        let fades = [
-            build_fade_steps(materials, &surfaces[0].foliage),
-            build_fade_steps(materials, &surfaces[1].foliage),
-        ];
         let mut models = Vec::with_capacity(2 * 3 * FORMS);
         let mut extents = [[Vec2::ZERO; FORMS]; 2];
         for (species, kind) in [CanopyKind::Oak, CanopyKind::Birch].into_iter().enumerate() {
@@ -529,8 +529,7 @@ impl Catalog {
         Self {
             models,
             extents,
-            surfaces,
-            fades,
+            leaves,
         }
     }
 
@@ -556,10 +555,10 @@ impl Catalog {
             lod,
             (
                 self.model(species, variant, lod),
-                &self.surfaces[species],
+                &self.leaves[species].surface,
                 self.extents[species][variant],
             ),
-            Some(&self.fades[species]),
+            Some(&self.leaves[species].fade),
         );
     }
 }
@@ -573,12 +572,66 @@ pub(super) struct PreparedNaturalStem {
     pub(super) pose: Transform,
     pub(super) corner_xz: Vec2,
     pub(super) mature: bool,
-    pub(super) woodland_radius: f32,
+    pub(super) crown_radius: f32,
 }
+
+// The same key selects a crown on the worker and its mesh on the main thread.
+// Keep the form stable when changing detail or crossing a streaming boundary.
+#[derive(Clone, Copy, Debug)]
+enum CrownFamily {
+    Broadleaf(usize),
+    Biome(usize),
+}
+
+impl grove::Species {
+    fn family(self) -> CrownFamily {
+        match self {
+            Self::Oak | Self::Maple => CrownFamily::Broadleaf(0),
+            Self::Birch => CrownFamily::Broadleaf(1),
+            Self::Pine => CrownFamily::Biome(0),
+            Self::Spruce => CrownFamily::Biome(1),
+            Self::Fir => CrownFamily::Biome(2),
+            Self::Dryland => CrownFamily::Biome(3),
+            Self::Willow => CrownFamily::Biome(4),
+        }
+    }
+
+    fn form(self, variant: u8) -> usize {
+        // Conifer species already use the remainder modulo three. Reusing
+        // it for the form would give every fir the exact same whorls.
+        let draw = if self.conifer() { variant / 3 } else { variant };
+        usize::from(draw) % FORMS
+    }
+}
+
+type BroadleafRadii = [[f32; FORMS]; 2];
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PreparedCanopyConfig {
-    pub(super) woodland_radii: [[f32; FORMS]; 2],
+    regular: BroadleafRadii,
+    woodland: BroadleafRadii,
+    biome: [[f32; FORMS]; 5],
+}
+
+impl PreparedCanopyConfig {
+    #[cfg(test)]
+    pub(super) fn uniform(radius: f32) -> Self {
+        Self {
+            regular: [[radius; FORMS]; 2],
+            woodland: [[radius; FORMS]; 2],
+            biome: [[radius; FORMS]; 5],
+        }
+    }
+
+    // A woodland oak can grow into a different model. A fir keeps
+    // the same geometry on both sides of the forest edge.
+    fn radii(&self, species: grove::Species, variant: u8) -> (f32, f32) {
+        let form = species.form(variant);
+        match species.family() {
+            CrownFamily::Broadleaf(k) => (self.regular[k][form], self.woodland[k][form]),
+            CrownFamily::Biome(k) => (self.biome[k][form], self.biome[k][form]),
+        }
+    }
 }
 
 /// Filter existing canopy stems, generate supplemental woodland/grove stems, exclude Civic Plaza
@@ -634,13 +687,12 @@ pub(super) fn prepare_natural_stems(
         let Some(species) = grove::Species::select(world.seed(), geology, &stem) else {
             continue;
         };
-        let form = usize::from(species == grove::Species::Birch);
-        let variant = usize::from(stem.variant) % FORMS;
+        let (regular, woodland) = cfg.radii(species, stem.variant);
         let mut pose = placement(&stem, coord);
         pose.translation.y = terrain_height(pose.translation.x, pose.translation.z);
         let scale = pose.scale.x;
         let corner = pose.translation - ground_rel(stem.at, origin);
-        let woodland_radius = cfg.woodland_radii[form][variant] * scale;
+        let woodland_radius = woodland * scale;
         let mature = use_mature_canopy
             && forest_supports_crown(stem.at, corner.xz(), woodland_radius, |point| {
                 let x = (point.x - origin.x + CROWN_HALO) as usize;
@@ -657,19 +709,29 @@ pub(super) fn prepare_natural_stems(
             pose,
             corner_xz: corner.xz(),
             mature,
-            woodland_radius,
+            crown_radius: if mature {
+                woodland_radius
+            } else {
+                regular * scale
+            },
         });
     }
     out
 }
 
 impl TreeAssets {
-    pub(super) fn prepared_config(&self) -> PreparedCanopyConfig {
+    pub(super) fn prepared_config(&self, generator: u32) -> PreparedCanopyConfig {
+        // Use the largest radius over all detail levels. A camera crossing
+        // a threshold must not move the shade line or regrow underbrush.
+        let radii = |catalog: &Catalog| catalog.extents.map(|row| row.map(|extent| extent.x));
         PreparedCanopyConfig {
-            woodland_radii: [
-                std::array::from_fn(|v| self.woodland.extents[0][v].x),
-                std::array::from_fn(|v| self.woodland.extents[1][v].x),
-            ],
+            regular: radii(self.catalog(generator)),
+            woodland: radii(&self.woodland),
+            biome: self.biome_models.each_ref().map(|lods| {
+                std::array::from_fn(|form| {
+                    lods.iter().map(|row| row[form].extent.x).fold(0., f32::max)
+                })
+            }),
         }
     }
 
@@ -685,37 +747,33 @@ impl TreeAssets {
         let regular = self.catalog(world.generation_version());
         for item in prepared {
             let stem = &item.stem;
-            let variant = usize::from(stem.variant) % FORMS;
-            let detail = detail_index(lod);
-            let special = |index: usize| {
-                let mesh = &self.biome_models[index][detail][variant];
-                if item.species.conifer() {
-                    (mesh, &self.conifer_surface, &self.conifer_fade)
-                } else {
-                    (mesh, &self.elm_surface, &self.elm_fade)
-                }
-            };
-            let (mesh, surface, fade) = match item.species {
-                Species::Oak | Species::Birch | Species::Maple => {
-                    let form = usize::from(item.species == Species::Birch);
+            let variant = item.species.form(stem.variant);
+            let (mesh, leaves) = match item.species.family() {
+                CrownFamily::Broadleaf(form) => {
                     let catalog = if item.mature { &self.woodland } else { regular };
-                    let mesh = catalog.model(form, variant, lod);
-                    if item.species == Species::Maple {
-                        (mesh, &self.maple_surface, &self.maple_fade)
+                    let leaves = if item.species == Species::Maple {
+                        &self.maple
                     } else {
-                        (mesh, &catalog.surfaces[form], &catalog.fades[form])
-                    }
+                        &catalog.leaves[form]
+                    };
+                    (catalog.model(form, variant, lod), leaves)
                 }
-                Species::Pine => special(0),
-                Species::Spruce => special(1),
-                Species::Fir => special(2),
-                Species::Dryland => special(3),
-                Species::Willow => special(4),
+                CrownFamily::Biome(index) => {
+                    let leaves = if item.species.conifer() {
+                        &self.needles
+                    } else {
+                        &self.grounded.leaves[0]
+                    };
+                    (
+                        &self.biome_models[index][detail_index(lod)][variant],
+                        leaves,
+                    )
+                }
             };
             TreeInstance {
                 mesh,
-                surface,
-                fade: Some(fade),
+                surface: &leaves.surface,
+                fade: Some(&leaves.fade),
                 pose: item.pose,
                 at: stem.at,
                 offset: item.corner_xz,
@@ -740,7 +798,7 @@ impl TreeAssets {
             world,
             coord,
             stems,
-            self.prepared_config(),
+            self.prepared_config(world.generation_version()),
             terrain_height,
             blocked,
         );
@@ -845,16 +903,13 @@ fn supplemental_canopy_stems(
             };
             let p = stem.at;
             if let sandbox_world::WorldSource::Region(region) = world.worldgen()
-                && !region.atlas().sample(center).is_some_and(|s| {
-                    !s.water
-                        && s.road.is_none()
-                        && s.terrain == Terrain::Grass
-                        && s.land_use == worldgen::region::LandUse::Pasture
-                })
+                && (!grove::pasture(region, center) || !grove::pasture(region, p))
             {
                 continue;
             }
-            if world.tile(p).terrain != Terrain::Grass || !far_from_trees(p, 25, &added) {
+            if world.tile(p).terrain != Terrain::Grass
+                || !far_from_trees(p, grove::MIN_SPACING_SQ, &added)
+            {
                 continue;
             }
             let clear = (-2..=2).all(|dz| {
@@ -940,14 +995,22 @@ pub fn eval_sightline_fade_step(
     let along = delta_xz.dot(heading_xz);
     // Test the finite camera segment. A canopy can enclose the lens even
     // when its trunk lies beyond it. Clamp the height on steep views too.
-    let length = ray_len_xz.max(0.01);
+    let length = ray_len_xz.max(0.);
     let closest = along.clamp(0., length);
-    let altitude = eye_y + closest * ray_y / length - base_y;
-    let across = delta_xz.perp_dot(heading_xz).abs();
-    let perp = if is_trunk {
-        across
+    // In first person and straight-down views the horizontal ray can
+    // vanish. The nearest point is then the player, and the vertical
+    // interval spans the eye and the lens.
+    let eye = eye_y - base_y;
+    let (low, high) = if length <= f32::EPSILON {
+        (eye + ray_y.min(0.), eye + ray_y.max(0.))
     } else {
-        across.hypot(along - closest)
+        let altitude = eye + closest * ray_y / length;
+        (altitude, altitude)
+    };
+    let perp = if is_trunk {
+        delta_xz.perp_dot(heading_xz).abs()
+    } else {
+        (delta_xz - heading_xz * closest).length()
     };
     let (clear_r, feather_band, in_span, in_alt) = if is_trunk {
         if archviz {
@@ -956,14 +1019,14 @@ pub fn eval_sightline_fade_step(
                 radius.max(0.75) + 0.55 + cone,
                 0.95_f32,
                 along > 0.20 && along < ray_len_xz + 0.45,
-                altitude > bottom - 0.65 && altitude < top + 0.85,
+                high > bottom - 0.65 && low < top + 0.85,
             )
         } else {
             (
                 radius.max(0.45) + 0.40,
                 0.65_f32,
                 along > 0.35 && along < ray_len_xz,
-                altitude > bottom - 0.55 && altitude < top + 0.65,
+                high > bottom - 0.55 && low < top + 0.65,
             )
         }
     } else {
@@ -972,7 +1035,7 @@ pub fn eval_sightline_fade_step(
             radius + 1.35 + cone_expand,
             2.6_f32,
             along > -radius && along < length + radius,
-            altitude > bottom - 1.15 && altitude < top + 1.10,
+            high > bottom - 1.15 && low < top + 1.10,
         )
     };
     let radial_t = if in_span && in_alt && perp < clear_r + feather_band {
@@ -1020,26 +1083,27 @@ pub type CanopyDitherMaterial = ExtendedMaterial<StandardMaterial, CanopyDitherE
 
 #[derive(Resource, Default)]
 struct CanopyDitherCache {
-    sets: HashMap<AssetId<StandardMaterial>, [Handle<CanopyDitherMaterial>; 4]>,
+    sets: HashMap<AssetId<StandardMaterial>, [Handle<CanopyDitherMaterial>; 3]>,
 }
 
-fn get_or_build_dither_set(
-    cache: &mut CanopyDitherCache,
+fn get_or_build_dither_set<'a>(
+    cache: &'a mut CanopyDitherCache,
     solid_id: AssetId<StandardMaterial>,
     std_materials: &Assets<StandardMaterial>,
     dither_materials: &mut Assets<CanopyDitherMaterial>,
-) -> Option<[Handle<CanopyDitherMaterial>; 4]> {
-    if let Some(existing) = cache.sets.get(&solid_id) {
-        return Some(existing.clone());
-    }
+) -> Option<&'a [Handle<CanopyDitherMaterial>; 3]> {
+    use std::collections::hash_map::Entry;
+    let slot = match cache.sets.entry(solid_id) {
+        Entry::Occupied(set) => return Some(set.into_mut()),
+        Entry::Vacant(slot) => slot,
+    };
     let mut base = std_materials.get(solid_id)?.clone();
     base.opaque_render_method = OpaqueRendererMethod::Forward;
     if !matches!(base.alpha_mode, AlphaMode::Mask(_) | AlphaMode::Opaque) {
         base.alpha_mode = AlphaMode::Mask(0.36);
     }
-    // 4 cached Bayer screen-door cutaway steps: inner core (84% cut), mid veil (60% cut),
-    // outer halo (32% cut), and solid canopy (0% cut) — zero transparent blend overdraw!
-    let set = [0.84_f32, 0.60, 0.32, 0.0].map(|fade_out| {
+    // The fourth step uses the existing solid material.
+    Some(slot.insert([0.84_f32, 0.60, 0.32].map(|fade_out| {
         dither_materials.add(ExtendedMaterial {
             base: base.clone(),
             extension: CanopyDitherExt {
@@ -1048,9 +1112,7 @@ fn get_or_build_dither_set(
                 },
             },
         })
-    });
-    cache.sets.insert(solid_id, set.clone());
-    Some(set)
+    })))
 }
 
 fn build_fade_steps(
@@ -1088,7 +1150,11 @@ pub(super) fn install(app: &mut App) {
         .allow_ambiguous_resource::<Assets<CanopyDitherMaterial>>()
         .add_systems(
             PostUpdate,
-            (bind_imported_sightline_trees, clear_sight)
+            (
+                foliage::sync.run_if(resource_exists::<TreeAssets>),
+                bind_imported_sightline_trees,
+                clear_sight,
+            )
                 .chain()
                 .before(bevy::transform::TransformSystems::Propagate)
                 .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
@@ -1139,13 +1205,20 @@ fn bind_imported_sightline_trees(
     }
 }
 
+type SightlineMesh = (
+    Entity,
+    &'static mut Visibility,
+    Option<&'static mut MeshMaterial3d<StandardMaterial>>,
+    Option<&'static mut MeshMaterial3d<CanopyDitherMaterial>>,
+);
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn clear_sight(
     mut commands: Commands,
     expedition: Res<Expedition>,
     camera: Query<(&GlobalTransform, &Projection), With<Camera3d>>,
     explorer: Query<
-        &Transform,
+        (&Transform, &Visibility),
         (
             With<crate::ExplorerView>,
             Without<Crown>,
@@ -1156,50 +1229,8 @@ fn clear_sight(
     std_materials: Option<Res<Assets<StandardMaterial>>>,
     mut dither_materials: Option<ResMut<Assets<CanopyDitherMaterial>>>,
     mut dither_cache: Option<ResMut<CanopyDitherCache>>,
-    mut std_crowns: Query<
-        (
-            Entity,
-            &Crown,
-            &mut Visibility,
-            &mut Transform,
-            &mut MeshMaterial3d<StandardMaterial>,
-        ),
-        (
-            Without<MeshMaterial3d<CanopyDitherMaterial>>,
-            Without<SightlineTrunk>,
-        ),
-    >,
-    mut dither_crowns: Query<
-        (
-            Entity,
-            &Crown,
-            &mut Visibility,
-            &mut Transform,
-            &mut MeshMaterial3d<CanopyDitherMaterial>,
-        ),
-        (
-            Without<MeshMaterial3d<StandardMaterial>>,
-            Without<SightlineTrunk>,
-        ),
-    >,
-    mut std_trunks: Query<
-        (Entity, &SightlineTrunk, &Transform, &mut Visibility),
-        (
-            With<MeshMaterial3d<StandardMaterial>>,
-            Without<MeshMaterial3d<CanopyDitherMaterial>>,
-            Without<Crown>,
-        ),
-    >,
-    mut dither_trunks: Query<
-        (
-            Entity,
-            &SightlineTrunk,
-            &Transform,
-            &mut Visibility,
-            &mut MeshMaterial3d<CanopyDitherMaterial>,
-        ),
-        (Without<MeshMaterial3d<StandardMaterial>>, Without<Crown>),
-    >,
+    mut crowns: Query<(SightlineMesh, &Crown, &mut Transform), Without<SightlineTrunk>>,
+    mut trunks: Query<(SightlineMesh, &SightlineTrunk, &Transform), Without<Crown>>,
 ) {
     let Ok((camera, projection)) = camera.single() else {
         return;
@@ -1208,7 +1239,14 @@ fn clear_sight(
     let render_origin = expedition.render_origin;
     let player = world.player();
     let archviz = !matches!(projection, Projection::Orthographic(_));
-    let eye = if let Ok(tf) = explorer.single() {
+    // Follow the camera's decision to hide the explorer. In first person
+    // there is no avatar behind the branches to reveal. A chase view
+    // still has a vehicle in its sightline, even with the driver hidden.
+    let avatar = explorer.single().ok();
+    let cutaway = !archviz
+        || !matches!(avatar, Some((_, Visibility::Hidden)))
+        || world.driven_vehicle().is_some();
+    let eye = if let Some((tf, _)) = avatar {
         tf.translation + Vec3::Y * 1.15
     } else {
         let mut p =
@@ -1222,12 +1260,15 @@ fn clear_sight(
     } else {
         camera.translation() - eye
     };
-    let length = ray.xz().length().max(0.01);
-    let heading = ray.xz() / length;
+    let length = ray.xz().length();
+    let heading = ray.xz().normalize_or_zero();
     let time =
         (expedition.world.inhabitant_tick() % 4096) as f32 + expedition.world.tick_fraction();
 
     let eval_crown = |c: &Crown, pose_y: f32| -> (f32, usize) {
+        if !cutaway {
+            return (1., 3);
+        }
         let crown_local_xz = ground_rel(c.at, render_origin).xz() + c.offset;
         eval_sightline_fade_step(
             crown_local_xz - eye.xz(),
@@ -1245,6 +1286,9 @@ fn clear_sight(
     };
 
     let eval_trunk = |t: &SightlineTrunk, pose_y: f32| -> (f32, usize) {
+        if !cutaway {
+            return (1., 3);
+        }
         let (delta_xz, base_y) = match t.source {
             TrunkSource::World { at, offset } => {
                 let local_xz = ground_rel(at, render_origin).xz() + offset;
@@ -1264,142 +1308,114 @@ fn clear_sight(
         )
     };
 
-    // Keep non-blocking tree crowns on fast Deferred `StandardMaterial`; only swap into Forward
-    // `CanopyDitherMaterial` while actually intercepting the camera-to-player sightline.
-    for (ent, c, mut visible, mut pose, mut material) in &mut std_crowns {
-        let (radial_t, step_idx) = eval_crown(c, pose.translation.y);
-        let target = if let Some(fade) = &c.fade {
-            if step_idx < 3 {
-                if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
-                    std_materials.as_deref(),
-                    dither_materials.as_deref_mut(),
-                    dither_cache.as_deref_mut(),
-                ) && let Some(set) =
-                    get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
-                {
-                    commands
-                        .entity(ent)
-                        .remove::<MeshMaterial3d<StandardMaterial>>()
-                        .insert(MeshMaterial3d(set[step_idx].clone()));
-                } else {
-                    let wanted = &fade.steps[step_idx];
-                    if material.0 != *wanted {
-                        material.0 = wanted.clone();
-                    }
-                }
-            } else if material.0 != fade.solid {
-                material.0 = fade.solid.clone();
-            }
-            Visibility::Inherited
-        } else if radial_t < 0.5 {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        if *visible != target {
-            *visible = target;
-        }
-        if let Some(yaw) = c.sway {
-            let wind = 0.005 * (time * 0.72 + yaw).sin() + 0.002 * (time * 1.19 + yaw * 0.64).sin();
-            pose.rotation = Quat::from_rotation_z(wind) * Quat::from_rotation_y(yaw);
-        }
-    }
-
-    for (ent, c, mut visible, mut pose, mut material) in &mut dither_crowns {
-        let (radial_t, step_idx) = eval_crown(c, pose.translation.y);
-        let target = if let Some(fade) = &c.fade {
-            if step_idx < 3 {
-                if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
-                    std_materials.as_deref(),
-                    dither_materials.as_deref_mut(),
-                    dither_cache.as_deref_mut(),
-                ) && let Some(set) =
-                    get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
-                {
-                    let wanted = &set[step_idx];
-                    if material.0 != *wanted {
-                        material.0 = wanted.clone();
-                    }
-                }
-            } else {
-                commands
-                    .entity(ent)
-                    .remove::<MeshMaterial3d<CanopyDitherMaterial>>()
-                    .insert(MeshMaterial3d(fade.solid.clone()));
-            }
-            Visibility::Inherited
-        } else if radial_t < 0.5 {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        if *visible != target {
-            *visible = target;
-        }
-        if let Some(yaw) = c.sway {
-            let wind = 0.005 * (time * 0.72 + yaw).sin() + 0.002 * (time * 1.19 + yaw * 0.64).sin();
-            pose.rotation = Quat::from_rotation_z(wind) * Quat::from_rotation_y(yaw);
-        }
-    }
-
-    // ArchViz & camera-ray foreground tree-trunk Bayer dither (covers both procedural bark trunks
-    // and imported `urban_plaza_linden_tree.glb` meshes; keeps non-blocking trunks on StandardMaterial).
-    for (ent, trunk, pose, mut visible) in &mut std_trunks {
-        let (radial_t, step_idx) = eval_trunk(trunk, pose.translation.y);
-        if step_idx < 3 {
-            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
+    // Share one transition for imported trees, bark and leaves. Always
+    // process the solid step as the camera can move into a hidden avatar
+    // while trees are still wearing a cutaway material.
+    let mut apply = |(entity, mut visibility, standard, dither): bevy::ecs::query::QueryItem<
+        '_,
+        '_,
+        SightlineMesh,
+    >,
+                     (radial, step): (f32, usize),
+                     solid: Option<&Handle<StandardMaterial>>,
+                     masks: Option<&[Handle<StandardMaterial>; 3]>| {
+        if step < 3
+            && let (Some(solid), Some(materials), Some(fades), Some(cache)) = (
+                solid,
                 std_materials.as_deref(),
                 dither_materials.as_deref_mut(),
                 dither_cache.as_deref_mut(),
-            ) && let Some(set) =
-                get_or_build_dither_set(cache, trunk.solid.id(), std_mats, dither_mats)
-            {
+            )
+            && let Some(set) = get_or_build_dither_set(cache, solid.id(), materials, fades)
+        {
+            if let Some(mut current) = dither {
+                if current.0 != set[step] {
+                    current.0 = set[step].clone();
+                }
+            } else {
                 commands
-                    .entity(ent)
+                    .entity(entity)
                     .remove::<MeshMaterial3d<StandardMaterial>>()
-                    .insert(MeshMaterial3d(set[step_idx].clone()));
-                visible.set_if_neq(Visibility::Inherited);
-            } else {
-                visible.set_if_neq(if radial_t < 0.5 {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                });
+                    .insert(MeshMaterial3d(set[step].clone()));
             }
+            visibility.set_if_neq(Visibility::Inherited);
+            return;
+        }
+
+        // Headless scenes can run without the extension. Use a masked
+        // crown when available, or hide a close obstruction.
+        if let Some(target) = masks.and_then(|levels| levels.get(step)).or(solid) {
+            if dither.is_some() {
+                commands
+                    .entity(entity)
+                    .remove::<MeshMaterial3d<CanopyDitherMaterial>>()
+                    .insert(MeshMaterial3d(target.clone()));
+            } else if masks.is_some()
+                && let Some(mut current) = standard
+                && current.0 != *target
+            {
+                current.0 = target.clone();
+            }
+        }
+        visibility.set_if_neq(if masks.is_none() && radial < 0.5 {
+            Visibility::Hidden
         } else {
-            visible.set_if_neq(Visibility::Inherited);
+            Visibility::Inherited
+        });
+    };
+    for (mesh, c, mut pose) in &mut crowns {
+        let fade = c.fade.as_ref();
+        apply(
+            mesh,
+            eval_crown(c, pose.translation.y),
+            fade.map(|f| &f.solid),
+            fade.map(|f| &f.steps),
+        );
+        if let Some(yaw) = c.sway {
+            let wind = 0.005 * (time * 0.72 + yaw).sin() + 0.002 * (time * 1.19 + yaw * 0.64).sin();
+            pose.rotation = Quat::from_rotation_z(wind) * Quat::from_rotation_y(yaw);
         }
     }
-
-    for (ent, trunk, pose, mut visible, mut material) in &mut dither_trunks {
-        let (_, step_idx) = eval_trunk(trunk, pose.translation.y);
-        if step_idx < 3 {
-            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
-                std_materials.as_deref(),
-                dither_materials.as_deref_mut(),
-                dither_cache.as_deref_mut(),
-            ) && let Some(set) =
-                get_or_build_dither_set(cache, trunk.solid.id(), std_mats, dither_mats)
-            {
-                let wanted = &set[step_idx];
-                if material.0 != *wanted {
-                    material.0 = wanted.clone();
-                }
-            }
-            visible.set_if_neq(Visibility::Inherited);
-        } else {
-            commands
-                .entity(ent)
-                .remove::<MeshMaterial3d<CanopyDitherMaterial>>()
-                .insert(MeshMaterial3d(trunk.solid.clone()));
-            visible.set_if_neq(Visibility::Inherited);
-        }
+    for (mesh, trunk, pose) in &mut trunks {
+        apply(
+            mesh,
+            eval_trunk(trunk, pose.translation.y),
+            Some(&trunk.solid),
+            None,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_views_only_fade_overlapping_foliage() {
+        for (height, archviz) in [(1.0, true), (96., false)] {
+            let step = |p, floor| {
+                eval_sightline_fade_step(
+                    p,
+                    Vec2::ZERO,
+                    0.,
+                    height,
+                    1.5,
+                    0.,
+                    2.4,
+                    floor,
+                    12.,
+                    false,
+                    archviz,
+                )
+                .1
+            };
+            assert_eq!(step(Vec2::ZERO, 2.9), 0);
+            for p in [Vec2::X * 9., Vec2::NEG_Y * 16., Vec2::new(-8., 12.)] {
+                assert_eq!(step(p, 0.), 3);
+            }
+            assert_eq!(step(Vec2::ZERO, 6.), if archviz { 3 } else { 0 });
+        }
+    }
 
     #[test]
     fn a_crown_over_the_lens_fades_but_trees_behind_it_stay_solid() {
@@ -1443,6 +1459,14 @@ mod tests {
                         assert_eq!(old.indices().unwrap().len(), new.indices().unwrap().len());
                         assert_eq!(old.count_vertices(), new.count_vertices());
                     }
+                    // Fitting a spray into the crown must never turn one
+                    // triangle upside down relative to its neighbours.
+                    for mesh in [&old_crown, &new_crown] {
+                        for triangle in mesh.triangles().expect("indexed crown") {
+                            let [a, b, c] = triangle.vertices;
+                            assert!((b - a).cross(c - a).y > 1e-6, "{kind:?} form {variant}");
+                        }
+                    }
                     let positions = |bark: &Mesh| {
                         let Some(VertexAttributeValues::Float32x3(vertices)) =
                             bark.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -1458,10 +1482,41 @@ mod tests {
                     assert_eq!(positions(&old_bark), positions(&new_bark));
                 }
                 assert!(mature_radius >= 1.12 * legacy_radius);
-                assert!(mature_radius * 1.23 + 0.29 + 0.5 <= CROWN_HALO as f32);
+                assert!(
+                    mature_radius * grove::stem_scale(u8::MAX) + 0.29 + 0.5 <= CROWN_HALO as f32
+                );
                 println!(
                     "{kind:?} form {variant} crown radius {legacy_radius:.5} -> {mature_radius:.5}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_species_can_use_every_branch_form_and_stamps_its_own_radius() {
+        use grove::Species::*;
+        let mut cfg = PreparedCanopyConfig::uniform(0.);
+        cfg.regular[0].fill(1.);
+        cfg.woodland[0].fill(2.);
+        cfg.regular[1].fill(3.);
+        cfg.woodland[1].fill(4.);
+        for (i, row) in cfg.biome.iter_mut().enumerate() {
+            *row = std::array::from_fn(|form| (10 * (i + 1) + form) as f32);
+        }
+        assert_eq!(cfg.radii(Maple, 0), (1., 2.));
+        assert_eq!(cfg.radii(Birch, 0), (3., 4.));
+        for (index, species) in [Pine, Spruce, Fir].into_iter().enumerate() {
+            // The species split in the mountain biomes already chose
+            // one residue. Every group must retain the full catalogue.
+            for residue in 0..3 {
+                let mut forms = [false; FORMS];
+                for variant in (residue..=u8::MAX).step_by(3) {
+                    let form = species.form(variant);
+                    forms[form] = true;
+                    let expected = (10 * (index + 1) + form) as f32;
+                    assert_eq!(cfg.radii(species, variant), (expected, expected));
+                }
+                assert!(forms.into_iter().all(|seen| seen));
             }
         }
     }
@@ -1548,6 +1603,58 @@ mod tests {
                     (trunk.indices().unwrap().len() + crown.indices().unwrap().len()) / 3;
                 assert!(triangles < previous && triangles <= 1100);
                 previous = triangles;
+            }
+        }
+    }
+
+    #[test]
+    fn evergreen_boughs_present_a_profile_between_ground_and_sky_at_every_lod() {
+        for style in 0..=2 {
+            for variant in 0..FORMS {
+                for (lod, budget) in [(Lod::Near, 250), (Lod::Mid, 120), (Lod::Far, 80)] {
+                    let (trunk, leaves) = refined::conifer_model(style, variant, lod);
+                    let idx = leaves.indices().expect("needles");
+                    assert!(idx.len() + trunk.indices().expect("bark").len() <= 3 * budget);
+                    let p = leaves
+                        .attribute(Mesh::ATTRIBUTE_POSITION)
+                        .and_then(|v| v.as_float3())
+                        .expect("positions");
+                    let bottom = p.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+                    let size = projected_extent(&leaves);
+                    let area = 2. * size.x * (size.y - bottom);
+                    assert!(area > 1. && bottom > 0.1);
+                    // Sum projected triangle area before alpha and occlusion.
+                    // Flat horizontal rings lose most of their area side-on.
+                    let projected: Vec<_> = idx
+                        .iter()
+                        .collect::<Vec<_>>()
+                        .chunks_exact(3)
+                        .map(|t| {
+                            let v = |i: usize| Vec3::from_array(p[t[i]]);
+                            let normal = (v(1) - v(0)).cross(v(2) - v(0)) * 0.5;
+                            assert!(normal.length() > 1.0e-4);
+                            let height = (v(0).y + v(1).y + v(2).y) / (3. * size.y);
+                            (normal, height)
+                        })
+                        .collect();
+                    for turn in 0..8 {
+                        let view = direction(turn as f32 * TAU / 16.);
+                        let mut total = 0.;
+                        let mut shoulder = 0.;
+                        for &(normal, height) in &projected {
+                            let area = normal.dot(view).abs();
+                            total += area;
+                            // A full skirt can conceal a threadbare gap below the leader.
+                            if (0.65..=0.9).contains(&height) {
+                                shoulder += area;
+                            }
+                        }
+                        assert!(
+                            (0.5..=1.6).contains(&(total / area)) && shoulder >= 0.05 * area,
+                            "profile {style}/{variant}/{lod:?}/{turn}: {total} ({shoulder}) vs {area}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1658,7 +1765,7 @@ mod tests {
                 m.extension.dither.params.x
             })
             .collect();
-        assert!(fades[0] > fades[1] && fades[1] > fades[2] && fades[3] == 0.0);
+        assert!(fades[0] > fades[1] && fades[1] > fades[2] && fades[2] > 0.0);
     }
 
     #[test]
@@ -1691,10 +1798,35 @@ mod tests {
                 GlobalTransform::from_translation(cam_pos),
             ))
             .id();
-        app.world_mut().spawn((
-            crate::ExplorerView,
-            Transform::from_translation(player_local),
-        ));
+        let explorer = app
+            .world_mut()
+            .spawn((
+                crate::ExplorerView,
+                Transform::from_translation(player_local),
+                Visibility::Inherited,
+            ))
+            .id();
+        let crown = app
+            .world_mut()
+            .spawn((
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(bark_mat.clone()),
+                Transform::from_translation(player_local),
+                Visibility::Inherited,
+                Crown {
+                    at: player,
+                    offset: Vec2::new(0.9, 0.),
+                    sway: Some(1.),
+                    radius: 2.4,
+                    bottom: 1.8,
+                    top: 6.,
+                    fade: Some(CrownFade {
+                        solid: bark_mat.clone(),
+                        steps: std::array::from_fn(|_| bark_mat.clone()),
+                    }),
+                },
+            ))
+            .id();
 
         // Procedural bark trunk directly between camera and player (+2 m Z).
         let blocking_pt = Point::new(player.x, player.y + 2);
@@ -1786,6 +1918,47 @@ mod tests {
                 .get::<MeshMaterial3d<StandardMaterial>>(side_trunk)
                 .is_some(),
             "off-axis trunk must stay on solid Deferred StandardMaterial"
+        );
+
+        // Keep the same trees and material cache through an eye-level
+        // view and back. At this height the crown overlaps both rays.
+        let cut = |app: &App, entity| {
+            app.world()
+                .get::<MeshMaterial3d<CanopyDitherMaterial>>(entity)
+                .is_some()
+        };
+        assert!(cut(&app, crown));
+        let lens = player_local + Vec3::Y * 2.35;
+        *app.world_mut().get_mut::<GlobalTransform>(camera).unwrap() =
+            GlobalTransform::from_translation(lens);
+        app.world_mut()
+            .entity_mut(explorer)
+            .insert(Visibility::Hidden);
+        app.update();
+        assert!(!cut(&app, crown));
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(crown)
+                .unwrap()
+                .0,
+            bark_mat
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(crown).unwrap(),
+            Visibility::Inherited
+        );
+        app.world_mut()
+            .entity_mut(explorer)
+            .insert(Visibility::Inherited);
+        *app.world_mut().get_mut::<GlobalTransform>(camera).unwrap() =
+            GlobalTransform::from_translation(cam_pos);
+        app.update();
+        for e in [crown, blocking_trunk, linden_mesh] {
+            assert!(cut(&app, e));
+        }
+        assert_eq!(
+            app.world().resource::<Assets<CanopyDitherMaterial>>().len(),
+            3
         );
 
         // Move camera to the north (-Z) so the south trunks no longer block the sightline -> both restore!

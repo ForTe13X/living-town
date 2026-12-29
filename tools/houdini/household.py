@@ -155,7 +155,7 @@ def basin():
             (0, 0, 1),
         )
     m.box("stone", "bone", (0, 672, -7), (844, 64, 518), 14)
-    m.box("splash", "mint", (0, 1048, -246), (845, 816, 42), 8)
+    m.box("splash", "mint", (0, 768, -246), (845, 256, 42), 8)
     ceramic(
         m,
         "lavatory",
@@ -175,14 +175,16 @@ def basin():
         ],
     )
     tap_set(m)
+    bottle(m, -352, 704, 89, "honey")
+    m.box("dish", "teal", (354, 719, 112), (103, 30, 153), 12)
+    m.box("soap", "ivory", (354, 743, 112), (76, 32, 104), 12)
+    m.wall_mount()
+    m.box("liner", "mint", (0, 1176, -246), (845, 560, 42), 8)
     m.box("frame", "stain", (0, 1476, -224), (731, 736, 65), 21)
     m.box("inlay", "brass", (0, 1476, -189), (692, 695, 12), 4)
     m.box("silver", "steel", (0, 1476, -180), (669, 671, 11), 4)
     m.box("diffuser", "frost", (0, 1851, -178), (581, 49, 135), 18)
     m.box("lamp", "chrome", (0, 1880, -178), (602, 26, 141), 8)
-    bottle(m, -352, 704, 89, "honey")
-    m.box("dish", "teal", (354, 719, 112), (103, 30, 153), 12)
-    m.box("soap", "ivory", (354, 743, 112), (76, 32, 104), 12)
     return m
 
 
@@ -300,7 +302,7 @@ def compact_suite():
     m.box("field", "timber", (cx, 370, 257), (330, 461, 13), 4)
     m.box("pull", "brass", (cx, 559, 273), (192, 21, 38), 6)
     m.box("stone", "bone", (cx, 672, -24), (452, 64, 614), 11)
-    m.box("splash", "mint", (cx, 1040, -311), (450, 800, 42), 9)
+    m.box("splash", "mint", (cx, 768, -311), (450, 256, 42), 9)
     ceramic(
         m,
         "bowl",
@@ -318,12 +320,14 @@ def compact_suite():
         ],
     )
     tap_set(m, cx)
+    bottle(m, cx - 166, 704, -239, "honey")
+    m.wall_mount()
+    m.box("liner", "mint", (cx, 1168, -311), (450, 544, 42), 9)
     m.box("mirror", "stain", (cx, 1461, -282), (424, 724, 48), 19)
     m.box("inlay", "brass", (cx, 1461, -255), (392, 692, 14), 4)
     m.box("silver", "steel", (cx, 1461, -245), (378, 678, 11), 4)
     m.box("lamp", "chrome", (cx, 1846, -242), (422, 53, 147), 11)
     m.box("diffuser", "frost", (cx, 1816, -213), (392, 23, 86), 8)
-    bottle(m, cx - 166, 704, -239, "honey")
     return m
 
 

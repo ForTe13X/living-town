@@ -4,7 +4,6 @@ use bevy::{
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
 };
-use std::f32::consts::FRAC_PI_2;
 
 #[derive(Default)]
 pub(super) struct CardBatch {
@@ -24,32 +23,59 @@ pub(super) fn prototype(cell: usize) -> Mesh {
 
 impl CardBatch {
     pub(super) fn push(&mut self, cell: usize, pose: Option<Transform>) {
+        self.emit(
+            cell,
+            pose.unwrap_or(Transform::IDENTITY),
+            [[0.6, 0.6, 0.6, 1.], [1.; 4]],
+            1.,
+        );
+    }
+
+    pub(super) fn patch(
+        &mut self,
+        cell: usize,
+        base: Vec3,
+        yaw: f32,
+        [width, height]: [f32; 2],
+        colors: [[f32; 4]; 2],
+    ) {
+        let pose = Transform::from_translation(base)
+            .with_rotation(Quat::from_rotation_y(-yaw))
+            .with_scale(Vec3::new(width, height, width));
+        self.emit(cell, pose, colors, (height / 0.45).clamp(0.25, 1.));
+    }
+
+    fn emit(&mut self, cell: usize, pose: Transform, [root, tip]: [[f32; 4]; 2], flex: f32) {
         let left = (cell % 2) as f32 * 0.5 + 0.0015;
         let top = (cell / 2) as f32 * 0.5 + 0.0015;
-        let root_normal = pose.map_or(Vec3::Y, |pose| pose.rotation * Vec3::Y);
-        for angle in [0.0_f32, FRAC_PI_2] {
-            let side = Vec3::new(angle.cos(), 0., angle.sin()) * 0.5;
+        // The lower margin of every prairie atlas cell is transparent.
+        // Put the first covered part of the stems at ground level.
+        let soil = top + 0.464;
+        let axis = pose.rotation * Vec3::Y;
+        let stem = axis * pose.scale.y;
+        let base = pose.translation;
+        for direction in [Vec3::X, Vec3::Z] {
+            let side = pose.rotation * (direction * pose.scale) * 0.5;
             let start = self.positions.len() as u32;
-            let corners = [-side, side, side + Vec3::Y, -side + Vec3::Y];
-            let corners = pose.map_or(corners, |pose| corners.map(|p| pose.transform_point(p)));
+            let corners = [
+                base - side,
+                base + side,
+                base + side + stem,
+                base - side + stem,
+            ];
             self.positions.extend(corners.map(|p| p.to_array()));
-            // Keep authored root normal on the mesh (ground-to-tip normal blend runs in grass_wind.wesl)
-            // and store root AO (0.60 at base -> 1.0 at tip) in COLOR_0.
-            self.normals.extend([root_normal.to_array(); 4]);
-            self.colors.extend([
-                [0.60, 0.60, 0.60, 1.0],
-                [0.60, 0.60, 0.60, 1.0],
-                [1.0, 1.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0, 1.0],
-            ]);
+            self.normals.extend([axis.to_array(); 4]);
+            self.colors.extend([root, root, tip, tip]);
             self.uv.extend([
-                [left, top + 0.497],
-                [left + 0.497, top + 0.497],
+                [left, soil],
+                [left + 0.497, soil],
                 [left + 0.497, top],
                 [left, top],
             ]);
+            // Batched cards bake the local rise. An instanced prototype
+            // has a unit stem and picks up its scale from the model matrix.
             self.uv_b
-                .extend([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [1.0, 0.0]]);
+                .extend([[0., 0.], [0., 0.], [flex, stem.y], [flex, stem.y]]);
             self.indices
                 .extend([start, start + 1, start + 2, start, start + 2, start + 3]);
         }
@@ -108,6 +134,13 @@ mod tests {
             let root = Vec3::from_array(cards.positions[i])
                 .midpoint(Vec3::from_array(cards.positions[i + 1]));
             assert!(root.distance(pose.translation) < 0.000_01);
+            let top = Vec3::from_array(cards.positions[i + 2])
+                .midpoint(Vec3::from_array(cards.positions[i + 3]));
+            let rise = cards.uv_b[i + 2][1];
+            assert!((top.y - root.y - rise).abs() < 0.000_01);
+            let model_y = pose.to_matrix().y_axis.y;
+            assert!((rise - model_y * source.uv_b[i - 8 + 2][1]).abs() < 0.000_01);
+            assert_eq!(cards.uv_b[i], [0.; 2]);
         }
     }
 }

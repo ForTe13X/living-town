@@ -1,6 +1,6 @@
-//! Shared costs for street searches. Entries guide the search only. Every
+//! Shared costs for street and floor searches. Entries guide the search only. Every
 //! step is checked again against the live world as the actor takes it.
-use crate::walkability::GroundLink;
+use super::GroundLink;
 use crate::{
     Sandbox,
     agents::AgentId,
@@ -13,9 +13,20 @@ const UNKNOWN: u8 = 0;
 const INDIVIDUAL: u8 = 254;
 const BLOCKED: u8 = 255;
 
+// Floor searches are short and scattered across many addresses. Each 8 m
+// square uses one cache line, with two bits per outgoing cardinal edge.
+// Zero means unexamined, so an occupied step can never poison the survey.
+const SIDE: i32 = 8;
+type FloorCosts = BoundedLru<(Point, i8), [u8; (SIDE * SIDE) as usize]>;
+
+fn square(p: Point) -> Point {
+    Point::new(p.x.div_euclid(SIDE), p.y.div_euclid(SIDE))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WalkingCosts {
     chunks: BoundedLru<ChunkCoord, Box<[[u8; 4]; AREA]>>,
+    floors: FloorCosts,
     occupancy: ParkingIndex,
     pinned: Option<Point>,
 }
@@ -27,6 +38,9 @@ impl Default for WalkingCosts {
             // regional census spans several districts. Bound cell storage
             // to 9 MiB, allocated only for the chunks actually visited.
             chunks: BoundedLru::new(4096),
+            // Up to 512 KiB of edge data for basements and upper floors.
+            // A parking change on the street cannot change a partition.
+            floors: BoundedLru::new(8192),
             occupancy: ParkingIndex::default(),
             pinned: None,
         }
@@ -34,18 +48,60 @@ impl Default for WalkingCosts {
 }
 
 impl WalkingCosts {
-    pub(super) fn sync(&mut self, world: &Sandbox) {
+    pub(crate) fn sync(&mut self, world: &Sandbox) {
         let pinned = world.pinned_legacy_building();
         if pinned != self.pinned {
             self.chunks.clear();
+            self.floors.clear();
             self.pinned = pinned;
         }
         self.occupancy
             .sync_cache(world.parking.index(), &mut self.chunks);
     }
 
-    pub(super) fn invalidate(&mut self, from: Point) {
-        self.chunks.take(&from.chunk());
+    pub(crate) fn invalidate(&mut self, from: crate::StoreyPosition) {
+        if from.level == 0 {
+            self.chunks.take(&from.point.chunk());
+        } else {
+            self.floors.take(&(square(from.point), from.level));
+        }
+    }
+
+    pub(crate) fn floor_cost(
+        &mut self,
+        world: &Sandbox,
+        actor: AgentId,
+        from: Point,
+        to: Point,
+        level: i8,
+    ) -> Option<u32> {
+        debug_assert_ne!(level, 0);
+        const CLEAR: u8 = 1;
+        const GUARDED: u8 = 2;
+        const WALL: u8 = 3;
+        let shift = 2 * facing_between(from, to)?;
+        let key = (square(from), level);
+        let slot = (from.y.rem_euclid(SIDE) * SIDE + from.x.rem_euclid(SIDE)) as usize;
+        let page = self
+            .floors
+            .get_or_insert_with(key, || [0; (SIDE * SIDE) as usize]);
+        let cell = &mut page[slot];
+        let mut access = (*cell >> shift) & 3;
+        if access == UNKNOWN {
+            access = match world.floor_passage(from, to, level) {
+                None => WALL,
+                Some(step) if step.unguarded() => CLEAR,
+                Some(_) => GUARDED,
+            };
+            *cell |= access << shift;
+        }
+        match access {
+            CLEAR => (!world.floor_in_use(to, level)
+                && world.guest_may_cross(Some(actor), from, to, level))
+            .then_some(crate::nav::SIDEWALK_BASE_STEP_COST),
+            GUARDED => world.signed_step_cost(Some(actor), from, to, level),
+            _ => None,
+        }
     }
 
     fn shared_cost(world: &Sandbox, from: Point, to: Point) -> u8 {
@@ -57,7 +113,7 @@ impl WalkingCosts {
         }
     }
 
-    pub(super) fn cost(
+    pub(crate) fn cost(
         &mut self,
         world: &Sandbox,
         actor: AgentId,
@@ -77,10 +133,10 @@ impl WalkingCosts {
         let chunk = from.chunk();
         let origin = chunk.origin();
         let idx = ((from.y - origin.y) * CHUNK_SIZE + from.x - origin.x) as usize;
-        if !self.chunks.contains_key(&chunk) {
-            self.chunks.insert(chunk, Box::new([[UNKNOWN; 4]; AREA]));
-        }
-        let stored = &mut self.chunks.get_mut(&chunk)?[idx][dir];
+        let page = self
+            .chunks
+            .get_or_insert_with(chunk, || Box::new([[UNKNOWN; 4]; AREA]));
+        let stored = &mut page[idx][dir];
         if *stored == UNKNOWN {
             *stored = Self::shared_cost(world, from, to);
         }

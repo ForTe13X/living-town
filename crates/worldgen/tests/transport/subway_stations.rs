@@ -211,7 +211,7 @@ fn formal_garden_transfer_restores_its_own_depth() {
 #[test]
 fn railway_keeps_road_cells_and_connects_two_clear_platforms() {
     for seed in [42, 731] {
-        let region = RegionalWorld::new(seed).unwrap();
+        let region = crate::survey(seed);
         let archived = RegionalWorld::with_version(seed, SUBWAY_REGION_GENERATOR_VERSION).unwrap();
         assert!(archived.subway_rail_lines().next().is_none());
         assert_eq!(

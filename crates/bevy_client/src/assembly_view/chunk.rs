@@ -195,6 +195,13 @@ pub(crate) fn build_chunk_cpu(
         ),
         WorldSource::Expedition(_) => (Vec::new(), Vec::new()),
     };
+    let sites = super::SiteFootprints::collect(
+        match world.worldgen() {
+            WorldSource::Region(region) => Some(region.as_ref()),
+            WorldSource::Expedition(_) => None,
+        },
+        coord,
+    );
     let mut plans = world.buildings_in_chunk(coord);
     let mut ng_suppressed_ids = std::collections::HashSet::new();
     let active_legacy_id = preserved_active_legacy_id(world, active);
@@ -233,16 +240,22 @@ pub(crate) fn build_chunk_cpu(
             });
         }
         if region.features().pcg_v2 {
+            // A plan may span multiple chunks. Its suppression must agree
+            // from either side of a boundary, even beyond the meadow margin.
+            let mut others = rustc_hash::FxHashMap::default();
             plans.retain(|plan| {
                 if is_protected_plan(plan.id) {
                     return true;
                 }
                 let overlaps_q011 = plan.tiles.iter().any(|&t| {
-                    super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
-                        t,
-                        region,
-                        t.chunk(),
-                    )
+                    let owner = t.chunk();
+                    if owner == coord {
+                        return sites.contains(t);
+                    }
+                    others
+                        .entry(owner)
+                        .or_insert_with(|| super::SiteFootprints::collect(Some(region), owner))
+                        .contains(t)
                 });
                 if overlaps_q011 {
                     ng_suppressed_ids.insert(plan.id);
@@ -396,12 +409,6 @@ pub(crate) fn build_chunk_cpu(
         )),
         _ => None,
     };
-    let q011_batch_early = match world.worldgen() {
-        WorldSource::Region(region) if region.features().pcg_v2 => {
-            Some(region.chunk_streaming_batch_view(coord))
-        }
-        _ => None,
-    };
     if geom.habitat_trees && !uses_native_canopy {
         let tree_style = kit.style(Role::Tree);
         for stem in world.canopy_in_chunk(coord) {
@@ -415,16 +422,7 @@ pub(crate) fn build_chunk_cpu(
             {
                 continue;
             }
-            if let Some(ref q011_view) = q011_batch_early
-                && super::non_grid::point_inside_q011_rural_footprint(stem_pt, q011_view)
-            {
-                continue;
-            }
-            if let WorldSource::Region(region) = world.worldgen()
-                && super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
-                    stem_pt, region, coord,
-                )
-            {
+            if sites.contains(stem_pt) {
                 continue;
             }
             let placement = ModelPlacement {
@@ -964,16 +962,7 @@ pub(crate) fn build_chunk_cpu(
                     )
                     .then_some(soil)
                 });
-            let suppress_q011_foliage = q011_batch_early
-                .as_ref()
-                .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(point, v))
-                || matches!(
-                    world.worldgen(),
-                    WorldSource::Region(region)
-                        if super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
-                            point, region, coord
-                        )
-                );
+            let suppress_q011_foliage = sites.contains(point);
             if let Some(terrain) = road_soil {
                 geom.tile(world, point, Tile { terrain, ..tile }, land, None, kit);
             } else {
@@ -1950,29 +1939,7 @@ impl ChunkGeometry {
                 mix_color(style.color, [0.31, 0.32, 0.31], 0.79 + 0.09 * grain)
             }
             Terrain::Field => {
-                let field = field_pattern(world.seed(), point);
-                let grounded_soil = world.generation_version()
-                    >= worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION;
-                let soil = if fitted_field {
-                    match (grounded_soil, field.crop == 0) {
-                        (true, true) => [0.32, 0.285, 0.243],
-                        (true, false) => [0.365, 0.316, 0.269],
-                        (false, true) => [0.39, 0.325, 0.259],
-                        (false, false) => [0.445, 0.367, 0.292],
-                    }
-                } else if field.crop == 0 {
-                    [0.38, 0.30, 0.19]
-                } else {
-                    [0.50, 0.44, 0.29]
-                };
-                color(
-                    soil,
-                    if fitted_field {
-                        1.0
-                    } else {
-                        0.94 + 0.09 * grain
-                    },
-                )
+                field_pattern(world.seed(), point).soil(world.generation_version(), grain)
             }
             Terrain::Rock => color([0.46, 0.45, 0.43], 0.88 + 0.14 * grain),
             Terrain::Grass | Terrain::Forest => {
@@ -2394,18 +2361,9 @@ impl ChunkGeometry {
                     mix_color(style.color, style.accent, 0.32),
                 );
             }
-            Terrain::Grass | Terrain::Forest if lod == Lod::Near && sample % 7 < 2 => {
-                let blade = color(style.accent, 0.80 + 0.27 * unit(sample >> 24));
-                self.decor
-                    .box_at(detail + Vec3::Y * 0.08, Vec3::new(0.035, 0.16, 0.04), blade);
-                self.decor.surface_oriented_box(
-                    detail + Vec3::new(0.044, 0.053, 0.012),
-                    Vec3::new(0.028, 0.13, 0.03),
-                    Quat::from_rotation_z(-0.42),
-                    blade,
-                    Surface::Concrete,
-                );
-            }
+            // Grass and understory belong to the habitat batch. Duplicating
+            // stems here bypasses its path exclusions, wind and seasonal tint.
+            Terrain::Grass | Terrain::Forest => {}
             Terrain::Road | Terrain::Sand if lod == Lod::Near && sample.is_multiple_of(5) => {
                 self.decor.horizontal(
                     detail + Vec3::Y * 0.005,
@@ -2653,24 +2611,12 @@ pub(super) fn non_grid_mask_bitset_padded(
     } else {
         Vec::new()
     };
-    let q011_view = f.pcg_v2.then(|| region.chunk_streaming_batch_view(coord));
-    let has_q011 = f.pcg_v2
-        && (-1..=1).any(|dz| {
-            (-1..=1).any(|dx| {
-                let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
-                let v = region.chunk_streaming_batch_view(nc);
-                !v.rural_interiors.is_empty()
-                    || !v.rural_lanes.is_empty()
-                    || !v.rotated_interiors.is_empty()
-                    || !region.outer_rural_crop_plots_in_chunk(nc).is_empty()
-                    || !region.sku_atlas_batches_in_chunk(nc).is_empty()
-            })
-        });
+    let sites = super::SiteFootprints::collect(Some(region), coord);
     let has_mega = f.megaprojects && !region.megaprojects_in_chunk(coord).is_empty();
     let has_nts = (f.nts_micro && !region.nts_micro_units().is_empty())
         || (f.urban_planning_v1 && !region.third_places().is_empty())
         || (f.modular_variants_v1 && !region.modular_variants().is_empty());
-    if roads.is_empty() && parcels.is_empty() && !has_mega && !has_nts && !has_q011 {
+    if roads.is_empty() && parcels.is_empty() && !has_mega && !has_nts && sites.is_empty() {
         return Some([0u64; 9]);
     }
     let origin = coord.origin();
@@ -2686,13 +2632,7 @@ pub(super) fn non_grid_mask_bitset_padded(
                     extra_road_m,
                     extra_parcel_m,
                 ))
-                || (has_q011
-                    && (q011_view
-                        .as_ref()
-                        .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(p, v))
-                        || super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
-                            p, region, coord,
-                        )))
+                || sites.contains(p)
                 || ((has_mega || has_nts)
                     && point_inside_megaproject_or_nts_region(
                         region,
@@ -3276,7 +3216,29 @@ pub(super) struct FieldPattern {
     vigor: f32,
 }
 
-fn field_pattern(seed: u64, point: Point) -> FieldPattern {
+impl FieldPattern {
+    pub(super) fn soil(self, version: u32, grain: f32) -> Tint {
+        let fallow = self.crop == 0;
+        if version < worldgen::regional::SOIL_MATERIAL_REGION_GENERATOR_VERSION {
+            let soil = if fallow {
+                [0.38, 0.30, 0.19]
+            } else {
+                [0.50, 0.44, 0.29]
+            };
+            return color(soil, 0.94 + 0.09 * grain);
+        }
+        let grounded = version >= worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION;
+        let soil = match (grounded, fallow) {
+            (true, true) => [0.32, 0.285, 0.243],
+            (true, false) => [0.365, 0.316, 0.269],
+            (false, true) => [0.39, 0.325, 0.259],
+            (false, false) => [0.445, 0.367, 0.292],
+        };
+        color(soil, 1.)
+    }
+}
+
+pub(super) fn field_pattern(seed: u64, point: Point) -> FieldPattern {
     let parcel = Point::new(point.x.div_euclid(192), point.y.div_euclid(240));
     let pattern = visual_sample(seed ^ 0x92e2_a1ea_d941_b515, parcel);
     FieldPattern {
@@ -4088,6 +4050,24 @@ fn floor_detail(batch: &mut Batch, center: Vec3, style: &Style, sample: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_ground_leaves_the_grass_and_understory_to_the_habitat() {
+        let kit = Kit::default();
+        let mut geom = ChunkGeometry {
+            habitat_trees: true,
+            ..default()
+        };
+        for lod in [Lod::Near, Lod::Mid, Lod::Far] {
+            for terrain in [Terrain::Grass, Terrain::Forest] {
+                for sample in 0..77 {
+                    geom.landscape(Vec3::ZERO, &kit, terrain, sample, lod);
+                }
+            }
+        }
+        assert!(geom.decor.positions.is_empty());
+        assert!(geom.models.is_empty());
+    }
 
     #[test]
     fn shop_projection_raised_corner_and_fitted_table_share_the_actual_shop() {

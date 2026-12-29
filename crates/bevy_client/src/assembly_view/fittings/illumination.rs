@@ -1,8 +1,14 @@
 //! Light follows the same parent, fitted coordinates, usage and electricity
 //! supply as the rest of the installation.
-use super::{Batch, Fitted, models::Template};
+use super::{
+    Batch, Mounted,
+    models::{Model, Template},
+};
+use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use sandbox_world::Sandbox;
+use std::collections::BTreeMap;
 use worldgen::{Point, storeys::StoreyPosition};
 
 pub(in crate::assembly_view) mod glass;
@@ -41,15 +47,38 @@ impl Lamp {
     /// a fraction of a millimetre so it clears the opaque surface.
     fn skin(&self) -> Mesh {
         let mut batch = Batch::default();
-        for &i in &self.source.triangles {
-            let v = &self.model.vertices[usize::from(i)];
-            let p = (v.xyz - self.source.centre) * 1.005;
-            batch.indices.push(batch.positions.len() as u32);
-            batch.positions.push(p.to_array());
-            batch.normals.push(v.normal.to_array());
-            batch.colors.push([1.; 4]);
+        let source = self.source;
+        let mut uv = Vec::with_capacity(source.triangles.len());
+        for face in source.triangles.chunks_exact(3) {
+            // Project one complete triangle on its dominant plane so even
+            // bevels remain attached to the bounds measured in the cook.
+            let corner = |i: u16| &self.model.vertices[usize::from(i)];
+            let a = corner(face[0]).xyz;
+            let n = (corner(face[1]).xyz - a)
+                .cross(corner(face[2]).xyz - a)
+                .abs();
+            for &i in face {
+                let v = corner(i);
+                let p = v.xyz - source.centre;
+                let q = p / source.size + Vec3::splat(0.5);
+                let st = if n.x >= n.y.max(n.z) {
+                    q.yz()
+                } else if n.y >= n.z {
+                    q.xz()
+                } else {
+                    q.xy()
+                };
+                uv.push(st.to_array());
+                batch.indices.push(batch.positions.len() as u32);
+                batch.positions.push((p * 1.005).to_array());
+                batch.normals.push(v.normal.to_array());
+                batch.colors.push([1.; 4]);
+            }
         }
-        batch.into_mesh()
+        let mut mesh = batch.into_mesh();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+        mesh.compress_indices();
+        mesh
     }
 }
 
@@ -80,17 +109,28 @@ impl Mode {
         }
     }
 
-    fn material(self) -> StandardMaterial {
+    fn material(self, diffuser: Handle<Image>) -> StandardMaterial {
         let color = self.color().to_linear();
+        let emittance = if self == Self::Task { 185. } else { 105. };
         StandardMaterial {
             base_color: self.color(),
-            emissive: color * if self == Self::Task { 185. } else { 105. },
+            emissive_texture: Some(diffuser),
+            // The diffuser transmits a mean of 0.85 across a flat face.
+            emissive: color * (emittance / 0.85),
             ..default()
         }
     }
 }
 
-impl Fitted {
+impl Mounted {
+    pub(in crate::assembly_view) fn lights(self) -> &'static [Source] {
+        if self.cutoff.is_none() {
+            &self.fit.model.lights
+        } else {
+            &[]
+        }
+    }
+
     pub(in crate::assembly_view) fn install_lights(
         self,
         commands: &mut Commands,
@@ -98,23 +138,61 @@ impl Fitted {
         site: Point,
         at: StoreyPosition,
     ) {
-        for source in &self.model.lights {
+        let fit = self.fit;
+        for source in self.lights() {
             commands.spawn((
                 Lamp {
                     site,
                     at,
-                    model: self.model,
+                    model: fit.model,
                     source,
                 },
-                source.mode.light(self.scale * source.size),
-                Transform::from_translation(self.frame.point(self.scale * source.centre))
-                    .with_rotation(self.frame.rot)
-                    .with_scale(self.scale),
+                source.mode.light(fit.scale * source.size),
+                Transform::from_translation(fit.frame.point(fit.scale * source.centre))
+                    .with_rotation(fit.frame.rot)
+                    .with_scale(fit.scale),
                 Visibility::Hidden,
                 ChildOf(parent),
             ));
         }
     }
+}
+
+/// One softly lit centre per panel, with light falling off at the frame.
+/// Linear values keep the electrical lighting independent of texture gamma.
+fn diffuser() -> Image {
+    const SIDE: u32 = 32;
+    let rim = |i: u32| {
+        let x = (2 * i + 1) as f32 / SIDE as f32 - 1.;
+        (1. - x * x).sqrt()
+    };
+    let mut pixels = Vec::with_capacity((4 * SIDE * SIDE) as usize);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let value = (255. * (0.61 + 0.39 * rim(x) * rim(y))).round() as u8;
+            pixels.extend([value, value, value, 255]);
+        }
+    }
+    Image::new(
+        Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+// The shipped library bounds this cache. Reopening a room or streaming a
+// duplicate fitting only changes the transform and the electrical circuit.
+#[derive(Default)]
+struct GlassAssets {
+    panes: BTreeMap<(Model, usize), Handle<Mesh>>,
+    materials: BTreeMap<Mode, Handle<StandardMaterial>>,
+    diffuser: Option<Handle<Image>>,
 }
 
 fn illuminate(
@@ -123,12 +201,24 @@ fn illuminate(
     mut lamps: Query<(Entity, Ref<Lamp>, &mut Visibility)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut glass: Local<GlassAssets>,
 ) {
     for (entity, lamp, mut visibility) in &mut lamps {
         if lamp.is_added() {
+            let source = lamp.source;
+            let glass = &mut *glass;
+            let pane = glass
+                .panes
+                .entry((lamp.model.name, source.slot))
+                .or_insert_with(|| meshes.add(lamp.skin()));
+            let material = glass.materials.entry(source.mode).or_insert_with(|| {
+                let map = glass.diffuser.get_or_insert_with(|| images.add(diffuser()));
+                materials.add(source.mode.material(map.clone()))
+            });
             commands.spawn((
-                Mesh3d(meshes.add(lamp.skin())),
-                MeshMaterial3d(materials.add(lamp.source.mode.material())),
+                Mesh3d(pane.clone()),
+                MeshMaterial3d(material.clone()),
                 bevy::light::NotShadowCaster,
                 ChildOf(entity),
             ));
@@ -144,5 +234,6 @@ fn illuminate(
 }
 
 pub(in crate::assembly_view) fn install(app: &mut App) {
-    app.add_systems(PostUpdate, illuminate.before(TransformSystems::Propagate));
+    app.init_resource::<Assets<Image>>()
+        .add_systems(PostUpdate, illuminate.before(TransformSystems::Propagate));
 }

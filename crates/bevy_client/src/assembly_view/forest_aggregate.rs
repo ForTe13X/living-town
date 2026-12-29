@@ -62,9 +62,9 @@ pub const DEFAULT_MAX_RESIDENT_FOREST_TILES: usize = 256;
 /// Default VRAM budget ceiling (bytes) for resident forest proxy tiles (`64 MiB`).
 pub const DEFAULT_FOREST_VRAM_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// GPU vertex byte stride for `Batch` meshes (`POSITION[12] + NORMAL[12] + UV[4] + COLOR[4]`).
-pub const FOREST_VERTEX_STRIDE_BYTES: usize = 32;
-/// GPU index byte stride (`u32`).
+/// Packed terrain uses f32 positions, octahedral normals, half UVs and unorm colours.
+pub const FOREST_VERTEX_STRIDE_BYTES: usize = 12 + 4 + 4 + 4;
+/// Reserve the wider index format until the mixed tile has been built.
 pub const FOREST_INDEX_STRIDE_BYTES: usize = 4;
 /// Conservative per-tile allowance in addition to the emitted vertex and
 /// index bytes. The temporary CPU hierarchy is dropped after meshing.
@@ -280,6 +280,14 @@ impl Default for ForestAggregateTileSummary {
 }
 
 impl ForestAggregateTileSummary {
+    pub(super) fn account_mesh(&mut self, mesh: &Mesh) {
+        self.vram_bytes = packed_forest_bytes(mesh, self.vertex_count, self.index_count);
+    }
+
+    pub(super) fn payload_bytes(self) -> usize {
+        self.vram_bytes.saturating_sub(FOREST_HIERARCHY_TILE_BYTES)
+    }
+
     /// Area covered by this tile in square kilometres.
     #[inline]
     pub fn area_km2(self) -> f64 {
@@ -600,7 +608,24 @@ pub fn estimate_voxel_tree_count(
     (area_m2 * stems_per_m2).round().max(1.0) as u32
 }
 
-/// Estimates total VRAM bytes for a forest proxy tile from emitted vertex/index counts.
+// Ground and roads share the forest index buffer. Even a small stand
+// needs wide indices if its host tile exceeds the primitive restart limit.
+fn packed_forest_bytes(mesh: &Mesh, vertices: u32, indices: u32) -> usize {
+    use bevy::mesh::Indices;
+    let stride = match mesh.indices() {
+        Some(Indices::U16(_)) => size_of::<u16>(),
+        Some(Indices::U32(_)) => size_of::<u32>(),
+        None => 0,
+    };
+    if vertices == 0 && indices == 0 {
+        return 0;
+    }
+    vertices as usize * mesh.get_vertex_size() as usize
+        + indices as usize * stride
+        + FOREST_HIERARCHY_TILE_BYTES
+}
+
+/// Upper bound for a tile before the final shared index width is known.
 #[inline]
 pub const fn estimate_forest_tile_vram_bytes(
     vertices_emitted: u32,
@@ -972,6 +997,9 @@ impl ForestVoxelAggregateTile {
                     let Some(stem) = grove::candidate(seed, p) else {
                         return ForestBaseVoxelInput::default();
                     };
+                    if !grove::pasture(region, stem.at) {
+                        return ForestBaseVoxelInput::default();
+                    }
                     let tile = region.tile(stem.at);
                     if tile.terrain != Terrain::Grass || tile.feature.is_some() {
                         return ForestBaseVoxelInput::default();
@@ -1375,9 +1403,13 @@ pub fn build_forest_aggregate_mesh(
 ) -> (Option<Mesh>, ForestAggregateEmitStats) {
     let mut batch = Batch::default();
     let mut uv = CoverMap::default();
-    let stats =
+    let mut stats =
         emit_forest_voxel_aggregate_into_batch(&mut batch, &mut uv, tile, mip_level, quality_tier);
     let mesh = (!batch.indices.is_empty()).then(|| uv.finish(batch));
+    if let Some(mesh) = &mesh {
+        stats.estimated_vram_bytes =
+            packed_forest_bytes(mesh, stats.vertices_emitted, stats.indices_emitted);
+    }
     (mesh, stats)
 }
 
@@ -1417,7 +1449,7 @@ mod tests {
 
     #[test]
     fn isolated_pasture_tree_does_not_slide_to_a_coarser_cell_center() {
-        let root = Vec2::new(0.79, -0.21);
+        let root = Vec2::new(2.79, -2.79);
         for x in 0..4 {
             for z in 0..4 {
                 let tile = ForestVoxelAggregateTile::from_base_sampler(
@@ -1684,14 +1716,48 @@ mod tests {
     }
 
     #[test]
+    fn a_small_crown_pays_for_the_index_width_of_its_finished_tile() {
+        for (vertices, width) in [(65_535, 2), (65_536, 4)] {
+            let mut batch = Batch::default();
+            batch.positions.resize(vertices, [0., 0., 0.]);
+            batch.colors.resize(vertices, [0.5; 4]);
+            batch.normals.resize(vertices, [0., 0.6, -0.8]);
+            let i = vertices as u32 - 1;
+            batch.indices.extend([i - 2, i - 1, i]);
+            let mesh = CoverMap::default().finish(batch);
+            let mut summary = ForestAggregateTileSummary {
+                vertex_count: 3,
+                index_count: 3,
+                ..default()
+            };
+            summary.account_mesh(&mesh);
+            assert_eq!(
+                summary.payload_bytes(),
+                3 * (FOREST_VERTEX_STRIDE_BYTES + width)
+            );
+            assert!(
+                mesh.indices()
+                    .expect("indices")
+                    .iter()
+                    .eq(vertices - 3..vertices)
+            );
+            let Some(VertexAttributeValues::Snorm16x2(n)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+            else {
+                panic!("normals")
+            };
+            assert!(CoverMap::decode_normal(n[0]).distance(Vec3::new(0., 0.6, -0.8)) < 0.0001);
+        }
+    }
+
+    #[test]
     fn voxel_cluster_3d_vs_canopy_relief_2d_emits_valid_grounded_geometry_and_seasonal_palettes() {
-        let validate_mesh = |mesh: &Mesh| -> (usize, f32, [f32; 3]) {
+        let validate_mesh = |mesh: &Mesh, relief: bool| -> (usize, f32, [f32; 3]) {
             let Some(VertexAttributeValues::Float32x3(pos)) =
                 mesh.attribute(Mesh::ATTRIBUTE_POSITION)
             else {
                 panic!("missing positions");
             };
-            let Some(VertexAttributeValues::Float32x3(nrm)) =
+            let Some(VertexAttributeValues::Snorm16x2(nrm)) =
                 mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
             else {
                 panic!("missing normals");
@@ -1700,8 +1766,8 @@ mod tests {
             else {
                 panic!("missing colors");
             };
-            let Some(Indices::U32(idx)) = mesh.indices() else {
-                panic!("missing u32 indices");
+            let Some(Indices::U16(idx)) = mesh.indices() else {
+                panic!("missing compact indices");
             };
             assert!(!pos.is_empty());
             assert_eq!(pos.len(), nrm.len());
@@ -1721,8 +1787,16 @@ mod tests {
             let mut rgb_sum = [0.0_f64; 3];
             for ((p, n), c) in pos.iter().zip(nrm.iter()).zip(col.iter()) {
                 assert!(p.iter().all(|v| v.is_finite()), "NaN/inf vertex: {p:?}");
-                assert!(n.iter().all(|v| v.is_finite()), "NaN/inf normal: {n:?}");
+                assert!(
+                    CoverMap::decode_normal(*n).is_normalized(),
+                    "invalid normal: {n:?}"
+                );
                 assert!(c[3] < 112, "crown routed through terrain shader");
+                assert_eq!(
+                    c[3] == 0,
+                    relief,
+                    "only a stand-alone roof skips edge thinning"
+                );
                 min_y = min_y.min(p[1]);
                 rgb_sum[0] += f64::from(c[0]);
                 rgb_sum[1] += f64::from(c[1]);
@@ -1754,7 +1828,7 @@ mod tests {
                 build_forest_aggregate_mesh(&tile, 0, ForestProxyQualityTier::CanopyRelief2D);
 
             let full = mesh_3d.as_ref().expect("3D mesh");
-            let (tris_3d, min_y_3d, _) = validate_mesh(full);
+            let (tris_3d, min_y_3d, _) = validate_mesh(full, false);
             let Some(VertexAttributeValues::Float32x3(vertices)) =
                 full.attribute(Mesh::ATTRIBUTE_POSITION)
             else {
@@ -1769,7 +1843,7 @@ mod tests {
                     );
                 }
             }
-            let (tris_2d, min_y_2d, _) = validate_mesh(mesh_2d.as_ref().expect("2D mesh"));
+            let (tris_2d, min_y_2d, _) = validate_mesh(mesh_2d.as_ref().expect("2D mesh"), true);
 
             assert!(tris_3d > 0 && tris_2d > 0);
             assert!(
@@ -1789,40 +1863,16 @@ mod tests {
             );
         }
 
-        // Verify seasonal broadleaf palette variation (Autumn golden/rust is warmer/redder than Summer).
-        let summer_tile =
-            make_dense_test_tile(Point::new(0, 0), RING3_CELL_M, Season::Summer, 0.15);
-        let autumn_tile =
-            make_dense_test_tile(Point::new(0, 0), RING3_CELL_M, Season::Autumn, 0.15);
-        let winter_conifer =
-            make_dense_test_tile(Point::new(0, 0), RING3_CELL_M, Season::Winter, 0.88);
-        let summer_conifer =
-            make_dense_test_tile(Point::new(0, 0), RING3_CELL_M, Season::Summer, 0.88);
-
-        let (_, _, summer_rgb) = validate_mesh(
-            build_forest_aggregate_mesh(&summer_tile, 1, ForestProxyQualityTier::VoxelCluster3D)
-                .0
-                .as_ref()
-                .expect("summer mesh"),
-        );
-        let (_, _, autumn_rgb) = validate_mesh(
-            build_forest_aggregate_mesh(&autumn_tile, 1, ForestProxyQualityTier::VoxelCluster3D)
-                .0
-                .as_ref()
-                .expect("autumn mesh"),
-        );
-        let (_, _, winter_c_rgb) = validate_mesh(
-            build_forest_aggregate_mesh(&winter_conifer, 1, ForestProxyQualityTier::VoxelCluster3D)
-                .0
-                .as_ref()
-                .expect("winter conifer mesh"),
-        );
-        let (_, _, summer_c_rgb) = validate_mesh(
-            build_forest_aggregate_mesh(&summer_conifer, 1, ForestProxyQualityTier::VoxelCluster3D)
-                .0
-                .as_ref()
-                .expect("summer conifer mesh"),
-        );
+        let palette = |season, conifer_share| {
+            let tile = make_dense_test_tile(Point::new(0, 0), RING3_CELL_M, season, conifer_share);
+            let (mesh, _) =
+                build_forest_aggregate_mesh(&tile, 1, ForestProxyQualityTier::VoxelCluster3D);
+            validate_mesh(&mesh.expect("seasonal canopy"), false).2
+        };
+        let summer_rgb = palette(Season::Summer, 0.15);
+        let autumn_rgb = palette(Season::Autumn, 0.15);
+        let summer_c_rgb = palette(Season::Summer, 0.88);
+        let winter_c_rgb = palette(Season::Winter, 0.88);
 
         assert!(
             autumn_rgb[0] > summer_rgb[0] * 1.4,
@@ -1862,7 +1912,7 @@ mod tests {
                     else {
                         panic!("missing vertex colors");
                     };
-                    let Some(VertexAttributeValues::Float32x3(nrms)) =
+                    let Some(VertexAttributeValues::Snorm16x2(nrms)) =
                         mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
                     else {
                         panic!("missing vertex normals");
@@ -1876,7 +1926,10 @@ mod tests {
                                 / 255.0
                         })
                         .fold(f32::INFINITY, f32::min);
-                    let min_ny = nrms.iter().map(|n| n[1]).fold(f32::INFINITY, f32::min);
+                    let min_ny = nrms
+                        .iter()
+                        .map(|&n| CoverMap::decode_normal(n).y)
+                        .fold(f32::INFINITY, f32::min);
                     assert!(
                         min_luma >= 0.015,
                         "season={season:?} conifer={conifer_share} tier={tier:?} linear vertex luma {min_luma:.4} fell below 0.015 sunlit understory floor"

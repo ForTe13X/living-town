@@ -194,12 +194,9 @@ pub(in crate::assembly_view) use batch::{Batch, Tint, color, mix_color, unit, vi
 pub(crate) use canopy::{OrchardTrees, orchard_model};
 pub(crate) use cellar::CellarGrade;
 pub use chunk::draw_chunk;
+pub(crate) use chunk::tile_inside_non_grid_footprint as point_inside_non_grid;
 pub(crate) use chunk::{BuiltChunk, CurbsideLampAnchor, build_chunk_cpu, commit_built_chunk};
 pub(in crate::assembly_view) use chunk::{ChunkGeometry, loam_tint, pavement_fascia};
-pub(crate) use chunk::{
-    point_inside_rv_pad_region as point_inside_rv_pad,
-    tile_inside_non_grid_footprint as point_inside_non_grid,
-};
 pub(crate) use compound_grocery::delivery::sync as sync_grocery_delivery;
 pub(crate) use design::school as design_school;
 pub(crate) use dressing::upper_home::wall_shelf_grip;
@@ -221,7 +218,7 @@ pub(crate) use hotel::{HotelCutaway, HotelLayout};
 pub(in crate::assembly_view) use inhabited::stock::Furnishings;
 #[cfg_attr(not(feature = "demos"), allow(unused_imports))]
 pub(crate) use motel::{active_section as motel_section, shadows as motel_shadows};
-pub(crate) use non_grid::point_inside_q022_crop_or_civic_sku_footprint;
+mod site_footprints;
 pub(in crate::assembly_view) use occlusion::exterior_blocks_actor;
 #[cfg(test)]
 pub(in crate::assembly_view) use occlusion::orthographic_occlusion_view;
@@ -231,6 +228,7 @@ pub use occlusion::{
 pub(crate) use occlusion::{spawn_occlusion_cue, update_occlusion_cue};
 pub(crate) use retail_front::sight::{Sight as RetailSight, sync as sync_retail_sight};
 pub(in crate::assembly_view) use roof::{RoofProfile, chimney_stack, chimney_tile, low_wall};
+pub(crate) use site_footprints::SiteFootprints;
 pub(crate) use storeys::{StoreyView, draw_active_storey, storey_elevation};
 pub(crate) use studio::StudioDoors;
 pub(in crate::assembly_view) use surfaces::Surface;
@@ -1217,6 +1215,7 @@ pub fn sync_storey_view(
 }
 
 pub(crate) fn install_room_view(app: &mut App) {
+    sward::install(app);
     interior_light::install(app);
     inhabited::install_palette_material(app);
     if !app.is_plugin_added::<MaterialPlugin<substrate::NaturalSoil>>() {

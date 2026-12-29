@@ -37,6 +37,19 @@ impl Gate {
     }
 }
 
+/// A partition and the destination cell can each have a door. Keep
+/// both in the survey. Only a live step can decide which one opens.
+pub(crate) struct Passage {
+    edge: Option<StoreyPosition>,
+    cell: Gate,
+}
+
+impl Passage {
+    pub(crate) fn unguarded(&self) -> bool {
+        self.edge.is_none() && self.cell.anchor().is_none()
+    }
+}
+
 impl Sandbox {
     pub(crate) fn town_passage(&self, from: Point, to: Point, level: i8) -> TownPassage {
         match self.worldgen() {
@@ -192,12 +205,26 @@ impl Sandbox {
     }
 
     fn passage_gate(&self, from: Point, to: Point, level: i8) -> Option<Gate> {
+        let Passage { edge, cell } = self.floor_passage(from, to, level)?;
+        let Some(at) = edge else { return Some(cell) };
+        if cell.anchor().is_some_and(|other| other != at) && !cell.open(self) {
+            return None;
+        }
+        Some(Gate::Door { at })
+    }
+
+    pub(crate) fn floor_passage(&self, from: Point, to: Point, level: i8) -> Option<Passage> {
         debug_assert_ne!(level, 0);
         if !crate::cardinal_neighbors(from, to) || !to.in_bounds() {
             return None;
         }
         match self.town_passage(from, to, level) {
-            TownPassage::Inside => return Some(Gate::Clear),
+            TownPassage::Inside => {
+                return Some(Passage {
+                    edge: None,
+                    cell: Gate::Clear,
+                });
+            }
             TownPassage::Unclaimed => {}
             _ => return None,
         }
@@ -207,20 +234,15 @@ impl Sandbox {
                 return None;
             }
             let cell = self.room_gate(plan, StoreyPosition { point: to, level })?;
-            match floor.edge_between(from, to).map(|edge| edge.kind) {
-                Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => None,
-                Some(FloorEdgeKind::Door { anchor }) => {
-                    let at = StoreyPosition {
-                        point: anchor,
-                        level,
-                    };
-                    if cell.anchor().is_some_and(|other| other != at) && !cell.open(self) {
-                        return None;
-                    }
-                    Some(Gate::Door { at })
-                }
-                None => Some(cell),
-            }
+            let edge = match floor.edge_between(from, to).map(|edge| edge.kind) {
+                Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => return None,
+                Some(FloorEdgeKind::Door { anchor }) => Some(StoreyPosition {
+                    point: anchor,
+                    level,
+                }),
+                None => None,
+            };
+            Some(Passage { edge, cell })
         })
     }
 

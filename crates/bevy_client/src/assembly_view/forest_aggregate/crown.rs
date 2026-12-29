@@ -22,6 +22,22 @@ pub(super) struct Crown {
 pub(in crate::assembly_view) struct CoverMap(Vec<[f32; 2]>);
 
 impl CoverMap {
+    pub(in crate::assembly_view) fn decode_normal(encoded: [i16; 2]) -> Vec3 {
+        let xy = encoded.map(|v| (f32::from(v) / f32::from(i16::MAX)).max(-1.));
+        bevy::mesh::octahedral_decode_signed(bevy::prelude::Vec2::from_array(xy))
+    }
+
+    /// Terrain uses the same two half-floats as the atlas. Buildings and
+    /// pavement get zero weights through align, regardless of draw order.
+    pub(in crate::assembly_view) fn ground(&mut self, weights: [f32; 2]) {
+        self.0.push(weights);
+    }
+
+    pub(in crate::assembly_view) fn skirt(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.0[a], self.0[b]);
+        self.0.extend([a, b, b, a]);
+    }
+
     // Other terrain, roads and water can be appended on either side of the
     // forest. They need no knowledge of the canopy atlas.
     pub(super) fn align(&mut self, batch: &Batch) {
@@ -33,6 +49,8 @@ impl CoverMap {
         let mut mesh = batch
             .into_mesh()
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.0);
+        mesh.compress_normals().expect("terrain normals");
+        mesh.compress_indices();
         mesh.quantize_colors(AttributeQuantization::Unorm8)
             .expect("terrain pigment");
         mesh.quantize_float32_attribute(Mesh::ATTRIBUTE_UV_0, AttributeQuantization::Float16)
@@ -45,12 +63,13 @@ struct Writer<'a> {
     batch: &'a mut Batch,
     uv: &'a mut CoverMap,
     sheet: u32,
+    light_radius: f32,
 }
 
 impl Writer<'_> {
     fn push(&mut self, p: Vec3, n: Vec3, mut tint: Tint, [u, v]: [f32; 2]) {
         // The fourth channel distinguishes leaves from terrain in both passes.
-        tint[3] = 0.25;
+        tint[3] = self.light_radius;
         self.batch.positions.push(p.to_array());
         self.batch.normals.push(n.normalize_or(Vec3::Y).to_array());
         self.batch.colors.push(tint);
@@ -78,6 +97,15 @@ impl Crown {
             batch,
             uv,
             sheet: 0,
+            // Unorm8. Keep room above the largest proxy for the terrain
+            // range (0.5..1) and cap the displacement of a whole stand.
+            // Reserve zero for the stand-alone roof. With no paired
+            // profiles it needs neither edge thinning nor a shadow offset.
+            light_radius: if relief {
+                0.
+            } else {
+                (self.radius * (1. / 16.)).clamp(0.03, 0.42)
+            },
         };
         let yaw = hash_unit_01(self.hash, 16) * TAU;
         let lean = if self.conifer { 0.04 } else { 0.13 };
@@ -100,16 +128,20 @@ impl Crown {
                     pick & 3
                 };
                 let gain = 0.89 + hash_unit_01(pick, 3) * 0.21;
-                for side in [-1., 1.] {
-                    let d = dir * side;
-                    let u = if side < 0. { 0. } else { 1. };
-                    let shift = d * width;
-                    out.push(root + shift, Vec3::Y + d * 0.58, p.skirt_top, [u, 1.]);
+                for [bottom, top] in super::silhouette::profile(out.sheet) {
+                    let low = dir * (bottom * 2. - 1.);
+                    let high = dir * (top * 2. - 1.);
                     out.push(
-                        crest + shift,
-                        Vec3::Y + d * 0.82,
+                        root + low * width,
+                        Vec3::Y + low * 0.58,
+                        p.skirt_top,
+                        [bottom, 1.],
+                    );
+                    out.push(
+                        crest + high * width,
+                        Vec3::Y + high * 0.82,
                         shade_tint(p.crown_side, gain),
-                        [u, 0.],
+                        [top, 0.],
                     );
                 }
                 out.two_sided(i, i + 2, i + 1);

@@ -579,8 +579,7 @@ impl Plugin for RegionMapPlugin {
             .add_systems(
                 Update,
                 (
-                    handle_map_hotkey_and_nav,
-                    handle_map_buttons,
+                    map_controls(),
                     sync_and_render_region_map,
                     sync_worldview_compass_mini_hud,
                     sync_horizon_bearing_and_beacon,
@@ -592,6 +591,19 @@ impl Plugin for RegionMapPlugin {
                     .run_if(resource_exists::<Expedition>),
             );
     }
+}
+
+// Shortcuts and pointer input share the same buttons. Mount them before
+// the first open frame consumes either kind of input.
+fn map_controls() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    (
+        mount_region_map.run_if(hud::needs_panel::<RegionMapState, RegionMapRoot>(|s| {
+            s.open
+        })),
+        handle_map_hotkey_and_nav,
+        handle_map_buttons,
+    )
+        .chain()
 }
 
 /// Returns `true` when the regional slippy map overlay is active (lets gameplay pause zoom/keys).
@@ -652,16 +664,11 @@ fn card_outline() -> BorderColor {
     BorderColor::all(Color::srgba(0.12, 0.18, 0.26, 0.18))
 }
 
-fn setup_region_map_ui(
+fn mount_region_map(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
-    launch: Res<RegionMapLaunch>,
     mut state: ResMut<RegionMapState>,
 ) {
-    state.open = launch.open_on_start;
-    state.zoom_tier = launch.zoom_tier.min(3);
-    state.dirty = true;
-
     let blank = vec![220u8; TEX_W * TEX_H * 4];
     let img = Image::new(
         Extent3d {
@@ -948,6 +955,16 @@ fn setup_region_map_ui(
                 ));
             });
         });
+}
+
+fn setup_region_map_ui(
+    mut commands: Commands,
+    launch: Res<RegionMapLaunch>,
+    mut state: ResMut<RegionMapState>,
+) {
+    state.open = launch.open_on_start;
+    state.zoom_tier = launch.zoom_tier.min(3);
+    state.dirty = true;
 
     // Sleek top-center Horizon Bearing Strip (cardinal ticks + pinned landmark chevron + km->m countdown).
     commands
@@ -1273,18 +1290,10 @@ fn handle_map_hotkey_and_nav(
             site.filter(|(_, d)| settlement.is_none_or(|(_, other)| *d <= other))
         {
             state.selected_site = Some(site.key);
-            PinnedLandmark {
-                id: match site.key {
-                    SiteKey::Landmark(id) => Some(id),
-                    _ => None,
-                },
-                kind: site.kind,
-                title: site.label,
-                anchor: site.point,
-                arrival_portal: site.arrival_portal,
-                elevation_m: site.elevation_m,
-                silhouette_height_m: site.silhouette_height_m,
-            }
+            let Some(pin) = site.pin(region) else {
+                return;
+            };
+            pin
         } else if let Some((s, _)) = settlement {
             state.selected_settlement = Some(s.id);
             let elev = region.height_cm(s.center) as f32 * 0.01;
@@ -1381,7 +1390,7 @@ fn handle_map_hotkey_and_nav(
                 site.filter(|(_, d)| settlement.is_none_or(|(_, other)| *d <= other))
             {
                 state.selected_site = Some(site.key);
-                Some((site.arrival_portal, site.label))
+                site.pin(region).map(|pin| (pin.arrival_portal, pin.title))
             } else if let Some((s, _)) = settlement {
                 state.selected_settlement = Some(s.id);
                 Some((s.center, format!("{:?} #{}", s.kind, s.id)))
@@ -1574,18 +1583,7 @@ fn handle_map_buttons(
                         && let Some(key) = state.selected_site
                         && let Some(site) = destinations(region).find(|site| site.key == key)
                     {
-                        Some(PinnedLandmark {
-                            id: match site.key {
-                                SiteKey::Landmark(id) => Some(id),
-                                _ => None,
-                            },
-                            kind: site.kind,
-                            title: site.label,
-                            anchor: site.point,
-                            arrival_portal: site.arrival_portal,
-                            elevation_m: site.elevation_m,
-                            silhouette_height_m: site.silhouette_height_m,
-                        })
+                        site.pin(region)
                     } else if let Some(sel_id) = state.selected_settlement
                         && let Some(s) =
                             region.atlas().settlements().iter().find(|s| s.id == sel_id)
@@ -1613,12 +1611,8 @@ fn handle_map_buttons(
                     } else {
                         let p = expedition.world.player();
                         region
-                            .landmarks()
-                            .horizon_majors()
-                            .min_by(|a, b| {
-                                a.horizontal_distance_m(p)
-                                    .total_cmp(&b.horizontal_distance_m(p))
-                            })
+                            .nearest_horizon_site(p, 0)
+                            .and_then(|l| region.landmark_destination(l.id))
                             .map(PinnedLandmark::from_regional)
                     };
                     if let Some(pin) = chosen {
@@ -1637,7 +1631,8 @@ fn handle_map_buttons(
                         && let Some(key) = state.selected_site
                         && let Some(site) = destinations(region).find(|site| site.key == key)
                     {
-                        pending_fast_travel = Some((site.arrival_portal, site.label));
+                        pending_fast_travel =
+                            site.pin(region).map(|pin| (pin.arrival_portal, pin.title));
                     } else if let Some(sel_id) = state.selected_settlement
                         && let Some(s) =
                             region.atlas().settlements().iter().find(|s| s.id == sel_id)
@@ -2178,7 +2173,7 @@ fn sync_and_render_region_map(
         .and_then(|id| atlas.settlements().iter().find(|s| s.id == id));
     if let Ok(mut title) = texts.insp_title_q.single_mut() {
         title.0 = if let Some(site) = selected.as_ref() {
-            site.label.clone()
+            site.label.to_owned()
         } else if let Some(s) = settlement {
             format!("{:?} #{}", s.kind, s.id)
         } else if let Some(pin) = pinned_ref {
@@ -2192,7 +2187,7 @@ fn sync_and_render_region_map(
         if let Some(site) = selected.as_ref() {
             let dist_m =
                 f64::from(site.point.x - player.x).hypot(f64::from(site.point.y - player.y));
-            let access = if site.road_connected {
+            let access = if site.road_connected(region) {
                 "Road"
             } else {
                 "Scenic"
@@ -2427,8 +2422,14 @@ pub(crate) fn nearest_compass_landmark(
         ));
     }
 
-    let mut best: Option<(String, f64, f64, f64)> = None;
-    let mut consider = |label: String, tx: f64, ty: f64| {
+    enum Candidate<'a> {
+        Named(&'a str),
+        Building(worldgen::ChunkCoord, Point),
+        Settlement(&'static str, u32),
+    }
+    use Candidate::Named;
+    let mut best: Option<(Candidate<'_>, f64, f64, f64)> = None;
+    let mut consider = |label, tx: f64, ty: f64| {
         let dx = tx - f64::from(p.x);
         let dy = ty - f64::from(p.y);
         let dist = dx.hypot(dy);
@@ -2439,7 +2440,11 @@ pub(crate) fn nearest_compass_landmark(
 
     // 1. Mapped regional third places & operational megaprojects.
     for site in destinations(region) {
-        consider(site.label, f64::from(site.point.x), f64::from(site.point.y));
+        consider(
+            Named(site.label),
+            f64::from(site.point.x),
+            f64::from(site.point.y),
+        );
     }
 
     // 2. Named venues_v2, rotated urban ribbon interiors, transit stops, and airports.
@@ -2458,11 +2463,11 @@ pub(crate) fn nearest_compass_landmark(
             VenueCategory::Civic(CivicArchetypeKind::Cemetery) => "Cemetery grounds",
             VenueCategory::Civic(CivicArchetypeKind::Substation) => "Power substation",
         };
-        consider(lbl.to_owned(), f64::from(v.id.x), f64::from(v.id.y));
+        consider(Named(lbl), f64::from(v.id.x), f64::from(v.id.y));
     }
     for u in region.urban_ribbon_atlas().interiors() {
         consider(
-            u.archetype.label().to_owned(),
+            Named(u.archetype.label()),
             u.frame.obb.center[0],
             u.frame.obb.center[1],
         );
@@ -2475,7 +2480,7 @@ pub(crate) fn nearest_compass_landmark(
                 BusStopKind::CommunityServices => "Community Services stop",
             };
             consider(
-                lbl.to_owned(),
+                Named(lbl),
                 f64::from(stop.boarding.x),
                 f64::from(stop.boarding.y),
             );
@@ -2483,20 +2488,20 @@ pub(crate) fn nearest_compass_landmark(
     }
     for stop in region.surface_rail_stops() {
         consider(
-            "Surface rail station".to_owned(),
+            Named("Surface rail station"),
             f64::from(stop.id.x),
             f64::from(stop.id.y),
         );
     }
     for route in region.ferry_routes() {
         consider(
-            "Ferry pier".to_owned(),
+            Named("Ferry pier"),
             f64::from(route.pier_a.x),
             f64::from(route.pier_a.y),
         );
         if route.pier_b != route.pier_a {
             consider(
-                "Ferry pier".to_owned(),
+                Named("Ferry pier"),
                 f64::from(route.pier_b.x),
                 f64::from(route.pier_b.y),
             );
@@ -2504,7 +2509,7 @@ pub(crate) fn nearest_compass_landmark(
     }
     for ap in region.airports() {
         consider(
-            "Prairie Air Terminal".to_owned(),
+            Named("Prairie Air Terminal"),
             f64::from(ap.id.x),
             f64::from(ap.id.y),
         );
@@ -2515,12 +2520,15 @@ pub(crate) fn nearest_compass_landmark(
     for dy in -1..=1 {
         for dx in -1..=1 {
             let cc = worldgen::ChunkCoord::new(c.x + dx, c.y + dy);
-            for b in region.buildings_in_chunk(cc) {
+            for b in region.building_envelopes_in_chunk(cc) {
                 if matches!(b.kind, worldgen::BuildingKind::House) {
                     continue;
                 }
-                let lbl = building_landmark_label(world, region, &b);
-                consider(lbl, f64::from(b.door.x), f64::from(b.door.y));
+                consider(
+                    Candidate::Building(cc, b.id),
+                    f64::from(b.door.x),
+                    f64::from(b.door.y),
+                );
             }
             for ng in region.non_grid_buildings_in_chunk(cc) {
                 let lbl = match ng.use_kind {
@@ -2530,7 +2538,7 @@ pub(crate) fn nearest_compass_landmark(
                     ParcelUse::Industrial => "Industrial works",
                     ParcelUse::Residential => continue,
                 };
-                consider(lbl.to_owned(), ng.obb.center[0], ng.obb.center[1]);
+                consider(Named(lbl), ng.obb.center[0], ng.obb.center[1]);
             }
         }
     }
@@ -2548,12 +2556,25 @@ pub(crate) fn nearest_compass_landmark(
             let dy = f64::from(s.center.y) - f64::from(p.y);
             let dist = dx.hypot(dy);
             if dist.is_finite() && best.as_ref().is_none_or(|b| dist < b.3) {
-                best = Some((format!("{lbl} #{}", s.id), dx, dy, dist));
+                best = Some((Candidate::Settlement(lbl, s.id), dx, dy, dist));
             }
         }
     }
 
-    best
+    let (candidate, dx, dy, distance) = best?;
+    let label = match candidate {
+        Named(label) => label.to_owned(),
+        Candidate::Settlement(kind, id) => format!("{kind} #{id}"),
+        Candidate::Building(chunk, id) => {
+            // Shop stock, civic programs and fittings can affect the name.
+            let building = region
+                .buildings_in_chunk(chunk)
+                .into_iter()
+                .find(|b| b.id == id)?;
+            building_landmark_label(world, region, &building)
+        }
+    };
+    Some((label, dx, dy, distance))
 }
 
 type CompassCacheKey = (u64, Point, crate::CameraMode, Option<Point>, bool);
@@ -2781,20 +2802,12 @@ fn sync_horizon_bearing_and_beacon(
         (pin.title.as_str(), rel, route_dist)
     });
     let nearest_major = if pinned_info.is_none() {
-        region
-            .landmarks()
-            .horizon_majors()
-            .filter(|lm| lm.horizontal_distance_m(player) >= 80.0)
-            .min_by(|a, b| {
-                a.horizontal_distance_m(player)
-                    .total_cmp(&b.horizontal_distance_m(player))
-            })
-            .map(|lm| {
-                let dx = f64::from(lm.anchor.x - player.x);
-                let dy = f64::from(lm.anchor.y - player.y);
-                let rel = relative_bearing_deg(cam_fwd_xz, Vec2::new(dx as f32, dy as f32));
-                (lm.title.as_str(), rel, dx.hypot(dy))
-            })
+        region.nearest_horizon_site(player, 80).map(|lm| {
+            let dx = f64::from(lm.anchor.x - player.x);
+            let dy = f64::from(lm.anchor.y - player.y);
+            let rel = relative_bearing_deg(cam_fwd_xz, Vec2::new(dx as f32, dy as f32));
+            (lm.title.as_str(), rel, dx.hypot(dy))
+        })
     } else {
         None
     };
@@ -2871,14 +2884,40 @@ mod tests {
         assert_eq!(compass_bearing_label(-100.0, 100.0), "SW");
     }
 
-    #[test]
-    fn region_map_layers_sit_above_shop_overlays_without_z_collision() {
+    fn map_shell(open_on_start: bool) -> App {
         let mut app = App::new();
         app.init_resource::<Assets<Image>>()
-            .init_resource::<RegionMapLaunch>()
+            .insert_resource(RegionMapLaunch {
+                open_on_start,
+                zoom_tier: 2,
+            })
             .init_resource::<RegionMapState>()
-            .add_systems(Startup, setup_region_map_ui);
+            .add_systems(Startup, setup_region_map_ui)
+            .add_systems(
+                Update,
+                mount_region_map.run_if(hud::needs_panel::<RegionMapState, RegionMapRoot>(|s| {
+                    s.open
+                })),
+            );
         app.update();
+        app
+    }
+
+    #[test]
+    fn region_map_layers_sit_above_shop_overlays_without_z_collision() {
+        let mut app = map_shell(false);
+        assert!(app.world().resource::<RegionMapState>().image.is_none());
+        assert!(app.world().resource::<Assets<Image>>().is_empty());
+        let toggle = |app: &mut App, open| {
+            app.world_mut().resource_mut::<RegionMapState>().open = open;
+            app.update();
+        };
+        toggle(&mut app, true);
+        let first = app.world().resource::<RegionMapState>().image.clone();
+        assert!(first.is_some());
+        toggle(&mut app, false);
+        toggle(&mut app, true);
+        assert_eq!(app.world().resource::<RegionMapState>().image, first);
 
         let world = app.world_mut();
         let map_z = world
@@ -2899,12 +2938,7 @@ mod tests {
 
     #[test]
     fn region_map_interactive_controls_meet_44px_hit_targets_and_focus_rings() {
-        let mut app = App::new();
-        app.init_resource::<Assets<Image>>()
-            .init_resource::<RegionMapLaunch>()
-            .init_resource::<RegionMapState>()
-            .add_systems(Startup, setup_region_map_ui);
-        app.update();
+        let mut app = map_shell(true);
 
         let val_px = |v: Val| match v {
             Val::Px(p) => p,
@@ -2999,12 +3033,7 @@ mod tests {
         assert!(rgba.iter().any(|&b| b != 200));
 
         // HorizonBearingStripRoot & HorizonBeaconHudRoot both honor Z_COMPASS_MINI layer.
-        let mut app = App::new();
-        app.init_resource::<Assets<Image>>()
-            .init_resource::<RegionMapLaunch>()
-            .init_resource::<RegionMapState>()
-            .add_systems(Startup, setup_region_map_ui);
-        app.update();
+        let mut app = map_shell(false);
         let world = app.world_mut();
         let strip_z = world
             .query_filtered::<&GlobalZIndex, With<HorizonBearingStripRoot>>()
@@ -3045,18 +3074,21 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .add_message::<MouseWheel>()
             .insert_resource(RegionMapLaunch {
-                open_on_start: true,
+                open_on_start: false,
                 zoom_tier: 3,
             })
             .init_resource::<RegionMapState>()
             .insert_resource(Expedition::test_instance(world))
             .add_systems(Startup, setup_region_map_ui)
-            .add_systems(
-                Update,
-                (handle_map_hotkey_and_nav, handle_map_buttons).chain(),
-            );
+            .add_systems(Update, map_controls());
         app.update();
 
+        assert!(app.world().resource::<RegionMapState>().image.is_none());
+        app.world_mut()
+            .resource_scope(|world, mut expedition: Mut<Expedition>| {
+                let mut map = world.resource_mut::<RegionMapState>();
+                handle_m_key(&ButtonInput::default(), &mut expedition, Some(&mut map));
+            });
         let center_before = app.world().resource::<RegionMapState>().center_m;
         assert!(app.world().resource::<RegionMapState>().show_trajectory);
         assert!(app.world().resource::<RegionMapState>().show_supply_demand);
@@ -3069,6 +3101,7 @@ mod tests {
         }
         app.update();
         let st = app.world().resource::<RegionMapState>();
+        assert!(st.image.is_some());
         assert!(!st.show_trajectory, "[Y] must toggle Trajectory layer off");
         assert!(
             !st.show_supply_demand,

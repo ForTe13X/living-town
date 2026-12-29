@@ -11,7 +11,7 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BuildingPlan, ChunkCoord, Point, Terrain,
+    ChunkCoord, Point, Terrain,
     geom::distance_squared,
     region::SettlementKind,
     regional::{AirportTier, DOWNTOWN_RADIUS_METRES, MegaKind, MegaProjectState, RegionalWorld},
@@ -102,8 +102,84 @@ pub struct RegionalLandmarkCatalog {
     landmarks: Vec<RegionalLandmark>,
 }
 
-impl RegionalLandmarkCatalog {
-    pub(crate) fn build(world: &RegionalWorld) -> Self {
+/// Cartographic and horizon data before a visitor asks for directions.
+/// A distant bearing must never require a walkable portal
+/// search or grading at every settlement.
+#[derive(Debug)]
+pub struct LandmarkSite {
+    pub id: LandmarkId,
+    pub kind: LandmarkKind,
+    pub title: String,
+    pub anchor: Point,
+    pub silhouette_height_m: f32,
+    pub settlement_id: Option<u32>,
+    fixed_base_m: Option<f32>,
+    access: Access,
+    destination: std::sync::OnceLock<RegionalLandmark>,
+}
+
+#[derive(Debug)]
+enum Access {
+    Fixed {
+        portal: Point,
+        connected: bool,
+    },
+    Search {
+        hint: Point,
+        radius: i32,
+        linked: bool,
+        road_radius: i32,
+        junction: Option<Point>,
+    },
+}
+
+impl Access {
+    fn survey(&self, world: &RegionalWorld) -> (Point, bool) {
+        match *self {
+            Self::Fixed { portal, connected } => (portal, connected),
+            Self::Search {
+                hint,
+                radius,
+                linked,
+                road_radius,
+                junction,
+            } => {
+                let portal = find_walkable_portal_near(world, hint, radius);
+                (
+                    portal,
+                    linked || has_road_near(world, junction.unwrap_or(portal), road_radius),
+                )
+            }
+        }
+    }
+}
+
+impl LandmarkSite {
+    /// Sample the actual foundation only after the caller has selected a site.
+    pub fn elevation_m(&self, world: &RegionalWorld) -> f32 {
+        self.fixed_base_m
+            .unwrap_or_else(|| world.height_cm(self.anchor) as f32 * 0.01)
+    }
+
+    fn resolve(&self, world: &RegionalWorld) -> &RegionalLandmark {
+        self.destination.get_or_init(|| {
+            let elevation_m = self.elevation_m(world);
+            let (arrival_portal, road_connected) = self.access.survey(world);
+            RegionalLandmark {
+                id: self.id,
+                kind: self.kind,
+                title: self.title.clone(),
+                anchor: self.anchor,
+                elevation_m,
+                silhouette_height_m: self.silhouette_height_m,
+                arrival_portal,
+                road_connected,
+                settlement_id: self.settlement_id,
+            }
+        })
+    }
+
+    pub(super) fn plan(world: &RegionalWorld) -> Vec<Self> {
         let mut landmarks = Vec::new();
         let mut used_ids = FxHashSet::default();
         let seed = world.seed();
@@ -137,24 +213,26 @@ impl RegionalLandmarkCatalog {
             .find(|s| s.kind == SettlementKind::Metro)
             .copied()
         {
-            let (anchor, arrival, height_m) =
-                find_downtown_skyline_anchor(world, metro.center, metro.id);
-            let elev_m = world.height_cm(anchor) as f32 * 0.01;
-            let road_ok =
-                road_linked_settlements.contains(&metro.id) || has_road_near(world, arrival, 36);
+            let (anchor, hint, radius, height_m) = downtown_tower(world, metro.center, metro.id);
             let title = format!(
                 "{} Spire District",
                 regional_place_name(seed, metro.center, metro.id)
             );
-            landmarks.push(RegionalLandmark {
+            landmarks.push(Self {
                 id: alloc_id(LandmarkKind::DowntownSkyline, anchor, 0),
                 kind: LandmarkKind::DowntownSkyline,
                 title,
                 anchor,
-                elevation_m: elev_m,
+                fixed_base_m: None,
                 silhouette_height_m: height_m,
-                arrival_portal: arrival,
-                road_connected: road_ok,
+                destination: Default::default(),
+                access: Access::Search {
+                    hint,
+                    radius,
+                    linked: road_linked_settlements.contains(&metro.id),
+                    road_radius: 36,
+                    junction: None,
+                },
                 settlement_id: Some(metro.id),
             });
         }
@@ -164,15 +242,18 @@ impl RegionalLandmarkCatalog {
             let road_ok = !world.citadel_approach_road().is_empty();
             let height_m = (citadel.keep_crown_elevation_m - citadel.base_elevation_m).max(40.5);
             let title = format!("{} Peak Citadel", alpine_summit_name(seed, citadel.anchor));
-            landmarks.push(RegionalLandmark {
+            landmarks.push(Self {
                 id: alloc_id(LandmarkKind::AlpineCitadel, citadel.anchor, 0),
                 kind: LandmarkKind::AlpineCitadel,
                 title,
                 anchor: citadel.anchor,
-                elevation_m: citadel.base_elevation_m,
+                fixed_base_m: Some(citadel.base_elevation_m),
                 silhouette_height_m: height_m,
-                arrival_portal: citadel.motor_court_center,
-                road_connected: road_ok,
+                destination: Default::default(),
+                access: Access::Fixed {
+                    portal: citadel.motor_court_center,
+                    connected: road_ok,
+                },
                 settlement_id: None,
             });
         }
@@ -186,41 +267,49 @@ impl RegionalLandmarkCatalog {
             }
             match mp.kind {
                 MegaKind::CableStayedCrossing => {
-                    let portal = find_walkable_portal_near(world, mp.portals[0].point, 18);
-                    let road_ok = !mp.connector_legs.is_empty() || has_road_near(world, portal, 32);
                     let title = format!(
                         "{} Cable-Stayed Crossing",
                         regional_place_name(seed, mp.anchor, 10_000 + crossing_ord)
                     );
-                    landmarks.push(RegionalLandmark {
+                    landmarks.push(Self {
                         id: alloc_id(LandmarkKind::CableStayedCrossing, mp.anchor, crossing_ord),
                         kind: LandmarkKind::CableStayedCrossing,
                         title,
                         anchor: mp.anchor,
-                        elevation_m: mp.water_level_m,
+                        fixed_base_m: Some(mp.water_level_m),
                         silhouette_height_m: mp.pylon_height_m.max(38.0),
-                        arrival_portal: portal,
-                        road_connected: road_ok,
+                        destination: Default::default(),
+                        access: Access::Search {
+                            hint: mp.portals[0].point,
+                            radius: 18,
+                            linked: !mp.connector_legs.is_empty(),
+                            road_radius: 32,
+                            junction: None,
+                        },
                         settlement_id: nearest_settlement_id(world, mp.anchor),
                     });
                     crossing_ord += 1;
                 }
                 MegaKind::GrandCentralStation => {
-                    let portal = find_walkable_portal_near(world, mp.portals[0].point, 20);
-                    let road_ok = !mp.connector_legs.is_empty() || has_road_near(world, portal, 40);
                     let title = format!(
                         "{} Grand Central",
                         regional_place_name(seed, mp.anchor, 20_000 + station_ord)
                     );
-                    landmarks.push(RegionalLandmark {
+                    landmarks.push(Self {
                         id: alloc_id(LandmarkKind::GrandCentralStation, mp.anchor, station_ord),
                         kind: LandmarkKind::GrandCentralStation,
                         title,
                         anchor: mp.anchor,
-                        elevation_m: mp.water_level_m,
+                        fixed_base_m: Some(mp.water_level_m),
                         silhouette_height_m: mp.pylon_height_m.max(20.5),
-                        arrival_portal: portal,
-                        road_connected: road_ok,
+                        destination: Default::default(),
+                        access: Access::Search {
+                            hint: mp.portals[0].point,
+                            radius: 20,
+                            linked: !mp.connector_legs.is_empty(),
+                            road_radius: 40,
+                            junction: None,
+                        },
                         settlement_id: nearest_settlement_id(world, mp.anchor),
                     });
                     station_ord += 1;
@@ -231,14 +320,10 @@ impl RegionalLandmarkCatalog {
 
         // 4. Regional & Municipal Air Terminals.
         for (ord, airport) in world.airports().iter().enumerate() {
-            let elev_m = world.height_cm(airport.id) as f32 * 0.01;
             let height_m = match airport.tier {
                 AirportTier::Regional => 19.5,
                 AirportTier::Municipal => 13.5,
             };
-            let arrival = find_walkable_portal_near(world, airport.arrival, 16);
-            let road_ok = road_linked_settlements.contains(&airport.municipality)
-                || has_road_near(world, airport.road_join, 24);
             let tier_label = match airport.tier {
                 AirportTier::Regional => "Regional Airfield",
                 AirportTier::Municipal => "Municipal Airfield",
@@ -248,66 +333,72 @@ impl RegionalLandmarkCatalog {
                 regional_place_name(seed, airport.id, airport.municipality),
                 tier_label
             );
-            landmarks.push(RegionalLandmark {
+            landmarks.push(Self {
                 id: alloc_id(LandmarkKind::AirTerminal, airport.id, ord as u32),
                 kind: LandmarkKind::AirTerminal,
                 title,
                 anchor: airport.id,
-                elevation_m: elev_m,
+                fixed_base_m: None,
                 silhouette_height_m: height_m,
-                arrival_portal: arrival,
-                road_connected: road_ok,
+                destination: Default::default(),
+                access: Access::Search {
+                    hint: airport.arrival,
+                    radius: 16,
+                    linked: road_linked_settlements.contains(&airport.municipality),
+                    road_radius: 24,
+                    junction: Some(airport.road_join),
+                },
                 settlement_id: Some(airport.municipality),
             });
         }
 
         // 5. Surface Rail Stations.
         for (ord, station) in world.surface_rail_stops().iter().enumerate() {
-            let elev_m = world.height_cm(station.id) as f32 * 0.01;
-            let arrival = find_walkable_portal_near(
-                world,
-                Point::new(station.id.x, station.platform_max.y + 1),
-                20,
-            );
-            let road_ok = road_linked_settlements.contains(&station.settlement_id)
-                || has_road_near(world, arrival, 48);
             let title = format!(
                 "{} Rail Depot",
                 regional_place_name(seed, station.id, station.settlement_id)
             );
-            landmarks.push(RegionalLandmark {
+            landmarks.push(Self {
                 id: alloc_id(LandmarkKind::SurfaceRailStation, station.id, ord as u32),
                 kind: LandmarkKind::SurfaceRailStation,
                 title,
                 anchor: station.id,
-                elevation_m: elev_m,
+                fixed_base_m: None,
                 silhouette_height_m: 11.5,
-                arrival_portal: arrival,
-                road_connected: road_ok,
+                destination: Default::default(),
+                access: Access::Search {
+                    hint: Point::new(station.id.x, station.platform_max.y + 1),
+                    radius: 20,
+                    linked: road_linked_settlements.contains(&station.settlement_id),
+                    road_radius: 48,
+                    junction: None,
+                },
                 settlement_id: Some(station.settlement_id),
             });
         }
 
         // 6. Waterfront Ferry Piers.
         for (ord, route) in world.ferry_routes().iter().enumerate() {
-            let elev_m = world.height_cm(route.pier_a) as f32 * 0.01;
-            let arrival = find_walkable_portal_near(world, route.pier_a, 18);
-            let road_ok = (route.settlement_id != 0
-                && road_linked_settlements.contains(&route.settlement_id))
-                || has_road_near(world, arrival, 64);
             let title = format!(
                 "{} Ferry Landing",
                 regional_place_name(seed, route.pier_a, 30_000 + ord as u32)
             );
-            landmarks.push(RegionalLandmark {
+            landmarks.push(Self {
                 id: alloc_id(LandmarkKind::FerryPier, route.pier_a, ord as u32),
                 kind: LandmarkKind::FerryPier,
                 title,
                 anchor: route.pier_a,
-                elevation_m: elev_m,
+                fixed_base_m: None,
                 silhouette_height_m: 8.5,
-                arrival_portal: arrival,
-                road_connected: road_ok,
+                destination: Default::default(),
+                access: Access::Search {
+                    hint: route.pier_a,
+                    radius: 18,
+                    linked: route.settlement_id != 0
+                        && road_linked_settlements.contains(&route.settlement_id),
+                    road_radius: 64,
+                    junction: None,
+                },
                 settlement_id: (route.settlement_id != 0).then_some(route.settlement_id),
             });
         }
@@ -329,10 +420,6 @@ impl RegionalLandmarkCatalog {
                 }
                 town_count += 1;
             }
-            let elev_m = world.height_cm(s.center) as f32 * 0.01;
-            let arrival = find_walkable_portal_near(world, s.center, 28);
-            let road_ok =
-                road_linked_settlements.contains(&s.id) || has_road_near(world, arrival, 36);
             let silhouette_height_m = match s.kind {
                 SettlementKind::Metro => 28.0,
                 SettlementKind::Regional => 18.0,
@@ -346,20 +433,38 @@ impl RegionalLandmarkCatalog {
                 SettlementKind::Village => "Commons",
             };
             let title = format!("{} {}", regional_place_name(seed, s.center, s.id), suffix);
-            landmarks.push(RegionalLandmark {
+            landmarks.push(Self {
                 id: alloc_id(LandmarkKind::SettlementCenter, s.center, ord as u32),
                 kind: LandmarkKind::SettlementCenter,
                 title,
                 anchor: s.center,
-                elevation_m: elev_m,
+                fixed_base_m: None,
                 silhouette_height_m,
-                arrival_portal: arrival,
-                road_connected: road_ok,
+                destination: Default::default(),
+                access: Access::Search {
+                    hint: s.center,
+                    radius: 28,
+                    linked: road_linked_settlements.contains(&s.id),
+                    road_radius: 36,
+                    junction: None,
+                },
                 settlement_id: Some(s.id),
             });
         }
 
-        Self { landmarks }
+        landmarks
+    }
+}
+
+impl RegionalLandmarkCatalog {
+    pub(super) fn build(world: &RegionalWorld) -> Self {
+        Self {
+            landmarks: world
+                .landmark_sites()
+                .iter()
+                .map(|s| s.resolve(world).clone())
+                .collect(),
+        }
     }
 
     #[inline]
@@ -429,49 +534,108 @@ impl RegionalLandmarkCatalog {
         max_dist_m: f32,
         min_cos: f32,
     ) -> Option<&RegionalLandmark> {
-        let dir_len = f64::from(dir_xz[0]).hypot(f64::from(dir_xz[1]));
-        if dir_len <= 1e-6 {
-            return None;
-        }
-        let ux = f64::from(dir_xz[0]) / dir_len;
-        let uz = f64::from(dir_xz[1]) / dir_len;
-        let max_d = f64::from(max_dist_m.max(1.0));
-        let min_c = f64::from(min_cos);
-
-        let mut best: Option<(f64, &RegionalLandmark)> = None;
-        for lm in &self.landmarks {
-            let dx = f64::from(lm.anchor.x) - f64::from(origin.x);
-            let dz = f64::from(lm.anchor.y) - f64::from(origin.y);
-            let dist = dx.hypot(dz);
-            if !(24.0..=max_d).contains(&dist) {
-                continue;
-            }
-            let cos_ang = (dx * ux + dz * uz) / dist;
-            if cos_ang < min_c {
-                continue;
-            }
-            let major_bonus = if lm.kind.is_horizon_major() {
-                0.045
-            } else {
-                0.0
-            };
-            let prominence = (f64::from(lm.silhouette_height_m) / 60.0).clamp(0.0, 0.04);
-            let score = cos_ang + major_bonus + prominence - (dist / max_d) * 0.025;
-            if best
-                .is_none_or(|(bs, bl)| score > bs || ((score - bs).abs() <= 1e-9 && lm.id < bl.id))
-            {
-                best = Some((score, lm));
-            }
-        }
-        best.map(|(_, lm)| lm)
+        let id = sight_id(
+            self.landmarks
+                .iter()
+                .map(|l| (l.id, l.anchor, l.kind, l.silhouette_height_m)),
+            origin,
+            dir_xz,
+            max_dist_m,
+            min_cos,
+        )?;
+        self.get(id)
     }
 }
 
-fn find_downtown_skyline_anchor(
+impl RegionalWorld {
+    pub fn horizon_sites(&self) -> impl Iterator<Item = &LandmarkSite> {
+        self.landmark_sites()
+            .iter()
+            .filter(|site| site.kind.is_horizon_major())
+    }
+
+    /// The unpinned bearing ignores nearby buildings. Pinning can include them.
+    pub fn nearest_horizon_site(&self, from: Point, min_metres: u32) -> Option<&LandmarkSite> {
+        let minimum = u64::from(min_metres).pow(2);
+        self.horizon_sites()
+            .map(|site| (distance_squared(site.anchor, from) as u64, site))
+            .filter(|&(d, _)| d >= minimum)
+            .min_by_key(|&(d, _)| d)
+            .map(|(_, site)| site)
+    }
+
+    /// Survey only the selected site. The complete catalogue uses the same cached result.
+    pub fn landmark_destination(&self, id: LandmarkId) -> Option<&RegionalLandmark> {
+        self.landmark_sites()
+            .iter()
+            .find(|site| site.id == id)
+            .map(|site| site.resolve(self))
+    }
+
+    /// Score the same silhouettes as the complete catalogue, then resolve the winner.
+    pub fn sight_landmark(
+        &self,
+        origin: Point,
+        dir_xz: [f32; 2],
+        max_dist_m: f32,
+        min_cos: f32,
+    ) -> Option<&RegionalLandmark> {
+        let id = sight_id(
+            self.landmark_sites()
+                .iter()
+                .map(|l| (l.id, l.anchor, l.kind, l.silhouette_height_m)),
+            origin,
+            dir_xz,
+            max_dist_m,
+            min_cos,
+        )?;
+        self.landmark_destination(id)
+    }
+}
+
+fn sight_id(
+    candidates: impl Iterator<Item = (LandmarkId, Point, LandmarkKind, f32)>,
+    origin: Point,
+    dir_xz: [f32; 2],
+    max_dist_m: f32,
+    min_cos: f32,
+) -> Option<LandmarkId> {
+    let dir_len = f64::from(dir_xz[0]).hypot(f64::from(dir_xz[1]));
+    if dir_len <= 1e-6 {
+        return None;
+    }
+    let ux = f64::from(dir_xz[0]) / dir_len;
+    let uz = f64::from(dir_xz[1]) / dir_len;
+    let max_d = f64::from(max_dist_m.max(1.0));
+    let min_c = f64::from(min_cos);
+
+    let mut best: Option<(f64, LandmarkId)> = None;
+    for (id, anchor, kind, height) in candidates {
+        let dx = f64::from(anchor.x) - f64::from(origin.x);
+        let dz = f64::from(anchor.y) - f64::from(origin.y);
+        let dist = dx.hypot(dz);
+        if !(24.0..=max_d).contains(&dist) {
+            continue;
+        }
+        let cos_ang = (dx * ux + dz * uz) / dist;
+        if cos_ang < min_c {
+            continue;
+        }
+        let major_bonus = if kind.is_horizon_major() { 0.045 } else { 0.0 };
+        let prominence = (f64::from(height) / 60.0).clamp(0.0, 0.04);
+        let score = cos_ang + major_bonus + prominence - (dist / max_d) * 0.025;
+        if best.is_none_or(|(bs, bl)| score > bs || ((score - bs).abs() <= 1e-9 && id < bl)) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn downtown_tower(
     world: &RegionalWorld,
     metro_center: Point,
     metro_id: u32,
-) -> (Point, Point, f32) {
+) -> (Point, Point, i32, f32) {
     let mut best_tower: Option<(u8, usize, Point, Point, f32)> = None;
 
     if world.features().non_grid_towns
@@ -508,7 +672,7 @@ fn find_downtown_skyline_anchor(
                 if distance_squared(co, metro_center) > i64::from(DOWNTOWN_RADIUS_METRES).pow(2) {
                     continue;
                 }
-                for plan in world.buildings_in_chunk(cc) {
+                for plan in world.building_envelopes_in_chunk(cc) {
                     if world.is_legacy_building_suppressed(plan.id, None) {
                         continue;
                     }
@@ -525,15 +689,13 @@ fn find_downtown_skyline_anchor(
     }
 
     if let Some((_, _, anchor, door_hint, h_m)) = best_tower {
-        let arrival = find_walkable_portal_near(world, door_hint, 20);
-        (anchor, arrival, h_m.max(24.0))
+        (anchor, door_hint, 20, h_m.max(24.0))
     } else {
-        let arrival = find_walkable_portal_near(world, metro_center, 24);
-        (metro_center, arrival, 32.0)
+        (metro_center, metro_center, 24, 32.0)
     }
 }
 
-fn tower_height_m(plan: &BuildingPlan) -> f32 {
+fn tower_height_m(plan: &super::BuildingEnvelope) -> f32 {
     let st = f32::from(plan.storeys.max(1));
     let base = st * 3.1 + 1.2;
     if plan.storeys >= 7 { base + 4.8 } else { base }

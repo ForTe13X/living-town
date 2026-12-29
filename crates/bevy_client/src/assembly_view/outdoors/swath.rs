@@ -117,7 +117,14 @@ impl Meadow<'_> {
             _ => 1.,
         };
         let scale = p.habitat.height_scale * season * if open { 1. } else { 0.65 };
-        let height = (0.21 + 0.36 * stand) * scale;
+        // Long leaves fill a mature open meadow. Keep the shorter growth
+        // beside hard edges, in shade, and after the growing season.
+        let vigor = if open && matches!(p.season, Season::Spring | Season::Summer) {
+            0.16 * (1. - p.habitat.shade_coolness)
+        } else {
+            0.
+        };
+        let height = (0.21 + (0.36 + vigor) * stand) * scale;
         let density = p.habitat.grass_density_mul * (0.62 + 0.67 * stand);
         let clumps = (8.5 * density).round().clamp(5., 9.) as usize;
         let root = color(p.root, 0.76);
@@ -131,18 +138,18 @@ impl Meadow<'_> {
                 continue;
             }
             base.y -= 0.012;
-            let length = height * (0.66 + 0.58 * unit(h, 16));
+            let length = height * (0.53 + 0.72 * unit(h, 16));
             let yaw = unit(h, 24) * TAU;
-            let spread = (0.28 + 0.45 * unit(h, 32)) * length;
+            let spread = (0.23 + 0.61 * unit(h, 32)) * length;
             let gain = 0.65 + 0.62 * unit(h, 48);
             let tint = |[r, g, b, _]: [f32; 4]| [r * gain, g * gain, b * gain, 1.];
             // Three slightly wider leaves retain the silhouette in the middle distance.
             for j in 0..3 {
                 let dir = direction(yaw + j as f32 * (1.75 + 0.66 * unit(h, 56)));
                 let axis = Vec3::new(-dir.z, 0., dir.x);
-                let side = on_slope(axis) * (0.014 + 0.012 * unit(h, 40));
-                let rise = length * (0.55 + 0.17 * j as f32 + 0.15 * unit(h, j * 8 + 24));
-                let end = base + dir * spread + lay * (0.23 * length) + Vec3::Y * rise;
+                let side = on_slope(axis) * (0.010 + 0.010 * unit(h, 40));
+                let rise = length * (0.51 + 0.18 * j as f32 + 0.15 * unit(h, j * 8 + 24));
+                let end = base + dir * spread + lay * (0.35 * length) + Vec3::Y * rise;
                 if self.mask.is_excluded_local(end.x, end.z) {
                     continue;
                 }
@@ -200,45 +207,54 @@ impl Meadow<'_> {
             base.y -= 0.008;
             let dir = direction(unit(h, 16) * TAU);
             let length = height * (0.58 + 0.76 * unit(h, 24));
-            let rise = length * (0.78 + unit(h, 32) * 0.24);
-            let lean = (dir * (0.25 + 0.55 * unit(h, 40)) + lay * 0.23) * length;
+            // Ripe grass leans with its neighbours. Short, sheltered
+            // blades remain more upright between the sweeping tips.
+            let arch = unit(h, 40);
+            let rise = length * (0.86 + unit(h, 32) * 0.24 - 0.28 * arch);
+            let lean = (dir * (0.15 + 0.76 * arch) + lay * 0.34) * length;
             let end = base + lean + Vec3::Y * rise;
             if self.mask.is_excluded_local(end.x, end.z) {
                 continue;
             }
-            let mid = base + lean * 0.19 + Vec3::Y * (rise * 0.62);
-            let side = Vec3::new(-dir.z, 0., dir.x) * (0.007 + 0.009 * unit(h, 48));
-            let foot = on_slope(side);
-            let normal = (Vec3::Y + dir * 0.36).normalize().to_array();
+            let mid = base + lean * (0.32 - 0.14 * arch) + Vec3::Y * (rise * (0.56 + 0.21 * arch));
+            let axis = Vec3::new(-dir.z, 0., dir.x);
+            let half = 0.005 + 0.007 * unit(h, 48);
+            let foot = on_slope(axis) * half;
+            // Let the two edges twist into the bend. Keep the base on
+            // the tangent plane and measure clearance at each edge.
+            let side = (axis + dir * (0.54 * (unit(h, 8) - 0.5))) * (half * 0.62);
+            let normal = (Vec3::Y + dir * (0.35 + 0.46 * arch))
+                .normalize()
+                .to_array();
             let idx = self.batch.positions.len() as u32;
             self.batch.positions.extend(
-                [
-                    base - foot,
-                    base + foot,
-                    mid - side * 0.70,
-                    mid + side * 0.70,
-                    end,
-                ]
-                .map(|v| v.to_array()),
+                [base - foot, base + foot, mid - side, mid + side, end].map(|v| v.to_array()),
             );
             self.batch.normals.extend([
                 Vec3::Y.to_array(),
                 Vec3::Y.to_array(),
-                (Vec3::Y - side * 12.).normalize().to_array(),
-                (Vec3::Y + side * 12.).normalize().to_array(),
+                (Vec3::Y - axis * 0.31).normalize().to_array(),
+                (Vec3::Y + axis * 0.31).normalize().to_array(),
                 normal,
             ]);
-            let gain = 0.66 + 0.68 * unit(h, 56);
-            self.batch.colors.extend(
-                [root, root, middle, middle, tip]
-                    .map(|[r, g, b, _]| [r * gain, g * gain, b * gain, 1.]),
-            );
+            let gain = 0.60 + 0.80 * unit(h, 56);
+            let tint = |[r, g, b, _]: [f32; 4], amount| {
+                let k = gain * amount;
+                [r * k, g * k, b * k, 1.]
+            };
+            self.batch.colors.extend([
+                tint(root, 0.89),
+                tint(root, 0.96),
+                tint(middle, 0.84),
+                tint(middle, 1.16),
+                tint(tip, 1.07),
+            ]);
             let flex = (rise * 2.7).min(1.);
             self.wind.extend([
                 [0., 0.],
                 [0., 0.],
-                [flex * 0.52, -p.clearance(mid - side * 0.70 - base)],
-                [flex * 0.52, -p.clearance(mid + side * 0.70 - base)],
+                [flex * 0.52, -p.clearance(mid - side - base)],
+                [flex * 0.52, -p.clearance(mid + side - base)],
                 [flex, -p.clearance(end - base)],
             ]);
             self.batch.indices.extend([

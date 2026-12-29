@@ -221,7 +221,81 @@ fn mip(pixels: &[u8], width: usize, next: &mut [u8]) {
     }
 }
 
+// Each side of a crossed profile can be straight or taper towards one end.
+// Express both ends in the original sheet coordinates, so UV gradients and
+// apparent branch positions survive the cut. Stands can fill their sheet.
+type Profile = [[f32; 2]; 2]; // [left, right] × [root, crest]
+static PROFILES: std::sync::OnceLock<[Profile; 12]> = std::sync::OnceLock::new();
+
+pub(super) fn profile(sheet: u32) -> Profile {
+    PROFILES.get_or_init(|| profiles(&generate()))[sheet as usize]
+}
+
 pub(super) fn bake() -> Vec<u8> {
+    let data = generate();
+    PROFILES.get_or_init(|| profiles(&data));
+    data
+}
+
+// The first horizontal crossing in each row bounds any bilinear sample
+// between it and the next row. Include both mips of any trilinear blend.
+// Keep the border clamped by leaf_sample (up to two texels of this level)
+// and half a source texel for rounding. 98/255 is just below its alpha cut.
+fn profiles(data: &[u8]) -> [Profile; 12] {
+    std::array::from_fn(|id| {
+        let mut bytes = data;
+        let mut limits = [[0.45_f32; 3]; 2];
+        for level in 0..LEVELS {
+            let n = N >> level;
+            let margin = |p: f32| {
+                let t = p / n as f32;
+                if t <= (2. / n as f32).min(1. / 16.) {
+                    0.
+                } else {
+                    (N as f32 * t - 1.) / (N - 1) as f32
+                }
+            };
+            for y in 0..n {
+                let row = (id / 4 * n + y) * (4 * n) + id % 4 * n;
+                for (side, limit) in limits.iter_mut().enumerate() {
+                    let mut prev = 0;
+                    for x in 0..n {
+                        let col = if side == 0 { x } else { n - x - 1 };
+                        let alpha = bytes[4 * (row + col) + 3];
+                        if alpha >= 98 {
+                            let f = f32::from(alpha - 98) / f32::from(alpha - prev);
+                            let u = margin(x as f32 + 0.5 - f);
+                            // A supporting row contributes within one texel
+                            // of its centre. Use the widest end of each taper.
+                            limit[0] = limit[0].min(u);
+                            limit[1] = limit[1].min(u / (1. - margin(y as f32 - 0.5)));
+                            limit[2] = limit[2].min(u / (1. - margin((n - y) as f32 - 1.5)));
+                            break;
+                        }
+                        prev = alpha;
+                    }
+                }
+            }
+            bytes = &bytes[64 * n * n..];
+        }
+        let [left, right] = limits.map(|[straight, crest, root]| {
+            // Snap inward cuts down to a quarter texel, which survives
+            // half-float storage even on the rightmost sheet.
+            let steps = (4 * (N - 1)) as f32;
+            let snap = |u: f32| (u * steps).floor() / steps;
+            if 2. * straight >= crest.max(root) {
+                [snap(straight); 2]
+            } else if root > crest {
+                [snap(root), 0.]
+            } else {
+                [0., snap(crest)]
+            }
+        });
+        [left, right.map(|u| 1. - u)]
+    })
+}
+
+fn generate() -> Vec<u8> {
     let mut data = vec![0; BYTES];
     let mut width = SIZE as usize;
     for id in 0..16 {
@@ -274,6 +348,24 @@ mod tests {
                     "layer {id} mip {level}, coverage {cover}/{}",
                     n * n
                 );
+                if id < 12 {
+                    let sides = profile(id as u32);
+                    let coord =
+                        |i: usize| ((i as f32 + 0.5) * (N / n) as f32 - 0.5) / (N - 1) as f32;
+                    for y in 0..n {
+                        let v = coord(y);
+                        let [l, r] = sides.map(|[root, crest]| crest + v * (root - crest));
+                        assert!(l < 0.5 && r > 0.5);
+                        for x in 0..n {
+                            if alpha(x, y) >= 98 {
+                                assert!(
+                                    (l..=r).contains(&coord(x)),
+                                    "sheet {id}, mip {level} at {x},{y}"
+                                );
+                            }
+                        }
+                    }
+                }
                 if level == 0 {
                     assert_eq!(alpha(0, n / 2), 0);
                     if id < 12 {
@@ -288,5 +380,14 @@ mod tests {
             n /= 2;
         }
         assert!(bytes.is_empty());
+        for first in [0, 8] {
+            let saved: f32 = (first..first + 4)
+                .map(|sheet| {
+                    let [[l0, l1], [r0, r1]] = profile(sheet);
+                    1. - (r0 - l0 + r1 - l1) * 0.5
+                })
+                .sum();
+            assert!(saved / 4. > 0.05, "empty margins in family {first}");
+        }
     }
 }

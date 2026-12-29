@@ -22,6 +22,16 @@ class StepSpec:
     filters: tuple[str, ...] = ()
     metric_tag: str = ""
 
+    def child_env(self, env: dict[str, str], *, windows: bool) -> dict[str, str]:
+        # MSVC can still write a large PDB from debug dependencies. Limit
+        # this override to the focused client invocation and respect callers
+        # that already configure their linker.
+        if (windows and self.step_id == "focus.bevy_client.lib"
+                and not any(k in env for k in ("LINK", "_LINK_"))
+                and env.get("CARGO_BUILD_TARGET", "msvc").endswith("msvc")):
+            return {**env, "_LINK_": "/DEBUG:NONE"}
+        return env
+
 
 # Keep the selection small and explicit. A successful Cargo exit with
 # zero selected tests is a missing check.
@@ -47,9 +57,21 @@ def _tests(
     targets: tuple[str, ...] = (),
     release: bool = False,
     prefix: str | None = None,
+    include_ignored: bool = False,
 ) -> StepSpec:
     """Use a separate process for each package, profile and target type."""
     command = ["cargo", "test", "--locked", "-p", package]
+    # Standalone worldgen defaults omit some game worlds and their tests.
+    # Match both consumers, including when verifying a single module.
+    if package == "worldgen":
+        command.extend(("--features", "legacy-worldgen"))
+    # A local client edit need not re-optimize the renderer or emit its
+    # debug symbols. Keep dependencies, tiers and performance runs unchanged.
+    if prefix == "focus" and package == "bevy_client":
+        command.extend((
+            "--config", "profile.test.package.bevy_client.opt-level=0",
+            "--config", "profile.test.package.bevy_client.debug=0",
+        ))
     label = package
     if filters:
         label += ".lib"
@@ -61,7 +83,10 @@ def _tests(
             command.extend(("--test", target))
     if release:
         command.append("--release")
-    command.extend(("--", "--format=pretty", *filters))
+    command.extend(("--", "--format=pretty"))
+    if include_ignored:
+        command.append("--include-ignored")
+    command.extend(filters)
     if release or _CLIENT_METRICS in targets:
         command.append("--show-output")
     if release:
@@ -83,7 +108,7 @@ def _tests(
     )
 
 
-def focus_steps(patterns: list[str]) -> list[StepSpec]:
+def focus_steps(patterns: list[str], *, include_ignored: bool = False) -> list[StepSpec]:
     if not patterns:
         raise ValueError("Provide at least one package::test_filter")
     grouped: dict[str, list[str]] = {}
@@ -98,7 +123,10 @@ def focus_steps(patterns: list[str]) -> list[StepSpec]:
             raise ValueError(f"Expected package::test_filter, got {item!r}")
         grouped.setdefault(package, []).append(pattern)
     return [
-        _tests(0, pkg, filters=tuple(dict.fromkeys(filters)), prefix="focus")
+        _tests(
+            0, pkg, filters=tuple(dict.fromkeys(filters)), prefix="focus",
+            include_ignored=include_ignored,
+        )
         for pkg, filters in grouped.items()
     ]
 

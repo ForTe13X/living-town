@@ -1220,6 +1220,10 @@ impl BuildingLot {
         })
     }
 
+    pub(crate) fn storeys(self) -> u8 {
+        self.storeys
+    }
+
     pub(crate) fn frontage_kind(self) -> BuildingKind {
         self.kind
     }

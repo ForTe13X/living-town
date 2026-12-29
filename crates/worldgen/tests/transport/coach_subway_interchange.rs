@@ -8,7 +8,7 @@ use worldgen::{
 
 #[test]
 fn seed_42_connects_the_actual_coach_door_to_an_operating_rail_pair() {
-    let world = RegionalWorld::new(42).unwrap();
+    let world = crate::survey(42);
     let interchange = world
         .coach_subway_interchanges()
         .next()
@@ -80,7 +80,7 @@ fn the_v182_archive_retains_its_standalone_coach_and_rail_services() {
 
 #[test]
 fn seed_731_keeps_its_rail_service_without_an_unfitted_coach_transfer() {
-    let world = RegionalWorld::new(731).unwrap();
+    let world = crate::survey(731);
     assert!(world.airport_coach_bays().next().is_some());
     assert!(world.subway_rail_lines().next().is_some());
     assert!(world.airport_coach_circuits().next().is_none());

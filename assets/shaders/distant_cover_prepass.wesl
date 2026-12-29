@@ -13,7 +13,7 @@ import package::shaders::crown_mask::leaf_sample;
 @if(PREPASS_FRAGMENT)
 @fragment
 fn fragment(vertex: VertexOutput) -> FragmentOutput {
-    let cover = leaf_sample(atlas, filtering, vertex.uv, vertex.color.a);
+    let cover = leaf_sample(atlas, filtering, vertex.uv, vertex.color.a, vertex.world_position.xyz);
     var out: FragmentOutput;
     @if(NORMAL_PREPASS)
     out.normal = vec4<f32>(normalize(vertex.world_normal) * 0.5 + vec3<f32>(0.5), 1.0);
@@ -30,5 +30,5 @@ fn fragment(vertex: VertexOutput) -> FragmentOutput {
 @if(!PREPASS_FRAGMENT)
 @fragment
 fn fragment(vertex: VertexOutput) {
-    let cover = leaf_sample(atlas, filtering, vertex.uv, vertex.color.a);
+    let cover = leaf_sample(atlas, filtering, vertex.uv, vertex.color.a, vertex.world_position.xyz);
 }

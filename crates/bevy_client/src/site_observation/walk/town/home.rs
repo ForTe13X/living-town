@@ -187,7 +187,13 @@ pub(super) fn serve(walk: &mut Walk, exp: &mut Expedition, at: StoreyPosition) {
     };
     if at != next {
         use sandbox_world::FloorLeg;
-        let advancing = match world.floor_leg(at, next) {
+        let tick = world.inhabitant_tick();
+        let delay = walk.town.delay;
+        if delay.is_some_and(|d| d.checked == tick) {
+            return;
+        }
+        let leg = world.floor_leg(at, next);
+        let advancing = match leg {
             Some(FloorLeg::Walk(goal)) => approach(walk, world, goal),
             Some(FloorLeg::Stairs { landing, ascending }) => {
                 floor_change(walk, exp, ascending, at, landing)
@@ -195,8 +201,26 @@ pub(super) fn serve(walk: &mut Walk, exp: &mut Expedition, at: StoreyPosition) {
             None => false,
         };
         if !advancing {
-            walk.log("home_blocked", json!({"from":at,"to":next}));
-            walk.town.returned = true;
+            // An aide, visitor or claimed fixture may be holding the only
+            // approach. Follow the same bounded patience as an NPC procedure.
+            let since = delay.map_or(tick, |d| d.since);
+            let waited = tick.saturating_sub(since);
+            let limit = sandbox_world::routines::procedures::DEFAULT_MAX_WAIT_TICKS;
+            if leg.is_some() && waited < u64::from(limit) {
+                walk.town.delay = Some(Delay {
+                    since,
+                    checked: tick,
+                });
+                if delay.is_none() {
+                    walk.log("home_wait", json!({"from":at,"to":next,"tick":tick}));
+                }
+            } else {
+                walk.log(
+                    "home_blocked",
+                    json!({"from":at,"to":next,"waited_ticks":waited}),
+                );
+                walk.town.returned = true;
+            }
         }
         return;
     }

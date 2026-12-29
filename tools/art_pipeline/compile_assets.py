@@ -30,7 +30,9 @@ if str(ART_PIPELINE_DIR) not in sys.path:
 
 from build_decals import build_decals
 from check_normal_polarity import check_mipmaps, check_normal_polarity
+from foliage_mips import spray_from_rgba
 from ktx2_io import (
+    queue_triplet as _queue_triplet,
     VK_FORMAT_BC5_UNORM_BLOCK,
     VK_FORMAT_BC7_SRGB_BLOCK,
     VK_FORMAT_BC7_UNORM_BLOCK,
@@ -284,75 +286,21 @@ def _synth_normal_and_arm_from_diffuse(
     return norm_u8, arm_u8
 
 
-def _spray_levels_from_rgba(
-    rgba_u8: np.ndarray,
-    roughness: float,
-    alpha_cutoff: float,
-    stem: str,
-) -> dict[str, list[np.ndarray]]:
-    size = rgba_u8.shape[0]
-    pix = rgba_u8.astype(np.float32) / 255.0
-    rgb_lin = _srgb_to_linear(pix[..., :3])
-    alpha = pix[..., 3]
-    luma = rgb_lin @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
-    # Derive subtle leaf-vein height for normal/AO without distorting cutout silhouette
-    height = luma * 0.004 * alpha
-    grad = size / 2.0
-    dx = (np.roll(height, -1, axis=1) - np.roll(height, 1, axis=1)) * grad
-    dy = (np.roll(height, -1, axis=0) - np.roll(height, 1, axis=0)) * grad
-    n = np.stack((-dx, dy, np.ones_like(dx)), axis=2)
-    n /= np.linalg.norm(n, axis=2, keepdims=True)
-    ao = np.clip(0.76 + 0.24 * luma, 0.65, 1.0)
-    r_cur = np.clip(roughness + (0.45 - luma) * 0.10, 0.55, 0.98)
+def birch_jobs(veg_dir: Path, *, fast: bool) -> list[dict]:
+    from build_tree_materials import birch_rgba
 
-    coverage = float((alpha >= alpha_cutoff).mean())
-    premul = rgb_lin * alpha[..., None]
-    default_rgb = np.array([0.17, 0.22, 0.067], dtype=np.float32)
-
-    levels: dict[str, list[np.ndarray]] = {"Diffuse": [], "nor_gl": [], "arm": []}
-    n_cur = n
-    a_cur = alpha[..., None]
-    p_cur = premul
-    ao_cur = ao
-    while True:
-        side = a_cur.shape[0]
-        rgb_out = np.divide(
-            p_cur,
-            a_cur,
-            out=np.broadcast_to(default_rgb, p_cur.shape).copy(),
-            where=a_cur > 1e-6,
+    levels = spray_from_rgba(birch_rgba(1024), 0.88, 0.36)
+    return [
+        {
+            "format": fmt, "levels": levels[channel], "output": veg_dir / f"birch-spray{suffix}.ktx2",
+            "preserve_alpha": channel == "Diffuse", "fast": fast, "writer": "Survival Lab tree foliage",
+        }
+        for channel, fmt, suffix in (
+            ("Diffuse", "bc7-srgb", ""),
+            ("nor_gl", "bc5-unorm", "-nor_gl"),
+            ("arm", "bc7-unorm", "-arm"),
         )
-        low, high = 0.85, 1.60
-        if 8 <= side < size:
-            for _ in range(10):
-                scale = (low + high) * 0.5
-                if (a_cur * scale >= alpha_cutoff).mean() < coverage:
-                    low = scale
-                else:
-                    high = scale
-        else:
-            high = 1.0
-        diff_lvl = np.concatenate((_linear_to_srgb(rgb_out), a_cur * high), axis=2)
-        levels["Diffuse"].append(np.rint(np.clip(diff_lvl, 0.0, 1.0) * 255.0).astype(np.uint8))
-
-        n_len = np.clip(np.linalg.norm(n_cur, axis=2), 1e-4, 1.0)
-        n_unit = n_cur / n_len[..., None]
-        toksvig = np.clip((1.0 - n_len) / (2.0 * np.maximum(n_len, 0.25)), 0.0, 0.5)
-        r_mip = np.sqrt(np.clip(r_cur * r_cur + toksvig, 0.0016, 1.0))
-        n_lvl = np.concatenate((n_unit * 0.5 + 0.5, np.ones((side, side, 1), dtype=np.float32)), axis=2)
-        a_lvl = np.stack((ao_cur, r_mip, np.zeros_like(r_mip), np.ones_like(r_mip)), axis=2)
-        levels["nor_gl"].append(np.rint(np.clip(n_lvl, 0.0, 1.0) * 255.0).astype(np.uint8))
-        levels["arm"].append(np.rint(np.clip(a_lvl, 0.0, 1.0) * 255.0).astype(np.uint8))
-
-        if side == 1:
-            return levels
-        nh = side // 2
-        a_cur = a_cur.reshape(nh, 2, nh, 2, 1).mean(axis=(1, 3))
-        p_cur = p_cur.reshape(nh, 2, nh, 2, 3).mean(axis=(1, 3))
-        ao_cur = ao_cur.reshape(nh, 2, nh, 2).mean(axis=(1, 3))
-        n_cur = n_cur.reshape(nh, 2, nh, 2, 3).mean(axis=(1, 3))
-        r_var = r_cur * r_cur
-        r_cur = np.sqrt(r_var.reshape(nh, 2, nh, 2).mean(axis=(1, 3)))
+    ]
 
 
 def write_surface_ktx2_triplet(
@@ -372,42 +320,6 @@ def write_surface_ktx2_triplet(
     jobs: list[dict] = []
     _queue_triplet(jobs, surfaces_dir, stem, levels, fast=fast, writer=writer)
     batch_encode_raw_mips(jobs, zstd_level=9)
-
-
-def _queue_triplet(
-    jobs: list[dict],
-    out_dir: Path,
-    stem: str,
-    levels: dict[str, list[np.ndarray]],
-    *,
-    fast: bool,
-    writer: str,
-    normal_suffix: str = "nor_gl",
-) -> None:
-    jobs.append({
-        "format": "bc7-srgb",
-        "levels": levels["Diffuse"],
-        "output": out_dir / f"{stem}-Diffuse.ktx2",
-        "preserve_alpha": True,
-        "fast": fast,
-        "writer": writer,
-    })
-    jobs.append({
-        "format": "bc5-unorm",
-        "levels": levels[normal_suffix],
-        "output": out_dir / f"{stem}-{normal_suffix}.ktx2",
-        "preserve_alpha": False,
-        "fast": fast,
-        "writer": writer,
-    })
-    jobs.append({
-        "format": "bc7-unorm",
-        "levels": levels["arm"],
-        "output": out_dir / f"{stem}-arm.ktx2",
-        "preserve_alpha": False,
-        "fast": fast,
-        "writer": writer,
-    })
 
 
 def _collect_procedural_surfaces(surfaces_dir: Path, veg_dir: Path, tier: str, fast: bool) -> list[dict]:
@@ -569,14 +481,7 @@ def _collect_procedural_surfaces(surfaces_dir: Path, veg_dir: Path, tier: str, f
         jobs.append({"format": "bc5-unorm", "levels": bark_levels["nor_gl"], "output": veg_dir / f"{species}-normal.ktx2", "preserve_alpha": False, "fast": fast, "writer": "Survival Lab tree bark"})
         jobs.append({"format": "bc7-unorm", "levels": bark_levels["arm"], "output": veg_dir / f"{species}-arm.ktx2", "preserve_alpha": False, "fast": fast, "writer": "Survival Lab tree bark"})
 
-    # Birch spray (procedural at 512 -> upsample 1024) + oak spray (from woodland-bough)
-    bgs512, btm512 = reload_at(512, "build_tree_materials")
-    birch_sp_512 = np.rint(np.clip(btm512.birch_spray(), 0.0, 1.0) * 255.0).astype(np.uint8)
-    birch_sp_1024 = _upsample_rgba(birch_sp_512, 1024)
-    birch_sp_lvls = _spray_levels_from_rgba(birch_sp_1024, 0.88, 0.38, "birch-spray")
-    jobs.append({"format": "bc7-srgb", "levels": birch_sp_lvls["Diffuse"], "output": veg_dir / "birch-spray.ktx2", "preserve_alpha": True, "fast": fast, "writer": "Survival Lab tree foliage"})
-    jobs.append({"format": "bc5-unorm", "levels": birch_sp_lvls["nor_gl"], "output": veg_dir / "birch-spray-nor_gl.ktx2", "preserve_alpha": False, "fast": fast, "writer": "Survival Lab tree foliage"})
-    jobs.append({"format": "bc7-unorm", "levels": birch_sp_lvls["arm"], "output": veg_dir / "birch-spray-arm.ktx2", "preserve_alpha": False, "fast": fast, "writer": "Survival Lab tree foliage"})
+    jobs.extend(birch_jobs(veg_dir, fast=fast))
 
     return jobs
 
@@ -724,7 +629,7 @@ def _collect_png_jobs(
             if not existing.exists():
                 continue
             arr = _upsample_rgba(decode_ktx2_mip0_map([existing])[existing], 1024)
-        lvls = _spray_levels_from_rgba(arr, rough, cutoff, stem)
+        lvls = spray_from_rgba(arr, rough, cutoff)
         _queue_triplet(jobs, veg_dir, stem, lvls, fast=fast, writer="Survival Lab vegetation foliage")
         if stem == "woodland-bough":
             jobs.append({"format": "bc7-srgb", "levels": lvls["Diffuse"], "output": veg_dir / "oak-spray.ktx2", "preserve_alpha": True, "fast": fast, "writer": "Survival Lab oak foliage"})
@@ -918,10 +823,16 @@ def main() -> int:
     parser.add_argument("--skip-decals", action="store_true")
     parser.add_argument("--with-characters", action="store_true", help="Also compile character/wardrobe KTX2 arrays & VAT")
     parser.add_argument("--characters-only", action="store_true", help="Only compile character/wardrobe KTX2 arrays & VAT")
+    parser.add_argument("--birch-only", action="store_true", help="Bake the three birch spray maps only")
     parser.add_argument("--repair-foliage-water", action="store_true", help="Transcode RGBA8 vegetation KTX2s to BC7/BC5 and re-bake 1024^2 water-nor_gl.ktx2")
     parser.add_argument("--keep-pngs", action="store_true")
     args = parser.parse_args()
     assets = args.assets.resolve()
+    if args.birch_only:
+        veg_dir = assets / "kits" / "vegetation"
+        veg_dir.mkdir(parents=True, exist_ok=True)
+        batch_encode_raw_mips(birch_jobs(veg_dir, fast=not args.high_quality))
+        return 0
     if args.repair_foliage_water:
         rep = repair_vegetation_rgba8_and_water(assets, fast=not args.high_quality)
         print(f"[repair] updated {len(rep['encoded'])} KTX2 files: {rep['encoded']}")

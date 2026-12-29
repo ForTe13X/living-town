@@ -147,10 +147,16 @@ pub struct AlpineHudPlugin;
 impl Plugin for AlpineHudPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(AlpineHudState::new(false, 4))
-            .add_systems(Startup, setup_alpine_hud)
+            .add_systems(Startup, initialize_alpine_hud)
             .add_systems(
                 Update,
-                (handle_alpine_hud_keys, refresh_alpine_hud)
+                (
+                    handle_alpine_hud_keys,
+                    setup_alpine_hud.run_if(
+                        crate::hud::needs_panel::<AlpineHudState, AlpineHudRoot>(|s| s.visible),
+                    ),
+                    refresh_alpine_hud,
+                )
                     .chain()
                     .in_set(SimSet::Hud)
                     .after(crate::region_map_ui::RegionMapHudSet)
@@ -167,12 +173,7 @@ fn hud_text(s: &str, size: f32, color: Color) -> impl Bundle {
     )
 }
 
-fn setup_alpine_hud(
-    mut commands: Commands,
-    launch: Option<Res<AlpineHudLaunch>>,
-    hud: Option<Res<crate::HudVisibility>>,
-    mut state: ResMut<AlpineHudState>,
-) {
+fn initialize_alpine_hud(launch: Option<Res<AlpineHudLaunch>>, mut state: ResMut<AlpineHudState>) {
     if let Some(cfg) = launch
         && cfg.open_on_start
     {
@@ -181,6 +182,13 @@ fn setup_alpine_hud(
         state.ensure_initialized();
         state.dirty = true;
     }
+}
+
+fn setup_alpine_hud(
+    mut commands: Commands,
+    hud: Option<Res<crate::HudVisibility>>,
+    state: Res<AlpineHudState>,
+) {
     let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
     let vis = if state.visible && !hud_hidden {
         Visibility::Inherited
@@ -552,7 +560,13 @@ mod tests {
 
     #[test]
     fn alpine_hud_lazy_inits_only_when_toggled_visible() {
-        let mut st = AlpineHudState::new(false, 4);
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .add_plugins(AlpineHudPlugin);
+        app.update();
+        let world = app.world_mut();
+        assert!(world.query::<&AlpineHudRoot>().iter(world).next().is_none());
+        let st = world.resource::<AlpineHudState>();
         assert!(!st.visible);
         assert!(!st.initialized);
         assert!(
@@ -560,8 +574,23 @@ mod tests {
             "hidden boot state must skip mountaineering simulation"
         );
 
-        st.visible = true;
-        st.ensure_initialized();
+        let toggle = |app: &mut App| {
+            let mut input = ButtonInput::default();
+            input.press(KeyCode::F6);
+            app.insert_resource(input);
+            app.update();
+            let world = app.world_mut();
+            world
+                .query_filtered::<(Entity, &Visibility), With<AlpineHudRoot>>()
+                .single(world)
+                .map(|(id, vis)| (id, *vis))
+                .expect("one panel")
+        };
+        let (id, vis) = toggle(&mut app);
+        assert_eq!(vis, Visibility::Inherited);
+        assert_eq!(toggle(&mut app), (id, Visibility::Hidden));
+        assert_eq!(toggle(&mut app), (id, Visibility::Inherited));
+        let st = app.world().resource::<AlpineHudState>();
         assert!(st.initialized);
         assert_eq!(st.report.stages.len(), 5);
     }

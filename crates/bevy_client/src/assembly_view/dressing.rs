@@ -1270,7 +1270,17 @@ pub(crate) fn update(
                 }
                 for &station in &fit.equipment.washing {
                     let parent = view.mount(&mut cmd, station.side.at.point, 0);
-                    run.install_plumbing(&mut cmd, &mut meshes, &assets, parent, station);
+                    run.install_plumbing(&mut cmd, &mut meshes, &assets, parent, station, || {
+                        let p = station.side.at.point;
+                        let user = station.side.approach;
+                        interior_light::solid_backing(
+                            world,
+                            plan,
+                            floor,
+                            p,
+                            (p.x - user.x, p.y - user.y),
+                        )
+                    });
                 }
                 for &bank in fit.equipment.counters.iter() {
                     let parent = view.mount(&mut cmd, bank.side.at.point, 0);
@@ -1303,7 +1313,7 @@ pub(crate) fn update(
                 kitchen::accents(
                     &mut cmd,
                     (root, section),
-                    (plan, floor, world.seed()),
+                    (plan, floor, world),
                     (&assets, &mut meshes, &server),
                     &mut state.items,
                 );

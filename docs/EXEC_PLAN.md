@@ -1,15 +1,28 @@
 # Procedural sandbox execution anchor
 
+## Fields and forests
+
+Use the [play and profiling guide](vegetation.md) to find a field, follow its woodland margin and measure the route. The [measurement record](evidence/vegetation.md) separates timed frames from the hypothetical cost of a larger population. Near plants and distant proxies must follow the same living terrain. Keep camera paths, benchmark populations and shader inputs out of world generation and saved state.
+
+## Occupied towns and the use of fitted rooms
+
+Start with the [play guide](occupied-towns.md) and [engineering evidence](evidence/occupied-towns.md) for current work on the regional engine. The versioned atlas, occupied parcel, storey plan and installed fitting determine what the user can actually do at a site.
+
+* Follow a route from a county road to a legal parking place, entrance and landing. The same terrain and access rules apply to residents who approach from outside or from another floor.
+* Place a service only where a person can reach and operate it. A household can share a kitchen or washroom. A business can assign different jobs on different floors. An installation can offer several actions, while its approach limits concurrent use.
+* Link an action to a claim, available utilities, stock and payment where applicable. Check what is reserved, released or consumed on completion, departure, interruption and reload.
+* Fit the visible equipment, contacts and moving parts to those decisions. The [Houdini workshop](../tools/houdini/README.md) can rebuild the portable geometry. The game runs from the checked-in kit.
+
+Keep site discovery in visits and camera behavior in the client. Test unfamiliar building plans and combinations of services, then play through ordinary interactions on several seeds and floors. Earlier milestones below describe their own generators and checks.
+
 ## Living-world architecture (`v47`–`v55+`) & Wave 1–17 unification
 
 Active procedural sandbox work has advanced beyond the legacy `v215` regional grid baseline onto the unified **`v300`/`v400` PCG V2 / `v47`–`v55+` living-world architecture** (`feat/p0-p5-living-world` / local `main`, with Wave 14 on `origin/wave14-p24-polyglot-zen`, Wave 15 on `origin/wave15-realism-fab-qa`, Wave 16 on `origin/wave16-fab-debt-and-distant-grass`, and Wave 17 on `wave17-chlorophyll-trees-and-eteru-mist`). All historical `v215` and earlier regional milestones are preserved below as the deterministic regional-generation record.
 
-### Wave 17 — `P33` `[Chlorophyll Engine]` 10M-Tree Hierarchical Voxel-Aggregate Forest Tiles & `P34` `Atelier Eteru` Interactive GPU Fluid Ground-Mist (`Rust + Bevy 0.20`) (verified on `wave17-chlorophyll-trees-and-eteru-mist` & RTX 4090)
+### Wave 17 forest hierarchy and interactive ground mist
 
-- **`P33` `[Chlorophyll Engine]` (`VC_NUxbeA0E`) Hierarchical Voxel-Aggregate Forest Proxy Tiles (`crates/bevy_client/src/assembly_view/{forest_aggregate.rs,distant_lod.rs}`):**
-  - Implemented screen-footprint eviction (`projected_tree_footprint_px`, `should_evict_instances_to_aggregate` past `<= 12 px` or `>= 60 m` outside Ring-1) streaming individual instances out of GPU memory into procedurally built **3-level hierarchical voxel canopy trees** (`ForestVoxelNode`, `ForestVoxelAggregateTile`: `16×16 -> 8×8 -> 4×4` with exact `represented_trees` conservation across mips) sampled directly on player hardware from `RegionalWorld::atlas()`, climate moisture, slope, and season.
-  - Added bounded LRU VRAM streaming arena (`ForestAggregateArena`: `256`-tile / `64 MiB` cap with deterministic eviction and live `ForestAggregateTelemetry`, proving `>= 10,000,000` trees across `15.04 km²` in `<= 256` aggregate draw calls -> `> 39,000:1` draw-call reduction) with hardware-adaptive `ForestProxyQualityTier::{VoxelCluster3D, CanopyRelief2D}` (`>= 4×` lighter low-end 2D fallback) and multi-species seasonal sculpted crown meshing (`0.52×` contact-AO terrain-skirted understory, conifer spires & broadleaf mounds, `0` untextured `StandardMaterial` literals).
-  - Wired live into both **Ring 2 (`96 m`, L0 `16×16`)** and **Ring 3 (`384 m`, L1 `8×8`, replacing legacy `batch.tapered` boxes)** in `distant_lod.rs` (`forest_aggregate` `4/4` PASS, `distant_lod` `8/8` PASS, visually verified in RTX 4090 Woodland captures).
+- **P33** introduced a canopy hierarchy with 16 × 16, 8 × 8 and 4 × 4 cells per tile. The tree counts summarize a density model. Ring 2 uses the first level in 96 m tiles and Ring 3 uses the second in 384 m tiles.
+- The original 10 million stems over 15.04 km² test exercised synthetic tiles. Retention counts and estimated storage cannot establish a count of GPU draw calls or a speedup. The 12 px projection and 60 m distance checks are model helpers. The live renderer switches ownership at the boundary of streamed outdoor chunks. See the [current measurements](evidence/vegetation.md).
 - **`P34` `Atelier Eteru` (`0swBuFWfUek`, `Rust + Bevy 0.20`) Multi-Layer GPU Fluid Ground-Mist & Unified `AetherWind` (`assets/shaders/{ground_mist_fluid.wesl,ground_mist_render.wesl}`, `crates/bevy_client/src/assembly_view/{ground_mist.rs,mod.rs}`):**
   - Implemented a 4-pass `@workgroup_size(8, 8, 1)` toroidal `128×128 @ 0.50 m` (`64×64 m`) incompressible 2D Eulerian fluid compute solver (`mist_advect_and_inject` Semi-Lagrangian advection + direct body/foot footprint clearing + counter-rotating Kármán dipole wake vortices + expanding landing/stride rings + equilibrium refill; `mist_vorticity_and_divergence` with workgroup-shared vorticity confinement curl-back; 6-iter ping-pong `mist_jacobi_pressure`; `mist_project_velocity`; `0` texture taps, `0` unwrapped `globals.time`, `4` persistent `ShaderBuffer`s, `0` steady-state heap/asset allocations).
   - Implemented an 8-layer terrain-hugging volumetric `GroundMistMaterial` (`ground_mist_render.wesl`, `0` texture taps via bit-exact u32 PCG wisp turbulence + zero-readback `mist_field`, grazing-angle anti-slice fade `smoothstep(0.10, 0.36, |V.y|)`, smooth quadratic dome height taper, `@if(DEPTH_PREPASS)` soft-z feathering, and `rec709_luma`-modulated Henyey-Greenstein forward scattering) coupled to deterministic `AetherWindState` (`sample_aether_wind`) and weather/time regimes (`0.0` clear midday washout; billowing dawn/night/wetland/fog mist; indoor & subterranean culling).

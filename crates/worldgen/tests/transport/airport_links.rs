@@ -10,7 +10,7 @@ use worldgen::{
 #[test]
 fn ordinary_airports_fit_two_connected_and_drivable_stops() {
     for seed in [42, 731] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         assert_eq!(
             world.airport_links().count(),
             world.airports().len(),

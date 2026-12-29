@@ -31,7 +31,7 @@ fn neighbours(point: Point) -> [Point; 4] {
 #[test]
 fn ordinary_counties_fit_airfields_without_consuming_retained_roads() {
     for seed in [42, 731] {
-        let region = RegionalWorld::new(seed).unwrap();
+        let region = crate::survey(seed);
         let old = RegionalWorld::with_version(seed, SUBWAY_RAIL_REGION_GENERATOR_VERSION).unwrap();
         assert!(old.airports().is_empty());
         assert!(region.airports().len() >= 2, "seed {seed}");

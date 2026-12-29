@@ -6,7 +6,8 @@ import bevy_pbr::render::{
     pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT,
 };
 
-import package::shaders::sward::{pcg_u32, value_noise, meadow, grass_footprint, thatch};
+import package::shaders::sward::{SwardFrame, pcg_u32, value_noise, grass_footprint, ground_cover};
+import package::shaders::bedrock::{rock_cover, broken_edge, outcrop, stone_span, stone_normal, cycles};
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var dry_color: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var dry_normal: texture_2d<f32>;
@@ -25,9 +26,7 @@ import package::shaders::sward::{pcg_u32, value_noise, meadow, grass_footprint, 
 @group(constants::MATERIAL_BIND_GROUP) @binding(14) var<uniform> soil_params: vec4<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(15) var<storage, read> continuum_cells: array<vec4<f32>>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(16) var<uniform> continuum_meta: ContinuumSoilMeta;
-@group(constants::MATERIAL_BIND_GROUP) @binding(17) var<uniform> soil_weather_season: vec4<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(18) var<uniform> seasonal_turf_tint: vec4<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(19) var<uniform> meadow_frame: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(17) var<storage, read> climate: SwardFrame;
 
 struct ShorePalette {
     deep: vec4<f32>,
@@ -96,7 +95,7 @@ fn hash22(p: vec2<f32>) -> vec2<f32> {
 }
 
 fn soil_noise(local: vec2<f32>, rate: f32, offset: vec2<f32>) -> f32 {
-    return value_noise(meadow_frame.xy * rate, local * rate + offset);
+    return value_noise(climate.current.xy * rate, local * rate + offset);
 }
 
 fn unpack_bc5_normal(rg: vec2<f32>) -> vec3<f32> {
@@ -123,7 +122,7 @@ fn pcg_zero_mean_detail_luma(world_xz: vec2<f32>, layer_height: f32) -> f32 {
 }
 
 // Shared Ring 1-3 macro-chrominance field (linear RGB matched to distant_lod Ring 2/3 soil tints)
-// synced with `seasonal_turf_tint` so close hex-tiled scans & outdoors grass match across all 4 seasons.
+// synced with `climate.tint` so close hex-tiled scans & outdoors grass match across all 4 seasons.
 fn shared_ring123_macro_chroma(hw: vec4<f32>, macro_n: f32) -> vec3<f32> {
     let w_sum = max(hw.r + hw.g + hw.b + hw.a, 1e-5);
     let wn = hw / w_sum;
@@ -131,9 +130,9 @@ fn shared_ring123_macro_chroma(hw: vec4<f32>, macro_n: f32) -> vec3<f32> {
     let litter_ring = vec3<f32>(0.043, 0.095, 0.030);
     let silt_ring = vec3<f32>(0.107, 0.156, 0.059);
     let summer_grass_ring = vec3<f32>(0.188, 0.262, 0.076);
-    let tint_valid = dot(seasonal_turf_tint.rgb, vec3<f32>(1.0)) > 0.01;
-    let tint_rgb = select(vec3<f32>(1.0), seasonal_turf_tint.rgb, tint_valid);
-    let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
+    let tint_valid = dot(climate.tint.rgb, vec3<f32>(1.0)) > 0.01;
+    let tint_rgb = select(vec3<f32>(1.0), climate.tint.rgb, tint_valid);
+    let dormant_mix = clamp(climate.tint.a, 0.0, 0.85);
     // Warm dormant olive/sage-ochre target for winter/late-autumn turf (never neutral concrete grey).
     let dormant_sage_ochre = vec3<f32>(0.198, 0.204, 0.112);
     let grass_ring = mix(summer_grass_ring * tint_rgb, dormant_sage_ochre, dormant_mix);
@@ -253,9 +252,9 @@ fn sample_splat_layer(
         dv * grass_scale,
         grass_hex,
     );
-    let tint_valid = dot(seasonal_turf_tint.rgb, vec3<f32>(1.0)) > 0.01;
-    let tint_rgb = select(vec3<f32>(1.0), seasonal_turf_tint.rgb, tint_valid);
-    let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
+    let tint_valid = dot(climate.tint.rgb, vec3<f32>(1.0)) > 0.01;
+    let tint_rgb = select(vec3<f32>(1.0), climate.tint.rgb, tint_valid);
+    let dormant_mix = clamp(climate.tint.a, 0.0, 0.85);
     turf.albedo *= shore.grass.rgb * vec3(1.02, 1.10, 0.94) * tint_rgb;
     if dormant_mix > 0.001 {
         let t_luma = rec709_luma(turf.albedo);
@@ -329,88 +328,6 @@ fn cliff_axis_world_normal(n_ts: vec3<f32>, axis: u32, wn: vec3<f32>) -> vec3<f3
     return vec3(n_ts.x, n_ts.y, 0.0) * sign(wn.z);
 }
 
-// Each virtual layer uses the same tuft field. Offset it by the sightline
-// and prevailing bend so that grazing rays catch tips of the nearer tufts.
-struct FtDistantGrassResult {
-    canopy: vec3<f32>,
-    micro_ao: f32,
-    roughness_delta: f32,
-    normal_tilt_xz: vec2<f32>,
-    tip_factor: f32,
-    sss_weight: f32,
-    strength: f32,
-};
-
-fn ft_distant_grass_eval(
-    world_xz: vec2<f32>,
-    wn: vec3<f32>,
-    view_dir: vec3<f32>,
-    cam_dist: f32,
-    world_px_size: f32,
-    grass_splat: f32,
-    rock_blend: f32,
-    arid_mask: f32,
-    shore_dist: f32,
-    snow_cover: f32,
-    rut_dep: f32,
-    puddle_w: f32,
-    roadside: f32,
-) -> FtDistantGrassResult {
-    let neutral = FtDistantGrassResult(
-        vec3<f32>(1.0),
-        1.0,
-        0.0,
-        vec2<f32>(0.0),
-        0.5,
-        0.0,
-        0.0,
-    );
-
-    // Gate strictly on grassy terrain (`hw.a > 0.15`) and suppress cleanly on cliffs,
-    // submerged/tidal beds, arid rock/desert, deep snow, crushed ruts, and standing puddles.
-    let turf_mask = smoothstep(0.15, 0.56, grass_splat);
-    let slope_keep = smoothstep(0.62, 0.86, wn.y) * (1.0 - smoothstep(0.08, 0.42, rock_blend));
-    let dry_bank_keep = smoothstep(0.35, 2.2, shore_dist);
-    let arid_keep = 1.0 - clamp(arid_mask, 0.0, 1.0);
-    let snow_keep = 1.0 - smoothstep(0.28, 0.72, snow_cover);
-    let surface_keep = (1.0 - 0.75 * clamp(rut_dep, 0.0, 1.0)) * (1.0 - smoothstep(0.15, 0.65, puddle_w));
-    let habitat_mask = turf_mask * slope_keep * dry_bank_keep * arid_keep * snow_keep * surface_keep;
-
-    if habitat_mask <= 0.001 {
-        return neutral;
-    }
-    let field = meadow(meadow_frame.xy, world_xz);
-    let stand = field.stand;
-    let dormant = clamp(seasonal_turf_tint.a, 0.0, 0.85);
-
-    // Under the individual blades the bed already carries the roots' pigment.
-    // Keep this large-scale structure when high frequency detail falls below a pixel.
-    let turf_strength = habitat_mask * (1.0 - 0.58 * clamp(roadside, 0.0, 1.0));
-    let fg_fill = smoothstep(5.0, 18.0, cam_dist);
-    let mid_bloom = smoothstep(16.0, 36.0, cam_dist);
-    let far_grain_keep = 1.0 - smoothstep(95.0, 165.0, cam_dist);
-    let far_macro_keep = 1.0 - smoothstep(175.0, 310.0, cam_dist);
-    let nyquist_keep = 1.0 - smoothstep(0.11, 0.24, world_px_size);
-    let base_ramp = mix(0.36 * fg_fill, 1.0, mid_bloom);
-    let detail_strength = habitat_mask * base_ramp * far_grain_keep * nyquist_keep;
-    let macro_strength = habitat_mask * base_ramp * far_macro_keep;
-
-    let blade_height = (0.15 + 0.30 * stand) * (1.0 - dormant) * (1.0 - 0.4 * roadside);
-    let grass = thatch(meadow_frame, seasonal_turf_tint, world_xz, field, view_dir,
-        wn, world_px_size, blade_height);
-    let relief = grass.tip;
-    let micro_ao = 1.0 + (mix(0.69, 1.04, relief) - 1.0) * turf_strength;
-    return FtDistantGrassResult(
-        grass.pigment,
-        micro_ao,
-        (0.07 - 0.16 * relief) * detail_strength,
-        grass.sway * macro_strength + grass.slope * detail_strength,
-        relief,
-        macro_strength,
-        turf_strength,
-    );
-}
-
 @fragment
 fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_vertex_output(vertex, is_front, false);
@@ -424,10 +341,13 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
 
     // Precompute triplanar & distant-grass screen-space derivatives in uniform control flow (DXC/SPIR-V safe).
     let cliff_scale = select(0.35, soil_params.w, soil_params.w > 0.01);
-    let wp = vertex.world_position.xyz * cliff_scale;
+    // UVs repeat every five metres with a 40 m phase. At 0.35
+    // cycles/m the phase covers 14 complete repeats on both axes.
+    let wp = vec3(vertex.uv.x * 5., vertex.world_position.y, vertex.uv.y * 5.) * cliff_scale;
     let dwp_x = dpdx(wp) * lod_bias;
     let dwp_y = dpdy(wp) * lod_bias;
-    let world_px_size = grass_footprint(dpdx(vertex.world_position.xz), dpdy(vertex.world_position.xz));
+    let cliff_px = stone_span(dpdx(vertex.world_position.xyz), dpdy(vertex.world_position.xyz));
+    let world_px_size = grass_footprint(dpdx(vertex.world_position.xyz), dpdy(vertex.world_position.xyz));
 
     var weights = max(vertex.color - vec4(0.003), vec4(0.0));
     weights /= max(dot(weights, vec4(1.0)), 1e-6);
@@ -497,12 +417,11 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let alt_m = vertex.world_position.y;
     let highland_mask = smoothstep(380.0, 620.0, alt_m);
     let alpine_rock_mask = smoothstep(1050.0, 1480.0, alt_m);
-    let cliff_start = mix(0.78, 0.86, highland_mask);
-    let cliff_end = mix(0.56, 0.62, highland_mask);
-    let cliff_mask = smoothstep(cliff_start, cliff_end, wn.y);
-    let cliff_active = cliff_mask > 0.02 || (highland_mask > 0.01 && weights.r > 0.75);
-    let rock_blend = max(cliff_mask, highland_mask * smoothstep(0.72, 0.92, weights.r) * 0.88);
-    let pure_cliff = cliff_active && rock_blend >= 0.96;
+    // The second shore value is positive on mown verges and negative
+    // on exposed stone. Do not infer bare rock from dry soil alone.
+    let rock_blend = rock_cover(wn.y, alt_m, -vertex.uv_b.y);
+    let cliff_active = rock_blend > 0.02;
+    let pure_cliff = rock_blend >= 0.96;
 
     // Zoom-faded Parallax Occlusion Mapping: skipped when zoomed out (>= 1.15), on cliffs, or outside primary layer.
     let zoom = max(soil_params.x, 0.4);
@@ -529,7 +448,7 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
 
     if !pure_cliff {
         let hex = hex_grid(uv);
-        let roadside = vertex.uv_b.y;
+        let roadside = max(0., vertex.uv_b.y);
         let layer0 = sample_splat_layer(idx0, uv, du, dv, hex, roadside);
         var hw0 = 1.0;
         var hw1 = 0.0;
@@ -582,7 +501,15 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let micro_fade = 1.0 - smoothstep(18.0, 140.0, cam_dist);
     let detail_luma = pcg_zero_mean_detail_luma(world_xz, ground.height);
     let final_luma = max(base_luma * macro_luma_mod * (1.0 + detail_luma * micro_fade), 0.0);
-    ground.albedo = locked_chroma * final_luma;
+    // Preserve the scanned relief and tint within the diffuse luminance of
+    // woodland humus and silt. Distant woods should not glow between trunks.
+    let mineral = vec3<f32>(0.062, 0.048, 0.031);
+    let litter = vec3<f32>(0.024, 0.028, 0.010);
+    let silt = vec3<f32>(0.060, 0.054, 0.034);
+    let soil_base = hw.r * mineral + hw.g * litter + hw.b * silt;
+    let stone_detail = clamp(final_luma * 5., 0.48, 1.65);
+    ground.albedo = soil_base * mix(vec3(1.), locked_chroma, 0.45) * stone_detail
+        + hw.a * locked_chroma * final_luma * 0.31;
     ground.ao_roughness.y = clamp(ground.ao_roughness.y + (macro_n - 0.5) * 0.10, 0.15, 0.99);
 
     let arid_rock_mask = smoothstep(0.32, 0.72, hw.r + hw.b) * (1.0 - smoothstep(0.08, 0.36, hw.a)) * smoothstep(135.0, 260.0, alt_m) * (1.0 - alpine_rock_mask);
@@ -595,8 +522,10 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         * smoothstep(7.0, 14.0, shore_dist)
         * smoothstep(135.0, 220.0, alt_m)
         * (1.0 - alpine_rock_mask);
+    let dip = alt_m * 0.24 + macro_n * 2.4
+        + cycles(climate.current.xy, world_xz, vec2(0.01171875, -0.00390625));
     if desert_sand_mask > 0.001 {
-        let ripple = sin(world_xz.x * 2.6 + world_xz.y * 1.15 + macro_n * 4.5);
+        let ripple = sin(cycles(climate.current.xy, world_xz, vec2(0.4140625, 0.18359375)) * 6.2831853 + macro_n * 4.5);
         let erg_albedo = mix(vec3(0.76, 0.52, 0.28), vec3(0.88, 0.68, 0.42), 0.5 + 0.5 * ripple);
         ground.albedo = mix(ground.albedo, erg_albedo * (0.90 + 0.14 * macro_n), desert_sand_mask * 0.86);
         ground.ao_roughness.y = mix(ground.ao_roughness.y, 0.84, desert_sand_mask * 0.65);
@@ -606,13 +535,12 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     // v18 warm terracotta redrock mesa floor & canyon strata tint on arid barren highland terrain (>135 m, <1050 m).
     let mesa_floor_mask = arid_rock_mask * smoothstep(0.45, 0.85, hw.r + hw.b * 0.65) * smoothstep(6.0, 14.0, shore_dist);
     if mesa_floor_mask > 0.001 {
-        let dip_m = alt_m * 0.24 + vertex.world_position.x * 0.011 - vertex.world_position.z * 0.0045 + macro_n * 2.4;
-        let band = 0.5 + 0.5 * sin(dip_m * 6.28318);
+        let band = 0.5 + 0.5 * sin(dip * 6.2831853);
         let redrock_flat = mix(vec3(0.72, 0.36, 0.21), vec3(0.88, 0.60, 0.36), band);
         ground.albedo = mix(ground.albedo, redrock_flat * (0.86 + 0.20 * macro_n), mesa_floor_mask * 0.72);
     }
 
-    // Cliff sampling gated behind `cliff_mask > 0.02` with single-tap distant fallback (zoom > 1.15).
+    // Cliff sampling gated behind `rock_blend > 0.02` with single-tap distant fallback (zoom > 1.15).
     // Worst-case cliff rim: 0 (POM) + <= 12 (ground top-2 hex) + <= 4 (cliff) = <= 16 taps/px.
     // Pure cliff (`rock_blend >= 0.96`): 0 (POM) + 0 (ground) + <= 6 (2-axis triplanar) = <= 6 taps/px.
     if cliff_active {
@@ -669,9 +597,10 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         }
 
         // 3D dipping geological rock strata (tilted ~9 deg along E-W tectonic axis).
-        let dip_coord = alt_m * 0.24 + vertex.world_position.x * 0.011 - vertex.world_position.z * 0.0045 + macro_n * 2.4;
-        let strata_fine = 0.5 + 0.5 * sin(dip_coord * 6.28318);
-        let strata_bold = 0.5 + 0.5 * sin(dip_coord * 1.85 + 0.9);
+        let strata_fine = 0.5 + 0.5 * sin(dip * 6.2831853);
+        let broad = alt_m * 0.0703125 + macro_n * 0.6875
+            + cycles(climate.current.xy, world_xz, vec2(0.00341796875, -0.00146484375));
+        let strata_bold = 0.5 + 0.5 * sin(broad * 6.2831853 + 0.9);
         let strata = mix(0.88 + 0.12 * sin(alt_m * 5.5 + macro_n * 3.0), 0.76 + 0.26 * strata_fine * (0.65 + 0.35 * strata_bold), highland_mask);
 
         // Lithological rock palette: lowland loam-grey -> canyon buff limestone -> redrock terracotta -> alpine crystalline granite.
@@ -682,12 +611,16 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         var lith_tint = mix(lowland_rock, canyon_limestone, highland_mask);
         lith_tint = mix(lith_tint, redrock_sandstone, arid_rock_mask * 0.88);
         lith_tint = mix(lith_tint, alpine_granite, alpine_rock_mask);
-        let cliff_albedo = cliff_base * lith_tint * strata * mix(1.0, 1.38, highland_mask);
-        let cliff_n = normalize(wn + cliff_wn_delta * 0.88);
+        let cut = outcrop(climate.current.xy, vertex.world_position.xyz, cliff_px);
+        let base_luma_cliff = clamp(rec709_luma(cliff_base) * 2.5, 0.45, 1.39);
+        let material = mix(vec3(0.62, 0.60, 0.56), lith_tint, 0.46) * 1.65;
+        let cliff_albedo = cut.color * material * strata * mix(1., base_luma_cliff, 0.55);
+        let cliff_n = stone_normal(wn, cliff_wn_delta * 0.44 + cut.tilt * 0.72);
 
-        ground.albedo = mix(ground.albedo, cliff_albedo, rock_blend);
-        ground.ao_roughness = mix(ground.ao_roughness, vec2(cliff_ar.x, clamp(cliff_ar.y, 0.68, 0.94)), rock_blend);
-        world_n = normalize(mix(world_n, cliff_n, rock_blend));
+        let exposed_rock = broken_edge(rock_blend, cut.exposure);
+        ground.albedo = mix(ground.albedo, cliff_albedo, exposed_rock);
+        ground.ao_roughness = mix(ground.ao_roughness, vec2(cliff_ar.x, clamp(cliff_ar.y, 0.68, 0.94)), exposed_rock);
+        world_n = normalize(mix(world_n, cliff_n, exposed_rock));
     }
 
     // Physical altitude- and slope-gated alpine snowline & glacial firn (strictly 0.0 below 1,360 m).
@@ -757,8 +690,8 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         }
     }
 
-    // Lowland winter snow / cold-snap dusting (`soil_weather_season.z`), carved open by continuum tracks.
-    let winter_snow = clamp(soil_weather_season.z, 0.0, 1.0);
+    // Lowland winter snow / cold-snap dusting (`climate.surface.snow`), carved open by continuum tracks.
+    let winter_snow = clamp(climate.surface.snow, 0.0, 1.0);
     if winter_snow > 0.02 {
         let snow_n = 0.62 * soil_noise(world_xz, 0.21875, vec2<f32>(4.3, -7.1))
             + 0.38 * soil_noise(world_xz, 0.6875, vec2<f32>(-12.1, -6.4));
@@ -774,12 +707,12 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     }
 
     // Live rain wetness, squeezed pore-water sheen, and organic rain puddles on flat earth/turf.
-    let rain_wetness = clamp(soil_weather_season.x, 0.0, 1.0);
-    let puddle_cov = clamp(soil_weather_season.w, 0.0, 1.0);
+    let rain_wetness = clamp(climate.surface.wetness, 0.0, 1.0);
+    let puddle_cov = clamp(climate.surface.puddles, 0.0, 1.0);
     let pore_wet = clamp(continuum_cell.y * continuum_meta.scale_params.w, 0.0, 1.0);
     let eff_wet = clamp(max(rain_wetness, pore_wet * 0.85), 0.0, 1.0);
     var soil_puddle = 0.0;
-    var soil_reflectance = mix(0.46, 0.29, exposed);
+    var soil_reflectance = mix(0.31, climate.surface.dry_reflectance, exposed);
     if eff_wet > 0.01 && shore_dist >= 0.0 {
         let wet_var = 0.56 + 0.44 * macro_n;
         let damp_soil = clamp(eff_wet * wet_var, 0.0, 1.0);
@@ -808,9 +741,10 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         }
     }
 
-    // Single-noise FT DistantGrass v2 relief bridging Ring-1 grass cards into distant meadows (`0` extra texture taps).
+    // The same field grows among the nearby blades and across distant slopes.
     let arid_suppress = clamp(max(arid_rock_mask, max(desert_sand_mask, mesa_floor_mask)), 0.0, 1.0);
-    let dg = ft_distant_grass_eval(
+    let dg = ground_cover(
+        climate.current, climate.tint,
         world_xz,
         wn,
         pbr.V,
@@ -823,12 +757,13 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         total_snow_cover,
         continuum_rut_dep,
         soil_puddle,
-        vertex.uv_b.y,
+        max(0., vertex.uv_b.y),
     );
     if dg.strength > 0.001 {
+        world_n = normalize(mix(world_n, wn, dg.strength * 0.83));
         let bed_luma = clamp(rec709_luma(ground.albedo) * 4.0, 0.52, 1.35);
         let through_grass = dg.canopy * mix(1.0, bed_luma, 0.36) * dg.micro_ao;
-        ground.albedo = mix(ground.albedo, through_grass, dg.strength * 0.94);
+        ground.albedo = mix(ground.albedo, through_grass, dg.strength * 0.988);
         ground.ao_roughness.x = clamp(ground.ao_roughness.x * clamp(dg.micro_ao, 0.68, 1.04), 0.12, 1.08);
         ground.ao_roughness.y = clamp(ground.ao_roughness.y + dg.roughness_delta, 0.18, 0.99);
         world_n = normalize(vec3<f32>(
@@ -862,10 +797,10 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
             let back_lobe = v_dot_neg_l * v_dot_neg_l * v_dot_neg_l;
             let view_grazing = 1.0 - clamp(dot(pbr.N, pbr.V), 0.0, 1.0);
             let wrap_ndotl = clamp(dot(pbr.N, sun_dir) * 0.6 + 0.4, 0.0, 1.0);
-            let tint_valid = dot(seasonal_turf_tint.rgb, vec3<f32>(1.0)) > 0.01;
-            let tint_rgb = select(vec3<f32>(1.0), seasonal_turf_tint.rgb, tint_valid);
-            let dormant_mix = clamp(seasonal_turf_tint.a, 0.0, 0.85);
-            let spring_summer_sss = vec3<f32>(0.58, 0.78, 0.20) * tint_rgb;
+            let tint_valid = dot(climate.tint.rgb, vec3<f32>(1.0)) > 0.01;
+            let tint_rgb = select(vec3<f32>(1.0), climate.tint.rgb, tint_valid);
+            let dormant_mix = clamp(climate.tint.a, 0.0, 0.85);
+            let spring_summer_sss = vec3<f32>(0.42, 0.70, 0.21) * tint_rgb;
             let autumn_ochre_sss = vec3<f32>(0.82, 0.62, 0.24);
             let sss_chroma = mix(spring_summer_sss, autumn_ochre_sss, clamp(dormant_mix * 2.2, 0.0, 1.0));
             let season_sss_gain = 1.0 - smoothstep(0.28, 0.55, dormant_mix) * 0.65;

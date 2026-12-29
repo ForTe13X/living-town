@@ -64,12 +64,14 @@ impl Run {
         assets: &ViewAssets,
         parent: Entity,
         at: worldgen::storeys::StoreyPosition,
-        pieces: impl IntoIterator<Item = Fitted>,
+        pieces: impl IntoIterator<Item = impl Into<Mounted>>,
     ) {
         let mut batch = Batch::default();
-        for fit in pieces {
-            fit.emit(&mut batch, &self.finishes);
-            fit.install_lights(commands, parent, self.site, at);
+        for piece in pieces {
+            let mounted = piece.into();
+            mounted.emit(&mut batch, &self.finishes);
+            mounted.install_lights(commands, parent, self.site, at);
+            let fit = mounted.fit;
             if let Some(meal) = cook::Cooking::new(fit, || self.finishes.clone()) {
                 live::install_one(commands, parent, self.site, at, meal);
             }

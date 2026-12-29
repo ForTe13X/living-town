@@ -132,7 +132,13 @@ if (i@hit) @P = p;
 
 
 def assemble(root, part):
-    shell = machining(root, part.parts, "", "OUT_FITTING")
+    shell = machining(root, part.parts[: part.wall], "", "OUT_FITTING")
+    if part.wall is not None:
+        wall = machining(root, part.parts[part.wall :], "wall_", "OUT_WALL")
+        combined = root.createNode("merge", "WALL_PREVIEW")
+        combined.setNextInput(shell)
+        combined.setNextInput(wall)
+        return combined
     if part.slide:
         return sliding_panel(root, part, shell)
     if part.drive is None:
@@ -217,7 +223,8 @@ def measure_diffusers(root, drawing):
     survey = add_stash(root, "light_sources", marks).createOutputNode(
         "attribwrangle", "measure_shades"
     )
-    survey.setInput(1, root.node("OUT_FITTING"))
+    surface = "OUT_WALL" if drawing.wall is not None else "OUT_FITTING"
+    survey.setInput(1, root.node(surface))
     survey.setParms(
         {
             "class": "point",
@@ -428,6 +435,10 @@ def extract(node, drawing):
         vertices.extend(local)
 
     append_mesh("OUT_FITTING")
+    wall = None
+    if drawing.wall is not None:
+        wall = {"vertex": len(vertices), "triangle": len(indices)}
+        append_mesh("OUT_WALL")
     drive = None
     if drawing.drive:
         (axis,) = geometry(node.node("OUT_DRIVE")).points()
@@ -505,6 +516,8 @@ def extract(node, drawing):
     if contact and contact[0] == "stand":
         (mark,) = geometry(node.node("OUT_ENTRY")).points()
         info["sill"] = [round(v) for v in mark.attribValue("sill_mm")]
+    if wall:
+        info["wall"] = wall
     if drive:
         info["drive"] = drive
     if slide:

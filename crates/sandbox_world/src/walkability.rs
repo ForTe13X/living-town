@@ -1,6 +1,8 @@
 //! Terrain slope walkability, bridge traversal, foundation access, and water-table checks.
 
+mod costs;
 mod ground;
+pub(crate) use costs::WalkingCosts;
 pub(crate) use ground::GroundLink;
 
 use crate::{Sandbox, WorldSource};

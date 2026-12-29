@@ -134,6 +134,11 @@ impl<K: Copy + Eq + Hash, V> BoundedLru<K, V> {
             self.touch(idx);
             return Some((key, old));
         }
+        self.insert_absent(key, value)
+    }
+
+    // New and reused entries both become the head, including at capacity one.
+    fn insert_absent(&mut self, key: K, value: V) -> Option<(K, V)> {
         if self.slots.len() < self.cap {
             let idx = self.slots.len();
             self.slots.push(Slot {
@@ -166,41 +171,21 @@ impl<K: Copy + Eq + Hash, V> BoundedLru<K, V> {
 
     /// Insert `value` at `key` (evicting LRU if full) and return a shared reference to the stored entry.
     pub fn insert_and_get(&mut self, key: K, value: V) -> &V {
-        if let Some(&idx) = self.map.get(&key) {
-            self.slots[idx].value = value;
-            self.touch(idx);
-            return &self.slots[idx].value;
-        }
-        if self.slots.len() < self.cap {
-            let idx = self.slots.len();
-            self.slots.push(Slot {
-                key,
-                value,
-                prev: NONE,
-                next: self.head,
-            });
-            if self.head != NONE {
-                self.slots[self.head].prev = idx;
-            }
-            self.head = idx;
-            if self.tail == NONE {
-                self.tail = idx;
-            }
-            self.map.insert(key, idx);
-            return &self.slots[idx].value;
-        }
-        let idx = self.tail;
-        debug_assert!(idx != NONE);
-        let old_key = self.slots[idx].key;
-        self.map.remove(&old_key);
-        self.slots[idx].value = value;
-        self.slots[idx].key = key;
-        self.map.insert(key, idx);
-        self.touch(idx);
-        &self.slots[idx].value
+        self.insert(key, value);
+        &self.slots[self.head].value
     }
 
-    /// Return a valid cached entry or lazily construct/replace it in-place with zero `.unwrap()`.
+    /// Read or initialize a page in a single lookup on a hit.
+    pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
+        if let Some(&idx) = self.map.get(&key) {
+            self.touch(idx);
+        } else {
+            self.insert_absent(key, make());
+        }
+        &mut self.slots[self.head].value
+    }
+
+    /// Reuse an entry while its inputs still match.
     pub fn get_or_replace_with(
         &mut self,
         key: K,
@@ -214,7 +199,8 @@ impl<K: Copy + Eq + Hash, V> BoundedLru<K, V> {
             self.touch(idx);
             return &self.slots[idx].value;
         }
-        self.insert_and_get(key, make())
+        self.insert_absent(key, make());
+        &self.slots[self.head].value
     }
 
     fn touch(&mut self, idx: usize) {
@@ -240,6 +226,32 @@ impl<K: Copy + Eq + Hash, V> BoundedLru<K, V> {
         self.head = idx;
         if self.tail == NONE {
             self.tail = idx;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writing_a_cached_page_refreshes_it_through_reuse_and_eviction() {
+        for capacity in [1, 2, 8] {
+            let mut pages = BoundedLru::new(capacity);
+            for i in 0..capacity {
+                assert_eq!(*pages.insert_and_get(i, i), i);
+            }
+            *pages.get_or_insert_with(0, || panic!("already populated")) = 7;
+            assert_eq!(*pages.get_or_insert_with(capacity, || 8), 8);
+            assert_eq!(pages.len(), capacity);
+            if capacity > 1 {
+                assert_eq!(pages.peek(&0), Some(&7));
+            }
+            assert!(!pages.contains_key(&(1 % capacity)));
+            assert_eq!(*pages.get_or_replace_with(capacity, |&n| n == 9, || 9), 9);
+            assert_eq!(*pages.insert_and_get(capacity, 10), 10);
+            assert_eq!(pages.take(&capacity), Some(10));
+            assert_eq!(*pages.get_or_insert_with(0, || 7), 7);
         }
     }
 }

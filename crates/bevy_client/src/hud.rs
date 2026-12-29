@@ -496,6 +496,14 @@ pub struct HudPlugin {
     pub hidden: bool,
 }
 
+/// Allocate an optional panel on first open. Keep its root so repeated
+/// toggles preserve transitions, focus and the existing text nodes.
+pub(crate) fn needs_panel<S: Resource, R: Component>(
+    open: fn(&S) -> bool,
+) -> impl Fn(Res<S>, Query<(), With<R>>) -> bool + Clone {
+    move |state, roots| open(&state) && roots.is_empty()
+}
+
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<print::Print>()

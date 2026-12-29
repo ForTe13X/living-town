@@ -59,6 +59,87 @@ impl<'a> Perimeter<'a> {
         }
     }
 
+    /// A run of solid wall must cover the back of the unit. The plan
+    /// normally allows 18 mm for trim. A freestanding island has no mount.
+    pub(super) fn supports(
+        &self,
+        floor: &TownFloor,
+        level: i8,
+        fitting: worldgen::regional::town_interior::FixturePlacement,
+    ) -> bool {
+        let bounds = fitting.bounds;
+        let t = usize::from(fitting.quarter_turns & 1);
+        let n = 1 - t;
+        let covers = |r: FloorRect| {
+            let gap = if fitting.quarter_turns < 2 {
+                bounds.min[n] - r.max[n]
+            } else {
+                r.min[n] - bounds.max[n]
+            };
+            (0..=24).contains(&gap) && r.min[t] <= bounds.min[t] && r.max[t] >= bounds.max[t]
+        };
+        if floor.partitions.iter().copied().any(covers) {
+            return true;
+        }
+        self.sides.iter().copied().any(|face| {
+            face.wall.axis() == n
+                && (face.start..face.end).contains(&(level as u8))
+                && covers(face.wall.bounds)
+                && !self
+                    .openings(face, level, self.section.rise - SLAB, true)
+                    .iter()
+                    .any(|&(lo, hi, _, _)| {
+                        lo < bounds.max[t] as f32 * MM && hi > bounds.min[t] as f32 * MM
+                    })
+        })
+    }
+
+    fn openings(
+        &self,
+        face: Elevation,
+        level: i8,
+        wall_h: f32,
+        archviz: bool,
+    ) -> Vec<(f32, f32, f32, f32)> {
+        let t = 1 - face.wall.axis();
+        let a0 = face.wall.bounds.min[t] as f32 * MM;
+        let a1 = face.wall.bounds.max[t] as f32 * MM;
+        // Collect ordered openings `(lo, hi, sill_h, head_h)` along `[a0, a1]`.
+        let mut openings: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let span_on_run = |left: f32, right: f32| {
+            let [a, b] = [left, right].map(|x| face.local(x));
+            (a.min(b).max(a0), a.max(b).min(a1))
+        };
+        if level == 0
+            && let Some([a, b]) = face.opening
+        {
+            let (lo, hi) = span_on_run(a, b);
+            if lo < hi {
+                openings.push((lo, hi, 0., (2.24 - FLOOR_BUILDUP).min(wall_h)));
+            }
+        }
+        if archviz && wall_h >= 2.10 {
+            let b = self.site.building;
+            let slab = self.section.slab(level);
+            let exposure = self.site.exposure(face.mid, face.rot, slab);
+            let grammar = facade_grammar_for(b.identity.genre);
+            for window in face.windows(level as u8, b.use_kind, grammar, self.section.rise) {
+                if window.fits(&exposure, slab) {
+                    let (lo, hi) =
+                        span_on_run(window.x - window.width * 0.5, window.x + window.width * 0.5);
+                    openings.push((
+                        lo,
+                        hi,
+                        window.bottom - FLOOR_BUILDUP,
+                        window.head - FLOOR_BUILDUP,
+                    ));
+                }
+            }
+        }
+        openings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        openings
+    }
+
     fn wall(
         &self,
         batch: &mut Batch,
@@ -132,39 +213,7 @@ impl<'a> Perimeter<'a> {
             draw_box_projected(batch, center + rot * local_pos, rot, size, tint, surf);
         };
 
-        // Collect ordered openings `(lo, hi, sill_h, head_h)` along `[a0, a1]`.
-        let mut openings: Vec<(f32, f32, f32, f32)> = Vec::new();
-        let span_on_run = |left: f32, right: f32| {
-            let [a, b] = [left, right].map(|x| face.local(x));
-            (a.min(b).max(a0), a.max(b).min(a1))
-        };
-        if level == 0
-            && let Some([a, b]) = face.opening
-        {
-            let (lo, hi) = span_on_run(a, b);
-            if lo < hi {
-                openings.push((lo, hi, 0., (2.24 - FLOOR_BUILDUP).min(wall_h)));
-            }
-        }
-        if archviz && wall_h >= 2.10 {
-            let b = self.site.building;
-            let slab = self.section.slab(level);
-            let exposure = self.site.exposure(face.mid, face.rot, slab);
-            let grammar = facade_grammar_for(b.identity.genre);
-            for window in face.windows(level as u8, b.use_kind, grammar, self.section.rise) {
-                if window.fits(&exposure, slab) {
-                    let (lo, hi) =
-                        span_on_run(window.x - window.width * 0.5, window.x + window.width * 0.5);
-                    openings.push((
-                        lo,
-                        hi,
-                        window.bottom - FLOOR_BUILDUP,
-                        window.head - FLOOR_BUILDUP,
-                    ));
-                }
-            }
-        }
-        openings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let openings = self.openings(face, level, wall_h, archviz);
 
         let in_base_off = inward_sign * (wall_t * 0.5 + 0.009);
         let in_crown_off = inward_sign * (wall_t * 0.5 + 0.012);

@@ -16,9 +16,6 @@ use worldgen::storeys::StoreyPosition;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ObserveWorld;
 
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct SimClockTailSet;
-
 #[derive(Resource, Default)]
 pub(super) struct ObservedPerson(pub Option<u64>);
 
@@ -42,16 +39,11 @@ impl Plugin for GameplayPlugin {
         .init_resource::<crate::IsoCameraFeelState>()
         .configure_sets(
             Update,
-            (
-                ObserveWorld
-                    .in_set(crate::SimSet::SimClock)
-                    .after(controls)
-                    .before(update_panel)
-                    .run_if(native_movie::fixed::gameplay_step),
-                SimClockTailSet
-                    .in_set(crate::SimSet::SimClock)
-                    .after(update_location),
-            ),
+            ObserveWorld
+                .in_set(crate::SimSet::SimClock)
+                .after(controls)
+                .before(update_panel)
+                .run_if(native_movie::fixed::gameplay_step),
         )
         .add_systems(Startup, setup_panel)
         .add_systems(
@@ -63,21 +55,16 @@ impl Plugin for GameplayPlugin {
         .add_systems(
             Update,
             (
-                assembly_view::surfaces::wind_on_water
-                    .in_set(SimClockTailSet)
-                    .run_if(native_movie::fixed::gameplay_step),
-                (
-                    crate::move_explorer,
-                    advance_clock,
-                    controls,
-                    crate::shop_menu::update,
-                    update_panel,
-                    update_location,
-                )
-                    .chain()
-                    .in_set(crate::SimSet::SimClock)
-                    .run_if(native_movie::fixed::gameplay_step),
-            ),
+                crate::move_explorer,
+                advance_clock,
+                controls,
+                crate::shop_menu::update,
+                update_panel,
+                update_location,
+            )
+                .chain()
+                .in_set(crate::SimSet::SimClock)
+                .run_if(native_movie::fixed::gameplay_step),
         );
     }
 }

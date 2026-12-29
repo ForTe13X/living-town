@@ -270,7 +270,7 @@ impl RegionalWorld {
                 && let Some(id) = pinned
                 && self.is_legacy_building_suppressed(id, None)
                 && let Some(plan) = self
-                    .buildings_in_chunk(coord)
+                    .building_envelopes_in_chunk(coord)
                     .into_iter()
                     .find(|b| b.id == id)
             {

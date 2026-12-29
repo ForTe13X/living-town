@@ -1128,19 +1128,8 @@ fn g3_wave16_fab_remediation_evafrise_foliage_and_ubiq_physics_live_wiring() {
     assert!(baker_main_src.contains("remediate-fab-batch"));
     assert!(val_py.contains("character_manifest"));
 
-    // P31a: @EvaFrise FT DistantGrass v2 single-noise blend + FG<->BG handoff (0 extra taps).
-    let soil_src = fs::read_to_string(root.join("assets/shaders/natural_soil.wesl"))
-        .expect("read natural_soil.wesl");
-    let grass_wind_src = fs::read_to_string(
-        root.join("crates/bevy_client/src/assembly_view/outdoors/grass_wind.wesl"),
-    )
-    .expect("read grass_wind.wesl");
-    let substrate_src =
-        fs::read_to_string(root.join("crates/bevy_client/src/assembly_view/substrate.rs"))
-            .expect("read substrate.rs");
-    assert!(soil_src.contains("fn ft_distant_grass_eval"));
-    assert!(grass_wind_src.contains("settle_drop"));
-    assert!(substrate_src.contains("compute_soil_wind_time_secs"));
+    // P31a is covered by the client shader compilation, binding and tap budget
+    // tests, which run against the assets loaded by both ground materials.
 
     // P31b: @EvaFrise ForestTools HabitatClusterKind, FoliageExclusionGrid, and climbing ivy.
     let outdoors_src =

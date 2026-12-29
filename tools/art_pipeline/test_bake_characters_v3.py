@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import json
 from pathlib import Path
 import shutil
@@ -20,7 +21,9 @@ from bake_characters_v3 import (
     RETIRED_CHARACTER_GLBS,
     bake_character_textures_v3,
     compute_lod0_to_lod1_joint_map,
+    fit_wardrobe_hair,
     parse_glb,
+    read_accessor,
     verify_hair_alpha_coverage,
 )
 from check_fixture_catalog import (
@@ -29,6 +32,7 @@ from check_fixture_catalog import (
     check_character_rig_parity,
 )
 from check_normal_polarity import check_mipmaps, check_normal_polarity
+from hair_base import hair_base
 from ktx2_io import batch_encode_raw_mips
 
 
@@ -47,6 +51,37 @@ class CharactersV3BakerAndGatesTest(unittest.TestCase):
         self.assertIsNotNone(hair_cov)
         self.assertGreaterEqual(hair_cov, 0.10)
         self.assertLessEqual(hair_cov, 0.40)
+
+    def test_hair_bases_cover_the_actual_crown_after_decimation(self) -> None:
+        directory = REPO_ROOT / "assets" / "kits" / "characters"
+        for lod, tag in enumerate(("sculpt", "lod1")):
+            published = directory / f"modular_wardrobe_v3_{tag}.glb"
+            with TemporaryDirectory() as tmp:
+                copy = Path(tmp) / published.name
+                shutil.copyfile(published, copy)
+                fit_wardrobe_hair(copy, lod)
+                self.assertTrue(filecmp.cmp(copy, published, shallow=False), "stale hair geometry")
+            base, faces = hair_base(lod)
+            self.assertLessEqual(len(faces), (240, 96)[lod])
+            doc, data = parse_glb(directory / f"cc0_human_v3_sculpt_lod{lod}.glb")
+            body = doc["meshes"][0]["primitives"][0]
+            skin = read_accessor(doc, data, body["attributes"]["POSITION"]).astype(float)
+            crown = skin[skin[:, 1] >= 1.673]
+            self.assertGreater(len(crown), 0)
+            # Interpolate the surface over each crown vertex. Comparing only
+            # vertex heights misses long chords crossing through the head.
+            a, b, c = base["POSITION"][faces].astype(float).transpose(1, 0, 2)
+            dx, _, dz = (crown[:, None] - a).transpose(2, 0, 1)
+            bx, by, bz = (b - a).T
+            cx, cy, cz = (c - a).T
+            det = bx * cz - bz * cx
+            u = (dx * cz - dz * cx) / det
+            v = (dz * bx - dx * bz) / det
+            inside = (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1 + 1e-6)
+            height = np.where(inside, a[:, 1] + by * u + cy * v, -1).max(axis=1)
+            clearance = height - crown[:, 1]
+            self.assertGreater(clearance.min(), 0)
+            self.assertLess(clearance.max(), 0.022)
 
     def test_lod0_to_lod1_joint_map_matches_canonical_38j(self) -> None:
         char_dir = REPO_ROOT / "assets" / "kits" / "characters"

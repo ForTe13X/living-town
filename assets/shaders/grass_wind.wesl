@@ -15,8 +15,8 @@ import bevy_pbr::render::forward_io::{Vertex, UncompressedVertex, VertexOutput, 
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS)
 import bevy_pbr::prepass::bindings::previous_view_uniforms;
 
-// xy and zw carry the current and previous gust phases at the render origin.
-@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> wind_params: vec4<f32>;
+// Prefix of SwardFrame. Both gust phases live in zw, current frame first.
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> wind: array<vec4<f32>, 2>;
 
 fn wind_gust(p: vec2<f32>, phases: vec2<f32>) -> f32 {
     let gust = dot(p, vec2<f32>(0.43, 0.31)) + phases.x;
@@ -34,7 +34,7 @@ fn canopy_fade(dist: f32, rise: f32) -> f32 {
     // The fine blades only exist on near chunks. Both meshes grow the same
     // taller tufts. Delay the handoff for taller tufts to soften the range edge.
     let tall = smoothstep(0.09, 0.60, abs(rise));
-    return select(smoothstep(9.0, 24.0 + 6.0 * tall, dist), smoothstep(4.5, 10.0 + 2.0 * tall, dist), rise < 0.0);
+    return select(smoothstep(9.0, 24.0 + 6.0 * tall, dist), smoothstep(5.75, 10.0 + 2.0 * tall, dist), rise < 0.0);
 }
 
 fn displacement(bend: f32, rise: f32, gust: f32, fade: f32) -> vec3<f32> {
@@ -95,27 +95,29 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var sway_h = 0.0;
     var gust = 0.0;
     var fg_fade = 0.0;
-    var rise = 0.0;
+    var local_rise = 0.0;
 
 @if(VERTEX_POSITIONS) {
     base_world_pos = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
 }
 @if(VERTEX_POSITIONS && VERTEX_UVS_B) {
     sway_h = clamp(vertex.uv_b.x, 0.0, 1.0);
-    rise = vertex.uv_b.y;
+    local_rise = vertex.uv_b.y;
 }
 @elif(VERTEX_POSITIONS && VERTEX_UVS_A) {
     // Untextured ribbons only need one pair of signed wind coordinates.
     sway_h = clamp(vertex.uv.x, 0.0, 1.0);
-    rise = vertex.uv.y;
+    local_rise = vertex.uv.y;
 }
 @elif(VERTEX_POSITIONS) {
     sway_h = clamp(vertex.position.y, 0.0, 1.0);
 }
 @if(VERTEX_POSITIONS) {
+    // Instanced accent cards carry their stem length in the model.
+    let rise = local_rise * world_from_local[1].y;
     let cam_dist = canopy_distance(length(view.world_position.xyz - base_world_pos.xyz), view.clip_from_view);
     fg_fade = canopy_fade(cam_dist, rise);
-    gust = wind_gust(base_world_pos.xz, wind_params.xy);
+    gust = wind_gust(base_world_pos.xz, wind[0].zw);
     let world_pos = base_world_pos + vec4<f32>(displacement(sway_h, rise, gust, fg_fade), 0.0);
     out.world_position = world_pos;
     out.position = position_world_to_clip(world_pos.xyz);
@@ -140,9 +142,10 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
         length((previous_view_uniforms.view_from_world * prev_world).xyz),
         previous_view_uniforms.clip_from_view,
     );
-    let prev_fade = canopy_fade(prev_distance, rise);
-    let prev_gust = wind_gust(prev_world.xz, wind_params.zw);
-    prev_world += vec4<f32>(displacement(sway_h, rise, prev_gust, prev_fade), 0.0);
+    let prev_rise = local_rise * prev_model[1].y;
+    let prev_fade = canopy_fade(prev_distance, prev_rise);
+    let prev_gust = wind_gust(prev_world.xz, wind[1].zw);
+    prev_world += vec4<f32>(displacement(sway_h, prev_rise, prev_gust, prev_fade), 0.0);
     out.previous_world_position = prev_world;
 }
 }

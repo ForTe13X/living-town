@@ -4,6 +4,13 @@ use super::*;
 #[path = "town/home.rs"]
 mod home;
 
+// Reset only on committed movement. A queued step can be refused.
+#[derive(Clone, Copy)]
+struct Delay {
+    since: u64,
+    checked: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Visit {
     start: Option<(u64, i8)>,
@@ -14,6 +21,7 @@ pub(super) struct Visit {
     shift: Option<sandbox_world::routines::WorkSession>,
     saw_work: bool,
     home: Option<home::Route>,
+    delay: Option<Delay>,
 }
 
 impl Visit {
@@ -24,6 +32,7 @@ impl Visit {
 
 // Report the committed step. A queued input can be refused or interrupted.
 pub(super) fn observe_step(walk: &mut Walk) {
+    walk.town.delay = None;
     if let Some((door, approach)) = walk.town.exit
         && let [.., from, to] = walk.trail.as_slice()
         && *from

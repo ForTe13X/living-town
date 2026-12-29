@@ -208,14 +208,17 @@ impl Fitted {
         [[-w, lo], [w, lo], [w, hi], [-w, hi]]
             .map(|[x, y]| self.frame.point(self.scale * Vec3::new(x, y, z)))
     }
+}
 
+impl Mounted {
     pub(super) fn emit_mounted(self, batch: &mut Batch, finishes: &Finishes) {
-        let lift = self.base_height();
-        if self.model.controls.is_some() && lift > 0.001 {
-            self.frame.block(
+        let fit = self.fit;
+        let lift = fit.base_height();
+        if fit.model.controls.is_some() && lift > 0.001 {
+            fit.frame.block(
                 batch,
                 Vec3::NEG_Y * (0.5 * lift),
-                Vec3::new(1.25 * self.scale.x, lift, 0.69 * self.scale.z),
+                Vec3::new(1.25 * fit.scale.x, lift, 0.69 * fit.scale.z),
                 color([0.28, 0.31, 0.31], 1.),
                 Surface::Concrete,
             );

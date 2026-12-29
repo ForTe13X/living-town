@@ -37,7 +37,6 @@ import os
 from pathlib import Path
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -46,10 +45,13 @@ import numpy as np
 
 ART_PIPELINE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ART_PIPELINE_DIR.parents[1]
-if str(ART_PIPELINE_DIR) not in sys.path:
-    sys.path.insert(0, str(ART_PIPELINE_DIR))
+for folder in (ART_PIPELINE_DIR.parent, ART_PIPELINE_DIR):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 
+from hair_base import fit_hair, hair_base
 from ktx2_io import batch_encode_raw_mips, decode_ktx2_mip0_map, read_ktx2
+from pipeline_process import run_command
 
 COMP_DTYPE = {
     5120: np.int8,
@@ -1232,7 +1234,7 @@ def bake_wardrobe_lod1(
         helper_py.write_text(_BLENDER_DECIMATE_HELPER, encoding="utf-8")
         raw_dec_glb = tmp_dir / "wardrobe_lod1_raw.glb"
 
-        proc = subprocess.run(
+        proc = run_command(
             [
                 str(blender),
                 "--background",
@@ -1243,8 +1245,6 @@ def bake_wardrobe_lod1(
                 str(wardrobe_lod0_path),
                 str(raw_dec_glb),
             ],
-            capture_output=True,
-            text=True,
             timeout=300,
         )
         if proc.returncode != 0 or not raw_dec_glb.is_file():
@@ -1959,8 +1959,55 @@ def write_character_manifest(assets_dir: Path) -> dict[str, Any]:
     }
 
     manifest_path = char_dir / "character_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    contents = json.dumps(manifest, indent=2) + "\n"
+    if not manifest_path.exists() or manifest_path.read_text(encoding="utf-8") != contents:
+        manifest_path.write_text(contents, encoding="utf-8")
     return manifest
+
+
+def fit_wardrobe_hair(path: Path, lod: int) -> dict[str, int | float]:
+    """Fit scalp triangles after decimation. Reuse the original skin and slot layout."""
+    doc, data = parse_glb(path)
+    if len(doc["accessors"]) != len(doc["bufferViews"]) or any(
+        a["bufferView"] != i for i, a in enumerate(doc["accessors"])
+    ):
+        raise ValueError(f"Expected the v3 packed wardrobe layout in {path}")
+    changes = {}
+    template = hair_base(lod)
+    for mesh in doc["meshes"]:
+        if not mesh["name"].startswith("hair_"):
+            continue
+        for prim in mesh["primitives"]:
+            fields = {k: read_accessor(doc, data, i) for k, i in prim["attributes"].items()}
+            idx = prim["indices"]
+            fitted, faces = fit_hair(fields, read_accessor(doc, data, idx), template)
+            for name, arr in fitted.items():
+                changes[prim["attributes"][name]] = arr
+            changes[idx] = faces
+
+    # Each accessor owns its buffer view. Preserve the order so references
+    # from skeletons, material slots and every unaffected mesh stay valid.
+    views, accessors, blob = [], [], bytearray()
+    for i, a in enumerate(doc["accessors"]):
+        array = changes[i] if i in changes else read_accessor(doc, data, i)
+        pack_accessor(
+            views, accessors, blob, array, a["type"], a["componentType"],
+            normalized=a.get("normalized", False),
+            target=doc["bufferViews"][i].get("target"), minmax="min" in a,
+        )
+    doc["bufferViews"], doc["accessors"] = views, accessors
+    if blob != data:
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            staged = Path(tmp) / path.name
+            write_glb(staged, doc, bytes(blob))
+            staged.replace(path)
+    prims = [p for m in doc["meshes"] for p in m["primitives"]]
+    vertices = sum(accessors[p["attributes"]["POSITION"]]["count"] for p in prims)
+    triangles = sum(accessors[p["indices"]]["count"] // 3 for p in prims)
+    return {
+        "vertices": vertices, "triangles": triangles, "bytes": path.stat().st_size,
+        "verts_per_tri": round(vertices / max(1, triangles), 3),
+    }
 
 
 def bake_characters_v3(
@@ -1986,6 +2033,8 @@ def bake_characters_v3(
     res["wardrobe_lod0"] = bake_wardrobe_lod0(lod0, w_lod0)
     if rebake_wardrobe_lod1 or not w_lod1.is_file():
         res["wardrobe_lod1"] = bake_wardrobe_lod1(lod0, lod1, w_lod0, w_lod1)
+        res["wardrobe_lod1"].update(fit_wardrobe_hair(w_lod1, 1))
+    res["wardrobe_lod0"].update(fit_wardrobe_hair(w_lod0, 0))
     if rebake_textures:
         res["textures"] = len(bake_character_textures_v3(char_dir / "textures", fast=fast))
     if rebake_vat:
@@ -2003,12 +2052,18 @@ def main() -> int:
     parser.add_argument("--rebake-textures", action="store_true", help="Re-generate all 5 v3 character KTX2 PBR triplets")
     parser.add_argument("--skip-wardrobe-lod1", action="store_true", help="Skip Blender decimation of modular_wardrobe_v3_lod1.glb if it exists")
     parser.add_argument("--rebake-vat", action="store_true", help="Also run v3-sculpt-derived bake_vat.py")
-    parser.add_argument("--manifest-only", action="store_true", help="Only regenerate character_manifest.json")
+    partial = parser.add_mutually_exclusive_group()
+    partial.add_argument("--manifest-only", action="store_true", help="Only regenerate character_manifest.json")
+    partial.add_argument("--hair-only", action="store_true", help="Refit existing v3 hair bases and update the manifest")
     parser.add_argument("--high-quality", action="store_true", help="Use slower BC7 basic profile instead of fast")
     args = parser.parse_args()
 
     assets = args.assets.resolve()
-    if args.manifest_only:
+    if args.hair_only:
+        for lod, tag in enumerate(("sculpt", "lod1")):
+            path = assets / "kits" / "characters" / f"modular_wardrobe_v3_{tag}.glb"
+            print(path.name, fit_wardrobe_hair(path, lod))
+    if args.manifest_only or args.hair_only:
         m = write_character_manifest(assets)
         print(f"[bake_characters_v3] wrote character_manifest.json (slots={m['wardrobe']['slot_count']}, vat={m['vat']['mesh_file']})")
         return 0

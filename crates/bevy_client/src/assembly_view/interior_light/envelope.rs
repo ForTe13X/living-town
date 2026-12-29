@@ -52,6 +52,51 @@ fn wall_glazing<'a>(
     }
 }
 
+/// A fixed fitting needs an unbroken face. Ask the same upper frontages,
+/// partitions, compact envelopes and glazing as the room renderers.
+pub(in crate::assembly_view) fn solid_backing(
+    world: &sandbox_world::Sandbox,
+    plan: &BuildingPlan,
+    floor: &FloorPlan,
+    inside: Point,
+    outward: Face,
+) -> bool {
+    let Some(side) = SIDES.iter().position(|&d| d == outward) else {
+        return false;
+    };
+    if let Some(window) = worldgen::windows::upper_window_face(plan, floor.level, inside, outward) {
+        return window.is_none();
+    }
+    let (dx, dy) = outward;
+    let wall = Point::new(inside.x + dx, inside.y + dy);
+    if let Some(edge) = floor.edge_between(inside, wall) {
+        return edge.kind == worldgen::storeys::FloorEdgeKind::Wall;
+    }
+    if floor.cell(wall) != Some(FloorCellKind::Wall) {
+        return false;
+    }
+    if floor.cell(Point::new(wall.x + dx, wall.y + dy)).is_some() || floor.level < 0 {
+        return true;
+    }
+    let height = storey_elevation(plan.kind, 1) - 0.10;
+    if clinical_sight::applies(world.generation_version(), Some(plan.kind)) {
+        let cadence = worldgen::windows::window_cadence(world.seed(), plan.id);
+        return clinical_sight::window(floor, wall, outward, plan.door, cadence, height).is_none();
+    }
+    let compact = world.attached_bay_at(plan.id).is_some()
+        || world
+            .fringe_site_at(plan.id)
+            .is_some_and(|s| s.id == plan.id && s.compact_family().is_some())
+        || crate::assembly_view::tract::parcel(world, plan.id)
+            .is_some_and(|parcel| parcel.compact_family().is_some());
+    if compact && worldgen::windows::compact_window_bay(floor, wall, side).is_some() {
+        return false;
+    }
+    wall_glazing(plan, floor, world.seed(), height)(wall)
+        .1
+        .is_none()
+}
+
 /// Measure from the pair midpoint in tile space. Test a 9 x 9 patch once
 /// on entry to the shot. An internal screen can block the direct bounce.
 pub(crate) fn shop_window_axis(

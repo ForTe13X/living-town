@@ -16,7 +16,7 @@ fn adjacent(a: Point, b: Point) -> bool {
 #[test]
 fn ordinary_districts_fit_ridable_circuits_and_retain_existing_streets() {
     for seed in [42, 731] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let routes: Vec<_> = world.bus_loops().collect();
         assert!(!routes.is_empty(), "no service on seed {seed}");
         let archived =

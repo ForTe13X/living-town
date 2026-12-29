@@ -1,9 +1,9 @@
-use worldgen::{Point, Terrain, regional::RegionalWorld};
+use worldgen::{Point, Terrain};
 
 #[test]
 fn ordinary_gateway_contacts_follow_paved_shuttle_geometry_on_both_legs() {
     for seed in [42, 731] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::survey(seed);
         let (line, bay) = world
             .airport_links()
             .find_map(|line| Some((line, world.airport_coach_bay_for(line.id)?)))

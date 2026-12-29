@@ -4090,7 +4090,7 @@ pub struct Options {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
 
-pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--world-version N | --classic-atlas] [--pcg-v2] [--geology-v3] [--venues-v2] [--non-grid-towns] [--residents N] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-FIXTURE][-LEVEL]|town-TRADE[-LEVEL]|town-shift|town-{breakfast,household,bed,bedroll,toilet,basin,shower,laundry}[-LEVEL]|grid-{breakfast,tray,household,bed,bedroll,wardrobe,laundry,toilet,basin,suite,shower,bath}[-LEVEL]|grid-public-basin|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|woodland-edge|wetland|conifer-forest] [--camera-mode archviz|iso|plan] [--camera-distance METRES] [--eye-height METRES] [--fov DEGREES] [--day-of-year N] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--world-version N | --classic-atlas] [--pcg-v2] [--geology-v3] [--venues-v2] [--non-grid-towns] [--residents N] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-FIXTURE][-LEVEL]|town-TRADE[-LEVEL]|town-shift|town-{breakfast,household,bed,bedroll,toilet,basin,shower,laundry}[-LEVEL]|grid-{breakfast,tray,household,bed,bedroll,wardrobe,laundry,toilet,basin,suite,shower,bath}[-LEVEL]|grid-public-basin|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|woodland-edge|wetland|conifer-forest] [--camera-mode archviz|iso|plan] [--camera-distance METRES] [--eye-height METRES] [--fov DEGREES] [--day-of-year N] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS [--profile-route] | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
 
 impl Options {
     pub fn parse() -> Result<Self, String> {
@@ -4993,8 +4993,8 @@ impl Options {
             }
         }
         if options.profile_route {
-            if options.observe_route.is_none() {
-                return Err("--profile-route requires --observe-route".into());
+            if options.observe_route.is_none() && options.walkthrough.is_none() {
+                return Err("--profile-route requires --observe-route or --walkthrough".into());
             }
             if options.record.is_some() || options.record_rate.is_some() || options.capture_fixed {
                 return Err("--profile-route requires a live window without recording".into());
@@ -5804,6 +5804,7 @@ pub fn run_sandbox(options: Options) -> AppExit {
         });
 
     let use_async_loading = !options.offscreen_capture()
+        && !options.profile_route
         && !options.historical_capture()
         && options.observe_route.is_none();
 
@@ -9847,10 +9848,9 @@ pub fn sight_horizon_landmark(
         let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen() else {
             return false;
         };
-        let catalog = region.landmarks();
-        catalog
-            .sight_along_ray(origin, [dir.x, dir.y], 35_000.0, 0.82)
-            .or_else(|| catalog.sight_along_ray(origin, [dir.x, dir.y], 35_000.0, 0.55))
+        region
+            .sight_landmark(origin, [dir.x, dir.y], 35_000.0, 0.82)
+            .or_else(|| region.sight_landmark(origin, [dir.x, dir.y], 35_000.0, 0.55))
             .map(PinnedLandmark::from_regional)
     };
     let Some(pin) = pin else {
@@ -11360,6 +11360,12 @@ mod tests {
     #[test]
     fn profile_routes_use_the_live_window_without_capture() {
         let parse = |args: &str| Options::parse_args(args.split_whitespace().map(String::from));
+        let walk = parse("--visit woodland-edge --profile-route --walkthrough 12").unwrap();
+        assert!(walk.profile_route && walk.observe && !walk.offscreen_capture());
+        assert_eq!(walk.effective_present_mode(), PresentMode::AutoNoVsync);
+        assert_eq!(walk.walkthrough, Some(12));
+        assert!(walk.observe_route.is_none());
+        assert!(parse("--walkthrough 12 --profile-route --capture-fixed").is_err());
         let profile = parse("--resume --observe-route walk.json --profile-route").unwrap();
         assert!(profile.profile_route && profile.observe && !profile.offscreen_capture());
         assert_eq!(profile.effective_present_mode(), PresentMode::AutoNoVsync);

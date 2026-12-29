@@ -830,12 +830,12 @@ impl InterestFieldFrustumScorer {
 struct RouteStages {
     previous: Option<Instant>,
     intervals: BTreeMap<&'static str, Vec<u64>>,
+    after_hud: BTreeMap<&'static str, Vec<u64>>,
 }
 
 impl RouteStages {
-    fn report(&self) -> Value {
-        let stages: BTreeMap<_, _> = self
-            .intervals
+    fn report(samples: &BTreeMap<&'static str, Vec<u64>>) -> Value {
+        let stages: BTreeMap<_, _> = samples
             .iter()
             .map(|(&label, values)| (label, interval_percentiles(&mut values.clone())))
             .collect();
@@ -859,7 +859,23 @@ fn stage(label: &'static str) -> impl FnMut(ResMut<RouteStages>, Res<Observation
     }
 }
 
+// PostUpdate can overlap work in several system sets. Record the elapsed
+// time to each scheduling boundary without splitting the total or forcing
+// any additional ordering among the gameplay systems.
+fn after_hud(label: &'static str) -> impl FnMut(ResMut<RouteStages>) {
+    move |mut stages: ResMut<RouteStages>| {
+        if let Some(t) = stages.previous {
+            let us = t.elapsed().as_micros() as u64;
+            stages.after_hud.entry(label).or_default().push(us);
+        }
+    }
+}
+
 fn install_route_profile(app: &mut App) {
+    use bevy::camera::visibility::VisibilitySystems::{
+        CalculateBounds, CheckVisibility, UpdateFrusta, VisibilityPropagate,
+    };
+    use bevy::transform::TransformSystems::Propagate;
     assembly_view::vegetation_cost::install(app);
     app.init_resource::<RouteStages>()
         .add_systems(First, stage("between_updates"))
@@ -874,6 +890,26 @@ fn install_route_profile(app: &mut App) {
                     .after(SimSet::Stream)
                     .before(SimSet::SyncViews),
                 stage("view_and_hud").after(SimSet::Hud),
+            ),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                after_hud("characters_ready")
+                    .after(crate::character_cast::CharacterCastPostSet)
+                    .before(Propagate),
+                after_hud("transforms_ready")
+                    .after(Propagate)
+                    .before(CheckVisibility),
+                after_hud("bounds_ready")
+                    .after(CalculateBounds)
+                    .before(CheckVisibility),
+                after_hud("frusta_ready")
+                    .after(UpdateFrusta)
+                    .after(VisibilityPropagate)
+                    .before(CheckVisibility),
+                after_hud("audio_dispatched").after(crate::footfall_audio::dispatch),
+                after_hud("visibility_ready").after(CheckVisibility),
             ),
         )
         .add_systems(
@@ -917,9 +953,10 @@ struct ObservationView<'w, 's> {
     courses: Query<'w, 's, &'static crate::assembly_view::TownCourse>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     adapter: Option<Res<'w, RenderAdapterInfo>>,
+    quality: Option<Res<'w, assembly_view::quality::QualityTier>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
     stages: Option<Res<'w, RouteStages>>,
-    vegetation: Option<Res<'w, assembly_view::vegetation_cost::Census>>,
+    vegetation: assembly_view::vegetation_cost::RouteView<'w, 's>,
 }
 
 impl ObservationView<'_, '_> {
@@ -991,12 +1028,7 @@ impl RouteProfile {
         }
     }
 
-    fn finish(
-        &mut self,
-        exp: &Expedition,
-        itinerary: &route::Itinerary,
-        view: &ObservationView,
-    ) -> Result<(), String> {
+    fn finish(&mut self, exp: &Expedition, view: &ObservationView) -> Result<(), String> {
         let world = &exp.world;
         let first = self.frames.first().map(|frame| frame.at);
         let last = self.frames.last().map(|frame| frame.at);
@@ -1030,7 +1062,6 @@ impl RouteProfile {
         if restored.to_json().map_err(|e| e.to_string())? != save {
             return Err("Restoring the route changed the save state".into());
         }
-        itinerary.write_report(&exp.capture_dir)?;
         fs::write(exp.capture_dir.join("route-save.json"), save).map_err(|e| e.to_string())?;
         let report = json!({
             "seed":world.seed(), "generator":world.generation_version(),
@@ -1040,6 +1071,7 @@ impl RouteProfile {
             // Keep wall intervals paired with focus. A different refresh
             // target can be evaluated without walking the route again.
             "focused_intervals_us": self.frames.iter().filter(|f| f.focused).map(|f| f.interval_us).collect::<Vec<_>>(),
+            "quality": view.quality.as_deref().map(|q| q.as_str()),
             "camera_settings": {
                 "mode": format!("{:?}", exp.camera_mode),
                 "walk_distance_m": exp.archviz_walk_distance_m,
@@ -1052,8 +1084,9 @@ impl RouteProfile {
             "stream_view_cpu_us":stream,
             "outdoor_chunk_cpu_us":outdoors,
             "gpu_passes_us":gpu_passes_us,
-            "stage_us":view.stages.as_deref().map(RouteStages::report),
-            "vegetation":view.vegetation.as_deref().map(|v|v.report()),
+            "stage_us":view.stages.as_deref().map(|s| RouteStages::report(&s.intervals)),
+            "after_hud_us":view.stages.as_deref().map(|s| RouteStages::report(&s.after_hud)),
+            "vegetation":view.vegetation.report(),
             "first_sample_at":first, "last_sample_at":last, "slowest_frames":slowest,
             "window":window, "render_adapter":adapter, "save_round_trip":true,
         });
@@ -1443,7 +1476,12 @@ fn surroundings(world: &Sandbox) -> Value {
         .into_iter()
         .map(|plot| json!({"plot":plot,"remaining":world.plot_remaining(plot)}))
         .collect();
-    let mut result = json!({"radius_tiles":12,"plant_patches":cover,"animals":animals,"park":park,"productive_plots":fields});
+    let (weather, snow) = assembly_view::non_grid::surface_weather(world);
+    let mut result = json!({
+        "radius_tiles":12, "plant_patches":cover, "animals":animals, "park":park,
+        "productive_plots":fields, "weather":weather,
+        "settled_snow_m":snow.ground_snow_depth_m,
+    });
     if fitted {
         result["low_cover_patches"] = json!(lower);
     }
@@ -1573,9 +1611,19 @@ fn record(
         return;
     }
     if let Some(profile) = &mut obs.route_profile {
-        let itinerary = itinerary.as_ref().expect("profile mode has an itinerary");
-        if itinerary.finished() {
-            match profile.finish(&exp, itinerary, &view) {
+        // Only one driver is installed. Leave all screenshot and video work
+        // out of the measured path, including an ordinary timed walkthrough.
+        let report = itinerary
+            .as_deref()
+            .filter(|i| i.finished())
+            .map(|i| i.write_report(&exp.capture_dir))
+            .or_else(|| {
+                walk.as_deref()
+                    .filter(|w| w.finished())
+                    .map(|w| w.write_report(&exp.capture_dir))
+            });
+        if let Some(report) = report {
+            match report.and_then(|()| profile.finish(&exp, &view)) {
                 Ok(()) => exit.write(AppExit::Success),
                 Err(err) => {
                     eprintln!("Route profile failed: {err}");

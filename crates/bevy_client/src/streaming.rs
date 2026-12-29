@@ -8,12 +8,9 @@ use sandbox_world::{PrecipitationState, Sandbox, WeatherKind, WorldSource};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use worldgen::ecology::{EcologyChunk, HabitatCover, HabitatGround};
-use worldgen::regional::{
-    HABITAT_COVER_REGION_GENERATOR_VERSION, HIGHSTREET_COVER_REGION_GENERATOR_VERSION,
-    HighStreetCover, RegionalWorld, TerrainSurface,
-};
-use worldgen::{CHUNK_SIZE, Chunk, ChunkCoord, Point, Terrain, Tile};
+use worldgen::ecology::{EcologyChunk, HabitatCover};
+use worldgen::regional::TerrainSurface;
+use worldgen::{CHUNK_SIZE, Chunk, ChunkCoord, Point};
 
 use crate::{
     ChunkView, Expedition, LOAD_BUDGET, REBASE_DISTANCE, SimSet,
@@ -21,7 +18,7 @@ use crate::{
         self, BuiltChunk, ChunkBuildConfig, Lod, ViewAssets, build_chunk_cpu, commit_built_chunk,
         draw_chunk, ground, ground_rel, outdoors, subway,
     },
-    native_movie, scene_kit, site_observation,
+    native_movie, site_observation,
 };
 
 pub const MAX_INFLIGHT_CHUNK_TASKS: usize = 8;
@@ -153,57 +150,11 @@ pub struct AsyncChunkPayload {
     pub habitat_cover: HabitatCover,
 }
 
-#[derive(Clone, Debug)]
+/// One completed render payload. Habitat, vegetation and cover are built
+/// together so every layer uses the final site and canopy exclusions.
 pub struct OutdoorPrebuiltChunk {
     pub key: ChunkTaskKey,
-    pub habitat: Option<EcologyChunk>,
-    pub lower_cover: Option<HabitatCover>,
-    pub lower_cover_mesh: Option<Mesh>,
-    pub highstreet_cover: Option<HighStreetCover>,
-    pub highstreet_cover_mesh: Option<Mesh>,
-    pub front_garden_cells: FxHashSet<Point>,
-}
-
-/// Snapshot of read-only tile/fringe state around one chunk for off-thread `AsyncComputeTaskPool` work.
-struct OutdoorSnapshot {
-    key: ChunkTaskKey,
-    seed: u64,
-    version: u32,
-    fixture_tier: scene_kit::FixtureTier,
-    tiles: Vec<Tile>,
-    fringe: Vec<bool>,
-    lower_cover: Option<HabitatCover>,
-    highstreet_cover: Option<HighStreetCover>,
-    relief: Option<Arc<TerrainSurface>>,
-    front_garden_cells: FxHashSet<Point>,
-}
-
-impl OutdoorSnapshot {
-    fn tile_at(&self, point: Point) -> Tile {
-        let origin = self.key.coord.origin();
-        let dx = point.x - (origin.x - 1);
-        let dy = point.y - (origin.y - 1);
-        let stride = CHUNK_SIZE + 2;
-        if (0..stride).contains(&dx) && (0..stride).contains(&dy) {
-            self.tiles[(dy * stride + dx) as usize]
-        } else {
-            Tile {
-                terrain: Terrain::Water,
-                feature: None,
-                elevation: 0,
-            }
-        }
-    }
-
-    fn fringe_at(&self, point: Point) -> bool {
-        let origin = self.key.coord.origin();
-        let dx = point.x - (origin.x - 1);
-        let dy = point.y - (origin.y - 1);
-        let stride = CHUNK_SIZE + 2;
-        (0..stride).contains(&dx)
-            && (0..stride).contains(&dy)
-            && self.fringe[(dy * stride + dx) as usize]
-    }
+    pub(crate) prepared: Box<outdoors::OutdoorAsyncPrep>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,7 +195,7 @@ pub struct StreamingState {
     request_epoch: u64,
     desired: FxHashSet<ChunkCoord>,
     inflight_chunks: FxHashMap<ChunkTaskKey, Task<Option<AsyncChunkPayload>>>,
-    inflight_meshes: FxHashMap<ChunkTaskKey, Task<Option<Box<OutdoorPrebuiltChunk>>>>,
+    inflight_meshes: FxHashMap<ChunkTaskKey, Task<OutdoorPrebuiltChunk>>,
     inflight_chunk_builds: FxHashMap<ChunkTaskKey, Task<Box<BuiltChunk>>>,
     inflight_resident_chunks: FxHashMap<ChunkCoord, Task<Chunk>>,
     ready_chunks: VecDeque<AsyncChunkPayload>,
@@ -293,25 +244,24 @@ impl StreamingState {
         }
         if self.edited_chunks.len() >= MAX_VISITED_CHUNKS {
             self.authoritative_only = true;
+            self.inflight_chunks.clear();
+            self.ready_chunks.clear();
             self.edited_chunks.clear();
             self.async_world = None;
             self.inflight_chunk_builds.clear();
-            self.inflight_meshes.clear();
+            self.discard_outdoors();
             self.ready_chunk_builds.clear();
-            self.ready_outdoors.clear();
         } else {
             self.edited_chunks.insert(coord);
             // The worker was built from a snapshot predating this edit.
-            self.inflight_chunk_builds
-                .retain(|key, _| key.coord != coord);
-            self.inflight_meshes.retain(|key, _| key.coord != coord);
-            self.ready_chunk_builds
-                .retain(|(key, _)| key.coord != coord);
-            self.ready_outdoors.remove(&coord);
+            self.invalidate_chunk_tasks(coord);
         }
     }
 
     pub(crate) fn invalidate_chunk_tasks(&mut self, coord: ChunkCoord) {
+        self.inflight_chunks.retain(|key, _| key.coord != coord);
+        self.ready_chunks
+            .retain(|payload| payload.key.coord != coord);
         self.inflight_chunk_builds
             .retain(|key, _| key.coord != coord);
         self.inflight_meshes.retain(|key, _| key.coord != coord);
@@ -392,15 +342,18 @@ impl StreamingState {
         }
     }
 
-    /// Spawn a bounded async task over `Arc<RegionalWorld>` computing chunk data, terrain surface,
-    /// ecology, and habitat cover on `AsyncComputeTaskPool`.
+    /// Use a shared scenery snapshot so raw chunk requests observe the
+    /// same fringe, canopy, wildlife and cover rules as rendered chunks.
     pub fn try_spawn_regional_chunk_task(
         &mut self,
-        region: Arc<RegionalWorld>,
+        worker: Arc<Sandbox>,
         coord: ChunkCoord,
         lod: Lod,
     ) -> bool {
-        if self.inflight_chunks.len() >= worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS) {
+        if !matches!(worker.worldgen(), WorldSource::Region(_))
+            || self.is_chunk_edited(coord)
+            || self.inflight_chunks.len() >= worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS)
+        {
             return false;
         }
         let key = ChunkTaskKey {
@@ -412,37 +365,14 @@ impl StreamingState {
             return false;
         }
         self.desired.insert(coord);
-        let task = AsyncComputeTaskPool::get().spawn(async move {
+        let task = AsyncComputeTaskPool::get_or_init(fallback_async_pool).spawn(async move {
+            let WorldSource::Region(region) = worker.worldgen() else {
+                return None;
+            };
             let chunk = region.chunk(coord);
             let terrain_surface = region.terrain_surface(coord);
-            let seed = region.seed();
-            let ecology = EcologyChunk::generate_with_fringe(
-                seed,
-                coord,
-                |p| Some(region.tile(p)),
-                |p| region.tile(p).feature.is_none(),
-            );
-            let atlas = region.atlas();
-            let habitat_cover = HabitatCover::generate_for_version(
-                seed,
-                coord,
-                &ecology.canopy,
-                region.version(),
-                |p| {
-                    let climate = atlas.climate_at(p)?;
-                    let tile = region.tile(p);
-                    matches!(
-                        tile.terrain,
-                        Terrain::Grass | Terrain::Field | Terrain::Sand
-                    )
-                    .then_some(HabitatGround {
-                        tile,
-                        climate,
-                        water: matches!(tile.terrain, Terrain::Water | Terrain::Bridge),
-                        reserved: false,
-                    })
-                },
-            );
+            let ecology = worker.ecology_chunk(coord);
+            let habitat_cover = worker.habitat_cover_in_chunk(coord);
             Some(AsyncChunkPayload {
                 key,
                 chunk,
@@ -471,95 +401,84 @@ impl StreamingState {
         true
     }
 
-    /// Snapshot an active sandbox chunk and offload outdoor ecology & mesh assembly onto `AsyncComputeTaskPool`.
-    pub(crate) fn try_spawn_outdoor_mesh_task(
+    /// Visible parents get the first slots. Any space left goes to the nearest
+    /// chunk builds, so terrain can arrive without waiting for the understory.
+    /// Completed payloads count toward the same bound as running jobs.
+    pub(crate) fn plan_outdoors(
         &mut self,
-        world: &Sandbox,
-        async_world: Option<&Arc<Sandbox>>,
-        needs_authoritative: bool,
-        coord: ChunkCoord,
-        lod: Lod,
-        fixture_tier: scene_kit::FixtureTier,
-    ) -> bool {
-        if self.inflight_meshes.len() >= worker_queue_limit(MAX_INFLIGHT_MESH_TASKS)
-            || self.ready_outdoors.contains_key(&coord)
-        {
-            return false;
-        }
-        let key = ChunkTaskKey {
-            coord,
-            lod,
-            request_epoch: self.request_epoch,
+        center: ChunkCoord,
+        visible: impl IntoIterator<Item = (ChunkCoord, Lod)>,
+        config: outdoors::OutdoorConfig,
+    ) {
+        let Some(worker) = &self.async_world else {
+            return;
         };
-        if self.inflight_meshes.contains_key(&key) {
-            return false;
+        let limit = worker_queue_limit(MAX_INFLIGHT_MESH_TASKS);
+        let mut targets: Vec<_> = visible
+            .into_iter()
+            .filter(|&(coord, _)| !self.is_chunk_edited(coord))
+            .take(limit)
+            .map(|(coord, lod)| ChunkTaskKey {
+                coord,
+                lod,
+                request_epoch: self.request_epoch,
+            })
+            .collect();
+        if targets.len() < limit {
+            let mut building: Vec<_> = self
+                .ready_chunk_builds
+                .iter()
+                .map(|(key, _)| *key)
+                .chain(self.inflight_chunk_builds.keys().copied())
+                .filter(|key| self.desired.contains(&key.coord) && !self.is_chunk_edited(key.coord))
+                .collect();
+            building.sort_by_key(|key| {
+                let dx = i64::from(key.coord.x) - i64::from(center.x);
+                let dy = i64::from(key.coord.y) - i64::from(center.y);
+                (dx * dx + dy * dy, key.coord, key.lod as u8)
+            });
+            for key in building {
+                if !targets.iter().any(|k| k.coord == key.coord) {
+                    targets.push(key);
+                    if targets.len() == limit {
+                        break;
+                    }
+                }
+            }
         }
-        self.desired.insert(coord);
-        let seed = world.seed();
-        let version = world.generation_version();
-        let worker_world = (!needs_authoritative)
-            .then_some(async_world)
-            .flatten()
-            .cloned();
-        let snapshot = if worker_world.is_some() {
-            None
-        } else {
-            Some(capture_outdoor_snapshot(world, key, fixture_tier))
-        };
-        let task = AsyncComputeTaskPool::get().spawn(async move {
-            let snapshot = snapshot.unwrap_or_else(|| {
-                let worker = worker_world.expect("worker_world checked when snapshot is None");
-                let _ = (seed, version);
-                capture_outdoor_snapshot(&worker, key, fixture_tier)
+
+        let before = self.inflight_meshes.len() + self.ready_outdoors.len();
+        self.inflight_meshes.retain(|key, _| targets.contains(key));
+        self.ready_outdoors
+            .retain(|_, payload| targets.contains(&payload.key));
+        let dropped = before - self.inflight_meshes.len() - self.ready_outdoors.len();
+        self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(dropped as u64);
+        for key in targets {
+            if self.inflight_meshes.contains_key(&key)
+                || self.ready_outdoors.contains_key(&key.coord)
+            {
+                continue;
+            }
+            self.desired.insert(key.coord);
+            let worker = Arc::clone(worker);
+            let task = AsyncComputeTaskPool::get_or_init(fallback_async_pool).spawn(async move {
+                let prepared = Box::new(outdoors::build_outdoor_prep_cpu(&worker, key, config));
+                OutdoorPrebuiltChunk { key, prepared }
             });
-            let lower_cover_mesh = snapshot.lower_cover.as_ref().and_then(|cover| {
-                let relief = snapshot.relief.as_ref();
-                outdoors::habitat_cover_mesh(
-                    cover,
-                    snapshot.key.coord,
-                    snapshot.key.lod,
-                    snapshot.fixture_tier,
-                    snapshot.version,
-                    |p| snapshot.front_garden_cells.contains(&p),
-                    |x, z| {
-                        relief
-                            .as_ref()
-                            .map_or(0.0, |s| assembly_view::terrain_surface_y(s, x, z))
-                    },
-                )
-            });
-            let highstreet_cover_mesh = snapshot.highstreet_cover.as_ref().and_then(|cover| {
-                outdoors::highstreet_cover_mesh(
-                    cover,
-                    snapshot.key.coord,
-                    snapshot.fixture_tier,
-                    |p| snapshot.front_garden_cells.contains(&p),
-                )
-            });
-            let habitat = (snapshot.key.lod != Lod::Far).then(|| {
-                EcologyChunk::generate_with_fringe(
-                    snapshot.seed,
-                    snapshot.key.coord,
-                    |p| Some(snapshot.tile_at(p)),
-                    |p| snapshot.fringe_at(p),
-                )
-            });
-            Some(Box::new(OutdoorPrebuiltChunk {
-                key: snapshot.key,
-                habitat,
-                lower_cover: snapshot.lower_cover,
-                lower_cover_mesh,
-                highstreet_cover: snapshot.highstreet_cover,
-                highstreet_cover_mesh,
-                front_garden_cells: snapshot.front_garden_cells,
-            }))
-        });
-        self.inflight_meshes.insert(key, task);
-        true
+            self.inflight_meshes.insert(key, task);
+        }
+    }
+
+    fn discard_outdoors(&mut self) {
+        let count = self.inflight_meshes.len() + self.ready_outdoors.len();
+        self.inflight_meshes.clear();
+        self.ready_outdoors.clear();
+        self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(count as u64);
     }
 
     pub(crate) fn ensure_async_world(&mut self, world: &Sandbox, hours_since_rain: Option<f32>) {
         if self.authoritative_only || !matches!(world.worldgen(), WorldSource::Region(_)) {
+            self.discard_outdoors();
             self.async_world = None;
             self.async_weather_sig = None;
             self.async_scenery_rev = None;
@@ -577,6 +496,13 @@ impl StreamingState {
             let weather_changed = self
                 .async_weather_sig
                 .is_some_and(|prev| prev != weather_sig);
+            if self.async_world.as_ref().is_some_and(|old| {
+                !std::ptr::eq(old.worldgen(), world.worldgen())
+                    || old.pinned_legacy_building() != world.pinned_legacy_building()
+                    || old.season() != world.season()
+            }) {
+                self.discard_outdoors();
+            }
             self.async_world = Some(world.scenery_snapshot());
             self.async_weather_sig = Some(weather_sig);
             self.async_scenery_rev = Some(scenery_rev);
@@ -704,20 +630,12 @@ impl StreamingState {
             self.total_committed_chunks = self.total_committed_chunks.saturating_add(1);
             return Some((key, *built));
         }
-        let initial_len = self.ready_chunk_builds.len();
-        let mut deferred = 0usize;
         while let Some((key, built)) = self.ready_chunk_builds.pop_front() {
             if key.request_epoch != self.request_epoch
                 || !self.desired.contains(&key.coord)
                 || self.is_chunk_edited(key.coord)
             {
                 self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
-                continue;
-            }
-            let outdoor_pending = self.inflight_meshes.keys().any(|mk| mk.coord == key.coord);
-            if outdoor_pending && deferred < initial_len && self.ready_chunk_builds.len() < 8 {
-                self.ready_chunk_builds.push_back((key, built));
-                deferred += 1;
                 continue;
             }
             self.total_committed_chunks = self.total_committed_chunks.saturating_add(1);
@@ -729,51 +647,30 @@ impl StreamingState {
     /// Poll finished async chunk and outdoor mesh tasks, dropping stale/cancelled results
     /// and enforcing `MAX_MAIN_COMMITS_PER_FRAME` and `MAIN_COMMIT_BUDGET` (`0.5 ms`).
     pub fn poll_completed(&mut self, started: Instant) -> Vec<AsyncChunkPayload> {
-        let mut completed_meshes = Vec::new();
-        let mut stale_meshes = Vec::new();
-        for (&key, task) in &mut self.inflight_meshes {
-            if let Some(res) = block_on(future::poll_once(task)) {
-                if key.request_epoch == self.request_epoch && self.desired.contains(&key.coord) {
-                    completed_meshes.push((key, res));
-                } else {
-                    stale_meshes.push(key);
-                    self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
-                }
-            }
-        }
-        for key in stale_meshes {
-            self.inflight_meshes.remove(&key);
-        }
-        for (key, maybe_mesh) in completed_meshes {
-            self.inflight_meshes.remove(&key);
-            if let Some(mesh_chunk) = maybe_mesh {
-                self.ready_outdoors.insert(key.coord, *mesh_chunk);
+        self.inflight_meshes.retain(|key, task| {
+            let Some(payload) = block_on(future::poll_once(task)) else {
+                return true;
+            };
+            if key.request_epoch == self.request_epoch && self.desired.contains(&key.coord) {
+                self.ready_outdoors.insert(key.coord, payload);
                 self.total_committed_meshes = self.total_committed_meshes.saturating_add(1);
+            } else {
+                self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
             }
-        }
+            false
+        });
 
-        let mut completed_chunks = Vec::new();
-        let mut stale_chunks = Vec::new();
-        for (&key, task) in &mut self.inflight_chunks {
-            if let Some(res) = block_on(future::poll_once(task)) {
-                if key.request_epoch == self.request_epoch && self.desired.contains(&key.coord) {
-                    completed_chunks.push((key, res));
-                } else {
-                    stale_chunks.push(key);
-                    self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
-                }
+        self.inflight_chunks.retain(|key, task| {
+            let Some(result) = block_on(future::poll_once(task)) else {
+                return true;
+            };
+            if key.request_epoch != self.request_epoch || !self.desired.contains(&key.coord) {
+                self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
+            } else if let Some(payload) = result {
+                self.ready_chunks.push_back(payload);
             }
-        }
-        for key in stale_chunks {
-            self.inflight_chunks.remove(&key);
-        }
-        for (key, maybe_chunk) in completed_chunks {
-            self.inflight_chunks.remove(&key);
-            if let Some(chunk_payload) = maybe_chunk {
-                self.ready_chunks.push_back(chunk_payload);
-            }
-        }
-
+            false
+        });
         self.drain_chunk_commit_batch(started)
     }
 
@@ -796,80 +693,6 @@ impl StreamingState {
             committed.push(next);
         }
         committed
-    }
-}
-
-fn capture_outdoor_snapshot(
-    world: &Sandbox,
-    key: ChunkTaskKey,
-    fixture_tier: scene_kit::FixtureTier,
-) -> OutdoorSnapshot {
-    let origin = key.coord.origin();
-    let stride = CHUNK_SIZE + 2;
-    let total = (stride * stride) as usize;
-    let mut tiles = Vec::with_capacity(total);
-    let mut fringe = Vec::with_capacity(total);
-    for dy in 0..stride {
-        for dx in 0..stride {
-            let p = Point::new(origin.x - 1 + dx, origin.y - 1 + dy);
-            let tile = world.tile(p);
-            tiles.push(tile);
-            fringe.push(
-                matches!(tile.terrain, Terrain::Grass | Terrain::Field) && tile.feature.is_none(),
-            );
-        }
-    }
-    let lower_cover = (world.generation_version() >= HABITAT_COVER_REGION_GENERATOR_VERSION)
-        .then(|| world.habitat_cover_in_chunk(key.coord));
-    let (highstreet_cover, relief, front_garden_cells) = match world.worldgen() {
-        WorldSource::Region(region) => {
-            let hs = (key.lod != Lod::Far
-                && region.version() >= HIGHSTREET_COVER_REGION_GENERATOR_VERSION)
-                .then(|| region.highstreet_cover_in_chunk(key.coord));
-            let relief = region.terrain_surface(key.coord);
-            let mut gardens = FxHashSet::default();
-            let ng_mask = region.features().non_grid_towns.then(|| {
-                (
-                    region.non_grid_road_edges_in_chunk(key.coord),
-                    region.non_grid_parcels_in_chunk(key.coord),
-                )
-            });
-            for dy in 0..CHUNK_SIZE {
-                for dx in 0..CHUNK_SIZE {
-                    let tile = tiles[((dy + 1) * stride + (dx + 1)) as usize];
-                    if matches!(tile.terrain, Terrain::Water | Terrain::Road) {
-                        continue;
-                    }
-                    let p = Point::new(origin.x + dx, origin.y + dy);
-                    let in_ng = ng_mask
-                        .as_ref()
-                        .is_some_and(|(r, pa)| assembly_view::point_inside_non_grid(p, r, pa));
-                    if assembly_view::outdoors::tile_is_paved_hardscape(region, p)
-                        || in_ng
-                        || assembly_view::point_inside_rv_pad(region, p)
-                        || assembly_view::point_inside_q022_crop_or_civic_sku_footprint(
-                            p, region, key.coord,
-                        )
-                    {
-                        gardens.insert(p);
-                    }
-                }
-            }
-            (hs, relief, gardens)
-        }
-        WorldSource::Expedition(_) => (None, None, FxHashSet::default()),
-    };
-    OutdoorSnapshot {
-        key,
-        seed: world.seed(),
-        version: world.generation_version(),
-        fixture_tier,
-        tiles,
-        fringe,
-        lower_cover,
-        highstreet_cover,
-        relief,
-        front_garden_cells,
     }
 }
 
@@ -1321,32 +1144,6 @@ pub(crate) fn stream_view(
     build.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
     let async_world = streaming.async_world.clone();
     let cfg = async_world.as_ref().map(|_| assets.chunk_config());
-    let mut sync_outdoor_spawned = false;
-    for &(_, _, coord, lod) in &build {
-        if streaming.inflight_mesh_len() >= worker_queue_limit(MAX_INFLIGHT_MESH_TASKS) {
-            break;
-        }
-        let is_dirty = expedition.dirty.contains(&coord);
-        let needs_authoritative = if is_regional && async_world.is_some() {
-            streaming.is_chunk_edited(coord)
-        } else {
-            is_dirty || streaming.is_chunk_edited(coord)
-        };
-        if (needs_authoritative || async_world.is_none()) && sync_outdoor_spawned {
-            continue;
-        }
-        if streaming.try_spawn_outdoor_mesh_task(
-            &expedition.world,
-            async_world.as_ref(),
-            needs_authoritative,
-            coord,
-            lod,
-            assets.kit.fixture_tier,
-        ) && (needs_authoritative || async_world.is_none())
-        {
-            sync_outdoor_spawned = true;
-        }
-    }
 
     let mut sync_rebuilt = false;
     let mut sync_count = 0usize;
@@ -1625,11 +1422,30 @@ mod tests {
     }
 
     #[test]
-    fn ensure_async_world_refreshes_on_weather_season_and_player_chunk_changes() {
-        let mut world = Sandbox::new_region(42).expect("regional sandbox");
+    fn regional_stream_settles_then_reuses_scenery_until_weather_or_season_changes() {
+        let mut exp = Expedition::test_instance(Sandbox::new_region(42).expect("regional sandbox"));
+        assert_regional_ring(&mut exp);
+        let mut world = exp.world;
         let mut state = StreamingState::default();
         state.ensure_async_world(&world, None);
         let first = Arc::clone(state.async_world().expect("initial snapshot"));
+
+        let rev = world.scenery_revision();
+        let p = world.player();
+        // The entire search disk lies outside the initial chunk.
+        let d = 2 * CHUNK_SIZE;
+        assert!(
+            [(d, 0), (0, d), (-d, 0), (0, -d)]
+                .into_iter()
+                .any(|(x, y)| world.move_near_outdoor(Point::new(p.x + x, p.y + y), CHUNK_SIZE))
+        );
+        assert_ne!(world.player().chunk(), p.chunk());
+        assert_eq!(world.scenery_revision(), rev);
+        state.ensure_async_world(&world, None);
+        assert!(Arc::ptr_eq(
+            &first,
+            state.async_world().expect("after walking")
+        ));
 
         // Weather override transition must refresh snapshot immediately.
         world.set_weather_override(Some(WeatherKind::Storm));
@@ -1649,12 +1465,9 @@ mod tests {
         assert!(Arc::ptr_eq(&third, still_third));
     }
 
-    #[test]
-    fn initial_chunk_ring_settled_requires_full_5x5_ring_in_regional_worlds() {
-        let world = Sandbox::new_region(42).expect("regional sandbox");
-        let mut exp = Expedition::test_instance(world);
+    fn assert_regional_ring(exp: &mut Expedition) {
         let center = exp.world.player().chunk();
-        assert!(!initial_chunk_ring_settled(&exp));
+        assert!(!initial_chunk_ring_settled(exp));
 
         // Only player chunk present -> still unsettled (prevents chunk-island capture voids).
         exp.views.insert(
@@ -1664,7 +1477,7 @@ mod tests {
                 lod: Lod::Near,
             },
         );
-        assert!(!initial_chunk_ring_settled(&exp));
+        assert!(!initial_chunk_ring_settled(exp));
 
         // Fill the entire 5x5 ring around the player chunk -> settled.
         for dy in -2..=2 {
@@ -1681,14 +1494,14 @@ mod tests {
                 }
             }
         }
-        assert!(initial_chunk_ring_settled(&exp));
+        assert!(initial_chunk_ring_settled(exp));
     }
 
     #[test]
     fn rebase_origin_avoids_camera_snap_pop_and_keeps_exact_chunk_offsets() {
         use bevy::ecs::system::RunSystemOnce;
 
-        let world = Sandbox::new_region(42).expect("regional sandbox");
+        let world = Sandbox::new(42);
         let mut exp = Expedition::test_instance(world);
         let start = exp.world.player();
         // Simulate having driven > 96 m (`REBASE_DISTANCE`) away from the previous render origin.
@@ -1725,25 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_async_world_uses_o1_scenery_revision_without_8m_movement_clones() {
-        let mut world = Sandbox::new_region(42).expect("regional sandbox");
-        let mut state = StreamingState::default();
-        state.ensure_async_world(&world, None);
-        let snap1 = Arc::clone(state.async_world().expect("initial snapshot"));
-        let rev1 = world.scenery_revision();
-
-        // Moving 24+ metres without editing doors/stock/weather must NOT clone `scenery_snapshot()`.
-        let p = world.player();
-        let _ = world.move_near_outdoor(Point::new(p.x + 24, p.y + 16), 32);
-        assert_eq!(world.scenery_revision(), rev1);
-        state.ensure_async_world(&world, None);
-        let snap_after_move = state.async_world().expect("still cached");
-        assert!(
-            Arc::ptr_eq(&snap1, snap_after_move),
-            "8m+ movement must not trigger redundant scenery_snapshot() clones"
-        );
-
-        // Velocity-proportional lookahead scales cleanly in [40, 120] m.
+    fn vehicle_lookahead_is_proportional_and_bounded() {
         assert!((vehicle_lookahead_distance_m(0.0) - VEHICLE_LOOKAHEAD_MIN_M).abs() < 1e-4);
         assert!(vehicle_lookahead_distance_m(17.2) > 90.0);
         assert!((vehicle_lookahead_distance_m(30.0) - VEHICLE_LOOKAHEAD_MAX_M).abs() < 1e-4);
@@ -1753,9 +1548,11 @@ mod tests {
     fn active_building_and_near_pinning_track_active_v400_non_grid_building() {
         use worldgen::storeys::StoreyPosition;
 
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
+        let region = worldgen::regional::RegionalWorld::load_or_build_cached(
+            42,
+            worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION,
+        )
+        .expect("v400 regional world");
         let (bldg, fixtures) = region
             .non_grid_towns()
             .iter()
