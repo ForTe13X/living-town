@@ -190,7 +190,7 @@ pub struct ForestVoxelNode {
     pub occupied: bool,
     /// Total individual tree stems represented by this aggregate cell (conserved across mips).
     pub represented_trees: u32,
-    /// Ground elevation (metres) at the occupied canopy centroid.
+    /// Ground elevation (metres) at the selected root, shared by all levels that use it.
     pub ground_y_m: f32,
     /// Additional downhill drop (metres) across the voxel footprint so skirts never float.
     pub slope_drop_m: f32,
@@ -650,15 +650,17 @@ fn merge_four_nodes(
 ) -> ForestVoxelNode {
     let mut total_trees: u32 = 0;
     let mut occupied_count: u32 = 0;
-    let mut sum_ground_y: f32 = 0.0;
     let mut sum_offset = Vec2::ZERO;
-    let mut max_slope_drop: f32 = 0.0;
     let mut max_slope: f32 = 0.0;
     let mut sum_height: f32 = 0.0;
     let mut sum_conifer: f32 = 0.0;
     let mut sum_density: f32 = 0.0;
     let mut sum_moisture: f32 = 0.0;
-    let mut min_ground_y: f32 = f32::INFINITY;
+    let mut skirt_floor = f32::INFINITY;
+    let parent_offset = |idx: usize| {
+        let quadrant = Vec2::new((idx & 1) as f32, (idx >> 1) as f32) - Vec2::splat(0.5);
+        (quadrant + children[idx].offset) * 0.5
+    };
     let mut hash_mix: u32 = 0x811c_9dc5;
 
     for (idx, c) in children.iter().enumerate() {
@@ -672,17 +674,13 @@ fn merge_four_nodes(
         occupied_count += 1;
         total_trees = total_trees.saturating_add(c.represented_trees);
         let w = c.represented_trees as f32;
-        // Convert a child's local offset to the parent frame before reducing.
-        let quadrant = Vec2::new((idx & 1) as f32, (idx >> 1) as f32) - Vec2::splat(0.5);
-        sum_offset += (quadrant + c.offset) * (0.5 * w);
-        sum_ground_y += c.ground_y_m * w;
+        sum_offset += parent_offset(idx) * w;
         sum_height += c.mean_canopy_height_m * w;
         sum_conifer += c.conifer_share_01 * w;
         sum_moisture += c.moisture_01 * w;
         sum_density += c.crown_density_01;
         max_slope = max_slope.max(c.slope_01);
-        max_slope_drop = max_slope_drop.max(c.slope_drop_m);
-        min_ground_y = min_ground_y.min(c.ground_y_m);
+        skirt_floor = skirt_floor.min(c.ground_y_m - c.slope_drop_m);
     }
 
     if occupied_count == 0 || total_trees == 0 {
@@ -697,23 +695,32 @@ fn merge_four_nodes(
     }
 
     let inv_w = 1.0 / total_trees as f32;
-    let avg_ground_y = sum_ground_y * inv_w;
-    // Include relief difference across the 2×2 merged sub-quads in `slope_drop_m` so coarse
-    // Ring-3/Ring-4 canopy aggregates anchor cleanly into hillsides without floating.
-    let child_relief_drop = if min_ground_y.is_finite() {
-        (avg_ground_y - min_ground_y).max(0.0)
-    } else {
-        0.0
-    };
+    // A weighted centre can land in a stream, on a road or between hills.
+    // Keep the closest real root and its sampled height together. Rotate the
+    // search so ties between equally weighted neighbours have no fixed bias.
+    let center = sum_offset * inv_w;
+    let mut closest = f32::INFINITY;
+    let mut root = 0;
+    for i in 0..4 {
+        let idx = (i + (hash_mix as usize & 3)) & 3;
+        if children[idx].occupied && children[idx].represented_trees != 0 {
+            let distance = parent_offset(idx).distance_squared(center);
+            if distance < closest {
+                closest = distance;
+                root = idx;
+            }
+        }
+    }
+    let ground_y_m = children[root].ground_y_m;
     ForestVoxelNode {
         gx,
         gz,
         mip_level,
-        offset: sum_offset * inv_w,
+        offset: parent_offset(root),
         occupied: true,
         represented_trees: total_trees,
-        ground_y_m: avg_ground_y,
-        slope_drop_m: max_slope_drop + child_relief_drop,
+        ground_y_m,
+        slope_drop_m: (ground_y_m - skirt_floor).max(0.0),
         slope_01: max_slope.clamp(0.0, 1.0),
         mean_canopy_height_m: (sum_height * inv_w).clamp(3.0, 32.0),
         conifer_share_01: (sum_conifer * inv_w).clamp(0.0, 1.0),
@@ -766,6 +773,34 @@ fn hash_coords_u32(seed: u64, x: i32, z: i32) -> u32 {
 #[inline]
 fn hash_unit_01(h: u32, shift: u32) -> f32 {
     ((h >> shift) & 0xFF) as f32 / 255.0
+}
+
+/// Stand jitter and surveyed individual trunks share one placement rule.
+fn root_offset(hash: u32, stem: Option<Vec2>, pitch: f32) -> Vec2 {
+    if let Some(root) = stem {
+        return (root / pitch).clamp(Vec2::splat(-0.49), Vec2::splat(0.49));
+    }
+    // Do not couple the two axes to the yaw and lean bits in the crown.
+    let h = hash.wrapping_mul(0x9e37_79b9);
+    (Vec2::new(hash_unit_01(h, 0), hash_unit_01(h, 16)) - Vec2::splat(0.5)) * 0.68
+}
+
+fn local_root(gx: usize, gz: usize, pitch: f32, offset: Vec2) -> Vec2 {
+    let center = (Vec2::new(gx as f32, gz as f32) + Vec2::splat(0.5)) * pitch;
+    center - Vec2::splat(0.5) + offset * pitch
+}
+
+fn world_tile(origin: Point, root: Vec2) -> Point {
+    Point::new(
+        origin.x + (root.x + 0.5).floor() as i32,
+        origin.y + (root.y + 0.5).floor() as i32,
+    )
+}
+
+impl ForestVoxelNode {
+    pub(super) fn root(&self, pitch: f32) -> Vec2 {
+        local_root(self.gx as usize, self.gz as usize, pitch, self.offset)
+    }
 }
 
 impl ForestVoxelAggregateTile {
@@ -839,16 +874,7 @@ impl ForestVoxelAggregateTile {
                     gz: gz as u8,
                     mip_level: 0,
                     occupied,
-                    offset: offset.map_or_else(
-                        || {
-                            (Vec2::new(
-                                hash_unit_01(inp.variation_hash, 4),
-                                hash_unit_01(inp.variation_hash, 12),
-                            ) - Vec2::splat(0.5))
-                                * 0.24
-                        },
-                        |o| (o / voxel_span_m).clamp(Vec2::splat(-0.49), Vec2::splat(0.49)),
-                    ),
+                    offset: root_offset(inp.variation_hash, offset, voxel_span_m),
                     represented_trees: trees,
                     ground_y_m: safe_ground,
                     slope_drop_m: safe_drop,
@@ -940,34 +966,49 @@ impl ForestVoxelAggregateTile {
         let probe = (voxel_span_m * 0.45).max(1.5);
 
         Self::from_base_sampler(world_origin, span, season, |gx, gz| {
-            let lx = (gx as f32 + 0.5) * voxel_span_m - 0.5;
-            let lz = (gz as f32 + 0.5) * voxel_span_m - 0.5;
             let wx = world_origin.x + ((gx as f32 + 0.5) * voxel_span_m).floor() as i32;
             let wz = world_origin.y + ((gz as f32 + 0.5) * voxel_span_m).floor() as i32;
-            let p = Point::new(wx, wz);
+            let center = Point::new(wx, wz);
+            let vhash = (visual_sample(seed, center) as u32) ^ hash_coords_u32(seed, wx, wz);
+            // Preserve the near renderer's signed pasture cell and actual stem.
+            // Woodland is continuous cover sampled where the crown will land.
+            let single = span == grove::PITCH * FOREST_TILE_GRID_L0 as i32;
+            let open_tree = if single && grove::pasture(region, center) {
+                let Some(stem) = grove::candidate(seed, center) else {
+                    return ForestBaseVoxelInput::default();
+                };
+                let Some(species) = grove::Species::select(seed, geology_v3, &stem) else {
+                    return ForestBaseVoxelInput::default();
+                };
+                Some((stem, species))
+            } else {
+                None
+            };
+            let stem_offset_m = open_tree.as_ref().map(|(stem, _)| {
+                Vec2::new((stem.at.x - wx) as f32 + 0.5, (stem.at.y - wz) as f32 + 0.5)
+                    + grove::root_offset(stem.variant)
+            });
+            let root = local_root(
+                gx,
+                gz,
+                voxel_span_m,
+                root_offset(vhash, stem_offset_m, voxel_span_m),
+            );
+            let p = world_tile(world_origin, root);
 
-            // Never intrude into active Ring-1 excluded chunks (keeps Ring-2 proxies 100% clear
-            // of Ring-1 instanced trees and chunk boundaries).
+            // Check the full reach of the emitted planes against nearby Ring-1 chunks.
             if !excluded_chunks.is_empty() {
-                let c_mid = p.chunk();
-                let c0 = Point::new(wx - chunk_margin, wz - chunk_margin).chunk();
-                let c1 = Point::new(wx + chunk_margin, wz - chunk_margin).chunk();
-                let c2 = Point::new(wx - chunk_margin, wz + chunk_margin).chunk();
-                let c3 = Point::new(wx + chunk_margin, wz + chunk_margin).chunk();
-                if excluded_chunks.contains(&c_mid)
-                    || excluded_chunks.contains(&c0)
-                    || excluded_chunks.contains(&c1)
-                    || excluded_chunks.contains(&c2)
-                    || excluded_chunks.contains(&c3)
-                {
+                let lo = Point::new(p.x - chunk_margin, p.y - chunk_margin).chunk();
+                let hi = Point::new(p.x + chunk_margin, p.y + chunk_margin).chunk();
+                if (lo.y..=hi.y).any(|y| {
+                    (lo.x..=hi.x).any(|x| excluded_chunks.contains(&ChunkCoord::new(x, y)))
+                }) {
                     return ForestBaseVoxelInput::default();
                 }
             }
-
-            // Exclude building/airport/citadel footprints with clearance.
             if building_exclusions
                 .iter()
-                .any(|&(bmin, bmax)| wx >= bmin.x && wx <= bmax.x && wz >= bmin.y && wz <= bmax.y)
+                .any(|&(lo, hi)| (lo.x..=hi.x).contains(&p.x) && (lo.y..=hi.y).contains(&p.y))
             {
                 return ForestBaseVoxelInput::default();
             }
@@ -987,34 +1028,21 @@ impl ForestVoxelAggregateTile {
             }
             let is_woodland =
                 sample.land_use == LandUse::Woodland || sample.terrain == Terrain::Forest;
-            let mut stem_offset_m = None;
-            let mut open_tree = None;
-            if !is_woodland {
+            if let Some((stem, _)) = &open_tree {
                 if sample.land_use != LandUse::Pasture || sample.terrain != Terrain::Grass {
                     return ForestBaseVoxelInput::default();
                 }
-                if span == grove::PITCH * FOREST_TILE_GRID_L0 as i32 {
-                    let Some(stem) = grove::candidate(seed, p) else {
-                        return ForestBaseVoxelInput::default();
-                    };
-                    if !grove::pasture(region, stem.at) {
-                        return ForestBaseVoxelInput::default();
-                    }
-                    let tile = region.tile(stem.at);
-                    if tile.terrain != Terrain::Grass || tile.feature.is_some() {
-                        return ForestBaseVoxelInput::default();
-                    }
-                    stem_offset_m = Some(
-                        Vec2::new((stem.at.x - wx) as f32 + 0.5, (stem.at.y - wz) as f32 + 0.5)
-                            + grove::root_offset(stem.variant),
-                    );
-                    let Some(species) = grove::Species::select(seed, geology_v3, &stem) else {
-                        return ForestBaseVoxelInput::default();
-                    };
-                    open_tree = Some((stem, species));
-                } else if grove::cover(seed, p) < 0.76 {
+                let tile = region.tile(stem.at);
+                if tile.terrain != Terrain::Grass || tile.feature.is_some() {
                     return ForestBaseVoxelInput::default();
                 }
+            } else if !is_woodland
+                && (single
+                    || sample.land_use != LandUse::Pasture
+                    || sample.terrain != Terrain::Grass
+                    || grove::cover(seed, p) < 0.76)
+            {
+                return ForestBaseVoxelInput::default();
             }
             if non_grid && region.point_inside_non_grid_town_core(p) {
                 return ForestBaseVoxelInput::default();
@@ -1026,8 +1054,7 @@ impl ForestVoxelAggregateTile {
             }
 
             // Evaluate terrain height and local slope directly against the rendered terrain mesh.
-            let offset = stem_offset_m.unwrap_or_default();
-            let (lx, lz) = (lx + offset.x, lz + offset.y);
+            let (lx, lz) = (root.x, root.y);
             let h_c = sample_ground_y(lx, lz);
             if geology_v3 && h_c >= 1_420.0 {
                 return ForestBaseVoxelInput::default();
@@ -1044,7 +1071,6 @@ impl ForestVoxelAggregateTile {
             let local_min_y = h_c.min(hx0).min(hx1).min(hz0).min(hz1);
             let slope_drop_m = (h_c - local_min_y).max(0.0);
 
-            let vhash = (visual_sample(seed, p) as u32) ^ hash_coords_u32(seed, wx, wz);
             // Smooth stand-level species clustering (~64 m stand scale) so mixed forests form
             // coherent conifer groves and broadleaf patches instead of noisy salt-and-pepper.
             let stand_hash =
@@ -1338,14 +1364,9 @@ pub(in crate::assembly_view) fn emit_forest_voxel_aggregate_into_batch(
         occupied_nodes += 1;
         represented_trees = represented_trees.saturating_add(node.represented_trees);
 
-        let base_lx = (f32::from(node.gx) + 0.5) * node_span_m - 0.5;
-        let base_lz = (f32::from(node.gz) + 0.5) * node_span_m - 0.5;
-        let cx = base_lx + node.offset.x * node_span_m;
-        let cz = base_lz + node.offset.y * node_span_m;
-
-        let wx = tile.world_origin.x + (cx + 0.5).round() as i32;
-        let wz = tile.world_origin.y + (cz + 0.5).round() as i32;
-        let palette = sample_canopy_palette(node, tile.season, wx, wz);
+        let root = node.root(node_span_m);
+        let owner = world_tile(tile.world_origin, root);
+        let palette = sample_canopy_palette(node, tile.season, owner.x, owner.y);
 
         let dormant_scale = if tile.season == Season::Winter && node.conifer_share_01 < 0.55 {
             0.80
@@ -1364,7 +1385,7 @@ pub(in crate::assembly_view) fn emit_forest_voxel_aggregate_into_batch(
 
         let radius = node_span_m * (0.65 * node.crown_density_01.sqrt()).clamp(0.15, 0.63);
         let crown = crown::Crown {
-            base: Vec3::new(cx, node.ground_y_m, cz),
+            base: Vec3::new(root.x, node.ground_y_m, root.y),
             skirt: skirt_y,
             height: crown_h,
             radius,

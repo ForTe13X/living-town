@@ -25,7 +25,9 @@ After a recorded walk, `world-observation.json` includes the local weather and s
 
 ## Check a change
 
-The verifier accepts multiple filters. Give it a crate and a test name or module. A typo fails the run even if another filter selects real tests. The verifier enables `legacy-worldgen` for standalone world tests to match the game. Focused Bevy checks use a lighter client test build. Use the release client for timings.
+Give the verifier a crate and a test name or module. It runs overlapping filters once per crate and reports a missing match even if another filter selected real tests. Each package writes a fresh `focus.<package>.lib.log` in the output directory. Use `--out-dir` to retain separate runs.
+
+Standalone world tests enable `legacy-worldgen` to match the game. The verifier and workspace QA reuse optimized test builds of the world and simulation libraries without debug symbols. Focused client tests also skip renderer optimization. Use the release client for timings.
 
 ```sh
 python -B tools/sl_pipeline.py verify --focus bevy_client::assembly_view::canopy:: bevy_client::assembly_view::outdoors::swath bevy_client::assembly_view::distant_lod:: bevy_client::assembly_view::substrate::tests

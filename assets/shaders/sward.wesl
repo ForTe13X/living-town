@@ -169,7 +169,10 @@ fn thatch(frame: vec4<f32>, tint: vec4<f32>, p: vec2<f32>, field: Sward,
     let gust = wind_pulse(frame, p) * (1.0 - smoothstep(0.65, 2.6, px));
     let wind = vec2<f32>(1.0, 0.72) * gust;
     let ray = (view_dir - normal * ndotv).xz * (height / max(ndotv, 0.31));
-    let bend = lay(field) * 0.54;
+    // Break up the row direction. A low-frequency
+    // field displaces every tier in the same signed world coordinates.
+    let twist = value_noise(frame.xy * 0.75, p * 0.75) - 0.5;
+    let bend = lay(field) * 0.71 + vec2<f32>(twist, -twist * 0.63) * 0.53;
     let parallax = 1. - smoothstep(0.09, 0.40, px);
     let tip_p = p + bend + (ray - wind * 0.062) * parallax;
     let root_uv = tuft_coords(frame.xy);
@@ -187,7 +190,7 @@ fn thatch(frame: vec4<f32>, tint: vec4<f32>, p: vec2<f32>, field: Sward,
         if px < 0.17 {
             // Bend each stand into local gaps. Orient the two layers on
             // different axes so oblique views do not preserve the lattice.
-            let loose = value_noise(root_uv * 3.5, tuft_coords(tip_p + slope * 0.1) * 3.5);
+            let loose = value_noise(root_uv * 3.5, tuft_coords(tip_p + slope * 0.18) * 3.5);
             let weave = vec2<f32>(loose, tuft) - 0.5;
             let low = p + 0.37 * ray - wind * 0.017 + bend * 0.5;
             let face = tuft_coords(tip_p + weave * 0.083);
@@ -196,13 +199,17 @@ fn thatch(frame: vec4<f32>, tint: vec4<f32>, p: vec2<f32>, field: Sward,
             let detail = 1.0 - smoothstep(0.012, 0.073, px);
             let keep = 1.0 - smoothstep(0.036, 0.17, px);
             let blade = mix(loose, max(fiber, 0.82 * seed) - 0.08, detail);
-            ridge = mix(ridge, 0.40 * ridge + 0.60 * blade, keep);
+            ridge = mix(ridge, 0.22 * ridge + 0.78 * blade, keep);
             slope += (vec2<f32>(fiber, seed) - 0.5) * 0.48 * detail;
             let flowers = smoothstep(0.68, 0.84, field.bloom) * (1. - smoothstep(0.05, 0.23, tint.a));
             petals = flowers * 0.23 * smoothstep(0.74, 0.93, blade) * keep;
         }
     }
-    var tip = mix(0.5, smoothstep(0.20, 0.77, ridge), 1.0 - smoothstep(0.11, 0.32, px));
+    // At high view angles several stems share a pixel. Ease their
+    // contrast as the footprint grows to avoid dark diagonal stripes.
+    let atten = smoothstep(0.05, 0.19, width) * smoothstep(0.21, 0.8, ndotv);
+    var tip = 0.5 + (smoothstep(0.12, 0.86, ridge) - 0.5)
+        * (1.0 - smoothstep(0.11, 0.32, px)) * (1.0 - 0.46 * atten);
     if width < 0.105 && ndotv < 0.87 {
         // Intersect the actual canopy thickness, even at grazing incidence.
         // Work from the observer towards the roots. A fixed row projects to
@@ -220,6 +227,8 @@ fn thatch(frame: vec4<f32>, tint: vec4<f32>, p: vec2<f32>, field: Sward,
             * (1. - smoothstep(0.57, 0.87, ndotv));
         tip = mix(tip, clamp(resolved, 0.02, 1.0), keep);
     }
+    let meadow_view = smoothstep(0.26, 0.8, ndotv);
+    tip = 0.5 + (tip - 0.5) * (1.0 - 0.41 * meadow_view);
     let light = mix(0.32, 1.91, tip) * (1.0 + 0.094 * gust);
     let leaf = leaf_bed(field, tint) * light;
     // The far side of a grazing pixel spans several clumps. Average

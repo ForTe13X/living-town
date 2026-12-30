@@ -41,6 +41,25 @@ python -B $tool --scene local/art/town-fittings.hiplc --out local/art/draft.bin
 python -B $tool --from-scene local/art/town-fittings.hiplc --out local/art/draft.bin --verify
 ```
 
+To work on a small set of fittings, pass the same names to `--only`
+when exporting and importing. For example, this scene contains just the
+basin and the drawer, arranged together near the origin.
+
+```powershell
+$edit = @('--only', 'basin', 'cold_drawer', '--out', 'local/art/pair.bin')
+python -B $tool @edit --scene local/art/pair.hiplc
+# Edit and save the two objects in Houdini.
+python -B $tool @edit --from-scene local/art/pair.hiplc
+python -B $tool @edit --from-scene local/art/pair.hiplc --verify
+```
+
+A new draft inherits the other fittings from the shipped kit. Further
+edits preserve the other entries in the draft, including prior scene
+edits. The workshop checks the complete assembled kit before writing.
+With `--only`, verification recooks just the selected entries. Omit
+`--only` to verify a complete scene or a full set of drawings. Subset
+edits leave the drawing cache intact.
+
 The launcher runs one supervised process with a private temporary directory
 under `local/tmp/` and defaults to eight Houdini threads. Set
 `HOUDINI_MAXTHREADS` to adjust the limit. You can still run the workshop

@@ -54,6 +54,27 @@ class BatchTest(unittest.TestCase):
                 cache.write_bytes(data)
                 self.assertEqual(batch.read_cache(cache, self.keys), (None, {}))
 
+    def test_edit_subset_preserves_an_existing_draft_and_rejects_unknown_parts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            draft = Path(tmp) / "draft.bin"
+            parts = batch.unpack_parts(self.kit)
+            chosen, kept = list(parts)[:2]
+            other = batch.reuse_others(draft, self.keys, [chosen])
+            self.assertEqual(set(other), set(parts) - {chosen})
+            self.assertEqual(other[kept], parts[kept])
+
+            info, payload = parts[kept]
+            parts[kept] = info, payload[:-1] + bytes([payload[-1] ^ 1])
+            draft.write_bytes(batch.pack_parts(parts.values()))
+            self.assertEqual(batch.reuse_others(draft, self.keys, [chosen])[kept], parts[kept])
+            with self.assertRaisesRegex(ValueError, "Unknown"):
+                batch.reuse_others(draft, self.keys, ["typo"])
+            with self.assertRaisesRegex(ValueError, "different fitting"):
+                batch.reuse_others(draft, {chosen: 0}, [chosen])
+            draft.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                batch.reuse_others(draft, self.keys, [chosen])
+
     def test_no_launch_for_an_unchanged_kit_and_no_cache_shortcut_for_scenes(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "kit.cache"
@@ -79,6 +100,7 @@ class BatchTest(unittest.TestCase):
                     ["--verify"],
                     ["--from-scene", "edit.hiplc"],
                     ["--scene", "new.hiplc"],
+                    ["--only", self.drawings[0].name],
                 ):
                     with patch.object(sys, "argv", argv + flags):
                         workshop.main()

@@ -133,6 +133,8 @@ def pack_parts(parts):
 
 
 def unpack_parts(kit):
+    if len(kit) < HEADER.size:
+        raise ValueError("Missing fitting header")
     magic, size = HEADER.unpack_from(kit)
     offset = HEADER.size + size
     header = json.loads(kit[HEADER.size : offset])
@@ -151,6 +153,19 @@ def unpack_parts(kit):
     if offset != len(kit):
         raise ValueError("Trailing fitting data")
     return parts
+
+
+def reuse_others(out, keys, selected):
+    """Start a focused edit from the current draft, or the shipped library."""
+    selected = set(selected)
+    unknown = selected.difference(keys)
+    if unknown:
+        raise ValueError(f"Unknown fittings {', '.join(sorted(unknown))}")
+    source = out if out.exists() else KIT
+    parts = unpack_parts(source.read_bytes())
+    if list(parts) != list(keys):
+        raise ValueError(f"{source} has a different fitting list or order")
+    return {name: part for name, part in parts.items() if name not in selected}
 
 
 def cache_bytes(keys, kit):

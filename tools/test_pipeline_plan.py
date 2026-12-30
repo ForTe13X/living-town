@@ -38,7 +38,7 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(report["passed"], 2)
         self.assertEqual(report["matches"], {"counter": 2, "water": 1})
 
-    def test_only_the_focused_client_gets_the_fast_build(self):
+    def test_debug_checks_reuse_the_simulation_and_only_focus_skips_client_optimization(self):
         client, world = focus_steps(
             ["bevy_client::meadow_gpu", "worldgen::streets"], include_ignored=True
         )
@@ -46,7 +46,6 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("profile.test.package.bevy_client.opt-level=0", args)
         self.assertIn("profile.test.package.bevy_client.debug=0", args)
         self.assertEqual(tests, ["--format=pretty", "--include-ignored", "meadow_gpu"])
-        self.assertNotIn("--config", world.cmd)
         self.assertNotIn("--features", client.cmd)
         roads = next(s for s in plan(1) if s.step_id == "t1.worldgen.lib")
         for step in (world, roads, focus_steps(["worldgen::lake_grade"])[0]):
@@ -60,9 +59,16 @@ class SelectionTest(unittest.TestCase):
         for custom in ({"LINK": "/MAP"}, {"_LINK_": "/DEBUG"}, {"CARGO_BUILD_TARGET": "x86_64-pc-windows-gnu"}):
             self.assertIs(client.child_env(custom, windows=True), custom)
         for spec in plan(2) + plan(2, True) + build_bench_steps():
-            self.assertNotIn("--config", spec.cmd)
+            self.assertNotIn("profile.test.package.bevy_client.opt-level=0", spec.cmd)
             self.assertNotIn("--include-ignored", spec.cmd)
             self.assertIs(spec.child_env(env, windows=True), env)
+        for step in [world, client, *plan(2), *plan(2, True), *build_bench_steps()]:
+            cmd = step.cmd
+            shared = (cmd[:2] == ["cargo", "test"] and "--release" not in cmd
+                      and any(p in cmd for p in ("--workspace", "worldgen", "sandbox_world", "bevy_client")))
+            for package in ("worldgen", "sandbox_world"):
+                arg = f"profile.test.package.{package}.debug=0"
+                self.assertEqual(cmd.count(arg), int(shared), step.step_id)
         self.assertNotIn("--include-ignored", focus_steps(["bevy_client::swath"])[0].cmd)
 
     def test_empty_ignored_or_renamed_tests_cannot_turn_green(self):

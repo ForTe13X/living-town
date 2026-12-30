@@ -5271,15 +5271,39 @@ mod tests {
         // Verify direct Ring-2 forest batch respects excluded Ring-1 chunk boundaries cleanly.
         let mut excluded_set = FxHashSet::default();
         excluded_set.insert(excluded_chunk);
+        // A fold across the tile exposes both moving the root after sampling
+        // and averaging elevations across a ridge. Include a cleared lot.
+        let grade = |x: f32, z: f32| 120.0 + x * 0.20 + (z - x * 0.7).abs() * 0.25;
+        let lot = (
+            Point::new(r2_origin.x + 31, r2_origin.y + 33),
+            Point::new(r2_origin.x + 57, r2_origin.y + 53),
+        );
         let direct_tile = ForestVoxelAggregateTile::from_region(
             &region,
             r2_origin,
             RING2_CELL_M,
             Season::Autumn,
             &excluded_set,
-            &[],
-            &|_, _| 120.0,
+            &[lot],
+            &grade,
         );
+        for level in 0..=2 {
+            let nodes = direct_tile.level(level);
+            let pitch = RING2_CELL_M as f32
+                / super::super::forest_aggregate::grid_dim_for_mip(level) as f32;
+            assert!(nodes.iter().any(|n| n.occupied));
+            for node in nodes.iter().filter(|n| n.occupied) {
+                let root = node.root(pitch);
+                assert!((grade(root.x, root.y) - node.ground_y_m).abs() < 1e-4);
+                let p = Point::new(
+                    r2_origin.x + (root.x + 0.5).floor() as i32,
+                    r2_origin.y + (root.y + 0.5).floor() as i32,
+                );
+                assert!(!(lot.0.x..=lot.1.x).contains(&p.x) || !(lot.0.y..=lot.1.y).contains(&p.y));
+                let sample = atlas.sample(p).expect("tree inside the atlas");
+                assert!(!sample.water && sample.road.is_none());
+            }
+        }
         let mut direct_batch = Batch::default();
         let _ = emit_forest_voxel_aggregate_into_batch(
             &mut direct_batch,

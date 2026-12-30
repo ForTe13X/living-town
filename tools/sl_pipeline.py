@@ -1444,9 +1444,9 @@ def main(argv: list[str] | None = None) -> int:
         transcript = None
         if not dry_run:
             print(f"[RUN    ] {subprocess.list2cmdline(spec.cmd)}", flush=True)
-            if spec.step_id == "workspace":
+            if spec.step_id == "workspace" or spec.step_id.startswith("focus."):
                 out_dir.mkdir(parents=True, exist_ok=True)
-                transcript = out_dir / "workspace.log"
+                transcript = out_dir / f"{spec.step_id}.log"
         res = run_step(spec, repo=repo, env=env, dry_run=dry_run, transcript=transcript)
         results.append(res)
         all_metrics.extend(res.metrics)
@@ -1461,10 +1461,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {suite['target']} ({suite['seconds']}s)")
             for pattern, count in res.tests["matches"].items():
                 print(f"    {pattern} ({count})")
+        if res.status == "fail" and transcript is not None:
+            print(f"  Full log {transcript}")
         if res.status == "fail" and res.stdout_tail:
-            print(res.stdout_tail)
+            print(res.stdout_tail[-3000:])
         if res.status == "fail" and res.stderr_tail:
-            print(f"  stderr tail: {res.stderr_tail.splitlines()[-1]}")
+            print(res.stderr_tail[-3000:])
 
     capture_audit: dict[str, Any] | None = None
     if capture_mp4 is not None and not dry_run:

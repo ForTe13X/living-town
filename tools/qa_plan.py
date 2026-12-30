@@ -47,6 +47,13 @@ _CLIENT = ("smooth_gi_tt", "native_movie::simd")
 _ROADS = ("urban_v3_ribbons", "passage_audit")
 _ROOFLINE = "qa_tier2_polyglot_roofline"
 _CLIENT_METRICS = "qa_tier1_consolidated_gates"
+# These are the two large libraries shared by the terrain, simulation and
+# client checks. Reuse one test artifact per library across all selections.
+# Keep their optimization level and leave dev and release profiles alone.
+_SIM_TEST = (
+    "--config", "profile.test.package.worldgen.debug=0",
+    "--config", "profile.test.package.sandbox_world.debug=0",
+)
 
 
 def _tests(
@@ -65,13 +72,14 @@ def _tests(
     # Match both consumers, including when verifying a single module.
     if package == "worldgen":
         command.extend(("--features", "legacy-worldgen"))
-    # A local client edit need not re-optimize the renderer or emit its
-    # debug symbols. Keep dependencies, tiers and performance runs unchanged.
+    # The focused renderer can compile without optimization or a PDB.
     if prefix == "focus" and package == "bevy_client":
         command.extend((
             "--config", "profile.test.package.bevy_client.opt-level=0",
             "--config", "profile.test.package.bevy_client.debug=0",
         ))
+    if not release and package in ("worldgen", "sandbox_world", "bevy_client"):
+        command.extend(_SIM_TEST)
     label = package
     if filters:
         label += ".lib"
@@ -168,6 +176,7 @@ def build_verify_steps(
                     "--workspace",
                     "--locked",
                     "--no-fail-fast",
+                    *_SIM_TEST,
                     "--",
                     "--format=pretty",
                 ],

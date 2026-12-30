@@ -1224,6 +1224,18 @@ pub struct CircadianLightingState {
     pub studio_override: bool,
 }
 
+impl CircadianLightingState {
+    /// Approximate indirect daylight under tree cover. Scale the fill by
+    /// irradiance on a horizontal surface and retain the metered exposure.
+    fn with_sky_fill(mut self, outdoors: bool) -> Self {
+        if outdoors && !self.studio_override {
+            let upward = self.sun_elevation_deg.to_radians().sin().max(0.0);
+            self.ambient_brightness += 0.062 * self.sun_illuminance * upward;
+        }
+        self
+    }
+}
+
 impl Default for CircadianLightingState {
     fn default() -> Self {
         compute_circadian_lighting(
@@ -1834,7 +1846,8 @@ pub(crate) fn sync(
         studio_sunlight,
         below_street,
         power_on,
-    );
+    )
+    .with_sky_fill(!indoors && !below_street);
     let allow_outdoor_gi = !enclosed_archviz_indoor && !below_street && !next.studio_override;
     let gi_mod = smooth_gi.update_and_evaluate(
         world,
@@ -3266,6 +3279,17 @@ mod tests {
         assert!(dusk.streetlights_on);
         assert!(midnight.sun_elevation_deg < -20.0);
         assert!(midnight.streetlights_on);
+
+        let outdoor = noon.with_sky_fill(true);
+        assert!(outdoor.ambient_brightness > noon.ambient_brightness);
+        assert_eq!(outdoor.exposure_ev100, noon.exposure_ev100);
+        assert_eq!(noon.with_sky_fill(false), noon);
+        assert_eq!(midnight.with_sky_fill(true), midnight);
+        let studio = CircadianLightingState {
+            studio_override: true,
+            ..noon
+        };
+        assert_eq!(studio.with_sky_fill(true), studio);
         assert!(midnight.sun_illuminance < 300.0);
     }
 

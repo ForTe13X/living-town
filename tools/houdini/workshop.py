@@ -249,9 +249,8 @@ v@upper = hi;
 
 
 def build(drawings, reused):
-    for i, part in enumerate(drawings):
-        if part.name in reused:
-            continue
+    active = (part for part in drawings if part.name not in reused)
+    for i, part in enumerate(active):
         root = hou.node("/obj").createNode(
             "geo", "fit_" + part.name, run_init_scripts=False
         )
@@ -602,14 +601,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
-        "--from-scene", type=Path, help="Read all fittings from an edited scene"
+        "--from-scene", type=Path, help="Read fittings from an edited scene"
     )
-    source.add_argument("--scene", type=Path, help="Save a complete editable catalogue")
+    source.add_argument("--scene", type=Path, help="Save an editable Houdini scene")
     parser.add_argument("--out", type=Path, default=batch.KIT)
     parser.add_argument(
         "--verify",
         action="store_true",
-        help="Recook all fittings and compare with --out",
+        help="Recook all or selected fittings, validate the kit and compare with --out",
+    )
+    parser.add_argument(
+        "--only", metavar="NAME", nargs="+",
+        help="Cook or edit named fittings, keeping the rest of the draft or shipped kit",
     )
     parser.add_argument(
         "--full", action="store_true", help="Recook all fittings even on cache hits"
@@ -629,8 +632,17 @@ def main():
     )
     drawings = catalogue()
     keys = batch.recipe_keys(drawings, executable)
-    full = args.full or args.verify or args.from_scene or args.scene
-    result, reused = (None, {}) if full else batch.read_cache(batch.CACHE, keys)
+    if args.only:
+        if args.full:
+            parser.error("--full and --only select different scopes")
+        try:
+            result, reused = None, batch.reuse_others(out, keys, args.only)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    elif args.full or args.verify or args.from_scene or args.scene:
+        result, reused = None, {}
+    else:
+        result, reused = batch.read_cache(batch.CACHE, keys)
     names = [name for name in keys if result is None and name not in reused]
     if args.dry_run:
         print(f"Cook {len(names)}, reuse {len(keys) - len(names)}", *names)
@@ -656,7 +668,7 @@ def main():
     if args.scene:
         args.scene.parent.mkdir(parents=True, exist_ok=True)
         hou.hipFile.save(str(args.scene.resolve()), save_to_recent_files=False)
-    if assembled and not args.from_scene:
+    if assembled and not args.from_scene and not args.only:
         batch.replace_if_changed(batch.CACHE, batch.cache_bytes(keys, result))
     print(f"Cooked {len(names)}, reused {len(keys) - len(names)}", *names)
     print(
