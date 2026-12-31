@@ -1,13 +1,13 @@
 """Exercise the live deleter inside an isolated, disposable sandbox."""
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
 import unittest
 
 import sl_pipeline
+from common.proc_guard import BoundedProcess
 
 
 class CleanupTest(unittest.TestCase):
@@ -26,8 +26,8 @@ class CleanupTest(unittest.TestCase):
         return path
 
     def test_live_owner_fresh_parts_saves_and_other_worktrees_survive(self):
-        writer = subprocess.Popen([sys.executable, "-c", "pass"])
-        self.assertEqual(writer.wait(timeout=15), 0)
+        with BoundedProcess([sys.executable, "-c", "pass"], timeout_s=15) as writer:
+            self.assertEqual(writer.wait(), 0)
         self.assertTrue(sl_pipeline._owner_exited(writer.pid))
         self.assertFalse(sl_pipeline._owner_exited(os.getpid()))
         movie = f".movie-{writer.pid}-123.partial.mp4"

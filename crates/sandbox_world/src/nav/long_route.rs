@@ -16,9 +16,12 @@ use crate::{
     },
 };
 
-/// Rolling local tile-by-tile A* window length (`512 m`).
+mod axis;
 mod survey;
 
+/// Spacing of guidance points along a continuous road.
+const STATION_INTERVAL: usize = 128;
+/// Rolling local tile-by-tile window length (512 m).
 pub const CORRIDOR_WINDOW_METRES: i32 = 512;
 /// Default lateral padding around a macro leg (`±96 m`).
 pub const CORRIDOR_HALF_WIDTH_METRES: i32 = 96;
@@ -26,6 +29,10 @@ pub const CORRIDOR_HALF_WIDTH_METRES: i32 = 96;
 const MAX_CORRIDOR_SUBLEG_M: u32 = 256;
 /// Refill trigger threshold on `LongHorizonRoute::local_window`.
 const REFILL_LOW_WATERMARK: usize = 64;
+// A live driver needs enough lead to turn before a lane obstruction.
+// Avoid surveying half a kilometre synchronously on the first input.
+const STEERING_LEAD: usize = 2 * worldgen::CHUNK_SIZE as usize;
+const STEERING_REFILL: usize = STEERING_LEAD / 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,7 +97,7 @@ pub struct LongHorizonRoute {
     pub legs: Vec<LongHorizonLeg>,
     /// Index of the next macro waypoint not yet expanded into `local_window`.
     pub macro_cursor: usize,
-    /// Rolling `~512 m` cardinal tile-by-tile path ready for `step` or `drive_vehicle_step`.
+    /// Cardinal steps ready for movement, up to the full 512 m survey window.
     pub local_window: VecDeque<Point>,
     /// Total estimated path length in metres.
     pub total_distance_m: u32,
@@ -246,15 +253,21 @@ impl Sandbox {
         }
     }
 
-    fn snap_point_for_mode(&self, target: Point, mode: LongRouteMode, max_radius: i32) -> Point {
+    /// Try the requested tile once, then the preferred nearby surface.
+    /// A radius of zero requires the exact requested tile.
+    fn snap_point_for_mode(
+        &self,
+        target: Point,
+        mode: LongRouteMode,
+        max_radius: i32,
+    ) -> Option<Point> {
         if self.is_mode_valid_tile(target, mode) {
-            return target;
+            return Some(target);
         }
         let prefer_road = matches!(mode, LongRouteMode::Car | LongRouteMode::Rv);
-        let max_r = max_radius.max(1);
         for pass in 0..=usize::from(prefer_road) {
             let mut r = 1i32;
-            while r <= max_r {
+            while r <= max_radius {
                 let step = if r > 16 { 2 } else { 1 };
                 let mut dy = -r;
                 while dy <= r {
@@ -277,7 +290,7 @@ impl Sandbox {
                                 }
                             }
                             if self.is_mode_valid_tile(cand, mode) {
-                                return cand;
+                                return Some(cand);
                             }
                         }
                         dx += step;
@@ -287,7 +300,7 @@ impl Sandbox {
                 r += step;
             }
         }
-        target
+        None
     }
 
     fn ground_is_walkable_for_route(&self, pt: Point) -> bool {
@@ -377,27 +390,18 @@ impl Sandbox {
         if !from.in_bounds() || !raw_goal.in_bounds() {
             return None;
         }
-        let eff_start = if matches!(mode, LongRouteMode::Car | LongRouteMode::Rv)
-            && !self.is_mode_valid_tile(from, mode)
-        {
-            self.snap_point_for_mode(from, mode, 48)
+        let motor = matches!(mode, LongRouteMode::Car | LongRouteMode::Rv);
+        let eff_start = if motor {
+            self.snap_point_for_mode(from, mode, 48).unwrap_or(from)
         } else {
             from
         };
-        let goal = if matches!(mode, LongRouteMode::Car | LongRouteMode::Rv)
-            && !self.is_mode_valid_tile(raw_goal, mode)
-        {
-            let snapped = self.snap_point_for_mode(raw_goal, mode, 64);
-            if snapped == raw_goal {
+        let goal = self
+            .snap_point_for_mode(raw_goal, mode, if motor { 64 } else { 0 })
+            .unwrap_or_else(|| {
                 adjacent_goal = true;
-            }
-            snapped
-        } else {
-            if !self.is_mode_valid_tile(raw_goal, mode) {
-                adjacent_goal = true;
-            }
-            raw_goal
-        };
+                raw_goal
+            });
 
         let direct_dist = manhattan(eff_start, goal);
         if direct_dist == 0 || (adjacent_goal && direct_dist <= 1) {
@@ -413,6 +417,16 @@ impl Sandbox {
                 adjacent_goal,
                 survey: None,
             });
+        }
+
+        // Keep local destination searches and mixed transport choices with
+        // the network planner. An exact through road can guide a longer trip.
+        if !adjacent_goal
+            && mode != LongRouteMode::Multimodal
+            && direct_dist > 2 * CORRIDOR_WINDOW_METRES as u32
+            && let Some(route) = self.axis_route(eff_start, goal, mode)
+        {
+            return Some(route);
         }
 
         // A straight-line subdivision can place successive targets on
@@ -517,7 +531,7 @@ impl Sandbox {
                         && let Some(stitched_tiles) = region.road_link_route(sa, sb)
                         && !stitched_tiles.is_empty()
                     {
-                        for &tile_pt in stitched_tiles.iter().step_by(128) {
+                        for &tile_pt in stitched_tiles.iter().step_by(STATION_INTERVAL) {
                             if raw_chain.last().copied() != Some(tile_pt) {
                                 raw_chain.push(tile_pt);
                             }
@@ -609,6 +623,13 @@ impl Sandbox {
         Some(route)
     }
 
+    fn corridor_step_cost(&self, a: Point, b: Point, mode: LongRouteMode) -> Option<u32> {
+        match mode.vehicle_kind() {
+            Some(kind) => self.drive_step_cost_at_ground(a, b, kind).ok(),
+            None => self.static_foot_step_cost(a, b),
+        }
+    }
+
     fn solve_corridor_subleg(
         &self,
         cur: Point,
@@ -626,57 +647,20 @@ impl Sandbox {
             (CORRIDOR_HALF_WIDTH_METRES * 3, 48_000usize, true),
         ] {
             let bounds = corridor_bounds(cur, target, pad);
-            let res = match mode.vehicle_kind() {
-                Some(vkind) => {
-                    if !allow_partial {
-                        local_astar_weighted(
-                            cur,
-                            target,
-                            adjacent,
-                            Some(bounds),
-                            max_exp,
-                            2,
-                            None,
-                            |a, b| self.drive_step_cost_at_ground(a, b, vkind).ok(),
-                        )
-                    } else {
-                        local_astar_toward_weighted(
-                            cur,
-                            target,
-                            adjacent,
-                            Some(bounds),
-                            max_exp,
-                            2,
-                            None,
-                            |a, b| self.drive_step_cost_at_ground(a, b, vkind).ok(),
-                        )
-                    }
-                }
-                None => {
-                    if !allow_partial {
-                        local_astar_weighted(
-                            cur,
-                            target,
-                            adjacent,
-                            Some(bounds),
-                            max_exp,
-                            2,
-                            None,
-                            |a, b| self.static_foot_step_cost(a, b),
-                        )
-                    } else {
-                        local_astar_toward_weighted(
-                            cur,
-                            target,
-                            adjacent,
-                            Some(bounds),
-                            max_exp,
-                            2,
-                            None,
-                            |a, b| self.static_foot_step_cost(a, b),
-                        )
-                    }
-                }
+            let price = |a, b| self.corridor_step_cost(a, b, mode);
+            let res = if allow_partial {
+                local_astar_toward_weighted(
+                    cur,
+                    target,
+                    adjacent,
+                    Some(bounds),
+                    max_exp,
+                    2,
+                    None,
+                    price,
+                )
+            } else {
+                local_astar_weighted(cur, target, adjacent, Some(bounds), max_exp, 2, None, price)
             };
             if let Some(steps) = res
                 && !steps.is_empty()
@@ -738,6 +722,10 @@ impl Sandbox {
             *route = replacement;
             return !route.local_window.is_empty();
         }
+        let room = target_window_len.saturating_sub(route.local_window.len());
+        if self.follow_axis(route, anchor, room).is_some() {
+            return !route.local_window.is_empty();
+        }
         let mut skipped_waypoints = 0usize;
         while route.local_window.len() < target_window_len
             && route.macro_cursor < route.macro_waypoints.len()
@@ -752,7 +740,9 @@ impl Sandbox {
                 } else {
                     24
                 };
-                let snapped = self.snap_point_for_mode(raw_target, route.mode, snap_rad);
+                let snapped = self
+                    .snap_point_for_mode(raw_target, route.mode, snap_rad)
+                    .unwrap_or(raw_target);
                 route.macro_waypoints[route.macro_cursor] = snapped;
                 snapped
             };
@@ -782,8 +772,13 @@ impl Sandbox {
             };
             let reached = steps.last().copied().unwrap_or(anchor);
             let step_count = steps.len();
-            for pt in steps {
-                route.local_window.push_back(pt);
+            // Keep the cursor on a partially consumed target. Otherwise a
+            // long detour can overrun the window or skip the destination.
+            let capacity =
+                (CORRIDOR_WINDOW_METRES as usize).saturating_sub(route.local_window.len());
+            route.local_window.extend(steps.into_iter().take(capacity));
+            if step_count > capacity {
+                break;
             }
             anchor = reached;
             if anchor == target
@@ -812,8 +807,8 @@ impl Sandbox {
         !route.local_window.is_empty()
     }
 
-    /// Pop and return the next validated cardinal `Point` step along `route` from `self.player`,
-    /// transparently refilling the rolling `512 m` corridor A* window as the player travels.
+    /// Pop the next validated cardinal step, extending the live steering
+    /// window only as the player approaches its end.
     pub fn next_corridor_step(&mut self, route: &mut LongHorizonRoute) -> Option<Point> {
         let here = self.player;
         if route.is_finished(here) {
@@ -823,8 +818,8 @@ impl Sandbox {
         if route.local_window.front().copied() == Some(here) {
             route.local_window.pop_front();
         }
-        if route.local_window.len() <= REFILL_LOW_WATERMARK {
-            let _ = self.refill_corridor_window(route, here);
+        if route.local_window.len() <= STEERING_REFILL {
+            let _ = self.refill_corridor_window_up_to(route, here, STEERING_LEAD);
         }
         if route.is_finished(here) {
             route.local_window.clear();
@@ -843,7 +838,7 @@ impl Sandbox {
         }
         // Re-solve local detour around a live obstacle/door or stale corridor window.
         route.local_window.clear();
-        let _ = self.refill_corridor_window(route, here);
+        let _ = self.refill_corridor_window_up_to(route, here, STEERING_LEAD);
         if route.is_finished(here) {
             route.local_window.clear();
             return None;

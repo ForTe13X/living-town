@@ -43,14 +43,12 @@ fn coach_bounds(x: f32) -> (i32, i32) {
 impl RouteMap {
     fn survey(region: &RegionalWorld) -> Self {
         let mut map = Self::default();
-        let mut trace = |line: Line, lane: &[Point]| {
-            for p in lane {
-                map.paint(
-                    line,
-                    Point::new(p.x - 6, p.y - 6),
-                    Point::new(p.x + 6, p.y + 6),
-                );
-            }
+        let mut trace = |line, lane: &[Point]| {
+            map.trace(
+                line,
+                lane.iter()
+                    .map(|p| (Point::new(p.x - 6, p.y - 6), Point::new(p.x + 6, p.y + 6))),
+            );
         };
         for bus in region.bus_loops() {
             trace(Line::Bus(bus.id), &bus.lane);
@@ -59,18 +57,36 @@ impl RouteMap {
             trace(Line::Link(link.id), &link.lane);
         }
         for coach in region.airport_coach_circuits() {
-            for dist in (0..=coach.length_mm()).step_by(8_000) {
+            let neighbourhoods = (0..=coach.length_mm()).step_by(8_000).map(|dist| {
                 let [x, y] = coach.pose(dist as f64).position;
                 let (a, b) = coach_bounds(x);
                 let (c, d) = coach_bounds(y);
-                map.paint(
-                    Line::Coach(coach.airport),
-                    Point::new(a, c),
-                    Point::new(b, d),
-                );
-            }
+                (Point::new(a, c), Point::new(b, d))
+            });
+            map.trace(Line::Coach(coach.airport), neighbourhoods);
         }
         map
+    }
+
+    /// Paint each straight stretch once. Merge only when the union is
+    /// itself a filled rectangle, including when the lane doubles back.
+    fn trace(&mut self, line: Line, mut boxes: impl Iterator<Item = (Point, Point)>) {
+        let Some((mut lo, mut hi)) = boxes.next() else {
+            return;
+        };
+        for (a, b) in boxes {
+            if lo.y == a.y && hi.y == b.y && a.x <= hi.x + 1 && lo.x <= b.x + 1 {
+                lo.x = lo.x.min(a.x);
+                hi.x = hi.x.max(b.x);
+            } else if lo.x == a.x && hi.x == b.x && a.y <= hi.y + 1 && lo.y <= b.y + 1 {
+                lo.y = lo.y.min(a.y);
+                hi.y = hi.y.max(b.y);
+            } else {
+                self.paint(line, lo, hi);
+                (lo, hi) = (a, b);
+            }
+        }
+        self.paint(line, lo, hi);
     }
 
     fn paint(&mut self, line: Line, min: Point, max: Point) {
@@ -183,6 +199,42 @@ impl Sandbox {
 mod tests {
     use super::*;
     use crate::agents::AgentKinematic;
+
+    #[test]
+    fn tracing_turns_reversals_and_gaps_preserves_each_signed_mask() {
+        let line = Line::Bus(Point::new(-2, -4));
+        let mut map = RouteMap::default();
+        let lane = [
+            (-34, 8),
+            (-21, 8),
+            (-22, 8),
+            (-7, 8),
+            (-7, 21),
+            (-7, 14),
+            (-6, 15),
+            (6, 15),
+            (6, 15),
+            (6, -3),
+            (6, -16),
+        ];
+        map.trace(
+            line,
+            lane.iter()
+                .map(|&(x, y)| (Point::new(x - 6, y - 6), Point::new(x + 6, y + 6))),
+        );
+        for y in -26i32..=30 {
+            for x in -42i32..=16 {
+                let covered = lane
+                    .iter()
+                    .any(|&(a, b)| x.abs_diff(a) <= 6 && y.abs_diff(b) <= 6);
+                assert_eq!(
+                    map.near(Point::new(x, y)).next().is_some(),
+                    covered,
+                    "({x},{y})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn masks_match_lane_and_coach_queries_at_chunk_and_rounding_boundaries() {

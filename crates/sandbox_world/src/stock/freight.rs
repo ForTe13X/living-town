@@ -47,6 +47,100 @@ pub(super) fn transit(a: Point, b: Point) -> u64 {
     // Sixteen ticks to load and unload, then eight map metres per world tick.
     16 + (u64::from(a.x.abs_diff(b.x)) + u64::from(a.y.abs_diff(b.y))).div_ceil(8)
 }
+/// A receiving yard has one signed drive and a specific working stop.
+/// A long clock advance may schedule the same run hundreds of times.
+/// Keep its distances for this batch only, and skip the scan altogether
+/// when no truck uses the run. Nothing derived is written into the save.
+pub(super) struct TruckRun<'a> {
+    approach: Pickup<'a>,
+    drive: &'a [Point],
+    bay: Point,
+    times: std::cell::OnceCell<TravelTimes>,
+}
+
+enum Pickup<'a> {
+    Timed(u64),
+    Local {
+        drive: &'a [Point],
+        bay: Point,
+        road: usize,
+    },
+}
+
+struct TravelTimes {
+    approach: u64,
+    unload: u64,
+    exit: u64,
+}
+
+pub(super) const TRUCK_METRES_PER_TICK: u64 = 2;
+
+pub(super) fn route_index(route: &[Point], near: Point) -> usize {
+    route
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, point)| point.x.abs_diff(near.x) + point.y.abs_diff(near.y))
+        .map_or(0, |(index, _)| index)
+}
+
+impl<'a> TruckRun<'a> {
+    pub(super) fn timed(lead: u64, drive: &'a [Point], bay: Point) -> Self {
+        Self {
+            approach: Pickup::Timed(lead),
+            drive,
+            bay,
+            times: Default::default(),
+        }
+    }
+
+    pub(super) fn local(
+        origin: &'a [Point],
+        pickup: Point,
+        road: &[Point],
+        drive: &'a [Point],
+        bay: Point,
+    ) -> Self {
+        Self {
+            approach: Pickup::Local {
+                drive: origin,
+                bay: pickup,
+                road: road.len().saturating_sub(1),
+            },
+            drive,
+            bay,
+            times: Default::default(),
+        }
+    }
+
+    fn times(&self) -> &TravelTimes {
+        self.times.get_or_init(|| {
+            let travel = |metres: usize| (metres as u64).div_ceil(TRUCK_METRES_PER_TICK);
+            let approach = match self.approach {
+                Pickup::Timed(ticks) => ticks,
+                Pickup::Local { drive, bay, road } => {
+                    let tail = drive.len().saturating_sub(route_index(drive, bay) + 1);
+                    2 + travel(tail.saturating_add(road))
+                }
+            };
+            let dock = route_index(self.drive, self.bay);
+            TravelTimes {
+                approach,
+                unload: 2 + travel(dock),
+                exit: 1 + travel(self.drive.len().saturating_sub(dock + 1)),
+            }
+        })
+    }
+
+    pub(super) fn delivery(&self, departed: u64) -> (u64, u64) {
+        let times = self.times();
+        let onsite = departed.saturating_add(times.approach);
+        (onsite, onsite.saturating_add(times.unload))
+    }
+
+    pub(super) fn exit(&self, unloaded: u64) -> u64 {
+        unloaded.saturating_add(self.times().exit)
+    }
+}
 
 impl Sandbox {
     pub fn freight_in_transit(&self) -> &[Shipment] {
@@ -342,6 +436,22 @@ mod overflow_tests;
 mod tests {
     use super::*;
     use worldgen::regional::{FactorySector, SiteKind};
+
+    #[test]
+    fn a_local_run_rounds_the_combined_approach_once_and_keeps_the_first_tied_dock() {
+        let drive = [0, 2, 4, 6, 8].map(|x| Point::new(x, -4));
+        let bay = Point::new(3, -4);
+        let road = [Point::new(8, -4), Point::new(8, -3)];
+        let run = TruckRun::local(&drive, bay, &road, &drive, bay);
+        // Three remaining origin steps and one on the road, then a one-step dock.
+        assert_eq!(run.delivery(10), (14, 17));
+        assert_eq!(run.exit(17), 20);
+        assert_eq!(run.delivery(16), (20, 23));
+        assert_eq!(run.delivery(u64::MAX - 1), (u64::MAX, u64::MAX));
+        let empty = TruckRun::timed(2, &[], bay);
+        assert_eq!(empty.delivery(0), (2, 4));
+        assert_eq!(empty.exit(4), 5);
+    }
 
     #[test]
     fn hardware_board_orders_use_the_signed_reserve_and_respect_its_capacity() {

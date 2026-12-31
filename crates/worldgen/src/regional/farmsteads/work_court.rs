@@ -87,7 +87,7 @@ impl RegionalWorld {
 pub(super) fn fit(
     parcel: &FarmParcel,
     atlas: &RegionAtlas,
-    road_is_reserved: &impl Fn(Point) -> bool,
+    reserved: &[Leg],
     county_roads: &[Leg],
 ) -> Option<FarmWorkCourt> {
     let site = parcel.site();
@@ -116,17 +116,15 @@ pub(super) fn fit(
             let mut highest = 0;
             if !points(area).chain(apron_cells).all(|local| {
                 let point = frame.world(local);
-                let Some(land) = atlas.sample(point) else {
+                let Some((use_kind, height)) = atlas.rural_cover(point) else {
                     return false;
                 };
-                lowest = lowest.min(land.elevation_m);
-                highest = highest.max(land.elevation_m);
-                !land.water
-                    && land.settlement.is_none()
-                    && matches!(land.land_use, LandUse::Cropland | LandUse::Pasture)
-                    && land.elevation_m.abs_diff(grade) <= 3
+                lowest = lowest.min(height);
+                highest = highest.max(height);
+                matches!(use_kind, LandUse::Cropland | LandUse::Pasture)
+                    && height.abs_diff(grade) <= 3
                     && contains(parcel.bounds, point)
-                    && !road_is_reserved(point)
+                    && !reserved.iter().any(|leg| leg.covers(point))
                     && !county_roads.iter().any(|leg| leg.covers(point))
                     // Primary plots start 24 m from the producing shed and
                     // are at most five further Manhattan steps from their

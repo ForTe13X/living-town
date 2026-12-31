@@ -102,6 +102,32 @@ impl RegionAtlas {
         matches!(c.land_use, LandUse::Cropland | LandUse::Pasture).then_some(c.elevation_m)
     }
 
+    /// Guarantee the entire inclusive footprint is unsettled upland, and
+    /// bound its grade. A water or settlement candidate, another terrain
+    /// model or a crossing between noise cells needs the per-tile survey.
+    pub(crate) fn rural_grade_bounds(&self, lo: Point, hi: Point) -> Option<[u16; 2]> {
+        use crate::landscape::noise_bounds;
+        if self.is_pcg_v2()
+            || lo.x > hi.x
+            || lo.y > hi.y
+            || !Self::contains(lo)
+            || !Self::contains(hi)
+            || upland_band(lo.y) != upland_band(hi.y)
+            || self.lakes.iter().any(|lake| lake.may_affect_grade(lo, hi))
+            || bins_between(lo, hi, 0).any(|i| {
+                let bin = &self.bins[i];
+                !bin.settlements.is_empty()
+                    || !bin.rivers.is_empty()
+                    || !bin.inland_bodies.is_empty()
+            })
+        {
+            return None;
+        }
+        let [a, b] = noise_bounds(self.seed, RELIEF, lo, hi, RELIEF_SCALE)?;
+        let [c, d] = noise_bounds(self.seed, RIDGELINE, lo, hi, RIDGELINE_SCALE)?;
+        Some([upland_elevation(lo.y, a, c), upland_elevation(lo.y, b, d)])
+    }
+
     /// Unsettled land including floodplain. Farm access can cross a county
     /// shoulder, and the parcel checks the individual road reservations.
     pub(crate) fn rural_cover(&self, point: Point) -> Option<(LandUse, u16)> {
@@ -156,7 +182,7 @@ impl Ground<'_> {
         let a = self.atlas;
         let point = self.point;
         let water = self.water;
-        if !a.pcg_v2 {
+        if !a.is_pcg_v2() {
             return self.historical_cover(settlement);
         }
         let (cm, cliff_possible) = a.base_height_cm_with_cliff_hint(point);
@@ -165,14 +191,14 @@ impl Ground<'_> {
         let land_use = if water == Water::Channel {
             LandUse::Water
         } else if let Some(town) = settlement
-            && (!a.macro_v2
+            && (!a.is_macro_v2()
                 || distance_squared(point, town.center)
                     <= i64::from(warped_settlement_radius_m(a.seed, town, point)).pow(2))
         {
-            settlement_land_macro(a.seed, a.macro_v2, point, town)
+            settlement_land_macro(a.seed, a.is_macro_v2(), point, town)
         } else if self.on_bank() {
             LandUse::Wetland
-        } else if a.geology_v3 {
+        } else if a.is_geology_v3() {
             use WhittakerBiome::*;
             let b = geology::sample_geology(a.seed, point).biome;
             biome = Some(b);
@@ -185,15 +211,15 @@ impl Ground<'_> {
             }
         } else {
             let climate = a.climate_grid().sample(point);
-            if a.macro_v2 {
+            if a.is_macro_v2() {
                 countryside_macro_v2(a.seed, point, elevation_m, water, &climate)
             } else {
                 countryside_with_climate(a.seed, point, elevation_m, water, &climate)
             }
         };
-        let cutoff = if a.geology_v3 {
+        let cutoff = if a.is_geology_v3() {
             26_000
-        } else if a.macro_v2 {
+        } else if a.is_macro_v2() {
             19_000
         } else {
             3_800
@@ -262,7 +288,7 @@ impl Ground<'_> {
         {
             Terrain::Rock
         } else if open
-            && self.atlas.geology_v3
+            && self.atlas.is_geology_v3()
             && matches!(
                 cover
                     .biome
@@ -308,9 +334,22 @@ mod tests {
             (42, RegionAtlas::new_geology_v3),
         ] {
             let atlas = make(seed);
+            // Exercise the cached representation on the same rivers, lake
+            // banks and settlement boundaries without building a second atlas.
+            let loaded = RegionAtlas::decode_binary(&atlas.encode_binary(), seed, atlas.mode)
+                .expect("restore atlas");
+            if atlas.is_geology_v3() {
+                assert!(loaded.is_macro_v2());
+            }
             let mut observations = [0; 5];
             let mut check = |p: Point| {
                 let s = atlas.sample(p);
+                assert_eq!(loaded.sample(p), s, "restored surface {seed} {p:?}");
+                assert_eq!(
+                    loaded.base_height_cm(p),
+                    atlas.base_height_cm(p),
+                    "restored height {seed} {p:?}"
+                );
                 assert_eq!(
                     atlas.catchment_at(p),
                     s.and_then(|s| s.settlement),
@@ -378,12 +417,29 @@ mod tests {
                     check(p);
                 }
             }
+            let mut bounded = 0;
             for i in 0..2048 {
                 let h = sample(seed, 0x4103, i, 0);
-                check(Point::new(
+                let p = Point::new(
                     REGION_MIN_X + (h % REGION_WIDTH as u64) as i32,
                     REGION_MIN_Y + ((h >> 24) % REGION_HEIGHT as u64) as i32,
-                ));
+                );
+                check(p);
+                let end = Point::new(p.x + 17, p.y + 23);
+                if let Some([low, high]) = atlas.rural_grade_bounds(p, end) {
+                    bounded += 1;
+                    for y in p.y..=end.y {
+                        for x in p.x..=end.x {
+                            let ground = atlas.sample(Point::new(x, y)).unwrap();
+                            assert!(ground.settlement.is_none() && !ground.water);
+                            assert_ne!(ground.land_use, LandUse::Wetland);
+                            assert!((low..=high).contains(&ground.elevation_m));
+                        }
+                    }
+                }
+            }
+            if !atlas.is_pcg_v2() {
+                assert!(bounded > 0);
             }
             assert!(
                 observations.into_iter().all(|n| n > 0),

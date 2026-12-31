@@ -1464,20 +1464,35 @@ impl NonGridTownAtlas {
     }
 
     pub fn point_inside_town_core(&self, point: Point, margin_m: f64) -> bool {
-        let bin = bin_point(point.x, point.y);
+        self.bounds_inside_town_core(point, point, margin_m)
+    }
+
+    /// Check the farthest corner against a single town. Four corners in
+    /// different, overlapping towns would leave untested gaps in between.
+    #[inline]
+    pub(super) fn bounds_inside_town_core(&self, min: Point, max: Point, margin_m: f64) -> bool {
+        let bin = bin_point(min.x, min.y);
         let Some(indices) = self.chunk_towns.get(&bin) else {
             return false;
         };
-        let px = f64::from(point.x);
-        let pz = f64::from(point.y);
         for &idx in indices {
             let town = &self.towns[idx];
             // Cap non-grid town core radius to `actual_graph_r + 32 m` so `is_legacy_building_suppressed`
             // (called with `margin_m = 4.0`) caps cleanly at `actual_graph_r + 36 m` instead of erasing
             // outer `settlement_tracts` / `housing_mix` belts out to `2.5 km` (`#597` Phase B).
             let r = (town.actual_graph_r + 32.0).min(f64::from(town.radius_m)) + margin_m;
-            let dx = px - f64::from(town.center.x);
-            let dz = pz - f64::from(town.center.y);
+            let dx = f64::from(
+                town.center
+                    .x
+                    .abs_diff(min.x)
+                    .max(town.center.x.abs_diff(max.x)),
+            );
+            let dz = f64::from(
+                town.center
+                    .y
+                    .abs_diff(min.y)
+                    .max(town.center.y.abs_diff(max.y)),
+            );
             if dx * dx + dz * dz <= r * r {
                 return true;
             }

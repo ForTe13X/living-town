@@ -96,6 +96,7 @@ impl AgentCircadianCircuit {
         minute: u16,
         wake_min: u16,
         dinner_min: u16,
+        idle_walk: Option<StoreyPosition>,
     ) -> Stop {
         use LifeCycleStage::*;
         use Stop::*;
@@ -113,7 +114,20 @@ impl AgentCircadianCircuit {
                 self.work_slot.map_or(Outside(self.day_anchor), Exact)
             }
             EveningLeisure if minute.abs_diff(dinner_min) <= 30 => Exact(self.home_kitchen),
-            EveningLeisure if rel < 750 && minute < dinner_min.saturating_sub(30) => {
+            // The end of the departure window stops new walks. Continue
+            // to an existing meeting place until dinner or a real errand
+            // intervenes. The caller still checks its current accessibility.
+            EveningLeisure
+                if minute < dinner_min.saturating_sub(30)
+                    && (rel < 750
+                        || idle_walk.is_some_and(|to| {
+                            to.level == 0
+                                && self.outing.is_some_and(|plan| {
+                                    plan.anchor == self.errand_anchor
+                                        && plan.place == Some(to.point)
+                                })
+                        })) =>
+            {
                 Outside(self.errand_anchor)
             }
             EveningLeisure => Exact(home),
@@ -641,6 +655,15 @@ mod tests {
                     assert!(!world.point_on_non_grid_road_surface(stop.point));
                     let saved = world.ensure_circadian_circuit(id);
                     assert_eq!(world.meeting_place(id, &saved, anchor, 1), Some(stop));
+                    let evening = |time, trip| {
+                        saved.scheduled_stop(LifeCycleStage::EveningLeisure, time, 240, 1170, trip)
+                    };
+                    assert!(matches!(evening(989, None), Stop::Outside(_)));
+                    assert!(matches!(evening(990, None), Stop::Exact(_)));
+                    assert!(matches!(evening(990, Some(stop)), Stop::Outside(a) if a == anchor));
+                    assert!(
+                        matches!(evening(1140, Some(stop)), Stop::Exact(at) if at == saved.home_kitchen)
+                    );
                     picked.push((id, stop));
                 }
             }

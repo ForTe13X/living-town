@@ -268,7 +268,7 @@ fn plant_index(kind: PlantKind) -> usize {
         PlantKind::MeadowGrass => 0,
         PlantKind::Wildflower => 1,
         PlantKind::Reed => 2,
-        PlantKind::Fern => 3,
+        PlantKind::Fern => batched_cards::FERN,
     }
 }
 
@@ -1243,21 +1243,6 @@ fn meadow_carpet_mesh(
     let mut batch = Batch::default();
     let mut uv_b: Vec<[f32; 2]> = Vec::new();
     let mut cards = batched_cards::CardBatch::default();
-    let mut push_meadow_card = |base: Vec3, cell, yaw, width, height, root, tip| {
-        if !exclusion.is_excluded_local(base.x, base.z) {
-            cards.patch(
-                cell,
-                base,
-                yaw,
-                [width, height],
-                [
-                    habitat_cover::botanical_card_vertex_tint(root, 0.74),
-                    habitat_cover::botanical_card_vertex_tint(tip, 1.02),
-                ],
-            );
-        }
-    };
-
     // Slender 7-vertex curved parabolic blade (root -> lower arch -> upper arch -> tapered tip)
     // eliminating coarse triangular shard silhouettes while keeping skyward root normals.
     let push_blade = |batch: &mut Batch,
@@ -1666,6 +1651,44 @@ fn meadow_carpet_mesh(
                     let moss_tip = lerp3(pal.forest_tip, pal.warm_tip, warm_n * 0.55);
                     let fern_root = pal.forest_root;
                     let fern_tip = lerp3(pal.forest_tip, pal.cool_tip, warm_n * 0.5);
+                    // Keep one centre across the two visible tiers. Existing
+                    // ecological ferns own their square. The remaining fans
+                    // follow damp patches, with gaps between neighbouring roots.
+                    let shelter = cluster_profile.fern_weight;
+                    let chance = (drift_n * 1.26 + 0.27 * shelter - 0.23).clamp(0., 0.94);
+                    if !roots.has_fern(p) && f32::from((h >> 40) as u8) / 255. < chance {
+                        let offset = |v: u8| (f32::from(v) / 255. - 0.5) * 0.72;
+                        let mut base =
+                            clamp_dry(tile_center, offset((h >> 8) as u8), offset((h >> 16) as u8));
+                        base.y -= 0.008;
+                        if !exclusion.is_excluded_local(base.x, base.z) {
+                            let yaw = TAU * f32::from((h >> 24) as u8) / 256.;
+                            let vigor = f32::from((h >> 48) as u8) / 255.;
+                            let height = (0.22 + 0.22 * drift_n + 0.17 * vigor)
+                                * cluster_profile.height_scale;
+                            let width = 0.31 + height * 0.88;
+                            let light = (0.70 + 0.22 * vigor - 0.18 * canopy_shade).clamp(0.42, 1.);
+                            // The atlas supplies the frond colour. Vary the stand
+                            // and the individual before applying the shared pigment.
+                            let leaf = |tone, ao| {
+                                let [r, g, b, a] =
+                                    habitat_cover::botanical_card_vertex_tint(tone, ao);
+                                [
+                                    r * (0.48 + 0.56 * warm_n),
+                                    g * (0.58 + 0.22 * vigor),
+                                    b * (0.74 - 0.18 * warm_n),
+                                    a,
+                                ]
+                            };
+                            cards.fern(
+                                base,
+                                yaw,
+                                [width, height],
+                                [leaf(fern_root, light * 0.59), leaf(fern_tip, light)],
+                                near,
+                            );
+                        }
+                    }
 
                     if near {
                         // Layer 1: Soft overlapping mossy wood-grass & sorrel ground carpet
@@ -1683,13 +1706,13 @@ fn meadow_carpet_mesh(
                             let yaw = (((th >> 18) & 0xff) as f32 / 255.0) * TAU;
                             let v = ((th >> 26) & 0x3f) as f32 / 63.0;
                             let tall =
-                                (0.13 + 0.14 * v + 0.08 * drift_n) * cluster_profile.height_scale;
+                                (0.105 + 0.12 * v + 0.057 * drift_n) * cluster_profile.height_scale;
                             for b in 0..3 {
                                 let bh_hash = th.rotate_right((b as u32) * 9 + 5);
                                 let j_yaw = ((bh_hash & 0x3f) as f32 / 63.0 - 0.5) * 0.90;
                                 let jx = (((bh_hash >> 6) & 0x1f) as f32 / 31.0 - 0.5) * 0.16;
                                 let jz = (((bh_hash >> 11) & 0x1f) as f32 / 31.0 - 0.5) * 0.16;
-                                let bw = 0.028 + ((bh_hash >> 16) & 0x1f) as f32 / 31.0 * 0.022;
+                                let bw = 0.014 + ((bh_hash >> 16) & 0x1f) as f32 / 31.0 * 0.018;
                                 push_blade(
                                     &mut batch,
                                     &mut uv_b,
@@ -1704,47 +1727,7 @@ fn meadow_carpet_mesh(
                                 );
                             }
                         }
-                        // Layer 2: Lush arching radial fern rosettes clustered in damp fBM glades
-                        // (enriched under `MotherTreeUnderstory` canopy shade).
-                        let fern_thresh =
-                            (0.48 - 0.18 * cluster_profile.fern_weight).clamp(0.28, 0.48);
-                        if drift_n > fern_thresh {
-                            let rosettes = if drift_n > 0.62 || cluster_profile.fern_weight > 0.85 {
-                                2
-                            } else {
-                                1
-                            };
-                            for r in 0..rosettes {
-                                let rh = h.rotate_right((r as u32) * 19 + 11);
-                                let ox = ((rh & 0xff) as f32 / 255.0 - 0.5) * 0.90;
-                                let oz = (((rh >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.90;
-                                let mut base = tile_center + Vec3::new(ox, 0.0, oz);
-                                base.y = safe_height(base.x, base.z) - 0.008;
-                                let base_yaw = (((rh >> 16) & 0xff) as f32 / 255.0) * TAU;
-                                let tall = (0.25
-                                    + 0.24 * drift_n
-                                    + (((rh >> 24) & 31) as f32 / 31.0) * 0.11)
-                                    * cluster_profile.height_scale;
-                                for b in 0..6 {
-                                    let fyaw =
-                                        base_yaw + b as f32 * (TAU / 6.0) + (b & 1) as f32 * 0.14;
-                                    let fh = tall * if b & 1 == 0 { 1.0 } else { 0.78 };
-                                    push_blade(
-                                        &mut batch,
-                                        &mut uv_b,
-                                        base,
-                                        fyaw,
-                                        0.165,
-                                        fh,
-                                        fh * 0.88,
-                                        0.85,
-                                        fern_root,
-                                        fern_tip,
-                                    );
-                                }
-                            }
-                        }
-                        // Layer 3: Subtle woodland anemone / wild white blossoms (dormant in Winter).
+                        // Wood anemones above the moss in open summer patches.
                         if season != sandbox_world::Season::Winter
                             && flower_n > 0.67
                             && h.is_multiple_of(2)
@@ -1773,19 +1756,6 @@ fn meadow_carpet_mesh(
                                 );
                             }
                         }
-                    } else if (lx + lz) & 1 == 0 {
-                        let base_yaw = ((h >> 16) & 0xff) as f32 / 255.0 * TAU;
-                        let mut base = clamp_dry(tile_center, 0.0, 0.0);
-                        base.y -= 0.01;
-                        push_meadow_card(
-                            base,
-                            3,
-                            base_yaw,
-                            0.74,
-                            0.32 + 0.14 * drift_n,
-                            fern_root,
-                            fern_tip,
-                        );
                     }
                 }
                 Terrain::Sand => {
@@ -1831,15 +1801,18 @@ fn meadow_carpet_mesh(
                         if warped_w < 4.5 && drift_n > 0.28 {
                             let mut base = clamp_dry(tile_center, 0.0, 0.0);
                             base.y -= 0.01;
-                            push_meadow_card(
-                                base,
-                                2,
-                                warm_n * TAU,
-                                0.68,
-                                0.42 + 0.24 * drift_n,
-                                sedge_root,
-                                sedge_tip,
-                            );
+                            if !exclusion.is_excluded_local(base.x, base.z) {
+                                cards.patch(
+                                    2,
+                                    base,
+                                    warm_n * TAU,
+                                    [0.68, 0.42 + 0.24 * drift_n],
+                                    [
+                                        habitat_cover::botanical_card_vertex_tint(sedge_root, 0.74),
+                                        habitat_cover::botanical_card_vertex_tint(sedge_tip, 1.02),
+                                    ],
+                                );
+                            }
                         }
                         continue;
                     }
@@ -2069,6 +2042,21 @@ fn meadow_carpet_mesh(
             }
         }
     }
+    habitat_cover::append_floor(
+        &mut swath::Meadow {
+            batch: &mut batch,
+            wind: &mut uv_b,
+            mask: exclusion,
+        },
+        &roots.floor,
+        coord,
+        lod,
+        |x, z| {
+            let (ground, occupied) = at_grid(x, z);
+            !occupied && !is_hard_edge(ground)
+        },
+        safe_height,
+    );
     let blades_mesh = (!batch.indices.is_empty()).then(|| blade_mesh(batch, uv_b));
     (blades_mesh, cards)
 }
@@ -2474,9 +2462,9 @@ pub(crate) fn build_outdoor_prep_cpu(
         }
         _ => None,
     };
-    let mut highstreet_cover_mesh = highstreet_cover
-        .as_ref()
-        .and_then(|cover| highstreet_cover::mesh(cover, coord, fixture_tier, excluded_tile));
+    let mut highstreet_cover_mesh = highstreet_cover.as_ref().and_then(|cover| {
+        highstreet_cover::mesh(cover, coord, fixture_tier, excluded_tile, terrain_height)
+    });
     if let Some(mesh) = highstreet_cover_mesh.as_mut() {
         polish_grass_cover_mesh(mesh, season);
         pack_blades(mesh);

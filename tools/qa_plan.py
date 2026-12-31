@@ -49,9 +49,11 @@ _ROOFLINE = "qa_tier2_polyglot_roofline"
 _CLIENT_METRICS = "qa_tier1_consolidated_gates"
 # These are the two large libraries shared by the terrain, simulation and
 # client checks. Reuse one test artifact per library across all selections.
-# Keep their optimization level and leave dev and release profiles alone.
+# Optimize the generator used by every region test. Keep debug assertions
+# and overflow checks, and leave the dev and release profiles alone.
 _SIM_TEST = (
     "--config", "profile.test.package.worldgen.debug=0",
+    "--config", "profile.test.package.worldgen.opt-level=2",
     "--config", "profile.test.package.sandbox_world.debug=0",
 )
 
@@ -183,10 +185,9 @@ def build_verify_steps(
                 timeout_s=8 * 3600,
             )
         )
-        for key, directory, pattern in (
-            ("pipeline", "tools", "test_pipeline*.py"),
-            ("fittings", "tools/houdini", "test_*.py"),
-        ):
+        # Houdini scripts use their own import root. All other tool suites,
+        # including the subprocess audit, share one discovery pass.
+        for key, directory in (("pipeline", "tools"), ("fittings", "tools/houdini")):
             steps.append(
                 StepSpec(
                     f"workspace.{key}",
@@ -201,7 +202,7 @@ def build_verify_steps(
                         "-s",
                         directory,
                         "-p",
-                        pattern,
+                        "test_*.py",
                     ],
                 )
             )
@@ -340,7 +341,10 @@ def measure_tests(spec: StepSpec, output: str) -> tuple[dict, str]:
         ran = int(counts[-1]) - ignored
         if not re.search(r"^OK(?:$| \()", output, re.MULTILINE) or ran < 1:
             return {}, "No successful Python test run"
-        return {"passed": ran, "ignored": ignored, "failed": 0, "targets": 1}, ""
+        return {
+            "passed": ran, "ignored": ignored, "failed": 0,
+            "targets": 1, "matches": {},
+        }, ""
     if spec.cmd[:2] != ["cargo", "test"]:
         return {}, ""
     summaries = _SUMMARY.findall(output)

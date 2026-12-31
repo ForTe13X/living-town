@@ -1042,8 +1042,10 @@ impl Sandbox {
         world
     }
 
-    fn from_source(generator: WorldSource) -> Self {
-        let mut world = Self::from_shared_source(std::sync::Arc::new(generator));
+    /// Start a fresh game from an owned or shared procedural world. Simulations
+    /// may share the immutable generator but never inventories, agents or saves.
+    pub fn from_source(generator: impl Into<std::sync::Arc<WorldSource>>) -> Self {
+        let mut world = Self::from_shared_source(generator.into());
         if matches!(world.worldgen(), WorldSource::Region(_)) {
             world.ensure_farcamp_wave();
         }
@@ -1440,7 +1442,10 @@ impl Sandbox {
     /// granite parapet, or raised brick/stone tree planter bed).
     #[inline]
     pub fn is_raised_plaza_obstacle(&self, world_xz: [f32; 2]) -> bool {
-        !self.sample_plaza_or_terrace_surface(world_xz).walkable
+        match self.worldgen() {
+            WorldSource::Expedition(_) => false,
+            WorldSource::Region(region) => region.is_raised_plaza_obstacle(world_xz),
+        }
     }
 
     /// `Q-011` (`v51` Option 3a): aggregate verification summary of outer rural village & farmland
@@ -1493,10 +1498,23 @@ impl Sandbox {
     /// raised civic plazas/terraces, third-place/variant/NTS/Q-010/Q-011 footprints, and a `2 m`
     /// safety buffer around all active building pads and exterior cellar stairwells.
     pub fn is_wild_fauna_tile_allowed(&self, pt: Point) -> bool {
+        self.wild_land_at(pt, || self.tile(pt))
+    }
+
+    fn wild_land_at(&self, pt: Point, ground: impl FnOnce() -> Tile) -> bool {
         if !pt.in_bounds() {
             return false;
         }
-        let tile = self.tile(pt);
+        // Reject a whole urban reserve before building a cold terrain
+        // chunk or checking each cell in the habitat clearance buffer.
+        if let WorldSource::Region(region) = self.worldgen()
+            && region.features().non_grid_towns
+            && (region.point_inside_non_grid_town_core(pt)
+                || region.point_inside_non_grid_vehicle_lane(pt))
+        {
+            return false;
+        }
+        let tile = ground();
         if tile.feature.is_some()
             || matches!(
                 tile.terrain,
@@ -1511,7 +1529,7 @@ impl Sandbox {
             return false;
         }
         if self.effective_building_id_at(pt).is_some()
-            || self.is_indoor_or_building_tile(pt)
+            || self.is_non_grid_door_or_interior(pt)
             || self.is_blocked_by_non_grid_building(pt)
         {
             return false;
@@ -1542,12 +1560,6 @@ impl Sandbox {
 
         if let WorldSource::Region(region) = self.worldgen() {
             let rf = region.features();
-            if rf.non_grid_towns
-                && (region.point_inside_non_grid_town_core(pt)
-                    || region.point_inside_non_grid_vehicle_lane(pt))
-            {
-                return false;
-            }
             let coord = pt.chunk();
             if region
                 .corner_commons_in_chunk(coord)
@@ -4497,6 +4509,12 @@ impl Sandbox {
     /// `TierSim`, economy, households, cross-address social, wildlife, livestock pastures,
     /// and perception) without clock-vs-tick drift.
     pub fn step_living_world(&mut self, ticks: u64) {
+        self.step_living_world_with(ticks, |_| {});
+    }
+
+    // An observer samples the same integrated slices as play. It cannot
+    // change their size or intervene between motion and the other systems.
+    fn step_living_world_with(&mut self, ticks: u64, mut after_slice: impl FnMut(&Self)) {
         if ticks == 0 {
             return;
         }
@@ -4511,6 +4529,7 @@ impl Sandbox {
             remaining -= slice;
             self.step_environment(slice);
             self.step_living_world_inner(slice);
+            after_slice(self);
         }
     }
 }

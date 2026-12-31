@@ -5,6 +5,14 @@ use bevy::{
     prelude::*,
 };
 
+pub(super) const FERN: usize = 3;
+
+// This cell is a sunlit yellow-green scan. Apply one material correction
+// to the wind accents, ecological patches and folded woodland fans alike.
+fn frond([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    [r * 0.42, g * 0.94, b * 1.06, a]
+}
+
 #[derive(Default)]
 pub(super) struct CardBatch {
     positions: Vec<[f32; 3]>,
@@ -23,10 +31,15 @@ pub(super) fn prototype(cell: usize) -> Mesh {
 
 impl CardBatch {
     pub(super) fn push(&mut self, cell: usize, pose: Option<Transform>) {
+        let [root, tip] = if cell == FERN {
+            [0.39, 0.67]
+        } else {
+            [0.6, 1.]
+        };
         self.emit(
             cell,
             pose.unwrap_or(Transform::IDENTITY),
-            [[0.6, 0.6, 0.6, 1.], [1.; 4]],
+            [[root, root, root, 1.], [tip, tip, tip, 1.]],
             1.,
         );
     }
@@ -45,7 +58,58 @@ impl CardBatch {
         self.emit(cell, pose, colors, (height / 0.45).clamp(0.25, 1.));
     }
 
+    /// One root, two fans of fronds. Close views add a bend on the same
+    /// stems without changing their base, tip, atlas footprint or gust phase.
+    pub(super) fn fern(
+        &mut self,
+        base: Vec3,
+        yaw: f32,
+        [width, height]: [f32; 2],
+        [root, tip]: [[f32; 4]; 2],
+        near: bool,
+    ) {
+        let [root, tip] = [root, tip].map(frond);
+        let rotation = Quat::from_rotation_y(-yaw);
+        let flex = (height / 0.55).clamp(0.3, 1.);
+        let segments = if near { 2 } else { 1 };
+        let soil = 0.9655;
+        for (plane, axis) in [Vec3::X, Vec3::Z].into_iter().enumerate() {
+            let side = rotation * axis;
+            let forward = side.cross(Vec3::Y);
+            let reach = height * if plane == 0 { 1.0 } else { 0.88 };
+            for row in 0..=segments {
+                let t = row as f32 / segments as f32;
+                // Narrow at the stalks, arched outwards at the shoulder.
+                let span = width * (0.54 + 0.46 * t + 0.65 * t * (1. - t));
+                let rise = reach * t;
+                let center = base + Vec3::Y * rise + forward * (height * 0.4 * t * t);
+                let pigment = std::array::from_fn(|i| root[i] + t * (tip[i] - root[i]));
+                let i = self.positions.len() as u32;
+                for sign in [-1., 1.] {
+                    self.positions
+                        .push((center + side * sign * span * 0.5).to_array());
+                    self.normals.push(
+                        (Vec3::Y + (side * sign + forward) * 0.30 * t)
+                            .normalize()
+                            .to_array(),
+                    );
+                    self.colors.push(pigment);
+                    self.uv.push([0.75 + sign * 0.2485, soil - 0.464 * t]);
+                    self.uv_b.push([flex * t, rise]);
+                }
+                if row > 0 {
+                    self.indices.extend([i - 2, i - 1, i + 1, i - 2, i + 1, i]);
+                }
+            }
+        }
+    }
+
     fn emit(&mut self, cell: usize, pose: Transform, [root, tip]: [[f32; 4]; 2], flex: f32) {
+        let [root, tip] = if cell == FERN {
+            [root, tip].map(frond)
+        } else {
+            [root, tip]
+        };
         let left = (cell % 2) as f32 * 0.5 + 0.0015;
         let top = (cell / 2) as f32 * 0.5 + 0.0015;
         // The lower margin of every prairie atlas cell is transparent.
@@ -102,6 +166,41 @@ impl CardBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn woodland_fans_keep_roots_tips_and_wind_when_the_fold_is_removed() {
+        let root = Vec3::new(-9.4, 3.82, 11.2);
+        for i in 0..24 {
+            let make = |near| {
+                let mut batch = CardBatch::default();
+                batch.fern(
+                    root,
+                    i as f32 * 0.28,
+                    [0.68, 0.44],
+                    [[0.43; 4], [0.72; 4]],
+                    near,
+                );
+                batch
+            };
+            let high = make(true);
+            let low = make(false);
+            assert_eq!((high.indices.len(), low.indices.len()), (24, 12));
+            for (i, &j) in [0, 1, 4, 5, 6, 7, 10, 11].iter().enumerate() {
+                assert_eq!(high.positions[j], low.positions[i]);
+                assert_eq!(high.uv_b[j], low.uv_b[i]);
+                assert_eq!(high.uv[j], low.uv[i]);
+            }
+            for f in high.positions.chunks_exact(6) {
+                let base = (Vec3::from(f[0]) + Vec3::from(f[1])) * 0.5;
+                assert!(base.distance(root) < 1e-5);
+            }
+            for ((&pos, &[bend, rise]), uv) in high.positions.iter().zip(&high.uv_b).zip(&high.uv) {
+                assert!(uv.iter().all(|&a| (0.5..1.).contains(&a)));
+                assert!((pos[1] - root.y - rise).abs() < 1e-5);
+                assert_eq!(bend == 0., rise == 0.);
+            }
+        }
+    }
 
     #[test]
     fn static_cards_keep_atlas_cells_and_chunk_local_ground_anchors() {

@@ -59,9 +59,18 @@ impl Sandbox {
         let destination = self.routines.journeys.get(&id).map(|j| j.destination);
         let continuing =
             |site, stand| previous == Some(site) && destination.is_none_or(|d| d == stand);
-        let free = |world: &Sandbox, ad: &AdvertisedAffordance| {
-            world.ai_affordances().available(ad, now, Some(id))
-                && traffic.can_approach(ad, id, now)
+        // A neighbour's claim outlives their scheduled wash by the recovery
+        // margin. Discount it only while walking to an existing stop. Both
+        // starting a trip and using the fitting require actual availability.
+        let free = |world: &Sandbox, ad: &AdvertisedAffordance, site, stand| {
+            let check_at = if here != stand && continuing(site, stand) {
+                now.saturating_add(u64::from(distance(here, stand)))
+                    .saturating_add(SERVICE_CLAIM_GRACE_TICKS)
+            } else {
+                now
+            };
+            world.ai_affordances().available(ad, check_at, Some(id))
+                && traffic.can_approach(ad, id, check_at)
                 && (!ad.requires_power || world.building_has_power(ad.building))
         };
         let mut fitted = false;
@@ -70,7 +79,7 @@ impl Sandbox {
                 .filter_map(|ad| {
                     let stand = self.home_side(id, ad)?;
                     fitted = true;
-                    free(self, ad).then_some(Stop {
+                    free(self, ad, home.point, stand).then_some(Stop {
                         site: home.point,
                         stand,
                         fixture: ad.at,
@@ -111,10 +120,9 @@ impl Sandbox {
             {
                 return None;
             }
-            let ad = self
-                .ai_affordances()
-                .at_position(post.fixture)
-                .find(|ad| ad.building == site && ad.kind == post.kind && free(self, ad))?;
+            let ad = self.ai_affordances().at_position(post.fixture).find(|ad| {
+                ad.building == site && ad.kind == post.kind && free(self, ad, site, post.at)
+            })?;
             let price = player_parity::default_fixture_cost_cents(
                 PlayerFixtureActionKind::LaundryWash,
                 Some(FacilityRole::Laundromat),

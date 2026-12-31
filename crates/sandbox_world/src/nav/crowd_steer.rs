@@ -240,86 +240,70 @@ fn unpack_storey_occ_key(key: u64) -> StoreyPosition {
 }
 
 #[inline(always)]
-fn occ_fib_slot(key: u64, shift: u32) -> usize {
-    let mixed = key ^ (key >> 25);
-    (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+fn first_probe(key: u64, shift: u32) -> usize {
+    // The fields start 25 bits apart. Pack the fractional strides
+    // 1/p, 1/p² (p³ = p + 1) and 1/φ into 25, 25 and 14 bits so one
+    // multiply disperses a lattice without folding X into Y on diagonals.
+    (key.wrapping_mul(0xc13f_a9c8_f086_e78d) >> shift) as usize
 }
 
-/// Zero-allocation O(1)-reset generation-stamped flat open-addressed tile occupancy table.
-///
-/// Interleaved 16-byte single-cache-line slot (`val` + `key` co-located in the same 64 B line).
-///
-/// `val` packs:
-/// - bits `0..16`: XOR of occupant indices. When a crowd thins to one, this is
-///   the remaining slot regardless of departure order. One shard has at most 65,536 slots.
-/// - bits `16..32`: `count` (`u16`; `0` = tombstone within the current `epoch_gen`)
-/// - bits `32..64`: `epoch_gen` (`u32` frame epoch; `!= self.epoch_gen` means empty slot!)
-#[repr(C)]
+/// The lookup key, occupancy and line leader fit together in 16 bytes.
+/// A zero key is never a packed position. A zero priority means unclaimed.
 #[derive(Clone, Copy, Debug, Default)]
 struct OccSlot {
-    val: u64,
     key: u64,
+    first: u16,
+    occupant_xor: u16,
+    // A shard has up to 65,536 slots. A slot index fits in u16 but
+    // counting everyone at one location needs a seventeenth bit.
+    state: u32,
+}
+
+impl OccSlot {
+    const PRIORITY: u32 = 1 << 17;
+
+    fn count(self) -> u32 {
+        self.state & (Self::PRIORITY - 1)
+    }
+
+    fn has_claim(self) -> bool {
+        self.state >= Self::PRIORITY
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct FlatTileOccTable {
     slots: Vec<OccSlot>,
-    next_in_line: Vec<u32>,
-    epoch_gen: u32,
 }
 
 impl FlatTileOccTable {
     fn prepare(&mut self, agent_count: usize) {
         let needed = (agent_count.saturating_mul(4)).max(256).next_power_of_two();
-        if self.slots.len() < needed {
-            self.slots.clear();
-            self.slots.resize(needed, OccSlot::default());
-            self.next_in_line.resize(needed, u32::MAX);
-            self.epoch_gen = 1;
-            return;
-        }
-        self.epoch_gen = self.epoch_gen.wrapping_add(1);
-        if self.epoch_gen == 0 {
-            self.slots.fill(OccSlot::default());
-            self.epoch_gen = 1;
-        }
-    }
-
-    #[inline(always)]
-    fn pack_val(epoch_gen: u32, count: u16, occupant_xor: usize) -> u64 {
-        (u64::from(epoch_gen) << 32) | (u64::from(count) << 16) | ((occupant_xor as u64) & 0xFFFF)
+        // Each actor contributes at most one origin and one chosen
+        // destination. Even with collisions, at least half the table is free.
+        self.slots.clear();
+        self.slots.resize(needed, OccSlot::default());
     }
 
     #[inline(always)]
     fn add_occupant(&mut self, pos: StoreyPosition, slot_idx: usize) -> u32 {
-        let slot = self.slot_for(pack_storey_occ_key(pos));
-        let val = self.slots[slot].val;
-        let occupants = (val & 0xFFFF) as usize ^ slot_idx;
-        let count = ((val >> 16) as u16).saturating_add(1);
-        self.slots[slot].val = Self::pack_val(self.epoch_gen, count, occupants);
+        let key = pack_storey_occ_key(pos);
+        let slot = self.lookup(key);
+        let entry = &mut self.slots[slot];
+        // XOR identifies the last occupant regardless of departure order.
+        entry.key = key;
+        entry.occupant_xor ^= slot_idx as u16;
+        entry.state += 1;
         slot as u32
     }
 
-    /// Slots keep their keys for the whole minute. Origins and proposed
-    /// destinations together take at most half the table.
     #[inline(always)]
-    fn slot_for(&mut self, key: u64) -> usize {
-        let len = self.slots.len();
-        let mask = len - 1;
-        let shift = 64 - len.trailing_zeros();
-        let cur_gen = self.epoch_gen;
-        let mut slot = occ_fib_slot(key, shift) & mask;
+    fn lookup(&self, key: u64) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut slot = first_probe(key, 64 - self.slots.len().trailing_zeros()) & mask;
         loop {
-            let entry = self.slots[slot];
-            if ((entry.val >> 32) as u32) != cur_gen {
-                self.slots[slot] = OccSlot {
-                    val: Self::pack_val(cur_gen, 0, 0),
-                    key,
-                };
-                self.next_in_line[slot] = u32::MAX;
-                return slot;
-            }
-            if entry.key == key {
+            let tag = self.slots[slot].key;
+            if tag == 0 || tag == key {
                 return slot;
             }
             slot = (slot + 1) & mask;
@@ -328,52 +312,28 @@ impl FlatTileOccTable {
 
     #[inline(always)]
     fn decrement_at_slot(&mut self, slot: usize, slot_idx: usize) {
+        let entry = &mut self.slots[slot];
+        entry.occupant_xor ^= slot_idx as u16;
+        entry.state -= 1;
+    }
+
+    #[inline(always)]
+    fn get_key_slot(&self, key: u64) -> Option<(u32, usize, u32)> {
+        let slot = self.lookup(key);
         let entry = self.slots[slot];
-        let cur_gen = self.epoch_gen;
-        if ((entry.val >> 32) as u32) == cur_gen {
-            let cnt = ((entry.val >> 16) & 0xFFFF) as u16;
-            if cnt <= 1 {
-                self.slots[slot].val = Self::pack_val(cur_gen, 0, 0);
-            } else {
-                let occupants = (entry.val & 0xFFFF) as usize ^ slot_idx;
-                self.slots[slot].val = Self::pack_val(cur_gen, cnt - 1, occupants);
-            }
-        }
+        (entry.count() != 0).then_some((slot as u32, entry.occupant_xor as usize, entry.count()))
     }
 
     #[inline(always)]
-    fn get_key_slot(&self, key: u64) -> Option<(u32, usize, u16)> {
-        let len = self.slots.len();
-        let mask = len - 1;
-        let shift = 64 - len.trailing_zeros();
-        let cur_gen = self.epoch_gen;
-        let mut slot = occ_fib_slot(key, shift) & mask;
-        loop {
-            let entry = self.slots[slot];
-            if ((entry.val >> 32) as u32) != cur_gen {
-                return None;
-            }
-            let cnt = ((entry.val >> 16) & 0xFFFF) as u16;
-            if cnt > 0 && entry.key == key {
-                return Some((slot as u32, (entry.val & 0xFFFF) as usize, cnt));
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    #[inline(always)]
-    fn slot_count(&self, slot: u32) -> u16 {
-        let entry = self.slots[slot as usize];
-        if ((entry.val >> 32) as u32) == self.epoch_gen {
-            ((entry.val >> 16) & 0xFFFF) as u16
-        } else {
-            0
-        }
+    fn slot_count(&self, slot: u32) -> u32 {
+        self.slots[slot as usize].count()
     }
 
     #[inline(always)]
     fn set_slot_single(&mut self, slot: u32, slot_idx: usize) {
-        self.slots[slot as usize].val = Self::pack_val(self.epoch_gen, 1, slot_idx);
+        let entry = &mut self.slots[slot as usize];
+        entry.occupant_xor = slot_idx as u16;
+        entry.state = 1;
     }
 
     #[inline(always)]
@@ -419,6 +379,32 @@ impl CrowdSteerScratch {
         self.desired_keys[index] != 0 && self.moved_epoch[index] != self.epoch
     }
 
+    /// Claim only after validating a move. A claim is not an occupant, so
+    /// the remaining walkers see the unchanged start-of-minute positions.
+    #[inline(always)]
+    fn propose(&mut self, idx: usize, wait: u8, key: u64) {
+        let slot = self.tile_occ.lookup(key);
+        self.propose_at(idx, wait, key, slot);
+    }
+
+    #[inline(always)]
+    fn propose_at(&mut self, idx: usize, wait: u8, key: u64, slot: usize) {
+        self.desired_keys[idx] = key;
+        self.active_movers.push(idx as u32);
+        let cell = &mut self.tile_occ.slots[slot];
+        if cell.state == 0 {
+            self.next_movers.push(slot as u32);
+        }
+        // Actor order breaks ties. Include zero-tick waits but reserve
+        // zero priority for a place that no one requested.
+        let priority = (u32::from(wait) + 1) * OccSlot::PRIORITY;
+        if cell.state < priority {
+            cell.key = key;
+            cell.first = idx as u16;
+            cell.state = cell.count() | priority;
+        }
+    }
+
     /// Each admitted step competes for exactly one place, including
     /// vertical moves. A newly vacated place releases its own follower.
     /// Each person can move once, independent of crowd size or ID order.
@@ -428,24 +414,9 @@ impl CrowdSteerScratch {
         mut release: impl FnMut(usize, StoreyPosition, StoreyPosition),
     ) -> usize {
         let occ = &mut self.tile_occ;
-        self.next_movers.clear();
-        for &id in &self.active_movers {
-            let idx = id as usize;
-            let slot = occ.slot_for(self.desired_keys[idx]);
-            let first = occ.next_in_line[slot];
-            if first == u32::MAX {
-                if occ.slot_count(slot as u32) == 0 {
-                    self.next_movers.push(slot as u32);
-                }
-            } else if kinematics[first as usize].blocked_ticks >= kinematics[idx].blocked_ticks {
-                // Equal waits preserve the store's stable actor order.
-                continue;
-            }
-            occ.next_in_line[slot] = id;
-        }
         let mut n = 0;
         while let Some(target) = self.next_movers.pop() {
-            let idx = occ.next_in_line[target as usize] as usize;
+            let idx = occ.slots[target as usize].first as usize;
             debug_assert_ne!(self.moved_epoch[idx], self.epoch);
             debug_assert_eq!(occ.slot_count(target), 0);
             let from = self.home_occ_slot[idx];
@@ -468,7 +439,7 @@ impl CrowdSteerScratch {
             n += 1;
 
             occ.decrement_at_slot(from as usize, idx);
-            if occ.slot_count(from) == 0 && occ.next_in_line[from as usize] != u32::MAX {
+            if occ.slot_count(from) == 0 && occ.slots[from as usize].has_claim() {
                 self.next_movers.push(from);
             }
         }
@@ -550,8 +521,8 @@ impl CrowdSteerScratch {
     /// Current heap capacity in bytes held by this scratch instance (`0` reallocation growth check).
     pub fn heap_capacity_bytes(&self) -> usize {
         self.tile_occ.slots.capacity() * std::mem::size_of::<OccSlot>()
-            + self.tile_occ.next_in_line.capacity() * 4
             + self.home_occ_slot.capacity() * 4
+            + self.may_hold_slot.capacity() * size_of::<bool>()
             + self.desired_keys.capacity() * 8
             + self.moved_epoch.capacity() * 4
             + self.active_movers.capacity() * 4
@@ -789,8 +760,7 @@ pub(crate) fn step_resident_movements(
             // A stair can end at the same (x,y) on another floor, or
             // at the far end of a flight. Reserve its signed landing.
             if edge.from.point == here && edge.from.level == k.level && edge.to.point == goal {
-                scratch.desired_keys[idx] = pack_storey_occ_key(edge.to);
-                scratch.active_movers.push(idx as u32);
+                scratch.propose(idx, k.blocked_ticks, pack_storey_occ_key(edge.to));
             } else {
                 scratch.desired_keys[idx] = 0;
             }
@@ -813,8 +783,8 @@ pub(crate) fn step_resident_movements(
         // neighbors (`md_next < md_here`) can ever be chosen or recorded as `fallback_key`.
         if k.blocked_ticks < 2 && !has_vehicles {
             if dx == 0 || dy == 0 {
-                // Single progress direction: whether vacant (`chosen_key`) or occupied (`fallback_key`),
-                // `pick_key` is unconditionally `first_key` when traversable & non-doorway (0 hash probes!).
+                // Only one direction makes progress. Record the claim
+                // directly, even when that place is currently occupied.
                 let first_pt = if dy < 0 {
                     Point::new(here.x, here.y - 1)
                 } else if dx > 0 {
@@ -833,8 +803,7 @@ pub(crate) fn step_resident_movements(
                         && can_traverse(actor(idx), cur_pos, first_pos)
                     {
                         let first_key = pack_storey_occ_key(first_pos);
-                        scratch.desired_keys[idx] = first_key;
-                        scratch.active_movers.push(idx as u32);
+                        scratch.propose(idx, k.blocked_ticks, first_key);
                         continue;
                     }
                 }
@@ -873,18 +842,19 @@ pub(crate) fn step_resident_movements(
                     && can_traverse(actor(idx), cur_pos, pos2)
                 {
                     let k1 = pack_storey_occ_key(pos1);
-                    let pick = if !scratch.tile_occ.contains_key(k1) {
-                        k1
+                    let first = scratch.tile_occ.lookup(k1);
+                    let (pick, slot) = if scratch.tile_occ.slots[first].count() == 0 {
+                        (k1, first)
                     } else {
                         let k2 = pack_storey_occ_key(pos2);
-                        if !scratch.tile_occ.contains_key(k2) {
-                            k2
+                        let second = scratch.tile_occ.lookup(k2);
+                        if scratch.tile_occ.slots[second].count() == 0 {
+                            (k2, second)
                         } else {
-                            k1
+                            (k1, first)
                         }
                     };
-                    scratch.desired_keys[idx] = pick;
-                    scratch.active_movers.push(idx as u32);
+                    scratch.propose_at(idx, k.blocked_ticks, pick, slot);
                     continue;
                 }
             }
@@ -1003,10 +973,10 @@ pub(crate) fn step_resident_movements(
         } else {
             fallback_key
         };
-        scratch.desired_keys[idx] = pick_key;
         if pick_key != 0 {
-            scratch.active_movers.push(idx as u32);
+            scratch.propose(idx, k.blocked_ticks, pick_key);
         } else {
+            scratch.desired_keys[idx] = 0;
             k.blocked_ticks = k.blocked_ticks.saturating_add(1);
         }
     }
@@ -1380,7 +1350,7 @@ mod tests {
         for locked in [false, true] {
             let mut line = [
                 walker(-1, 0, 1, 0, 0),
-                walker(0, -1, 0, 1, 4),
+                walker(0, -1, 0, 1, u8::MAX),
                 walker(0, 0, 1, 0, 1),
                 walker(0, 0, 0, 1, 0),
                 walker(0, -2, 0, 1, 1),
@@ -1408,16 +1378,19 @@ mod tests {
     #[test]
     fn departures_keep_the_remaining_occupant_identifiable() {
         let mut grid = FlatTileOccTable::default();
-        grid.prepare(3);
+        grid.prepare(crate::agents::MAX_SIM_AGENTS);
         let at = StoreyPosition {
             point: Point::new(-333, 944),
             level: -1,
         };
         let slot = grid.add_occupant(at, 0);
-        grid.add_occupant(at, 31);
-        grid.add_occupant(at, 65_535);
-        grid.decrement_at_slot(slot as usize, 0);
-        grid.decrement_at_slot(slot as usize, 31);
+        for id in 1..crate::agents::MAX_SIM_AGENTS {
+            assert_eq!(grid.add_occupant(at, id), slot);
+        }
+        assert_eq!(grid.slot_count(slot), 65_536);
+        for id in 0..crate::agents::MAX_SIM_AGENTS - 1 {
+            grid.decrement_at_slot(slot as usize, id);
+        }
         assert_eq!(
             grid.get_key_slot(pack_storey_occ_key(at)),
             Some((slot, 65_535, 1))

@@ -1053,7 +1053,7 @@ fn build_outer_rural_ring_for_town(
                 // Verify the new rural lane keeps >= 1.8 m clearance from all existing urban OBBs!
                 let clears_urban = placed_obbs.iter().all(|&obb| {
                     let f = RigidInteriorFrame::new(obb);
-                    obb_min_distance_to_ribbon(&f, &lane) - f64::from(lane.curb.half_width_m)
+                    lane.footprint_distance(&f, true) - f64::from(lane.curb.half_width_m)
                         >= Q010_MIN_ROAD_CLEARANCE_M
                 });
                 if !clears_urban {
@@ -1372,29 +1372,18 @@ fn try_place_outer_rural_compound(
 
     // Minimum carriageway clearance (>= 1.8 m) across ALL urban spline ribbons and rural lanes.
     let mut min_clearance = f64::INFINITY;
-    for r in urban_ribbons {
-        let c = obb_min_distance_to_ribbon(&frame, r) - f64::from(r.curb.half_width_m);
-        min_clearance = min_clearance.min(c);
-        if let Some(p_obb) = porch_obb {
-            let pf = RigidInteriorFrame::new(p_obb);
-            let pc = obb_min_distance_to_ribbon(&pf, r) - f64::from(r.curb.half_width_m);
-            min_clearance = min_clearance.min(pc);
-        }
-    }
-    for r in rural_lanes {
-        let c = obb_min_distance_to_ribbon(&frame, r) - f64::from(r.curb.half_width_m);
-        min_clearance = min_clearance.min(c);
-        if let Some(p_obb) = porch_obb {
-            let pf = RigidInteriorFrame::new(p_obb);
-            let pc = obb_min_distance_to_ribbon(&pf, r) - f64::from(r.curb.half_width_m);
-            min_clearance = min_clearance.min(pc);
+    let porch = porch_obb.map(RigidInteriorFrame::new);
+    for r in urban_ribbons.iter().copied().chain(rural_lanes) {
+        for body in std::iter::once(&frame).chain(porch.as_ref()) {
+            let clearance = r.footprint_distance(body, true) - f64::from(r.curb.half_width_m);
+            if clearance < Q010_MIN_ROAD_CLEARANCE_M {
+                return None;
+            }
+            min_clearance = min_clearance.min(clearance);
         }
     }
     if !min_clearance.is_finite() {
         min_clearance = 12.0;
-    }
-    if min_clearance < Q010_MIN_ROAD_CLEARANCE_M {
-        return None;
     }
 
     let elev_m = sample_ground_elevation_m(atlas_ref, center);
@@ -2256,7 +2245,7 @@ fn try_place_outer_rural_crop_plot(
         }
         let mut min_clr = f64::INFINITY;
         for r in urban_ribbons.iter().copied().chain(rural_lanes.iter()) {
-            let d = obb_min_distance_to_ribbon(&pf, r) - r.curb.total_corridor_half_width_m();
+            let d = r.footprint_distance(&pf, true) - r.curb.total_corridor_half_width_m();
             if d < Q010_MIN_ROAD_CLEARANCE_M {
                 return None;
             }
@@ -2355,39 +2344,6 @@ fn sample_ground_elevation_m(atlas: &RegionAtlas, pt: [f64; 2]) -> f32 {
     } else {
         0.0
     }
-}
-
-fn point_to_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let abx = b[0] - a[0];
-    let abz = b[1] - a[1];
-    let ab_len2 = abx * abx + abz * abz;
-    if ab_len2 <= 1.0e-9 {
-        return (p[0] - a[0]).hypot(p[1] - a[1]);
-    }
-    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * abz) / ab_len2).clamp(0.0, 1.0);
-    (p[0] - (a[0] + abx * t)).hypot(p[1] - (a[1] + abz * t))
-}
-
-fn obb_min_distance_to_ribbon(frame: &RigidInteriorFrame, ribbon: &SplineRoadRibbon) -> f64 {
-    let corners = frame.corners_world();
-    let mut best = ribbon.distance_to_centerline(frame.obb.center);
-    for c in corners {
-        best = best.min(ribbon.distance_to_centerline(c));
-    }
-    for i in 0..4 {
-        let a = corners[i];
-        let b = corners[(i + 1) % 4];
-        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        best = best.min(ribbon.distance_to_centerline(mid));
-    }
-    // Also check ribbon sample distance against OBB edges so short segments never cut a long Barn wall.
-    for s in &ribbon.samples {
-        let sp = [s.pos[0], s.pos[2]];
-        for i in 0..4 {
-            best = best.min(point_to_segment_dist(sp, corners[i], corners[(i + 1) % 4]));
-        }
-    }
-    best
 }
 
 fn build_rural_catmull_rom_lane(
@@ -2570,136 +2526,10 @@ fn catmull_rom_centripetal(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::regional::REGION_GENERATOR_VERSION;
 
-    #[test]
-    fn q011_outer_rural_village_interiors_cover_all_24_v300_towns_with_zero_overlaps() {
-        // Note: uncontended `< 10.0 s` cold `RegionalWorld::new_v2(42)` wall-clock benchmark
-        // is enforced in `tests/q011_outer_rural.rs` (since `--lib` runs ~20 `RegionalWorld`
-        // tests concurrently on the shared Rayon pool).
-        let world = RegionalWorld::new_v2(42).expect("v300 RegionalWorld::new_v2(42)");
-
-        let t_rural = Instant::now();
-        let summary = world.q011_rural_interior_summary();
-        let lazy_build_ms = t_rural.elapsed().as_secs_f64() * 1000.0;
-        println!(
-            "Q011_SUMMARY towns={} interiors={} lanes={} sockets={} chains={} overlaps={} portal_err_mm={:.4} ag_err_mm={:.4} fillet_gap_mm={:.4} max_draws={} lazy_ms={lazy_build_ms:.2}",
-            summary.towns_covered,
-            summary.outer_rural_interior_count,
-            summary.rural_lane_ribbon_count,
-            summary.agricultural_socket_count,
-            summary.conserved_town_chains,
-            summary.pairwise_obb_overlaps,
-            summary.max_portal_socket_error_mm,
-            summary.max_ag_socket_error_mm,
-            summary.max_fillet_endpoint_gap_mm,
-            summary.max_town_ring3_draw_calls,
-        );
-
-        assert!(summary.enabled);
-        assert_eq!(
-            summary.towns_covered, 24,
-            "must cover all 24 default v300 towns"
-        );
-        assert_eq!(summary.streaming_batch_count, 24);
-        assert_eq!(summary.homestead_count, 24);
-        assert_eq!(summary.timber_barn_count, 24);
-        assert_eq!(summary.granary_silo_count, 24);
-        assert_eq!(summary.general_store_count, 24);
-        assert_eq!(summary.outer_rural_interior_count, 96);
-        assert_eq!(summary.agricultural_socket_count, 96);
-        assert_eq!(summary.conserved_town_chains, 24);
-        assert!(summary.total_room_zones >= 96 * 4);
-        assert!(summary.total_fixture_count >= 96 * 4);
-        assert_eq!(summary.max_portal_socket_error_mm, 0.0);
-        assert_eq!(summary.max_ag_socket_error_mm, 0.0);
-        assert_eq!(summary.max_fillet_endpoint_gap_mm, 0.0);
-        assert!(summary.max_lane_grade_pct <= Q010_MAX_SPLINE_GRADE_PCT);
-        assert!(summary.min_road_clearance_m >= Q010_MIN_ROAD_CLEARANCE_M);
-        assert_eq!(summary.pairwise_obb_overlaps, 0);
-        assert!(summary.all_can_round_corner_ok);
-        assert!(summary.within_ring3_draw_budget);
-        assert!(summary.max_town_ring3_draw_calls <= Q010_MAX_RING3_DRAWS);
-
-        // Verify 24-town streaming batch descriptors & chunk-level streaming views for bevy_client.
-        let batches = world.town_streaming_batch_descriptors_24();
-        assert_eq!(batches.len(), 24);
-        for (idx, batch) in batches.iter().enumerate() {
-            assert_eq!(usize::from(batch.town_index), idx);
-            if batch.settlement_kind >= SettlementKind::Town {
-                assert!(!batch.urban_spline_ribbon_ids.is_empty());
-            }
-            assert!(
-                !batch.urban_spline_ribbon_ids.is_empty()
-                    || !batch.rural_lane_ribbon_ids.is_empty()
-            );
-            assert_eq!(batch.outer_rural_interior_ids.len(), 4);
-            assert_eq!(batch.agricultural_socket_ids.len(), 4);
-            assert_eq!(batch.conserved_daily_ag_flow_units, 24);
-            assert!(!batch.covered_chunks.is_empty());
-            assert!(batch.merged_ring3_draw_calls <= Q010_MAX_RING3_DRAWS);
-
-            // Check conserved agricultural socket chain 0 -> 1 -> 2 -> 3 for every town.
-            let socks = world
-                .outer_rural_village_atlas()
-                .agricultural_sockets_for_settlement(batch.settlement_id);
-            assert_eq!(socks.len(), 4);
-            for st in 0..4 {
-                assert_eq!(usize::from(socks[st].flow_stage), st);
-                assert_eq!(socks[st].conserved_daily_flow_units, 24);
-                let expected_next = socks.get(st + 1).map(|n| n.socket_id);
-                assert_eq!(socks[st].next_custody_socket_id, expected_next);
-            }
-        }
-
-        // Verify chunk streaming query hits real outer rural interiors.
-        let sample_b = &world.outer_rural_village_atlas().rural_interiors()[0];
-        let view = world.chunk_streaming_batch_view(sample_b.owner_chunk());
-        assert!(!view.is_empty());
-        assert!(view.rural_interiors.iter().any(|r| r.id == sample_b.id));
-
-        // Verify v52 Priority 1: 24 TimberBarn +3.20 m haylofts + ladders + 4-stage multi-season crops!
-        assert_eq!(summary.hayloft_barn_count, 24);
-        assert_eq!(summary.hayloft_bale_socket_count, 72);
-        assert_eq!(summary.max_hayloft_socket_error_mm, 0.0);
-        assert_eq!(summary.hayloft_sat_overlaps, 0);
-        assert!(summary.all_hayloft_ladders_traversable);
-        assert_eq!(summary.crop_plot_count, 48);
-
-        let atlas = world.outer_rural_village_atlas();
-        let spring = atlas.evaluate_all_crop_plots(95);
-        let summer = atlas.evaluate_all_crop_plots(195);
-        let autumn = atlas.evaluate_all_crop_plots(275);
-        let winter = atlas.evaluate_all_crop_plots(15);
-        assert!(
-            spring
-                .iter()
-                .all(|p| p.stage == CropGrowthStage::SpringSeedling
-                    && p.harvestable_yield_units == 0)
-        );
-        assert!(
-            summer
-                .iter()
-                .all(|p| p.stage == CropGrowthStage::SummerCanopy && p.harvestable_yield_units > 0)
-        );
-        assert!(
-            autumn
-                .iter()
-                .all(|p| p.stage == CropGrowthStage::AutumnGoldenHarvest
-                    && p.harvestable_yield_units >= 32)
-        );
-        assert!(
-            winter
-                .iter()
-                .all(|p| p.stage == CropGrowthStage::WinterStubbleFallow
-                    && p.harvestable_yield_units == 0)
-        );
-        assert!(autumn[0].visual.stem_height_m > summer[0].visual.stem_height_m);
-        assert!(summer[0].visual.stem_height_m > spring[0].visual.stem_height_m);
-    }
+    // The v300 assertions share their cold region in tests/v300_towns.
 
     #[test]
     fn q011_disabled_on_frozen_v215_preserving_exact_determinism() {

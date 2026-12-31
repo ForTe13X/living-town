@@ -447,7 +447,7 @@ impl SplineRoadRibbon {
         for w in self.samples.windows(2) {
             let a = [w[0].pos[0], w[0].pos[2]];
             let b = [w[1].pos[0], w[1].pos[2]];
-            best = best.min(point_to_segment_dist(pt, a, b));
+            best = nearer(best, segment_offset(pt, a, b));
         }
         best
     }
@@ -818,11 +818,9 @@ impl UrbanRibbonAtlas {
         Self::default()
     }
 
-    /// Deterministically build P6.5 rotated interiors & P6.6 spline road ribbons for default
-    /// `v300` / `v400` towns. Purely sequential (zero Rayon inside `OnceLock`).
-    pub(crate) fn build_default_towns(world: &RegionalWorld) -> Self {
+    pub(super) fn default_towns(world: &RegionalWorld) -> Vec<Settlement> {
         if !world.features.pcg_v2 {
-            return Self::empty();
+            return Vec::new();
         }
         let mut towns: Vec<Settlement> = world
             .atlas
@@ -833,6 +831,46 @@ impl UrbanRibbonAtlas {
             .collect();
         towns.sort_unstable_by_key(|s| (Reverse(s.kind), s.id));
         towns.truncate(MAX_DEFAULT_TOWNS);
+        towns
+    }
+
+    /// Parcel admission and spacing reset at each town. The global sequence
+    /// numbers identify plans, but never participate in placement. Reuse a
+    /// finished atlas if available and keep local sequence numbers private.
+    pub(super) fn visit_patios(
+        world: &RegionalWorld,
+        town: Settlement,
+        mut emit: impl FnMut(OrientedBox, RotatedInteriorArchetype),
+    ) {
+        let mut local = Self::default();
+        let plans = world.default_urban_ribbons.get().unwrap_or_else(|| {
+            let (mut roads, mut junctions, mut sites) = (1, 1, 1);
+            build_town_ribbons_and_interiors(
+                world,
+                town,
+                &mut local,
+                &mut roads,
+                &mut junctions,
+                &mut sites,
+            );
+            &local
+        });
+        for plan in plans.interiors() {
+            if plan.settlement_id == town.id
+                && let Some(patio) = plan.patio_obb
+            {
+                emit(patio, plan.archetype);
+            }
+        }
+    }
+
+    /// Deterministically build P6.5 rotated interiors & P6.6 spline road ribbons for default
+    /// `v300` / `v400` towns. Purely sequential (zero Rayon inside `OnceLock`).
+    pub(crate) fn build_default_towns(world: &RegionalWorld) -> Self {
+        if !world.features.pcg_v2 {
+            return Self::empty();
+        }
+        let towns = Self::default_towns(world);
 
         let mut atlas = Self::default();
         let mut next_ribbon_id = 1_u64;
@@ -1614,7 +1652,7 @@ fn build_town_ribbons_and_interiors(
                 let min_clearance = town_ribbons
                     .iter()
                     .map(|r| {
-                        let c_dist = obb_min_distance_to_ribbon(&frame, r);
+                        let c_dist = r.footprint_distance(&frame, false);
                         c_dist - f64::from(r.curb.half_width_m)
                     })
                     .fold(f64::INFINITY, f64::min);
@@ -2213,36 +2251,90 @@ fn sample_ground_elevation_m(atlas: &RegionAtlas, pt: [f64; 2]) -> f32 {
     }
 }
 
-fn point_to_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+fn segment_offset(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     let abx = b[0] - a[0];
     let abz = b[1] - a[1];
     let ab_len2 = abx * abx + abz * abz;
     if ab_len2 <= 1.0e-9 {
-        return (p[0] - a[0]).hypot(p[1] - a[1]);
+        return [p[0] - a[0], p[1] - a[1]];
     }
     let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * abz) / ab_len2).clamp(0.0, 1.0);
-    let qx = a[0] + abx * t;
-    let qz = a[1] + abz * t;
-    (p[0] - qx).hypot(p[1] - qz)
+    [p[0] - (a[0] + abx * t), p[1] - (a[1] + abz * t)]
 }
 
-fn obb_min_distance_to_ribbon(frame: &RigidInteriorFrame, ribbon: &SplineRoadRibbon) -> f64 {
-    let corners = frame.corners_world();
-    let mut best = ribbon.distance_to_centerline(frame.obb.center);
-    for c in corners {
-        best = best.min(ribbon.distance_to_centerline(c));
+fn point_to_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let [x, z] = segment_offset(p, a, b);
+    x.hypot(z)
+}
+
+#[inline]
+fn nearer(best: f64, [dx, dz]: [f64; 2]) -> f64 {
+    // Evaluate the original hypot at every possible improvement, including
+    // ties within rounding error in the squared comparison.
+    if dx * dx + dz * dz > best * best * (1. + 8. * f64::EPSILON) {
+        best
+    } else {
+        best.min(dx.hypot(dz))
     }
-    for i in 0..4 {
-        let a = corners[i];
-        let b = corners[(i + 1) % 4];
-        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        best = best.min(ribbon.distance_to_centerline(mid));
+}
+
+impl SplineRoadRibbon {
+    /// The urban survey tests the centre, corners and wall midpoints.
+    /// Long rural walls additionally need the road samples against each edge.
+    pub(super) fn footprint_distance(&self, frame: &RigidInteriorFrame, check_walls: bool) -> f64 {
+        let center = frame.obb.center;
+        let corners = frame.corners_world();
+        let edges: [_; 4] = std::array::from_fn(|i| (corners[i], corners[(i + 1) % 4]));
+        let midpoints = edges.map(|(a, b)| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
+        let xz = |s: &SplineRoadSample| [s.pos[0], s.pos[2]];
+        let mut best = self.distance_to_centerline(center);
+        // An L1 radius encloses every orientation of the hull. If the
+        // entire segment is outside it by more than the best known gap,
+        // none of the eight remaining projections can improve that gap.
+        let radius = frame.obb.half_extents[0] + frame.obb.half_extents[1] + 1.0e-7;
+        for pair in self.samples.windows(2) {
+            let a = xz(&pair[0]);
+            let b = xz(&pair[1]);
+            let reach = best + radius;
+            if (0..2)
+                .any(|i| a[i].min(b[i]) > center[i] + reach || a[i].max(b[i]) < center[i] - reach)
+            {
+                continue;
+            }
+            for p in corners.into_iter().chain(midpoints) {
+                best = nearer(best, segment_offset(p, a, b));
+            }
+        }
+        if check_walls {
+            for s in &self.samples {
+                let p = xz(s);
+                if (p[0] - center[0]).abs().max((p[1] - center[1]).abs()) > best + radius {
+                    continue;
+                }
+                for (a, b) in edges {
+                    best = nearer(best, segment_offset(p, a, b));
+                }
+            }
+        }
+        best
     }
-    best
 }
 
 /// Exact 2D Separating Axis Theorem (SAT) overlap test for two `OrientedBox` footprints.
 pub fn obb_overlaps_sat(a: OrientedBox, b: OrientedBox, pad_m: f64) -> bool {
+    // Reject disjoint enclosing squares before computing either rotation.
+    let reach = (a.half_extents[0] + pad_m).abs()
+        + (a.half_extents[1] + pad_m).abs()
+        + b.half_extents[0].abs()
+        + b.half_extents[1].abs()
+        + 1.0e-7;
+    if (a.center[0] - b.center[0])
+        .abs()
+        .max((a.center[1] - b.center[1]).abs())
+        > reach
+    {
+        return false;
+    }
     let fa = RigidInteriorFrame::new(OrientedBox {
         half_extents: [a.half_extents[0] + pad_m, a.half_extents[1] + pad_m],
         ..a
@@ -2296,9 +2388,8 @@ mod wave4_paving_and_wear_tests {
         assert!((rad_front - rad_side).abs() < 1.0e-6);
     }
 
-    #[test]
-    fn spline_lane_wear_boosts_at_controlled_junctions_and_clears_crosswalks() {
-        let ribbon = SplineRoadRibbon {
+    fn straight_arterial() -> SplineRoadRibbon {
+        SplineRoadRibbon {
             id: 7,
             settlement_id: 1,
             tier: RoadTier::Arterial,
@@ -2331,7 +2422,31 @@ mod wave4_paving_and_wear_tests {
             c1_min_tangent_dot: 1.0,
             start_junction: Some(10),
             end_junction: Some(11),
-        };
+        }
+    }
+
+    #[test]
+    fn rural_clearance_detects_a_lane_ending_between_wall_probes() {
+        let mut lane = straight_arterial();
+        // The repeated endpoint is also a zero-length segment.
+        lane.samples.insert(0, lane.samples[0]);
+        for angle_rad in [0.22_f64, 0.49, 0.88] {
+            let (s, c) = angle_rad.sin_cos();
+            // The road end is 3.5 m along the wall from its midpoint
+            // and 2.25 m outside it. The lane then diverges.
+            let frame = RigidInteriorFrame::new(OrientedBox {
+                center: [-3.5 * c - 6.25 * s, -3.5 * s + 6.25 * c],
+                half_extents: [12., 4.],
+                angle_rad,
+            });
+            assert!(lane.footprint_distance(&frame, false) > 2.25);
+            assert!((lane.footprint_distance(&frame, true) - 2.25).abs() < 1.0e-9);
+        }
+    }
+
+    #[test]
+    fn spline_lane_wear_boosts_at_controlled_junctions_and_clears_crosswalks() {
+        let ribbon = straight_arterial();
         // Arterial half_width = 6.0 -> lane centre sits at +-3.0 m laterally.
         let near_junc = ribbon.evaluate_lane_wear(4.0, 3.0, false);
         let mid_block = ribbon.evaluate_lane_wear(40.0, 3.0, false);

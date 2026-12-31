@@ -12,6 +12,8 @@
 //!    - Exact zero-sum `i64` cent conservation & `SpoilageLedger` item conservation
 //! 3. Player `AgentId(0)` fixture parity across all 9 `PlayerFixtureActionKind`s & budgeted live tick.
 
+use super::{county, lifetime, v400};
+
 use std::collections::BTreeSet;
 
 use sandbox_world::{
@@ -20,32 +22,10 @@ use sandbox_world::{
     ai::affordances::AffordanceKind,
     economy::FacilityRole,
     economy::accounts::AccountId,
-    lifetime_track::LifetimeTrackHarness,
     needs::DesireTag,
     stock::ItemKind,
 };
-use worldgen::{
-    Point,
-    regional::{PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION, WorldFeatures},
-    storeys::StoreyPosition,
-};
-
-fn build_v400_non_grid_world(seed: u64) -> Sandbox {
-    let mut features = WorldFeatures::for_version(PCG_V3_REGION_GENERATOR_VERSION);
-    features.pcg_v2 = true;
-    features.venues_v2 = true;
-    features.non_grid_towns = true;
-    Sandbox::new_region_with_features(seed, PCG_V3_REGION_GENERATOR_VERSION, features)
-        .expect("v400 non-grid regional world")
-}
-
-fn build_v300_world(seed: u64) -> Sandbox {
-    let mut features = WorldFeatures::for_version(PCG_V2_REGION_GENERATOR_VERSION);
-    features.pcg_v2 = true;
-    features.venues_v2 = true;
-    Sandbox::new_region_with_features(seed, PCG_V2_REGION_GENERATOR_VERSION, features)
-        .expect("v300 regional world")
-}
+use worldgen::{Point, storeys::StoreyPosition};
 
 fn run_24h_cohort_gate(label: &str, mut world: Sandbox) {
     world.populate_regional_living_world(160);
@@ -92,55 +72,7 @@ fn run_24h_cohort_gate(label: &str, mut world: Sandbox) {
 
     // 2. Run full 24h circadian day (1,440 min in 15-min slices) tracking 12 stratified residents.
     let cohort = world.household_ledger().cohort_sample(12);
-    assert!(cohort.len() >= 8, "{label}: expected >= 8 cohort residents");
-    let mut harness = LifetimeTrackHarness::new(cohort.clone());
-    world.set_clock_minute_of_day(6 * 60 + 15);
-    let _ = harness.observe_world(&world);
-
-    for slice_idx in 0..96 {
-        // Mirror `--lifetime-track` camera checkpoints by promoting cohort homes into Tier 0/1
-        // (and activating `active_interior()` with interior doors & roommate overnight overlap!).
-        if slice_idx % 12 == 0 {
-            let rep = &cohort[(slice_idx / 12) % cohort.len()];
-            let _ = world.teleport_to_storey(rep.home);
-        }
-        world.step_living_world(15);
-        let _ = harness.observe_world(&world);
-    }
-
-    let report = harness.build_report();
-    assert_eq!(
-        report.total_anomalies, 0,
-        "{label}: expected 0 lifetime-track anomalies over 24h, got {:?}",
-        report.anomalies
-    );
-    assert!(
-        report.residents.iter().all(|r| r.teleport_jumps == 0),
-        "{label}: detected TeleportJump anomalies: {:?}",
-        report
-            .residents
-            .iter()
-            .filter(|r| r.teleport_jumps > 0)
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        report.residents.iter().all(|r| r.indoor_samples > 0),
-        "{label}: 100% of cohort residents must have indoor_samples > 0, got {:?}",
-        report
-            .residents
-            .iter()
-            .map(|r| (&r.resident_name, r.indoor_samples, r.outdoor_samples))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        report.residents.iter().all(|r| r.distinct_tiles >= 12),
-        "{label}: every cohort resident must traverse >= 12 distinct tiles, got {:?}",
-        report
-            .residents
-            .iter()
-            .map(|r| (&r.resident_name, r.distinct_tiles))
-            .collect::<Vec<_>>()
-    );
+    let report = lifetime::observe(label, &mut world, &cohort, 6 * 60 + 15, 1, Some(180));
     assert!(
         report.residents.iter().all(|r| r.max_fatigue > 0),
         "{label}: every cohort resident must experience circadian fatigue"
@@ -206,13 +138,13 @@ fn run_24h_cohort_gate(label: &str, mut world: Sandbox) {
 
 #[test]
 fn wave5_24h_v300_and_v400_non_grid_cohorts_zero_anomalies_zero_teleports_100pct_indoor() {
-    run_24h_cohort_gate("v300-seed42", build_v300_world(42));
-    run_24h_cohort_gate("v400-non-grid-seed42", build_v400_non_grid_world(42));
+    run_24h_cohort_gate("v300-seed42", county());
+    run_24h_cohort_gate("v400-non-grid-seed42", v400(42, false));
 }
 
 #[test]
 fn wave5_closed_loop_supply_chain_wages_toiletry_retail_and_freight_adaptation() {
-    let mut world = build_v300_world(42);
+    let mut world = county();
     world.populate_regional_living_world(120);
 
     let total_cents_before = world.economy().accounts.total_cents_issued;

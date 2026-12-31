@@ -7,6 +7,28 @@ use std::collections::BTreeSet;
 use worldgen::regional::RegionalWorld;
 
 #[test]
+fn only_discretionary_trips_anticipate_a_drink_on_a_long_walk() {
+    for approach in [0, 1, 58, 60, 90, 240, u32::MAX] {
+        for may_drink in [false, true] {
+            assert_eq!(restroom_threshold(approach, true, may_drink), 72);
+        }
+    }
+    assert_eq!(restroom_threshold(58, false, true), 71);
+    assert_eq!(restroom_threshold(60, false, false), 70);
+    assert_eq!(restroom_threshold(60, false, true), 52);
+    assert_eq!(restroom_threshold(u32::MAX, false, true), 40);
+}
+
+#[test]
+fn a_table_en_route_must_beat_both_the_walk_and_actual_urgency() {
+    let interval = CharacterDrivesPacked::BLADDER_TICKS as u32;
+    assert!(can_finish_meal(2 * interval, 12 * interval, 69));
+    assert!(!can_finish_meal(2 * interval + 1, 12 * interval, 69));
+    assert!(!can_finish_meal(interval, interval, 40));
+    assert!(!can_finish_meal(0, interval, 72));
+}
+
+#[test]
 fn a_carried_drink_can_finish_before_the_trip_to_a_private_toilet() {
     let mut storeys = BTreeSet::new();
     for (version, seed, item, action) in [

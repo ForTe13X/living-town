@@ -114,19 +114,25 @@ impl SideStreets {
                     block.rect.max.y + reach,
                 ))
                 .key;
-            let mut sensitive_sites = Vec::new();
-            for y in a.y..=z.y {
-                for x in a.x..=z.x {
-                    let block = district.block(Point::new(x, y));
-                    sensitive_sites.extend(
-                        self.original_frontages(world, district, block, anchor)
-                            .iter()
-                            .copied()
-                            .filter(|&lot| sensitive(lot))
-                            .map(center_of),
-                    );
-                }
-            }
+            // Context is an exclusion, so the first qualifying neighbour is
+            // conclusive. Check the local block first, then move outwards.
+            let nearby = std::cell::LazyCell::new(|| {
+                let mut keys: Vec<_> = (a.y..=z.y)
+                    .flat_map(|y| (a.x..=z.x).map(move |x| Point::new(x, y)))
+                    .collect();
+                keys.sort_unstable_by_key(|&key| distance_squared(key, block.key));
+                keys
+            });
+            let near_business = |at: Point| {
+                nearby.iter().any(|&key| {
+                    self.original_frontages(world, district, district.block(key), anchor)
+                        .iter()
+                        .any(|&lot| {
+                            sensitive(lot)
+                                && distance_squared(center_of(lot), at) <= i64::from(CONTEXT).pow(2)
+                        })
+                })
+            };
             let yards = world
                 .zoning
                 .as_ref()
@@ -174,10 +180,7 @@ impl SideStreets {
                         continue;
                     };
                     let center = center_of(candidate);
-                    if sensitive_sites
-                        .iter()
-                        .any(|&p| distance_squared(p, center) <= i64::from(CONTEXT).pow(2))
-                        || self.near_special(center)
+                    if self.near_special(center)
                         || world.frontage_zone_at(door) != Some(FrontageZone::Residential)
                     {
                         continue;
@@ -230,6 +233,7 @@ impl SideStreets {
                         && !crossed_drive
                         && !blocks_old_approach
                         && world.riparian_frontage_fits(district, candidate)
+                        && !near_business(center)
                         && clear_site(world, district, block, anchor, candidate, street_x)
                     {
                         admitted.push(candidate);

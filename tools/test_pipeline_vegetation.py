@@ -111,6 +111,19 @@ class VegetationAccounting(unittest.TestCase):
         run["unfocused_samples"] = 5
         self.assertIsNone(focused_budget(run, 60))
 
+    def test_terrain_backlog_is_matched_before_ranking_focused_intervals(self):
+        run = dict(frame_interval_us={"samples": 5}, unfocused_samples=1,
+                   focused_intervals_us=[10_001, 7_000, 8_000, 10_000],
+                   focused_terrain_pending=[4, None, 0, 1])
+        groups = focused_budget(run, 100)["by_terrain"]
+        self.assertEqual(groups["busy"]["over_budget_pct"], 50)
+        self.assertEqual(groups["busy"]["p50_us"], 10_000)
+        self.assertEqual(groups["unknown"]["max_us"], 7_000)
+        self.assertEqual(groups["idle"]["max_us"], 8_000)
+        for bad in ([0], [1, 0, 0, -1], [0, 1, 2, False]):
+            with self.assertRaises(ValueError):
+                focused_budget(dict(run, focused_terrain_pending=bad), 100)
+
     def test_hypothetical_population_cannot_enlarge_the_resident_pool(self):
         limits = dict(outer_tile_area_m2=250_000, outer_slots=3, outer_cells_per_tile=8,
                       outer_triangles_per_tile=100, outer_bytes_per_tile=1024, shared_atlas_bytes=512)

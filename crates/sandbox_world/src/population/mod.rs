@@ -61,14 +61,17 @@ impl Sandbox {
         // chunks. They already occupy housing and count toward the goal.
         let target_active = self.agents.len() + (target_agents - present);
         let first = self.households.households.len();
-        let mut district = District::survey(self, target_agents);
+        let (mut district, habitat) = rayon::join(
+            || District::survey(self, target_agents),
+            || (first == 0).then(|| self.survey_wildlife(self.player)),
+        );
         district.move_in(self, target_active);
         let indexed = district.open_facilities(self);
         district.employ(self, first, indexed);
         self.seed_economy_baseline(25_000);
         self.spawn_household_commute_vehicles(first);
-        if first == 0 {
-            self.seed_wildlife_around(self.player);
+        if let Some(survey) = habitat {
+            self.settle_wildlife(survey);
         }
         if matches!(self.worldgen(), WorldSource::Region(_)) {
             self.ensure_farcamp_wave();

@@ -610,6 +610,16 @@ pub struct ContinuumCell {
 }
 
 impl ContinuumCell {
+    fn retain_granules(&mut self, ambient: f32) -> bool {
+        let active =
+            self.granular_h_m.abs() > 1e-6 || (self.pore_wetness_01 - ambient).abs() > 1e-5;
+        if !active {
+            self.granular_h_m = 0.0;
+            self.pore_wetness_01 = ambient;
+        }
+        active
+    }
+
     #[inline]
     pub fn to_le_bytes_16(self) -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -1165,6 +1175,32 @@ impl ToroidalContinuumField {
         bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
     }
 
+    /// Copy only the occupancy mask. Yield live tile spans in storage order
+    /// so a caller can update the cells in place or sum them in the same
+    /// order as a dense scan. Each u64 contains four rows of sixteen tiles.
+    fn active_rows(&self) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + use<> {
+        let mask = self.active_tiles;
+        let span = self.tile_span;
+        (0..MACRO_TILES_PER_SIDE)
+            .filter_map(move |z| {
+                let row = (mask[z / 4] >> ((z % 4) * MACRO_TILES_PER_SIDE)) as u16;
+                (row != 0).then_some((z * span, row))
+            })
+            .flat_map(move |(z0, row)| {
+                (z0..z0 + span).flat_map(move |z| {
+                    let mut bits = row;
+                    std::iter::from_fn(move || {
+                        if bits == 0 {
+                            return None;
+                        }
+                        let start = bits.trailing_zeros() as usize * span;
+                        bits &= bits - 1;
+                        Some((z, start..start + span))
+                    })
+                })
+            })
+    }
+
     #[inline]
     fn mark_toroidal_cell_and_halo(bits: &mut [u64; 4], tx: usize, tz: usize, tile_span: usize) {
         let mtx = tx / tile_span;
@@ -1377,26 +1413,12 @@ impl ToroidalContinuumField {
         let wet_alpha = continuum_healing_alpha(self.wetness_relax_rate_per_s, dt);
         let ambient = self.ambient_wetness_01;
 
-        for word_idx in 0..4 {
-            let mut word = self.active_tiles[word_idx];
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                let tile_idx = (word_idx << 6) + bit;
-                let mtz = tile_idx / MACRO_TILES_PER_SIDE;
-                let mtx = tile_idx % MACRO_TILES_PER_SIDE;
-                let z0 = mtz * self.tile_span;
-                let x0 = mtx * self.tile_span;
-                for tz in z0..(z0 + self.tile_span) {
-                    let row = tz * self.grid_n;
-                    for tx in x0..(x0 + self.tile_span) {
-                        let c = &mut self.cells[row + tx];
-                        c.granular_h_m *= retain;
-                        c.pore_wetness_01 = (c.pore_wetness_01
-                            + (ambient - c.pore_wetness_01) * wet_alpha)
-                            .clamp(0.0, 1.0);
-                    }
-                }
+        for (z, xs) in self.active_rows() {
+            let base = z * self.grid_n;
+            for c in &mut self.cells[base + xs.start..base + xs.end] {
+                c.granular_h_m *= retain;
+                c.pore_wetness_01 =
+                    (c.pore_wetness_01 + (ambient - c.pore_wetness_01) * wet_alpha).clamp(0.0, 1.0);
             }
         }
     }
@@ -1530,24 +1552,29 @@ impl ToroidalContinuumField {
             return;
         }
 
-        // Pass 1: Snapshot `wave_h_m` on active tiles (and any 1-cell halo border) so the 9-point
-        // stencil is 100% order-independent and matches the parallel GPU compute shader 1:1.
-        for word_idx in 0..4 {
-            let mut word = self.active_tiles[word_idx];
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                let tile_idx = (word_idx << 6) + bit;
-                let mtz = tile_idx / MACRO_TILES_PER_SIDE;
-                let mtx = tile_idx % MACRO_TILES_PER_SIDE;
-                let z0 = mtz * self.tile_span;
-                let x0 = mtx * self.tile_span;
-                for tz in z0..(z0 + self.tile_span) {
-                    let row = tz * self.grid_n;
-                    for tx in x0..(x0 + self.tile_span) {
-                        self.wave_h_scratch[row + tx] = self.cells[row + tx].wave_h_m;
-                    }
-                }
+        // Snapshot active elevations and identify spans within reach of a
+        // ripple. Read the velocity as well, even on the first time step.
+        let mut wave_rows = [0u16; MACRO_TILES_PER_SIDE];
+        for (tz, xs) in self.active_rows() {
+            let row = tz * self.grid_n;
+            let mut wave = false;
+            for tx in xs.clone() {
+                let idx = row + tx;
+                let c = self.cells[idx];
+                self.wave_h_scratch[idx] = c.wave_h_m;
+                // Fresh impulses start with velocity alone.
+                wave |= c.wave_h_m != 0.0 || c.wave_vel_mps != 0.0;
+            }
+            if wave {
+                // The nine-point stencil can reach the adjacent columns
+                // and rows, including diagonals across a toroidal wrap.
+                let bit = 1u16 << (xs.start / self.tile_span);
+                let columns = bit | bit.rotate_left(1) | bit.rotate_right(1);
+                let span = self.tile_span;
+                let n = self.grid_n;
+                wave_rows[tz / span] |= columns;
+                wave_rows[((tz + n - 1) % n) / span] |= columns;
+                wave_rows[((tz + 1) % n) / span] |= columns;
             }
         }
 
@@ -1557,7 +1584,19 @@ impl ToroidalContinuumField {
         let orig_mod_z = self.origin_cell_xz[1].rem_euclid(n_i) as usize;
         let inv_dx2 = 1.0 / (self.cell_pitch_m * self.cell_pitch_m);
         let c_sq = self.wave_speed_mps * self.wave_speed_mps;
-        let base_damp = self.wave_damping_per_s;
+        // The absorbing border has only four rows plus the interior.
+        // Evaluate its damping once per depth for this time step.
+        let damping: [f32; 5] = std::array::from_fn(|depth| {
+            let sponge = (4 - depth) as f32 * 3.5;
+            (-0.5 * (self.wave_damping_per_s + sponge) * sub_dt).exp()
+        });
+        let local = |v: usize, origin: usize| {
+            if v < origin {
+                v + n - origin
+            } else {
+                v - origin
+            }
+        };
         let ambient = self.ambient_wetness_01;
 
         let mut next_active = [0u64; 4];
@@ -1573,15 +1612,32 @@ impl ToroidalContinuumField {
                 let z0 = mtz * self.tile_span;
                 let x0 = mtx * self.tile_span;
 
+                // Keep the original tile order for coupled wakes. A cell
+                // below the retirement threshold clears its scratch height
+                // before the next tile reads it.
+                if wave_rows[mtz] & (1 << mtx) == 0 {
+                    let mut alive = false;
+                    for tz in z0..z0 + self.tile_span {
+                        let start = tz * n + x0;
+                        for c in &mut self.cells[start..start + self.tile_span] {
+                            alive |= c.retain_granules(ambient);
+                        }
+                    }
+                    if alive {
+                        Self::set_tile_bit(&mut next_active, mtx, mtz);
+                    }
+                    continue;
+                }
+
                 for tz in z0..(z0 + self.tile_span) {
-                    let local_z = (tz + n - orig_mod_z) % n;
+                    let local_z = local(tz, orig_mod_z);
                     let tz_n = if tz == 0 { n - 1 } else { tz - 1 };
                     let tz_s = if tz + 1 == n { 0 } else { tz + 1 };
                     let has_n = local_z > 0;
                     let has_s = local_z + 1 < n;
 
                     for tx in x0..(x0 + self.tile_span) {
-                        let local_x = (tx + n - orig_mod_x) % n;
+                        let local_x = local(tx, orig_mod_x);
                         let tx_w = if tx == 0 { n - 1 } else { tx - 1 };
                         let tx_e = if tx + 1 == n { 0 } else { tx + 1 };
                         let has_w = local_x > 0;
@@ -1640,8 +1696,7 @@ impl ToroidalContinuumField {
                             .min(n - 1 - local_x)
                             .min(local_z)
                             .min(n - 1 - local_z);
-                        let sponge = (4usize.saturating_sub(edge_dist) as f32) * 3.5;
-                        let half_damp = (-0.5 * (base_damp + sponge) * sub_dt).exp();
+                        let half_damp = damping[edge_dist.min(4)];
 
                         let c = &mut self.cells[idx];
                         let accel = c_sq * lap - 0.35 * h_c;
@@ -1657,12 +1712,7 @@ impl ToroidalContinuumField {
                         c.wave_h_m = h_next;
                         c.wave_vel_mps = v_next;
 
-                        let gran_alive = c.granular_h_m.abs() > 1e-6
-                            || (c.pore_wetness_01 - ambient).abs() > 1e-5;
-                        if !gran_alive {
-                            c.granular_h_m = 0.0;
-                            c.pore_wetness_01 = ambient;
-                        }
+                        let gran_alive = c.retain_granules(ambient);
 
                         if wave_alive {
                             Self::mark_toroidal_cell_and_halo(
@@ -1783,29 +1833,23 @@ impl ToroidalContinuumField {
 
     /// Peak absolute shallow-water wave elevation (`m`) currently active in the Ring-1 window.
     pub fn peak_wave_amplitude_m(&self) -> f32 {
-        if self.active_tiles == [0; 4] {
-            return 0.0;
-        }
+        self.active_heights_m().1
+    }
+
+    /// Live granular sum and peak wave height for render telemetry. Use
+    /// net_granular_height_sum for a full conservation audit, including
+    /// any dormant residue from the classified solver.
+    pub fn active_heights_m(&self) -> (f32, f32) {
+        let mut sum = 0.0_f64;
         let mut peak = 0.0_f32;
-        for word_idx in 0..4 {
-            let mut word = self.active_tiles[word_idx];
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                let tile_idx = (word_idx << 6) + bit;
-                let mtz = tile_idx / MACRO_TILES_PER_SIDE;
-                let mtx = tile_idx % MACRO_TILES_PER_SIDE;
-                let z0 = mtz * self.tile_span;
-                let x0 = mtx * self.tile_span;
-                for tz in z0..(z0 + self.tile_span) {
-                    let row = tz * self.grid_n;
-                    for tx in x0..(x0 + self.tile_span) {
-                        peak = peak.max(self.cells[row + tx].wave_h_m.abs());
-                    }
-                }
+        for (z, xs) in self.active_rows() {
+            let row = z * self.grid_n;
+            for c in &self.cells[row + xs.start..row + xs.end] {
+                sum += f64::from(c.granular_h_m);
+                peak = peak.max(c.wave_h_m.abs());
             }
         }
-        peak
+        (sum as f32, peak)
     }
 
     /// Classify every `8 × 8` toroidal tile into [`ContinuumTileClass`] (`Dormant0x0`,
@@ -2301,6 +2345,48 @@ mod tests {
         assert!(p1[1] > p0[1] + 0.8, "KCC climbs smoothly uphill");
         assert!(glacial_tarn_pier_boarding_load([-0.22, 0.475, 0.85], [2.15, 0.15]).is_some());
         assert!(glacial_tarn_pier_boarding_load([-0.22, 0.475, 4.50], [2.15, 0.15]).is_none());
+    }
+
+    #[test]
+    fn a_wake_across_the_wrap_and_remote_tracks_evolve_independently() {
+        for n in [128, 256, 512] {
+            let mut mixed = ToroidalContinuumField::with_config(n, 128. / n as f32, [0.; 2]);
+            let mut water = mixed.clone();
+            let stamp = GranularContactStamp::from_footwear(
+                &FootwearSpecV12::CATALOG_16[4],
+                [-25., 29.],
+                0.38,
+                78.,
+                1.45,
+            );
+            assert!(mixed.stamp_granular_contact(&stamp).cells_depressed > 0);
+            let mut dry = mixed.clone();
+            // Physical storage wraps on both axes here. The initial impulse
+            // has velocity but no height, and spans four corner tiles.
+            for field in [&mut water, &mut mixed] {
+                field.inject_wake_impulse([0., 0.], 2., 0.75);
+            }
+            for center in [[0., 0.], [-1.5, 3.], [1.5, -1.], [-2., 4.]] {
+                for field in [&mut water, &mut dry, &mut mixed] {
+                    field.shift_window_center(center);
+                    field.step_continuum(1. / 30.);
+                }
+                let (sum, peak) = mixed.active_heights_m();
+                assert_eq!(sum, mixed.net_granular_height_sum());
+                assert!(peak > 0.);
+                let mut expected_peak = 0.0_f32;
+                for ((c, wet), track) in mixed.cells().iter().zip(water.cells()).zip(dry.cells()) {
+                    expected_peak = expected_peak.max(wet.wave_h_m.abs());
+                    assert_eq!(c.wave_h_m, wet.wave_h_m);
+                    assert_eq!(c.wave_vel_mps, wet.wave_vel_mps);
+                    assert_eq!(c.granular_h_m, track.granular_h_m);
+                    assert_eq!(c.pore_wetness_01, track.pore_wetness_01);
+                }
+                assert_eq!(peak, expected_peak);
+            }
+            mixed.shift_window_center([320., -200.]);
+            assert_eq!(mixed.active_heights_m(), (0., 0.));
+        }
     }
 
     #[test]

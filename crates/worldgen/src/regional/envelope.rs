@@ -1,6 +1,6 @@
 //! The skyline, the parcel survey and the visitor all need the same building.
 //! Most queries can stop after the district has selected a live lot.
-use super::{BuildingLot, BuildingPlan, ChunkCoord, Point, RegionalWorld, end_of_chunk};
+use super::{Block, BuildingLot, BuildingPlan, ChunkCoord, Point, RegionalWorld, end_of_chunk};
 
 /// Exterior data of a generated plan, with its exact occupied ground tiles.
 /// As with `buildings_in_chunk`, callers decide which legacy sites to retain.
@@ -34,14 +34,49 @@ pub(super) fn touches(plan: &BuildingPlan, coord: ChunkCoord) -> bool {
         })
 }
 
+pub(super) const REPLACEMENT_MARGIN_M: f64 = 4.;
+
+/// The same padded survey rectangle bounds the block's signed addresses
+/// before and after zoning and frontage changes.
+pub(super) fn block_lot_bounds(block: Block) -> (Point, Point) {
+    (
+        Point::new(block.rect.min.x - 4, block.rect.min.y - 4),
+        Point::new(block.rect.max.x + 4, block.rect.max.y + 4),
+    )
+}
+
 impl RegionalWorld {
-    pub(super) fn district_lots_in_chunk(&self, coord: ChunkCoord) -> Vec<BuildingLot> {
+    /// Skip a legacy district only when one town replaces every possible
+    /// address on this block. Special sites have their own projection.
+    pub(super) fn block_replaced(&self, block: Block, pinned: Option<Point>) -> bool {
+        if !self.features.non_grid_towns {
+            return false;
+        }
+        let (min, max) = block_lot_bounds(block);
+        if !self
+            .non_grid_towns
+            .bounds_inside_town_core(min, max, REPLACEMENT_MARGIN_M)
+        {
+            return false;
+        }
+        let here = |p: Point| (min.x..=max.x).contains(&p.x) && (min.y..=max.y).contains(&p.y);
+        !pinned.is_some_and(here)
+            && !self.non_grid_kept_ids.into_iter().flatten().any(here)
+            && !self.third_places().iter().any(|s| here(s.id))
+            && !self.modular_variants().iter().any(|s| here(s.id))
+    }
+
+    pub(super) fn district_lots_in_chunk(
+        &self,
+        coord: ChunkCoord,
+        visit: impl Fn(Block) -> bool,
+    ) -> Vec<BuildingLot> {
         let min = coord.origin();
         let max = end_of_chunk(min);
         let mut lots = Vec::new();
         for anchor in self.atlas.settlements_in_rect(min, max) {
             let district = self.district(anchor);
-            for block in district.blocks_in_chunk(coord) {
+            for block in district.blocks_in_chunk(coord).filter(|&b| visit(b)) {
                 lots.extend(self.live_lots_in(district, block, anchor, min, max));
             }
         }
@@ -52,7 +87,7 @@ impl RegionalWorld {
     /// or fitting a roof to find its area, sill or floor count.
     pub fn building_envelopes_in_chunk(&self, coord: ChunkCoord) -> Vec<BuildingEnvelope> {
         let mut out: Vec<_> = self
-            .district_lots_in_chunk(coord)
+            .district_lots_in_chunk(coord, |_| true)
             .into_iter()
             .filter_map(|lot| {
                 let tiles: Vec<_> = lot.footprint_tiles().collect();

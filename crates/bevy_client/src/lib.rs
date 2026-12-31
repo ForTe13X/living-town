@@ -328,6 +328,20 @@ pub struct LaunchVisuals {
     pub industry_vehicle_facing: Option<Quat>,
 }
 
+/// Headless apps in one test process share Bevy's global pools. Size them
+/// before the first plugin starts workers, leaving room for Cargo's other tests.
+pub fn headless_minimal_plugins() -> bevy::app::PluginGroupBuilder {
+    let available = bevy::tasks::available_parallelism();
+    let workers = std::env::var_os("SURVIVAL_LAB_WORKERS")
+        .map_or(2, |n| development_workers(&n, available))
+        .min(4);
+    let task_pool_options = fixed_task_pools(workers, 2);
+    init_task_pools_with_stack_size(&task_pool_options);
+    MinimalPlugins
+        .set(bevy::app::TaskPoolPlugin { task_pool_options })
+        .set(bevy::app::ScheduleRunnerPlugin::run_once())
+}
+
 /// Ensures headless `MinimalPlugins` apps have the non-GPU asset/input primitives needed by
 /// `StreamingPlugin`, `GameplayPlugin`, `AssemblyViewPlugin`, `HudPlugin`, `AudioPlugin`, and `SavePlugin`.
 pub fn ensure_headless_primitives(app: &mut App) {
@@ -1599,6 +1613,25 @@ pub fn shadow_cascade_config(zoom: f32) -> CascadeShadowConfig {
         ..default()
     }
     .build()
+}
+
+/// Orthographic zoom sets the visible footprint. Translating the eye along its
+/// sightline leaves that footprint unchanged, but cascade splits use eye depth.
+fn orthographic_shadow_cascades(scale: f32, eye: &Transform, focus: Vec3) -> CascadeShadowConfig {
+    let mut shadows = shadow_cascade_config(scale);
+    let depth = (eye.translation - focus).dot(*eye.back());
+    if depth.is_finite() && depth > 0.0 {
+        // Follow changes of lens or terrain clearance without rebuilding on
+        // sub-metre camera bob. Keep the transition band in world metres.
+        let shift = (depth - CAMERA_OFFSET.length()).round();
+        let first = shadows.bounds[0];
+        shadows.overlap_proportion *= first / (first + shift.max(0.0));
+        shadows.minimum_distance = (shadows.minimum_distance + shift).max(0.1);
+        for split in &mut shadows.bounds {
+            *split += shift;
+        }
+    }
+    shadows
 }
 
 /// Tight perspective shadow cascades for eye-level Real-Estate ArchViz and pedestrian views.
@@ -3948,6 +3981,8 @@ impl StartSite {
 pub struct Options {
     pub seed: u64,
     pub save: PathBuf,
+    /// Optional workshop export for this process. Never part of a save.
+    pub fittings_draft: Option<PathBuf>,
     pub capture: PathBuf,
     pub record: Option<PathBuf>,
     pub(crate) record_rate: Option<native_movie::FrameRate>,
@@ -4090,7 +4125,7 @@ pub struct Options {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
 
-pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--world-version N | --classic-atlas] [--pcg-v2] [--geology-v3] [--venues-v2] [--non-grid-towns] [--residents N] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-FIXTURE][-LEVEL]|town-TRADE[-LEVEL]|town-shift|town-{breakfast,household,bed,bedroll,toilet,basin,shower,laundry}[-LEVEL]|grid-{breakfast,tray,household,bed,bedroll,wardrobe,laundry,toilet,basin,suite,shower,bath}[-LEVEL]|grid-public-basin|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|woodland-edge|wetland|conifer-forest] [--camera-mode archviz|iso|plan] [--camera-distance METRES] [--eye-height METRES] [--fov DEGREES] [--day-of-year N] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS [--profile-route] | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--world-version N | --classic-atlas] [--pcg-v2] [--geology-v3] [--venues-v2] [--non-grid-towns] [--residents N] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-FIXTURE][-LEVEL]|town-TRADE[-LEVEL]|town-shift|town-{breakfast,household,bed,bedroll,toilet,basin,shower,laundry}[-LEVEL]|grid-{breakfast,tray,household,bed,bedroll,wardrobe,laundry,toilet,basin,suite,shower,bath}[-LEVEL]|grid-public-basin|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|woodland-edge|wetland|conifer-forest] [--camera-mode archviz|iso|plan] [--camera-distance METRES] [--eye-height METRES] [--fov DEGREES] [--day-of-year N] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS [--profile-route] | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fittings-draft PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
 
 impl Options {
     pub fn parse() -> Result<Self, String> {
@@ -4108,6 +4143,7 @@ impl Options {
             seed: DEFAULT_SEED,
             save: PathBuf::new(),
             capture: "local/evidence/sandbox".into(),
+            fittings_draft: None,
             record: None,
             record_rate: None,
             capture_fixed: false,
@@ -4256,6 +4292,13 @@ impl Options {
                     supplied_seed = true;
                 }
                 "--save" => options.save = iter.next().ok_or("--save requires a path")?.into(),
+                "--fittings-draft" => {
+                    let path = iter
+                        .next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .ok_or("--fittings-draft requires a path")?;
+                    options.fittings_draft = Some(path.into());
+                }
                 "--capture" => {
                     options.capture = iter.next().ok_or("--capture requires a path")?.into()
                 }
@@ -5611,6 +5654,22 @@ fn development_workers(requested: &std::ffi::OsStr, available: usize) -> usize {
         .clamp(1, available.clamp(1, 32))
 }
 
+fn fixed_task_pools(compute: usize, background: usize) -> bevy::app::TaskPoolOptions {
+    let mut pools = bevy::app::TaskPoolOptions::with_num_threads(compute + background + 1);
+    pools.io.max_threads = 1;
+    pools.async_compute.min_threads = background;
+    pools.async_compute.max_threads = background;
+    pools.compute.max_threads = compute;
+    pools
+}
+
+fn development_task_pools(workers: usize) -> bevy::app::TaskPoolOptions {
+    // On the measured eight-worker walks a second background worker
+    // shortened the terrain backlog. Pay for it from the existing budget.
+    let extra = usize::from(workers >= 8);
+    fixed_task_pools(workers - extra, 1 + extra)
+}
+
 fn assign_pool_threads(
     policy: &bevy::app::TaskPoolThreadAssignmentPolicy,
     remaining: usize,
@@ -5673,6 +5732,12 @@ pub(crate) fn init_task_pools_with_stack_size(options: &bevy::app::TaskPoolOptio
 }
 
 pub fn run_sandbox(options: Options) -> AppExit {
+    if let Some(path) = options.fittings_draft.as_deref()
+        && let Err(error) = assembly_view::preview_fittings(path)
+    {
+        eprintln!("Cannot preview fittings {}: {error}", path.display());
+        return AppExit::error();
+    }
     let mut kit = match options.kit.as_str() {
         "coastal" | "survey" => Kit::builtin(&options.kit),
         path => Kit::load(path),
@@ -5704,15 +5769,14 @@ pub fn run_sandbox(options: Options) -> AppExit {
         file_path: asset_root.to_string_lossy().into_owned(),
         ..default()
     });
-    // The development launcher sets a per-pool budget. Keep one IO thread
-    // and one async worker, while leaving direct launches on Bevy defaults.
+    // Only the development launcher supplies a worker budget.
     let task_pool_options = if let Some(requested) = std::env::var_os("SURVIVAL_LAB_WORKERS") {
         let workers = development_workers(&requested, bevy::tasks::available_parallelism());
-        let mut pools = bevy::app::TaskPoolOptions::with_num_threads(workers + 2);
-        pools.io.max_threads = 1;
-        pools.async_compute.max_threads = 1;
-        pools.compute.max_threads = workers;
-        eprintln!("Development workers: compute <= {workers}, async = 1, IO = 1");
+        let pools = development_task_pools(workers);
+        eprintln!(
+            "Development workers: compute <= {}, async = {}, IO = 1",
+            pools.compute.max_threads, pools.async_compute.max_threads
+        );
         pools
     } else {
         bevy::app::TaskPoolOptions::default()
@@ -6759,6 +6823,14 @@ pub fn setup(
         });
         (pose, proj)
     };
+    let sun_shadows = match &init_projection {
+        Projection::Orthographic(ortho) => orthographic_shadow_cascades(
+            ortho.scale,
+            &init_pose,
+            camera_subject(&expedition, player),
+        ),
+        _ => perspective_shadow_cascade_config(),
+    };
     let camera = commands
         .spawn((
             Camera3d::default(),
@@ -6787,15 +6859,7 @@ pub fn setup(
             subway::StreetSun,
             assembly_view::interior_light::light_layers(),
             DirectionalLight::default(),
-            if expedition.is_archviz() {
-                perspective_shadow_cascade_config()
-            } else {
-                shadow_cascade_config(if studio_camera || expedition.zoom > 3.0 {
-                    expedition.zoom
-                } else {
-                    STANDARD_ZOOM
-                })
-            },
+            sun_shadows,
             Transform::from_translation(
                 visuals
                     .studio_sunlight
@@ -7873,8 +7937,6 @@ pub(crate) fn alight_personal_vehicle(
     }
 }
 
-use home_activity::player_fixture_kind_to_atomic as fixture_kind_to_atomic;
-
 fn try_player_fixture_interact(
     expedition: &mut Expedition,
     camera_trauma: Option<&mut CameraTrauma>,
@@ -7885,16 +7947,9 @@ fn try_player_fixture_interact(
     expedition.status.clone_from(&outcome.summary);
     if outcome.accepted {
         expedition.path.clear();
-        let actor = expedition.world.active_protagonist_id();
-        let performed = expedition
-            .world
-            .agent_routine(actor)
-            .and_then(|state| state.active_atomic.as_ref())
-            .map_or_else(
-                || fixture_kind_to_atomic(fixture.kind),
-                |active| active.kind,
-            );
-        home_activity::play_fixture_sfx(expedition, performed);
+        if let Some(cue) = home_activity::PlayerAction::live(&expedition.world).cue(true) {
+            sound(expedition, cue);
+        }
         if let Some(trauma) = camera_trauma {
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.012, 0.0), 0.12);
         }
@@ -10983,7 +11038,8 @@ pub fn follow_explorer(
                     });
                 }
             }
-            let next_cascades = shadow_cascade_config(plan_pose.ortho_scale);
+            let next_cascades =
+                orthographic_shadow_cascades(plan_pose.ortho_scale, &plan_pose.transform, subject);
             for mut cascades in &mut shadow_cascades {
                 if cascades.bounds != next_cascades.bounds
                     || (cascades.minimum_distance - next_cascades.minimum_distance).abs() > 1e-4
@@ -11092,7 +11148,7 @@ pub fn follow_explorer(
                 let (near, far) = ortho_near_far(geo_ortho, cam_distance, ortho.scale);
                 ortho.near = near;
                 ortho.far = far;
-                let next_cascades = shadow_cascade_config(ortho.scale);
+                let next_cascades = orthographic_shadow_cascades(ortho.scale, &transform, focus);
                 for mut cascades in &mut shadow_cascades {
                     if cascades.bounds != next_cascades.bounds
                         || (cascades.minimum_distance - next_cascades.minimum_distance).abs() > 1e-4
@@ -11212,6 +11268,20 @@ mod tests {
         ] {
             assert_eq!(development_workers(OsStr::new(input), host), expected);
         }
+        for (budget, expected_compute, expected_async) in
+            [(1, 1, 1), (7, 7, 1), (8, 7, 2), (16, 15, 2), (32, 31, 2)]
+        {
+            let pools = development_task_pools(budget);
+            let total = pools.max_total_threads;
+            let io = assign_pool_threads(&pools.io, total, total);
+            let background = assign_pool_threads(&pools.async_compute, total - io, total);
+            let compute = assign_pool_threads(&pools.compute, total - io - background, total);
+            assert_eq!(
+                (compute, background, io),
+                (expected_compute, expected_async, 1)
+            );
+            assert_eq!(total, budget + 2);
+        }
     }
 
     #[test]
@@ -11267,6 +11337,20 @@ mod tests {
         let observed =
             parse("--seed 42 --visit glacial-lake --hour 18.5 --view-mode archviz --observe");
         assert_eq!(normal.save, observed.save);
+        let draft = parse(
+            "--seed 42 --visit glacial-lake --hour 18.5 --view-mode archviz --fittings-draft draft.bin",
+        );
+        assert_eq!(normal.save, draft.save);
+        assert!(normal.fittings_draft.is_none());
+        assert_eq!(draft.fittings_draft, Some(PathBuf::from("draft.bin")));
+        assert!(
+            Options::parse_args(
+                ["--fittings-draft", "--resume"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err()
+        );
         assert!(normal.save.starts_with("local/sandbox/previews"));
         assert_ne!(normal.save, parse("--seed 42 --region").save);
         assert_ne!(normal.save, parse("--seed 42 --expedition").save);
@@ -11440,6 +11524,31 @@ mod tests {
                     && cfg.bounds[2] < cfg.bounds[3]
             );
             assert!(cfg.bounds[3] <= 340.0);
+        }
+
+        let focus = Vec3::new(120., -45., 37.);
+        for zoom in [CLOSE_ZOOM, STANDARD_ZOOM, OVERVIEW_ZOOM, 4., 8.] {
+            let reference = shadow_cascade_config(zoom);
+            for offset in [
+                CELLAR_CAMERA_OFFSET,
+                CAMERA_OFFSET,
+                CAMERA_OFFSET * 4.5,
+                Vec3::Y * 24.,
+            ] {
+                let eye =
+                    Transform::from_translation(focus + offset).looking_at(focus, Vec3::NEG_Z);
+                let depth = offset.length();
+                let cfg = orthographic_shadow_cascades(zoom, &eye, focus);
+                assert!(cfg.minimum_distance >= 0. && cfg.minimum_distance < depth);
+                assert!(depth < cfg.bounds[0] && cfg.bounds.is_sorted());
+                // A displaced plan subject still shares the same view-space depth.
+                let off_axis = focus + *eye.right() * 60.0;
+                let shifted = orthographic_shadow_cascades(zoom, &eye, off_axis);
+                assert_eq!(shifted.bounds, cfg.bounds);
+                for (split, expected) in cfg.bounds.iter().zip(&reference.bounds) {
+                    assert!((split - depth - (expected - player_distance)).abs() <= 0.51);
+                }
+            }
         }
 
         let now = std::time::Instant::now();
@@ -12029,18 +12138,27 @@ mod tests {
         let mut exp = Expedition::test_instance(world);
         exp.camera_snap = false;
         let origin = exp.render_origin;
-        let player_pt = exp.world.player();
-        let local_player = ground(player_pt) - ground(origin);
+        let local_player = explorer_position(&exp.world) - ground(origin);
 
         let mut app = App::new();
         app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
         ensure_headless_primitives(&mut app);
         app.insert_resource(exp);
-        app.world_mut().spawn((
-            ExplorerView,
-            Transform::from_translation(local_player),
-            Visibility::Inherited,
-        ));
+        let player = app
+            .world_mut()
+            .spawn((
+                ExplorerView,
+                Transform::from_translation(local_player),
+                Visibility::Inherited,
+            ))
+            .id();
+        let sun = app
+            .world_mut()
+            .spawn((
+                DirectionalLight::default(),
+                shadow_cascade_config(STANDARD_ZOOM),
+            ))
+            .id();
         let cam = app
             .world_mut()
             .spawn((
@@ -12063,6 +12181,18 @@ mod tests {
             .run_system_once(follow_explorer)
             .expect("follow_explorer runs");
 
+        let cascades = app.world().get::<CascadeShadowConfig>(sun).unwrap();
+        let eye = app.world().get::<Transform>(cam).unwrap();
+        // The follower grounds the player on the actual terrain, which can
+        // be far above or below the y=0 map tile on a regional world.
+        let grounded = app.world().get::<Transform>(player).unwrap().translation;
+        let player_depth = (eye.translation - grounded).dot(*eye.back());
+        assert!(
+            cascades.minimum_distance < player_depth && player_depth < cascades.bounds[0],
+            "player depth {player_depth} outside first cascade [{}, {}]",
+            cascades.minimum_distance,
+            cascades.bounds[0]
+        );
         let proj = app.world().get::<Projection>(cam).unwrap();
         match proj {
             Projection::Orthographic(ortho) => {
@@ -12195,26 +12325,7 @@ mod tests {
     }
 
     #[test]
-    fn wave5_fixture_atomic_mapping_and_headless_trajectory_gizmos_are_safe() {
-        use sandbox_world::{PlayerFixtureActionKind as F, routines::atomic::AtomicKind as A};
-        assert_eq!(fixture_kind_to_atomic(F::Toilet), A::UseToilet);
-        assert_eq!(fixture_kind_to_atomic(F::Shower), A::TakeShower);
-        assert_eq!(fixture_kind_to_atomic(F::Vanity), A::BrushTeeth);
-        assert_eq!(fixture_kind_to_atomic(F::Bed), A::Sleep);
-        assert_eq!(fixture_kind_to_atomic(F::Stove), A::PrepareBreakfast);
-        assert_eq!(fixture_kind_to_atomic(F::DinerSeat), A::EatMeal);
-        assert_eq!(fixture_kind_to_atomic(F::Workstation), A::WorkShift);
-        assert_eq!(fixture_kind_to_atomic(F::ClinicTreatment), A::TreatInjury);
-        assert_eq!(fixture_kind_to_atomic(F::LaundryWash), A::WashGarment);
-        assert_eq!(fixture_kind_to_atomic(F::BankPostal), A::WorkShift);
-        assert_eq!(
-            fixture_kind_to_atomic(F::LibraryStudy),
-            A::LeisureActivity(sandbox_world::ai::utility::LeisureActivity::Reading)
-        );
-        assert_eq!(fixture_kind_to_atomic(F::WardrobeChange), A::ChangeClothes);
-        assert_eq!(fixture_kind_to_atomic(F::CleanRestroom), A::BrushTeeth);
-        assert_eq!(fixture_kind_to_atomic(F::RepairUtility), A::WorkShift);
-
+    fn headless_trajectory_gizmos_are_safe() {
         // Distinct color tags across home, workplace, shop, restroom, and entertainment venues.
         assert_ne!(
             trajectory_venue_gizmo_color(sandbox_world::agents::venue_tag::HOME),

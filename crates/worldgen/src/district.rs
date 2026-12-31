@@ -255,7 +255,8 @@ impl District {
         };
         let choice = sample(block_style, DETACHED_BLOCK_STYLE, lot.door.x, lot.door.y);
         let preferred = (choice % 100 < 55).then_some(family);
-        let program = DetachedLayout::fit(self.seed, lot, preferred).map(LotProgram::Detached);
+        let program =
+            DetachedLayout::fit(self.seed, self.version, lot, preferred).map(LotProgram::Detached);
         BuildingLot { program, ..lot }
     }
 

@@ -1044,11 +1044,11 @@ pub(crate) fn sync_ring1_continuum_field(
         state.field.step_continuum(dt);
     }
 
-    let peak_wave = state.field.peak_wave_amplitude_m();
+    let (net_height, peak_wave) = state.field.active_heights_m();
     let curr_origin = state.field.origin_cell_xz();
     state.telemetry.origin_cell_xz = curr_origin;
     state.telemetry.active_macro_tiles = state.field.active_macro_tile_count();
-    state.telemetry.net_granular_height_sum_m = state.field.net_granular_height_sum();
+    state.telemetry.net_granular_height_sum_m = net_height;
     state.telemetry.peak_wave_amplitude_m = peak_wave;
 
     // 5. Update `ContinuumWaterMaterial` uniform metadata & existing `WaterMaterial` wake envelope

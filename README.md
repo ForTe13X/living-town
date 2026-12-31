@@ -17,7 +17,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,675 Rust tests" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,703 Rust tests" width="100%" />
   </picture>
 </p>
 
@@ -25,7 +25,7 @@
   <img src="docs/media/showcase-hero.gif" alt="Living Town live gameplay reel: browsing shelves inside a bookshop and stepping onto a brick street, strolling through a rain-slicked plaza with umbrella crowds, riding a walkable cutaway surface railcar, and commuting on the Prairie Loop cutaway bus" width="880" />
 </p>
 
-> **Public Mirror:** Active development syncs here from the primary repository (early prototype preserved on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Full `1440×900` RTX 4090 meadow, transit, woodland, fluid ground-mist, and rainy-plaza reels and plates are published on [**Release `showcase-2026-12-29`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-29).
+> **Public Mirror:** Active development syncs here from the primary repository (early prototype preserved on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Full `1440×900` RTX 4090 woodland-edge, birch/conifer forest, meadow, fluid ground-mist, and rainy-plaza reels and plates are published on [**Release `showcase-2026-12-31`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-31).
 
 ---
 
@@ -96,10 +96,10 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
   </picture>
 </p>
 
-- **Fitted Venues, Houdini Kit Pipeline &amp; Real-Economy Simulation:** Supervised Houdini batch cooking builds verified interior fittings, folding bedrolls, two-sided storage, powered stair lights, and glass profiles while projecting live shop stock onto real supports; cinemas animate shared films on live power and price only unobstructed sightline seats; bookable hotels, public washrooms &amp; basins, staffed counters, remote freight fulfillment, work shifts, and transit handoffs settle through one unified spatial-truth model across `worldgen`, `sandbox_world`, and `bevy_client`.
-- **Distance-Aligned Meadows, Live Snowpack &amp; Stitched Forest Horizon:** Ground-fitted grass blades, rooted meadow ribbons, branching birch and trimmed conifer needle sprays with mip-stabilized coverage stitch seamlessly into reusable horizon forest sectors seated on packed-normal terrain triangles; local snowpack switches soil, tree crowns, standing conifers, and all camera cutaways together as snow settles or melts, paired with 4-pass GPU fluid ground mist, unified road/bridge grades, and Ring-1 `512²` GPU VRCS with granular avalanches and chromatic caustics.
+- **Fitted Venues, Live Houdini Preview &amp; Real-Economy Simulation:** Supervised Houdini batch cooking builds verified interior fittings, folding bedrolls, two-sided storage, powered stair lights, and glass profiles — previewable directly in the client without rebuilding — while projecting live shop stock onto real supports; cinemas animate shared films on live power and price only unobstructed sightline seats; bookable hotels, public washrooms &amp; basins, staffed counters, remote freight fulfillment, work shifts, and transit handoffs settle through one unified spatial-truth model across `worldgen`, `sandbox_world`, and `bevy_client`.
+- **Botanical Canopy Craft, Live Snowpack &amp; Stitched Forest Horizon:** Forked birch shoots, curved crown-rim broadleaf sprays, open-whorl distant conifers with matching side/overhead silhouettes, stand-varied woodland fern fans, slope-settled moss &amp; leaf litter, and dense wildflower meadows share one species/growth/treeline rule set seamlessly stitched into packed-normal horizon sectors; local snowpack switches soil, crowns, conifers, and camera cutaways together as snow settles or melts, paired with 4-pass GPU fluid ground mist, unified road/bridge grades, and Ring-1 `512²` GPU VRCS with granular avalanches and chromatic caustics.
 - **Tensor-Network GI, Exact Ecology &amp; In-Crate SIMD:** `SLGI01` compresses 4D sky-diffuse and urban-canyon bounce GI `18.9×` (`53.8 dB` PSNR, `0` extra GPU taps); exact `ChristallerTtn`/`HybridRingTtn` resolves `420` settlements in **`34–40 µs`** (`+2.97×` AVX2+FMA); Euclidean wire-cost partitioning cuts cross-shard commutes `70.5% → 12.2%` across `102.4k` Merkle-sharded residents; plus zero-external-compiler Rust `AVX-512VBMI`/`AVX-512F` SIMD, `SLISP01` declarative rules, orthographic **`Plan`** / matte-poché **`3D`** / fog-free shadowed **`ArchViz`** views, on-demand HUD &amp; landmark portals, Deferred SSR puddles, and `262k` GPU light clusters.
-- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, `6`-room 3D HRTF + Doppler audio, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,675`** Rust tests across Vulkan &amp; DirectX 12.
+- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, `6`-room 3D HRTF + Doppler audio, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,703`** Rust tests across Vulkan &amp; DirectX 12.
 
 ---
 
@@ -122,7 +122,7 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
 | **World Scale** | **`144,000 km²`** (`8.57 s` · `10M`-tree voxel forests · `34 µs` TTN) | Small neighborhoods | Exterior shells | Single map tile |
 | **Interiors &amp; Transit** | **`Plan` / `3D` / `ArchViz` rooms + drivable cars &amp; walkable rail/bus/ferry** | Lot loading screens | Non-playable shells | Top-down tiles |
 | **Visuals &amp; Audio** | **SLGI01 GI · 4-pass fluid mist · `512²` VRCS caustics · `6`-room 3D HRTF** | Preset loops | Ambient beds | Minimal |
-| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,675` tests) · Houdini batch kits · `613` CC0 models** | Closed | Closed | Closed |
+| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,703` tests) · Houdini batch kits · `613` CC0 models** | Closed | Closed | Closed |
 
 ---
 
@@ -138,7 +138,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit train-cutaway
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit sku-shop
 
-# Run formatting, Clippy, and all 2,675 workspace tests
+# Run formatting, Clippy, and all 2,703 workspace tests
 ./tools/dev.ps1 -Action Verify
 ```
 
@@ -153,10 +153,11 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 
 <br />
 
-![Living Town 9-panel proof sheet showing 4th-floor apartment cutaway, top-down architectural Plan view, dawn reflecting-basin courtyard with climbing ivy, rain-slicked SSR plaza with upright umbrellas and caustics, shadowed Oak and Brass Tavern interior, sunlit woodland forest with 10M-tree distant voxel proxy tiles and fern understory, Prairie Loop bus cutaway, Surface Railcar cutaway, and downtown articulated high-rises](docs/media/showcase-sheet.jpg)
+![Living Town 9-panel proof sheet showing 4th-floor apartment cutaway, top-down architectural Plan view, dawn reflecting-basin courtyard with climbing ivy, rain-slicked SSR plaza with upright umbrellas and caustics, shadowed Oak and Brass Tavern interior, sunlit woodland-edge wildflower meadow with forked birches, hares and distant conifers, Prairie Loop bus cutaway, Surface Railcar cutaway, and downtown articulated high-rises](docs/media/showcase-sheet.jpg)
 
-- **Latest ([`showcase-2026-12-29`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-29)):** Synced to `2,656`-test build with distance-aligned sloping meadows &amp; cutout forest atlas, supervised Houdini kit batch cooking (washrooms, bedrolls, powered stair lights), live transit/handoff observation, hillside meadow walk reel, transit-station &amp; meadow stills, proof sheet &amp; checksums
+- **Latest ([`showcase-2026-12-31`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-31)):** Synced to `2,703`-test build with forked birch &amp; curved broadleaf canopies, open-whorl distant conifers, moss/litter/fern understory, live Houdini workshop export preview, woodland-edge &amp; birch-forest `1440×900` walk reels, stills, refreshed 9-panel proof sheet &amp; checksums
 - **Previous Releases:**
+  [`2026-12-29`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-29) ·
   [`2026-12-27`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-27) ·
   [`2026-12-26`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-26) ·
   [`2026-12-25`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-25) ·

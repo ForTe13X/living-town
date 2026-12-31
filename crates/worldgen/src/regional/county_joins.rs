@@ -117,10 +117,12 @@ impl CountyJoins {
         Self { entries, bins }
     }
 
+    pub(super) fn legs_in_bin(&self, bin: Point) -> impl Iterator<Item = Leg> + '_ {
+        self.bins.get(&bin).into_iter().flatten().copied()
+    }
+
     pub(super) fn covers(&self, point: Point) -> bool {
-        self.bins
-            .get(&bin_at(point))
-            .is_some_and(|legs| legs.iter().any(|leg| leg.covers(point)))
+        self.legs_in_bin(bin_at(point)).any(|leg| leg.covers(point))
     }
 }
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Mapping, Sequence
@@ -48,6 +50,129 @@ def _normalize_cmd(cmd: Sequence[str | os.PathLike[str]]) -> list[str]:
     if not items:
         raise ValueError("cmd must not be empty")
     return items
+
+
+@contextmanager
+def _windows_job(pid: int):
+    """Assign a waiting launcher to a private, non-inheritable job."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class BasicLimits(c.Structure):
+        _fields_ = [
+            ("process_time", c.c_int64),
+            ("job_time", c.c_int64),
+            ("flags", w.DWORD),
+            ("min_working_set", c.c_size_t),
+            ("max_working_set", c.c_size_t),
+            ("active_processes", w.DWORD),
+            ("affinity", c.c_size_t),
+            ("priority_class", w.DWORD),
+            ("scheduling_class", w.DWORD),
+        ]
+
+    class ExtendedLimits(c.Structure):
+        _fields_ = [
+            ("basic", BasicLimits),
+            ("io_counters", c.c_uint64 * 6),
+            ("memory_limits_and_peaks", c.c_size_t * 4),
+        ]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [w.LPVOID, w.LPCWSTR]
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    kernel.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD]
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise c.WinError(c.get_last_error())
+    try:
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(
+            job, 9, c.byref(limits), c.sizeof(limits)
+        ):
+            raise c.WinError(c.get_last_error())
+        handle = kernel.OpenProcess(
+            0x0100 | 0x0001, False, pid
+        )  # SET_QUOTA | TERMINATE
+        if not handle:
+            raise c.WinError(c.get_last_error())
+        try:
+            if not kernel.AssignProcessToJobObject(job, handle):
+                raise c.WinError(c.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+        yield
+    finally:
+        kernel.CloseHandle(job)
+
+
+# Do not allow a fast Cargo or capture process to spawn before assignment.
+# EOF also stops this launcher if the controller disappears before assignment.
+_LAUNCH = """
+import subprocess, sys
+if sys.stdin.buffer.read(1) != b'1':
+    sys.exit(125)
+try:
+    sys.exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL))
+except FileNotFoundError as exc:
+    print(f'executable not found: {exc}', file=sys.stderr)
+    sys.exit(127)
+"""
+
+
+def _reap(proc: subprocess.Popen) -> None:
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=1)
+
+
+def wait_owned(
+    command: Sequence[str | os.PathLike[str]],
+    timeout: float,
+    *,
+    stdout,
+    stderr,
+    cwd=None,
+    env=None,
+) -> int:
+    """Wait for a file-backed command, releasing its whole group even on success."""
+    timeout = _validate_timeout(timeout)
+    command = _normalize_cmd(command)
+    if stdout == subprocess.PIPE or stderr == subprocess.PIPE:
+        raise ValueError("use run_bounded to communicate with pipes")
+    options = dict(stdout=stdout, stderr=stderr, cwd=cwd, env=env)
+    if os.name == "nt":
+        cmd = [sys.executable, "-IS", "-c", _LAUNCH, *command]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, **options)
+        try:
+            with _windows_job(proc.pid):
+                with proc.stdin as gate:
+                    gate.write(b"1")
+                return proc.wait(timeout=timeout)
+        finally:
+            # Also handles a failure to create the job before opening the gate.
+            proc.stdin.close()
+            _reap(proc)
+    proc = subprocess.Popen(
+        command, start_new_session=True, stdin=subprocess.DEVNULL, **options
+    )
+    try:
+        return proc.wait(timeout=timeout)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            _reap(proc)
 
 
 def _close_pipes(proc: subprocess.Popen) -> None:

@@ -10,11 +10,12 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 const MAX_WALK_DEPTH: i32 = 10;
 const MAX_STREET_BORDER: u32 = 6;
+const MAX_BEND: i32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResidentialWalkFinish {
@@ -43,7 +44,39 @@ pub struct ResidentialWalkCell {
 }
 
 type WalkBlock = BTreeMap<Point, ResidentialWalkCell>;
-pub(super) type FrontWalkCache = super::block_cache::BlockCache<Arc<WalkBlock>>;
+pub(super) type FrontWalkCache = super::block_cache::BlockCache<Arc<[WalkGroup]>>;
+
+/// Only the private cells of an earlier path can obstruct a later one.
+/// Doors farther apart than two opposing doglegs never share those cells.
+/// Keep the original door order inside every connected group.
+pub(super) struct WalkGroup {
+    first: i32,
+    last: i32,
+    cells: OnceLock<WalkBlock>,
+}
+
+impl WalkGroup {
+    fn partition(mut doors: Vec<i32>) -> Option<Arc<[Self]>> {
+        if doors.is_empty() {
+            return None;
+        }
+        doors.sort_unstable();
+        Some(
+            doors
+                .chunk_by(|a, b| a.abs_diff(*b) <= 2 * MAX_BEND as u32)
+                .map(|band| Self {
+                    first: band[0],
+                    last: band[band.len() - 1],
+                    cells: OnceLock::new(),
+                })
+                .collect(),
+        )
+    }
+
+    fn reaches(&self, x: i32) -> bool {
+        (self.first - MAX_BEND..=self.last + MAX_BEND).contains(&x)
+    }
+}
 
 impl RegionalWorld {
     pub fn residential_front_walk_at(&self, point: Point) -> Option<ResidentialWalkCell> {
@@ -54,9 +87,9 @@ impl RegionalWorld {
         &self,
         point: Point,
         sample: RegionSample,
-        lot: Option<BuildingLot>,
+        ground: Tile,
     ) -> Tile {
-        let tile = self.with_frontage_surface(point, sample, self.compose(point, sample, lot));
+        let tile = self.with_frontage_surface(point, sample, ground);
         if tile.feature.is_none()
             && matches!(tile.terrain, Terrain::Road | Terrain::Pavement)
             && let Some(anchor) = sample.settlement
@@ -106,10 +139,18 @@ impl RegionalWorld {
         {
             return None;
         }
-        cache
-            .fit((anchor.id, block.key), || {
-                FrontWalkSite::new(self, district, block, anchor).fit()
-            })?
+        let groups = cache.fit((anchor.id, block.key), || {
+            WalkGroup::partition(
+                self.live_lots_in(district, block, anchor, block.rect.min, block.rect.max)
+                    .filter(|lot| lot.frontage.is_some())
+                    .map(|lot| lot.door.x)
+                    .collect(),
+            )
+        })?;
+        let group = groups.iter().find(|g| g.reaches(point.x))?;
+        group
+            .cells
+            .get_or_init(|| FrontWalkSite::new(self, district, block, anchor).fit(group))
             .get(&point)
             .copied()
     }
@@ -138,9 +179,12 @@ impl<'a> FrontWalkSite<'a> {
         }
     }
 
-    fn fit(&self) -> Option<Arc<WalkBlock>> {
+    fn fit(&self, group: &WalkGroup) -> WalkBlock {
         let mut cells = WalkBlock::new();
         for &lot in &self.lots {
+            if !(group.first..=group.last).contains(&lot.door.x) {
+                continue;
+            }
             let Some(route) = self.route(lot, &cells) else {
                 continue;
             };
@@ -157,7 +201,7 @@ impl<'a> FrontWalkSite<'a> {
                 );
             }
         }
-        (!cells.is_empty()).then(|| Arc::new(cells))
+        cells
     }
 
     fn route(&self, lot: BuildingLot, cells: &WalkBlock) -> Option<Vec<Point>> {
@@ -191,10 +235,58 @@ impl<'a> FrontWalkSite<'a> {
             return None;
         }
 
+        let inside = at_depth(-1);
+        let datum = self.world.atlas.sample(lot.door)?;
+        if datum.water
+            || datum.settlement?.id != self.anchor.id
+            || self
+                .world
+                .projected_site_tile(lot.door, datum.elevation_m)
+                .is_some()
+            || self.world.studio_at_envelope(lot.door).is_some()
+            || !self
+                .world
+                .atlas
+                .sample(inside)
+                .is_some_and(|s| s.elevation_m == datum.elevation_m && !s.water)
+        {
+            return None;
+        }
+        let route = fit_route(lot.door, inward, sidewalk_depth, |route| {
+            let Some(&sidewalk) = route.last() else {
+                return false;
+            };
+            let private = if route.len() >= 2 {
+                &route[1..route.len() - 1]
+            } else {
+                &[]
+            };
+            private.iter().all(|&point| {
+                !cells.contains_key(&point)
+                    && self.clear(
+                        point,
+                        source,
+                        datum.elevation_m,
+                        Ground::Yard,
+                        Terrain::Grass,
+                    )
+            }) && self.clear(
+                sidewalk,
+                source,
+                datum.elevation_m,
+                Ground::Sidewalk,
+                Terrain::Pavement,
+            ) && self
+                .world
+                .urban_verges
+                .intersecting(&private.iter().copied().collect::<BTreeSet<_>>())
+                .is_empty()
+        })?;
+
+        // Only fit rooms and furnishings once there is a clear route from the street.
         let plan = self.world.plan_lot(lot, self.world.select_cellar(lot));
         let floor = plan.resolved_storeys.as_ref()?.floor(0)?;
         let outside = at_depth(1);
-        let inside = at_depth(-1);
         let entry_room = match floor.cell(inside) {
             Some(FloorCellKind::Room(RoomKind::Circulation | RoomKind::Reception)) => true,
             Some(FloorCellKind::Room(RoomKind::Living)) => house,
@@ -224,53 +316,7 @@ impl<'a> FrontWalkSite<'a> {
         {
             return None;
         }
-
-        let datum = self.world.atlas.sample(lot.door)?;
-        if datum.water
-            || datum.settlement?.id != self.anchor.id
-            || self
-                .world
-                .projected_site_tile(lot.door, datum.elevation_m)
-                .is_some()
-            || self.world.studio_at_envelope(lot.door).is_some()
-            || !self
-                .world
-                .atlas
-                .sample(inside)
-                .is_some_and(|s| s.elevation_m == datum.elevation_m && !s.water)
-        {
-            return None;
-        }
-        fit_route(lot.door, inward, sidewalk_depth, |route| {
-            let Some(&sidewalk) = route.last() else {
-                return false;
-            };
-            let private = if route.len() >= 2 {
-                &route[1..route.len() - 1]
-            } else {
-                &[]
-            };
-            private.iter().all(|&point| {
-                !cells.contains_key(&point)
-                    && self.clear(
-                        point,
-                        source,
-                        datum.elevation_m,
-                        Ground::Yard,
-                        Terrain::Grass,
-                    )
-            }) && self.clear(
-                sidewalk,
-                source,
-                datum.elevation_m,
-                Ground::Sidewalk,
-                Terrain::Pavement,
-            ) && self
-                .world
-                .urban_verges
-                .intersecting(&private.iter().copied().collect::<BTreeSet<_>>())
-                .is_empty()
-        })
+        Some(route)
     }
 
     fn clear(
@@ -337,7 +383,7 @@ fn fit_route(
             .collect::<Vec<_>>()
     };
     std::iter::once(route(sidewalk_depth, 0))
-        .chain([-1, 1, -2, 2].into_iter().flat_map(|lateral| {
+        .chain((1..=MAX_BEND).flat_map(|n| [-n, n]).flat_map(|lateral| {
             (1..sidewalk_depth)
                 .rev()
                 .map(move |bend| route(bend, lateral))
@@ -348,6 +394,22 @@ fn fit_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn possible_doglegs_share_one_decision_across_a_chain_of_doors() {
+        let gap = MAX_BEND * 2;
+        let doors = [7, -1, -1 - gap, -1 + gap, 8 + gap];
+        let groups = WalkGroup::partition(doors.to_vec()).unwrap();
+        assert_eq!(groups.len(), 2);
+        for x in -10..=18 {
+            let owners = groups.iter().filter(|g| g.reaches(x)).count();
+            let possible = doors.iter().any(|&d| d.abs_diff(x) <= MAX_BEND as u32);
+            assert_eq!(owners, usize::from(possible), "private path at {x}");
+        }
+        // The centre door ties together candidates that cannot reach each other.
+        assert!(groups[0].reaches(7 + MAX_BEND));
+        assert!(groups[0].reaches(-1 - gap - MAX_BEND));
+    }
 
     #[test]
     fn a_dogleg_keeps_the_signed_landing_and_bends_around_blocked_ground() {

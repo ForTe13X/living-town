@@ -27,6 +27,11 @@ pub(crate) struct Journey {
     waiting_line: SmallVec<[Point; 4]>,
 }
 
+// The local bypass and the memory of a queue should cover the same
+// distance. A shorter memory can send a walker back through the queue
+// while they are still going around its far end.
+const REJOIN_STEPS: usize = 12;
+
 impl Journey {
     fn resume(&mut self, current: StoreyPosition) {
         // A reserved step can be delayed by a queue or changed by a swap.
@@ -60,7 +65,7 @@ impl Journey {
                     ..self.origin
                 })
         };
-        let window = &remaining[..remaining.len().min(12)];
+        let window = &remaining[..remaining.len().min(REJOIN_STEPS)];
         let join = window.iter().rposition(|&p| !occupied(p))?;
         let mut steps = nav::local_astar_weighted(
             self.origin.point,
@@ -381,9 +386,19 @@ impl Sandbox {
         {
             state.transit_stall_ticks = 0;
         }
-        let mut path = if let Some(mut p) =
-            previous.filter(|p| p.destination == trip.goal && p.origin.level == here.level)
-        {
+        let mut previous = previous.filter(|p| p.origin.level == here.level);
+        let leg = if let Some(p) = previous.as_ref().filter(|p| p.destination == trip.goal) {
+            p.leg
+        } else if let Some(leg) = self.floor_leg(here, trip.goal) {
+            leg
+        } else {
+            self.rest_at_current_position(agent);
+            return;
+        };
+        // A different need can still take the same stairs. Keep an accepted
+        // detour until this leg changes, even if the final stop moves.
+        let mut path = if let Some(mut p) = previous.take_if(|p| p.leg == leg) {
+            p.destination = trip.goal;
             // A backoff is not a rejected reservation. Counting it as one
             // would put a stationary actor straight back on cooldown.
             if p.retry_after > trip.now && p.origin == here {
@@ -397,10 +412,6 @@ impl Sandbox {
             p.retry_after = 0;
             p
         } else {
-            let Some(leg) = self.floor_leg(here, trip.goal) else {
-                self.rest_at_current_position(agent);
-                return;
-            };
             Journey {
                 destination: trip.goal,
                 leg,
@@ -409,7 +420,9 @@ impl Sandbox {
                 cursor: 0,
                 waiting: 0,
                 retry_after: 0,
-                waiting_line: SmallVec::new(),
+                // The queue is on this floor, regardless of the new errand.
+                // The next search discards people beyond the local approach.
+                waiting_line: previous.map(|p| p.waiting_line).unwrap_or_default(),
             }
         };
         let goal = batch::waypoint(path.leg);
@@ -455,8 +468,15 @@ impl Sandbox {
             // Remember the *line*, not just its last occupied square.
             // Otherwise two adjacent people at a counter send each new
             // arrival back and forth between their two queues forever.
-            path.waiting_line
-                .retain(|p| p.x.abs_diff(here.point.x) + p.y.abs_diff(here.point.y) <= 4);
+            path.waiting_line.retain(|p| {
+                let distance = p.x.abs_diff(here.point.x) + p.y.abs_diff(here.point.y);
+                distance <= 4
+                    || (distance <= REJOIN_STEPS as u32
+                        && self
+                            .routines
+                            .stationary
+                            .contains(&StoreyPosition { point: *p, ..here }))
+            });
             if let Some(p) = avoid
                 && !path.waiting_line.contains(&p)
             {

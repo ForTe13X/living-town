@@ -1,11 +1,13 @@
 //! Finite feed custody, pen service, and indoor livestock poses.
-use super::{feed::route_index, *};
+use super::{
+    freight::{TRUCK_METRES_PER_TICK as METRES_PER_TICK, TruckRun, route_index},
+    *,
+};
 use crate::WorldSource;
 use worldgen::regional::{FeedMill, LivestockFarm, LivestockPen};
 
 const TRAILER_LOT: u16 = 6;
 const RETAIL_RESERVE: u16 = 3;
-const METRES_PER_TICK: u64 = 2;
 // These are fictional play intervals. One unit services one pen.
 const RATION_TICKS: u64 = 24;
 const FEED_POSE_TICKS: u64 = 5;
@@ -19,14 +21,19 @@ pub struct LivestockDelivery {
     pub due: u64,
 }
 
+pub(super) fn feed_run<'a>(site: &'a LivestockFarm, mill: &'a FeedMill) -> TruckRun<'a> {
+    TruckRun::local(
+        &mill.truck_route,
+        mill.finished_truck,
+        &site.delivery_route,
+        &site.truck_route,
+        site.feed_truck,
+    )
+}
+
 impl LivestockDelivery {
-    fn new(site: &LivestockFarm, mill: &FeedMill, quantity: u16, departed: u64) -> Self {
-        let pickup = route_index(&mill.truck_route, mill.finished_truck);
-        let yard = mill.truck_route.len().saturating_sub(pickup + 1);
-        let county = site.delivery_route.len().saturating_sub(1);
-        let lead = 2 + (yard.saturating_add(county) as u64).div_ceil(METRES_PER_TICK);
-        let onsite = departed.saturating_add(lead);
-        let due = onsite.saturating_add(2 + (dock(site) as u64).div_ceil(METRES_PER_TICK));
+    fn new(run: &TruckRun<'_>, quantity: u16, departed: u64) -> Self {
+        let (onsite, due) = run.delivery(departed);
         Self {
             quantity,
             departed,
@@ -48,11 +55,6 @@ impl LivestockDelivery {
 
 fn dock(site: &LivestockFarm) -> usize {
     route_index(&site.truck_route, site.feed_truck)
-}
-
-fn exit_tick(site: &LivestockFarm, unloaded: u64) -> u64 {
-    let tail = site.truck_route.len().saturating_sub(dock(site) + 1) as u64;
-    unloaded.saturating_add(1 + tail.div_ceil(METRES_PER_TICK))
 }
 
 fn returning_truck(site: &LivestockFarm, unloaded: u64, clock: u64) -> Option<Point> {
@@ -155,13 +157,18 @@ impl LivestockLedger {
                     && load.departed > 0
                     && load.departed <= clock
                     && clock < load.due
-                    && load == LivestockDelivery::new(site, mill, load.quantity, load.departed)
+                    && load
+                        == LivestockDelivery::new(
+                            &feed_run(site, mill),
+                            load.quantity,
+                            load.departed,
+                        )
             })
             && self.unloaded.is_none_or(|unloaded| {
                 self.delivery.is_none()
                     && unloaded > 0
                     && unloaded <= clock
-                    && clock < exit_tick(site, unloaded)
+                    && clock < feed_run(site, mill).exit(unloaded)
             })
             && self
                 .rations
@@ -214,12 +221,13 @@ impl LivestockLedger {
         &mut self,
         site: &LivestockFarm,
         mill: &FeedMill,
+        run: &TruckRun<'_>,
         stock: &mut Stock,
         tick: u64,
     ) -> bool {
         if self
             .unloaded
-            .is_some_and(|unloaded| exit_tick(site, unloaded) == tick)
+            .is_some_and(|unloaded| run.exit(unloaded) == tick)
         {
             self.unloaded = None;
         }
@@ -248,11 +256,17 @@ impl LivestockLedger {
             ItemKind::PelletedFeed,
             -(amount as i16),
         );
-        self.delivery = Some(LivestockDelivery::new(site, mill, amount, tick));
+        self.delivery = Some(LivestockDelivery::new(run, amount, tick));
         true
     }
 
-    fn event_after(&self, site: &LivestockFarm, stock: &Stock, tick: u64) -> Option<u64> {
+    fn event_after(
+        &self,
+        site: &LivestockFarm,
+        run: &TruckRun<'_>,
+        stock: &Stock,
+        tick: u64,
+    ) -> Option<u64> {
         let ration = (stock.livestock_bin_units(site, self.staged) > 0)
             .then(|| {
                 site.pens
@@ -269,7 +283,7 @@ impl LivestockLedger {
         self.delivery
             .map(|load| load.due)
             .into_iter()
-            .chain(self.unloaded.map(|time| exit_tick(site, time)))
+            .chain(self.unloaded.map(|time| run.exit(time)))
             .chain(ration)
             .min()
     }
@@ -545,6 +559,7 @@ impl Stock {
         &mut self,
         site: &LivestockFarm,
         mill: &FeedMill,
+        run: &TruckRun<'_>,
         tick: u64,
     ) -> Option<u64> {
         let mut state = self
@@ -553,9 +568,9 @@ impl Stock {
             .unwrap_or_else(|| LivestockLedger::new(site));
         let staged_before = state.staged;
         let reserved_before = state.reserved();
-        let drew = state.advance(site, mill, self, tick);
+        let drew = state.advance(site, mill, run, self, tick);
         let next = state
-            .event_after(site, self, tick)
+            .event_after(site, run, self, tick)
             .into_iter()
             .chain(drew.then(|| tick.checked_add(1)).flatten())
             .min();
@@ -664,6 +679,10 @@ mod tests {
             panic!("region required")
         };
         let site = region.livestock_farms()[0].clone();
+        let mill = region
+            .feed_mill(site.source)
+            .expect("supplying mill")
+            .clone();
         let view = |w: &Sandbox| w.livestock_farm_stock(site.id).unwrap();
 
         world.advance_time(WORLD_TICK * RATION_TICKS as u32);
@@ -778,7 +797,8 @@ mod tests {
         let mut slow = world.restore_json(&fed).unwrap();
         assert_eq!(slow.to_json().unwrap(), fed);
         let step_count =
-            u32::try_from(exit_tick(&site, delivery.due) - world.inhabitant_tick() - 1).unwrap();
+            u32::try_from(feed_run(&site, &mill).exit(delivery.due) - world.inhabitant_tick() - 1)
+                .unwrap();
         world.advance_time(WORLD_TICK * step_count);
         for _ in 0..step_count {
             slow.advance_time(WORLD_TICK);

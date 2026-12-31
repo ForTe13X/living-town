@@ -1,5 +1,4 @@
 //! A pull-through loading bay outside the retained town sidewalk.
-use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
@@ -60,13 +59,21 @@ impl CoachBay {
     /// the bay egress to a street contact. The original bay endpoints remain
     /// exact. The options claim no land and do not change the pedestrian route.
     pub fn street_leads(&self, world: &RegionalWorld) -> [Vec<RoadFit>; 2] {
-        let Some(district) = world.urban_districts().iter().find(|d| d.id == self.bus) else {
+        self.survey_leads(&mut road::Pavement::new(world))
+    }
+
+    pub(super) fn survey_leads(&self, pavement: &mut road::Pavement<'_>) -> [Vec<RoadFit>; 2] {
+        let Some(district) = pavement
+            .world
+            .urban_districts()
+            .iter()
+            .find(|d| d.id == self.bus)
+        else {
             return [Vec::new(), Vec::new()];
         };
         let street: BTreeSet<_> = district.street_centerline().into_iter().collect();
         let inward = [self.forward[1], -self.forward[0]];
-        let mut ground = FxHashMap::default();
-        let mut surface = |p| road::read_surface(world, &mut ground, p);
+        let mut surface = |p| pavement.read(p);
         std::array::from_fn(|index| {
             let entering = index == 0;
             let away = self.forward.map(|axis| if entering { -axis } else { axis });

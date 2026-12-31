@@ -1,23 +1,15 @@
-//! Wave 4 Integration Tests:
-//! (a) 24-hour living circadian routines (`distinct_tiles >= 12`, circadian `fatigue > 0`,
-//!     zero same-tile household spawns, zero phantom grassland lots, zero anomalies),
-//! (b) Full regional `HpaGraph` v2 & `plan_long_horizon_route` (`3–20 km` highways/bridges
-//!     in `< 2 ms` on `Foot` & in `Car`), bicycle `Terrain::Field` drivability, `TierSim`
-//!     sidewalk preference, and 2D diagonal cone stream prefetch,
-//! (c) Independent dynamic door and static scenery revisions.
+//! Exercise a day at home and in town, independent door and scenery
+//! revisions, sidewalk choice and continuous long-distance driving.
+//! The matching route latency checks run in step_budget.
+use super::{county, lifetime};
 
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use sandbox_world::{
     ActionResult, DriveStepResult, MAX_DRIVE_CHUNKS, Sandbox, VehicleBoardAction, WeatherKind,
     WorldSource,
     agents::{AgentKinematic, AgentStore, AgentWarm, FLAG_ALIVE},
-    lifetime_track::LifetimeTrackHarness,
-    nav::{
-        HpaGraph, LongRouteMode, PortalKind, ROADWAY_PENALTY_STEP_COST, SIDEWALK_BASE_STEP_COST,
-        TravelMode, VehicleKind,
-    },
+    nav::{LongRouteMode, ROADWAY_PENALTY_STEP_COST, SIDEWALK_BASE_STEP_COST, VehicleKind},
     tiers::TierSim,
 };
 use worldgen::{
@@ -28,7 +20,7 @@ use worldgen::{
 
 #[test]
 fn wave4_living_24h_cohort_traverses_distinct_tiles_with_fatigue_wave_and_zero_stacking() {
-    let mut world = Sandbox::new_region_v2(42).expect("v300 regional world");
+    let mut world = county();
     world.populate_regional_living_world(160);
     assert!(
         !world.households().is_empty(),
@@ -61,30 +53,13 @@ fn wave4_living_24h_cohort_traverses_distinct_tiles_with_fatigue_wave_and_zero_s
 
     // 2. Run a full 24-hour circadian day (1,440 minutes in 15-minute slices) tracking 12 stratified cohort residents.
     let cohort = world.household_ledger().cohort_sample(12);
-    assert!(cohort.len() >= 8);
-    let mut harness = LifetimeTrackHarness::new(cohort);
-    world.set_clock_minute_of_day(6 * 60 + 15);
-    let _ = harness.observe_world(&world);
-
-    for _ in 0..96 {
-        world.step_living_world(15);
-        let _ = harness.observe_world(&world);
-    }
-
-    let report = harness.build_report();
-    assert_eq!(
-        report.total_anomalies, 0,
-        "expected 0 lifetime-track anomalies over 24h, got {:?}",
-        report.anomalies
-    );
-    assert!(
-        report.residents.iter().all(|r| r.distinct_tiles >= 12),
-        "every 24h cohort resident should traverse >= 12 distinct tiles, got {:?}",
-        report
-            .residents
-            .iter()
-            .map(|r| (&r.resident_name, r.distinct_tiles))
-            .collect::<Vec<_>>()
+    let report = lifetime::observe(
+        "v300 ordinary day",
+        &mut world,
+        &cohort,
+        6 * 60 + 15,
+        1,
+        None,
     );
     assert!(
         report.residents.iter().all(|r| r.max_fatigue > 0),
@@ -97,135 +72,6 @@ fn wave4_living_24h_cohort_traverses_distinct_tiles_with_fatigue_wave_and_zero_s
             .all(|r| r.indoor_samples > 0 && r.outdoor_samples > 0),
         "cohort residents must span both indoor home/routine and outdoor commute samples"
     );
-}
-
-#[test]
-fn wave4_hpa_v2_and_long_horizon_route_3_to_20km_foot_and_car() {
-    let mut features = WorldFeatures::for_version(PCG_V2_REGION_GENERATOR_VERSION);
-    features.megaprojects = true;
-    let mut world =
-        Sandbox::new_region_with_features(42, PCG_V2_REGION_GENERATOR_VERSION, features)
-            .expect("v300+megaprojects regional world");
-
-    // 1. Verify HpaGraph v2 covers all 420 settlements, highways, rail, ferry, and megaprojects.
-    let (node_count, settlement_hubs, road_pair) = {
-        let WorldSource::Region(region) = world.worldgen() else {
-            panic!("expected regional world");
-        };
-        let graph = HpaGraph::build_from_region(region);
-        let settlements = region.atlas().settlements();
-        assert_eq!(settlements.len(), 420);
-        let hubs = (0..graph.node_count() as u32)
-            .filter(|&id| {
-                graph
-                    .node(id)
-                    .is_some_and(|n| n.kind == PortalKind::SettlementHub)
-            })
-            .count();
-        assert_eq!(hubs, 420, "HpaGraph v2 must index all 420 settlements");
-
-        // Pick a connected pair of settlements separated by 3..20 km along a stitched RoadLink.
-        let mut chosen = None;
-        for link in region.atlas().roads() {
-            let sa = settlements.iter().find(|s| s.id == link.from);
-            let sb = settlements.iter().find(|s| s.id == link.to);
-            if let (Some(a), Some(b)) = (sa, sb) {
-                let d = a.center.x.abs_diff(b.center.x) + a.center.y.abs_diff(b.center.y);
-                if (3_000..=20_000).contains(&d) {
-                    chosen = Some((a.center, b.center, d));
-                    break;
-                }
-            }
-        }
-        (graph.node_count(), hubs, chosen)
-    };
-    assert!(node_count > settlement_hubs);
-    let (start_center, goal_center, span_m) =
-        road_pair.expect("expected a connected 3..20 km regional settlement link");
-    assert!((3_000..=20_000).contains(&span_m));
-
-    // Verify landmarks wrapper exposes seed-derived regional landmarks.
-    let landmarks = world.landmarks().expect("regional landmark catalog");
-    assert!(!landmarks.is_empty());
-
-    // Warm the cached HpaGraph once per session, then time macro + initial rolling corridor routing.
-    let _ = world.hpa_graph();
-
-    // 2. Macro HPA query speed (`< 0.5 ms` release) + Foot long-horizon route.
-    let t_macro = Instant::now();
-    let macro_steps = world
-        .hpa_graph()
-        .find_route(
-            StoreyPosition {
-                point: start_center,
-                level: 0,
-            },
-            StoreyPosition {
-                point: goal_center,
-                level: 0,
-            },
-            TravelMode::Car.bit(),
-        )
-        .expect("macro HPA car route");
-    let macro_ms = t_macro.elapsed().as_secs_f64() * 1_000.0;
-    assert!(macro_steps.len() >= 2);
-    if !cfg!(debug_assertions) {
-        assert!(
-            macro_ms < 0.5,
-            "macro HPA route ({span_m} m) exceeded 0.5 ms budget: {macro_ms:.3} ms"
-        );
-    }
-
-    let t_foot = Instant::now();
-    let mut foot_route = world
-        .plan_long_horizon_route(start_center, goal_center, LongRouteMode::Foot)
-        .expect("3..20 km Foot long-horizon route");
-    let foot_ms = t_foot.elapsed().as_secs_f64() * 1_000.0;
-    assert!(foot_route.macro_polyline().len() >= 4);
-    assert!(!foot_route.local_window.is_empty());
-    if !cfg!(debug_assertions) {
-        assert!(
-            foot_ms < 2.0,
-            "Foot plan_long_horizon_route ({span_m} m) exceeded 2 ms budget: {foot_ms:.3} ms"
-        );
-    }
-
-    // 3. Car long-horizon route + stepping along the rolling corridor window.
-    let t_car = Instant::now();
-    let mut car_route = world
-        .plan_long_horizon_route(start_center, goal_center, LongRouteMode::Car)
-        .expect("3..20 km Car long-horizon route");
-    let car_ms = t_car.elapsed().as_secs_f64() * 1_000.0;
-    assert!(car_route.macro_polyline().len() >= 4);
-    assert!(!car_route.local_window.is_empty());
-    if !cfg!(debug_assertions) {
-        assert!(
-            car_ms < 2.0,
-            "Car plan_long_horizon_route ({span_m} m) exceeded 2 ms budget: {car_ms:.3} ms"
-        );
-    }
-
-    // Verify the initial rolling local window consists of contiguous 1 m cardinal steps.
-    let mut prev = car_route.start;
-    for &step in car_route.local_window.iter().take(24) {
-        assert_eq!(
-            prev.x.abs_diff(step.x) + prev.y.abs_diff(step.y),
-            1,
-            "local corridor step must be 4-connected cardinal"
-        );
-        prev = step;
-    }
-
-    // Verify rolling refill & lookahead helpers advance cleanly.
-    let foot_start = foot_route.start;
-    let car_start = car_route.start;
-    assert!(world.refill_corridor_window(&mut foot_route, foot_start));
-    assert!(world.refill_corridor_window(&mut car_route, car_start));
-    let ahead = foot_route.current_corridor_ahead(foot_start, 64);
-    assert_ne!(ahead, foot_start);
-    assert!(foot_route.remaining_distance_m(foot_start) >= 3_000);
-    assert!(!foot_route.is_finished(foot_start));
-    assert!(!car_route.macro_polyline().is_empty());
 }
 
 #[test]
@@ -305,7 +151,7 @@ fn wave4_tiersim_prefers_sidewalk_over_roadway_and_diagonal_stream_cone_prefetch
     );
 
     // 3. Verify `VehicleKind::Bicycle` accepts `Terrain::Field` tiles on flat ground.
-    let region = Sandbox::new_region_v2(42).expect("v300 region");
+    let region = county();
     let mut field_step_checked = false;
     let base = region.player();
     'search: for r in 0..=96i32 {
@@ -335,7 +181,7 @@ fn wave4_tiersim_prefers_sidewalk_over_roadway_and_diagonal_stream_cone_prefetch
 
 #[test]
 fn wave4_door_epoch_and_static_scenery_revisions_track_their_own_edits() {
-    let mut world = Sandbox::new_region_v2(42).expect("v300 regional world");
+    let mut world = county();
     let rev0 = world.scenery_revision();
     let snap0 = world.scenery_snapshot();
     assert_eq!(snap0.scenery_revision(), rev0);
@@ -602,61 +448,17 @@ fn wave4_car_long_horizon_route_steps_continuously_2km_on_v300_v400_and_seed42()
 }
 
 #[test]
-fn wave4_non_grid_living_world_populates_fast_and_player_visits_cause_zero_ping_pong() {
-    // 1. `populate_regional_living_world(160)` on v400 `--non-grid-towns` must complete quickly
-    //    (was >180s when scanning all 420 regional settlement chunks!).
-    let mut features = WorldFeatures::for_version(PCG_V3_REGION_GENERATOR_VERSION);
-    features.pcg_v2 = true;
-    features.venues_v2 = true;
-    features.non_grid_towns = true;
-    let mut ng_world =
-        Sandbox::new_region_with_features(42, PCG_V3_REGION_GENERATOR_VERSION, features)
-            .expect("v400 non-grid regional world");
-    let t0 = Instant::now();
-    ng_world.populate_regional_living_world(160);
-    let pop_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-    assert!(
-        !ng_world.households().is_empty() && ng_world.agents.len() >= 100,
-        "expected populated non-grid households, got {} agents",
-        ng_world.agents.len()
-    );
-    let pop_budget_ms = if cfg!(debug_assertions) {
-        5_000.0
-    } else {
-        500.0
-    };
-    assert!(
-        pop_ms <= pop_budget_ms,
-        "non-grid populate_regional_living_world(160) took {pop_ms:.1} ms (budget <= {pop_budget_ms} ms)"
-    );
-
-    // 2. Simulate `--lifetime-track 16` (including teleporting `self.player` directly onto
-    //    residents' home tiles at checkpoints!) and verify 0 `DoorwayPingPong` and 0 total anomalies.
-    let mut world = Sandbox::new_region_v2(42).expect("v300 regional world");
+fn wave4_living_24h_player_visits_all_sixteen_homes() {
+    let mut world = county();
     world.populate_regional_living_world(160);
     let cohort = world.household_ledger().cohort_sample(16);
     assert_eq!(cohort.len(), 16);
-    let mut harness = LifetimeTrackHarness::new(cohort.clone());
-    world.set_clock_minute_of_day(6 * 60 + 30);
-    let _ = harness.observe_world(&world);
-
-    for step_idx in 0..96usize {
-        if step_idx.is_multiple_of(6) {
-            let rep = &cohort[(step_idx / 6) % cohort.len()];
-            let _ = world.teleport_to_storey(rep.home);
-        }
-        world.step_living_world(15);
-        let _ = harness.observe_world(&world);
-    }
-
-    let report = harness.build_report();
-    assert_eq!(
-        report.total_anomalies, 0,
-        "expected 0 anomalies under live player visits across 16-agent 24h cohort, got {:?}",
-        report.anomalies
-    );
-    assert!(
-        report.residents.iter().all(|r| r.distinct_tiles >= 12),
-        "all 16 cohort residents must traverse >= 12 distinct tiles"
+    lifetime::observe(
+        "v300 home visits",
+        &mut world,
+        &cohort,
+        6 * 60 + 30,
+        1,
+        Some(90),
     );
 }

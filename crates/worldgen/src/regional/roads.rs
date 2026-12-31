@@ -18,10 +18,17 @@ const BIN_METRES: i32 = 2_048;
 
 pub(super) struct StitchedRoads {
     links: BTreeMap<(u32, u32), Vec<Leg>>,
-    bins: FxHashMap<Point, Vec<Leg>>,
+    bins: FxHashMap<Point, Vec<BinnedLeg>>,
     bridges: BridgeIndex,
     extra_legs: Vec<Leg>,
     extra_bridges: Option<BridgeIndex>,
+}
+
+// Keep the road key with the local geometry. Extra approaches have no
+// continuous through route. The index is rebuilt when the atlas loads.
+struct BinnedLeg {
+    leg: Leg,
+    link: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -39,7 +46,7 @@ impl StitchedRoads {
             .map(|site| (site.id, *site))
             .collect();
         let seed = atlas.seed();
-        let stitched: Vec<_> = atlas
+        let links = atlas
             .roads()
             .par_iter()
             .map(|link| {
@@ -47,41 +54,21 @@ impl StitchedRoads {
                 ((link.from, link.to), legs)
             })
             .collect();
-        let mut links = BTreeMap::new();
-        let mut bins: FxHashMap<Point, Vec<Leg>> = FxHashMap::default();
-        for (key, legs) in stitched {
-            for &leg in &legs {
-                for bin in leg.bins() {
-                    bins.entry(bin).or_default().push(leg);
-                }
-            }
-            links.insert(key, legs);
-        }
-        let mut seen = FxHashSet::default();
-        let bridges = BridgeIndex::new(
-            atlas.rivers(),
-            links.values().flatten().copied().filter(|leg| {
-                seen.insert((leg.from.min(leg.to), leg.from.max(leg.to), leg.half_width))
-            }),
-        );
-        Self {
-            links,
-            bins,
-            bridges,
-            extra_legs: Vec::new(),
-            extra_bridges: None,
-        }
+        Self::from_links(atlas.rivers(), links)
     }
 
-    pub(super) fn from_decoded_links(
+    pub(super) fn from_links(
         rivers: &[crate::region::RiverSegment],
         links: BTreeMap<(u32, u32), Vec<Leg>>,
     ) -> Self {
-        let mut bins: FxHashMap<Point, Vec<Leg>> = FxHashMap::default();
-        for legs in links.values() {
+        let mut bins: FxHashMap<Point, Vec<BinnedLeg>> = FxHashMap::default();
+        for (&key, legs) in &links {
             for &leg in legs {
                 for bin in leg.bins() {
-                    bins.entry(bin).or_default().push(leg);
+                    bins.entry(bin).or_default().push(BinnedLeg {
+                        leg,
+                        link: Some(key),
+                    });
                 }
             }
         }
@@ -178,7 +165,10 @@ impl StitchedRoads {
                 half_width: half_width.max(1),
             };
             for bin in leg.bins() {
-                self.bins.entry(bin).or_default().push(leg);
+                self.bins
+                    .entry(bin)
+                    .or_default()
+                    .push(BinnedLeg { leg, link: None });
             }
             self.extra_legs.push(leg);
         }
@@ -187,10 +177,12 @@ impl StitchedRoads {
         }
     }
 
+    pub(super) fn legs_in_bin(&self, bin: Point) -> impl Iterator<Item = Leg> + '_ {
+        self.bins.get(&bin).into_iter().flatten().map(|b| b.leg)
+    }
+
     pub(super) fn covers(&self, point: Point) -> bool {
-        self.bins
-            .get(&bin_at(point))
-            .is_some_and(|legs| legs.iter().any(|leg| leg.covers(point)))
+        self.legs_in_bin(bin_at(point)).any(|leg| leg.covers(point))
     }
     pub(super) fn link_covers(&self, from: u32, to: u32, p: Point) -> bool {
         self.links
@@ -224,10 +216,10 @@ impl StitchedRoads {
         (min.y..=max.y).any(|y| {
             (min.x..=max.x).any(|x| {
                 self.bins.get(&Point::new(x, y)).is_some_and(|legs| {
-                    legs.iter().any(|&leg| {
+                    legs.iter().any(|row| {
                         Leg {
                             half_width: reach,
-                            ..leg
+                            ..row.leg
                         }
                         .covers(point)
                     })
@@ -273,7 +265,7 @@ impl StitchedRoads {
         for y in lo.y..=hi.y {
             for x in lo.x..=hi.x {
                 if let Some(legs) = self.bins.get(&Point::new(x, y)) {
-                    for leg in legs {
+                    for BinnedLeg { leg, .. } in legs {
                         visit(leg.from, leg.to);
                     }
                 }
@@ -297,7 +289,8 @@ impl StitchedRoads {
         let mut spans = Vec::new();
         for y in first.y..=last.y {
             for x in first.x..=last.x {
-                for leg in self.bins.get(&Point::new(x, y)).into_iter().flatten() {
+                for BinnedLeg { leg, .. } in self.bins.get(&Point::new(x, y)).into_iter().flatten()
+                {
                     if diagonal_only && (leg.from.x == leg.to.x || leg.from.y == leg.to.y) {
                         continue;
                     }
@@ -322,6 +315,28 @@ impl StitchedRoads {
         spans
     }
 
+    fn axis_between(&self, from: Point, to: Point) -> Option<Vec<Point>> {
+        // The whole road width is useful for the broad phase. Only exact
+        // stations on the cardinal axis qualify, never a nearby driveway.
+        let mut candidates: Vec<_> = self
+            .bins
+            .get(&bin_at(from))?
+            .iter()
+            .filter(|row| row.leg.covers(from))
+            .filter_map(|row| row.link)
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        for (a, b) in candidates {
+            if let Some(legs) = self.links.get(&(a, b))
+                && let Some(path) = axis_slice(legs, from, to)
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
     pub(super) fn route(&self, from: u32, to: u32, limit: usize) -> Option<Vec<Point>> {
         let legs = self.links.get(&(from.min(to), from.max(to)))?;
         let mut route = Vec::new();
@@ -335,6 +350,14 @@ impl StitchedRoads {
             );
         }
         Some(route)
+    }
+}
+
+impl super::RegionalWorld {
+    /// Exact cardinal guide between two stations on one projected road,
+    /// including both endpoints. The caller checks current access and traffic.
+    pub fn road_axis_between(&self, from: Point, to: Point) -> Option<Vec<Point>> {
+        self.stitched.as_ref()?.axis_between(from, to)
     }
 }
 
@@ -454,6 +477,79 @@ pub(super) fn bin_at(point: Point) -> Point {
     )
 }
 
+// Compare the two next tile edges in the original leg's coordinates.
+// Equal crossings take two cardinal steps with X first, in every octant.
+#[inline]
+fn cross_x(x: i64, y: i64, width: i64, height: i64) -> bool {
+    x < width && (y == height || (2 * x + 1) * height <= (2 * y + 1) * width)
+}
+
+/// Locate the first occurrence on the cardinal walk, including shared
+/// endpoints and folds. The last crossing on each axis must precede the
+/// next unconsumed edge on the other axis.
+fn station(legs: &[Leg], p: Point) -> Option<(usize, i64)> {
+    legs.iter().enumerate().find_map(|(index, leg)| {
+        let a = leg.from;
+        let b = leg.to;
+        if !(a.x.min(b.x)..=a.x.max(b.x)).contains(&p.x)
+            || !(a.y.min(b.y)..=a.y.max(b.y)).contains(&p.y)
+        {
+            return None;
+        }
+        let width = i64::from(a.x.abs_diff(b.x));
+        let height = i64::from(a.y.abs_diff(b.y));
+        let x = i64::from(a.x.abs_diff(p.x));
+        let y = i64::from(a.y.abs_diff(p.y));
+        ((x == 0 || cross_x(x - 1, y, width, height))
+            && (y == 0 || !cross_x(x, y - 1, width, height)))
+        .then_some((index, x + y))
+    })
+}
+
+fn axis_slice(legs: &[Leg], from: Point, to: Point) -> Option<Vec<Point>> {
+    let a = station(legs, from)?;
+    let b = station(legs, to)?;
+    let (first, last, start, end) = if a <= b {
+        (a.0, b.0, from, to)
+    } else {
+        (b.0, a.0, to, from)
+    };
+    let mut path = vec![start];
+    for (i, leg) in legs.iter().enumerate().take(last + 1).skip(first) {
+        let head = if i == first { start } else { leg.from };
+        let tail = if i == last { end } else { leg.to };
+        append_section((leg.from, leg.to), (head, tail), &mut path, usize::MAX);
+    }
+    if a > b {
+        path.reverse();
+    }
+    Some(path)
+}
+
+// Preserve the phase of a diagonal on partial requests. Rasterizing the
+// two clipped endpoints as a new line would move some stations sideways.
+fn append_section(
+    (from, to): (Point, Point),
+    (mut point, end): (Point, Point),
+    route: &mut Vec<Point>,
+    limit: usize,
+) {
+    let [dx, dy] = [i64::from(to.x - from.x), i64::from(to.y - from.y)];
+    let [width, height] = [dx.abs(), dy.abs()];
+    let mut x = i64::from(from.x.abs_diff(point.x));
+    let mut y = i64::from(from.y.abs_diff(point.y));
+    while point != end && route.len() < limit {
+        if cross_x(x, y, width, height) {
+            x += 1;
+            point.x += dx.signum() as i32;
+        } else {
+            y += 1;
+            point.y += dy.signum() as i32;
+        }
+        route.push(point);
+    }
+}
+
 pub(super) fn append_route(
     legs: impl Iterator<Item = (Point, Point)>,
     route: &mut Vec<Point>,
@@ -463,27 +559,53 @@ pub(super) fn append_route(
         if route.is_empty() {
             route.push(from);
         }
-        let [dx, dy] = [i64::from(to.x - from.x), i64::from(to.y - from.y)];
-        let [width, height] = [dx.abs(), dy.abs()];
-        let (mut advanced_x, mut advanced_y) = (0, 0);
-        let mut point = from;
-        while point != to && route.len() < limit {
-            // Cross the next tile edge along the segment. Equal crossings
-            // take two cardinal steps through the corner in fixed order.
-            if advanced_x < width
-                && (advanced_y == height
-                    || (2 * advanced_x + 1) * height <= (2 * advanced_y + 1) * width)
-            {
-                advanced_x += 1;
-                point.x += dx.signum() as i32;
-            } else {
-                advanced_y += 1;
-                point.y += dy.signum() as i32;
-            }
-            route.push(point);
-        }
+        append_section((from, to), (from, to), route, limit);
         if route.len() >= limit {
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_axes_match_a_full_walk_in_every_octant() {
+        let a = Point::new(-17, 13);
+        for dx in -7..=7 {
+            for dy in -7..=7 {
+                let b = Point::new(a.x + dx, a.y + dy);
+                let c = Point::new(b.x - 3, b.y + 3);
+                let legs = [(a, b), (b, c), (c, a)].map(|(from, to)| Leg {
+                    from,
+                    to,
+                    half_width: 3,
+                });
+                let mut path = Vec::new();
+                append_route(
+                    legs.iter().map(|leg| (leg.from, leg.to)),
+                    &mut path,
+                    usize::MAX,
+                );
+                for x in a.x - 10..=a.x + 7 {
+                    for y in a.y - 7..=a.y + 10 {
+                        let p = Point::new(x, y);
+                        assert_eq!(station(&legs, p).is_some(), path.contains(&p));
+                    }
+                }
+                for &from in path.iter().step_by(3) {
+                    for &to in path.iter().step_by(4) {
+                        let first = |point| path.iter().position(|&p| p == point).expect("station");
+                        let (i, j) = (first(from), first(to));
+                        let mut expected = path[i.min(j)..=i.max(j)].to_vec();
+                        if i > j {
+                            expected.reverse();
+                        }
+                        assert_eq!(axis_slice(&legs, from, to), Some(expected));
+                    }
+                }
+            }
         }
     }
 }

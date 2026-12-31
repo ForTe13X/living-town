@@ -97,11 +97,13 @@ impl Sandbox {
         let pin = self.pinned_legacy_building();
         self.terrain_lookup.query(point, pin, |cell| {
             *cell.terrain[usize::from(streamed.is_some())].get_or_init(|| {
-                let raw = streamed.unwrap_or_else(|| region.tile(point));
                 if region.features().non_grid_towns || region.features().megaprojects {
-                    region.project_ground(point, raw, pin).0
+                    match streamed {
+                        Some(tile) => region.project_ground(point, tile, pin).0,
+                        None => region.projected_ground_at(point, pin),
+                    }
                 } else {
-                    raw
+                    streamed.unwrap_or_else(|| region.tile(point))
                 }
             })
         })

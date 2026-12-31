@@ -19,10 +19,12 @@
 use std::fs;
 use std::path::PathBuf;
 
-use bevy::app::ScheduleRunnerPlugin;
-use bevy::math::{Affine2, DVec2};
+mod support;
+
+use bevy::math::Affine2;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowResolution};
+use bevy_client::headless_minimal_plugins;
 use bevy_client::{
     ClientPlugins, Expedition, ensure_headless_primitives,
     footfall_audio::LiveAcoustics3dState,
@@ -34,7 +36,7 @@ use bevy_client::{
     region_map_ui::RegionMapState,
 };
 use sandbox_world::{
-    EmbargoStatus, InterTownTradeTreatyKind, Sandbox,
+    EmbargoStatus, InterTownTradeTreatyKind,
     acoustics_3d::VenueAcousticClass,
     evaluate_dialogue_lipsync_facs_24,
     gameplay_loop::{
@@ -45,7 +47,7 @@ use sandbox_world::{
 
 // MinimalPlugins has no layout system. Give the real button entities test
 // rectangles. Production must never invent hit boxes for invisible UI.
-fn layout_fixture(app: &mut App) {
+fn layout_fixture(app: &mut App, scale: f32) {
     let world = app.world_mut();
     let mut controls = world.query::<(
         &mut ComputedNode,
@@ -54,8 +56,10 @@ fn layout_fixture(app: &mut App) {
         Option<&PanelActionButton>,
         Option<&PanelDiplomacyButton>,
     )>();
+    let mut tabs = 0;
     for (mut node, mut tf, tab, button, dip) in controls.iter_mut(world) {
         let (point, size) = if let Some(tab) = tab {
+            tabs += 1;
             (
                 tab_chip_center_logical(tab.0.index()),
                 Vec2::new(98.0, 24.0),
@@ -70,27 +74,62 @@ fn layout_fixture(app: &mut App) {
         } else {
             continue;
         };
-        node.size = size;
-        *tf = Affine2::from_translation(point).into();
+        node.size = size * scale;
+        *tf = Affine2::from_translation(point * scale).into();
+    }
+    assert_eq!(
+        tabs,
+        GameplaySection::ALL.len(),
+        "mount the visible panel before a click"
+    );
+}
+
+/// A distinct writable slot for each run, including concurrent tests. The
+/// guard outlives the app and also removes its save on an assertion failure.
+struct TestSlot(PathBuf);
+
+impl TestSlot {
+    fn new() -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("v51-e2e-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).expect("new private test directory");
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("slot.bin")
     }
 }
 
-fn test_dir() -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("time")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("v51-e2e-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).expect("new private test directory");
-    dir
+impl Drop for TestSlot {
+    fn drop(&mut self) {
+        let path = self.path();
+        // The game deliberately keeps the lock beside each live slot.
+        // This slot belongs only to this test and the app has been dropped.
+        for file in [
+            path.with_added_extension("lock"),
+            path.with_added_extension("previous"),
+            path,
+        ] {
+            let _ = fs::remove_file(file);
+        }
+        if let Err(err) = fs::remove_dir(&self.0)
+            && !std::thread::panicking()
+        {
+            panic!("leftover test slot {}: {err}", self.0.display());
+        }
+    }
 }
 
-fn build_interactive_e2e_app(seed: u64, save_path: PathBuf, showcase: bool) -> App {
+fn build_interactive_e2e_app(save_path: PathBuf, showcase: bool) -> App {
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut app);
 
-    let mut world = Sandbox::new_region_v2(seed).expect("regional world v2");
+    let mut world = support::region_v2();
     world.populate_regional_living_world(36);
     let mut expedition = Expedition::test_instance(world);
     expedition.ordinary_play = true;
@@ -117,9 +156,6 @@ fn build_interactive_e2e_app(seed: u64, save_path: PathBuf, showcase: bool) -> A
     app.cleanup();
     // Initial warmup frame so `LoadingPlugin` transitions `world_ready` -> true.
     app.update();
-    if showcase {
-        layout_fixture(&mut app);
-    }
     app
 }
 
@@ -142,12 +178,25 @@ fn press_keys_for_one_frame(app: &mut App, chord: &[KeyCode]) {
 }
 
 fn click_mouse_left_logical(app: &mut App, pos: Vec2) {
-    {
-        let world = app.world_mut();
-        let mut win_q = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
-        let mut win = win_q.single_mut(world).expect("PrimaryWindow exists");
-        win.set_physical_cursor_position(Some(DVec2::new(f64::from(pos.x), f64::from(pos.y))));
-    }
+    // The journal mounts lazily after F12. Measure the existing controls at
+    // the current DPI, leaving the unmeasured case independently exercisable.
+    let world = app.world_mut();
+    let scale = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .single(world)
+        .expect("PrimaryWindow exists")
+        .scale_factor();
+    layout_fixture(app, scale);
+    click_at_current_layout(app, pos);
+}
+
+fn click_at_current_layout(app: &mut App, pos: Vec2) {
+    let world = app.world_mut();
+    world
+        .query_filtered::<&mut Window, With<PrimaryWindow>>()
+        .single_mut(world)
+        .expect("PrimaryWindow exists")
+        .set_cursor_position(Some(pos));
     {
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         keys.clear();
@@ -165,7 +214,7 @@ fn click_mouse_left_logical(app: &mut App, pos: Vec2) {
 
 /// Canonical logical coordinates inside `GameplayPanelRoot` (`left=368, width=568, bottom=124` on `1440x900`).
 fn tab_chip_center_logical(tab_idx: usize) -> Vec2 {
-    let x = 368.0 + 14.0 + (tab_idx as f32 + 0.5) * (540.0 / 5.0);
+    let x = 368.0 + 14.0 + (tab_idx as f32 + 0.5) * (540.0 / GameplaySection::ALL.len() as f32);
     // panel_bottom = 900 - 124 = 776, panel_top = 776 - 224 = 552; tabs row is panel_top + [29..62]
     Vec2::new(x, 552.0 + 45.0)
 }
@@ -182,8 +231,8 @@ fn diplomacy_chip_center_logical() -> Vec2 {
 
 #[test]
 fn e2e_camera_v_toggle_and_worldview_map_m_g_h_keys() {
-    let dir = test_dir();
-    let mut app = build_interactive_e2e_app(42, dir.join("slot.bin"), false);
+    let slot = TestSlot::new();
+    let mut app = build_interactive_e2e_app(slot.path(), false);
 
     assert!(!app.world().resource::<Expedition>().is_archviz());
 
@@ -238,7 +287,7 @@ fn e2e_camera_v_toggle_and_worldview_map_m_g_h_keys() {
         .clone();
     let cash = app.world().resource::<Expedition>().world.player_cents();
     press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
-    click_mouse_left_logical(&mut app, action_button_center_logical(1));
+    click_at_current_layout(&mut app, action_button_center_logical(1));
     press_keys_for_one_frame(&mut app, &[KeyCode::ShiftLeft, KeyCode::F12]);
     let journal = app.world().resource::<GameplayPanelState>();
     assert!(journal.visible && !journal.seeded_once);
@@ -252,13 +301,12 @@ fn e2e_camera_v_toggle_and_worldview_map_m_g_h_keys() {
         app.world().resource::<Expedition>().world.player_cents(),
         cash
     );
-    let _ = fs::remove_dir(&dir);
 }
 
 #[test]
 fn e2e_f12_shift_f12_mouse_and_keys_drive_mortgage_crisis_freight_dialogue_facs_and_48k_voice() {
-    let dir = test_dir();
-    let mut app = build_interactive_e2e_app(42, dir.join("slot.bin"), true);
+    let slot = TestSlot::new();
+    let mut app = build_interactive_e2e_app(slot.path(), true);
 
     // Only an explicit showcase uses a fixture. Verify 64+ quests, Civic-Crisis, and Regional Freight seeded.
     assert!(!app.world().resource::<GameplayPanelState>().visible);
@@ -474,15 +522,13 @@ fn e2e_f12_shift_f12_mouse_and_keys_drive_mortgage_crisis_freight_dialogue_facs_
             "interactive E2E session must preserve exact item conservation"
         );
     }
-
-    let _ = fs::remove_dir(&dir);
 }
 
 #[test]
 fn e2e_key_u_share_bread_isolation_and_f5_f9_slsave01_round_trip() {
-    let dir = test_dir();
-    let save_path = dir.join("slsave01_roundtrip.bin");
-    let mut app = build_interactive_e2e_app(42, save_path.clone(), true);
+    let slot = TestSlot::new();
+    let save_path = slot.path();
+    let mut app = build_interactive_e2e_app(save_path.clone(), true);
 
     // Open [F12] console, execute mortgage + 1 crisis step + 1 freight leg so non-trivial state exists.
     press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
@@ -580,16 +626,13 @@ fn e2e_key_u_share_bread_isolation_and_f5_f9_slsave01_round_trip() {
                 .is_ok()
         );
     }
-
-    let _ = fs::remove_file(save_path);
-    let _ = fs::remove_dir(&dir);
 }
 
 #[test]
 fn e2e_f12_coop_guild_enrollment_municipal_election_ballot_and_slsave01_round_trip() {
-    let dir = test_dir();
-    let save_path = dir.join("coop_election_roundtrip.bin");
-    let mut app = build_interactive_e2e_app(42, save_path.clone(), true);
+    let slot = TestSlot::new();
+    let save_path = slot.path();
+    let mut app = build_interactive_e2e_app(save_path.clone(), true);
 
     // 1. Open [F12] and select Tab 5/5 (CoOpCouncil) via Alt+5 and mouse click on tab chip 4.
     press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
@@ -756,16 +799,13 @@ fn e2e_f12_coop_guild_enrollment_municipal_election_ballot_and_slsave01_round_tr
                 .is_ok()
         );
     }
-
-    let _ = fs::remove_file(save_path);
-    let _ = fs::remove_dir(&dir);
 }
 
 #[test]
 fn e2e_f12_intertown_trade_treaties_rival_embargo_arbitration_hidpi_and_slsave01_round_trip() {
-    let dir = test_dir();
-    let save_path = dir.join("intertown_treaty_embargo_roundtrip.bin");
-    let mut app = build_interactive_e2e_app(42, save_path.clone(), true);
+    let slot = TestSlot::new();
+    let save_path = slot.path();
+    let mut app = build_interactive_e2e_app(save_path.clone(), true);
 
     // 1. Open [F12] console + [F7] Tab 5/5 LifeSimHud, then toggle Inter-Town Treaties & Embargoes
     //    via both Alt+T keyboard chord and real LMB click on PanelDiplomacyButton.
@@ -1007,7 +1047,4 @@ fn e2e_f12_intertown_trade_treaties_rival_embargo_arbitration_hidpi_and_slsave01
                 .is_ok()
         );
     }
-
-    let _ = fs::remove_file(save_path);
-    let _ = fs::remove_dir(&dir);
 }

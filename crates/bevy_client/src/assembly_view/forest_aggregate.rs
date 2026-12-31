@@ -927,21 +927,15 @@ impl ForestVoxelAggregateTile {
 
         // Sample regional climate once at tile center (climate lattice is 2,000 m).
         let center_pt = Point::new(world_origin.x + span / 2, world_origin.y + span / 2);
-        let (base_moisture_01, base_temp_01) =
-            atlas
-                .climate_at(center_pt)
-                .map_or((0.55_f32, 0.50_f32), |c| {
-                    (
-                        (f32::from(c.moisture) / 1000.0).clamp(0.0, 1.0),
-                        (f32::from(c.temperature) / 1000.0).clamp(0.0, 1.0),
-                    )
-                });
+        let base_moisture_01 = atlas
+            .climate_at(center_pt)
+            .map_or(0.55, |c| (f32::from(c.moisture) / 1000.0).clamp(0.0, 1.0));
 
-        // Pre-sample geology biome & moisture on a 4×4 coarse grid when `geology_v3` is active
-        // (tectonic/biome scale spans kilometres, so 4×4 is exact and 16× faster).
-        let mut geo_grid = [(0.5_f32, 0.55_f32, 13.0_f32); 16];
+        // A coarse survey bounds the geology cost to 16 samples per tile.
+        // Individual pasture trees still use their own precise position.
+        let mut geo_grid = [None; 16];
         if geology_v3 {
-            use worldgen::region::geology::{WhittakerBiome, sample_geology};
+            use worldgen::region::geology::sample_geology;
             let q_step = span_f * 0.25;
             for qz in 0..4usize {
                 for qx in 0..4usize {
@@ -949,16 +943,7 @@ impl ForestVoxelAggregateTile {
                         world_origin.x + ((qx as f32 + 0.5) * q_step).round() as i32,
                         world_origin.y + ((qz as f32 + 0.5) * q_step).round() as i32,
                     );
-                    let g = sample_geology(seed, qp);
-                    let (conifer, base_h) = match g.biome {
-                        WhittakerBiome::SubalpineConifer => (0.92_f32, 13.5_f32),
-                        WhittakerBiome::MontanePine => (0.76_f32, 15.8_f32),
-                        WhittakerBiome::TemperateBroadleaf => (0.20_f32, 14.2_f32),
-                        WhittakerBiome::RiparianBottomland => (0.14_f32, 13.4_f32),
-                        WhittakerBiome::CoastalHeath => (0.48_f32, 10.5_f32),
-                        _ => (0.42_f32, 11.5_f32),
-                    };
-                    geo_grid[qz * 4 + qx] = (conifer, g.moisture_01.clamp(0.0, 1.0), base_h);
+                    geo_grid[qz * 4 + qx] = Some(sample_geology(seed, qp));
                 }
             }
         }
@@ -1070,65 +1055,32 @@ impl ForestVoxelAggregateTile {
             let slope_01 = (slope_tan / 1.25).clamp(0.0, 1.0);
             let local_min_y = h_c.min(hx0).min(hx1).min(hz0).min(hz1);
             let slope_drop_m = (h_c - local_min_y).max(0.0);
-
-            // Smooth stand-level species clustering (~64 m stand scale) so mixed forests form
-            // coherent conifer groves and broadleaf patches instead of noisy salt-and-pepper.
-            let stand_hash =
-                hash_coords_u32(seed ^ 0x51a7_3d21, wx.div_euclid(64), wz.div_euclid(64));
-            let stand_bias = (hash_unit_01(stand_hash, 0) - 0.5) * 0.34;
-            let micro_var = hash_unit_01(vhash, 8);
-
-            let (conifer_share, moisture_01, base_height_m) = if geology_v3 {
-                let qx = (gx / 4).min(3);
-                let qz = (gz / 4).min(3);
-                let (g_conifer, g_moist, g_h) = geo_grid[qz * 4 + qx];
-                let treeline_taper = if h_c > 1_050.0 {
-                    (1.0 - (h_c - 1_050.0) / 420.0).clamp(0.45, 1.0)
-                } else {
-                    1.0
-                };
-                (
-                    (g_conifer + stand_bias * 0.55).clamp(0.05, 0.98),
-                    g_moist,
-                    g_h * treeline_taper,
-                )
-            } else {
-                let elev_conifer =
-                    ((f32::from(sample.elevation_m) - 85.0) / 180.0).clamp(0.0, 0.55);
-                let cool_conifer = ((0.58 - base_temp_01) * 0.75).clamp(-0.15, 0.35);
-                // The ordinary regional canopy consists of deciduous oak and birch.
-                let conifer = (0.12 + elev_conifer * 0.34 + cool_conifer * 0.23 + stand_bias)
-                    .clamp(0.02, 0.46);
-                let base_h = 6.7 + base_moisture_01 * 2.0;
-                (conifer, base_moisture_01, base_h)
-            };
-
-            let mut conifer_share = conifer_share;
-            let (mean_canopy_height_m, crown_density_01) = if let Some((stem, species)) = open_tree
+            let habitat = geo_grid[(gz / 4) * 4 + gx / 4].as_ref();
+            let moisture_01 = habitat.map_or(base_moisture_01, |g| g.moisture_01.clamp(0., 1.));
+            let (species, mean_canopy_height_m, crown_density_01) = if let Some((stem, species)) =
+                open_tree
             {
                 let (radius, height) = species.dimensions();
                 let width = grove::stem_scale(stem.maturity);
-                conifer_share = f32::from(species.conifer());
                 let closure = (radius * width / (0.65 * voxel_span_m)).powi(2);
-                (height * width * species.growth(&stem, false), closure)
+                (
+                    species,
+                    height * width * species.growth(&stem, false),
+                    closure,
+                )
             } else {
-                let deciduous = if geology_v3 && conifer_share < 0.55 {
-                    0.64
-                } else {
-                    1.
+                let Some((species, height)) = grove::canopy_height(seed, p, habitat, is_woodland)
+                else {
+                    return ForestBaseVoxelInput::default();
                 };
-                let height =
-                    base_height_m * (0.78 + 0.42 * micro_var) * (1.0 - slope_01 * 0.18) * deciduous;
                 let density = (0.62 + 0.28 * moisture_01 + 0.14 * hash_unit_01(vhash, 16))
                     * (1.0 - slope_01 * 0.35);
-                (
-                    height.clamp(5.5, 24.),
-                    if is_woodland {
-                        density.clamp(0.32, 0.98)
-                    } else {
-                        0.28
-                    },
-                )
+                let closure = if !is_woodland || species == grove::Species::Dryland {
+                    0.28
+                } else {
+                    density.clamp(0.32, 0.98)
+                };
+                (species, height * (1.0 - slope_01 * 0.18), closure)
             };
 
             ForestBaseVoxelInput {
@@ -1138,7 +1090,7 @@ impl ForestVoxelAggregateTile {
                 slope_drop_m,
                 slope_01,
                 mean_canopy_height_m,
-                conifer_share_01: conifer_share,
+                conifer_share_01: f32::from(species.conifer()),
                 crown_density_01,
                 moisture_01,
                 variation_hash: vhash,

@@ -178,7 +178,6 @@ struct DoorwayTrace {
     recent: VecDeque<Location>,
     detected: Option<(Location, Location)>,
     advanced: bool,
-    resting_since: Option<(Location, u64)>,
 }
 
 impl DoorwayTrace {
@@ -201,22 +200,17 @@ impl DoorwayTrace {
         }
     }
 
-    fn activity(&mut self, at: Location, tick: u64, walking: bool) {
-        // The simulation records both ends of an action at the actor's
-        // feet. Keep the dwell when no report falls within that interval.
-        // A series of blocked travel attempts is still one continuous trip.
-        if self
-            .resting_since
-            .is_some_and(|(p, since)| p == at && tick > since.saturating_add(1))
-        {
+    fn activity(&mut self, at: Location, travelling: bool) {
+        // With one observation per slice, a stationary interval spent
+        // using a fixture separates two trips, even for a short drink.
+        // A blocked step or a place in a queue is still part of a trip.
+        if !travelling && self.recent.back() == Some(&at) {
             self.recent.clear();
         }
         self.checkpoint(at);
-        self.resting_since = (!walking).then_some((at, tick));
     }
 
     fn sample(&mut self, at: Location) -> Option<(Location, Location)> {
-        self.resting_since = self.resting_since.filter(|(p, _)| *p == at);
         // A checkpoint at the endpoint describes the same arrival.
         // Two whole reports spent standing still break an oscillation.
         if !self.advanced || self.recent.back() != Some(&at) {
@@ -317,6 +311,33 @@ impl LifetimeTrackHarness {
         }
     }
 
+    /// Watch every simulation slice for reversals, then take one full
+    /// report. Sparse activity stamps can skip a whole detour between
+    /// two doorways, or miss a real reversal within one reporting period.
+    pub fn step_and_observe(&mut self, world: &mut Sandbox, ticks: u64) -> Vec<AnomalyEvent> {
+        world.step_living_world_with(ticks, |world| {
+            for (&id, state) in &mut self.states {
+                let Some(k) = world.agents.get_kinematic(id) else {
+                    continue;
+                };
+                let at = (Point::new(k.pos_x, k.pos_y), k.level);
+                let travelling = match world
+                    .agent_routine(id)
+                    .and_then(|r| r.active_atomic.as_ref())
+                {
+                    Some(action) => action.kind == AtomicKind::CommuteTravel,
+                    None => {
+                        k.flags & FLAG_IN_TRANSIT != 0
+                            || k.blocked_ticks > 0
+                            || world.routines.journeys.contains_key(&id)
+                    }
+                };
+                state.doorway.activity(at, travelling);
+            }
+        });
+        self.observe_world(world)
+    }
+
     /// Inspect all tracked cohort residents against live `Sandbox` state and return any
     /// newly detected anomalies on this tick.
     pub fn observe_world(&mut self, world: &Sandbox) -> Vec<AnomalyEvent> {
@@ -360,24 +381,6 @@ impl LifetimeTrackHarness {
                 using_vehicle_or_transit,
             };
 
-            if let Some(state) = self.states.get_mut(&rep.agent)
-                && let Some(last) = state.last_tick
-                && tick > last.saturating_add(1)
-                && let Some(track) = world.agents.trajectory_of(rep.agent)
-            {
-                for p in track
-                    .iter_chronological()
-                    // These are pre-movement samples. Include departure
-                    // at this tick before observing the resulting position.
-                    .filter(|p| p.tick > last && p.tick <= tick)
-                {
-                    state.doorway.activity(
-                        (Point::new(p.x, p.y), p.level),
-                        p.tick,
-                        p.atomic == crate::agents::atomic_code::COMMUTE,
-                    );
-                }
-            }
             let ev = self.observe_sample_extended(
                 &rep,
                 tick,
@@ -768,9 +771,10 @@ mod tests {
         for walking in [false, true] {
             let mut trace = DoorwayTrace::default();
             trace.sample(a);
-            trace.activity(b, 3, true);
-            trace.activity(a, 4, walking);
-            trace.activity(a, 15, true);
+            trace.activity(b, true);
+            trace.activity(a, true);
+            trace.activity(a, walking);
+            trace.activity(a, true);
             assert_eq!(trace.sample(b), walking.then_some((a, b)));
         }
     }

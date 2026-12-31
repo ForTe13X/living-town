@@ -135,8 +135,27 @@ def focused_budget(run: dict, fps: float) -> dict | None:
     n = len(intervals)
     if n + run["unfocused_samples"] != run["frame_interval_us"]["samples"]:
         raise ValueError("Focused and unfocused counts disagree with the route length")
+    pending = run.get("focused_terrain_pending")
+    if pending is not None and (not isinstance(pending, list) or len(pending) != n):
+        raise ValueError("Expected one terrain backlog per focused interval")
     if not n:
         return None
+    result = _interval_budget(intervals, fps)
+    if pending is not None:
+        groups = {}
+        for interval, depth in zip(intervals, pending):
+            if depth is not None and (type(depth) is not int or depth < 0):
+                raise ValueError("Invalid terrain backlog")
+            key = "unknown" if depth is None else "busy" if depth else "idle"
+            groups.setdefault(key, []).append(interval)
+        result["by_terrain"] = {
+            name: _interval_budget(times, fps) for name, times in groups.items()
+        }
+    return result
+
+
+def _interval_budget(intervals: list, fps: float) -> dict:
+    n = len(intervals)
     times = sorted(intervals)
     if times[0] < 0 or not all(math.isfinite(t) for t in times):
         raise ValueError("Invalid wall interval")
@@ -187,6 +206,9 @@ def summarize(path: Path, grass: float, trees: float, fps: float,
         "window": run["window"],
         "adapter": run["render_adapter"],
         "frame_interval_us": frame,
+        "interval_clock": run.get("interval_clock", "bevy_time_real"),
+        "time_real_delta_us": run.get("time_real_delta_us"),
+        "task_threads": run.get("task_threads"),
         "unfocused_samples": run["unfocused_samples"],
         "focused": focused_budget(run, fps),
         "camera": run.get("camera_settings"),
@@ -330,11 +352,18 @@ def main() -> None:
         else:
             line += " | unavailable | unavailable"
         print(line)
+        clock = f"  Clock {run['interval_clock']}"
+        if pools := run.get("task_threads"):
+            clock += f", compute {pools['compute']}, async {pools['async_compute']}, I/O {pools['io']}"
+        print(clock)
         if focused := run["focused"]:
             print(f"  Focused p50 / p95 / max {focused['p50_us']/1000:.2f} / "
                   f"{focused['p95_us']/1000:.2f} / {focused['max_us']/1000:.2f} ms, "
                   f"{focused['over_budget']}/{focused['samples']} over budget "
                   f"({focused['over_budget_pct']:.2f}%)")
+            for name, group in focused.get("by_terrain", {}).items():
+                print(f"    Terrain {name} p50 / p95 {group['p50_us']/1000:.2f} / "
+                      f"{group['p95_us']/1000:.2f} ms, {group['over_budget']}/{group['samples']} over budget")
         if scene := run.get("scene_at_peak_meshes"):
             print(f"  Scene at frame {scene['frame']}, {scene['visible']:,} of "
                   f"{scene['meshes']:,} mesh entities visible, {scene['changed_meshes']:,} "

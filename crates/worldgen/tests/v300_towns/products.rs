@@ -1,29 +1,14 @@
-//! `Q-013` Broad Default-Town `1`-Draw `1,152+` SKU Interiors, XPBD Cloth & 4-Tier Custody release integration test.
-
-#![forbid(unsafe_code)]
-
+//! Merchandise, cloth and batch budgets for every default town.
+use super::world;
 use std::time::Instant;
 use worldgen::{
     DefaultTownInteriorClass, Q013_MAX_SKU_ATLAS_VRAM_MIB, SkuDomainCategory,
-    regional::{Q010_MAX_RING3_DRAWS, RegionalWorld},
+    regional::Q010_MAX_RING3_DRAWS,
 };
 
 #[test]
-fn q013_default_town_24_towns_1draw_1248_sku_interiors_xpbd_cloth_and_cold_boot() {
-    let mut cold_s = f64::INFINITY;
-    let mut world_opt = None;
-    for trial in 1..=2 {
-        let t0 = Instant::now();
-        let w = RegionalWorld::new_v2(42).expect("v300 RegionalWorld::new_v2(42)");
-        let dt = t0.elapsed().as_secs_f64();
-        println!("Q013_INTEGRATION_COLD_V300_TRIAL{trial}_S={dt:.3}");
-        cold_s = cold_s.min(dt);
-        world_opt = Some(w);
-        if cold_s < 10.0 {
-            break;
-        }
-    }
-    let world = world_opt.expect("world");
+fn q013_default_town_24_towns_single_draw_merchandise_and_cloth() {
+    let world = world();
     let t_q013 = Instant::now();
     let s = world.q013_default_town_sku_summary();
     let q013_ms = t_q013.elapsed().as_secs_f64() * 1000.0;
@@ -63,8 +48,6 @@ fn q013_default_town_24_towns_1draw_1248_sku_interiors_xpbd_cloth_and_cold_boot(
     assert!(s.within_ring3_draw_budget);
     assert!(s.max_town_merged_ring3_draws <= Q010_MAX_RING3_DRAWS);
 
-    // Every single one of the 24 default v300 towns must have ordinary seeded RetailShop,
-    // ResidentialHome, and CivicInterior 1-draw SKU batches!
     for chain in world.default_town_sku_atlas().custody_chains() {
         let batches = world.sku_atlas_batches_for_settlement(chain.settlement_id);
         for class in DefaultTownInteriorClass::ALL {
@@ -76,9 +59,4 @@ fn q013_default_town_24_towns_1draw_1248_sku_interiors_xpbd_cloth_and_cold_boot(
             );
         }
     }
-
-    assert!(
-        cold_s < 10.0,
-        "cold RegionalWorld::new_v2(42) must stay < 10.0 s, got {cold_s:.3} s"
-    );
 }

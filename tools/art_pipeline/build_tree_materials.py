@@ -97,9 +97,11 @@ def birch_leaf(canvas, rng, origin, direction, length, half_width):
     cross = abs(s) / half_width
     midrib = np.exp(-(s / (0.59 * canvas.shape[0] / 512)) ** 2) * (1 - p)
     veins = np.maximum(0, np.cos((p - 0.19 * cross) * 41.0)) ** 20 * (1 - cross.clip(0, 1))
-    lamina = rng.uniform(0.86, 1.14) + 0.10 * np.sin(np.pi * p) - 0.19 * cross
-    lamina += 0.072 * np.sign(s) + 0.06 * rng.random(t.shape)
-    pigment = lamina[..., None] * np.array([121, 148, 73], dtype=np.float32)
+    lamina = rng.uniform(0.73, 1.22) + 0.11 * np.sin(np.pi * p) - 0.19 * cross
+    lamina += 0.085 * np.sign(s) + 0.05 * rng.random(t.shape)
+    # Pale new leaves at the ends of darker, sheltered shoots.
+    light = 1. - origin[1] / canvas.shape[0]
+    pigment = lamina[..., None] * np.array([97 + 30 * light, 133 + 22 * light, 76 - 9 * light])
     pigment += (midrib * 41 + veins * 25)[..., None] * np.array([1.1, 0.8, 0.65])
     source = np.minimum(pigment / 255, 1.0)
     previous_alpha = image[..., 3] * (1 - alpha)
@@ -139,44 +141,48 @@ def birch_spray(size=SIZE):
             length *= scale
             leaves.append((point * scale, angle, length, rng.uniform(0.23, 0.32) * length))
 
-    stem = np.array([[253, 509], [237, 424], [246, 326], [252, 220], [239, 123], [260, 36]])
-    for i, pair in enumerate(zip(stem[:-1], stem[1:])):
+    # The main branch enters at the UV stem. Side branches diverge before
+    # breaking into pendent shoots, leaving gaps between the terminal fans.
+    spine = np.array([[253, 509], [237, 419], [258, 332], [225, 230],
+                      [248, 128], [229, 49]], dtype=float)
+    for i, pair in enumerate(zip(spine[:-1], spine[1:])):
         stroke(pair, 7 - i, (99, 76, 45, 255))
 
-    for branch in range(16):
-        frac = branch / 15
-        pos = 4.61 - 3.31 * frac + rng.uniform(-0.07, 0.07)
-        index = int(pos)
-        base = stem[index] + (pos - index) * (stem[index + 1] - stem[index])
-        side = -1 if branch % 2 else 1
-        reach = (85 + 63 * np.sin(np.pi * frac)) * rng.uniform(0.82, 1.11)
-        tip = base + np.array([side * reach, -rng.uniform(18, 49)])
-        elbow = (base + tip) * 0.5 + np.array([0, -rng.uniform(7, 22)])
+    def shoot(base, end, width):
+        delta = end - base
+        along = np.arctan2(delta[1], delta[0])
+        bend = rng.uniform(-0.17, 0.17) * np.array([-delta[1], delta[0]])
 
         def twig(t):
-            return (1 - t) ** 2 * base + 2 * t * (1 - t) * elbow + t * t * tip
+            return base + delta * t + bend * (4 * t * (1 - t))
 
-        stroke((twig(t) for t in np.linspace(0, 1, 12)), 3)
-        for i in range(10):
-            t = 0.07 + i * (0.93 / 9)
-            angle = (-0.93 if i % 2 == 0 else 0.76) + rng.uniform(-0.38, 0.38)
-            angle = angle if side > 0 else np.pi - angle
-            leaf(twig(t), angle, rng.uniform(38, 69) * 1.03 * (1.13 - 0.23 * t))
+        stroke((twig(t) for t in np.linspace(0, 1, 10)), width)
+        count = max(4, int(np.linalg.norm(delta) / 10))
+        for i in range(count):
+            t = 0.12 + 0.87 * i / (count - 1)
+            angle = along + (-1 if i % 2 else 1) * rng.uniform(0.63, 1.64)
+            leaf(twig(t), angle, rng.uniform(24, 42) * (1.19 - 0.36 * t))
+        leaf(end, along, rng.uniform(25, 37))
+        return twig
 
-        # Smaller shoots break the parallel comb of primary leaves.
-        for i in range(2):
-            fork = twig(0.24 + (i + rng.uniform(0.1, 0.9)) * 0.34)
-            angle = (-1.34 if (branch + i) % 2 == 0 else 1.04) + rng.uniform(-0.32, 0.32)
-            angle = angle if side > 0 else np.pi - angle
-            off = np.array([np.cos(angle), np.sin(angle)]) * rng.uniform(23, 42)
-            end = np.clip(fork + off, [57, 19], [429, 425])
-            stroke([fork, end], 1.9)
-            for turn in [-0.62, 0.05, 0.75]:
-                leaf(end, angle + turn, rng.uniform(30, 50) * 1.03)
+    for branch in range(10):
+        pos = 1.01 + (branch / 9) * 3.38
+        i = int(pos)
+        base = spine[i] + (pos - i) * (spine[i + 1] - spine[i])
+        side = -1 if branch % 2 else 1
+        spread = (78 + 82 * np.sin(np.pi * branch / 9)) * rng.uniform(0.72, 1.12)
+        tip = base + np.array([side * spread, -rng.uniform(19, 86)])
+        tip = np.clip(tip, [82, 45], [405, 396])
+        branch_at = shoot(base, tip, 3)
+        for bud in range(5):
+            t = 0.08 + 0.78 * (bud + rng.uniform(0, 0.65)) / 5
+            start = branch_at(t)
+            sweep = rng.uniform(0.62, 1.52) * (-1 if bud % 2 == 0 else 1)
+            direction = np.array([side * np.cos(sweep), np.sin(sweep)])
+            end = np.clip(start + direction * rng.uniform(39, 81), [74, 39], [412, 406])
+            shoot(start, end, 1.75)
 
-    for i in range(7):
-        start = stem[-2] + (stem[-1] - stem[-2]) * ((i + 1) / 8)
-        leaf(start, -1.57 + (-1)**i * (0.4 + 0.5 * rng.random()), rng.uniform(38, 61))
+    shoot(spine[-2], spine[-1], 2.0)
     pixels = np.asarray(trunk, dtype=np.float32) / 255
     for args in leaves:
         birch_leaf(pixels, rng, *args)

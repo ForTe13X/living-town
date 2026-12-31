@@ -197,9 +197,8 @@ pub(crate) fn drive(
                 // Ensure a complete 24-hour (1,440-minute) circadian cycle has been simulated and
                 // sampled before writing `lifetime-track-report.json`, even when `target_count < 16`.
                 while driver.elapsed_sim_minutes < 1_440 {
-                    exp.world.step_living_world(15);
+                    let _ = harness.step_and_observe(&mut exp.world, 15);
                     driver.elapsed_sim_minutes = driver.elapsed_sim_minutes.saturating_add(15);
-                    let _ = harness.observe_world(&exp.world);
                 }
                 if !driver.written {
                     if let Err(err) = harness.write_artifacts(&exp.capture_dir) {
@@ -223,10 +222,9 @@ pub(crate) fn drive(
             let mut new_anomalies = Vec::new();
             while advance_min > 0 {
                 let slice = advance_min.min(15);
-                exp.world.step_living_world(u64::from(slice));
+                new_anomalies.extend(harness.step_and_observe(&mut exp.world, u64::from(slice)));
                 driver.elapsed_sim_minutes =
                     driver.elapsed_sim_minutes.saturating_add(u32::from(slice));
-                new_anomalies.extend(harness.observe_world(&exp.world));
                 advance_min -= slice;
             }
 

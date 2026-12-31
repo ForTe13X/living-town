@@ -178,6 +178,51 @@ impl Grid {
     }
 }
 
+/// Close both sides of a grade change. The detailed mesh has vertices
+/// every half metre. Its profile can cross the straight coarse edge
+/// several times, so extending only the lower surface downward leaves
+/// holes. The connecting strip has no horizontal footprint.
+pub(super) fn join_edge(
+    batch: &mut Batch,
+    cover: &mut CoverMap,
+    ends: [u32; 2],
+    relief: bool,
+    elevation: impl Fn(Vec3) -> f32,
+) {
+    let [a, b] = ends.map(|i| i as usize);
+    let [start, end] = [a, b].map(|i| Vec3::from_array(batch.positions[i]));
+    let [na, nb] = [a, b].map(|i| Vec3::from_array(batch.normals[i]));
+    let [ca, cb] = [a, b].map(|i| batch.colors[i]);
+    let extent = (end - start).abs();
+    let steps = if relief {
+        (2. * extent.x.max(extent.z)) as u32
+    } else {
+        1
+    };
+    let delta = (end - start) / steps as f32;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let p = start + delta * i as f32;
+        let y = elevation(p);
+        let v = batch.positions.len() as u32;
+        // Small overlap for the rasterized T junction on the coarse side.
+        batch.positions.extend([
+            [p.x, y.max(p.y) + 0.005, p.z],
+            [p.x, y.min(p.y) - 0.005, p.z],
+        ]);
+        let normal = na.lerp(nb, t).normalize_or(Vec3::Y);
+        let tint = std::array::from_fn(|k| ca[k] + t * (cb[k] - ca[k]));
+        batch.normals.extend([normal.to_array(); 2]);
+        batch.colors.extend([tint; 2]);
+        cover.edge_pair(a, b, t);
+        if i > 0 {
+            for [a, b, c] in [[v - 2, v - 1, v], [v - 1, v + 1, v]] {
+                batch.indices.extend([a, b, c, c, b, a]);
+            }
+        }
+    }
+}
+
 // No extra vertex attributes. U is wetness. V runs from pavement (0)
 // through natural soil (1) to fully exposed rock (2). The alpha channel
 // on terrain carries grass coverage into the same batch as tree profiles.
@@ -348,6 +393,50 @@ mod tests {
                 assert_eq!(sample(s).weights, [0.; 2]);
                 s.water = true;
                 assert_eq!(sample(s).weights, [1., 1.]);
+            }
+        }
+    }
+
+    #[test]
+    fn resident_join_spans_both_sides_of_the_coarse_grade_without_widening_it() {
+        for axis in [0, 2] {
+            for relief in [false, true] {
+                let mut batch = Batch::default();
+                let mut cover = CoverMap::default();
+                let mut end = [-0.5, 6., -0.5];
+                end[axis] += 12.;
+                batch.positions.extend([[-0.5, -6., -0.5], end]);
+                batch.normals.extend([[0., 1., 0.]; 2]);
+                batch.colors.extend([[1.; 4]; 2]);
+                cover.ground([0., 1.]);
+                cover.ground([1., 0.]);
+                let fine = |p: Vec3| {
+                    if relief {
+                        5.0 * (p[axis] * 2.).sin()
+                    } else {
+                        0.
+                    }
+                };
+                join_edge(&mut batch, &mut cover, [0, 1], relief, fine);
+                let steps = if relief { 24 } else { 1 };
+                assert_eq!(batch.indices.len(), 12 * steps);
+                assert_eq!(batch.positions.len(), 2 + 2 * (steps + 1));
+                for pair in batch.positions[2..].chunks_exact(2) {
+                    let p = Vec3::from_array(pair[0]);
+                    assert_eq!(p[2 - axis], -0.5);
+                    assert_eq!(pair[1][axis], p[axis]);
+                    let coarse = p[axis] - 5.5;
+                    assert!(p.y >= coarse.max(fine(p)));
+                    assert!(pair[1][1] <= coarse.min(fine(p)));
+                    assert!(p.y - pair[1][1] <= (coarse - fine(p)).abs() + 0.011);
+                }
+                assert!(
+                    batch
+                        .indices
+                        .iter()
+                        .all(|&i| (i as usize) < batch.positions.len())
+                );
+                assert_eq!(cover.finish(batch).count_vertices(), 2 + 2 * (steps + 1));
             }
         }
     }

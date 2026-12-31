@@ -1,5 +1,4 @@
 //! Fit an actual vehicle centerline across the joint between two road owners.
-use rustc_hash::FxHashMap;
 
 use crate::Point;
 
@@ -33,7 +32,7 @@ pub(super) fn fit(world: &RegionalWorld, district: &UrbanDistrict, tap: usize) -
     }
     let elbow = stitched[incoming + 1];
     let end = street[straight.min(18) - 1];
-    let mut surface = FxHashMap::default();
+    let mut pavement = road::Pavement::new(world);
     [20, 26, 34, 42, 52]
         .into_iter()
         .filter_map(|lead| stitched.get(incoming.checked_sub(lead)?).copied())
@@ -44,10 +43,7 @@ pub(super) fn fit(world: &RegionalWorld, district: &UrbanDistrict, tap: usize) -
                 let corner = offset(elbow, forward, shift);
                 let spine =
                     [start, corner, end].map(|point| [f64::from(point.x), f64::from(point.y)]);
-                road::fit_turn(&spine, |point| {
-                    road::read_surface(world, &mut surface, point)
-                })
-                .ok()
+                road::fit_turn(&spine, |point| pavement.read(point)).ok()
             })
         })
 }

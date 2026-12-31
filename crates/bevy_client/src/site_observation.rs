@@ -824,20 +824,67 @@ impl InterestFieldFrustumScorer {
     }
 }
 
+const BETWEEN_UPDATES: &str = "between_updates";
+type StageSamples = BTreeMap<&'static str, Vec<(u64, u64)>>;
+
 /// These intervals measure wall time between schedule boundaries. Stage
 /// times include overlapping work from other systems and are not GPU timers.
 #[derive(Resource, Default)]
 struct RouteStages {
     previous: Option<Instant>,
-    intervals: BTreeMap<&'static str, Vec<u64>>,
-    after_hud: BTreeMap<&'static str, Vec<u64>>,
+    first: Option<Instant>,
+    completed: Option<(u64, u64)>,
+    cycle: u64,
+    intervals: StageSamples,
+    after_hud: StageSamples,
 }
 
 impl RouteStages {
-    fn report(samples: &BTreeMap<&'static str, Vec<u64>>) -> Value {
+    // First closes the previous update. Never pair its gap with work that
+    // happens later in this update, or shift samples when a marker is absent.
+    fn mark(&mut self, label: &'static str, now: Instant) {
+        if self.previous.is_none() && label != BETWEEN_UPDATES {
+            return;
+        }
+        if let Some(previous) = self.previous.replace(now) {
+            let us = now.duration_since(previous).as_micros() as u64;
+            self.intervals
+                .entry(label)
+                .or_default()
+                .push((self.cycle, us));
+        }
+        if label == BETWEEN_UPDATES {
+            // Time<Real> may instead hold the timestamp sent from the
+            // render thread. Use the same clock as every schedule marker.
+            self.completed = self
+                .first
+                .replace(now)
+                .map(|first| (self.cycle, now.duration_since(first).as_micros() as u64));
+            self.cycle += 1;
+        }
+    }
+
+    fn at(samples: &StageSamples, cycle: u64) -> BTreeMap<&'static str, u64> {
+        samples
+            .iter()
+            .filter_map(|(&label, values)| {
+                let index = values.binary_search_by_key(&cycle, |&(id, _)| id).ok()?;
+                Some((label, values[index].1))
+            })
+            .collect()
+    }
+
+    fn report(&self, samples: &StageSamples) -> Value {
         let stages: BTreeMap<_, _> = samples
             .iter()
-            .map(|(&label, values)| (label, interval_percentiles(&mut values.clone())))
+            .map(|(&label, values)| {
+                let mut times: Vec<_> = values
+                    .iter()
+                    .take_while(|(id, _)| *id < self.cycle)
+                    .map(|&(_, us)| us)
+                    .collect();
+                (label, interval_percentiles(&mut times))
+            })
             .collect();
         json!(stages)
     }
@@ -848,14 +895,7 @@ fn stage(label: &'static str) -> impl FnMut(ResMut<RouteStages>, Res<Observation
         if !observation.render_ready() {
             return;
         }
-        let now = Instant::now();
-        if let Some(previous) = stages.previous.replace(now) {
-            stages
-                .intervals
-                .entry(label)
-                .or_default()
-                .push(now.duration_since(previous).as_micros() as u64);
-        }
+        stages.mark(label, Instant::now());
     }
 }
 
@@ -866,7 +906,8 @@ fn after_hud(label: &'static str) -> impl FnMut(ResMut<RouteStages>) {
     move |mut stages: ResMut<RouteStages>| {
         if let Some(t) = stages.previous {
             let us = t.elapsed().as_micros() as u64;
-            stages.after_hud.entry(label).or_default().push(us);
+            let cycle = stages.cycle;
+            stages.after_hud.entry(label).or_default().push((cycle, us));
         }
     }
 }
@@ -878,7 +919,7 @@ fn install_route_profile(app: &mut App) {
     use bevy::transform::TransformSystems::Propagate;
     assembly_view::vegetation_cost::install(app);
     app.init_resource::<RouteStages>()
-        .add_systems(First, stage("between_updates"))
+        .add_systems(First, stage(BETWEEN_UPDATES))
         .add_systems(
             Update,
             (
@@ -921,6 +962,8 @@ fn install_route_profile(app: &mut App) {
 #[derive(Default)]
 struct RouteProfile {
     stream_ready_at: Option<Duration>,
+    previous_view: Option<(StoreyPosition, bool)>,
+    real_delta_us: Vec<u64>,
     frames: Vec<ProfileFrame>,
     stream_us: Vec<u64>,
     outdoor_us: Vec<u64>,
@@ -929,6 +972,8 @@ struct RouteProfile {
 }
 
 struct ProfileFrame {
+    cycle: u64,
+    terrain_pending: Option<usize>,
     interval_us: u64,
     at: StoreyPosition,
     focused: bool,
@@ -1028,6 +1073,49 @@ impl RouteProfile {
         }
     }
 
+    fn record_update(
+        &mut self,
+        stages: &RouteStages,
+        at: StoreyPosition,
+        focused: bool,
+        terrain_pending: Option<usize>,
+        real_delta: Duration,
+    ) {
+        // The player may have crossed a doorway by the time we can report
+        // the previous cycle. Keep its own storey and both focus boundaries.
+        let previous = self.previous_view.replace((at, focused));
+        if let (Some((cycle, interval_us)), Some((at, was_focused))) = (stages.completed, previous)
+        {
+            self.frames.push(ProfileFrame {
+                cycle,
+                interval_us,
+                at,
+                focused: was_focused && focused,
+                terrain_pending,
+            });
+            self.real_delta_us.push(real_delta.as_micros() as u64);
+        }
+    }
+
+    fn slowest(&self, stages: Option<&RouteStages>) -> Vec<Value> {
+        let mut ranked: Vec<_> = self.frames.iter().enumerate().collect();
+        ranked
+            .sort_unstable_by_key(|&(index, frame)| (std::cmp::Reverse(frame.interval_us), index));
+        ranked
+            .into_iter()
+            .take(5)
+            .map(|(index, frame)| {
+                json!({
+                    "interval_index":index, "interval_us":frame.interval_us,
+                    "at":frame.at, "focused":frame.focused,
+                    "terrain_pending":frame.terrain_pending,
+                    "stage_us":stages.map(|s| RouteStages::at(&s.intervals, frame.cycle)),
+                    "after_hud_us":stages.map(|s| RouteStages::at(&s.after_hud, frame.cycle)),
+                })
+            })
+            .collect()
+    }
+
     fn finish(&mut self, exp: &Expedition, view: &ObservationView) -> Result<(), String> {
         let world = &exp.world;
         let first = self.frames.first().map(|frame| frame.at);
@@ -1042,10 +1130,8 @@ impl RouteProfile {
             .iter_mut()
             .map(|(path, samples)| (path.clone(), interval_percentiles(samples)))
             .collect();
-        self.frames.sort_unstable_by_key(|frame| frame.interval_us);
-        let slowest: Vec<_> = self.frames.iter().rev().take(5).map(|frame| {
-            json!({"interval_us":frame.interval_us,"at":frame.at,"focused":frame.focused})
-        }).collect();
+        use bevy::tasks::{AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool};
+        let slowest = self.slowest(view.stages.as_deref());
         let window = view.windows.single().ok().map(|window| {
             json!({
                 "width":window.physical_width(),"height":window.physical_height(),
@@ -1067,10 +1153,17 @@ impl RouteProfile {
             "seed":world.seed(), "generator":world.generation_version(),
             "warmup_seconds":PROFILE_WARMUP.as_secs(),
             "metric":"wall interval between game updates",
+            "interval_clock":"main_first", "time_real_delta_us":interval_percentiles(&mut self.real_delta_us),
             "frame_interval_us":intervals, "unfocused_samples":unfocused,
             // Keep wall intervals paired with focus. A different refresh
             // target can be evaluated without walking the route again.
             "focused_intervals_us": self.frames.iter().filter(|f| f.focused).map(|f| f.interval_us).collect::<Vec<_>>(),
+            "focused_terrain_pending": self.frames.iter().filter(|f| f.focused).map(|f| f.terrain_pending).collect::<Vec<_>>(),
+            "task_threads": {
+                "compute":ComputeTaskPool::try_get().map(|pool| pool.thread_num()),
+                "async_compute":AsyncComputeTaskPool::try_get().map(|pool| pool.thread_num()),
+                "io":IoTaskPool::try_get().map(|pool| pool.thread_num()),
+            },
             "quality": view.quality.as_deref().map(|q| q.as_str()),
             "camera_settings": {
                 "mode": format!("{:?}", exp.camera_mode),
@@ -1084,8 +1177,8 @@ impl RouteProfile {
             "stream_view_cpu_us":stream,
             "outdoor_chunk_cpu_us":outdoors,
             "gpu_passes_us":gpu_passes_us,
-            "stage_us":view.stages.as_deref().map(|s| RouteStages::report(&s.intervals)),
-            "after_hud_us":view.stages.as_deref().map(|s| RouteStages::report(&s.after_hud)),
+            "stage_us":view.stages.as_deref().map(|s| s.report(&s.intervals)),
+            "after_hud_us":view.stages.as_deref().map(|s| s.report(&s.after_hud)),
             "vegetation":view.vegetation.report(),
             "first_sample_at":first, "last_sample_at":last, "slowest_frames":slowest,
             "window":window, "render_adapter":adapter, "save_round_trip":true,
@@ -1611,6 +1704,18 @@ fn record(
         return;
     }
     if let Some(profile) = &mut obs.route_profile {
+        if let Some(stages) = view.stages.as_deref() {
+            profile.record_update(
+                stages,
+                StoreyPosition {
+                    point: exp.world.player(),
+                    level: exp.world.player_level(),
+                },
+                view.windows.single().is_ok_and(|window| window.focused),
+                view.vegetation.terrain_pending(),
+                view.wall_time.delta(),
+            );
+        }
         // Only one driver is installed. Leave all screenshot and video work
         // out of the measured path, including an ordinary timed walkthrough.
         let report = itinerary
@@ -1630,21 +1735,8 @@ fn record(
                     exit.write(AppExit::error())
                 }
             };
-        } else {
-            if let Some(store) = view.diagnostics.as_deref() {
-                profile.sample_gpu_diagnostics(store);
-            }
-            let interval_us = view.wall_time.delta().as_micros() as u64;
-            if interval_us > 0 {
-                profile.frames.push(ProfileFrame {
-                    interval_us,
-                    at: StoreyPosition {
-                        point: exp.world.player(),
-                        level: exp.world.player_level(),
-                    },
-                    focused: view.windows.single().is_ok_and(|window| window.focused),
-                });
-            }
+        } else if let Some(store) = view.diagnostics.as_deref() {
+            profile.sample_gpu_diagnostics(store);
         }
         return;
     }
@@ -1790,6 +1882,54 @@ mod tests {
         assert_eq!(
             interval_percentiles(&mut []),
             json!({"samples":0,"p50":null,"p95":null,"p99":null})
+        );
+    }
+
+    #[test]
+    fn route_profile_keeps_gaps_with_completed_work_and_preserves_capture_order() {
+        let mut stages = RouteStages::default();
+        let start = Instant::now();
+        let mark = |stages: &mut RouteStages, label, us| {
+            stages.mark(label, start + Duration::from_micros(us))
+        };
+        mark(&mut stages, "post_update", 0); // Partial warmup update.
+        mark(&mut stages, BETWEEN_UPDATES, 1);
+        let mut profile = RouteProfile::default();
+        let at = |level| StoreyPosition {
+            point: Point::new(0, 0),
+            level,
+        };
+        let render_delta = Duration::from_micros(22);
+        profile.record_update(&stages, at(0), true, None, render_delta);
+        assert!(profile.frames.is_empty());
+        mark(&mut stages, "post_update", 5);
+        mark(&mut stages, BETWEEN_UPDATES, 10);
+        profile.record_update(&stages, at(1), true, Some(0), render_delta);
+        mark(&mut stages, "view_and_hud", 13);
+        mark(&mut stages, "post_update", 15);
+        mark(&mut stages, BETWEEN_UPDATES, 27);
+        profile.record_update(&stages, at(2), false, Some(4), render_delta);
+        mark(&mut stages, "view_and_hud", 100);
+        let ranked = profile.slowest(Some(&stages));
+        assert_eq!(ranked[0]["interval_index"], 1);
+        assert_eq!(ranked[0]["terrain_pending"], 4);
+        assert_eq!(
+            ranked[0]["stage_us"],
+            json!({"post_update":2, "view_and_hud":3, "between_updates":12})
+        );
+        assert_eq!(
+            ranked[1]["stage_us"],
+            json!({"post_update":4, "between_updates":5})
+        );
+        assert_eq!(profile.real_delta_us, [22, 22]);
+        assert_eq!(profile.frames[0].interval_us, 9);
+        assert_eq!(profile.frames[1].interval_us, 17);
+        assert!(profile.frames[0].focused);
+        assert!(!profile.frames[1].focused);
+        assert_eq!(profile.frames[1].at, at(1));
+        assert_eq!(
+            stages.report(&stages.intervals)["view_and_hud"]["samples"],
+            1
         );
     }
 

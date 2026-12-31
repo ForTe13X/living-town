@@ -47,12 +47,14 @@ impl District {
         // Resolve access against one live street snapshot before writing
         // the directory. The walkability proof is read-only. Preserve
         // address order across worker counts and incremental surveys.
+        let mut seen = FxHashSet::default();
         let candidates: Vec<_> = self
             .employers
             .iter()
             .filter(|p| p.public)
             .map(|p| p.site)
             .chain(self.bathrooms.iter().copied())
+            .filter(|site| seen.insert(*site))
             .collect();
         world.connect_washrooms(&candidates, &mut indexed);
         indexed
@@ -67,11 +69,11 @@ impl Sandbox {
         let ready: Vec<_> = sites
             .par_iter()
             .filter_map(|&site| {
+                use std::borrow::Cow;
+                let catalogue = self.visitor_catalogue(site, indexed.contains(&site))?;
                 if !self.can_publish_washroom(site) {
                     return None;
                 }
-                use std::borrow::Cow;
-                let catalogue = self.visitor_catalogue(site, indexed.contains(&site))?;
                 Some((
                     site,
                     match catalogue {

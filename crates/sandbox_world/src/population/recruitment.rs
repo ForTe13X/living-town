@@ -2,6 +2,7 @@
 //! must not give commuters first refusal over the neighbours of a shop.
 use super::{District, Establishment, offers};
 use crate::{Sandbox, agents::AgentId, economy::FacilityRole, households::AgeBracket};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use worldgen::{Point, storeys::StoreyPosition};
 
@@ -68,29 +69,41 @@ impl District {
             }
         }
 
-        // Honour the specific shift that drew a household to this home,
-        // provided an adult can actually make the round trip.
+        // A commute is a read-only proof against the installed workplaces
+        // and current street network. Resolve competing offers in household
+        // order even if a later household finishes its walk first.
+        let incoming = &world.households.households[first..];
+        if !self.interests.is_empty() {
+            let matches: Vec<_> = incoming
+                .par_iter()
+                .filter_map(|h| {
+                    let &job = self.interests.get(&h.home)?;
+                    if filled.contains_key(&job.site) {
+                        return None;
+                    }
+                    Some((offers::first_commuter(world, h, job)?, job))
+                })
+                .collect();
+            for (id, job) in matches {
+                if let std::collections::hash_map::Entry::Vacant(slot) = filled.entry(job.site) {
+                    slot.insert(1);
+                    jobs.insert(id, job);
+                }
+            }
+        }
+
         let mut pool = FxHashMap::<_, Vec<Applicant>>::default();
         let mut adults = 0;
-        for h in &world.households.households[first..] {
-            let mut offer = self
-                .interests
-                .get(&h.home)
-                .filter(|job| !filled.contains_key(&job.site));
+        for h in incoming {
             for (index, m) in h.members.iter().enumerate() {
                 if m.bracket != AgeBracket::Adult {
                     continue;
                 }
                 adults += 1;
-                let from = h.slot_for_member(index);
-                if let Some(&job) = offer
-                    && offers::commute(world, h.building, from, job, 0).is_some()
-                {
-                    jobs.insert(m.agent, job);
-                    filled.insert(job.site, 1);
-                    offer = None;
+                if jobs.contains_key(&m.agent) {
                     continue;
                 }
+                let from = h.slot_for_member(index);
                 pool.entry(area(from.point)).or_default().push(Applicant {
                     id: m.agent,
                     stable: m.stable_id,

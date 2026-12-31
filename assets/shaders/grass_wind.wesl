@@ -6,6 +6,7 @@ import bevy_pbr::render::{
     morph::{morph_position, morph_normal, morph_tangent},
     view_transformations::position_world_to_clip,
 };
+import package::shaders::sward::blade_motion;
 
 @if(PREPASS_PIPELINE)
 import bevy_pbr::prepass::io::{Vertex, VertexOutput, decompress_vertex};
@@ -15,7 +16,7 @@ import bevy_pbr::render::forward_io::{Vertex, UncompressedVertex, VertexOutput, 
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS)
 import bevy_pbr::prepass::bindings::previous_view_uniforms;
 
-// Prefix of SwardFrame. Both gust phases live in zw, current frame first.
+// SwardFrame prefix. Depths in wind[1].xy (current, previous), phases in zw.
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> wind: array<vec4<f32>, 2>;
 
 fn wind_gust(p: vec2<f32>, phases: vec2<f32>) -> f32 {
@@ -28,19 +29,6 @@ fn wind_gust(p: vec2<f32>, phases: vec2<f32>) -> f32 {
 // Use the vertical span in metres for an equivalent perspective footprint.
 fn canopy_distance(eye_distance: f32, clip: mat4x4<f32>) -> f32 {
     return select(eye_distance, 1.05 / max(abs(clip[1].y), 0.0001), clip[3].w == 1.0);
-}
-
-fn canopy_fade(dist: f32, rise: f32) -> f32 {
-    // The fine blades only exist on near chunks. Both meshes grow the same
-    // taller tufts. Delay the handoff for taller tufts to soften the range edge.
-    let tall = smoothstep(0.09, 0.60, abs(rise));
-    return select(smoothstep(9.0, 24.0 + 6.0 * tall, dist), smoothstep(5.75, 10.0 + 2.0 * tall, dist), rise < 0.0);
-}
-
-fn displacement(bend: f32, rise: f32, gust: f32, fade: f32) -> vec3<f32> {
-    let settle_drop = select(abs(rise) * 1.04, bend * 0.12, rise == 0.0) * fade;
-    let lean = gust * bend * bend * 0.062 * (1.0 - fade);
-    return vec3<f32>(lean, -settle_drop, lean * 0.72);
 }
 
 fn blade_normal(wn: vec3<f32>, gust: f32, bend: f32, fade: f32) -> vec3<f32> {
@@ -116,9 +104,10 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     // Instanced accent cards carry their stem length in the model.
     let rise = local_rise * world_from_local[1].y;
     let cam_dist = canopy_distance(length(view.world_position.xyz - base_world_pos.xyz), view.clip_from_view);
-    fg_fade = canopy_fade(cam_dist, rise);
     gust = wind_gust(base_world_pos.xz, wind[0].zw);
-    let world_pos = base_world_pos + vec4<f32>(displacement(sway_h, rise, gust, fg_fade), 0.0);
+    let motion = blade_motion(cam_dist, sway_h, rise, gust, wind[1].x);
+    fg_fade = motion.w;
+    let world_pos = base_world_pos + vec4<f32>(motion.xyz, 0.0);
     out.world_position = world_pos;
     out.position = position_world_to_clip(world_pos.xyz);
 }
@@ -143,9 +132,9 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
         previous_view_uniforms.clip_from_view,
     );
     let prev_rise = local_rise * prev_model[1].y;
-    let prev_fade = canopy_fade(prev_distance, prev_rise);
     let prev_gust = wind_gust(prev_world.xz, wind[1].zw);
-    prev_world += vec4<f32>(displacement(sway_h, prev_rise, prev_gust, prev_fade), 0.0);
+    let prev_motion = blade_motion(prev_distance, sway_h, prev_rise, prev_gust, wind[1].y);
+    prev_world += vec4<f32>(prev_motion.xyz, 0.0);
     out.previous_world_position = prev_world;
 }
 }

@@ -1,9 +1,92 @@
-//! Append non-grass habitat patches to the shared prairie atlas.
+//! Ground cover follows the soil. Upright plants share the prairie atlas.
 use super::{ChunkCoord, Lod, Point, TAU, Vec3, batched_cards::CardBatch, ground};
-use worldgen::ecology::{CoverKind, HabitatCover};
+use worldgen::ecology::{CoverKind, CoverPatch, HabitatCover};
 
 const BROAD_OFFSET: f32 = 0.25;
 const DENSE_LITTER_OFFSET: f32 = 0.90;
+/// Moss cushions and fallen leaves rest on the triangle under each corner.
+/// Use the grass batch with zero bend and rise. These patches neither catch
+/// the wind nor need a second masked pass for four vertical triangles.
+pub(super) fn append_floor(
+    meadow: &mut super::swath::Meadow<'_>,
+    patches: &[CoverPatch],
+    coord: ChunkCoord,
+    lod: Lod,
+    open: impl Fn(i32, i32) -> bool,
+    height: impl Fn(f32, f32) -> f32,
+) {
+    let origin = coord.origin();
+    for patch in patches {
+        if lod == Lod::Far || lod == Lod::Mid && !patch.variant.is_multiple_of(2) {
+            continue;
+        }
+        let (x, z) = (patch.at.x - origin.x, patch.at.y - origin.y);
+        if !open(x, z) || meadow.mask.is_excluded_point(patch.at) {
+            continue;
+        }
+        let [dx, dz] = patch
+            .offset_mm
+            .map(|mm| f32::from(mm) * 0.001 * DENSE_LITTER_OFFSET);
+        let base = Vec3::new(x as f32 + dx, 0., z as f32 + dz);
+        let (sin, cos) = (f32::from(patch.variant) * TAU / 256.).sin_cos();
+        let along = Vec3::new(cos, 0., sin);
+        let side = along.cross(Vec3::Y);
+        let vigor = f32::from(patch.density.min(4)) * 0.25;
+        // At most 0.24 m from the surveyed offset, including diagonal corners.
+        let (rim, peak, radius, aspect, lift) = match patch.kind {
+            CoverKind::Moss => (
+                [0.18, 0.24, 0.095],
+                [0.36, 0.43, 0.17],
+                0.165 + vigor * 0.075,
+                0.82,
+                0.025 + vigor * 0.034,
+            ),
+            CoverKind::LeafLitter => (
+                [0.31, 0.19, 0.09],
+                [0.54, 0.38, 0.14],
+                0.091 + vigor * 0.05,
+                0.45,
+                0.016,
+            ),
+            _ => continue,
+        };
+        let axes = [
+            along,
+            -side * aspect,
+            -along * 0.72,
+            side * aspect,
+            Vec3::ZERO,
+        ];
+        let points = axes.map(|axis| base + axis * radius);
+        if points
+            .iter()
+            .any(|p| meadow.mask.is_excluded_local(p.x, p.z))
+        {
+            continue;
+        }
+        let first = meadow.batch.positions.len() as u32;
+        for (i, (p, axis)) in points.into_iter().zip(axes).enumerate() {
+            let high = i == 4;
+            let y = height(p.x, p.z) + if high { lift } else { 0.002 };
+            meadow.batch.positions.push([p.x, y, p.z]);
+            meadow
+                .batch
+                .normals
+                .push((Vec3::Y + 0.36 * axis).normalize().to_array());
+            meadow.batch.colors.push(super::color(
+                if high { peak } else { rim },
+                0.82 + 0.18 * vigor,
+            ));
+            meadow.wind.push([0., 0.]);
+        }
+        for i in 0..4 {
+            meadow
+                .batch
+                .indices
+                .extend([first + 4, first + i, first + (i + 1) % 4]);
+        }
+    }
+}
 
 /// Convert a palette sRGB tint into a luma-normalized linear multiplier around neutral AO so
 /// textured `FieldAssets::botanical` cards (`prairie-understory-Diffuse.ktx2`) preserve vibrant
@@ -38,14 +121,9 @@ pub(super) fn append_cards(
         if lod == Lod::Mid && !patch.variant.is_multiple_of(2) {
             continue;
         }
-        let offset_scale = if matches!(patch.kind, CoverKind::Moss | CoverKind::LeafLitter) {
-            DENSE_LITTER_OFFSET
-        } else {
-            BROAD_OFFSET
-        };
         let [ox, oz] = patch
             .offset_mm
-            .map(|mm| f32::from(mm) * 0.001 * offset_scale);
+            .map(|mm| f32::from(mm) * 0.001 * BROAD_OFFSET);
         let mut base = ground(patch.at) - origin + Vec3::new(ox, 0.0, oz);
         base.y = terrain_height(base.x, base.z) - 0.008;
 
@@ -54,9 +132,14 @@ pub(super) fn append_cards(
             CoverKind::Straw => (0, 0.52, 0.30, pal.warm_root, pal.warm_tip),
             CoverKind::Sedge => (0, 0.60, 0.38, pal.cool_root, pal.warm_tip),
             CoverKind::Rush => (2, 0.58, 0.46, pal.cool_root, pal.cool_tip),
-            CoverKind::Fern => (3, 0.64, 0.36, pal.forest_root, pal.forest_tip),
-            CoverKind::Moss => (3, 0.44, 0.16, pal.forest_root, pal.cool_root),
-            CoverKind::LeafLitter => (3, 0.42, 0.14, [0.36, 0.29, 0.20], [0.46, 0.38, 0.26]),
+            CoverKind::Fern => (
+                super::batched_cards::FERN,
+                0.64,
+                0.36,
+                pal.forest_root,
+                pal.forest_tip,
+            ),
+            CoverKind::Moss | CoverKind::LeafLitter => continue,
         };
         let dens = 0.86 + 0.10 * f32::from(patch.density);
         let yaw = f32::from(patch.variant) * TAU / 256.0;
@@ -67,7 +150,14 @@ pub(super) fn append_cards(
             [width * dens, height * dens],
             [
                 botanical_card_vertex_tint(root_rgb, 0.64),
-                botanical_card_vertex_tint(tip_rgb, 1.04),
+                botanical_card_vertex_tint(
+                    tip_rgb,
+                    if patch.kind == CoverKind::Fern {
+                        0.75
+                    } else {
+                        1.04
+                    },
+                ),
             ],
         );
     }
@@ -77,7 +167,6 @@ pub(super) fn append_cards(
 mod tests {
     use super::*;
     use bevy::mesh::{Mesh, VertexAttributeValues};
-    use worldgen::ecology::CoverPatch;
 
     // The two original close-up catalogues are still shipped as authoring
     // assets. Check the files here, without linking them into the client.
@@ -230,6 +319,73 @@ mod tests {
                     assert!(v.position.x.hypot(v.position.z) + outer_offset < 0.5);
                     assert!((v.normal.length_squared() - 1.0).abs() < 0.000_01);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn grounded_patches_share_the_slope_without_wind_or_a_second_fern() {
+        use super::super::{
+            Batch, EXCLUSION_ANY_HARD, FoliageExclusionGrid,
+            swath::{GrassRoots, Meadow},
+        };
+        use worldgen::ecology::{EcologyChunk, PlantKind, PlantPatch};
+        let coord = ChunkCoord::new(-5, 3);
+        let origin = coord.origin();
+        let patch = |x, kind| CoverPatch {
+            at: Point::new(origin.x + x, origin.y),
+            offset_mm: [-180, 180],
+            kind,
+            variant: (2 * x) as u8,
+            density: 3,
+        };
+        let mut ecology = EcologyChunk::generate(42, coord, |_| None);
+        ecology.vegetation.push(PlantPatch {
+            at: origin,
+            kind: PlantKind::Fern,
+            variant: 3,
+            density: 2,
+        });
+        let mut cover = HabitatCover {
+            patches: vec![
+                patch(0, CoverKind::Fern),
+                patch(1, CoverKind::Moss),
+                patch(2, CoverKind::LeafLitter),
+                patch(3, CoverKind::Moss),
+                patch(5, CoverKind::LeafLitter),
+                patch(6, CoverKind::Moss),
+            ],
+        };
+        let roots = GrassRoots::gather(Some(&mut ecology), Some(&mut cover));
+        assert!(roots.has_fern(origin));
+        assert!(cover.patches.is_empty());
+        assert_eq!(ecology.vegetation.len(), 1);
+        let mut mask = FoliageExclusionGrid::new(origin);
+        mask.stamp_tile_flags_local(3, 0, EXCLUSION_ANY_HARD, 0.01);
+        // The 1 cm shoulder touches the half-metre cell containing x=2.
+        assert!(mask.is_excluded_local(2., 0.));
+        let height = |x: f32, z: f32| 1.2 + x * 0.23 - z * 0.15;
+        for lod in [Lod::Near, Lod::Mid] {
+            let mut batch = Batch::default();
+            let mut wind = Vec::new();
+            append_floor(
+                &mut Meadow {
+                    batch: &mut batch,
+                    wind: &mut wind,
+                    mask: &mask,
+                },
+                &roots.floor,
+                coord,
+                lod,
+                |x, _| x != 6,
+                height,
+            );
+            assert_eq!(batch.indices.len(), 2 * 4 * 3);
+            assert_eq!(wind, [[0., 0.]; 10]);
+            for (i, &[x, y, z]) in batch.positions.iter().enumerate() {
+                assert_eq!(x.round() as usize, [1, 5][i / 5]);
+                assert!(z.abs() < 0.5);
+                assert!((0.001..0.061).contains(&(y - height(x, z))));
             }
         }
     }

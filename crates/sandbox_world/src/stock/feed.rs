@@ -7,7 +7,7 @@ const CORN: u16 = 2;
 const MEAL: u16 = 1;
 const FEED: u16 = CORN + MEAL;
 const BATCH_TICKS: u64 = 8;
-const METRES_PER_TICK: u64 = 2;
+use super::freight::{TRUCK_METRES_PER_TICK as METRES_PER_TICK, TruckRun, route_index};
 const EXTERNAL_MEAL_TICKS: u64 = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,34 +43,45 @@ pub struct FeedDelivery {
     pub due: u64,
 }
 
-impl FeedDelivery {
-    fn new(
-        site: &FeedMill,
-        source: &GrainElevator,
-        press: Option<&OilseedPress>,
-        material: FeedMaterial,
-        quantity: u16,
-        departed: u64,
-    ) -> Self {
-        let lead = match material {
-            FeedMaterial::Corn => {
-                let pickup = route_index(&source.truck_route, source.loadout.point);
-                let local = source.truck_route.len().saturating_sub(pickup + 1);
-                let county = site.delivery_route.len().saturating_sub(1);
-                2 + (local.saturating_add(county) as u64).div_ceil(METRES_PER_TICK)
-            }
-            FeedMaterial::SoybeanMeal => press.map_or(EXTERNAL_MEAL_TICKS, |press| {
-                let tail = Self::press_tail(press);
-                let metres = tail
-                    .len()
-                    .saturating_sub(1)
-                    .saturating_add(press.delivery_route.len().saturating_sub(1));
-                2 + (metres as u64).div_ceil(METRES_PER_TICK)
-            }),
+struct MillRuns<'a> {
+    corn: TruckRun<'a>,
+    meal: TruckRun<'a>,
+}
+
+impl<'a> MillRuns<'a> {
+    fn new(site: &'a FeedMill, source: &'a GrainElevator, press: Option<&'a OilseedPress>) -> Self {
+        let corn = TruckRun::local(
+            &source.truck_route,
+            source.loadout.point,
+            &site.delivery_route,
+            &site.truck_route,
+            site.corn_truck,
+        );
+        let meal = if let Some(press) = press {
+            TruckRun::local(
+                &press.truck_route,
+                press.dispatch_truck,
+                &press.delivery_route,
+                &site.truck_route,
+                site.meal_truck,
+            )
+        } else {
+            TruckRun::timed(EXTERNAL_MEAL_TICKS, &site.truck_route, site.meal_truck)
         };
-        let onsite = departed.saturating_add(lead);
-        let along = route_index(&site.truck_route, material.dock(site)) as u64;
-        let due = onsite.saturating_add(2 + along.div_ceil(METRES_PER_TICK));
+        Self { corn, meal }
+    }
+
+    fn for_material(&self, material: FeedMaterial) -> &TruckRun<'a> {
+        match material {
+            FeedMaterial::Corn => &self.corn,
+            FeedMaterial::SoybeanMeal => &self.meal,
+        }
+    }
+}
+
+impl FeedDelivery {
+    fn new(runs: &MillRuns<'_>, material: FeedMaterial, quantity: u16, departed: u64) -> Self {
+        let (onsite, due) = runs.for_material(material).delivery(departed);
         Self {
             material,
             quantity,
@@ -120,11 +131,8 @@ struct FeedReturn {
 }
 
 impl FeedReturn {
-    fn due(self, site: &FeedMill) -> u64 {
-        let dock = route_index(&site.truck_route, self.material.dock(site));
-        let tail = site.truck_route.len().saturating_sub(dock + 1) as u64;
-        self.unloaded
-            .saturating_add(1 + tail.div_ceil(METRES_PER_TICK))
+    fn due(self, runs: &MillRuns<'_>) -> u64 {
+        runs.for_material(self.material).exit(self.unloaded)
     }
 
     fn truck(self, site: &FeedMill, clock: u64) -> Option<Point> {
@@ -136,14 +144,6 @@ impl FeedReturn {
         let index = dock.saturating_add(usize::try_from(travel).unwrap_or(usize::MAX));
         site.truck_route.get(index.min(last)).copied()
     }
-}
-
-pub(super) fn route_index(route: &[Point], near: Point) -> usize {
-    route
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, point)| point.x.abs_diff(near.x) + point.y.abs_diff(near.y))
-        .map_or(0, |(index, _)| index)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -235,6 +235,7 @@ impl FeedLedger {
         stock: &Stock,
         clock: u64,
     ) -> bool {
+        let runs = MillRuns::new(site, source, press);
         let meal_total = u32::from(self.external_meal_remaining)
             + u32::from(self.meal)
             + u32::from(self.incoming(FeedMaterial::SoybeanMeal))
@@ -265,21 +266,13 @@ impl FeedLedger {
                     && load.departed > 0
                     && load.departed <= clock
                     && clock < load.due
-                    && load
-                        == FeedDelivery::new(
-                            site,
-                            source,
-                            press,
-                            load.material,
-                            load.quantity,
-                            load.departed,
-                        )
+                    && load == FeedDelivery::new(&runs, load.material, load.quantity, load.departed)
             })
             && self.returning.is_none_or(|trip| {
                 self.delivery.is_none()
                     && trip.unloaded > 0
                     && trip.unloaded <= clock
-                    && clock < trip.due(site)
+                    && clock < trip.due(&runs)
             })
             && self.batch.is_none_or(|b| {
                 b.prepared > 0
@@ -294,6 +287,7 @@ impl FeedLedger {
         site: &FeedMill,
         source: &GrainElevator,
         press: Option<&OilseedPress>,
+        runs: &MillRuns<'_>,
         stock: &mut Stock,
         tick: u64,
     ) {
@@ -301,7 +295,7 @@ impl FeedLedger {
             self.batch = None;
             self.staged += FEED;
         }
-        if self.returning.is_some_and(|trip| trip.due(site) == tick) {
+        if self.returning.is_some_and(|trip| trip.due(runs) == tick) {
             self.returning = None;
         }
         if let Some(load) = self.delivery.filter(|load| load.due == tick) {
@@ -367,9 +361,7 @@ impl FeedLedger {
             } else {
                 return;
             };
-        self.delivery = Some(FeedDelivery::new(
-            site, source, press, material, quantity, tick,
-        ));
+        self.delivery = Some(FeedDelivery::new(runs, material, quantity, tick));
     }
 }
 
@@ -456,6 +448,7 @@ impl Sandbox {
         // Precompute site relationships once before entering the event loop.
         struct ElevCache<'a> {
             site: &'a worldgen::regional::GrainElevator,
+            run: TruckRun<'a>,
             orig: super::grain::GrainLedger,
             state: super::grain::GrainLedger,
             delta: i16,
@@ -475,6 +468,7 @@ impl Sandbox {
                 let delta = self.stock.grain_delta(site);
                 ElevCache {
                     site,
+                    run: super::grain::intake_run(site),
                     orig,
                     state: orig,
                     delta,
@@ -488,6 +482,7 @@ impl Sandbox {
             site: &'a worldgen::regional::FeedMill,
             elevator: &'a worldgen::regional::GrainElevator,
             press: Option<&'a worldgen::regional::OilseedPress>,
+            runs: MillRuns<'a>,
             elev_idx: usize,
         }
         let mut mill_entries: smallvec::SmallVec<[MillCache<'_>; 16]> = smallvec::SmallVec::new();
@@ -506,18 +501,26 @@ impl Sandbox {
                     site,
                     elevator: elev_entries[e_idx].site,
                     press,
+                    runs: MillRuns::new(site, elev_entries[e_idx].site, press),
                     elev_idx: e_idx,
                 });
                 mill_states.push(orig);
                 mill_origs.push(orig);
             }
         }
-        let mut farm_entries: smallvec::SmallVec<
-            [(&worldgen::regional::LivestockFarm, usize); 32],
-        > = smallvec::SmallVec::new();
+        struct FarmCache<'a> {
+            site: &'a worldgen::regional::LivestockFarm,
+            mill: usize,
+            run: TruckRun<'a>,
+        }
+        let mut farm_entries: smallvec::SmallVec<[FarmCache<'_>; 32]> = smallvec::SmallVec::new();
         for site in region.livestock_farms() {
             if let Some(mill_idx) = mill_entries.iter().position(|m| m.site.id == site.source) {
-                farm_entries.push((site, mill_idx));
+                farm_entries.push(FarmCache {
+                    site,
+                    mill: mill_idx,
+                    run: super::livestock::feed_run(site, mill_entries[mill_idx].site),
+                });
             }
         }
         let mut mill_next: smallvec::SmallVec<[u64; 16]> =
@@ -556,7 +559,7 @@ impl Sandbox {
                 }
                 e.wake = false;
                 let prev_staged = e.state.staged;
-                let e_next = e.state.step_one(e.site, e.delta, tick);
+                let e_next = e.state.step_one(e.site, &e.run, e.delta, tick);
                 e.next = e_next.unwrap_or(u64::MAX);
                 if let Some(n) = e_next {
                     grain_event = Some(grain_event.map_or(n, |v| v.min(n)));
@@ -588,7 +591,7 @@ impl Sandbox {
                     self.stock.grain.insert(e.site.id, e.state);
                 }
                 let prev_delta = e.delta;
-                state.advance(site, elevator, press, &mut self.stock, tick);
+                state.advance(site, elevator, press, &mc.runs, &mut self.stock, tick);
                 let new_delta = self.stock.grain_delta(elevator);
                 if new_delta != prev_delta {
                     e.delta = new_delta;
@@ -597,7 +600,7 @@ impl Sandbox {
                         .staged
                         .checked_add_signed(new_delta)
                         .expect("validated grain stock");
-                    let updated_next = e.state.event_after(e.site, loadout, tick);
+                    let updated_next = e.state.event_after(e.site, &e.run, loadout, tick);
                     e.next = updated_next.unwrap_or(u64::MAX);
                     if let Some(n) = updated_next {
                         grain_event = Some(grain_event.map_or(n, |v| v.min(n)));
@@ -608,8 +611,8 @@ impl Sandbox {
                         self.stock.revision = self.stock.revision.wrapping_add(1);
                     }
                     if state.staged > before.staged {
-                        for (f_idx, &(_, fm_idx)) in farm_entries.iter().enumerate() {
-                            if fm_idx == m_idx {
+                        for (f_idx, farm) in farm_entries.iter().enumerate() {
+                            if farm.mill == m_idx {
                                 farm_wake[f_idx] = true;
                             }
                         }
@@ -619,7 +622,7 @@ impl Sandbox {
                 let m_next = [
                     state.batch.map(|batch| batch.due),
                     state.delivery.map(|load| load.due),
-                    state.returning.map(|trip| trip.due(site)),
+                    state.returning.map(|trip| trip.due(&mc.runs)),
                 ]
                 .into_iter()
                 .flatten()
@@ -630,7 +633,8 @@ impl Sandbox {
                 }
             }
             let mut herd_event: Option<u64> = None;
-            for (f_idx, &(site, m_idx)) in farm_entries.iter().enumerate() {
+            for (f_idx, farm) in farm_entries.iter().enumerate() {
+                let (site, m_idx) = (farm.site, farm.mill);
                 if !farm_wake[f_idx] && farm_next[f_idx] > tick {
                     if farm_next[f_idx] != u64::MAX {
                         herd_event =
@@ -644,7 +648,7 @@ impl Sandbox {
                 if mill_states[m_idx] != mill_origs[m_idx] {
                     self.stock.feed.insert(mill.id, mill_states[m_idx]);
                 }
-                let f_next = self.stock.advance_livestock(site, mill, tick);
+                let f_next = self.stock.advance_livestock(site, mill, &farm.run, tick);
                 if f_next == tick.checked_add(1) {
                     mill_wake[m_idx] = true;
                 }
@@ -798,7 +802,7 @@ mod tests {
             material: initial_delivery.material,
             unloaded: initial_delivery.due,
         };
-        let exit = arrival.due(&site);
+        let exit = arrival.due(&MillRuns::new(&site, &source, None));
         let mut steps = u32::try_from(exit - initial_delivery.due - 1).unwrap();
         world.advance_time(WORLD_TICK * steps);
         assert!(view(&world).returning);

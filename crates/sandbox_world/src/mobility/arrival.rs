@@ -64,6 +64,33 @@ impl Sandbox {
         })
     }
 
+    /// A continuous sequence of actual drive steps proves the same radius
+    /// as the flood search in road_endpoints_open. Check both ends in travel
+    /// direction. Return the proved departure so it need not be routed again.
+    pub(crate) fn open_road_approaches(&self, tiles: &[Point], kind: VehicleKind) -> Option<usize> {
+        let limit = (2 * CHUNK_SIZE) as u32;
+        let start = *tiles.first()?;
+        let end = *tiles.last()?;
+        let last = tiles.len() - 1;
+        let outward = tiles
+            .iter()
+            .take(1 + crate::nav::CORRIDOR_WINDOW_METRES as usize)
+            .position(|&p| radius(start, p) >= limit)?;
+        let inward = tiles
+            .iter()
+            .rev()
+            .take(1 + crate::nav::CORRIDOR_WINDOW_METRES as usize)
+            .position(|&p| radius(end, p) >= limit)?;
+        tiles[..=outward]
+            .windows(2)
+            .chain(tiles[last - inward..].windows(2))
+            .all(|pair| {
+                self.drive_step_cost_at_ground(pair[0], pair[1], kind)
+                    .is_ok()
+            })
+            .then_some(outward)
+    }
+
     /// Search for a through-road stop. A local driveway may still be
     /// used for parking or short trips with `curb_access`.
     pub fn nearest_curb(

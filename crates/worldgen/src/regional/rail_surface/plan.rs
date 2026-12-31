@@ -208,7 +208,7 @@ impl Railway {
 impl RegionalWorld {
     pub(in crate::regional) fn fit_railway(&mut self) {
         self.surface_rail.fitted = Some(Box::new(Railway::build(self)));
-        self.transit_hooks.take();
+        self.transit_hooks = Default::default();
     }
 
     pub fn passenger_services(&self) -> &[PassengerService] {

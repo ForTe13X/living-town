@@ -65,6 +65,58 @@ under `local/tmp/` and defaults to eight Houdini threads. Set
 `HOUDINI_MAXTHREADS` to adjust the limit. You can still run the workshop
 directly with `hython` when working inside a configured Houdini session.
 
+## Export without restarting Houdini
+
+Open a workshop scene. Select one or more `/obj/fit_*` objects or nodes
+inside them. Run this from a Python shelf tool or the Python shell, with
+the root set to your working copy.
+
+```python
+import sys
+from pathlib import Path
+
+root = Path(r"E:\Dev\survival-lab")
+tools = str(root / "tools/houdini")
+if tools not in sys.path:
+    sys.path.insert(0, tools)
+import workshop
+
+draft = root / "local/art/draft.bin"
+print(workshop.export_selected(draft))
+```
+
+The command reads the current nodes, including unsaved edits. It returns
+the fitting names in catalogue order, even if several selected nodes
+belong to the same object. It leaves the scene, selection and playhead
+in place. Empty, unrelated or unknown selections fail before publication.
+Use `workshop.export_selected(draft, verify=True)` to compare without writing.
+
+The live session remembers one fully checked kit. It compares each model's
+metadata and mesh bytes and rechecks edits, including changes on disk.
+A different drawing or finish schedule invalidates every entry. The three
+pull-out bed parts are always checked together. The session holds this
+information in memory only. Run the complete command-line verification
+before publishing from the drawings or a complete scene.
+## Play the draft
+
+Launch an existing client from the repository root after exporting the kit.
+
+```powershell
+& "$env:CARGO_TARGET_DIR\release\sandbox.exe" --seed 42 --fittings-draft local/art/draft.bin
+```
+
+The client reads the file once, before loading the world. Restart the client
+after each export. You can leave Houdini open and reuse the same executable.
+The startup log identifies the draft by path, model and triangle counts, and
+BLAKE3 digest. Launch without the option to use the embedded kit again.
+
+The file must be a complete kit up to 64 MiB with the same catalogue,
+finish slots and floor reservations as the executable. The client checks
+envelopes, exposure, winding and closed edges before rendering. A bad draft
+stops the launch and reports the error. Keep using the workshop checks for
+shelf guides and assembly fit. Previewing leaves the published asset alone.
+
+
 ## Edit a fitting
 
 1. Choose a model in `/obj/fit_*`. The object transforms arrange the catalogue

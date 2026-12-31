@@ -12,11 +12,12 @@ if IN_HOUDINI:
     import hou
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
 import batch
 from fittings import catalogue
-from gauges import TRIANGLE, VERTEX, validate
+from gauges import TRIANGLE, VERTEX, ValidationSession, validate
 from joinery import FINISHES, unit
 
 # Short, fixed, cosine-weighted rays use only the current asset as the
@@ -356,9 +357,10 @@ if (i@hit) {
         output.setRenderFlag(True)
 
 
-def geometry(node):
-    node.cook(force=True)
-    geo = node.geometry()
+def geometry(node, frame=None):
+    if node is None:
+        raise ValueError("Missing a fitting output")
+    geo = node.geometry() if frame is None else node.geometryAtFrame(frame)
     if geo is None or node.errors() or node.warnings():
         raise ValueError((node.path(), node.errors(), node.warnings()))
     return geo
@@ -420,11 +422,14 @@ def triangle_stream(geo):
         yield corner(v + 2, m), corner(v + 1, m), corner(v, m)
 
 
-def extract(node, drawing):
+def extract(node, drawing, frame=None):
     vertices, indices = [], []
 
+    def read(output):
+        return geometry(node.node(output), frame)
+
     def append_mesh(output):
-        geo = geometry(node.node(output))
+        geo = read(output)
         start = len(vertices)
         local = {}
         for corners in triangle_stream(geo):
@@ -440,7 +445,7 @@ def extract(node, drawing):
         append_mesh("OUT_WALL")
     drive = None
     if drawing.drive:
-        (axis,) = geometry(node.node("OUT_DRIVE")).points()
+        (axis,) = read("OUT_DRIVE").points()
         drive = {
             "pivot": position(axis),
             "axis": axis.attribValue("axis"),
@@ -451,7 +456,7 @@ def extract(node, drawing):
         append_mesh("OUT_SPINDLE")
     slide = None
     if drawing.slide:
-        (handle,) = geometry(node.node("OUT_SLIDE")).points()
+        (handle,) = read("OUT_SLIDE").points()
         if not handle.attribValue("hit"):
             raise ValueError(f"Missed slide handle in {drawing.name}")
         slide = {
@@ -465,14 +470,14 @@ def extract(node, drawing):
     if len(vertices) > 65535:
         raise ValueError(f"Too many vertices in {drawing.name}")
     rows = []
-    for point in geometry(node.node("OUT_SHELVES")).points():
+    for point in read("OUT_SHELVES").points():
         x, y, z = position(point)
         w, d, h = point.attribValue("clear_mm")
         if x != 0:
             raise ValueError(f"Off-centre support in {drawing.name}")
         rows.append([y, w, z, d, h])
     rows.sort()
-    anchors = geometry(node.node("OUT_CONTACT")).points()
+    anchors = read("OUT_CONTACT").points()
     if len(anchors) > 1:
         raise ValueError(f"Ambiguous body contact for {drawing.name}")
     contact = None
@@ -498,7 +503,7 @@ def extract(node, drawing):
     }
     if drawing.diffusers:
         lights = []
-        for p in geometry(node.node("OUT_LIGHTS")).points():
+        for p in read("OUT_LIGHTS").points():
             if not p.attribValue("hit"):
                 raise ValueError(f"Missing shade in {drawing.name}")
             lights.append(
@@ -513,7 +518,7 @@ def extract(node, drawing):
             )
         info["lights"] = lights
     if contact and contact[0] == "stand":
-        (mark,) = geometry(node.node("OUT_ENTRY")).points()
+        (mark,) = read("OUT_ENTRY").points()
         info["sill"] = [round(v) for v in mark.attribValue("sill_mm")]
     if wall:
         info["wall"] = wall
@@ -522,12 +527,12 @@ def extract(node, drawing):
     if slide:
         info["slide"] = slide
     if drawing.controls:
-        grips = geometry(node.node("OUT_HANDS")).points()
+        grips = read("OUT_HANDS").points()
         if len(grips) != 2 or not all(p.attribValue("hit") for p in grips):
             raise ValueError(f"Missed the panel in {drawing.name}")
         info["controls"] = [position(p) for p in grips]
     if drawing.pads:
-        pads = geometry(node.node("OUT_PADS")).points()
+        pads = read("OUT_PADS").points()
         if not all(p.attribValue("hit") for p in pads):
             raise ValueError(f"Unsupported contact in {drawing.name}")
         info["pads"] = [
@@ -535,7 +540,7 @@ def extract(node, drawing):
             for p in pads
         ]
     if drawing.jets:
-        jets = geometry(node.node("OUT_WATER")).points()
+        jets = read("OUT_WATER").points()
         if not all(p.attribValue("hit") for p in jets):
             raise ValueError(f"Open water course in {drawing.name}")
         info["jets"] = [
@@ -543,7 +548,7 @@ def extract(node, drawing):
             for p in jets
         ]
     if drawing.picture:
-        gate = geometry(node.node("OUT_PICTURE"))
+        gate = read("OUT_PICTURE")
         (x, lo, z), (width, hi, depth) = map(position, gate.points())
         if x != -width or depth != z:
             raise ValueError(f"Off-axis picture in {drawing.name}")
@@ -555,34 +560,27 @@ def check_travel(root, drawing, info, data):
     """Match the animated guide to the exact runtime travel, in metres."""
     slide = info["slide"]
     travel = (0, slide["rise"], slide["extension"])
-    previous = hou.time()
-
-    def coordinates(part):
-        return geometry(root.node(part)).pointFloatAttribValues("P")
-
-    try:
-        shut = coordinates("OUT_PANEL")
-        worst = 0.0
-        for t, amount in [(0, 0.0), (0.5, 0.5), (1, 1.0), (1.5, 0.5), (2, 0.0)]:
-            hou.setTime(t)
-            live = coordinates("preview_slide")
-            error = max(
-                abs(a - b - d * amount * 0.001)
-                for a, b, d in zip(live, shut, travel * (len(shut) // 3), strict=True)
-            )
-            if error > 1e-5 or not geometry(root.node("PANEL_PREVIEW")).pointCount():
-                raise ValueError(f"Guide drifts by {error} m in {drawing.name}")
-            worst = max(worst, error)
-            if extract(root, drawing) != (info, data):
-                raise ValueError(f"Animated preview contaminated {drawing.name} export")
-        print(
-            f"{drawing.name} travel {travel} mm: {len(shut) // 3} points, peak {worst * 1e6:.3f} um"
+    # Sample the guide at fixed times without moving the artist's playhead.
+    shut = geometry(root.node("OUT_PANEL")).pointFloatAttribValues("P")
+    worst = 0.0
+    for t, amount in [(0, 0.0), (0.5, 0.5), (1, 1.0), (1.5, 0.5), (2, 0.0)]:
+        frame = hou.timeToFrame(t)
+        live = geometry(root.node("preview_slide"), frame).pointFloatAttribValues("P")
+        error = max(
+            abs(a - b - d * amount * 0.001)
+            for a, b, d in zip(live, shut, travel * (len(shut) // 3), strict=True)
         )
-    finally:
-        hou.setTime(previous)
+        if error > 1e-5 or not geometry(root.node("PANEL_PREVIEW"), frame).pointCount():
+            raise ValueError(f"Guide drifts by {error} m in {drawing.name}")
+        worst = max(worst, error)
+        if extract(root, drawing, frame) != (info, data):
+            raise ValueError(f"Animated preview contaminated {drawing.name} export")
+    print(
+        f"{drawing.name} travel {travel} mm: {len(shut) // 3} points, peak {worst * 1e6:.3f} um"
+    )
 
 
-def compile_kit(drawings, reused):
+def compile_kit(drawings, reused, *, inspect=validate):
     def fitting(drawing):
         if drawing.name in reused:
             return reused[drawing.name]
@@ -594,7 +592,44 @@ def compile_kit(drawings, reused):
             check_travel(root, drawing, info, data)
         return info, data
 
-    return batch.pack_parts(fitting(d) for d in drawings)
+    result = batch.pack_parts(fitting(d) for d in drawings)
+    # Check interfaces across the whole library, including reused neighbours.
+    inspect(result, drawings)
+    return result
+
+
+def publish(out, result, verify):
+    if verify:
+        if out.read_bytes() != result:
+            raise ValueError(f"Fittings have drifted from {out}")
+    else:
+        batch.replace_if_changed(out, result)
+
+
+_live = ValidationSession()
+
+
+def export_selected(out, *, verify=False):
+    """Export the live selection to an explicit draft, without reloading the scene."""
+    if not IN_HOUDINI:
+        raise RuntimeError("Run export_selected inside Houdini")
+    selected = set()
+    for node in hou.selectedNodes():
+        path = node.path()
+        owner = path.split("/", 3)
+        if len(owner) < 3 or owner[1] != "obj" or not owner[2].startswith("fit_"):
+            raise ValueError(f"Selection outside a fitting: {path}")
+        selected.add(owner[2].removeprefix("fit_"))
+    if not selected:
+        raise ValueError("Select a fitting or one of its nodes")
+
+    out = Path(out).expanduser().resolve()
+    drawings = catalogue()
+    names = [d.name for d in drawings]
+    reused = batch.reuse_others(out, names, selected)
+    result = compile_kit(drawings, reused, inspect=_live.validate)
+    publish(out, result, verify)
+    return tuple(name for name in names if name in selected)
 
 
 def main():
@@ -657,14 +692,10 @@ def main():
         elif names:
             build(drawings, reused)
         result = compile_kit(drawings, reused)
-        # Validate the entire assembled catalogue, including interfaces between
-        # old and newly cooked pieces, before publishing either output.
-        validate(result, drawings)
-    if args.verify:
-        if out.read_bytes() != result:
-            raise SystemExit(f"Fittings have drifted from {out}")
-    else:
-        batch.replace_if_changed(out, result)
+    try:
+        publish(out, result, args.verify)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.scene:
         args.scene.parent.mkdir(parents=True, exist_ok=True)
         hou.hipFile.save(str(args.scene.resolve()), save_to_recent_files=False)

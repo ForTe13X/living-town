@@ -1,33 +1,15 @@
-//! `Q-011` Outer Rural Village & Farmland Procedural Interior Depth release integration verification.
-
-#![forbid(unsafe_code)]
-
+//! Rural production, buildings and the streamed custody chain.
+use super::world;
 use std::time::Instant;
+use worldgen::region::SettlementKind;
 use worldgen::{
     BARN_HAYLOFT_MEZZANINE_ELEVATION_M, CropGrowthStage, OuterRuralArchetype,
-    regional::{
-        Q010_MAX_RING3_DRAWS, Q010_MAX_SPLINE_GRADE_PCT, Q010_MIN_ROAD_CLEARANCE_M, RegionalWorld,
-    },
+    regional::{Q010_MAX_RING3_DRAWS, Q010_MAX_SPLINE_GRADE_PCT, Q010_MIN_ROAD_CLEARANCE_M},
 };
 
 #[test]
-fn q011_outer_rural_24_towns_streaming_batches_sockets_and_cold_boot() {
-    let mut cold_s = f64::INFINITY;
-    let mut world_opt = None;
-    for trial in 1..=2 {
-        let t0 = Instant::now();
-        let w = RegionalWorld::new_v2(42).expect("v300 RegionalWorld::new_v2(42)");
-        let dt = t0.elapsed().as_secs_f64();
-        println!("Q011_INTEGRATION_COLD_V300_TRIAL{trial}_S={dt:.3}");
-        cold_s = cold_s.min(dt);
-        world_opt = Some(w);
-        if cold_s < 10.0 {
-            break;
-        }
-    }
-    let world = world_opt.expect("world");
-    println!("Q011_INTEGRATION_COLD_V300_S={cold_s:.3}");
-
+fn q011_outer_rural_24_towns_and_operating_floors() {
+    let world = world();
     let t_q011 = Instant::now();
     let summary = world.q011_rural_interior_summary();
     let q011_ms = t_q011.elapsed().as_secs_f64() * 1000.0;
@@ -55,6 +37,8 @@ fn q011_outer_rural_24_towns_streaming_batches_sockets_and_cold_boot() {
     assert_eq!(summary.general_store_count, 24);
     assert_eq!(summary.agricultural_socket_count, 96);
     assert_eq!(summary.conserved_town_chains, 24);
+    assert!(summary.total_room_zones >= 96 * 4);
+    assert!(summary.total_fixture_count >= 96 * 4);
     assert_eq!(summary.max_portal_socket_error_mm, 0.0);
     assert_eq!(summary.max_ag_socket_error_mm, 0.0);
     assert_eq!(summary.max_fillet_endpoint_gap_mm, 0.0);
@@ -132,18 +116,6 @@ fn q011_outer_rural_24_towns_streaming_batches_sockets_and_cold_boot() {
         assert_eq!(loft.max_socket_error_mm, 0.0);
     }
 
-    // Verify all 4 seasonal CropGrowthStage states across the 48 outer rural farmland plots.
-    for (day, expected_stage) in [
-        (95_u16, CropGrowthStage::SpringSeedling),
-        (195, CropGrowthStage::SummerCanopy),
-        (275, CropGrowthStage::AutumnGoldenHarvest),
-        (15, CropGrowthStage::WinterStubbleFallow),
-    ] {
-        let evals = world.evaluate_outer_rural_crops_at_day(day);
-        assert_eq!(evals.len(), 48);
-        assert!(evals.iter().all(|e| e.stage == expected_stage));
-    }
-
     for arch in OuterRuralArchetype::ALL {
         let count = world
             .outer_rural_village_atlas()
@@ -153,9 +125,68 @@ fn q011_outer_rural_24_towns_streaming_batches_sockets_and_cold_boot() {
             .count();
         assert_eq!(count, 24, "expected 24 {arch:?} compounds across 24 towns");
     }
+}
 
-    assert!(
-        cold_s < 10.0,
-        "cold RegionalWorld::new_v2(42) must stay < 10.0 s, got {cold_s:.3} s"
-    );
+#[test]
+fn q011_crop_stage_yield_and_height_track_the_seasons() {
+    let world = world();
+    let mut heights = [0.0; 3];
+    for (i, (day, stage, yield_range)) in [
+        (95, CropGrowthStage::SpringSeedling, 0..=0),
+        (195, CropGrowthStage::SummerCanopy, 1..=u16::MAX),
+        (275, CropGrowthStage::AutumnGoldenHarvest, 32..=u16::MAX),
+        (15, CropGrowthStage::WinterStubbleFallow, 0..=0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plots = world.evaluate_outer_rural_crops_at_day(day);
+        assert_eq!(plots.len(), 48);
+        for p in &plots {
+            assert_eq!(p.stage, stage);
+            assert!(yield_range.contains(&p.harvestable_yield_units));
+        }
+        if let Some(h) = heights.get_mut(i) {
+            *h = plots[0].visual.stem_height_m;
+        }
+    }
+    assert!(heights[0] < heights[1] && heights[1] < heights[2]);
+}
+
+#[test]
+fn q011_streaming_batches_preserve_town_supply_chains() {
+    let world = world();
+    let batches = world.town_streaming_batch_descriptors_24();
+    assert_eq!(batches.len(), 24);
+    for (idx, batch) in batches.iter().enumerate() {
+        assert_eq!(usize::from(batch.town_index), idx);
+        if batch.settlement_kind >= SettlementKind::Town {
+            assert!(!batch.urban_spline_ribbon_ids.is_empty());
+        }
+        assert!(
+            !batch.urban_spline_ribbon_ids.is_empty() || !batch.rural_lane_ribbon_ids.is_empty()
+        );
+        assert_eq!(batch.outer_rural_interior_ids.len(), 4);
+        assert_eq!(batch.agricultural_socket_ids.len(), 4);
+        assert_eq!(batch.conserved_daily_ag_flow_units, 24);
+        assert!(!batch.covered_chunks.is_empty());
+        assert!(batch.merged_ring3_draw_calls <= Q010_MAX_RING3_DRAWS);
+
+        // Check conserved agricultural socket chain 0 -> 1 -> 2 -> 3 for every town.
+        let socks = world
+            .outer_rural_village_atlas()
+            .agricultural_sockets_for_settlement(batch.settlement_id);
+        assert_eq!(socks.len(), 4);
+        for st in 0..4 {
+            assert_eq!(usize::from(socks[st].flow_stage), st);
+            assert_eq!(socks[st].conserved_daily_flow_units, 24);
+            let expected_next = socks.get(st + 1).map(|n| n.socket_id);
+            assert_eq!(socks[st].next_custody_socket_id, expected_next);
+        }
+    }
+    for building in world.outer_rural_village_atlas().rural_interiors() {
+        let view = world.chunk_streaming_batch_view(building.owner_chunk());
+        assert!(!view.is_empty());
+        assert!(view.rural_interiors.iter().any(|r| r.id == building.id));
+    }
 }

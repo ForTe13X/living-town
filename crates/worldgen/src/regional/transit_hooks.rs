@@ -10,6 +10,8 @@ use crate::{
     regional::{RailLineKind, RailSegment, RailStation, RegionalWorld},
     sample,
 };
+use rustc_hash::FxHashMap;
+use std::sync::OnceLock;
 
 const TRANSIT_HOOK_SALT: u64 = 0x5256_4645_5252_5901;
 
@@ -41,23 +43,76 @@ pub struct FerryRouteCandidate {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct TransitHooksCache {
-    pub(super) rv_sites: Vec<RvSite>,
-    pub(super) ferry_routes: Vec<FerryRouteCandidate>,
-    pub(super) rail_stops: Vec<RailStation>,
-    pub(super) rail_segments: Vec<RailSegment>,
+    // Each survey reads the same finished world but has a different scope.
+    // A rail or ferry lookup must not place campers around every town.
+    rv: OnceLock<RvSurvey>,
+    ferries: OnceLock<Vec<FerryRouteCandidate>>,
+    fallback_rail: OnceLock<(Vec<RailStation>, Vec<RailSegment>)>,
 }
 
-impl TransitHooksCache {
-    pub(super) fn build(world: &RegionalWorld) -> Self {
-        let rv_sites = find_rv_sites(world);
-        let ferry_routes = find_ferry_routes(world);
-        let (rail_stops, rail_segments) = find_surface_rail_hooks(world);
-        Self {
-            rv_sites,
-            ferry_routes,
-            rail_stops,
-            rail_segments,
+impl RegionalWorld {
+    pub fn ferry_routes(&self) -> &[FerryRouteCandidate] {
+        self.transit_hooks
+            .ferries
+            .get_or_init(|| find_ferry_routes(self))
+    }
+
+    pub(super) fn rail_hooks(&self) -> (&[RailStation], &[RailSegment]) {
+        let stations = self.surface_rail.stations();
+        if !stations.is_empty() {
+            return (stations, self.surface_rail.segments());
         }
+        let (stops, segments) = self
+            .transit_hooks
+            .fallback_rail
+            .get_or_init(|| find_surface_rail_hooks(self));
+        (stops, segments)
+    }
+
+    fn rv_survey(&self) -> &RvSurvey {
+        self.transit_hooks.rv.get_or_init(|| RvSurvey::plan(self))
+    }
+
+    pub fn rv_sites(&self) -> &[RvSite] {
+        let survey = self.rv_survey();
+        survey.all.get_or_init(|| {
+            let mut sites: Vec<_> = survey
+                .towns
+                .iter()
+                .filter_map(|town| town.resolve(self))
+                .collect();
+            if sites.is_empty() {
+                sites.extend(fallback_rv_site(self));
+            }
+            sites
+        })
+    }
+
+    pub fn rv_sites_in_chunk(&self, coord: ChunkCoord) -> Vec<RvSite> {
+        let survey = self.rv_survey();
+
+        // The fallback can only appear along this strip, and only when every
+        // town failed. Usually the first town suffices to rule it out.
+        let (start, end) = fallback_strip(self.spawn());
+        if survey.all.get().is_some()
+            || (rect_overlaps_chunk(rv_bounds(start).0, rv_bounds(end).1, coord)
+                && !survey.towns.iter().any(|t| t.resolve(self).is_some()))
+        {
+            return self
+                .rv_sites()
+                .iter()
+                .copied()
+                .filter(|s| s.overlaps(coord))
+                .collect();
+        }
+        survey
+            .near
+            .get(&coord)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| survey.towns[i].resolve(self))
+            .filter(|site| site.overlaps(coord))
+            .collect()
     }
 }
 
@@ -148,85 +203,151 @@ fn align_forward_to_nearest_road(
     fallback
 }
 
-fn find_rv_sites(world: &RegionalWorld) -> Vec<RvSite> {
-    let mut sites = Vec::new();
-    let mut settlements: Vec<_> = world
-        .atlas()
-        .settlements()
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.kind,
-                SettlementKind::Metro | SettlementKind::Regional | SettlementKind::Town
-            )
-        })
-        .copied()
-        .collect();
-    settlements.sort_unstable_by_key(|s| {
-        (
-            distance_squared(s.center, world.spawn()),
-            s.kind as u8,
-            s.id,
-        )
-    });
+const RV_MARGIN: i32 = 4;
 
-    for s in settlements.into_iter().take(24) {
-        let mut placed = false;
-        // Ring search near outer parkway / town edge so the RV bay sits cleanly off main grid roads.
-        let base_r = (s.radius * 3 / 5).clamp(90, 420);
-        for ring in [base_r, base_r + 60, (s.radius / 3).max(48), 36, 54] {
-            if placed {
-                break;
-            }
-            for dir_idx in 0..8 {
-                let h = sample(world.seed(), TRANSIT_HOOK_SALT, s.center.x + dir_idx, ring);
-                let (dx, dy, forward) = match dir_idx {
-                    0 => (ring, 0, [0, 1]),
-                    1 => (-ring, 0, [0, -1]),
-                    2 => (0, ring, [1, 0]),
-                    3 => (0, -ring, [-1, 0]),
-                    4 => (ring / 2, ring / 2, [1, 0]),
-                    5 => (-ring / 2, ring / 2, [0, 1]),
-                    6 => (ring / 2, -ring / 2, [0, -1]),
-                    _ => (-ring / 2, -ring / 2, [-1, 0]),
-                };
-                let cand = Point::new(s.center.x + dx, s.center.y + dy);
-                let aligned = align_forward_to_nearest_road(world, cand, forward);
-                if is_dry_open_pad(world, cand, aligned, 3, 5) {
-                    sites.push(RvSite {
+fn rv_bounds(c: Point) -> (Point, Point) {
+    (
+        Point::new(c.x - RV_MARGIN, c.y - RV_MARGIN),
+        Point::new(c.x + RV_MARGIN, c.y + RV_MARGIN),
+    )
+}
+
+impl RvSite {
+    fn overlaps(&self, coord: ChunkCoord) -> bool {
+        let (min, max) = rv_bounds(self.center);
+        rect_overlaps_chunk(min, max, coord)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RvSurvey {
+    towns: Vec<RvTown>,
+    near: FxHashMap<ChunkCoord, Vec<usize>>,
+    all: OnceLock<Vec<RvSite>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RvTown {
+    proposals: Vec<RvSite>,
+    site: OnceLock<Option<RvSite>>,
+}
+
+impl RvTown {
+    fn resolve(&self, world: &RegionalWorld) -> Option<RvSite> {
+        *self.site.get_or_init(|| {
+            self.proposals.iter().find_map(|&proposal| {
+                let p = proposal.center;
+                // Both orientations include the centre. Reject blocked centres
+                // before surveying up to 1,088 surrounding road positions.
+                if !is_dry_open_pad(world, p, proposal.forward, 0, 0) {
+                    return None;
+                }
+                let forward = align_forward_to_nearest_road(world, p, proposal.forward);
+                is_dry_open_pad(world, p, forward, 3, 5).then_some(RvSite {
+                    forward,
+                    ..proposal
+                })
+            })
+        })
+    }
+}
+
+impl RvSurvey {
+    // Index possible footprints, not completed fits. Querying a chunk may
+    // fit an entire town, in canonical priority order, never just the subset
+    // visible there. Overlapping town lists retain the original spawn order.
+    fn plan(world: &RegionalWorld) -> Self {
+        let mut survey = Self::default();
+        let mut settlements: Vec<_> = world
+            .atlas()
+            .settlements()
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    SettlementKind::Metro | SettlementKind::Regional | SettlementKind::Town
+                )
+            })
+            .copied()
+            .collect();
+        settlements.sort_unstable_by_key(|s| {
+            (
+                distance_squared(s.center, world.spawn()),
+                s.kind as u8,
+                s.id,
+            )
+        });
+
+        for s in settlements.into_iter().take(24) {
+            let mut town = RvTown::default();
+            let index = survey.towns.len();
+            // Ring search near outer parkway / town edge so the RV bay sits cleanly off main grid roads.
+            let base_r = (s.radius * 3 / 5).clamp(90, 420);
+            for ring in [base_r, base_r + 60, (s.radius / 3).max(48), 36, 54] {
+                for dir_idx in 0..8 {
+                    let h = sample(world.seed(), TRANSIT_HOOK_SALT, s.center.x + dir_idx, ring);
+                    let (dx, dy, forward) = match dir_idx {
+                        0 => (ring, 0, [0, 1]),
+                        1 => (-ring, 0, [0, -1]),
+                        2 => (0, ring, [1, 0]),
+                        3 => (0, -ring, [-1, 0]),
+                        4 => (ring / 2, ring / 2, [1, 0]),
+                        5 => (-ring / 2, ring / 2, [0, 1]),
+                        6 => (ring / 2, -ring / 2, [0, -1]),
+                        _ => (-ring / 2, -ring / 2, [-1, 0]),
+                    };
+                    let cand = Point::new(s.center.x + dx, s.center.y + dy);
+                    let site = RvSite {
                         id: cand,
                         center: cand,
-                        forward: aligned,
+                        forward,
                         settlement_id: s.id,
                         kind: if (h & 1) == 0 {
                             RvSiteKind::CampBay
                         } else {
                             RvSiteKind::ParkwayTurnout
                         },
-                    });
-                    placed = true;
-                    break;
+                    };
+                    town.proposals.push(site);
+                    let (lo, hi) = rv_bounds(site.center);
+                    for y in lo.chunk().y..=hi.chunk().y {
+                        for x in lo.chunk().x..=hi.chunk().x {
+                            let owners = survey.near.entry(ChunkCoord::new(x, y)).or_default();
+                            if owners.last() != Some(&index) {
+                                owners.push(index);
+                            }
+                        }
+                    }
                 }
             }
+            survey.towns.push(town);
+        }
+        survey
+    }
+}
+
+fn fallback_strip(spawn: Point) -> (Point, Point) {
+    (
+        Point::new(spawn.x + 18, spawn.y + 12),
+        Point::new(spawn.x + 179, spawn.y + 12),
+    )
+}
+
+fn fallback_rv_site(world: &RegionalWorld) -> Option<RvSite> {
+    let (start, end) = fallback_strip(world.spawn());
+    for x in start.x..=end.x {
+        let cand = Point::new(x, start.y);
+        if is_dry_open_pad(world, cand, [0, 1], 2, 4) {
+            return Some(RvSite {
+                id: cand,
+                center: cand,
+                forward: [0, 1],
+                settlement_id: 0,
+                kind: RvSiteKind::ParkwayTurnout,
+            });
         }
     }
-    if sites.is_empty() {
-        // Fallback deterministic turnout near spawn.
-        for offset in 18..180 {
-            let cand = Point::new(world.spawn().x + offset, world.spawn().y + 12);
-            if is_dry_open_pad(world, cand, [0, 1], 2, 4) {
-                sites.push(RvSite {
-                    id: cand,
-                    center: cand,
-                    forward: [0, 1],
-                    settlement_id: 0,
-                    kind: RvSiteKind::ParkwayTurnout,
-                });
-                break;
-            }
-        }
-    }
-    sites
+    None
 }
 
 fn find_ferry_routes(world: &RegionalWorld) -> Vec<FerryRouteCandidate> {
@@ -462,12 +583,6 @@ fn score_rail_corridor(
 }
 
 fn find_surface_rail_hooks(world: &RegionalWorld) -> (Vec<RailStation>, Vec<RailSegment>) {
-    if !world.surface_rail.stations().is_empty() {
-        return (
-            world.surface_rail.stations().to_vec(),
-            world.surface_rail.segments().to_vec(),
-        );
-    }
     // Synthesize deterministic clear outer-avenue/corridor showcase rail stops + segments for v215
     // without mutating v215 tiles. Ensure +/- 3 m lateral and +/- 12 m longitudinal clearance from
     // buildings, trees, planters, corner commons, parks, and parked cars.

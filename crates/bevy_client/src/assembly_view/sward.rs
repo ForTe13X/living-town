@@ -118,7 +118,9 @@ pub(super) fn distance_tint(seed: u64, p: Point, season: sandbox_world::Season) 
 #[derive(Resource)]
 pub(crate) struct FieldBuffer {
     pub handle: Handle<ShaderBuffer>,
-    last: Option<(u64, u64, Vec4)>,
+    // Keep the three shared modules resident even between terrain rings.
+    _modules: Option<[Handle<Shader>; 3]>,
+    last: Option<(u64, u64, Vec3)>,
 }
 
 impl FieldBuffer {
@@ -127,6 +129,7 @@ impl FieldBuffer {
         buffer.label = "meadow frame".into();
         Self {
             handle: buffers.add(buffer),
+            _modules: None,
             last: None,
         }
     }
@@ -137,22 +140,26 @@ impl FieldBuffer {
         epoch: u64,
         seed: u64,
         origin: Point,
-        weather: Vec4,
+        weather: super::substrate::SoilWeather,
         tint: Vec4,
     ) {
-        let current = frame(seed, origin, weather.y);
-        // A render rebase needs the old origin's phases for motion vectors.
-        // A restore starts a new scene, with no previous motion to inherit.
+        let current = frame(seed, origin, weather.wind_seconds);
+        // Only the gust phases need a previous anchor. Use the other two
+        // lanes for the snow depth on either side of this frame.
+        let now = Vec3::new(weather.snow_depth_m, current.z, current.w);
         let previous = match self.last {
             Some((e, s, value)) if (e, s) == (epoch, seed) => value,
-            _ => current,
+            _ => now,
         };
-        self.last = Some((epoch, seed, current));
-        // The wrapped time is already encoded in the two wind phases.
-        // Reuse its lane to keep the live material and both terrain
-        // shaders in step without resizing the buffer.
-        let surface = Vec4::new(weather.x, DRY_REFLECTANCE, weather.z, weather.w);
-        let bytes = [current, previous, surface, tint].map(|v| v.to_array());
+        self.last = Some((epoch, seed, now));
+        let motion = Vec4::new(now.x, previous.x, previous.y, previous.z);
+        let surface = Vec4::new(
+            weather.wetness,
+            DRY_REFLECTANCE,
+            weather.snow_cover,
+            weather.puddles,
+        );
+        let bytes = [current, motion, surface, tint].map(|v| v.to_array());
         let data = buffers
             .get(&self.handle)
             .and_then(|b| b.cast_slice::<[f32; 4]>());
@@ -175,7 +182,21 @@ pub(super) fn install(app: &mut App) {
     if !app.world().contains_resource::<Assets<ShaderBuffer>>() {
         app.init_asset::<ShaderBuffer>();
     }
-    let state = FieldBuffer::new(&mut app.world_mut().resource_mut::<Assets<ShaderBuffer>>());
+    let mut state = FieldBuffer::new(&mut app.world_mut().resource_mut::<Assets<ShaderBuffer>>());
+    // Queue imports before any dependent material requests its first
+    // pipeline. The default loader still owns dependency and reload tracking.
+    if app.world().contains_resource::<Assets<Shader>>()
+        && let Some(server) = app.world().get_resource::<AssetServer>()
+    {
+        state._modules = Some(
+            [
+                "shaders/crown_mask.wesl",
+                "shaders/sward.wesl",
+                "shaders/bedrock.wesl",
+            ]
+            .map(|path| server.load(path)),
+        );
+    }
     app.insert_resource(state).add_systems(
         PostUpdate,
         sync_frame.run_if(resource_exists::<crate::Expedition>),
@@ -193,7 +214,7 @@ fn sync_frame(
         expedition.view_restore_epoch,
         world.seed(),
         expedition.render_origin,
-        super::substrate::compute_soil_weather_season_vec(world),
+        super::substrate::soil_weather(world),
         super::substrate::seasonal_soil_turf_tint(world.season()),
     );
 }
@@ -254,7 +275,13 @@ mod tests {
         let mut field = FieldBuffer::new(&mut buffers);
         let start = Point::new(-255_991, 120_400);
         let end = Point::new(start.x - 48, start.y + 48);
-        let weather = Vec4::new(0.75, 24.5, 0., 0.31);
+        let weather = super::super::substrate::SoilWeather {
+            wetness: 0.75,
+            wind_seconds: 24.5,
+            snow_depth_m: 0.,
+            snow_cover: 0.,
+            puddles: 0.31,
+        };
         let surface = Vec4::new(0.75, DRY_REFLECTANCE, 0., 0.31);
         let tint = Vec4::new(1., 0.92, 0.80, 0.22);
         let handle = field.handle.clone();
@@ -265,13 +292,35 @@ mod tests {
             data.map(Vec4::from_array)
         };
         for seed in [42, 99_173, 573_114] {
-            let at = |origin| frame(seed, origin, weather.y);
+            let at = |origin| frame(seed, origin, weather.wind_seconds);
+            let history = |d, prior, p| Vec4::new(d, prior, at(p).z, at(p).w);
             field.update(&mut buffers, 1, seed, start, weather, tint);
-            assert_eq!(read(&buffers), [at(start), at(start), surface, tint]);
-            field.update(&mut buffers, 1, seed, end, weather, tint);
-            assert_eq!(read(&buffers), [at(end), at(start), surface, tint]);
-            field.update(&mut buffers, 2, seed, start, weather, tint);
-            assert_eq!(read(&buffers), [at(start), at(start), surface, tint]);
+            assert_eq!(
+                read(&buffers),
+                [at(start), history(0., 0., start), surface, tint]
+            );
+            let snow = super::super::substrate::SoilWeather {
+                snow_depth_m: 0.35,
+                snow_cover: 0.72,
+                ..weather
+            };
+            let mut frost = surface;
+            frost.z = snow.snow_cover;
+            field.update(&mut buffers, 1, seed, end, snow, tint);
+            assert_eq!(
+                read(&buffers),
+                [at(end), history(0.35, 0., start), frost, tint]
+            );
+            field.update(&mut buffers, 1, seed, start, weather, tint);
+            assert_eq!(
+                read(&buffers),
+                [at(start), history(0., 0.35, end), surface, tint]
+            );
+            field.update(&mut buffers, 2, seed, start, snow, tint);
+            assert_eq!(
+                read(&buffers),
+                [at(start), history(0.35, 0.35, start), frost, tint]
+            );
         }
         assert_eq!(buffers.len(), 1);
     }

@@ -102,23 +102,52 @@ impl Sheet {
         }
     }
 
-    fn fir(&mut self) {
-        let x = 64. + 3. * self.rng.signed();
-        self.limb([64., 128.], [x, 4.], 2.6);
-        for i in 0..15 {
-            let t = i as f32 / 14.;
-            let y = 9. + 86. * t;
-            let cx = x + (64. - x) * t;
+    // A whorl has one stem attachment and a different length and pitch
+    // on each side. Exposed pine branches sweep up, heavy spruce skirts
+    // hang down, and the oldest trees leave a length of bare bole.
+    fn conifer(&mut self, form: usize) {
+        let (levels, hem, reach, sag, bend, power): (u32, f32, f32, f32, f32, f32) = match form {
+            0 => (12, 94., 47., 16., 3., 0.82),
+            1 => (14, 102., 42., 10., -5., 0.76),
+            2 => (10, 80., 51., -5., 8., 0.49),
+            _ => (12, 87., 48., 5., -7., 0.63),
+        };
+        let x = 64. + bend;
+        self.limb([64., 128.], [x, 3.], 2.3);
+        // Keep a narrow leader. Branches emerge in groups, with room
+        // for sky between one lower tier and the next.
+        for i in 0..levels {
+            let t = i as f32 / (levels - 1) as f32;
+            let y = 9. + t * (hem - 9.) + self.rng.signed() * 1.7;
+            let cx = x - bend * y / 128.;
+            let taper = t.powf(power);
+            let whorl = (0.82 + self.rng.unit() * 0.28) * (4. + reach * taper);
+            let radius = 2.65 + 7.7 * taper;
+            let mass = radius * (0.88 + 0.26 * self.rng.unit());
+            let heart = 10. + self.rng.signed() * 6.;
+            self.spray(cx, y, heart, mass * 1.25, 1.0);
             for side in [-1., 1.] {
-                let length = 5. + (32. + 16. * self.rng.unit()) * t;
-                let drop = 2. + (5. + 7. * self.rng.unit()) * t;
-                self.limb([cx, y], [cx + side * length, y + drop], 0.96);
-                for j in 0..4 {
-                    let f = j as f32 / 3.;
-                    let dx = side * f * length;
-                    let dy = f * drop + 1.8 * self.rng.signed();
-                    let z = (1. - f) * length * 0.5 + self.rng.signed() * 6.;
-                    self.spray(cx + dx, y + dy, z, 3.5 + t * 8.3 - f * 1.6, 0.63);
+                if t > 0.55 && self.rng.unit() < 0.09 {
+                    continue;
+                }
+                let length = (whorl * (0.70 + 0.42 * self.rng.unit()))
+                    .min(57. - (cx - 64.) * side - 5. * taper);
+                let lift = (2. + self.rng.unit() * 5.) * (0.34 + taper);
+                let rise = self.rng.signed() * (1. + 4. * taper);
+                let drop = (sag + 9. * self.rng.signed()) * taper;
+                let mut stem = [cx, y];
+                for j in 1..=5 {
+                    let f = j as f32 / 5.;
+                    let tip = [
+                        cx + side * f * length,
+                        y + rise * f.sqrt() + drop * f - lift * f.powi(3),
+                    ];
+                    self.limb(stem, tip, 1.15 - 0.5 * f);
+                    let r = mass * (1.06 - 0.46 * f);
+                    let z = length * 0.51 * (1. - f) + self.rng.signed() * 4.;
+                    let dy = self.rng.signed() * (1. + 2.4 * taper);
+                    self.spray(tip[0], tip[1] + dy, z, r, 0.58);
+                    stem = tip;
                 }
             }
         }
@@ -307,7 +336,7 @@ fn generate() -> Vec<u8> {
         match id {
             0..4 => sheet.broadleaf(),
             4..8 => sheet.stand(id >= 6),
-            8..12 => sheet.fir(),
+            8..12 => sheet.conifer(id - 8),
             _ => sheet.overhead(id >= 14),
         }
         for y in 0..N {
@@ -376,6 +405,24 @@ mod tests {
                     }
                 }
             }
+            // A repeated cone survives mipmapping, but loses the skyline.
+            // At least a third of the combined footprint must have a gap
+            // in some projection, even at the coarsest level.
+            let mut union = 0;
+            let mut mixed = 0;
+            for y in 2 * n..3 * n {
+                for x in 0..n {
+                    let visible = (0..4)
+                        .filter(|v| bytes[(y * 4 * n + v * n + x) * 4 + 3] > 98)
+                        .count();
+                    union += usize::from(visible > 0);
+                    mixed += usize::from((1..4).contains(&visible));
+                }
+            }
+            assert!(
+                mixed * 3 >= union,
+                "conifers at mip {level}: {mixed}/{union}"
+            );
             bytes = &bytes[4 * 16 * n * n..];
             n /= 2;
         }

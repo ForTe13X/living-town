@@ -327,6 +327,14 @@ impl Lake {
         (west - md - COASTAL_RELIEF_WIDTH - margin..=east + md + margin).contains(&p.x)
     }
 
+    /// Conservative overlap with water, bank or the shore grade, inclusive.
+    pub(super) fn may_affect_grade(&self, lo: Point, hi: Point) -> bool {
+        let margin = SHORE_APRON.max(MAX_BANK);
+        hi.x >= self.west_limit - margin
+            && hi.y >= self.first_y - margin
+            && lo.y < self.last_y + margin
+    }
+
     pub(super) fn shore_distance(&self, point: Point) -> i32 {
         if point.x < self.west_limit - SHORE_APRON
             || !(self.first_y - SHORE_APRON..self.last_y + SHORE_APRON).contains(&point.y)

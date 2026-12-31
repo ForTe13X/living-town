@@ -4,7 +4,7 @@ use crate::WorldSource;
 use worldgen::regional::GrainElevator;
 
 const TRUCK_CAPACITY: u16 = 4;
-const LOCAL_METRES_PER_TICK: u64 = 2;
+use super::freight::{TRUCK_METRES_PER_TICK as LOCAL_METRES_PER_TICK, TruckRun, route_index};
 const RELOAD_INTERVAL: u64 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,16 +43,22 @@ pub(super) struct GrainLedger {
     pub staged: u16,
 }
 
+pub(super) fn intake_run(site: &GrainElevator) -> TruckRun<'_> {
+    let road = site
+        .truck_route
+        .first()
+        .copied()
+        .unwrap_or(site.intake.stand);
+    TruckRun::timed(
+        super::freight::transit(site.farm.access, road),
+        &site.truck_route,
+        site.intake.point,
+    )
+}
+
 impl GrainShipment {
-    fn new(site: &GrainElevator, quantity: u16, departed: u64) -> Self {
-        let road = site
-            .truck_route
-            .first()
-            .copied()
-            .unwrap_or(site.intake.stand);
-        let onsite = departed.saturating_add(super::freight::transit(site.farm.access, road));
-        let metres = intake_on_route(site) as u64;
-        let due = onsite.saturating_add(2 + metres.div_ceil(LOCAL_METRES_PER_TICK));
+    fn new(run: &TruckRun<'_>, quantity: u16, departed: u64) -> Self {
+        let (onsite, due) = run.delivery(departed);
         Self {
             quantity,
             departed,
@@ -72,22 +78,8 @@ impl GrainShipment {
     }
 }
 
-fn drive_out(site: &GrainElevator, unload: u64) -> u64 {
-    let remaining = site
-        .truck_route
-        .len()
-        .saturating_sub(intake_on_route(site) + 1) as u64;
-    unload.saturating_add(1 + remaining.div_ceil(LOCAL_METRES_PER_TICK))
-}
-
 fn intake_on_route(site: &GrainElevator) -> usize {
-    site.truck_route
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, point)| {
-            point.x.abs_diff(site.intake.point.x) + point.y.abs_diff(site.intake.point.y)
-        })
-        .map_or(0, |(index, _)| index)
+    route_index(&site.truck_route, site.intake.point)
 }
 
 impl GrainLedger {
@@ -116,7 +108,7 @@ impl GrainLedger {
                 self.shipment.is_none()
                     && unloaded > 0
                     && unloaded <= clock
-                    && clock < drive_out(site, unloaded)
+                    && clock < intake_run(site).exit(unloaded)
             })
             && self.shipment.is_none_or(|load| {
                 load.quantity > 0
@@ -125,18 +117,24 @@ impl GrainLedger {
                     && load.departed > 0
                     && load.departed <= clock
                     && clock < load.due
-                    && load == GrainShipment::new(site, load.quantity, load.departed)
+                    && load == GrainShipment::new(&intake_run(site), load.quantity, load.departed)
             })
     }
 
-    pub(super) fn step_one(&mut self, site: &GrainElevator, delta: i16, tick: u64) -> Option<u64> {
+    pub(super) fn step_one(
+        &mut self,
+        site: &GrainElevator,
+        run: &TruckRun<'_>,
+        delta: i16,
+        tick: u64,
+    ) -> Option<u64> {
         let mut output = self
             .staged
             .checked_add_signed(delta)
             .expect("validated grain stock");
         if self
             .unloaded
-            .is_some_and(|unloaded| drive_out(site, unloaded) <= tick)
+            .is_some_and(|unloaded| run.exit(unloaded) <= tick)
         {
             self.unloaded = None;
         }
@@ -157,26 +155,33 @@ impl GrainLedger {
             .min(site.intake.capacity - self.intake);
         if quantity > 0 && self.shipment.is_none() && self.unloaded.is_none() {
             self.field_remaining -= quantity;
-            self.shipment = Some(GrainShipment::new(site, quantity, tick));
+            self.shipment = Some(GrainShipment::new(run, quantity, tick));
         }
-        self.event_after(site, output, tick)
+        self.event_after(site, run, output, tick)
     }
 
     fn advance(&mut self, site: &GrainElevator, delta: i16, mut tick: u64, clock: u64) {
+        let run = intake_run(site);
         while tick <= clock {
-            let Some(next) = self.step_one(site, delta, tick) else {
+            let Some(next) = self.step_one(site, &run, delta, tick) else {
                 break;
             };
             tick = next;
         }
     }
 
-    pub(super) fn event_after(self, site: &GrainElevator, loadout: u16, tick: u64) -> Option<u64> {
+    pub(super) fn event_after(
+        self,
+        site: &GrainElevator,
+        run: &TruckRun<'_>,
+        loadout: u16,
+        tick: u64,
+    ) -> Option<u64> {
         let transfer = (self.intake > 0 && loadout < site.loadout.capacity)
             .then(|| tick.checked_add(RELOAD_INTERVAL - tick % RELOAD_INTERVAL))
             .flatten();
         let arrival = self.shipment.map(|load| load.due);
-        let exit = self.unloaded.map(|tick| drive_out(site, tick));
+        let exit = self.unloaded.map(|tick| run.exit(tick));
         transfer
             .into_iter()
             .chain(arrival)
@@ -368,7 +373,8 @@ mod tests {
         assert_eq!(elevator(&world).loadout, 0);
         assert_eq!(elevator(&world).shipment, None);
         assert!(elevator(&world).returning);
-        let exit = drive_out(&site, shipment.due);
+        let run = intake_run(&site);
+        let exit = run.exit(shipment.due);
         let return_save = world.to_json().unwrap();
         let return_resumed = world.restore_json(&return_save).unwrap();
         assert_eq!(return_resumed.to_json().unwrap(), return_save);
@@ -380,7 +386,7 @@ mod tests {
         assert!(!elevator(&world).returning);
         assert_eq!(elevator(&world).shipment.unwrap().departed, exit);
         conserve(&world);
-        let slow_trip = drive_out(&site, GrainShipment::new(&site, 1, 0).due) + RELOAD_INTERVAL;
+        let slow_trip = run.exit(GrainShipment::new(&run, 1, 0).due) + RELOAD_INTERVAL;
         let stall_ticks = u32::try_from(u64::from(site.field_capacity) * slow_trip).unwrap();
         world.advance_time(WORLD_TICK * stall_ticks);
         let stalled = elevator(&world);

@@ -306,15 +306,24 @@ fn older_saves_correct_the_chilling_rate_without_rewriting_food_age() {
     }
     let mut old: serde_json::Value =
         serde_json::from_str(&w.to_json().expect("save")).expect("parse");
-    old["living_world"]["department_revision"] = serde_json::json!(3);
-    let mut w = w
-        .restore_matching_json(&old.to_string())
-        .expect("legacy cooling");
-    assert_eq!(milk_at(&w, ambient), (false, 60));
-    assert_eq!(milk_at(&w, occupied), (true, 15));
-    w.step_economy_ticks(2);
-    assert_eq!(milk_at(&w, ambient), (false, 68));
-    assert_eq!(milk_at(&w, occupied), (true, 17));
+    // Revision 3 refits the town from its installed furniture, including
+    // the missing fridge. Revision 12 retains those bindings but still
+    // migrates cooling. Both must preserve the age of the existing milk.
+    for (revision, restored_fridge, next_age) in [(3, true, 62), (12, false, 68)] {
+        old["living_world"]["department_revision"] = serde_json::json!(revision);
+        let mut restored = w
+            .restore_matching_json(&old.to_string())
+            .expect("legacy cooling");
+        assert_eq!(
+            milk_at(&restored, ambient),
+            (restored_fridge, 60),
+            "revision {revision}"
+        );
+        assert_eq!(milk_at(&restored, occupied), (true, 15));
+        restored.step_economy_ticks(2);
+        assert_eq!(milk_at(&restored, ambient), (restored_fridge, next_age));
+        assert_eq!(milk_at(&restored, occupied), (true, 17));
+    }
 }
 
 #[test]

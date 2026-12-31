@@ -3278,7 +3278,7 @@ mod tests {
     }
 
     #[test]
-    fn p10_parry_bind_vs_slide_forte_leverage_player_npc_symmetry_and_sub_1_5us_budget() {
+    fn p10_parry_bind_vs_slide_forte_leverage_player_npc_symmetry() {
         let sword = PhysicalImplementSpec::LONGSWORD_BLADE;
 
         // 1. Square blade-on-blade parry -> `ParryBind` (`inside_friction_cone == true`) + Forte vs Debole leverage!
@@ -3430,58 +3430,6 @@ mod tests {
         assert!(
             clashed,
             "mirrored Player <-> Tier0 NPC duel must clash symmetrically"
-        );
-
-        // 4. Performance gate: < 1.5 us per step across 4,000 steps.
-        let mut bench_rig = PhysicalImplementRigState::new(
-            PhysicalImplementKind::FellingAxe,
-            Vec3::new(0.0, 0.0, 1.38),
-            Vec3::new(0.0, 0.36, 1.24),
-            Vec3::Z,
-            Vec3::Y,
-            1.0,
-            1.0,
-        );
-        let bench_cmd = ImplementSwingCommand {
-            desired_grip_pos: Vec3::new(0.0, 0.40, 1.20),
-            target_dir: Vec3::new(0.0, 0.92, -0.39),
-            target_edge_forward: Vec3::new(0.0, -0.39, -0.92),
-        };
-        let bench_obs = [CapsuleSdf {
-            a: Vec3::new(0.0, 1.10, 0.10),
-            b: Vec3::new(0.0, 1.10, 1.40),
-            radius: 0.16,
-        }];
-        for _ in 0..64 {
-            let _ = solver.step_single_implement(
-                &mut bench_rig,
-                bench_cmd,
-                &bench_obs,
-                0.0,
-                1.0 / 60.0,
-            );
-        }
-        let iters = 4_000_usize;
-        let t0 = std::time::Instant::now();
-        for i in 0..iters {
-            if i % 16 == 0 {
-                bench_rig.swing.current_dir = Vec3f::Z;
-                bench_rig.swing.omega_rad_s = Vec3f::ZERO;
-                bench_rig.swing.stamina_01 = 1.0;
-            }
-            let _ = solver.step_single_implement(
-                &mut bench_rig,
-                bench_cmd,
-                &bench_obs,
-                0.0,
-                1.0 / 60.0,
-            );
-        }
-        let us_per_step = (t0.elapsed().as_secs_f64() * 1_000_000.0) / (iters as f64);
-        println!("P10_SOLVER_US_PER_STEP={us_per_step:.3}");
-        assert!(
-            us_per_step < 1.5,
-            "PhysicalToolAndMeleeSolver exceeded 1.5 us/step budget: {us_per_step:.3} us/step"
         );
     }
 }

@@ -48,20 +48,20 @@ pub const fn atomic_code_to_kind(code: u8) -> Option<AtomicKind> {
         ac::CLOCK_IN => Some(AtomicKind::ClockIn),
         ac::WORK_SHIFT
         | ac::OPERATE_MACHINE
-        | ac::CIVIC_ERRAND
+        | ac::CLEAN_RESTROOM
         | ac::REPAIR_UTILITY
         | ac::RESTOCK_SHELF
         | ac::DISPATCH_FREIGHT => Some(AtomicKind::WorkShift),
-        ac::RECREATION_BREAK => Some(AtomicKind::RecreationBreak),
+        ac::RECREATION_BREAK | ac::RELIEVE_STRESS => Some(AtomicKind::RecreationBreak),
         ac::LUNCH_BREAK => Some(AtomicKind::LunchBreak),
         ac::CLOCK_OUT => Some(AtomicKind::ClockOut),
         ac::LEISURE_GAMING => Some(AtomicKind::LeisureActivity(LeisureActivity::Gaming)),
         ac::WATCH_SHOW => Some(AtomicKind::WatchShow),
         ac::SIT_QUIETLY => Some(AtomicKind::SitQuietly),
-        ac::LEISURE_PARTYING | ac::ENTERTAINMENT | ac::SOCIALIZE | ac::RELIEVE_STRESS => {
+        ac::LEISURE_PARTYING | ac::ENTERTAINMENT | ac::SOCIALIZE => {
             Some(AtomicKind::LeisureActivity(LeisureActivity::Partying))
         }
-        ac::LEISURE_READING | ac::ATTEND_SCHOOL | ac::VISIT_LIBRARY => {
+        ac::LEISURE_READING | ac::ATTEND_SCHOOL | ac::VISIT_LIBRARY | ac::CIVIC_ERRAND => {
             Some(AtomicKind::LeisureActivity(LeisureActivity::Reading))
         }
         ac::LEISURE_SPORTS => Some(AtomicKind::LeisureActivity(LeisureActivity::Sports)),
@@ -72,7 +72,7 @@ pub const fn atomic_code_to_kind(code: u8) -> Option<AtomicKind> {
         ac::LEISURE_KARAOKE => Some(AtomicKind::LeisureActivity(LeisureActivity::Karaoke)),
         ac::LEISURE_RESTAURANT => Some(AtomicKind::LeisureActivity(LeisureActivity::Restaurants)),
         ac::WASH_HANDS => Some(AtomicKind::WashHands),
-        ac::BRUSH_TEETH | ac::CLEAN_RESTROOM => Some(AtomicKind::BrushTeeth),
+        ac::BRUSH_TEETH => Some(AtomicKind::BrushTeeth),
         ac::SET_ALARM => Some(AtomicKind::SetAlarm),
         ac::SLEEP => Some(AtomicKind::Sleep),
         ac::WARM_UP | ac::SEEK_WARMTH => Some(AtomicKind::WarmUp),
@@ -81,37 +81,84 @@ pub const fn atomic_code_to_kind(code: u8) -> Option<AtomicKind> {
     }
 }
 
-/// Map a live `PlayerFixtureActionKind` onto its canonical `AtomicKind`.
+/// A fallback for a fixture that has been selected before a routine has started.
 pub const fn player_fixture_kind_to_atomic(kind: PlayerFixtureActionKind) -> AtomicKind {
-    match kind {
-        PlayerFixtureActionKind::Toilet => AtomicKind::UseToilet,
-        PlayerFixtureActionKind::Shower => AtomicKind::TakeShower,
-        PlayerFixtureActionKind::Vanity => AtomicKind::WashHands,
-        PlayerFixtureActionKind::Bed => AtomicKind::Sleep,
-        PlayerFixtureActionKind::Stove | PlayerFixtureActionKind::Toaster => {
-            AtomicKind::PrepareBreakfast
+    atomic_code_to_kind(kind.atomic_code()).expect("fixture action must have a presentation")
+}
+
+/// One reading of the action that drives both the rig and the player's foley.
+/// A compact code describes the service (e.g. repair rather than generic work).
+/// A matching live routine can add detail such as which appliance is in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlayerAction {
+    pub code: u8,
+    pub kind: Option<AtomicKind>,
+}
+
+impl PlayerAction {
+    pub fn live(world: &Sandbox) -> Self {
+        let player = world.active_protagonist_id();
+        let stored = world.agent_store().current_atomic_of(player);
+        let routine = world.agent_routine(player);
+        let active = routine.and_then(|r| r.active_atomic.as_ref());
+        if let Some(a) = active {
+            let code = a.effective_atomic_code();
+            if stored == ac::NONE || stored == code {
+                // Some scheduled services borrow a generic routine (clinic
+                // treatment uses a break). Present the service in that case.
+                if ac::from_atomic_kind(a.kind) != code {
+                    return Self::from_code(code);
+                }
+                return Self {
+                    code,
+                    kind: Some(a.kind),
+                };
+            }
         }
-        PlayerFixtureActionKind::Fridge => AtomicKind::LeisureActivity(LeisureActivity::Shopping),
-        PlayerFixtureActionKind::DiningChair => AtomicKind::EatMeal,
-        PlayerFixtureActionKind::CoffeeMachine => AtomicKind::MakeCoffeeElectric,
-        PlayerFixtureActionKind::Heater => AtomicKind::WarmUp,
-        PlayerFixtureActionKind::DinerSeat => AtomicKind::EatMeal,
-        PlayerFixtureActionKind::EntertainmentSeat => {
-            AtomicKind::LeisureActivity(LeisureActivity::Partying)
+        // A restored or freshly switched player may only have the compact code.
+        let code = if stored != ac::NONE {
+            stored
+        } else {
+            routine
+                .and_then(|r| r.active_player_fixture)
+                .map_or(ac::NONE, PlayerFixtureActionKind::atomic_code)
+        };
+        Self::from_code(code)
+    }
+
+    fn from_code(code: u8) -> Self {
+        Self {
+            code,
+            kind: atomic_code_to_kind(code),
         }
-        PlayerFixtureActionKind::ShopShelf => {
-            AtomicKind::LeisureActivity(LeisureActivity::Shopping)
+    }
+
+    pub fn pose(self) -> Option<AtomicKind> {
+        match self.kind? {
+            // Project concrete tasks onto existing prop and gesture sets.
+            AtomicKind::Kitchen(MealTask::Toast) => Some(AtomicKind::PrepareBreakfastVariant(
+                sandbox_world::routines::atomic::BreakfastVariant::GrilledToast,
+            )),
+            AtomicKind::Kitchen(_) => atomic_code_to_kind(self.code),
+            other => Some(other),
         }
-        PlayerFixtureActionKind::Workstation => AtomicKind::WorkShift,
-        PlayerFixtureActionKind::ClinicTreatment => AtomicKind::TreatInjury,
-        PlayerFixtureActionKind::LaundryWash => AtomicKind::WashGarment,
-        PlayerFixtureActionKind::BankPostal => AtomicKind::WorkShift,
-        PlayerFixtureActionKind::HotelReception | PlayerFixtureActionKind::LibraryStudy => {
-            AtomicKind::LeisureActivity(LeisureActivity::Reading)
+    }
+
+    pub fn cue(self, changed: bool) -> Option<Cue> {
+        match self.code {
+            ac::DO_LAUNDRY | ac::WASH_HANDS => Some(Cue::ShowerSpray),
+            ac::CLEAN_RESTROOM => Some(Cue::ClothRustle),
+            ac::OPERATE_MACHINE | ac::REPAIR_UTILITY | ac::RESTOCK_SHELF | ac::DISPATCH_FREIGHT => {
+                Some(Cue::WoodShelf)
+            }
+            ac::SHOP_GROCERIES | ac::SHOP_TOILETRIES | ac::BUY_APPAREL if changed => {
+                Some(Cue::BagRustle)
+            }
+            ac::ENTERTAINMENT | ac::SOCIALIZE | ac::RELIEVE_STRESS if changed => {
+                Some(Cue::DialogueMurmur)
+            }
+            _ => self.kind.and_then(|k| atomic_to_cue(k, changed)),
         }
-        PlayerFixtureActionKind::WardrobeChange => AtomicKind::ChangeClothes,
-        PlayerFixtureActionKind::CleanRestroom => AtomicKind::BrushTeeth,
-        PlayerFixtureActionKind::RepairUtility => AtomicKind::WorkShift,
     }
 }
 
@@ -151,24 +198,6 @@ pub(crate) fn atomic_to_cue(kind: AtomicKind, changed: bool) -> Option<Cue> {
             Some(Cue::ClothRustle)
         }
         _ => None,
-    }
-}
-
-/// Map a compact `atomic_code` onto its grounded `footfall_audio::Cue`, distinguishing
-/// sink `WASH_HANDS` / `DO_LAUNDRY` water spray and industrial / freight / repair foley.
-pub(crate) fn atomic_code_to_cue(code: u8, changed: bool) -> Option<Cue> {
-    match code {
-        ac::WASH_HANDS | ac::DO_LAUNDRY => Some(Cue::ShowerSpray),
-        ac::OPERATE_MACHINE | ac::REPAIR_UTILITY | ac::RESTOCK_SHELF | ac::DISPATCH_FREIGHT => {
-            Some(Cue::WoodShelf)
-        }
-        ac::SHOP_GROCERIES | ac::SHOP_TOILETRIES | ac::BUY_APPAREL if changed => {
-            Some(Cue::BagRustle)
-        }
-        ac::ENTERTAINMENT | ac::SOCIALIZE | ac::RELIEVE_STRESS if changed => {
-            Some(Cue::DialogueMurmur)
-        }
-        _ => atomic_code_to_kind(code).and_then(|k| atomic_to_cue(k, changed)),
     }
 }
 
@@ -292,61 +321,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wave6_player_fixture_and_atomic_code_mappings_are_complete() {
-        assert_eq!(
-            player_fixture_kind_to_atomic(PlayerFixtureActionKind::ClinicTreatment),
-            AtomicKind::TreatInjury
-        );
-        assert_eq!(
-            player_fixture_kind_to_atomic(PlayerFixtureActionKind::LaundryWash),
-            AtomicKind::WashGarment
-        );
-        assert_eq!(
-            player_fixture_kind_to_atomic(PlayerFixtureActionKind::BankPostal),
-            AtomicKind::WorkShift
-        );
-        assert_eq!(
-            player_fixture_kind_to_atomic(PlayerFixtureActionKind::LibraryStudy),
-            AtomicKind::LeisureActivity(LeisureActivity::Reading)
-        );
-        assert_eq!(
-            player_fixture_kind_to_atomic(PlayerFixtureActionKind::WardrobeChange),
-            AtomicKind::ChangeClothes
-        );
-        assert_eq!(
-            player_fixture_kind_to_atomic(PlayerFixtureActionKind::CleanRestroom),
-            AtomicKind::BrushTeeth
-        );
-        assert_eq!(
-            player_fixture_kind_to_atomic(PlayerFixtureActionKind::RepairUtility),
-            AtomicKind::WorkShift
-        );
-
-        for kind in PlayerFixtureActionKind::ALL {
-            let _ = player_fixture_kind_to_atomic(kind);
-        }
-
-        for code in ac::SEEK_MEDICAL..=ac::COOK_STOVE {
-            assert!(
-                atomic_code_to_kind(code).is_some(),
-                "Wave 6 atomic_code {code} must map to an AtomicKind"
+    fn all_fixture_services_have_their_own_presentation() {
+        use AtomicKind as A;
+        use PlayerFixtureActionKind as F;
+        for fixture in F::ALL {
+            let expected = match fixture {
+                F::Toilet => A::UseToilet,
+                F::Shower => A::TakeShower,
+                F::Vanity => A::WashHands,
+                F::Bed => A::Sleep,
+                F::Stove | F::Toaster => A::PrepareBreakfast,
+                F::Fridge | F::ShopShelf => A::LeisureActivity(LeisureActivity::Shopping),
+                F::DiningChair | F::DinerSeat => A::EatMeal,
+                F::CoffeeMachine => A::MakeCoffeeElectric,
+                F::Heater => A::WarmUp,
+                F::EntertainmentSeat => A::LeisureActivity(LeisureActivity::Partying),
+                F::Workstation | F::CleanRestroom | F::RepairUtility => A::WorkShift,
+                F::ClinicTreatment => A::TreatInjury,
+                F::LaundryWash => A::WashGarment,
+                F::BankPostal | F::HotelReception | F::LibraryStudy => {
+                    A::LeisureActivity(LeisureActivity::Reading)
+                }
+                F::WardrobeChange => A::ChangeClothes,
+            };
+            assert_eq!(
+                player_fixture_kind_to_atomic(fixture),
+                expected,
+                "{fixture:?}"
             );
         }
-        assert_eq!(
-            atomic_code_to_cue(ac::DO_LAUNDRY, true),
-            Some(Cue::ShowerSpray)
-        );
-        assert_eq!(
-            atomic_code_to_cue(ac::REPAIR_UTILITY, true),
-            Some(Cue::WoodShelf)
-        );
-        assert_eq!(
-            atomic_code_to_cue(ac::COOK_STOVE, true),
-            Some(Cue::PanSizzle)
-        );
-        assert_eq!(
-            atomic_code_to_cue(ac::VISIT_LIBRARY, true),
-            Some(Cue::PageTurn)
-        );
+        for code in ac::SEEK_MEDICAL..=ac::COOK_STOVE {
+            assert!(atomic_code_to_kind(code).is_some(), "missing action {code}");
+        }
+        for (code, cue) in [
+            (ac::WASH_HANDS, Cue::ShowerSpray),
+            (ac::DO_LAUNDRY, Cue::ShowerSpray),
+            (ac::BRUSH_TEETH, Cue::BrushTeeth),
+            (ac::CLEAN_RESTROOM, Cue::ClothRustle),
+            (ac::REPAIR_UTILITY, Cue::WoodShelf),
+            (ac::COOK_STOVE, Cue::PanSizzle),
+            (ac::VISIT_LIBRARY, Cue::PageTurn),
+            (ac::CIVIC_ERRAND, Cue::PageTurn),
+        ] {
+            assert_eq!(
+                PlayerAction::from_code(code).cue(true),
+                Some(cue),
+                "code {code}"
+            );
+        }
+        let toast = PlayerAction {
+            code: ac::PREPARE_MEAL,
+            kind: Some(A::Kitchen(MealTask::Toast)),
+        };
+        assert_eq!(toast.cue(true), Some(Cue::WoodShelf));
+        assert_eq!(toast.cue(false), None);
+        assert!(matches!(toast.pose(), Some(A::PrepareBreakfastVariant(_))));
     }
 }

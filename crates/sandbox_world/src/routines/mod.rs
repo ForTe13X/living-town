@@ -83,6 +83,10 @@ fn settles_on_completion(kind: AtomicKind) -> bool {
         )
 }
 
+// Keep a stalled action's claim briefly past its scheduled completion.
+// This margin is for recovery and does not extend the expected service time.
+const SERVICE_CLAIM_GRACE_TICKS: u64 = 4;
+
 pub(crate) const GROCERY_WALK_RANGE: u32 = 240;
 // Walking to the shops for relief requires food that can be eaten on arrival.
 const SHOP_GROCERY_ITEMS: [ItemKind; 10] = [
@@ -557,7 +561,7 @@ impl Sandbox {
                 agent,
                 aff_id,
                 now,
-                due.saturating_add(4),
+                due.saturating_add(SERVICE_CLAIM_GRACE_TICKS),
             ) {
                 refund_work_buffer_to_agent(&mut self.agents, agent, &mut wb);
                 if let Some(shift) = shift {
@@ -1203,12 +1207,8 @@ impl Sandbox {
                         if let Some(st) = self.routines.agents.get_mut(&agent) {
                             st.last_warmth_tick = now;
                         }
-                        fx_event = Some((
-                            InteractionVerb::ConsumeDrink,
-                            Some(ItemKind::BrewedCoffee),
-                            None,
-                            0,
-                        ));
+                        // Shelter changes exposure. Only consuming a drink may
+                        // produce a beverage event.
                     }
                     atomic_code::RELIEVE_STRESS => {
                         needs.stress = needs.stress.saturating_sub(28);
@@ -2593,7 +2593,13 @@ impl Sandbox {
             // an ordinary schedule waypoint into a shop, clinic or venue.
             let mut active_goal = AiGoal::Idle;
             let mut desire_tag = desire_dec.desire;
-            let scheduled = circuit.scheduled_stop(stage, minute, wake_min, dinner_min);
+            let idle_walk = if stage == LifeCycleStage::EveningLeisure && prev_goal == AiGoal::Idle
+            {
+                self.routines.journeys.get(&id).map(|path| path.destination)
+            } else {
+                None
+            };
+            let scheduled = circuit.scheduled_stop(stage, minute, wake_min, dinner_min, idle_walk);
             let mut target_pos = scheduled.position();
             let mut venue_override: Option<Point> = None;
             let mut garment = None;
@@ -2679,11 +2685,28 @@ impl Sandbox {
             });
             let best_rr_preview = restroom.unwrap_or(circuit.home_toilet);
             let approach = approach::fixture_ticks(cur_pos, best_rr_preview);
-            let drinking = needs.thirst >= 52 && !was_sleeping && approach >= 60;
-            let bladder_urgent_threshold = 82u32
-                .saturating_sub(approach / CharacterDrivesPacked::BLADDER_TICKS as u32)
-                .saturating_sub(u32::from(drinking) * 18)
-                .clamp(40, 72) as u8;
+            // Once en route, keep the table until the kitchen closes or a
+            // higher priority need intervenes. A routine break can wait.
+            let dinner_in_progress = prev_goal == AiGoal::DineOut
+                && self.routines.journeys.contains_key(&id)
+                && prev_venue_target.is_some_and(|site| {
+                    !is_venue_blocked(site)
+                        && self.can_dine_after_walk(site, cur_pos, minute, econ_sid)
+                });
+            // A short remaining walk to a serving table can finish before
+            // reaching the toilet. Do not send a hungry diner back across
+            // town on a forecast, only to return when hunger takes over.
+            let close_to_dinner = dinner_in_progress
+                && needs.hunger >= 78
+                && prev_venue_target.is_some_and(|site| {
+                    hygiene::can_finish_meal(
+                        approach::HomeApproach::service_ticks(cur_pos, site),
+                        approach,
+                        drives.bladder,
+                    )
+                });
+            let urgent_food = needs.hunger >= 82 || close_to_dinner;
+            let urgent_water = needs.thirst >= 82;
             let in_medical_care = active_atomic_kind_now == Some(AtomicKind::TreatInjury)
                 || active_atomic_code_now == atomic_code::SEEK_MEDICAL;
             // A meal arrives at settlement. Escalating hunger while the
@@ -2699,6 +2722,11 @@ impl Sandbox {
             ) || (prev_goal == AiGoal::ShopGroceries
                 && active_atomic_kind_now
                     == Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping)));
+            // Arrival clears the walking journey. Keep the same priority
+            // until the meal settles or the bladder is actually urgent.
+            let acute = urgent_food || urgent_water || receiving_meal;
+            let bladder_urgent_threshold =
+                hygiene::restroom_threshold(approach, acute, needs.thirst >= 52 && !was_sleeping);
             let wants_to_wash = needs.hygiene < 45
                 || scored.goal == AiGoal::WashUp
                 || (prev_goal == AiGoal::WashUp && needs.hygiene < 72);
@@ -2732,7 +2760,7 @@ impl Sandbox {
                     .home_approach
                     .return_ticks(cur_pos, circuit.home_kitchen, at_home);
             let hunger_active_now = if resting_at_home_overnight || needs.fatigue >= 80 {
-                needs.hunger >= 82 || (prev_goal == AiGoal::EatMeal && needs.hunger > 30)
+                urgent_food || (prev_goal == AiGoal::EatMeal && needs.hunger > 30)
             } else {
                 needs.hunger >= 78
                     || (active_atomic_kind_now.is_none()
@@ -2745,7 +2773,7 @@ impl Sandbox {
                     || (prev_goal == AiGoal::EatMeal && needs.hunger > 30)
             };
             let thirst_active_now = if resting_at_home_overnight || needs.fatigue >= 80 {
-                needs.thirst >= 82 || (prev_goal == AiGoal::DrinkWater && needs.thirst > 25)
+                urgent_water || (prev_goal == AiGoal::DrinkWater && needs.thirst > 25)
             } else {
                 needs.thirst >= 76
                     || (needs.thirst >= 62 && active_atomic_kind_now.is_none())
@@ -2912,7 +2940,6 @@ impl Sandbox {
             // just because the remaining journey is shorter. Leave room
             // for acute competing needs. Also use an available fitting
             // before leaving the building on a new errand.
-            let acute = needs.thirst >= 88 || needs.hunger >= 88;
             let finish_trip = committed_rr.is_some() && drives.bladder >= 40 && !acute;
             let before_departure = !acute
                 && !was_sleeping
@@ -2934,14 +2961,6 @@ impl Sandbox {
                 drives.bladder >= bladder_urgent_threshold || finish_trip || before_departure;
             let urgent_hygiene_now =
                 needs.hygiene <= 24 && (needs.fatigue < 90 || needs.hygiene <= 14);
-            // Once en route, keep the table until the kitchen closes or a
-            // higher priority need intervenes. A routine break can wait.
-            let dinner_in_progress = prev_goal == AiGoal::DineOut
-                && self.routines.journeys.contains_key(&id)
-                && prev_venue_target.is_some_and(|site| {
-                    !is_venue_blocked(site)
-                        && self.can_dine_after_walk(site, cur_pos, minute, econ_sid)
-                });
             let mut is_urgent_goal = true;
             let shopping_goal = if bath_low && !pantry_low {
                 AiGoal::ShopToiletries
@@ -4391,20 +4410,28 @@ mod street_connectivity_tests {
             "Bakery WorkShift must emit Cook/CastIronPan FX"
         );
 
-        // 2. WarmUp emits ConsumeDrink / BrewedCoffee warm steam FX.
-        world
-            .start_agent_atomic(worker, AtomicKind::WarmUp)
-            .expect("start warm up");
-        for _ in 0..10 {
-            world.step_agent_routine_tick(worker);
+        // 2. A heater and a scheduled shelter visit both dry and warm the
+        // worker without creating a cup of coffee or a consumption event.
+        for code in [None, Some(crate::agents::atomic_code::SEEK_WARMTH)] {
+            let mut needs = world.agents.needs_of(worker);
+            needs.warmth = 23;
+            world.agents.set_needs(worker, needs);
+            let mut flags = world.agents.conditions_of(worker);
+            flags.set(ConditionFlags::WET, true);
+            flags.set(ConditionFlags::COLD, true);
+            world.agents.set_conditions(worker, flags);
+            world
+                .start_agent_atomic_with_code(worker, AtomicKind::WarmUp, code)
+                .expect("start warm up");
+            for _ in 0..10 {
+                world.step_agent_routine_tick(worker);
+            }
+            assert!(world.agents.needs_of(worker).warmth >= 35, "{code:?}");
+            let after = world.agents.conditions_of(worker);
+            assert!(!after.has(ConditionFlags::WET));
+            assert!(!after.has(ConditionFlags::COLD));
+            assert!(world.drain_interaction_fx().next().is_none(), "{code:?}");
         }
-        let warm_fx: Vec<_> = world.drain_interaction_fx().collect();
-        assert!(
-            warm_fx
-                .iter()
-                .any(|e| e.item == Some(ItemKind::BrewedCoffee)),
-            "WarmUp must emit warm drink steam FX"
-        );
 
         // 3. TreatInjury with FEVER emits Treat / ColdMedicine FX.
         world.agents.add_bag_item(worker, ItemKind::Bandage, 1);

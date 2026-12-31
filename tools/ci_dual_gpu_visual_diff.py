@@ -31,7 +31,6 @@ import argparse
 import json
 import math
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -39,6 +38,11 @@ import wave
 
 import numpy as np
 from PIL import Image
+
+if __package__:
+    from .pipeline_process import run_command
+else:
+    from pipeline_process import run_command
 
 DEFAULT_FRAME_BUDGET_MS: float = 16.7
 # Shading/normal-mapped normals legitimately deviate up to ~10 deg from geometric normals at grazing road views.
@@ -531,10 +535,13 @@ def _read_pcm_wav_metrics(path: Path) -> dict[str, Any]:
     if suffix in (".mp4", ".mkv", ".mov"):
         with tempfile.TemporaryDirectory() as td:
             tmp_wav = Path(td) / "extracted_48k.wav"
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(path), "-vn", "-acodec", "pcm_s16le", str(tmp_wav), "-loglevel", "error"],
-                check=True,
+            decode = run_command(
+                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(path),
+                 "-vn", "-acodec", "pcm_s16le", str(tmp_wav)],
+                timeout=300,
             )
+            if decode.returncode:
+                raise RuntimeError(f"ffmpeg failed ({decode.returncode}) {decode.stderr.strip()}")
             res = _read_pcm_wav_metrics(tmp_wav)
             res["source"] = str(path)
             return res

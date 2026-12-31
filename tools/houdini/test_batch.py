@@ -75,6 +75,69 @@ class BatchTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 batch.reuse_others(draft, self.keys, [chosen])
 
+    def test_live_validation_rechecks_edits_and_remembers_only_successes(self):
+        session = workshop.ValidationSession()
+        drawings = [d for d in catalogue() if d.name in ("market", "basin")]
+        full = batch.unpack_parts(self.kit)
+        parts = {d.name: full[d.name] for d in drawings}
+        kit = batch.pack_parts(parts.values())
+        count = session.validate(kit, drawings)
+        with patch("gauges.inspect_lights") as inspect:
+            self.assertEqual(session.validate(kit, drawings), count)
+            inspect.assert_not_called()
+
+        name = "market"
+        info, mesh = parts[name]
+        # The first vertex's exposure byte is below the allowed range.
+        light = batch.VERTEX.size - 1
+        parts[name] = info, mesh[:light] + b"\0" + mesh[light + 1 :]
+        damaged = batch.pack_parts(parts.values())
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "Bad corner"):
+                session.validate(damaged, drawings)
+
+        parts[name] = dict(info, controls=[[0, 0, 0]]), mesh
+        with self.assertRaises(ValueError):
+            session.validate(batch.pack_parts(parts.values()), drawings)
+        # Catalogue-only changes must invalidate geometric checks too.
+        drawing = next(d for d in drawings if d.name == name)
+        drawing.contact = None if drawing.contact else ("unexpected", 0, 0, 0, 0)
+        with self.assertRaisesRegex(ValueError, "Contact count"):
+            session.validate(kit, drawings)
+
+    def test_selection_is_scoped_to_known_objects_and_children(self):
+        class Node:
+            def __init__(self, path):
+                self.path = lambda: path
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(workshop, "IN_HOUDINI", True),
+            patch.object(workshop, "hou", create=True) as hou,
+            patch.object(workshop, "compile_kit", return_value=self.kit) as cook,
+        ):
+            out = Path(tmp) / "draft.bin"
+            first, second = list(self.keys)[:2]
+            owner = f"/obj/fit_{first}"
+            for paths in [[], [owner, "/obj/cam1"], ["/obj/fit_unknown"]]:
+                hou.selectedNodes.return_value = [Node(p) for p in paths]
+                with self.assertRaises(ValueError):
+                    workshop.export_selected(out)
+                self.assertFalse(out.exists())
+            cook.assert_not_called()
+            hou.selectedNodes.return_value = [
+                Node(f"/obj/fit_{second}/subnet/edit"),
+                Node(owner),
+                Node(owner + "/OUT_FITTING"),
+            ]
+            self.assertEqual(workshop.export_selected(out), (first, second))
+            reused = cook.call_args.args[1]
+            self.assertEqual(set(reused), set(self.keys) - {first, second})
+            cook.return_value = self.kit + b"!"
+            with self.assertRaisesRegex(ValueError, "drifted"):
+                workshop.export_selected(out, verify=True)
+            self.assertEqual(out.read_bytes(), self.kit)
+
     def test_no_launch_for_an_unchanged_kit_and_no_cache_shortcut_for_scenes(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "kit.cache"

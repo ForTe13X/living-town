@@ -278,6 +278,17 @@ fn office_staff_door_preserves_public_streets_and_opens_opposite_courts() {
         }
         assert_eq!(original_paving, 48);
         if seed == 20261117 {
+            // This partner's replacement frontage owns its original
+            // threshold and leaves the street approach unobstructed.
+            assert!(world.highstreet.has_shop_entrance(service.shop));
+            assert_eq!(world.building_id_at(service.shop), Some(service.shop));
+            assert_eq!(world.tile(service.shop).feature, Some(Feature::Door));
+            for p in axis(service.shop, service.road_route[3]).skip(1) {
+                assert!(
+                    world.tile(p).walkable() && !world.ground_detail_blocks_at(p),
+                    "{p:?}"
+                );
+            }
             assert_office_without_staff_access(&world, &archived);
         }
     }

@@ -20,6 +20,16 @@ fn neighbors(p: Point) -> [Point; 4] {
     ]
 }
 
+// Both epochs reserve the physical treads and landings. Only the newer
+// plans use the guard when testing detours around proposed furniture.
+pub(super) fn fitting_guards(version: u32, stairs: &[StairFlight]) -> &[StairFlight] {
+    if crate::regional::fit_stair_guards(version) {
+        stairs
+    } else {
+        &[]
+    }
+}
+
 pub(super) fn contacts_connected(
     routes: Passages<'_>,
     p: Point,
@@ -235,6 +245,7 @@ fn add_group(
 
 pub(crate) fn furnish(
     seed: u64,
+    version: u32,
     plan: &mut BuildingPlan,
     grade_partitions: bool,
     retain_upper_contacts: bool,
@@ -242,6 +253,7 @@ pub(crate) fn furnish(
     let Some(storeys) = plan.resolved_storeys.as_mut() else {
         return;
     };
+    let guards = fitting_guards(version, &storeys.stairs);
     for floor in &mut storeys.floors {
         let mut reserved = BTreeSet::from([plan.supply, plan.door]);
         for stair in &storeys.stairs {
@@ -297,7 +309,7 @@ pub(crate) fn furnish(
                 && !sample(seed, PLACE, p.x, p.y).is_multiple_of(3)
             {
                 let before = floor.props.len();
-                add_closet(floor, &storeys.stairs, &region, &reserved, &occupied, seed);
+                add_closet(floor, guards, &region, &reserved, &occupied, seed);
                 if let Some(s) = floor.props.get(before) {
                     occupied.insert(s.point);
                     reserved.insert(neighbors(s.point)[usize::from(s.facing)]);
@@ -334,7 +346,7 @@ pub(crate) fn furnish(
             }
             add_group(
                 floor,
-                &storeys.stairs,
+                guards,
                 &region,
                 kind,
                 seed,

@@ -8,7 +8,7 @@ pub(crate) use ground::GroundLink;
 use crate::{Sandbox, WorldSource};
 use worldgen::{
     Feature, Point, Terrain,
-    regional::{BridgeSpan, FoundationKind, ParcelPad},
+    regional::{BridgeSpan, FoundationKind},
     storeys::FloorEdgeKind,
 };
 
@@ -81,24 +81,6 @@ pub(crate) fn bridge_deck_or_ramp_covers(span: BridgeSpan, point: Point) -> bool
     along >= -BridgeSpan::RAMP_LENGTH
         && along <= length + BridgeSpan::RAMP_LENGTH
         && lateral <= span.half_width + 0.5
-}
-
-fn collect_pads_for_step(
-    region: &worldgen::regional::RegionalWorld,
-    from: Point,
-    to: Point,
-) -> Vec<ParcelPad> {
-    let from_chunk = from.chunk();
-    let mut pads = region.parcel_pads_in_chunk(from_chunk);
-    let to_chunk = to.chunk();
-    if to_chunk != from_chunk {
-        for pad in region.parcel_pads_in_chunk(to_chunk) {
-            if !pads.iter().any(|p| p.building_id == pad.building_id) {
-                pads.push(pad);
-            }
-        }
-    }
-    pads
 }
 
 impl Sandbox {
@@ -223,9 +205,6 @@ impl Sandbox {
             );
         }
 
-        let from_cm = region.height_cm(from);
-        let to_cm = region.height_cm(to);
-
         // Building floors, non-grid building doors/interiors, and doorway thresholds are flat/graded locally.
         if (from_tile.terrain == Terrain::Floor && to_tile.terrain == Terrain::Floor)
             || self.is_non_grid_door_or_interior(from)
@@ -238,8 +217,8 @@ impl Sandbox {
             || to_tile.feature == Some(Feature::Door)
         {
             return evaluate_step_grade(
-                from_cm,
-                to_cm,
+                0,
+                0,
                 TerrainStepKind::InteriorFloorOrDoor,
                 to_flooded,
                 to_bridged,
@@ -261,15 +240,23 @@ impl Sandbox {
         }
 
         // Parcel pads: exterior stairs/ramps, stepped foundation skirts, and retaining walls.
-        let pads = collect_pads_for_step(region, from, to);
-        for pad in &pads {
-            if self.is_suppressed_legacy_building_id(pad.building_id) {
-                continue;
-            }
+        // Borrow both surveys across a seam. A building spanning both chunks
+        // keeps the first pad, just as in the terrain height survey.
+        let source = region.shared_parcel_pads(from.chunk());
+        let dest = (from.chunk() != to.chunk()).then(|| region.shared_parcel_pads(to.chunk()));
+        let incoming = dest
+            .iter()
+            .flat_map(|pads| pads.iter())
+            .filter(|pad| !source.iter().any(|p| p.building_id == pad.building_id));
+        let pads = source
+            .iter()
+            .chain(incoming)
+            .filter(|pad| !self.is_suppressed_legacy_building_id(pad.building_id));
+        for pad in pads.clone() {
             if pad.access.as_ref().is_some_and(|a| a.covers_step(from, to)) {
                 return evaluate_step_grade(
-                    from_cm,
-                    to_cm,
+                    0,
+                    0,
                     TerrainStepKind::ExteriorStairOrRamp,
                     to_flooded,
                     to_bridged,
@@ -285,14 +272,11 @@ impl Sandbox {
                 );
             }
         }
-        for pad in &pads {
-            if self.is_suppressed_legacy_building_id(pad.building_id) {
-                continue;
-            }
+        for pad in pads {
             if pad.foundation_kind == FoundationKind::SteppedSkirt && pad.covers_step(from, to) {
                 return evaluate_step_grade(
-                    from_cm,
-                    to_cm,
+                    region.height_cm(from),
+                    region.height_cm(to),
                     TerrainStepKind::SteppedSkirt,
                     to_flooded,
                     to_bridged,
@@ -304,12 +288,12 @@ impl Sandbox {
                 let eff_from = if pad.contains_pad(from) {
                     pad.pad_cm
                 } else {
-                    from_cm
+                    region.height_cm(from)
                 };
                 let eff_to = if pad.contains_pad(to) {
                     pad.pad_cm
                 } else {
-                    to_cm
+                    region.height_cm(to)
                 };
                 return evaluate_step_grade(
                     eff_from,
@@ -325,8 +309,8 @@ impl Sandbox {
         // maintain drivable/walkable engineered grades (still rejecting flooded unbridged cells).
         if self.is_citadel_graded_surface(from) && self.is_citadel_graded_surface(to) {
             return evaluate_step_grade(
-                from_cm,
-                to_cm,
+                0,
+                0,
                 TerrainStepKind::RoadCorridor,
                 to_flooded,
                 to_bridged,
@@ -338,8 +322,8 @@ impl Sandbox {
             || self.point_on_non_grid_road_surface(to);
         if from_engineered_road && to_engineered_road {
             return evaluate_step_grade(
-                from_cm,
-                to_cm,
+                0,
+                0,
                 TerrainStepKind::RoadCorridor,
                 to_flooded,
                 to_bridged,
@@ -348,8 +332,8 @@ impl Sandbox {
 
         // Standard DEM terrain slope check.
         evaluate_step_grade(
-            from_cm,
-            to_cm,
+            region.height_cm(from),
+            region.height_cm(to),
             TerrainStepKind::Normal,
             to_flooded,
             to_bridged,

@@ -8,7 +8,7 @@ import bevy_pbr::render::{
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT,
 };
-import package::shaders::sward::{SwardFrame, meadow, grass_footprint, thatch};
+import package::shaders::sward::{SwardFrame, meadow, grass_footprint, frost_layer, thatch};
 import package::shaders::bedrock::{rock_cover, broken_edge, outcrop, stone_span, stone_normal};
 
 import package::shaders::crown_mask::leaf_sample;
@@ -54,6 +54,10 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) front: bool) -> Fragmen
         let curl = vec3<f32>(axis.x, 0.54 + 0.40 * top, axis.y);
         pbr.N = normalize(curl + 0.78 * local);
         pigment *= (0.30 + 0.74 * top) * (0.73 + 0.37 * core);
+        // Snow lodges on the upper sprays while the trunk stays dark.
+        let catchment = (1.0 - wood) * top * smoothstep(0.42, 0.93, pbr.N.y);
+        let rime = climate.surface.snow * catchment * smoothstep(0.10, 0.81, sprig.b);
+        pigment = mix(pigment, vec3<f32>(0.56, 0.63, 0.69), 0.54 * rime);
         // Crossed profiles place leaves through the middle of the canopy.
         // Estimate incident light on its sunward shell to avoid projecting
         // a dark cross from one sheet onto the next. Keep trunks in shade.
@@ -73,7 +77,10 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) front: bool) -> Fragmen
         let steep = wild * rock_cover(pbr.N.y, q.y, vertex.uv.y - 1.);
         let water = smoothstep(0.44, 0.68, vertex.uv.x + strata * 0.17)
             * smoothstep(0.69, 0.95, pbr.N.y);
+        let frost = frost_layer(frame.xy, q.xz, climate.surface.snow, pbr.N.y);
+        let drift = frost.a * wild * (1.0 - water);
         let cover_weight = clamp(2.0 * (1.0 - cover), 0.0, 1.0)
+            * (1.0 - smoothstep(0.28, 0.72, drift))
             * (1.0 - water) * (1. - smoothstep(0.73, 0.96, steep));
         let light = 0.76 + 0.34 * field.tuft_band + 0.20 * (0.5 - field.stand);
         pigment *= mix(1.0, light, 1.0 - smoothstep(0.9, 3.3, px));
@@ -90,6 +97,8 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) front: bool) -> Fragmen
             pigment = mix(pigment, cut.color, w);
             pbr.N = stone_normal(pbr.N, w * cut.tilt * 0.72);
         }
+        pigment = mix(pigment, frost.rgb, drift);
+        pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.42, drift);
         if water > 0.001 {
             let silt = vec3<f32>(0.013, 0.046, 0.055) * (1.0 + 0.33 * strata);
             pigment = mix(pigment, silt, water);

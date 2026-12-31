@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use worldgen::regional::default_region_cache_dir;
 
 pub const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -54,7 +55,7 @@ fn decode(path: &Path, bytes: &[u8], current: Option<&Sandbox>) -> Result<Sandbo
     let result = if extension(path, "slsave") || bytes.starts_with(&BINARY_SAVE_MAGIC) {
         match current {
             Some(world) => world.restore_matching_binary(bytes),
-            None => Sandbox::from_binary_cached(bytes, Path::new("local/cache")),
+            None => Sandbox::from_binary_cached(bytes, default_region_cache_dir()),
         }
     } else {
         if bytes.len() > MAX_SAVE_BYTES {
@@ -63,7 +64,7 @@ fn decode(path: &Path, bytes: &[u8], current: Option<&Sandbox>) -> Result<Sandbo
         let json = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
         match current {
             Some(world) => world.restore_matching_json(json),
-            None => Sandbox::from_json_cached(json, Path::new("local/cache")),
+            None => Sandbox::from_json_cached(json, default_region_cache_dir()),
         }
     };
     result.map_err(|e| e.to_string())

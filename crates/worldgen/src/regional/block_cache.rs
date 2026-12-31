@@ -227,6 +227,7 @@ impl HousePlans {
         if lot.is_single_house_candidate() {
             room_fit::furnish(
                 world.seed,
+                world.version(),
                 &mut plan,
                 false,
                 world.version() >= super::UPPER_HOME_REGION_GENERATOR_VERSION

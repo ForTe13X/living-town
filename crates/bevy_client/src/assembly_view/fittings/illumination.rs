@@ -234,6 +234,10 @@ fn illuminate(
 }
 
 pub(in crate::assembly_view) fn install(app: &mut App) {
-    app.init_resource::<Assets<Image>>()
-        .add_systems(PostUpdate, illuminate.before(TransformSystems::Propagate));
+    app.init_resource::<Assets<Image>>().add_systems(
+        PostUpdate,
+        illuminate
+            .before(TransformSystems::Propagate)
+            .run_if(resource_exists::<crate::Expedition>),
+    );
 }

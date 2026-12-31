@@ -130,13 +130,12 @@ fn current_county_routes_remain_drivable_after_farm_and_lake_overlays() {
             .iter()
             .filter_map(|connection| connection.route())
         {
-            let mut chunks = HashMap::new();
+            // Check every route point through the finished overlays. A full
+            // chunk would also fit public spaces on unrelated blocks.
+            // The archived comparison above checks both access paths.
             for point in route {
-                let chunk = chunks
-                    .entry(point.chunk())
-                    .or_insert_with(|| world.chunk(point.chunk()));
                 assert!(
-                    drivable(chunk.tile(point).unwrap().terrain),
+                    drivable(world.tile(point).terrain),
                     "seed {seed}, point {point:?}"
                 );
                 visits += 1;

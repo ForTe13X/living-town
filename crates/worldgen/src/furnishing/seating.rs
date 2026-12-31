@@ -324,7 +324,7 @@ pub fn seating_groups(
             let additional = companion(
                 seed,
                 building.kind,
-                floor.passages(stairs),
+                floor.passages(super::room_fit::fitting_guards(version, stairs)),
                 &room,
                 &main,
                 row.table,
@@ -621,6 +621,7 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
         .resolved_storeys
         .take()
         .unwrap_or_else(|| Box::new(crate::storeys::plan_building(b)));
+    let guards = super::room_fit::fitting_guards(version, &storeys.stairs);
     for f in &mut storeys.floors {
         if f.level < 0 {
             continue;
@@ -748,7 +749,7 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
             }
             let Some(row) = choose(
                 seed,
-                f.passages(&storeys.stairs),
+                f.passages(guards),
                 &room,
                 &occupied,
                 &reserved,
@@ -778,26 +779,19 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
             // Reserve the television sightline and the low work surface before
             // looking for a secondary chair in a fitted upper sitting room.
             if let Some(p) = program.filter(|p| p.screen_wall.is_some()) {
-                p.furnish(
-                    f,
-                    &storeys.stairs,
-                    &room,
-                    &mut main,
-                    &mut occupied,
-                    &mut reserved,
-                );
+                p.furnish(f, guards, &room, &mut main, &mut occupied, &mut reserved);
                 reserved.extend(main.viewing_lane());
             }
             let extra = screen_wall
                 .zip(chair_bays.as_ref())
                 .and_then(|(wall, eligible)| {
-                    wall.window_chair(seed, f.passages(&storeys.stairs), &room, &main, eligible)
+                    wall.window_chair(seed, f.passages(guards), &room, &main, eligible)
                 })
                 .or_else(|| {
                     companion(
                         seed,
                         b.kind,
-                        f.passages(&storeys.stairs),
+                        f.passages(guards),
                         &room,
                         &main,
                         row.table,
@@ -823,14 +817,7 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
                     main.fit_rug();
                 }
                 if program.screen_wall.is_none() {
-                    program.furnish(
-                        f,
-                        &storeys.stairs,
-                        &room,
-                        &mut main,
-                        &mut occupied,
-                        &mut reserved,
-                    );
+                    program.furnish(f, guards, &room, &mut main, &mut occupied, &mut reserved);
                 }
                 if version >= crate::regional::HOUSEPLANT_REGION_GENERATOR_VERSION {
                     main.extend_rug(f, &occupied, &reserved);

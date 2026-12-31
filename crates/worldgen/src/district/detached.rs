@@ -43,6 +43,8 @@ enum Ground {
         hall: i32,
         living_door: i32,
         kitchen_door: i32,
+        #[serde(default)]
+        guarded: bool,
     },
     Side {
         division: i32,
@@ -79,6 +81,7 @@ const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 impl DetachedLayout {
     pub(super) fn fit(
         seed: u64,
+        version: u32,
         lot: BuildingLot,
         preferred: Option<DetachedHouseFamily>,
     ) -> Option<Self> {
@@ -153,6 +156,7 @@ impl DetachedLayout {
                             hall,
                             living_door: 2 + (partition & 1) as i32,
                             kitchen_door: 3 + ((partition >> 1) & 1) as i32,
+                            guarded: crate::regional::fit_stair_guards(version),
                         },
                         shape,
                         Point::new(hall, 2),
@@ -288,7 +292,10 @@ impl DetachedLayout {
     /// Keep the door and both landings at their original addresses.
     fn stair_return(self) -> Option<Point> {
         let Ground::Center {
-            hall, living_door, ..
+            hall,
+            living_door,
+            guarded: true,
+            ..
         } = self.ground
         else {
             return None;
@@ -324,6 +331,7 @@ impl DetachedLayout {
                 hall,
                 living_door,
                 kitchen_door,
+                ..
             } => {
                 if p.x < hall - 1 {
                     Room(RoomKind::Living)
@@ -568,6 +576,9 @@ fn fixture_fits(floor: &FloorPlan, point: Point) -> bool {
 mod tests {
     use std::collections::{BTreeSet, VecDeque};
 
+    use crate::regional::{
+        PCG_V2_REGION_GENERATOR_VERSION as V2, REGION_GENERATOR_VERSION as ARCHIVE,
+    };
     use crate::{
         district::District,
         region::{Settlement, SettlementKind},
@@ -584,8 +595,8 @@ mod tests {
                 let mut masks = BTreeSet::new();
                 let mut closed_regions = BTreeSet::new();
                 for seed in 0..24 {
-                    let layout = DetachedLayout::fit(seed, lot, None).unwrap();
-                    assert_eq!(DetachedLayout::fit(seed, lot, None), Some(layout));
+                    let layout = DetachedLayout::fit(seed, V2, lot, None).unwrap();
+                    assert_eq!(DetachedLayout::fit(seed, V2, lot, None), Some(layout));
                     let (building, dwelling) = verify_layout(lot, layout);
                     if families.insert(layout.family()) {
                         let lower = building.floor(0).unwrap();
@@ -633,7 +644,7 @@ mod tests {
                 let mut returns = BTreeSet::new();
                 for seed in 0..16 {
                     let layout =
-                        DetachedLayout::fit(seed, lot, Some(DetachedHouseFamily::CenterHall))
+                        DetachedLayout::fit(seed, V2, lot, Some(DetachedHouseFamily::CenterHall))
                             .unwrap();
                     let Ground::Center {
                         hall, living_door, ..
@@ -657,6 +668,15 @@ mod tests {
                         assert!(open.contains(&lounge));
                         if let Some(p) = layout.stair_return() {
                             let p = layout.world(p);
+                            let archived = DetachedLayout::fit(
+                                seed,
+                                ARCHIVE,
+                                lot,
+                                Some(DetachedHouseFamily::CenterHall),
+                            )
+                            .unwrap();
+                            assert_eq!(archived.feature(p), Some(Feature::Wall));
+                            assert_eq!(archived.feature(door), Some(Feature::Door));
                             assert!(closed.contains(&p));
                             assert!(plan.connected_on(floor, landing, p));
                             assert!(plan.connected_on(floor, p, door));
@@ -675,20 +695,20 @@ mod tests {
             for wing in [false, true] {
                 let lot = lot(7, 11, facing, wing);
                 for seed in 0..16 {
-                    let layout = DetachedLayout::fit(seed, lot, None).unwrap();
+                    let layout = DetachedLayout::fit(seed, V2, lot, None).unwrap();
                     assert_ne!(layout.family(), DetachedHouseFamily::CenterHall);
                     verify_layout(lot, layout);
                 }
                 assert_eq!(
-                    DetachedLayout::fit(42, lot, Some(DetachedHouseFamily::CenterHall))
+                    DetachedLayout::fit(42, V2, lot, Some(DetachedHouseFamily::CenterHall))
                         .unwrap()
                         .family(),
                     DetachedHouseFamily::SideHallWing,
                 );
             }
         }
-        assert!(DetachedLayout::fit(42, lot(6, 12, 1, false), None).is_none());
-        assert!(DetachedLayout::fit(42, lot(10, 10, -1, false), None).is_none());
+        assert!(DetachedLayout::fit(42, V2, lot(6, 12, 1, false), None).is_none());
+        assert!(DetachedLayout::fit(42, V2, lot(10, 10, -1, false), None).is_none());
     }
 
     #[test]
@@ -705,7 +725,7 @@ mod tests {
                             continue;
                         }
                         proposals += 1;
-                        if let Some(layout) = DetachedLayout::fit(seed, lot, None) {
+                        if let Some(layout) = DetachedLayout::fit(seed, V2, lot, None) {
                             fitted += 1;
                             families.insert(layout.family());
                             if fitted % 21 == 0 {

@@ -105,60 +105,61 @@ impl CommercialBlocks {
         self.blocks.fit((town.id, block.key), || {
             let prior = world.side_streets.as_ref()?;
             let originals = prior.original_frontages(world, district, block, town);
-            if !originals.iter().any(|lot| {
-                lot.frontage_kind() == BuildingKind::House && lot.may_become_frontage_yard()
-            }) {
-                return None;
-            }
-            let lo = district
-                .block_at(Point::new(
-                    block.rect.min.x - REACH,
-                    block.rect.min.y - REACH,
-                ))
-                .key;
-            let hi = district
-                .block_at(Point::new(
-                    block.rect.max.x + REACH,
-                    block.rect.max.y + REACH,
-                ))
-                .key;
-            let mut shops = Vec::new();
-            for y in lo.y..=hi.y {
-                for x in lo.x..=hi.x {
-                    let nearby = district.block(Point::new(x, y));
-                    for &lot in prior
-                        .original_frontages(world, district, nearby, town)
-                        .iter()
-                    {
-                        if lot.frontage_kind() == BuildingKind::Shop && lot.has_operating_frontage()
-                            || lot.storefront().is_some()
+            // A shop survey expands into every neighbouring block. Resolve it
+            // only after one locally eligible home can house a service court.
+            let shops = std::cell::LazyCell::new(|| {
+                let lo = district
+                    .block_at(Point::new(
+                        block.rect.min.x - REACH,
+                        block.rect.min.y - REACH,
+                    ))
+                    .key;
+                let hi = district
+                    .block_at(Point::new(
+                        block.rect.max.x + REACH,
+                        block.rect.max.y + REACH,
+                    ))
+                    .key;
+                let mut shops = Vec::new();
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let nearby = district.block(Point::new(x, y));
+                        for &lot in prior
+                            .original_frontages(world, district, nearby, town)
+                            .iter()
                         {
-                            let lot = world.riparian_refit(
-                                district,
-                                lot,
-                                super::side_street::commercial_floor(
-                                    prior, world.seed, district, lot,
-                                ),
-                            );
-                            let high_street =
-                                world.frontage_zone_at(lot.door) == Some(FrontageZone::HighStreet);
-                            let reach = if lot.dwelling_count() > 0 {
-                                34
-                            } else if ShopGoods::at_version(world.seed, lot.door, world.version)
-                                == ShopGoods::Groceries
+                            if lot.frontage_kind() == BuildingKind::Shop
+                                && lot.has_operating_frontage()
+                                || lot.storefront().is_some()
                             {
-                                if high_street { 81 } else { 49 }
-                            } else if high_street {
-                                REACH
-                            } else {
-                                65
-                            };
-                            let shop_door = lot.storefront().map_or(lot.door, |s| s.entrance);
-                            shops.push((shop_door, reach, street(nearby, lot, shop_door)));
+                                let lot = world.riparian_refit(
+                                    district,
+                                    lot,
+                                    super::side_street::commercial_floor(
+                                        prior, world.seed, district, lot,
+                                    ),
+                                );
+                                let high_street = world.frontage_zone_at(lot.door)
+                                    == Some(FrontageZone::HighStreet);
+                                let reach = if lot.dwelling_count() > 0 {
+                                    34
+                                } else if ShopGoods::at_version(world.seed, lot.door, world.version)
+                                    == ShopGoods::Groceries
+                                {
+                                    if high_street { 81 } else { 49 }
+                                } else if high_street {
+                                    REACH
+                                } else {
+                                    65
+                                };
+                                let shop_door = lot.storefront().map_or(lot.door, |s| s.entrance);
+                                shops.push((shop_door, reach, street(nearby, lot, shop_door)));
+                            }
                         }
                     }
                 }
-            }
+                shops
+            });
             let mut sites = Vec::new();
             for &home in originals.iter() {
                 if home.frontage_kind() != BuildingKind::House
@@ -171,14 +172,6 @@ impl CommercialBlocks {
                 if matches!(zone, Some(FrontageZone::Works | FrontageZone::Civic)) {
                     continue;
                 }
-                let mut candidates: Vec<_> = shops
-                    .iter()
-                    .filter_map(|&(door, reach, street)| {
-                        let d = distance_squared(door, home.door);
-                        (d <= i64::from(reach).pow(2)).then_some((d, door, street))
-                    })
-                    .collect();
-                candidates.sort_unstable();
                 let use_ =
                     if sample(world.seed, SERVICE, home.door.x, home.door.y).is_multiple_of(2) {
                         CommercialUse::ReceivingDepot
@@ -191,6 +184,14 @@ impl CommercialBlocks {
                 if !world.riparian_frontage_fits(district, lot) {
                     continue;
                 }
+                let mut candidates: Vec<_> = shops
+                    .iter()
+                    .filter_map(|&(door, reach, street)| {
+                        let d = distance_squared(door, home.door);
+                        (d <= i64::from(reach).pow(2)).then_some((d, door, street))
+                    })
+                    .collect();
+                candidates.sort_unstable();
                 let from = street(block, home, home.door);
                 for (_, shop, to) in candidates {
                     let cross = [block.rect.min.x, block.rect.max.x]
@@ -272,7 +273,14 @@ fn connected(
             if !tile.walkable()
                 || tile.feature.is_some()
                 || (road && tile.terrain != Terrain::Road)
-                || world.projected_site_tile(p, s.elevation_m).is_some()
+                // A high street can rebuild a shop around its original
+                // entrance. The retained door is the endpoint of the
+                // service walk, never a shortcut through a new building.
+                || world.projected_site_tile(p, s.elevation_m).is_some_and(|projected| {
+                    road || a != shop || p != shop
+                        || projected.feature != Some(crate::Feature::Door)
+                        || !world.highstreet.has_shop_entrance(shop)
+                })
             {
                 return false;
             }

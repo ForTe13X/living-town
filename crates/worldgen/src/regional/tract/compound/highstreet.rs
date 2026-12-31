@@ -235,6 +235,15 @@ impl HighStreetAtlas {
         self.for_building(door).is_some_and(|site| site.id == door)
     }
 
+    pub(in crate::regional) fn has_shop_entrance(&self, door: Point) -> bool {
+        self.at(door).is_some_and(|site| {
+            site.plans
+                .iter()
+                .any(|plan| plan.kind == BuildingKind::Shop && plan.id == door && plan.door == door)
+                && site.owner_on(door, 0) == Some((door, FloorCellKind::Door))
+        })
+    }
+
     pub(in crate::regional) fn retires_yard(&self, entrance: Point) -> bool {
         self.retired_yards.contains(&entrance)
     }

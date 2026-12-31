@@ -69,6 +69,8 @@ class SelectionTest(unittest.TestCase):
             for package in ("worldgen", "sandbox_world"):
                 arg = f"profile.test.package.{package}.debug=0"
                 self.assertEqual(cmd.count(arg), int(shared), step.step_id)
+            self.assertEqual(cmd.count("profile.test.package.worldgen.opt-level=2"),
+                             int(shared), step.step_id)
         self.assertNotIn("--include-ignored", focus_steps(["bevy_client::swath"])[0].cmd)
 
     def test_empty_ignored_or_renamed_tests_cannot_turn_green(self):
@@ -194,11 +196,15 @@ class SelectionTest(unittest.TestCase):
 
     def test_python_discovery_requires_executed_tests(self):
         spec = next(s for s in plan(2, True) if s.step_id == "workspace.pipeline")
+        self.assertEqual(spec.cmd[-4:], ["-s", "tools", "-p", "test_*.py"])
         for count, ignored in [(0, 0), (1, 1), (12, 1)]:
             report, error = measure_tests(spec, f"Ran {count} tests in 0.2s\n\nOK (skipped={ignored})\n")
             self.assertEqual(bool(error), count == ignored)
             if not error:
-                self.assertEqual(report["passed"], count - ignored)
+                self.assertEqual(report, {
+                    "passed": count - ignored, "ignored": ignored, "failed": 0,
+                    "targets": 1, "matches": {},
+                })
 
     def test_workspace_log_contains_both_streams(self):
         with tempfile.TemporaryDirectory() as tmp:

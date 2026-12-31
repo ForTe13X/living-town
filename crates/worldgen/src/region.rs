@@ -3,6 +3,7 @@
 //! The atlas stores settlement centers and vector corridors. A spatial index
 //! selects local features for metre-resolution queries without allocating tiles.
 
+pub(crate) mod cache;
 mod climate;
 mod county;
 pub mod geology;
@@ -113,6 +114,8 @@ const ATLAS_CACHE_MAGIC: &[u8; 8] = b"SLATLAS1";
 const ATLAS_CACHE_FORMAT_VERSION: u32 = 2;
 const MAX_ATLAS_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ATLAS_PAYLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const ATLAS_DIGEST_OFFSET: usize = 8 + 4 + 8 + 4 + 1 + 8;
+const ATLAS_HEADER_LEN: usize = ATLAS_DIGEST_OFFSET + 32;
 pub(crate) const DEFAULT_ATLAS_CACHE_DIR: &str = "local/cache";
 
 pub const REGION_WIDTH: i32 = 240_000;
@@ -235,12 +238,34 @@ pub struct RegionSummary {
     pub river_metres: u64,
 }
 
+/// These discriminants are the existing on-disk atlas modes. A geology
+/// world also uses the macro shoreline, valleys and settlement surfaces.
+/// Keep the same mode through generation, publication and reconstruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum AtlasMode {
+    Classic = 0,
+    Lakes = 1,
+    ConnectedLakes = 2,
+    PcgV2 = 3,
+    MacroV2 = 4,
+    GeologyV3 = 5,
+}
+
+impl AtlasMode {
+    const fn uses_dem(self) -> bool {
+        matches!(self, Self::PcgV2 | Self::MacroV2 | Self::GeologyV3)
+    }
+
+    const fn uses_macro(self) -> bool {
+        matches!(self, Self::MacroV2 | Self::GeologyV3)
+    }
+}
+
 /// Mutable only during build. Neighboring queries project the same vectors.
 pub struct RegionAtlas {
     seed: u64,
-    pcg_v2: bool,
-    macro_v2: bool,
-    geology_v3: bool,
+    mode: AtlasMode,
     settlements: Vec<Settlement>,
     road_links: Vec<RoadLink>,
     road_segments: Vec<(Point, Point, RoadClass)>,
@@ -265,22 +290,22 @@ struct Bin {
 
 impl RegionAtlas {
     pub fn new(seed: u64) -> Self {
-        Self::build(seed, Vec::new(), false)
+        Self::build(seed, AtlasMode::Classic)
     }
 
     pub fn with_lakes(seed: u64) -> Self {
-        Self::build(seed, vec![Lake::eastern(seed)], false)
+        Self::build(seed, AtlasMode::Lakes)
     }
 
     /// Build the eastern lake and level the connected drainage at its shore.
     pub fn with_connected_lakes(seed: u64) -> Self {
-        Self::build(seed, vec![Lake::eastern(seed)], true)
+        Self::build(seed, AtlasMode::ConnectedLakes)
     }
 
     /// Build a PCG v2 (`v300`) regional atlas with continuous 0–120 m DEM, priority-flood + D∞
     /// hydrology, inland lakes/kettles, aspect/season climate grid, and least-cost A* trunks.
     pub fn new_v2(seed: u64) -> Self {
-        Self::build_v2_inner(seed, false, false)
+        Self::build(seed, AtlasMode::PcgV2)
     }
 
     /// Build an opt-in `v8e` (`macro_atlas_v2`) regional atlas with fBm fractal Great Lake
@@ -288,17 +313,18 @@ impl RegionAtlas {
     /// ridges (`~245–305 m`), restored floodplain wetlands, seed-varied inset & clustered
     /// settlements, and weighted Chaikin-smoothed valley/town-following regional highways.
     pub fn new_macro_v2(seed: u64) -> Self {
-        Self::build_v2_inner(seed, true, false)
+        Self::build(seed, AtlasMode::MacroV2)
     }
 
     /// Build a v18 real-geology (`--geology-v3`) regional atlas featuring `0–2,400 m` tectonic
     /// alpine peaks, 3D rock strata, upwind orographic rain-shadow deserts & redrock badlands,
     /// terraced river canyons, and 10 live Whittaker biomes. Leaves frozen `v215` bit-identical.
     pub fn new_geology_v3(seed: u64) -> Self {
-        Self::build_v2_inner(seed, true, true)
+        Self::build(seed, AtlasMode::GeologyV3)
     }
 
-    fn build_v2_inner(seed: u64, macro_v2: bool, geology_v3: bool) -> Self {
+    fn build_v2_inner(seed: u64, mode: AtlasMode) -> Self {
+        let macro_v2 = mode.uses_macro();
         let eastern = if macro_v2 {
             Lake::eastern_macro_v2(seed)
         } else {
@@ -333,9 +359,7 @@ impl RegionAtlas {
 
         let mut atlas = Self {
             seed,
-            pcg_v2: true,
-            macro_v2,
-            geology_v3,
+            mode,
             settlements: Vec::new(),
             road_links: Vec::new(),
             road_segments: Vec::new(),
@@ -387,12 +411,18 @@ impl RegionAtlas {
         atlas
     }
 
-    fn build(seed: u64, lakes: Vec<Lake>, connect_lakes: bool) -> Self {
+    fn build(seed: u64, mode: AtlasMode) -> Self {
+        if mode.uses_dem() {
+            return Self::build_v2_inner(seed, mode);
+        }
+        let lakes = if mode == AtlasMode::Classic {
+            Vec::new()
+        } else {
+            vec![Lake::eastern(seed)]
+        };
         let mut atlas = Self {
             seed,
-            pcg_v2: false,
-            macro_v2: false,
-            geology_v3: false,
+            mode,
             settlements: Vec::new(),
             road_links: Vec::new(),
             road_segments: Vec::new(),
@@ -417,7 +447,9 @@ impl RegionAtlas {
                 atlas.bins[bin].rivers.push(index);
             }
         }
-        if connect_lakes && let Some(lake) = atlas.lakes.first_mut() {
+        if mode == AtlasMode::ConnectedLakes
+            && let Some(lake) = atlas.lakes.first_mut()
+        {
             atlas.lake_drainage = Some(hydrology::LakeDrainage::fit(
                 lake,
                 &atlas.rivers,
@@ -549,64 +581,56 @@ impl RegionAtlas {
         features_tag: Option<u64>,
         cache_dir: impl AsRef<Path>,
     ) -> Self {
-        let mode_tag = if geology_v3 {
-            5u8
+        let mode = if geology_v3 {
+            AtlasMode::GeologyV3
         } else if macro_v2 {
-            4u8
+            AtlasMode::MacroV2
         } else if is_v2 {
-            3u8
+            AtlasMode::PcgV2
+        } else if !lakes {
+            AtlasMode::Classic
+        } else if connect_lakes {
+            AtlasMode::ConnectedLakes
         } else {
-            match (lakes, connect_lakes) {
-                (false, _) => 0u8,
-                (true, false) => 1u8,
-                (true, true) => 2u8,
-            }
+            AtlasMode::Lakes
         };
         let path = Self::cache_path_with_features(&cache_dir, seed, version, features_tag);
-        match Self::try_load_cached(&path, seed, version, mode_tag) {
+        let build = match cache::load(&path, "region atlas", || {
+            Self::try_load_cached(&path, seed, version, mode)
+        }) {
             Ok(atlas) => return atlas,
-            Err(reason) => {
-                if path.exists() {
-                    eprintln!(
-                        "[worldgen] invalid region atlas cache {}: {reason}; rebuilding",
-                        path.display()
-                    );
-                    // Replace on publication. A racing writer may already have refreshed it.
-                }
-            }
-        }
-        let atlas = if geology_v3 {
-            Self::new_geology_v3(seed)
-        } else if macro_v2 {
-            Self::new_macro_v2(seed)
-        } else if is_v2 {
-            Self::new_v2(seed)
-        } else {
-            Self::build(
-                seed,
-                if lakes {
-                    vec![Lake::eastern(seed)]
-                } else {
-                    Vec::new()
-                },
-                connect_lakes,
-            )
+            Err(build) => build,
         };
-        if let Err(err) = atlas.save_cached(&path, version, mode_tag) {
+        let atlas = Self::build(seed, mode);
+        if let Err(err) = atlas.save_cached(&path, version) {
             eprintln!(
                 "[worldgen] failed to write region atlas cache {}: {err}",
                 path.display()
             );
         }
+        drop(build);
         atlas
     }
 
-    fn try_load_cached(
-        path: &Path,
-        expected_seed: u64,
-        expected_version: u32,
-        expected_mode: u8,
-    ) -> Result<Self, String> {
+    /// Read a verified atlas in its original portable representation. The
+    /// runtime stamp also binds the generator source. A reproducibility check
+    /// needs to compare the exact header and compressed world across builds.
+    /// Never publish these bytes back to the runtime cache.
+    pub fn reference_bytes(path: &Path) -> Result<Vec<u8>, String> {
+        if !path
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?
+            .is_file()
+        {
+            return Err("expected a regular atlas file".into());
+        }
+        let mut bytes = Self::read_envelope(path, None)?;
+        let (header, compressed) = bytes.split_at_mut(ATLAS_HEADER_LEN);
+        header[ATLAS_DIGEST_OFFSET..].copy_from_slice(blake3::hash(compressed).as_bytes());
+        Ok(bytes)
+    }
+
+    fn read_envelope(path: &Path, expected: Option<(u64, u32, u8)>) -> Result<Vec<u8>, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         file.take(MAX_ATLAS_CACHE_BYTES + 1)
@@ -615,8 +639,7 @@ impl RegionAtlas {
         if raw.len() as u64 > MAX_ATLAS_CACHE_BYTES {
             return Err("cache file exceeds size cap".into());
         }
-        const HEADER_LEN: usize = 8 + 4 + 8 + 4 + 1 + 8 + 32;
-        if raw.len() < HEADER_LEN {
+        if raw.len() < ATLAS_HEADER_LEN {
             return Err("truncated cache header".into());
         }
         let mut hdr = raw.as_slice();
@@ -631,7 +654,7 @@ impl RegionAtlas {
         let seed = u64::from_le_bytes(read_array::<8>(&mut hdr, "cache header")?);
         let version = u32::from_le_bytes(read_array::<4>(&mut hdr, "cache header")?);
         let mode_tag = read_array::<1>(&mut hdr, "cache header")?[0];
-        if seed != expected_seed || version != expected_version || mode_tag != expected_mode {
+        if expected.is_some_and(|key| key != (seed, version, mode_tag)) {
             return Err(format!(
                 "header mismatch (got seed={seed} version={version} mode={mode_tag})"
             ));
@@ -646,6 +669,20 @@ impl RegionAtlas {
         if actual_hash.as_bytes() != &expected_hash {
             return Err("generator inputs changed or atlas payload damaged".into());
         }
+        Ok(raw)
+    }
+
+    fn try_load_cached(
+        path: &Path,
+        expected_seed: u64,
+        expected_version: u32,
+        expected_mode: AtlasMode,
+    ) -> Result<Self, String> {
+        let raw = Self::read_envelope(
+            path,
+            Some((expected_seed, expected_version, expected_mode as u8)),
+        )?;
+        let compressed = &raw[ATLAS_HEADER_LEN..];
         let mut decoder = ZlibDecoder::new(compressed).take(MAX_ATLAS_PAYLOAD_BYTES + 1);
         let mut decompressed = Vec::new();
         decoder
@@ -654,15 +691,10 @@ impl RegionAtlas {
         if decompressed.len() as u64 > MAX_ATLAS_PAYLOAD_BYTES {
             return Err("decompressed payload exceeds size cap".into());
         }
-        Self::decode_binary(
-            &decompressed,
-            expected_seed,
-            expected_mode == 4,
-            expected_mode == 5,
-        )
+        Self::decode_binary(&decompressed, expected_seed, expected_mode)
     }
 
-    fn save_cached(&self, path: &Path, version: u32, mode_tag: u8) -> std::io::Result<()> {
+    fn save_cached(&self, path: &Path, version: u32) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -687,7 +719,7 @@ impl RegionAtlas {
             file.write_all(&ATLAS_CACHE_FORMAT_VERSION.to_le_bytes())?;
             file.write_all(&self.seed.to_le_bytes())?;
             file.write_all(&version.to_le_bytes())?;
-            file.write_all(&[mode_tag])?;
+            file.write_all(&[self.mode as u8])?;
             file.write_all(&(compressed.len() as u64).to_le_bytes())?;
             file.write_all(hash.as_bytes())?;
             file.write_all(&compressed)?;
@@ -764,7 +796,7 @@ impl RegionAtlas {
             write_pt(&mut out, seg.from);
             write_pt(&mut out, seg.to);
         }
-        out.push(u8::from(self.pcg_v2));
+        out.push(u8::from(self.is_pcg_v2()));
         out.extend_from_slice(&(self.river_reaches_v2.len() as u32).to_le_bytes());
         for reach in &self.river_reaches_v2 {
             write_pt(&mut out, reach.segment.from);
@@ -804,12 +836,7 @@ impl RegionAtlas {
         out
     }
 
-    fn decode_binary(
-        data: &[u8],
-        seed: u64,
-        macro_v2: bool,
-        geology_v3: bool,
-    ) -> Result<Self, String> {
+    fn decode_binary(data: &[u8], seed: u64, mode: AtlasMode) -> Result<Self, String> {
         let mut cur = data;
         let read_u8 = |cur: &mut &[u8]| -> Result<u8, String> {
             Ok(read_array::<1>(cur, "atlas payload")?[0])
@@ -911,7 +938,7 @@ impl RegionAtlas {
                 west_limit,
                 widths,
                 area_square_metres,
-                fractal_macro: macro_v2,
+                fractal_macro: mode.uses_macro(),
             });
         }
 
@@ -944,7 +971,9 @@ impl RegionAtlas {
                 to: read_pt(&mut cur)?,
             });
         }
-        let pcg_v2 = read_u8(&mut cur)? != 0;
+        if read_u8(&mut cur)? != u8::from(mode.uses_dem()) {
+            return Err("atlas payload and terrain mode disagree".into());
+        }
         let rv2_len = read_u32(&mut cur)? as usize;
         let mut river_reaches_v2 = Vec::with_capacity(rv2_len.min(16384));
         for _ in 0..rv2_len {
@@ -1007,9 +1036,7 @@ impl RegionAtlas {
 
         let mut atlas = Self {
             seed,
-            pcg_v2,
-            macro_v2,
-            geology_v3,
+            mode,
             settlements,
             road_links,
             road_segments: Vec::new(),
@@ -1039,18 +1066,18 @@ impl RegionAtlas {
     }
 
     pub const fn is_macro_v2(&self) -> bool {
-        self.macro_v2
+        self.mode.uses_macro()
     }
 
     pub const fn is_geology_v3(&self) -> bool {
-        self.geology_v3
+        matches!(self.mode, AtlasMode::GeologyV3)
     }
 
     /// Authoritative maximum DEM elevation in centimetres for this atlas mode.
     pub const fn dem_max_cm(&self) -> i32 {
-        if self.geology_v3 {
+        if self.is_geology_v3() {
             geology::GEOLOGY_V3_MAX_CM
-        } else if self.macro_v2 {
+        } else if self.is_macro_v2() {
             34_000
         } else {
             12_000
@@ -1058,7 +1085,7 @@ impl RegionAtlas {
     }
 
     pub const fn is_pcg_v2(&self) -> bool {
-        self.pcg_v2
+        self.mode.uses_dem()
     }
 
     /// Fast spatial-bin road lookup without running DEM, hydrology, or climate evaluation.
@@ -1077,7 +1104,7 @@ impl RegionAtlas {
     /// projected separately. The shared lattice is built on the first valid query.
     pub fn climate_at(&self, point: Point) -> Option<ClimateSample> {
         Self::contains(point).then(|| {
-            if self.geology_v3 {
+            if self.is_geology_v3() {
                 let g = geology::sample_geology(self.seed, point);
                 let moisture = (g.moisture_01 * 1000.0).round().clamp(0.0, 1000.0) as u16;
                 let temperature =
@@ -1109,7 +1136,7 @@ impl RegionAtlas {
 
     fn climate_grid(&self) -> &climate::ClimateGrid {
         self.climate.get_or_init(|| {
-            if self.pcg_v2 {
+            if self.is_pcg_v2() {
                 climate::ClimateGrid::new_v2(self.seed)
             } else {
                 climate::ClimateGrid::new(self.seed)
@@ -1129,16 +1156,16 @@ impl RegionAtlas {
         if !Self::contains(point) {
             return (0, false);
         }
-        if !self.pcg_v2 {
+        if !self.is_pcg_v2() {
             return (
                 self.sample(point)
                     .map_or(0, |s| i32::from(s.elevation_m) * 100),
                 false,
             );
         }
-        let (mut h, mut cliff_possible) = if self.geology_v3 {
+        let (mut h, mut cliff_possible) = if self.is_geology_v3() {
             (geology::raw_dem_geology_v3_cm(self.seed, point), true)
-        } else if self.macro_v2 {
+        } else if self.is_macro_v2() {
             (raw_dem_macro_v2_cm(self.seed, point), true)
         } else {
             raw_dem_cm_cliff_hint(self.seed, point)
@@ -1187,7 +1214,7 @@ impl RegionAtlas {
                 let raw_stage = (f64::from(reach.start_stage_cm)
                     + f64::from(reach.end_stage_cm - reach.start_stage_cm) * t)
                     .round() as i32;
-                let stage_cm = if self.macro_v2 {
+                let stage_cm = if self.is_macro_v2() {
                     (raw_stage + 11_200).clamp(h.saturating_sub(1_150), h)
                 } else {
                     raw_stage
@@ -1243,7 +1270,7 @@ impl RegionAtlas {
         if !Self::contains(point) {
             return 0;
         }
-        if !self.pcg_v2 {
+        if !self.is_pcg_v2() {
             return if self.sample(point).is_some_and(|s| s.water) {
                 0
             } else {
@@ -1282,7 +1309,7 @@ impl RegionAtlas {
         if !Self::contains(point) {
             return true;
         }
-        if !self.pcg_v2 {
+        if !self.is_pcg_v2() {
             return self.sample(point).is_some_and(|s| s.water);
         }
         self.is_lake(point)
@@ -1595,7 +1622,7 @@ impl RegionAtlas {
         }
         if floodplain.is_some() {
             (Water::Floodplain, floodplain)
-        } else if self.geology_v3 {
+        } else if self.is_geology_v3() {
             match geology::canyon_water_class(self.seed, point) {
                 2 => (Water::Channel, None),
                 1 => (Water::Floodplain, None),
@@ -1614,14 +1641,29 @@ enum Water {
     Channel,
 }
 
+const RELIEF_SCALE: i32 = 47_000;
+const RIDGELINE_SCALE: i32 = 11_000;
+
 fn elevation(seed: u64, point: Point, floodplain: bool) -> u16 {
-    let latitude = (point.y - REGION_MIN_Y) / 8_000;
-    let channel_bed = i32::from(hydrology::channel_stage(point.y));
     if floodplain {
-        return channel_bed as u16;
+        return hydrology::channel_stage(point.y);
     }
-    let glacial = (noise(seed, RELIEF, point, 47_000) - 128) / 3;
-    let ridges = (noise(seed, RIDGELINE, point, 11_000) - 128) * (2 + latitude / 28) / 17;
+    upland_elevation(
+        point.y,
+        noise(seed, RELIEF, point, RELIEF_SCALE),
+        noise(seed, RIDGELINE, point, RIDGELINE_SCALE),
+    )
+}
+
+fn upland_band(y: i32) -> (i32, i32) {
+    let latitude = (y - REGION_MIN_Y) / 8_000;
+    (i32::from(hydrology::channel_stage(y)), 2 + latitude / 28)
+}
+
+fn upland_elevation(y: i32, relief: i32, ridgeline: i32) -> u16 {
+    let (channel_bed, amplitude) = upland_band(y);
+    let glacial = (relief - 128) / 3;
+    let ridges = (ridgeline - 128) * amplitude / 17;
     (channel_bed + 43 + glacial + ridges).max(0) as u16
 }
 
@@ -1883,8 +1925,8 @@ mod tests {
         assert_eq!(read_array::<4>(&mut buf, "test"), Ok([1, 2, 3, 4]));
         assert_eq!(buf, &[5]);
 
-        assert!(RegionAtlas::decode_binary(&[], 42, false, false).is_err());
-        assert!(RegionAtlas::decode_binary(&[1, 0, 0, 0], 42, false, false).is_err());
+        assert!(RegionAtlas::decode_binary(&[], 42, AtlasMode::Classic).is_err());
+        assert!(RegionAtlas::decode_binary(&[1, 0, 0, 0], 42, AtlasMode::Classic).is_err());
     }
 
     #[test]
@@ -1902,7 +1944,7 @@ mod tests {
                 scope.spawn(move || {
                     for _ in 0..3 {
                         atlas_ref
-                            .save_cached(path_ref, 300, 3)
+                            .save_cached(path_ref, 300)
                             .expect("concurrent save_cached must never collide with os error 2");
                     }
                 });
@@ -1916,8 +1958,8 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .count();
         assert_eq!(leftover_tmps, 0, "no orphan .tmp files may remain");
-        let loaded =
-            RegionAtlas::try_load_cached(&target, 42, 300, 3).expect("reloaded cache must verify");
+        let loaded = RegionAtlas::try_load_cached(&target, 42, 300, AtlasMode::Classic)
+            .expect("reloaded cache must verify");
         assert_eq!(loaded.settlements().len(), atlas.settlements().len());
 
         // An older producer checksummed these same intact payload bytes
@@ -1926,12 +1968,18 @@ mod tests {
         let header = 8 + 4 + 8 + 4 + 1 + 8;
         let old = blake3::hash(&bytes[header + 32..]);
         bytes[header..header + 32].copy_from_slice(old.as_bytes());
+        assert_eq!(RegionAtlas::reference_bytes(&target).unwrap(), bytes);
         fs::write(&target, bytes).unwrap();
-        assert!(RegionAtlas::try_load_cached(&target, 42, 300, 3).is_err());
+        assert!(RegionAtlas::try_load_cached(&target, 42, 300, AtlasMode::Classic).is_err());
+        assert!(RegionAtlas::reference_bytes(&target).is_err());
         atlas
-            .save_cached(&target, 300, 3)
+            .save_cached(&target, 300)
             .expect("replace obsolete entry");
-        assert!(RegionAtlas::try_load_cached(&target, 42, 300, 3).is_ok());
+        assert!(RegionAtlas::try_load_cached(&target, 42, 300, AtlasMode::Classic).is_ok());
+        let mut damaged = fs::read(&target).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&target, damaged).unwrap();
+        assert!(RegionAtlas::reference_bytes(&target).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

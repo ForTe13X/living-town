@@ -141,7 +141,7 @@ pub struct RoadRejection {
 /// Find and measure an open section of existing public road between two signed contacts.
 /// It does not reserve a berth, widen a road, or authorize service in either direction.
 pub(super) fn survey(
-    world: &RegionalWorld,
+    pavement: &mut Pavement<'_>,
     district: &UrbanDistrict,
     gateway: &AirportLinkLine,
     start: Point,
@@ -162,34 +162,30 @@ pub(super) fn survey(
     if manhattan(start, finish) > MAX_ROUTE_METRES {
         return Err(outside_bounds);
     }
-    let network =
-        Network::build(world, district, gateway, start, finish, false).ok_or(outside_bounds)?;
-    let mut surface = FxHashMap::default();
+    let network = Network::build(pavement.world, district, gateway, start, finish, false)
+        .ok_or(outside_bounds)?;
     for at in [start, finish] {
-        read_surface(world, &mut surface, at).map_err(|reason| RoadRejection {
+        pavement.read(at).map_err(|reason| RoadRejection {
             at,
             reason,
             ..disconnected
         })?;
     }
     let route = network
-        .shortest(start, finish, |point| {
-            read_surface(world, &mut surface, point).is_ok()
-        })
+        .shortest(start, finish, |point| pavement.read(point).is_ok())
         .ok_or(disconnected)?;
-    signed_route(&route, |point| read_surface(world, &mut surface, point))
+    signed_route(&route, |point| pavement.read(point))
 }
 
 /// Survey paved approaches and fit over an optional measured district seam.
 /// Each seam is signed from the county approach toward the district, whether the trip enters or leaves it.
 pub(super) fn survey_directed_via(
-    world: &RegionalWorld,
+    pavement: &mut Pavement<'_>,
     district: &UrbanDistrict,
     gateway: &AirportLinkLine,
     start: RoadEndpoint,
     finish: RoadEndpoint,
     assisted: [Option<&RoadFit>; 2],
-    surface: &mut FxHashMap<Point, Result<u16, RoadFailure>>,
 ) -> Result<RoadFit, RoadRejection> {
     let disconnected = RoadRejection {
         at: finish.point,
@@ -206,16 +202,24 @@ pub(super) fn survey_directed_via(
     if manhattan(start.point, finish.point) > MAX_ROUTE_METRES {
         return Err(outside_bounds);
     }
-    let mut network = Network::build(world, district, gateway, start.point, finish.point, true)
-        .ok_or(outside_bounds)?;
+    let mut network = Network::build(
+        pavement.world,
+        district,
+        gateway,
+        start.point,
+        finish.point,
+        true,
+    )
+    .ok_or(outside_bounds)?;
     for at in [start.point, finish.point] {
-        read_surface(world, surface, at).map_err(|reason| RoadRejection {
+        pavement.read(at).map_err(|reason| RoadRejection {
             at,
             reason,
             ..disconnected
         })?;
     }
-    let mut read = |point| read_surface(world, surface, point);
+    let allow_street = pavement.world.version >= AIRPORT_COACH_STREET_REGION_GENERATOR_VERSION;
+    let mut read = |point| pavement.read(point);
     let seams = [0, 1].map(|index| {
         let approach = district.road_approach(index)?;
         let connection = district.road_connection(index)?;
@@ -229,7 +233,7 @@ pub(super) fn survey_directed_via(
         Some(Err(failure)) => failure,
         None => disconnected,
     };
-    if world.version >= AIRPORT_COACH_STREET_REGION_GENERATOR_VERSION
+    if allow_street
         && matches!(
             rejection.reason,
             RoadFailure::TurnRadius | RoadFailure::OffCarriageway
@@ -341,17 +345,6 @@ impl RoadFit {
 }
 
 /// Re-sweep a joined street lead and road route so the grade window crosses the join.
-pub(super) fn join_fits(
-    world: &RegionalWorld,
-    first: &RoadFit,
-    second: &RoadFit,
-) -> Result<RoadFit, RoadRejection> {
-    let mut surface = FxHashMap::default();
-    join_fits_with(first, second, |point| {
-        read_surface(world, &mut surface, point)
-    })
-}
-
 fn join_fits_with(
     first: &RoadFit,
     second: &RoadFit,
@@ -746,33 +739,54 @@ impl Network {
     }
 }
 
-pub(super) fn read_surface(
-    world: &RegionalWorld,
-    cache: &mut FxHashMap<Point, Result<u16, RoadFailure>>,
-    point: Point,
-) -> Result<u16, RoadFailure> {
-    *cache.entry(point).or_insert_with(|| {
-        let tile = world.tile(point);
-        if tile.feature.is_some() || world.ground_detail_blocks_at(point) {
-            return Err(RoadFailure::Obstruction);
+/// One immutable road survey, shared by all candidate paths, their joins
+/// and the reciprocal return. Drop it before another airport is measured.
+pub(super) struct Pavement<'a> {
+    pub(super) world: &'a RegionalWorld,
+    cells: FxHashMap<Point, Result<u16, RoadFailure>>,
+}
+
+impl<'a> Pavement<'a> {
+    pub(super) fn new(world: &'a RegionalWorld) -> Self {
+        Self {
+            world,
+            cells: FxHashMap::default(),
         }
-        let signed_slipway = world.version >= AIRPORT_ROAD_HANDOFF_REGION_GENERATOR_VERSION
-            && tile.terrain == Terrain::Pavement
-            && world.airport_coach_surface_at(point) == Some(CoachBaySurface::Crossing);
-        if !signed_slipway && !matches!(tile.terrain, Terrain::Road | Terrain::Bridge) {
-            return Err(RoadFailure::OffCarriageway);
-        }
-        // Consult the atlas for unclamped elevations when the composed tile
-        // reaches the top of its eight-bit height field.
-        if tile.elevation == u8::MAX {
-            return world
-                .atlas()
-                .sample(point)
-                .map(|s| s.elevation_m)
-                .ok_or(RoadFailure::OffCarriageway);
-        }
-        Ok(u16::from(tile.elevation))
-    })
+    }
+
+    pub(super) fn join(
+        &mut self,
+        first: &RoadFit,
+        second: &RoadFit,
+    ) -> Result<RoadFit, RoadRejection> {
+        join_fits_with(first, second, |point| self.read(point))
+    }
+
+    pub(super) fn read(&mut self, point: Point) -> Result<u16, RoadFailure> {
+        let world = self.world;
+        *self.cells.entry(point).or_insert_with(|| {
+            let tile = world.tile(point);
+            if tile.feature.is_some() || world.ground_detail_blocks_at(point) {
+                return Err(RoadFailure::Obstruction);
+            }
+            let signed_slipway = world.version >= AIRPORT_ROAD_HANDOFF_REGION_GENERATOR_VERSION
+                && tile.terrain == Terrain::Pavement
+                && world.airport_coach_surface_at(point) == Some(CoachBaySurface::Crossing);
+            if !signed_slipway && !matches!(tile.terrain, Terrain::Road | Terrain::Bridge) {
+                return Err(RoadFailure::OffCarriageway);
+            }
+            // Consult the atlas for unclamped elevations when the composed tile
+            // reaches the top of its eight-bit height field.
+            if tile.elevation == u8::MAX {
+                return world
+                    .atlas()
+                    .sample(point)
+                    .map(|s| s.elevation_m)
+                    .ok_or(RoadFailure::OffCarriageway);
+            }
+            Ok(u16::from(tile.elevation))
+        })
+    }
 }
 
 fn signed_route(

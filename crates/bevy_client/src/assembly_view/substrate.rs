@@ -121,10 +121,18 @@ pub(crate) fn compute_soil_wind_time_secs(world: &Sandbox) -> f32 {
     (whole as f32 + world.tick_fraction().clamp(0., 1.)) % SOIL_GRASS_WIND_TIME_WRAP_SECS
 }
 
-/// Live `(rain_wetness_01, wrapped_wind_time_s, snow_cover_01, puddle_coverage_01)` vector
-/// for `natural_soil.wesl` driven directly from `Sandbox::weather` + `evaluate_active_wet_puddles`
-/// + wrapped simulation wind clock (`0` chunk rebuilds during rain/drying/season/wind updates).
-pub(crate) fn compute_soil_weather_season_vec(world: &Sandbox) -> Vec4 {
+/// Weather for the resident meadow buffer. Surface coverage and the depth
+/// that can bury a short blade are different physical quantities.
+#[derive(Clone, Copy)]
+pub(super) struct SoilWeather {
+    pub wetness: f32,
+    pub wind_seconds: f32,
+    pub snow_cover: f32,
+    pub snow_depth_m: f32,
+    pub puddles: f32,
+}
+
+pub(super) fn soil_weather(world: &Sandbox) -> SoilWeather {
     let (weather, snow) = super::non_grid::surface_weather(world);
     let puddle_profile = super::non_grid::evaluate_active_wet_puddles(world);
     let base_precip = (f32::from(weather.precipitation) * 0.001).clamp(0.0, 1.0);
@@ -148,12 +156,13 @@ pub(crate) fn compute_soil_weather_season_vec(world: &Sandbox) -> Vec4 {
     } else {
         0.34
     };
-    Vec4::new(
-        rain_wet.clamp(0.0, 1.0),
-        wrapped_wind_time_s,
+    SoilWeather {
+        wetness: rain_wet.clamp(0.0, 1.0),
+        wind_seconds: wrapped_wind_time_s,
         snow_cover,
-        puddle_profile.coverage_01.clamp(0.0, 1.0),
-    )
+        snow_depth_m: snow.ground_snow_depth_m,
+        puddles: puddle_profile.coverage_01.clamp(0.0, 1.0),
+    }
 }
 
 impl Material for NaturalSoil {
@@ -1151,6 +1160,7 @@ var<private> previous_view_uniforms: View;
 
         // 3. Compile `grass_wind.wesl` in BOTH Forward and PREPASS_PIPELINE modes.
         let grass_stub = r#"
+import package::shaders::sward::blade_motion;
 struct ViewStub { world_position: vec3<f32>, clip_from_view: mat4x4<f32>, view_from_world: mat4x4<f32> };
 var<private> previous_view_uniforms: ViewStub;
 var<private> view: ViewStub;
@@ -1237,16 +1247,16 @@ fn position_world_to_clip(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(p, 1.0);
     }
 
     #[test]
-    fn soil_weather_season_packs_bounded_wind_clock_in_y_channel() {
+    fn soil_weather_tracks_the_wrapped_clock_and_settled_pack() {
         let mut world = Sandbox::new(42);
-        let v0 = compute_soil_weather_season_vec(&world);
+        let initial = soil_weather(&world);
         assert!(
-            (0.0..SOIL_GRASS_WIND_TIME_WRAP_SECS).contains(&v0.y),
+            (0.0..SOIL_GRASS_WIND_TIME_WRAP_SECS).contains(&initial.wind_seconds),
             "wrapped wind time must stay in [0, 3600), got {}",
-            v0.y
+            initial.wind_seconds
         );
         let origin = Point::new(-97_152, 294_048);
-        let soil = sward::frame(world.seed(), origin, v0.y);
+        let soil = sward::frame(world.seed(), origin, initial.wind_seconds);
         assert_eq!(
             soil.zw(),
             sward::phases(origin, compute_soil_wind_time_secs(&world))
@@ -1254,16 +1264,13 @@ fn position_world_to_clip(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(p, 1.0);
 
         world.set_weather_override(Some(sandbox_world::WeatherKind::ColdSnap));
         world.set_season_day(25);
-        let v_snow = compute_soil_weather_season_vec(&world);
-        assert!(v_snow.z >= 0.30, "ColdSnap snow cover expected in .z");
-        assert!((0.0..SOIL_GRASS_WIND_TIME_WRAP_SECS).contains(&v_snow.y));
+        let snow = soil_weather(&world);
+        assert!(snow.snow_cover >= 0.30 && snow.snow_depth_m > 0.);
+        assert!((0.0..SOIL_GRASS_WIND_TIME_WRAP_SECS).contains(&snow.wind_seconds));
 
         world.set_season_day(196);
         assert!(world.weather().ambient_temp_c() > 2.5);
-        assert_eq!(
-            compute_soil_weather_season_vec(&world).z,
-            0.0,
-            "warm air melts snow even under a cold front"
-        );
+        let thaw = soil_weather(&world);
+        assert_eq!((thaw.snow_cover, thaw.snow_depth_m), (0., 0.));
     }
 }

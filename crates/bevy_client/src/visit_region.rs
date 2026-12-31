@@ -167,20 +167,10 @@ impl VisitRegion {
 
     pub(super) fn load(self, map: VisitMap) -> Option<RegionalWorld> {
         let (version, features) = self.layers.resolve(map);
-        // Cargo integration tests run from crates/bevy_client. Follow the
-        // workspace cache only when the workspace has opted in to one.
-        let cache = if std::path::Path::new("../../Cargo.toml").is_file()
-            && std::path::Path::new("../../local").is_dir()
-        {
-            "../../local/cache"
-        } else {
-            "local/cache"
-        };
-        RegionalWorld::load_or_build_cached_with_features(
+        RegionalWorld::load_or_build_cached_features(
             self.seed,
             version,
             features.unwrap_or_else(|| WorldFeatures::for_version(version)),
-            cache,
         )
     }
 

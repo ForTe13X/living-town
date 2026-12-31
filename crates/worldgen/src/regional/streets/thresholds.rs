@@ -6,6 +6,34 @@ use crate::{ChunkCoord, OrientedBox, Point, obb_overlaps_sat};
 use std::sync::Arc;
 
 impl RegionalWorld {
+    /// Read front doors directly from the surveyed lots. Fitting their
+    /// storeys, cellar, contents and roof cannot move a grid threshold.
+    pub(super) fn visit_grid_thresholds(
+        &self,
+        coord: ChunkCoord,
+        pinned: Option<Point>,
+        mut emit: impl FnMut(Point),
+    ) {
+        let mut visit = |id: Point, door: Point, shop: Option<crate::StorefrontPlan>| {
+            if !self.is_legacy_building_suppressed(id, pinned) {
+                for point in [Some(door), shop.map(|s| s.entrance)].into_iter().flatten() {
+                    if point.chunk() == coord {
+                        emit(point);
+                    }
+                }
+            }
+        };
+        for lot in self.district_lots_in_chunk(coord, |b| !self.block_replaced(b, pinned)) {
+            visit(lot.door, lot.door, lot.storefront());
+        }
+        // A site owns its own plan. Its address need not be its front door.
+        let mut sites = Vec::new();
+        self.append_site_buildings(coord, &mut sites);
+        for site in sites {
+            visit(site.id, site.door, site.storefront);
+        }
+    }
+
     fn entry_clearances(&self, coord: ChunkCoord, pinned: Option<Point>) -> Arc<[OrientedBox]> {
         self.street_cache
             .thresholds
@@ -13,21 +41,13 @@ impl RegionalWorld {
                 let mut clearances = Vec::new();
                 // Every legal approach on the older grid touches a cardinal
                 // neighbour of the door. Some facades have a separate shop.
-                let mut grid = |door: Point| {
-                    if door.chunk() == coord {
-                        clearances.push(OrientedBox {
-                            center: [f64::from(door.x), f64::from(door.y)],
-                            half_extents: [1.35; 2],
-                            angle_rad: 0.,
-                        });
-                    }
-                };
-                for plan in self.active_buildings_in_chunk(coord, pinned) {
-                    grid(plan.door);
-                    if let Some(front) = plan.storefront {
-                        grid(front.entrance);
-                    }
-                }
+                self.visit_grid_thresholds(coord, pinned, |door| {
+                    clearances.push(OrientedBox {
+                        center: [f64::from(door.x), f64::from(door.y)],
+                        half_extents: [1.35; 2],
+                        angle_rad: 0.,
+                    });
+                });
                 // The renderer owns each building by its centre. Its door can
                 // be in another chunk, so query the intersecting spatial bins.
                 self.non_grid_towns.for_each_building_near(

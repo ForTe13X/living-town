@@ -1,12 +1,8 @@
 //! Join a vehicle departure to the opposite direction of a freshly swept road.
-use rustc_hash::FxHashMap;
 
 use crate::Point;
 
-use super::{
-    super::RegionalWorld,
-    road::{self, RoadEndpoint, RoadFailure, RoadFit, RoadRejection},
-};
+use super::road::{self, RoadEndpoint, RoadFailure, RoadFit, RoadRejection};
 
 type Position = [f64; 2];
 
@@ -22,14 +18,11 @@ const ANGLE_PRECISION: f64 = 0.000_002;
 /// Fit an exact continuous lead to a downstream sample of the reversed return.
 /// The returned index is in the original, town-to-gateway direction.
 pub(super) fn gateway_lead(
-    world: &RegionalWorld,
+    pavement: &mut road::Pavement<'_>,
     departure: RoadEndpoint,
     returned: &RoadFit,
 ) -> Result<(RoadFit, usize), RoadRejection> {
-    let mut surface = FxHashMap::default();
-    find_lead(departure, returned, |point| {
-        road::read_surface(world, &mut surface, point)
-    })
+    find_lead(departure, returned, |point| pavement.read(point))
 }
 
 fn find_lead(
@@ -124,7 +117,7 @@ fn bridge(
 /// Reuse a freshly swept section, including both sample indices, in the opposite direction.
 /// Reversing order and tangents preserves the source curve's physical radius.
 pub(super) fn reverse_span(
-    world: &RegionalWorld,
+    pavement: &mut road::Pavement<'_>,
     returned: &RoadFit,
     first: usize,
     last: usize,
@@ -135,7 +128,7 @@ pub(super) fn reverse_span(
     let middle = span.positions_mm.len() / 2;
     let before = section(&span.positions_mm[..=middle], &span.headings[..=middle]);
     let after = section(&span.positions_mm[middle..], &span.headings[middle..]);
-    road::join_fits(world, &before, &after)
+    pavement.join(&before, &after)
 }
 
 fn reverse_section(

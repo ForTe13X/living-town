@@ -4,8 +4,6 @@
 use super::*;
 use rustc_hash::FxHashMap;
 
-const STATION_INTERVAL: usize = 128;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Survey {
     tail: Point,

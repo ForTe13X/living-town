@@ -26,17 +26,16 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BuildingKind, BuildingPlan, ChunkCoord, Feature, FixtureKind, FixtureSlot, Point, PropRole,
-    PropSlot, RoomKind,
+    BuildingKind, BuildingPlan, ChunkCoord, FixtureSlot, Point, PropSlot, RoomKind,
     config::{CivicArchetypeKind, R2VenueKind},
-    geom::distance_squared,
+    geom::{cardinal_step, distance_squared},
     region::{
         REGION_HEIGHT, REGION_MIN_X, REGION_MIN_Y, REGION_WIDTH, RegionAtlas, SettlementKind,
     },
     sample,
     storeys::{
         BuildingStoreys, DwellingPlan, FloorCell, FloorCellKind, FloorEdge, FloorEdgeKind,
-        FloorPlan, StoreyPosition,
+        FloorPlan, StairFlight, StoreyPosition,
     },
 };
 
@@ -768,6 +767,136 @@ fn try_site_facility(
     None
 }
 
+// The program expresses preferred positions. Fit both the mount and the
+// working side to the finished room, keeping the public route and all
+// previous working sides clear. The same plate repeats on upper floors.
+fn fit_program(
+    kind: SurveyFacilityKind,
+    floor: &mut FloorPlan,
+    min: Point,
+    max: Point,
+    supply: Point,
+    has_bath: bool,
+) -> Vec<FixtureSlot> {
+    use crate::{FixtureKind as F, PropRole as P, RoomKind as R};
+    let w = max.x - min.x;
+    let d = max.y - min.y;
+    let mut reserved = vec![supply];
+    for edge in &floor.edges {
+        if matches!(edge.kind, FloorEdgeKind::Door { .. }) {
+            reserved.extend([edge.a, edge.b]);
+        }
+    }
+    let mut slots = Vec::new();
+    let mut place = |x, y, facing: u8, kind, role, room| {
+        let preferred = Point::new(min.x + x, min.y + y);
+        let mut best = None;
+        for &FloorCell { point, kind: cell } in &floor.cells {
+            if cell != FloorCellKind::Room(room)
+                || point.x <= min.x
+                || point.x >= max.x - 1
+                || point.y <= min.y
+                || point.y >= max.y - 1
+                || reserved.contains(&point)
+            {
+                continue;
+            }
+            for (rank, turn) in [0, 1, 3, 2].into_iter().enumerate() {
+                let face = (facing + turn) % 4;
+                let side = cardinal_step(point, face);
+                if floor.cell(side) == Some(cell)
+                    && floor.edge_between(point, side).is_none()
+                    && !reserved.contains(&side)
+                {
+                    let candidate = (distance_squared(point, preferred), rank, point, face, side);
+                    best = Some(best.map_or(candidate, |old| candidate.min(old)));
+                    break;
+                }
+            }
+        }
+        if let Some((_, _, point, facing, side)) = best {
+            reserved.extend([point, side]);
+            slots.push(FixtureSlot {
+                point,
+                kind,
+                facing,
+                room,
+            });
+            floor.props.push(PropSlot {
+                point,
+                role,
+                facing,
+            });
+        }
+    };
+    if has_bath {
+        place(w - 2, d - 2, 0, F::Toilet, P::Counter, R::Bath);
+        place(w - 3, d - 2, 0, F::Vanity, P::Counter, R::Bath);
+        if kind == SurveyFacilityKind::MidRiseApartment {
+            place(w - 2, d - 4, 3, F::Shower, P::Counter, R::Bath);
+        }
+    }
+
+    match kind {
+        SurveyFacilityKind::CommunityClinic => {
+            place(2, 2, 0, F::DiningTable, P::Counter, R::Reception);
+            place(3, 4, 0, F::Bed, P::Cot, R::Examination);
+            place(6, 4, 0, F::Bed, P::Cot, R::Examination);
+            place(3, 7, 0, F::Fridge, P::Shelf, R::Nursing);
+        }
+        SurveyFacilityKind::PrimarySchool | SurveyFacilityKind::ReadingAnnex => {
+            for col in [3, 6, 9] {
+                place(col, 4, 0, F::SchoolDesk, P::Table, R::Reading);
+            }
+            place(2, 6, 1, F::BookshopShelf, P::Shelf, R::Reading);
+            place(5, 7, 0, F::DiningTable, P::Table, R::Meeting);
+        }
+        SurveyFacilityKind::TownTavern
+        | SurveyFacilityKind::NeighborhoodCafe
+        | SurveyFacilityKind::VillageInn => {
+            place(2, 2, 1, F::BarCounter, P::Counter, R::Reception);
+            place(2, 4, 1, F::CoffeeMachine, P::Counter, R::Reception);
+            place(5, 3, 0, F::DiningTable, P::Table, R::Living);
+            place(7, 4, 0, F::DiningTable, P::Table, R::Living);
+            place(3, 6, 0, F::Stove, P::Counter, R::Kitchen);
+            place(5, 6, 0, F::Fridge, P::Shelf, R::Kitchen);
+            place(4, 2, 0, F::Radio, P::Lamp, R::Living);
+        }
+        SurveyFacilityKind::TownTransitDepot => {
+            place(2, 2, 1, F::BarCounter, P::Counter, R::Service);
+            place(5, 3, 0, F::StageSeat, P::Chair, R::Circulation);
+            place(7, 3, 0, F::StageSeat, P::Chair, R::Circulation);
+            place(3, 5, 0, F::BookshopShelf, P::Shelf, R::Storage);
+        }
+        SurveyFacilityKind::MidRiseApartment => {
+            place(2, 3, 1, F::Stove, P::Counter, R::Kitchen);
+            place(2, 5, 1, F::Fridge, P::Shelf, R::Kitchen);
+            place(5, 4, 0, F::DiningTable, P::Table, R::Living);
+            place(5, 7, 0, F::Bed, P::Cot, R::Rest);
+            place(8, 7, 0, F::Bed, P::Cot, R::Rest);
+        }
+        SurveyFacilityKind::NeighborhoodGrocer => {
+            for col in [3, 6] {
+                place(col, 3, 1, F::BookshopShelf, P::Shelf, R::Retail);
+            }
+            place(2, 2, 1, F::BarCounter, P::Counter, R::Retail);
+            place(3, 6, 0, F::Fridge, P::Shelf, R::Storage);
+        }
+        SurveyFacilityKind::TownCivicPlaza => {
+            place(4, 4, 0, F::StageSeat, P::Chair, R::Circulation);
+            place(w - 5, d - 5, 2, F::StageSeat, P::Chair, R::Circulation);
+        }
+        SurveyFacilityKind::TownWorkshop => {
+            place(2, 2, 1, F::BarCounter, P::Counter, R::Reception);
+            place(3, 4, 0, F::DiningTable, P::Table, R::Workshop);
+            place(6, 4, 0, F::DiningTable, P::Table, R::Workshop);
+            place(3, 6, 0, F::BookshopShelf, P::Shelf, R::Storage);
+        }
+    }
+    floor.props.sort_unstable_by_key(|p| p.point);
+    slots
+}
+
 fn build_facility_plan(
     kind: SurveyFacilityKind,
     min: Point,
@@ -817,6 +946,27 @@ fn build_facility_plan(
         }
     };
 
+    let supply = Point::new(door.x, min.y + 1);
+    let apartment = kind == SurveyFacilityKind::MidRiseApartment;
+    let threshold = Point::new(min.x + 1, min.y + 3);
+    // Leave a public gallery alongside the flight, including at the
+    // intermediate storeys where people pass the opening to go up again.
+    let flight = |step| Point::new(min.x, min.y + 1 + step);
+    let treads = [flight(1), flight(2), flight(3)];
+    let stairs = (1..storeys as i8)
+        .map(|level| StairFlight {
+            lower: StoreyPosition {
+                point: flight(0),
+                level: level - 1,
+            },
+            upper: StoreyPosition {
+                point: flight(4),
+                level,
+            },
+            treads,
+        })
+        .collect();
+
     let mut tiles = Vec::with_capacity((w * d) as usize);
     let mut room_tiles = Vec::with_capacity((w * d) as usize);
     let mut cells = Vec::with_capacity((w * d) as usize);
@@ -831,7 +981,11 @@ fn build_facility_plan(
             } else if in_bath(x, y) {
                 FloorCellKind::Room(RoomKind::Bath)
             } else {
-                let r = if y < min.y + 2 {
+                let r = if storeys > 1 && x < min.x + 2 {
+                    RoomKind::Circulation
+                } else if apartment && x < min.x + 4 && y >= min.y + 2 && y < max.y - 3 {
+                    RoomKind::Kitchen
+                } else if y < min.y + 2 {
                     front_room
                 } else if y < max.y - 3 {
                     main_room
@@ -889,313 +1043,40 @@ fn build_facility_plan(
             }
         }
     }
+    if apartment {
+        // Protect the lease from both the front hall and the stair gallery.
+        for x in min.x + 2..max.x {
+            edges.push(FloorEdge::new(
+                Point::new(x, min.y + 1),
+                Point::new(x, min.y + 2),
+                FloorEdgeKind::Wall,
+            ));
+        }
+        for y in min.y + 2..max.y {
+            let at = Point::new(min.x + 1, y);
+            let edge = if at == threshold {
+                FloorEdgeKind::Door { anchor: at }
+            } else {
+                FloorEdgeKind::Wall
+            };
+            edges.push(FloorEdge::new(at, cardinal_step(at, 1), edge));
+        }
+    }
     cells.sort_unstable_by_key(|c| c.point);
     edges.sort_unstable();
     edges.dedup();
 
-    let mut fixtures = Vec::new();
-    let mut props = Vec::new();
-    let mut push_fx = |pt: Point, fk: FixtureKind, facing: u8, role: PropRole, room: RoomKind| {
-        if pt.x <= min.x
-            || pt.x >= max.x - 1
-            || pt.y <= min.y
-            || pt.y >= max.y - 1
-            || pt == door
-            || props.iter().any(|p: &PropSlot| p.point == pt)
-        {
-            return;
-        }
-        fixtures.push(FixtureSlot {
-            point: pt,
-            kind: fk,
-            facing,
-            room,
-        });
-        props.push(PropSlot {
-            point: pt,
-            role,
-            facing,
-        });
+    let mut ground = FloorPlan {
+        level: 0,
+        cells,
+        edges,
+        props: Vec::new(),
     };
-
-    if has_bath {
-        push_fx(
-            Point::new(max.x - 2, max.y - 2),
-            FixtureKind::Toilet,
-            3,
-            PropRole::Counter,
-            RoomKind::Bath,
-        );
-        push_fx(
-            Point::new(max.x - 3, max.y - 2),
-            FixtureKind::Vanity,
-            0,
-            PropRole::Counter,
-            RoomKind::Bath,
-        );
-        if kind == SurveyFacilityKind::MidRiseApartment {
-            push_fx(
-                Point::new(max.x - 2, max.y - 3),
-                FixtureKind::Shower,
-                3,
-                PropRole::Counter,
-                RoomKind::Bath,
-            );
-        }
-    }
-
-    match kind {
-        SurveyFacilityKind::CommunityClinic => {
-            push_fx(
-                Point::new(min.x + 2, min.y + 2),
-                FixtureKind::DiningTable,
-                0,
-                PropRole::Counter,
-                RoomKind::Reception,
-            );
-            push_fx(
-                Point::new(min.x + 3, min.y + 4),
-                FixtureKind::Bed,
-                0,
-                PropRole::Cot,
-                RoomKind::Examination,
-            );
-            push_fx(
-                Point::new(min.x + 6, min.y + 4),
-                FixtureKind::Bed,
-                0,
-                PropRole::Cot,
-                RoomKind::Examination,
-            );
-            push_fx(
-                Point::new(min.x + 3, min.y + 7),
-                FixtureKind::Fridge,
-                0,
-                PropRole::Shelf,
-                RoomKind::Nursing,
-            );
-        }
-        SurveyFacilityKind::PrimarySchool | SurveyFacilityKind::ReadingAnnex => {
-            for col in [min.x + 3, min.x + 6, min.x + 9] {
-                push_fx(
-                    Point::new(col, min.y + 4),
-                    FixtureKind::SchoolDesk,
-                    0,
-                    PropRole::Table,
-                    RoomKind::Reading,
-                );
-            }
-            push_fx(
-                Point::new(min.x + 2, min.y + 6),
-                FixtureKind::BookshopShelf,
-                1,
-                PropRole::Shelf,
-                RoomKind::Reading,
-            );
-            push_fx(
-                Point::new(min.x + 5, min.y + 7),
-                FixtureKind::DiningTable,
-                0,
-                PropRole::Table,
-                RoomKind::Meeting,
-            );
-        }
-        SurveyFacilityKind::TownTavern
-        | SurveyFacilityKind::NeighborhoodCafe
-        | SurveyFacilityKind::VillageInn => {
-            push_fx(
-                Point::new(min.x + 2, min.y + 2),
-                FixtureKind::BarCounter,
-                1,
-                PropRole::Counter,
-                RoomKind::Reception,
-            );
-            push_fx(
-                Point::new(min.x + 2, min.y + 4),
-                FixtureKind::CoffeeMachine,
-                1,
-                PropRole::Counter,
-                RoomKind::Reception,
-            );
-            push_fx(
-                Point::new(min.x + 5, min.y + 3),
-                FixtureKind::DiningTable,
-                0,
-                PropRole::Table,
-                RoomKind::Living,
-            );
-            push_fx(
-                Point::new(min.x + 7, min.y + 4),
-                FixtureKind::DiningTable,
-                0,
-                PropRole::Table,
-                RoomKind::Living,
-            );
-            push_fx(
-                Point::new(min.x + 3, min.y + 6),
-                FixtureKind::Stove,
-                0,
-                PropRole::Counter,
-                RoomKind::Kitchen,
-            );
-            push_fx(
-                Point::new(min.x + 5, min.y + 6),
-                FixtureKind::Fridge,
-                0,
-                PropRole::Shelf,
-                RoomKind::Kitchen,
-            );
-            push_fx(
-                Point::new(min.x + 4, min.y + 2),
-                FixtureKind::Radio,
-                0,
-                PropRole::Lamp,
-                RoomKind::Living,
-            );
-        }
-        SurveyFacilityKind::TownTransitDepot => {
-            push_fx(
-                Point::new(min.x + 2, min.y + 2),
-                FixtureKind::BarCounter,
-                1,
-                PropRole::Counter,
-                RoomKind::Service,
-            );
-            push_fx(
-                Point::new(min.x + 5, min.y + 3),
-                FixtureKind::StageSeat,
-                0,
-                PropRole::Chair,
-                RoomKind::Circulation,
-            );
-            push_fx(
-                Point::new(min.x + 7, min.y + 3),
-                FixtureKind::StageSeat,
-                0,
-                PropRole::Chair,
-                RoomKind::Circulation,
-            );
-            push_fx(
-                Point::new(min.x + 3, min.y + 5),
-                FixtureKind::BookshopShelf,
-                0,
-                PropRole::Shelf,
-                RoomKind::Storage,
-            );
-        }
-        SurveyFacilityKind::MidRiseApartment => {
-            push_fx(
-                Point::new(min.x + 2, min.y + 3),
-                FixtureKind::Stove,
-                1,
-                PropRole::Counter,
-                RoomKind::Kitchen,
-            );
-            push_fx(
-                Point::new(min.x + 2, min.y + 5),
-                FixtureKind::Fridge,
-                1,
-                PropRole::Shelf,
-                RoomKind::Kitchen,
-            );
-            push_fx(
-                Point::new(min.x + 5, min.y + 4),
-                FixtureKind::DiningTable,
-                0,
-                PropRole::Table,
-                RoomKind::Living,
-            );
-            push_fx(
-                Point::new(min.x + 5, min.y + 7),
-                FixtureKind::Bed,
-                0,
-                PropRole::Cot,
-                RoomKind::Rest,
-            );
-            push_fx(
-                Point::new(min.x + 8, min.y + 7),
-                FixtureKind::Bed,
-                0,
-                PropRole::Cot,
-                RoomKind::Rest,
-            );
-        }
-        SurveyFacilityKind::NeighborhoodGrocer => {
-            for col in [min.x + 3, min.x + 6] {
-                push_fx(
-                    Point::new(col, min.y + 3),
-                    FixtureKind::BookshopShelf,
-                    1,
-                    PropRole::Shelf,
-                    RoomKind::Retail,
-                );
-            }
-            push_fx(
-                Point::new(min.x + 2, min.y + 2),
-                FixtureKind::BarCounter,
-                1,
-                PropRole::Counter,
-                RoomKind::Retail,
-            );
-            push_fx(
-                Point::new(min.x + 3, min.y + 6),
-                FixtureKind::Fridge,
-                0,
-                PropRole::Shelf,
-                RoomKind::Storage,
-            );
-        }
-        SurveyFacilityKind::TownCivicPlaza => {
-            push_fx(
-                Point::new(min.x + 4, min.y + 4),
-                FixtureKind::StageSeat,
-                0,
-                PropRole::Chair,
-                RoomKind::Circulation,
-            );
-            push_fx(
-                Point::new(max.x - 5, max.y - 5),
-                FixtureKind::StageSeat,
-                2,
-                PropRole::Chair,
-                RoomKind::Circulation,
-            );
-        }
-        SurveyFacilityKind::TownWorkshop => {
-            push_fx(
-                Point::new(min.x + 2, min.y + 2),
-                FixtureKind::BarCounter,
-                1,
-                PropRole::Counter,
-                RoomKind::Reception,
-            );
-            push_fx(
-                Point::new(min.x + 3, min.y + 4),
-                FixtureKind::DiningTable,
-                0,
-                PropRole::Table,
-                RoomKind::Workshop,
-            );
-            push_fx(
-                Point::new(min.x + 6, min.y + 4),
-                FixtureKind::DiningTable,
-                0,
-                PropRole::Table,
-                RoomKind::Workshop,
-            );
-            push_fx(
-                Point::new(min.x + 3, min.y + 6),
-                FixtureKind::BookshopShelf,
-                0,
-                PropRole::Shelf,
-                RoomKind::Storage,
-            );
-        }
-    }
-    props.sort_unstable_by_key(|p| p.point);
+    let fixtures = fit_program(kind, &mut ground, min, max, supply, has_bath);
+    let props = ground.props.clone();
 
     let mut dwellings = Vec::new();
-    if kind == SurveyFacilityKind::MidRiseApartment {
+    if apartment {
         let mut private_cells: Vec<Point> = room_tiles
             .iter()
             .filter_map(|&(pt, r)| (r != RoomKind::Circulation && pt != door).then_some(pt))
@@ -1203,24 +1084,39 @@ fn build_facility_plan(
         private_cells.sort_unstable();
         for level in 0..storeys as i8 {
             dwellings.push(DwellingPlan {
-                entrance: StoreyPosition { point: door, level },
+                entrance: StoreyPosition {
+                    point: threshold,
+                    level,
+                },
                 cells: private_cells.clone(),
             });
         }
     }
 
-    let floors: Vec<FloorPlan> = (0..storeys as i8)
-        .map(|level| FloorPlan {
-            level,
-            cells: cells.clone(),
-            props: props.clone(),
-            edges: edges.clone(),
-        })
-        .collect();
+    let mut floors = vec![ground];
+    if storeys > 1 {
+        let mut upper = floors[0].clone();
+        for cell in &mut upper.cells {
+            if treads.contains(&cell.point) {
+                cell.kind = FloorCellKind::Opening;
+            } else if cell.point == door {
+                cell.kind = FloorCellKind::Room(RoomKind::Circulation);
+            }
+        }
+        for edge in &mut upper.edges {
+            if edge.kind == (FloorEdgeKind::Door { anchor: door }) {
+                edge.kind = FloorEdgeKind::Wall;
+            }
+        }
+        for level in 1..storeys as i8 {
+            upper.level = level;
+            floors.push(upper.clone());
+        }
+    }
     let resolved_storeys = Some(Box::new(BuildingStoreys {
         id: door,
         floors,
-        stairs: Vec::new(),
+        stairs,
         lodging: Default::default(),
         kitchen_runs: Default::default(),
         domestic_rooms: Default::default(),
@@ -1233,7 +1129,7 @@ fn build_facility_plan(
         kind: kind.building_kind(),
         storeys,
         door,
-        supply: Point::new(min.x + w / 2, min.y + 1),
+        supply,
         tiles,
         room_tiles,
         props,
@@ -1242,14 +1138,76 @@ fn build_facility_plan(
         detached_family: None,
         storefront: None,
     };
-    let _ = Feature::Door;
     (plan, fixtures)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FixtureKind;
     use crate::regional::{PCG_V2_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION};
+
+    // Exercise all programs even if one family has no funded sites on a seed.
+    #[test]
+    fn the_installed_program_is_reachable_from_the_public_door_on_each_storey() {
+        use SurveyFacilityKind::*;
+        for kind in SurveyFacilityKind::ALL {
+            let (w, d, levels, open) = kind.footprint_spec();
+            let min = Point::new(-w / 2, -d / 2);
+            let max = Point::new(min.x + w, min.y + d);
+            let door = Point::new(min.x + w / 2, min.y);
+            let (plan, fixtures) = build_facility_plan(kind, min, max, door, levels, open);
+            let expected = match kind {
+                TownCivicPlaza => 2,
+                PrimarySchool | ReadingAnnex => 7,
+                MidRiseApartment => 8,
+                TownTavern | NeighborhoodCafe | VillageInn => 9,
+                CommunityClinic | TownTransitDepot | NeighborhoodGrocer | TownWorkshop => 6,
+            };
+            assert_eq!(fixtures.len(), expected, "{kind:?} {fixtures:?}");
+            let layout = plan.resolved_storeys.as_ref().expect("resolved plate");
+            let entry = StoreyPosition {
+                point: door,
+                level: 0,
+            };
+            let reached = layout.reachable_cells(entry, |_| true);
+            let public = layout
+                .reachable_cells(entry, |at| !plan.dwellings.iter().any(|u| u.entrance == at));
+            assert_eq!(layout.floors.len(), usize::from(levels));
+            for flight in &layout.stairs {
+                assert!(public.contains(&flight.lower) && public.contains(&flight.upper));
+            }
+            for floor in &layout.floors {
+                let level = floor.level;
+                let fitted = plan.declared_services_at(level, &fixtures);
+                assert_eq!(fitted.slots, fixtures, "{kind:?} floor {level}");
+                let mut sides = std::collections::BTreeSet::new();
+                for slot in &fixtures {
+                    assert_eq!(floor.cell(slot.point), Some(FloorCellKind::Room(slot.room)));
+                    assert!(
+                        floor
+                            .props
+                            .iter()
+                            .any(|p| p.point == slot.point && p.facing == slot.facing)
+                    );
+                    let side = StoreyPosition {
+                        point: cardinal_step(slot.point, slot.facing),
+                        level,
+                    };
+                    assert!(
+                        sides.insert(side) && reached.contains(&side),
+                        "{kind:?} {side:?} {slot:?}"
+                    );
+                    if kind == MidRiseApartment {
+                        assert!(
+                            !public.contains(&side),
+                            "private action through a closed apartment"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn survey_facilities_empty_on_v215_and_valid_deterministic_on_v300() {
@@ -1285,6 +1243,7 @@ mod tests {
 
         // Verify dry ground, chunk/settlement indexing, universal restrooms on enclosed plans,
         // and zero pairwise footprint overlaps.
+        let mut checked = std::collections::BTreeSet::new();
         for (i, sf) in facilities.iter().enumerate() {
             assert!(
                 w300.atlas().is_dry_ground(sf.id),
@@ -1302,11 +1261,19 @@ mod tests {
                     .iter()
                     .any(|x| x.id == sf.id)
             );
-            if i < 48 {
+            if checked.insert(sf.kind) || i < 48 {
                 let (_, _, _, open_air) = sf.kind.footprint_spec();
                 let plan = sf.plan();
                 let fxs = w300.building_fixtures(plan);
                 assert_eq!(fxs.as_slice(), sf.fixtures());
+                for level in 1..sf.storeys as i8 {
+                    assert_eq!(
+                        w300.floor_fixtures(plan, level).slots,
+                        fxs,
+                        "{:?} level {level}",
+                        sf.kind
+                    );
+                }
                 if !open_air {
                     assert!(
                         fxs.iter().any(|f| f.kind == FixtureKind::Toilet),

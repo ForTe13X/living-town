@@ -876,30 +876,19 @@ pub(crate) fn resolve_player_wave6_fixture_pose(
     world: &sandbox_world::Sandbox,
 ) -> Option<Wave6PlayerFixturePose> {
     use sandbox_world::{PlayerFixtureActionKind, agents::atomic_code as ac};
-    let protagonist_id = world.active_protagonist_id();
-    let store_code = world.agent_store().current_atomic_of(protagonist_id);
-    let from_code = match store_code {
+    match crate::home_activity::PlayerAction::live(world).code {
         ac::SEEK_MEDICAL | ac::TREAT_PATIENT => Some(Wave6PlayerFixturePose::ClinicTreatment),
         ac::DO_LAUNDRY => Some(Wave6PlayerFixturePose::LaundryWash),
         ac::CIVIC_ERRAND => Some(Wave6PlayerFixturePose::BankPostal),
         ac::VISIT_LIBRARY | ac::ATTEND_SCHOOL => Some(Wave6PlayerFixturePose::LibraryStudy),
         ac::CLEAN_RESTROOM => Some(Wave6PlayerFixturePose::CleanRestroom),
         ac::REPAIR_UTILITY => Some(Wave6PlayerFixturePose::RepairUtility),
-        _ => None,
-    };
-    if from_code.is_some() {
-        return from_code;
-    }
-    match world.player_active_fixture_action()? {
-        PlayerFixtureActionKind::ClinicTreatment => Some(Wave6PlayerFixturePose::ClinicTreatment),
-        PlayerFixtureActionKind::LaundryWash => Some(Wave6PlayerFixturePose::LaundryWash),
-        PlayerFixtureActionKind::HotelReception | PlayerFixtureActionKind::BankPostal => {
-            Some(Wave6PlayerFixturePose::BankPostal)
+        ac::BUY_APPAREL | ac::CHANGE_CLOTHES
+            if world.player_active_fixture_action()
+                == Some(PlayerFixtureActionKind::WardrobeChange) =>
+        {
+            Some(Wave6PlayerFixturePose::WardrobeChange)
         }
-        PlayerFixtureActionKind::LibraryStudy => Some(Wave6PlayerFixturePose::LibraryStudy),
-        PlayerFixtureActionKind::WardrobeChange => Some(Wave6PlayerFixturePose::WardrobeChange),
-        PlayerFixtureActionKind::CleanRestroom => Some(Wave6PlayerFixturePose::CleanRestroom),
-        PlayerFixtureActionKind::RepairUtility => Some(Wave6PlayerFixturePose::RepairUtility),
         _ => None,
     }
 }
@@ -953,64 +942,15 @@ pub(crate) fn evaluate_wave6_player_fixture_pose(
     }
 }
 
-/// Resolve the live player's active `(AtomicKind, is_wash_hands)` across `AgentStore::current_atomic`,
-/// `agent_routine(active_protagonist_id)`, and `player_active_fixture_action()` so ordinary interactive
-/// fixture play drives the exact same poses, `ShowerMist` VFX, and props as scripted showcases.
+/// The hand-washing flag controls the sink spray and prop suppression.
 pub(crate) fn resolve_player_live_atomic_and_wash(
     world: &sandbox_world::Sandbox,
 ) -> (Option<sandbox_world::routines::atomic::AtomicKind>, bool) {
-    use sandbox_world::{
-        PlayerFixtureActionKind, agents::atomic_code as ac, ai::utility::LeisureActivity,
-        routines::atomic::AtomicKind,
-    };
-    let protagonist_id = world.active_protagonist_id();
-    let store_code = world.agent_store().current_atomic_of(protagonist_id);
-    if store_code != ac::NONE {
-        let is_wash = store_code == ac::WASH_HANDS;
-        let w6_kind = match store_code {
-            ac::SEEK_MEDICAL | ac::TREAT_PATIENT => Some(AtomicKind::TreatInjury),
-            ac::SEEK_WARMTH => Some(AtomicKind::WarmUp),
-            ac::RELIEVE_STRESS => Some(AtomicKind::RecreationBreak),
-            ac::DO_LAUNDRY
-            | ac::CIVIC_ERRAND
-            | ac::CLEAN_RESTROOM
-            | ac::REPAIR_UTILITY
-            | ac::RESTOCK_SHELF
-            | ac::DISPATCH_FREIGHT => Some(AtomicKind::WorkShift),
-            ac::BUY_APPAREL => Some(AtomicKind::LeisureActivity(LeisureActivity::Shopping)),
-            ac::ATTEND_SCHOOL | ac::VISIT_LIBRARY => {
-                Some(AtomicKind::LeisureActivity(LeisureActivity::Reading))
-            }
-            ac::COOK_STOVE => Some(AtomicKind::PrepareBreakfast),
-            _ => None,
-        };
-        return (
-            w6_kind.or_else(|| crate::home_activity::atomic_code_to_kind(store_code)),
-            is_wash,
-        );
-    }
-    if let Some(kind) = world
-        .agent_routine(protagonist_id)
-        .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind))
-    {
-        return (Some(kind), false);
-    }
-    if let Some(fixture_kind) = world.player_active_fixture_action() {
-        let kind = match fixture_kind {
-            PlayerFixtureActionKind::ClinicTreatment => AtomicKind::TreatInjury,
-            PlayerFixtureActionKind::LaundryWash
-            | PlayerFixtureActionKind::BankPostal
-            | PlayerFixtureActionKind::CleanRestroom
-            | PlayerFixtureActionKind::RepairUtility => AtomicKind::WorkShift,
-            PlayerFixtureActionKind::LibraryStudy => {
-                AtomicKind::LeisureActivity(LeisureActivity::Reading)
-            }
-            PlayerFixtureActionKind::WardrobeChange => AtomicKind::ChangeClothes,
-            other => crate::home_activity::player_fixture_kind_to_atomic(other),
-        };
-        return (Some(kind), fixture_kind == PlayerFixtureActionKind::Vanity);
-    }
-    (None, false)
+    let action = crate::home_activity::PlayerAction::live(world);
+    (
+        action.pose(),
+        action.code == sandbox_world::agents::atomic_code::WASH_HANDS,
+    )
 }
 
 pub(super) fn active_routine_props_with_variant(

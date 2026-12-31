@@ -9,10 +9,27 @@ struct SwardSurface {
 
 struct SwardFrame {
     current: vec4<f32>,
-    previous: vec4<f32>,
+    motion: vec4<f32>, // Current and previous snow depth (m), then previous gust phases.
     surface: SwardSurface,
     tint: vec4<f32>,
 };
+
+// A signed rise distinguishes the short meadow blades from taller tufts.
+// XYZ move the vertex. W relaxes the normal as the tip disappears into the
+// distant field or under the settled pack. The motion prepass uses the same law.
+fn blade_motion(dist: f32, bend: f32, rise: f32, gust: f32, snow_m: f32) -> vec4<f32> {
+    let height = abs(rise);
+    let tall = smoothstep(0.09, 0.60, height);
+    let range = select(smoothstep(9.0, 24.0 + 6.0 * tall, dist),
+                       smoothstep(5.75, 10.0 + 2.0 * tall, dist), rise < 0.0);
+    // Move the root together with the tip. Stopping every vertex at root
+    // height leaves flat triangles on top of sloping ground.
+    let buried = min(1.0, snow_m / max(0.01, height));
+    let fade = mix(range, 1.0, buried);
+    let settle_drop = mix(snow_m, max(snow_m, select(height * 1.04, bend * 0.12, rise == 0.0)), range);
+    let lean = gust * bend * bend * 0.062 * (1.0 - fade);
+    return vec4<f32>(lean, -settle_drop, lean * 0.72, fade);
+}
 
 fn pcg_u32(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
@@ -39,6 +56,19 @@ fn value_noise(anchor: vec2<f32>, local: vec2<f32>) -> f32 {
     let c = hash21(i + vec2(0.0, 1.0));
     let d = hash21(i + vec2(1.0, 1.0));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Seasonal frost in the same signed world field on both sides of a
+// terrain-ring boundary. The caller applies local tracks or water masks.
+fn frost_layer(anchor: vec2<f32>, p: vec2<f32>, snow: f32, up: f32) -> vec4<f32> {
+    if snow <= 0.02 || up <= 0.68 {
+        return vec4<f32>(0.0);
+    }
+    let grain = 0.62 * value_noise(anchor * 0.21875, p * 0.21875 + vec2<f32>(4.3, -7.1))
+              + 0.38 * value_noise(anchor * 0.6875, p * 0.6875 + vec2<f32>(-12.1, -6.4));
+    let weight = snow * smoothstep(0.68, 0.90, up) * (0.58 + 0.42 * grain);
+    let albedo = mix(vec3<f32>(0.76, 0.81, 0.88), vec3<f32>(0.90, 0.93, 0.96), grain);
+    return vec4<f32>(albedo, clamp(weight, 0.0, 0.88));
 }
 
 // Evaluate density and tint at the same signed coordinates as sward::sample.
@@ -261,7 +291,7 @@ fn ground_cover(
     view_dir: vec3<f32>,
     cam_dist: f32,
     world_px_size: f32,
-    grass_splat: f32,
+    grass_litter: vec2<f32>,
     rock_blend: f32,
     arid_mask: f32,
     shore_dist: f32,
@@ -280,17 +310,20 @@ fn ground_cover(
         0.0,
     );
 
-    // Gate strictly on grassy terrain (`hw.a > 0.15`) and suppress cleanly on cliffs,
-    // submerged/tidal beds, arid rock/desert, deep snow, crushed ruts, and standing puddles.
-    let turf_mask = smoothstep(0.15, 0.56, grass_splat);
+    // The second channel follows organic woodland litter. The clumps
+    // take over as the last fans settle, inside the streamed middle band.
+    let turf_mask = smoothstep(0.15, 0.56, grass_litter.x);
+    let fern_mask = smoothstep(0.28, 0.84, grass_litter.y)
+        * smoothstep(7., 24., cam_dist) * (1. - smoothstep(90., 155., cam_dist));
     let slope_keep = smoothstep(0.62, 0.86, wn.y) * (1.0 - smoothstep(0.08, 0.42, rock_blend));
     let dry_bank_keep = smoothstep(0.35, 2.2, shore_dist);
     let arid_keep = 1.0 - clamp(arid_mask, 0.0, 1.0);
     let snow_keep = 1.0 - smoothstep(0.28, 0.72, snow_cover);
     let surface_keep = (1.0 - 0.75 * clamp(rut_dep, 0.0, 1.0)) * (1.0 - smoothstep(0.15, 0.65, puddle_w));
-    let habitat_mask = turf_mask * slope_keep * dry_bank_keep * arid_keep * snow_keep * surface_keep;
+    let surface = slope_keep * dry_bank_keep * arid_keep * snow_keep * surface_keep;
+    let habitat_mask = turf_mask * surface;
 
-    if habitat_mask <= 0.001 {
+    if max(turf_mask, fern_mask) * surface <= 0.001 {
         return neutral;
     }
     let field = meadow(meadow_frame.xy, world_xz);
@@ -299,7 +332,26 @@ fn ground_cover(
 
     // Under the individual blades the bed already carries the roots' pigment.
     // Keep this large-scale structure when high frequency detail falls below a pixel.
-    let turf_strength = habitat_mask * (1.0 - 0.58 * clamp(roadside, 0.0, 1.0));
+    let wear = 1.0 - 0.58 * clamp(roadside, 0.0, 1.0);
+    let turf_strength = habitat_mask * wear;
+    // Resolve clumps rather than individual leaves at grazing angles.
+    // The broad patch follows the stand used by individual fan roots.
+    var fan = 0.;
+    var frond = vec3<f32>(0.);
+    if fern_mask > 0.001 {
+        let px = world_px_size / max(0.022, abs(dot(wn, view_dir)));
+        let keep = 1. - smoothstep(0.08, 0.7, px);
+        let tuft = value_noise(tuft_coords(meadow_frame.xy), tuft_coords(world_xz) + lay(field));
+        let density = clamp(stand * 1.26, 0., 0.94);
+        let leaf = mix(density, smoothstep(0.79, 1.21, density + tuft), keep);
+        let green = mix(vec3(0.018, 0.049, 0.005), vec3(0.054, 0.076, 0.009), field.warmth);
+        frond = mix(green * seasonal_turf_tint.rgb, vec3(0.080, 0.064, 0.024), dormant)
+            * (0.80 + 0.40 * leaf);
+        fan = (1. - turf_mask) * fern_mask * leaf * surface * wear;
+    }
+    if turf_strength <= 0.001 {
+        return GroundCover(frond, 1., 0., vec2(0.), 0.5, 0., fan);
+    }
     let fg_fill = smoothstep(5.0, 18.0, cam_dist);
     let mid_bloom = smoothstep(16.0, 36.0, cam_dist);
     let far_grain_keep = 1.0 - smoothstep(95.0, 165.0, cam_dist);
@@ -315,12 +367,12 @@ fn ground_cover(
     let relief = grass.tip;
     let micro_ao = 1.0 + (mix(0.69, 1.04, relief) - 1.0) * turf_strength;
     return GroundCover(
-        grass.pigment,
+        mix(grass.pigment, frond, fan / (turf_strength + fan)),
         micro_ao,
         (0.07 - 0.16 * relief) * detail_strength,
         grass.sway * macro_strength + grass.slope * detail_strength,
         relief,
         macro_strength,
-        turf_strength,
+        turf_strength + fan,
     );
 }

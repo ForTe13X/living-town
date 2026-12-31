@@ -1012,9 +1012,7 @@ impl RegionalWorld {
         let mut best: Option<ParcelPad> = None;
         for cy in min_c.y..=max_c.y {
             for cx in min_c.x..=max_c.x {
-                let pads = self
-                    .terrain_surfaces
-                    .parcel_pads(self, ChunkCoord::new(cx, cy));
+                let pads = self.shared_parcel_pads(ChunkCoord::new(cx, cy));
                 if let Some(candidate) = select_parcel_pad(pads.iter(), point) {
                     if candidate.contains_pad(point) {
                         return Some(candidate.clone());
@@ -1026,6 +1024,12 @@ impl RegionalWorld {
             }
         }
         best
+    }
+
+    /// The same immutable pad survey that grades this chunk. Callers still
+    /// apply any save-specific building suppression when using the pads.
+    pub fn shared_parcel_pads(&self, coord: ChunkCoord) -> Arc<Vec<ParcelPad>> {
+        self.terrain_surfaces.parcel_pads(self, coord)
     }
 
     pub fn parcel_pads_in_chunk(&self, coord: ChunkCoord) -> Vec<ParcelPad> {
@@ -1363,9 +1367,7 @@ fn collect_parcel_pads_for_chunk(world: &RegionalWorld, coord: ChunkCoord) -> Ve
     let mut out: Vec<ParcelPad> = Vec::new();
     for cy in min_c.y..=max_c.y {
         for cx in min_c.x..=max_c.x {
-            let chunk_pads = world
-                .terrain_surfaces
-                .parcel_pads(world, ChunkCoord::new(cx, cy));
+            let chunk_pads = world.shared_parcel_pads(ChunkCoord::new(cx, cy));
             if chunk_pads.is_empty() {
                 continue;
             }

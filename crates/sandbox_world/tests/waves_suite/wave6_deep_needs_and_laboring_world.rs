@@ -21,43 +21,23 @@
 //!      `PlayerFixtureActionKind`s -> save `SLSAVE01` -> verify action and player state on reload -> re-board & drive
 //!      Leg 2 to distant regional landmark (`arrived = true`).
 
+use super::{county, lifetime, v400};
+
 use sandbox_world::{
     PlayerActivity, PlayerFixtureActionKind, Sandbox, VehicleBoardAction, WeatherKind, WorldSource,
     agents::{AgentId, ApparelWearState},
     economy::{DistrictHousingPressure, FacilityRole, accounts::AccountId},
     households::AgeBracket,
-    lifetime_track::LifetimeTrackHarness,
     nav::{LongRouteMode, VehicleKind},
     needs::ConditionFlags,
     ownership::OwnershipZone,
     stock::ItemKind,
     utilities_sim::UtilityOutageReason,
 };
-use worldgen::{
-    Point,
-    regional::{
-        NonGridBuildingRole, PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION,
-        WorldFeatures,
-    },
-    storeys::StoreyPosition,
-};
-
-fn build_v300_world(seed: u64) -> Sandbox {
-    let mut features = WorldFeatures::for_version(PCG_V2_REGION_GENERATOR_VERSION);
-    features.pcg_v2 = true;
-    features.venues_v2 = true;
-    Sandbox::new_region_with_features(seed, PCG_V2_REGION_GENERATOR_VERSION, features)
-        .expect("v300 regional world")
-}
+use worldgen::{Point, regional::NonGridBuildingRole, storeys::StoreyPosition};
 
 fn build_v400_non_grid_world(seed: u64) -> Sandbox {
-    let mut features = WorldFeatures::for_version(PCG_V3_REGION_GENERATOR_VERSION);
-    features.pcg_v2 = true;
-    features.venues_v2 = true;
-    features.non_grid_towns = true;
-    features.megaprojects = true;
-    Sandbox::new_region_with_features(seed, PCG_V3_REGION_GENERATOR_VERSION, features)
-        .expect("v400 non-grid regional world")
+    v400(seed, true)
 }
 
 fn run_72h_deep_soak(label: &str, mut world: Sandbox, run_scenarios: bool) {
@@ -69,39 +49,7 @@ fn run_72h_deep_soak(label: &str, mut world: Sandbox, run_scenarios: bool) {
 
     // 1. Track a stratified cohort across 3 full circadian days (72h = 4,320 min = 288 x 15-min slices).
     let cohort = world.household_ledger().cohort_sample(12);
-    assert!(cohort.len() >= 8, "{label}: expected >= 8 cohort residents");
-    let mut harness = LifetimeTrackHarness::new(cohort.clone());
-    world.set_clock_minute_of_day(6 * 60 + 15);
-    let _ = harness.observe_world(&world);
-
-    for slice_idx in 0..288 {
-        // Mirror `--lifetime-track` camera focus promotions across all 3 days.
-        if slice_idx % 24 == 0 {
-            let rep = &cohort[(slice_idx / 24) % cohort.len()];
-            let _ = world.teleport_to_storey(rep.home);
-        }
-        world.step_living_world(15);
-        let _ = harness.observe_world(&world);
-    }
-
-    let report = harness.build_report();
-    assert_eq!(
-        report.total_anomalies, 0,
-        "{label}: expected 0 anomalies over 72h (3 full days), got {:?}",
-        report.anomalies
-    );
-    assert!(
-        report.residents.iter().all(|r| r.teleport_jumps == 0),
-        "{label}: detected TeleportJump over 72h"
-    );
-    assert!(
-        report.residents.iter().all(|r| r.indoor_samples > 0),
-        "{label}: 100% of cohort residents must have indoor_samples > 0 over 72h"
-    );
-    assert!(
-        report.residents.iter().all(|r| r.distinct_tiles >= 12),
-        "{label}: expected >= 12 distinct tiles per cohort resident over 72h"
-    );
+    lifetime::observe(label, &mut world, &cohort, 6 * 60 + 15, 3, Some(360));
 
     // 2. Strict demographic invariant: ZERO Youth (< 18) or Retiree (>= 65) factory shifts/jobs!
     for hh in world.households() {
@@ -388,7 +336,7 @@ fn run_72h_deep_soak(label: &str, mut world: Sandbox, run_scenarios: bool) {
 
 #[test]
 fn wave6_72h_deep_living_soak_v300_seed42() {
-    run_72h_deep_soak("v300-seed42", build_v300_world(42), true);
+    run_72h_deep_soak("v300-seed42", county(), true);
 }
 
 #[test]
@@ -398,7 +346,11 @@ fn wave6_72h_deep_living_soak_v400_non_grid_seed42() {
 
 #[test]
 fn wave6_72h_deep_living_soak_v300_seed573114() {
-    run_72h_deep_soak("v300-seed573114", build_v300_world(573_114), false);
+    run_72h_deep_soak(
+        "v300-seed573114",
+        Sandbox::new_region_v2(573_114).expect("v300 regional world"),
+        false,
+    );
 }
 
 #[test]
@@ -412,7 +364,11 @@ fn wave6_72h_deep_living_soak_v400_non_grid_seed573114() {
 
 #[test]
 fn wave6_72h_deep_living_soak_v300_seed731() {
-    run_72h_deep_soak("v300-seed731", build_v300_world(731), false);
+    run_72h_deep_soak(
+        "v300-seed731",
+        Sandbox::new_region_v2(731).expect("v300 regional world"),
+        false,
+    );
 }
 
 #[test]
@@ -424,5 +380,5 @@ fn wave6_72h_deep_living_soak_v400_non_grid_seed731() {
     );
 }
 
-#[path = "wave6/odyssey.rs"]
+#[path = "../wave6/odyssey.rs"]
 mod odyssey;

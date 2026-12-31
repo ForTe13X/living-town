@@ -551,6 +551,12 @@ pub const RIVER_STREET_END_REGION_GENERATOR_VERSION: u32 = 215;
 /// - Post-v215 changes (`>= SHOP_HARDWARE_REGION_GENERATOR_VERSION` / `v300` PCG v2) must be
 ///   explicitly gated behind `version >= 216` / `WorldFeatures`.
 pub const REGION_GENERATOR_VERSION: u32 = RIVER_STREET_END_REGION_GENERATOR_VERSION;
+/// Fitting around the sides of stairs changes both partitions and seating.
+/// Keep the archived plates and their original furniture addresses through v215.
+pub(crate) const fn fit_stair_guards(version: u32) -> bool {
+    version > REGION_GENERATOR_VERSION
+}
+
 /// Commercial refits change room areas, props and sometimes the public door graph.
 /// Archived plans through v215 predate these washrooms. Use this on both
 /// the cold planning path and the reconstruction of cached sites.
@@ -1221,7 +1227,7 @@ pub struct RegionalWorld {
     non_grid_kept_ids: [Option<Point>; 3],
     rural_parcels: RuralParcelsPass,
     utilities: UtilitiesPass,
-    transit_hooks: OnceLock<transit_hooks::TransitHooksCache>,
+    transit_hooks: transit_hooks::TransitHooksCache,
     street_cache: streets::StreetCache,
     access_cache: access::AccessCache,
     default_urban_ribbons: OnceLock<UrbanRibbonAtlas>,
@@ -1243,6 +1249,14 @@ pub struct RegionalWorld {
     live_lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
     retained_lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
     site_oracle: crate::site_oracle::SiteOracleReport,
+}
+
+/// Only the final town projection may omit old paving. Site surveys
+/// and streamed chunks always see the complete underlying district.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DistrictPaving {
+    Keep,
+    Replaced,
 }
 
 /// Reusable scratch buffer for unified `RegionalWorld::tile(p)` / `chunk(c)` resolution.
@@ -1449,30 +1463,20 @@ impl RegionalWorld {
         cache_path: Option<&Path>,
     ) -> Option<Self> {
         let seed = atlas.seed();
-        if let Some(path) = cache_path {
-            match try_load_region_cache(
-                path,
-                seed,
-                version,
-                features.features_tag(),
-                atlas.rivers(),
-            ) {
+        let build = if let Some(path) = cache_path {
+            match crate::region::cache::load(path, "regional", || {
+                try_load_region_cache(path, seed, version, features.features_tag(), atlas.rivers())
+            }) {
                 Ok(cached) => {
                     let mut world = Self::from_cached_payload(atlas, version, features, cached)?;
                     world.finish_post_siting_layers()?;
                     return Some(world);
                 }
-                Err(reason) => {
-                    if path.exists() {
-                        eprintln!(
-                            "[worldgen] invalid regional cache {}: {reason}; rebuilding",
-                            path.display()
-                        );
-                        // Publish over it only after rebuilding the complete snapshot.
-                    }
-                }
+                Err(build) => Some(build),
             }
-        }
+        } else {
+            None
+        };
 
         let stitched = features
             .stitched_roads
@@ -1539,12 +1543,8 @@ impl RegionalWorld {
             FarmsteadAtlas::new(
                 &atlas,
                 version >= FARM_WORK_COURT_REGION_GENERATOR_VERSION,
-                |point| {
-                    stitched.as_ref().is_some_and(|roads| roads.covers(point))
-                        || county_joins
-                            .as_ref()
-                            .is_some_and(|joins| joins.covers(point))
-                },
+                stitched.as_ref(),
+                county_joins.as_ref(),
             )
         });
         let specs = WorldgenSpecs::load_embedded().ok()?;
@@ -1635,7 +1635,7 @@ impl RegionalWorld {
             non_grid_kept_ids: [None; 3],
             rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
             utilities: UtilitiesPass::default(),
-            transit_hooks: OnceLock::new(),
+            transit_hooks: Default::default(),
             street_cache: streets::StreetCache::default(),
             access_cache: access::AccessCache::default(),
             default_urban_ribbons: OnceLock::new(),
@@ -1767,7 +1767,7 @@ impl RegionalWorld {
                 .chain(world.urban.fitted_plans_mut())
                 .collect();
             plans.par_iter_mut().for_each(|plan| {
-                crate::furnishing::room_fit::furnish(seed, plan, true, false);
+                crate::furnishing::room_fit::furnish(seed, version, plan, true, false);
                 crate::furnishing::seating::furnish(seed, version, plan);
             });
         }
@@ -2206,17 +2206,8 @@ impl RegionalWorld {
             }
         }
 
-        // Commercial yards were tried while sites were still being fitted.
-        // A later frontage can cover either end of a service walk, even in
-        // another block. Drop the trial decision and its consumers together.
-        // The first survey then sees the same streets as a restored region.
-        if let Some(services) = &mut world.commercial {
-            services.clear_plans();
-            world.live_lots_cache.clear();
-        }
-
-        // Persist the versioned, BLAKE3-verified `SLREGN03` full-world binary snapshot BEFORE
-        // appending post-siting megaproject/citadel approach connectors into `stitched`.
+        // The snapshot contains the permanent sites, before the extra
+        // approach roads are appended to the stitched network.
         if let Some(path) = cache_path
             && let Err(err) = save_region_cache(path, &world, computed_county_crossings.as_deref())
         {
@@ -2225,7 +2216,9 @@ impl RegionalWorld {
                 path.display()
             );
         }
+        drop(build);
 
+        world.discard_siting_plans();
         world.finish_post_siting_layers()?;
         Some(world)
     }
@@ -2352,7 +2345,7 @@ impl RegionalWorld {
             non_grid_kept_ids,
             rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
             utilities,
-            transit_hooks: OnceLock::new(),
+            transit_hooks: Default::default(),
             street_cache: streets::StreetCache::default(),
             access_cache: access::AccessCache::default(),
             default_urban_ribbons: OnceLock::new(),
@@ -2372,11 +2365,11 @@ impl RegionalWorld {
         })
     }
 
-    /// Lots may already have been queried while siting landmarks. A
-    /// connector can change the legal frontage, attached rows, donors
-    /// and commercial access on the rest of the block. A restored region
-    /// starts with these derived plans empty. Keep both paths equivalent.
-    fn refresh_road_dependent_plans(&mut self) {
+    /// Siting can request a lot before a later reservation removes its
+    /// frontage, row, cottage or service walk. Retire all provisional
+    /// decisions together, even in worlds without extra connector roads.
+    /// A restored snapshot already starts with these plans empty.
+    fn discard_siting_plans(&mut self) {
         self.clear_lot_caches();
         if let Some(mix) = &self.housing_mix {
             mix.clear();
@@ -2417,7 +2410,6 @@ impl RegionalWorld {
             && let Some(roads) = self.stitched.as_mut()
         {
             roads.extend_extra_legs(self.atlas.rivers(), extra_legs);
-            self.refresh_road_dependent_plans();
         }
 
         // Base towns and highways retain their serialized identities.
@@ -2983,7 +2975,10 @@ impl RegionalWorld {
     /// Unified single-source tile resolution core shared by `RegionalWorld::tile(p)`
     /// and `RegionalWorld::chunk(c)`, eliminating all point-vs-chunk drift.
     pub(crate) fn resolve_tile(&self, point: Point, scratch: &mut TileScratch<'_>) -> Tile {
-        let tile = self.resolve_unfitted_corner_tile(point, scratch);
+        let tile = self.resolve_unfitted_corner_tile(point, scratch, DistrictPaving::Keep);
+        if tile.terrain != Terrain::Grass || tile.feature.is_some() {
+            return tile;
+        }
         let corner_paved = if let Some(commons) = &scratch.commons {
             commons
                 .iter()
@@ -2992,7 +2987,7 @@ impl RegionalWorld {
             self.corner_commons_at(point)
                 .is_some_and(|(_, role)| corner_paving(role))
         };
-        if tile.terrain == Terrain::Grass && tile.feature.is_none() && corner_paved {
+        if corner_paved {
             Tile {
                 terrain: Terrain::Pavement,
                 ..tile
@@ -3004,14 +2999,33 @@ impl RegionalWorld {
 
     pub(super) fn unfitted_corner_tile(&self, point: Point) -> Tile {
         let mut scratch = TileScratch::for_point();
-        self.resolve_unfitted_corner_tile(point, &mut scratch)
+        self.resolve_unfitted_corner_tile(point, &mut scratch, DistrictPaving::Keep)
     }
 
     /// Resolve the ground and its fittings after accounting for buildings,
     /// studios and other projected sites. Parcel surveys can rule out lots
     /// across a whole footprint before materializing its detailed surfaces.
-    fn base_tile(&self, point: Point, sample: RegionSample, lot: Option<BuildingLot>) -> Tile {
-        let tile = self.finished_district_tile(point, sample, lot);
+    fn base_tile(
+        &self,
+        point: Point,
+        sample: RegionSample,
+        lot: Option<BuildingLot>,
+        paving: DistrictPaving,
+    ) -> Tile {
+        let ground = self.compose(point, sample, lot);
+        // Away from river ends, district yards, driveways and footpaths
+        // can turn bare grass into paving (including a parked bay). Both
+        // outcomes expose the same grass under the replacing street.
+        // Preserve natural banks and every pre-existing fixture.
+        if paving == DistrictPaving::Replaced
+            && sample.settlement.is_some()
+            && ground.terrain == Terrain::Grass
+            && ground.feature.is_none()
+            && !self.atlas.is_riparian_reserve(point)
+        {
+            return ground;
+        }
+        let tile = self.finished_district_tile(point, sample, ground);
         if self.features.pcg_v2 {
             self.rural_parcels
                 .apply_to_natural_tile_with_sample(&self.atlas, point, sample, tile)
@@ -3020,19 +3034,15 @@ impl RegionalWorld {
         }
     }
 
-    fn resolve_unfitted_corner_tile(&self, point: Point, scratch: &mut TileScratch<'_>) -> Tile {
+    fn resolve_unfitted_corner_tile(
+        &self,
+        point: Point,
+        scratch: &mut TileScratch<'_>,
+        paving: DistrictPaving,
+    ) -> Tile {
         let Some(sample) = self.atlas.sample(point) else {
             return outside();
         };
-        self.resolve_unfitted_corner_tile_with_sample(point, sample, scratch)
-    }
-
-    fn resolve_unfitted_corner_tile_with_sample(
-        &self,
-        point: Point,
-        sample: RegionSample,
-        scratch: &mut TileScratch<'_>,
-    ) -> Tile {
         if let Some(ground) = self.venue_ground(point) {
             return ground.tile(point, sample.elevation_m);
         }
@@ -3062,7 +3072,7 @@ impl RegionalWorld {
         let lot = sample
             .settlement
             .and_then(|anchor| self.resolve_lot_at(point, anchor));
-        self.base_tile(point, sample, lot)
+        self.base_tile(point, sample, lot, paving)
     }
 
     #[inline]
@@ -3979,12 +3989,14 @@ impl RegionalWorld {
     ) -> Arc<Vec<BuildingLot>> {
         self.live_lots_cache
             .get_or_insert((anchor.id, block.key), || {
-                let min = Point::new(block.rect.min.x - 4, block.rect.min.y - 4);
-                let max = Point::new(block.rect.max.x + 4, block.rect.max.y + 4);
-                Arc::new(
-                    self.live_lots_in_uncached(district, block, anchor, min, max)
-                        .collect(),
-                )
+                let (min, max) = envelope::block_lot_bounds(block);
+                let lots: Vec<_> = self
+                    .live_lots_in_uncached(district, block, anchor, min, max)
+                    .collect();
+                debug_assert!(lots.iter().all(|lot| {
+                    (min.x..=max.x).contains(&lot.door.x) && (min.y..=max.y).contains(&lot.door.y)
+                }));
+                Arc::new(lots)
             })
     }
 
@@ -4160,8 +4172,7 @@ impl RegionalWorld {
         anchor: Settlement,
     ) -> Arc<Vec<BuildingLot>> {
         self.lots_cache.get_or_insert((anchor.id, block.key), || {
-            let min = Point::new(block.rect.min.x - 4, block.rect.min.y - 4);
-            let max = Point::new(block.rect.max.x + 4, block.rect.max.y + 4);
+            let (min, max) = envelope::block_lot_bounds(block);
             let fit = self.housing_mix_fit(district, block, anchor);
             let row = self.attached_fit(district, block, anchor);
             let replaced = row.clone();
@@ -4602,7 +4613,7 @@ impl RegionalWorld {
     }
 
     pub fn buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<BuildingPlan> {
-        self.collect_building_plans(coord, |_| true)
+        self.collect_building_plans(coord, |_| true, |_| true)
     }
 
     /// Filter replaced lots before constructing storeys, fitting the roof
@@ -4613,16 +4624,21 @@ impl RegionalWorld {
         coord: ChunkCoord,
         pinned: Option<Point>,
     ) -> Vec<BuildingPlan> {
-        self.collect_building_plans(coord, |id| !self.is_legacy_building_suppressed(id, pinned))
+        self.collect_building_plans(
+            coord,
+            |block| !self.block_replaced(block, pinned),
+            |id| !self.is_legacy_building_suppressed(id, pinned),
+        )
     }
 
     fn collect_building_plans(
         &self,
         coord: ChunkCoord,
+        visit: impl Fn(Block) -> bool,
         keep: impl Fn(Point) -> bool,
     ) -> Vec<BuildingPlan> {
         let mut plans: Vec<_> = self
-            .district_lots_in_chunk(coord)
+            .district_lots_in_chunk(coord, visit)
             .into_iter()
             .filter(|lot| keep(lot.door))
             .map(|lot| self.plan_lot(lot, self.select_cellar(lot)))
@@ -4644,7 +4660,7 @@ impl RegionalWorld {
         coord: ChunkCoord,
     ) -> Vec<(Point, Vec<Point>)> {
         let mut out: Vec<_> = self
-            .district_lots_in_chunk(coord)
+            .district_lots_in_chunk(coord, |_| true)
             .into_iter()
             .filter_map(|lot| {
                 let mut plan = lot.plan();
@@ -5085,7 +5101,9 @@ impl RegionalWorld {
         }
         self.cable_uses_legacy_lot(id)
             || (self.features.non_grid_towns
-                && (self.non_grid_towns.point_inside_town_core(id, 4.0)
+                && (self
+                    .non_grid_towns
+                    .point_inside_town_core(id, envelope::REPLACEMENT_MARGIN_M)
                     || self.rail_uses_legacy_lot(id)))
     }
 
@@ -5293,11 +5311,6 @@ impl RegionalWorld {
         self.modular_variants.by_showcase_slug(slug)
     }
 
-    fn transit_hooks(&self) -> &transit_hooks::TransitHooksCache {
-        self.transit_hooks
-            .get_or_init(|| transit_hooks::TransitHooksCache::build(self))
-    }
-
     /// Lazy-evaluated `Q-010` P6.5 rotated interiors & P6.6 continuous cubic-spline road ribbons
     /// wired into default `v300` / `v400` towns (empty on frozen `v215`).
     pub fn urban_ribbon_atlas(&self) -> &UrbanRibbonAtlas {
@@ -5334,7 +5347,7 @@ impl RegionalWorld {
     pub fn sample_plaza_or_terrace_surface(&self, world_xz: [f32; 2]) -> PlazaSurfaceSample {
         self.plaza_elevation_index
             .get_or_init(|| plaza_elevation::PlazaElevationIndex::build(self))
-            .sample(self, world_xz)
+            .sample(self, world_xz, true)
     }
 
     /// Fast O(1) top-of-slab world `Y` (`m`) query for citizens standing or walking on raised
@@ -5348,7 +5361,11 @@ impl RegionalWorld {
     /// basin, granite border parapet, or raised brick/stone tree planter bed).
     #[inline]
     pub fn is_raised_plaza_obstacle(&self, world_xz: [f32; 2]) -> bool {
-        !self.sample_plaza_or_terrace_surface(world_xz).walkable
+        !self
+            .plaza_elevation_index
+            .get_or_init(|| plaza_elevation::PlazaElevationIndex::build(self))
+            .sample(self, world_xz, false)
+            .walkable
     }
 
     pub fn spline_road_ribbons_for_settlement(&self, settlement_id: u32) -> Vec<&SplineRoadRibbon> {
@@ -5510,28 +5527,6 @@ impl RegionalWorld {
             .xpbd_cloth_spans_for_settlement(settlement_id)
     }
 
-    pub fn rv_sites(&self) -> &[RvSite] {
-        &self.transit_hooks().rv_sites
-    }
-
-    pub fn rv_sites_in_chunk(&self, coord: ChunkCoord) -> Vec<RvSite> {
-        self.rv_sites()
-            .iter()
-            .copied()
-            .filter(|site| {
-                transit_hooks::rect_overlaps_chunk(
-                    Point::new(site.center.x - 4, site.center.y - 4),
-                    Point::new(site.center.x + 4, site.center.y + 4),
-                    coord,
-                )
-            })
-            .collect()
-    }
-
-    pub fn ferry_routes(&self) -> &[FerryRouteCandidate] {
-        &self.transit_hooks().ferry_routes
-    }
-
     pub fn ferry_routes_in_chunk(&self, coord: ChunkCoord) -> Vec<FerryRouteCandidate> {
         self.ferry_routes()
             .iter()
@@ -5571,7 +5566,7 @@ impl RegionalWorld {
     }
 
     pub fn surface_rail_stops(&self) -> &[RailStation] {
-        &self.transit_hooks().rail_stops
+        self.rail_hooks().0
     }
 
     pub fn surface_rail_stations(&self) -> &[RailStation] {
@@ -5583,7 +5578,7 @@ impl RegionalWorld {
     }
 
     pub fn surface_rail_showcase_segments(&self) -> &[RailSegment] {
-        &self.transit_hooks().rail_segments
+        self.rail_hooks().1
     }
 
     pub fn utilities_in_chunk(&self, coord: ChunkCoord) -> Vec<StreetUtility> {
@@ -5647,6 +5642,14 @@ impl RegionalWorld {
         plan: &BuildingPlan,
         level: i8,
     ) -> crate::furnishing::service::FloorFixtures {
+        // A survey program is fitted to every occupied plate. Only use
+        // it on its own plan, even if a separate lot has the same anchor.
+        if let Some(site) = self.survey_facilities.get().and_then(|a| a.by_id(plan.id))
+            && (std::ptr::eq(plan, site.plan()) || plan == site.plan())
+            && u8::try_from(level).is_ok_and(|level| level < site.storeys)
+        {
+            return plan.declared_services_at(level, site.fixtures());
+        }
         if level == 0
             && let Some(slots) = self.installed_fixtures(plan.id)
         {
@@ -5675,8 +5678,7 @@ impl RegionalWorld {
         {
             return Some(&mv.fixtures);
         }
-        let slots = self.survey_facilities.get()?.by_id(id)?.fixtures();
-        (!slots.is_empty()).then_some(slots)
+        None
     }
 
     pub fn building_structural_grid(&self, plan: &BuildingPlan) -> StructuralGrid {
@@ -5790,6 +5792,17 @@ impl RegionalWorld {
         Some((tile, backing))
     }
 
+    /// Grid roads can move away from their atlas sketch on the approach
+    /// to a town. Terrain and level crossings need the same surveyed lane.
+    fn regional_road(&self, point: Point, sample: RegionSample) -> bool {
+        uses_regional_corridor(self.stitched.as_ref(), point, sample)
+            || (sample.settlement.is_none() && self.atlas.county_road(point))
+            || self
+                .county_joins
+                .as_ref()
+                .is_some_and(|joins| joins.covers(point))
+    }
+
     fn compose(&self, point: Point, sample: RegionSample, lot: Option<BuildingLot>) -> Tile {
         let elevation = sample.elevation_m.min(255) as u8;
         if self.features.megaprojects
@@ -5832,12 +5845,7 @@ impl RegionalWorld {
                 feature: tile.feature,
             };
         }
-        let regional_road = uses_regional_corridor(self.stitched.as_ref(), point, sample)
-            || (sample.settlement.is_none() && self.atlas.county_road(point))
-            || self
-                .county_joins
-                .as_ref()
-                .is_some_and(|joins| joins.covers(point));
+        let regional_road = self.regional_road(point, sample);
         let terrain = if regional_road && sample.water {
             Terrain::Bridge
         } else if regional_road || point == self.relay {
@@ -5882,8 +5890,17 @@ impl RegionalWorld {
     }
 }
 
-fn default_region_cache_dir() -> &'static Path {
-    if Path::new("../../Cargo.toml").is_file() && Path::new("../../local").is_dir() {
+/// Cache relative to the running game, or to the workspace root when Cargo
+/// starts us in a member crate. A fresh checkout has no local directory yet.
+pub fn default_region_cache_dir() -> &'static Path {
+    relative_region_cache_dir(Path::new("."))
+}
+
+fn relative_region_cache_dir(cwd: &Path) -> &'static Path {
+    if cwd.join("Cargo.toml").is_file()
+        && cwd.join("../worldgen/Cargo.toml").is_file()
+        && cwd.join("../../Cargo.toml").is_file()
+    {
         Path::new("../../local/cache")
     } else {
         Path::new(crate::region::DEFAULT_ATLAS_CACHE_DIR)
@@ -6130,7 +6147,7 @@ fn decode_region_prefix(
     let has_stitched = read_cache_array::<1>(&mut cur, "stitched flag")?[0] != 0;
     let stitched = if has_stitched {
         let links = StitchedRoads::decode_links(&mut cur)?;
-        Some(StitchedRoads::from_decoded_links(rivers, links))
+        Some(StitchedRoads::from_links(rivers, links))
     } else {
         None
     };
@@ -6727,7 +6744,7 @@ mod tests {
 
     #[test]
     fn v400_non_grid_towns_and_transit_hooks_and_bus_clearance() {
-        let w400 = RegionalWorld::new_v3(42).expect("v400 world");
+        let mut w400 = RegionalWorld::new_v3(42).expect("v400 world");
         assert!(w400.features().non_grid_towns);
         assert!(!w400.non_grid_towns().is_empty());
         for town in w400.non_grid_towns().iter().take(12) {
@@ -6740,16 +6757,47 @@ mod tests {
             assert!(!town.parcels.is_empty());
         }
 
-        // Verify v215 and v300 transit hooks are deterministic and populated.
-        let w215 = RegionalWorld::new(42).expect("v215 world");
-        assert!(!w215.rv_sites().is_empty());
-        assert!(!w215.ferry_routes().is_empty());
-        assert!(!w215.surface_rail_stops().is_empty());
-
-        let w300 = RegionalWorld::new_v2(42).expect("v300 world");
-        assert!(!w300.rv_sites().is_empty());
-        assert!(!w300.ferry_routes().is_empty());
-        assert!(!w300.surface_rail_stops().is_empty());
+        // Exercise the fitted network and the legacy rail fallback. Fit
+        // local RV pitches in reverse order, including every shared border.
+        let mut w215 = RegionalWorld::new(42).expect("v215 world");
+        let mut w300 = RegionalWorld::new_v2(42).expect("v300 world");
+        for world in [&mut w215, &mut w300, &mut w400] {
+            let expected = world.rv_sites().to_vec();
+            assert!(!expected.is_empty());
+            let mut visits = std::collections::BTreeMap::new();
+            for site in &expected {
+                for dx in [-4, 4] {
+                    for dy in [-4, 4] {
+                        let chunk = Point::new(site.center.x + dx, site.center.y + dy).chunk();
+                        let local = visits
+                            .entry(chunk)
+                            .or_insert_with(|| world.rv_sites_in_chunk(chunk));
+                        assert!(local.contains(site));
+                    }
+                }
+            }
+            let spawn = world.spawn();
+            for offset in [0, 18, 100, 179] {
+                let chunk = Point::new(spawn.x + offset, spawn.y + 12).chunk();
+                visits
+                    .entry(chunk)
+                    .or_insert_with(|| world.rv_sites_in_chunk(chunk));
+            }
+            world.transit_hooks = Default::default();
+            assert!(!world.ferry_routes().is_empty());
+            assert!(!world.surface_rail_stops().is_empty());
+            if !world.surface_rail_stations().is_empty() {
+                assert_eq!(world.surface_rail_stops(), world.surface_rail_stations());
+                assert_eq!(
+                    world.surface_rail_showcase_segments(),
+                    world.surface_rail.segments()
+                );
+            }
+            for (chunk, pitches) in visits.into_iter().rev() {
+                assert_eq!(world.rv_sites_in_chunk(chunk), pitches);
+            }
+            assert_eq!(world.rv_sites(), expected);
+        }
 
         // Verify post-v215 bus loop stays strictly inside 2.50 m carriageway curb on straight berth legs.
         if let Some(loop300) = w300.bus_loops().next() {
@@ -6983,6 +7031,27 @@ mod tests {
     }
 
     #[test]
+    fn fresh_workspace_members_share_one_regional_cache() {
+        let root = std::env::temp_dir().join(format!("worldgen-layout-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let member = root.join("crates/worldgen");
+        let client = root.join("crates/client");
+        for dir in [&root, &member, &client] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), b"").unwrap();
+        }
+        assert_eq!(relative_region_cache_dir(&root), Path::new("local/cache"));
+        for dir in [&member, &client] {
+            assert_eq!(
+                relative_region_cache_dir(dir),
+                Path::new("../../local/cache")
+            );
+        }
+        assert!(!root.join("local").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn regional_cache_build_mode_and_failed_writes_are_isolated() {
         let dir = std::env::temp_dir().join(format!("region-staging-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("scratch folder");
@@ -7036,6 +7105,27 @@ mod tests {
         }
         assert!(!sample.is_empty());
         sample
+    }
+
+    // Cross each town in both directions. Central chunks alone miss rows
+    // that yielded their lots to sites placed later in generation.
+    fn assert_settled_frontages(fresh: &RegionalWorld, restored: &RegionalWorld) {
+        for &town in fresh.atlas().settlements().iter().take(12) {
+            let district = fresh.district(town);
+            let center = district.block_at(town.center).key;
+            for d in 1..=4 {
+                for (x, y) in [(d, 0), (-d, 0), (0, d), (0, -d)] {
+                    let block = district.block(Point::new(center.x + x, center.y + y));
+                    assert_eq!(
+                        fresh.live_lots_for_block(district, block, town),
+                        restored.live_lots_for_block(district, block, town),
+                        "frontages changed after reload in settlement {} block {:?}",
+                        town.id,
+                        block.key
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -7164,6 +7254,7 @@ mod tests {
             &dir,
         )
         .expect("warm v215 cache hit");
+        assert_settled_frontages(&w215_cold, &w215_warm);
         assert_eq!(sample_world_blake3(&w215_warm), h215_cold);
         assert_eq!(w215_warm.airports().len(), w215_cold.airports().len());
         assert_eq!(sampled_interiors(&w215_cold), sampled_interiors(&w215_warm));
@@ -7382,6 +7473,7 @@ mod tests {
             &dir,
         )
         .expect("v400 warm SLREGN03 hit");
+        assert_settled_frontages(&w, &w_warm);
 
         // 1. Non-grid bin-backed door/interior lookup & deterministic fixtures survive SLREGN03.
         let town = w.non_grid_towns().first().expect("non-grid town");

@@ -181,9 +181,11 @@ mod tests {
     fn atlas(rivers: &[RiverSegment], lakes: Vec<Lake>) -> RegionAtlas {
         let mut atlas = RegionAtlas {
             seed: 42,
-            pcg_v2: false,
-            macro_v2: false,
-            geology_v3: false,
+            mode: if lakes.is_empty() {
+                crate::region::AtlasMode::Classic
+            } else {
+                crate::region::AtlasMode::Lakes
+            },
             settlements: Vec::new(),
             road_links: Vec::new(),
             road_segments: Vec::new(),

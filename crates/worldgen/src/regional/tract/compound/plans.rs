@@ -327,7 +327,7 @@ pub(super) fn flats(
         flights,
         dwellings,
     );
-    room_fit::furnish(seed, &mut plan, false, true);
+    room_fit::furnish(seed, version, &mut plan, false, true);
     upper_home::fit_private_rooms(&mut plan);
     let [dx, dy] = frame.forward;
     upper_home::frontage::fit(&mut plan, &Default::default(), (-dx, -dy));

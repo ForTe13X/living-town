@@ -1,11 +1,10 @@
 //! Continue a swept inbound trunk into the town bay on its signed street.
-use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 
 use crate::Point;
 
 use super::{
-    CoachBay, RegionalWorld,
+    CoachBay,
     road::{self, RoadFit},
 };
 
@@ -21,8 +20,13 @@ const MAX_TRUNK_APPROACH: f64 = 105.;
 
 /// Join the true eastbound or rotated ingress to an eligible approach on an
 /// already swept, reversed trunk. No atlas cells are added or relabelled.
-pub(super) fn fit(world: &RegionalWorld, bay: &CoachBay, reversed: &RoadFit) -> Option<RoadFit> {
-    let district = world
+pub(super) fn fit(
+    pavement: &mut road::Pavement<'_>,
+    bay: &CoachBay,
+    reversed: &RoadFit,
+) -> Option<RoadFit> {
+    let district = pavement
+        .world
         .urban_districts()
         .iter()
         .find(|district| district.id == bay.bus)?;
@@ -46,7 +50,6 @@ pub(super) fn fit(world: &RegionalWorld, bay: &CoachBay, reversed: &RoadFit) -> 
                 })
         })
         .collect();
-    let mut elevations = FxHashMap::default();
     for index in (1..reversed.positions_mm.len())
         .rev()
         .take(TRUNK_TAIL_SAMPLES)
@@ -83,21 +86,18 @@ pub(super) fn fit(world: &RegionalWorld, bay: &CoachBay, reversed: &RoadFit) -> 
                 frame.position([corner, street_center]),
                 frame.position([shift, street_center]),
             ];
-            let Ok(turn) = road::fit_turn(&spine, |point| {
-                road::read_surface(world, &mut elevations, point)
-            }) else {
+            let Ok(turn) = road::fit_turn(&spine, |point| pavement.read(point)) else {
                 continue;
             };
-            let Some(approach) = merge(&frame, shift, street_center, |point| {
-                road::read_surface(world, &mut elevations, point)
-            }) else {
+            let Some(approach) = merge(&frame, shift, street_center, |point| pavement.read(point))
+            else {
                 continue;
             };
-            let Ok(branch) = road::join_fits(world, &turn, &approach) else {
+            let Ok(branch) = pavement.join(&turn, &approach) else {
                 continue;
             };
             let prefix = reversed.portion(0..=index)?;
-            if let Ok(joined) = road::join_fits(world, &prefix, &branch) {
+            if let Ok(joined) = pavement.join(&prefix, &branch) {
                 return Some(joined);
             }
         }

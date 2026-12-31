@@ -279,9 +279,12 @@ impl District {
                 {
                     return;
                 }
+                // Every still-open walk-in slot must be filled. Give all of
+                // that work to the pool at once so large sites can overlap
+                // the rest of the district. Probe small batches beyond it.
                 let take = remaining
                     .len()
-                    .min((WALK_IN_PLANS.saturating_sub(self.interiors.len())).clamp(32, 128));
+                    .min(WALK_IN_PLANS.saturating_sub(self.interiors.len()).max(32));
                 let (batch, tail) = remaining.split_at(take);
                 remaining = tail;
                 let open = self.interiors.len() < WALK_IN_PLANS;

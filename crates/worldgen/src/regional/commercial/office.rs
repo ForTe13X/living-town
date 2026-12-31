@@ -47,9 +47,11 @@ impl StaffAccesses {
     ) -> Option<Arc<Vec<StaffSite>>> {
         self.0.fit((town.id, block.key), || {
             let sites = commercial.block(world, district, block, town)?;
-            let offices = sites
+            let mut offices = sites
                 .iter()
-                .filter(|site| site.detail.purpose == CommercialUse::ServiceOffice);
+                .filter(|site| site.detail.purpose == CommercialUse::ServiceOffice)
+                .peekable();
+            offices.peek()?;
             let prior = world.side_streets.as_ref()?;
             let originals = prior.original_frontages(world, district, block, town);
             let cottages = prior.cottages(world, district, block, town);

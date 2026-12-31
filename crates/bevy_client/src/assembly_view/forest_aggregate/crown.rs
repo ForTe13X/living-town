@@ -33,9 +33,10 @@ impl CoverMap {
         self.0.push(weights);
     }
 
-    pub(in crate::assembly_view) fn skirt(&mut self, a: usize, b: usize) {
+    pub(in crate::assembly_view) fn edge_pair(&mut self, a: usize, b: usize, t: f32) {
         let (a, b) = (self.0[a], self.0[b]);
-        self.0.extend([a, b, b, a]);
+        let weights = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+        self.0.extend([weights; 2]);
     }
 
     // Other terrain, roads and water can be appended on either side of the
@@ -123,7 +124,9 @@ impl Crown {
                 out.sheet = if self.radius > self.height {
                     4 + 2 * u32::from(self.conifer) + (pick & 1)
                 } else if self.conifer {
-                    8 + (pick & 3)
+                    // The two projections can differ in detail while keeping
+                    // the same crown habit and height of the lowest whorl.
+                    8 + (variant & 2) + (pick & 1)
                 } else {
                     pick & 3
                 };
@@ -153,7 +156,13 @@ impl Crown {
         // Relief alone spans the entire height down to the downhill skirt.
         out.sheet = 12 + 2 * u32::from(self.conifer) + (variant & 1);
         let rim = out.batch.positions.len() as u32;
-        let altitude = if self.conifer { 0.39 } else { 0.62 };
+        let altitude = if !self.conifer {
+            0.62
+        } else if variant & 2 == 0 || self.radius > self.height {
+            0.39
+        } else {
+            0.53
+        };
         let rise = (self.radius * 0.23).min(self.height * 0.10);
         let anchor = if relief {
             root

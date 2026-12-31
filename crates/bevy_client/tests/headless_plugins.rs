@@ -1,12 +1,14 @@
 //! Headless integration tests verifying composable plugins, ambiguity-free schedules,
 //! restore/epoch semantics, bounded async streaming, loading overlay, and adapter diagnostics.
 
-use bevy::app::ScheduleRunnerPlugin;
+mod support;
+
 use bevy::camera::Exposure;
 use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
 use bevy::pbr::DistanceFog;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
+use bevy_client::headless_minimal_plugins;
 use bevy_client::{
     AdapterCatalog, AdapterCheckPlugin, AdapterDiagnostic, AdapterSummary, AssemblyViewPlugin,
     AudioPlugin, ChunkTaskKey, ClientPlugins, Expedition, GameplayPlugin, HudPlugin,
@@ -46,7 +48,7 @@ use worldgen::regional::RegionalWorld;
 
 fn build_headless_client_app(world_seed: u64) -> App {
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut app);
     configure_sim_sets(&mut app);
     app.insert_resource(Expedition::test_instance(Sandbox::new(world_seed)))
@@ -80,7 +82,7 @@ fn plugins_initialize_and_tick_under_minimal_plugins() {
 #[test]
 fn update_schedule_has_zero_conflicting_ambiguities() {
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut app);
     app.insert_resource(Expedition::test_instance(Sandbox::new(42)));
     app.add_plugins(ClientPlugins {
@@ -132,7 +134,7 @@ fn save_and_f9_restore_advance_epochs_and_bound_visited_chunks() {
     save_world(&sandbox, &save_path).unwrap();
 
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    app.add_plugins(headless_minimal_plugins());
     let mut expedition = Expedition::test_instance(sandbox);
     expedition.save_path = save_path;
     expedition.visited = visited;
@@ -291,7 +293,7 @@ fn missing_wgpu_adapter_diagnostic_errors_without_fallback_and_lists_available()
     // Without --allow-adapter-fallback: must fail with diagnostic listing all available adapters.
     let mut strict_app = App::new();
     strict_app
-        .add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()))
+        .add_plugins(headless_minimal_plugins())
         .insert_resource(catalog.clone())
         .add_plugins(AdapterCheckPlugin {
             allow_fallback: false,
@@ -310,7 +312,7 @@ fn missing_wgpu_adapter_diagnostic_errors_without_fallback_and_lists_available()
     // With --allow-adapter-fallback: succeeds cleanly.
     let mut fallback_app = App::new();
     fallback_app
-        .add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()))
+        .add_plugins(headless_minimal_plugins())
         .insert_resource(catalog)
         .add_plugins(AdapterCheckPlugin {
             allow_fallback: true,
@@ -327,7 +329,7 @@ fn missing_wgpu_adapter_diagnostic_errors_without_fallback_and_lists_available()
 #[test]
 fn non_blocking_loading_overlay_renders_first_frame_while_world_builds_async() {
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut app);
     configure_sim_sets(&mut app);
     app.insert_resource(PendingWorldBuild::spawn(|| {
@@ -368,20 +370,13 @@ fn non_blocking_loading_overlay_renders_first_frame_while_world_builds_async() {
 
 #[test]
 fn async_loading_with_full_client_plugins_does_not_panic_before_expedition_ready() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    let release_world = Arc::new(AtomicBool::new(false));
-    let worker_gate = Arc::clone(&release_world);
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    // Dropping the sender on a failed assertion also releases the worker.
+    let (release_world, worker_gate) = std::sync::mpsc::channel();
+    app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut app);
     app.insert_resource(PendingWorldBuild::spawn(move || {
-        while !worker_gate.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        worker_gate.recv().map_err(|err| err.to_string())?;
         Ok(Expedition::test_instance(Sandbox::new(42)))
     }))
     .add_plugins((
@@ -400,7 +395,7 @@ fn async_loading_with_full_client_plugins_does_not_panic_before_expedition_ready
     app.update();
     assert!(!app.world().contains_resource::<Expedition>());
 
-    release_world.store(true, Ordering::Release);
+    release_world.send(()).expect("world builder waiting");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !app.world().resource::<LoadingState>().ready && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -416,13 +411,12 @@ fn async_loading_with_full_client_plugins_does_not_panic_before_expedition_ready
 
 #[test]
 fn distant_lod_streams_ring2_and_ring3_headlessly_on_v300_region() {
-    let handle = std::thread::spawn(|| Sandbox::new_region_v2(42).expect("async v300 world"));
-    let region_sandbox = Sandbox::new_region_v2(42).expect("v300 region sandbox");
+    let region_sandbox = support::region_v2();
     let player = region_sandbox.player();
-    let async_world = std::sync::Arc::new(handle.join().expect("async world thread"));
+    let async_world = std::sync::Arc::new(support::region_v2());
 
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut app);
     app.insert_resource(Expedition::test_instance(region_sandbox))
         .add_plugins(ClientPlugins {
@@ -819,7 +813,7 @@ fn interact_hud_panel_executes_dialogue_and_formats_routines_and_utilities() {
     assert!(body.contains("Media:"), "{body}");
 
     // Pure formatting + NPC dialogue execution roundtrip via Sandbox.
-    let mut world = Sandbox::new_region_v2(42).expect("region v2");
+    let mut world = support::region_v2();
     world.set_clock_minute_of_day(9 * 60);
     let util_str = format_clock_and_utilities(&world);
     let need_str = format_needs_and_routine(&world);
@@ -884,7 +878,7 @@ fn unified_fauna_pool_renders_pasture_and_wildlife_without_duplication() {
     })
     .expect("regional livestock farm");
     let mut farm_app = App::new();
-    farm_app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+    farm_app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut farm_app);
     farm_app
         .insert_resource(Expedition::test_instance(farm_world))

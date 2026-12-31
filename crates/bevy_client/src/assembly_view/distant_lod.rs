@@ -1602,7 +1602,6 @@ pub fn build_distant_cell_cpu_with_options(
     let n = (size / step) as usize; // 8
     let stride = n + 1; // 9
 
-    let geology_v3 = region.features().geology_v3;
     let grid = ground::Grid::survey(
         region,
         cell_origin,
@@ -1619,80 +1618,45 @@ pub fn build_distant_cell_cpu_with_options(
     } else {
         FxHashSet::default()
     };
+    let owner = |gx: i32, gz: i32| {
+        Point::new(
+            cell_origin.x + gx * step + step / 2,
+            cell_origin.y + gz * step + step / 2,
+        )
+        .chunk()
+    };
     for gz in 0..n {
-        let qz = cell_origin.y + gz as i32 * step + step / 2;
         for gx in 0..n {
-            let qx = cell_origin.x + gx as i32 * step + step / 2;
-            if !excluded_set.is_empty() && excluded_set.contains(&Point::new(qx, qz).chunk()) {
+            let (x, z) = (gx as i32, gz as i32);
+            let cut = !excluded_set.is_empty();
+            if cut && excluded_set.contains(&owner(x, z)) {
                 continue;
             }
-            let i00 = base_idx + (gz * stride + gx) as u32;
-            let i10 = i00 + 1;
-            let i01 = i00 + stride as u32;
-            let i11 = i01 + 1;
-            batch.indices.extend([i00, i01, i11, i00, i11, i10]);
-        }
-    }
-    // v20 Ring-2 steep-cliff seam skirt: drop a clean -14 m vertical bedrock lip along any edge
-    // bordering an excluded Ring-1 chunk in geology_v3 so 45 deg+ alpine/canyon seams stay sealed.
-    if geology_v3 && key.ring == LodRing::Ring2 && !excluded_set.is_empty() {
-        let is_excluded = |gx: i32, gz: i32| -> bool {
-            let qx = cell_origin.x + gx * step + step / 2;
-            let qz = cell_origin.y + gz * step + step / 2;
-            excluded_set.contains(&Point::new(qx, qz).chunk())
-        };
-        let mut emit_skirt_edge = |a_idx: usize, b_idx: usize| {
-            let pa = batch.positions[base_idx as usize + a_idx];
-            let pb = batch.positions[base_idx as usize + b_idx];
-            let ca = batch.colors[base_idx as usize + a_idx];
-            let cb = batch.colors[base_idx as usize + b_idx];
-            let na = batch.normals[base_idx as usize + a_idx];
-            let nb = batch.normals[base_idx as usize + b_idx];
-            let v0 = batch.positions.len() as u32;
-            batch.positions.extend([
-                pa,
-                pb,
-                [pb[0], pb[1] - 14.0, pb[2]],
-                [pa[0], pa[1] - 14.0, pa[2]],
-            ]);
-            batch.normals.extend([na, nb, nb, na]);
-            batch.colors.extend([ca, cb, cb, ca]);
-            cover_map.skirt(base_idx as usize + a_idx, base_idx as usize + b_idx);
-            batch.indices.extend([
-                v0,
-                v0 + 1,
-                v0 + 2,
-                v0,
-                v0 + 2,
-                v0 + 3,
-                v0,
-                v0 + 2,
-                v0 + 1,
-                v0,
-                v0 + 3,
-                v0 + 2,
-            ]);
-        };
-        for gz in 0..n {
-            for gx in 0..n {
-                if is_excluded(gx as i32, gz as i32) {
-                    continue;
-                }
-                let i00 = gz * stride + gx;
-                let i10 = i00 + 1;
-                let i01 = i00 + stride;
-                let i11 = i01 + 1;
-                if is_excluded(gx as i32, gz as i32 - 1) {
-                    emit_skirt_edge(i00, i10);
-                }
-                if is_excluded(gx as i32, gz as i32 + 1) {
-                    emit_skirt_edge(i01, i11);
-                }
-                if is_excluded(gx as i32 - 1, gz as i32) {
-                    emit_skirt_edge(i00, i01);
-                }
-                if is_excluded(gx as i32 + 1, gz as i32) {
-                    emit_skirt_edge(i10, i11);
+            let nw = base_idx + (gz * stride + gx) as u32;
+            let sw = nw + stride as u32;
+            let (ne, se) = (nw + 1, sw + 1);
+            batch.indices.extend([nw, sw, se, nw, se, ne]);
+            if !cut {
+                continue;
+            }
+
+            // Each open quad owns its edges against the resident cutout,
+            // including the ones on the far side of a macro-cell boundary.
+            for (neighbor, ends) in [
+                (owner(x, z - 1), [nw, ne]),
+                (owner(x, z + 1), [sw, se]),
+                (owner(x - 1, z), [nw, sw]),
+                (owner(x + 1, z), [ne, se]),
+            ] {
+                if excluded_set.contains(&neighbor) {
+                    let surface = region.terrain_surface(neighbor);
+                    let offset = ground_rel(cell_origin, neighbor.origin());
+                    ground::join_edge(&mut batch, &mut cover_map, ends, surface.is_some(), |p| {
+                        let local = p + offset;
+                        surface
+                            .as_ref()
+                            .map_or(0., |s| s.elevation_m(local.x, local.z))
+                    });
                 }
             }
         }

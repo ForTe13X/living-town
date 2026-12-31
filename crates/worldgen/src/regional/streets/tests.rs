@@ -92,6 +92,93 @@ fn street_cars_keep_one_owner_and_clear_entrances_on_both_sides_of_seams() {
     }
 }
 
+/// Cross-check the survey against the full fitted building authority, including
+/// storefronts that share an address but open into the next street chunk.
+fn check_thresholds(world: &RegionalWorld, coord: ChunkCoord, pinned: Option<Point>) -> usize {
+    let mut expected = Vec::new();
+    let mut shops = 0;
+    for plan in world.active_buildings_in_chunk(coord, pinned) {
+        if plan.door.chunk() == coord {
+            expected.push(plan.door);
+        }
+        if let Some(shop) = plan.storefront
+            && shop.entrance.chunk() == coord
+        {
+            expected.push(shop.entrance);
+            shops += 1;
+        }
+    }
+    let mut surveyed = Vec::new();
+    world.visit_grid_thresholds(coord, pinned, |p| surveyed.push(p));
+    expected.sort_unstable();
+    surveyed.sort_unstable();
+    assert_eq!(surveyed, expected, "{coord:?} pin {pinned:?}");
+    shops
+}
+
+#[test]
+fn door_survey_matches_fitted_districts() {
+    for seed in [42, 573114] {
+        let world =
+            RegionalWorld::load_or_build_cached(seed, crate::PCG_V2_REGION_GENERATOR_VERSION)
+                .expect("grid districts");
+        let mut shops = 0;
+        for town in world
+            .atlas()
+            .settlements()
+            .iter()
+            .filter(|s| s.kind >= crate::regional::SettlementKind::Town)
+            .take(3)
+        {
+            let center = town.center.chunk();
+            for dx in -2..=2 {
+                for dy in -2..=2 {
+                    shops += check_thresholds(
+                        &world,
+                        ChunkCoord::new(center.x + dx, center.y + dy),
+                        None,
+                    );
+                }
+            }
+        }
+        assert!(shops > 0, "storefronts missing for {seed}");
+    }
+}
+
+#[test]
+fn grid_level_crossings_follow_built_roads_even_where_the_atlas_line_diverges() {
+    for seed in [42, 573114] {
+        let w = RegionalWorld::load_or_build_cached(seed, crate::PCG_V2_REGION_GENERATOR_VERSION)
+            .expect("regional rail");
+        let mut tested = 0;
+        // Discover actual intersections, including ballast alongside the rails.
+        for link in w.atlas().roads() {
+            let Some(road) = w.road_link_route(link.from, link.to) else {
+                continue;
+            };
+            for p in road {
+                if w.surface_rail_role_at(p).is_none()
+                    || w.surface_rail_stations().iter().any(|s| s.contains(p, 1))
+                    || w.atlas().sample(p).is_none_or(|s| s.road.is_some())
+                    || w.street_reserved_by_megaproject(f64::from(p.x), f64::from(p.y))
+                    || w.airport_at(p).is_some()
+                {
+                    continue;
+                }
+                assert!(
+                    !w.is_restricted_vehicle_zone(p),
+                    "seed {seed} crossing {p:?}"
+                );
+                tested += 1;
+            }
+            if tested >= 8 {
+                break;
+            }
+        }
+        assert!(tested > 0, "no displaced crossings exercised for {seed}");
+    }
+}
+
 #[test]
 fn regional_frontages_respect_real_doors_and_reserve_cross_chunk_paths() {
     for seed in [42, 573114, 99173] {
@@ -121,6 +208,7 @@ fn regional_frontages_respect_real_doors_and_reserve_cross_chunk_paths() {
         let mut seams = 0;
         let now = std::time::Instant::now();
         for &(min, id, pose) in &entrances {
+            check_thresholds(&world, pose.0.chunk(), Some(id));
             let plan = world.street_plan(min.chunk(), Some(id));
             let site = plan
                 .frontages

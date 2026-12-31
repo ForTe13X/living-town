@@ -1,6 +1,6 @@
 //! Comprehensive PCG v2 (`P3.1`–`P3.6`) exit-gate integration tests.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use worldgen::{
     BuildingKind, CHUNK_SIZE, ChunkCoord, CivicArchetypeKind, Feature, FixtureKind,
@@ -12,6 +12,20 @@ use worldgen::{
     regional::{FoundationKind, RegionalWorld, ShopGoods, StageDag, WorldFeatures},
     storeys::FloorEdgeKind,
 };
+
+// Build each seed from source once. The checks share the immutable map
+// and keep their searches, RNG samples and assertions independent.
+static PARITY: LazyLock<RegionalWorld> = LazyLock::new(|| county(731));
+
+fn county(seed: u64) -> RegionalWorld {
+    RegionalWorld::new_v2(seed).expect("v300 world")
+}
+
+fn counties() -> impl Iterator<Item = &'static RegionalWorld> {
+    static FIRST: LazyLock<RegionalWorld> = LazyLock::new(|| county(42));
+    static LAST: LazyLock<RegionalWorld> = LazyLock::new(|| county(20261117));
+    [&FIRST, &PARITY, &LAST].into_iter().map(LazyLock::force)
+}
 
 fn det_mix(seed: u64, i: u64) -> u64 {
     let mut z = seed ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -25,10 +39,8 @@ fn p3_1_unified_tile_chunk_parity_across_10000_samples_and_dag_validation() {
     let dag = StageDag::regional_siting().expect("regional stage DAG must validate");
     assert!(!dag.ordered().is_empty());
 
-    for world in [
-        RegionalWorld::new(42).expect("v215 world"),
-        RegionalWorld::new_v2(731).expect("v300 world"),
-    ] {
+    let legacy = RegionalWorld::new(42).expect("v215 world");
+    for world in [&legacy, LazyLock::force(&PARITY)] {
         let mut anchors: Vec<Point> = Vec::new();
         // Downtown / metro core
         anchors.push(world.spawn());
@@ -125,8 +137,8 @@ fn p3_1_unified_tile_chunk_parity_across_10000_samples_and_dag_validation() {
 
 #[test]
 fn p3_2_shawnee_hills_dem_grading_and_county_bridges() {
-    for seed in [42u64, 731, 20261117] {
-        let world = RegionalWorld::new_v2(seed).expect("v300 world");
+    for world in counties() {
+        let seed = world.seed();
         assert_eq!(world.version(), PCG_V2_REGION_GENERATOR_VERSION);
         assert_eq!(
             world.features(),
@@ -269,8 +281,8 @@ fn p3_2_shawnee_hills_dem_grading_and_county_bridges() {
 
 #[test]
 fn p3_3_priority_flood_dinf_hydrology_lakes_and_water_table() {
-    for seed in [42u64, 731, 20261117] {
-        let world = RegionalWorld::new_v2(seed).expect("v300 world");
+    for world in counties() {
+        let seed = world.seed();
         let atlas = world.atlas();
 
         // 1. Watershed runoff conservation check
@@ -339,8 +351,8 @@ fn p3_3_priority_flood_dinf_hydrology_lakes_and_water_table() {
 
 #[test]
 fn p3_4_climate_aspect_season_wiring() {
-    for seed in [42u64, 731, 20261117] {
-        let world = RegionalWorld::new_v2(seed).expect("v300 world");
+    for world in counties() {
+        let seed = world.seed();
         let north_pt = Point::new(-40_000, -240_000);
         let south_pt = Point::new(-40_000, 240_000);
 
@@ -384,7 +396,7 @@ fn p3_4_climate_aspect_season_wiring() {
             for dy in -2..=2 {
                 for dx in -2..=2 {
                     let cc = ChunkCoord::new(base.chunk().x + dx, base.chunk().y + dy);
-                    for item in flora_in_chunk_v2(&world, cc) {
+                    for item in flora_in_chunk_v2(world, cc) {
                         species.insert(item.species);
                     }
                 }
@@ -400,8 +412,8 @@ fn p3_4_climate_aspect_season_wiring() {
 
 #[test]
 fn p3_5_astar_rail_ew_lots_and_utilities() {
-    for seed in [42u64, 731, 20261117] {
-        let world = RegionalWorld::new_v2(seed).expect("v300 world");
+    for world in counties() {
+        let seed = world.seed();
 
         // 1. A* trunk roads produce curved multi-waypoint routes avoiding lakes
         let has_curved_trunk = world
@@ -470,11 +482,34 @@ fn p3_5_astar_rail_ew_lots_and_utilities() {
 
         // 4. [F8] Street utilities are collision-clear AND blocking utilities report ground_detail_blocks_at == true
         let mut utilities_found = Vec::new();
+        let layers = worldgen::regional::layer::LayerRegistry::standard();
+        let utilities = layers
+            .layers()
+            .iter()
+            .find(|l| l.id() == "utilities")
+            .expect("street utilities");
         let sc = world.spawn().chunk();
         for dy in -4..=4 {
             for dx in -4..=4 {
                 let cc = ChunkCoord::new(sc.x + dx, sc.y + dy);
-                utilities_found.extend(world.utilities_in_chunk(cc));
+                let fixtures = world.utilities_in_chunk(cc);
+                let blocking = fixtures
+                    .iter()
+                    .filter(|u| u.kind.blocks_ground())
+                    .map(|u| u.point)
+                    .collect::<BTreeSet<_>>();
+                let p = cc.origin();
+                for y in p.y..p.y + CHUNK_SIZE {
+                    for x in p.x..p.x + CHUNK_SIZE {
+                        let point = Point::new(x, y);
+                        assert_eq!(
+                            utilities.blocks_ground(world, point),
+                            blocking.contains(&point),
+                            "utility clearance {seed} {point:?}"
+                        );
+                    }
+                }
+                utilities_found.extend(fixtures);
             }
         }
         assert!(
@@ -528,8 +563,8 @@ fn p3_6_thin_edges_risers_ron_specs_civic_r2_venues_and_rural_fields() {
         Err(WorldgenConfigError::ParseError { .. })
     ));
 
-    for seed in [42u64, 731, 20261117] {
-        let world = RegionalWorld::new_v2(seed).expect("v300 world");
+    for world in counties() {
+        let seed = world.seed();
 
         // 2. [F1] & [F8] All 7 civic archetypes & all 5 R2 venues placed via RON + density_budgets.ron
         // with enclosed exterior perimeter FloorEdges AND Tile Feature::Wall / Feature::Door.
@@ -699,7 +734,7 @@ fn p3_6_thin_edges_risers_ron_specs_civic_r2_venues_and_rural_fields() {
         let eco = world.ecology_chunk(world.spawn().chunk());
         assert_eq!(
             eco.flora_v2,
-            flora_in_chunk_v2(&world, world.spawn().chunk())
+            flora_in_chunk_v2(world, world.spawn().chunk())
         );
 
         // 4. Quarter-section rural fields present

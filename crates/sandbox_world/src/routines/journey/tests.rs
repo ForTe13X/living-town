@@ -470,7 +470,12 @@ fn distant_walkers_react_between_decisions_to_urgency_or_a_blocked_step() {
 
 #[test]
 fn walkers_rejoin_beyond_an_occupied_row_without_displacing_its_users() {
-    for (seed, tier, minutes) in [(42, 0, 1), (573114, 1, 5), (99173, 2, 15)] {
+    for (seed, tier, minutes, changing_stop) in [
+        (42, 0, 1, false),
+        (573114, 1, 5, false),
+        (99173, 2, 15, false),
+        (573114, 0, 1, true),
+    ] {
         let mut w = Sandbox::new(seed);
         w.ensure_player_agent();
         w.tiers.set_routines_manage_needs(true);
@@ -517,6 +522,7 @@ fn walkers_rejoin_beyond_an_occupied_row_without_displacing_its_users() {
             .or_default()
             .transit_stall_ticks = 13;
         let mut distance = 0;
+        let mut trail = Vec::new();
         for tick in 1..=30 {
             w.mark_standing_room();
             for &(id, place) in &row {
@@ -527,14 +533,23 @@ fn walkers_rejoin_beyond_an_occupied_row_without_displacing_its_users() {
                 .get_kinematic_mut(walker)
                 .expect("walker position")
                 .tier = tier;
-            let mut request = trip(end, tick * minutes);
+            // Alternate two available stops behind the same queue. A new
+            // destination must not lure the walker back into the occupied row.
+            let stop = if changing_stop && before.point.x < base.x + 2 && ((tick - 1) / 3) % 2 == 1
+            {
+                at(2, 0)
+            } else {
+                end
+            };
+            let mut request = trip(stop, tick * minutes);
             request.ticks = minutes;
-            w.advance_journey(walker, request, |_, p| p == end);
+            w.advance_journey(walker, request, |_, p| p == stop);
             w.step_crowd_tiers(tick.is_multiple_of(2));
             for &(id, p) in &row {
                 assert_eq!(w.agent_position(id), p);
             }
             let now = w.agent_position(walker);
+            trail.push(now.point);
             let moved = before.point.x.abs_diff(now.point.x) + before.point.y.abs_diff(now.point.y);
             assert!(u64::from(moved) <= minutes);
             distance += moved;
@@ -543,7 +558,11 @@ fn walkers_rejoin_beyond_an_occupied_row_without_displacing_its_users() {
                 break;
             }
         }
-        assert_eq!(w.agent_position(walker), end, "{seed} tier {tier}");
+        assert_eq!(
+            w.agent_position(walker),
+            end,
+            "{seed} tier {tier} {trail:?}"
+        );
         assert_eq!(
             w.agent_routine(walker)
                 .expect("retained route")

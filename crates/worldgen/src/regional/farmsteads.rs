@@ -20,7 +20,8 @@ use crate::{
 use super::{
     GROUNDED_NATURE_REGION_GENERATOR_VERSION, REFINED_GARDEN_REGION_GENERATOR_VERSION,
     RegionalWorld,
-    roads::{Leg, bin_at as road_bin},
+    county_joins::CountyJoins,
+    roads::{Leg, StitchedRoads, bin_at as road_bin},
 };
 
 const BIN_METRES: i32 = 256;
@@ -96,7 +97,8 @@ impl FarmsteadAtlas {
     pub(super) fn new(
         atlas: &RegionAtlas,
         work_courts: bool,
-        road_is_reserved: impl Fn(Point) -> bool + Sync,
+        streets: Option<&StitchedRoads>,
+        joins: Option<&CountyJoins>,
     ) -> Self {
         let local_half_width = RoadClass::Local.half_width_metres();
         let nearby_county_roads = |bounds: Rect| -> Vec<Leg> {
@@ -113,12 +115,25 @@ impl FarmsteadAtlas {
         let try_bearing =
             |access: Point, bearing: u8| -> Option<(FarmParcel, Option<FarmWorkCourt>)> {
                 let parcel = FarmParcel::new(atlas.seed(), access, bearing);
+                // Fetch intersecting road bins once per parcel. The lawn,
+                // driveway, shed and optional court share the same reservation.
+                let reserved: Vec<_> = covered_bins(parcel.bounds, road_bin)
+                    .flat_map(|bin| {
+                        streets
+                            .into_iter()
+                            .flat_map(move |r| r.legs_in_bin(bin))
+                            .chain(joins.into_iter().flat_map(move |r| r.legs_in_bin(bin)))
+                    })
+                    .filter(|leg| {
+                        corridor_bounds(*leg).intersects(parcel.bounds.min, parcel.bounds.max)
+                    })
+                    .collect();
                 let nearby_roads = nearby_county_roads(parcel.bounds);
-                if !parcel.fits(atlas, &road_is_reserved, &nearby_roads) {
+                if !parcel.fits(atlas, &reserved, &nearby_roads) {
                     return None;
                 }
                 let court = work_courts
-                    .then(|| work_court::fit(&parcel, atlas, &road_is_reserved, &nearby_roads))
+                    .then(|| work_court::fit(&parcel, atlas, &reserved, &nearby_roads))
                     .flatten();
                 Some((parcel, court))
             };
@@ -495,12 +510,7 @@ impl FarmParcel {
         Some(FarmTile { terrain, feature })
     }
 
-    fn fits(
-        &self,
-        atlas: &RegionAtlas,
-        road_is_reserved: &impl Fn(Point) -> bool,
-        county_roads: &[Leg],
-    ) -> bool {
+    fn fits(&self, atlas: &RegionAtlas, reserved: &[Leg], county_roads: &[Leg]) -> bool {
         let Some(grade) = atlas
             .sample(self.site().yard)
             .filter(|sample| matches!(sample.land_use, LandUse::Cropland | LandUse::Pasture))
@@ -508,20 +518,32 @@ impl FarmParcel {
         else {
             return false;
         };
-        // Validate every stamped cell. Only the driveway's first metres may
-        // meet the source road. Furnishings and roof plans therefore never
-        // overhang a clipped foundation.
-        // The farmhouse, its walk, and the garden are enclosed by the lawn.
+        // Accept the grade as a group only when the entire footprint is
+        // within tolerance. Boundary cases retain every stamped-cell check.
+        let last = Point::new(self.bounds.max.x - 1, self.bounds.max.y - 1);
+        let grade_clear = atlas
+            .rural_grade_bounds(self.bounds.min, last)
+            .is_some_and(|bounds| bounds.into_iter().all(|height| height.abs_diff(grade) <= 4));
+        // Only the driveway's first metres may meet the source county road.
+        let county_reaches_yard = county_roads.iter().any(|leg| {
+            self.frame.local(leg.from).y.max(self.frame.local(leg.to).y) + leg.half_width > 5
+        });
+        if grade_clear && reserved.is_empty() && !county_reaches_yard {
+            return true;
+        }
         for local in [self.drive, self.apron, self.lawn, self.shed.shell]
             .into_iter()
             .flat_map(points)
         {
             let point = self.frame.world(local);
-            if !atlas
-                .rural_cover(point)
-                .is_some_and(|(land_use, h)| land_use != LandUse::Wetland && h.abs_diff(grade) <= 4)
-                || road_is_reserved(point)
-                || (local.y > 5 && county_roads.iter().any(|leg| leg.covers(point)))
+            if (!grade_clear
+                && !atlas.rural_cover(point).is_some_and(|(land_use, h)| {
+                    land_use != LandUse::Wetland && h.abs_diff(grade) <= 4
+                }))
+                || reserved.iter().any(|leg| leg.covers(point))
+                || (county_reaches_yard
+                    && local.y > 5
+                    && county_roads.iter().any(|leg| leg.covers(point)))
             {
                 return false;
             }
@@ -721,7 +743,7 @@ mod tests {
     #[test]
     fn working_farmstead_plans_connect_to_county_roads_across_chunks() {
         let atlas = RegionAtlas::new(731);
-        let farms = FarmsteadAtlas::new(&atlas, false, |_| false);
+        let farms = FarmsteadAtlas::new(&atlas, false, None, None);
         assert!(
             (15_000..55_000).contains(&farms.sites().len()),
             "{}",
@@ -745,7 +767,12 @@ mod tests {
             assert!(atlas.county_road(site.access));
             assert_eq!(farms.tile(site.access).unwrap().terrain, Terrain::Road);
             assert_eq!(farms.tile(site.yard).unwrap().terrain, Terrain::Pavement);
-            assert!(!parcel.fits(&atlas, &|point| point == site.house, &[]));
+            let blocked = Leg {
+                from: site.house,
+                to: site.house,
+                half_width: 1,
+            };
+            assert!(!parcel.fits(&atlas, &[blocked], &[]));
             facings.insert(parcel.frame.facing);
             let reached = reachable(&farms, site.access);
             for (door, kind) in [
@@ -800,7 +827,7 @@ mod tests {
         let mut split_garden = false;
         for seed in [42, 731] {
             let atlas = RegionAtlas::new(seed);
-            let farms = FarmsteadAtlas::new(&atlas, false, |_| false);
+            let farms = FarmsteadAtlas::new(&atlas, false, None, None);
             assert!(farms.parcels.len() > 100);
             for parcel in farms.parcels.iter().step_by(211) {
                 let garden = parcel.garden;

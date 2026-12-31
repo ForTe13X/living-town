@@ -2941,53 +2941,28 @@ pub(crate) struct LivingSoundscape {
 
 impl LivingSoundscape {
     fn observe(&mut self, expedition: &mut Expedition) {
-        use sandbox_world::{
-            WeatherKind, agents::atomic_code as ac, routines::atomic::MediaChannel,
-        };
+        use sandbox_world::{WeatherKind, routines::atomic::MediaChannel};
         let tick = expedition.world.inhabitant_tick();
-        let protagonist_id = expedition.world.active_protagonist_id();
-        let (routine_atomic, media) =
-            expedition
-                .world
-                .agent_routine(protagonist_id)
-                .map_or((None, None), |r| {
-                    (
-                        r.active_atomic.as_ref().map(|a| a.kind),
-                        Some(r.media.channel),
-                    )
-                });
-        let store_code = expedition
+        let action = super::home_activity::PlayerAction::live(&expedition.world);
+        let atomic = action.kind;
+        let effective_code = action.code;
+        let media = expedition
             .world
-            .agent_store()
-            .current_atomic_of(protagonist_id);
-        let fixture_kind = expedition.world.player_active_fixture_action();
-        let effective_code = if store_code != ac::NONE {
-            store_code
-        } else if let Some(kind) = fixture_kind {
-            kind.atomic_code()
-        } else if let Some(kind) = routine_atomic {
-            ac::from_atomic_kind(kind)
-        } else {
-            ac::NONE
-        };
-        let atomic = routine_atomic
-            .or_else(|| super::home_activity::atomic_code_to_kind(store_code))
-            .or_else(|| fixture_kind.map(super::home_activity::player_fixture_kind_to_atomic));
+            .agent_routine(expedition.world.active_protagonist_id())
+            .map(|r| r.media.channel);
 
         let atomic_changed = atomic != self.last_atomic || effective_code != self.last_atomic_code;
         let foley_due = self
             .last_foley_tick
             .is_none_or(|prev| tick.saturating_sub(prev) >= 2);
-        if (atomic_changed || foley_due) && (effective_code != ac::NONE || atomic.is_some()) {
-            let cue = if effective_code != ac::NONE {
-                super::home_activity::atomic_code_to_cue(effective_code, atomic_changed)
-            } else {
-                atomic.and_then(|k| super::home_activity::atomic_to_cue(k, atomic_changed))
-            };
-            if let Some(cue) = cue {
+        if (atomic_changed || foley_due)
+            && let Some(cue) = action.cue(atomic_changed)
+        {
+            // Ordinary interaction already queues its first cue on the input frame.
+            if !expedition.sounds.iter().any(|s| s.cue == cue) {
                 super::sound(expedition, cue);
-                self.last_foley_tick = Some(tick);
             }
+            self.last_foley_tick = Some(tick);
         }
         self.last_atomic = atomic;
         self.last_atomic_code = effective_code;

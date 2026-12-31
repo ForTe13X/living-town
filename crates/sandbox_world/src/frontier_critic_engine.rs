@@ -3044,33 +3044,30 @@ pub fn evaluate_v48_gameplay_and_gap_closure_gates(
     (checks, gameplay)
 }
 
-/// S56, S58, and S64 need an independently readable frozen `v215` atlas reference on disk.
+/// Frozen v215 identity. Validate the current cache stamp first, then compare
+/// the portable atlas bytes against the original reference across builds.
+const FROZEN_ATLAS: &str = "3717faedb8f96c1d";
+
 fn reference_atlas_hash(path: &std::path::Path) -> String {
-    fn read_hash(path: &std::path::Path) -> Option<String> {
-        use std::io::Read;
-        const MAX: u64 = 64 * 1024 * 1024;
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || !(1..=MAX).contains(&meta.len()) {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        std::fs::File::open(path)
-            .ok()?
-            .take(MAX + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() as u64 == meta.len()).then(|| sha256_hex_prefix16(&bytes))
-    }
-    read_hash(path).unwrap_or_else(|| "unavailable".into())
+    worldgen::region::RegionAtlas::reference_bytes(path)
+        .map(|bytes| sha256_hex_prefix16(&bytes))
+        .unwrap_or_else(|_| "unavailable".into())
 }
 
-fn ensure_frozen_v215_reference_cached(repo_root: &std::path::Path) {
-    let cache_dir = repo_root.join("local/cache");
-    let cache_file = cache_dir.join("atlas-42-v215.bin");
-    if !cache_file.try_exists().unwrap_or(true) {
-        let _ =
-            worldgen::region::RegionAtlas::load_or_build_cached(42, true, true, 215, &cache_dir);
+fn frozen_atlas_hash(repo_root: &std::path::Path) -> String {
+    use worldgen::region::RegionAtlas;
+    let dir = repo_root.join("local/cache");
+    let path = RegionAtlas::cache_path(&dir, 42, 215);
+    if let Ok(bytes) = RegionAtlas::reference_bytes(&path) {
+        return sha256_hex_prefix16(&bytes);
     }
+    // A warm cache can be from a different generator build. Let the normal
+    // loader refresh it, then verify the file actually published on disk.
+    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return "unavailable".into();
+    }
+    let _ = RegionAtlas::load_or_build_cached(42, true, true, 215, &dir);
+    reference_atlas_hash(&path)
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 first 16 hex chars (used by `S56` to verify frozen `G6` `v215` atlas).
@@ -3453,14 +3450,12 @@ pub fn evaluate_v49_convergence_gates(seed: u64) -> Vec<CriticCheckItem> {
                 && a1_v215.settlements() == a2_v215.settlements()
                 && a1_v215.roads() == a2_v215.roads();
 
-            ensure_frozen_v215_reference_cached(&repo_root);
-            let cache_path = repo_root.join("local/cache/atlas-42-v215.bin");
-            let sha16 = reference_atlas_hash(&cache_path);
+            let sha16 = frozen_atlas_hash(&repo_root);
             (v300_ok, v215_ok, sum1.segments, sha16)
         }
         Err(_) => (false, false, 0, "pool_err".to_string()),
     };
-    let s56_ok = v300_parity_ok && v215_parity_ok && g6_sha16 == "3717faedb8f96c1d";
+    let s56_ok = v300_parity_ok && v215_parity_ok && g6_sha16 == FROZEN_ATLAS;
     let s56_score = if s56_ok { 99.0 } else { 32.0 };
 
     vec![
@@ -3626,9 +3621,7 @@ fn evaluate_v50_unification_and_urban_gates_with_world(
     } else {
         county_s58.segments > 50_000 && !w300.venues_v2().is_empty()
     };
-    ensure_frozen_v215_reference_cached(&repo_root);
-    let cache_path_s58 = repo_root.join("local/cache/atlas-42-v215.bin");
-    let g6_sha16_s58 = reference_atlas_hash(&cache_path_s58);
+    let g6_sha16_s58 = frozen_atlas_hash(&repo_root);
     let s58_ok = q010.enabled
         && q010.towns_covered >= 8
         && q010.spline_ribbon_count >= 32
@@ -3646,7 +3639,7 @@ fn evaluate_v50_unification_and_urban_gates_with_world(
         && q010.draw_budget.within_budget
         && (q010.draw_budget.ring3_horizon_span_m - worldgen::RING3_HORIZON_SPAN_M).abs() < 0.1
         && v300_exact_ok
-        && g6_sha16_s58 == "3717faedb8f96c1d"
+        && g6_sha16_s58 == FROZEN_ATLAS
         && cold_v300_s < 90.0;
     let s58_score = if s58_ok { 99.0 } else { 32.0 };
 
@@ -4101,8 +4094,7 @@ fn evaluate_v51_scale_crisis_dsp_and_rural_gates_with_world(
     let q011 = w300.q011_rural_interior_summary();
     let batches_24 = w300.town_streaming_batch_descriptors_24();
     let q011_s = t_q011.elapsed().as_secs_f64();
-    ensure_frozen_v215_reference_cached(&repo_root);
-    let g6_sha16_s64 = reference_atlas_hash(&repo_root.join("local/cache/atlas-42-v215.bin"));
+    let g6_sha16_s64 = frozen_atlas_hash(&repo_root);
     let q011_ok = q011.enabled
         && q011_s < 10.0
         && q011.towns_covered == 24
@@ -4119,7 +4111,7 @@ fn evaluate_v51_scale_crisis_dsp_and_rural_gates_with_world(
         && q011.all_can_round_corner_ok
         && batches_24.len() == 24
         && batches_24.iter().all(|b| b.merged_ring3_draw_calls <= 24)
-        && g6_sha16_s64 == "3717faedb8f96c1d";
+        && g6_sha16_s64 == FROZEN_ATLAS;
 
     let tick_stats = county.step_parallel_tick(focus_pt);
     let bpr = county.bytes_per_resident();
@@ -4756,8 +4748,7 @@ fn evaluate_v53_dining_treaties_cellars_and_hrtf_gates_with_world(
     let t_q011 = std::time::Instant::now();
     let q011 = w300.q011_rural_interior_summary();
     let q011_s = t_q011.elapsed().as_secs_f64();
-    ensure_frozen_v215_reference_cached(&repo_root);
-    let g6 = reference_atlas_hash(&repo_root.join("local/cache/atlas-42-v215.bin"));
+    let g6 = frozen_atlas_hash(&repo_root);
     let cellars_ok = q011.root_cellar_count == 48
         && q011.root_cellar_storage_socket_count == 96
         && q011.max_root_cellar_socket_error_mm < 0.001
@@ -4765,7 +4756,7 @@ fn evaluate_v53_dining_treaties_cellars_and_hrtf_gates_with_world(
         && q011.all_root_cellars_traversable
         && q011.pairwise_obb_overlaps == 0
         && q011_s < 10.0
-        && g6 == "3717faedb8f96c1d";
+        && g6 == FROZEN_ATLAS;
     let winter = WinterSnowDriftProfile::evaluate(22, -7.0, 0.65, 32.0, false, seed);
     let melt_ok = [110_u16, 200, 290].iter().all(|&d| {
         let p = WinterSnowDriftProfile::evaluate(d, 15.0, 0.5, 32.0, false, seed);
@@ -7060,7 +7051,7 @@ mod tests {
     }
 
     #[test]
-    fn v52_unified_120gate_critic_passes_all_120_gates() {
+    fn unified_critic_checks_all_148_gates() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mat_audit = audit_materials_and_overdraw_g6(&repo_root);
         let tele = VisualFrontierTelemetry {
@@ -7094,7 +7085,7 @@ mod tests {
                 let _ = std::fs::create_dir_all(parent);
             }
             let json = serde_json::to_string_pretty(&verdict).expect("serialize 7-pillar verdict");
-            std::fs::write(path, json).expect("write v51 136-gate critic json");
+            std::fs::write(path, json).expect("write unified critic report");
             if let Some(parent) = path.parent() {
                 let comp = crate::completion_metrics::evaluate_honest_project_completion();
                 let comp_json = serde_json::to_string_pretty(&comp)
@@ -7139,7 +7130,7 @@ mod tests {
         assert_eq!(sha256_hex_prefix16(b"abc"), "ba7816bf8f01cfea");
         assert!(
             verdict.all_38_gates_passed,
-            "Expected all 144 gates PASS: passed={}/{}, anim={:#?}, seamless={:#?}",
+            "Expected every gate to pass. Passed {}/{}, anim={:#?}, seamless={:#?}",
             verdict.total_passed,
             verdict.total_gates,
             verdict.animation.checks,
@@ -7183,7 +7174,7 @@ mod tests {
                     .map(|c| &c.evidence)
             );
         }
-        assert!(verdict.harmonic_balance_score >= 95.0);
+        assert!(verdict.harmonic_balance_score >= 96.0);
     }
 
     #[test]

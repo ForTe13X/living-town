@@ -30,6 +30,7 @@ mod refined;
 use foliage::{LeafKind, Leaves};
 
 const FORMS: usize = 3;
+const TREE_ANISOTROPY: u16 = 8;
 const CROWN_HALO: i32 = 6;
 const CROWN_TILE_SIDE: usize = (CHUNK_SIZE + 2 * CROWN_HALO) as usize;
 
@@ -197,7 +198,7 @@ fn tree_image(
             settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                 address_mode_u: address_mode,
                 address_mode_v: address_mode,
-                anisotropy_clamp: 8,
+                anisotropy_clamp: TREE_ANISOTROPY,
                 ..ImageSamplerDescriptor::linear()
             });
         })
@@ -1441,6 +1442,34 @@ mod tests {
         assert_eq!(step(5.5, 8., 1.), 3);
     }
 
+    fn check_spray_mapping(mesh: &Mesh) {
+        let Some(VertexAttributeValues::Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing leaf coordinates")
+        };
+        let indices = mesh.indices().unwrap().iter().collect::<Vec<_>>();
+        for (tri, ids) in mesh.triangles().unwrap().zip(indices.chunks_exact(3)) {
+            let [a, b, c] = tri.vertices;
+            let normal = (b - a).cross(c - a);
+            assert!(normal.y > 1e-6, "inverted leaf triangle");
+            let [s, t, u] = [0, 1, 2].map(|i| Vec2::from_array(uv[ids[i]]));
+            let (x, y) = (t - s, u - s);
+            let area = x.perp_dot(y).abs();
+            assert!(area > 0.);
+            // For the UV-to-mesh map, squared axis lengths divided by
+            // area give the longest-to-shortest stretch ratio plus its
+            // reciprocal. Keep that distortion inside the sampler's range.
+            let du = (b - a) * y.y - (c - a) * x.y;
+            let dv = (c - a) * x.x - (b - a) * y.x;
+            let stretch = (du.length_squared() + dv.length_squared()) / (area * normal.length());
+            let limit = f32::from(TREE_ANISOTROPY);
+            assert!(
+                stretch <= limit + limit.recip(),
+                "stretched leaf at {a:?} ({stretch})"
+            );
+        }
+    }
+
     #[test]
     fn mature_woodland_adds_crown_area_at_the_existing_tree_budget() {
         for kind in [CanopyKind::Oak, CanopyKind::Birch] {
@@ -1459,14 +1488,8 @@ mod tests {
                         assert_eq!(old.indices().unwrap().len(), new.indices().unwrap().len());
                         assert_eq!(old.count_vertices(), new.count_vertices());
                     }
-                    // Fitting a spray into the crown must never turn one
-                    // triangle upside down relative to its neighbours.
-                    for mesh in [&old_crown, &new_crown] {
-                        for triangle in mesh.triangles().expect("indexed crown") {
-                            let [a, b, c] = triangle.vertices;
-                            assert!((b - a).cross(c - a).y > 1e-6, "{kind:?} form {variant}");
-                        }
-                    }
+                    check_spray_mapping(&old_crown);
+                    check_spray_mapping(&new_crown);
                     let positions = |bark: &Mesh| {
                         let Some(VertexAttributeValues::Float32x3(vertices)) =
                             bark.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -1668,10 +1691,28 @@ mod tests {
             for variant in 0..FORMS {
                 for (lod, limit) in [Lod::Near, Lod::Mid, Lod::Far].into_iter().zip(budget) {
                     let (bark, crown) = refined::model(kind, variant, lod);
+                    check_spray_mapping(&crown);
                     let extent = projected_extent(&bark).max(projected_extent(&crown));
                     assert!(extent.x <= radius + 0.001 && extent.x > 0.85 * radius);
                     assert!(extent.y <= height + 0.001 && extent.y > 0.85 * height);
-                    assert!(bark.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
+                    let Some(VertexAttributeValues::Float32x3(normals)) =
+                        bark.attribute(Mesh::ATTRIBUTE_NORMAL)
+                    else {
+                        panic!("missing bark normals");
+                    };
+                    let Some(VertexAttributeValues::Float32x4(tangents)) =
+                        bark.attribute(Mesh::ATTRIBUTE_TANGENT)
+                    else {
+                        panic!("missing bark tangents");
+                    };
+                    assert_eq!(normals.len(), tangents.len());
+                    for (&n, &t) in normals.iter().zip(tangents) {
+                        let normal = Vec3::from_array(n);
+                        let tangent = Vec4::from_array(t);
+                        assert!(normal.is_normalized() && tangent.truncate().is_normalized());
+                        assert!(normal.dot(tangent.truncate()).abs() < 1e-5);
+                        assert_eq!(tangent.w, -1.);
+                    }
                     let triangles =
                         (bark.indices().unwrap().len() + crown.indices().unwrap().len()) / 3;
                     assert!(
@@ -2055,6 +2096,14 @@ impl Sprays {
                 *norm = blended.to_array();
             }
         }
+        let mut mesh = self.into_mesh();
+        let _ = mesh.generate_tangents();
+        mesh
+    }
+
+    // Tube meshes supply an orthonormal frame along the grain. Only leaves
+    // should inherit the dome normals and generated tangents above.
+    fn into_mesh(self) -> Mesh {
         let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
@@ -2064,7 +2113,6 @@ impl Sprays {
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv);
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.tints);
         mesh.insert_indices(Indices::U32(self.indices));
-        let _ = mesh.generate_tangents();
         mesh
     }
 }

@@ -6,8 +6,9 @@
 
 use crate::Sandbox;
 use crate::agents::{FLAG_ALIVE, FLAG_IN_TRANSIT};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use worldgen::{ChunkCoord, Point, Terrain};
+use worldgen::{ChunkCoord, Feature, Point, Terrain, Tile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +147,11 @@ fn facing_from_step(dx: i32, dy: i32, fallback: u8) -> u8 {
     }
 }
 
+pub(super) struct WildlifeSurvey {
+    center: Point,
+    sites: [Option<Point>; AnimalSpecies::ALL.len()],
+}
+
 impl Sandbox {
     pub fn fauna_agents(&self) -> &[AnimalAgent] {
         &self.fauna.animals
@@ -181,28 +187,29 @@ impl Sandbox {
     /// - Urban-tolerant commensals/pets (`Dog`, `Cat`, `Crow`, `Raccoon`, `Rodent`) stay strictly
     ///   outdoors and clear of building interiors, non-grid OBBs, features, water, and cellars.
     pub fn is_fauna_species_tile_allowed(&self, species: AnimalSpecies, pt: Point) -> bool {
+        self.fauna_site(species, pt, || self.tile(pt))
+    }
+
+    fn fauna_site(&self, species: AnimalSpecies, pt: Point, ground: impl FnOnce() -> Tile) -> bool {
         if !pt.in_bounds() {
             return false;
         }
         if species.flees_vehicles_and_player() {
-            return self.is_wild_fauna_tile_allowed(pt);
+            return self.wild_land_at(pt, ground);
         }
+        let tile = ground();
         if species.water_loving() {
-            let tile = self.tile(pt);
-            if tile.terrain == Terrain::Water && tile.feature.is_none() {
-                return true;
-            }
-            return self.is_wild_fauna_tile_allowed(pt);
+            return (tile.terrain == Terrain::Water && tile.feature.is_none())
+                || self.wild_land_at(pt, || tile);
         }
         // Urban-tolerant species: never inside buildings, non-grid OBBs, features, water, or cellars.
-        let tile = self.tile(pt);
         if tile.feature.is_some()
             || matches!(
                 tile.terrain,
                 Terrain::Water | Terrain::Floor | Terrain::Rock
             )
             || self.effective_building_id_at(pt).is_some()
-            || self.is_indoor_or_building_tile(pt)
+            || self.is_non_grid_door_or_interior(pt)
             || self.is_blocked_by_non_grid_building(pt)
         {
             return false;
@@ -230,8 +237,12 @@ impl Sandbox {
         true
     }
 
-    fn find_allowed_fauna_spawn(&self, species: AnimalSpecies, base: Point) -> Option<Point> {
-        if self.is_fauna_species_tile_allowed(species, base) {
+    fn fauna_spawn(center: Point, index: usize, accepts: impl Fn(Point) -> bool) -> Option<Point> {
+        let base = Point::new(
+            center.x + (index as i32 * 7) % 29 - 14,
+            center.y + (index as i32 * 11) % 29 - 14,
+        );
+        if accepts(base) {
             return Some(base);
         }
         // Deterministic expanding ring search so urban-core seeds place wild prey cleanly in
@@ -245,7 +256,7 @@ impl Sandbox {
                     _ => (ring - (step / 4) * (ring / 2), -ring),
                 };
                 let cand = Point::new(base.x + dx, base.y + dy);
-                if self.is_fauna_species_tile_allowed(species, cand) {
+                if accepts(cand) {
                     return Some(cand);
                 }
             }
@@ -253,18 +264,47 @@ impl Sandbox {
         None
     }
 
-    /// Deterministically seed wildlife across a local/regional area covering all 12 species,
-    /// enforcing [`Sandbox::is_wild_fauna_tile_allowed`] so zero wild fauna spawn indoors,
-    /// inside building cellars, or inside non-grid urban cores.
-    pub fn seed_wildlife_around(&mut self, center: Point) {
-        for (i, &species) in AnimalSpecies::ALL.iter().enumerate() {
-            let offset_x = ((i as i32 * 7) % 29) - 14;
-            let offset_y = ((i as i32 * 11) % 29) - 14;
-            let pt = Point::new(center.x + offset_x, center.y + offset_y);
-            if let Some(valid) = self.find_allowed_fauna_spawn(species, pt) {
-                self.fauna.spawn(species, valid, valid);
-            }
+    // The surface and building reserves are fixed before households move
+    // in. A parked car or a supply cache may change during settlement.
+    // Treat those two features as absent for now so this search can never
+    // skip a candidate which will be legal in the finished district.
+    pub(super) fn survey_wildlife(&self, center: Point) -> WildlifeSurvey {
+        let mut sites = [None; AnimalSpecies::ALL.len()];
+        sites.par_iter_mut().enumerate().for_each(|(i, site)| {
+            *site = Self::fauna_spawn(center, i, |pt| {
+                self.fauna_site(AnimalSpecies::ALL[i], pt, || {
+                    let mut tile = self.projected_tile(pt);
+                    if matches!(tile.feature, Some(Feature::ParkedVehicle | Feature::Supply)) {
+                        tile.feature = None;
+                    }
+                    tile
+                })
+            });
+        });
+        WildlifeSurvey { center, sites }
+    }
+
+    pub(super) fn settle_wildlife(&mut self, survey: WildlifeSurvey) {
+        // Publish in species order so worker scheduling cannot change IDs.
+        for (i, candidate) in survey.sites.into_iter().enumerate() {
+            let Some(site) = candidate else { continue };
+            let species = AnimalSpecies::ALL[i];
+            let home = if self.tile(site).feature.is_none() {
+                site
+            } else if let Some(other) = Self::fauna_spawn(survey.center, i, |p| {
+                self.is_fauna_species_tile_allowed(species, p)
+            }) {
+                other
+            } else {
+                continue;
+            };
+            self.fauna.spawn(species, home, home);
         }
+    }
+
+    /// Seed wild, aquatic and urban species against the current habitat.
+    pub fn seed_wildlife_around(&mut self, center: Point) {
+        self.settle_wildlife(self.survey_wildlife(center));
     }
 
     /// Step all wildlife `AnimalAgent`s using their 3-need brain (`hunger, thirst, fear`):
@@ -432,7 +472,23 @@ mod tests {
             crate::WorldSource::Expedition(_) => Point::new(0, 0),
         };
 
+        let old_len = world.fauna_agents().len();
         world.seed_wildlife_around(center);
+        let expected: Vec<_> = AnimalSpecies::ALL
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, species)| {
+                Sandbox::fauna_spawn(center, i, |p| {
+                    world.is_fauna_species_tile_allowed(species, p)
+                })
+                .map(|p| (species, p))
+            })
+            .collect();
+        let actual: Vec<_> = world.fauna_agents()[old_len..]
+            .iter()
+            .map(|a| (a.species, a.pos))
+            .collect();
+        assert_eq!(actual, expected);
         for animal in world.fauna_agents() {
             assert!(
                 world.is_fauna_species_tile_allowed(animal.species, animal.pos),

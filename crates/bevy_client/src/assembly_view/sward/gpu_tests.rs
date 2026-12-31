@@ -44,11 +44,30 @@ fn meadow_gpu_tracks_habitat_and_rebasing() {
     src.push_str(");\n");
     src.push_str(CASES);
     const CASES_PER_ROW: usize = 16;
-    const GROUND: usize = 4 * 4;
+    const GROUND: usize = 6 * 4;
     const ROW: usize = CASES_PER_ROW * GROUND;
-    let samples = run(&src, 6 * CASES_PER_ROW * (GROUND + 4 + 4));
+    let samples = run(&src, 6 * CASES_PER_ROW * (GROUND + 4 + 4 + 4));
     let (data, rest) = samples.split_at(6 * ROW);
-    let (profiles, widths) = rest.split_at(6 * CASES_PER_ROW * 4);
+    let (profiles, rest) = rest.split_at(6 * CASES_PER_ROW * 4);
+    let (widths, motion) = rest.split_at(6 * CASES_PER_ROW * 4);
+
+    // Alternating coarse and fine tips under six snow depths. A buried
+    // blade moves below the surface as a whole, including its root.
+    for (row, line) in motion.chunks_exact(CASES_PER_ROW * 4).enumerate() {
+        let snow = row as f32 * 0.1;
+        for (i, values) in line.chunks_exact(4).enumerate() {
+            let height = (i / 2) as f32 * 0.05;
+            let [drop, sway, far_drop, middle_fade]: [f32; 4] = values.try_into().unwrap();
+            assert!((drop + snow).abs() < 1e-5, "{height} m under {snow} m");
+            assert!(far_drop + height <= 1e-5 && far_drop + snow <= 1e-5);
+            if height <= snow {
+                assert!(sway.abs() < 1e-5);
+            } else {
+                assert!(sway > 0.0);
+                assert_eq!(middle_fade >= 0.9999, i % 2 == 1);
+            }
+        }
+    }
 
     // The pixel grows along a slope at grazing angles, but its narrow axis
     // should remain stable under camera roll, even at 31:1 anisotropy.
@@ -91,7 +110,12 @@ fn meadow_gpu_tracks_habitat_and_rebasing() {
         }
         for (i, row) in first.chunks_exact(GROUND).enumerate() {
             assert!(row[8..11].iter().all(|&c| c > 0. && c < 1.));
-            let [wave, dip, tilt, span]: [f32; 4] = row[12..].try_into().unwrap();
+            // A layer only settles on upward surfaces and follows the
+            // same irregular boundary even when the floating origin moves.
+            assert_eq!(&row[16..18], &[0.; 2]);
+            assert!((0.417..=0.72).contains(&row[18]));
+            assert!((row[18] * 0.5 - row[19]).abs() < 1e-6);
+            let [wave, dip, tilt, span]: [f32; 4] = row[12..16].try_into().unwrap();
             assert!(wave.abs() <= 1. && dip.abs() <= 1.);
             assert!((0.94..=1.0001).contains(&tilt));
             assert!((span - 1.).abs() < 0.0001);
@@ -114,6 +138,18 @@ fn meadow_gpu_tracks_habitat_and_rebasing() {
                 0..=6 => assert_eq!(coverage, 0., "mask {i}"),
                 7 | 8 => assert!((0.1..0.5).contains(&coverage)),
                 _ => assert_eq!(coverage, 1.),
+            }
+            // Reuse the same slope and weather, changing only the site.
+            let fern = row[23];
+            assert!((0.0..=1.0).contains(&fern));
+            match i {
+                0..=6 | 9 | 13 | 14 => assert_eq!(fern, 0., "woodland mask {i}"),
+                15 => {
+                    // A wide pixel integrates the stand even at a grazing angle.
+                    assert!(fern > 0.);
+                    assert!(row[20..23].iter().all(|&c| (0.0..0.2).contains(&c)));
+                }
+                _ => {}
             }
         }
         let weight = |i: usize| first[i * GROUND + 4];
@@ -202,9 +238,10 @@ const CASES: &str = r#"
 // Host uploads the frames through a constant array. Every pair represents
 // the same physical sites, on either side of the 3600 second wind wrap.
 struct Observations {
-    ground: array<vec4<f32>, 384>,
+    ground: array<vec4<f32>, 576>,
     profiles: array<vec4<f32>, 96>,
     widths: array<vec4<f32>, 96>,
+    motion: array<vec4<f32>, 96>,
 };
 @group(0) @binding(0) var<storage, read_write> observations: Observations;
 
@@ -246,9 +283,12 @@ fn measure(@builtin(local_invocation_id) id: vec3<u32>) {
     }
     let eye = normalize(vec3(0.6, 0.035 + 0.080 * f32(i % 5u), -0.8));
     let cover = ground_cover(frame, vec4(1., 1., 1., 0.), p + vec2(0.125, 0.375),
-        normal, eye, range, px, grass, rock, sand, bank, snow, rut, puddle, roadside);
+        normal, eye, range, px, vec2(grass, 0.), rock, sand, bank, snow, rut, puddle, roadside);
+    let forest = ground_cover(frame, vec4(1., 1., 1., 0.), p + vec2(0.125, 0.375),
+        normal, eye, range, px, vec2(0., grass), rock, sand, bank, snow, rut, puddle, roadside);
     let index = 16u * id.y + i;
-    let offset = 4u * index;
+    let offset = 6u * index;
+    observations.ground[offset + 5u] = vec4(forest.canopy, forest.strength);
     observations.ground[offset] = vec4(field.stand, field.warmth, field.bloom, cover.strength);
     observations.ground[offset + 1u] = vec4(cover.sss_weight, cover.tip_factor, cover.normal_tilt_xz);
     let height = 43.75 * f32(i);
@@ -275,10 +315,21 @@ fn measure(@builtin(local_invocation_id) id: vec3<u32>) {
     observations.ground[offset + 3u] = vec4(
         sin(6.2831853 * cycles(frame.xy, p, theta)),
         sin(6.2831853 * cycles(frame.xy, p, axes)), dot(slope, tilt), span / stone_span(dx, along));
+    observations.ground[offset + 4u] = vec4(
+        frost_layer(frame.xy, p, 0., 1.).a, frost_layer(frame.xy, p, 0.72, 0.4).a,
+        frost_layer(frame.xy, p, 0.72, 1.).a, frost_layer(frame.xy, p, 0.36, 1.).a);
     observations.widths[index] = vec4(
         grass_footprint(dx, along),
         grass_footprint((dx + along) * 0.70710678, (dx - along) * 0.70710678),
         grass_footprint(dx, dx),
         grass_footprint(dx * 2., along * 2.));
+    let blade_height = f32(i / 2u) * 0.05;
+    let rise = select(blade_height, -blade_height, i % 2u == 1u);
+    let bend = min(1., blade_height * 4.);
+    let pack = f32(id.y) * 0.1;
+    let close_blade = blade_motion(1., bend, rise, 1., pack);
+    let distant = blade_motion(60., bend, rise, 1., pack);
+    let middle = blade_motion(16., bend, rise, 1., pack);
+    observations.motion[index] = vec4(close_blade.y, close_blade.x, distant.y, middle.w);
 }
 "#;

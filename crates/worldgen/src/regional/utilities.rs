@@ -41,6 +41,12 @@ pub struct UtilitiesPass {
     spacings: Option<UtilitySpacingsConfig>,
 }
 
+#[derive(Clone, Copy)]
+enum Query {
+    All,
+    Obstacles,
+}
+
 impl UtilitiesPass {
     pub(crate) fn new(enabled: bool, spacings: UtilitySpacingsConfig) -> Self {
         Self {
@@ -54,7 +60,12 @@ impl UtilitiesPass {
     }
 
     pub fn blocks_ground(&self, world: &RegionalWorld, point: Point) -> bool {
-        self.at(world, point)
+        if !self.enabled {
+            return false;
+        }
+        self.spacings
+            .as_ref()
+            .and_then(|sp| Self::evaluate_point(world, point, sp, Query::Obstacles))
             .is_some_and(|u| u.kind.blocks_ground())
     }
 
@@ -70,7 +81,7 @@ impl UtilitiesPass {
         for dy in 0..CHUNK_SIZE {
             for dx in 0..CHUNK_SIZE {
                 let p = Point::new(origin.x + dx, origin.y + dy);
-                if let Some(u) = self.evaluate_point(world, p, sp) {
+                if let Some(u) = Self::evaluate_point(world, p, sp, Query::All) {
                     out.push(u);
                 }
             }
@@ -83,133 +94,108 @@ impl UtilitiesPass {
             return None;
         }
         let sp = self.spacings.as_ref()?;
-        self.evaluate_point(world, point, sp)
+        Self::evaluate_point(world, point, sp, Query::All)
     }
 
     fn evaluate_point(
-        &self,
         world: &RegionalWorld,
         point: Point,
         sp: &UtilitySpacingsConfig,
+        query: Query,
     ) -> Option<StreetUtility> {
-        if world.rail_reserves_point(point, 0.88) {
+        // The spacing schedule is independent of the terrain. Most addresses
+        // cannot host a utility. In particular a step need not survey the
+        // street and its neighbours to rule out a flush grate.
+        let pole_step = sp.power_pole_m.max(8);
+        let pole = point.y.rem_euclid(6) == 1 && point.x.rem_euclid(pole_step) == 0;
+        let hydrant = point.x.rem_euclid(17) == 3 && point.y.rem_euclid(sp.hydrant_m.max(12)) == 2;
+        let sign = point.y.rem_euclid(29) == 5 && point.x.rem_euclid(sp.road_sign_m.max(16)) == 4;
+        let upright = pole || hydrant || sign;
+        let include_road = matches!(query, Query::All);
+        if !upright && !include_road {
+            return None;
+        }
+        let manhole = include_road
+            && point.x.rem_euclid(sp.manhole_m) == 0
+            && point.y.rem_euclid(sp.manhole_m) == 0;
+        let grate = include_road && (point.x + point.y).rem_euclid(sp.storm_grate_m) == 0;
+        // A culvert takes precedence over an upright object on the same
+        // shoulder. Keep that test for collision queries as well.
+        let culvert = (point.x ^ point.y).rem_euclid(8) == 0;
+        if !(upright || manhole || grate || culvert) || world.rail_reserves_point(point, 0.88) {
             return None;
         }
         let tile = world.unfitted_corner_tile(point);
         if tile.feature.is_some() || world.building_id_at(point).is_some() {
             return None;
         }
-
-        // Flush road utilities: manholes, storm grates, culverts.
-        if tile.terrain == Terrain::Road {
-            if point.x.rem_euclid(sp.manhole_m) == 0 && point.y.rem_euclid(sp.manhole_m) == 0 {
-                return Some(StreetUtility {
-                    point,
-                    kind: UtilityKind::Manhole,
-                    facing: 0,
-                    connected_to: None,
-                });
-            }
-            // Storm grate on road edge adjacent to pavement.
-            let near_curb = crate::geom::CARDINAL.iter().position(|&[dx, dy]| {
-                world
-                    .unfitted_corner_tile(Point::new(point.x + dx, point.y + dy))
-                    .terrain
-                    == Terrain::Pavement
-            });
-            if let Some(facing) = near_curb
-                && (point.x + point.y).rem_euclid(sp.storm_grate_m) == 0
-            {
-                return Some(StreetUtility {
-                    point,
-                    kind: UtilityKind::StormGrate,
-                    facing: facing as u8,
-                    connected_to: None,
-                });
-            }
-            return None;
-        }
-
-        // Bridge/river-adjacent culvert marker on shoulder.
-        if tile.terrain == Terrain::Grass
-            && world.atlas().is_dry_ground(point)
-            && crate::geom::CARDINAL.iter().any(|&[dx, dy]| {
-                world
-                    .unfitted_corner_tile(Point::new(point.x + dx, point.y + dy))
-                    .terrain
-                    == Terrain::Bridge
-            })
-            && (point.x ^ point.y).rem_euclid(8) == 0
-        {
-            return Some(StreetUtility {
+        let fixture = |kind, facing, connected_to| {
+            Some(StreetUtility {
                 point,
-                kind: UtilityKind::Culvert,
-                facing: 0,
-                connected_to: None,
-            });
-        }
-
-        // Upright sidewalk / roadside utilities (collision-clear: never in doorways or roads).
-        if !matches!(tile.terrain, Terrain::Pavement | Terrain::Grass) {
+                kind,
+                facing,
+                connected_to,
+            })
+        };
+        let neighbour =
+            |[dx, dy]: [i32; 2]| world.unfitted_corner_tile(Point::new(point.x + dx, point.y + dy));
+        if tile.terrain == Terrain::Road {
+            if manhole {
+                return fixture(UtilityKind::Manhole, 0, None);
+            }
+            if grate
+                && let Some(facing) = crate::geom::CARDINAL
+                    .iter()
+                    .position(|&d| neighbour(d).terrain == Terrain::Pavement)
+            {
+                return fixture(UtilityKind::StormGrate, facing as u8, None);
+            }
             return None;
         }
-        let adj_road = crate::geom::CARDINAL.iter().position(|&[dx, dy]| {
-            let n = Point::new(point.x + dx, point.y + dy);
-            world.unfitted_corner_tile(n).terrain == Terrain::Road
-        });
-        let road_dir = adj_road?;
-        // Avoid placing upright utility in front of a door or driveway.
-        let blocks_door = crate::geom::CARDINAL.iter().any(|&[dx, dy]| {
-            world
-                .unfitted_corner_tile(Point::new(point.x + dx, point.y + dy))
-                .feature
-                == Some(crate::Feature::Door)
-        });
-        if blocks_door {
+        if culvert
+            && tile.terrain == Terrain::Grass
+            && world.atlas().is_dry_ground(point)
+            && crate::geom::CARDINAL
+                .iter()
+                .any(|&d| neighbour(d).terrain == Terrain::Bridge)
+        {
+            return fixture(UtilityKind::Culvert, 0, None);
+        }
+        if !matches!(tile.terrain, Terrain::Grass | Terrain::Pavement) {
             return None;
         }
-        // In organic non-grid towns (`v400`), suppress legacy grid upright utilities that fall
-        // inside non-grid roadway capsules or building OBBs (`#597` Phase A2).
-        if world.features.non_grid_towns && inside_non_grid_road_or_building(world, point) {
-            return None;
-        }
-
-        let facing = road_dir as u8;
-        let pole_step = sp.power_pole_m.max(8);
-        if point.x.rem_euclid(pole_step) == 0 && (point.y.rem_euclid(6) == 1) {
-            let connected_to = Some(Point::new(point.x + pole_step, point.y));
+        let (kind, connection) = if pole {
             let kind = if sample(world.seed(), UTILITY_SALT, point.x, point.y).is_multiple_of(5) {
                 UtilityKind::Transformer
             } else {
                 UtilityKind::PowerPole
             };
-            return Some(StreetUtility {
-                point,
-                kind,
-                facing,
-                connected_to,
-            });
+            (kind, Some(Point::new(point.x + pole_step, point.y)))
+        } else if hydrant && tile.terrain == Terrain::Pavement {
+            (UtilityKind::FireHydrant, None)
+        } else if sign {
+            (UtilityKind::RoadSign, None)
+        } else {
+            return None;
+        };
+
+        // Preserve the first road facing in cardinal order. A door in any
+        // direction still vetoes a pole, hydrant or sign.
+        let mut facing = None;
+        for (i, &dir) in crate::geom::CARDINAL.iter().enumerate() {
+            let next = neighbour(dir);
+            if next.feature == Some(crate::Feature::Door) {
+                return None;
+            }
+            if next.terrain == Terrain::Road && facing.is_none() {
+                facing = Some(i as u8);
+            }
         }
-        if tile.terrain == Terrain::Pavement
-            && point.y.rem_euclid(sp.hydrant_m.max(12)) == 2
-            && point.x.rem_euclid(17) == 3
-        {
-            return Some(StreetUtility {
-                point,
-                kind: UtilityKind::FireHydrant,
-                facing,
-                connected_to: None,
-            });
+        let facing = facing?;
+        if world.features.non_grid_towns && inside_non_grid_road_or_building(world, point) {
+            return None;
         }
-        if point.x.rem_euclid(sp.road_sign_m.max(16)) == 4 && point.y.rem_euclid(29) == 5 {
-            return Some(StreetUtility {
-                point,
-                kind: UtilityKind::RoadSign,
-                facing,
-                connected_to: None,
-            });
-        }
-        None
+        fixture(kind, facing, connection)
     }
 }
 

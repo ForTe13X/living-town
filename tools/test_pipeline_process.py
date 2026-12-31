@@ -1,7 +1,6 @@
 """Bounded, disposable workers for the QA process supervisor."""
 
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -9,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import sl_pipeline
+from common.proc_guard import BoundedProcess
 from pipeline_process import run_command
 
 _SCRIPT = """
@@ -72,28 +72,28 @@ class PipelineProcessTest(unittest.TestCase):
             "from pipeline_process import run_command;import sys;"
             "run_command([sys.executable,'-c',sys.argv[1],'12'],timeout=15)"
         )
-        process = subprocess.Popen(
+        with BoundedProcess(
             [sys.executable, "-c", supervisor, _SCRIPT],
             cwd=self.root,
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
-        )
-        try:
+            timeout_s=15,
+        ) as controller:
+            process = controller.proc
             deadline = time.monotonic() + 5
             while not (self.root / "workers").exists():
                 self.assertIsNone(process.poll())
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.05)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-            process.wait(timeout=5)
-        self.assert_workers_gone()
+            process.terminate()
+            controller.wait()
+            self.assert_workers_gone()
 
     def check_tree(self, wait):
         # A separate interpreter with the same name must stay alive. Both
         # children have finite lifetimes even if supervision regresses.
-        peer = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(20)"])
-        try:
+        with BoundedProcess(
+            [sys.executable, "-c", "import time;time.sleep(20)"], timeout_s=22
+        ) as peer:
             spec = sl_pipeline.StepSpec(
                 "sleep",
                 0,
@@ -109,11 +109,9 @@ class PipelineProcessTest(unittest.TestCase):
             self.assertIn("worker started", step.stdout_tail)
             self.assertLess(time.monotonic() - started, 7)
             self.assert_workers_gone()
-            self.assertIsNone(peer.poll())
-        finally:
-            if peer.poll() is None:
-                peer.terminate()
-            peer.wait(timeout=5)
+            self.assertIsNone(peer.proc.poll())
+            peer.proc.terminate()
+            peer.wait()
 
     def test_timeout_reaps_the_command_and_its_encoder(self):
         self.check_tree(12)

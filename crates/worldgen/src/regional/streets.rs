@@ -98,13 +98,46 @@ impl RegionalWorld {
         raw: Tile,
         pinned: Option<Point>,
     ) -> (Tile, Option<Point>) {
+        self.project_ground_from(point, Some(raw), pinned)
+    }
+
+    /// Resolve a distant cell without fitting walks that the active town
+    /// removes. The same overlay handles a streamed tile and a single query.
+    pub fn projected_ground_at(&self, point: Point, pinned: Option<Point>) -> Tile {
+        self.project_ground_from(point, None, pinned).0
+    }
+
+    fn project_ground_from(
+        &self,
+        point: Point,
+        streamed: Option<Tile>,
+        pinned: Option<Point>,
+    ) -> (Tile, Option<Point>) {
         // An open venue is intentionally ownerless. Its paving still
         // belongs to the active plan and survives removal of old roads.
         if let Some(ground) = self.venue_ground(point) {
-            return (raw, ground.owner());
+            return (streamed.unwrap_or_else(|| self.tile(point)), ground.owner());
         }
         let id = self.unreserved_building_id(point);
         let suppressed = id.is_some_and(|id| self.is_legacy_building_suppressed(id, pinned));
+        let replaces_paving = || {
+            id.is_none()
+                && self.features().non_grid_towns
+                && self
+                    .street_footprint(point.chunk())
+                    .covers(point, Terrain::Pavement)
+        };
+        let raw = streamed.unwrap_or_else(|| {
+            if suppressed || replaces_paving() {
+                self.resolve_unfitted_corner_tile(
+                    point,
+                    &mut super::TileScratch::for_point(),
+                    super::DistrictPaving::Replaced,
+                )
+            } else {
+                self.tile(point)
+            }
+        });
         // The active surface is shared by frontage fitting, streaming
         // and travel. Terrain and habitat keep the original ground below.
         if (suppressed || (id.is_none() && raw.terrain != Terrain::Floor))
@@ -130,12 +163,7 @@ impl RegionalWorld {
             return (tile, None);
         }
         if suppressed
-            || (id.is_none()
-                && matches!(raw.terrain, Terrain::Road | Terrain::Pavement)
-                && self.features().non_grid_towns
-                && self
-                    .street_footprint(point.chunk())
-                    .covers(point, raw.terrain))
+            || (matches!(raw.terrain, Terrain::Road | Terrain::Pavement) && replaces_paving())
         {
             return (
                 Tile {
@@ -197,12 +225,13 @@ impl RegionalWorld {
             if self.features().non_grid_towns {
                 return !self.road_beneath_rail(point);
             }
-            let on_true_road = region
-                .atlas()
-                .sample(point)
-                .is_some_and(|s| s.road.is_some())
-                || region.point_inside_non_grid_vehicle_lane(point)
-                || region.is_citadel_graded_surface(point);
+            let on_true_road = region.atlas().sample(point).is_some_and(|s| {
+                if region.stitched.is_some() {
+                    region.regional_road(point, s)
+                } else {
+                    s.road.is_some()
+                }
+            }) || region.is_citadel_graded_surface(point);
             if !on_true_road {
                 return true;
             }

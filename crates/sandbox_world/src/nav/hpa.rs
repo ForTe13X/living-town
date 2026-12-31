@@ -42,12 +42,24 @@ impl PartialOrd for HpaOpenState {
     }
 }
 
-/// Reusable generation-stamped scratch buffers for zero-allocation [`HpaGraph::find_route_with_scratch`].
+// A trip only visits a small part of the continental network. Allocate
+// records by portal ID in pages, then recycle them across route requests.
+const VISITS_PER_PAGE: usize = 128;
+type VisitPage = Box<[Visit; VISITS_PER_PAGE]>;
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Visit {
+    generation: u32,
+    cost: u32,
+    previous: Option<(u32, TravelMode)>,
+}
+
+/// Working storage for repeated searches. Short trips pay only for the
+/// pages they visit. Callers with a strict allocation budget can reserve
+/// all portal records in advance with [`HpaScratch::with_capacity`].
 #[derive(Clone, Debug, Default)]
 pub struct HpaScratch {
-    g_score: Vec<u32>,
-    came_from: Vec<Option<(u32, TravelMode)>>,
-    seen_generation: Vec<u32>,
+    pages: Vec<Option<VisitPage>>,
     generation: u32,
     open: BinaryHeap<Reverse<HpaOpenState>>,
 }
@@ -58,32 +70,67 @@ impl HpaScratch {
     }
 
     pub fn with_capacity(node_count: usize) -> Self {
-        let mut s = Self::default();
-        s.prepare(node_count);
-        s
+        let mut scratch = Self::default();
+        scratch.prepare(node_count);
+        for page in &mut scratch.pages {
+            *page = Some(Box::new([Visit::default(); VISITS_PER_PAGE]));
+        }
+        scratch
     }
 
-    #[inline]
     fn prepare(&mut self, node_count: usize) {
-        if self.g_score.len() < node_count {
-            self.g_score.resize(node_count, u32::MAX);
-            self.came_from.resize(node_count, None);
-            self.seen_generation.resize(node_count, 0);
+        let count = node_count.div_ceil(VISITS_PER_PAGE);
+        if count > self.pages.len() {
+            self.pages.resize_with(count, || None);
         }
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            self.seen_generation.fill(0);
+            for page in self.pages.iter_mut().flatten() {
+                page.fill(Visit::default());
+            }
             self.generation = 1;
         }
         self.open.clear();
     }
 
-    /// Total retained heap capacity in bytes (zero growth once warmed up).
+    #[inline]
+    fn record(&mut self, node: usize) -> &mut Visit {
+        let page = self.pages[node / VISITS_PER_PAGE]
+            .get_or_insert_with(|| Box::new([Visit::default(); VISITS_PER_PAGE]));
+        &mut page[node % VISITS_PER_PAGE]
+    }
+
+    #[inline]
+    fn visit(&self, node: usize) -> Visit {
+        // Only called for nodes on the queue or their predecessors.
+        let page = self.pages[node / VISITS_PER_PAGE]
+            .as_ref()
+            .expect("queued portal must have a visit record");
+        let record = page[node % VISITS_PER_PAGE];
+        debug_assert_eq!(record.generation, self.generation);
+        record
+    }
+
+    #[inline]
+    fn relax(&mut self, node: usize, cost: u32, previous: (u32, TravelMode)) -> bool {
+        let generation = self.generation;
+        let v = self.record(node);
+        if cost == u32::MAX || (v.generation == generation && cost >= v.cost) {
+            return false;
+        }
+        *v = Visit {
+            generation,
+            cost,
+            previous: Some(previous),
+        };
+        true
+    }
+
+    /// Total retained heap capacity, including previously visited pages.
     pub fn heap_capacity_bytes(&self) -> usize {
-        self.g_score.capacity() * std::mem::size_of::<u32>()
-            + self.came_from.capacity() * std::mem::size_of::<Option<(u32, TravelMode)>>()
-            + self.seen_generation.capacity() * std::mem::size_of::<u32>()
-            + self.open.capacity() * std::mem::size_of::<Reverse<HpaOpenState>>()
+        self.pages.capacity() * size_of::<Option<VisitPage>>()
+            + self.pages.iter().flatten().count() * size_of::<[Visit; VISITS_PER_PAGE]>()
+            + self.open.capacity() * size_of::<Reverse<HpaOpenState>>()
     }
 }
 
@@ -1001,7 +1048,7 @@ impl HpaGraph {
             .or_else(|| self.nearest_portal(pos))
     }
 
-    /// Zero-allocation multimodal portal path query reusing generation-stamped [`HpaScratch`].
+    /// Reuse the search pages and output buffer for successive multimodal queries.
     /// Writes route steps into `out` and returns `true` if a route was found.
     pub fn find_route_with_scratch(
         &self,
@@ -1046,16 +1093,13 @@ impl HpaGraph {
             });
             return true;
         }
-
-        let n = self.nodes.len();
-        scratch.prepare(n);
-        let cur_gen = scratch.generation;
-
+        scratch.prepare(self.nodes.len());
         let entry_cost = dist(start, start_node.pos) / speed_div;
-        let s_idx = start_node.id as usize;
-        scratch.seen_generation[s_idx] = cur_gen;
-        scratch.g_score[s_idx] = entry_cost;
-        scratch.came_from[s_idx] = None;
+        *scratch.record(start_node.id as usize) = Visit {
+            generation: scratch.generation,
+            cost: entry_cost,
+            previous: None,
+        };
         scratch.open.push(Reverse(HpaOpenState {
             f: entry_cost.saturating_add(dist(start_node.pos, goal_node.pos) / speed_div),
             g: entry_cost,
@@ -1069,17 +1113,10 @@ impl HpaGraph {
                 loop {
                     let ci = cur as usize;
                     let p = self.nodes[ci];
-                    let prev_entry = if scratch.seen_generation[ci] == cur_gen {
-                        scratch.came_from[ci]
-                    } else {
-                        None
-                    };
+                    let visit = scratch.visit(ci);
+                    let prev_entry = visit.previous;
                     let mode = prev_entry.map_or(TravelMode::Walk, |(_, m)| m);
-                    let cum_cost = if scratch.seen_generation[ci] == cur_gen {
-                        scratch.g_score[ci]
-                    } else {
-                        0
-                    };
+                    let cum_cost = visit.cost;
                     out.push(PortalStep {
                         node: cur,
                         pos: p.pos,
@@ -1096,7 +1133,7 @@ impl HpaGraph {
                 out.reverse();
                 return true;
             }
-            if scratch.seen_generation[u] != cur_gen || g > scratch.g_score[u] {
+            if g > scratch.visit(u).cost {
                 continue;
             }
             for edge in &self.edges[u] {
@@ -1105,15 +1142,7 @@ impl HpaGraph {
                 }
                 let v = edge.to as usize;
                 let next_g = g.saturating_add(edge.cost);
-                let prev_g = if scratch.seen_generation[v] == cur_gen {
-                    scratch.g_score[v]
-                } else {
-                    u32::MAX
-                };
-                if next_g < prev_g {
-                    scratch.seen_generation[v] = cur_gen;
-                    scratch.g_score[v] = next_g;
-                    scratch.came_from[v] = Some((node, edge.mode));
+                if scratch.relax(v, next_g, (node, edge.mode)) {
                     let h = dist(self.nodes[v].pos, goal_node.pos) / speed_div;
                     scratch.open.push(Reverse(HpaOpenState {
                         f: next_g.saturating_add(h),
@@ -1127,7 +1156,7 @@ impl HpaGraph {
     }
 
     /// Find a multimodal portal path between `start` and `goal` using allowed `TravelMode` bits.
-    /// Reuses thread-local [`HpaScratch`] to eliminate per-query `g_score`/`came_from`/`BinaryHeap` allocations.
+    /// Retains the visited pages and priority queue on this thread.
     pub fn find_route(
         &self,
         start: StoreyPosition,
@@ -1191,6 +1220,57 @@ impl HpaGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_trips_touch_only_their_pages_and_never_reuse_another_graphs_costs() {
+        let point = |i: usize| StoreyPosition {
+            point: Point::new(i as i32, 0),
+            level: 0,
+        };
+        let last = VISITS_PER_PAGE * 20;
+        let mut graph = HpaGraph::new();
+        for i in 0..=last {
+            graph.add_portal(point(i), PortalKind::TownIntersection);
+        }
+        graph.connect_bidir(0, 1, 2, TravelMode::Walk);
+        graph.connect_bidir(1, last as u32, 7, TravelMode::Walk);
+
+        let mut scratch = HpaScratch::new();
+        let mut steps = Vec::new();
+        let mode = TravelMode::Walk.bit();
+        assert!(graph.find_route_with_scratch(
+            point(0),
+            point(last),
+            mode,
+            &mut scratch,
+            &mut steps
+        ));
+        assert_eq!(steps.last().map(|step| step.cumulative_cost), Some(9));
+        assert_eq!(scratch.pages.iter().flatten().count(), 2);
+
+        // Simulate a stamp rollover with the same IDs on a smaller network.
+        // The more expensive path must replace the first search's record.
+        let mut small = HpaGraph::new();
+        for i in 0..4 {
+            small.add_portal(point(i), PortalKind::TownIntersection);
+        }
+        small.connect_bidir(0, 1, 5, TravelMode::Walk);
+        small.connect_bidir(2, 3, 1, TravelMode::Walk);
+        scratch.generation = u32::MAX;
+        assert!(small.find_route_with_scratch(point(0), point(1), mode, &mut scratch, &mut steps));
+        assert_eq!(steps.last().map(|step| step.cumulative_cost), Some(5));
+        assert!(!small.find_route_with_scratch(point(1), point(2), mode, &mut scratch, &mut steps));
+        assert!(steps.is_empty());
+        assert!(graph.find_route_with_scratch(
+            point(last),
+            point(0),
+            mode,
+            &mut scratch,
+            &mut steps
+        ));
+        assert_eq!(steps.last().map(|step| step.cumulative_cost), Some(9));
+        assert_eq!(scratch.pages.iter().flatten().count(), 2);
+    }
 
     #[test]
     fn hpa_scratch_find_route_is_zero_alloc_and_deterministic_after_warmup() {

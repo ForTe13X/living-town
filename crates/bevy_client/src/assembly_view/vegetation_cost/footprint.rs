@@ -152,6 +152,11 @@ pub(crate) struct RouteView<'w, 's> {
 }
 
 impl RouteView<'_, '_> {
+    /// Last completed terrain census. An incomplete tile survey is still unknown.
+    pub(crate) fn terrain_pending(&self) -> Option<usize> {
+        self.census.as_ref()?.terrain.outstanding
+    }
+
     pub(crate) fn report(&self) -> Option<serde_json::Value> {
         let mut report = self.census.as_ref()?.report();
         if let Some(view) = self.project() {

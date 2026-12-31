@@ -123,10 +123,52 @@ mod tests {
         }
     }
 
+    fn check_district_projection(world: &RegionalWorld) {
+        // Use the raw grid as an independent reference for both town centres
+        // and the belt where the historic streets resume.
+        let mut restored = 0;
+        for town in world.non_grid_towns().iter().take(24) {
+            let edge = Point::new(town.center.x + town.radius_m, town.center.y);
+            for coord in [town.center.chunk(), edge.chunk()] {
+                let raw = world.buildings_in_chunk(coord);
+                let pin = raw
+                    .iter()
+                    .find(|b| world.is_legacy_building_suppressed(b.id, None))
+                    .map(|b| b.id);
+                let chunk = world.chunk(coord);
+                restored += usize::from(pin.is_some());
+                for kept in std::iter::once(None).chain(pin.map(Some)) {
+                    let actual = world.active_buildings_in_chunk(coord, kept);
+                    let expected = raw
+                        .iter()
+                        .filter(|b| !world.is_legacy_building_suppressed(b.id, kept));
+                    assert!(
+                        actual.iter().eq(expected),
+                        "projection at {coord:?} with {kept:?}"
+                    );
+                    let origin = coord.origin();
+                    for y in 0..crate::CHUNK_SIZE {
+                        for x in 0..crate::CHUNK_SIZE {
+                            let p = Point::new(origin.x + x, origin.y + y);
+                            let streamed = world.project_ground(p, chunk.tile(p).unwrap(), kept).0;
+                            assert_eq!(
+                                world.projected_ground_at(p, kept),
+                                streamed,
+                                "ground at {p:?} with {kept:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(restored > 0, "no displaced grid doors were exercised");
+    }
+
     #[test]
     fn ribbon_buildings_farms_and_gardens_leave_the_actual_town_free() {
         for seed in [42, 573114, 99173] {
             let world = RegionalWorld::load_or_build_cached(seed, V3).expect("town");
+            check_district_projection(&world);
             let sites = world.urban_ribbon_atlas().interiors();
             let mut uses = BTreeSet::new();
             for site in sites {

@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::{ChunkCoord, CivicSite, CivicTile, CourtTile, Point, PublicCourt};
 
 use super::{
-    OrientedBox, RegionalWorld, RigidInteriorFrame, RotatedInteriorArchetype, ThirdPlaceKind,
+    OrientedBox, RegionalWorld, RigidInteriorFrame, RotatedInteriorArchetype, Settlement,
+    ThirdPlaceKind, UrbanRibbonAtlas,
     modular_variants::{ShellKind, core_variant_registry},
 };
 
@@ -363,10 +364,54 @@ enum PlazaZoneKind {
     CivicGrounds(CivicSite),
 }
 
+// The largest hub is 420 * 0.42 * 1.13 m from the origin. The bow
+// adds at most 0.14 radii, keeping interpolated knots within 225 m.
+// The two extrapolated terms of a centripetal segment add at most
+// u*(1-u) times its chord (<=113 m). Leave room for curb, setback,
+// facade and rounding. A query examines its own cell and its neighbours.
+const PATIO_CELL_M: i32 = 512;
+
+fn patio_cell(p: Point) -> (i32, i32) {
+    (p.x.div_euclid(PATIO_CELL_M), p.y.div_euclid(PATIO_CELL_M))
+}
+
+#[derive(Debug)]
+struct TownPatios {
+    town: Settlement,
+    zones: OnceLock<Vec<PlazaZoneKind>>,
+}
+
+impl TownPatios {
+    fn zones(&self, world: &RegionalWorld) -> &[PlazaZoneKind] {
+        self.zones.get_or_init(|| {
+            let mut patios = Vec::new();
+            UrbanRibbonAtlas::visit_patios(world, self.town, |patio_obb, archetype| {
+                debug_assert!(
+                    RigidInteriorFrame::new(patio_obb)
+                        .corners_world()
+                        .iter()
+                        .all(|p| (p[0] - f64::from(self.town.center.x)).abs()
+                            < f64::from(PATIO_CELL_M - 1)
+                            && (p[1] - f64::from(self.town.center.y)).abs()
+                                < f64::from(PATIO_CELL_M - 1))
+                );
+                patios.push(PlazaZoneKind::RotatedPatio {
+                    patio_obb,
+                    archetype,
+                });
+            });
+            patios
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PlazaElevationIndex {
     zones: Vec<PlazaZoneKind>,
     by_chunk: FxHashMap<ChunkCoord, Vec<u32>>,
+    patio_slot: u32,
+    towns: Vec<TownPatios>,
+    nearby: FxHashMap<(i32, i32), Vec<usize>>,
 }
 
 impl PlazaElevationIndex {
@@ -462,35 +507,25 @@ impl PlazaElevationIndex {
             }
         }
 
-        // 3. Q-010 rotated Oak & Brass Tavern and Corner Bistro Cafe patio OBBs.
-        if world.features.pcg_v2 {
-            for interior in world.urban_ribbon_atlas().interiors() {
-                if let Some(patio_obb) = interior.patio_obb {
-                    let corners = RigidInteriorFrame::new(patio_obb).corners_world();
-                    let mut min_x = f32::INFINITY;
-                    let mut max_x = f32::NEG_INFINITY;
-                    let mut min_z = f32::INFINITY;
-                    let mut max_z = f32::NEG_INFINITY;
-                    for c in corners {
-                        min_x = min_x.min(c[0] as f32);
-                        max_x = max_x.max(c[0] as f32);
-                        min_z = min_z.min(c[1] as f32);
-                        max_z = max_z.max(c[1] as f32);
-                    }
-                    index.push_zone(
-                        min_x - 0.5,
-                        max_x + 0.5,
-                        min_z - 0.5,
-                        max_z + 0.5,
-                        PlazaZoneKind::RotatedPatio {
-                            patio_obb,
-                            archetype: interior.archetype,
-                        },
-                    );
+        // Keep exactly the same tie order as a fully expanded survey:
+        // aprons, rotated patios in atlas order, courts, civic grounds.
+        index.patio_slot = index.zones.len() as u32;
+        for town in UrbanRibbonAtlas::default_towns(world) {
+            let (x, z) = patio_cell(town.center);
+            for cx in x - 1..=x + 1 {
+                for cz in z - 1..=z + 1 {
+                    index
+                        .nearby
+                        .entry((cx, cz))
+                        .or_default()
+                        .push(index.towns.len());
                 }
             }
+            index.towns.push(TownPatios {
+                town,
+                zones: OnceLock::new(),
+            });
         }
-
         // 4. Public courtyards (paved walks + dressed-stone planters).
         for &court in world.public_courts() {
             index.push_zone(
@@ -532,7 +567,12 @@ impl PlazaElevationIndex {
     }
 
     #[inline]
-    pub(crate) fn sample(&self, world: &RegionalWorld, world_xz: [f32; 2]) -> PlazaSurfaceSample {
+    pub(crate) fn sample(
+        &self,
+        world: &RegionalWorld,
+        world_xz: [f32; 2],
+        include_patios: bool,
+    ) -> PlazaSurfaceSample {
         let wx = world_xz[0];
         let wz = world_xz[1];
         if !wx.is_finite() || !wz.is_finite() {
@@ -540,9 +580,27 @@ impl PlazaElevationIndex {
         }
         let tile_pt = Point::new(wx.round() as i32, wz.round() as i32);
         let coord = tile_pt.chunk();
-        let Some(zone_ids) = self.by_chunk.get(&coord) else {
-            return PlazaSurfaceSample::flat_terrain(0.0);
+        let fixed = self.by_chunk.get(&coord).map_or(&[][..], Vec::as_slice);
+        // Rotated patios are always walkable. They cannot outweigh a
+        // non-walkable obstruction, so collision alone needs no town plan.
+        let nearby = if include_patios {
+            self.nearby
+                .get(&patio_cell(tile_pt))
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
         };
+        if fixed.is_empty() && nearby.is_empty() {
+            return PlazaSurfaceSample::flat_terrain(0.0);
+        }
+        let (before, after) = fixed.split_at(fixed.partition_point(|id| *id < self.patio_slot));
+        let fixed_zone = |id: &u32| &self.zones[*id as usize];
+        let patios = nearby.iter().flat_map(|&i| self.towns[i].zones(world));
+        let zones = before
+            .iter()
+            .map(fixed_zone)
+            .chain(patios)
+            .chain(after.iter().map(fixed_zone));
 
         let mut terrain_cached: Option<f32> = None;
         let mut get_terrain_y = || -> f32 {
@@ -550,8 +608,8 @@ impl PlazaElevationIndex {
         };
 
         let mut best: Option<PlazaSurfaceSample> = None;
-        for &zid in zone_ids {
-            let sample = match &self.zones[zid as usize] {
+        for zone in zones {
+            let sample = match zone {
                 PlazaZoneKind::CivicPlaza {
                     origin_x,
                     origin_z,
@@ -1068,6 +1126,67 @@ mod tests {
             assert!(
                 !fix.walkable,
                 "expected plaza fixture at {fixture_pt:?} to be non-walkable, got {fix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_patio_survey_matches_the_complete_ribbon_atlas() {
+        for (seed, version) in [
+            (42, crate::PCG_V2_REGION_GENERATOR_VERSION),
+            (573114, crate::PCG_V3_REGION_GENERATOR_VERSION),
+        ] {
+            let world = RegionalWorld::load_or_build_cached(seed, version).expect("region");
+            let atlas = UrbanRibbonAtlas::build_default_towns(&world);
+            let patios = atlas
+                .interiors()
+                .iter()
+                .filter_map(|p| p.patio_obb.map(|obb| (p.settlement_id, obb, p.archetype)))
+                .collect::<Vec<_>>();
+            assert!(!patios.is_empty());
+            for &(_, obb, _) in &patios {
+                world.is_raised_plaza_obstacle(obb.center.map(|x| x as f32));
+            }
+            let index = world.plaza_elevation_index.get().expect("plaza survey");
+            let loaded = || {
+                index
+                    .towns
+                    .iter()
+                    .filter(|t| t.zones.get().is_some())
+                    .count()
+            };
+            assert_eq!(loaded(), 0);
+            let mut hits = 0;
+            for (i, &(id, obb, archetype)) in patios.iter().enumerate() {
+                let p = obb.center.map(|x| x as f32);
+                let top = world.sample_plaza_or_terrace_surface(p);
+                if i == 0 {
+                    assert!(loaded() < index.towns.len());
+                }
+                assert_eq!(!top.walkable, world.is_raised_plaza_obstacle(p));
+                hits += usize::from(top.kind == PlazaSurfaceKind::PatioTerraceSlab);
+                let town = index
+                    .towns
+                    .iter()
+                    .find(|t| t.town.id == id)
+                    .expect("scheduled town");
+                let local = town.zones.get().expect("patio on local page");
+                assert!(
+                    local
+                        .iter()
+                        .any(|z| matches!(z,PlazaZoneKind::RotatedPatio {
+                    patio_obb: b, archetype:a } if *b==obb && *a==archetype))
+                );
+            }
+            assert!(hits > 0);
+            assert!(world.default_urban_ribbons.get().is_none());
+            assert_eq!(
+                index
+                    .towns
+                    .iter()
+                    .map(|t| t.zones(&world).len())
+                    .sum::<usize>(),
+                patios.len()
             );
         }
     }

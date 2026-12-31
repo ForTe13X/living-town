@@ -36,12 +36,16 @@ impl BuildingPlan {
     /// A scheduled venue owns its program. Do not infer more activities
     /// from the proxy props it uses to reserve space.
     pub(crate) fn declared_services(&self, slots: &[FixtureSlot]) -> FloorFixtures {
+        self.declared_services_at(0, slots)
+    }
+
+    pub(crate) fn declared_services_at(&self, level: i8, slots: &[FixtureSlot]) -> FloorFixtures {
         let mut result = FloorFixtures {
             slots: slots.to_vec(),
             ..Default::default()
         };
         if slots.iter().any(|s| s.kind.plumbing().is_some()) {
-            result.washing = self.survey_services(0, |a| a.public_stations(Some(slots)));
+            result.washing = self.survey_services(level, |a| a.public_stations(Some(slots)));
             result.slots.retain_mut(|slot| {
                 if slot.kind.plumbing().is_none() {
                     return true;

@@ -2,7 +2,12 @@
 //! A household can bid near a workplace and still lose the job if the
 //! final walk to its assigned post is too long or the opening is filled.
 use super::{District, DwellingLot, Establishment};
-use crate::{Sandbox, nav};
+use crate::{
+    Sandbox,
+    agents::AgentId,
+    households::{AgeBracket, Household},
+    nav,
+};
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use worldgen::{Point, regional::NonGridInteriorFixtures, storeys::StoreyPosition};
@@ -130,20 +135,32 @@ fn between(world: &Sandbox, home: Point, work: Point) -> Option<u32> {
 /// gets it. Check their own sleeping storey and the actual staff post.
 /// The street leg must be legal in both directions. The indoor legs use
 /// the same door, openings and stair landing as the resident journey.
-pub(super) fn commute(
+pub(super) fn first_commuter(
     world: &Sandbox,
-    origin: Point,
-    from: StoreyPosition,
+    household: &Household,
     job: Establishment,
-    rank: usize,
-) -> Option<u32> {
-    if distance(from.point, job.site) > WALK_LIMIT {
-        return None;
-    }
+) -> Option<AgentId> {
+    let mut candidates = household
+        .members
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            if m.bracket != AgeBracket::Adult {
+                return None;
+            }
+            let from = household.slot_for_member(i);
+            (distance(from.point, job.site) <= WALK_LIMIT).then_some((m.agent, from))
+        })
+        .peekable();
+    candidates.peek()?;
+
+    // The shift and both doorways belong to the offer. Only the route
+    // from an adult's own bed to the shared entrance differs by member.
+    let origin = household.building;
     let (_, home) = world.resolve_non_grid_at(origin)?;
     let (_, work) = world.resolve_non_grid_at(job.site)?;
-    let post = world.staff_position(job.site, job.role, rank)?;
-    let minutes = to_door(&home, from)? + between(world, origin, job.site)? + to_door(&work, post)?;
-    // Leave time in the workday for a full shift and the walk home.
-    (minutes <= WALK_LIMIT).then_some(minutes)
+    let post = world.staff_position(job.site, job.role, 0)?;
+    let shared = to_door(&work, post)? + between(world, origin, job.site)?;
+    let remaining = WALK_LIMIT.checked_sub(shared)?;
+    candidates.find_map(|(id, from)| (to_door(&home, from)? <= remaining).then_some(id))
 }

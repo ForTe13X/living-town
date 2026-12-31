@@ -6,7 +6,7 @@ import bevy_pbr::render::{
     pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT,
 };
 
-import package::shaders::sward::{SwardFrame, pcg_u32, value_noise, grass_footprint, ground_cover};
+import package::shaders::sward::{SwardFrame, pcg_u32, value_noise, grass_footprint, frost_layer, ground_cover};
 import package::shaders::bedrock::{rock_cover, broken_edge, outcrop, stone_span, stone_normal, cycles};
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var dry_color: texture_2d<f32>;
@@ -690,19 +690,12 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         }
     }
 
-    // Lowland winter snow / cold-snap dusting (`climate.surface.snow`), carved open by continuum tracks.
-    let winter_snow = clamp(climate.surface.snow, 0.0, 1.0);
-    if winter_snow > 0.02 {
-        let snow_n = 0.62 * soil_noise(world_xz, 0.21875, vec2<f32>(4.3, -7.1))
-            + 0.38 * soil_noise(world_xz, 0.6875, vec2<f32>(-12.1, -6.4));
-        let dust_w = clamp(
-            winter_snow * smoothstep(0.68, 0.90, wn.y) * (0.58 + 0.42 * snow_n) * (1.0 - 0.72 * continuum_rut_dep),
-            0.0,
-            0.88,
-        );
+    // Local tracks expose the substrate underneath the same layer as the distant hills.
+    let frost = frost_layer(climate.current.xy, world_xz, climate.surface.snow, wn.y);
+    if frost.a > 0.0 {
+        let dust_w = frost.a * (1.0 - 0.72 * continuum_rut_dep);
         total_snow_cover = max(total_snow_cover, dust_w);
-        let frost_albedo = mix(vec3<f32>(0.76, 0.81, 0.88), vec3<f32>(0.90, 0.93, 0.96), snow_n);
-        ground.albedo = mix(ground.albedo, frost_albedo, dust_w);
+        ground.albedo = mix(ground.albedo, frost.rgb, dust_w);
         ground.ao_roughness.y = mix(ground.ao_roughness.y, 0.42, dust_w);
     }
 
@@ -750,7 +743,7 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         pbr.V,
         cam_dist,
         world_px_size,
-        hw.a,
+        hw.ag,
         rock_blend,
         arid_suppress,
         shore_dist,

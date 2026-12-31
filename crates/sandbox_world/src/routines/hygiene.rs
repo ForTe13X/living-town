@@ -4,6 +4,28 @@
 use super::*;
 use crate::ai::affordances::AdvertisedAffordance;
 
+const URGENT: u8 = 72;
+
+pub(super) fn can_finish_meal(service: u32, approach: u32, bladder: u8) -> bool {
+    service < approach
+        && u32::from(bladder) + service.div_ceil(CharacterDrivesPacked::BLADDER_TICKS as u32)
+            < u32::from(URGENT)
+}
+
+/// Start a long trip early enough to cover the walk and a likely drink.
+/// An acute meal or water need competes only with actual urgency. One
+/// step across the projected drink boundary must not reverse that choice.
+pub(super) fn restroom_threshold(approach: u32, acute: bool, may_drink: bool) -> u8 {
+    if acute {
+        return URGENT;
+    }
+    let drinking = may_drink && approach >= 60;
+    82u32
+        .saturating_sub(approach / CharacterDrivesPacked::BLADDER_TICKS as u32)
+        .saturating_sub(u32::from(drinking) * 18)
+        .clamp(40, u32::from(URGENT)) as u8
+}
+
 pub(super) fn bathroom(kind: AtomicKind) -> bool {
     matches!(
         kind,

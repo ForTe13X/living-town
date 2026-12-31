@@ -3,6 +3,7 @@
 //! The first terrain ring samples the same candidate without loading a chunk.
 use super::{sward::anchor, visual_sample};
 use bevy::prelude::Vec2;
+use worldgen::region::geology::{GeologySample, WhittakerBiome as Biome, sample_geology};
 use worldgen::{
     Point,
     ecology::{CanopyKind, CanopyStem},
@@ -120,16 +121,21 @@ pub(super) enum Species {
 
 impl Species {
     pub(super) fn select(seed: u64, geology: bool, stem: &CanopyStem) -> Option<Self> {
+        let habitat = geology.then(|| sample_geology(seed, stem.at));
+        Self::at_site(stem, habitat.as_ref())
+    }
+
+    /// Distant cells reuse their stand's geological survey. The choice of
+    /// species and the treeline apply equally to individuals and stands.
+    fn at_site(stem: &CanopyStem, habitat: Option<&GeologySample>) -> Option<Self> {
         let deciduous = if stem.kind == CanopyKind::Oak {
             Self::Oak
         } else {
             Self::Birch
         };
-        if !geology {
+        let Some(g) = habitat else {
             return Some(deciduous);
-        }
-        use worldgen::region::geology::{WhittakerBiome as Biome, sample_geology};
-        let g = sample_geology(seed, stem.at);
+        };
         if g.elevation_m > 1540. {
             return None;
         }
@@ -174,8 +180,18 @@ impl Species {
             Self::Pine => 1.12 + age * 0.20,
             Self::Dryland => 0.90,
             Self::Willow => 0.95 + age * 0.1,
-            _ if mature => 1.18 + age * 0.40,
-            _ => 0.96 + age * 0.21,
+            Self::Oak | Self::Maple | Self::Birch => {
+                // Suppressed saplings and exposed leaders can be the same age.
+                // Use the signed root, independent of the variant bits that
+                // control species, root corner, rotation and crown shape.
+                let vigor = f32::from(visual_sample(0x7472_6565_746f_7073, stem.at) as u8) / 255.;
+                let height = if mature {
+                    1.18 + age * 0.40
+                } else {
+                    0.96 + age * 0.21
+                };
+                height * (0.78 + 0.44 * vigor)
+            }
         }
     }
 
@@ -193,11 +209,88 @@ impl Species {
         }
     }
 }
+/// Represent the upper canopy of a stand without materialising its roots.
+/// Young cohorts lower a whole patch of skyline. An exposed leader can rise
+/// above its neighbours. Sample both scales in absolute metres so changing
+/// tile size, worker order or camera origin doesn't reset the stand.
+pub(super) fn canopy_height(
+    seed: u64,
+    at: Point,
+    habitat: Option<&GeologySample>,
+    woodland: bool,
+) -> Option<(Species, f32)> {
+    let cohort = super::sward::noise(anchor(seed ^ 0x5469_6d62_6572, at) / 48.);
+    let draw = visual_sample(seed ^ 0x7361_706c_696e_6773, at);
+    let leader = f32::from((draw >> 24) as u8);
+    let stem = CanopyStem {
+        at,
+        kind: if (draw as u8) < 98 {
+            CanopyKind::Birch
+        } else {
+            CanopyKind::Oak
+        },
+        variant: (draw >> 16) as u8,
+        maturity: (0.55 * leader + 0.45 * 255. * cohort + if woodland { 36. } else { 0. }) as u8,
+    };
+    let species = Species::at_site(&stem, habitat)?;
+    let (_, height) = species.dimensions();
+    Some((
+        species,
+        height * stem_scale(stem.maturity) * species.growth(&stem, woodland),
+    ))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use worldgen::{CHUNK_SIZE, ChunkCoord};
+
+    #[test]
+    fn stand_heights_follow_the_local_species_and_treeline() {
+        for seed in [42, 99173, 573114] {
+            let mut site = sample_geology(seed, Point::new(0, 0));
+            for biome in [
+                Biome::SubalpineConifer,
+                Biome::MontanePine,
+                Biome::TemperateBroadleaf,
+                Biome::RiparianBottomland,
+                Biome::AridSteppe,
+                Biome::AlpineGlacier,
+            ] {
+                site.biome = biome;
+                site.elevation_m = 870.;
+                let mut live = 0;
+                let mut top = 0_f32;
+                let mut bottom = f32::INFINITY;
+                for i in -96..96 {
+                    let at = Point::new(i * PITCH, 7 - i);
+                    let Some((species, height)) = canopy_height(seed, at, Some(&site), true) else {
+                        continue;
+                    };
+                    live += 1;
+                    assert_eq!(
+                        species.conifer(),
+                        matches!(biome, Biome::SubalpineConifer | Biome::MontanePine)
+                    );
+                    if biome == Biome::AridSteppe {
+                        assert_eq!(species, Species::Dryland);
+                    }
+                    top = top.max(height);
+                    bottom = bottom.min(height);
+                }
+                match biome {
+                    Biome::AlpineGlacier => assert_eq!(live, 0),
+                    Biome::AridSteppe => assert!((1..96).contains(&live)),
+                    _ => {
+                        assert_eq!(live, 192);
+                        assert!(top - bottom > 3., "{seed} {biome:?} from {bottom} to {top}");
+                    }
+                }
+                site.elevation_m = 1600.;
+                assert!(canopy_height(seed, Point::new(0, 0), Some(&site), true).is_none());
+            }
+        }
+    }
 
     #[test]
     fn grove_cells_have_one_owner_and_cross_negative_chunk_seams() {

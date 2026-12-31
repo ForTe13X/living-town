@@ -11,6 +11,8 @@ use std::f32::consts::TAU;
 pub(super) struct GrassRoots {
     density: [u8; AREA],
     tone: [i8; AREA],
+    ferns: [bool; AREA],
+    pub floor: Vec<worldgen::ecology::CoverPatch>,
 }
 const SIDE: usize = worldgen::CHUNK_SIZE as usize;
 const AREA: usize = SIDE * SIDE;
@@ -24,9 +26,14 @@ impl GrassRoots {
         let mut roots = Self {
             density: [0; AREA],
             tone: [0; AREA],
+            ferns: [false; AREA],
+            floor: Vec::new(),
         };
         if let Some(chunk) = ecology {
             chunk.vegetation.retain(|plant| {
+                if plant.kind == super::PlantKind::Fern {
+                    roots.ferns[Self::index(plant.at)] = true;
+                }
                 if plant.kind != super::PlantKind::MeadowGrass {
                     return true;
                 }
@@ -39,6 +46,15 @@ impl GrassRoots {
             cover.patches.retain(|patch| {
                 let tone = match patch.kind {
                     CoverKind::Bunchgrass => -1,
+                    CoverKind::Fern => {
+                        // A rooted plant and its lower-cover sample refer to
+                        // the same square. Let the established plant own it.
+                        return !std::mem::replace(&mut roots.ferns[Self::index(patch.at)], true);
+                    }
+                    CoverKind::Moss | CoverKind::LeafLitter => {
+                        roots.floor.push(*patch);
+                        return false;
+                    }
                     CoverKind::Straw => 1,
                     _ => return true,
                 };
@@ -54,6 +70,10 @@ impl GrassRoots {
     fn index(p: worldgen::Point) -> usize {
         p.y.rem_euclid(worldgen::CHUNK_SIZE) as usize * SIDE
             + p.x.rem_euclid(worldgen::CHUNK_SIZE) as usize
+    }
+
+    pub fn has_fern(&self, p: worldgen::Point) -> bool {
+        self.ferns[Self::index(p)]
     }
 
     pub fn apply(&self, p: worldgen::Point, mut field: Sward) -> Sward {

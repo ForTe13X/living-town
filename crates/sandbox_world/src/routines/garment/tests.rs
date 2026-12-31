@@ -247,11 +247,46 @@ fn mixed_use_laundry_keeps_the_working_stop_until_it_becomes_unavailable() {
     let paid = choose(&mut w).expect("at counter");
     assert_eq!((paid.site, paid.stand), (site, post.at));
     assert_ne!(paid.service, domestic.service);
+    // A short visit during a long walk must neither turn the tenant
+    // around nor transfer the other user's claim on the basin.
+    let neighbour = w
+        .households()
+        .iter()
+        .flat_map(|h| &h.members)
+        .map(|m| m.agent)
+        .find(|&a| a != id)
+        .expect("another resident");
+    let now = w.inhabitant_tick();
+    let arrival = now + u64::from(distance(post.at, basin));
+    assert!(w.ai_affordances_mut().claim_affordance_at(
+        neighbour,
+        domestic.service,
+        now,
+        arrival + SERVICE_CLAIM_GRACE_TICKS
+    ));
+    assert_ne!(choose(&mut w).map(|s| s.service), Some(domestic.service));
     commit(&mut w, domestic.site);
     assert_eq!(
         choose(&mut w).expect("home bound").service,
         domestic.service
     );
+    place(&mut w, basin);
+    assert_ne!(choose(&mut w).map(|s| s.service), Some(domestic.service));
+    assert!(!w.wash_at_stop(id, domestic));
+    assert!(
+        w.ai_affordances()
+            .get(domestic.service)
+            .expect("shared basin")
+            .held_at(neighbour, now)
+    );
+    place(&mut w, post.at);
+    assert!(
+        w.ai_affordances_mut()
+            .claim_affordance_at(neighbour, domestic.service, now, u64::MAX)
+    );
+    assert_ne!(choose(&mut w).map(|s| s.service), Some(domestic.service));
+    w.ai_affordances_mut()
+        .release_affordance(neighbour, domestic.service);
     commit(&mut w, paid.site);
     place(&mut w, at_home);
     assert_eq!(choose(&mut w).expect("shop bound").service, paid.service);

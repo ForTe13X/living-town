@@ -12,19 +12,23 @@ pub(crate) fn mesh(
     coord: ChunkCoord,
     tier: FixtureTier,
     managed: impl Fn(Point) -> bool,
+    terrain_height: impl Fn(f32, f32) -> f32,
 ) -> Option<Mesh> {
     let origin = ground(coord.origin());
     let mut batch = Batch::default();
-    let mut uv_b = Vec::new();
+    let mut wind = Vec::new();
     for plant in cover.plants.iter().filter(|plant| !managed(plant.at)) {
         let [east, south] = plant.offset_cm.map(|cm| f32::from(cm) * 0.01);
-        let root = ground(plant.at) - origin + Vec3::new(east, 0.0, south);
+        let mut root = ground(plant.at) - origin + Vec3::new(east, 0.0, south);
+        root.y = terrain_height(root.x, root.z);
         let start = batch.positions.len();
         add_plant(&mut batch, plant, root, tier);
         let h_denom = (f32::from(plant.height_dm) * 0.1).max(0.2);
         for pos in &batch.positions[start..] {
-            let h = ((pos[1] - root.y) / h_denom).clamp(0.0, 1.0);
-            uv_b.push([h, 0.0]);
+            // The wind shader uses metres above the actual root for snow
+            // burial and range fading. Elevation must never change flex.
+            let rise = (pos[1] - root.y).max(0.0);
+            wind.push([(rise / h_denom).min(1.0), rise]);
         }
     }
     if batch.indices.is_empty() {
@@ -33,7 +37,7 @@ pub(crate) fn mesh(
     Some(
         batch
             .into_mesh()
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv_b),
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, wind),
     )
 }
 
@@ -184,6 +188,60 @@ fn blossom(plant: &mut Plant, top: Vec3, angle: f32, petals: [f32; 3]) {
                 [top, edge_b, edge_a],
                 color(petals, if i % 2 == 0 { 1.0 } else { 0.91 }),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::VertexAttributeValues;
+
+    #[test]
+    fn street_plants_follow_subtile_relief_without_changing_wind_or_burial_depth() {
+        let at = Point::new(-29, 17);
+        let coord = at.chunk();
+        let base = ground(at) - ground(coord.origin()) + Vec3::new(0.31, 0.0, -0.24);
+        let mut cover = HighStreetCover::default();
+        for kind in [
+            HighStreetPlantKind::Grass,
+            HighStreetPlantKind::Forbs,
+            HighStreetPlantKind::Flowers,
+        ] {
+            cover.plants.push(HighStreetPlant {
+                at,
+                owner: at,
+                offset_cm: [31, -24],
+                kind,
+                variant: 61,
+                yaw: 12,
+                radius_dm: 3,
+                height_dm: 5,
+            });
+        }
+        for tier in [FixtureTier::Base, FixtureTier::Detailed] {
+            for altitude in [-15., 128.] {
+                let slope = |x: f32, z: f32| altitude + 0.3 * x - 0.15 * z;
+                let m = mesh(&cover, coord, tier, |_| false, slope).unwrap();
+                let Some(VertexAttributeValues::Float32x3(pos)) =
+                    m.attribute(Mesh::ATTRIBUTE_POSITION)
+                else {
+                    panic!("positions")
+                };
+                let Some(VertexAttributeValues::Float32x2(wind)) =
+                    m.attribute(Mesh::ATTRIBUTE_UV_0)
+                else {
+                    panic!("blade data")
+                };
+                let root = slope(base.x, base.z);
+                assert_eq!(pos.len(), wind.len());
+                assert!(wind.contains(&[0., 0.]));
+                assert!(wind.iter().any(|&[bend, rise]| bend > 0.95 && rise > 0.48));
+                for (p, &[bend, rise]) in pos.iter().zip(wind) {
+                    assert!((p[1] - root - rise).abs() < 0.0001);
+                    assert!((bend - (rise / 0.5).min(1.)).abs() < 0.0001);
+                }
+            }
         }
     }
 }

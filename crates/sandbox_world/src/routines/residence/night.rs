@@ -48,6 +48,9 @@ impl Sandbox {
         let now = self.inhabitant_tick();
         let registry = self.ai_affordances();
         let approaching = self.routines.journeys.get(&id).map(|p| p.destination);
+        let retiring = self
+            .agent_routine(id)
+            .is_some_and(|state| state.active_goal == Some(crate::ai::utility::AiGoal::Sleep));
         let mut best = None;
         // Old saves may have more occupants than planned places. A
         // legacy slot inside the home still has to pass the same checks.
@@ -88,6 +91,12 @@ impl Sandbox {
                     && self.agent_position(m.agent) == at
             }) {
                 continue;
+            }
+            // A preferred bed becoming free shouldn't pull a tired
+            // resident away from another safe place on the way there.
+            // Check occupancy and the queue first, just as on departure.
+            if retiring && approaching == Some(at) {
+                return Some(at);
             }
             let support = if bed.is_some() {
                 Support::Bed

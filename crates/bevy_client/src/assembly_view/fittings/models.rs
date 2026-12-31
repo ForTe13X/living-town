@@ -5,6 +5,9 @@ use bevy::prelude::Vec3;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::OnceLock};
 
+mod preview;
+pub(crate) use preview::preview_fittings;
+
 const ASSET: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/kits/geometry/town-fittings-v1.bin"
@@ -551,8 +554,9 @@ impl Library {
     }
 }
 
+static KIT: OnceLock<Library> = OnceLock::new();
+
 pub(in crate::assembly_view) fn library() -> &'static Library {
-    static KIT: OnceLock<Library> = OnceLock::new();
     KIT.get_or_init(|| Library::decode(ASSET).expect("invalid town fittings asset"))
 }
 
@@ -599,36 +603,38 @@ mod tests {
         assert!(Library::decode(&ASSET[..ASSET.len() - 1]).is_err());
         let kit = library();
         assert_eq!(kit.pieces.len(), 57);
-        let mut count = 0;
-        for (name, m) in &kit.pieces {
-            let [x, z] = m.footprint.map(|v| f32::from(v) * 0.0005);
-            assert!(m.vertices.iter().any(|v| v.xyz.y == 0.));
-            for vertex in &m.vertices {
-                let p = vertex.xyz;
-                assert!(
-                    p.x.abs() <= x && p.z.abs() <= z && (0.0..=2.4).contains(&p.y),
-                    "{name:?} {p:?}"
-                );
-                assert!((0.39..=1.).contains(&vertex.exposure));
-            }
-            let mut edges = BTreeMap::<_, i32>::new();
-            for triangle in m.indices.chunks_exact(3) {
-                let [a, b, c] = [0, 1, 2].map(|i| &m.vertices[usize::from(triangle[i])]);
-                let face = (b.xyz - a.xyz).cross(c.xyz - a.xyz);
-                for (from, to) in [(a, b), (b, c), (c, a)] {
-                    assert!(face.dot(from.normal) > 0., "{name:?} face {count}");
-                    let mut edge = [
-                        from.xyz.to_array().map(f32::to_bits),
-                        to.xyz.to_array().map(f32::to_bits),
-                    ];
-                    let direction = if edge[0] < edge[1] { 1i32 } else { -1 };
-                    edge.sort();
-                    *edges.entry(edge).or_default() += direction;
-                }
-                count += 1;
-            }
-            assert!(edges.values().all(|&e| e == 0), "{name:?} unpaired edge");
-        }
+        let count = kit
+            .check_draft(kit)
+            .expect("shipped kit must pass preview checks");
         eprintln!("{} modules, {count} outward triangles", kit.pieces.len());
+    }
+
+    #[test]
+    fn draft_keeps_every_slot_and_rejects_bad_meshes_before_use() {
+        let kit = library();
+        let mut candidate = Library::decode(ASSET).unwrap();
+        candidate.swatches[0].1 = [0.1, 0.5, 0.8];
+        candidate.check_draft(kit).expect("changed finish colour");
+        candidate.swatches.swap(0, 1);
+        assert!(candidate.check_draft(kit).is_err());
+        candidate.swatches.swap(0, 1);
+        let mut part = candidate.pieces.remove(&Model::Basin).unwrap();
+        assert!(candidate.check_draft(kit).is_err());
+        part.footprint[0] += 1;
+        candidate.pieces.insert(Model::Basin, part);
+        assert!(
+            candidate
+                .check_draft(kit)
+                .unwrap_err()
+                .contains("reservation")
+        );
+        let part = candidate.pieces.get_mut(&Model::Basin).unwrap();
+        part.footprint[0] -= 1;
+        part.indices.swap(0, 1);
+        assert!(candidate.check_draft(kit).unwrap_err().contains("triangle"));
+        let part = candidate.pieces.get_mut(&Model::Basin).unwrap();
+        part.indices.swap(0, 1);
+        part.indices.truncate(part.indices.len() - 3);
+        assert!(candidate.check_draft(kit).unwrap_err().contains("unpaired"));
     }
 }

@@ -27,8 +27,11 @@ def intersects(face, lo, hi):
     Test the three box normals first. Most parts are well outside a tray.
     Work in twice the millimetres for exact half-widths and projections.
     """
+    a, b, c = face
     for i in range(3):
-        if max(p[i] for p in face) <= lo[i] or min(p[i] for p in face) >= hi[i]:
+        if (a[i] <= lo[i] and b[i] <= lo[i] and c[i] <= lo[i]) or (
+            a[i] >= hi[i] and b[i] >= hi[i] and c[i] >= hi[i]
+        ):
             return False
     centre = tuple(a + b for a, b in zip(lo, hi))
     extent = delta(hi, lo)
@@ -461,11 +464,14 @@ def inspect_bridge(trays, faces):
     inspect_tray("wardrobe crown", (350, 690, 245, 380, 150), faces)
 
 
+_TRUNDLE = ("daybed", "bed_sled", "bed_leaf")
+
+
 def inspect_trundle(parts):
     """Sweep the folded carriage under the bed, then lift outside the apron."""
     if not parts:
         return
-    head, base, leaf = (parts[k] for k in ("daybed", "bed_sled", "bed_leaf"))
+    head, base, leaf = (parts[k] for k in _TRUNDLE)
     (_, hx, hy, hz, ha), (_, lx, ly, lz, la) = (
         info["contact"] for info, _ in (head, leaf)
     )
@@ -518,7 +524,32 @@ def inspect_trundle(parts):
         raise ValueError("Unsupported trundle lift")
 
 
+class ValidationSession:
+    """Keep only the last fully checked kit in a live Houdini process."""
+
+    def __init__(self):
+        self._plan = None
+        self._parts = {}
+
+    def validate(self, data, drawings):
+        # Socket checks can depend on another drawing's footprint. Any
+        # revision of the catalogue or finish schedule invalidates all rows.
+        plan = json.dumps(
+            (drawings, list(FINISHES.items())), default=vars, allow_nan=False
+        )
+        checked = {}
+        previous = self._parts if self._plan == plan else {}
+        count = _validate(data, drawings, previous, checked)
+        self._plan, self._parts = plan, checked
+        return count
+
+
 def validate(data, drawings):
+    """Always perform a full inspection on the command line."""
+    return _validate(data, drawings, {}, None)
+
+
+def _validate(data, drawings, previous, checked):
     """Keep artist edits inside the plan and the working air space clear."""
     magic, length = HEADER.unpack_from(data)
     start = HEADER.size
@@ -544,6 +575,17 @@ def validate(data, drawings):
             0 < n <= 65535 and 0 < m <= 65535
         ):
             raise ValueError(f"Bad fitting dimensions in {name}")
+        # A published kit must pass the same gauges as a full build. Only
+        # reuse byte-identical inputs. The pull-out bed always goes through
+        # together because its travel depends on three separate meshes.
+        if checked is not None and name not in _TRUNDLE:
+            end = offset + VERTEX.size * n + TRIANGLE.size * m
+            row = (json.dumps(info, allow_nan=False), bytes(data[offset:end]))
+            checked[name] = row
+            if previous.get(name) == row:
+                count += m
+                offset = end
+                continue
         vertices = [
             VERTEX.unpack_from(data, offset + i * VERTEX.size) for i in range(n)
         ]
@@ -666,25 +708,25 @@ def validate(data, drawings):
                 raise ValueError(f"Unusable picture in {name}")
         if name == "linen_bridge":
             inspect_bridge(info["trays"], faces)
-        if name in ("daybed", "bed_sled", "bed_leaf"):
+        if name in _TRUNDLE:
             trundle[name] = info, faces
         count += len(faces)
         if len(info["trays"]) != len(drawing.trays):
             raise ValueError(f"Wrong number of decks in {name}")
-        previous = 0
+        previous_top = 0
         for row in info["trays"]:
             y, width, z, depth, h = row
             if (
                 not 0 < width <= w
                 or not 0 < depth <= d
                 or 2 * max(abs(z), abs(z - depth)) > d
-                or y <= previous
+                or y <= previous_top
                 or not 0 < h <= 2400 - y
             ):
                 raise ValueError(f"Invalid support in {name}")
             if not slide:
                 inspect_tray(name, row, faces)
-            previous = y + h
+            previous_top = y + h
     if offset != len(data) or catalogue:
         raise ValueError("Incomplete fitting catalogue or trailing bytes")
     inspect_trundle(trundle)

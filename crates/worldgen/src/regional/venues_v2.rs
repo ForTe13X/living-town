@@ -218,7 +218,7 @@ impl VenuesV2Atlas {
             .flat_map(|y| (min.x..max.x).map(move |x| Point::new(x, y)))
             .filter(|p| !probe_pts.contains(p));
         let vacant = |p, sample| {
-            let t = world.base_tile(p, sample, None);
+            let t = world.base_tile(p, sample, None, super::DistrictPaving::Keep);
             t.feature.is_none()
                 && matches!(t.terrain, Terrain::Grass | Terrain::Field | Terrain::Forest)
         };

@@ -228,6 +228,7 @@ impl RegionalWorld {
             .find(|district| district.id == bay.bus)?;
         let gateway = link.stops[0].destination;
         let [ingress, egress] = bay.joins;
+        let mut pavement = road::Pavement::new(self);
         if self.version >= AIRPORT_ROAD_HANDOFF_REGION_GENERATOR_VERSION {
             let seams = [0, 1].map(|tap| self.airport_coach_town_approach(bay.bus, tap));
             let endpoint = |point: Point| road::RoadEndpoint {
@@ -235,81 +236,54 @@ impl RegionalWorld {
                 position_mm: [point.x * 1000, point.y * 1000],
                 forward_mm: bay.forward.map(|axis| axis * 1000),
             };
-            // All leads and handoffs see the same finished ground, including
-            // rejected cells. Keep the pavement survey local to this airport.
-            let mut pavement = rustc_hash::FxHashMap::default();
-            let mut survey = |start, end| {
-                road::survey_directed_via(self, district, link, start, end, seams, &mut pavement)
-            };
             let handoffs = link.gateway_handoffs();
-            let leads = self.airport_coach_street_leads(bay.bus).unwrap_or_default();
-            if self.version >= AIRPORT_COACH_CIRCUIT_REGION_GENERATOR_VERSION {
-                let returning = survey_from_handoffs(&handoffs.arrival, gateway, |handoff| {
+            let leads = if self.version >= AIRPORT_COACH_STREET_REGION_GENERATOR_VERSION {
+                bay.survey_leads(&mut pavement)
+            } else {
+                Default::default()
+            };
+            let leg = |pavement: &mut road::Pavement<'_>, arriving: bool| {
+                let (handoffs, stop, leads) = if arriving {
+                    (&handoffs.departure, ingress, &leads[0])
+                } else {
+                    (&handoffs.arrival, egress, &leads[1])
+                };
+                survey_from_handoffs(handoffs, gateway, |handoff| {
                     survey_via_lead(
-                        self,
+                        pavement,
                         handoff,
-                        endpoint(egress),
-                        &leads[1],
-                        false,
-                        &mut survey,
+                        endpoint(stop),
+                        leads,
+                        arriving,
+                        |pavement, start, end| {
+                            road::survey_directed_via(pavement, district, link, start, end, seams)
+                        },
                     )
-                });
+                })
+            };
+            if self.version >= AIRPORT_COACH_CIRCUIT_REGION_GENERATOR_VERSION {
+                let returning = leg(&mut pavement, false);
                 if require_closed && returning.is_err() {
                     return None;
                 }
                 let outward = returning
                     .as_ref()
                     .ok()
-                    .and_then(|fit| measure_reciprocal(self, link, bay, fit))
-                    .map_or_else(
-                        || {
-                            survey_from_handoffs(&handoffs.departure, gateway, |handoff| {
-                                survey_via_lead(
-                                    self,
-                                    handoff,
-                                    endpoint(ingress),
-                                    &leads[0],
-                                    true,
-                                    &mut survey,
-                                )
-                            })
-                        },
-                        Ok,
-                    );
+                    .and_then(|fit| measure_reciprocal(&mut pavement, link, bay, fit))
+                    .map_or_else(|| leg(&mut pavement, true), Ok);
                 return Some([outward, returning]);
             }
-            return Some([
-                survey_from_handoffs(&handoffs.departure, gateway, |handoff| {
-                    survey_via_lead(
-                        self,
-                        handoff,
-                        endpoint(ingress),
-                        &leads[0],
-                        true,
-                        &mut survey,
-                    )
-                }),
-                survey_from_handoffs(&handoffs.arrival, gateway, |handoff| {
-                    survey_via_lead(
-                        self,
-                        handoff,
-                        endpoint(egress),
-                        &leads[1],
-                        false,
-                        &mut survey,
-                    )
-                }),
-            ]);
+            return Some([leg(&mut pavement, true), leg(&mut pavement, false)]);
         }
         Some([
-            road::survey(self, district, link, gateway, ingress),
-            road::survey(self, district, link, egress, gateway),
+            road::survey(&mut pavement, district, link, gateway, ingress),
+            road::survey(&mut pavement, district, link, egress, gateway),
         ])
     }
 }
 
 fn measure_reciprocal(
-    world: &RegionalWorld,
+    pavement: &mut road::Pavement<'_>,
     link: &AirportLinkLine,
     bay: &CoachBay,
     returning: &CoachRoadFit,
@@ -323,20 +297,21 @@ fn measure_reciprocal(
                 position_mm: handoff.position_mm,
                 forward_mm: handoff.forward_mm,
             };
-            let (lead, sample) = reciprocal::gateway_lead(world, endpoint, returning).ok()?;
-            let reversed = reciprocal::reverse_span(world, returning, sample, 0).ok()?;
-            let toward_town = town_loop::fit(world, bay, &reversed)?;
-            road::join_fits(world, &lead, &toward_town).ok()
+            let (lead, sample) = reciprocal::gateway_lead(pavement, endpoint, returning).ok()?;
+            let reversed = reciprocal::reverse_span(pavement, returning, sample, 0).ok()?;
+            let toward_town = town_loop::fit(pavement, bay, &reversed)?;
+            pavement.join(&lead, &toward_town).ok()
         })
 }
 
 fn survey_via_lead(
-    world: &RegionalWorld,
+    pavement: &mut road::Pavement<'_>,
     gateway: road::RoadEndpoint,
     bay: road::RoadEndpoint,
     leads: &[CoachRoadFit],
     arriving: bool,
-    survey: &mut impl FnMut(
+    survey: impl Fn(
+        &mut road::Pavement<'_>,
         road::RoadEndpoint,
         road::RoadEndpoint,
     ) -> Result<CoachRoadFit, CoachRoadRejection>,
@@ -352,9 +327,9 @@ fn survey_via_lead(
             continue;
         };
         let outcome = if arriving {
-            survey(gateway, street).and_then(|fit| road::join_fits(world, &fit, lead))
+            survey(pavement, gateway, street).and_then(|fit| pavement.join(&fit, lead))
         } else {
-            survey(street, gateway).and_then(|fit| road::join_fits(world, lead, &fit))
+            survey(pavement, street, gateway).and_then(|fit| pavement.join(lead, &fit))
         };
         match outcome {
             Ok(fit) => return Ok(fit),
@@ -365,9 +340,9 @@ fn survey_via_lead(
         }
     }
     let direct = if arriving {
-        survey(gateway, bay)
+        survey(pavement, gateway, bay)
     } else {
-        survey(bay, gateway)
+        survey(pavement, bay, gateway)
     };
     direct.map_err(|failure| lead_failure.unwrap_or(failure))
 }
