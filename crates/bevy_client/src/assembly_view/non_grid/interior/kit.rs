@@ -122,7 +122,7 @@ impl Fitted {
         Some(fit)
     }
 
-    fn base_height(self) -> f32 {
+    fn base_height(&self) -> f32 {
         (1. - self.scale.x) * 1.24
     }
 
@@ -143,13 +143,13 @@ impl Fitted {
         Self {
             frame: frame.aligned(f.bounds, f.quarter_turns),
             scale,
-            model,
+            model: model.clone(),
         }
     }
 
     /// A single copy of each moving assembly, centred on the axle in
     /// drawing space. All the corresponding workstations share this mesh.
-    pub(super) fn spindle(self) -> Option<(Transform, Vec3, i16)> {
+    pub(super) fn spindle(&self) -> Option<(Transform, Vec3, i16)> {
         let drive = self.model.drive?;
         let pivot = Vec3::from_array(drive.pivot.map(|a| f32::from(a) * MM));
         Some((
@@ -161,7 +161,7 @@ impl Fitted {
         ))
     }
 
-    pub(super) fn rotor(self, finishes: &Finishes) -> Mesh {
+    pub(super) fn rotor(&self, finishes: &Finishes) -> Mesh {
         let drive = self.model.drive.expect("moving equipment");
         let pivot = Vec3::from_array(drive.pivot.map(|a| f32::from(a) * MM));
         let mut moving = Batch::default();
@@ -194,12 +194,12 @@ impl Fitted {
                 (panel.top_mm - panel.bottom_mm) as f32 * MM,
                 1.,
             ),
-            model,
+            model: model.clone(),
         }
     }
 
     /// Bottom left, bottom right, top right, top left as seen from the audience.
-    pub(super) fn aperture(self) -> [Vec3; 4] {
+    pub(super) fn aperture(&self) -> [Vec3; 4] {
         let [w, lo, hi, z] = self
             .model
             .picture
@@ -211,8 +211,8 @@ impl Fitted {
 }
 
 impl Mounted {
-    pub(super) fn emit_mounted(self, batch: &mut Batch, finishes: &Finishes) {
-        let fit = self.fit;
+    pub(super) fn emit_mounted(&self, batch: &mut Batch, finishes: &Finishes) {
+        let fit = &self.fit;
         let lift = fit.base_height();
         if fit.model.controls.is_some() && lift > 0.001 {
             fit.frame.block(

@@ -1674,7 +1674,9 @@ impl TierSim {
                         .zip(tier0_discrete_new.iter())
                         .zip(tier0_prev_cont.iter())
                 {
-                    if orig_lvl != 0 {
+                    if orig_lvl != 0
+                        || protagonist_manual_vel.is_some_and(|(id, _)| id.0 as usize == slot)
+                    {
                         continue;
                     }
                     let k = agents.kinematics[slot];
@@ -1719,9 +1721,6 @@ impl TierSim {
                         continue;
                     }
                     let id = AgentId(slot as u32);
-                    let manual_match = protagonist_manual_vel
-                        .filter(|&(pid, _)| pid == id)
-                        .map(|(_, v)| v);
                     let goal_pt = Point::new(k.goal_x, k.goal_y);
                     let allow_building_id = region.and_then(|reg| {
                         if !reg.features().non_grid_towns {
@@ -1751,9 +1750,7 @@ impl TierSim {
                         }
                     }
 
-                    let pref_vel = if let Some(mv) = manual_match {
-                        mv
-                    } else {
+                    let pref_vel = {
                         let dx = target_2d[0] - prev_cont[0];
                         let dz = target_2d[1] - prev_cont[1];
                         let d = dx.hypot(dz);
@@ -1785,7 +1782,7 @@ impl TierSim {
                         pref_vel,
                         max_speed_mps: 0.98,
                         radius_m: ORCA_PED_RADIUS_M,
-                        is_protagonist_manual: manual_match.is_some(),
+                        is_protagonist_manual: false,
                         allow_building_id,
                         road_tangent,
                         at_curb_edge,
@@ -1793,6 +1790,23 @@ impl TierSim {
                 }
 
                 if !orca_inputs.is_empty() {
+                    // The controller reserves its destination immediately, so
+                    // its current cell and goal coincide. Include it once in
+                    // the neighbourhood even though it has no route to solve.
+                    if let Some((id, pref_vel)) = protagonist_manual_vel
+                        && let Some(k) = agents.get_kinematic(id)
+                        && k.level == 0
+                        && k.flags & FLAG_ALIVE != 0
+                    {
+                        orca_inputs.push(OrcaAgentInput {
+                            slot_idx: id.0 as usize,
+                            pref_vel,
+                            max_speed_mps: 5.5,
+                            radius_m: ORCA_PED_RADIUS_M,
+                            is_protagonist_manual: true,
+                            ..Default::default()
+                        });
+                    }
                     let _ = step_orca_avoidance(
                         &mut agents.kinematics,
                         &orca_inputs,

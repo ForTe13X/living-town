@@ -260,7 +260,7 @@ pub(super) fn lights(
             origin: frame.point(local),
             rot: frame.rot * Quat::from_rotation_y(yaw),
         },
-        model,
+        model: model.clone(),
         scale: Vec3::ONE,
     };
     let side = if core.spiral { 1. } else { -1. };

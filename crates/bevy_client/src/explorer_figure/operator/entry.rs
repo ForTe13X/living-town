@@ -18,9 +18,13 @@ pub(super) fn cross(
     let out = run.normalize_or(normal);
     let skew = normal.cross(out).y.atan2(normal.dot(out));
     let inward = (std::f32::consts::PI + skew) * (1. - u(0.80, 1.0));
-    pose.root_yaw = lerp_angle(pose.root_yaw, s.yaw + inward, approach.max(u(0., 0.12)));
+    pose.root_yaw = lerp_angle(
+        pose.root_yaw,
+        s.yaw + inward,
+        ease(approach).max(u(0., 0.12)),
+    );
     if phase < 0. {
-        advance(
+        let boots = advance(
             pose,
             StationPose {
                 feet: s.approach,
@@ -28,6 +32,7 @@ pub(super) fn cross(
             },
             approach,
         );
+        super::support(pose, boots);
         return;
     }
     let start = run.length();
@@ -77,8 +82,8 @@ pub(super) fn balance(hips: Vec3, phase: f32, sign: f32) -> Vec3 {
     let loading = ease((phase - 0.06) / 0.22) * (1. - ease((phase - 0.67) / 0.15));
     let counter = -sign * (phase * std::f32::consts::TAU).sin() * loading;
     hips + Vec3::new(
-        sign * (0.185 + 0.063 * loading),
-        0.974 + 0.24 * loading + 0.045 * counter,
-        0.153 + 0.043 * loading + 0.064 * counter,
+        sign * (0.211 + 0.034 * loading),
+        0.770 + 0.116 * loading + 0.034 * counter,
+        0.146 + 0.105 * loading + 0.048 * counter,
     )
 }

@@ -23,6 +23,8 @@ use std::ops::{Add, Sub};
 
 use serde::{Deserialize, Serialize};
 
+pub mod stride;
+
 /// Lightweight cache-local 3D vector for zero-allocation biomechanics evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Vec3f {
@@ -2711,6 +2713,24 @@ pub struct TerrainFootPlantOutput {
 /// Evaluate terrain-coupled 2-bone knee-pole IK (`solve_leg_3rocker_v12`) across level ground,
 /// `2.0%` parabolic road crowns, `15 cm` curbs, `<= 8.33%` ADA curb-cuts, and `17.5 cm` stair risers.
 pub fn evaluate_terrain_foot_plant(inp: &TerrainFootPlantInput) -> TerrainFootPlantOutput {
+    evaluate_terrain_foot_plant_for_stride(inp, [0.; 2], 1., stride::Grade::default())
+}
+
+/// Sample the same travel as the skinned foot. The previous and current
+/// run weights bracket a moving toe-off time when changing gait.
+pub fn evaluate_terrain_foot_plant_for_stride(
+    inp: &TerrainFootPlantInput,
+    run_weights: [f32; 2],
+    blend: f32,
+    grade: stride::Grade,
+) -> TerrainFootPlantOutput {
+    let [previous, run] = run_weights.map(|r| if r.is_finite() { r.clamp(0., 1.) } else { 0. });
+    let blend = if blend.is_finite() {
+        blend.clamp(0., 1.)
+    } else {
+        0.
+    };
+    let release = stride::support_fraction(run);
     let scale = if inp.rig_scale.is_finite() {
         inp.rig_scale.clamp(0.72, 1.18)
     } else {
@@ -2721,11 +2741,7 @@ pub fn evaluate_terrain_foot_plant(inp: &TerrainFootPlantInput) -> TerrainFootPl
     } else {
         1.0 / 60.0
     };
-    let stride_len = if inp.stride_len_m.is_finite() {
-        inp.stride_len_m.clamp(0.45, 2.40)
-    } else {
-        1.30
-    };
+    let stride_len = stride::resident_cycle(inp.stride_len_m);
     let speed = if inp.ground_speed_mps.is_finite() {
         inp.ground_speed_mps.clamp(0.0, 8.0)
     } else {
@@ -2746,31 +2762,31 @@ pub fn evaluate_terrain_foot_plant(inp: &TerrainFootPlantInput) -> TerrainFootPl
         .rem_euclid(1.0);
     let d_ph = (curr_leg_ph - prev_leg_ph).rem_euclid(1.0);
 
-    // 1. Sub-frame heel-strike (leg phase crossing 0.0) & toe-off (crossing 0.50) detection.
+    // The heel wraps at zero. Toe-off occurs when the signed distance
+    // from the end of support changes from negative to non-negative.
     let moving = speed > 0.06;
     let mut heel_strike_event = false;
     let mut toe_off_event = false;
     let mut contact_subframe_t = 0.0_f32;
     if moving && d_ph > 1e-6 && d_ph < 0.45 {
-        if prev_leg_ph + d_ph >= 1.0 && prev_leg_ph > 0.50 {
+        if curr_leg_ph < prev_leg_ph {
             heel_strike_event = true;
             contact_subframe_t = ((1.0 - prev_leg_ph) / d_ph).clamp(0.0, 1.0);
-        } else if prev_leg_ph < 0.50 && prev_leg_ph + d_ph >= 0.50 {
-            toe_off_event = true;
-            contact_subframe_t = ((0.50 - prev_leg_ph) / d_ph).clamp(0.0, 1.0);
+        } else {
+            let remaining = stride::support_fraction(previous) - prev_leg_ph;
+            let elapsed = curr_leg_ph - release;
+            if remaining > 0. && elapsed >= 0. {
+                toe_off_event = true;
+                contact_subframe_t = remaining / (remaining + elapsed);
+            }
         }
     }
 
-    // 2. Compute foot forward offset in current gait phase (true stance/swing polarity).
-    let in_stance = curr_leg_ph < 0.50;
-    let reach = stride_len * 0.25;
-    let foot_fwd_m = if !moving {
-        0.0
-    } else if in_stance {
-        reach - stride_len * curr_leg_ph
+    let in_stance = curr_leg_ph < release;
+    let foot_fwd_m = if moving {
+        (stride::forward(curr_leg_ph, stride_len, run) + grade.offset(scale)) * blend
     } else {
-        let t = (curr_leg_ph - 0.50) * 2.0;
-        -reach + (2.0 * reach) * quintic_01(t)
+        0.
     };
     let stance_weight = if !moving || in_stance { 0.94 } else { 0.15 };
 

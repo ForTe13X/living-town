@@ -2956,6 +2956,7 @@ impl RegionalWorld {
             self.features.pcg_v2 || self.version >= WOODLAND_FLOOR_REGION_GENERATOR_VERSION;
         crate::ecology::EcologyChunk::generate_with_climate_and_specs(
             self.seed,
+            self.version,
             coord,
             |point| point.in_bounds().then(|| self.tile(point)),
             |point| can_fringe && self.atlas.is_unsettled_dry_ground(point),
@@ -4575,13 +4576,10 @@ impl RegionalWorld {
     fn admit_infill(&self, anchor: Settlement, lot: BuildingLot) -> bool {
         let rect = lot.rect();
         usable_lot(&self.atlas, self.stitched.as_ref(), anchor, lot)
-            && (rect.min.y..rect.max.y).all(|y| {
-                (rect.min.x..rect.max.x).all(|x| {
-                    !self
-                        .county_joins
-                        .as_ref()
-                        .is_some_and(|joins| joins.covers(Point::new(x, y)))
-                })
+            && self.county_joins.as_ref().is_none_or(|joins| {
+                !roads::near_rect(rect.min, rect.max, |bin| joins.legs_in_bin(bin))
+                    || (rect.min.y..rect.max.y)
+                        .all(|y| (rect.min.x..rect.max.x).all(|x| !joins.covers(Point::new(x, y))))
             })
     }
 
@@ -6443,6 +6441,12 @@ fn usable_lot(
     lot: BuildingLot,
 ) -> bool {
     let rect = lot.rect();
+    if let Some(roads) = stitched
+        && atlas.owns_land_rect(anchor, rect.min, rect.max)
+        && !roads::near_rect(rect.min, rect.max, |bin| roads.legs_in_bin(bin))
+    {
+        return true;
+    }
     for y in rect.min.y..rect.max.y {
         for x in rect.min.x..rect.max.x {
             let point = Point::new(x, y);

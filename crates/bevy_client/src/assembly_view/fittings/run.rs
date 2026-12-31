@@ -33,6 +33,7 @@ impl Run {
     ) {
         let side = fit.side;
         let bed = trundle::head(side.at.point, side.approach);
+        let mechanism = trundle::Trundle::new(bed.frame, self.finishes.clone());
         let cabinet = fit.overhead.map(|s| trundle::bridge(s.facing));
         self.install_at(
             commands,
@@ -42,7 +43,6 @@ impl Run {
             side.at,
             std::iter::once(bed).chain(cabinet),
         );
-        let mechanism = trundle::Trundle::new(bed.frame, self.finishes.clone());
         live::install_one(commands, parent, self.site, side.at, mechanism);
     }
 
@@ -72,11 +72,11 @@ impl Run {
             mounted.emit(&mut batch, &self.finishes);
             mounted.install_lights(commands, parent, self.site, at);
             let fit = mounted.fit;
+            if let Some(tap) = water::Outlet::new(&fit) {
+                live::install_one(commands, parent, self.site, at, tap);
+            }
             if let Some(meal) = cook::Cooking::new(fit, || self.finishes.clone()) {
                 live::install_one(commands, parent, self.site, at, meal);
-            }
-            if let Some(tap) = water::Outlet::new(fit) {
-                live::install_one(commands, parent, self.site, at, tap);
             }
         }
         batch.spawn(commands, meshes, assets, parent);

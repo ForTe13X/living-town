@@ -152,25 +152,7 @@ fn reserve_radius(river: RiverSegment) -> i32 {
 }
 
 fn river_near(river: RiverSegment, min: Point, last: Point) -> bool {
-    let radius = reserve_radius(river);
-    let min = Point::new(min.x - radius, min.y - radius);
-    let last = Point::new(last.x + radius, last.y + radius);
-    let [from, to] = [river.from, river.to];
-    if from.x.max(to.x) < min.x
-        || from.x.min(to.x) > last.x
-        || from.y.max(to.y) < min.y
-        || from.y.min(to.y) > last.y
-    {
-        return false;
-    }
-    // A square expansion encloses the round reserve. After the axis bounds,
-    // test the segment's normal against the rectangle's projection interval.
-    let dx = i64::from(to.x - from.x);
-    let dy = i64::from(to.y - from.y);
-    let center =
-        dx * i64::from(min.y + last.y - 2 * from.y) - dy * i64::from(min.x + last.x - 2 * from.x);
-    let support = dx.abs() * i64::from(last.y - min.y) + dy.abs() * i64::from(last.x - min.x);
-    center.abs() <= support
+    crate::geom::corridor_near_rect(river.from, river.to, reserve_radius(river), min, last)
 }
 
 #[cfg(test)]

@@ -1,52 +1,12 @@
 //! Finish the bind-pose surfaces once, before caching each wardrobe mesh.
 //! A garment may have several vertices at a single seam because fabric
 //! grain, normals and UVs change there. Its position and skin must agree.
+pub(super) mod coat;
+pub(super) mod cut;
 use super::{Mesh, VertexAttributeValues as Attribute};
 use bevy::math::{Vec2, Vec3, Vec3Swizzles};
 use rustc_hash::FxHashMap;
 use std::f32::consts::TAU;
-
-/// Keep the pinned base on the dense root band (v=0..0.12), away
-/// from the repeating sampler's transparent tail. V also separates
-/// the pinned scalp from the overlapping strands on both v3 meshes.
-pub(super) fn line_roots(mesh: &mut Mesh) {
-    let Some(Attribute::Float32x2(uv)) = mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0) else {
-        return;
-    };
-    let mut strands = Vec::new();
-    for (index, [_, v]) in uv.iter_mut().enumerate() {
-        if *v >= 0.1 {
-            strands.push((index, *v));
-        }
-        if (0.0..=0.08).contains(v) {
-            *v = 0.018 + 0.30 * *v;
-        } else if (0.08..0.18).contains(v) {
-            *v = 0.042 + (*v - 0.08) * 1.38;
-        }
-    }
-    let Some(Attribute::Float32x3(points)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) else {
-        return;
-    };
-    // Match the bind-pose head in hair_base.py. A uniform inflation
-    // would move the ponytail and collar too. Lift only the lengths
-    // that run along the scalp and ease in from the start of the card.
-    let center = Vec3::new(0., 1.626, 0.035);
-    let radii = Vec3::new(0.081, 0.101, 0.109);
-    let ramp = |t: f32| {
-        let t = t.clamp(0., 1.);
-        t * t * (3. - 2. * t)
-    };
-    for (i, v) in strands {
-        let Some(point) = points.get_mut(i) else {
-            continue;
-        };
-        let offset = Vec3::from_array(*point) - center;
-        let r = (offset / radii).length().max(0.02);
-        let lift = 0.127 * ramp((point[1] - 1.541) / 0.096) * ramp((1.24 - r) / 0.29);
-        let weight = 0.55 + 0.45 * ramp((v - 0.165) / 0.16);
-        *point = (Vec3::from_array(*point) + offset * (lift * weight / r)).to_array();
-    }
-}
 
 const SECTORS: usize = 32;
 const WAIST_Z: f32 = 0.02;
@@ -170,6 +130,108 @@ fn copy_shared<T: Copy>(values: &mut [T], shared: &[(usize, usize)]) {
     }
 }
 
+/// A boot's upper rim is authored as a separate welt. Use that profile to
+/// close long trousers just inside the shaft. Low shoes keep a regular cuff.
+#[derive(Clone, Copy)]
+struct Opening {
+    height: f32,
+    center: Vec2,
+    radius: Vec2,
+}
+
+impl Opening {
+    fn from_shoe(shoe: &Mesh) -> Option<Self> {
+        let Some(Attribute::Float32x3(points)) = shoe.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            return None;
+        };
+        let height = points.iter().map(|p| p[1]).fold(0f32, f32::max);
+        if height < 0.130 {
+            return None;
+        }
+        let mut lo = Vec2::splat(f32::INFINITY);
+        let mut hi = Vec2::splat(f32::NEG_INFINITY);
+        for &[x, y, z] in points {
+            if y >= height - 0.012 {
+                let v = Vec2::new(x.abs(), z);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        let radius = (hi - lo) * 0.5;
+        (radius.min_element() > 0.022).then_some(Self {
+            height,
+            center: (lo + hi) * 0.5,
+            radius,
+        })
+    }
+
+    fn fit(self, p: &mut [f32; 3]) {
+        let t = ((self.height + 0.086 - p[1]) / 0.098).clamp(0., 1.);
+        if t <= 0. {
+            return;
+        }
+        let before = Vec2::new(p[0].abs(), p[2]);
+        let radial = (before - self.center) / self.radius;
+        let within = self.center + radial.clamp_length_max(0.64) * self.radius;
+        let to = before.lerp(within, t * t * (3. - 2. * t));
+        p[0] = to.x.copysign(p[0]);
+        p[2] = to.y;
+    }
+}
+
+pub(super) fn cuffs(mesh: &mut Mesh, shoe: Option<&Mesh>) {
+    let boot = shoe.and_then(Opening::from_shoe);
+    let height = boot.map_or(super::ANKLE_SHOE_CLEARANCE_Y_M, |rim| rim.height - 0.027);
+    cut::trim(mesh, height, true, None);
+    if let Some(opening) = boot
+        && let Some(Attribute::Float32x3(points)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        for p in points {
+            opening.fit(p);
+        }
+    }
+}
+
+/// A short jacket is one panel across both legs. Ease its load onto
+/// the pelvis and vary the remaining leg weight continuously across
+/// the centreline, so raising one knee cannot pull up half the jacket.
+pub(super) fn short_jacket(mesh: &mut Mesh, near: bool) {
+    let Some(Attribute::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+        return;
+    };
+    let mut panel = Vec::new();
+    for (i, &[x, y, _]) in points.iter().enumerate() {
+        if y >= 0.987 || x.abs() > 0.26 {
+            continue;
+        }
+        let u = ((0.987 - y) / 0.201).clamp(0., 1.);
+        let legs = 0.43 * u * u * (3. - 2. * u);
+        let side = (0.5 + x / 0.305).clamp(0., 1.);
+        let left = legs * side * side * (3. - 2. * side);
+        panel.push((i, [1. - legs, left, legs - left, 0.]));
+    }
+    // Hips, L_Thigh, R_Thigh on the two shipped joint palettes.
+    let pins = [0, 1, if near { 8 } else { 6 }, 0];
+    match mesh.attribute_mut(Mesh::ATTRIBUTE_JOINT_INDEX) {
+        Some(Attribute::Uint16x4(j)) => {
+            for &(i, _) in &panel {
+                j[i] = pins;
+            }
+        }
+        Some(Attribute::Uint8x4(j)) => {
+            for &(i, _) in &panel {
+                j[i] = pins.map(|b| b as u8);
+            }
+        }
+        _ => return,
+    }
+    if let Some(Attribute::Float32x4(w)) = mesh.attribute_mut(Mesh::ATTRIBUTE_JOINT_WEIGHT) {
+        for (i, weight) in panel {
+            w[i] = weight;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,7 +332,7 @@ mod tests {
         );
         base.insert_indices(Indices::U16(vec![0, 1, 2, 3, 4, 5]));
         let mut cloth = base.clone();
-        super::super::inflate_wardrobe_mesh_positions(&mut cloth, 0.007, (0.96, 1.52), 0.);
+        super::super::inflate_wardrobe_mesh_positions(&mut cloth, 0.007, (0.96, 1.52), 0., 0.0);
         let Some(Attribute::Float32x3(before)) = cloth.attribute(Mesh::ATTRIBUTE_POSITION) else {
             panic!("mesh")
         };
@@ -303,37 +365,5 @@ mod tests {
         };
         assert_eq!(coords, &uv);
         assert_eq!(n, &normals);
-    }
-
-    #[test]
-    fn scalp_stays_in_the_dense_atlas_band_and_flyaway_tips_keep_their_cutout() {
-        let mut hair = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        let uv: Vec<_> = (0..=100).map(|i| [0.37, i as f32 * 0.01]).collect();
-        hair.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv.clone());
-        let mut rest = vec![[0., 1.727, 0.035]; uv.len()];
-        rest[80] = [0.10, 1.704, 0.074];
-        rest[100] = [0., 1.41, -0.10];
-        hair.insert_attribute(Mesh::ATTRIBUTE_POSITION, rest.clone());
-        line_roots(&mut hair);
-        let Some(Attribute::Float32x2(coords)) = hair.attribute(Mesh::ATTRIBUTE_UV_0) else {
-            panic!("hair")
-        };
-        for &[u, v] in &coords[..=8] {
-            assert_eq!(u, 0.37);
-            assert!(v >= 0.016 && 1.0 - v / 0.12 > super::super::HAIR_ALPHA_MASK_CUTOFF);
-        }
-        let Some(Attribute::Float32x3(p)) = hair.attribute(Mesh::ATTRIBUTE_POSITION) else {
-            panic!("hair positions")
-        };
-        assert_eq!(p[..=8], rest[..=8]);
-        assert!(rest[16][1] < p[16][1] && p[16][1] < p[33][1]);
-        assert!(p[33][1] < 1.744);
-        assert_eq!(p[80], rest[80]);
-        assert_eq!(p[100], rest[100]);
-        assert_eq!(coords[19..], uv[19..]);
-        assert!(coords.windows(2).all(|p| p[0][1] < p[1][1]));
     }
 }

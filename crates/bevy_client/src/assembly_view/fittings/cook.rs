@@ -15,6 +15,35 @@ pub(super) use servings::morsel;
 #[cfg(test)]
 mod tests;
 
+fn saucepan(item: ItemKind) -> bool {
+    matches!(item, ItemKind::PastaPack | ItemKind::Beans)
+}
+
+/// An audible contact in the same motion used to place the hands and props.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MealContact {
+    Opening,
+    Take,
+    Closing,
+    Heat { deep: bool },
+    Scoop,
+}
+
+impl MealContact {
+    pub(crate) fn at(user: FixtureUse) -> Option<Self> {
+        match user.activity {
+            AtomicKind::Kitchen(MealTask::Collect(_)) => Retrieval::contact(user.timing.fraction()),
+            AtomicKind::Kitchen(MealTask::Cook(item)) => Some(Self::Heat {
+                deep: saucepan(item),
+            }),
+            AtomicKind::Kitchen(MealTask::Eat(_)) if super::eating::loaded(user) => {
+                Some(Self::Scoop)
+            }
+            _ => None,
+        }
+    }
+}
+
 enum Setting {
     Cold,
     Hob,
@@ -29,7 +58,7 @@ pub(crate) struct Cooking {
 }
 
 impl Fitted {
-    pub(super) fn support(self, kind: PadKind) -> Option<Pad> {
+    pub(super) fn support(&self, kind: PadKind) -> Option<Pad> {
         // Work from the front ring on the handle side, in appliance
         // space. Neither floor rotation nor the camera changes the choice.
         self.model
@@ -40,27 +69,27 @@ impl Fitted {
             .max_by_key(|p| (p.3, -i32::from(p.1)))
     }
 
-    pub(super) fn on_pad(self, pad: Pad) -> Frame {
+    pub(super) fn on_pad(&self, pad: Pad) -> Frame {
         Frame {
             origin: self.frame.point(self.scale * pad.center()),
             rot: self.frame.rot,
         }
     }
 
-    pub(super) fn plate_on_tray(self) -> Option<Self> {
+    pub(super) fn plate_on_tray(&self) -> Option<Self> {
         let frame = self.on_pad(self.support(PadKind::PlaceSetting)?);
         Some(Fitted {
             frame,
             scale: self.scale,
-            model: &library().pieces[&Model::PlaceSetting],
+            model: library().pieces[&Model::PlaceSetting].clone(),
         })
     }
 
-    pub(super) fn food_point(self) -> Option<Vec3> {
+    pub(super) fn food_point(&self) -> Option<Vec3> {
         Some(self.on_pad(self.support(PadKind::Food)?).origin)
     }
 
-    fn radius(self, pad: Pad) -> f32 {
+    fn radius(&self, pad: Pad) -> f32 {
         self.scale.x.min(self.scale.z) * f32::from(pad.4) * MM
     }
 }
@@ -71,11 +100,11 @@ pub(in crate::assembly_view) struct Utensils {
 }
 
 impl Utensils {
-    pub(in crate::assembly_view) fn at(stove: Fitted, item: ItemKind, time: f32) -> Option<Self> {
+    pub(in crate::assembly_view) fn at(stove: &Fitted, item: ItemKind, time: f32) -> Option<Self> {
         let hob = stove.support(PadKind::Hob)?;
         let seat = stove.on_pad(hob);
         let phase = time * std::f32::consts::TAU / PERIOD;
-        let deep = matches!(item, ItemKind::PastaPack | ItemKind::Beans);
+        let deep = saucepan(item);
         let vessel = if deep {
             Model::Saucepan
         } else {
@@ -86,7 +115,7 @@ impl Utensils {
         let size = (stove.radius(hob) / model.base_radius).min(1.);
         let scale = Vec3::splat(size);
         let pan = Fitted {
-            model,
+            model: model.clone(),
             frame: Frame {
                 origin: seat.origin,
                 rot: seat.rot * Quat::from_rotation_y(-0.19 + 0.053 * phase.sin()),
@@ -104,7 +133,7 @@ impl Utensils {
             reach * phase.sin(),
         );
         let turner = Fitted {
-            model: &library().pieces[&Model::Turner],
+            model: library().pieces[&Model::Turner].clone(),
             frame: Frame {
                 origin: bed.point(travel * size),
                 rot: seat.rot * Quat::from_rotation_y(1.01 + 0.17 * phase.sin()),
@@ -119,8 +148,8 @@ impl Utensils {
     }
 
     pub(in crate::assembly_view) fn grips(&self) -> Option<[Vec3; 2]> {
-        let grip = |fit: Fitted| Some(fit.on_pad(fit.support(PadKind::Grip)?).origin);
-        Some([grip(self.pan)?, grip(self.turner)?])
+        let grip = |fit: &Fitted| Some(fit.on_pad(fit.support(PadKind::Grip)?).origin);
+        Some([grip(&self.pan)?, grip(&self.turner)?])
     }
 }
 
@@ -168,8 +197,8 @@ impl live::Effect for Cooking {
     ) {
         self.draw(batch, user, time);
         let plate = match &self.support {
-            Setting::Place => self.surface,
-            Setting::Tray(dish) => *dish,
+            Setting::Place => &self.surface,
+            Setting::Tray(dish) => dish,
             _ => return,
         };
         if let Some(item) = eating::serving(user.activity)
@@ -181,32 +210,32 @@ impl live::Effect for Cooking {
     }
 
     fn idle(&self, batch: &mut Batch, _held: bool) {
-        if let Some(panel) = Retrieval::at(self.surface, 0.) {
-            panel.draw(batch, self.surface, &self.finishes, None);
+        if let Some(panel) = Retrieval::at(&self.surface, 0.) {
+            panel.draw(batch, &self.surface, &self.finishes, None);
         }
     }
 
     fn draw(&self, batch: &mut Batch, user: FixtureUse, time: f32) {
         let progress = live::fraction(user, time);
-        let serve = |batch: &mut Batch, fit: Fitted, item, heat, portion| {
+        let serve = |batch: &mut Batch, fit: &Fitted, item, heat, portion| {
             let pad = fit.support(PadKind::Food).expect("checked food contact");
             servings::dish(batch, fit.on_pad(pad), fit.radius(pad), item, heat, portion);
         };
         if let AtomicKind::Kitchen(MealTask::Collect(item)) = user.activity {
-            let hatch = Retrieval::at(self.surface, progress).expect("checked collection");
-            hatch.draw(batch, self.surface, &self.finishes, Some(item));
+            let hatch = Retrieval::at(&self.surface, progress).expect("checked collection");
+            hatch.draw(batch, &self.surface, &self.finishes, Some(item));
         } else if let AtomicKind::Kitchen(MealTask::Cook(item)) = user.activity {
-            let tools = Utensils::at(self.surface, item, time).expect("checked cookware");
+            let tools = Utensils::at(&self.surface, item, time).expect("checked cookware");
             tools.pan.emit(batch, &self.finishes);
             tools.turner.emit(batch, &self.finishes);
-            serve(batch, tools.pan, item, progress, 1.);
+            serve(batch, &tools.pan, item, progress, 1.);
         } else if let Some(item) = eating::serving(user.activity) {
             let place = if let Setting::Tray(dish) = &self.support {
                 self.surface.emit(batch, &self.finishes);
                 dish.emit(batch, &self.finishes);
-                *dish
+                dish
             } else {
-                self.surface
+                &self.surface
             };
             let left = eating::portion(user);
             if left > 0. {

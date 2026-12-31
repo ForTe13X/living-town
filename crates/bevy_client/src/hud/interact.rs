@@ -1951,9 +1951,16 @@ fn sync_interact_hud(
         Some((nd.desire_tag, na, nn.morale, nn.stress, nc.0, w))
     });
     let routine = world.agent_routine(protagonist_id);
+    let wrapped = world
+        .agent_shower_phase(protagonist_id)
+        .is_some_and(|p| p.wearing_wrap());
     let routine_sig = match routine {
         Some(r) => (
-            r.clothing as u8,
+            if wrapped {
+                u8::MAX - 1
+            } else {
+                r.clothing as u8
+            },
             r.active_atomic.as_ref().map(|a| a.remaining_ticks),
             r.active_atomic.as_ref().map_or(0, |a| a.total_ticks),
             r.completed_stages_today.len() as u8,
@@ -2128,7 +2135,11 @@ fn sync_interact_hud(
                     mask |= 1u8 << stage_index(cs);
                 }
                 (
-                    clothing_label(r.clothing),
+                    if wrapped {
+                        "BATH WRAP"
+                    } else {
+                        clothing_label(r.clothing)
+                    },
                     stage,
                     st_label,
                     step,

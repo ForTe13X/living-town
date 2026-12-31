@@ -288,12 +288,35 @@ impl Sandbox {
             .unwrap_or(0.0)
     }
 
+    /// Direct loss along a local path, independent of distance and listener
+    /// gain. Use the same closed-door and storey boundaries for live sounds
+    /// and for what nearby people can hear.
+    pub fn sound_barrier_db(&self, source: StoreyPosition, listener: StoreyPosition) -> f32 {
+        let floors = source.level.abs_diff(listener.level);
+        if floors != 0 {
+            return f32::from(floors) * 18.0;
+        }
+        if source.point == listener.point {
+            return 0.0;
+        }
+        let mut loss = 0.;
+        let _ = grid_sightline(source.point, listener.point, |a, b| {
+            loss += match self.edge_visibility(a, b, listener.level) {
+                EdgeVisibility::Clear => 0.,
+                EdgeVisibility::ClosedDoor => 16.,
+                EdgeVisibility::Wall => 26.,
+            };
+            true
+        });
+        loss
+    }
+
     /// Received sound level in dB at `listener` accounting for distance, wall/closed-door barriers,
     /// and site acoustic enclosure (`*_sound.rs`).
     pub fn received_sound_db(&self, event: &SoundEvent, listener: StoreyPosition) -> f32 {
-        let dx = (listener.point.x - event.source.point.x) as f32;
-        let dy = (listener.point.y - event.source.point.y) as f32;
-        let level_diff = (listener.level - event.source.level).abs() as f32;
+        let dx = listener.point.x.abs_diff(event.source.point.x) as f32;
+        let dy = listener.point.y.abs_diff(event.source.point.y) as f32;
+        let level_diff = f32::from(listener.level.abs_diff(event.source.level));
         let dist = (dx * dx + dy * dy).sqrt() + level_diff * 4.0;
         if dist > f32::from(event.radius_m) {
             return 0.0;
@@ -303,20 +326,7 @@ impl Sandbox {
         } else {
             16.0 * dist.log10() + 0.65 * dist
         };
-        let mut barrier_loss = level_diff * 18.0;
-        if listener.level == event.source.level && listener.point != event.source.point {
-            let mut closed_doors = 0u32;
-            let mut walls = 0u32;
-            let _ = grid_sightline(event.source.point, listener.point, |a, b| {
-                match self.edge_visibility(a, b, listener.level) {
-                    EdgeVisibility::Clear => {}
-                    EdgeVisibility::ClosedDoor => closed_doors += 1,
-                    EdgeVisibility::Wall => walls += 1,
-                }
-                true
-            });
-            barrier_loss += closed_doors as f32 * 16.0 + walls as f32 * 26.0;
-        }
+        let barrier_loss = self.sound_barrier_db(event.source, listener);
         // Indoor acoustic reverberation boosts nearby open-room clarity slightly while enclosed.
         let enclosure = self.acoustic_enclosure_at(listener);
         let room_gain = if barrier_loss == 0.0 {

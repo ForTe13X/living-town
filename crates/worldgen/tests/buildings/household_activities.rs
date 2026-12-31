@@ -6,13 +6,12 @@ use worldgen::{
         dressing::room_dressings,
         houseplants::houseplants,
     },
-    regional::{HOUSEHOLD_ACTIVITY_REGION_GENERATOR_VERSION as VERSION, RegionalWorld},
+    regional::HOUSEHOLD_ACTIVITY_REGION_GENERATOR_VERSION as VERSION,
     storeys::StoreyPosition,
 };
 
 fn plan(seed: u64, id: Point, version: u32) -> BuildingPlan {
-    RegionalWorld::with_version(seed, version)
-        .unwrap()
+    crate::surveys::version(seed, version)
         .buildings_in_chunk(id.chunk())
         .into_iter()
         .find(|b| b.id == id)

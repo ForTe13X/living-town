@@ -32,8 +32,7 @@ fn shallow_district_halls_add_a_public_upper_storey_without_moving_their_desks()
         let archived =
             RegionalWorld::with_version(seed, NEIGHBORHOOD_RECORDS_REGION_GENERATOR_VERSION)
                 .unwrap();
-        let current =
-            RegionalWorld::with_version(seed, NEIGHBORHOOD_UPPER_REGION_GENERATOR_VERSION).unwrap();
+        let current = crate::surveys::version(seed, NEIGHBORHOOD_UPPER_REGION_GENERATOR_VERSION);
         let hall = current.neighborhood_hall(entrance).unwrap();
         assert_eq!(archived.neighborhood_hall(entrance), Some(hall));
 

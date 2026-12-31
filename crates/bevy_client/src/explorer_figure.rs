@@ -11,6 +11,7 @@ mod operator;
 pub(crate) use operator::{CROWN, OCCIPUT, bite_offset, crown_offset};
 #[path = "explorer_skin.rs"]
 mod skin;
+pub(crate) use crate::unified_motion::stride as footing;
 pub(super) use skin::sync as sync_skin;
 pub use skin::{
     CC0_PLAYER_HEIGHT_SCALE, EXPLORER_DAYPACK_DIMS, EXPLORER_DAYPACK_Z_OFFSET, ExplorerCc0Player,
@@ -20,7 +21,6 @@ pub use skin::{
     player_wardrobe_spec_for_clothing, routine_prop_cubic_smoothstep_scale,
     should_wear_explorer_daypack, solve_cc0_arm_deltas,
 };
-pub(crate) mod footing;
 #[path = "explorer_walk.rs"]
 mod walk;
 pub use walk::CC0_PLAYER_HEIGHT_M;
@@ -2535,8 +2535,6 @@ pub(super) fn spawn(
 
 #[derive(Default)]
 pub(super) struct Gait {
-    last: Option<Vec3>,
-    phase: f32,
     strength: f32,
     heading: f32,
     visual_heading: f32,
@@ -2600,14 +2598,12 @@ fn safest_sleep_heading(world: &sandbox_world::Sandbox, fallback: f32) -> f32 {
 }
 
 impl Gait {
-    fn update(&mut self, position: Vec3, dt: f32) {
-        let Some(last) = self.last.replace(position) else {
-            return;
-        };
-        let travel = position - last;
-        let horizontal = Vec2::new(travel.x, travel.z);
-        let distance = horizontal.length();
-        if distance > 2.6 || travel.y.abs() > 1.8 {
+    // Keep the inertial response, bag and fallback on the same travel
+    // clock as the feet, including rebases and shortened stair steps.
+    fn follow(&mut self, origin: worldgen::Point, at: Vec3, dt: f32, on_stairs: bool) {
+        self.walk
+            .set_gait_and_terrain(self.sprint_01, [0.; 2], on_stairs);
+        let Some(distance) = self.walk.advance(origin, at, dt) else {
             self.strength = 0.;
             self.speed_mps = 0.;
             self.accel_forward_mps2 = 0.;
@@ -2615,7 +2611,7 @@ impl Gait {
             self.pitch_lean = 0.;
             self.roll_bank = 0.;
             return;
-        }
+        };
         let safe_dt = dt.max(1.0 / 240.0);
         let raw_speed = (distance / safe_dt).min(14.0);
         let prev_speed = self.speed_mps;
@@ -2625,8 +2621,8 @@ impl Gait {
         self.accel_forward_mps2 += (raw_accel - self.accel_forward_mps2) * speed_alpha;
 
         let prev_heading = self.heading;
-        if distance > 0.004 {
-            let target_heading = horizontal.x.atan2(horizontal.y);
+        if distance > 0. {
+            let target_heading = self.walk.heading();
             self.heading = if self.strength < 0.01 || distance >= 0.08 {
                 target_heading
             } else {
@@ -2641,21 +2637,10 @@ impl Gait {
             let d_yaw = (self.heading - prev_heading + pi).rem_euclid(tau) - pi;
             let raw_turn_rate = (d_yaw / safe_dt).clamp(-8.0, 8.0);
             self.turn_rate_rad_s += (raw_turn_rate - self.turn_rate_rad_s) * speed_alpha;
-            // M3 unified stride lock: exact `TAU / effective_stride` with athletic run cadence cap!
-            let stride = 1.30 + (1.96 - 1.30) * self.sprint_01.clamp(0.0, 1.0);
-            let raw_dphase = (distance / stride) * std::f32::consts::TAU;
-            let max_dphase = 1.625 * std::f32::consts::TAU * safe_dt;
-            let dphase = if raw_speed > 3.6 {
-                raw_dphase.min(max_dphase)
-            } else {
-                raw_dphase
-            };
-            self.phase = (self.phase + dphase) % std::f32::consts::TAU;
-            self.strength = (self.strength + distance * 2.1).min(1.);
         } else {
-            self.strength = (self.strength - 6. * dt).max(0.);
             self.turn_rate_rad_s *= (-dt * 10.0).exp();
         }
+        self.strength = self.walk.blend();
         let (target_pitch, target_bank) = compute_torso_lean(
             self.accel_forward_mps2,
             self.turn_rate_rad_s,
@@ -2665,6 +2650,45 @@ impl Gait {
         let lean_alpha = 1.0 - (-dt * 10.5).exp();
         self.pitch_lean += (target_pitch - self.pitch_lean) * lean_alpha;
         self.roll_bank += (target_bank - self.roll_bank) * lean_alpha;
+    }
+
+    fn face_action(
+        &mut self,
+        station: Option<f32>,
+        seat: Option<f32>,
+        standing: Option<f32>,
+        walking: bool,
+        dt: f32,
+    ) {
+        // A fitted task actually turns the actor. On release keep looking
+        // at the controls until travel supplies a new bearing. Scripted
+        // glances and the seat animation remain temporary overlays.
+        let yaw = if let Some(facing) = station {
+            self.heading = facing;
+            facing
+        } else if let Some(yaw) = seat.filter(|_| self.seated > 0.05) {
+            yaw
+        } else if let Some(yaw) = standing.filter(|_| self.strength < 0.08) {
+            yaw
+        } else if walking && self.walk.blend() > 0. {
+            self.walk.heading()
+        } else {
+            self.heading
+        };
+        self.turn_toward(yaw, dt);
+    }
+
+    fn turn_toward(&mut self, yaw: f32, dt: f32) {
+        self.visual_heading = if self.visual_heading_init {
+            let current = self.visual_heading;
+            let delta = lerp_angle(current, yaw, 1.) - current;
+            // Limit a reversal to 31 degrees per 15 Hz frame. Leave
+            // enough time to line up again within a walking step.
+            current + footing::turn_step(delta, dt, 8., 18.5)
+        } else {
+            yaw
+        };
+        self.visual_heading_init = true;
     }
 }
 
@@ -2699,313 +2723,6 @@ fn solve_cc0_door_reach_arm(local: Vec3) -> (usize, Vec3, Vec3) {
     (arm_idx, u_dir, f_dir)
 }
 
-#[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct CoatSeamFixer<'w, 's> {
-    meshes: ResMut<'w, Assets<Mesh>>,
-    garments: Query<
-        'w,
-        's,
-        (&'static Name, &'static Mesh3d),
-        With<crate::character_cast::WardrobeAttachedGarment>,
-    >,
-    smoothed: Local<'s, std::collections::HashSet<bevy::asset::AssetId<Mesh>>>,
-}
-
-/// Closest point on the CC0 bind-pose upper-arm/forearm centerline (`|x| >= 0.22`) for `p`.
-#[inline]
-fn cc0_arm_axis_closest(p: Vec3) -> Vec3 {
-    let side = if p.x >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-    let a = Vec3::new(side * 0.18, 1.38, -0.02);
-    let b = Vec3::new(side * 0.49, 1.07, 0.01);
-    let ab = b - a;
-    let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.15);
-    a + ab * t
-}
-
-/// Smooth inverted-normal torso/sleeve shells, detached protruding wrist cuff bars, and sharp
-/// horizontal waist skirt steps on CC0 outer coat meshes (`WardrobeOuterLayer` / `_Ogc`) in-place.
-/// Preserves vertex count, indices, UVs, and skinning attributes for full OGC cloth compatibility
-/// with `0` heap mesh/material allocations (`G5`/`G6`).
-pub(crate) fn smooth_cc0_outer_coat_mesh(mesh: &mut Mesh) -> usize {
-    use bevy::mesh::VertexAttributeValues;
-
-    let Some(VertexAttributeValues::Float32x3(pos_ref)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-    else {
-        return 0;
-    };
-    let Some(VertexAttributeValues::Float32x3(nrm_ref)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
-    else {
-        return 0;
-    };
-    let n_verts = pos_ref.len();
-    if n_verts < 32 || nrm_ref.len() != n_verts {
-        return 0;
-    }
-
-    let mut pos: Vec<[f32; 3]> = pos_ref.clone();
-    let mut nrm: Vec<[f32; 3]> = nrm_ref.clone();
-    const TORSO_CENTER_Z: f32 = 0.015;
-    const OUTER_INFLATE_UNDO: f32 = 0.024; // Reverses -12 mm inward shrink -> +12 mm outward shell.
-
-    let outward_dir = |p: Vec3| -> Vec3 {
-        if p.x.abs() < 0.235 {
-            Vec3::new(p.x, 0.0, p.z - TORSO_CENTER_Z).normalize_or(Vec3::Z)
-        } else {
-            let axis = cc0_arm_axis_closest(p);
-            (p - axis).normalize_or(Vec3::Y)
-        }
-    };
-
-    // Detect inverted upper-torso/sleeve normal orientation (e.g. `garment_30_rain_slicker`
-    // and `garment_31_alpine_parka` where `prepare_clean_wardrobe_mesh_ext` shrank inverted
-    // upper shells inward while expanding outward-facing skirts & wrist cuff panels).
-    let mut hi_total = 0usize;
-    let mut hi_inverted = 0usize;
-    for (&p_arr, &n_arr) in pos.iter().zip(nrm.iter()) {
-        if p_arr[1] > 1.015 && p_arr[0].abs() < 0.22 {
-            hi_total += 1;
-            let radial = Vec2::new(p_arr[0], p_arr[2] - TORSO_CENTER_Z);
-            if radial.x * n_arr[0] + radial.y * n_arr[2] < 0.0 {
-                hi_inverted += 1;
-            }
-        }
-    }
-
-    let mut touched = 0usize;
-    if hi_total >= 12 && hi_inverted * 2 > hi_total {
-        let (y_bot, y_top, fade_band) = (0.38_f32, 1.52_f32, 0.08_f32);
-        for (p_arr, n_arr) in pos.iter_mut().zip(nrm.iter_mut()) {
-            let p = Vec3::from_array(*p_arr);
-            let n = Vec3::from_array(*n_arr);
-            let out = outward_dir(p);
-            if n.dot(out) < -0.12 {
-                let fixed_n = (-n).normalize_or(out);
-                *n_arr = fixed_n.to_array();
-                let y = p.y;
-                if (y_bot..=y_top).contains(&y) {
-                    let fade_top = ((y_top - y) / fade_band).clamp(0.0, 1.0);
-                    let fade_bot = ((y - y_bot) / fade_band).clamp(0.0, 1.0);
-                    let fade = fade_top.min(fade_bot);
-                    if p.x.abs() >= 0.235 {
-                        // Sleeves: re-inflate radially around the arm axis so top/bottom/sides
-                        // all restore full clearance cleanly to meet the wrist cuff.
-                        let d = out * (OUTER_INFLATE_UNDO * 0.92 * fade);
-                        p_arr[0] += d.x;
-                        p_arr[1] += d.y;
-                        p_arr[2] += d.z;
-                    } else if y >= 1.34 {
-                        let d = fixed_n * (OUTER_INFLATE_UNDO * fade);
-                        p_arr[0] += d.x;
-                        p_arr[1] += d.y;
-                        p_arr[2] += d.z;
-                    } else if fixed_n.y.abs() < 0.78 {
-                        let h = Vec2::new(fixed_n.x, fixed_n.z).normalize_or_zero();
-                        let d = h * (OUTER_INFLATE_UNDO * fade);
-                        p_arr[0] += d.x;
-                        p_arr[2] += d.y;
-                    }
-                }
-                touched += 1;
-            }
-        }
-        // Flip triangle winding for every inward-facing triangle so repaired upper torso & sleeve
-        // shells render as true front-faces (`is_front == true`) instead of back-faces whose
-        // normals get negated by `double_sided: true` (`prepare_world_normal`)!
-        if let Some(indices) = mesh.indices_mut() {
-            match indices {
-                bevy::mesh::Indices::U32(idx) => {
-                    for tri in idx.chunks_exact_mut(3) {
-                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                        if i0 < n_verts && i1 < n_verts && i2 < n_verts {
-                            let a = Vec3::from_array(pos[i0]);
-                            let b = Vec3::from_array(pos[i1]);
-                            let c = Vec3::from_array(pos[i2]);
-                            let avg_n = Vec3::from_array(nrm[i0])
-                                + Vec3::from_array(nrm[i1])
-                                + Vec3::from_array(nrm[i2]);
-                            let face_n = (b - a).cross(c - a);
-                            if face_n.dot(avg_n) < 0.0 {
-                                tri.swap(1, 2);
-                                touched += 1;
-                            }
-                        }
-                    }
-                }
-                bevy::mesh::Indices::U16(idx) => {
-                    for tri in idx.chunks_exact_mut(3) {
-                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                        if i0 < n_verts && i1 < n_verts && i2 < n_verts {
-                            let a = Vec3::from_array(pos[i0]);
-                            let b = Vec3::from_array(pos[i1]);
-                            let c = Vec3::from_array(pos[i2]);
-                            let avg_n = Vec3::from_array(nrm[i0])
-                                + Vec3::from_array(nrm[i1])
-                                + Vec3::from_array(nrm[i2]);
-                            let face_n = (b - a).cross(c - a);
-                            if face_n.dot(avg_n) < 0.0 {
-                                tri.swap(1, 2);
-                                touched += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Smooth protruding rectangular wrist cuff bars (`|x| >= 0.415, y ∈ [1.00, 1.22]`) so cuffs
-    // taper organically onto the forearm sleeve instead of jutting out as detached blocks.
-    let mut sleeve_r_sum = [0.0_f32; 2];
-    let mut sleeve_r_cnt = [0_u32; 2];
-    for &p_arr in &pos {
-        let ax = p_arr[0].abs();
-        if (0.36..0.425).contains(&ax) && (1.03..=1.26).contains(&p_arr[1]) {
-            let side = usize::from(p_arr[0] >= 0.0);
-            let p = Vec3::from_array(p_arr);
-            let r = (p - cc0_arm_axis_closest(p)).length();
-            sleeve_r_sum[side] += r;
-            sleeve_r_cnt[side] += 1;
-        }
-    }
-    for side in 0..2 {
-        if sleeve_r_cnt[side] == 0 {
-            continue;
-        }
-        let target_max_r = (sleeve_r_sum[side] / sleeve_r_cnt[side] as f32) + 0.0045;
-        let sign_ok = |x: f32| if side == 1 { x > 0.0 } else { x < 0.0 };
-        for (p_arr, n_arr) in pos.iter_mut().zip(nrm.iter_mut()) {
-            let ax = p_arr[0].abs();
-            if sign_ok(p_arr[0]) && ax >= 0.415 && (1.00..=1.22).contains(&p_arr[1]) {
-                let p = Vec3::from_array(*p_arr);
-                let axis = cc0_arm_axis_closest(p);
-                let radial = p - axis;
-                let r = radial.length();
-                if r > target_max_r && r > 1e-4 {
-                    let dir = radial / r;
-                    let blend = ((ax - 0.415) / 0.025).clamp(0.35, 1.0);
-                    let new_r = r + (target_max_r - r) * (0.85 * blend);
-                    let np = axis + dir * new_r;
-                    *p_arr = np.to_array();
-                    let cur_n = Vec3::from_array(*n_arr);
-                    let smooth_n = (cur_n * 0.45 + dir * 0.55).normalize_or(dir);
-                    *n_arr = smooth_n.to_array();
-                    touched += 1;
-                }
-            }
-        }
-    }
-
-    // Eliminate sharp horizontal waist skirt step (`y ∈ [0.93, 1.06], |x| < 0.24`) by matching
-    // upper torso and lower skirt radial profiles across 16 azimuth bins and blending seam normals.
-    const BINS: usize = 16;
-    let mut hi_r_sum = [0.0_f32; BINS];
-    let mut hi_r_cnt = [0_u32; BINS];
-    let mut lo_r_sum = [0.0_f32; BINS];
-    let mut lo_r_cnt = [0_u32; BINS];
-    let bin_of = |x: f32, z: f32| -> usize {
-        let a = (z - TORSO_CENTER_Z)
-            .atan2(x)
-            .rem_euclid(std::f32::consts::TAU);
-        ((a / std::f32::consts::TAU) * BINS as f32).floor() as usize % BINS
-    };
-    for &p_arr in &pos {
-        if p_arr[0].abs() >= 0.235 {
-            continue;
-        }
-        let r = p_arr[0].hypot(p_arr[2] - TORSO_CENTER_Z);
-        let b = bin_of(p_arr[0], p_arr[2]);
-        if (1.012..=1.060).contains(&p_arr[1]) {
-            hi_r_sum[b] += r;
-            hi_r_cnt[b] += 1;
-        } else if (0.955..=1.009).contains(&p_arr[1]) {
-            lo_r_sum[b] += r;
-            lo_r_cnt[b] += 1;
-        }
-    }
-    let mut target_waist_r = [0.0_f32; BINS];
-    let mut has_waist_seam = false;
-    for b in 0..BINS {
-        let hi_r = if hi_r_cnt[b] > 0 {
-            Some(hi_r_sum[b] / hi_r_cnt[b] as f32)
-        } else {
-            None
-        };
-        let lo_r = if lo_r_cnt[b] > 0 {
-            Some(lo_r_sum[b] / lo_r_cnt[b] as f32)
-        } else {
-            None
-        };
-        if let (Some(hr), Some(lr)) = (hi_r, lo_r) {
-            target_waist_r[b] = hr.max(lr * 0.96) * 0.55 + lr * 0.45;
-            if (lr - hr).abs() > 0.005 {
-                has_waist_seam = true;
-            }
-        }
-    }
-    if has_waist_seam {
-        for (p_arr, n_arr) in pos.iter_mut().zip(nrm.iter_mut()) {
-            if p_arr[0].abs() >= 0.235 {
-                continue;
-            }
-            let y = p_arr[1];
-            if !(0.925..=1.065).contains(&y) {
-                continue;
-            }
-            let b = bin_of(p_arr[0], p_arr[2]);
-            let tr = target_waist_r[b];
-            if tr <= 0.05 {
-                continue;
-            }
-            let rx = p_arr[0];
-            let rz = p_arr[2] - TORSO_CENTER_Z;
-            let r = rx.hypot(rz);
-            if r < 1e-4 {
-                continue;
-            }
-            let dist_y = (y - 1.006).abs();
-            let weight = (1.0 - (dist_y / 0.065)).clamp(0.0, 1.0);
-            let s = weight * weight * (3.0 - 2.0 * weight);
-            let new_r = r + (tr - r) * (0.78 * s);
-            let scale = new_r / r;
-            p_arr[0] = rx * scale;
-            p_arr[2] = TORSO_CENTER_Z + rz * scale;
-            // Blend horizontal normal smoothly outward across the waist join.
-            let radial_n = Vec3::new(rx / r, 0.0, rz / r);
-            let cur_n = Vec3::from_array(*n_arr);
-            let merged_n =
-                (cur_n * (1.0 - 0.45 * s) + radial_n * (0.45 * s)).normalize_or(radial_n);
-            *n_arr = merged_n.to_array();
-            touched += 1;
-        }
-    }
-
-    if touched > 0 {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nrm);
-        if mesh.attribute(Mesh::ATTRIBUTE_TANGENT).is_some() {
-            let _ = mesh.generate_tangents();
-        }
-    }
-    touched
-}
-
-fn smooth_loaded_cc0_outer_coats(fixer: &mut CoatSeamFixer) {
-    for (name, mesh3d) in fixer.garments.iter() {
-        let label = name.as_str();
-        if !label.starts_with("WardrobeOuterLayer") {
-            continue;
-        }
-        let id = mesh3d.0.id();
-        if fixer.smoothed.contains(&id) {
-            continue;
-        }
-        if let Some(mut mesh) = fixer.meshes.get_mut(&mesh3d.0) {
-            smooth_cc0_outer_coat_mesh(&mut mesh);
-            fixer.smoothed.insert(id);
-        }
-    }
-}
-
 #[allow(clippy::type_complexity)]
 pub(super) fn animate(
     expedition: Res<Expedition>,
@@ -3018,8 +2735,13 @@ pub(super) fn animate(
     mut fixture_cursor: Local<
         bevy::ecs::message::MessageCursor<crate::home_activity::PlayerFixtureAnimEvent>,
     >,
+    mut contact_cache: Local<sandbox_world::site_cast_sim::CrowdGroundingScratch>,
     mut gait: Local<Gait>,
-    mut coat_fixer: CoatSeamFixer,
+    footsteps: Option<MessageWriter<crate::SpatialInteractionCue>>,
+    cast_gait: Query<
+        &crate::unified_motion::ActorLocomotionState,
+        With<crate::character_cast::PlayerCastActorRoot>,
+    >,
     mut root: Query<
         (&Transform, Option<&mut PlayerCc0Pose>),
         (
@@ -3040,32 +2762,26 @@ pub(super) fn animate(
     >,
     mut wisps: Query<(&SteamWisp, &mut Transform), (Without<Joint>, Without<PropAnchor>)>,
 ) {
-    smooth_loaded_cc0_outer_coats(&mut coat_fixer);
     if joints.is_empty() {
         return;
     }
-    let position = if let Some(transfer) = &expedition.door_transfer {
-        transfer.position()
-    } else if let Some(motion) = &expedition.stair_motion {
-        motion.position()
-    } else if motion_override
-        .as_deref()
-        .is_some_and(|m| m.smooth_walk_mps.is_some())
-        && let Ok((root_tf, _)) = root.single()
-    {
-        root_tf.translation + crate::ground(expedition.render_origin)
-    } else {
-        explorer_position(&expedition.world)
-    };
-    let first_frame = gait.last.is_none();
+    let origin = expedition.render_origin;
+    let local = root.single().map_or_else(
+        |_| explorer_position(&expedition.world) - crate::ground(origin),
+        |(root_tf, _)| root_tf.translation,
+    );
+    let position = local + crate::ground(origin);
+    let first_frame = !gait.visual_heading_init;
     let elapsed = time.delta_secs().clamp(0.0, 0.1);
     let target_sprint = loco_res
         .as_deref()
         .map_or(0.0, |l| l.sprint_blend)
-        .max(((gait.speed_mps - 11.5) / 5.5).clamp(0.0, 1.0));
+        .max(((gait.speed_mps - 1.96) / 2.04).clamp(0.0, 1.0));
     let sprint_alpha = 1.0 - (-elapsed * 10.0).exp();
     gait.sprint_01 += (target_sprint - gait.sprint_01) * sprint_alpha;
-    gait.update(position, elapsed);
+    let on_stairs = expedition.stair_motion.is_some();
+    let previous_phase = gait.walk.phase();
+    gait.follow(origin, local, elapsed, on_stairs);
     let settled_vehicle = (expedition.world.riding_train().is_some()
         || crate::vehicle_rider_position(&expedition.world, worldgen::Point::new(0, 0)).is_some())
         && expedition.door_transfer.is_none();
@@ -3163,105 +2879,101 @@ pub(super) fn animate(
     let pushing = (expedition.step_cooldown <= 0.04)
         .then(|| StretcherPush::for_world(&expedition.world, position.y))
         .flatten();
-    let (locomotion, cc0_locomotion) = match root
-        .single()
-        .ok()
-        .filter(|_| {
-            expedition.world.generation_version() >= GROUNDED_NATURE_REGION_GENERATOR_VERSION
-        })
-        .and_then(|(root_tf, _)| {
-            let on_stairs = expedition.stair_motion.is_some();
-            let walking = plant.is_none()
-                && pushing.is_none()
-                && reach.is_none()
-                && throwing.is_none()
-                && working.is_none()
-                && gait.seated == 0.
-                && escalator.is_none()
-                && !settled_vehicle
-                && expedition.world.held_stretcher().is_none()
-                && root_tf.rotation.dot(Quat::IDENTITY).abs() > 0.9999;
-            let foot_ground_dy = if !walking {
-                [0.0, 0.0]
-            } else if let Some(stair) = &expedition.stair_motion {
-                let climb_sign = (stair.end.y - stair.start.y).signum();
-                let fwd_offs = gait.walk.foot_forward_offsets();
-                if let Some(flight) = &stair.town_flight {
-                    let along = if climb_sign > 0. {
-                        stair.progress
-                    } else {
-                        1. - stair.progress
-                    };
-                    flight.foot_lifts(along, climb_sign, fwd_offs)
-                } else {
-                    let riser_scale = 0.24 * climb_sign;
-                    [
-                        (fwd_offs[0] * riser_scale).clamp(-0.22, 0.26),
-                        (fwd_offs[1] * riser_scale).clamp(-0.22, 0.26),
-                    ]
-                }
-            } else if expedition.world.player_level() == 0
-                && !expedition.world.is_indoors()
-                && crate::terrain_active(
-                    &expedition.world,
-                    crate::render_cell(expedition.render_origin, root_tf.translation),
-                )
-            {
-                let h = gait.visual_heading;
-                let fwd = Vec2::new(h.sin(), h.cos());
-                // M5 fix: In right-handed Bevy Y-up, `up × fwd = (cos h, -sin h)` is LEFT (+X),
-                // so `idx = 0` (Left foot) samples `+left * 0.095` and `idx = 1` (Right foot) `-left * 0.095`!
-                let left = Vec2::new(h.cos(), -h.sin());
-                let fwd_offs = gait.walk.foot_forward_offsets();
-                [1.0_f32, -1.0].map(|left_sign| {
-                    let idx = usize::from(left_sign < 0.0);
-                    let foot_xz =
-                        root_tf.translation.xz() + left * (left_sign * 0.095) + fwd * fwd_offs[idx];
-                    let ty = crate::rendered_walkable_surface_y(
-                        &expedition.world,
-                        expedition.render_origin,
-                        foot_xz.x,
-                        foot_xz.y,
-                    );
-                    (ty - root_tf.translation.y).clamp(-0.24, 0.28)
-                })
-            } else {
-                [0.0, 0.0]
-            };
-            let sprint_01 = gait.sprint_01;
-            gait.walk
-                .set_gait_and_terrain(sprint_01, foot_ground_dy, on_stairs);
-            gait.walk.advance(
-                expedition.render_origin,
-                root_tf.translation,
-                elapsed,
-                walking,
-            );
-            walking.then(|| (gait.walk.pose(gait.heading), gait.walk.pose_cc0()))
-        }) {
-        Some((leg_pose, cc0_pose)) => (Some(leg_pose), Some(cc0_pose)),
-        None => (None, None),
-    };
-    let swing = gait.phase.sin() * gait.strength;
-    let beat = time.elapsed_secs();
-    let target_heading = if let Some(panel) = station {
-        panel.yaw
-    } else if gait.seated > 0.05 && seat_heading.is_some() {
-        gait.seat_heading
-    } else if gait.strength < 0.08
-        && let Some(face_yaw) = motion_override.as_deref().and_then(|m| m.standing_facing)
-    {
-        face_yaw
-    } else {
-        locomotion.as_ref().map_or(gait.heading, |p| p.heading)
-    };
-    if !gait.visual_heading_init {
-        gait.visual_heading = target_heading;
-        gait.visual_heading_init = true;
-    } else {
-        let turn_t = 1.0 - (-elapsed * 11.5).exp();
-        gait.visual_heading = lerp_angle(gait.visual_heading, target_heading, turn_t);
+    let grounded = root.single().ok().filter(|_| {
+        expedition.world.generation_version() >= GROUNDED_NATURE_REGION_GENERATOR_VERSION
+    });
+    let walking = grounded.is_some_and(|(root_tf, _)| {
+        plant.is_none()
+            && pushing.is_none()
+            && reach.is_none()
+            && throwing.is_none()
+            && working.is_none()
+            && gait.seated == 0.
+            && escalator.is_none()
+            && !settled_vehicle
+            && expedition.world.held_stretcher().is_none()
+            && root_tf.rotation.dot(Quat::IDENTITY).abs() > 0.9999
+    });
+    if grounded.is_some() && !walking {
+        gait.walk.settle();
     }
+    // Cast along the very same smoothed heading that will rotate the
+    // skeleton this frame. Sampling before this turn lagged the boots.
+    gait.face_action(
+        station.map(|s| s.approach_yaw()),
+        seat_heading,
+        motion_override.as_deref().and_then(|m| m.standing_facing),
+        walking,
+        elapsed,
+    );
+    let (locomotion, cc0_locomotion) = if walking {
+        let mut sole_pitch = [0.; 2];
+        let foot_ground_dy = if let Some(stair) = &expedition.stair_motion {
+            let climb_sign = (stair.end.y - stair.start.y).signum();
+            let fwd_offs = gait.walk.foot_forward_offsets();
+            if let Some(flight) = &stair.town_flight {
+                let along = if climb_sign > 0. {
+                    stair.progress
+                } else {
+                    1. - stair.progress
+                };
+                flight.foot_lifts(along, climb_sign, fwd_offs)
+            } else {
+                let riser_scale = 0.24 * climb_sign;
+                [
+                    (fwd_offs[0] * riser_scale).clamp(-0.22, 0.26),
+                    (fwd_offs[1] * riser_scale).clamp(-0.22, 0.26),
+                ]
+            }
+        } else if expedition.world.player_level() == 0
+            && !expedition.world.is_indoors()
+            && crate::terrain_active(
+                &expedition.world,
+                crate::render_cell(expedition.render_origin, local),
+            )
+        {
+            let (left, right, pitch, _) = crate::character_cast::contact::boots(
+                &expedition,
+                &mut contact_cache,
+                local,
+                gait.visual_heading,
+                gait.walk.foot_forward_offsets(),
+                gait.walk.half_width(),
+            );
+            sole_pitch = pitch;
+            [left, right]
+        } else {
+            [0.0, 0.0]
+        };
+        gait.walk.foot_ground_pitch = sole_pitch;
+        let sprint = gait.sprint_01;
+        gait.walk
+            .set_gait_and_terrain(sprint, foot_ground_dy, on_stairs);
+        if station.is_none()
+            && let Some(right) = gait.walk.landing_since(previous_phase)
+            && let Some(mut cues) = footsteps
+        {
+            // The ear and emitters measure height from this storey.
+            // Keep the smooth render position between grid crossings.
+            let sole = gait.walk.heel_strike(right);
+            cues.write(crate::SpatialInteractionCue {
+                cue: crate::footfall_audio::Cue::explorer_step(&expedition.world, right),
+                world_pos: local.with_y(0.) + Quat::from_rotation_y(gait.visual_heading) * sole,
+                enclosure: crate::sound_enclosure(&expedition),
+                transmission: 1.,
+            });
+        }
+        (
+            Some(gait.walk.pose()),
+            Some(gait.walk.pose_cc0((time.elapsed_secs() * 0.35).sin())),
+        )
+    } else {
+        (None, None)
+    };
+    let phase = gait.walk.phase() * std::f32::consts::TAU;
+    let shoulders = gait.walk.shoulders(gait.speed_mps);
+    let swing = phase.sin() * gait.strength;
+    let beat = time.elapsed_secs();
 
     if let Some(events) = fixture_events.as_deref() {
         for ev in fixture_cursor.read(events) {
@@ -3535,8 +3247,7 @@ pub(super) fn animate(
                     )
                     * Quat::from_rotation_z(swing * 0.030 + gait.roll_bank);
                 t.translation = Vec3::Y
-                    * (gait.strength * (1. - (gait.phase * 2.).cos()) * 0.014
-                        + idle_breath * 0.005);
+                    * (gait.strength * (1. - (phase * 2.).cos()) * 0.014 + idle_breath * 0.005);
             }
             Joint::Ankle(_) => t.rotation = Quat::IDENTITY,
             Joint::Head => {
@@ -3568,21 +3279,28 @@ pub(super) fn animate(
         if let Some(pose) = &locomotion {
             let sw = pose.arm_swing;
             let spd = sw.abs().min(1.0);
+            let effort = gait.walk.blend();
             let sp01 = pose.sprint_01;
             t.rotation = match *joint {
                 Joint::Body => {
                     t.translation.x = 0.0;
                     t.translation.z = 0.0;
                     t.translation.y = pose.chest_height + idle_breath * 0.004;
-                    Quat::from_rotation_y(gait.visual_heading + sw * (0.048 + 0.022 * sp01))
-                        * Quat::from_rotation_x(spd * 0.052 + gait.pitch_lean + idle_breath * 0.008)
-                        * Quat::from_rotation_z(sw * 0.028 + gait.roll_bank)
+                    Quat::from_rotation_y(gait.visual_heading + shoulders.yaw)
+                        * Quat::from_rotation_x(
+                            effort * 0.028 + gait.pitch_lean + idle_breath * 0.008,
+                        )
+                        * Quat::from_rotation_z(shoulders.roll + gait.roll_bank)
                 }
                 Joint::Head => {
                     let gaze = near_npc_yaw.unwrap_or(0.0) * (1.0 - spd);
-                    Quat::from_rotation_y(gaze - sw * 0.036)
-                        * Quat::from_rotation_x(idle_breath * 0.012 - gait.pitch_lean * 0.38)
-                        * Quat::from_rotation_z(-0.020 * sw - gait.roll_bank * 0.55)
+                    Quat::from_rotation_y(gaze + shoulders.head_yaw())
+                        * Quat::from_rotation_x(
+                            idle_breath * 0.012
+                                - gait.pitch_lean * 0.38
+                                - gait.walk.trunk_pitch() * 0.65,
+                        )
+                        * Quat::from_rotation_z(shoulders.head_roll() - gait.roll_bank * 0.55)
                 }
                 Joint::Shoulder(side) => {
                     Quat::from_rotation_z(side * (0.098 + 0.03 * sp01 + idle_breath * 0.010))
@@ -3615,8 +3333,7 @@ pub(super) fn animate(
             }
         }
         if carries_bag && !carries_carton {
-            // M10 fix: `gait.phase` is already in radians (removing `* TAU` stops the 6.28× tremor!).
-            let bag_sway = gait.strength * gait.phase.sin() * 0.08;
+            let bag_sway = swing * 0.08;
             match *joint {
                 Joint::Shoulder(side) if side < 0.0 => {
                     let tgt =
@@ -4683,6 +4400,7 @@ pub(super) fn animate(
         let (body_yaw_e, body_pitch_e, body_roll_e) = body_rot.to_euler(EulerRot::YXZ);
         let (head_yaw, head_pitch, head_roll) = head_rot.to_euler(EulerRot::YXZ);
 
+        let mut planted = false;
         let (
             root_yaw,
             root_offset,
@@ -4727,49 +4445,17 @@ pub(super) fn animate(
             && gait.seated == 0.0
             && gait.toilet_blend == 0.0
         {
-            // M4 contrapposto idle blends seamlessly when `walk.blend() < 1.0`.
-            let w_idle = (1.0 - gait.walk.blend()).clamp(0.0, 1.0);
-            let contrapposto_side = (beat * 0.35).sin().clamp(-1.0, 1.0);
-            let idle_sway_x = contrapposto_side * 0.018 * w_idle;
-            let idle_hip_roll = contrapposto_side * 0.048 * w_idle;
-            let idle_spine_roll = -contrapposto_side * 0.040 * w_idle;
-            let left_unloaded = (-contrapposto_side).max(0.0);
-            let right_unloaded = contrapposto_side.max(0.0);
-            let splay_l = (-0.055 + 0.028 * left_unloaded) * w_idle;
-            let splay_r = (-0.055 + 0.028 * right_unloaded) * w_idle;
-            let knee_idle_l = (0.042 + 0.125 * left_unloaded) * w_idle;
-            let knee_idle_r = (0.042 + 0.125 * right_unloaded) * w_idle;
+            planted = true;
             (
                 gait.visual_heading,
                 Vec3::ZERO,
-                Vec3::new(
-                    cc0_walk.pelvis_sway_x + idle_sway_x,
-                    cc0_walk.pelvis_dy + cc0_walk.pelvis_vault_dy * 0.45 + idle_breath * 0.004,
-                    0.0,
-                ),
-                (Quat::from_rotation_y(cc0_walk.pelvis_yaw) * Quat::from_rotation_z(idle_hip_roll))
-                    .normalize(),
-                body_pitch_e,
-                // M6 correct-sign counter-twist: `-pelvis_yaw` = `+cos(tau)`, matching arm swing!
-                -cc0_walk.pelvis_yaw * 1.18,
-                body_roll_e + idle_spine_roll,
+                Vec3::new(cc0_walk.pelvis_sway_x, cc0_walk.pelvis_dy, 0.0),
+                cc0_walk.pelvis_rotation(),
+                body_pitch_e + gait.walk.trunk_pitch(),
+                shoulders.yaw - cc0_walk.pelvis_yaw,
+                body_roll_e - 0.83 * cc0_walk.pelvis_roll,
                 idle_breath * 0.026,
-                [
-                    [
-                        cc0_walk.legs[0][0] + knee_idle_l * 0.48,
-                        cc0_walk.legs[0][1].max(knee_idle_l),
-                        cc0_walk.legs[0][2],
-                        cc0_walk.legs[0][3],
-                        splay_l,
-                    ],
-                    [
-                        cc0_walk.legs[1][0] + knee_idle_r * 0.48,
-                        cc0_walk.legs[1][1].max(knee_idle_r),
-                        cc0_walk.legs[1][2],
-                        cc0_walk.legs[1][3],
-                        splay_r,
-                    ],
-                ],
+                cc0_walk.legs,
                 cc0_walk.world_ankle_rocker,
             )
         } else if gait.seated > 0.0 || gait.toilet_blend > 0.0 {
@@ -4860,44 +4546,40 @@ pub(super) fn animate(
         let mut upper_arm_dir = [Vec3::NEG_Y; 2];
         let mut forearm_dir = [Vec3::NEG_Y; 2];
         let mut clavicle_lift = [0.0_f32; 2];
-        let standing_idle_relaxed = gait.strength < 0.08
-            && gait.seated < 0.05
-            && gait.sleep_blend < 0.05
-            && gait.toilet_blend < 0.05
-            && working.is_none()
-            && plant.is_none()
-            && pushing.is_none()
-            && reach.is_none()
-            && throwing.is_none()
+        let free_gait = cc0_locomotion.is_some()
+            && gait.seated == 0.
+            && gait.sleep_blend == 0.
+            && gait.toilet_blend == 0.
+            && gait.activity_blend == 0.
+            && gait.media_blend == 0.
             && active_act_tag.is_none()
             && driver_arms.is_none()
             && !carries_carton
-            && !carries_bag;
+            && expedition.world.carried_laundry_load().is_none()
+            && expedition.world.carried_postal_parcel().is_none();
+        if let Ok(state) = cast_gait.single() {
+            gait.walk.hip_half_width = state.hip_half_width;
+        }
+        let relaxed = [0, 1].map(|i| {
+            (free_gait && live_props[i].is_none())
+                .then(|| gait.walk.free_arm(i == 1, gait.speed_mps))
+        });
         let breath_clav = (0.016 + idle_breath * 0.026).max(0.0);
         for i in 0..2 {
             let u_leg = shoulder_rot[i] * Vec3::NEG_Y;
             let f_leg = (shoulder_rot[i] * elbow_rot[i]) * Vec3::NEG_Y;
             let mut u_c = Vec3::new(-u_leg.x, u_leg.y, u_leg.z).normalize_or(Vec3::NEG_Y);
             let mut f_c = Vec3::new(-f_leg.x, f_leg.y, f_leg.z).normalize_or(u_c);
-            if standing_idle_relaxed {
-                // M4 relaxed natural hang clearing A-pose flare (`~5.7°` from vertical, gentle asymmetry).
-                let out_s = if i == 0 { 1.0_f32 } else { -1.0_f32 };
-                let asym_z = if i == 0 { 0.035 } else { 0.055 };
-                let asym_f = if i == 0 { 0.255 } else { 0.295 };
-                u_c = Vec3::new(out_s * 0.098, -0.993, asym_z).normalize();
-                f_c = Vec3::new(out_s * 0.068, -0.955, asym_f).normalize();
-            } else if let Some(cc0_walk) = cc0_locomotion {
-                // M6 lagged forearm pendulum during walking (`35°` phase lag!).
-                let lag = cc0_walk.forearm_lag_flex[i];
-                if lag > 0.01 {
-                    f_c = (Quat::from_rotation_x(-lag) * f_c).normalize_or(f_c);
-                }
+            if let Some(arm) = relaxed[i] {
+                u_c = arm.upper;
+                f_c = arm.lower;
             }
             upper_arm_dir[i] = u_c;
             forearm_dir[i] = f_c;
             let arm_elev = (upper_arm_dir[i].y + 0.30).max(0.0);
             let shrug = (shoulder_trans_y[i] - 1.201).max(0.0) * 1.8;
-            clavicle_lift[i] = (arm_elev * 0.22 + shrug + breath_clav).clamp(0.0, 0.24);
+            let lift = relaxed[i].map_or(0., |arm| arm.lift);
+            clavicle_lift[i] = (arm_elev * 0.22 + shrug + breath_clav + lift).clamp(-0.07, 0.24);
         }
         if let Some((dr_blend, _, _, _, _, dr_local)) = door_reach_pose {
             let (arm_idx, dr_u, dr_f) = solve_cc0_door_reach_arm(dr_local);
@@ -4987,11 +4669,7 @@ pub(super) fn animate(
             }
         } else if expedition.stair_motion.is_some() {
             ActorPosture::ClimbStairs
-        } else if gait.strength > 0.15
-            || cc0_locomotion
-                .as_ref()
-                .is_some_and(|p| p.arm_swing.abs() > 0.08)
-        {
+        } else if gait.strength > 0.08 {
             if gait.sprint_01 > 0.45 {
                 ActorPosture::StrutBrisk
             } else if carries_bag {
@@ -5031,11 +4709,15 @@ pub(super) fn animate(
             // M4 subtle natural `+10°` forearm pronation on relaxed idle/walk hands!
             _ => [0.16, -0.16],
         };
-        let idle_wrist_flex = if standing_idle_relaxed {
-            [0.05, 0.05]
-        } else {
-            [0.0; 2]
-        };
+        let mut wrist_flex = [0.; 2];
+        let mut wrist_roll = w6_wrist_roll;
+        for (i, curl) in [&mut curl_l, &mut curl_r].into_iter().enumerate() {
+            if let Some(arm) = relaxed[i] {
+                wrist_flex[i] = arm.wrist;
+                wrist_roll[i] = arm.roll;
+                *curl = curl.max(arm.curl);
+            }
+        }
 
         *cc0_pose = PlayerCc0Pose {
             root_yaw,
@@ -5051,13 +4733,15 @@ pub(super) fn animate(
             head_roll,
             legs,
             world_ankle_dorsi,
+            lock_feet: false,
             upper_arm_dir,
             forearm_dir,
             clavicle_lift,
-            wrist_flex: idle_wrist_flex,
-            wrist_roll: w6_wrist_roll,
+            wrist_flex,
+            wrist_roll,
+            wrist_deviation: relaxed.map(|s| s.map_or(0., |a| a.deviation)),
             finger_curl: [curl_l, curl_r],
-            finger_splay: [1.0, 1.0],
+            finger_splay: relaxed.map(|a| a.map_or(1., |s| s.gather)),
             thumb_grip: [thumb_l, thumb_r],
             move_speed_mps: gait.speed_mps,
             yaw_vel_rad_s: gait.turn_rate_rad_s,
@@ -5082,6 +4766,8 @@ pub(super) fn animate(
             .and_then(|r| r.contact(&expedition.world))
         {
             operator::reach_unit(&mut cc0_pose, hand);
+        } else {
+            cc0_pose.lock_feet = planted;
         }
     }
 
@@ -5351,14 +5037,98 @@ mod tests {
     #[test]
     fn gait_turns_with_motion_and_resets_at_a_discontinuous_position() {
         let mut g = Gait::default();
-        g.update(Vec3::ZERO, 0.1);
-        g.update(Vec3::X, 0.1);
+        let origin = worldgen::Point::new(0, 0);
+        g.follow(origin, Vec3::ZERO, 0.1, false);
+        g.follow(origin, Vec3::X, 0.1, false);
         assert_eq!(g.heading, std::f32::consts::FRAC_PI_2);
-        let moving = g.phase;
-        g.update(Vec3::X, 1.);
-        assert_eq!((g.phase, g.strength), (moving, 0.));
-        g.update(Vec3::splat(128.), 0.1);
-        assert_eq!((g.phase, g.strength), (moving, 0.));
+        let moving = g.walk.phase();
+        assert!(moving > 0.);
+        g.follow(origin, Vec3::X, 1., false);
+        assert_eq!((g.walk.phase(), g.strength), (moving, 0.));
+        g.follow(origin, Vec3::splat(128.), 0.1, false);
+        assert_eq!((g.walk.phase(), g.strength, g.speed_mps), (0., 0., 0.));
+    }
+
+    #[test]
+    fn gait_keeps_a_station_bearing_through_release_until_the_next_step() {
+        let origin = worldgen::Point::new(4, -500);
+        for hz in [15, 30, 60, 144, 240] {
+            let dt = 1. / hz as f32;
+            for facing in [-2.70, -0.04, 1.6, std::f32::consts::PI] {
+                let mut gait = Gait::default();
+                gait.follow(origin, Vec3::ZERO, dt, false);
+                gait.turn_toward(0., dt);
+                for frame in 0..hz * 2 {
+                    gait.follow(origin, Vec3::ZERO, dt, false);
+                    // Pause between running the first and second control.
+                    let task = (frame < hz || frame >= hz * 3 / 2).then_some(facing);
+                    let before = gait.visual_heading;
+                    gait.face_action(task, None, None, true, dt);
+                    assert!((gait.visual_heading - before).abs() <= 8.0 * dt + 1e-5);
+                    if frame >= hz {
+                        assert!((gait.visual_heading - facing).cos() > 0.99999);
+                    }
+                }
+                assert_eq!(gait.walk.phase(), 0.);
+                for i in 1..=hz / 2 {
+                    gait.follow(origin, Vec3::NEG_X * (i as f32 * dt), dt, false);
+                    gait.face_action(None, None, Some(facing), true, dt);
+                }
+                assert!(
+                    gait.visual_heading.sin() < -0.999,
+                    "facing {facing} at {hz} Hz: {}",
+                    gait.visual_heading
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gait_shares_the_same_stride_and_turn_across_refresh_rates() {
+        let origin = worldgen::Point::new(-180_032, 92_160);
+        for (speed, run) in [(0.18, 0.), (1.68, 0.), (4., 1.)] {
+            let mut reference = None;
+            for hz in [30, 60, 144, 240] {
+                let mut g = Gait {
+                    sprint_01: run,
+                    ..Default::default()
+                };
+                let dt = 1. / hz as f32;
+                g.follow(origin, Vec3::ZERO, dt, false);
+                g.turn_toward(0., dt);
+                let mut contacts = Vec::new();
+                for frame in 1..=hz {
+                    // Start due north, then turn east along an even surface.
+                    let t = frame as f32 * dt;
+                    let at = Vec3::new((t - 0.5).max(0.), 0., t.min(0.5)) * speed;
+                    let before = g.walk.phase();
+                    let shift = if frame > hz / 2 { 8 } else { 0 };
+                    let rebased = worldgen::Point::new(origin.x + shift, origin.y);
+                    g.follow(rebased, at - Vec3::X * shift as f32, dt, false);
+                    if let Some(right) = g.walk.landing_since(before) {
+                        contacts.push(right);
+                    }
+                    g.face_action(None, None, None, true, dt);
+                    assert_eq!(g.strength, g.walk.blend());
+                }
+                let heels: &[bool] = if speed < 1. {
+                    &[]
+                } else if run == 0. {
+                    &[true, false]
+                } else {
+                    &[true, false, true]
+                };
+                assert_eq!(contacts, heels, "{speed} m/s at {hz} Hz");
+                let expected = (speed / g.walk.effective_stride()).fract();
+                let error = (g.walk.phase() - expected).abs();
+                assert!(error.min(1. - error) < 0.00005, "{speed} m/s at {hz} Hz");
+                if let Some(yaw) = reference {
+                    assert!(f32::abs(g.visual_heading - yaw) < 0.00005);
+                }
+                assert!(g.visual_heading > 1.55 && g.visual_heading < std::f32::consts::FRAC_PI_2);
+                reference = Some(g.visual_heading);
+            }
+        }
     }
 
     #[test]
@@ -5377,9 +5147,9 @@ mod tests {
     #[test]
     fn gait_filters_micro_jitter_and_prop_leveling_cancels_torso_pitch() {
         let mut g = Gait::default();
-        g.update(Vec3::ZERO, 0.05);
-        // Micro-jitter <= 0.004 m must not flip heading or energize walk strength.
-        g.update(Vec3::new(0.002, 0.0, 0.001), 0.05);
+        let origin = worldgen::Point::new(0, 0);
+        g.follow(origin, Vec3::ZERO, 0.05, false);
+        g.follow(origin, Vec3::new(0.002, 0., 0.001), 0.05, false);
         assert_eq!(g.heading, 0.0);
         assert_eq!(g.strength, 0.0);
 
@@ -5641,106 +5411,6 @@ mod tests {
             }
             let props = active_routine_props_with_variant(&world, None);
             assert_eq!([props[0], props[1]], expected_hands);
-        }
-    }
-
-    #[test]
-    fn smooth_cc0_outer_coat_mesh_fixes_inverted_torso_waist_step_and_cuff_bars() {
-        use bevy::mesh::VertexAttributeValues;
-
-        let mut pos = Vec::new();
-        let mut nrm = Vec::new();
-        // Inverted-normal shrunk upper torso rings (`y = 1.02..1.30`, `r = 0.140`).
-        for yi in 0..4 {
-            let y = 1.02 + yi as f32 * 0.08;
-            for ai in 0..16 {
-                let a = ai as f32 * std::f32::consts::TAU / 16.0;
-                let (s, c) = a.sin_cos();
-                pos.push([c * 0.140, y, 0.015 + s * 0.140]);
-                nrm.push([-c, 0.0, -s]);
-            }
-        }
-        // Outward-normal wider skirt rings (`y = 0.96..1.00`, `r = 0.168`).
-        for yi in 0..2 {
-            let y = 0.96 + yi as f32 * 0.04;
-            for ai in 0..16 {
-                let a = ai as f32 * std::f32::consts::TAU / 16.0;
-                let (s, c) = a.sin_cos();
-                pos.push([c * 0.168, y, 0.015 + s * 0.168]);
-                nrm.push([c, 0.0, s]);
-            }
-        }
-        // Proximal sleeve (`x = 0.39`, `r = 0.052`, inverted normals) + protruding cuff bar (`x = 0.45`, `r = 0.080`).
-        let s_axis = cc0_arm_axis_closest(Vec3::new(0.39, 1.17, 0.0));
-        let c_axis = cc0_arm_axis_closest(Vec3::new(0.45, 1.11, 0.0));
-        for ai in 0..8 {
-            let a = ai as f32 * std::f32::consts::TAU / 8.0;
-            let dir = Vec3::new(0.0, a.cos(), a.sin());
-            pos.push((s_axis + dir * 0.052).to_array());
-            nrm.push((-dir).to_array());
-            pos.push((c_axis + dir * 0.080).to_array());
-            nrm.push(dir.to_array());
-        }
-        let vert_count = pos.len();
-        let mut mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nrm);
-
-        let touched = smooth_cc0_outer_coat_mesh(&mut mesh);
-        assert!(
-            touched > 40,
-            "expected inverted torso/cuff/waist vertices smoothed, got {touched}"
-        );
-        assert_eq!(
-            mesh.count_vertices(),
-            vert_count,
-            "OGC vertex count must be preserved"
-        );
-
-        let Some(VertexAttributeValues::Float32x3(out_pos)) =
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        else {
-            panic!("missing positions");
-        };
-        let Some(VertexAttributeValues::Float32x3(out_nrm)) =
-            mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
-        else {
-            panic!("missing normals");
-        };
-        // Every upper-torso normal now faces strictly outward.
-        let mut hi_r_sum = 0.0_f32;
-        let mut lo_r_sum = 0.0_f32;
-        for i in 0..16 {
-            let p = out_pos[i];
-            let n = out_nrm[i];
-            assert!(
-                p[0] * n[0] + (p[2] - 0.015) * n[2] > 0.05,
-                "torso vertex {i} normal must face outward after smoothing: p={p:?} n={n:?}"
-            );
-            hi_r_sum += p[0].hypot(p[2] - 0.015);
-        }
-        for &p in out_pos.iter().take(96).skip(80) {
-            lo_r_sum += p[0].hypot(p[2] - 0.015);
-        }
-        let waist_step = ((lo_r_sum - hi_r_sum) / 16.0).abs();
-        assert!(
-            waist_step < 0.008,
-            "waist step must be smoothed < 8 mm, got {:.4} m",
-            waist_step
-        );
-        // Protruding wrist cuff bar retracted cleanly onto the sleeve.
-        for i in 0..8 {
-            let s_p = Vec3::from_array(out_pos[96 + i * 2]);
-            let c_p = Vec3::from_array(out_pos[96 + i * 2 + 1]);
-            let s_r = (s_p - cc0_arm_axis_closest(s_p)).length();
-            let c_r = (c_p - cc0_arm_axis_closest(c_p)).length();
-            assert!(
-                c_r <= s_r + 0.009,
-                "cuff radius ({c_r:.4}) must integrate cleanly with sleeve ({s_r:.4})"
-            );
         }
     }
 

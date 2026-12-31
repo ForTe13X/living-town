@@ -57,6 +57,10 @@ impl Bite {
     }
 }
 
+pub(super) fn loaded(user: FixtureUse) -> bool {
+    Bite::during(user).loaded
+}
+
 pub(super) fn portion(user: FixtureUse) -> f32 {
     Bite::during(user).remaining
 }
@@ -98,7 +102,7 @@ impl Eating {
         let mut spoon = Fitted {
             frame: Frame { origin: bowl, rot },
             scale: Vec3::ONE,
-            model: &library().pieces[&Model::Spoon],
+            model: library().pieces[&Model::Spoon].clone(),
         };
         spoon.frame.origin -= rot * spoon.support(PadKind::Bite)?.center();
         let grip = spoon.on_pad(spoon.support(PadKind::Grip)?).origin;
@@ -130,7 +134,7 @@ impl Eating {
         let spoon = Fitted {
             frame,
             scale: Vec3::ONE,
-            model: &library().pieces[&Model::Spoon],
+            model: library().pieces[&Model::Spoon].clone(),
         };
         spoon.emit(batch, finishes);
         if self.loaded {
@@ -232,7 +236,7 @@ mod tests {
                 let spoon = Fitted {
                     frame: meal.spoon,
                     scale: Vec3::ONE,
-                    model: &library().pieces[&Model::Spoon],
+                    model: library().pieces[&Model::Spoon].clone(),
                 };
                 for (kind, target) in [(PadKind::Bite, meal.bowl), (PadKind::Grip, meal.hands[1])] {
                     let pad = spoon.on_pad(spoon.support(kind).unwrap());

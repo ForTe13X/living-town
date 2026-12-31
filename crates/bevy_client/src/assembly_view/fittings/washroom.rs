@@ -29,7 +29,7 @@ pub(super) fn fitting(at: Point, approach: Point, fitting: WashFitting) -> Fitte
     Fitted {
         frame: Frame { origin, rot },
         scale: Vec3::ONE,
-        model: &library().pieces[&name],
+        model: library().pieces[&name].clone(),
     }
 }
 
@@ -81,7 +81,7 @@ mod tests {
                 for hand in [-1, 1] {
                     let other = Point::new(at.x + dy * hand, at.y - dx * hand);
                     let bath = local(WashFitting::Tub { other });
-                    let alignment = pose(bath, AtomicKind::TakeShower);
+                    let alignment = pose(bath.clone(), AtomicKind::TakeShower);
                     assert_eq!(alignment.task, StationTask::Shower);
                     assert_eq!(bath.jets().count(), 9);
                     assert!(alignment.feet.distance(-front * 0.970 + Vec3::Y * 0.094) < 0.001);
@@ -115,7 +115,7 @@ mod tests {
                 );
                 let combined = local(WashFitting::Combined);
                 let seat = combined.contact(Site::Grid(at), 3).expect("seat");
-                let sink = pose(combined, AtomicKind::WashHands);
+                let sink = pose(combined.clone(), AtomicKind::WashHands);
                 let lateral = Vec3::Y.cross(front);
                 assert!((seat.offset.dot(lateral) + 0.225).abs() < 0.001);
                 assert!((sink.hands[0].dot(lateral) - 0.247).abs() < 0.001);

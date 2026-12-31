@@ -49,7 +49,11 @@ for folder in (ART_PIPELINE_DIR.parent, ART_PIPELINE_DIR):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from hair_base import fit_hair, hair_base
+from character_stage import character_stage
+from garment_skin import arm_membership, normalize_skin_weights, refine_shoulders, stitch_panels
+from hand_surface import hand_pigment
+from hair_base import SCALP_SHAPES, coiled_style, fit_hair, hair_base, hair_shapes, scalp_shapes
+from sleeves import fit_sleeve, forearms
 from ktx2_io import batch_encode_raw_mips, decode_ktx2_mip0_map, read_ktx2
 from pipeline_process import run_command
 
@@ -442,40 +446,6 @@ def repair_degenerate_uv0(pos: np.ndarray, uv0: np.ndarray, indices: np.ndarray)
                 perp /= plen
             uv[i2] = np.clip(uv[i2] + perp * 4e-4, 0.0, 1.0)
     return uv, tris.reshape(-1).astype(np.uint32)
-
-
-def normalize_skin_weights(joints: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Merge duplicate joint slots per vertex, keep top-4 sorted descending, normalize to 1.0."""
-    n = joints.shape[0]
-    out_j = np.zeros((n, 4), dtype=np.uint8)
-    out_w = np.zeros((n, 4), dtype=np.float32)
-    for vi in range(n):
-        acc: dict[int, float] = {}
-        for sl in range(4):
-            wv = float(weights[vi, sl])
-            if wv > 1e-7:
-                ji = int(joints[vi, sl])
-                acc[ji] = acc.get(ji, 0.0) + wv
-        if not acc:
-            out_j[vi, 0] = 0
-            out_w[vi, 0] = 1.0
-            continue
-        top4 = sorted(acc.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
-        tot = sum(v for _, v in top4)
-        if tot <= 1e-7:
-            out_j[vi, 0] = 0
-            out_w[vi, 0] = 1.0
-        else:
-            row_w = np.zeros(4, dtype=np.float32)
-            already_unit = len(acc) <= 4 and abs(tot - 1.0) <= 1e-6
-            for k, (ji, wv) in enumerate(top4):
-                out_j[vi, k] = ji
-                row_w[k] = np.float32(wv if already_unit else (wv / tot))
-            # Enforce exact float32 fixed-point sum == 1.0 for bit-exact idempotency
-            tail_sum = np.float32(row_w[1] + row_w[2] + row_w[3])
-            row_w[0] = np.float32(max(0.0, 1.0 - float(tail_sum)))
-            out_w[vi] = row_w
-    return out_j, out_w
 
 
 # ---------------------------------------------------------------------------
@@ -1139,8 +1109,19 @@ for obj in list(bpy.context.scene.objects):
         ratio = max(0.32, 90.0 / max(n_polys, 1)) if n_polys > 120 else 0.80
         ratio = min(ratio, 0.36 if n_polys >= 600 else 0.55)
     elif nm.startswith("hair_"):
-        ratio = max(0.30, 80.0 / max(n_polys, 1)) if n_polys > 120 else 0.78
-        ratio = min(ratio, 0.34 if n_polys >= 500 else 0.50)
+        # Long free locks and narrow, disconnected plaits lose their
+        # outline first. Compact caps are replaced by the fitted scalp.
+        height = obj.dimensions.z
+        fragmented = len(obj.data.vertices) > n_polys * 1.15
+        if height > 0.29 and fragmented:
+            ratio = 0.52
+        elif height >= 0.36:
+            ratio = 0.42
+        elif height >= 0.30:
+            ratio = 0.34
+        else:
+            ratio = 0.26 if height < 0.20 else 0.30
+        ratio = min(0.55, max(ratio, 80.0 / max(n_polys, 1)))
     elif nm.startswith("shoe_"):
         ratio = max(0.34, 70.0 / max(n_polys, 1)) if n_polys > 100 else 0.80
         ratio = min(ratio, 0.38 if n_polys >= 400 else 0.55)
@@ -1152,6 +1133,17 @@ for obj in list(bpy.context.scene.objects):
     bpy.context.view_layer.objects.active = obj
     if obj.data.shape_keys:
         obj.shape_key_clear()
+    if nm.startswith("garment_"):
+        # A GLB stores separate vertices on either side of every UV
+        # seam. Collapse each *position* once. BMesh keeps the UVs on
+        # face corners, so adjacent patterns stay independent. Use the
+        # same 10 micron scale as the runtime seam pass.
+        surface = bmesh.new()
+        surface.from_mesh(obj.data)
+        bmesh.ops.remove_doubles(surface, verts=surface.verts[:], dist=1.0e-5)
+        surface.to_mesh(obj.data)
+        surface.free()
+        obj.data.update()
     if ratio < 0.999 and n_polys > 40:
         mod = obj.modifiers.new(name="DecimateLOD1", type="DECIMATE")
         mod.decimate_type = "COLLAPSE"
@@ -1238,6 +1230,8 @@ def bake_wardrobe_lod1(
             [
                 str(blender),
                 "--background",
+                "--python-exit-code",
+                "1",
                 "--factory-startup",
                 "--python",
                 str(helper_py),
@@ -1557,50 +1551,65 @@ def _gen_v3_skin(size: int = 1024) -> dict[str, list[np.ndarray]]:
     return _pack_pbr_triplet(rgb, np.ones((size, size), dtype=np.float32), h, ao, rough, bump_strength=1.8)
 
 
+# The CC0 head uses one material for two globes and both rows of teeth.
+# These UVs project the fitted rotation axes through the front of each
+# globe at neutral gaze. The third coordinate is the limbus radius (~6 mm).
+IRIS_REGIONS_UV = ((0.2751, 0.6852, 0.109), (0.7238, 0.2838, 0.109))
+
+
 def _gen_v3_eye(size: int = 512) -> dict[str, list[np.ndarray]]:
-    """Generate anatomical sclera + limbal ring + radial iris + dark pupil centered at (0.5, 0.5)."""
-    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / float(size)
-    dx = xx - 0.5
-    dy = yy - 0.5
-    r = np.sqrt(dx * dx + dy * dy)
-    theta = np.arctan2(dy, dx)
+    """Paint the shared eye and tooth atlas. Pigment comes from the resident."""
+    y, x = (np.mgrid[0:size, 0:size].astype(np.float32) + 0.5) / float(size)
+    left, right = IRIS_REGIONS_UV
+    side = np.hypot(x - left[0], y - left[1]) < np.hypot(x - right[0], y - right[1])
+    u, v, radius = (np.where(side, a, b) for a, b in zip(left, right, strict=True))
+    r = np.hypot(x - u, y - v) / radius
+    angle = np.arctan2(y - v, x - u) / math.tau + 0.5 * side
+    grain = _periodic_bandpass(size, 3201, 12.0, 78.0) - 0.5
 
-    # Radial iris fiber modulation
-    fibers = (
-        0.5
-        + 0.25 * np.sin(theta * 36.0 + 4.0 * r)
-        + 0.15 * np.sin(theta * 73.0 - 9.0 * r)
-        + 0.10 * np.cos(theta * 117.0 + 14.0 * r)
-    )
-    fine = _periodic_bandpass(size, 3201, 16.0, 72.0)
+    def smooth(a, b):
+        t = np.clip((r - a) / (b - a), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
 
-    r_pupil = 0.105
-    r_iris = 0.245
-    r_limbus = 0.270
+    # A common angular warp carries several scales of fibres between
+    # the scalloped pupil border, the golden collarette and the dark rim.
+    rng = np.random.default_rng(3202)
 
-    # Sclera: soft warm ivory with peripheral organic darkening
-    sclera_v = np.clip(0.84 - 0.28 * np.clip((r - r_limbus) / 0.32, 0.0, 1.0) + 0.03 * (fine - 0.5), 0.45, 0.92)
-    rgb = np.stack((sclera_v * 1.01, sclera_v * 0.96, sclera_v * 0.93), axis=2)
+    def strands(n, phase):
+        samples = rng.uniform(-1.0, 1.0, n)
+        f = (phase % 1.0) * n
+        i = f.astype(np.int32)
+        t = f - i
+        return samples[i % n] * (1.0 - t) + samples[(i + 1) % n] * t
 
-    # Iris zone (neutral silver-hazel base tintable cleanly by DNA eye color)
-    in_iris = (r >= r_pupil) & (r <= r_limbus)
-    iris_t = np.clip((r - r_pupil) / max(r_iris - r_pupil, 1e-4), 0.0, 1.0)
-    limbal_dark = 1.0 - 0.65 * np.clip((r - r_iris) / max(r_limbus - r_iris, 1e-4), 0.0, 1.0)
-    iris_v = np.clip((0.36 + 0.34 * fibers + 0.10 * fine) * (0.85 + 0.20 * np.sin(iris_t * math.pi)) * limbal_dark, 0.08, 0.85)
-    rgb[..., 0] = np.where(in_iris, iris_v * 0.86, rgb[..., 0])
-    rgb[..., 1] = np.where(in_iris, iris_v * 0.92, rgb[..., 1])
-    rgb[..., 2] = np.where(in_iris, iris_v * 0.98, rgb[..., 2])
+    flow = strands(19, angle)
+    ray = angle + 0.009 * flow * (r - 0.48) + 0.003 * np.sin(r * 8.0 + flow * 4.0)
+    wisps = strands(83, ray)
+    fibres = 0.12 * wisps + 0.17 * strands(173, ray + 0.0015 * grain)
+    collar = np.exp(-((r - 0.49 - 0.065 * wisps) / 0.07) ** 2)
+    value = (0.49 + 0.07 * flow + fibres + 0.06 * grain) * (0.6 + 0.4 * smooth(0.34, 0.53))
+    value *= 1.0 - 0.74 * smooth(0.77 + 0.05 * wisps, 0.98)
+    iris = np.stack((value + 0.12 * collar, value + 0.04 * collar, value - 0.08 * collar), axis=2)
+    iris = 0.032 + (iris - 0.032) * smooth(0.30, 0.35)[..., None]
 
-    # Deep dark pupil with soft 1.5-texel feathered rim
-    pupil_mask = np.clip((r_pupil + 0.008 - r) / 0.014, 0.0, 1.0)
-    rgb = rgb * (1.0 - pupil_mask[..., None]) + 0.03 * pupil_mask[..., None]
+    edge = smooth(1.10, 2.28)
+    blush = edge * np.maximum(0.0, strands(54, angle + 0.007 * grain + 0.015 * r) - 0.58)
+    white = 0.715 - 0.18 * edge + 0.06 * grain
+    sclera = np.stack((white, white - 0.028 - 0.18 * blush, white - 0.046 - 0.12 * blush), axis=2)
+    surface = smooth(0.955 + 0.018 * flow, 1.048)
+    diffuse = iris + (sclera - iris) * surface[..., None]
+    rough = 0.235 + 0.16 * surface + 0.04 * grain
+    ao = 0.98 - 0.19 * edge
 
-    # Corneal dome height & subtle iris relief (strictly OpenGL +G)
-    dome = np.clip(1.0 - (r / 0.38) ** 2, 0.0, 1.0) * 0.65
-    h = dome + np.where(in_iris, 0.14 * fibers, 0.03 * fine)
-    ao = np.clip(0.88 + 0.10 * dome - 0.08 * (1.0 - limbal_dark), 0.72, 0.99)
-    rough = np.where(r <= r_limbus, 0.06, 0.11).astype(np.float32)
-    return _pack_pbr_triplet(rgb, np.ones((size, size), dtype=np.float32), h, ao, rough, bump_strength=1.5)
+    # Leave gutters around the separate enamel island. Wet catchlights
+    # belong to the scene lighting and the corneal normals, never the paint.
+    teeth = (x < 0.15) & (y < 0.11)
+    enamel = np.clip(1.0 - 18.0 * np.abs(y - 0.041), 0.0, 1.0)
+    diffuse[teeth] = (0.54 + 0.22 * enamel[teeth, None]) * np.array([1.0, 0.94, 0.86])
+    rough[teeth] = 0.60 - 0.09 * enamel[teeth]
+    ao[teeth] = 0.67 + 0.26 * enamel[teeth]
+    texture = grain * (0.08 + 0.32 * surface + 0.34 * teeth)
+    return _pack_pbr_triplet(diffuse, np.ones_like(rough), texture, ao, rough, bump_strength=0.33)
 
 
 def _gen_v3_hair_strands(size: int = 512) -> dict[str, list[np.ndarray]]:
@@ -1663,34 +1672,40 @@ def bake_character_textures_v3(
     *,
     fast: bool = True,
     overwrite_existing: bool = True,
+    only: str | None = None,
 ) -> dict[str, Path]:
     """Bake all 5 canonical v3 character KTX2 PBR triplets with alpha-preserved hair strands.
 
     When `overwrite_existing=False`, preserves curated UV-unwrapped v3 textures (e.g. painted
     facial features on `char_skin-Diffuse.ktx2`) that already exist and pass validation, while
-    baking any missing triplets cleanly.
+    filling each missing channel without replacing its neighbours.
     """
     tex_dir.mkdir(parents=True, exist_ok=True)
     generators = {
-        "char_skin": (_gen_v3_skin, 1024, False),
-        "char_eye": (_gen_v3_eye, 512, False),
-        "hair_strands": (_gen_v3_hair_strands, 512, True),
-        "wardrobe_fabrics": (_gen_v3_wardrobe_fabrics, 512, False),
-        "footwear_leather": (_gen_v3_footwear_leather, 512, False),
+        "char_skin": _gen_v3_skin,
+        "char_eye": _gen_v3_eye,
+        "hair_strands": _gen_v3_hair_strands,
+        "wardrobe_fabrics": _gen_v3_wardrobe_fabrics,
+        "footwear_leather": _gen_v3_footwear_leather,
     }
+    if only is not None and only not in generators:
+        raise ValueError(f"unknown character texture {only}")
 
     jobs: list[dict[str, Any]] = []
     outputs: dict[str, Path] = {}
-    for stem, (gen_fn, res, alpha_cutout) in generators.items():
-        triplet_paths = [tex_dir / f"{stem}-{suf}.ktx2" for suf in ("Diffuse", "nor_gl", "arm")]
-        if not overwrite_existing and all(p.is_file() for p in triplet_paths):
-            for suf, p in zip(("Diffuse", "nor_gl", "arm"), triplet_paths):
-                outputs[f"{stem}-{suf}"] = p
+    for spec in CHARACTER_TEXTURE_SPECS:
+        stem = spec["stem"]
+        if only is not None and stem != only:
             continue
-        lvls = gen_fn(res)
+        gen_fn, res, alpha_cutout = generators[stem], spec["resolution"], spec["alpha_cutout"]
+        lvls = None
         for suffix, fmt in (("Diffuse", "bc7-srgb"), ("nor_gl", "bc5-unorm"), ("arm", "bc7-unorm")):
             out = tex_dir / f"{stem}-{suffix}.ktx2"
             outputs[f"{stem}-{suffix}"] = out
+            if not overwrite_existing and out.is_file():
+                continue
+            if lvls is None:
+                lvls = gen_fn(res)
             jobs.append(
                 {
                     "format": fmt,
@@ -1704,6 +1719,8 @@ def bake_character_textures_v3(
     if jobs:
         batch_encode_raw_mips(jobs, zstd_level=9)
 
+    if only not in (None, "hair_strands"):
+        return outputs
     hair_cov = verify_hair_alpha_coverage(tex_dir / "hair_strands-Diffuse.ktx2")
     if not (0.10 <= hair_cov <= 0.40):
         raise RuntimeError(
@@ -1757,6 +1774,141 @@ def _glb_summary(path: Path) -> dict[str, Any]:
     }
 
 
+def bake_hands(char_dir: Path) -> None:
+    """Retain one pigment stream on each skin. Leave eyes and garments alone."""
+    tag = "hand_pigment_linear_v1"
+    for lod in range(3):
+        path = char_dir / f"cc0_human_v3_sculpt_lod{lod}.glb"
+        doc, blob = parse_glb(path)
+        (body,) = (m for m in doc["meshes"] if m["name"].endswith("Body"))
+        (prim,) = body["primitives"]
+        attrs = prim["attributes"]
+        pos = read_accessor(doc, blob, attrs["POSITION"])
+        normal = read_accessor(doc, blob, attrs["NORMAL"])
+        if lod == 0:
+            skin = doc["skins"][0]
+            names = [doc["nodes"][i]["name"] for i in skin["joints"]]
+            inverse = read_accessor(doc, blob, skin["inverseBindMatrices"])
+            binds = np.linalg.inv(inverse.reshape(-1, 4, 4).transpose(0, 2, 1).astype(np.float64))
+            joints = dict(zip(names, binds, strict=True))
+            ids = read_accessor(doc, blob, attrs["JOINTS_0"])
+            weights = read_accessor(doc, blob, attrs["WEIGHTS_0"])
+            major = ids[np.arange(len(pos)), weights.argmax(axis=1)]
+            dominant = {name: np.flatnonzero(major == i) for i, name in enumerate(names)}
+            reference = pos
+        rgba = hand_pigment(pos, normal, joints, reference, dominant)
+        extras = body.setdefault("extras", {})
+        data = bytearray(blob)
+        if "COLOR_0" in attrs:
+            attr = doc["accessors"][attrs["COLOR_0"]]
+            view = doc["bufferViews"][attr["bufferView"]]
+            offset = view.get("byteOffset", 0)
+            if (
+                extras.get("body_color") != tag
+                or attr["type"] != "VEC4"
+                or attr["componentType"] != 5121
+                or not attr.get("normalized")
+                or attr["count"] != len(pos)
+                or attr.get("byteOffset", 0)
+                or view.get("byteStride", 4) != 4
+                or view["byteLength"] != rgba.nbytes
+                or not 0 <= offset <= len(blob) - rgba.nbytes
+            ):
+                raise ValueError(f"{path.name}: unrecognized skin COLOR_0")
+            data[offset : offset + rgba.nbytes] = rgba.tobytes()
+        else:
+            attrs["COLOR_0"] = pack_accessor(
+                doc["bufferViews"], doc["accessors"], data,
+                rgba, "VEC4", 5121, target=34962, normalized=True,
+            )
+            extras["body_color"] = tag
+        write_glb(path, doc, bytes(data))
+
+
+def eye_centres(doc, data):
+    """Fit the sclera in bind space and express its centre in each eye joint.
+
+    The front of the mesh includes raised iris geometry. Fit the side wall
+    of the globe instead. This also excludes the mouth and teeth sharing
+    the eyes primitive, using skin membership rather than a vertex range.
+    """
+    skin = doc["skins"][0]
+    bones = [doc["nodes"][i]["name"] for i in skin["joints"]]
+    inverse = read_accessor(doc, data, skin["inverseBindMatrices"]).reshape(-1, 4, 4)
+    eyes = next(m for m in doc["meshes"] if m.get("name") == "CC0HumanLOD0Eyes")
+    result = {}
+    for label in ("L_Eye", "R_Eye"):
+        joint = bones.index(label)
+        samples = []
+        for prim in eyes["primitives"]:
+            a = prim["attributes"]
+            ids = read_accessor(doc, data, a["JOINTS_0"])
+            weights = read_accessor(doc, data, a["WEIGHTS_0"]).astype(np.float64)
+            member = (weights * (ids == joint)).sum(1) > weights.sum(1) * 0.9
+            xyz = read_accessor(doc, data, a["POSITION"])[member]
+            normals = read_accessor(doc, data, a["NORMAL"])[member]
+            samples.append(np.column_stack((xyz, normals)))
+        points = np.unique(np.vstack(samples), axis=0).astype(np.float64)
+        if len(points) < 12 or not np.isfinite(points).all():
+            raise ValueError(f"{label} has no usable globe")
+        normals = points[:, 3:]
+        # Use the splitting plane of the normal distribution. The more
+        # densely tessellated cornea faces along its average normal.
+        alignment = normals @ normals.mean(axis=0)
+        shell = points[alignment <= np.median(alignment), :3]
+        origin = shell.mean(axis=0)
+        p = shell - origin
+        rhs = (p * p).sum(axis=1)
+        centre, _, rank, _ = np.linalg.lstsq(2 * p, rhs - rhs.mean(), rcond=None)
+        radii = np.linalg.norm(p - centre, axis=1)
+        if rank != 3 or radii.std() > 0.06 * radii.mean():
+            raise ValueError(f"{label} sclera has no stable centre")
+        local = inverse[joint].T @ np.append(centre + origin, 1.0)
+        if not np.isfinite(local).all() or np.linalg.norm(local[:3]) > 2 * radii.mean():
+            raise ValueError(f"{label} pivot is outside the eye socket")
+        result[label] = local[:3].round(8).tolist()
+    return result
+
+
+def eye_socket_deltas(doc, data, centres):
+    """Fit the rigid part of each lid deformation to the globe below it.
+
+    A tangent slide over the cornea leaves the socket alone. For each
+    identity channel solve for the translation whose radial components
+    best follow the *closed* eyelid, then express it in the parent's axes.
+    """
+    skin = doc["skins"][0]
+    bones = [doc["nodes"][i]["name"] for i in skin["joints"]]
+    inverse = read_accessor(doc, data, skin["inverseBindMatrices"]).reshape(-1, 4, 4)
+    head = inverse[bones.index("Head")].T[:3, :3]
+    body = next(m for m in doc["meshes"] if m.get("name") == "CC0HumanLOD0Body")
+    names = body["extras"]["targetNames"]
+    if any(not names[i].startswith(f"pca_{i:02}_") for i in range(12)):
+        raise ValueError("unexpected face control order")
+    result = {}
+    for label, blink in (("L_Eye", "eyeBlinkLeft"), ("R_Eye", "eyeBlinkRight")):
+        bone = bones.index(label)
+        centre = np.linalg.solve(inverse[bone].T, np.append(centres[label], 1.0))[:3]
+        normals, radial = [], []
+        for prim in body["primitives"]:
+            xyz = read_accessor(doc, data, prim["attributes"]["POSITION"])
+            targets = prim["targets"]
+            closed = read_accessor(doc, data, targets[names.index(blink)]["POSITION"])
+            lid = np.linalg.norm(closed, axis=1) > 0.0001
+            ray = (xyz + closed)[lid] - centre
+            ray /= np.linalg.norm(ray, axis=1, keepdims=True)
+            normals.append(ray)
+            radial.append(np.column_stack([
+                (read_accessor(doc, data, t["POSITION"])[lid] * ray).sum(axis=1)
+                for t in targets[:12]
+            ]))
+        shifts, _, rank, _ = np.linalg.lstsq(np.vstack(normals), np.vstack(radial), rcond=None)
+        if rank != 3 or not np.isfinite(shifts).all() or np.linalg.norm(shifts, axis=0).sum() > 0.006:
+            raise ValueError(f"unstable eyelid fit for {label}")
+        result[label] = (head @ shifts).T.round(8).tolist()
+    return result
+
+
 def write_character_manifest(assets_dir: Path) -> dict[str, Any]:
     """Generate canonical `assets/kits/characters/character_manifest.json` from baked assets."""
     assets_dir = assets_dir.resolve()
@@ -1771,7 +1923,7 @@ def write_character_manifest(assets_dir: Path) -> dict[str, Any]:
     vat_manifest_path = char_dir / "vat_manifest.json"
     tote_path = assets_dir / "kits" / "models" / "prop_woven_market_tote.glb"
 
-    d0_doc, _ = parse_glb(lod0_path)
+    d0_doc, d0_data = parse_glb(lod0_path)
     d1_doc, _ = parse_glb(lod1_path)
     lod0_to_lod1_map = compute_lod0_to_lod1_joint_map(d0_doc, d1_doc)
 
@@ -1804,6 +1956,7 @@ def write_character_manifest(assets_dir: Path) -> dict[str, Any]:
                 "name": mname,
                 "category": cat,
                 "ogc_cloth": idx in OGC_CLOTH_SLOTS,
+                **({"coiled": True} if coiled_style(mname) else {}),
             }
         )
 
@@ -1832,7 +1985,9 @@ def write_character_manifest(assets_dir: Path) -> dict[str, Any]:
                 "sha256": _sha256_file(nrm_p),
             },
         }
+    textures_entry["char_eye"]["iris_regions_uv"] = IRIS_REGIONS_UV
 
+    centres = eye_centres(d0_doc, d0_data)
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "vram_budget_mib": 58.0,
@@ -1860,6 +2015,8 @@ def write_character_manifest(assets_dir: Path) -> dict[str, Any]:
                 "asset_path": "kits/characters/cc0_human_v3_sculpt_lod0.glb",
                 "file": "cc0_human_v3_sculpt_lod0.glb",
                 "skeleton": "cc0_human_72",
+                "eye_pivots_m": centres,
+                "eye_socket_deltas_m": eye_socket_deltas(d0_doc, d0_data, centres),
                 "joint_count": s_lod0["joint_count"],
                 "mesh_count": s_lod0["mesh_count"],
                 "morph_count": s_lod0["morph_count"],
@@ -1965,22 +2122,65 @@ def write_character_manifest(assets_dir: Path) -> dict[str, Any]:
     return manifest
 
 
-def fit_wardrobe_hair(path: Path, lod: int) -> dict[str, int | float]:
-    """Fit scalp triangles after decimation. Reuse the original skin and slot layout."""
+def refit_wardrobe(path: Path, lod: int, *, hair_only=False) -> dict[str, int | float]:
+    """Fit after decimation, keeping every joint and material slot in place."""
     doc, data = parse_glb(path)
     if len(doc["accessors"]) != len(doc["bufferViews"]) or any(
         a["bufferView"] != i for i, a in enumerate(doc["accessors"])
     ):
         raise ValueError(f"Expected the v3 packed wardrobe layout in {path}")
     changes = {}
-    template = hair_base(lod)
+    body, blob = parse_glb(path.with_name(f"cc0_human_v3_sculpt_lod{lod}.glb"))
+    head = body["meshes"][0]["primitives"][0]
+    skin = read_accessor(body, blob, head["attributes"]["POSITION"])
+    faces = read_accessor(body, blob, head["indices"])
+    templates = {rounded: hair_base(lod, skin, faces, rounded=rounded) for rounded in (True, False)}
+    new_shapes = []
+    if lod == 0:
+        names = body["meshes"][0]["extras"]["targetNames"]
+        controls = np.stack([
+            read_accessor(body, blob, head["targets"][names.index(n)]["POSITION"])
+            for n in SCALP_SHAPES
+        ])
+        shells = {k: scalp_shapes(shape, skin, faces, controls) for k, shape in templates.items()}
+    arms = forearms(doc, read_accessor(doc, data, doc["skins"][0]["inverseBindMatrices"]))
+    membership = arm_membership(doc)
     for mesh in doc["meshes"]:
+        if not hair_only and mesh["name"].startswith("garment_"):
+            for prim in mesh["primitives"]:
+                attrs = prim["attributes"]
+                fields = {k: read_accessor(doc, data, i) for k, i in attrs.items()}
+                for elbow, wrist in arms:
+                    fit_sleeve(fields, elbow, wrist)
+                idx = prim["indices"]
+                triangles = read_accessor(doc, data, idx)
+                stitch_panels(fields, triangles)
+                fitted, faces = refine_shoulders(fields, triangles, membership)
+                changes.update({attrs[k]: array for k, array in fitted.items()})
+                changes[idx] = faces
         if not mesh["name"].startswith("hair_"):
             continue
         for prim in mesh["primitives"]:
             fields = {k: read_accessor(doc, data, i) for k, i in prim["attributes"].items()}
             idx = prim["indices"]
-            fitted, faces = fit_hair(fields, read_accessor(doc, data, idx), template)
+            style = mesh["name"]
+            rounded = coiled_style(style)
+            template = templates[rounded]
+            fitted, faces = fit_hair(fields, read_accessor(doc, data, idx), template, style, lod)
+            if lod == 0:
+                shapes = hair_shapes(fitted["POSITION"], template, shells[rounded])
+                # A refit reuses the existing target accessors. A full
+                # rebuild creates them after the base GLB is packed.
+                if "targets" in prim:
+                    if mesh.get("extras", {}).get("targetNames") != list(SCALP_SHAPES):
+                        raise ValueError(f"Unrecognized hair shapes on {style}")
+                    for target, delta in zip(prim["targets"], shapes, strict=True):
+                        changes[target["POSITION"]] = delta
+                else:
+                    first = len(doc["accessors"]) + len(new_shapes)
+                    mesh.setdefault("extras", {})["targetNames"] = list(SCALP_SHAPES)
+                    prim["targets"] = [{"POSITION": first + j} for j in range(len(shapes))]
+                    new_shapes.extend(shapes)
             for name, arr in fitted.items():
                 changes[prim["attributes"][name]] = arr
             changes[idx] = faces
@@ -1995,6 +2195,8 @@ def fit_wardrobe_hair(path: Path, lod: int) -> dict[str, int | float]:
             normalized=a.get("normalized", False),
             target=doc["bufferViews"][i].get("target"), minmax="min" in a,
         )
+    for delta in new_shapes:
+        pack_accessor(views, accessors, blob, delta, "VEC3", 5126, target=34962, minmax=True)
     doc["bufferViews"], doc["accessors"] = views, accessors
     if blob != data:
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
@@ -2010,39 +2212,56 @@ def fit_wardrobe_hair(path: Path, lod: int) -> dict[str, int | float]:
     }
 
 
+def _check_kit(assets, candidate):
+    from check_fixture_catalog import check_char_vram
+
+    report = check_char_vram(assets, candidate=candidate)
+    if not report["passed"]:
+        raise RuntimeError(f"Character kit rejected: {report['errors'][:5]}")
+    return report
+
+
 def bake_characters_v3(
     assets_dir: Path,
     *,
     rebake_textures: bool = False,
+    complete_kit: bool = False,
     rebake_wardrobe_lod1: bool = True,
     rebake_vat: bool = False,
     fast: bool = True,
 ) -> dict[str, Any]:
     """Run deterministic v3 character pipeline stages and regenerate `character_manifest.json`."""
     assets_dir = assets_dir.resolve()
-    char_dir = assets_dir / "kits" / "characters"
-    lod0 = char_dir / "cc0_human_v3_sculpt_lod0.glb"
-    lod1 = char_dir / "cc0_human_v3_sculpt_lod1.glb"
-    lod2 = char_dir / "cc0_human_v3_sculpt_lod2.glb"
-    w_lod0 = char_dir / "modular_wardrobe_v3_sculpt.glb"
-    w_lod1 = char_dir / "modular_wardrobe_v3_lod1.glb"
+    # The compiler fills missing channels and always expects a playable
+    # kit. The standalone baker can also bootstrap a rig before VAT exists.
+    with character_stage(assets_dir) as candidate:
+        char_dir = candidate / "kits" / "characters"
+        lod0 = char_dir / "cc0_human_v3_sculpt_lod0.glb"
+        lod1 = char_dir / "cc0_human_v3_sculpt_lod1.glb"
+        lod2 = char_dir / "cc0_human_v3_sculpt_lod2.glb"
+        w_lod0 = char_dir / "modular_wardrobe_v3_sculpt.glb"
+        w_lod1 = char_dir / "modular_wardrobe_v3_lod1.glb"
 
-    res: dict[str, Any] = {}
-    res["lod1_body"] = fix_body_lod_ibm_parity(lod0, lod1)
-    res["lod2_body"] = fix_body_lod_ibm_parity(lod0, lod2)
-    res["wardrobe_lod0"] = bake_wardrobe_lod0(lod0, w_lod0)
-    if rebake_wardrobe_lod1 or not w_lod1.is_file():
-        res["wardrobe_lod1"] = bake_wardrobe_lod1(lod0, lod1, w_lod0, w_lod1)
-        res["wardrobe_lod1"].update(fit_wardrobe_hair(w_lod1, 1))
-    res["wardrobe_lod0"].update(fit_wardrobe_hair(w_lod0, 0))
-    if rebake_textures:
-        res["textures"] = len(bake_character_textures_v3(char_dir / "textures", fast=fast))
-    if rebake_vat:
-        from bake_vat import bake_vat_assets
+        res: dict[str, Any] = {}
+        res["lod1_body"] = fix_body_lod_ibm_parity(lod0, lod1)
+        res["lod2_body"] = fix_body_lod_ibm_parity(lod0, lod2)
+        bake_hands(char_dir)
+        res["wardrobe_lod0"] = bake_wardrobe_lod0(lod0, w_lod0)
+        if rebake_wardrobe_lod1 or not w_lod1.is_file():
+            res["wardrobe_lod1"] = bake_wardrobe_lod1(lod0, lod1, w_lod0, w_lod1)
+        res.setdefault("wardrobe_lod1", {}).update(refit_wardrobe(w_lod1, 1))
+        res["wardrobe_lod0"].update(refit_wardrobe(w_lod0, 0))
+        if rebake_textures or complete_kit:
+            maps = bake_character_textures_v3(char_dir / "textures", fast=fast, overwrite_existing=rebake_textures)
+            res["textures"] = len(maps)
+            res["hair_alpha_cutout"] = verify_hair_alpha_coverage(maps["hair_strands-Diffuse"])
+        if rebake_vat:
+            from bake_vat import bake_vat_assets
 
-        res["vat"] = bake_vat_assets(char_dir, encode_billboard_bc7=True)
-    if (char_dir / "vat_manifest.json").is_file():
-        res["manifest"] = write_character_manifest(assets_dir)
+            res["vat"] = bake_vat_assets(char_dir, encode_billboard_bc7=True, source_lod2=lod2)
+        if (char_dir / "vat_manifest.json").is_file() or complete_kit:
+            res["manifest"] = write_character_manifest(candidate)
+            res["vram"] = _check_kit(assets_dir, candidate)
     return res
 
 
@@ -2055,17 +2274,30 @@ def main() -> int:
     partial = parser.add_mutually_exclusive_group()
     partial.add_argument("--manifest-only", action="store_true", help="Only regenerate character_manifest.json")
     partial.add_argument("--hair-only", action="store_true", help="Refit existing v3 hair bases and update the manifest")
+    partial.add_argument("--hands-only", action="store_true", help="Refit hand pigment on all body resolutions")
+    partial.add_argument("--refit-only", action="store_true", help="Fit hair, shoulders and sleeves on existing wardrobe exports")
+    partial.add_argument("--texture-only", choices=[spec["stem"] for spec in CHARACTER_TEXTURE_SPECS],
+                         help="Repaint one material without refitting garments or replacing other painted maps")
     parser.add_argument("--high-quality", action="store_true", help="Use slower BC7 basic profile instead of fast")
     args = parser.parse_args()
 
     assets = args.assets.resolve()
-    if args.hair_only:
-        for lod, tag in enumerate(("sculpt", "lod1")):
-            path = assets / "kits" / "characters" / f"modular_wardrobe_v3_{tag}.glb"
-            print(path.name, fit_wardrobe_hair(path, lod))
-    if args.manifest_only or args.hair_only:
-        m = write_character_manifest(assets)
-        print(f"[bake_characters_v3] wrote character_manifest.json (slots={m['wardrobe']['slot_count']}, vat={m['vat']['mesh_file']})")
+    if args.manifest_only or args.hair_only or args.refit_only or args.texture_only or args.hands_only:
+        with character_stage(assets) as candidate:
+            if args.hands_only:
+                bake_hands(candidate / "kits" / "characters")
+            elif args.texture_only:
+                bake_character_textures_v3(
+                    candidate / "kits" / "characters" / "textures",
+                    fast=not args.high_quality, only=args.texture_only,
+                )
+            elif not args.manifest_only:
+                for lod, tag in enumerate(("sculpt", "lod1")):
+                    path = candidate / "kits" / "characters" / f"modular_wardrobe_v3_{tag}.glb"
+                    print(path.name, refit_wardrobe(path, lod, hair_only=args.hair_only))
+            m = write_character_manifest(candidate)
+            _check_kit(assets, candidate)
+        print(f"[bake_characters_v3] character kit ready (slots={m['wardrobe']['slot_count']}, vat={m['vat']['mesh_file']})")
         return 0
 
     res = bake_characters_v3(

@@ -44,6 +44,56 @@ impl RegionAtlas {
         self.pool_elevation(point).is_none().then_some(town)
     }
 
+    /// Prove that a whole half-open footprint is land in a single district.
+    /// A competing catchment, water envelope or unindexed canyon requires
+    /// the ordinary per-tile survey. Floodplain alone is allowed by land_at.
+    pub(crate) fn owns_land_rect(&self, anchor: Settlement, min: Point, max: Point) -> bool {
+        if self.is_geology_v3() || min.x >= max.x || min.y >= max.y {
+            return false;
+        }
+        let last = Point::new(max.x - 1, max.y - 1);
+        if !Self::contains(min) || !Self::contains(last) {
+            return false;
+        }
+        let dx = anchor
+            .center
+            .x
+            .abs_diff(min.x)
+            .max(anchor.center.x.abs_diff(last.x));
+        let dy = anchor
+            .center
+            .y
+            .abs_diff(min.y)
+            .max(anchor.center.y.abs_diff(last.y));
+        if i64::from(dx).pow(2) + i64::from(dy).pow(2) > i64::from(anchor.radius).pow(2)
+            || self.riparian_reserve_near(min, max)
+        {
+            return false;
+        }
+        bins_between(min, last, 0).all(|i| {
+            let bin = &self.bins[i];
+            if !bin.inland_bodies.is_empty() {
+                return false;
+            }
+            let mut found = false;
+            for &idx in &bin.settlements {
+                let town = self.settlements[idx];
+                if town == anchor {
+                    found = true;
+                    continue;
+                }
+                let nearest = Point::new(
+                    town.center.x.clamp(min.x, last.x),
+                    town.center.y.clamp(min.y, last.y),
+                );
+                if distance_squared(nearest, town.center) <= i64::from(town.radius).pow(2) {
+                    return false;
+                }
+            }
+            found
+        })
+    }
+
     #[inline]
     fn column(&self, point: Point) -> Option<Column<'_>> {
         if !Self::contains(point) {
@@ -397,6 +447,37 @@ mod tests {
             };
             check(Point::new(REGION_MIN_X - 1, REGION_MIN_Y));
             check(Point::new(REGION_MIN_X, REGION_MIN_Y + REGION_HEIGHT));
+            let mut proven = 0;
+            for &town in atlas.settlements().iter().take(64) {
+                for off in [
+                    -town.radius,
+                    -town.radius / 3,
+                    0,
+                    town.radius / 2,
+                    town.radius - 3,
+                ] {
+                    let lo = Point::new(town.center.x + off, town.center.y - 5);
+                    let hi = Point::new(lo.x + 17, lo.y + 13);
+                    let owns = atlas.owns_land_rect(town, lo, hi);
+                    assert_eq!(owns, loaded.owns_land_rect(town, lo, hi));
+                    if owns {
+                        proven += 1;
+                        for y in lo.y..hi.y {
+                            for x in lo.x..hi.x {
+                                let p = Point::new(x, y);
+                                assert_eq!(
+                                    atlas.land_at(p).and_then(|g| g.settlement()),
+                                    Some(town),
+                                    "{seed} {p:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if !atlas.is_geology_v3() {
+                assert!(proven > 0);
+            }
             for town in atlas.settlements().iter().take(48) {
                 for offset in [-1, 0, 1, town.radius - 1, town.radius, town.radius + 1] {
                     check(Point::new(town.center.x + offset, town.center.y));

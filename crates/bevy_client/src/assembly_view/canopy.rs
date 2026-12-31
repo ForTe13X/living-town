@@ -932,7 +932,7 @@ fn supplemental_canopy_stems(
 
 pub(super) fn placement(stem: &CanopyStem, coord: ChunkCoord) -> Transform {
     let v = stem.variant;
-    let offset = grove::root_offset(v);
+    let offset = grove::root_offset(stem);
     let corner = Vec3::new(offset.x, 0., offset.y);
     Transform::from_translation(ground_rel(stem.at, coord.origin()) + corner)
         .with_rotation(Quat::from_rotation_y(f32::from(v) * TAU / 256.))
@@ -1506,7 +1506,8 @@ mod tests {
                 }
                 assert!(mature_radius >= 1.12 * legacy_radius);
                 assert!(
-                    mature_radius * grove::stem_scale(u8::MAX) + 0.29 + 0.5 <= CROWN_HALO as f32
+                    mature_radius * grove::stem_scale(u8::MAX) + grove::ROOT_MARGIN + 0.5
+                        <= CROWN_HALO as f32
                 );
                 println!(
                     "{kind:?} form {variant} crown radius {legacy_radius:.5} -> {mature_radius:.5}"

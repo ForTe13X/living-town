@@ -1193,8 +1193,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify", parents=[common], help="Run a test selection or a verification tier")
     scope = p_ver.add_mutually_exclusive_group()
     scope.add_argument("--tier", type=int, choices=(0, 1, 2), default=0)
-    scope.add_argument("--focus", nargs="+", metavar="CRATE::FILTER",
-                       help="Group library tests by crate. The Bevy client uses a fast test build.")
+    scope.add_argument("--focus", nargs="+", metavar="CRATE[/TARGET]::FILTER",
+                       help="Select library or integration tests. Combine filters for each test binary.")
     p_ver.add_argument("--include-ignored", action="store_true",
                        help="Include opt-in tests such as GPU checks within --focus")
     p_ver.add_argument("--workers", type=int, default=None, help="Override auto-scaled build/rayon workers")

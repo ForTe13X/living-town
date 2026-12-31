@@ -49,8 +49,8 @@ fn registered_rows_share_a_22_square_landing_program_but_keep_separate_private_t
         (42, Point::new(52008, -213124)),
         (99173, Point::new(63259, -209051)),
     ] {
-        let w = RegionalWorld::with_version(seed, VERSION).unwrap();
-        let previous = RegionalWorld::with_version(seed, VERSION - 1).unwrap();
+        let w = crate::surveys::version(seed, VERSION);
+        let previous = crate::surveys::version(seed, VERSION - 1);
         let row = w.attached_homes_at(door).unwrap();
         assert_eq!(Some(row.clone()), previous.attached_homes_at(door));
         let mut signed = BTreeSet::new();
@@ -151,8 +151,8 @@ fn genuine_shop_dwelling_keeps_private_approach_and_fits_usable_sitting_furnitur
         (191, Point::new(56756, -205378)),
         (99173, Point::new(63473, -209052)),
     ] {
-        let w = RegionalWorld::with_version(seed, VERSION).unwrap();
-        let archived = RegionalWorld::with_version(seed, VERSION - 1).unwrap();
+        let w = crate::surveys::version(seed, VERSION);
+        let archived = crate::surveys::version(seed, VERSION - 1);
         let b = building(&w, door);
         let old = building(&archived, door);
         let levels = b.resolved_storeys.as_ref().unwrap();

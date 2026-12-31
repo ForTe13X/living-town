@@ -17,10 +17,27 @@ fn ease(t: f32, a: f32, b: f32) -> f32 {
 }
 
 impl Retrieval {
-    pub fn at(fit: Fitted, t: f32) -> Option<Self> {
+    pub(in crate::assembly_view) const START: f32 = 0.18;
+    const OPEN: f32 = 0.35;
+    const LIFT: f32 = 0.49;
+    pub(in crate::assembly_view) const GRIP: f32 = 0.47;
+
+    pub(super) fn contact(t: f32) -> Option<MealContact> {
+        if (Self::START..Self::OPEN).contains(&t) {
+            Some(MealContact::Opening)
+        } else if (Self::LIFT..1. - Self::OPEN).contains(&t) {
+            Some(MealContact::Take)
+        } else if (1. - Self::OPEN..1. - Self::START).contains(&t) {
+            Some(MealContact::Closing)
+        } else {
+            None
+        }
+    }
+
+    pub fn at(fit: &Fitted, t: f32) -> Option<Self> {
         let panel = fit.model.slide?;
         let slot = fit.trays().first()?;
-        let open = ease(t.min(1. - t), 0.18, 0.35);
+        let open = ease(t.min(1. - t), Self::START, Self::OPEN);
         let travel =
             Vec3::new(0., f32::from(panel.rise), f32::from(panel.extension)) * MM * fit.scale;
         let offset = travel * open;
@@ -40,20 +57,20 @@ impl Retrieval {
             let waiting = lifted + Vec3::Y * 0.041;
             // Keep the package in front of the bent elbow until the
             // grasp releases. The carrier is still crouching here.
-            let center = (shelf + travel * ease(t, 0.18, 0.35))
-                .lerp(lifted, ease(t, 0.49, 0.63))
+            let center = (shelf + travel * ease(t, Self::START, Self::OPEN))
+                .lerp(lifted, ease(t, Self::LIFT, 0.63))
                 .lerp(lifted + Vec3::new(0.095, 0.015, 0.105), pocket);
             (center, waiting)
         } else {
             let out = handle.z + 0.095;
             let center = Vec3::new(
                 shelf.x + 0.088 * pocket,
-                shelf.y + 0.056 * ease(t, 0.49, 0.55) - 0.125 * pocket,
-                shelf.z + (out - shelf.z) * ease(t, 0.54, 0.65) + 0.037 * pocket,
+                shelf.y + 0.056 * ease(t, Self::LIFT, 0.55) - 0.125 * pocket,
+                shelf.z + (out - shelf.z) * ease(t, 0.54, 1. - Self::OPEN) + 0.037 * pocket,
             );
             (center, Vec3::new(shelf.x, shelf.y + 0.025, out + radius))
         };
-        let right = waiting.lerp(center + Vec3::Z * radius, ease(t, 0.36, 0.47));
+        let right = waiting.lerp(center + Vec3::Z * radius, ease(t, 0.36, Self::GRIP));
         Some(Self {
             hands: [fit.frame.point(handle), fit.frame.point(right)],
             center: fit.frame.point(center),
@@ -66,12 +83,12 @@ impl Retrieval {
     pub(super) fn draw(
         self,
         batch: &mut Batch,
-        fit: Fitted,
+        fit: &Fitted,
         finishes: &Finishes,
         item: Option<ItemKind>,
     ) {
         let split = fit.model.slide.expect("sliding assembly").split;
-        let mut panel = fit;
+        let mut panel = fit.clone();
         panel.frame.origin = fit.frame.point(self.offset);
         panel.emit_section(
             batch,
@@ -169,14 +186,14 @@ mod tests {
                     rot: Quat::from_rotation_y(step as f32 * std::f32::consts::FRAC_PI_4),
                 };
                 let fit = Fitted {
-                    model,
+                    model: model.clone(),
                     frame,
                     scale: Vec3::ONE,
                 };
                 let to_local = |point| frame.rot.inverse() * (point - frame.origin);
                 for tick in 0..=120 {
                     let t = tick as f32 / 120.;
-                    let pickup = Retrieval::at(fit, t).unwrap();
+                    let pickup = Retrieval::at(&fit, t).unwrap();
                     let hand = to_local(pickup.hands[0]);
                     let center = to_local(pickup.center);
                     let base = center.y - 1.25 * pickup.radius;

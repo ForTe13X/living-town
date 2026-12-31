@@ -21,6 +21,7 @@ import numpy as np
 
 from check_normal_polarity import check_mipmaps, check_normal_polarity
 from ktx2_io import decode_ktx2_mip0_map, read_ktx2
+from hair_base import SCALP_SHAPES
 
 
 CHAR_VRAM_BUDGET_MIB = 58.0
@@ -548,6 +549,41 @@ def _accessor_byte_span(document: dict, acc_idx: int) -> int:
     return count * comp_bytes * n_comp
 
 
+# One contract for a proposed bake, the checked-in kit and the library
+# scorecard. The limit on the whole file and the shape layout of each
+# primitive are separate checks. A single good primitive cannot mask a bad one.
+WARDROBE_NEAR = 'modular_wardrobe_v3_sculpt.glb'
+WARDROBE_FAR = 'modular_wardrobe_v3_lod1.glb'
+VAT_MESH = 'cc0_human_v3_vat.glb'
+V3_LIMITS = {  # joints, body morphs, triangles
+    'cc0_human_v3_sculpt_lod0.glb': (72, 42, 30000),
+    'cc0_human_v3_sculpt_lod1.glb': (38, 6, 12000),
+    'cc0_human_v3_sculpt_lod2.glb': (38, 0, 4000),
+    WARDROBE_NEAR: (72, 0, 95000),
+    WARDROBE_FAR: (38, 0, 36000),
+    VAT_MESH: (19, 0, 900),
+}
+
+
+def check_character_shapes(fname: str, mesh: dict) -> None:
+    if fname not in V3_LIMITS:
+        return
+    name = mesh.get('name', '')
+    scalp = fname == WARDROBE_NEAR and name.startswith('hair_')
+    count = len(SCALP_SHAPES) if scalp else V3_LIMITS[fname][1]
+    names = mesh.get('extras', {}).get('targetNames', [])
+    if scalp and names != list(SCALP_SHAPES):
+        raise ValueError(f'{fname}: {name} must follow scalp targets {SCALP_SHAPES} in order')
+    if not mesh.get('primitives'):
+        raise ValueError(f'{fname}: {name} has no primitives')
+    for primitive in mesh['primitives']:
+        targets = primitive.get('targets', [])
+        if len(targets) != count or len(names) != count:
+            raise ValueError(f'{fname}: {name} expected {count} morph targets, got {len(targets)} with {len(names)} names')
+        if any('POSITION' not in t for t in targets):
+            raise ValueError(f'{fname}: {name} missing morph target POSITION')
+
+
 def audit_character_glb(path: Path, assets: Path) -> dict:
     """Validate skinned/morphed/animated character & modular wardrobe GLBs."""
     document, buffer = _parse_glb_document(path)
@@ -642,7 +678,9 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
     unsupported_color_attrs = 0
     max_morph_targets = 0
     primitives_missing_color0 = 0
+    fname = path.name
     for mesh in meshes:
+        check_character_shapes(fname, mesh)
         for primitive in mesh.get('primitives', []):
             attrs = primitive.get('attributes', {})
             pos_idx = attrs.get('POSITION')
@@ -677,6 +715,8 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
             for ti, tgt in enumerate(targets):
                 for t_attr, t_acc_idx in tgt.items():
                     t_acc = item(accessors, t_acc_idx, f'morph target[{ti}].{t_attr}')
+                    if t_attr == 'POSITION' and (t_acc.get('type'), t_acc.get('componentType')) != ('VEC3', 5126):
+                        raise ValueError(f'{fname}: morph target[{ti}] POSITION must be a float VEC3')
                     if t_acc.get('count') != v_count:
                         raise ValueError(
                             f'morph target[{ti}].{t_attr} count {t_acc.get("count")} != {v_count}'
@@ -691,30 +731,13 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
     if total_tris < 1:
         raise ValueError('character GLB contains no triangles')
 
-    fname = path.name
-    if fname == 'cc0_human_v3_sculpt_lod0.glb':
-        if joint_counts[0] != 72:
-            raise ValueError(f'{fname}: expected 72 joints, got {joint_counts[0]}')
-        if max_morph_targets != 42:
-            raise ValueError(f'{fname}: expected 42 morph targets, got {max_morph_targets}')
-    elif fname == 'cc0_human_v3_sculpt_lod1.glb':
-        if joint_counts[0] != 38:
-            raise ValueError(f'{fname}: expected 38 joints, got {joint_counts[0]}')
-        if max_morph_targets != 6:
-            raise ValueError(f'{fname}: expected 6 morph targets, got {max_morph_targets}')
-    elif fname == 'cc0_human_v3_sculpt_lod2.glb':
-        if joint_counts[0] != 38:
-            raise ValueError(f'{fname}: expected 38 joints, got {joint_counts[0]}')
-        if max_morph_targets != 0:
-            raise ValueError(f'{fname}: expected 0 morph targets, got {max_morph_targets}')
-        if total_tris > 4000:
-            raise ValueError(f'{fname}: {total_tris} tris exceeds 4000 LOD2 budget')
-    elif fname == 'cc0_human_v3_vat.glb':
-        if joint_counts[0] != 19:
-            raise ValueError(f'{fname}: expected 19 joints, got {joint_counts[0]}')
-    elif fname == 'modular_wardrobe_v3_sculpt.glb':
-        if joint_counts[0] != 72:
-            raise ValueError(f'{fname}: expected 72 joints, got {joint_counts[0]}')
+    if fname in V3_LIMITS:
+        joints, _, budget = V3_LIMITS[fname]
+        if joint_counts[0] != joints:
+            raise ValueError(f'{fname}: expected {joints} joints, got {joint_counts[0]}')
+        if total_tris > budget:
+            raise ValueError(f'{fname}: {total_tris} tris exceeds {budget} triangle budget')
+    if fname in (WARDROBE_NEAR, WARDROBE_FAR):
         mesh_names = [m.get('name', '') for m in meshes]
         n_garments = sum(1 for n in mesh_names if n.startswith('garment_'))
         n_hair = sum(1 for n in mesh_names if n.startswith('hair_'))
@@ -727,23 +750,6 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
             raise ValueError(
                 f'{fname}: {primitives_missing_color0} modular primitives missing OGC COLOR_0 attribute'
             )
-    elif fname == 'modular_wardrobe_v3_lod1.glb':
-        if joint_counts[0] != 38:
-            raise ValueError(f'{fname}: expected 38 joints, got {joint_counts[0]}')
-        mesh_names = [m.get('name', '') for m in meshes]
-        n_garments = sum(1 for n in mesh_names if n.startswith('garment_'))
-        n_hair = sum(1 for n in mesh_names if n.startswith('hair_'))
-        n_shoes = sum(1 for n in mesh_names if n.startswith('shoe_'))
-        if n_garments < 36 or n_hair < 48 or n_shoes < 16:
-            raise ValueError(
-                f'{fname}: expected >=36 garments, 48 hair, 16 shoes; got {n_garments}/{n_hair}/{n_shoes}'
-            )
-        if primitives_missing_color0 > 0:
-            raise ValueError(
-                f'{fname}: {primitives_missing_color0} modular primitives missing OGC COLOR_0 attribute'
-            )
-        if total_tris > 36000:
-            raise ValueError(f'{fname}: {total_tris} tris exceeds 36000 LOD1 wardrobe budget')
 
     untextured = 0
     double_roughness = 0
@@ -836,15 +842,15 @@ def _read_glb_accessor_np(doc: dict, buf: memoryview, acc_idx: int) -> np.ndarra
     return out if nc > 1 else out.reshape((cnt,))
 
 
-def check_character_manifest(assets: Path) -> dict:
+def check_character_manifest(assets: Path, *, live_assets: Path | None = None) -> dict:
     """Gate C2: Enforce character_manifest.json SHA-256 / mesh / slot / tri parity & retired GLB ban."""
     char_dir = assets / 'kits' / 'characters'
-    kits_dir = assets / 'kits'
+    roots = {assets, live_assets or assets}
     errors: list[str] = []
 
     # Ban all retired dead legacy character GLBs across assets/kits/**
     for rel_dead in sorted(RETIRED_DEAD_CHARACTER_GLBS):
-        if (assets / rel_dead).is_file():
+        if any((root / rel_dead).is_file() for root in roots):
             errors.append(f'retired dead character GLB present on disk: {rel_dead}')
 
     manifest_path = char_dir / 'character_manifest.json'
@@ -878,6 +884,9 @@ def check_character_manifest(assets: Path) -> dict:
         if not isinstance(entry, dict):
             errors.append(f'character_manifest missing bodies.{tier}')
             continue
+        if entry.get('asset_path') != f'kits/characters/cc0_human_v3_sculpt_{tier}.glb':
+            errors.append(f'{tier}: expected canonical body path')
+            continue
         p = verify_sha(entry['asset_path'], entry['sha256'])
         if p is not None:
             row = audit_character_glb(p, assets)
@@ -904,6 +913,10 @@ def check_character_manifest(assets: Path) -> dict:
         entry = wardrobe.get(tier)
         if not isinstance(entry, dict):
             errors.append(f'character_manifest missing wardrobe.{tier}')
+            continue
+        expected = WARDROBE_NEAR if tier == 'lod0' else WARDROBE_FAR
+        if entry.get('asset_path') != f'kits/characters/{expected}':
+            errors.append(f'wardrobe.{tier}: expected {expected}')
             continue
         p = verify_sha(entry['asset_path'], entry['sha256'])
         if p is not None:
@@ -1081,10 +1094,11 @@ def check_character_rig_parity(assets: Path) -> dict:
     }
 
 
-def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> dict:
-    """Gate C1 (+ C2/C3): Discover ALL skinned GLBs globally across assets/kits/** & sum all char VRAM <= 58.0 MiB."""
-    kits_dir = assets / 'kits'
-    char_dir = kits_dir / 'characters'
+def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB, candidate: Path | None = None) -> dict:
+    """Audit one proposed character kit against every other live skinned model."""
+    root = candidate or assets
+    live = assets / 'kits' / 'characters'
+    char_dir = root / 'kits' / 'characters'
     errors: list[str] = []
     if not char_dir.is_dir():
         return {
@@ -1107,12 +1121,18 @@ def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> d
     skinned_glbs: list[Path] = []
     referenced_ktx2: set[Path] = set()
 
-    for glb_path in sorted(kits_dir.rglob('*.glb')):
+    # Keep logical paths stable. A temporary bake replaces only characters/,
+    # never the global budget or the ban on retired assets in other kits.
+    models = {p.relative_to(assets): p for p in (assets / 'kits').rglob('*.glb')
+              if candidate is None or not p.is_relative_to(live)}
+    if candidate is not None:
+        models.update({p.relative_to(root): p for p in char_dir.rglob('*.glb')})
+    for logical, glb_path in sorted(models.items()):
         doc, _ = _parse_glb_document(glb_path)
         is_char_glb = bool(doc.get('skins')) or glb_path.is_relative_to(char_dir)
         if not is_char_glb:
             continue
-        skinned_glbs.append(glb_path)
+        skinned_glbs.append(logical)
         geom_accs: set[int] = set()
         morph_accs: set[int] = set()
         for mesh in doc.get('meshes', []):
@@ -1134,6 +1154,8 @@ def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> d
             uri = im.get('uri', '')
             if uri and not uri.startswith('data:'):
                 tgt = (glb_path.parent / unquote(uri)).resolve()
+                if candidate and tgt.is_relative_to(live.resolve()):
+                    tgt = char_dir.resolve() / tgt.relative_to(live.resolve())
                 if tgt.is_file() and tgt.suffix.lower() == '.ktx2':
                     referenced_ktx2.add(tgt)
 
@@ -1147,13 +1169,13 @@ def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> d
             if isinstance(t_entry, dict):
                 for ch in ('diffuse', 'arm', 'normal'):
                     ap = t_entry.get(ch, {}).get('asset_path')
-                    if ap and (assets / ap).is_file():
-                        referenced_ktx2.add((assets / ap).resolve())
+                    if ap and (root / ap).is_file():
+                        referenced_ktx2.add((root / ap).resolve())
         vat_m = m_doc.get('vat', {})
         for k in ('pos_asset_path', 'nrm_asset_path', 'billboard_asset_path'):
             ap = vat_m.get(k)
-            if ap and (assets / ap).is_file():
-                referenced_ktx2.add((assets / ap).resolve())
+            if ap and (root / ap).is_file():
+                referenced_ktx2.add((root / ap).resolve())
 
     vat_ktx2_bytes = 0
     wardrobe_ktx2_bytes = 0
@@ -1195,19 +1217,23 @@ def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> d
                 errors.append(f'{vp.name}: vkFormat {vimg.vk_format} != {vm[fmt_key]}')
             if vimg.level_count != 1:
                 errors.append(f'{vp.name}: level_count={vimg.level_count}, expected 1 (mip-0 VAT lookup table)')
-        vat_glb_path = char_dir / vm.get('mesh_file', 'cc0_human_v3_vat.glb')
+        if vm.get('mesh_file') != VAT_MESH:
+            errors.append(f'vat_manifest.json expected {VAT_MESH}')
+        vat_glb_path = char_dir / VAT_MESH
         if not vat_glb_path.is_file():
             errors.append(f'missing VAT mesh: {vat_glb_path.name}')
         else:
-            hum_row = audit_character_glb(vat_glb_path, assets)
+            hum_row = audit_character_glb(vat_glb_path, root)
             if hum_row['vertices'] != vm['vertex_count'] or hum_row['triangles'] != vm['triangle_count']:
                 errors.append(
                     f'{vat_glb_path.name}: {hum_row["vertices"]}v/{hum_row["triangles"]}t != vat_manifest {vm["vertex_count"]}v/{vm["triangle_count"]}t'
                 )
+    else:
+        errors.append('missing vat_manifest.json')
 
-    manifest_report = check_character_manifest(assets)
+    manifest_report = check_character_manifest(root, live_assets=assets)
     errors.extend(manifest_report['errors'])
-    rig_report = check_character_rig_parity(assets)
+    rig_report = check_character_rig_parity(root)
     errors.extend(rig_report['errors'])
 
     return {
@@ -1216,7 +1242,7 @@ def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> d
         'vat_ktx2_bytes': vat_ktx2_bytes,
         'wardrobe_ktx2_bytes': wardrobe_ktx2_bytes,
         'skinned_glb_count': len(skinned_glbs),
-        'skinned_glbs': [p.relative_to(assets).as_posix() for p in skinned_glbs],
+        'skinned_glbs': [p.as_posix() for p in skinned_glbs],
         'ktx2_count': len(ktx2_files),
         'total_bytes': total_bytes,
         'total_mib': round(total_mib, 3),

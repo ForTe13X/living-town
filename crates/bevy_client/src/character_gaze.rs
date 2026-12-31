@@ -121,6 +121,21 @@ pub(crate) fn attention(angles: Option<Vec2>, reading: bool, turn_compensation: 
     attention_with_curb_scan(angles, reading, turn_compensation, None, 0.0, true).0
 }
 
+/// Look partway into the next turn. Use the same signed yaw rate as
+/// the body. Fast travel moves the point of regard further up the path.
+pub(crate) fn route_attention(speed: f32, rate: f32, stairs: bool) -> Option<Vec2> {
+    if !speed.is_finite() || !rate.is_finite() || speed < 0.08 {
+        return None;
+    }
+    let lead = (rate * 0.13).clamp(-0.37, 0.37);
+    let pitch = if stairs {
+        -0.245
+    } else {
+        -0.14 / (1. + speed * 0.31)
+    };
+    Some(Vec2::new(lead, pitch) * (speed / 0.75).min(1.))
+}
+
 pub(crate) fn settle(current: Vec2, goal: Vec2, dt: f32, eye: bool) -> Vec2 {
     let rate = if eye { 25.0 } else { 7.0 };
     current.lerp(goal, 1.0 - (-rate * dt.clamp(0.0, 0.1)).exp())
@@ -131,14 +146,8 @@ pub(crate) fn overlay(base: Quat, angles: Vec2) -> Quat {
     (Quat::from_rotation_y(angles.x) * Quat::from_rotation_x(-angles.y) * base).normalize()
 }
 
-/// Canonical CC0 v3 `L_Eye`/`R_Eye` joints are authored directly at the eyeball sphere center,
-/// requiring zero per-skin inverse-bind pivot offset correction.
-pub(crate) fn eye_center_local(_anchor: Vec3) -> Vec3 {
-    Vec3::ZERO
-}
-
-/// Preserve the eyeball globe center in place while rotating the iris (`center == Vec3::ZERO`
-/// on canonical CC0 v3 rigs yields `base` directly with zero translational drift).
+/// Keep the fitted globe centre fixed as the iris turns. The pivot
+/// in the character manifest is expressed in the eye joint's bind axes.
 pub(crate) fn pivot_translation(
     base: Vec3,
     rotation: Quat,
@@ -198,7 +207,17 @@ mod tests {
     }
 
     #[test]
-    fn cc0_eye_and_head_joints_classify_and_revolve_in_place_without_hm08_offsets() {
+    fn gaze_anticipates_turns_and_follows_nearer_treads_on_stairs() {
+        assert!(route_attention(0., 4., false).is_none());
+        let flat = route_attention(1.7, 2., false).unwrap();
+        let steps = route_attention(1.7, -2., true).unwrap();
+        let run = route_attention(4., 0., false).unwrap();
+        assert!(flat.x > 0. && steps.x == -flat.x && run.x == 0.);
+        assert!(steps.y < flat.y && flat.y < run.y && run.y < 0.);
+    }
+
+    #[test]
+    fn cc0_eye_and_head_joints_hold_the_baked_pivot_through_turns() {
         // CC0 LOD0 (`72j`: Neck1 -> Head -> L_Eye/R_Eye) and LOD1/2 (`38j`: Neck -> Head).
         assert_eq!(
             classify_gaze_joint("Head", "Neck1"),
@@ -222,20 +241,23 @@ mod tests {
         assert_eq!(classify_gaze_joint("Jaw", "Head"), None);
         assert_eq!(classify_gaze_joint("Head", "Chest"), None);
 
-        // Authored CC0 v3 `L_Eye`/`R_Eye` anchors in Head space pivot directly at globe center.
-        for sign in [-1.0_f32, 1.0_f32] {
+        let body = crate::character_registry::CharacterManifest::canonical_fallback()
+            .bodies
+            .lod0;
+        assert_eq!(body.eye_pivot("Head"), Vec3::ZERO);
+        let rest = Quat::from_xyzw(0.0, 0.6995554, 0.7145784, 0.0).normalize();
+        for (name, sign) in [("L_Eye", 1.0), ("R_Eye", -1.0)] {
             let anchor = Vec3::new(0.030445 * sign, 0.033045, 0.087581);
-            let center = eye_center_local(anchor);
-            assert_eq!(center, Vec3::ZERO);
-            let rest = Quat::from_xyzw(0.0, 0.6995554, 0.7145784, 0.0).normalize();
-            for step in -26..=26 {
+            let centre = body.eye_pivot(name);
+            assert!((0.006..0.012).contains(&centre.length()));
+            let scale = Vec3::new(1.04, 0.98, 1.);
+            let fixed = anchor + rest * (scale * centre);
+            for step in -75..=75 {
                 let next = overlay(rest, Vec2::new(step as f32 * 0.01, 0.14));
-                let translation = pivot_translation(anchor, rest, next, Vec3::ONE, center);
-                assert_eq!(translation, anchor);
+                let translation = pivot_translation(anchor, rest, next, scale, centre);
+                assert!((translation + next * (scale * centre)).distance(fixed) < 1e-7);
             }
         }
-        assert_eq!(eye_center_local(Vec3::NAN), Vec3::ZERO);
-        assert_eq!(eye_center_local(Vec3::ZERO), Vec3::ZERO);
     }
 
     #[test]

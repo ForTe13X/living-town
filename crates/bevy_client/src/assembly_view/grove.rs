@@ -92,13 +92,13 @@ pub(super) fn pasture(region: &worldgen::regional::RegionalWorld, point: Point) 
     })
 }
 
-/// The same sub-tile trunk offset is used for the placed tree, its cutaway
-/// and the distant crown. The integer lattice remains exact in signed space.
-pub(super) fn root_offset(v: u8) -> Vec2 {
-    Vec2::new(
-        if v & 1 == 0 { 0.29 } else { -0.29 },
-        if v & 2 == 0 { 0.29 } else { -0.29 },
-    )
+/// The same sub-tile offset applies to the placed trunk, its cutaway
+/// and the nearest distant crown. Keep the full root on its signed tile.
+pub(super) const ROOT_MARGIN: f32 = 0.29;
+pub(super) fn root_offset(stem: &CanopyStem) -> Vec2 {
+    let h = visual_sample(0x0072_6f6f_7421 ^ u64::from(stem.variant), stem.at);
+    let axis = |v: u16| (2. * f32::from(v) / f32::from(u16::MAX) - 1.) * ROOT_MARGIN;
+    Vec2::new(axis(h as u16), axis((h >> 16) as u16))
 }
 
 pub(super) fn stem_scale(maturity: u8) -> f32 {

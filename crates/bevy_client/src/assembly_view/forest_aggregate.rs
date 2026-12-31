@@ -971,7 +971,7 @@ impl ForestVoxelAggregateTile {
             };
             let stem_offset_m = open_tree.as_ref().map(|(stem, _)| {
                 Vec2::new((stem.at.x - wx) as f32 + 0.5, (stem.at.y - wz) as f32 + 0.5)
-                    + grove::root_offset(stem.variant)
+                    + grove::root_offset(stem)
             });
             let root = local_root(
                 gx,

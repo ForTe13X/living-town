@@ -354,6 +354,15 @@ fn fit_block(
     street_y: Option<i32>,
 ) -> Option<(HighStreetSite, Point)> {
     let yards = world.zoning.as_ref()?.yards(world, district, town, block)?;
+    // Resolving live lots can build an entire ward. Reject ineligible
+    // yards first while retaining their order and all neighbours.
+    let mut candidates = yards
+        .iter()
+        .copied()
+        .filter(|yard| yard.kind == FrontageYardKind::ShopCourt)
+        .filter(|yard| street_y.is_none_or(|y| yard.street.y == y))
+        .peekable();
+    candidates.peek()?;
     let lots: Vec<_> = world
         .live_lots_in(district, block, town, block.rect.min, block.rect.max)
         .collect();
@@ -365,11 +374,7 @@ fn fit_block(
             .copied()
             .find(|&(_, left, right)| (left..right).contains(&door.x))
     };
-    let mut sites: Vec<_> = yards
-        .iter()
-        .copied()
-        .filter(|yard| yard.kind == FrontageYardKind::ShopCourt)
-        .filter(|yard| street_y.is_none_or(|y| yard.street.y == y))
+    let mut sites: Vec<_> = candidates
         .filter_map(|yard| {
             let host = lots.iter().copied().find(|lot| {
                 lot.door == yard.operator

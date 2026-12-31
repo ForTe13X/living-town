@@ -9,7 +9,6 @@ use super::{
 use crate::{
     Expedition,
     character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
-    footfall_audio::Cue,
     sound,
 };
 use bevy::{gltf::GltfAssetLabel, prelude::*};
@@ -109,7 +108,10 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<FerryAction> {
     if matches!(action, FerryAction::Boarded | FerryAction::Alighted) {
         expedition.path.clear();
         expedition.camera_focus = None;
-        sound(expedition, Cue::Wood(action == FerryAction::Boarded));
+        sound(
+            expedition,
+            crate::footfall_audio::Surface::Wood.step(action == FerryAction::Boarded),
+        );
     }
     Some(action)
 }

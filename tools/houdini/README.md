@@ -97,24 +97,37 @@ A different drawing or finish schedule invalidates every entry. The three
 pull-out bed parts are always checked together. The session holds this
 information in memory only. Run the complete command-line verification
 before publishing from the drawings or a complete scene.
+
 ## Play the draft
 
-Launch an existing client from the repository root after exporting the kit.
+Export a complete kit once and launch the client from your working copy.
+Use the same draft path in Houdini and in the client.
 
 ```powershell
-& "$env:CARGO_TARGET_DIR\release\sandbox.exe" --seed 42 --fittings-draft local/art/draft.bin
+& "$env:CARGO_TARGET_DIR\release\sandbox.exe" --seed 42 --fittings-draft local/art/draft.bin --watch-fittings
 ```
 
-The client reads the file once, before loading the world. Restart the client
-after each export. You can leave Houdini open and reuse the same executable.
-The startup log identifies the draft by path, model and triangle counts, and
-BLAKE3 digest. Launch without the option to use the embedded kit again.
+Leave the room open. Select the changed fittings in Houdini and run
+`workshop.export_selected(draft)` again. Check the game log for the new
+BLAKE3 digest and revision. The client checks the file about three times
+per second and rechecks its contents every four seconds even when the
+size and modification time match. Identical exports keep the current room.
 
-The file must be a complete kit up to 64 MiB with the same catalogue,
+The first file must be valid to start play. A later missing, partial or
+incompatible export leaves the last good kit visible. Fix the reported
+problem and export again. If an older scene is missing a node, use the
+reported object name with `--only` and `--scene` to build a comparison
+scene in a new file before bringing over your edits.
+
+Omit `--watch-fittings` for a reproducible single export. Omit both
+options to use the embedded kit. A draft has no effect on the save path
+or the published asset. The client logs the path, model count, triangle
+count and digest on load.
+
+Each file must be a complete kit of at most 64 MiB with the same catalogue,
 finish slots and floor reservations as the executable. The client checks
-envelopes, exposure, winding and closed edges before rendering. A bad draft
-stops the launch and reports the error. Keep using the workshop checks for
-shelf guides and assembly fit. Previewing leaves the published asset alone.
+envelopes, exposure, winding and closed edges before rendering. Keep using
+the workshop checks for shelf guides and assembly fit.
 
 
 ## Edit a fitting

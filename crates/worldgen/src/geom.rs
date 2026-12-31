@@ -159,6 +159,35 @@ pub fn in_corridor(point: Point, from: Point, to: Point, radius: i32) -> bool {
     }
 }
 
+/// Conservative test for any covered point in the inclusive rectangle.
+/// A negative result proves clearance. A hit near a rounded endpoint
+/// still needs the exact point or footprint test.
+pub(crate) fn corridor_near_rect(
+    from: Point,
+    to: Point,
+    radius: i32,
+    min: Point,
+    last: Point,
+) -> bool {
+    let min = Point::new(min.x - radius, min.y - radius);
+    let last = Point::new(last.x + radius, last.y + radius);
+    if from.x.max(to.x) < min.x
+        || from.x.min(to.x) > last.x
+        || from.y.max(to.y) < min.y
+        || from.y.min(to.y) > last.y
+    {
+        return false;
+    }
+    // A square expansion encloses the round reserve. After the axis bounds,
+    // test the segment's normal against the rectangle's projection interval.
+    let dx = i64::from(to.x - from.x);
+    let dy = i64::from(to.y - from.y);
+    let center =
+        dx * i64::from(min.y + last.y - 2 * from.y) - dy * i64::from(min.x + last.x - 2 * from.x);
+    let support = dx.abs() * i64::from(last.y - min.y) + dy.abs() * i64::from(last.x - min.x);
+    center.abs() <= support
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +223,33 @@ mod tests {
             Point::new(10, 0),
             2
         ));
+    }
+
+    #[test]
+    fn rectangle_test_never_skips_a_covered_tile() {
+        let min = Point::new(-15, -7);
+        for last in [min, Point::new(1, 8), Point::new(5, -7)] {
+            for (from, to) in [
+                (Point::new(-23, -9), Point::new(6, 7)),
+                (Point::new(-15, -10), Point::new(-15, -10)),
+                (Point::new(3, 16), Point::new(-17, 9)),
+                (Point::new(-20, -7), Point::new(-18, -7)),
+                (Point::new(-16, 7), Point::new(-16, -10)),
+            ] {
+                for radius in 0..=5 {
+                    if !corridor_near_rect(from, to, radius, min, last) {
+                        assert!(
+                            (min.x..=last.x).all(|x| (min.y..=last.y).all(|y| !in_corridor(
+                                Point::new(x, y),
+                                from,
+                                to,
+                                radius
+                            )))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

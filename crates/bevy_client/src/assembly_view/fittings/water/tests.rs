@@ -2,6 +2,7 @@ use super::*;
 use crate::assembly_view::non_grid::{ActiveNonGridInterior, sync_active_non_grid_interior};
 use bevy::{asset::AssetPlugin, time::TimeUpdateStrategy};
 use sandbox_world::WORLD_TICK;
+use sandbox_world::routines::atomic::{ClothingState, ShowerPhase};
 use std::time::Duration;
 use worldgen::storeys::StoreyPosition;
 
@@ -52,6 +53,8 @@ fn streams_start_and_end_on_the_signed_fitting_and_stop_when_water_is_lost() {
             .start(seed)
             .expect("town");
         w.ensure_player_agent();
+        let actor = w.active_protagonist_id();
+        w.set_agent_clothing(actor, ClothingState::WorkUniform);
         w.set_district_utilities(true, true);
         let f = w
             .player_usable_fixture_at(w.player())
@@ -73,8 +76,33 @@ fn streams_start_and_end_on_the_signed_fitting_and_stop_when_water_is_lost() {
         let root = app.world().resource::<ActiveNonGridInterior>().entity;
         {
             let mut exp = app.world_mut().resource_mut::<crate::Expedition>();
+            use crate::footfall_audio::{Cue, Surface, classify_live_venue};
+            use sandbox_world::acoustics_3d::VenueAcousticClass;
+            let expected = if count == 9 {
+                VenueAcousticClass::Domestic
+            } else {
+                VenueAcousticClass::MarketHall
+            };
+            assert_eq!(classify_live_venue(&exp), expected, "{name}");
+            assert_eq!(
+                Cue::explorer_step(&exp.world, false),
+                Surface::Ceramic.step(false),
+                "{name}"
+            );
+            crate::sound(&mut exp, Cue::Open);
+            assert_eq!(
+                exp.sounds.pop().expect("indoor latch").enclosure,
+                4,
+                "{name}"
+            );
             let action = exp.world.start_player_fixture_action(f);
             assert!(action.accepted, "{name} {action:?}");
+            if f.kind == sandbox_world::PlayerFixtureActionKind::Shower {
+                assert_eq!(
+                    exp.world.agent_shower_phase(actor),
+                    Some(ShowerPhase::Undressing)
+                );
+            }
             exp.world.advance_time(WORLD_TICK + WORLD_TICK / 3);
             assert_eq!(exp.world.fixture_users(f.building, f.at).count(), 1);
             assert_eq!(
@@ -93,6 +121,41 @@ fn streams_start_and_end_on_the_signed_fitting_and_stop_when_water_is_lost() {
             exp.render_origin.y += 48;
         }
         app.update();
+        if f.kind == sandbox_world::PlayerFixtureActionKind::Shower {
+            assert_eq!(outlet, check(&mut app, f.at, count, false));
+            {
+                let mut exp = app.world_mut().resource_mut::<crate::Expedition>();
+                assert_eq!(
+                    exp.world.agent_shower_phase(actor),
+                    Some(ShowerPhase::Entering)
+                );
+                exp.world.advance_time(WORLD_TICK * 2);
+                assert_eq!(
+                    exp.world.agent_shower_phase(actor),
+                    Some(ShowerPhase::Rinsing)
+                );
+                let mut saved = exp
+                    .world
+                    .restore_matching_binary(&exp.world.to_binary().unwrap())
+                    .unwrap();
+                assert_eq!(saved.agent_shower_phase(actor), Some(ShowerPhase::Rinsing));
+                let left = saved.agent_fixture_use(actor).unwrap().timing.remaining;
+                saved.advance_time(left - WORLD_TICK);
+                assert_eq!(saved.agent_shower_phase(actor), Some(ShowerPhase::Leaving));
+                saved.advance_time(WORLD_TICK / 2);
+                assert_eq!(saved.agent_shower_phase(actor), Some(ShowerPhase::Dressing));
+                saved.advance_time(WORLD_TICK);
+                assert!(saved.agent_shower_phase(actor).is_none());
+                assert_eq!(
+                    saved.agent_routine(actor).unwrap().clothing,
+                    ClothingState::WorkUniform
+                );
+            }
+            app.update();
+        } else {
+            let w = &app.world().resource::<crate::Expedition>().world;
+            assert!(w.agent_shower_phase(actor).is_none());
+        }
         assert_eq!(outlet, check(&mut app, f.at, count, true));
         let meshes = app.world().resource::<Assets<Mesh>>().len();
         app.world_mut()
@@ -110,6 +173,11 @@ fn streams_start_and_end_on_the_signed_fitting_and_stop_when_water_is_lost() {
         assert_eq!(root, app.world().resource::<ActiveNonGridInterior>().entity);
         {
             let mut exp = app.world_mut().resource_mut::<crate::Expedition>();
+            assert!(exp.world.agent_shower_phase(actor).is_none());
+            assert_eq!(
+                exp.world.agent_routine(actor).unwrap().clothing,
+                ClothingState::WorkUniform
+            );
             exp.world.advance_time(WORLD_TICK);
             assert!(exp.world.player_active_fixture_action().is_none());
             assert!(!exp.world.start_player_fixture_action(f).accepted);
@@ -137,7 +205,7 @@ fn one_shared_service_wall_has_two_independent_outlets() {
         for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
             let at = Point::new(-241465, 310841);
             let feet = Point::new(at.x + dx, at.y + dy);
-            let supply = |form| Outlet::new(fitting(at, feet, form)).unwrap();
+            let supply = |form| Outlet::new(&fitting(at, feet, form)).unwrap();
             let tap = supply(base);
             let rose = supply(W::RinseRail);
             assert_eq!((tap.spans.len(), rose.spans.len()), (1, 9));

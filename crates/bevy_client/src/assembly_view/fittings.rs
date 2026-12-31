@@ -79,16 +79,16 @@ impl Finishes {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Fitted {
     pub frame: Frame,
     pub scale: Vec3,
-    pub model: &'static Template,
+    pub model: std::sync::Arc<Template>,
 }
 
 /// Only the fixed geometry and lights depend on the backing. Live contacts,
 /// outlets and moving parts keep the original fit in either installation.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Mounted {
     pub fit: Fitted,
     cutoff: Option<models::Split>,
@@ -96,12 +96,15 @@ pub(super) struct Mounted {
 
 impl From<Fitted> for Mounted {
     fn from(fit: Fitted) -> Self {
-        fit.with_backing(|| false)
+        Self {
+            cutoff: fit.model.wall,
+            fit,
+        }
     }
 }
 
 impl Mounted {
-    pub(super) fn emit(self, batch: &mut Batch, finishes: &Finishes) {
+    pub(super) fn emit(&self, batch: &mut Batch, finishes: &Finishes) {
         if let Some(end) = self.cutoff {
             self.fit
                 .emit_section(batch, finishes, 0..end.vertex, 0..end.triangle * 3);
@@ -112,14 +115,14 @@ impl Mounted {
 }
 
 impl Fitted {
-    pub(super) fn with_backing(self, supported: impl FnOnce() -> bool) -> Mounted {
+    pub(super) fn with_backing(&self, supported: impl FnOnce() -> bool) -> Mounted {
         Mounted {
-            fit: self,
+            fit: self.clone(),
             cutoff: self.model.wall.filter(|_| !supported()),
         }
     }
 
-    pub(in crate::assembly_view) fn jets(self) -> impl Iterator<Item = (Vec3, f32, f32)> {
+    pub(in crate::assembly_view) fn jets(&self) -> impl Iterator<Item = (Vec3, f32, f32)> {
         self.model.jets.iter().copied().map(move |span| {
             let [x, top, z, base, r] = span.map(|v| f32::from(v) * MM);
             let origin = self.frame.point(self.scale * Vec3::new(x, top, z));
@@ -131,11 +134,11 @@ impl Fitted {
         })
     }
 
-    pub(super) fn trays(self) -> &'static [models::Tray] {
+    pub(super) fn trays(&self) -> &[models::Tray] {
         &self.model.trays
     }
 
-    pub(super) fn emit(self, batch: &mut Batch, finishes: &Finishes) {
+    pub(super) fn emit(&self, batch: &mut Batch, finishes: &Finishes) {
         let split = self
             .model
             .drive
@@ -148,7 +151,7 @@ impl Fitted {
     }
 
     fn emit_section(
-        self,
+        &self,
         batch: &mut Batch,
         finishes: &Finishes,
         vertices: std::ops::Range<usize>,

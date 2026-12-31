@@ -12,21 +12,14 @@ pub(super) struct Socket {
 }
 
 impl Socket {
-    pub(super) fn sample(
-        id: Entity,
-        parent: GlobalTransform,
-        eye: &ActorHeadGazeBound,
-    ) -> Option<Self> {
-        if eye.center_in_joint == Vec3::ZERO {
-            return None;
-        }
-        let center =
-            parent.transform_point(eye.base_translation + eye.base_rot * eye.center_in_joint);
-        Some(Self {
+    pub(super) fn sample(id: Entity, parent: GlobalTransform, eye: &ActorHeadGazeBound) -> Self {
+        // A rig without a fitted pivot rotates about the joint itself.
+        let center = parent.transform_point(eye.eye_origin() + eye.base_rot * eye.center_in_joint);
+        Self {
             id,
             center,
             parent: parent.rotation(),
-        })
+        }
     }
 
     pub(super) fn midpoint(&self, other: &Self, reference: Vec3) -> Option<Vec3> {
@@ -57,17 +50,7 @@ impl Socket {
             return;
         };
         let next = tf.rotation.slerp(want, weight).normalize();
-        tf.translation = crate::character_gaze::pivot_translation(
-            joint.base_translation,
-            joint.base_rot,
-            next,
-            tf.scale,
-            joint.center_in_joint,
-        );
-        tf.rotation = next;
-        // The regular overlay must still recognise its own writes on paused clips.
-        joint.last_written_translation = tf.translation;
-        joint.last_written_rot = next;
+        joint.aim(&mut tf, next);
     }
 }
 
@@ -129,7 +112,7 @@ pub(super) fn follow_weight(
     }
     let pose = helper.compute_global_transform(head).ok()?;
     let origin = pose.translation();
-    let mid = Socket::sample(a, pose, left)?.midpoint(&Socket::sample(b, pose, right)?, origin)?;
+    let mid = Socket::sample(a, pose, left).midpoint(&Socket::sample(b, pose, right), origin)?;
     let inverse = pose.rotation().inverse();
     let forward = left.base_rot * Vec3::Y + right.base_rot * Vec3::Y;
     let correction = share_swing(
@@ -153,7 +136,7 @@ pub(super) fn purchase(
             return None;
         }
         let head = helper.compute_global_transform(parent.parent()).ok()?;
-        Some((Socket::sample(id, head, j)?, head.translation()))
+        Some((Socket::sample(id, head, j), head.translation()))
     });
     let (a, head) = sockets.next()?;
     let (b, _) = sockets.next()?;
@@ -166,7 +149,7 @@ pub(super) fn purchase(
 }
 
 fn direct(base: Quat, target: Vec3) -> Option<Quat> {
-    // +Y in the two HM08 eye bones points along the optical axis. Limit
+    // +Y in each eye bone points along the optical axis. Limit
     // the swing relative to bind and preserve the twist authored on it.
     let length = target.length_squared();
     if !(0.18_f32.powi(2)..=3.0_f32.powi(2)).contains(&length) || target.z <= 0.0 {

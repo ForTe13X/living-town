@@ -1,6 +1,6 @@
 //! In-game MP4 capture from the native offscreen camera target.
 
-use super::footfall_audio::{Cue, RATE, Sound, SpatialSound};
+use super::footfall_audio::{Ambience, Cue, RATE, Sound, SpatialSound, Surface};
 use sandbox_world::biomech_v12::{
     AcousticSurfaceKind, FootwearGaitClass, SoundEventKind, SoundEventRecord,
     footwear_surface_acoustic_timbre,
@@ -1661,12 +1661,10 @@ impl Encoder {
                 return audio.cues.clone();
             }
         }
-        // Stationary `--observe` / quiet establishing captures synthesize a continuous overlapping
-        // Hann-windowed spatial stereo room-tone bed (1.4 s grains at 1.0 s stride) so the muxed
-        // 48 kHz stereo ALAC track, `sound_events.json`, and `audio_audit.json` stay audible,
-        // smooth, and 1:1 synchronized (zero `-120 dBFS` or `-55 dBFS` inaudible clips).
+        // Quiet establishing shots use the same four overlapping sections
+        // as live air. Leave the recorded audio alone if any cue was heard.
         let total_samples = frames.max(1) * self.rate.samples();
-        let stride_samples = u64::from(RATE); // every 1.0 s (smooth 0.4 s Hann crossfade)
+        let stride_samples = Ambience::STRIDE;
         let mut out = Vec::new();
         let mut onset = 0u64;
         let mut idx = 0usize;
@@ -1682,7 +1680,10 @@ impl Encoder {
             out.push(SpatialCue {
                 onset,
                 spatial: SpatialSound {
-                    sound: Sound::new(Cue::AmbientWind, Some(2.0)),
+                    sound: Sound::new(
+                        Cue::Ambience(Ambience::Breeze, (idx % usize::from(Ambience::COUNT)) as u8),
+                        Some(2.0),
+                    ),
                     world_pos: [pan * 2.5, 1.4, -1.0],
                     pan_hint: pan,
                     intensity: 0.32,
@@ -1898,27 +1899,45 @@ fn reap_child(mut child: Child) {
 
 fn cue_to_sound_event_record(c: &SpatialCue) -> SoundEventRecord {
     let (kind, footwear_class, surface) = match c.spatial.sound.cue {
-        Cue::Wood(_) | Cue::Stairs => (
+        Cue::Step {
+            surface: Surface::Wood,
+            ..
+        }
+        | Cue::Stairs => (
             SoundEventKind::Footstep,
             FootwearGaitClass::FlatDress,
             AcousticSurfaceKind::OakParquet,
         ),
-        Cue::Paved(_) | Cue::Ceramic(_) | Cue::ClinicalStep(_) => (
+        Cue::Step {
+            surface: Surface::Paved | Surface::Ceramic,
+            ..
+        }
+        | Cue::ClinicalStep(_) => (
             SoundEventKind::Footstep,
             FootwearGaitClass::MidHeel,
             AcousticSurfaceKind::ParisianFlagstone,
         ),
-        Cue::Earth(_) | Cue::Gravel(_) => (
+        Cue::Step {
+            surface: Surface::Earth | Surface::Gravel | Surface::Grass,
+            ..
+        } => (
             SoundEventKind::Footstep,
             FootwearGaitClass::BootAnkle,
             AcousticSurfaceKind::AlpineScree,
         ),
-        Cue::Metal(_) | Cue::MetalStairs => (
+        Cue::Step {
+            surface: Surface::Metal,
+            ..
+        }
+        | Cue::MetalStairs => (
             SoundEventKind::Footstep,
             FootwearGaitClass::BootHeavy,
             AcousticSurfaceKind::GraniteCobble,
         ),
-        Cue::Carpet(_) => (
+        Cue::Step {
+            surface: Surface::Carpet,
+            ..
+        } => (
             SoundEventKind::Footstep,
             FootwearGaitClass::SneakerAthletic,
             AcousticSurfaceKind::OakParquet,
@@ -1939,10 +1958,7 @@ fn cue_to_sound_event_record(c: &SpatialCue) -> SoundEventRecord {
         | Cue::TelevisionOff
         | Cue::TelevisionTune
         | Cue::Broadcast(..)
-        | Cue::AmbientWind
-        | Cue::AmbientDawnBirds
-        | Cue::AmbientNightCrickets
-        | Cue::AmbientRain { .. }
+        | Cue::Ambience(..)
         | Cue::AdaptiveMusicBed { .. } => (
             SoundEventKind::AmbientBed,
             FootwearGaitClass::FlatDress,
@@ -1984,14 +2000,7 @@ fn ffmpeg() -> Command {
 }
 
 fn is_ambient_bed_cue(cue: Cue) -> bool {
-    matches!(
-        cue,
-        Cue::AmbientWind
-            | Cue::AmbientRain { .. }
-            | Cue::AmbientDawnBirds
-            | Cue::AmbientNightCrickets
-            | Cue::AdaptiveMusicBed { .. }
-    )
+    matches!(cue, Cue::Ambience(..) | Cue::AdaptiveMusicBed { .. })
 }
 
 fn mix_slot_into(
@@ -2068,9 +2077,8 @@ fn mix_slots_stereo(
     mix_slots_stereo_with_clips(rate, slots, cues, &[], target)
 }
 
-// Read the same source-clock interval as each video frame. Uses a two-pass broadcast gain-staging
-// stage (ambient beds normalized to -9.0 dBFS peak, action/foley/voice tracks to -6.0 dBFS peak)
-// feeding a soft-clip tanh limiter (ceiling -1.5 dBFS, strictly <= -0.5 dBFS with 0 clipped samples).
+// Read the same source-clock interval as each video frame. Measure once across
+// the whole take so silence between actions doesn't push up the room sound.
 fn mix_slots_stereo_with_clips(
     rate: FrameRate,
     slots: &[u64],
@@ -2082,7 +2090,8 @@ fn mix_slots_stereo_with_clips(
     const TARGET_ACTION_PEAK_DBFS: f32 = -6.0;
     const TARGET_AMBIENT_PEAK_DBFS: f32 = -9.0;
     const MIN_MAKEUP_GAIN: f32 = 0.25;
-    const MAX_MAKEUP_GAIN: f32 = 256.0;
+    const MAX_OPEN_AIR_GAIN: f32 = 256.0;
+    const MAX_ACTION_GAIN: f32 = 16.0;
     const SILENCE_THRESHOLD: f32 = 1e-6;
 
     let ceiling = 10_f32.powf(CEILING_DBFS / 20.0); // ~0.8414, strictly <= -0.5 dBFS even as raw -> +inf
@@ -2119,8 +2128,24 @@ fn mix_slots_stereo_with_clips(
     };
     let target_linear = 10_f32.powf(target_dbfs / 20.0);
     let target_pre_tanh = (target_linear / ceiling).clamp(0.0, 0.999).atanh();
+    // Outdoor establishing shots can contain only distant birds and breeze.
+    // Preserve the quieter level of indoor air and distant, obscured sources.
+    let max_gain = if ambient_only
+        && cues.iter().any(|c| {
+            matches!(
+                c.spatial.sound.cue,
+                Cue::Ambience(
+                    Ambience::Breeze | Ambience::Dawn | Ambience::Night | Ambience::Rain,
+                    _
+                )
+            )
+        }) {
+        MAX_OPEN_AIR_GAIN
+    } else {
+        MAX_ACTION_GAIN
+    };
     let makeup_gain = if raw_peak > SILENCE_THRESHOLD {
-        (target_pre_tanh / raw_peak).clamp(MIN_MAKEUP_GAIN, MAX_MAKEUP_GAIN)
+        (target_pre_tanh / raw_peak).clamp(MIN_MAKEUP_GAIN, max_gain)
     } else {
         1.0
     };
@@ -2381,7 +2406,7 @@ mod tests {
             &[
                 SpatialCue {
                     onset: 37,
-                    spatial: centered(Sound::new(Cue::Wood(true), None)),
+                    spatial: centered(Sound::new(Surface::Wood.step(true), None)),
                 },
                 SpatialCue {
                     onset: 16_000,
@@ -2411,7 +2436,10 @@ mod tests {
             &[0; 117 * 2]
         );
         assert!(samples[37 * 2..frame_samps * 4].iter().any(|&v| v != 0));
-        assert_ne!(Cue::Wood(true).samples(), Cue::Wood(false).samples());
+        assert_ne!(
+            Surface::Wood.step(true).samples(),
+            Surface::Wood.step(false).samples()
+        );
     }
 
     #[test]
@@ -2671,7 +2699,7 @@ mod tests {
             SpatialCue {
                 onset: 0,
                 spatial: SpatialSound {
-                    sound: Sound::new(Cue::AmbientWind, Some(2.0)),
+                    sound: Sound::new(Cue::Ambience(Ambience::Breeze, 0), Some(2.0)),
                     world_pos: [-0.55, 1.4, -1.0],
                     pan_hint: -0.22,
                     intensity: 0.32,
@@ -2680,9 +2708,9 @@ mod tests {
                 },
             },
             SpatialCue {
-                onset: u64::from(RATE),
+                onset: Ambience::STRIDE,
                 spatial: SpatialSound {
-                    sound: Sound::new(Cue::AmbientWind, Some(2.0)),
+                    sound: Sound::new(Cue::Ambience(Ambience::Breeze, 1), Some(2.0)),
                     world_pos: [0.55, 1.4, -1.0],
                     pan_hint: 0.22,
                     intensity: 0.32,
@@ -2711,7 +2739,7 @@ mod tests {
         let dawn_cues = [SpatialCue {
             onset: 0,
             spatial: SpatialSound {
-                sound: Sound::new(Cue::AmbientDawnBirds, None),
+                sound: Sound::new(Cue::Ambience(Ambience::Dawn, 0), None),
                 world_pos: [0.0, 1.5, 0.0],
                 pan_hint: 0.0,
                 intensity: 1.0,
@@ -2732,7 +2760,7 @@ mod tests {
         let action_cues = [SpatialCue {
             onset: 1_200,
             spatial: SpatialSound {
-                sound: Sound::new(Cue::Wood(true), Some(0.5)),
+                sound: Sound::new(Surface::Wood.step(true), Some(0.5)),
                 world_pos: [0.2, 0.0, 0.0],
                 pan_hint: 0.1,
                 intensity: 0.8,
@@ -2749,6 +2777,23 @@ mod tests {
             "action peak_dbfs={}",
             act_audit.peak_dbfs
         );
+
+        let mut room = dawn_cues;
+        room[0].spatial.sound = Sound::new(Cue::Ambience(Ambience::Room, 0), None);
+        let (_, quiet) =
+            mix_slots_stereo(FrameRate::Fps30, &slots, &room, &mut Vec::new()).unwrap();
+        assert!(
+            (-47.0..-34.0).contains(&quiet.rms_left_dbfs)
+                && quiet.peak_dbfs < dawn_audit.peak_dbfs - 10.0,
+            "room tone came forward in the absence of action: {quiet:?}"
+        );
+
+        let mut distant = action_cues;
+        distant[0].spatial.gain_l *= 0.01;
+        distant[0].spatial.gain_r *= 0.01;
+        let (_, muffled) =
+            mix_slots_stereo(FrameRate::Fps30, &slots, &distant, &mut Vec::new()).unwrap();
+        assert!(muffled.peak_dbfs < act_audit.peak_dbfs - 20.0);
 
         let mut silent_pcm = Vec::new();
         let (_, silent_audit) =

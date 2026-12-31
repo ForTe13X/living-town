@@ -270,7 +270,7 @@ fn every_registered_bank_keeps_a_complete_street_and_both_operating_sides() {
     let mut total = BTreeSet::new();
     let mut shops = 0;
     for seed in [42, 191, 170219] {
-        let w = RegionalWorld::new(seed).unwrap();
+        let w = crate::surveys::current(seed);
         assert_eq!(
             w.public_venues()
                 .filter(|p| p.civic_venue() == Some(CivicVenue::Bank))

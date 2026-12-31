@@ -104,7 +104,10 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<BusAction> {
             };
             expedition.door_transfer = Some(DoorTransfer::new(from, to));
         }
-        sound(expedition, Cue::Paved(riding.is_none()));
+        sound(
+            expedition,
+            crate::footfall_audio::Surface::Paved.step(riding.is_none()),
+        );
     }
     Some(action)
 }

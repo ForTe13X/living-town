@@ -116,8 +116,9 @@ fn vertex(
 }
 
 @if(VERTEX_COLORS)
-    // COLOR_0 stores OGC cloth simulation metadata (pin/layer/bubble/compliance), NOT albedo tint.
-    out.color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    // Pins are already in the simulation buffer. The prepared mesh
+    // carries the same tailoring colours as the standard cloth path.
+    out.color = vertex.color;
 @if(VERTEX_UVS_A)
     out.uv = vertex.uv;
 @if(VERTEX_UVS_B)

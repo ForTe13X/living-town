@@ -6,7 +6,7 @@ use models::PadKind;
 use std::f32::consts::FRAC_PI_2;
 use worldgen::furnishing::kitchen::KitchenCounter;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::assembly_view) struct Cabinet {
     body: Fitted,
     hob: Option<Fitted>,
@@ -20,13 +20,13 @@ impl Cabinet {
         let front = run::delta(p, q);
         let body = Self::case(Vec3::ZERO, front, bank.cold);
         Self {
-            body,
             hob: bank
                 .hob
-                .then(|| Self::appliance(body, PadKind::Cooktop, Model::Cooktop)),
+                .then(|| Self::appliance(&body, PadKind::Cooktop, Model::Cooktop)),
             drinks: bank
                 .breakfast
-                .then(|| Self::appliance(body, PadKind::Refreshments, Model::Refreshments)),
+                .then(|| Self::appliance(&body, PadKind::Refreshments, Model::Refreshments)),
+            body,
         }
     }
 
@@ -42,23 +42,23 @@ impl Cabinet {
                 rot: Quat::from_rotation_y(front.x.atan2(front.z)),
             },
             scale: Vec3::ONE,
-            model: &library().pieces[&case],
+            model: library().pieces[&case].clone(),
         }
     }
 
-    fn appliance(body: Fitted, slot: PadKind, name: Model) -> Fitted {
+    fn appliance(body: &Fitted, slot: PadKind, name: Model) -> Fitted {
         let pad = body.support(slot).expect("counter socket");
         Fitted {
             frame: body.on_pad(pad),
             scale: body.scale,
-            model: &library().pieces[&name],
+            model: library().pieces[&name].clone(),
         }
     }
 
     /// The stock container uses the original prop's facing. Transform
     /// the unoccupied part of the stone back into that frame. A full
     /// worktop leaves its inventory inside the closed cabinet.
-    pub(in crate::assembly_view) fn stock(self, facing: u8) -> Option<(Vec3, Vec2)> {
+    pub(in crate::assembly_view) fn stock(&self, facing: u8) -> Option<(Vec3, Vec2)> {
         let inverse = Quat::from_rotation_y(FRAC_PI_2 * f32::from(facing));
         let (origin, size) = match (self.hob.is_none(), self.drinks.is_none()) {
             (false, false) => return None,
@@ -87,7 +87,7 @@ impl Cabinet {
 
     pub(in crate::assembly_view) fn cooktop(front: Vec3, cold: bool) -> Fitted {
         let body = Self::case(-front, front, cold);
-        Self::appliance(body, PadKind::Cooktop, Model::Cooktop)
+        Self::appliance(&body, PadKind::Cooktop, Model::Cooktop)
     }
 }
 
@@ -141,7 +141,7 @@ mod tests {
                 assert!(frame.point(Vec3::Z).distance(front) < 1e-6);
                 assert_eq!(assembly.hob.is_some(), bank.hob);
                 assert_eq!(assembly.drinks.is_some(), bank.breakfast);
-                for piece in [assembly.hob, assembly.drinks].into_iter().flatten() {
+                for piece in [&assembly.hob, &assembly.drinks].into_iter().flatten() {
                     let [w, d] = piece.model.footprint;
                     let position = frame.rot.inverse() * piece.frame.origin;
                     assert!(position.y > 0.8 && position.y < 1.);
@@ -181,7 +181,7 @@ mod tests {
                                     .grips()
                                     .unwrap()
                             };
-                            for (target, actual) in grips(cook).into_iter().zip(grips(hob)) {
+                            for (target, actual) in grips(&cook).into_iter().zip(grips(&hob)) {
                                 assert!((target + front).distance(actual) < 1e-6);
                             }
                         }

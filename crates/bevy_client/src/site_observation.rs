@@ -1143,11 +1143,7 @@ impl RouteProfile {
                 "name":info.name,"backend":format!("{:?}", info.backend),
             })
         });
-        let save = world.to_json().map_err(|e| e.to_string())?;
-        let restored = world.restore_json(&save).map_err(|e| e.to_string())?;
-        if restored.to_json().map_err(|e| e.to_string())? != save {
-            return Err("Restoring the route changed the save state".into());
-        }
+        let save = checked_save(world, None)?;
         fs::write(exp.capture_dir.join("route-save.json"), save).map_err(|e| e.to_string())?;
         let report = json!({
             "seed":world.seed(), "generator":world.generation_version(),
@@ -1394,6 +1390,65 @@ fn household_sample(w: &Sandbox) -> Vec<Value> {
         json!({"resident":sid.to_string(), "at":at, "atomic":w.agent_store().current_atomic_of(id),
             "using":task})
     }).collect()
+}
+
+/// Only walk the tree on failure. A changed byte in the durable save
+/// and an omitted transient query need different investigations.
+fn discrepancy(before: &Value, after: &Value) -> String {
+    match (before, after) {
+        (Value::Array(a), Value::Array(b)) if a.len() != b.len() => {
+            format!(" length {} -> {}", a.len(), b.len())
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+                return format!("[{i}]{}", discrepancy(&a[i], &b[i]));
+            }
+            String::new()
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            for key in a.keys().chain(b.keys()) {
+                if a.get(key) != b.get(key) {
+                    return format!(".{key}{}", discrepancy(&before[key], &after[key]));
+                }
+            }
+            String::new()
+        }
+        (Value::Number(a), Value::Number(b)) => format!(" {a} -> {b}"),
+        _ => String::new(),
+    }
+}
+
+fn checked_save(
+    world: &Sandbox,
+    observation: Option<(Option<StoreySceneKey>, &Value)>,
+) -> Result<String, String> {
+    let save = world.to_json().map_err(|e| e.to_string())?;
+    let restored = world.restore_json(&save).map_err(|e| e.to_string())?;
+    let round_trip = restored.to_json().map_err(|e| e.to_string())?;
+    if save != round_trip {
+        let offset = save
+            .bytes()
+            .zip(round_trip.bytes())
+            .position(|(a, b)| a != b)
+            .unwrap_or(save.len().min(round_trip.len()));
+        let parse = |s: &str| serde_json::from_str::<Value>(s).map_err(|e| e.to_string());
+        let field = discrepancy(&parse(&save)?, &parse(&round_trip)?);
+        return Err(format!(
+            "Save changed on reload at tick {}, byte {offset}, save{field}",
+            world.inhabitant_tick()
+        ));
+    }
+    if let Some((section, before)) = observation {
+        let after = sample(&restored, section);
+        if before != &after {
+            let field = discrepancy(before, &after);
+            return Err(format!(
+                "Observation changed on reload at tick {}, sample{field}",
+                world.inhabitant_tick()
+            ));
+        }
+    }
+    Ok(save)
 }
 
 fn sample(world: &Sandbox, storey: Option<StoreySceneKey>) -> Value {
@@ -1795,13 +1850,7 @@ fn record(
     {
         let mut after = sample(world, section);
         let result = (|| -> Result<(), String> {
-            let saved = world.to_json().map_err(|e| e.to_string())?;
-            let restored = world.restore_json(&saved).map_err(|e| e.to_string())?;
-            if restored.to_json().map_err(|e| e.to_string())? != saved
-                || sample(&restored, section) != after
-            {
-                return Err("Restoring the observation changed the world state".into());
-            }
+            let saved = checked_save(world, Some((section, &after)))?;
             view.record_fittings(&mut after);
             let mut report = json!({"seed":world.seed(),"generator":world.generation_version(),"arrival":obs.arrival,"later":after,"save_round_trip":true,"shots":[ARRIVAL,LATER]});
             controls.report(&mut report);

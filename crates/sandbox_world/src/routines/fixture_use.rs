@@ -16,7 +16,55 @@ pub struct FixtureUse {
     pub timing: atomic::ActionTime,
 }
 
+/// Which tap an action can use, independent of room and building family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WashOutlet {
+    Basin,
+    Shower,
+}
+
+impl WashOutlet {
+    pub fn for_activity(activity: AtomicKind) -> Option<Self> {
+        match activity {
+            AtomicKind::TakeShower => Some(Self::Shower),
+            AtomicKind::WashHands
+            | AtomicKind::WashGarment
+            | AtomicKind::DrinkWater
+            | AtomicKind::BrushTeeth => Some(Self::Basin),
+            _ => None,
+        }
+    }
+}
+
+impl FixtureUse {
+    pub fn shower_phase(self) -> Option<atomic::ShowerPhase> {
+        (self.service == AffordanceKind::Shower && self.activity == AtomicKind::TakeShower)
+            .then(|| atomic::ShowerPhase::at(self.timing.fraction()))
+    }
+
+    /// Jet and foley share this valve. A shower runs only for the rinse.
+    pub fn running_water(self) -> Option<WashOutlet> {
+        let outlet = WashOutlet::for_activity(self.activity)?;
+        match outlet {
+            WashOutlet::Shower if self.shower_phase() == Some(atomic::ShowerPhase::Rinsing) => {
+                Some(outlet)
+            }
+            WashOutlet::Basin if self.service == AffordanceKind::Vanity => Some(outlet),
+            _ => None,
+        }
+    }
+}
+
 impl Sandbox {
+    /// Resolve a live claim before setting aside an outfit. A planned
+    /// trip, a shower in the next room or a dry tap cannot change it.
+    pub fn agent_shower_phase(&self, actor: AgentId) -> Option<atomic::ShowerPhase> {
+        if self.agent_routine(actor)?.active_atomic.as_ref()?.kind != AtomicKind::TakeShower {
+            return None;
+        }
+        self.agent_fixture_use(actor)?.shower_phase()
+    }
+
     /// The utility account belongs to the installation, even if its
     /// operator stands across a district boundary. Portable heat and
     /// carried water supply only their own operation.
@@ -148,6 +196,59 @@ mod tests {
     use super::*;
     use crate::WORLD_TICK;
     use std::time::Duration;
+
+    #[test]
+    fn only_the_held_shower_can_set_aside_clothes_or_run_the_rose() {
+        use atomic::{ActionTime, ShowerPhase::*};
+        let at = StoreyPosition {
+            point: Point::new(-17, 4),
+            level: 6,
+        };
+        for length in [4551, 4897, 5200] {
+            let mut prior = None;
+            let mut transitions = Vec::new();
+            for ms in 0..length {
+                let mut lease = FixtureUse {
+                    actor: AgentId(7),
+                    at,
+                    site: at.point,
+                    service: AffordanceKind::Shower,
+                    activity: AtomicKind::TakeShower,
+                    timing: ActionTime {
+                        elapsed: Duration::from_millis(ms),
+                        remaining: Duration::from_millis(length - ms),
+                    },
+                    total_ticks: 8,
+                    remaining_ticks: 1,
+                };
+                let phase = lease.shower_phase().expect("shower");
+                assert_eq!(
+                    lease.running_water(),
+                    (phase == Rinsing).then_some(WashOutlet::Shower)
+                );
+                if Some(phase) != prior {
+                    transitions.push(phase);
+                    prior = Some(phase);
+                }
+                assert_eq!(
+                    phase.wearing_wrap(),
+                    matches!(phase, Entering | Rinsing | Leaving)
+                );
+                lease.service = AffordanceKind::Toilet;
+                assert!(lease.shower_phase().is_none());
+                lease.service = AffordanceKind::Shower;
+                lease.activity = AtomicKind::WashHands;
+                assert!(lease.shower_phase().is_none());
+                assert_eq!(lease.running_water(), None);
+                lease.service = AffordanceKind::Vanity;
+                assert_eq!(lease.running_water(), Some(WashOutlet::Basin));
+            }
+            assert_eq!(
+                transitions,
+                [Undressing, Entering, Rinsing, Leaving, Dressing]
+            );
+        }
+    }
 
     #[test]
     fn the_first_and_last_frames_belong_to_the_actual_service_interval() {

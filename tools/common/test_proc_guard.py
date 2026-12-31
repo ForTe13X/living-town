@@ -64,7 +64,7 @@ class ProcGuardTest(unittest.TestCase):
 
     def test_run_bounded_success_and_input(self):
         res = run_bounded(
-            [sys.executable, "-c", "import sys; print(sys.stdin.read().strip().upper())"],
+            [sys.executable, "-IS", "-c", "import sys; print(sys.stdin.read().strip().upper())"],
             input="hello",
             text=True,
             capture_output=True,
@@ -78,13 +78,13 @@ class ProcGuardTest(unittest.TestCase):
             pid_file = Path(tmp) / "pids.txt"
             child_script = (
                 "import os, pathlib, subprocess, sys, time\n"
-                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "p = subprocess.Popen([sys.executable, '-IS', '-c', 'import time; time.sleep(60)'])\n"
                 "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()},{p.pid}', encoding='utf-8')\n"
                 "time.sleep(60)\n"
             )
             with self.assertRaises(subprocess.TimeoutExpired):
                 run_bounded(
-                    [sys.executable, "-c", child_script, str(pid_file)],
+                    [sys.executable, "-IS", "-c", child_script, str(pid_file)],
                     timeout_s=1.0,
                     capture_output=True,
                 )
@@ -103,14 +103,14 @@ class ProcGuardTest(unittest.TestCase):
             pid_file = Path(tmp) / "stream_pids.txt"
             script = (
                 "import os, pathlib, subprocess, sys, time\n"
-                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "p = subprocess.Popen([sys.executable, '-IS', '-c', 'import time; time.sleep(60)'])\n"
                 "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()},{p.pid}', encoding='utf-8')\n"
                 "print('ready', flush=True)\n"
                 "time.sleep(60)\n"
             )
             with self.assertRaises(RuntimeError):
                 with BoundedProcess(
-                    [sys.executable, "-c", script, str(pid_file)],
+                    [sys.executable, "-IS", "-c", script, str(pid_file)],
                     timeout_s=10.0,
                     stdout=subprocess.PIPE,
                 ) as proc:

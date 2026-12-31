@@ -10,6 +10,9 @@ use worldgen::storeys::StoreyPosition;
 pub(in crate::assembly_view) trait Effect: Send + Sync + 'static {
     fn accepts(&self, activity: AtomicKind) -> bool;
     fn draw(&self, batch: &mut Batch, user: FixtureUse, time: f32);
+    fn active(&self, user: FixtureUse) -> bool {
+        self.accepts(user.activity)
+    }
     /// An attachment held by a person may also need their stature
     /// and seat relative to the installation.
     fn draw_for(
@@ -99,7 +102,7 @@ pub(in crate::assembly_view) fn run<T: Effect>(
     for (entity, mut live, mesh, mut visibility) in &mut effects {
         let use_now = world
             .fixture_users(live.site, live.at)
-            .find(|u| live.effect.accepts(u.activity))
+            .find(|u| live.effect.active(*u))
             .map(|u| (u, live.effect.sample(u)));
         let frame = use_now.map_or_else(
             || State::Idle(live.effect.held(world, live.at)),

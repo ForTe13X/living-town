@@ -13,7 +13,7 @@ mod attendance;
 pub mod chains;
 mod fixture_use;
 mod garment;
-pub use fixture_use::FixtureUse;
+pub use fixture_use::{FixtureUse, WashOutlet};
 mod circuit;
 pub use circuit::AgentCircadianCircuit;
 mod commute;

@@ -23,7 +23,7 @@ fn guest_suites_partition_the_signed_floor_and_vary_finish_at_fixed_size() {
     let mut layout_counts = BTreeMap::<_, usize>::new();
     let mut display_counts = BTreeMap::<_, usize>::new();
     for seed in [42, 731, 191] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::surveys::current(seed);
         let v118 = LODGING_PORCELAIN_REGION_GENERATOR_VERSION;
         let hotel = world.first_corridor_hotel().unwrap();
         let mut pairs = vec![(hotel.plan(), hotel.site.plan_with_version(seed, v118), None)];

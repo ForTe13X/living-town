@@ -254,7 +254,10 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<AirportAction> {
             expedition.path.clear();
             expedition.camera_focus = None;
             expedition.camera_snap = true;
-            sound(expedition, Cue::Metal(false));
+            sound(
+                expedition,
+                crate::footfall_audio::Surface::Metal.step(false),
+            );
         }
         _ => {}
     }

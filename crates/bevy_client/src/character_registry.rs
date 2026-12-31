@@ -1,17 +1,8 @@
-//! Wave 5B Single Canonical Character Asset Registry (`CharacterAssetRegistry`).
-//!
-//! Loads and validates `assets/kits/characters/character_manifest.json` (with exact compile-time
-//! fallback constants matching the canonical v3 manifest for headless tests) as the **ONLY** source
-//! of character body GLB, modular wardrobe LOD0/LOD1 GLB, 5 canonical KTX2 PBR texture triplets,
-//! VAT crowd atlas/mesh, and held-prop handles across the entire client.
-//!
-//! Zero legacy MakeHuman HM08 (`char_*.glb`), `hero_vivid_27j_10facs.glb`, `explorer-skinned*.glb`,
-//! `cc0_human_v2_*`, `modular_wardrobe_v2.glb`, `humanoid_lod1.glb`, or `person-*.ktx2` assets are
-//! loaded here.
+//! Character bodies, wardrobe, hair, crowd and held prop assets.
+//! Runtime loading and the packaged fallback use the same manifest schema.
 #![warn(clippy::unwrap_used)]
 
 use std::f32::consts::TAU;
-use std::path::Path;
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -29,6 +20,10 @@ pub use crate::character_cast::{
     AssembledWardrobeSpec, Cc0ActorSpawnSpec, Cc0PoseHint, clinical_patient_wardrobe_spec,
     rebind_canonical_cc0_wardrobe, spawn_canonical_cc0_actor, update_canonical_cc0_actor,
 };
+mod coils;
+mod panels;
+pub(crate) use coils::Coils;
+pub(crate) use panels::{Front, Panels};
 
 /// Canonical repo-relative manifest path.
 pub const CHARACTER_MANIFEST_REPO_PATH: &str = "assets/kits/characters/character_manifest.json";
@@ -111,6 +106,22 @@ pub struct ManifestBodyEntry {
     pub height_m: f32,
     #[serde(default)]
     pub sha256: String,
+    /// Optional in older kits. Bind-local metres, keyed by the joint name.
+    #[serde(default)]
+    pub eye_pivots_m: std::collections::BTreeMap<String, [f32; 3]>,
+    /// One translation in head axes for each identity morph, in LOD0 order.
+    #[serde(default)]
+    pub eye_socket_deltas_m: std::collections::BTreeMap<String, [[f32; 3]; 12]>,
+}
+
+impl ManifestBodyEntry {
+    pub(crate) fn eye_pivot(&self, name: &str) -> Vec3 {
+        self.eye_pivots_m
+            .get(name)
+            .copied()
+            .map(Vec3::from)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -150,6 +161,8 @@ pub struct ManifestWardrobeSlot {
     pub category: String,
     #[serde(default)]
     pub ogc_cloth: bool,
+    #[serde(default)]
+    pub coiled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -183,6 +196,9 @@ pub struct ManifestTextureTriplet {
     pub diffuse: ManifestTextureChannel,
     pub arm: ManifestTextureChannel,
     pub normal: ManifestTextureChannel,
+    /// Iris centres and limbus radii on a dual-globe chart. Absent on older painted kits.
+    #[serde(default)]
+    pub iris_regions_uv: Option<[[f32; 3]; 2]>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -258,149 +274,14 @@ pub struct CharacterManifest {
     pub retired_dead_glbs: Vec<String>,
 }
 
-fn fallback_tex_triplet(stem: &str, resolution: u32, alpha_cutout: bool) -> ManifestTextureTriplet {
-    let channel = |suffix: &str| ManifestTextureChannel {
-        asset_path: format!("kits/characters/textures/{stem}-{suffix}.ktx2"),
-        file: format!("textures/{stem}-{suffix}.ktx2"),
-        sha256: String::new(),
-    };
-    ManifestTextureTriplet {
-        resolution,
-        alpha_cutout,
-        diffuse: channel("Diffuse"),
-        arm: channel("arm"),
-        normal: channel("nor_gl"),
-    }
-}
-
 impl CharacterManifest {
-    /// Compile-time canonical fallback matching `assets/kits/characters/character_manifest.json`
-    /// so headless unit tests and working-directory-independent harnesses stay 100% deterministic.
+    /// Package the validated asset listing with the client. Headless runs
+    /// retain slot metadata even when no loose assets are available.
     pub fn canonical_fallback() -> Self {
-        Self {
-            schema_version: 1,
-            vram_budget_mib: CANONICAL_CHAR_VRAM_BUDGET_MIB,
-            asset_root: "kits/characters".to_string(),
-            bodies: ManifestBodies {
-                lod0: ManifestBodyEntry {
-                    asset_path: CC0_LOD0_ASSET_PATH.to_string(),
-                    file: "cc0_human_v3_sculpt_lod0.glb".to_string(),
-                    skeleton: "CC0Human72".to_string(),
-                    joint_count: 72,
-                    mesh_count: 2,
-                    morph_count: 42,
-                    animation_count: 1,
-                    vertex_count: 15_293,
-                    triangle_count: 28_008,
-                    max_triangles: 32_000,
-                    height_m: 1.718,
-                    sha256: String::new(),
-                },
-                lod1: ManifestBodyEntry {
-                    asset_path: CC0_LOD1_ASSET_PATH.to_string(),
-                    file: "cc0_human_v3_sculpt_lod1.glb".to_string(),
-                    skeleton: "CC0Human38".to_string(),
-                    joint_count: 38,
-                    mesh_count: 2,
-                    morph_count: 6,
-                    animation_count: 1,
-                    vertex_count: 5_888,
-                    triangle_count: 10_348,
-                    max_triangles: 14_000,
-                    height_m: 1.718,
-                    sha256: String::new(),
-                },
-                lod2: ManifestBodyEntry {
-                    asset_path: CC0_LOD2_ASSET_PATH.to_string(),
-                    file: "cc0_human_v3_sculpt_lod2.glb".to_string(),
-                    skeleton: "CC0Human38".to_string(),
-                    joint_count: 38,
-                    mesh_count: 2,
-                    morph_count: 0,
-                    animation_count: 1,
-                    vertex_count: 2_256,
-                    triangle_count: 3_313,
-                    max_triangles: 5_000,
-                    height_m: 1.718,
-                    sha256: String::new(),
-                },
-            },
-            wardrobe: ManifestWardrobe {
-                slot_count: CANONICAL_WARDROBE_SLOT_COUNT,
-                color0_convention: CANONICAL_COLOR0_CONVENTION.to_string(),
-                ogc_cloth_slots: CANONICAL_OGC_CLOTH_SLOTS.to_vec(),
-                lod0: ManifestWardrobeEntry {
-                    asset_path: MODULAR_WARDROBE_LOD0_ASSET_PATH.to_string(),
-                    file: "modular_wardrobe_v3_sculpt.glb".to_string(),
-                    skeleton: "CC0Human72".to_string(),
-                    joint_count: 72,
-                    mesh_count: CANONICAL_WARDROBE_SLOT_COUNT,
-                    vertex_count: 92_002,
-                    triangle_count: 90_025,
-                    max_triangles: 100_000,
-                    sha256: String::new(),
-                },
-                lod1: ManifestWardrobeEntry {
-                    asset_path: MODULAR_WARDROBE_LOD1_ASSET_PATH.to_string(),
-                    file: "modular_wardrobe_v3_lod1.glb".to_string(),
-                    skeleton: "CC0Human38".to_string(),
-                    joint_count: 38,
-                    mesh_count: CANONICAL_WARDROBE_SLOT_COUNT,
-                    vertex_count: 32_000,
-                    triangle_count: 30_000,
-                    max_triangles: 40_000,
-                    sha256: String::new(),
-                },
-                slots: Vec::new(),
-            },
-            textures: ManifestTextures {
-                char_skin: fallback_tex_triplet("char_skin", 1024, false),
-                char_eye: fallback_tex_triplet("char_eye", 512, false),
-                hair_strands: fallback_tex_triplet("hair_strands", 512, true),
-                wardrobe_fabrics: fallback_tex_triplet("wardrobe_fabrics", 512, false),
-                footwear_leather: fallback_tex_triplet("footwear_leather", 512, false),
-            },
-            vat: ManifestVat {
-                manifest_asset_path: CC0_VAT_MANIFEST_ASSET_PATH.to_string(),
-                manifest_file: "vat_manifest.json".to_string(),
-                manifest_sha256: String::new(),
-                mesh_asset_path: CC0_VAT_MESH_ASSET_PATH.to_string(),
-                mesh_file: "cc0_human_v3_vat.glb".to_string(),
-                mesh_sha256: String::new(),
-                joint_count: 19,
-                clip_count: 16,
-                pos_asset_path: CC0_VAT_POS_ASSET_PATH.to_string(),
-                pos_file: "vat_pos.ktx2".to_string(),
-                pos_sha256: String::new(),
-                nrm_asset_path: CC0_VAT_NRM_ASSET_PATH.to_string(),
-                nrm_file: "vat_nrm.ktx2".to_string(),
-                nrm_sha256: String::new(),
-                billboard_asset_path: CC0_BILLBOARD_IMPOSTOR_ASSET_PATH.to_string(),
-                billboard_file: "billboard_impostor.ktx2".to_string(),
-                billboard_sha256: String::new(),
-            },
-            props: ManifestProps {
-                woven_market_tote: ManifestPropEntry {
-                    asset_path: PROP_WOVEN_MARKET_TOTE_ASSET_PATH.to_string(),
-                    repo_path: format!("assets/{PROP_WOVEN_MARKET_TOTE_ASSET_PATH}"),
-                    socket_joint: "R_Hand".to_string(),
-                    sha256: String::new(),
-                },
-            },
-            retired_dead_glbs: vec![
-                "cc0_human_v2_lod0.glb".to_string(),
-                "cc0_human_v2_lod1.glb".to_string(),
-                "modular_wardrobe_v2.glb".to_string(),
-                "humanoid_lod1.glb".to_string(),
-                "char_claire_parisian.glb".to_string(),
-                "char_elena_alpine.glb".to_string(),
-                "char_julien_parisian.glb".to_string(),
-                "char_marcus_engineer.glb".to_string(),
-                "hero_vivid_27j_10facs.glb".to_string(),
-                "explorer-skinned.glb".to_string(),
-                "explorer-skinned-v141.glb".to_string(),
-            ],
-        }
+        Self::from_json_str(include_str!(
+            "../../../assets/kits/characters/character_manifest.json"
+        ))
+        .expect("bundled character manifest must pass registry validation")
     }
 
     /// Parse and validate a `character_manifest.json` payload.
@@ -411,20 +292,17 @@ impl CharacterManifest {
         Ok(manifest)
     }
 
-    /// Read `assets/kits/characters/character_manifest.json` from the active workspace or crate
-    /// root, falling back cleanly to [`Self::canonical_fallback`] when running in headless tests
-    /// without on-disk manifest fixtures.
+    /// Always read slot metadata beside the meshes. A launcher, QA run
+    /// or another worktree can have a different manifest in its cwd.
     pub fn load_or_fallback() -> Self {
-        let repo_fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/kits/characters/character_manifest.json");
-        for candidate in [
-            Path::new(CHARACTER_MANIFEST_REPO_PATH),
-            repo_fallback.as_path(),
-        ] {
-            if let Ok(raw) = std::fs::read_to_string(candidate)
-                && let Ok(parsed) = Self::from_json_str(&raw)
-            {
-                return parsed;
+        let path = crate::project_asset_root().join(CHARACTER_MANIFEST_REPO_PATH);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            match Self::from_json_str(&raw) {
+                Ok(manifest) => return manifest,
+                Err(err) => bevy::log::warn!(
+                    "Invalid character manifest {} ({err}), using packaged version",
+                    path.display()
+                ),
             }
         }
         Self::canonical_fallback()
@@ -480,11 +358,55 @@ impl CharacterManifest {
                 self.vram_budget_mib
             ));
         }
+        if let Some(regions) = self.textures.char_eye.iris_regions_uv {
+            let [[u, v, a], [x, y, b]] = regions;
+            if !regions
+                .iter()
+                .all(|&[x, y, r]| r > 0. && (r..=1. - r).contains(&x) && (r..=1. - r).contains(&y))
+                || (u - x).hypot(v - y) <= (a + b) * 1.68
+            {
+                return Err("overlapping or invalid eye atlas".into());
+            }
+        }
+        let pivots = &self.bodies.lod0.eye_pivots_m;
+        if !pivots.is_empty()
+            && (pivots.len() != 2
+                || !["L_Eye", "R_Eye"].iter().all(|name| {
+                    pivots
+                        .get(*name)
+                        .is_some_and(|v| Vec3::from(*v).length() <= 0.035)
+                }))
+        {
+            return Err("invalid LOD0 eye pivot pair".into());
+        }
+        let sockets = &self.bodies.lod0.eye_socket_deltas_m;
+        if !sockets.is_empty()
+            && (sockets.len() != 2
+                || !pivots.keys().eq(sockets.keys())
+                || !sockets.values().all(|deltas| {
+                    deltas.iter().map(|&v| Vec3::from(v).length()).sum::<f32>() <= 0.006
+                }))
+        {
+            return Err("invalid LOD0 eye socket deformation".into());
+        }
         if self.wardrobe.slot_count != CANONICAL_WARDROBE_SLOT_COUNT {
             return Err(format!(
                 "expected {} wardrobe slots, got {}",
                 CANONICAL_WARDROBE_SLOT_COUNT, self.wardrobe.slot_count
             ));
+        }
+        let mut seen = [false; CANONICAL_WARDROBE_SLOT_COUNT];
+        for slot in &self.wardrobe.slots {
+            if slot.index >= seen.len() || seen[slot.index] {
+                return Err(format!("invalid or repeated wardrobe slot {}", slot.index));
+            }
+            seen[slot.index] = true;
+            if slot.coiled && slot.category != "hair" {
+                return Err(format!(
+                    "curl texture requested on non-hair slot {}",
+                    slot.index
+                ));
+            }
         }
         if self.wardrobe.lod0.asset_path == self.wardrobe.lod1.asset_path {
             return Err(
@@ -799,6 +721,13 @@ impl HeldPropAssets {
 }
 
 fn load_pbr_triplet(server: &AssetServer, entry: &ManifestTextureTriplet) -> CharacterPbrTextures {
+    // Keep the tapered ends off the dense roots in the fallback
+    // atlas too. Fabric and leather repeat in both directions.
+    let vertical = if entry.alpha_cutout {
+        ImageAddressMode::ClampToEdge
+    } else {
+        ImageAddressMode::Repeat
+    };
     let load_one = |path: &str, srgb: bool| {
         server
             .load_builder()
@@ -806,7 +735,7 @@ fn load_pbr_triplet(server: &AssetServer, entry: &ManifestTextureTriplet) -> Cha
                 settings.is_srgb = srgb;
                 settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                     address_mode_u: ImageAddressMode::Repeat,
-                    address_mode_v: ImageAddressMode::Repeat,
+                    address_mode_v: vertical,
                     anisotropy_clamp: 8,
                     ..ImageSamplerDescriptor::linear()
                 });
@@ -898,6 +827,19 @@ impl FabricWeaveKind {
     ];
 
     #[inline]
+    /// The modular patterns cover about 225 mm per UV unit. A ripstop
+    /// tile contains twelve squares, twill has fourteen diagonal ribs.
+    /// Keep the weave in fabric space across static and simulated cloth.
+    pub(crate) const fn repetitions(self) -> f32 {
+        match self {
+            Self::Twill => 6.,
+            Self::Herringbone => 2.25,
+            Self::RibKnit => 3.,
+            Self::WoolFelt => 2.25,
+            Self::CoatedTech => 3.75,
+        }
+    }
+    #[inline]
     pub const fn as_index(self) -> usize {
         self as usize
     }
@@ -971,7 +913,7 @@ fn build_mipmapped_rgba8_image(
     v_mode: ImageAddressMode,
     filter: MipFilterKind,
 ) -> Image {
-    let mip_levels = size.trailing_zeros() + 1;
+    let mip_levels = size.ilog2() + 1;
     let mut all_data = Vec::with_capacity((size as usize * size as usize * 4 * 4) / 3 + 16);
     let ref_cov = match filter {
         MipFilterKind::ColorPreserveAlpha { cutoff } => {
@@ -1137,7 +1079,8 @@ pub fn generate_woven_fabric_pbr_images(
     weave: FabricWeaveKind,
     size: u32,
 ) -> (Image, Image, Image) {
-    let n = size.max(16) as usize;
+    let size = size.max(16);
+    let n = size as usize;
     let inv_n = 1.0 / n as f32;
     let mut height = vec![0.5_f32; n * n];
     let mut diff0 = Vec::with_capacity(n * n * 4);
@@ -1303,7 +1246,8 @@ pub fn generate_woven_fabric_pbr_images(
 /// - KHR anisotropy map encoding lock-wobbled horizontal tangent vector (`perpendicular to strands`)
 ///   so specular highlights stretch naturally across the crown and break up into individual locks!
 pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, Image) {
-    let n = size.max(16) as usize;
+    let size = size.max(16);
+    let n = size as usize;
     let inv_n = 1.0 / n as f32;
     let mut height = vec![0.5_f32; n * n];
     let mut diff0 = Vec::with_capacity(n * n * 4);
@@ -1313,10 +1257,13 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
     for y in 0..n {
         let v = y as f32 * inv_n;
         for x in 0..n {
+            // The opaque scalp spans the whole circumference, while a
+            // lock covers only a few centimetres. Tile the strand field
+            // inside this band and match the horizontal repeat at the seam.
             let u = x as f32 * inv_n;
-            // Gentle natural wave sway along the hair lock (`v`: 0 = root -> 1 = tip).
-            let sway = 0.022 * (v * TAU * 1.5 + (u * TAU * 3.0).cos() * 0.6).sin();
-            let uw = (u + sway).rem_euclid(1.0);
+            let across = if v < 0.10 { (u * 3.).fract() } else { u };
+            let sway = 0.022 * (v * TAU * 1.5 + (across * TAU * 3.0).cos() * 0.6).sin();
+            let uw = (across + sway).rem_euclid(1.0);
 
             // Multi-scale cylindrical hair locks: macro clumps + meso strands + fine hairs.
             let macro_lock = 0.5 + 0.5 * (uw * 9.0 * TAU).sin();
@@ -1330,35 +1277,37 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
             height[y * n + x] = h_val;
 
             // Root-to-tip tonal depth gradient: deeper root AO -> rich mid-shaft -> sun-kissed tips.
-            let root_depth = 0.58 + 0.42 * (v / 0.26).clamp(0.0, 1.0);
-            let tip_lift = 1.0 + 0.10 * ((v - 0.68) / 0.32).clamp(0.0, 1.0);
+            let root_depth = 0.76 + 0.24 * (v / 0.32).clamp(0., 1.);
+            let tip_lift = 1.0 + 0.045 * ((v - 0.68) / 0.32).clamp(0., 1.);
             let strand_shade = (0.64 + 0.36 * h_val) * (0.86 + 0.28 * lock_tone);
             let lum = (strand_shade * root_depth * tip_lift).clamp(0.36, 0.99);
             let warm_shift = (lock_tone - 0.5) * 0.055;
 
-            // Alpha cutout matching `HAIR_ALPHA_MASK_CUTOFF = 0.52` (~22-27% wispy tip cutout):
-            // Solid dense root band (`v < 0.14`) so buzz-crops & crowns never show bald holes.
-            let tip_cut = 0.70
-                + 0.13 * (uw * 7.0 * TAU + 0.5).sin()
-                + 0.14 * meso_strand
-                + 0.07 * fine_strand;
-            let root_solid = (1.0 - (v / 0.14)).clamp(0.0, 1.0);
-            let mid_strand_alpha = ((h_val - 0.11) / 0.22).clamp(0.0, 1.0);
-            let tip_fade = ((tip_cut - v) / 0.11).clamp(0.0, 1.0);
-            let alpha = root_solid.max(mid_strand_alpha * tip_fade).clamp(0.0, 1.0);
+            // Taper fine fibres separately within each lock. Keep the
+            // root opaque and make the last texel transparent.
+            let tip_cut = (0.635
+                + 0.082 * (uw * 7.0 * TAU + 0.5).sin()
+                + 0.15 * meso_strand
+                + 0.18 * fine_strand)
+                .min(0.979);
+            let root_solid = ((0.165 - v) / 0.065).clamp(0., 1.);
+            let mid_strand_alpha = ((h_val - 0.11) / 0.22).clamp(0., 1.);
+            let tip_fade = ((tip_cut - v) / 0.095).clamp(0., 1.);
+            // A strand can be opaque at its own centre without drawing
+            // a hard rectangular edge along the sides of a card.
+            let margin = (0.032 + 0.17 * v * v) + (lock_tone - 0.5) * 0.055;
+            let edge = 0.5 - (u + sway * 0.62 - 0.5).abs();
+            let taper = ((edge - margin) / 0.045 + 0.5).clamp(0., 1.);
+            let alpha = root_solid.max(mid_strand_alpha * tip_fade * taper);
 
             diff0.push(((lum + warm_shift).clamp(0.30, 0.99) * 255.0).round() as u8);
             diff0.push((lum.clamp(0.30, 0.99) * 255.0).round() as u8);
             diff0.push(((lum - warm_shift * 0.8).clamp(0.28, 0.99) * 255.0).round() as u8);
             diff0.push((alpha * 255.0).round() as u8);
 
-            // Crevice AO deepens at root and between locks; roughness drops on sunlit lock crests
-            // (`0.34..0.58`) for organic specular halo breakup instead of flat matte helmet hair.
-            let ao = ((0.54 + 0.45 * h_val) * (0.72 + 0.28 * (v / 0.22).clamp(0.0, 1.0)))
-                .clamp(0.46, 0.99);
-            let spec_band_mod = 0.06 * ((v - 0.42) * 3.2).abs().clamp(0.0, 1.0);
-            let rough = (0.56 - 0.22 * (0.6 * fine_strand + 0.4 * macro_lock) + spec_band_mod)
-                .clamp(0.32, 0.62);
+            let ao = ((0.64 + 0.35 * h_val) * (0.83 + 0.17 * (v / 0.22).clamp(0., 1.)))
+                .clamp(0.50, 0.99);
+            let rough = 0.61 - 0.09 * (0.6 * fine_strand + 0.4 * macro_lock) + 0.04 * root_solid;
             arm0.push((ao * 255.0).round() as u8);
             arm0.push((rough * 255.0).round() as u8);
             arm0.push(0); // dielectric keratin
@@ -1366,7 +1315,7 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
 
             // KHR_materials_anisotropy texture: R/G = tangent dir in [-1, 1] perpendicular to
             // strands (+X with subtle lock-wave deflection), B = strength modulated on lock crests.
-            let angle = 0.22 * (v * TAU * 1.5 + (u * TAU * 3.0).cos() * 0.6).cos()
+            let angle = 0.22 * (v * TAU * 1.5 + (across * TAU * 3.0).cos() * 0.6).cos()
                 + (lock_tone - 0.5) * 0.16;
             let ax = angle.cos();
             let ay = angle.sin();
@@ -1378,7 +1327,7 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
         }
     }
 
-    let nrm0 = height_to_opengl_normal_rgba8(&height, n, 8.8, false);
+    let nrm0 = height_to_opengl_normal_rgba8(&height, n, 3.2, false);
 
     (
         build_mipmapped_rgba8_image(
@@ -1417,7 +1366,8 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
 /// Synthesize a fine pebbled semi-gloss footwear/belt leather PBR triplet (`diffuse`, `normal`, `arm`)
 /// retaining crisp specular contrast (`roughness 0.30..0.48`) against matte woven garments.
 pub fn generate_leather_pbr_images(size: u32) -> (Image, Image, Image) {
-    let n = size.max(16) as usize;
+    let size = size.max(16);
+    let n = size as usize;
     let inv_n = 1.0 / n as f32;
     let mut height = vec![0.5_f32; n * n];
     let mut diff0 = Vec::with_capacity(n * n * 4);
@@ -1536,6 +1486,8 @@ pub struct CharacterAssetRegistry {
     pub skin_tex: CharacterPbrTextures,
     pub eye_tex: CharacterPbrTextures,
     pub hair_tex: CharacterPbrTextures,
+    pub(crate) coils: Option<Coils>,
+    pub(crate) panels: Option<Panels>,
     pub hair_anisotropy_tex: Option<Handle<Image>>,
     pub fabric_tex: CharacterPbrTextures,
     pub fabric_weaves: [CharacterPbrTextures; 5],
@@ -1588,7 +1540,7 @@ impl CharacterAssetRegistry {
         graphs: &mut Assets<AnimationGraph>,
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
-        images: Option<&mut Assets<Image>>,
+        mut images: Option<&mut Assets<Image>>,
     ) -> Self {
         let load_body = |asset_path: &str, graphs: &mut Assets<AnimationGraph>| {
             let scene = server.load(GltfAssetLabel::Scene(0).from_asset(asset_path.to_string()));
@@ -1626,6 +1578,10 @@ impl CharacterAssetRegistry {
         // Preserve UV-unwrapped curated painted facial skin & corneal iris KTX2 triplets verbatim.
         let skin_tex = load_pbr_triplet(server, &manifest.textures.char_skin);
         let eye_tex = load_pbr_triplet(server, &manifest.textures.char_eye);
+        let coils = images
+            .as_deref_mut()
+            .and_then(|imgs| Coils::load(&manifest, imgs));
+        let panels = images.as_deref_mut().map(Panels::load);
         let (hair_tex, hair_anisotropy_tex, fabric_weaves, fabric_tex, footwear_tex) =
             if let Some(imgs) = images {
                 let (h_diff, h_nrm, h_arm, h_aniso) =
@@ -1682,6 +1638,8 @@ impl CharacterAssetRegistry {
             skin_tex,
             eye_tex,
             hair_tex,
+            coils,
+            panels,
             hair_anisotropy_tex,
             fabric_tex,
             fabric_weaves,
@@ -1807,6 +1765,21 @@ mod tests {
             MODULAR_WARDROBE_LOD1_ASSET_PATH
         );
         assert_eq!(manifest.wardrobe.slot_count, 100);
+        assert_eq!(manifest.wardrobe.slots.len(), manifest.wardrobe.slot_count);
+        assert!(manifest.wardrobe.slots.iter().any(|s| s.coiled));
+        assert_eq!(
+            manifest.vat.manifest_asset_path,
+            CC0_VAT_MANIFEST_ASSET_PATH
+        );
+        let mut overlap = manifest.clone();
+        overlap.textures.char_eye.iris_regions_uv = Some([[0.5, 0.5, 0.1]; 2]);
+        assert!(overlap.validate().is_err());
+        let mut malformed = manifest.clone();
+        malformed.wardrobe.slots[0].coiled = true;
+        assert!(malformed.validate().is_err());
+        malformed.wardrobe.slots[0].coiled = false;
+        malformed.wardrobe.slots[0].index = 1;
+        assert!(malformed.validate().is_err());
         assert_eq!(
             manifest.wardrobe.color0_convention,
             CANONICAL_COLOR0_CONVENTION
@@ -1968,6 +1941,52 @@ mod tests {
             registry.hair_anisotropy_tex.is_some(),
             "registry must synthesize KHR hair anisotropy map when Assets<Image> is present"
         );
+        let coils = registry.coils.as_ref().expect("coiled wardrobe cuts");
+        let coil_map = coils.get(47).expect("rounded cut").diffuse.id();
+        assert_ne!(registry.hair_tex.diffuse.id(), coil_map);
+        for index in 36..84 {
+            assert_eq!(
+                coils.get(index).map(|m| m.diffuse.id()),
+                matches!(index, 47 | 48 | 71 | 72).then_some(coil_map)
+            );
+        }
+        let images = app.world().resource::<Assets<Image>>();
+        let panels = registry.panels.as_ref().expect("shared closures");
+        let mut material = StandardMaterial::default();
+        let mut pages = std::collections::HashSet::new();
+        for slot in [2, 3, 7, 8, 24, 25, 30, 31, 32, 88, 99] {
+            panels.dress(Front::for_slot(slot).expect("panel"), &mut material);
+            assert_eq!(material.base_color_channel, bevy::mesh::UvChannel::Uv1);
+            assert_eq!(material.normal_map_channel, bevy::mesh::UvChannel::Uv0);
+            let page = material.base_color_texture.as_ref().expect("panel image");
+            pages.insert(page.id());
+            let img = images.get(page).expect("panel bitmap");
+            assert_eq!(img.texture_descriptor.mip_level_count, 9);
+            if slot == 31 {
+                let data = img.data.as_ref().expect("weather shell");
+                let row = 158 * CHARACTER_PROCEDURAL_PBR_RES as usize;
+                assert!(
+                    data[4 * (row + 128)].saturating_add(40) < data[4 * (row + 152)],
+                    "zipper is visible in diffuse"
+                );
+            }
+        }
+        assert_eq!(pages.len(), 6);
+        let diffuse = images
+            .get(coil_map)
+            .expect("coil atlas")
+            .data
+            .as_ref()
+            .expect("pixels");
+        let side = CHARACTER_PROCEDURAL_PBR_RES as usize;
+        let alpha = |u: usize, v: usize| diffuse[(v * side + u) * 4 + 3];
+        assert!((0..side * side / 2).all(|i| diffuse[i * 4 + 3] == 255));
+        let cut = (0..side).filter(|&i| alpha(i, side * 4 / 5) < 132).count();
+        assert!((4..side / 2).contains(&cut));
+        for row in (side * 62 / 100)..side {
+            assert!(alpha(0, row) < 132 && alpha(side - 1, row) < 132);
+        }
+        assert!((0..side).all(|u| alpha(u, side - 1) < 132 && alpha(u, side * 62 / 100) < 132));
         assert_ne!(
             registry
                 .fabric_tex_for_weave(FabricWeaveKind::Twill)
@@ -1979,6 +1998,21 @@ mod tests {
                 .id(),
             "distinct textile weave families must bind distinct normal maps"
         );
+    }
+
+    #[test]
+    fn mip_layout_covers_the_final_texel_on_preview_and_non_power_of_two_maps() {
+        for size in [8, 96] {
+            let (diff, nrm, arm, dir) = generate_anisotropic_hair_pbr_images(size);
+            for map in [diff, nrm, arm, dir] {
+                let side = size.max(16);
+                let levels = side.ilog2() + 1;
+                assert_eq!(map.width(), side);
+                assert_eq!(map.texture_descriptor.mip_level_count, levels);
+                let bytes = (0..levels).map(|i| (side >> i).pow(2) * 4).sum::<u32>();
+                assert_eq!(map.data.expect("resident map bytes").len(), bytes as usize);
+            }
+        }
     }
 
     #[test]
@@ -2039,6 +2073,30 @@ mod tests {
             transparent_frac * 100.0
         );
         // Root rows (`v < 0.08`) must stay solid & darker than mid-shaft (`v ∈ [0.38, 0.55]`).
+        // The last texel row must cut away the card, even at UV 1.
+        assert!(
+            mip0[127 * 128 * 4..]
+                .chunks_exact(4)
+                .all(|px| px[3] < cutoff_u8)
+        );
+        let mut offset = 0;
+        for side in [128, 64, 32, 16, 8, 4] {
+            let samples = &h_data[offset..offset + 4 * side * side];
+            assert!(
+                samples[..side * 4]
+                    .chunks_exact(4)
+                    .all(|px| px[3] > cutoff_u8),
+                "transparent scalp at mip width {side}"
+            );
+            offset += samples.len();
+        }
+        // The card ends are still broad halfway down the lock. Keep the
+        // centre and lose the outer edge before the thin flyaway tips.
+        for row in 54..86 {
+            let alpha = |x: usize| mip0[(row * 128 + x) * 4 + 3];
+            assert!(alpha(3) < cutoff_u8 && alpha(124) < cutoff_u8);
+            assert!((42..86).filter(|x| alpha(*x) >= cutoff_u8).count() > 27);
+        }
         let root_rows = &mip0[..10 * 128 * 4];
         let mid_rows = &mip0[48 * 128 * 4..70 * 128 * 4];
         let root_solid_frac = root_rows

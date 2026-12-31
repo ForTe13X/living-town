@@ -516,86 +516,19 @@ def check_orphan_ktx2_and_strays(
 
 
 def check_v3_character_and_vat_parity(assets_dir: pathlib.Path) -> list[str]:
-    char_dir = assets_dir / "kits" / "characters"
-    errors: list[str] = []
-    if not char_dir.is_dir():
-        return errors
-
-    expected_v3 = {
-        "cc0_human_v3_sculpt_lod0.glb": (72, 42, 30000),
-        "cc0_human_v3_sculpt_lod1.glb": (38, 6, 12000),
-        "cc0_human_v3_sculpt_lod2.glb": (38, 0, 4000),
-        "modular_wardrobe_v3_sculpt.glb": (72, 0, 95000),
-        "modular_wardrobe_v3_lod1.glb": (38, 0, 36000),
-        "cc0_human_v3_vat.glb": (19, 0, 900),
-    }
-    for fname, (exp_j, exp_m, max_t) in expected_v3.items():
-        p = char_dir / fname
-        if not p.is_file():
-            errors.append(f"missing required v3 character asset: kits/characters/{fname}")
-            continue
-        doc, _ = parse_glb(p)
-        skins = doc.get("skins", [])
-        if not skins or len(skins[0].get("joints", [])) != exp_j:
-            got = len(skins[0].get("joints", [])) if skins else 0
-            errors.append(f"{fname}: joints={got}, expected {exp_j}")
-        max_morph = max(
-            (len(pr.get("targets", [])) for m in doc.get("meshes", []) for pr in m.get("primitives", [])),
-            default=0,
-        )
-        if max_morph != exp_m:
-            errors.append(f"{fname}: morph_targets={max_morph}, expected {exp_m}")
-        if max_t is not None:
-            tris = sum(mesh_tris(doc, mi) for mi in range(len(doc.get("meshes", []))))
-            if tris > max_t:
-                errors.append(f"{fname}: triangles={tris} > {max_t}")
-        if fname in ("modular_wardrobe_v3_sculpt.glb", "modular_wardrobe_v3_lod1.glb"):
-            mnames = [m.get("name", "") for m in doc.get("meshes", [])]
-            ng = sum(1 for n in mnames if n.startswith("garment_"))
-            nh = sum(1 for n in mnames if n.startswith("hair_"))
-            ns = sum(1 for n in mnames if n.startswith("shoe_"))
-            if ng < 36 or nh < 48 or ns < 16:
-                errors.append(f"{fname}: garment/hair/shoe counts {ng}/{nh}/{ns} < 36/48/16")
-
-    vm_path = char_dir / "vat_manifest.json"
-    if vm_path.is_file():
-        vm = json.loads(vm_path.read_text(encoding="utf-8"))
-        if vm.get("mesh_file") != "cc0_human_v3_vat.glb":
-            errors.append(f"vat_manifest.json mesh_file={vm.get('mesh_file')!r}, expected 'cc0_human_v3_vat.glb'")
-        if len(vm.get("joint_names", [])) != 19 or "R_Foot" not in vm.get("joint_names", []):
-            errors.append(f"vat_manifest.json expected 19 joints including R_Foot")
-        for key, fmt_key in (("vat_pos_file", "vat_pos_vk_format"), ("vat_nrm_file", "vat_nrm_vk_format")):
-            vp = char_dir / vm[key]
-            if not vp.is_file():
-                errors.append(f"missing VAT file: {vp.name}")
-                continue
-            raw = vp.read_bytes()
-            if len(raw) < 80 or raw[:12] != b"\xABKTX 20\xBB\r\n\x1A\n":
-                errors.append(f"{vp.name}: invalid KTX2 header")
-                continue
-            vk, _, w, h, _, _, _, lv = struct.unpack_from("<8I", raw, 12)
-            if (w, h) != (vm["vertex_count"], vm["total_frames"]):
-                errors.append(f"{vp.name}: dims {w}x{h} != {vm['vertex_count']}x{vm['total_frames']}")
-            if vk != vm[fmt_key]:
-                errors.append(f"{vp.name}: vkFormat {vk} != {vm[fmt_key]}")
-            if lv != 1:
-                errors.append(f"{vp.name}: levelCount={lv}, expected 1")
-
-    # Enforce Gates C1, C2, C3 (global character VRAM <= 58 MiB, manifest SHA-256/slot parity,
-    # IBM parity < 1e-4, normalized weights, zero lower-leg skirt weights, COLOR_0 pins, hair alpha 10%-40%)
+    """Use the same per-slot morph, rig, VAT and budget checks as an atomic bake."""
+    if not (assets_dir / "kits" / "characters").is_dir():
+        return []
     _ensure_art_baker_env()
     art_dir = pathlib.Path(__file__).resolve().parent / "art_pipeline"
-    if art_dir.is_dir():
-        if str(art_dir) not in sys.path:
-            sys.path.insert(0, str(art_dir))
-        try:
-            from check_fixture_catalog import check_char_vram
+    if str(art_dir) not in sys.path:
+        sys.path.insert(0, str(art_dir))
+    try:
+        from check_fixture_catalog import check_char_vram
 
-            vram_res = check_char_vram(assets_dir)
-            errors.extend(vram_res.get("errors", []))
-        except Exception as exc:
-            errors.append(f"Gate C1-C3 check_char_vram import/exec failed: {exc}")
-    return errors
+        return check_char_vram(assets_dir)["errors"]
+    except Exception as exc:
+        return [f"Gate C1-C3 check_char_vram failed: {exc}"]
 
 
 REQUIRED_DEDICATED_SEMANTIC_FAMILIES: dict[str, bool] = {

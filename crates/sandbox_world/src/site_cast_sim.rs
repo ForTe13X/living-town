@@ -2480,7 +2480,22 @@ impl CrowdGroundingScratch {
         world: &crate::Sandbox,
         world_xz: [f32; 2],
     ) -> (f32, bool) {
-        let [wx, wz] = world_xz.map(f64::from);
+        let (best_y, clear, plaza) = self.walker_support(world, world_xz.map(f64::from));
+        if plaza.kind == PlazaSurfaceKind::FlatTerrain {
+            (best_y, clear)
+        } else {
+            (best_y.max(plaza.surface_y), clear && plaza.walkable)
+        }
+    }
+
+    /// Sample the finished surface and its live plaza metadata together.
+    /// Retain double precision across render-origin changes and around
+    /// half-tile seams. The caller applies the plaza's datum once.
+    pub fn walker_support(
+        &mut self,
+        world: &crate::Sandbox,
+        [wx, wz]: [f64; 2],
+    ) -> (f32, bool, worldgen::PlazaSurfaceSample) {
         let pt = worldgen::Point::new((wx + 0.5).floor() as i32, (wz + 0.5).floor() as i32);
         let tile_y = match world.tile(pt).terrain {
             worldgen::Terrain::Floor => 0.045,
@@ -2495,12 +2510,8 @@ impl CrowdGroundingScratch {
                 .support(wx, wz, tile_y),
             crate::WorldSource::Expedition(_) => (tile_y, true),
         };
-        let plaza = world.sample_plaza_or_terrace_surface(world_xz);
-        if plaza.kind == PlazaSurfaceKind::FlatTerrain {
-            (best_y, clear)
-        } else {
-            (best_y.max(plaza.surface_y), clear && plaza.walkable)
-        }
+        let plaza = world.sample_plaza_or_terrace_surface([wx as f32, wz as f32]);
+        (best_y, clear, plaza)
     }
 
     #[inline]

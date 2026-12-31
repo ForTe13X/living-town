@@ -3,7 +3,10 @@
 use super::illumination::glass;
 use bevy::prelude::Vec3;
 use serde::Deserialize;
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock, RwLock},
+};
 
 mod preview;
 pub(crate) use preview::preview_fittings;
@@ -236,11 +239,14 @@ pub(in crate::assembly_view) struct Template {
     pub controls: Option<[[i16; 3]; 2]>,
     pub jets: Vec<[i16; 5]>,
     pub pads: Vec<Pad>,
+    pub(super) surface: OnceLock<Arc<super::bedding::Surface>>,
 }
 
 pub(in crate::assembly_view) struct Library {
     pub swatches: Vec<(String, [f32; 3])>,
-    pub pieces: BTreeMap<Model, Template>,
+    pub pieces: BTreeMap<Model, Arc<Template>>,
+    pub(super) travel: OnceLock<super::trundle::Travel>,
+    pub(super) overhead: OnceLock<f32>,
 }
 
 fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8], &'static str> {
@@ -531,6 +537,7 @@ impl Library {
                 lights,
                 base_radius,
                 pads: entry.pads,
+                surface: OnceLock::new(),
                 jets: entry.jets,
                 controls: entry.controls,
                 drive: entry.drive,
@@ -543,21 +550,54 @@ impl Library {
                 indices,
                 trays,
             };
-            if pieces.insert(entry.name, model).is_some() {
+            if pieces.insert(entry.name, Arc::new(model)).is_some() {
                 return Err("duplicate fitting");
             }
         }
         if !data.is_empty() {
             return Err("unexpected mesh data");
         }
-        Ok(Self { swatches, pieces })
+        Ok(Self {
+            swatches,
+            pieces,
+            travel: OnceLock::new(),
+            overhead: OnceLock::new(),
+        })
     }
 }
 
-static KIT: OnceLock<Library> = OnceLock::new();
+/// Shipped assets and single-export previews never take a reader lock.
+/// Only the opt-in editor can publish a different library during play.
+enum Installed {
+    Fixed(Arc<Library>),
+    Editing(RwLock<Edition>),
+}
 
-pub(in crate::assembly_view) fn library() -> &'static Library {
-    KIT.get_or_init(|| Library::decode(ASSET).expect("invalid town fittings asset"))
+struct Edition {
+    library: Arc<Library>,
+    revision: u64,
+}
+
+static KIT: OnceLock<Installed> = OnceLock::new();
+
+pub(in crate::assembly_view) fn library() -> Arc<Library> {
+    match KIT.get_or_init(|| {
+        Installed::Fixed(Arc::new(
+            Library::decode(ASSET).expect("invalid town fittings asset"),
+        ))
+    }) {
+        Installed::Fixed(kit) => kit.clone(),
+        Installed::Editing(kit) => kit.read().expect("workshop snapshot").library.clone(),
+    }
+}
+
+/// Included only in visual cache keys. Looking up a key during startup
+/// must not implicitly install the bundled asset ahead of a draft.
+pub(in crate::assembly_view) fn revision() -> u64 {
+    match KIT.get() {
+        Some(Installed::Editing(kit)) => kit.read().expect("workshop snapshot").revision,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -604,7 +644,7 @@ mod tests {
         let kit = library();
         assert_eq!(kit.pieces.len(), 57);
         let count = kit
-            .check_draft(kit)
+            .check_draft(&kit)
             .expect("shipped kit must pass preview checks");
         eprintln!("{} modules, {count} outward triangles", kit.pieces.len());
     }
@@ -614,27 +654,37 @@ mod tests {
         let kit = library();
         let mut candidate = Library::decode(ASSET).unwrap();
         candidate.swatches[0].1 = [0.1, 0.5, 0.8];
-        candidate.check_draft(kit).expect("changed finish colour");
+        candidate.check_draft(&kit).expect("changed finish colour");
         candidate.swatches.swap(0, 1);
-        assert!(candidate.check_draft(kit).is_err());
+        assert!(candidate.check_draft(&kit).is_err());
         candidate.swatches.swap(0, 1);
         let mut part = candidate.pieces.remove(&Model::Basin).unwrap();
-        assert!(candidate.check_draft(kit).is_err());
-        part.footprint[0] += 1;
+        assert!(candidate.check_draft(&kit).is_err());
+        Arc::get_mut(&mut part).unwrap().footprint[0] += 1;
         candidate.pieces.insert(Model::Basin, part);
         assert!(
             candidate
-                .check_draft(kit)
+                .check_draft(&kit)
                 .unwrap_err()
                 .contains("reservation")
         );
-        let part = candidate.pieces.get_mut(&Model::Basin).unwrap();
+        let part = Arc::get_mut(candidate.pieces.get_mut(&Model::Basin).unwrap()).unwrap();
         part.footprint[0] -= 1;
         part.indices.swap(0, 1);
-        assert!(candidate.check_draft(kit).unwrap_err().contains("triangle"));
-        let part = candidate.pieces.get_mut(&Model::Basin).unwrap();
+        assert!(
+            candidate
+                .check_draft(&kit)
+                .unwrap_err()
+                .contains("triangle")
+        );
+        let part = Arc::get_mut(candidate.pieces.get_mut(&Model::Basin).unwrap()).unwrap();
         part.indices.swap(0, 1);
         part.indices.truncate(part.indices.len() - 3);
-        assert!(candidate.check_draft(kit).unwrap_err().contains("unpaired"));
+        assert!(
+            candidate
+                .check_draft(&kit)
+                .unwrap_err()
+                .contains("unpaired")
+        );
     }
 }

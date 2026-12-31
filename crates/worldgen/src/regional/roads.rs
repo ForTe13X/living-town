@@ -453,21 +453,27 @@ impl Leg {
     }
 
     pub(super) fn covers(self, point: Point) -> bool {
-        let dx = i64::from(self.to.x - self.from.x);
-        let dy = i64::from(self.to.y - self.from.y);
-        let px = i64::from(point.x - self.from.x);
-        let py = i64::from(point.y - self.from.y);
-        let along = px * dx + py * dy;
-        let length = dx * dx + dy * dy;
-        let width = i64::from(self.half_width).pow(2);
-        if along <= 0 {
-            distance_squared(point, self.from) <= width
-        } else if along >= length {
-            distance_squared(point, self.to) <= width
-        } else {
-            i128::from(px * dy - py * dx).pow(2) <= i128::from(width) * i128::from(length)
-        }
+        crate::geom::in_corridor(point, self.from, self.to, self.half_width)
     }
+}
+
+// Search only the bins overlapping the half-open footprint. Each leg
+// is indexed in every bin touched by its full corridor, including joins.
+pub(super) fn near_rect<I: Iterator<Item = Leg>>(
+    min: Point,
+    max: Point,
+    legs: impl Fn(Point) -> I,
+) -> bool {
+    let last = Point::new(max.x - 1, max.y - 1);
+    let from = bin_at(min);
+    let to = bin_at(last);
+    (from.y..=to.y).any(|y| {
+        (from.x..=to.x).any(|x| {
+            legs(Point::new(x, y)).any(|leg| {
+                crate::geom::corridor_near_rect(leg.from, leg.to, leg.half_width, min, last)
+            })
+        })
+    })
 }
 
 pub(super) fn bin_at(point: Point) -> Point {

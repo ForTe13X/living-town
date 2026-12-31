@@ -14,9 +14,10 @@ from pipeline_process import run_command
 _SCRIPT = """
 import os,subprocess,sys,time
 from pathlib import Path
-child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(12)"])
-Path('pids').write_text(f'{os.getpid()} {child.pid}')
-Path('pids').rename('workers')
+child=subprocess.Popen([sys.executable,"-IS","-c","import time;time.sleep(12)"])
+marker = Path(sys.argv[2])
+marker.with_suffix(".tmp").write_text(f'{os.getpid()} {child.pid}')
+marker.with_suffix(".tmp").rename(marker)
 print('worker started',flush=True)
 time.sleep(float(sys.argv[1]))
 """
@@ -31,6 +32,7 @@ class PipelineProcessTest(unittest.TestCase):
     def test_normal_exit_preserves_arguments_environment_and_output(self):
         args = [
             sys.executable,
+            "-IS",
             "-c",
             (
                 "import os,sys;print(sys.argv[1], os.environ['SL_PROBE']);"
@@ -70,35 +72,39 @@ class PipelineProcessTest(unittest.TestCase):
         # an opportunity to clean up in its own finally block.
         supervisor = (
             "from pipeline_process import run_command;import sys;"
-            "run_command([sys.executable,'-c',sys.argv[1],'12'],timeout=15)"
+            "run_command([sys.executable,'-IS','-c',sys.argv[1],'12',sys.argv[2]],timeout=15)"
         )
         with BoundedProcess(
-            [sys.executable, "-c", supervisor, _SCRIPT],
-            cwd=self.root,
+            # The marker is a rendezvous, never a child's working directory.
+            # Shutdown can otherwise race removal of the scratch directory.
+            [sys.executable, "-S", "-c", supervisor, _SCRIPT, str(self.root / "workers")],
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
             timeout_s=15,
         ) as controller:
             process = controller.proc
             deadline = time.monotonic() + 5
-            while not (self.root / "workers").exists():
-                self.assertIsNone(process.poll())
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.05)
-            process.terminate()
-            controller.wait()
+            try:
+                while not (self.root / "workers").exists():
+                    self.assertIsNone(process.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                controller.wait()
             self.assert_workers_gone()
 
     def check_tree(self, wait):
         # A separate interpreter with the same name must stay alive. Both
         # children have finite lifetimes even if supervision regresses.
         with BoundedProcess(
-            [sys.executable, "-c", "import time;time.sleep(20)"], timeout_s=22
+            [sys.executable, "-IS", "-c", "import time;time.sleep(20)"], timeout_s=22
         ) as peer:
             spec = sl_pipeline.StepSpec(
                 "sleep",
                 0,
                 "sleep",
-                [sys.executable, "-c", _SCRIPT, str(wait)],
+                [sys.executable, "-IS", "-c", _SCRIPT, str(wait), str(self.root / "workers")],
                 timeout_s=3 if wait else 8,
             )
             started = time.monotonic()

@@ -723,45 +723,31 @@ def compile_characters(
     rebake_wardrobe_lod1: bool = False,
 ) -> dict:
     """Compile canonical CC0 v3 character/wardrobe GLBs, 2D KTX2 PBR textures, VAT & manifest."""
-    from bake_characters_v3 import (
-        bake_character_textures_v3,
-        bake_characters_v3,
-        verify_hair_alpha_coverage,
-        write_character_manifest,
-    )
-    from bake_vat import bake_vat_assets
-    from check_fixture_catalog import check_char_vram
+    from bake_characters_v3 import bake_characters_v3
 
-    char_dir = assets_dir / "kits/characters"
-    tex_dir = char_dir / "textures"
-    print("[compile] validating/baking CC0 v3 character & wardrobe 2D KTX2 BC7/BC5 textures...")
-    tex_paths = bake_character_textures_v3(tex_dir, fast=fast, overwrite_existing=False)
-    hair_cov = verify_hair_alpha_coverage(tex_dir / "hair_strands-Diffuse.ktx2")
-    print(f"[compile] hair_strands-Diffuse.ktx2 alpha<128 coverage = {hair_cov * 100:.1f}%")
-    bake_res = bake_characters_v3(
+    baked = bake_characters_v3(
         assets_dir,
-        rebake_textures=False,
-        rebake_wardrobe_lod1=rebake_wardrobe_lod1 or not (char_dir / "modular_wardrobe_v3_lod1.glb").is_file(),
-        rebake_vat=False,
+        complete_kit=True,
+        rebake_wardrobe_lod1=rebake_wardrobe_lod1,
+        rebake_vat=rebake_vat,
         fast=fast,
     )
-    vat_manifest = bake_vat_assets(char_dir, encode_billboard_bc7=True) if rebake_vat else None
-    manifest = write_character_manifest(assets_dir)
-    vram_report = check_char_vram(assets_dir)
+    report = baked.pop("vram")
+    manifest = baked.pop("manifest")
+    textures = baked.pop("textures")
+    coverage = baked.pop("hair_alpha_cutout")
+    vat = baked.pop("vat", None)
     print(
-        f"[verify-characters] ktx2_textures={len(tex_paths)} "
-        f"vram={vram_report['total_mib']:.2f}/{vram_report['budget_mib']:.1f} MiB "
-        f"passed={vram_report['passed']}"
+        f"[verify-characters] ktx2_textures={textures} hair cutout={coverage * 100:.1f}% "
+        f"vram={report['total_mib']:.2f}/{report['budget_mib']:.1f} MiB passed={report['passed']}"
     )
-    if not vram_report["passed"]:
-        raise RuntimeError(f"character VRAM check failed: {vram_report['errors'][:5]}")
     return {
-        "textures": len(tex_paths),
-        "hair_alpha_cutout": round(hair_cov, 4),
-        "v3_bake": {k: v for k, v in bake_res.items() if k != "manifest"},
-        "vat": vat_manifest is not None,
+        "textures": textures,
+        "hair_alpha_cutout": round(coverage, 4),
+        "v3_bake": baked,
+        "vat": vat is not None,
         "manifest_schema": manifest["schema_version"],
-        "vram": vram_report,
+        "vram": report,
     }
 
 

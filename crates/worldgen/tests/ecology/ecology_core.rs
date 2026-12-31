@@ -126,15 +126,25 @@ fn mature_canopy_keeps_spacing_and_clear_verges_across_signed_chunks() {
     let coords: Vec<_> = (-2..=2)
         .flat_map(|y| (-2..=2).map(move |x| ChunkCoord::new(x, y)))
         .collect();
-    for seed in [42, 97, 731] {
+    for (seed, version) in [(42, 215), (97, 300), (731, 400)] {
+        let generate =
+            |coord| EcologyChunk::generate_for_version(seed, version, coord, forest, |_| false);
         let mut all = BTreeSet::new();
         let mut species = BTreeSet::new();
         let mut ages = BTreeSet::new();
         for &coord in &coords {
-            let cd = EcologyChunk::generate(seed, coord, forest);
+            let cd = generate(coord);
             assert_eq!(
                 cd.canopy,
-                worldgen::ecology::canopy_in_chunk(seed, coord, forest)
+                worldgen::ecology::canopy_for_version_in_rect(
+                    seed,
+                    version,
+                    coord,
+                    Point::new(-256, -256),
+                    Point::new(256, 256),
+                    forest,
+                    |_| false,
+                )
             );
             for tree in cd.canopy {
                 assert!(all.insert(tree.at));
@@ -148,7 +158,7 @@ fn mature_canopy_keeps_spacing_and_clear_verges_across_signed_chunks() {
         let restored: BTreeSet<_> = coords
             .iter()
             .rev()
-            .flat_map(|&coord| EcologyChunk::generate(seed, coord, forest).canopy)
+            .flat_map(|&coord| generate(coord).canopy)
             .map(|t| t.at)
             .collect();
         assert_eq!(restored, all);

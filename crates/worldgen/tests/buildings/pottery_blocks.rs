@@ -300,7 +300,7 @@ fn fitted_shops_connect_every_station_and_sell_from_real_streets() {
     let mut programs = BTreeSet::new();
     let mut junctions = 0;
     for seed in [42, 191, 170219] {
-        let w = RegionalWorld::new(seed).unwrap();
+        let w = crate::surveys::current(seed);
         for s in w.pottery_shops() {
             check_shop(&w, s);
             programs.insert(s.program);
@@ -518,10 +518,7 @@ fn old_bank_surfaces_parks_and_signed_addresses_survive_the_outer_block() {
             .iter()
             .all(|t| t.commercial_streets.is_empty())
     );
-    for new in [
-        RegionalWorld::with_version(42, 63).unwrap(),
-        RegionalWorld::new(42).unwrap(),
-    ] {
+    for new in [crate::surveys::version(42, 63), crate::surveys::current(42)] {
         assert_park_geometry_and_public_frontages(&old, &new);
         assert!(old.bank_branches().eq(new.bank_branches()));
         for bank in old.bank_branches() {
@@ -569,7 +566,7 @@ fn old_bank_surfaces_parks_and_signed_addresses_survive_the_outer_block() {
 
 #[test]
 fn archived_v63_grade_sales_and_signed_delivery_stations_are_stable() {
-    let w = RegionalWorld::with_version(42, 63).unwrap();
+    let w = crate::surveys::version(42, 63);
     let shop = w.pottery_shop(Point::new(-29450, -168682)).unwrap();
     check_shop(&w, shop);
     let tract = w.settlement_tract_at(shop.entrance).unwrap();

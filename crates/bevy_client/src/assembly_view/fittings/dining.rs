@@ -45,7 +45,7 @@ impl Lounge {
                 rot: Quat::from_rotation_y(out.x.atan2(out.z)),
             },
             scale: Vec3::ONE,
-            model: &library().pieces[&Model::LapTray],
+            model: library().pieces[&Model::LapTray].clone(),
         }
     }
 }
@@ -69,7 +69,7 @@ impl Place {
         let piece = |model, origin, scale| Fitted {
             frame: Frame { origin, rot },
             scale,
-            model: &library().pieces[&model],
+            model: library().pieces[&model].clone(),
         };
         if single {
             Self {
@@ -156,7 +156,7 @@ mod tests {
             let dish = Fitted {
                 frame: china,
                 scale: board.scale,
-                model: &library().pieces[&Model::PlaceSetting],
+                model: library().pieces[&Model::PlaceSetting].clone(),
             };
             let food = dish.on_pad(dish.support(PadKind::Food).unwrap()).origin;
             let reach = food - lounge.cushion;
@@ -194,7 +194,7 @@ mod tests {
                 }
                 // The trestle has 443 mm from the last cell centre to
                 // the short end. Four settings must also fit a round top.
-                if let Some(dish) = place.dish {
+                if let Some(dish) = &place.dish {
                     let out = delta(table, seat);
                     for v in &dish.model.vertices {
                         let p = dish.frame.point(dish.scale * v.xyz);

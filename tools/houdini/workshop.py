@@ -357,9 +357,14 @@ if (i@hit) {
         output.setRenderFlag(True)
 
 
-def geometry(node, frame=None):
+def geometry(root, output, frame=None):
+    node = root.node(output)
     if node is None:
-        raise ValueError("Missing a fitting output")
+        name = root.path().rsplit("/", 1)[-1].removeprefix("fit_")
+        raise ValueError(
+            f"Missing {root.path()}/{output}. Restore the node or compare with "
+            f"a fresh scene built using --only {name}."
+        )
     geo = node.geometry() if frame is None else node.geometryAtFrame(frame)
     if geo is None or node.errors() or node.warnings():
         raise ValueError((node.path(), node.errors(), node.warnings()))
@@ -426,7 +431,7 @@ def extract(node, drawing, frame=None):
     vertices, indices = [], []
 
     def read(output):
-        return geometry(node.node(output), frame)
+        return geometry(node, output, frame)
 
     def append_mesh(output):
         geo = read(output)
@@ -561,16 +566,16 @@ def check_travel(root, drawing, info, data):
     slide = info["slide"]
     travel = (0, slide["rise"], slide["extension"])
     # Sample the guide at fixed times without moving the artist's playhead.
-    shut = geometry(root.node("OUT_PANEL")).pointFloatAttribValues("P")
+    shut = geometry(root, "OUT_PANEL").pointFloatAttribValues("P")
     worst = 0.0
     for t, amount in [(0, 0.0), (0.5, 0.5), (1, 1.0), (1.5, 0.5), (2, 0.0)]:
         frame = hou.timeToFrame(t)
-        live = geometry(root.node("preview_slide"), frame).pointFloatAttribValues("P")
+        live = geometry(root, "preview_slide", frame).pointFloatAttribValues("P")
         error = max(
             abs(a - b - d * amount * 0.001)
             for a, b, d in zip(live, shut, travel * (len(shut) // 3), strict=True)
         )
-        if error > 1e-5 or not geometry(root.node("PANEL_PREVIEW"), frame).pointCount():
+        if error > 1e-5 or not geometry(root, "PANEL_PREVIEW", frame).pointCount():
             raise ValueError(f"Guide drifts by {error} m in {drawing.name}")
         worst = max(worst, error)
         if extract(root, drawing, frame) != (info, data):

@@ -21,7 +21,7 @@ pub(super) fn fitted(head: Point, feet: Point) -> Fitted {
             rot,
         },
         scale: Vec3::ONE,
-        model: &library().pieces[&Model::Bedroll],
+        model: library().pieces[&Model::Bedroll].clone(),
     }
 }
 
@@ -35,6 +35,7 @@ pub(super) fn site(w: &Sandbox, id: AgentId) -> Option<Site> {
 
 #[derive(Clone, Copy, Component, PartialEq, Eq)]
 pub(in crate::assembly_view) struct Spread {
+    revision: u64,
     span: FloorSpan,
     site: Site,
     seed: u64,
@@ -44,6 +45,7 @@ pub(in crate::assembly_view) struct Spread {
 impl Spread {
     fn for_actor(w: &Sandbox, id: AgentId) -> Option<Self> {
         Some(Self {
+            revision: models::revision(),
             span: w.agent_bedroll(id)?,
             site: site(w, id)?,
             seed: w.seed(),
@@ -72,7 +74,7 @@ impl Spread {
                 rot: Quat::IDENTITY,
             },
             scale: Vec3::ONE,
-            model: &library().pieces[&Model::Bedroll],
+            model: library().pieces[&Model::Bedroll].clone(),
         }
         .emit(&mut batch, &finishes);
         batch.into_mesh()

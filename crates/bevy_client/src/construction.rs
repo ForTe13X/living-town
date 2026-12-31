@@ -44,7 +44,7 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<ConstructionAction
         ConstructionAction::CastStarted => {
             sound(expedition, Cue::ConstructionDrive { mixer: true })
         }
-        ConstructionAction::Demoulded => sound(expedition, Cue::Metal(false)),
+        ConstructionAction::Demoulded => sound(expedition, Cue::MetalToolClink),
         _ => {}
     }
     Some(action)

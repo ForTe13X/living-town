@@ -305,7 +305,7 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
                         )
                         .emit(&mut walls, frame, &finish, level, floor);
                         for (_, mount) in &mounts {
-                            let fit = mount.fit;
+                            let fit = &mount.fit;
                             if fit.model.wall.is_none() {
                                 continue;
                             }
@@ -350,7 +350,7 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
 
 /// Project the built walls into the mirror's own frame. Both upper fixings
 /// need a face directly behind them, even on a turned or compact installation.
-fn assert_wall_behind_mirror(walls: &Batch, fit: kit::Fitted) {
+fn assert_wall_behind_mirror(walls: &Batch, fit: &kit::Fitted) {
     let half = Vec2::from_array(fit.model.footprint.map(f32::from)) * fit.scale.xz() * (0.5 * MM);
     let to_local = |i: u32| {
         let p = Vec3::from_array(walls.positions[i as usize]);

@@ -30,7 +30,8 @@ use sandbox_world::{
         POSTURE_INERTIAL_BONE_COUNT, PostureInertializer, TerrainFootPlantInput,
         TerrainFootPlantOutput, TerrainSurfaceProfile, Vec3f as BiomechVec3,
         compute_locomotion_dynamics_overlay, compute_narrow_passage_shoulder_yaw,
-        evaluate_terrain_foot_plant, solve_arm_3capsule_v12,
+        evaluate_terrain_foot_plant, evaluate_terrain_foot_plant_for_stride,
+        solve_arm_3capsule_v12,
     },
     site_cast_sim::{ActorHeldProp, ActorPosture},
     stock::ItemKind,
@@ -45,6 +46,8 @@ use crate::{
         CC0_PLAYER_HEIGHT_M, RoutinePropKind, solve_cc0_arm_deltas, solve_driver_steering_arms,
     },
 };
+
+pub(crate) mod stride;
 
 /// Maximum queued per-SKU gesture/prop/handoff triggers retained per frame (`0` unbounded growth).
 pub const MAX_PENDING_SKU_TRIGGERS: usize = 128;
@@ -112,6 +115,8 @@ pub struct FootfallContactTrigger {
 /// to every rigged actor (`Protagonist` and `NPC`, `LOD0` and `LOD1`/`LOD2`).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct ActorLocomotionState {
+    /// Outermost hip panel in bind metres, measured once on wardrobe assembly.
+    pub(crate) hip_half_width: f32,
     /// Integrated gait stride phase in `[0.0, 1.0)` — strictly non-reversing across decel/stop!
     pub stride_phase: f32,
     /// Previous frame stride phase `[0.0, 1.0)` for sub-frame contact edge detection.
@@ -201,6 +206,7 @@ pub struct ActorLocomotionState {
     glance_step: u32,
     heading_init: bool,
     was_moving: bool,
+    grade: stride::Grade,
     last_height_scale: f32,
 }
 
@@ -261,6 +267,7 @@ impl ActorLocomotionState {
             })
         };
         Self {
+            hip_half_width: 0.238,
             stride_phase: initial_phase,
             prev_stride_phase: initial_phase,
             last_dt_s: 1.0 / 60.0,
@@ -309,6 +316,7 @@ impl ActorLocomotionState {
             glance_step: 4,
             heading_init: false,
             was_moving: false,
+            grade: default(),
             last_height_scale: hs,
         }
     }
@@ -343,7 +351,7 @@ impl ActorLocomotionState {
             1.0
         };
         let base = (0.76 + 0.40 * v).clamp(0.84, 2.02) * hs * fw;
-        if climbing_stairs { base * 0.78 } else { base }
+        stride::resident_cycle(if climbing_stairs { base * 0.78 } else { base })
     }
 
     /// Natural human step cadence (`steps/s = 2 * eff_speed / stride_len`) with athletic cap so
@@ -362,7 +370,7 @@ impl ActorLocomotionState {
             Self::stride_length_for_speed(speed_mps, height_scale, footwear_mult, climbing_stairs);
         // Smooth athletic cadence ceiling (`<= 3.26 steps/s` at full sprint).
         let eff_v = speed_mps.min(3.30);
-        (2.0 * eff_v / stride.max(0.50)).clamp(0.0, 3.28)
+        (2.0 * eff_v / stride).clamp(0.0, 3.28)
     }
 
     /// Update dual-foot longitudinal + lateral surface height deltas and slope pitches.
@@ -553,6 +561,7 @@ impl ActorLocomotionState {
         self.last_dt_s = dt;
         self.last_height_scale = hs;
         self.prev_stride_phase = self.stride_phase;
+        let prev_sprint = self.sprint_01;
 
         // Live crosswalk curb-pause look-left-right gaze & deceleration schedule (`character_gaze.rs`).
         if self
@@ -605,11 +614,15 @@ impl ActorLocomotionState {
         self.yaw_vel_rps += (inst_yaw_vel - self.yaw_vel_rps) * yaw_alpha;
 
         self.climbing_stairs = climbing_stairs;
-        let stride_len = Self::stride_length_for_speed(
-            self.speed_mps,
-            height_scale,
-            footwear_mult,
-            climbing_stairs,
+        self.grade
+            .follow(self.foot_ground_pitch, dt, climbing_stairs);
+        let stride_len = stride::resident_cycle(
+            Self::stride_length_for_speed(
+                self.speed_mps,
+                height_scale,
+                footwear_mult,
+                climbing_stairs,
+            ) * self.grade.stride_factor(),
         );
         self.stride_len_m = stride_len;
 
@@ -621,9 +634,9 @@ impl ActorLocomotionState {
             self.was_moving = true;
             self.stop_settle_t_s = -1.0;
             let eff_v = self.speed_mps.min(3.30);
-            let d_phase = ((eff_v / stride_len.max(0.50)) * dt).clamp(0.0, 0.35);
+            let d_phase = ((eff_v / stride_len) * dt).clamp(0.0, 0.35);
             self.stride_phase = (self.stride_phase + d_phase).rem_euclid(1.0);
-            self.cadence_steps_per_sec = (2.0 * eff_v / stride_len.max(0.50)).clamp(0.0, 3.28);
+            self.cadence_steps_per_sec = (2.0 * eff_v / stride_len).clamp(0.0, 3.28);
             let blend_rate = (self.speed_mps / 0.24).clamp(4.0, 14.0);
             self.gait_blend += (1.0 - self.gait_blend) * (1.0 - (-blend_rate * dt).exp());
             self.pivot_active = false;
@@ -713,37 +726,37 @@ impl ActorLocomotionState {
         } else {
             0.0
         };
-        let swing_amp = if self.climbing_stairs {
-            0.190 * hs
-        } else {
-            (0.078 + 0.048 * self.sprint_01) * hs
-        };
-        for i in 0..2 {
+        let phases = self.phase_pair();
+        for (i, phase) in phases.into_iter().enumerate() {
             let is_left = i == 0;
-            let leg_ph = (self.stride_phase + if is_left { 0.0 } else { 0.5 }).rem_euclid(1.0);
-            let swing_lift_m = if !moving || leg_ph < 0.50 {
-                0.0
-            } else {
-                let t = (leg_ph - 0.50) * 2.0;
-                (PI * t).sin().powf(1.55) * swing_amp * self.gait_blend
-            };
-            let plant = evaluate_terrain_foot_plant(&TerrainFootPlantInput {
-                surface: self.foot_terrain_surfaces[i],
-                prev_stride_phase: self.prev_stride_phase,
-                stride_phase: self.stride_phase,
-                stride_len_m: self.stride_len_m,
-                ground_speed_mps: eff_v_for_plant,
-                dt_s: dt,
-                is_left,
-                rig_scale: hs,
-                footwear: self.footwear,
-                foot_lateral_offset_m: if is_left { 0.105 * hs } else { -0.105 * hs },
-                root_hip_height_m: CC0_REST_HIP_Y * hs,
-                thigh_len_m: CC0_REST_THIGH_LEN * hs,
-                shin_len_m: CC0_REST_SHIN_LEN * hs,
-                swing_lift_m,
-                uncoupled_slip_bias_mps: 0.0,
-            });
+            let swing_lift_m = sandbox_world::biomech_v12::stride::lift(
+                phase,
+                self.sprint_01,
+                self.climbing_stairs,
+            ) * hs
+                * self.gait_blend;
+            let plant = evaluate_terrain_foot_plant_for_stride(
+                &TerrainFootPlantInput {
+                    surface: self.foot_terrain_surfaces[i],
+                    prev_stride_phase: self.prev_stride_phase,
+                    stride_phase: self.stride_phase,
+                    stride_len_m: self.stride_len_m,
+                    ground_speed_mps: eff_v_for_plant,
+                    dt_s: dt,
+                    is_left,
+                    rig_scale: hs,
+                    footwear: self.footwear,
+                    foot_lateral_offset_m: if is_left { 0.105 * hs } else { -0.105 * hs },
+                    root_hip_height_m: CC0_REST_HIP_Y * hs,
+                    thigh_len_m: CC0_REST_THIGH_LEN * hs,
+                    shin_len_m: CC0_REST_SHIN_LEN * hs,
+                    swing_lift_m,
+                    uncoupled_slip_bias_mps: 0.0,
+                },
+                [prev_sprint, self.sprint_01],
+                self.gait_blend,
+                self.grade,
+            );
             self.last_foot_plant[i] = plant;
             self.foot_ground_dy[i] = plant.foot_ground_dy;
             self.foot_ground_pitch[i] = plant.foot_ground_pitch;
@@ -788,30 +801,21 @@ pub struct UnifiedLocomotionPose {
     pub breath_pitch: f32,
     /// `0.24 Hz` clavicle/shoulder breath lift (`rad`).
     pub clavicle_breath_lift: f32,
-    /// `[left, right]` humerus forward swing (`rad`, opposite to legs!).
-    pub arm_swing: [f32; 2],
-    /// `[left, right]` `35°` phase-lagged forearm pendulum flexion (`rad`).
-    pub forearm_lag_flex: [f32; 2],
-    /// `[left, right]` outward-positive thigh splay (`rad`, negative narrows idle stance!).
-    pub idle_thigh_splay: [f32; 2],
-    /// `[left, right]` subtle natural idle knee softness (`~2.5°` loaded, `~10°` unloaded — NEVER `24–27°` crouch!).
-    pub idle_knee_break: [f32; 2],
-    /// `[left, right]` relaxed arm adduction (`0.685` -> `~5.7°` from vertical, clearing A-pose flare!).
-    pub idle_arm_adduct: [f32; 2],
-    /// `[left, right]` asymmetric relaxed idle humerus pitch (`rad`).
-    pub idle_arm_pitch: [f32; 2],
-    /// `[left, right]` asymmetric relaxed idle elbow flexion (`rad`).
-    pub idle_elbow_flex: [f32; 2],
+    /// Lateral plane of each leg relative to the translated hips.
+    pub hip_splay: [f32; 2],
+    /// Contact-constrained vertical offset in skeleton metres.
+    pub support_dy: f32,
     /// Eye-lead stochastic micro-glance yaw & pitch (`rad`).
     pub eye_glance_yaw: f32,
     pub eye_glance_pitch: f32,
     /// `35%` head follow for eye-lead micro-glances (`rad`).
     pub head_glance_yaw: f32,
     pub head_glance_pitch: f32,
-    /// Analytic stride-locked M1-fixed thigh pitch for fast `LOD1`/`LOD2` rigs (`rad`, `+` forward).
-    pub lod1_hip_pitch: [f32; 2],
-    /// Analytic M1-fixed knee flexion for fast `LOD1`/`LOD2` rigs (`rad`, `+` backward bend).
-    pub lod1_knee_flex: [f32; 2],
+    /// Neck yaw and roll that keep the gaze steady through a stride.
+    pub neck_balance: Vec2,
+    /// Thigh pitch and knee flexion on both skinned rigs, relative to bind.
+    pub hip_pitch: [f32; 2],
+    pub knee_flex: [f32; 2],
     /// `[left, right]` footwear-stabilized lateral ankle roll (`rad`) from terrain foot-plant IK.
     pub foot_ground_roll: [f32; 2],
     /// `[left, right]` sub-frame heel-strike contact trigger flags (for `footfall_audio` & `Ring-1`).
@@ -838,8 +842,35 @@ fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Evaluate exact stride-locked 3-rocker locomotion + contrapposto idle pose from
-/// [`ActorLocomotionState`] (`0` heap allocs, identical math for Protagonist, `LOD0`, and `LOD1`).
+impl ActorLocomotionState {
+    pub(crate) fn movement_weight(&self, moving: bool) -> f32 {
+        self.gait_blend.clamp(0., 1.) * if moving { 1. } else { 0.25 }
+    }
+
+    fn phase_pair(&self) -> [f32; 2] {
+        [
+            self.stride_phase.rem_euclid(1.),
+            (self.stride_phase + 0.5).rem_euclid(1.),
+        ]
+    }
+
+    /// World metres, as used by the terrain sampler. Defer knee, ankle,
+    /// torso and arm evaluation until both floor samples are available.
+    pub(crate) fn foot_stations(&self, moving: bool) -> [Vec2; 2] {
+        let gain = self.movement_weight(moving);
+        self.phase_pair().map(|phase| {
+            (stride::foot_path_for(
+                phase,
+                stride::resident_cycle(self.stride_len_m),
+                self.sprint_01.clamp(0., 1.),
+                self.climbing_stairs,
+            ) + Vec2::X * self.grade.offset(self.last_height_scale))
+                * gain
+        })
+    }
+}
+
+/// Use the last surveyed floor for an unsampled actor.
 pub fn evaluate_unified_locomotion(
     state: &ActorLocomotionState,
     time_s: f32,
@@ -847,120 +878,46 @@ pub fn evaluate_unified_locomotion(
     footwear_sole_m: f32,
     is_moving: bool,
 ) -> UnifiedLocomotionPose {
+    grounded_locomotion(
+        state,
+        time_s,
+        height_scale,
+        footwear_sole_m,
+        is_moving,
+        state.foot_ground_dy,
+        state.foot_ground_pitch,
+    )
+}
+
+pub(crate) fn grounded_locomotion(
+    state: &ActorLocomotionState,
+    time_s: f32,
+    height_scale: f32,
+    footwear_sole_m: f32,
+    is_moving: bool,
+    ground: [f32; 2],
+    pitch: [f32; 2],
+) -> UnifiedLocomotionPose {
     let hs = height_scale.clamp(0.72, 1.18);
-    let blend = if is_moving {
-        state.gait_blend.clamp(0.0, 1.0)
-    } else {
-        (state.gait_blend * 0.25).clamp(0.0, 0.25)
-    };
-    let w_idle = 1.0 - blend;
-    let sp = state.sprint_01.clamp(0.0, 1.0);
-    let stride = state.stride_len_m.max(0.65);
-    // Exact M3 stride lock: 2 * reach = stride / 2 => linear stance speed = -stride * (v/stride) = -v!
-    let reach = stride * 0.25;
-    let swing_lift_amp = if state.climbing_stairs {
-        0.190 * hs
-    } else {
-        (0.078 + 0.048 * sp) * hs
-    };
-
-    let leg_phases = [
-        state.stride_phase.rem_euclid(1.0),
-        (state.stride_phase + 0.5).rem_euclid(1.0),
-    ];
-
-    let mut foot_fwd = [0.0_f32; 2];
-    let mut foot_lift = [0.0_f32; 2];
-    let mut stance_weight = [0.95_f32; 2];
-    let mut world_ankle_dorsi = [0.0_f32; 2];
-    let mut mtp_toe_dorsi = [0.0_f32; 2];
-    let mut rocker3_ankle_lift = [0.0_f32; 2];
-    let mut lod1_hip_pitch = [0.0_f32; 2];
-    let mut lod1_knee_flex = [0.04_f32; 2];
-
-    // Heel-lift radius scales slightly with footwear stack.
-    let forefoot_len = (0.135 + footwear_sole_m * 0.15) * hs;
-
-    for i in 0..2 {
-        let ph = leg_phases[i];
-        let slope_pitch = state.foot_ground_pitch[i];
-        if ph < 0.50 {
-            // STANCE (`0.00..0.50`): Planted foot sweeps LINEARLY BACKWARD `+reach -> -reach`!
-            let fwd = (reach - stride * ph) * blend;
-            foot_fwd[i] = fwd;
-            foot_lift[i] = 0.0;
-            stance_weight[i] = 0.94;
-
-            // 3-Rocker ankle & MTP kinematics:
-            if ph < 0.10 {
-                // Rocker 1: Heel strike (`+10°` dorsiflexion -> smooth flat foot).
-                let u = 1.0 - smoothstep01(0.0, 0.10, ph);
-                world_ankle_dorsi[i] = slope_pitch + (10.0_f32.to_radians() * u) * blend;
-                mtp_toe_dorsi[i] = 0.0;
-            } else if ph < 0.36 {
-                // Rocker 2: Flat mid-stance matching local terrain slope.
-                world_ankle_dorsi[i] = slope_pitch * blend;
-                mtp_toe_dorsi[i] = 0.0;
-            } else {
-                // Rocker 3 (`0.36..0.50`): Forefoot MTP pivot heel-lift (`-18°` plantarflexion + `+24°` toe dorsi).
-                let u = smoothstep01(0.36, 0.50, ph);
-                let plantar = (18.0_f32 + 5.0 * sp).to_radians() * u * blend;
-                world_ankle_dorsi[i] = slope_pitch * (1.0 - u) - plantar;
-                mtp_toe_dorsi[i] = (24.0_f32 + 6.0 * sp).to_radians() * u * blend;
-                rocker3_ankle_lift[i] = forefoot_len * plantar.sin();
-            }
-
-            // LOD1 analytic leg matching exact stance sweep (thigh sweeps forward -> backward;
-            // knee stays softly extended with subtle loading response `~4°..13°`, NEVER high kick!).
-            let stance_u = ph * 2.0; // 0 -> 1
-            let thigh_amp = (0.38 + 0.16 * sp).clamp(0.30, 0.58);
-            lod1_hip_pitch[i] = (1.0 - 2.0 * stance_u) * thigh_amp * blend;
-            let load_bump = (PI * stance_u).sin() * 0.14;
-            let pre_swing = smoothstep01(0.36, 0.50, ph) * 0.30;
-            lod1_knee_flex[i] = (0.045 + (load_bump + pre_swing) * blend).clamp(0.03, 0.60);
+    let blend = state.movement_weight(is_moving);
+    let w_idle = 1. - blend;
+    let sp = state.sprint_01.clamp(0., 1.);
+    let phases = state.phase_pair();
+    let steps = state.foot_stations(is_moving);
+    let foot_fwd = steps.map(|p| p.x);
+    let mut foot_lift = steps.map(|p| p.y * hs);
+    let stance_weight = phases.map(|phase| {
+        if phase < stride::support_fraction(sp) {
+            0.94
         } else {
-            // SWING (`0.50..1.00`): Lifted foot advances FORWARD `-reach -> +reach` via minimum-jerk arc!
-            let t = (ph - 0.50) * 2.0; // 0 -> 1
-            let min_jerk = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t);
-            let fwd = (-reach + (2.0 * reach) * min_jerk) * blend;
-            let lift = (PI * t).sin().powf(1.55) * swing_lift_amp * blend;
-            foot_fwd[i] = fwd;
-            foot_lift[i] = lift;
-            stance_weight[i] = 0.15;
-
-            // Smooth ankle transition from push-off plantarflexion -> mid-swing clearance dorsiflexion -> heel-strike prep!
-            if t < 0.25 {
-                let u = smoothstep01(0.0, 0.25, t);
-                let plantar = (18.0_f32 + 5.0 * sp).to_radians() * (1.0 - u) * blend;
-                world_ankle_dorsi[i] = -plantar + 4.0_f32.to_radians() * u * blend;
-                mtp_toe_dorsi[i] = (24.0_f32 * (1.0 - u)).to_radians() * blend;
-            } else {
-                let u = smoothstep01(0.25, 1.0, t);
-                world_ankle_dorsi[i] =
-                    (4.0_f32 + 6.0 * u).to_radians() * blend + slope_pitch * u * blend;
-                mtp_toe_dorsi[i] = 0.0;
-            }
-
-            // LOD1 analytic swing leg: thigh swings backward -> forward, knee peaks at `~60°` (`1.05 rad`) at `ph = 0.68` (`t = 0.36`)!
-            let thigh_amp = (0.38 + 0.16 * sp).clamp(0.30, 0.58);
-            lod1_hip_pitch[i] = (-1.0 + 2.0 * min_jerk) * thigh_amp * blend;
-            let knee_peak = if state.climbing_stairs {
-                1.28
-            } else {
-                0.98 + 0.24 * sp
-            };
-            // Asymmetric bell peaking near `t = 0.36` (`ph = 0.68`).
-            let swing_bell = if t < 0.36 {
-                let u = t / 0.36;
-                (u * PI * 0.5).sin()
-            } else {
-                let u = (t - 0.36) / 0.64;
-                (u * PI * 0.5).cos().powf(1.25)
-            };
-            lod1_knee_flex[i] =
-                (0.06 + (0.28 * (1.0 - t) + knee_peak * swing_bell) * blend).clamp(0.04, 1.38);
+            0.15
         }
-    }
+    });
+    let rocker = stride::Rocker::new(phases, sp, blend, pitch);
+    let world_ankle_dorsi = rocker.angles();
+    let rocker3_ankle_lift = rocker
+        .roll
+        .map(|a| (-a).max(0.).sin() * (0.135 + footwear_sole_m * 0.15) * hs);
 
     // Turn-in-place 2-beat pivot footstep (`0.38 s`): outside foot lifts 4 cm in beat 1, trailing foot closes in beat 2.
     if state.pivot_active && w_idle > 0.5 {
@@ -971,36 +928,27 @@ pub fn evaluate_unified_locomotion(
             let u = pt * 2.0;
             let arc = (PI * u).sin();
             foot_lift[outside] = foot_lift[outside].max(0.042 * hs * arc * w_idle);
-            lod1_knee_flex[outside] = lod1_knee_flex[outside].max(0.28 * arc * w_idle);
         } else {
             let u = (pt - 0.5) * 2.0;
             let arc = (PI * u).sin();
             foot_lift[inside] = foot_lift[inside].max(0.032 * hs * arc * w_idle);
-            lod1_knee_flex[inside] = lod1_knee_flex[inside].max(0.22 * arc * w_idle);
         }
     }
 
-    // M6: Smooth `-cos(2*tau)` pelvis vault (peak at mid-stance `0.25/0.75`, trough at double-support `0.0/0.5`).
-    let tau = state.stride_phase * TAU;
-    let (tau_sin, tau_cos) = tau.sin_cos();
-    let pelvis_vault_y = -(2.0 * tau).cos() * (0.020 + 0.008 * sp) * hs * blend;
+    let shoulders = stride::Shoulders::at(
+        state.stride_phase,
+        stride::swing_weight(blend, state.speed_mps),
+        sp,
+    );
+    let side = state.idle_weight_side.clamp(-1., 1.);
 
-    // M4: Contrapposto idle weight shift (`+2.0 cm` over loaded leg, `+3.0°` hip tilt, `-2.4°` spine counter-tilt).
-    let side = state.idle_weight_side.clamp(-1.0, 1.0);
-    let walk_sway_x = tau_sin * (0.022 + 0.005 * sp) * hs * blend;
-    let idle_sway_x = side * 0.020 * hs * w_idle;
-    let pelvis_sway_x = walk_sway_x + idle_sway_x;
-
-    // M6: Correct-sign axial counter-twist (`-cos(tau)` advances LEFT hip at `phase = 0` when LEFT leg is forward!).
-    // P26: Layer anticipatory C2-quintic narrow-passage shoulder turn-in (`±14–22°`) onto `thorax_yaw`.
+    // Keep anticipatory passage turns separate from the walking rhythm.
     let narrow_passage_shoulder_yaw = compute_narrow_passage_shoulder_yaw(
         state.passage_width_m,
         state.passing_lateral_gap_m,
         state.passing_side_sign,
         state.passing_approach_01,
     );
-    let pelvis_yaw = -tau_cos * (0.062 + 0.024 * sp) * blend;
-    let thorax_yaw = tau_cos * (0.078 + 0.030 * sp) * blend + narrow_passage_shoulder_yaw;
 
     // P26: Acceleration forward trunk lean, damped stop-settle torso rebound, and wind-angled
     // umbrella canopy tilt applied strictly to pelvis/spine/prop (NEVER root Transform!).
@@ -1011,50 +959,31 @@ pub fn evaluate_unified_locomotion(
         state.wind_local_xz,
         state.holding_umbrella,
     );
-    let sprint_lean = (0.028 + 0.11 * sp) * blend;
+    let sprint_lean = (0.028 + 0.11 * sp + state.grade.trunk_pitch()) * blend;
     let pelvis_pitch_lean = (dynamics_overlay.pitch_rad + sprint_lean * 0.65).clamp(-0.14, 0.24);
     let corner_bank =
         (-state.yaw_vel_rps * state.speed_mps.clamp(0.0, 6.0) * 0.024).clamp(-0.12, 0.12) * blend;
-    let pelvis_roll = side * 0.052 * w_idle + corner_bank * 0.45;
-    let spine_roll =
-        -side * 0.042 * w_idle + corner_bank * 0.55 + dynamics_overlay.wind_trunk_roll_rad;
+    let pelvis = stride::Pelvis::at(state.stride_phase, sp, blend, side, corner_bank * 0.45);
+    let pelvis_roll = pelvis.roll;
+    let pelvis_yaw = pelvis.yaw;
+    let thorax_yaw = shoulders.yaw - pelvis_yaw + narrow_passage_shoulder_yaw;
+    let pelvis_sway_x = pelvis.sway;
+    let pelvis_vault_y = pelvis.vault;
+    let spine_roll = shoulders.roll - side * 0.042 * w_idle
+        + corner_bank * 0.55
+        + dynamics_overlay.wind_trunk_roll_rad;
 
     // M4: 0.24 Hz ribcage + `+1.6°` clavicle/shoulder breathing.
     let breath_wave = (TAU * 0.24 * time_s).sin();
     let breath_pitch = breath_wave * 0.026;
     let clavicle_breath_lift = (0.016 + breath_wave * 0.028).max(-0.015);
 
-    // M6: Opposite arm swing + `35°` (`0.61 rad`) phase-lagged forearm pendulum.
-    let arm_amp = (0.30 + 0.26 * sp) * blend;
-    let arm_swing = [-tau_cos * arm_amp, tau_cos * arm_amp];
-    let lag_cos = (tau - 0.61).cos();
-    let forearm_lag_flex = [
-        (-lag_cos).max(0.0) * (0.24 + 0.28 * sp) * blend,
-        lag_cos.max(0.0) * (0.24 + 0.28 * sp) * blend,
-    ];
-
-    // M4: Narrow contrapposto idle stance (`-0.055 rad` inward thigh adduction -> ~18 cm heel spacing)
-    // + soft `~10°` unloaded knee break (`~2.5°` loaded leg, NEVER `24–27°` crouch!).
-    let left_unloaded = (-side).max(0.0);
-    let right_unloaded = side.max(0.0);
-    let idle_thigh_splay = [
-        (-0.055 + 0.030 * left_unloaded) * w_idle,
-        (-0.055 + 0.030 * right_unloaded) * w_idle,
-    ];
-    let idle_knee_break = [
-        (0.044 + 0.130 * left_unloaded) * w_idle,
-        (0.044 + 0.130 * right_unloaded) * w_idle,
-    ];
-    // Blend unloaded knee softness into LOD1 legs when standing idle.
-    for i in 0..2 {
-        lod1_knee_flex[i] = lod1_knee_flex[i] * blend + idle_knee_break[i];
-        lod1_hip_pitch[i] = lod1_hip_pitch[i] * blend + idle_knee_break[i] * 0.48;
-    }
-
-    // M4: Natural relaxed idle arms (`arm_adduct = 0.685` -> `~5.7°` from vertical, clearing A-pose flare!).
-    let idle_arm_adduct = [0.685 - breath_wave * 0.014, 0.682 - breath_wave * 0.014];
-    let idle_arm_pitch = [0.022, 0.040];
-    let idle_elbow_flex = [0.235, 0.275];
+    // World travel already reflects the resident's height. Undo actor
+    // scale exactly once, before converting to the shared bind pose.
+    let targets = std::array::from_fn(|i| Vec2::new(foot_fwd[i], ground[i] + foot_lift[i]) / hs);
+    let (support_dy, legs) = pelvis.plant(targets, rocker);
+    let [hip_pitch, knee_flex, mtp_toe_dorsi, hip_splay] =
+        [0, 1, 3, 4].map(|component| legs.map(|l| l[component]));
 
     // M4 + P26: Eye-lead stochastic micro-glances, layered with crosswalk curb-pause look-left-right
     // saccades (`character_gaze::attention_with_curb_scan`) when approaching a curb.
@@ -1099,19 +1028,15 @@ pub fn evaluate_unified_locomotion(
         spine_roll,
         breath_pitch,
         clavicle_breath_lift,
-        arm_swing,
-        forearm_lag_flex,
-        idle_thigh_splay,
-        idle_knee_break,
-        idle_arm_adduct,
-        idle_arm_pitch,
-        idle_elbow_flex,
+        hip_splay,
+        support_dy,
         eye_glance_yaw,
         eye_glance_pitch,
         head_glance_yaw,
         head_glance_pitch,
-        lod1_hip_pitch,
-        lod1_knee_flex,
+        neck_balance: Vec2::new(shoulders.head_yaw(), shoulders.head_roll()),
+        hip_pitch,
+        knee_flex,
         foot_ground_roll: state.foot_ground_roll,
         heel_strike_events: state.heel_strike_events,
         toe_off_events: state.toe_off_events,
@@ -1387,6 +1312,34 @@ pub fn solve_npc_driver_steering_cc0_arms(
 // M6: Zero-Alloc `C^2` Bollo Quintic `PostureInertializer` Component Wrapper
 // ============================================================================
 
+/// The player and the cast retain offsets for the very same joints.
+pub(crate) const INERTIAL_JOINTS: [Cc0BoneRole; POSTURE_INERTIAL_BONE_COUNT] = [
+    Cc0BoneRole::Hips,
+    Cc0BoneRole::Spine,
+    Cc0BoneRole::Spine1,
+    Cc0BoneRole::ChestOrSpine2,
+    Cc0BoneRole::LClavicle,
+    Cc0BoneRole::RClavicle,
+    Cc0BoneRole::Neck,
+    Cc0BoneRole::Head,
+    Cc0BoneRole::LThigh,
+    Cc0BoneRole::RThigh,
+    Cc0BoneRole::LShin,
+    Cc0BoneRole::RShin,
+    Cc0BoneRole::LFoot,
+    Cc0BoneRole::RFoot,
+    Cc0BoneRole::LToe,
+    Cc0BoneRole::RToe,
+    Cc0BoneRole::LUpperArm,
+    Cc0BoneRole::RUpperArm,
+    Cc0BoneRole::LForearm,
+    Cc0BoneRole::RForearm,
+    Cc0BoneRole::LHand,
+    Cc0BoneRole::RHand,
+    Cc0BoneRole::Jaw,
+    Cc0BoneRole::Eye,
+];
+
 /// Map a canonical CC0 bone role onto its fixed slot (`0..24`) in `PostureInertializer`.
 #[inline]
 pub(crate) const fn posture_inertial_slot(role: Cc0BoneRole) -> Option<usize> {
@@ -1547,7 +1500,17 @@ impl ActorPostureInertializer {
             std::array::from_fn(|i| target_bones[i].normalize().to_array());
 
         if posture_id != self.inner.active_posture_id {
-            let dur = posture_transition_duration_s(self.inner.active_posture_id, posture_id);
+            let from = self.inner.active_posture_id;
+            let dur = posture_transition_duration_s(from, posture_id);
+            // Walking, running and shifting weight already ease through the
+            // stride solver. Another root or leg offset would drag a planted
+            // shoe. Keep arm follow-through and full-body sit/stand blends.
+            let supported = |id: u16| matches!(id & 63, 1..=5);
+            if supported(from) && supported(posture_id) {
+                self.prev_hips_pos = target_hips_arr;
+                self.prev_bones_xyzw[0] = target_xyzw[0];
+                self.prev_bones_xyzw[8..16].copy_from_slice(&target_xyzw[8..16]);
+            }
             self.inner.trigger_transition_xyzw(
                 posture_id,
                 self.prev_hips_pos,
@@ -2345,6 +2308,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_change_of_gait_preserves_support_but_allows_the_hands_to_follow() {
+        let mut blend = ActorPostureInertializer::default();
+        let mut rest = [Quat::IDENTITY; POSTURE_INERTIAL_BONE_COUNT];
+        let pose_id = |p| posture_state_id(p, SkuGestureKind::None, false);
+        blend.evaluate_and_blend(pose_id(ActorPosture::IdleRelaxed), 0.016, Vec3::ZERO, &rest);
+        for (posture, angle) in [
+            (ActorPosture::WalkNatural, 0.5),
+            (ActorPosture::StrutBrisk, 0.9),
+            (ActorPosture::IdleRelaxed, -0.12),
+        ] {
+            let root = Vec3::Y * 0.06 * angle;
+            rest.fill(Quat::from_rotation_x(angle));
+            let (hips, out) = blend.evaluate_and_blend(pose_id(posture), 0.016, root, &rest);
+            assert!(hips.distance(root) < 1e-6);
+            for (i, role) in INERTIAL_JOINTS.into_iter().enumerate() {
+                assert_eq!(posture_inertial_slot(role), Some(i));
+                let error = out[i].angle_between(rest[i]);
+                if matches!(i, 0 | 8..=15) {
+                    assert!(error < 0.002);
+                }
+                if matches!(role, Cc0BoneRole::LHand | Cc0BoneRole::RHand) {
+                    assert!(error > 0.02);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_contact_supersedes_the_free_blend_and_seeds_the_departure() {
         let mut blend = ActorPostureInertializer::default();
         let rest = [Quat::IDENTITY; POSTURE_INERTIAL_BONE_COUNT];
@@ -2392,7 +2383,7 @@ mod tests {
             p1.foot_fwd[0]
         );
         assert!(
-            p1.lod1_hip_pitch[0] < p0.lod1_hip_pitch[0],
+            p1.hip_pitch[0] < p0.hip_pitch[0],
             "M1 LOD1: planted thigh must sweep backward"
         );
 
@@ -2415,10 +2406,10 @@ mod tests {
             s1.foot_fwd[0]
         );
         assert!(
-            s0.lod1_knee_flex[0] > p0.lod1_knee_flex[0] + 0.40,
+            s0.knee_flex[0] > p0.knee_flex[0] + 0.40,
             "M1 LOD1: swing knee ({}) must flex far deeper than stance knee ({})",
-            s0.lod1_knee_flex[0],
-            p0.lod1_knee_flex[0]
+            s0.knee_flex[0],
+            p0.knee_flex[0]
         );
     }
 
@@ -2487,6 +2478,30 @@ mod tests {
             (travel - expected).abs() < 1e-4,
             "M3: stance sweep {travel:.4} must equal 0.49*stride {expected:.4} (0% slip)"
         );
+
+        // Short shoes on stairs used to drive three different lengths
+        // for the clock, terrain contact and visible stride.
+        for (speed, scale, shoes, stairs) in [
+            (0.48, 0.72, 0.75, true),
+            (0.44, 0.8, 0.80, false),
+            (3.2, 1.18, 1.15, false),
+        ] {
+            let mut step = ActorLocomotionState::new(29, scale);
+            step.speed_mps = speed;
+            step.gait_blend = 1.;
+            step.stride_phase = 0.1;
+            step.sprint_01 = ((speed - 1.85) / 1.55).clamp(0., 1.);
+            step.stride_len_m =
+                ActorLocomotionState::stride_length_for_speed(speed, scale, shoes, stairs);
+            let before = step.foot_stations(true)[0].x;
+            let dt = 1. / 60.;
+            step.advance(speed, 0., dt, scale, shoes, stairs);
+            let travel = before - step.foot_stations(true)[0].x;
+            assert!(
+                (travel - speed * dt).abs() < 1e-5,
+                "{travel}m at {speed} m/s"
+            );
+        }
     }
 
     #[test]
@@ -2554,13 +2569,19 @@ mod tests {
             "M6: leading L hip must twist forward (pelvis_yaw<0) with opposing thorax_yaw>0"
         );
 
-        // M4: Contrapposto idle clears A-pose flare (`arm_adduct >= 0.66`) & never crouches knees (`< 12°`).
+        // Check the unloaded knee under either weight shift.
         loco.gait_blend = 0.0;
         loco.speed_mps = 0.0;
-        let idle = evaluate_unified_locomotion(&loco, 0.0, 1.0, 0.0713, false);
-        assert!(idle.idle_arm_adduct[0] >= 0.66 && idle.idle_arm_adduct[1] >= 0.66);
-        assert!(idle.idle_knee_break[0].to_degrees() < 12.0);
-        assert!(idle.idle_knee_break[1].to_degrees() < 12.0);
+        for side in [-1., 0., 1.] {
+            loco.idle_weight_side = side;
+            let idle = evaluate_unified_locomotion(&loco, 0., 1., 0.0713, false);
+            assert!(
+                idle.knee_flex.iter().all(|k| k.to_degrees().abs() < 12.),
+                "{} {:?}",
+                side,
+                idle.knee_flex
+            );
+        }
     }
 
     #[test]
@@ -2594,6 +2615,41 @@ mod tests {
         assert!(dome.attribute(Mesh::ATTRIBUTE_POSITION).is_some());
         assert!(dome.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
         assert_eq!(dome.count_vertices(), 17);
+    }
+
+    #[test]
+    fn contact_triggers_follow_the_rendered_foot_through_walk_run_transitions() {
+        let mut gait = ActorLocomotionState::new(57, 1.);
+        gait.stride_phase = 0.;
+        gait.gait_blend = 1.;
+        let mut toes = [0; 2];
+        for (speed, dt) in [(1.35, 1. / 30.), (3.4, 1. / 60.), (1.6, 1. / 45.)] {
+            for _ in 0..120 {
+                let before = gait.foot_stations(true);
+                let previous = gait.phase_pair();
+                let release = stride::support_fraction(gait.sprint_01);
+                gait.advance(speed, 0., dt, 1., 1., false);
+                let after = gait.foot_stations(true);
+                let current = gait.phase_pair();
+                for (i, trigger) in gait.footfall_contact_triggers().iter().enumerate() {
+                    let takeoff = before[i].y == 0. && after[i].y > 0.;
+                    assert_eq!(
+                        trigger.toe_off, takeoff,
+                        "{speed} m/s leg {i} {previous:?} -> {current:?}"
+                    );
+                    assert_eq!(trigger.heel_strike, current[i] < previous[i]);
+                    if takeoff {
+                        toes[i] += 1;
+                        let t = trigger.subframe_t;
+                        let ph = previous[i] + t * (current[i] - previous[i]);
+                        let edge =
+                            release + t * (stride::support_fraction(gait.sprint_01) - release);
+                        assert!((ph - edge).abs() < 1e-5);
+                    }
+                }
+            }
+        }
+        assert!(toes.into_iter().all(|n| n >= 8));
     }
 
     #[test]

@@ -146,6 +146,40 @@ impl ClothingState {
     }
 }
 
+/// What the user of a working shower has on their body. The selected
+/// outfit stays put while it is set aside. Losing the fixture releases
+/// this temporary state, including on interruption or after a restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowerPhase {
+    Undressing,
+    Entering,
+    Rinsing,
+    Leaving,
+    Dressing,
+}
+
+impl ShowerPhase {
+    /// Boundaries in the actual interval between claiming the fitting
+    /// and the final tick. Read both ends from the same clock.
+    pub const CHANGE: f32 = 0.08;
+    pub const WATER: f32 = 0.32;
+
+    pub fn at(fraction: f32) -> Self {
+        let edge = fraction.min(1. - fraction);
+        match (edge, fraction < 0.5) {
+            (t, true) if t < Self::CHANGE => Self::Undressing,
+            (t, false) if t < Self::CHANGE => Self::Dressing,
+            (t, true) if t < Self::WATER => Self::Entering,
+            (t, false) if t < Self::WATER => Self::Leaving,
+            _ => Self::Rinsing,
+        }
+    }
+
+    pub fn wearing_wrap(self) -> bool {
+        matches!(self, Self::Entering | Self::Rinsing | Self::Leaving)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AtomicKind {

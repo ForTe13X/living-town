@@ -31,14 +31,15 @@ use worldgen::{
 #[derive(Message)]
 pub(crate) struct ResidentFootfall(pub Cue);
 
-/// Explicit world-space spatialized per-SKU interaction cue (`#660` Track C).
-/// `world_pos` is render-local 3D position (matching `GlobalTransform::translation()`),
-/// routed directly into HRTF pinna-elevation & coupled-aperture reverb without `estimate_cue_world_pos`.
+/// An interaction source relative to the render origin. Height is relative
+/// to the listener's floor, including any change in terrain elevation.
+/// Transmission covers barriers only. The mixer handles distance and panning.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct SpatialInteractionCue {
     pub cue: Cue,
     pub world_pos: Vec3,
     pub enclosure: Option<f32>,
+    pub transmission: f32,
 }
 
 /// Retain the simulation's last custody observation independently of camera cutaways.
@@ -175,8 +176,12 @@ pub(crate) fn household_step(
     }
     let alternate = (at.x ^ at.y) & 1 != 0;
     Some(
-        Cue::step(world.tile(at).terrain, person.at.level, alternate)
-            .on_surface(carpet().then_some("Carpet"), alternate),
+        Surface::at(
+            world.tile(at).terrain,
+            person.at.level,
+            carpet().then_some("Carpet"),
+        )
+        .step(alternate),
     )
 }
 
@@ -293,16 +298,21 @@ pub(crate) fn spatial_pan_gains(
     let gr = att * (0.5 * (1.0 + pan)).sqrt();
     (pan, att, gl, gr)
 }
+mod foley;
+mod kitchen;
+mod water;
+pub use foley::{Ambience, Surface};
+pub use kitchen::Kitchen;
+pub use water::Wash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cue {
-    Wood(bool),
-    Paved(bool),
-    Earth(bool),
-    Gravel(bool),
-    Metal(bool),
-    Carpet(bool),
-    Ceramic(bool),
+    Step {
+        surface: Surface,
+        right: bool,
+        second: bool,
+    },
+    BallBounce,
     Open,
     Close,
     ShuttleDoor {
@@ -364,7 +374,8 @@ pub enum Cue {
     CutleryClink,
     MugSip,
     BrushTeeth,
-    ShowerSpray,
+    Wash(Wash),
+    Kitchen(Kitchen),
     ToiletFlush,
     ClothRustle,
     PageTurn,
@@ -373,12 +384,7 @@ pub enum Cue {
     UiConfirm,
     TradeChime,
     DialogueMurmur,
-    AmbientRain {
-        indoor: bool,
-    },
-    AmbientDawnBirds,
-    AmbientWind,
-    AmbientNightCrickets,
+    Ambience(Ambience, u8),
     /// `v50` procedural `48 kHz` 5-stem harmonic adaptive music bed routed through `VenueMixerPreset`
     /// LPF + 4-channel Hadamard FDN reverb (`venue_idx: 0..8`, `mood_idx: 0..4`).
     AdaptiveMusicBed {
@@ -397,50 +403,48 @@ pub enum Cue {
 }
 
 impl Cue {
-    pub(crate) fn step(terrain: Terrain, level: i8, alternate: bool) -> Self {
-        if level != 0 || terrain == Terrain::Floor {
-            return Self::Wood(alternate);
+    pub(crate) fn explorer_step(world: &Sandbox, alternate: bool) -> Self {
+        if let Some(floor) = crate::assembly_view::non_grid::town_floor_surface(world) {
+            return Surface::town(floor).step(alternate);
         }
-        match terrain {
-            Terrain::Pavement | Terrain::Road | Terrain::Bridge | Terrain::Rock => {
-                Self::Paved(alternate)
-            }
-            _ => Self::Earth(alternate),
-        }
+        Surface::at(
+            world.tile(world.player()).terrain,
+            world.player_level(),
+            world
+                .on_service_roof()
+                .then_some("Concrete")
+                .or_else(|| world.pottery_step_surface())
+                .or_else(|| world.rear_shop_surface())
+                .or_else(|| world.clinical_step_surface())
+                .or_else(|| world.cinema_step_surface())
+                .or_else(|| world.works_step_surface())
+                .or_else(|| world.mill_step_surface())
+                .or_else(|| crate::subway::step_surface(world))
+                .or_else(|| world.gallery_motel_step_surface())
+                .or_else(|| {
+                    use worldgen::{RoomKind, storeys::FloorCellKind};
+                    match world
+                        .active_interior()?
+                        .floor(world.player_level())?
+                        .cell(world.player())?
+                    {
+                        FloorCellKind::Room(
+                            RoomKind::Bath | RoomKind::Kitchen | RoomKind::Reception,
+                        ) => Some("Ceramic"),
+                        _ => None,
+                    }
+                }),
+        )
+        .step(alternate)
     }
 
     pub(crate) fn samples(self) -> &'static [i16] {
         pcm_bank().pcm(self, 0)
     }
-
-    pub(crate) fn on_surface(self, surface: Option<&str>, alternate: bool) -> Self {
-        match surface {
-            Some("Gravel") => Self::Gravel(alternate),
-            Some("Metal") => Self::Metal(alternate),
-            Some("Carpet") => Self::Carpet(alternate),
-            Some("Ceramic") => Self::Ceramic(alternate),
-            Some("Concrete") => Self::Paved(alternate),
-            Some("Wood") => Self::Wood(alternate),
-            _ => self,
-        }
-    }
 }
 
-const ALL: [Cue; 76] = [
-    Cue::Wood(false),
-    Cue::Wood(true),
-    Cue::Paved(false),
-    Cue::Paved(true),
-    Cue::Earth(false),
-    Cue::Earth(true),
-    Cue::Gravel(false),
-    Cue::Gravel(true),
-    Cue::Metal(false),
-    Cue::Metal(true),
-    Cue::Carpet(false),
-    Cue::Carpet(true),
-    Cue::Ceramic(false),
-    Cue::Ceramic(true),
+const ALL: [Cue; 62] = [
+    Cue::BallBounce,
     Cue::Open,
     Cue::Close,
     Cue::ShuttleDoor { opening: true },
@@ -490,7 +494,6 @@ const ALL: [Cue; 76] = [
     Cue::CutleryClink,
     Cue::MugSip,
     Cue::BrushTeeth,
-    Cue::ShowerSpray,
     Cue::ToiletFlush,
     Cue::ClothRustle,
     Cue::PageTurn,
@@ -505,21 +508,20 @@ const ALL: [Cue; 76] = [
     Cue::FoliagePetalRustle,
 ];
 
-const DRY_ONLY_EXTRAS: [Cue; 9] = [
+const DRY_ONLY_EXTRAS: [Cue; 4] = [
     Cue::UiTick,
     Cue::UiConfirm,
     Cue::TradeChime,
     Cue::DialogueMurmur,
-    Cue::AmbientRain { indoor: false },
-    Cue::AmbientRain { indoor: true },
-    Cue::AmbientDawnBirds,
-    Cue::AmbientWind,
-    Cue::AmbientNightCrickets,
 ];
 
 fn cues() -> impl Iterator<Item = Cue> {
     ALL.into_iter()
+        .chain(foley::steps())
+        .chain(Wash::ALL.map(Cue::Wash))
+        .chain(Kitchen::ALL.map(Cue::Kitchen))
         .chain(DRY_ONLY_EXTRAS)
+        .chain(Ambience::sections())
         .chain(
             [
                 TelevisionChannel::Weather,
@@ -547,10 +549,7 @@ fn is_dry_only(cue: Cue) -> bool {
             | Cue::UiConfirm
             | Cue::TradeChime
             | Cue::DialogueMurmur
-            | Cue::AmbientRain { .. }
-            | Cue::AmbientDawnBirds
-            | Cue::AmbientWind
-            | Cue::AmbientNightCrickets
+            | Cue::Ambience(..)
             | Cue::AdaptiveMusicBed { .. }
     )
 }
@@ -595,6 +594,7 @@ impl SampleBank {
     }
     fn normalize_cue_key(cue: Cue) -> Cue {
         match cue {
+            Cue::Ambience(kind, section) => Cue::Ambience(kind, section % Ambience::COUNT),
             Cue::Broadcast(station, gain) => Cue::Broadcast(station, gain.clamp(1, 10)),
             Cue::UprightPiano { note, gain } => Cue::UprightPiano {
                 note: note % 8,
@@ -661,11 +661,10 @@ impl SampleBank {
     }
 }
 
-/// Heavy `48 kHz` cues (`AdaptiveMusicBed`, `AmbientRain`) that are ALWAYS synthesized
-/// asynchronously on `AsyncComputeTaskPool` so main-thread `dispatch` never stalls `140–225 ms`.
+/// Procedural music remains on the compute pool. Environment sounds are now decoded.
 #[inline]
 pub(crate) const fn is_heavy_async_cue(cue: Cue) -> bool {
-    matches!(cue, Cue::AdaptiveMusicBed { .. } | Cue::AmbientRain { .. })
+    matches!(cue, Cue::AdaptiveMusicBed { .. })
 }
 
 /// Cap on synchronous cold `OnceLock` synthesis of non-heavy short cues per frame in `dispatch`.
@@ -791,6 +790,27 @@ fn friction(out: &mut [i32], strokes: &[(u32, usize, usize, f32, f32)]) {
 }
 
 fn synthesize(cue: Cue) -> Vec<i16> {
+    match cue {
+        Cue::Step {
+            surface,
+            right,
+            second,
+        } => return foley::step(surface, right, second),
+        Cue::Ambience(kind, section) => return kind.pcm(section),
+        Cue::Wash(part) => return foley::wash(part),
+        Cue::Kitchen(part) => return foley::kitchen(part),
+        Cue::PanSizzle => return foley::kitchen(Kitchen::FryB),
+        Cue::CutleryClink => return foley::kitchen(Kitchen::SpoonB),
+        Cue::Open | Cue::Close => return foley::door(cue == Cue::Close),
+        Cue::ClinicalStep(right) => {
+            let mut shoe = foley::step(Surface::Ceramic, right, false);
+            for sample in &mut shoe {
+                *sample /= 3;
+            }
+            return shoe;
+        }
+        _ => {}
+    }
     if let Cue::Broadcast(station, gain) = cue {
         return super::television::station_audio(station, gain);
     }
@@ -808,20 +828,9 @@ fn synthesize(cue: Cue) -> Vec<i16> {
     let mut out = vec![
         0;
         RATE_SCALE
-            * if matches!(
-                cue,
-                Cue::AmbientRain { .. }
-                    | Cue::AmbientDawnBirds
-                    | Cue::AmbientWind
-                    | Cue::AmbientNightCrickets
-            ) {
-                33_600
-            } else if matches!(cue, Cue::RailRoll | Cue::AirportShuttleRoll) {
+            * if matches!(cue, Cue::RailRoll | Cue::AirportShuttleRoll) {
                 32_000
-            } else if matches!(
-                cue,
-                Cue::ShowerSpray | Cue::ToiletFlush | Cue::CoffeeBrew | Cue::PanSizzle
-            ) {
+            } else if matches!(cue, Cue::ToiletFlush | Cue::CoffeeBrew) {
                 24_000
             } else if matches!(cue, Cue::LaundryDrive { .. }) {
                 21_600
@@ -1006,10 +1015,16 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 impact(&mut out, start + 270, 230, hz + 420, 6, 62);
             }
         }
-        Cue::ClinicalStep(alt) => {
-            // Soft sole on a washable floor, with separate heel and toe contacts.
-            impact(&mut out, 0, 1710, 128 + 9 * u32::from(alt), 16, 64);
-            impact(&mut out, 530 + 75 * usize::from(alt), 930, 309, 7, 78);
+        Cue::ClinicalStep(_)
+        | Cue::Step { .. }
+        | Cue::Open
+        | Cue::Close
+        | Cue::Wash(_)
+        | Cue::Kitchen(_)
+        | Cue::PanSizzle
+        | Cue::CutleryClink
+        | Cue::Ambience(..) => {
+            unreachable!()
         }
         Cue::ClinicalPacket => {
             // A small wrapped dressing brushes the hand and its support.
@@ -1121,56 +1136,15 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             impact(&mut out, 32, 2290, 1469, 9, 6);
             impact(&mut out, 130, 1180, 2183, 4, 9);
         }
-        Cue::Wood(alt) | Cue::Paved(alt) | Cue::Earth(alt) => {
-            let (hz, grit, length) = match cue {
-                Cue::Wood(_) => (74, 24, 3400),
-                Cue::Paved(_) => (155, 68, 2100),
-                _ => (52, 91, 2550),
-            };
-            impact(&mut out, 0, length, hz + 9 * u32::from(alt), 47, grit);
-            impact(
-                &mut out,
-                750 + 90 * usize::from(alt),
-                1500,
-                hz + 72,
-                19,
-                grit + 3,
-            );
-        }
-        Cue::Open => {
-            impact(&mut out, 0, 1050, 695, 55, 32);
-            impact(&mut out, 1170, 3400, 245, 33, 68);
-        }
-        Cue::Gravel(alt) => {
-            // The sole compresses the loose surface, then displaces several grains.
-            let shift = 13 * u32::from(alt);
-            impact(&mut out, 0, 2450, 71 + shift, 36, 85);
-            for (at, hz) in [(180, 345), (481, 557), (816, 417), (1194, 687)] {
-                impact(&mut out, at, 620, hz + shift, 13, 91);
-            }
-        }
-        Cue::Metal(alt) | Cue::Ceramic(alt) => {
-            let (hz, ring, duration) = if matches!(cue, Cue::Metal(_)) {
-                (238, 737, 3930)
-            } else {
-                (191, 892, 1540)
-            };
-            impact(&mut out, 0, 1900, hz + 11 * u32::from(alt), 43, 48);
-            impact(&mut out, 95, duration, ring + 17 * u32::from(alt), 17, 9);
-        }
-        Cue::Carpet(alt) => {
-            impact(&mut out, 0, 1670, 48 + 5 * u32::from(alt), 24, 65);
-            impact(&mut out, 630, 920, 114, 11, 78);
+        Cue::BallBounce => {
+            impact(&mut out, 0, 3390, 92, 32, 14);
+            impact(&mut out, 30, 890, 422, 12, 36);
         }
         Cue::MetalStairs => {
             for (i, hz) in [228, 261, 237].into_iter().enumerate() {
                 impact(&mut out, 2950 * i, 2050, hz, 41, 44);
                 impact(&mut out, 2950 * i + 90, 3150, hz * 3 + 17, 16, 12);
             }
-        }
-        Cue::Close => {
-            impact(&mut out, 0, 4000, 84, 72, 20);
-            impact(&mut out, 680, 1200, 572, 51, 39);
         }
         Cue::LoadingShutter { opening } => {
             impact(&mut out, 0, 3100, 88, 39, 24);
@@ -1228,28 +1202,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 );
             }
         }
-        Cue::PanSizzle => {
-            // Crisp filtered skillet crackle + warm cast-iron hiss envelope.
-            let mut rng = 0x51A2_7E11_u32;
-            let len = out.len();
-            let fade_lim = 3_200 * RATE_SCALE;
-            let mut prev = 0i32;
-            for (i, s) in out.iter_mut().enumerate() {
-                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = ((rng >> 16) as i32) - 32_768;
-                let hp = (white - prev) / 2;
-                prev = white;
-                let env =
-                    (i.min(len - 1 - i).min(fade_lim) as f32 / fade_lim as f32).clamp(0.0, 1.0);
-                let pop = if (rng & 0x1ff) == 0 { 2_200 } else { 0 };
-                *s = ((hp as f32 * 0.048 + pop as f32) * env) as i32;
-            }
-        }
-        Cue::CutleryClink => {
-            // Bright porcelain plate + stainless fork harmonic clink.
-            impact(&mut out, 0, 2_400, 2_340, 18, 12);
-            impact(&mut out, 1_900, 2_100, 1_860, 14, 14);
-        }
         Cue::MugSip => {
             // Soft ceramic set-down + warm sip breath.
             impact(&mut out, 0, 1_800, 620, 15, 34);
@@ -1260,22 +1212,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             for i in 0..5 {
                 let hz = if i % 2 == 0 { 520 } else { 610 };
                 impact(&mut out, i * 2_900, 2_300, hz, 16, 88);
-            }
-        }
-        Cue::ShowerSpray => {
-            // Smooth Hann-windowed warm shower water spray.
-            let mut rng = 0x93C1_40B7_u32;
-            let mut lp = 0i32;
-            let len = out.len();
-            let fade_lim = 4_200 * RATE_SCALE;
-            for (i, s) in out.iter_mut().enumerate() {
-                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = ((rng >> 16) as i32) - 32_768;
-                lp = (lp * 3 + white) / 4;
-                let bp = (white - lp) / 2 + lp / 4;
-                let env =
-                    (i.min(len - 1 - i).min(fade_lim) as f32 / fade_lim as f32).clamp(0.0, 1.0);
-                *s = (bp as f32 * 0.082 * env) as i32;
             }
         }
         Cue::ToiletFlush => {
@@ -1327,84 +1263,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             // Soft friendly two-syllable speech tone.
             impact(&mut out, 0, 2_800, 310, 16, 22);
             impact(&mut out, 3_100, 3_000, 370, 15, 20);
-        }
-        Cue::AmbientRain { indoor } => {
-            // Gentle Hann-windowed rain patter (softer & low-passed indoors behind glass).
-            let mut rng = if indoor {
-                0x62D1_1089_u32
-            } else {
-                0x81B2_3F05_u32
-            };
-            let mut lp = 0i32;
-            let len = out.len();
-            let gain = if indoor { 0.022_f32 } else { 0.036_f32 };
-            let smooth_k = if indoor { 7 } else { 3 };
-            for (i, s) in out.iter_mut().enumerate() {
-                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = ((rng >> 16) as i32) - 32_768;
-                lp = (lp * smooth_k + white) / (smooth_k + 1);
-                let w = 0.5
-                    * (1.0
-                        - (std::f32::consts::TAU * i as f32 / len.saturating_sub(1).max(1) as f32)
-                            .cos());
-                *s = (lp as f32 * gain * w) as i32;
-            }
-        }
-        Cue::AmbientDawnBirds => {
-            // Subtle distant morning bird chirps under a gentle Hann bed.
-            let len = out.len();
-            for &(start, dur, f0, f1) in &[
-                (
-                    4_800usize * RATE_SCALE,
-                    2_800usize * RATE_SCALE,
-                    2_450.0_f32,
-                    3_150.0_f32,
-                ),
-                (9_600 * RATE_SCALE, 2_200 * RATE_SCALE, 2_900.0, 2_380.0),
-                (21_000 * RATE_SCALE, 3_000 * RATE_SCALE, 2_600.0, 3_350.0),
-            ] {
-                let mut ph = 0.0_f32;
-                for j in 0..dur.min(len.saturating_sub(start)) {
-                    let u = j as f32 / dur as f32;
-                    let hz = f0 + (f1 - f0) * (u * std::f32::consts::PI).sin();
-                    ph += std::f32::consts::TAU * hz / RATE as f32;
-                    let env = (u * std::f32::consts::PI).sin().powi(2);
-                    out[start + j] += (ph.sin() * 680.0 * env) as i32;
-                }
-            }
-        }
-        Cue::AmbientWind => {
-            // Very soft low-passed breeze bed outdoors.
-            let mut rng = 0x33A9_F012_u32;
-            let mut lp = 0i32;
-            let len = out.len();
-            for (i, s) in out.iter_mut().enumerate() {
-                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = ((rng >> 16) as i32) - 32_768;
-                lp = (lp * 14 + white) / 15;
-                let w = 0.5
-                    * (1.0
-                        - (std::f32::consts::TAU * i as f32 / len.saturating_sub(1).max(1) as f32)
-                            .cos());
-                *s = (lp as f32 * 0.024 * w) as i32;
-            }
-        }
-        Cue::AmbientNightCrickets => {
-            // Subtle soft evening cricket pulses (4.1 kHz carrier modulated at 18 Hz).
-            let len = out.len();
-            for &(start, dur) in &[
-                (4_000usize * RATE_SCALE, 8_000usize * RATE_SCALE),
-                (17_500 * RATE_SCALE, 9_500 * RATE_SCALE),
-            ] {
-                for j in 0..dur.min(len.saturating_sub(start)) {
-                    let u = j as f32 / dur as f32;
-                    let t = j as f32 / RATE as f32;
-                    let env = (u * std::f32::consts::PI).sin();
-                    let pulse = ((t * 18.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5).powi(2);
-                    let tone = (t * 4_120.0 * std::f32::consts::TAU).sin();
-                    out[start + j] += (tone * pulse * env * 440.0) as i32;
-                }
-            }
         }
         Cue::BottleFizzPour => {
             // Cap pop transient + carbonation fizz hiss + rising resonant bottle-glug sweep.
@@ -1737,6 +1595,16 @@ pub fn classify_live_venue(expedition: &Expedition) -> VenueAcousticClass {
             }
         };
     }
+    if let Some(b) = expedition.world.active_non_grid_building() {
+        use worldgen::regional::NonGridBuildingRole::*;
+        return match b.role().use_on_floor(expedition.world.player_level()) {
+            ResidentialHouse | ApartmentBlock | HotelLodging => VenueAcousticClass::Domestic,
+            DinerCafe | BarLounge => VenueAcousticClass::TavernPub,
+            WorkshopIndustrial | WarehouseDepot => VenueAcousticClass::Atelier,
+            ClinicApothecary | GroceryShop => VenueAcousticClass::MarketHall,
+            CivicHall | CinemaEntertainment => VenueAcousticClass::CathedralCastle,
+        };
+    }
     match expedition.world.active_building_kind() {
         Some(
             BuildingKind::House
@@ -1976,12 +1844,9 @@ pub(crate) fn cue_priority(cue: Cue) -> VoicePriority {
     match cue {
         Cue::UiTick | Cue::UiConfirm | Cue::TradeChime => VoicePriority::Ui,
         Cue::DialogueMurmur => VoicePriority::Dialogue,
-        Cue::AmbientRain { .. }
-        | Cue::AmbientDawnBirds
-        | Cue::AmbientWind
-        | Cue::AmbientNightCrickets
-        | Cue::AdaptiveMusicBed { .. }
-        | Cue::Broadcast(_, _) => VoicePriority::Ambience,
+        Cue::Ambience(..) | Cue::AdaptiveMusicBed { .. } | Cue::Broadcast(_, _) => {
+            VoicePriority::Ambience
+        }
         _ => VoicePriority::Foley,
     }
 }
@@ -2929,19 +2794,67 @@ pub(crate) fn setup(mut commands: Commands) {
     commands.insert_resource(Sounds::default());
 }
 
+/// The existing musical accent lasts 1.4 seconds. Use it at a sustained
+/// scene change, with enough space for the sounds of the room to carry.
+/// Measuring dwell in real seconds keeps fast-forward from retriggering it.
+#[derive(Default)]
+struct MusicChanges {
+    epoch: u64,
+    settled: Option<Cue>,
+    candidate: Option<(Cue, f64)>,
+    earliest: f64,
+}
+
+impl MusicChanges {
+    fn request(&mut self, epoch: u64, scene: Cue, now: f64) -> bool {
+        if self.settled.is_none() || self.epoch != epoch {
+            *self = Self {
+                epoch,
+                settled: Some(scene),
+                ..default()
+            };
+            return false;
+        }
+        if self.settled == Some(scene) {
+            self.candidate = None;
+            return false;
+        }
+        if let Some((next, since)) = self.candidate
+            && next == scene
+        {
+            return now - since >= 2.0 && now >= self.earliest;
+        }
+        self.candidate = Some((scene, now));
+        false
+    }
+
+    fn heard(&mut self, scene: Cue, now: f64) {
+        // A first-use request that only warmed the sample bank never gets
+        // here. It can play once ready if the listener is still present.
+        if self.candidate.is_some_and(|(next, _)| next == scene) {
+            self.settled = Some(scene);
+            self.candidate = None;
+            self.earliest = now + 24.;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LivingSoundscape {
+    water: water::Listener,
+    kitchen: kitchen::Listener,
+    footfalls: foley::Footfalls,
     last_atomic: Option<sandbox_world::routines::atomic::AtomicKind>,
     last_atomic_code: u8,
     last_media: Option<sandbox_world::routines::atomic::MediaChannel>,
     last_foley_tick: Option<u64>,
-    last_ambience_tick: Option<u64>,
-    last_music_tick: Option<u64>,
+    air: foley::AirClock,
+    music: MusicChanges,
 }
 
 impl LivingSoundscape {
-    fn observe(&mut self, expedition: &mut Expedition) {
-        use sandbox_world::{WeatherKind, routines::atomic::MediaChannel};
+    fn observe(&mut self, expedition: &mut Expedition, now_s: f64) {
+        use sandbox_world::routines::atomic::MediaChannel;
         let tick = expedition.world.inhabitant_tick();
         let action = super::home_activity::PlayerAction::live(&expedition.world);
         let atomic = action.kind;
@@ -2983,53 +2896,8 @@ impl LivingSoundscape {
         }
         self.last_media = media;
 
-        // Subtle circadian & weather ambience grain every 3 ticks (~1.95 s, zero overlap buildup).
-        if self
-            .last_ambience_tick
-            .is_none_or(|prev| tick.saturating_sub(prev) >= 3)
-        {
-            self.last_ambience_tick = Some(tick);
-            let indoors = expedition.world.active_building_plan().is_some();
-            let weather = expedition.world.weather().kind;
-            let minute = expedition.world.world_clock().minute_of_day % 1440;
-            let amb = if matches!(weather, WeatherKind::Rain | WeatherKind::Storm) {
-                Some(Cue::AmbientRain { indoor: indoors })
-            } else if !indoors && (5 * 60 + 30..=9 * 60 + 30).contains(&minute) {
-                Some(Cue::AmbientDawnBirds)
-            } else if !indoors && !(6 * 60..20 * 60 + 30).contains(&minute) {
-                Some(Cue::AmbientNightCrickets)
-            } else if !indoors {
-                Some(Cue::AmbientWind)
-            } else {
-                None
-            };
-            if let Some(cue) = amb {
-                super::sound(expedition, cue);
-            }
-        }
-
-        // Adaptive multi-stem 48 kHz music bed routed through live VenueAcousticClass FDN + LPF
-        // every 4 ticks (~2.6 s, zero buildup, preserving -9.0 dBFS dual-GPU capture parity).
-        if self
-            .last_music_tick
-            .is_none_or(|prev| tick.saturating_sub(prev) >= 4)
-        {
-            self.last_music_tick = Some(tick);
-            let venue = classify_live_venue(expedition);
-            let hour = f32::from(expedition.world.world_clock().minute_of_day % 1440) / 60.0;
-            let weather = expedition.world.weather().kind;
-            let shock = if expedition.world.gameplay_loop().supply_shock_active {
-                0.85
-            } else {
-                0.0
-            };
-            super::sound(
-                expedition,
-                Cue::AdaptiveMusicBed {
-                    venue_idx: venue_index(venue),
-                    mood_idx: music_mood_index(hour, weather, shock),
-                },
-            );
+        if let Some(cue) = self.air.listen(&expedition.world, now_s) {
+            super::sound(expedition, cue);
         }
     }
 }
@@ -3086,14 +2954,8 @@ fn estimate_cue_world_pos(
 ) -> (Vec3, bool) {
     let foot_side = |alt: bool| -> f32 { if alt { 0.22 } else { -0.22 } };
     match cue {
-        Cue::Wood(alt)
-        | Cue::Paved(alt)
-        | Cue::Earth(alt)
-        | Cue::Gravel(alt)
-        | Cue::Metal(alt)
-        | Cue::Carpet(alt)
-        | Cue::Ceramic(alt) => (
-            listener_pos + listener_right * foot_side(alt) + Vec3::new(0.0, -1.45, 0.0),
+        Cue::Step { right, .. } => (
+            listener_pos + listener_right * foot_side(right) + Vec3::new(0.0, -1.45, 0.0),
             false,
         ),
         Cue::ClinicalStep(alt) => (
@@ -3141,10 +3003,7 @@ fn estimate_cue_world_pos(
         | Cue::UiConfirm
         | Cue::TradeChime
         | Cue::DialogueMurmur
-        | Cue::AmbientRain { .. }
-        | Cue::AmbientDawnBirds
-        | Cue::AmbientWind
-        | Cue::AmbientNightCrickets
+        | Cue::Ambience(..)
         | Cue::AdaptiveMusicBed { .. } => (listener_pos, true),
         _ => {
             let phase = ((tick.wrapping_mul(2654435761) & 255) as f32 / 255.0 - 0.5) * 1.4;
@@ -3635,6 +3494,7 @@ pub(crate) struct RoomSample {
 #[allow(clippy::type_complexity)]
 pub(crate) struct DispatchSceneQueries<'w, 's> {
     camera_q: Query<'w, 's, &'static GlobalTransform, With<Camera3d>>,
+    explorer: Query<'w, 's, &'static Transform, With<crate::ExplorerView>>,
     scene: Query<
         'w,
         's,
@@ -3753,12 +3613,15 @@ pub(crate) fn dispatch(
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut acoustics: Option<ResMut<LiveAcoustics3dState>>,
     time: Res<Time>,
+    real: Option<Res<Time<Real>>>,
     mut sounds: MessageWriter<SpatialSound>,
     queries: DispatchSceneQueries,
     movie: Option<Res<MovieCapture>>,
     mut locals: Local<DispatchLocals>,
 ) {
-    let now_s = time.elapsed_secs_f64();
+    let now_s = real
+        .as_deref()
+        .map_or_else(|| time.elapsed_secs_f64(), Time::elapsed_secs_f64);
     if let Some(ac) = acoustics.as_deref_mut() {
         ac.voice_pool
             .prune_finished(&mut commands, now_s, &queries.live_players);
@@ -3780,8 +3643,7 @@ pub(crate) fn dispatch(
         pending_cocktail,
     } = &mut *locals;
 
-    // Poll off-thread `AsyncComputeTaskPool` audio synthesis tasks (`AdaptiveMusicBed`,
-    // `AmbientRain`, and deferred cold cues) and cache finished `AudioSource`s into `bank`.
+    // Cache completed music and deferred procedural cues.
     if !pending_cues.is_empty() {
         let mut done_keys = Vec::new();
         let mut completed = Vec::new();
@@ -3851,13 +3713,18 @@ pub(crate) fn dispatch(
     pottery.observe(&mut expedition);
     piano.listen(&mut expedition);
     super::television::broadcast(&mut expedition, broadcast_tick);
-    soundscape.observe(&mut expedition);
+    soundscape.observe(&mut expedition, now_s);
     if let Some(events) = fixture_events.as_deref() {
         for ev in fixture_cursor.read(events) {
             super::home_activity::play_fixture_sfx(&mut expedition, ev.atomic);
         }
     }
     let mut explicit_spatial: Vec<SpatialInteractionCue> = Vec::new();
+    let user = expedition
+        .world
+        .agent_fixture_use(expedition.world.active_protagonist_id());
+    explicit_spatial.extend(soundscape.water.listen(&expedition, user, now_s));
+    explicit_spatial.extend(soundscape.kitchen.listen(&expedition, user, now_s));
     if let Some(events) = interaction_cues.as_deref() {
         for ev in interaction_cursor.read(events) {
             explicit_spatial.push(*ev);
@@ -3879,6 +3746,17 @@ pub(crate) fn dispatch(
         0.0
     };
 
+    let epoch = expedition.view_restore_epoch;
+    let scene = Cue::AdaptiveMusicBed {
+        venue_idx: venue_index(venue),
+        mood_idx: music_mood_index(world_hour, weather, supply_shock_01),
+    };
+    if soundscape.music.request(epoch, scene, now_s)
+        && !pending_cues.contains_key(&Sound::new(scene, None))
+    {
+        super::sound(&mut expedition, scene);
+    }
+
     // The music inspector tracks time, supply, venue and weather. Refresh on
     // those changes or an actual source. Silence does not need a ray per frame.
     let room = acoustics.as_ref().map(|_| RoomSample {
@@ -3892,7 +3770,10 @@ pub(crate) fn dispatch(
         ac.advance_room(time.delta_secs());
     }
     let origin = crate::ground(expedition.render_origin);
-    let player = crate::ground(expedition.world.player()) - origin + Vec3::Y * 1.55;
+    let player = queries.explorer.single().map_or_else(
+        |_| crate::ground_rel(expedition.world.player(), expedition.render_origin),
+        |root| root.translation.with_y(0.),
+    ) + Vec3::Y * 1.55;
     let camera = queries.camera_q.single().ok();
     let (listener_right, listener_fwd) = camera.map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
         (gtf.right().as_vec3(), gtf.forward().as_vec3())
@@ -4014,20 +3895,27 @@ pub(crate) fn dispatch(
     let tick = expedition.world.inhabitant_tick();
     let mut tick_dsp_frames: usize = 0;
     let mut cold_short_synth_count: usize = 0;
-    // Merge queued sounds with explicit world-space `SpatialInteractionCue`s so NPC & protagonist
-    // item/SKU foley passes directly through HRTF + coupled-aperture reverb using real `world_pos`.
-    let sound_batch: Vec<(Sound, Option<Vec3>)> = expedition
-        .sounds
-        .drain(..)
-        .map(|s| (s, None))
-        .chain(explicit_spatial.into_iter().map(|ev| {
-            (
-                Sound::new(ev.cue, ev.enclosure),
-                ev.world_pos.is_finite().then_some(ev.world_pos),
-            )
-        }))
-        .collect();
-    for (cue, explicit_pos) in sound_batch {
+    // The player's physical heel contacts arrive as explicit sources.
+    // Resident and transit cues cannot advance the shoe sequence.
+    let sound_batch =
+        expedition
+            .sounds
+            .drain(..)
+            .map(|s| (s, None, 1.))
+            .chain(explicit_spatial.into_iter().map(|ev| {
+                (
+                    Sound::new(ev.cue, ev.enclosure),
+                    Some(ev.world_pos),
+                    ev.transmission.clamp(0., 1.),
+                )
+            }));
+    for (mut cue, explicit_pos, mut gain) in sound_batch {
+        if !gain.is_finite() || gain <= 0. || explicit_pos.is_some_and(|p| !p.is_finite()) {
+            continue;
+        }
+        if explicit_pos.is_some() {
+            gain *= soundscape.footfalls.contact(&mut cue.cue, epoch, now_s);
+        }
         let located = explicit_pos.or_else(|| counter.source(cue.cue));
         let (source_pos, centered, listener_pos) = if let Some(source) = located {
             let ear = if explicit_pos.is_some() {
@@ -4082,10 +3970,22 @@ pub(crate) fn dispatch(
                 (cue, 1., base_gl, base_gr, base_att, 0.0, true)
             };
 
-        // Never synthesize heavy 48 kHz cues (`AdaptiveMusicBed`, `AmbientRain`) synchronously on
-        // the main thread, and cap any cold short `OnceLock` synthesis to `<= 1` short cue/frame,
-        // offloading overflow onto `AsyncComputeTaskPool` and skipping silently until ready.
-        if !pcm_bank().is_cached(eff_cue.cue, eff_cue.enclosure) {
+        // A decoded contact is cheap and cannot be deferred. Otherwise a
+        // simultaneous first-use material and valve would drop one attack.
+        // Keep procedural synthesis within its per-frame budget.
+        if !matches!(
+            eff_cue.cue,
+            Cue::Step { .. }
+                | Cue::ClinicalStep(_)
+                | Cue::Open
+                | Cue::Close
+                | Cue::Wash(_)
+                | Cue::Kitchen(_)
+                | Cue::PanSizzle
+                | Cue::CutleryClink
+                | Cue::Ambience(..)
+        ) && !pcm_bank().is_cached(eff_cue.cue, eff_cue.enclosure)
+        {
             if is_heavy_async_cue(eff_cue.cue)
                 || cold_short_synth_count >= MAX_COLD_SHORT_CUES_PER_FRAME
             {
@@ -4126,13 +4026,16 @@ pub(crate) fn dispatch(
             }
             cold_short_synth_count += 1;
         }
+        if matches!(eff_cue.cue, Cue::AdaptiveMusicBed { .. }) {
+            soundscape.music.heard(eff_cue.cue, now_s);
+        }
         let spatial = SpatialSound {
             sound: eff_cue,
             world_pos: (source_pos + origin).to_array(),
             pan_hint: pan,
-            intensity: att,
-            gain_l: gl,
-            gain_r: gr,
+            intensity: (att * gain).min(1.),
+            gain_l: gl * gain,
+            gain_r: gr * gain,
         };
         let priority = cue_priority(eff_cue.cue);
         let mut handled_spatial_dsp = false;
@@ -4197,7 +4100,7 @@ pub(crate) fn dispatch(
                     .entry(eff_cue)
                     .or_insert_with(|| assets.add(wave_stereo(raw_samples, [1.; 2])))
                     .clone();
-                (handle, live_vol)
+                (handle, live_vol * gain)
             };
             let pool = acoustics
                 .as_deref_mut()
@@ -4312,7 +4215,7 @@ mod tests {
                 .map(|&s| i64::from(s).pow(2))
                 .sum::<i64>()
         };
-        assert!(energy(Cue::ClinicalStep(false)) < energy(Cue::Ceramic(false)));
+        assert!(energy(Cue::ClinicalStep(false)) < energy(Surface::Ceramic.step(false)));
     }
     #[test]
     fn nearby_household_contacts_follow_the_landing_surface() {
@@ -4330,11 +4233,11 @@ mod tests {
             let alternate = (stand.x ^ stand.y) & 1 != 0;
             assert_eq!(
                 household_step(&world, &person, previous, || true),
-                (generation == version).then_some(Cue::Carpet(alternate))
+                (generation == version).then_some(Surface::Carpet.step(alternate))
             );
             assert_eq!(
                 household_step(&world, &person, previous, || false),
-                (generation == version).then_some(Cue::Wood(alternate))
+                (generation == version).then_some(Surface::Wood.step(alternate))
             );
             assert_eq!(household_step(&world, &person, stand, || false), None);
             person.seated_at = Some(person.at);
@@ -4523,13 +4426,16 @@ mod tests {
             Cue::CutleryClink,
             Cue::MugSip,
             Cue::BrushTeeth,
-            Cue::ShowerSpray,
             Cue::ToiletFlush,
             Cue::ClothRustle,
             Cue::PageTurn,
             Cue::HandheldBlip,
         ];
-        for cue in foley {
+        for cue in foley
+            .into_iter()
+            .chain(Wash::ALL.map(Cue::Wash))
+            .chain(Kitchen::ALL.map(Cue::Kitchen))
+        {
             let dry = Sound::new(cue, None).samples();
             let wet = Sound::new(cue, Some(1.0)).samples();
             let peak = dry.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
@@ -4540,18 +4446,12 @@ mod tests {
                 "{cue:?} wet len"
             );
         }
-        for cue in DRY_ONLY_EXTRAS {
+        for cue in DRY_ONLY_EXTRAS.into_iter().chain(Ambience::sections()) {
             let s = Sound::new(cue, Some(1.0));
             assert_eq!(s.enclosure, 0, "{cue:?} must remain dry-only");
             let pcm = s.samples();
             let peak = pcm.iter().map(|&v| i32::from(v).abs()).max().unwrap_or(0);
-            let max_allowed = if matches!(
-                cue,
-                Cue::AmbientRain { .. }
-                    | Cue::AmbientDawnBirds
-                    | Cue::AmbientWind
-                    | Cue::AmbientNightCrickets
-            ) {
+            let max_allowed = if matches!(cue, Cue::Ambience(..)) {
                 1_600
             } else {
                 12_000
@@ -4588,7 +4488,7 @@ mod tests {
         assert!(stone.rt60_sabine_s.is_finite() && stone.rt60_sabine_s > 0.25);
 
         let (modulated, vol, gl, gr, att) = apply_acoustics_to_enclosure_and_gains(
-            Sound::new(Cue::Wood(false), Some(0.2)),
+            Sound::new(Surface::Wood.step(false), Some(0.2)),
             &stone,
             0.70,
             0.70,
@@ -4618,7 +4518,7 @@ mod tests {
             assert!(preset.rt60_s >= 0.14 && preset.rt60_s <= 2.80);
             assert!(mix.total_gain > 0.0 && mix.total_gain <= 1.0 + 1e-5);
             let (routed, vol, gl, gr, att) = apply_venue_mixer_to_enclosure_and_gains(
-                Sound::new(Cue::Wood(false), Some(0.2)),
+                Sound::new(Surface::Wood.step(false), Some(0.2)),
                 &st,
                 &preset,
                 0.70,
@@ -4785,14 +4685,15 @@ mod tests {
         // without hitting the cold `OnceLock` rate-limit (`MAX_COLD_SHORT_CUES_PER_FRAME = 1`).
         let _ = Sound::new(Cue::UiTick, None).samples();
         for enc in 0..=4 {
-            let _ = pcm_bank().pcm(Cue::Wood(false), enc);
+            let _ = pcm_bank().pcm(Surface::Wood.step(false), enc);
             let _ = pcm_bank().pcm(Cue::LoadingShutter { opening: true }, enc);
         }
 
         // Queue a floor footstep (negative elevation) and an overhead shutter (positive elevation).
         {
             let mut exp = app.world_mut().resource_mut::<Expedition>();
-            exp.sounds.push(Sound::new(Cue::Wood(false), Some(0.85)));
+            exp.sounds
+                .push(Sound::new(Surface::Wood.step(false), Some(0.85)));
             exp.sounds.push(Sound::new(
                 Cue::LoadingShutter { opening: true },
                 Some(0.75),
@@ -4846,7 +4747,7 @@ mod tests {
         let mut live = LiveAcoustics3dState::default();
         let init_cap_l = live.hrtf_scratch_l.capacity();
         let init_cap_r = live.hrtf_scratch_r.capacity();
-        let step_pcm = Sound::new(Cue::Wood(false), Some(0.85)).samples();
+        let step_pcm = Sound::new(Surface::Wood.step(false), Some(0.85)).samples();
         let mut notch_floor = 0.0_f32;
         for _ in 0..5 {
             let (l, r) = live.process_spatial_cue_hrtf_and_coupled(
@@ -5013,20 +4914,21 @@ mod tests {
 
         // Pre-warm the 4 short test cues across enclosure bins so voice-stealing is tested
         // independently of the cold `OnceLock` rate-limit (`MAX_COLD_SHORT_CUES_PER_FRAME = 1`).
-        let _ = Sound::new(Cue::AmbientWind, None).samples();
+        let _ = Sound::new(Cue::Ambience(Ambience::Breeze, 0), None).samples();
         let _ = Sound::new(Cue::UiTick, None).samples();
         for enc in 0..=4 {
-            let _ = pcm_bank().pcm(Cue::Wood(false), enc);
-            let _ = pcm_bank().pcm(Cue::Wood(true), enc);
+            let _ = pcm_bank().pcm(Surface::Wood.step(false), enc);
+            let _ = pcm_bank().pcm(Surface::Wood.step(true), enc);
         }
 
         // Queue a 48-cue crowd burst (> 2x MAX_ACTIVE_VOICES) across priorities in one tick.
         {
             let mut exp = app.world_mut().resource_mut::<Expedition>();
             for i in 0..20 {
-                exp.sounds.push(Sound::new(Cue::AmbientWind, None));
                 exp.sounds
-                    .push(Sound::new(Cue::Wood(i % 2 == 0), Some(0.5)));
+                    .push(Sound::new(Cue::Ambience(Ambience::Breeze, 0), None));
+                exp.sounds
+                    .push(Sound::new(Surface::Wood.step(i % 2 == 0), Some(0.5)));
             }
             for _ in 0..8 {
                 exp.sounds.push(Sound::new(Cue::UiTick, None));
@@ -5295,6 +5197,44 @@ mod tests {
     }
 
     #[test]
+    fn staying_home_or_crossing_a_threshold_briefly_does_not_loop_the_score() {
+        let home = Cue::AdaptiveMusicBed {
+            venue_idx: 0,
+            mood_idx: 1,
+        };
+        let market = Cue::AdaptiveMusicBed {
+            venue_idx: 3,
+            mood_idx: 1,
+        };
+        let dusk = Cue::AdaptiveMusicBed {
+            venue_idx: 3,
+            mood_idx: 2,
+        };
+        for fps in [15, 60, 240] {
+            let mut music = MusicChanges::default();
+            for i in 0..fps * 10 {
+                assert!(!music.request(0, home, f64::from(i) / f64::from(fps)));
+            }
+            assert!(!music.request(0, market, 10.));
+            assert!(!music.request(0, home, 11.));
+            assert!(!music.request(0, market, 13.));
+            assert!(!music.request(0, market, 14.999));
+            assert!(music.request(0, market, 15.));
+            // The cold worker completed on the following frame.
+            assert!(music.request(0, market, 15.1));
+            music.heard(market, 15.1);
+            assert!(!music.request(0, market, 17.7));
+            assert!(!music.request(0, dusk, 18.));
+            assert!(!music.request(0, dusk, 20.1));
+            assert!(music.request(0, dusk, 40.));
+            music.heard(dusk, 40.);
+            assert!(!music.request(0, dusk, 85.));
+            assert!(!music.request(1, home, 90.));
+            assert!(!music.request(1, home, 102.));
+        }
+    }
+
+    #[test]
     fn spatial_interaction_cue_pans_by_real_world_pos_within_voice_cap() {
         let mut app = App::new();
         app.init_resource::<Time>()
@@ -5327,6 +5267,7 @@ mod tests {
                 cue: Cue::BottleFizzPour,
                 world_pos: player_rel + Vec3::new(-4.0, 0.0, 0.0),
                 enclosure: Some(0.5),
+                transmission: 0.1,
             });
         app.world_mut()
             .resource_mut::<Messages<SpatialInteractionCue>>()
@@ -5334,6 +5275,7 @@ mod tests {
                 cue: Cue::MetalToolClink,
                 world_pos: player_rel + Vec3::new(4.0, 0.0, 0.0),
                 enclosure: Some(0.0),
+                transmission: 1.,
             });
         app.update();
 
@@ -5350,6 +5292,10 @@ mod tests {
             .iter()
             .find(|s| s.sound.cue == Cue::MetalToolClink)
             .expect("right SpatialInteractionCue emitted");
+        // The quieter side still pans correctly. Intervening walls must
+        // also affect the resolved gains sent to the native movie.
+        assert!(left.intensity < 0.1 && right.intensity > left.intensity * 3.);
+        assert!(left.gain_l < right.gain_r * 0.3);
         assert!(
             left.pan_hint < -0.25 && left.gain_l > left.gain_r,
             "left cue must pan left (pan={}, gl={}, gr={})",
@@ -5373,14 +5319,13 @@ mod tests {
     }
 
     #[test]
-    fn wave9_heavy_48k_cues_offload_to_async_compute_and_never_stall_main_thread() {
-        assert!(is_heavy_async_cue(Cue::AmbientRain { indoor: false }));
-        assert!(is_heavy_async_cue(Cue::AmbientRain { indoor: true }));
+    fn cold_weather_plays_immediately_while_heavy_synthesis_runs_off_thread() {
+        assert!(Ambience::sections().all(|cue| !is_heavy_async_cue(cue)));
         assert!(is_heavy_async_cue(Cue::AdaptiveMusicBed {
             venue_idx: 4,
             mood_idx: 2,
         }));
-        assert!(!is_heavy_async_cue(Cue::Wood(false)));
+        assert!(!is_heavy_async_cue(Surface::Wood.step(false)));
         assert_eq!(MAX_COLD_SHORT_CUES_PER_FRAME, 1);
 
         // Verify isolated SampleBank starts uncached and marks cached after precomputed insertion.
@@ -5403,9 +5348,8 @@ mod tests {
             .add_message::<SpatialSound>()
             .add_systems(Update, dispatch);
 
-        // Choose an uncommon `(venue_idx, mood_idx)` pair likely cold on startup and queue it
-        // alongside `AmbientRain { indoor: true }` in one frame.
-        let rain_sound = Sound::new(Cue::AmbientRain { indoor: true }, None);
+        // A first-use weather section should play alongside cold procedural audio.
+        let rain_sound = Sound::new(Cue::Ambience(Ambience::ShelteredRain, 2), None);
         let music_sound = Sound::new(
             Cue::AdaptiveMusicBed {
                 venue_idx: 7,
@@ -5418,30 +5362,24 @@ mod tests {
         exp.sounds.push(music_sound);
         app.insert_resource(exp);
 
-        // First frame must offload cold heavy cues onto `AsyncComputeTaskPool` without blocking.
         app.update();
+        assert!(app.world().resource::<Sounds>().0.contains_key(&rain_sound));
 
-        // Poll until both offloaded cues complete and insert their `AudioSource`s into `Sounds`.
+        // Only procedural audio needs to wait for the worker.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let both_cached =
-                pcm_bank().is_cached(rain_sound.cue, 0) && pcm_bank().is_cached(music_sound.cue, 0);
-            if both_cached || std::time::Instant::now() >= deadline {
+            if pcm_bank().is_cached(music_sound.cue, 0) || std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
             app.update();
         }
         assert!(
-            pcm_bank().is_cached(rain_sound.cue, 0),
-            "AmbientRain must finish async synthesis into SampleBank"
-        );
-        assert!(
             pcm_bank().is_cached(music_sound.cue, 0),
             "AdaptiveMusicBed must finish async synthesis into SampleBank"
         );
 
-        // Once warm, re-queueing both heavy cues spawns AudioPlayers immediately with 0 cold stall.
+        // Once warm, both use the cached AudioSource.
         {
             let mut exp_mut = app.world_mut().resource_mut::<Expedition>();
             exp_mut.sounds.push(rain_sound);

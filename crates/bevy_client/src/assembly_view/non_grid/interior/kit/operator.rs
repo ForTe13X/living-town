@@ -4,7 +4,7 @@ use crate::assembly_view::fittings::operation::Installation;
 use sandbox_world::routines::{FixtureUse, MealTask, atomic::AtomicKind};
 
 impl Fitted {
-    fn stance(self, controls: [Vec3; 2]) -> Vec3 {
+    fn stance(&self, controls: [Vec3; 2]) -> Vec3 {
         // The shared floor plan certifies this entire lateral range and
         // separates the operator from staff at neighbouring machines.
         use worldgen::regional::town_interior::BenchUse;

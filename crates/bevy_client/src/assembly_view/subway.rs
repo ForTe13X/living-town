@@ -197,7 +197,10 @@ pub(crate) fn operate(expedition: &mut Expedition, action: LiftAction) -> bool {
         LiftAction::Exit => "Left the station lift.".into(),
     };
     if matches!(action, LiftAction::Board | LiftAction::Exit) {
-        sound(expedition, Cue::Metal(matches!(action, LiftAction::Board)));
+        sound(
+            expedition,
+            crate::footfall_audio::Surface::Metal.step(matches!(action, LiftAction::Board)),
+        );
     }
     true
 }

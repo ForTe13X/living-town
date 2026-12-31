@@ -80,6 +80,7 @@ pub(crate) mod ferry;
 mod fittings;
 pub(crate) use fittings::bedding::{BedMotion, bed_motion, sleep_phase};
 pub(crate) use fittings::contact::{BodyContact, body_contact, body_contact_for};
+pub(crate) use fittings::cook::MealContact;
 pub(crate) use fittings::eating::{Eating, eating_for};
 pub(crate) use fittings::models::preview_fittings;
 pub(crate) use fittings::operation::{StationPose, StationTask, station_pose, station_pose_for};

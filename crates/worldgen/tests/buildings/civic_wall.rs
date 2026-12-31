@@ -1,7 +1,7 @@
 use worldgen::{
     Point, PropRole, RoomKind,
     furnishing::civic_wall::fit,
-    regional::{NEIGHBORHOOD_UPPER_REGION_GENERATOR_VERSION as VERSION, RegionalWorld},
+    regional::NEIGHBORHOOD_UPPER_REGION_GENERATOR_VERSION as VERSION,
     storeys::{FloorCell, FloorCellKind as Cell, FloorEdge, FloorEdgeKind, FloorPlan},
 };
 
@@ -11,7 +11,7 @@ fn rotated_hall_wall_bays_follow_the_signed_rooms() {
         (42, Point::new(-18088, -296639)),
         (20261117, Point::new(102708, 292802)),
     ] {
-        let world = RegionalWorld::with_version(seed, VERSION).unwrap();
+        let world = crate::surveys::version(seed, VERSION);
         let building = world
             .buildings_in_chunk(entrance.chunk())
             .into_iter()
@@ -74,7 +74,7 @@ fn rotated_hall_wall_bays_follow_the_signed_rooms() {
 #[test]
 fn perimeter_only_branch_library_leaves_its_wall_unmounted() {
     let id = Point::new(115703, 289030);
-    let world = RegionalWorld::with_version(42, VERSION).unwrap();
+    let world = crate::surveys::version(42, VERSION);
     let site = world
         .civic_sites()
         .iter()

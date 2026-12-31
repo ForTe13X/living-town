@@ -35,7 +35,7 @@ fn warehouses_fit_a_signed_receiving_partition_around_their_original_docks_and_f
     ] {
         let old =
             RegionalWorld::with_version(seed, CLINICAL_PRIVACY_REGION_GENERATOR_VERSION).unwrap();
-        let new = RegionalWorld::new(seed).unwrap();
+        let new = crate::surveys::current(seed);
         for &door in doors {
             let old = old.works_tenant_at(door).unwrap();
             let new = new.works_tenant_at(door).unwrap();

@@ -230,6 +230,144 @@
       "asset_path": "kits/characters/cc0_human_v3_sculpt_lod0.glb",
       "file": "cc0_human_v3_sculpt_lod0.glb",
       "skeleton": "cc0_human_72",
+      "eye_pivots_m": {
+        "L_Eye": [
+          0.00053461,
+          -0.0081116,
+          0.00056835
+        ],
+        "R_Eye": [
+          -0.00053468,
+          -0.00811154,
+          0.00056832
+        ]
+      },
+      "eye_socket_deltas_m": {
+        "L_Eye": [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            3.451e-05,
+            0.00053217,
+            -0.00091462
+          ],
+          [
+            0.00055329,
+            -0.00039141,
+            0.00010117
+          ],
+          [
+            0.00028693,
+            -0.00010551,
+            0.00069908
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            7.889e-05,
+            8.485e-05,
+            5.244e-05
+          ]
+        ],
+        "R_Eye": [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            -3.451e-05,
+            0.00053216,
+            -0.00091462
+          ],
+          [
+            -0.00055326,
+            -0.00039222,
+            0.00010095
+          ],
+          [
+            -0.00028674,
+            -0.00010561,
+            0.00069925
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            -7.889e-05,
+            8.485e-05,
+            5.244e-05
+          ]
+        ]
+      },
       "joint_count": 72,
       "mesh_count": 2,
       "morph_count": 42,
@@ -238,7 +376,7 @@
       "triangle_count": 28008,
       "max_triangles": 30000,
       "height_m": 1.718,
-      "sha256": "a728cb370ab76a9ca5d8020c7dd6f41b9ca3843f661be3ea7dee03c895254af6"
+      "sha256": "46fc06b58dd2cf71e5d88a87e1b051fdd8a83419b7476dbc31d632166d087599"
     },
     "lod1": {
       "asset_path": "kits/characters/cc0_human_v3_sculpt_lod1.glb",
@@ -252,7 +390,7 @@
       "triangle_count": 10348,
       "max_triangles": 12000,
       "height_m": 1.7179,
-      "sha256": "ea930d68259107997a9d7bdffa6ba29647f372a5cdbfa9f18dd983b1b03dcd69"
+      "sha256": "46ec799d484cc176c9563a9063a622e1ee5a9a9c31c5d91c6246541b4c153f2c"
     },
     "lod2": {
       "asset_path": "kits/characters/cc0_human_v3_sculpt_lod2.glb",
@@ -266,7 +404,7 @@
       "triangle_count": 3313,
       "max_triangles": 4000,
       "height_m": 1.7207,
-      "sha256": "8115173b3f4bd2d0642d03e2c88046b0880ee487510f7c412d1a6fb803d48f95"
+      "sha256": "681f0a389cbd5c03aa2f90239d151921786bbc2405e8153a8c3b6d75694f3ca4"
     }
   },
   "wardrobe": {
@@ -288,10 +426,10 @@
       "skeleton": "cc0_human_72",
       "joint_count": 72,
       "mesh_count": 100,
-      "vertex_count": 82305,
-      "triangle_count": 79851,
+      "vertex_count": 82688,
+      "triangle_count": 80652,
       "max_triangles": 95000,
-      "sha256": "d6370c3e45027dfa52e69004429737726521c0650807ed8ab5ae6527c5853c34"
+      "sha256": "9e2d52bd58e9781b97dda6cfffa4f0e4d2c737c20cbb97a57f874469eb1c940a"
     },
     "lod1": {
       "asset_path": "kits/characters/modular_wardrobe_v3_lod1.glb",
@@ -299,10 +437,10 @@
       "skeleton": "cc0_human_38",
       "joint_count": 38,
       "mesh_count": 100,
-      "vertex_count": 38290,
-      "triangle_count": 27926,
+      "vertex_count": 36669,
+      "triangle_count": 28506,
       "max_triangles": 36000,
-      "sha256": "9719a37b54cedf4164f44cd3e012044473f517799dbe755a920442c1c2a5393b"
+      "sha256": "d7113f4c111e849d733bac61de092ff0bc497a12bf632ee5f85cb431154fa654"
     },
     "slots": [
       {
@@ -591,13 +729,15 @@
         "index": 47,
         "name": "hair_11_voluminous_afro_v0",
         "category": "hair",
-        "ogc_cloth": false
+        "ogc_cloth": false,
+        "coiled": true
       },
       {
         "index": 48,
         "name": "hair_12_tapered_fade_coils_v0",
         "category": "hair",
-        "ogc_cloth": false
+        "ogc_cloth": false,
+        "coiled": true
       },
       {
         "index": 49,
@@ -735,13 +875,15 @@
         "index": 71,
         "name": "hair_35_voluminous_afro_v1",
         "category": "hair",
-        "ogc_cloth": false
+        "ogc_cloth": false,
+        "coiled": true
       },
       {
         "index": 72,
         "name": "hair_36_tapered_fade_coils_v1",
         "category": "hair",
-        "ogc_cloth": false
+        "ogc_cloth": false,
+        "coiled": true
       },
       {
         "index": 73,
@@ -933,18 +1075,30 @@
       "diffuse": {
         "asset_path": "kits/characters/textures/char_eye-Diffuse.ktx2",
         "file": "textures/char_eye-Diffuse.ktx2",
-        "sha256": "3515975e4aa462d797e9fd5c6d7d616dcf3e3aa74e6c0f62a6935304164393da"
+        "sha256": "852f31cd01076061ee6c3f520a0fc1a0863c8c9b029a57b4ce133f3858b3c621"
       },
       "arm": {
         "asset_path": "kits/characters/textures/char_eye-arm.ktx2",
         "file": "textures/char_eye-arm.ktx2",
-        "sha256": "1f9c7ff5e14cb1a55aa9a1ca64d32f26faf30810ba3463a61ef57f96d1b65070"
+        "sha256": "6057c55a7e6dd486ae089119f5e217d619e74ab09b07e02f4c397ed551537106"
       },
       "normal": {
         "asset_path": "kits/characters/textures/char_eye-nor_gl.ktx2",
         "file": "textures/char_eye-nor_gl.ktx2",
-        "sha256": "745a8b781efdf778684077d15ca35dac8fb8889ca8c224e3b6517e1fcfa2cff2"
-      }
+        "sha256": "0fa89a94e4bb9bcfbbf4a7128695b77b5c70991eca3da3d880143e69059a8ab4"
+      },
+      "iris_regions_uv": [
+        [
+          0.2751,
+          0.6852,
+          0.109
+        ],
+        [
+          0.7238,
+          0.2838,
+          0.109
+        ]
+      ]
     },
     "hair_strands": {
       "resolution": 512,

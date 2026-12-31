@@ -38,6 +38,23 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(report["passed"], 2)
         self.assertEqual(report["matches"], {"counter": 2, "water": 1})
 
+    def test_integration_filters_are_local_to_one_executable(self):
+        lib, plans, sites = focus_steps([
+            "worldgen::doors", "worldgen/buildings::doors", "worldgen/buildings::kitchen",
+            "worldgen/regional::kitchen", "worldgen/buildings::doors",
+        ])
+        self.assertIn("--lib", lib.cmd)
+        self.assertEqual(len({s.step_id for s in (lib, plans, sites)}), 3)
+        for spec, target in ((plans, "buildings"), (sites, "regional")):
+            self.assertNotIn("--lib", spec.cmd)
+            self.assertEqual(spec.cmd[spec.cmd.index("--test") + 1], target)
+            self.assertIn("legacy-worldgen", spec.cmd)
+        self.assertEqual(plans.filters, ("doors", "kitchen"))
+        self.assertEqual(sites.filters, ("kitchen",))
+        output = "test kitchen::service ... ok\n" + summary(1)
+        self.assertFalse(measure_tests(sites, output)[1])
+        self.assertIn("doors", measure_tests(plans, output)[1])
+
     def test_debug_checks_reuse_the_simulation_and_only_focus_skips_client_optimization(self):
         client, world = focus_steps(
             ["bevy_client::meadow_gpu", "worldgen::streets"], include_ignored=True
@@ -61,7 +78,8 @@ class SelectionTest(unittest.TestCase):
         for spec in plan(2) + plan(2, True) + build_bench_steps():
             self.assertNotIn("profile.test.package.bevy_client.opt-level=0", spec.cmd)
             self.assertNotIn("--include-ignored", spec.cmd)
-            self.assertIs(spec.child_env(env, windows=True), env)
+            if spec.step_id != "workspace":
+                self.assertIs(spec.child_env(env, windows=True), env)
         for step in [world, client, *plan(2), *plan(2, True), *build_bench_steps()]:
             cmd = step.cmd
             shared = (cmd[:2] == ["cargo", "test"] and "--release" not in cmd
@@ -69,9 +87,21 @@ class SelectionTest(unittest.TestCase):
             for package in ("worldgen", "sandbox_world"):
                 arg = f"profile.test.package.{package}.debug=0"
                 self.assertEqual(cmd.count(arg), int(shared), step.step_id)
+            self.assertEqual(cmd.count("profile.test.package.bevy_client.debug=0"),
+                             int(shared and ("bevy_client" in cmd or "--workspace" in cmd)), step.step_id)
             self.assertEqual(cmd.count("profile.test.package.worldgen.opt-level=2"),
                              int(shared), step.step_id)
         self.assertNotIn("--include-ignored", focus_steps(["bevy_client::swath"])[0].cmd)
+
+    def test_windows_workspace_limits_links_independently_of_simulation_workers(self):
+        workspace = next(s for s in plan(2, True) if s.step_id == "workspace")
+        for count in (1, 2, 3, 4, 10, 16):
+            env = {"CARGO_BUILD_JOBS": str(count), "RAYON_NUM_THREADS": "12", "RUST_TEST_THREADS": "8"}
+            child = workspace.child_env(env, windows=True)
+            self.assertEqual(child, {**env, "CARGO_BUILD_JOBS": str(min(count, 3))})
+            self.assertEqual(env["CARGO_BUILD_JOBS"], str(count))
+            self.assertIs(workspace.child_env(env, windows=False), env)
+        self.assertEqual(workspace.child_env({}, windows=True), {"CARGO_BUILD_JOBS": "3"})
 
     def test_empty_ignored_or_renamed_tests_cannot_turn_green(self):
         step = focus_steps(["a::lights", "a::seat"])[0]
@@ -86,7 +116,8 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(r.status, "fail")
             self.assertNotEqual(r.exit_code, 0)
             self.assertIn("seat", r.note)
-        for arg in ["", "app", "x::", "x::--ignored", "--all::x", "::x"]:
+        for arg in ["", "app", "x::", "x::--ignored", "--all::x", "::x",
+                    "x/::y", "x/a/b::y", "x/--all::y", "x/../a::y"]:
             with self.assertRaises(ValueError):
                 focus_steps([arg])
 
@@ -195,7 +226,17 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(tags, ["QA_T2_METRIC", "QA_T1_METRIC"])
 
     def test_python_discovery_requires_executed_tests(self):
-        spec = next(s for s in plan(2, True) if s.step_id == "workspace.pipeline")
+        steps = [s for s in plan(2, True) if "-m" in s.cmd and "unittest" in s.cmd]
+        spec = next(s for s in steps if s.step_id == "workspace.pipeline")
+        # A package is discovered from its parent, while script directories
+        # need a separate invocation. Reject gaps and duplicate runs.
+        root = Path(__file__).resolve().parent
+        folders = set()
+        for folder in {p.parent for p in root.rglob("test_*.py")}:
+            while folder != root and (folder / "__init__.py").is_file():
+                folder = folder.parent
+            folders.add(folder.relative_to(root.parent).as_posix())
+        self.assertCountEqual([s.cmd[-3] for s in steps], folders)
         self.assertEqual(spec.cmd[-4:], ["-s", "tools", "-p", "test_*.py"])
         for count, ignored in [(0, 0), (1, 1), (12, 1)]:
             report, error = measure_tests(spec, f"Ran {count} tests in 0.2s\n\nOK (skipped={ignored})\n")

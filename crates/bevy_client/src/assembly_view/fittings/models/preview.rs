@@ -1,34 +1,112 @@
-//! An artist can launch the same playable room after each workshop export.
-//! Install once, before world discovery or render workers touch the library.
-use super::{ASSET, KIT, Library, Template};
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+//! Workshop exports go through the same reader on startup and during play.
+use super::{ASSET, Edition, Installed, KIT, Library, Template};
+use bevy::prelude::{App, First, World};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    path::Path,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant, SystemTime},
+};
 
-pub(crate) fn preview_fittings(path: &Path) -> Result<(), String> {
+mod watch;
+
+struct Draft {
+    library: Library,
+    triangles: usize,
+    hash: blake3::Hash,
+}
+
+impl Draft {
+    fn report(&self, path: &Path) {
+        eprintln!(
+            "Fittings draft {} ({} models, {} triangles, BLAKE3 {})",
+            path.display(),
+            self.library.pieces.len(),
+            self.triangles,
+            self.hash
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    modified: Option<SystemTime>,
+    length: u64,
+    checked: Instant,
+    hash: blake3::Hash,
+}
+
+fn read(path: &Path, shipped: &Library, seen: &mut Option<Seen>) -> Result<Option<Draft>, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
         return Err("expected a workshop file".into());
     }
-    // The binary format addresses 16-bit vertices and triangles per model.
-    // Cap a mistaken file selection before allocating its stated length.
+    let modified = metadata.modified().ok();
+    let length = metadata.len();
+    // Check the content periodically even on filesystems with coarse
+    // timestamps, or when a copy tool preserves the source timestamp.
+    if seen.is_some_and(|s| {
+        s.length == length && s.modified == modified && s.checked.elapsed() < Duration::from_secs(4)
+    }) {
+        return Ok(None);
+    }
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    let mut bytes = Vec::new();
+    if length > MAX_BYTES {
+        return Err("fittings draft exceeds 64 MiB".into());
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("fittings draft exceeds 64 MiB".into());
+    if bytes.len() as u64 != length {
+        return Err("workshop file changed while reading".into());
     }
-    let candidate = Library::decode(&bytes)?;
+    let hash = blake3::hash(&bytes);
+    // Remember rejected content too. An expensive malformed mesh only
+    // needs its topology checked once per edit.
+    let previous = seen.replace(Seen {
+        modified,
+        length,
+        checked: Instant::now(),
+        hash,
+    });
+    if previous.is_some_and(|s| s.hash == hash) {
+        return Ok(None);
+    }
+    let library = Library::decode(&bytes)?;
+    let triangles = library.check_draft(shipped)?;
+    Ok(Some(Draft {
+        library,
+        triangles,
+        hash,
+    }))
+}
+
+pub(crate) fn preview_fittings(app: &mut App, path: &Path, watch: bool) -> Result<(), String> {
     let shipped = Library::decode(ASSET)?;
-    let triangles = candidate.check_draft(&shipped)?;
-    let pieces = candidate.pieces.len();
-    KIT.set(candidate)
+    let mut seen = None;
+    let draft = read(path, &shipped, &mut seen)?.expect("first read has no predecessor");
+    let hash = draft.hash;
+    draft.report(path);
+    let library = Arc::new(draft.library);
+    let installed = if watch {
+        Installed::Editing(RwLock::new(Edition {
+            library,
+            revision: 0,
+        }))
+    } else {
+        Installed::Fixed(library)
+    };
+    KIT.set(installed)
         .map_err(|_| "fittings library already in use")?;
-    eprintln!(
-        "Fittings draft {} ({pieces} models, {triangles} triangles, BLAKE3 {})",
-        path.display(),
-        blake3::hash(&bytes)
-    );
+    if let Some(Installed::Editing(active)) = KIT.get() {
+        let mut watcher = watch::Watcher::new(path, shipped, seen, hash);
+        // Publish between frames, never in parallel with room or pose systems.
+        app.add_systems(First, move |_: &mut World| watcher.tick(active));
+    }
     Ok(())
 }
 

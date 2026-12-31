@@ -23,10 +23,17 @@ class StepSpec:
     metric_tag: str = ""
 
     def child_env(self, env: dict[str, str], *, windows: bool) -> dict[str, str]:
+        # Each Windows workspace linker maps another multi-GiB game
+        # library. Bound concurrent links without serializing the tests
+        # or the simulation workers, including for --workers > 3.
+        if windows and self.step_id == "workspace":
+            jobs = env.get("CARGO_BUILD_JOBS", "")
+            if not jobs or (jobs.isdecimal() and int(jobs) > 3):
+                return {**env, "CARGO_BUILD_JOBS": "3"}
         # MSVC can still write a large PDB from debug dependencies. Limit
         # this override to the focused client invocation and respect callers
         # that already configure their linker.
-        if (windows and self.step_id == "focus.bevy_client.lib"
+        if (windows and self.step_id.startswith("focus.bevy_client.")
                 and not any(k in env for k in ("LINK", "_LINK_"))
                 and env.get("CARGO_BUILD_TARGET", "msvc").endswith("msvc")):
             return {**env, "_LINK_": "/DEBUG:NONE"}
@@ -56,6 +63,7 @@ _SIM_TEST = (
     "--config", "profile.test.package.worldgen.opt-level=2",
     "--config", "profile.test.package.sandbox_world.debug=0",
 )
+_CLIENT_TEST = ("--config", "profile.test.package.bevy_client.debug=0")
 
 
 def _tests(
@@ -74,23 +82,25 @@ def _tests(
     # Match both consumers, including when verifying a single module.
     if package == "worldgen":
         command.extend(("--features", "legacy-worldgen"))
-    # The focused renderer can compile without optimization or a PDB.
-    if prefix == "focus" and package == "bevy_client":
-        command.extend((
-            "--config", "profile.test.package.bevy_client.opt-level=0",
-            "--config", "profile.test.package.bevy_client.debug=0",
-        ))
+    # Share the smaller client archive across debug checks. Only the
+    # focused path opts out of the normal level of optimization.
+    if not release and package == "bevy_client":
+        command.extend(_CLIENT_TEST)
+        if prefix == "focus":
+            command.extend(("--config", "profile.test.package.bevy_client.opt-level=0"))
     if not release and package in ("worldgen", "sandbox_world", "bevy_client"):
         command.extend(_SIM_TEST)
     label = package
-    if filters:
-        label += ".lib"
-        command.append("--lib")
-    elif targets:
+    if targets:
         label += ".integration"
+        if filters:
+            label += "." + targets[0]
         command.append("--no-fail-fast")
         for target in targets:
             command.extend(("--test", target))
+    elif filters:
+        label += ".lib"
+        command.append("--lib")
     if release:
         command.append("--release")
     command.extend(("--", "--format=pretty"))
@@ -102,7 +112,8 @@ def _tests(
     if release:
         # A timing gate should not race the next benchmark for a CPU.
         command.append("--test-threads=1")
-    name = package + " " + (", ".join(filters or targets) or "tests")
+    name = package + ("/" + targets[0] if targets and filters else "")
+    name += " " + (", ".join(filters or targets) or "tests")
     return StepSpec(
         f"{prefix or 't' + str(tier)}.{label}",
         tier,
@@ -110,7 +121,7 @@ def _tests(
         command,
         timeout_s=3600,
         filters=filters,
-        metric_tag=(
+        metric_tag="" if filters else (
             "QA_T2_METRIC" if _ROOFLINE in targets
             else "QA_T1_METRIC" if _CLIENT_METRICS in targets
             else ""
@@ -119,25 +130,27 @@ def _tests(
 
 
 def focus_steps(patterns: list[str], *, include_ignored: bool = False) -> list[StepSpec]:
+    """Use one libtest invocation per library or named integration binary."""
     if not patterns:
-        raise ValueError("Provide at least one package::test_filter")
-    grouped: dict[str, list[str]] = {}
+        raise ValueError("Provide at least one crate::filter or crate/target::filter")
+    grouped: dict[tuple[str, str], list[str]] = {}
     for item in patterns:
-        package, _, pattern = item.partition("::")
+        selector, _, pattern = item.partition("::")
         if (
-            not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package)
+            not re.fullmatch(r"\w[\w-]*(?:/\w[\w-]*)?", selector, re.ASCII)
             or not pattern.strip()
             or pattern.startswith("-")
             or pattern.strip() != pattern
         ):
-            raise ValueError(f"Expected package::test_filter, got {item!r}")
-        grouped.setdefault(package, []).append(pattern)
+            raise ValueError(f"Expected crate::filter or crate/target::filter, got {item!r}")
+        package, _, target = selector.partition("/")
+        grouped.setdefault((package, target), []).append(pattern)
     return [
         _tests(
-            0, pkg, filters=tuple(dict.fromkeys(filters)), prefix="focus",
-            include_ignored=include_ignored,
+            0, pkg, filters=tuple(dict.fromkeys(filters)), targets=(target,) if target else (),
+            prefix="focus", include_ignored=include_ignored,
         )
-        for pkg, filters in grouped.items()
+        for (pkg, target), filters in grouped.items()
     ]
 
 
@@ -179,15 +192,20 @@ def build_verify_steps(
                     "--locked",
                     "--no-fail-fast",
                     *_SIM_TEST,
+                    *_CLIENT_TEST,
                     "--",
                     "--format=pretty",
                 ],
                 timeout_s=8 * 3600,
             )
         )
-        # Houdini scripts use their own import root. All other tool suites,
-        # including the subprocess audit, share one discovery pass.
-        for key, directory in (("pipeline", "tools"), ("fittings", "tools/houdini")):
+        # Discovery descends into Python packages only. Houdini and the
+        # art pipeline are script directories with their own import roots.
+        for key, directory in (
+            ("pipeline", "tools"),
+            ("art", "tools/art_pipeline"),
+            ("fittings", "tools/houdini"),
+        ):
             steps.append(
                 StepSpec(
                     f"workspace.{key}",

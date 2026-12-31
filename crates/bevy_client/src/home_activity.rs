@@ -146,7 +146,6 @@ impl PlayerAction {
 
     pub fn cue(self, changed: bool) -> Option<Cue> {
         match self.code {
-            ac::DO_LAUNDRY | ac::WASH_HANDS => Some(Cue::ShowerSpray),
             ac::CLEAN_RESTROOM => Some(Cue::ClothRustle),
             ac::OPERATE_MACHINE | ac::REPAIR_UTILITY | ac::RESTOCK_SHELF | ac::DISPATCH_FREIGHT => {
                 Some(Cue::WoodShelf)
@@ -167,20 +166,19 @@ pub(crate) fn atomic_to_cue(kind: AtomicKind, changed: bool) -> Option<Cue> {
     match kind {
         AtomicKind::WakeUp if changed => Some(Cue::AlarmChime),
         AtomicKind::UseToilet if changed => Some(Cue::ToiletFlush),
-        AtomicKind::TakeShower => Some(Cue::ShowerSpray),
-        AtomicKind::WashHands | AtomicKind::WashGarment => Some(Cue::ShowerSpray),
+        // Running water and a shower change require an actual live claim.
+        AtomicKind::TakeShower | AtomicKind::WashHands | AtomicKind::WashGarment => None,
         AtomicKind::BrushTeeth => Some(Cue::BrushTeeth),
         AtomicKind::MakeCoffeeElectric => Some(Cue::CoffeeBrew),
         AtomicKind::MakeCoffeeMokaPot => Some(Cue::MokaPour),
-        AtomicKind::Kitchen(MealTask::Cook(_)) => Some(Cue::PanSizzle),
+        // Follow the hands and vessel only while the actor holds the station.
+        AtomicKind::Kitchen(MealTask::Cook(_) | MealTask::Collect(_) | MealTask::Eat(_)) => None,
         AtomicKind::Kitchen(MealTask::Toast) if changed => Some(Cue::WoodShelf),
         AtomicKind::Kitchen(MealTask::Brew) => Some(Cue::CoffeeBrew),
-        AtomicKind::Kitchen(MealTask::Collect(_)) if changed => Some(Cue::BagRustle),
         AtomicKind::PrepareBreakfast | AtomicKind::PrepareBreakfastVariant(_) => {
             Some(Cue::PanSizzle)
         }
         AtomicKind::EatMeal
-        | AtomicKind::Kitchen(MealTask::Eat(_))
         | AtomicKind::LunchBreak
         | AtomicKind::LeisureActivity(LeisureActivity::Restaurants) => Some(Cue::CutleryClink),
         AtomicKind::DrinkTea | AtomicKind::DrinkWater => Some(Cue::MugSip),
@@ -353,9 +351,10 @@ mod tests {
         for code in ac::SEEK_MEDICAL..=ac::COOK_STOVE {
             assert!(atomic_code_to_kind(code).is_some(), "missing action {code}");
         }
+        for code in [ac::TAKE_SHOWER, ac::WASH_HANDS, ac::DO_LAUNDRY] {
+            assert_eq!(PlayerAction::from_code(code).cue(true), None);
+        }
         for (code, cue) in [
-            (ac::WASH_HANDS, Cue::ShowerSpray),
-            (ac::DO_LAUNDRY, Cue::ShowerSpray),
             (ac::BRUSH_TEETH, Cue::BrushTeeth),
             (ac::CLEAN_RESTROOM, Cue::ClothRustle),
             (ac::REPAIR_UTILITY, Cue::WoodShelf),

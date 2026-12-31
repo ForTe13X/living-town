@@ -61,6 +61,16 @@ python tools/vegetation_model.py local/edge-timing --fps 60
 python tools/vegetation_model.py local/edge-timing --grass 1.5 --trees 2 --population 10000000 --area-km2 15 --json
 ```
 
+In the JSON stand estimate, `unbroken_woodland` uses the root density
+recorded by that client. It assumes suitable forest on every tile. Roads,
+buildings, water and habitat checks can reduce the count. At one potential
+stem per 25 m² and 222 eligible draws out of 256, a continuous 15 km² forest
+averages about 520,300 roots before exclusions. Ten million trees would
+need about 288 km² at that density. The `target_stems_per_outer_cell`
+figure distributes the requested population uniformly. The distant mesh
+uses coverage weights including regeneration. These weights do not count
+spawned trunks. Older captures omit the woodland comparison.
+
 The profile uses a live window, defaults to `AutoNoVsync`, warms the streamed view and checks that the final save round-trips exactly. It writes `route-profile.json`, `route-save.json` and `walkthrough.json`. Check `cardinalSteps` and `signedTrail` before using the time as walking evidence. A time limit alone cannot prove movement.
 
 For repeated timings, first turn a completed walk into a short itinerary. Keep both runs on the same itinerary. A slow frame can cost the timed walk its final step. The itinerary pauses at its stops, which changes how much of the run is spent standing still.

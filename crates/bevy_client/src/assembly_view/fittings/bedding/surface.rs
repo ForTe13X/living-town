@@ -2,11 +2,11 @@
 //! profile gives the support length and the heel target. For turning
 //! feet, test the triangles crossing the query depth at the actual X.
 use super::*;
-use std::sync::LazyLock;
+use std::sync::Arc;
 
 const BAND_MM: usize = 50;
 
-pub(super) struct Surface {
+pub(in crate::assembly_view::fittings) struct Surface {
     pub(super) rear: f32,
     pub(super) front: f32,
     pub(super) side: [f32; 2],
@@ -15,22 +15,12 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    pub(super) fn get(piece: Model) -> &'static Self {
-        static PROFILES: LazyLock<std::collections::BTreeMap<Model, Surface>> =
-            LazyLock::new(|| {
-                library()
-                    .pieces
-                    .iter()
-                    .filter(|(_, model)| {
-                        matches!(
-                            model.contact,
-                            Some(models::Contact(models::Purpose::Sleep, ..))
-                        )
-                    })
-                    .map(|(&name, model)| (name, Surface::measure(model)))
-                    .collect()
-            });
-        &PROFILES[&piece]
+    pub(super) fn get(piece: Model) -> Arc<Self> {
+        let model = &library().pieces[&piece];
+        model
+            .surface
+            .get_or_init(|| Arc::new(Self::measure(model)))
+            .clone()
     }
 
     pub(super) fn height(&self, mesh: &Template, q: Vec3) -> Option<f32> {

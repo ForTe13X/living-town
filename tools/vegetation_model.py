@@ -100,6 +100,19 @@ def stand(samples: list[dict], limits: dict, stems: int, area_km2: float) -> dic
         )
         if "outer_cells_per_tile" in limits:
             result["full_outer_cells"] = resident * limits["outer_cells_per_tile"]
+            cell_area = limits["outer_tile_area_m2"] / limits["outer_cells_per_tile"]
+            result["target_stems_per_outer_cell"] = cell_area * result["stems_per_m2"]
+        # Only compare to the placement policy serialized by this executable.
+        # Older profiles record a proxy weight but no mature tree density.
+        if "woodland_stems_per_m2" in limits:
+            density = limits["woodland_stems_per_m2"]
+            if not math.isfinite(density) or density <= 0:
+                raise ValueError("Expected a positive woodland density")
+            result["unbroken_woodland"] = {
+                "expected_stems_before_exclusions": density * area_km2 * 1e6,
+                "target_density_multiple": result["stems_per_m2"] / density,
+                "area_for_target_km2": stems / (density * 1e6),
+            }
     return result
 
 
@@ -409,6 +422,11 @@ def main() -> None:
                 if plan["needs_paging"]:
                     extra += ", paging required"
             print(f"  Model for {plan['stems']:,} stems on {plan['area_km2']:g} km^2, {extra}")
+            if woodland := plan.get("unbroken_woodland"):
+                print("  Before exclusions, the generator places an estimated "
+                      f"{woodland['expected_stems_before_exclusions']:,.0f} stems in continuous woodland."
+                      f" The target requires {woodland['target_density_multiple']:.2f}x the density"
+                      f" or {woodland['area_for_target_km2']:.2f} km^2 at the current density.")
     print("Arrows show sampled peak -> projected peak at the selected density. Frame times are measured.")
 
 

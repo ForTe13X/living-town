@@ -1684,8 +1684,9 @@ impl Sandbox {
     /// A cacheable ground-level projection for the current generator. Animate its
     /// wildlife with the persisted world tick returned by `inhabitant_tick`.
     pub fn ecology_chunk(&self, coord: ChunkCoord) -> worldgen::ecology::EcologyChunk {
-        let mut habitat = worldgen::ecology::EcologyChunk::generate_with_fringe(
+        let mut habitat = worldgen::ecology::EcologyChunk::generate_for_version(
             self.seed(),
+            self.generation_version(),
             coord,
             |p| self.habitat_tile(p),
             |p| self.accepts_woodland_fringe(p),
@@ -1699,8 +1700,9 @@ impl Sandbox {
             })
         });
         if has_disallowed_land_fauna {
-            let mut filtered = worldgen::ecology::EcologyChunk::generate_with_fringe(
+            let mut filtered = worldgen::ecology::EcologyChunk::generate_for_version(
                 self.seed(),
+                self.generation_version(),
                 coord,
                 |p| self.wild_fauna_habitat_tile(p),
                 |p| self.accepts_woodland_fringe(p),
@@ -1737,8 +1739,9 @@ impl Sandbox {
         min: Point,
         max: Point,
     ) -> Vec<worldgen::ecology::CanopyStem> {
-        let stems = worldgen::ecology::canopy_with_fringe_in_chunk_rect(
+        let stems = worldgen::ecology::canopy_for_version_in_rect(
             self.seed(),
+            self.generation_version(),
             coord,
             min,
             max,
@@ -3580,6 +3583,7 @@ impl Sandbox {
         let vehicle_vos = self.collect_dynamic_vehicle_vos(focus);
         let protagonist_manual_vel = self
             .protagonist_manual_vel
+            .filter(|_| self.player_level() == 0 && !self.is_indoors())
             .map(|v| (self.active_protagonist_id, v));
 
         // Snapshot all local entries, including empty ones. Outside the ring,

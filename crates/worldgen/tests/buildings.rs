@@ -1,4 +1,8 @@
 #[cfg(feature = "legacy-worldgen")]
+#[path = "support/surveys.rs"]
+mod surveys;
+
+#[cfg(feature = "legacy-worldgen")]
 #[path = "buildings/after_hours_shop.rs"]
 mod after_hours_shop;
 #[cfg(feature = "legacy-worldgen")]

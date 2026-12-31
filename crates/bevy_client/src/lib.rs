@@ -24,6 +24,7 @@ pub mod corrugated;
 pub mod demos;
 pub mod expedition_tour;
 pub mod explorer_figure;
+mod foot_travel;
 pub mod footfall_audio;
 pub mod gameplay;
 pub mod gameplay_panel;
@@ -199,19 +200,20 @@ const IO_STACK_SIZE_BYTES: usize = if cfg!(target_os = "windows") {
 } else {
     TASK_POOL_STACK_SIZE_BYTES
 };
-pub const STEP_SECONDS: f32 = 0.165;
-pub const SPRINT_STEP_SECONDS: f32 = 0.11;
+/// Seconds per metre on foot. Keep the vehicle rate independent.
+pub const STEP_SECONDS: f32 = 0.60;
+pub const SPRINT_STEP_SECONDS: f32 = 0.25;
+const VEHICLE_STEP_SECONDS: f32 = 0.165;
 /// Distance threshold (`m`) below which `[P]` live protagonist possess glides smoothly and at or
 /// above which it rebases `render_origin` and snaps cleanly (`#558` Track 5).
 pub const POSSESS_CAMERA_SNAP_DISTANCE_M: f32 = 48.0;
 
-/// Natural cadence curve (`#596` M3): responsive outdoor cruise (`STEP_SECONDS`), measured indoor
-/// walk (`0.24 s`), and brisk athletic sprint (`SPRINT_STEP_SECONDS`).
+/// A brisk walk outside, shorter steps in a room and a separate running gait.
 pub const fn explorer_step_seconds(sprinting: bool, indoors: bool) -> f32 {
     if sprinting {
         SPRINT_STEP_SECONDS
     } else if indoors {
-        0.24
+        0.70
     } else {
         STEP_SECONDS
     }
@@ -3983,6 +3985,8 @@ pub struct Options {
     pub save: PathBuf,
     /// Optional workshop export for this process. Never part of a save.
     pub fittings_draft: Option<PathBuf>,
+    /// Rebuild visible fittings after validated workshop exports.
+    pub watch_fittings: bool,
     pub capture: PathBuf,
     pub record: Option<PathBuf>,
     pub(crate) record_rate: Option<native_movie::FrameRate>,
@@ -4125,7 +4129,7 @@ pub struct Options {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
 
-pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--world-version N | --classic-atlas] [--pcg-v2] [--geology-v3] [--venues-v2] [--non-grid-towns] [--residents N] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-FIXTURE][-LEVEL]|town-TRADE[-LEVEL]|town-shift|town-{breakfast,household,bed,bedroll,toilet,basin,shower,laundry}[-LEVEL]|grid-{breakfast,tray,household,bed,bedroll,wardrobe,laundry,toilet,basin,suite,shower,bath}[-LEVEL]|grid-public-basin|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|woodland-edge|wetland|conifer-forest] [--camera-mode archviz|iso|plan] [--camera-distance METRES] [--eye-height METRES] [--fov DEGREES] [--day-of-year N] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS [--profile-route] | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fittings-draft PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--world-version N | --classic-atlas] [--pcg-v2] [--geology-v3] [--venues-v2] [--non-grid-towns] [--residents N] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|town-ROLE[-FIXTURE][-LEVEL]|town-TRADE[-LEVEL]|town-shift|town-{breakfast,household,bed,bedroll,toilet,basin,shower,laundry}[-LEVEL]|grid-{breakfast,tray,household,bed,bedroll,wardrobe,laundry,toilet,basin,suite,shower,bath}[-LEVEL]|grid-public-basin|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|woodland-edge|wetland|conifer-forest] [--camera-mode archviz|iso|plan] [--camera-distance METRES] [--eye-height METRES] [--fov DEGREES] [--day-of-year N] [--expedition-tour [SECONDS] | --odyssey [SECONDS] | --observe | --walkthrough SECONDS [--profile-route] | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fittings-draft PATH [--watch-fittings]] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
 
 impl Options {
     pub fn parse() -> Result<Self, String> {
@@ -4144,6 +4148,7 @@ impl Options {
             save: PathBuf::new(),
             capture: "local/evidence/sandbox".into(),
             fittings_draft: None,
+            watch_fittings: false,
             record: None,
             record_rate: None,
             capture_fixed: false,
@@ -4299,6 +4304,7 @@ impl Options {
                         .ok_or("--fittings-draft requires a path")?;
                     options.fittings_draft = Some(path.into());
                 }
+                "--watch-fittings" => options.watch_fittings = true,
                 "--capture" => {
                     options.capture = iter.next().ok_or("--capture requires a path")?.into()
                 }
@@ -4813,6 +4819,9 @@ impl Options {
                 #[cfg(not(feature = "demos"))]
                 _ => return Err(format!("Unknown option {arg}")),
             }
+        }
+        if options.watch_fittings && options.fittings_draft.is_none() {
+            return Err("--watch-fittings requires --fittings-draft PATH".into());
         }
         Self::finalize_options(&mut options, supplied_seed, selected_region)?;
         options.check_population()?;
@@ -5731,9 +5740,18 @@ pub(crate) fn init_task_pools_with_stack_size(options: &bevy::app::TaskPoolOptio
     });
 }
 
+/// Project directory containing the active assets, shared by Bevy and
+/// direct readers of asset metadata.
+fn project_asset_root() -> PathBuf {
+    std::env::var_os("BEVY_ASSET_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
 pub fn run_sandbox(options: Options) -> AppExit {
+    let mut app = App::new();
     if let Some(path) = options.fittings_draft.as_deref()
-        && let Err(error) = assembly_view::preview_fittings(path)
+        && let Err(error) = assembly_view::preview_fittings(&mut app, path, options.watch_fittings)
     {
         eprintln!("Cannot preview fittings {}: {error}", path.display());
         return AppExit::error();
@@ -5752,11 +5770,7 @@ pub fn run_sandbox(options: Options) -> AppExit {
         std::process::exit(2);
     }
 
-    let mut app = App::new();
-    let asset_root = std::env::var_os("BEVY_ASSET_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("assets");
+    let asset_root = project_asset_root().join("assets");
     let asset_root = std::path::absolute(&asset_root).unwrap_or(asset_root);
     let requested_adapter = options
         .adapter
@@ -7286,6 +7300,7 @@ impl ClientControlState {
 /// Smooth exponential directional acceleration/deceleration and remainder-preserving tile cadence.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct ExplorerLocomotion {
+    passage: Option<foot_travel::Passage>,
     pub velocity: Vec2,
     pub distance_accum: f32,
     pub total_distance: f32,
@@ -7304,6 +7319,7 @@ pub struct ExplorerLocomotion {
 impl Default for ExplorerLocomotion {
     fn default() -> Self {
         Self {
+            passage: None,
             velocity: Vec2::ZERO,
             distance_accum: 0.0,
             total_distance: 0.0,
@@ -7320,6 +7336,7 @@ impl Default for ExplorerLocomotion {
 
 impl ExplorerLocomotion {
     pub fn reset(&mut self) {
+        self.passage = None;
         self.velocity = Vec2::ZERO;
         self.distance_accum = 0.0;
         self.moving = false;
@@ -7462,8 +7479,8 @@ pub fn drive_step_seconds(
             }
         }
         Some(VehicleKind::Ferry) | None => {
-            let base =
-                (STEP_SECONDS * 1.45 / f32::from(speed_tiles.max(1))).clamp(0.032, STEP_SECONDS);
+            let base = (VEHICLE_STEP_SECONDS * 1.45 / f32::from(speed_tiles.max(1)))
+                .clamp(0.032, VEHICLE_STEP_SECONDS);
             if boost {
                 (base * 0.72).max(0.032)
             } else {
@@ -7629,6 +7646,7 @@ pub(crate) fn archviz_camera_occlusion_clear(
 
 #[derive(SystemParam)]
 pub struct CameraFeelParams<'w> {
+    locomotion: Option<Res<'w, ExplorerLocomotion>>,
     room_aim: Option<ResMut<'w, room_camera::RoomAim>>,
     accessibility: Option<Res<'w, crate::hud::AccessibilitySettings>>,
     hud_vis: Option<Res<'w, HudVisibility>>,
@@ -9916,8 +9934,8 @@ pub fn sight_horizon_landmark(
     true
 }
 
-pub(crate) fn sound(expedition: &mut Expedition, cue: footfall_audio::Cue) {
-    let inside = expedition
+fn sound_enclosure(expedition: &Expedition) -> Option<f32> {
+    expedition
         .world
         .on_service_roof()
         .then_some(0.)
@@ -9931,7 +9949,12 @@ pub(crate) fn sound(expedition: &mut Expedition, cue: footfall_audio::Cue) {
         .or_else(|| expedition.world.cinema_inside_fraction())
         .or_else(|| expedition.world.works_inside_fraction())
         .or_else(|| expedition.world.mill_inside_fraction())
-        .or_else(|| expedition.world.hotel_inside_fraction());
+        .or_else(|| expedition.world.hotel_inside_fraction())
+        .or_else(|| expedition.world.is_indoors().then_some(1.))
+}
+
+pub(crate) fn sound(expedition: &mut Expedition, cue: footfall_audio::Cue) {
+    let inside = sound_enclosure(expedition);
     expedition
         .sounds
         .push(footfall_audio::Sound::new(cue, inside));
@@ -9995,31 +10018,40 @@ pub fn interact(expedition: &mut Expedition, point: Point) -> ActionResult {
     result
 }
 
-fn perform_explorer_step(expedition: &mut Expedition, dx: i32, dy: i32, demo_active: bool) -> bool {
+fn perform_explorer_step(
+    expedition: &mut Expedition,
+    movement: IVec2,
+    demo_active: bool,
+    locomotion: Option<&mut ExplorerLocomotion>,
+    diagonal: IVec2,
+    seconds: f32,
+    now: f64,
+) -> bool {
+    let IVec2 { x: dx, y: dy } = movement;
+    let from = expedition.world.player();
     if expedition.world.step(dx, dy) {
         let point = expedition.world.player();
-        let alternate = (point.x ^ point.y) & 1 != 0;
-        let cue = footfall_audio::Cue::step(
-            expedition.world.tile(point).terrain,
-            expedition.world.player_level(),
-            alternate,
-        )
-        .on_surface(
-            expedition
-                .world
-                .on_service_roof()
-                .then_some("Concrete")
-                .or_else(|| expedition.world.pottery_step_surface())
-                .or_else(|| expedition.world.rear_shop_surface())
-                .or_else(|| expedition.world.clinical_step_surface())
-                .or_else(|| expedition.world.cinema_step_surface())
-                .or_else(|| expedition.world.works_step_surface())
-                .or_else(|| expedition.world.mill_step_surface())
-                .or_else(|| subway::step_surface(&expedition.world))
-                .or_else(|| expedition.world.gallery_motel_step_surface()),
-            alternate,
-        );
-        sound(expedition, cue);
+        if let Some(loco) = locomotion {
+            loco.passage = foot_travel::Passage::begin(
+                loco.passage,
+                from,
+                point,
+                diagonal,
+                seconds,
+                expedition.step_cooldown,
+                now,
+            );
+            let velocity = loco.passage.and_then(|p| p.velocity(point, now));
+            expedition.world.set_protagonist_manual_vel(velocity);
+        }
+        // The articulated figure emits contacts on its own support clock.
+        if expedition.world.generation_version()
+            < worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION
+        {
+            let cue =
+                footfall_audio::Cue::explorer_step(&expedition.world, (point.x ^ point.y) & 1 != 0);
+            sound(expedition, cue);
+        }
         expedition.visited.insert(point.chunk());
         if demo_active {
             expedition.distance_walked += 1;
@@ -10052,6 +10084,18 @@ pub(crate) fn move_explorer(
     let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let map_open = region_map_ui::is_open(region_map.as_deref());
     let control_state = ClientControlState::evaluate(&expedition, demo_active, map_open);
+    // Only an accepted passage signals motion. The saved controller
+    // remains at its reserved destination, even in a mid-stride save.
+    let cell = expedition.world.player();
+    let velocity = if control_state.allows_path_movement() {
+        locomotion
+            .as_deref()
+            .and_then(|l| l.passage)
+            .and_then(|p| p.velocity(cell, now_secs))
+    } else {
+        None
+    };
+    expedition.world.set_protagonist_manual_vel(velocity);
     if !control_state.allows_path_movement()
         && !matches!(
             control_state,
@@ -10292,6 +10336,7 @@ pub(crate) fn move_explorer(
         base_step_secs
     };
 
+    let starting = locomotion.as_deref().is_some_and(|l| !l.moving);
     if let Some(loco) = locomotion.as_deref_mut() {
         loco.advance(intent, dt, step_secs);
         loco.sprint_active = can_sprint;
@@ -10299,32 +10344,6 @@ pub(crate) fn move_explorer(
         let sprint_alpha = 1.0 - (-dt * 10.0).exp();
         loco.sprint_blend += (sprint_target - loco.sprint_blend) * sprint_alpha;
         loco.vehicle_steer_rad *= 1.0 - (-dt * 12.0).exp();
-    }
-
-    // Publish protagonist continuous velocity onto `AgentKinematic::{vel_x, vel_y}` so Tier-0
-    // ORCA crowd avoidance (`#659`) perceives live protagonist motion and yields smoothly.
-    let protagonist_id = expedition.world.active_protagonist_id();
-    let live_vel_mps = if intent != IVec2::ZERO {
-        let dir = Vec2::new(intent.x as f32, intent.y as f32).normalize_or_zero();
-        let spd = locomotion
-            .as_deref()
-            .map_or(1.0, |l| l.velocity.length().clamp(0.0, 1.0))
-            / step_secs.max(0.05);
-        [dir.x * spd.min(5.5), dir.y * spd.min(5.5)]
-    } else if auto_walking {
-        let next_pt = expedition.path.front().copied();
-        next_pt.map_or([0.0, 0.0], |np| {
-            let p = expedition.world.player();
-            let d = Vec2::new((np.x - p.x) as f32, (np.y - p.y) as f32).normalize_or_zero();
-            let spd = (1.0 / step_secs.max(0.05)).min(4.5);
-            [d.x * spd, d.y * spd]
-        })
-    } else {
-        [0.0, 0.0]
-    };
-    if let Some(k) = expedition.world.agents.get_kinematic_mut(protagonist_id) {
-        let pos_2d = sandbox_world::nav::orca::kinematic_world_pos_2d(k);
-        sandbox_world::nav::orca::write_kinematic_world_pos_vel(k, pos_2d, live_vel_mps);
     }
 
     // Honor longer external cooldowns (stretcher push, demo pause).
@@ -10335,6 +10354,7 @@ pub(crate) fn move_explorer(
         return;
     }
 
+    let protagonist_id = expedition.world.active_protagonist_id();
     let player = expedition.world.player();
     if intent != IVec2::ZERO {
         expedition.path.clear();
@@ -10370,6 +10390,11 @@ pub(crate) fn move_explorer(
             1.0
         };
         let should_step = if let Some(loco) = locomotion.as_deref_mut() {
+            // A tap takes one legal step immediately. Subsequent steps
+            // consume integrated travel, even when holding a diagonal.
+            if starting && expedition.step_cooldown <= 0. {
+                loco.distance_accum += step_cost;
+            }
             if loco.consume_step(step_cost) {
                 loco.diagonal_prefer_x = next_prefer_x;
                 expedition.step_cooldown = ((step_cost - loco.distance_accum).max(0.0) * step_secs)
@@ -10387,8 +10412,28 @@ pub(crate) fn move_explorer(
         } else {
             false
         };
+        let diagonal = if should_step
+            && is_diag
+            && can_round_corner(
+                &expedition.world,
+                player,
+                offset(player, dx, dy),
+                offset(player, intent.x, intent.y),
+            ) {
+            intent
+        } else {
+            IVec2::ZERO
+        };
         if should_step
-            && perform_explorer_step(&mut expedition, dx, dy, demo_active)
+            && perform_explorer_step(
+                &mut expedition,
+                IVec2::new(dx, dy),
+                demo_active,
+                locomotion.as_deref_mut(),
+                diagonal,
+                step_secs * step_cost,
+                now_secs,
+            )
             && control_state.allows_world_interact()
         {
             try_flush_buffered_world_actions(
@@ -10440,9 +10485,17 @@ pub(crate) fn move_explorer(
         if !tour_active && let Some(t) = telemetry.as_deref_mut() {
             t.travel_speed_mps = 1.0 / step_secs;
         }
-        let remainder = expedition.step_cooldown.max(-step_secs * 0.5);
+        let remainder = expedition.step_cooldown.max(-dt.min(step_secs * 0.5));
         expedition.step_cooldown = (remainder + step_secs).max(0.0);
-        if perform_explorer_step(&mut expedition, dx, dy, demo_active) {
+        if perform_explorer_step(
+            &mut expedition,
+            IVec2::new(dx, dy),
+            demo_active,
+            locomotion.as_deref_mut(),
+            IVec2::ZERO,
+            step_secs,
+            now_secs,
+        ) {
             if let Some(lr) = used_long_route {
                 if lr.is_finished(expedition.world.player()) {
                     expedition.status = "Arrived at destination.".into();
@@ -10544,6 +10597,7 @@ pub fn follow_explorer(
     mut prev_origin: Local<Option<Point>>,
     mut shop_view: Local<shop_encounter::walk::Cache>,
     mut prev_shake: Local<(Vec3, f32)>,
+    mut contact_cache: Local<sandbox_world::site_cast_sim::CrowdGroundingScratch>,
 ) {
     let visuals = visuals.as_deref().copied().unwrap_or_default();
     let offset = ground(expedition.render_origin);
@@ -10693,6 +10747,20 @@ pub fn follow_explorer(
                     let ny = previous.y + (smooth_target.y - previous.y) * amount;
                     Vec3::new(xz.x, ny, xz.y)
                 }
+            } else if free_walk
+                && next_xz_target == desired.xz()
+                && let Some(travel) = feel
+                    .locomotion
+                    .as_deref()
+                    .and_then(|l| l.passage)
+                    .and_then(|p| p.offset(expedition.world.player(), time.elapsed_secs_f64()))
+            {
+                let at = next_xz_target + travel;
+                Vec3::new(
+                    at.x,
+                    previous.y + (smooth_target.y - previous.y) * amount,
+                    at.y,
+                )
             } else {
                 previous.lerp(target_v3, amount)
             };
@@ -10715,25 +10783,14 @@ pub fn follow_explorer(
             })
             && subway::elevation(&expedition.world).is_none()
         {
-            let at = transform.translation;
-            let ty = rendered_walkable_surface_y(
-                &expedition.world,
-                expedition.render_origin,
-                at.x,
-                at.z,
-            );
-            let (grounded_y, walkable) =
-                sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
-                    &expedition.world,
-                    [offset.x + at.x, offset.z + at.z],
-                    assembly_view::PAVEMENT_HEIGHT,
-                    ty,
-                );
-            transform.translation.y = if walkable {
-                grounded_y
-            } else {
-                ty.max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
-            };
+            // The camera and the stride need the same datum under the
+            // root, including bare ground, finished decks and raised tiles.
+            transform.translation.y = crate::character_cast::contact::surface(
+                &expedition,
+                &mut contact_cache,
+                transform.translation.xz(),
+            )
+            .0;
         }
         if let Some(rot) = visuals.tour_rotation {
             transform.rotation = transform.rotation.slerp(rot, amount);
@@ -11343,6 +11400,11 @@ mod tests {
         assert_eq!(normal.save, draft.save);
         assert!(normal.fittings_draft.is_none());
         assert_eq!(draft.fittings_draft, Some(PathBuf::from("draft.bin")));
+        assert!(!draft.watch_fittings);
+        let live = parse("--watch-fittings --fittings-draft draft.bin");
+        assert!(live.watch_fittings);
+        assert_eq!(live.fittings_draft, draft.fittings_draft);
+        assert!(Options::parse_args(std::iter::once("--watch-fittings".into())).is_err());
         assert!(
             Options::parse_args(
                 ["--fittings-draft", "--resume"]
@@ -12322,6 +12384,54 @@ mod tests {
             surf_y.is_finite() && surf_y >= raw_y - 1e-4,
             "rendered_walkable_surface_y ({surf_y}) must never sink below DEM terrain_y ({raw_y})"
         );
+
+        // An unpaved tile carries no pavement thickness. Both shoes and
+        // the camera root must stay on that same plane after rebasing.
+        let mut exp = Expedition::test_instance(world);
+        let mut cache = sandbox_world::site_cast_sim::CrowdGroundingScratch::default();
+        let bare = (-16..=16)
+            .flat_map(|dz| (-16..=16).map(move |dx| Point::new(p.x + dx, p.y + dz)))
+            .find(|&at| {
+                matches!(
+                    exp.world.tile(at).terrain,
+                    worldgen::Terrain::Grass | worldgen::Terrain::Forest
+                ) && exp
+                    .world
+                    .sample_plaza_or_terrace_surface([at.x as f32, at.y as f32])
+                    .kind
+                    == worldgen::PlazaSurfaceKind::FlatTerrain
+            })
+            .expect("natural terrain around arrival");
+        let ground = rendered_walkable_surface_y(&exp.world, bare, 0., 0.);
+        for origin in [
+            bare,
+            bare.chunk().origin(),
+            Point::new(bare.x + 47, bare.y - 73),
+        ] {
+            exp.render_origin = origin;
+            let actor = Vec3::new(
+                (bare.x - origin.x) as f32,
+                ground,
+                (bare.y - origin.y) as f32,
+            );
+            let (y, clear) = crate::character_cast::contact::surface(&exp, &mut cache, actor.xz());
+            assert!(
+                clear && (y - ground).abs() < 0.0001,
+                "{y} vs {ground} at {origin:?}"
+            );
+            let (a, b, _, _) = crate::character_cast::contact::boots(
+                &exp,
+                &mut cache,
+                actor,
+                0.,
+                [0.24, -0.28],
+                0.08,
+            );
+            for (dy, x, z) in [(a, 0.08, 0.24), (b, -0.08, -0.28)] {
+                let expected = rendered_walkable_surface_y(&exp.world, bare, x, z);
+                assert!((ground + dy - expected).abs() < 0.0001, "{dy} at {bare:?}");
+            }
+        }
     }
 
     #[test]
@@ -12469,7 +12579,6 @@ mod tests {
                     r_hand_ent: None,
                     head_ent: None,
                     spine1_ent: None,
-                    daypack_spawned: false,
                 },
                 unified_motion::ActorSimLink::new(sandbox_world::agents::AgentId(0)),
             ))

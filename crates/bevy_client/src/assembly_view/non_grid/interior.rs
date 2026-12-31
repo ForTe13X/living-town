@@ -162,6 +162,17 @@ impl Finish {
     }
 }
 
+/// The last occupied cell is already in the surveyed building. Read its
+/// finished floor just as the renderer does, including stacked shop flats.
+pub(crate) fn town_floor_surface(world: &Sandbox) -> Option<Surface> {
+    let building = world.active_non_grid_building()?;
+    let level = world.player_level();
+    let floor = world.active_non_grid_fixtures()?.floor(level)?;
+    let room = floor.room_at(building.interior_point_mm(world.player()));
+    let finish = Finish::new(&building, level, non_grid_storey_height(&building), false);
+    Some(room.map_or(finish.floor, |room| finish.room(room.kind)).0)
+}
+
 /// Rectangular difference in the same integer frame as the circulation graph.
 /// The four output strips are disjoint even when the cut clips a corner.
 fn subtract(rect: FloorRect, hole: FloorRect, out: &mut Vec<FloorRect>) {
@@ -398,7 +409,7 @@ pub(super) fn install_live(
     for (at, mounted) in mounts {
         mounted.install_lights(commands, root, fx.door, at);
         let fit = mounted.fit;
-        if let Some(outlet) = water::Outlet::new(fit) {
+        if let Some(outlet) = water::Outlet::new(&fit) {
             live::install_one(commands, root, fx.door, at, outlet);
         }
         if let Some(meal) = cook::Cooking::new(fit, || {

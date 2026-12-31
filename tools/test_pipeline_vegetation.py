@@ -134,6 +134,20 @@ class VegetationAccounting(unittest.TestCase):
         self.assertEqual(case["full_outer_cells"], 24)
         self.assertEqual(case["full_outer_triangles"], 300)
         self.assertEqual(case["full_outer_bytes_with_allowance"], 3584)
+        self.assertNotIn("unbroken_woodland", case)
+        self.assertAlmostEqual(case["target_stems_per_outer_cell"], 120_000 / (1.1e6 / 31_250))
+        recorded = dict(limits, woodland_stems_per_m2=0.02)
+        dense = stand([sample(1, 5)], recorded, 120_000, 1.5)
+        self.assertEqual(dense["unbroken_woodland"], {
+            "expected_stems_before_exclusions": 30_000,
+            "target_density_multiple": 4.0,
+            "area_for_target_km2": 6.0,
+        })
+        self.assertEqual(dense["full_outer_triangles"], case["full_outer_triangles"])
+        for bad in [0, float("nan")]:
+            with self.assertRaises(ValueError):
+                stand([], dict(limits, woodland_stems_per_m2=bad), 42, 1.5)
+
 
     def test_route_keeps_turns_and_checks_every_signed_position(self):
         def position(x, level=0):

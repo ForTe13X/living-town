@@ -19,6 +19,34 @@ pub(crate) enum StationTask {
     Collect,
 }
 
+impl StationTask {
+    fn phase(self, elapsed: f32) -> f32 {
+        let seconds = match self {
+            StationTask::Machine => 4.3,
+            StationTask::Basin => 0.69,
+            StationTask::Laundry => water::Garment::PERIOD,
+            StationTask::Shower => 1.74,
+            StationTask::Cook => cook::PERIOD,
+            StationTask::Collect => 2.1,
+        };
+        elapsed * std::f32::consts::TAU / seconds
+    }
+
+    /// Index pads sweep from the hairline across the brow. The trailing
+    /// hand can descend while the other one is still in contact.
+    fn rinse(elapsed: f32) -> [Vec3; 2] {
+        let stroke = Self::Shower.phase(elapsed).cos();
+        [1., -1.].map(|side| {
+            let pass = side * stroke;
+            Vec3::new(
+                side * (0.078 - 0.016 * pass),
+                1.659 + 0.052 * pass,
+                0.138 - 0.004 * pass,
+            )
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StationPose {
     pub task: StationTask,
@@ -27,6 +55,7 @@ pub(crate) struct StationPose {
     pub feet: Vec3,
     pub hands: [Vec3; 2],
     pub spray_center: Option<Vec3>,
+    pub hob: Option<Vec3>,
     /// Dry edge band and height of a rim or tray, measured from
     /// the final heel line, forward along the user's facing direction.
     pub sill: Option<Vec3>,
@@ -36,16 +65,35 @@ pub(crate) struct StationPose {
 }
 
 impl StationPose {
+    /// Which way the operator faces on the accessible side of the
+    /// fixture. A raised rim is crossed facing inwards, even when the
+    /// entry is offset and the shower itself is used facing outwards.
+    pub fn approach_yaw(self) -> f32 {
+        if self.sill.is_some() {
+            let run = (self.feet - self.approach).with_y(0.);
+            if run.length_squared() > 1e-8 {
+                return run.x.atan2(run.z);
+            }
+            return self.yaw + std::f32::consts::PI;
+        }
+        self.yaw
+    }
+
     pub fn phase(self) -> f32 {
-        let seconds = match self.task {
-            StationTask::Machine => 4.3,
-            StationTask::Basin => 0.69,
-            StationTask::Laundry => water::Garment::PERIOD,
-            StationTask::Shower => 1.74,
-            StationTask::Cook => cook::PERIOD,
-            StationTask::Collect => 2.1,
-        };
-        self.elapsed * std::f32::consts::TAU / seconds
+        self.task.phase(self.elapsed)
+    }
+    /// Change on the dry side before approaching a shower. A full
+    /// fraction of the actual claim is reserved at each end.
+    pub fn change_time(self) -> f32 {
+        if self.task == StationTask::Shower {
+            self.span() * sandbox_world::routines::atomic::ShowerPhase::CHANGE
+        } else {
+            0.
+        }
+    }
+
+    fn span(self) -> f32 {
+        (self.elapsed + self.remaining).max(0.001)
     }
 
     /// On some floors the user reaches a dry, offset landing before
@@ -55,20 +103,28 @@ impl StationPose {
             return 0.;
         }
         let walk = self.cell.length() + self.cell.distance(self.approach);
-        (walk / 1.48).min(0.68)
+        if self.task == StationTask::Shower {
+            self.change_time() + (walk / 1.48).min(self.span() * 0.065)
+        } else {
+            (walk / 1.48).min(0.68)
+        }
     }
 
     pub fn entry_time(self) -> f32 {
         if let Some(band) = self.sill {
             let lift = (band.z - self.feet.y).max(0.);
+            if self.task == StationTask::Shower {
+                let water = self.span() * sandbox_world::routines::atomic::ShowerPhase::WATER;
+                return (self.approach_time() + 1.04 + lift.min(0.32)).min(water);
+            }
             return self.approach_time() + 1.24 + (lift * 1.03).min(0.38);
         }
         match self.task {
             StationTask::Machine => 0.54,
             StationTask::Basin | StationTask::Laundry => 0.34,
-            StationTask::Shower => 0.84,
+            StationTask::Shower => self.change_time() + 0.84,
             StationTask::Cook => 0.43,
-            StationTask::Collect => 0.28,
+            StationTask::Collect => self.span() * cook::Retrieval::START,
         }
     }
 
@@ -94,11 +150,12 @@ impl StationPose {
         let side = if arm == 0 { 1. } else { -1. };
         if self.task == StationTask::Collect {
             let f = self.elapsed / (self.remaining + self.elapsed);
-            return if arm == 0 {
-                (0.18..=0.82).contains(&f)
+            let start = if arm == 0 {
+                cook::Retrieval::START
             } else {
-                (0.47..=0.82).contains(&f)
+                cook::Retrieval::GRIP
             };
+            return (start..=1. - cook::Retrieval::START).contains(&f);
         }
         matches!(self.task, StationTask::Cook | StationTask::Laundry)
             || self.phase().sin() * side > 0.8
@@ -189,6 +246,7 @@ impl Installation {
         } = self;
         let front = fit.frame.rot * Vec3::Z;
         let mut spray_center = None;
+        let mut hob = None;
         let mut sill = None;
         let (task, feet, forward, hands) = match activity {
             AtomicKind::WorkShift => {
@@ -234,12 +292,11 @@ impl Installation {
                 spray_center = Some(
                     fit.jets().map(|(jet, _, _)| jet).sum::<Vec3>() / fit.model.jets.len() as f32,
                 );
-                let hands =
-                    [0.080, -0.080].map(|x| feet + fit.frame.rot * Vec3::new(x, 1.664, 0.108));
+                let hands = StationTask::rinse(elapsed).map(|p| feet + fit.frame.rot * p);
                 (StationTask::Shower, feet, front, hands)
             }
             AtomicKind::Kitchen(MealTask::Collect(_)) => {
-                let pickup = cook::Retrieval::at(fit, (elapsed / total).clamp(0., 1.))?;
+                let pickup = cook::Retrieval::at(&fit, (elapsed / total).clamp(0., 1.))?;
                 let feet = if let Some(standing) = stance {
                     standing
                 } else {
@@ -251,8 +308,9 @@ impl Installation {
                 (StationTask::Collect, feet, forward, pickup.hands)
             }
             AtomicKind::Kitchen(MealTask::Cook(item)) => {
-                let tools = cook::Utensils::at(fit, item, elapsed)?;
+                let tools = cook::Utensils::at(&fit, item, elapsed)?;
                 let center = tools.center();
+                hob = Some(center);
                 let feet = stance.unwrap_or_else(|| (center + front * 0.67).with_y(0.));
                 let forward = (center - feet).with_y(0.).try_normalize()?;
                 (StationTask::Cook, feet, forward, tools.grips()?)
@@ -266,6 +324,7 @@ impl Installation {
             feet,
             hands,
             spray_center,
+            hob,
             sill,
             yaw: forward.x.atan2(forward.z),
             elapsed,

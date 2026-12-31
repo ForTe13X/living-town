@@ -20,7 +20,7 @@ fn adjoining_landing_windows_have_one_signed_street_or_yard_opening() {
         (42, Point::new(52008, -213124)),
         (99173, Point::new(63259, -209051)),
     ] {
-        let world = RegionalWorld::with_version(seed, VERSION).unwrap();
+        let world = crate::surveys::version(seed, VERSION);
         let row = world.attached_homes_at(door).unwrap();
         for unit in row.bays {
             let b = building(&world, unit.door);
@@ -76,7 +76,7 @@ fn corner_sitting_area_fits_two_adjacent_pairs_and_retains_its_working_kitchen()
         (42, Point::new(62890, -212215), [(0, -1), (1, 0)]),
         (99173, Point::new(63407, -209146), [(-1, 0), (0, -1)]),
     ] {
-        let world = RegionalWorld::with_version(seed, VERSION).unwrap();
+        let world = crate::surveys::version(seed, VERSION);
         let b = building(&world, id);
         let s = b.resolved_storeys.as_deref().unwrap();
         let f = s.floor(1).unwrap();
@@ -137,7 +137,7 @@ fn corner_sitting_area_fits_two_adjacent_pairs_and_retains_its_working_kitchen()
             })
             .unwrap();
         assert!(f.room_region(kitchen.point, |_| true).len() >= 10);
-        let old = building(&RegionalWorld::with_version(seed, VERSION - 1).unwrap(), id);
+        let old = building(&crate::surveys::version(seed, VERSION - 1), id);
         let previous = old.resolved_storeys.as_ref().unwrap();
         assert!(previous.upper_home[&1][0].frontage.is_none());
         assert_eq!(s.floor(0), previous.floor(0));
@@ -148,7 +148,7 @@ fn corner_sitting_area_fits_two_adjacent_pairs_and_retains_its_working_kitchen()
 
 #[test]
 fn mixed_shop_keeps_a_windowless_sibling_above_its_real_corner_apartment() {
-    let w = RegionalWorld::with_version(42, VERSION).unwrap();
+    let w = crate::surveys::version(42, VERSION);
     let b = building(&w, Point::new(62890, -212368));
     let floors = b.resolved_storeys.as_deref().unwrap();
     let corner = &floors.upper_home[&1][0];

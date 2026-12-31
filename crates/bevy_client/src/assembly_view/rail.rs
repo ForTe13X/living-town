@@ -154,7 +154,10 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<TrainAction> {
             };
             expedition.door_transfer = Some(super::transit::DoorTransfer::new(from, to));
         }
-        sound(expedition, Cue::Metal(initial.is_none()));
+        sound(
+            expedition,
+            crate::footfall_audio::Surface::Metal.step(initial.is_none()),
+        );
     }
     Some(action)
 }

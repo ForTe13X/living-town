@@ -226,7 +226,10 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<BusAction> {
             let sill = grounded_vehicle_pose(&expedition.world, pose, Point::new(0, 0))
                 .transform_point(Vec3::new(1.12, 0.35, -1.40));
             expedition.door_transfer = Some(DoorTransfer::new(from, to).via(sill));
-            sound(expedition, Cue::Paved(!boarding));
+            sound(
+                expedition,
+                crate::footfall_audio::Surface::Paved.step(!boarding),
+            );
         }
     }
     Some(action)

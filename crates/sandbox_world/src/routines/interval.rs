@@ -158,19 +158,36 @@ impl Sandbox {
                 },
                 tick,
             );
-            apparel.tick_wear(
-                activity.working,
-                activity.strenuous,
-                raining_outdoors,
-                activity.sleeping,
-            );
-            let clothing = apparel.select_weather_clothing_state(
-                environment.effective_temp_c_tenths,
-                raining_outdoors,
-                activity.working,
-                activity.sleeping,
-            );
-            let insulated = clothing.is_insulated() || apparel.has_winter_coat;
+            // A fitted wash is one visit. Keep the chosen outfit through
+            // the last working minute and through an interrupted claim.
+            // Clothes set aside for a shower cannot get dirty or insulate.
+            let wash = state.as_deref().and_then(|s| {
+                s.active_atomic
+                    .as_ref()
+                    .filter(|a| !finished && a.started_tick <= tick && hygiene::bathroom(a.kind))
+                    .map(|a| (a.kind, s.clothing))
+            });
+            let set_aside =
+                !disconnected && wash.is_some_and(|(kind, _)| kind == AtomicKind::TakeShower);
+            if !set_aside {
+                apparel.tick_wear(
+                    activity.working,
+                    activity.strenuous,
+                    raining_outdoors,
+                    activity.sleeping,
+                );
+            }
+            let clothing = if let Some((_, outfit)) = wash {
+                outfit
+            } else {
+                apparel.select_weather_clothing_state(
+                    environment.effective_temp_c_tenths,
+                    raining_outdoors,
+                    activity.working,
+                    activity.sleeping,
+                )
+            };
+            let insulated = !set_aside && (clothing.is_insulated() || apparel.has_winter_coat);
             needs.tick_baseline_with_indoor_temp(
                 &mut flags,
                 tick,

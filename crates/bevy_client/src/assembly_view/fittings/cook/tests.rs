@@ -15,7 +15,7 @@ fn both_vessels_fit_the_ring_and_keep_the_blade_inside_the_rim() {
             Vec3::new(0.97, 1., 0.73),
         ] {
             let surface = Fitted {
-                model: &library().pieces[&Model::Cooker],
+                model: library().pieces[&Model::Cooker].clone(),
                 frame: Frame {
                     origin: Vec3::new(-115.5, 17.1, 88.45),
                     rot: Quat::from_rotation_y(angle),
@@ -26,8 +26,8 @@ fn both_vessels_fit_the_ring_and_keep_the_blade_inside_the_rim() {
             let top = surface.on_pad(pad);
             for item in [ItemKind::Egg, ItemKind::PastaPack] {
                 for phase in 0..48 {
-                    let tools = Utensils::at(surface, item, phase as f32 * PERIOD / 48.).unwrap();
-                    let pan = tools.pan;
+                    let tools = Utensils::at(&surface, item, phase as f32 * PERIOD / 48.).unwrap();
+                    let pan = &tools.pan;
                     let size = pan.scale.x;
                     let contacts = tools.grips().unwrap();
                     assert!(contacts[0].distance(contacts[1]) > 0.105);

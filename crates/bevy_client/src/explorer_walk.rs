@@ -3,8 +3,14 @@
 use bevy::prelude::*;
 use worldgen::Point;
 
-const STRIDE: f32 = 1.30;
-const SPRINT_STRIDE: f32 = 1.96;
+#[cfg(test)]
+use super::footing::support_fraction;
+use super::footing::{self, SPRINT_STRIDE, STRIDE, Swing, foot_path_for, leg_angles, transfer};
+pub use crate::unified_motion::{
+    CC0_REST_ANKLE_Y as CC0_ANKLE_Y, CC0_REST_HIP_Y as CC0_HIP_Y,
+    CC0_REST_SHIN_LEN as CC0_SHIN_LEN, CC0_REST_THIGH_LEN as CC0_THIGH_LEN,
+    stride::CC0_HIPS_REST_Y,
+};
 const HIP_Y: f32 = 0.735;
 const ANKLE_Y: f32 = 0.135;
 const THIGH: f32 = 0.345;
@@ -13,19 +19,6 @@ const SHIN: f32 = 0.255;
 /// Canonical CC0 v3 `LOD0` (`cc0_human_v3_sculpt_lod0.glb`) standing height in metres
 /// used identically across ISO and ArchViz (`0.0 m` height jump).
 pub const CC0_PLAYER_HEIGHT_M: f32 = 1.72;
-/// Rest-pose `Hips` elevation in `cc0_human_v3_sculpt_lod0.glb` (metres).
-pub const CC0_HIPS_REST_Y: f32 = 0.9067;
-/// Rest-pose `L_Thigh`/`R_Thigh` elevation in `cc0_human_v3_sculpt_lod0.glb` (metres).
-pub const CC0_HIP_Y: f32 = 0.8983;
-/// Rest-pose `L_Foot`/`R_Foot` ankle elevation in `cc0_human_v3_sculpt_lod0.glb` (metres).
-pub const CC0_ANKLE_Y: f32 = 0.0713;
-/// Exact `L_Thigh -> L_Shin` segment length in `cc0_human_v3_sculpt_lod0.glb` (metres).
-pub const CC0_THIGH_LEN: f32 = 0.4112;
-/// Exact `L_Shin -> L_Foot` segment length in `cc0_human_v3_sculpt_lod0.glb` (metres).
-pub const CC0_SHIN_LEN: f32 = 0.4179;
-/// Locked 1:1 with `STRIDE` / `SPRINT_STRIDE` to eliminate the M3 `+15.0%` player foot slip!
-const CC0_STRIDE: f32 = STRIDE;
-const CC0_SPRINT_STRIDE: f32 = SPRINT_STRIDE;
 
 #[derive(Default)]
 pub(super) struct WalkCycle {
@@ -35,13 +28,15 @@ pub(super) struct WalkCycle {
     heading: f32,
     sprint_01: f32,
     foot_ground_dy: [f32; 2],
+    pub(super) foot_ground_pitch: [f32; 2],
+    grade: footing::Grade,
+    pub(super) hip_half_width: f32,
     climbing_stairs: bool,
 }
 
 pub(super) struct WalkPose {
     pub(super) chest_height: f32,
     pub(super) arm_swing: f32,
-    pub(super) heading: f32,
     pub(super) sprint_01: f32,
     pub(super) legs: [[f32; 3]; 2],
 }
@@ -51,26 +46,34 @@ pub(super) struct WalkPose {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Cc0WalkPose {
     pub(super) pelvis_dy: f32,
-    /// Smooth `-cos(2*tau)` mid-stance pelvis vault (`M6`, zero 4× cusps).
-    pub(super) pelvis_vault_dy: f32,
     pub(super) pelvis_sway_x: f32,
     /// Correct-sign pelvic axial twist (`-cos(tau)` advances leading hip forward, `M6`).
     pub(super) pelvis_yaw: f32,
-    pub(super) arm_swing: f32,
-    /// `35°` phase-lagged forearm pendulum flexion (`[left, right]`, `M6`).
-    pub(super) forearm_lag_flex: [f32; 2],
-    /// `[left, right]` world-space 3-rocker ankle dorsiflexion (`+10°` heel strike -> `0°` flat -> `-18°` toe-off).
+    pub(super) pelvis_roll: f32,
+    /// World-space heel contact, support and forefoot roll in radians.
     pub(super) world_ankle_rocker: [f32; 2],
-    /// `[left, right]` -> `[thigh_pitch_fwd, knee_flex_back, ankle_dorsiflex, mtp_toe_pushoff]`
-    /// in canonical CC0 bone angle conventions.
-    pub(super) legs: [[f32; 4]; 2],
+    /// Thigh flexion, knee flexion, ankle bend, toe roll and plane angle.
+    pub(super) legs: [[f32; 5]; 2],
+}
+
+impl Cc0WalkPose {
+    pub(super) fn pelvis_rotation(&self) -> Quat {
+        Quat::from_rotation_y(self.pelvis_yaw) * Quat::from_rotation_z(self.pelvis_roll)
+    }
 }
 
 impl WalkCycle {
     #[inline]
-    #[allow(dead_code)]
     pub(super) fn phase(&self) -> f32 {
         self.phase
+    }
+
+    /// A support change at half a stride lands the right heel. Wrapping
+    /// the cycle lands the left. Both advance paths bound catch-up to
+    /// less than half a stride, and settling clears blend on a warp.
+    pub(super) fn landing_since(&self, previous: f32) -> Option<bool> {
+        let right = self.phase >= 0.5;
+        (self.blend > 0. && right != (previous >= 0.5)).then_some(right)
     }
 
     #[inline]
@@ -83,17 +86,26 @@ impl WalkCycle {
         if self.climbing_stairs {
             base * 0.78
         } else {
-            base
+            base * self.grade.stride_factor()
         }
     }
 
-    pub(super) fn effective_cc0_stride(&self) -> f32 {
-        let base = CC0_STRIDE + (CC0_SPRINT_STRIDE - CC0_STRIDE) * self.sprint_01.clamp(0.0, 1.0);
-        if self.climbing_stairs {
-            base * 0.78
-        } else {
-            base
-        }
+    pub(super) fn shoulders(&self, speed_mps: f32) -> footing::Shoulders {
+        footing::Shoulders::at(
+            self.phase,
+            footing::swing_weight(self.blend, speed_mps),
+            self.sprint_01,
+        )
+    }
+
+    pub fn free_arm(&self, right: bool, speed_mps: f32) -> Swing {
+        footing::free_arm(
+            self.phase,
+            footing::swing_weight(self.blend, speed_mps),
+            self.sprint_01,
+            right,
+            self.hip_half_width,
+        )
     }
 
     pub(super) fn set_gait_and_terrain(
@@ -117,30 +129,58 @@ impl WalkCycle {
         self.climbing_stairs = climbing_stairs;
     }
 
-    pub(super) fn foot_forward_offsets(&self) -> [f32; 2] {
-        let stride = self.effective_stride();
-        [0.0, 0.5].map(|offset| {
-            foot_path_for(
-                (self.phase + offset).fract(),
-                stride,
-                self.sprint_01,
-                self.climbing_stairs,
-            )
-            .x * self.blend
-        })
+    pub(super) fn half_width(&self) -> f32 {
+        footing::half_width(self.blend, self.sprint_01)
     }
 
-    pub(super) fn advance(&mut self, origin: Point, at: Vec3, dt: f32, walking: bool) {
-        let prev = self.last.replace((origin, at));
-        if !walking {
-            self.phase = 0.;
-            self.blend = 0.;
-            return;
-        }
-        let Some((prior_origin, prior_at)) = prev else {
-            self.phase = 0.;
-            self.blend = 0.;
-            return;
+    pub(super) fn trunk_pitch(&self) -> f32 {
+        self.grade.trunk_pitch() * self.blend
+    }
+
+    fn step(&self, phase: f32) -> Vec2 {
+        let path = foot_path_for(
+            phase,
+            self.effective_stride(),
+            self.sprint_01,
+            self.climbing_stairs,
+        );
+        (path + Vec2::X * self.grade.offset(1.)) * self.blend
+    }
+
+    pub(super) fn foot_forward_offsets(&self) -> [f32; 2] {
+        [0.0, 0.5].map(|offset| self.step((self.phase + offset).fract()).x)
+    }
+
+    pub(super) fn heel_strike(&self, right: bool) -> Vec3 {
+        let phases = [self.phase.fract(), (self.phase + 0.5).fract()];
+        let i = usize::from(right);
+        let width = self.half_width();
+        footing::Rocker::heel(
+            self.targets(phases)[i],
+            if right { -width } else { width },
+            self.foot_ground_pitch[i],
+        )
+    }
+
+    pub(super) fn settle(&mut self) {
+        self.phase = 0.;
+        self.blend = 0.;
+        self.foot_ground_pitch = [0.; 2];
+        self.grade = footing::Grade::default();
+    }
+
+    pub(super) fn heading(&self) -> f32 {
+        self.heading
+    }
+
+    /// Observe the root once in the rebased frame. Both rigs and the
+    /// inertial torso response use this distance. A warp is not a step.
+    pub(super) fn advance(&mut self, origin: Point, at: Vec3, dt: f32) -> Option<f32> {
+        self.grade
+            .follow(self.foot_ground_pitch, dt, self.climbing_stairs);
+        let Some((prior_origin, prior_at)) = self.last.replace((origin, at)) else {
+            self.settle();
+            return None;
         };
         let origin_delta = Vec3::new(
             prior_origin.x.saturating_sub(origin.x) as f32,
@@ -153,25 +193,26 @@ impl WalkCycle {
         let distance = movement.length();
         // Allow steep terrain and full stair riser motion (`|dy| <= 1.85 m`) without resetting
         // `blend = 0`, while still resetting cleanly on teleports or large world jumps.
-        if distance > 2.40 || travel.y.abs() > 1.85 {
-            self.phase = 0.;
-            self.blend = 0.;
-            return;
+        if !travel.is_finite() || distance > 2.40 || travel.y.abs() > 1.85 {
+            self.settle();
+            return None;
         }
         let stride = self.effective_stride();
-        if distance < 0.001 {
+        let safe_dt = dt.clamp(1.0 / 240.0, 0.10);
+        // Reject idle jitter in metres per second. A per-frame threshold
+        // erases slow steps on a high-refresh display.
+        if distance <= (dt * 0.08).clamp(0.0001, 0.004) {
             if self.climbing_stairs && travel.y.abs() > 0.001 {
                 let stair_step = travel.y.abs() * 0.95;
-                self.phase = (self.phase + stair_step / stride).fract();
+                self.phase = (self.phase + (stair_step / stride).min(1.70 * safe_dt)).fract();
                 self.blend = (self.blend + stair_step / 0.18).min(1.);
             } else {
                 self.blend = (self.blend - dt * 6.).max(0.);
             }
-            return;
+            return Some(0.);
         }
         let heading = movement.x.atan2(movement.y);
         let align = (heading - self.heading).cos();
-        let safe_dt = dt.clamp(1.0 / 240.0, 0.10);
         if align < -0.5 {
             // Dt-invariant direction-reversal damping (no frame-rate-dependent hard snap).
             self.blend *= (-28.0 * safe_dt).exp();
@@ -180,68 +221,32 @@ impl WalkCycle {
             self.blend *= (-8.0 * safe_dt).exp();
         }
         self.heading = heading;
-        // M3 athletic cadence cap (`<= 3.25 steps/s` = `1.625 strides/s`) prevents roadrunner blur
-        // during fast grid cruise while preserving exact `distance / stride` lock at normal walk/run speeds.
-        let raw_step = distance / stride;
-        let max_athletic_step = (1.625 * safe_dt).max(0.001);
-        let phase_step = if distance / safe_dt > 3.6 {
-            raw_step.min(max_athletic_step)
-        } else {
-            raw_step
-        };
+        // Bound catch-up after a hitch without a speed threshold that
+        // changes cadence abruptly. The steady 4 m/s run remains locked.
+        let phase_step = (distance / stride).min(1.70 * safe_dt / self.grade.stride_factor());
         self.phase = (self.phase + phase_step).fract();
         self.blend = (self.blend + distance / 0.22).min(1.);
+        Some(distance)
     }
 
-    pub(super) fn pose(&self, idle_heading: f32) -> WalkPose {
-        let stride = self.effective_stride();
-        let flat_default =
-            self.sprint_01 == 0.0 && self.foot_ground_dy == [0.0, 0.0] && !self.climbing_stairs;
-        if flat_default {
-            let [left, right] =
-                [0., 0.5].map(|offset| foot_path((self.phase + offset).fract()) * self.blend);
-            // Let the shin and thigh reach either target without extending the
-            // skin. Lower the body only as far as the more extended leg needs.
-            let height = [left, right].into_iter().fold(HIP_Y, |upper, target| {
-                let span = (THIGH + SHIN - 0.006 * self.blend).powi(2);
-                upper.min(ANKLE_Y + target.y + (span - target.x * target.x).sqrt())
-            });
-            return WalkPose {
-                chest_height: height - HIP_Y,
-                arm_swing: (self.phase * std::f32::consts::TAU).cos() * self.blend,
-                heading: if self.blend > 0. {
-                    self.heading
-                } else {
-                    idle_heading
-                },
-                sprint_01: 0.0,
-                legs: [left, right].map(|target| {
-                    let down = height - ANKLE_Y - target.y;
-                    let reach = target.x.hypot(down);
-                    let axis = -target.x.atan2(down);
-                    let (thigh, shin) = leg_angles(axis, reach, THIGH, SHIN);
-                    [thigh, shin - thigh, -shin]
-                }),
-            };
-        }
-
-        let phases = [(self.phase).fract(), (self.phase + 0.5).fract()];
-        let targets: [Vec2; 2] = std::array::from_fn(|leg| {
+    fn targets(&self, phases: [f32; 2]) -> [Vec2; 2] {
+        std::array::from_fn(|leg| {
             let ph = phases[leg];
-            let base = foot_path_for(ph, stride, self.sprint_01, self.climbing_stairs) * self.blend;
-            let ground_dy = self.foot_ground_dy[leg] * self.blend;
-            // During swing (`ph >= 0.5`), blend smoothly onto the target tread elevation while
-            // lifting the arc high enough to clear the upper stair nosing without clipping.
-            let riser_y = if ph < 0.5 {
-                ground_dy
-            } else {
-                let transfer = 2.0 * ph - 1.0;
-                let arc = (std::f32::consts::PI * transfer).sin();
-                ground_dy * transfer + ground_dy.max(0.0) * 0.45 * arc
-            };
-            Vec2::new(base.x, base.y + riser_y)
-        });
+            let step = self.step(ph);
+            // Foot stations already include the walk blend. Apply the surveyed
+            // floor once, including on a slope as the character comes to rest.
+            let mut ground = self.foot_ground_dy[leg];
+            if self.climbing_stairs {
+                let arc = (std::f32::consts::PI * transfer(ph, self.sprint_01)).sin();
+                ground = (ground + ground.max(0.) * 0.45 * arc) * self.blend;
+            }
+            step + Vec2::Y * ground
+        })
+    }
 
+    pub(super) fn pose(&self) -> WalkPose {
+        let phases = [self.phase.fract(), (self.phase + 0.5).fract()];
+        let targets = self.targets(phases);
         let max_leg_span = THIGH + SHIN - 0.006 * self.blend;
         let min_leg_span = (THIGH - SHIN).abs() + 0.012;
         let height = targets.into_iter().fold(HIP_Y, |upper, target| {
@@ -249,19 +254,9 @@ impl WalkCycle {
             upper.min(ANKLE_Y + target.y + (max_leg_span * max_leg_span - horiz_sq).sqrt())
         });
         let arm_amp = 1.0 + 0.42 * self.sprint_01;
-        let slope_pitch = if self.climbing_stairs {
-            0.0
-        } else {
-            ((self.foot_ground_dy[0] - self.foot_ground_dy[1]).abs() * 0.25).clamp(0.0, 0.14)
-        };
         WalkPose {
             chest_height: height - HIP_Y - 0.018 * self.sprint_01 * self.blend,
             arm_swing: (self.phase * std::f32::consts::TAU).cos() * self.blend * arm_amp,
-            heading: if self.blend > 0. {
-                self.heading
-            } else {
-                idle_heading
-            },
             sprint_01: self.sprint_01 * self.blend,
             legs: std::array::from_fn(|leg| {
                 let target = targets[leg];
@@ -269,161 +264,74 @@ impl WalkCycle {
                 let reach = target.x.hypot(down).clamp(min_leg_span, max_leg_span);
                 let axis = -target.x.atan2(down);
                 let (thigh, shin) = leg_angles(axis, reach, THIGH, SHIN);
-                let sole_comp = if phases[leg] < 0.5 && self.foot_ground_dy[leg] > 0.02 {
-                    -slope_pitch
-                } else {
-                    0.0
-                };
+                let sole_comp = -self.foot_ground_pitch[leg];
                 [thigh, shin - thigh, -shin + sole_comp]
             }),
         }
     }
 
-    /// Evaluate exact 2-bone leg & toe-off IK for the canonical `1.72 m` CC0 v3 `72j` rig
-    /// (`CC0_HIP_Y`, `CC0_ANKLE_Y`, `CC0_THIGH_LEN`, `CC0_SHIN_LEN`) across flat walk, jog/sprint,
-    /// sloped terrain, curbs, and dual-foot stair climbing.
-    pub(super) fn pose_cc0(&self) -> Cc0WalkPose {
-        let stride = self.effective_cc0_stride();
+    /// Calibrate the sole targets against both hip sockets in the shipped rig.
+    pub(super) fn pose_cc0(&self, contrapposto: f32) -> Cc0WalkPose {
         let phases = [self.phase.fract(), (self.phase + 0.5).fract()];
-        let targets: [Vec2; 2] = std::array::from_fn(|leg| {
-            let ph = phases[leg];
-            let base = foot_path_for(ph, stride, self.sprint_01, self.climbing_stairs) * self.blend;
-            let ground_dy = self.foot_ground_dy[leg] * self.blend;
-            let riser_y = if ph < 0.5 {
-                ground_dy
-            } else {
-                let transfer = 2.0 * ph - 1.0;
-                let arc = (std::f32::consts::PI * transfer).sin();
-                ground_dy * transfer + ground_dy.max(0.0) * 0.45 * arc
-            };
-            Vec2::new(base.x, base.y + riser_y)
-        });
+        let targets = self.targets(phases);
 
-        let max_leg_span = CC0_THIGH_LEN + CC0_SHIN_LEN - 0.008 * self.blend;
-        let min_leg_span = (CC0_THIGH_LEN - CC0_SHIN_LEN).abs() + 0.016;
-        let height = support_height(targets, CC0_HIP_Y, max_leg_span);
-        let phase_rad = self.phase * std::f32::consts::TAU;
-        let (phase_sin, phase_cos) = phase_rad.sin_cos();
-        let arm_amp = 1.0 + 0.42 * self.sprint_01;
-        let slope_pitch = if self.climbing_stairs {
-            0.0
-        } else {
-            ((self.foot_ground_dy[0] - self.foot_ground_dy[1]).abs() * 0.25).clamp(0.0, 0.14)
-        };
-        let sp_blend = self.sprint_01 * self.blend;
-        let lag_cos = (phase_rad - 0.61).cos();
-        let forearm_lag_flex = [
-            (-lag_cos).max(0.0) * (0.24 + 0.26 * self.sprint_01) * self.blend,
-            lag_cos.max(0.0) * (0.24 + 0.26 * self.sprint_01) * self.blend,
-        ];
-        // M6 smooth `-cos(2*tau)` vault (trough at double-support 0/0.5, peak at mid-stance 0.25/0.75).
-        let pelvis_vault_dy =
-            -(2.0 * phase_rad).cos() * (0.018 + 0.008 * self.sprint_01) * self.blend;
-
-        // M6 3-rocker world-space ankle pitch (`+10°` heel strike -> `0°` flat -> `-18°` toe-off).
-        let world_ankle_rocker: [f32; 2] = std::array::from_fn(|leg| {
-            let ph = phases[leg];
-            let s_comp = if ph < 0.5 && self.foot_ground_dy[leg] > 0.02 {
-                slope_pitch
-            } else {
-                0.0
-            };
-            if ph < 0.10 {
-                let u = 1.0 - (ph / 0.10).clamp(0.0, 1.0);
-                let sm = u * u * (3.0 - 2.0 * u);
-                (10.0_f32.to_radians() * sm + s_comp) * self.blend
-            } else if ph < 0.36 {
-                s_comp * self.blend
-            } else if ph < 0.52 {
-                let u = ((ph - 0.36) / 0.16).clamp(0.0, 1.0);
-                let sm = u * u * (3.0 - 2.0 * u);
-                -(18.0_f32 + 5.0 * self.sprint_01).to_radians() * sm * self.blend
-            } else {
-                let t = ((ph - 0.52) / 0.48).clamp(0.0, 1.0);
-                if t < 0.25 {
-                    let u = t / 0.25;
-                    (-(18.0_f32.to_radians()) * (1.0 - u) + 4.0_f32.to_radians() * u) * self.blend
-                } else {
-                    let u = (t - 0.25) / 0.75;
-                    (4.0_f32 + 6.0 * u).to_radians() * self.blend
-                }
-            }
-        });
-
+        let rocker =
+            footing::Rocker::new(phases, self.sprint_01, self.blend, self.foot_ground_pitch);
+        let world_ankle_rocker = rocker.angles();
+        let pelvis = footing::Pelvis::at(self.phase, self.sprint_01, self.blend, contrapposto, 0.);
+        let (dy, legs) = pelvis.plant(targets, rocker);
         Cc0WalkPose {
-            pelvis_dy: height - CC0_HIP_Y - 0.022 * sp_blend,
-            pelvis_vault_dy,
-            pelvis_sway_x: phase_sin * (0.020 + 0.006 * self.sprint_01) * self.blend,
-            // M6 correct-sign twist: `-cos(tau)` brings LEFT hip FORWARD when L leg is forward (`ph = 0`).
-            pelvis_yaw: -phase_cos * (0.062 + 0.024 * self.sprint_01) * self.blend,
-            arm_swing: phase_cos * self.blend * arm_amp,
-            forearm_lag_flex,
+            pelvis_dy: dy,
+            pelvis_sway_x: pelvis.sway,
+            pelvis_yaw: pelvis.yaw,
+            pelvis_roll: pelvis.roll,
             world_ankle_rocker,
-            legs: std::array::from_fn(|leg| {
-                let target = targets[leg];
-                let down = (height - CC0_ANKLE_Y - target.y).max(0.08);
-                let reach = target.x.hypot(down).clamp(min_leg_span, max_leg_span);
-                let axis = -target.x.atan2(down);
-                let (thigh, shin) = leg_angles(axis, reach, CC0_THIGH_LEN, CC0_SHIN_LEN);
-                let knee_bend = (shin - thigh).max(0.0);
-                let sole_comp = if phases[leg] < 0.5 && self.foot_ground_dy[leg] > 0.02 {
-                    -slope_pitch
-                } else {
-                    0.0
-                };
-                // Late-stance push-off bends metatarsophalangeal toe joint smoothly (`0.34..0.54`).
-                let ph = phases[leg];
-                let toe_push = if (0.32..0.56).contains(&ph) {
-                    let u = ((ph - 0.32) / 0.24).clamp(0.0, 1.0);
-                    (u * std::f32::consts::PI).sin() * (0.30 + 0.16 * self.sprint_01) * self.blend
-                } else {
-                    0.0
-                };
-                // Convert legacy leg angles into CC0 bone conventions:
-                // `+thigh_fwd` swings thigh forward, `+knee_flex` bends shin back,
-                // `+ankle_dorsi` pitches foot up, `+toe_push` extends toes on push-off.
-                [-thigh, knee_bend, shin - sole_comp, toe_push]
-            }),
+            legs,
         }
     }
 }
 
-/// Maximum pelvis height with both boots still in reach.
-pub(super) fn support_height(targets: [Vec2; 2], limit: f32, max_leg_span: f32) -> f32 {
-    targets.into_iter().fold(limit, |upper, target| {
-        let horiz_sq = (target.x * target.x).min(max_leg_span * max_leg_span - 0.015);
-        upper.min(CC0_ANKLE_Y + target.y + (max_leg_span * max_leg_span - horiz_sq).sqrt())
-    })
-}
-
-/// Signed thigh and shin headings for a foot target in the sagittal
-/// plane. The caller bounds the span for the gait or working posture.
-pub(super) fn leg_angles(axis: f32, reach: f32, upper: f32, lower: f32) -> (f32, f32) {
-    let angle = |near: f32, far: f32| {
-        ((reach * reach + near * near - far * far) / (2. * reach * near))
-            .clamp(-1., 1.)
-            .acos()
-    };
-    (axis - angle(upper, lower), axis + angle(lower, upper))
-}
-
-fn foot_path(phase: f32) -> Vec2 {
-    foot_path_for(phase, STRIDE, 0.0, false)
-}
-
-fn foot_path_for(phase: f32, stride: f32, sprint_01: f32, climbing_stairs: bool) -> Vec2 {
-    let reach = stride * 0.25;
-    if phase < 0.5 {
-        // During single support, the forward coordinate cancels the exact
-        // amount the rendered root moves.
-        return Vec2::new(reach - stride * phase, 0.);
+#[cfg(test)]
+impl super::PlayerCc0Pose {
+    /// Level ground with a quiet head and a relaxed pair of hands.
+    pub(crate) fn stride_sample(
+        phase: f32,
+        blend: f32,
+        sprint_01: f32,
+        hip_half_width: f32,
+    ) -> Self {
+        let cycle = WalkCycle {
+            phase,
+            blend,
+            sprint_01,
+            hip_half_width,
+            ..default()
+        };
+        let p = cycle.pose_cc0(0.);
+        let arms = [false, true].map(|right| cycle.free_arm(right, 1.68));
+        let shoulders = cycle.shoulders(1.68);
+        Self {
+            hips_delta_rot: p.pelvis_rotation(),
+            hips_delta_pos: Vec3::new(p.pelvis_sway_x, p.pelvis_dy, 0.),
+            legs: p.legs,
+            lock_feet: true,
+            world_ankle_dorsi: p.world_ankle_rocker,
+            torso_pitch: blend * (0.028 + 0.13 * sprint_01),
+            torso_yaw: shoulders.yaw - p.pelvis_yaw,
+            torso_roll: shoulders.roll - 0.83 * p.pelvis_roll,
+            head_yaw: shoulders.head_yaw(),
+            head_roll: shoulders.head_roll(),
+            upper_arm_dir: arms.map(|a| a.upper),
+            forearm_dir: arms.map(|a| a.lower),
+            clavicle_lift: arms.map(|arm| 0.016 + arm.lift),
+            finger_splay: arms.map(|a| a.gather),
+            wrist_flex: arms.map(|a| a.wrist),
+            wrist_roll: arms.map(|a| a.roll),
+            wrist_deviation: arms.map(|a| a.deviation),
+            finger_curl: arms.map(|a| a.curl.max(0.32)),
+            ..default()
+        }
     }
-    let transfer = 2. * phase - 1.;
-    let return_arc = transfer * transfer * (3. - 2. * transfer);
-    let forward = -reach - stride * 0.5 * transfer + stride * return_arc;
-    let base_lift = 0.115 + 0.095 * sprint_01 + if climbing_stairs { 0.085 } else { 0.0 };
-    let lift = (std::f32::consts::PI * transfer).sin().powi(2) * base_lift;
-    Vec2::new(forward, lift)
 }
 
 #[cfg(test)]
@@ -440,31 +348,33 @@ mod tests {
             for sample in 0..50 {
                 let phase = sample as f32 / 100.;
                 walk.phase = phase + start;
-                let pose = walk.pose(0.);
+                let pose = walk.pose();
                 let [hip, knee, boot] = pose.legs[leg];
                 let ankle = Vec3::Y * (HIP_Y + pose.chest_height)
                     - Quat::from_rotation_x(hip) * Vec3::Y * THIGH
                     - Quat::from_rotation_x(hip + knee) * Vec3::Y * SHIN;
                 assert!((ankle.y - ANKLE_Y).abs() < 0.0001);
-                assert!((ankle.z + phase * STRIDE - STRIDE * 0.25).abs() < 0.0001);
+                assert!((ankle.z + phase * STRIDE - footing::landing(STRIDE, 0.)).abs() < 0.0001);
                 assert!((hip + knee + boot).abs() < 0.0001);
             }
         }
-        assert!(foot_path(0.75).y > 0.10);
+        assert!(foot_path_for(0.75, STRIDE, 0., false).y > 0.10);
     }
 
     #[test]
-    fn walk_layer_resets_after_a_rebase_or_while_on_stairs() {
+    fn continuous_steps_survive_rebases_but_warps_and_pinned_poses_settle() {
         let origin = Point::new(-110000, 110000);
         let mut walk = WalkCycle::default();
-        walk.advance(origin, Vec3::ZERO, 0.02, true);
-        walk.advance(origin, Vec3::Z, 0.02, true);
+        walk.advance(origin, Vec3::ZERO, 0.02);
+        walk.advance(origin, Vec3::Z, 0.02);
         assert_eq!(walk.blend, 1.);
-        walk.advance(Point::new(-110048, 110000), Vec3::Z, 0.02, true);
+        walk.advance(Point::new(-110048, 110000), Vec3::Z, 0.02);
+        assert_eq!(walk.landing_since(0.76), None);
         assert_eq!((walk.phase, walk.blend), (0., 0.));
-        walk.advance(origin, Vec3::Z, 0.02, true);
-        walk.advance(origin, Vec3::Z * 2., 0.02, true);
-        walk.advance(origin, Vec3::new(0., 0.16, 2.2), 0.02, false);
+        walk.advance(origin, Vec3::Z, 0.02);
+        walk.advance(origin, Vec3::Z * 2., 0.02);
+        walk.advance(origin, Vec3::new(0., 0.16, 2.2), 0.02);
+        walk.settle();
         assert_eq!((walk.phase, walk.blend), (0., 0.));
     }
 
@@ -473,9 +383,9 @@ mod tests {
         let origin_a = Point::new(0, 0);
         let mut walk = WalkCycle::default();
         walk.set_gait_and_terrain(0.0, [0.18, -0.04], true);
-        walk.advance(origin_a, Vec3::ZERO, 0.02, true);
+        walk.advance(origin_a, Vec3::ZERO, 0.02);
         // Climb 0.42 m vertically while advancing 0.35 m horizontally (exceeding the old 0.26 m cap!).
-        walk.advance(origin_a, Vec3::new(0.0, 0.42, 0.35), 0.02, true);
+        walk.advance(origin_a, Vec3::new(0.0, 0.42, 0.35), 0.02);
         assert!(
             walk.blend > 0.9,
             "stair traversal must preserve continuous walk blend instead of resetting to 0"
@@ -484,10 +394,10 @@ mod tests {
 
         // Seamless origin rebase: world position moves from z=96.20 (origin=0) to z=96.32 (origin=96, local z=0.32).
         let mut rebased = WalkCycle::default();
-        rebased.advance(Point::new(0, 0), Vec3::new(0.0, 0.0, 96.0), 0.02, true);
-        rebased.advance(Point::new(0, 0), Vec3::new(0.0, 0.0, 96.20), 0.02, true);
+        rebased.advance(Point::new(0, 0), Vec3::new(0.0, 0.0, 96.0), 0.02);
+        rebased.advance(Point::new(0, 0), Vec3::new(0.0, 0.0, 96.20), 0.02);
         let blend_before = rebased.blend;
-        rebased.advance(Point::new(0, 96), Vec3::new(0.0, 0.0, 0.32), 0.02, true);
+        rebased.advance(Point::new(0, 96), Vec3::new(0.0, 0.0, 0.32), 0.02);
         assert!(
             rebased.blend >= blend_before,
             "seamless origin rebase must preserve walk blend without snapping stride"
@@ -503,12 +413,12 @@ mod tests {
             v.y
         };
         walk.phase = 0.20; // leg 0 in stance (+0.18 m riser), leg 1 mid-swing
-        let pose_upper = walk.pose(0.0);
+        let pose_upper = walk.pose();
         let planted_upper = ankle_y(&pose_upper, 0);
         let swing_leg1 = ankle_y(&pose_upper, 1);
 
         walk.phase = 0.70; // leg 1 in stance (-0.04 m lower tread), leg 0 mid-swing
-        let pose_lower = walk.pose(0.0);
+        let pose_lower = walk.pose();
         let planted_lower = ankle_y(&pose_lower, 1);
 
         assert!(
@@ -530,85 +440,276 @@ mod tests {
     }
 
     #[test]
-    fn cc0_walk_layer_keeps_172cm_support_foot_grounded_and_climbs_stairs() {
-        let mut walk = WalkCycle {
-            blend: 1.0,
-            ..default()
-        };
-        for (leg, start) in [(0, 0.0_f32), (1, 0.5_f32)] {
-            for sample in 0..50 {
-                let phase = sample as f32 / 100.0;
-                walk.phase = phase + start;
-                let pose = walk.pose_cc0();
-                let [thigh_fwd, knee_flex, ankle_dorsi, _toe] = pose.legs[leg];
-                let hip_legacy = -thigh_fwd;
-                let ankle = Vec3::Y * (CC0_HIP_Y + pose.pelvis_dy)
-                    - Quat::from_rotation_x(hip_legacy) * Vec3::Y * CC0_THIGH_LEN
-                    - Quat::from_rotation_x(hip_legacy + knee_flex) * Vec3::Y * CC0_SHIN_LEN;
-                assert!(
-                    (ankle.y - CC0_ANKLE_Y).abs() < 0.002,
-                    "CC0 stance ankle drifted from ground: y={:.4} vs {:.4}",
-                    ankle.y,
-                    CC0_ANKLE_Y
-                );
-                assert!(
-                    (-thigh_fwd + knee_flex - ankle_dorsi).abs() < 0.002,
-                    "CC0 flat stance sole must stay level"
-                );
+    fn the_exported_boot_stays_put_through_load_transfer_and_risers() {
+        use super::super::{PlayerCc0Pose, evaluate_player_cc0_bone_char_rot};
+        use crate::character_cast::rig_test::{Rig, deform};
+        let rig = Rig::load("modular_wardrobe_v3_sculpt");
+        let shoes = [rig.mesh(99), rig.mesh(92)];
+        for (speed, ground, stairs, rise) in [
+            (0., [0.; 2], false, 0.0_f32),
+            (0.5, [0.; 2], false, 0.),
+            (1., [0.; 2], false, 0.),
+            (0., [0.18, -0.04], true, 0.),
+            (0.5, [-0.04, 0.18], true, 0.),
+            (0., [0.; 2], false, 0.32),
+            (0., [0.; 2], false, -0.32),
+            (0.5, [0.; 2], false, -0.12),
+            (1., [0.; 2], false, 0.25),
+        ] {
+            let mut walk = WalkCycle::default();
+            let pitch = rise.atan();
+            walk.foot_ground_pitch = [pitch; 2];
+            walk.set_gait_and_terrain(speed, ground, stairs);
+            for _ in 0..20 {
+                walk.grade.follow([pitch; 2], 0.1, stairs);
+            }
+            let mut range = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut last_dy = None::<f32>;
+            let stance = support_fraction(speed);
+            let stride = walk.effective_stride();
+            for i in 0..=80 {
+                let idle = i > 76;
+                if idle && (stairs || speed != 0.) {
+                    continue;
+                }
+                walk.phase = i as f32 / 76.;
+                walk.blend = if idle { 0. } else { 1. };
+                walk.foot_ground_dy = walk.foot_forward_offsets().map(|x| x * rise);
+                for (y, base) in walk.foot_ground_dy.iter_mut().zip(ground) {
+                    *y += base;
+                }
+                let solved = walk.pose_cc0(if i % 2 == 0 { 1. } else { -1. });
+                if !stairs && !idle {
+                    if let Some(previous) = last_dy
+                        && speed == 0.
+                    {
+                        assert!(
+                            (previous - solved.pelvis_dy).abs() < 0.0055,
+                            "a snapping vertical step at {rise} phase {}",
+                            walk.phase
+                        );
+                    }
+                    last_dy = Some(solved.pelvis_dy);
+                    range.0 = range.0.min(solved.pelvis_dy);
+                    range.1 = range.1.max(solved.pelvis_dy);
+                    assert!(
+                        range.1 - range.0 < 0.067,
+                        "{speed} on {rise}: pelvis {range:?}"
+                    );
+                }
+                let pose = PlayerCc0Pose {
+                    hips_delta_rot: solved.pelvis_rotation(),
+                    hips_delta_pos: Vec3::new(solved.pelvis_sway_x, solved.pelvis_dy, 0.),
+                    legs: solved.legs,
+                    lock_feet: true,
+                    world_ankle_dorsi: solved.world_ankle_rocker,
+                    ..default()
+                };
+                let palette =
+                    rig.evaluate(|role| evaluate_player_cc0_bone_char_rot(role, &pose, 0.));
+                let mesh = &shoes[i % 2];
+                let vertices = deform(mesh, &palette);
+                for (leg, foot) in ["L_Foot", "R_Foot"].iter().enumerate() {
+                    let side = if leg == 0 { 1. } else { -1. };
+                    let t = (walk.phase + leg as f32 * 0.5).fract();
+                    let sole = mesh
+                        .indices()
+                        .expect("shoe triangles")
+                        .iter()
+                        .map(|k| vertices[k])
+                        .filter(|v| side * v.x > 0.)
+                        .map(|v| v.y - rise * v.z)
+                        .fold(f32::INFINITY, f32::min)
+                        - ground[leg];
+                    assert!(
+                        sole >= -0.0015,
+                        "{foot} speed {speed} phase {t}: penetration {sole}"
+                    );
+                    if t > stance && !idle {
+                        let air = transfer(t, speed);
+                        if (0.4..0.6).contains(&air) {
+                            assert!(sole > 0.075, "{foot} swing clearance {sole}");
+                        }
+                        continue;
+                    }
+                    assert!(
+                        sole < 0.0015,
+                        "{foot} speed {speed} phase {t}: hover {sole}"
+                    );
+                    let at = if pose.world_ankle_dorsi[leg] >= pitch {
+                        -0.054
+                    } else {
+                        0.143
+                    };
+                    let pivot =
+                        palette[rig.id(foot)].transform_point3(Vec3::new(side * 0.131_848, 0., at));
+                    if t == 0. && !idle {
+                        let source = walk.heel_strike(leg == 1);
+                        assert!(
+                            source.distance(pivot) < 0.001,
+                            "{foot} sound at {source}, heel at {pivot}"
+                        );
+                    }
+                    let expected = if idle {
+                        0.
+                    } else {
+                        footing::landing(stride, speed) - t * stride + walk.grade.offset(1.)
+                    };
+                    let z = expected + at * pitch.cos();
+                    let lock = Vec3::new(side * walk.half_width(), ground[leg] + rise * z, z);
+                    assert!(
+                        pivot.distance(lock) < 0.001,
+                        "{foot} speed {speed} phase {t}: slip {pivot} vs {lock}"
+                    );
+                }
             }
         }
-        // Verify late-stance toe push-off engages cleanly and stair risers elevate upper foot.
-        walk.phase = 0.44;
-        assert!(walk.pose_cc0().legs[0][3] > 0.15);
-
-        walk.set_gait_and_terrain(0.0, [0.18, -0.04], true);
-        let cc0_ankle_y = |pose: &Cc0WalkPose, leg: usize| {
-            let [thigh_fwd, knee_flex, _, _] = pose.legs[leg];
-            let hip_legacy = -thigh_fwd;
-            (Vec3::Y * (CC0_HIP_Y + pose.pelvis_dy)
-                - Quat::from_rotation_x(hip_legacy) * Vec3::Y * CC0_THIGH_LEN
-                - Quat::from_rotation_x(hip_legacy + knee_flex) * Vec3::Y * CC0_SHIN_LEN)
-                .y
-        };
-        walk.phase = 0.20;
-        let pose_upper = walk.pose_cc0();
-        let upper_y = cc0_ankle_y(&pose_upper, 0);
-        let swing_y = cc0_ankle_y(&pose_upper, 1);
-        walk.phase = 0.70;
-        let lower_y = cc0_ankle_y(&walk.pose_cc0(), 1);
-        assert!((upper_y - (CC0_ANKLE_Y + 0.18)).abs() < 0.005);
-        assert!((lower_y - (CC0_ANKLE_Y - 0.04)).abs() < 0.005);
-        assert!(swing_y > lower_y + 0.15);
     }
 
     #[test]
-    fn m3_m6_player_walk_cycle_locks_stride_and_fixes_counter_twist_and_vault() {
+    fn advancing_hip_and_midstance_vault_follow_the_support_leg() {
         let mut walk = WalkCycle {
-            blend: 1.0,
+            blend: 1.,
             ..default()
         };
-        for (sprint, stairs) in [(0.0, false), (1.0, false), (0.0, true), (0.5, true)] {
-            walk.set_gait_and_terrain(sprint, [0.0, 0.0], stairs);
-            assert!(
-                (walk.effective_stride() - walk.effective_cc0_stride()).abs() < 1e-6,
-                "M3: WalkCycle::advance and pose_cc0() must share EXACT stride_len (0% slip!)"
-            );
-        }
-        walk.set_gait_and_terrain(0.0, [0.0, 0.0], false);
-        walk.phase = 0.0;
-        let ds = walk.pose_cc0();
+        walk.phase = 0.52;
+        assert!(walk.pose_cc0(0.).legs[0][3] > 0.20);
+        walk.phase = 0.;
+        let ds = walk.pose_cc0(0.);
         walk.phase = 0.25;
-        let ms = walk.pose_cc0();
+        let ms = walk.pose_cc0(0.);
+        // A little residual flex absorbs the step. A permanently bent
+        // support knee makes a walk read as a shuffle.
+        assert!((0.09..0.24).contains(&ms.legs[0][1]), "{:?}", ms.legs[0]);
+        let mut previous = ds.pelvis_dy;
+        let mut flexion = 0.0_f32;
+        for i in 1..=120 {
+            walk.phase = i as f32 / 120.;
+            let pose = walk.pose_cc0(0.);
+            let y = pose.pelvis_dy;
+            // Straightening the unloaded knee twice gives a visible kick
+            // behind the body, even when both contacts are exact.
+            if (0.36..0.68).contains(&walk.phase) {
+                let knee = pose.legs[0][1];
+                flexion = flexion.max(knee);
+                assert!(
+                    flexion - knee < 2.0_f32.to_radians(),
+                    "knee reverses during toe-off at {}: {flexion} to {knee}",
+                    walk.phase
+                );
+            }
+            assert!((y - previous).abs() < 0.0045, "step {i}: {previous} to {y}");
+            previous = y;
+        }
         assert!(
             ds.pelvis_yaw < -0.04,
             "M6: leading L hip at phase=0 must twist forward (pelvis_yaw < 0), got {}",
             ds.pelvis_yaw
         );
         assert!(
-            ds.pelvis_vault_dy < -0.01 && ms.pelvis_vault_dy > 0.01,
-            "M6: smooth -cos(2*tau) vault must dip at double-support ({}) and vault at mid-stance ({})",
-            ds.pelvis_vault_dy,
-            ms.pelvis_vault_dy
+            (0.025..0.065).contains(&(ms.pelvis_dy - ds.pelvis_dy)),
+            "vault between double support and mid-stance must be visible in the solved pelvis, got {} to {}",
+            ds.pelvis_dy,
+            ms.pelvis_dy
         );
+    }
+    #[test]
+    fn quiet_shuffles_keep_full_foot_phase_without_full_arm_swing() {
+        let origin = Point::new(28, -903);
+        for hz in [15, 60, 144] {
+            let dt = 1. / hz as f32;
+            let mut slow = WalkCycle::default();
+            slow.advance(origin, Vec3::ZERO, dt);
+            for i in 1..=hz * 3 {
+                slow.advance(origin, Vec3::Z * (0.18 * i as f32 * dt), dt);
+            }
+            assert_eq!(slow.blend(), 1.);
+            assert!((slow.phase() * slow.effective_stride() - 0.54).abs() < 1e-4);
+            for right in [false, true] {
+                let hand = |speed| {
+                    let swing = slow.free_arm(right, speed);
+                    0.25 * swing.upper + 0.242 * swing.lower
+                };
+                let reach = hand(0.).distance(hand(0.18));
+                let brisk = hand(0.).distance(hand(1.68));
+                assert!(
+                    reach > 0.005 && reach < 0.26 * brisk,
+                    "{hz}: {reach} vs {brisk}"
+                );
+                assert!(slow.shoulders(0.18).yaw.abs() < 0.018);
+            }
+        }
+    }
+
+    #[test]
+    fn free_hands_counter_their_own_leg_and_keep_a_soft_elbow_through_the_whole_stride() {
+        use super::super::{PlayerCc0Pose, evaluate_player_cc0_bone_char_rot};
+        use crate::character_cast::rig_test::Rig;
+        let rig = Rig::load("cc0_human_v3_sculpt_lod0");
+        for run in [0., 0.4, 1.] {
+            let mut walk = WalkCycle {
+                blend: 1.,
+                sprint_01: run,
+                ..default()
+            };
+            let mut previous = walk.free_arm(false, 1.68);
+            let mut bend = (f32::INFINITY, 0.0_f32);
+            let mut wrist = (f32::INFINITY, f32::NEG_INFINITY);
+            for i in 0..=120 {
+                walk.phase = i as f32 / 120.;
+                let left = walk.free_arm(false, 1.68);
+                let right = walk.free_arm(true, 1.68);
+                if run == 0. {
+                    // The forward wrist rises after it clears the hip.
+                    // Check that the elbow actually hinges and the torso
+                    // turn hasn't leaked into the gaze of the skinned rig.
+                    let pose = PlayerCc0Pose::stride_sample(walk.phase, 1., run, 0.222);
+                    let skin = rig.evaluate(|r| evaluate_player_cc0_bone_char_rot(r, &pose, 0.));
+                    let point = |name| rig.point(&skin, name);
+                    let shoulder = point("L_UpperArm");
+                    let elbow = point("L_Forearm");
+                    let palm = point("L_Hand");
+                    let angle = (elbow - shoulder).angle_between(palm - elbow);
+                    bend.0 = bend.0.min(angle);
+                    bend.1 = bend.1.max(angle);
+                    let y = palm.y - pose.hips_delta_pos.y;
+                    wrist.0 = wrist.0.min(y);
+                    wrist.1 = wrist.1.max(y);
+                    let gaze = skin[rig.id("Head")].transform_vector3(Vec3::Z);
+                    assert!(gaze.x.abs() < 0.032, "head wobble at {i}: {gaze:?}");
+                    if i == 0 || i == 60 {
+                        let dir = if i == 0 { -1. } else { 1. };
+                        assert!(dir * (shoulder.z - point("R_UpperArm").z) > 0.020);
+                    }
+                }
+                if i == 0 || i == 60 {
+                    let (leading, trailing) = if i == 0 { (right, left) } else { (left, right) };
+                    assert!(leading.upper.z > 0.10 && trailing.upper.z < -0.28);
+                    assert!(leading.lower.z > trailing.lower.z);
+                }
+                for arm in [left, right] {
+                    assert!(arm.upper.is_normalized() && arm.lower.is_normalized());
+                    assert!((0.16..1.6).contains(&arm.upper.angle_between(arm.lower)));
+                    assert!((0.28..0.6).contains(&arm.curl));
+                }
+                let hand = |a: Swing| 0.25 * a.upper + 0.242 * a.lower;
+                assert!(hand(left).distance(hand(previous)) < 0.022);
+                previous = left;
+            }
+            if run == 0. {
+                assert!(bend.1 - bend.0 > 0.205, "elbow excursion {bend:?}");
+                // The hand trails the forearm in opposite directions
+                // as it passes the hip on its way out and back.
+                walk.phase = 0.25;
+                let outward = walk.free_arm(false, 1.68).deviation;
+                walk.phase = 0.75;
+                let returning = walk.free_arm(false, 1.68).deviation;
+                assert!(outward < -0.16 && returning > 0.);
+                assert!(
+                    (0.042..0.082).contains(&(wrist.1 - wrist.0)),
+                    "wrist {wrist:?}"
+                );
+            }
+        }
     }
 }

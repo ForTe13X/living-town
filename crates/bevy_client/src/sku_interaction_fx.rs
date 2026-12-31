@@ -705,7 +705,7 @@ pub const fn sku_fx_for_item(
         I::Basketball => {
             let mut b = archetype_base_profile(SkuFxArchetype::LeisureSportCurio);
             b.prop = Some(UnifiedPropKind::Dumbbell);
-            b.cue = Cue::Earth(false);
+            b.cue = Cue::BallBounce;
             b
         }
     };
@@ -1173,6 +1173,19 @@ fn drain_and_dispatch_sku_fx(
         ),
     >,
 ) {
+    // Drain up to 128 Copy events with zero heap allocation.
+    let mut events_buf = [None; 128];
+    let mut event_count = 0usize;
+    for ev in expedition.world.drain_interaction_fx() {
+        if event_count < events_buf.len() {
+            events_buf[event_count] = Some(ev);
+            event_count += 1;
+        }
+    }
+    if event_count == 0 {
+        return;
+    }
+
     let world_key = (
         expedition.world.seed(),
         expedition.world.generation_version(),
@@ -1189,11 +1202,9 @@ fn drain_and_dispatch_sku_fx(
         expedition.world.weather().kind,
         WeatherKind::Rain | WeatherKind::Storm
     );
-    let inside_enclosure = expedition
-        .world
-        .active_building_plan()
-        .is_some()
-        .then_some(0.75_f32);
+    let inside_enclosure =
+        (expedition.world.is_indoors() && !expedition.world.on_service_roof()).then_some(0.75_f32);
+    let protagonist = expedition.world.active_protagonist_id();
     let player_pt = expedition.world.player();
     let player_fallback_listener = {
         let mut p = ground_rel(player_pt, render_origin);
@@ -1223,20 +1234,22 @@ fn drain_and_dispatch_sku_fx(
     };
     let now_s = time.elapsed_secs_f64();
 
-    // Drain up to 128 Copy events with zero heap allocation.
-    let mut events_buf = [None; 128];
-    let mut event_count = 0usize;
-    for ev in expedition.world.drain_interaction_fx() {
-        if event_count < events_buf.len() {
-            events_buf[event_count] = Some(ev);
-            event_count += 1;
-        }
-    }
-    if event_count == 0 {
-        return;
-    }
-
     for ev in events_buf[..event_count].iter().flatten().copied() {
+        // These settlements confirm stock changes after the player heard
+        // the actual tap, drawer, hob or spoon. Nearby residents have no
+        // first-person contact track and still make their own sounds.
+        if ev.actor == protagonist
+            && ev.settled_service
+            && matches!(
+                ev.verb,
+                InteractionVerb::Pickup
+                    | InteractionVerb::Cook
+                    | InteractionVerb::ConsumeEat
+                    | InteractionVerb::Wash
+            )
+        {
+            continue;
+        }
         let profile = resolve_event_profile(ev, rain);
         // A receipt can have a sound without a physical action. In particular,
         // validating admission leaves a seated person free of props and paper.
@@ -1318,14 +1331,33 @@ fn drain_and_dispatch_sku_fx(
             }
         }
 
-        if dist_sq <= INTERACTION_SFX_CULL_DISTANCE_M * INTERACTION_SFX_CULL_DISTANCE_M
-            && vfx_pool.allow_actor_sfx(ev.actor, now_s)
-            && let Some(writer) = spatial_cues.as_mut()
+        // Audio follows the protagonist, even with a detached camera.
+        // The mixer puts ear height at 1.55 m above a local zero. Preserve
+        // the difference in elevation and storeys, not absolute DEM height.
+        let source = actor_pos.with_y(fallback_pos.y);
+        if source.distance_squared(player_fallback_listener)
+            > INTERACTION_SFX_CULL_DISTANCE_M * INTERACTION_SFX_CULL_DISTANCE_M
         {
+            continue;
+        }
+        let Some(writer) = spatial_cues.as_mut() else {
+            continue;
+        };
+        // The elevation here includes terrain. Only the actual floor
+        // addresses tell us how many intervening slabs to charge.
+        let listener = worldgen::storeys::StoreyPosition {
+            point: player_pt,
+            level: expedition.world.player_level(),
+        };
+        let loss_db = expedition.world.sound_barrier_db(ev.pos, listener);
+        // Drop paths already below half a percent before distance loss.
+        // A masked sound must not use a voice or start the actor's timer.
+        if loss_db < 46.0 && vfx_pool.allow_actor_sfx(ev.actor, now_s) {
             writer.write(SpatialInteractionCue {
                 cue: profile.cue,
-                world_pos: actor_pos,
+                world_pos: source - Vec3::Y * (player_fallback_listener.y - 1.55),
                 enclosure: inside_enclosure,
+                transmission: 10f32.powf(-loss_db / 20.),
             });
         }
     }
@@ -1516,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn settling_a_service_keeps_the_cue_without_restarting_the_same_gesture() {
+    fn settling_a_service_keeps_resident_and_ticket_cues_without_replaying_the_players_action() {
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<Assets<Mesh>>()
@@ -1524,9 +1556,10 @@ mod tests {
             .add_message::<SpatialInteractionCue>()
             .add_plugins(SkuInteractionFxPlugin);
         let mut w = Sandbox::new(42);
+        let player = w.active_protagonist_id();
         let event = SkuInteractionEvent::for_item(
             1,
-            AgentId(0),
+            player,
             None,
             StoreyPosition {
                 point: w.player(),
@@ -1540,10 +1573,25 @@ mod tests {
             settled_service: true,
             ..event
         });
+        // The distant action is within the radial search but separated
+        // by three storeys. It cannot suppress the same actor coming near.
+        for (offset, level) in [(1, 3), (3, -1), (4, 1), (5, -4)] {
+            w.push_interaction_fx(SkuInteractionEvent {
+                actor: AgentId(player.0 + offset),
+                pos: StoreyPosition { level, ..event.pos },
+                settled_service: true,
+                ..event
+            });
+        }
+        w.push_interaction_fx(SkuInteractionEvent {
+            actor: AgentId(player.0 + 1),
+            settled_service: true,
+            ..event
+        });
         // An admission uses the same paper category as a book. Validation
         // should neither interrupt a seated pose nor emit a page turn.
         let ticket = SkuInteractionEvent {
-            actor: AgentId(1),
+            actor: AgentId(player.0 + 2),
             item: Some(ItemKind::AdmissionTicket),
             verb: InteractionVerb::EquipUse,
             cents_delta: -600,
@@ -1563,7 +1611,17 @@ mod tests {
             0
         );
         let cues = app.world().resource::<Messages<SpatialInteractionCue>>();
-        assert_eq!(cues.len(), 2);
+        assert_eq!(cues.len(), 4);
+        let mut levels = [0; 3];
+        for e in cues.iter_current_update_messages() {
+            let dy = e.world_pos.y - 1.12;
+            let level = (dy / 3.).round();
+            assert!((dy - level * 3.).abs() < 0.005);
+            levels[(level as i32 + 1) as usize] += 1;
+            let expected = if level == 0. { 1. } else { 0.12589254 };
+            assert!((e.transmission - expected).abs() < 1e-5);
+        }
+        assert_eq!(levels, [1, 2, 1]);
         assert!(
             cues.iter_current_update_messages()
                 .any(|s| s.cue == Cue::BankPaper)

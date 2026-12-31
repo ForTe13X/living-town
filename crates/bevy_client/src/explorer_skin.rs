@@ -33,8 +33,9 @@ use crate::{
     },
     unified_motion::{
         ActorLocomotionState, ActorPostureInertializer, ActorSimLink, Cc0UnifiedActorRig,
-        SkuGestureOverlay, apply_char_space_bone_delta, compute_foot_char_pitch_delta,
-        evaluate_sku_gesture_overlay, posture_inertial_slot, posture_state_id,
+        INERTIAL_JOINTS, SkuGestureOverlay, apply_char_space_bone_delta,
+        compute_foot_char_pitch_delta, evaluate_sku_gesture_overlay, posture_inertial_slot,
+        posture_state_id,
     },
 };
 
@@ -276,7 +277,7 @@ pub fn player_wardrobe_spec_for_clothing(
 
 /// Slim chamfered player daypack dimensions (`0.22 × 0.30 × 0.10 m`, Fix #3).
 pub const EXPLORER_DAYPACK_DIMS: [f32; 3] = [0.22, 0.30, 0.10];
-/// Snug `Spine1`-local Z tuck for the slim chamfered daypack (`z = -0.135 m`).
+/// Closest daypack center to the spine in the fitted rest pose.
 pub const EXPLORER_DAYPACK_Z_OFFSET: f32 = -0.135;
 
 /// Returns `true` when the player is outdoors (sheds winter coat & daypack inside BOTH legacy
@@ -286,8 +287,7 @@ pub fn player_is_outdoors(world: &sandbox_world::Sandbox) -> bool {
     !world.is_indoors()
 }
 
-/// Whether the explorer's canvas daypack should be worn on `Spine1` given indoor/outdoor state
-/// and current `ClothingState` (never worn indoors, in `Sleepwear`, or in `Formal` attire).
+/// The daypack follows the fitted outdoor coat and current clothing state.
 #[inline]
 pub const fn should_wear_explorer_daypack(outdoors: bool, state: ClothingState) -> bool {
     outdoors && !matches!(state, ClothingState::Sleepwear | ClothingState::Formal)
@@ -460,6 +460,8 @@ pub struct PlayerCc0Pose {
     /// `[left, right]` desired world-space ankle dorsiflexion (`+` toes UP, `0` flat, `-` heel lift)
     /// used with M5 shin-tilt subtraction so toes never plunge `-58°`.
     pub world_ankle_dorsi: [f32; 2],
+    /// The stride solver has already accounted for the moving pelvis.
+    pub lock_feet: bool,
     /// `[left, right]` target upper-arm directions in CC0 torso space (`+X = left`, `+Y = up`, `+Z = fwd`).
     pub upper_arm_dir: [Vec3; 2],
     /// `[left, right]` target forearm directions in CC0 torso space (`+X = left`, `+Y = up`, `+Z = fwd`).
@@ -469,9 +471,11 @@ pub struct PlayerCc0Pose {
     /// `[left, right]` wrist flexion & pronation/supination roll (radians).
     pub wrist_flex: [f32; 2],
     pub wrist_roll: [f32; 2],
+    /// Radial or ulnar deviation in the local wrist frame, in radians.
+    pub wrist_deviation: [f32; 2],
     /// `[left, right]` finger curl (`~0.32` bare relaxed, `0.56..0.88` gripping props — zero starfish hands!).
     pub finger_curl: [f32; 2],
-    /// `[left, right]` bind-pose finger splay cancellation (`1.0` closes splay).
+    /// Finger adduction by hand. 1 fits a grip, 2 gathers the relaxed fingertips.
     pub finger_splay: [f32; 2],
     /// `[left, right]` thumb curl multiplier (`0.45` bare relaxed, `0.64..0.68` gripping prop).
     pub thumb_grip: [f32; 2],
@@ -509,6 +513,7 @@ impl Default for PlayerCc0Pose {
             head_roll: 0.0,
             legs: [[0.0; 5]; 2],
             world_ankle_dorsi: [0.0; 2],
+            lock_feet: false,
             upper_arm_dir: [
                 Vec3::new(0.10, -0.992, 0.045).normalize(),
                 Vec3::new(-0.10, -0.992, 0.045).normalize(),
@@ -520,6 +525,7 @@ impl Default for PlayerCc0Pose {
             clavicle_lift: [0.016; 2],
             wrist_flex: [0.04; 2],
             wrist_roll: [0.16, -0.16],
+            wrist_deviation: [0.; 2],
             finger_curl: [0.32, 0.32],
             finger_splay: [1.0, 1.0],
             thumb_grip: [0.45, 0.45],
@@ -665,6 +671,26 @@ pub(crate) fn evaluate_player_cc0_bone_char_rot(
             Quat::from_rotation_x(jaw_rad.clamp(0.0, 0.36)),
             true,
         ),
+        Cc0BoneRole::LThigh | Cc0BoneRole::RThigh if pose.lock_feet => {
+            let i = usize::from(role == Cc0BoneRole::RThigh);
+            let [pitch, _, _, _, splay] = pose.legs[i];
+            let tilt = if i == 0 { splay } else { -splay };
+            (
+                Vec3::ZERO,
+                super::footing::thigh(pose.hips_delta_rot, pitch, tilt),
+                true,
+            )
+        }
+        Cc0BoneRole::LFoot | Cc0BoneRole::RFoot if pose.lock_feet => {
+            let i = usize::from(role == Cc0BoneRole::RFoot);
+            let [pitch, knee, _, _, splay] = pose.legs[i];
+            let tilt = if i == 0 { splay } else { -splay };
+            (
+                Vec3::ZERO,
+                super::footing::foot(pitch, knee, tilt, pose.world_ankle_dorsi[i]),
+                true,
+            )
+        }
         // M5 character-space legs (`+thigh_fwd` -> `-X`, outward `+splay`: L = `+Z`, R = `-Z`).
         Cc0BoneRole::LThigh => (
             Vec3::ZERO,
@@ -737,55 +763,32 @@ pub(crate) fn evaluate_player_cc0_bone_char_rot(
             );
             (Vec3::ZERO, df, false)
         }
-        Cc0BoneRole::LHand => (
-            Vec3::ZERO,
-            (Quat::from_rotation_z(-pose.wrist_flex[0])
-                * Quat::from_rotation_y(pose.wrist_roll[0]))
-            .normalize(),
-            false,
-        ),
-        Cc0BoneRole::RHand => (
-            Vec3::ZERO,
-            (Quat::from_rotation_z(pose.wrist_flex[1]) * Quat::from_rotation_y(pose.wrist_roll[1]))
-                .normalize(),
-            false,
-        ),
+        Cc0BoneRole::LHand | Cc0BoneRole::RHand => {
+            let right = role == Cc0BoneRole::RHand;
+            let i = usize::from(right);
+            (
+                Vec3::ZERO,
+                crate::character_cast::wrist_rotation(
+                    right,
+                    pose.wrist_flex[i],
+                    pose.wrist_roll[i],
+                    pose.wrist_deviation[i],
+                ),
+                false,
+            )
+        }
         Cc0BoneRole::LFinger { digit, phalanx } | Cc0BoneRole::RFinger { digit, phalanx } => {
             let is_right = matches!(role, Cc0BoneRole::RFinger { .. });
             let side_idx = usize::from(is_right);
-            let sgn = if is_right { 1.0_f32 } else { -1.0_f32 };
-            let base_curl = pose.finger_curl[side_idx].clamp(0.24, 1.0);
-            let splay_cancel = pose.finger_splay[side_idx];
-            let thumb_mult = pose.thumb_grip[side_idx];
-            let digit_mult = match digit {
-                0 => thumb_mult,
-                1 => 0.78,
-                2 => 0.96,
-                3 => 1.12,
-                _ => 1.28,
-            };
-            let phalanx_mult = match phalanx {
-                1 => 0.92,
-                2 => 1.10,
-                _ => 0.72,
-            };
-            let curl = (base_curl * digit_mult * phalanx_mult).clamp(0.06, 1.12);
-            let adduct_x = if phalanx == 1 {
-                match digit {
-                    0 => -0.14 * splay_cancel - (thumb_mult - 0.45).max(0.0) * 0.55,
-                    1 => -0.16 * splay_cancel,
-                    2 => 0.0,
-                    3 => 0.09 * splay_cancel,
-                    _ => 0.18 * splay_cancel,
-                }
-            } else {
-                0.0
-            };
-            (
-                Vec3::ZERO,
-                (Quat::from_rotation_x(adduct_x) * Quat::from_rotation_z(sgn * curl)).normalize(),
-                false,
-            )
+            let delta = crate::character_cast::finger_rotation(
+                is_right,
+                digit,
+                phalanx,
+                pose.finger_curl[side_idx].max(0.24),
+                pose.finger_splay[side_idx],
+                pose.thumb_grip[side_idx],
+            );
+            (Vec3::ZERO, delta, false)
         }
     }
 }
@@ -813,7 +816,6 @@ pub struct ExplorerCc0Player {
     pub r_hand_ent: Option<Entity>,
     pub head_ent: Option<Entity>,
     pub spine1_ent: Option<Entity>,
-    pub daypack_spawned: bool,
 }
 
 impl ExplorerCc0Player {
@@ -837,12 +839,6 @@ pub(crate) struct PlayerCc0BoneRest {
     pub pos: Vec3,
 }
 
-/// Smoothly toggled (`0.22 s` smoothstep) canvas daypack mounted onto CC0 `Spine1` outdoors.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub(crate) struct ExplorerDaypack {
-    ease: RoutinePropEase,
-}
-
 #[derive(SystemParam)]
 pub(crate) struct PlayerSkinEnv<'w> {
     dx12_compat: Option<Res<'w, crate::assembly_view::quality::Dx12ForwardCompat>>,
@@ -850,8 +846,6 @@ pub(crate) struct PlayerSkinEnv<'w> {
     registry: Option<Res<'w, CharacterAssetRegistry>>,
     civic_circle: Option<Res<'w, CivicGroupCircleLaunch>>,
     seated_dining: Option<Res<'w, SeatedDiningShowcaseLaunch>>,
-    meshes: ResMut<'w, Assets<Mesh>>,
-    materials: ResMut<'w, Assets<StandardMaterial>>,
 }
 
 #[derive(SystemParam)]
@@ -871,7 +865,6 @@ pub(crate) struct PlayerSkinQueries<'w, 's> {
             Without<Joint>,
             Without<RoutineProp>,
             Without<PlayerCc0BoneRest>,
-            Without<ExplorerDaypack>,
         ),
     >,
     explorers: Query<
@@ -884,7 +877,6 @@ pub(crate) struct PlayerSkinQueries<'w, 's> {
             Without<Joint>,
             Without<RoutineProp>,
             Without<PlayerCc0BoneRest>,
-            Without<ExplorerDaypack>,
             Without<Camera3d>,
         ),
     >,
@@ -907,7 +899,6 @@ pub(crate) struct PlayerSkinQueries<'w, 's> {
             Without<Joint>,
             Without<RoutineProp>,
             Without<PlayerCc0BoneRest>,
-            Without<ExplorerDaypack>,
             Without<Camera3d>,
         ),
     >,
@@ -919,7 +910,6 @@ pub(crate) struct PlayerSkinQueries<'w, 's> {
             Without<ExplorerCc0Player>,
             Without<RoutineProp>,
             Without<PlayerCc0BoneRest>,
-            Without<ExplorerDaypack>,
         ),
     >,
     props: Query<
@@ -939,24 +929,6 @@ pub(crate) struct PlayerSkinQueries<'w, 's> {
             Without<Joint>,
             Without<ExplorerCc0Player>,
             Without<PlayerCc0BoneRest>,
-            Without<ExplorerDaypack>,
-            Without<ExplorerView>,
-            Without<Camera3d>,
-        ),
-    >,
-    daypacks: Query<
-        'w,
-        's,
-        (
-            &'static mut ExplorerDaypack,
-            &'static mut Transform,
-            &'static mut Visibility,
-        ),
-        (
-            Without<Joint>,
-            Without<ExplorerCc0Player>,
-            Without<RoutineProp>,
-            Without<PlayerCc0BoneRest>,
             Without<ExplorerView>,
             Without<Camera3d>,
         ),
@@ -971,7 +943,6 @@ pub(crate) struct PlayerSkinQueries<'w, 's> {
             Without<ExplorerView>,
             Without<Joint>,
             Without<RoutineProp>,
-            Without<ExplorerDaypack>,
             Without<Camera3d>,
             Or<(Added<Name>, Added<ChildOf>)>,
         ),
@@ -985,96 +956,9 @@ pub(crate) struct PlayerSkinQueries<'w, 's> {
             Without<ExplorerView>,
             Without<Joint>,
             Without<RoutineProp>,
-            Without<ExplorerDaypack>,
             Without<Camera3d>,
         ),
     >,
-}
-
-fn spawn_explorer_daypack(
-    commands: &mut Commands,
-    spine1_ent: Entity,
-    registry: &CharacterAssetRegistry,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-) {
-    let canvas_mat = materials.add(StandardMaterial {
-        base_color: enforce_garment_albedo_floor(Color::srgb(0.36, 0.44, 0.35)),
-        base_color_texture: Some(registry.fabric_tex.diffuse.clone()),
-        normal_map_texture: Some(registry.fabric_tex.normal.clone()),
-        metallic_roughness_texture: Some(registry.fabric_tex.arm.clone()),
-        occlusion_texture: Some(registry.fabric_tex.arm.clone()),
-        perceptual_roughness: 0.88,
-        reflectance: 0.24,
-        ..default()
-    });
-    let flap_mat = materials.add(StandardMaterial {
-        base_color: enforce_garment_albedo_floor(Color::srgb(0.50, 0.54, 0.41)),
-        base_color_texture: Some(registry.fabric_tex.diffuse.clone()),
-        normal_map_texture: Some(registry.fabric_tex.normal.clone()),
-        metallic_roughness_texture: Some(registry.fabric_tex.arm.clone()),
-        occlusion_texture: Some(registry.fabric_tex.arm.clone()),
-        perceptual_roughness: 0.86,
-        reflectance: 0.24,
-        ..default()
-    });
-    let strap_mat = materials.add(StandardMaterial {
-        base_color: enforce_garment_albedo_floor(Color::srgb(0.62, 0.52, 0.36)),
-        base_color_texture: Some(registry.footwear_tex.diffuse.clone()),
-        normal_map_texture: Some(registry.footwear_tex.normal.clone()),
-        metallic_roughness_texture: Some(registry.footwear_tex.arm.clone()),
-        occlusion_texture: Some(registry.footwear_tex.arm.clone()),
-        perceptual_roughness: 0.64,
-        reflectance: 0.32,
-        ..default()
-    });
-    let body_m = meshes.add(build_chamfered_daypack_mesh(
-        EXPLORER_DAYPACK_DIMS[0],
-        EXPLORER_DAYPACK_DIMS[1],
-        EXPLORER_DAYPACK_DIMS[2],
-        0.024,
-    ));
-    let flap_m = meshes.add(build_chamfered_daypack_mesh(0.224, 0.088, 0.072, 0.016));
-    let roll_m = meshes.add(Cylinder::new(0.020, 0.19));
-    let strap_m = meshes.add(Cuboid::new(0.030, 0.25, 0.018));
-
-    commands
-        .spawn((
-            Name::new("ExplorerDaypack_Spine1"),
-            ExplorerDaypack::default(),
-            Transform::from_xyz(0.0, 0.055, EXPLORER_DAYPACK_Z_OFFSET)
-                .with_scale(Vec3::splat(ROUTINE_PROP_MIN_SCALE)),
-            Visibility::Hidden,
-            ChildOf(spine1_ent),
-        ))
-        .with_children(|p| {
-            p.spawn((
-                Mesh3d(body_m),
-                MeshMaterial3d(canvas_mat),
-                Transform::IDENTITY,
-                bevy::light::NotShadowCaster,
-            ));
-            p.spawn((
-                Mesh3d(flap_m),
-                MeshMaterial3d(flap_mat),
-                Transform::from_xyz(0.0, 0.112, -0.028),
-                bevy::light::NotShadowCaster,
-            ));
-            p.spawn((
-                Mesh3d(roll_m),
-                MeshMaterial3d(strap_mat.clone()),
-                Transform::from_xyz(0.118, 0.015, -0.008),
-                bevy::light::NotShadowCaster,
-            ));
-            for sx in [-0.084_f32, 0.084] {
-                p.spawn((
-                    Mesh3d(strap_m.clone()),
-                    MeshMaterial3d(strap_mat.clone()),
-                    Transform::from_xyz(sx, 0.035, 0.054),
-                    bevy::light::NotShadowCaster,
-                ));
-            }
-        });
 }
 
 fn find_player_ancestor(mut cur: Entity, player_ent: Entity, parents: &Query<&ChildOf>) -> bool {
@@ -1095,7 +979,7 @@ pub(crate) fn sync(
     mut commands: Commands,
     time: Res<Time>,
     expedition: Res<Expedition>,
-    mut env: PlayerSkinEnv,
+    env: PlayerSkinEnv,
     mut q: PlayerSkinQueries,
     mut last_breakfast: Local<Option<BreakfastVariant>>,
 ) {
@@ -1398,54 +1282,13 @@ pub(crate) fn sync(
                     }
                 }
 
-                // Spawn textured PBR canvas daypack once `Spine1` streams in.
-                if !p_state.daypack_spawned
-                    && let Some(spine1_ent) = p_state.spine1_ent
-                {
-                    spawn_explorer_daypack(
-                        &mut commands,
-                        spine1_ent,
-                        registry,
-                        &mut env.meshes,
-                        &mut env.materials,
-                    );
-                    p_state.daypack_spawned = true;
-                }
-
                 // M6: Run zero-alloc `C^2` Bollo quintic `PostureInertializer` across all 24 core
                 // bones on every protagonist posture/action switch (`0.22–0.36 s`)!
                 let inertial_blended = inertial_opt.as_deref_mut().map(|inert| {
-                    let core_roles: [Cc0BoneRole; 24] = [
-                        Cc0BoneRole::Hips,
-                        Cc0BoneRole::Spine,
-                        Cc0BoneRole::Spine1,
-                        Cc0BoneRole::ChestOrSpine2,
-                        Cc0BoneRole::LClavicle,
-                        Cc0BoneRole::RClavicle,
-                        Cc0BoneRole::Neck,
-                        Cc0BoneRole::Head,
-                        Cc0BoneRole::LThigh,
-                        Cc0BoneRole::RThigh,
-                        Cc0BoneRole::LShin,
-                        Cc0BoneRole::RShin,
-                        Cc0BoneRole::LFoot,
-                        Cc0BoneRole::RFoot,
-                        Cc0BoneRole::LToe,
-                        Cc0BoneRole::RToe,
-                        Cc0BoneRole::LUpperArm,
-                        Cc0BoneRole::RUpperArm,
-                        Cc0BoneRole::LForearm,
-                        Cc0BoneRole::RForearm,
-                        Cc0BoneRole::LHand,
-                        Cc0BoneRole::RHand,
-                        Cc0BoneRole::Jaw,
-                        Cc0BoneRole::Eye,
-                    ];
-                    let target_bones: [Quat; 24] = std::array::from_fn(|i| {
-                        evaluate_player_cc0_bone_char_rot(core_roles[i], &pose, jaw_rad).1
-                    });
+                    let target_bones = INERTIAL_JOINTS
+                        .map(|role| evaluate_player_cc0_bone_char_rot(role, &pose, jaw_rad).1);
                     let pid = posture_state_id(pose.sim_posture, gesture_kind, pose.is_driving);
-                    if fitted {
+                    if fitted || pose.lock_feet {
                         inert.follow_contact(pid, pose.hips_delta_pos, &target_bones)
                     } else {
                         inert.evaluate_and_blend(pid, dt, pose.hips_delta_pos, &target_bones)
@@ -1511,7 +1354,6 @@ pub(crate) fn sync(
                         r_hand_ent: None,
                         head_ent: None,
                         spine1_ent: None,
-                        daypack_spawned: false,
                     },
                 ));
             }
@@ -1604,39 +1446,7 @@ pub(crate) fn sync(
         }
     }
 
-    // Smoothly toggle outdoor canvas daypack (`0.22 s` smoothstep) on CC0 `Spine1`.
     let player_hidden_now = active_player_info.is_some_and(|info| info.10);
-    let show_daypack =
-        cc0_active && !player_hidden_now && should_wear_explorer_daypack(outdoors, clothing);
-    for (mut pack, mut tf, mut vis) in &mut q.daypacks {
-        if show_daypack {
-            if !pack.ease.active {
-                pack.ease.active = true;
-                pack.ease.progress_01 = 0.0;
-                tf.scale = Vec3::splat(ROUTINE_PROP_MIN_SCALE);
-            } else {
-                pack.ease.progress_01 =
-                    (pack.ease.progress_01 + dt / ROUTINE_PROP_EASE_DURATION_S).clamp(0.0, 1.0);
-                tf.scale = Vec3::splat(routine_prop_cubic_smoothstep_scale(pack.ease.progress_01));
-            }
-            vis.set_if_neq(Visibility::Visible);
-        } else if pack.ease.progress_01 > 0.0 {
-            pack.ease.progress_01 =
-                (pack.ease.progress_01 - dt / ROUTINE_PROP_EASE_DURATION_S).max(0.0);
-            if pack.ease.progress_01 > 0.0 {
-                tf.scale = Vec3::splat(routine_prop_cubic_smoothstep_scale(pack.ease.progress_01));
-                vis.set_if_neq(Visibility::Visible);
-            } else {
-                pack.ease.active = false;
-                tf.scale = Vec3::splat(ROUTINE_PROP_MIN_SCALE);
-                vis.set_if_neq(Visibility::Hidden);
-            }
-        } else {
-            pack.ease.active = false;
-            tf.scale = Vec3::splat(ROUTINE_PROP_MIN_SCALE);
-            vis.set_if_neq(Visibility::Hidden);
-        }
-    }
 
     // Re-socket ALL 32 `RoutinePropKind`s onto CC0 `L_Hand` / `R_Hand` / `Head` / `Spine1` once ready,
     // keep gravity-leveled hand props world-upright, and ease scale smoothly over `0.22 s`.
@@ -1933,7 +1743,8 @@ mod tests {
         let mut gripping = bare;
         gripping.finger_curl = [0.84, 0.84];
         gripping.thumb_grip = [0.68, 0.68];
-        for digit in 0..=4 {
+        // The opposable thumb follows a different axis. Check its pad below.
+        for digit in 1..=4 {
             for phalanx in 1..=3 {
                 let (_, bare_q) =
                     evaluate_player_cc0_bone_delta(Cc0BoneRole::RFinger { digit, phalanx }, &bare);
@@ -1951,6 +1762,93 @@ mod tests {
                     grip_angle > bare_angle + 0.05,
                     "gripping finger ({digit},{phalanx}) must curl deeper than bare ({grip_angle} vs {bare_angle})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn thumb_opposes_the_index_pad_on_the_shipped_hands() {
+        use crate::character_cast::rig_test::{Rig, deform};
+        let rig = Rig::load("cc0_human_v3_sculpt_lod0");
+        let mesh = rig.mesh(0);
+        // Sample relaxed hands, reading, a small tool and a mug. The
+        // thumb used to rotate behind the wrist on the last two grips.
+        // The wrists follow opposite halves of a stride. Compare reach at
+        // the same point of each swing, including delayed finger flexion.
+        for poses in [(0.32, 0.45), (0.58, 0.55), (0.76, 0.64), (0.84, 0.68)]
+            .map(|(curl, opposition)| {
+                [(); 2].map(|_| PlayerCc0Pose {
+                    finger_curl: [curl; 2],
+                    thumb_grip: [opposition; 2],
+                    ..PlayerCc0Pose::default()
+                })
+            })
+            .into_iter()
+            .chain([0., 0.25, 0.5, 0.75].into_iter().flat_map(|phase| {
+                [0., 1.].map(|run| {
+                    [phase, (phase + 0.5_f32).fract()]
+                        .map(|p| PlayerCc0Pose::stride_sample(p, 1., run, 0.19))
+                })
+            }))
+        {
+            let mut last: Option<f32> = None;
+            for (i, (side, pose)) in ["L", "R"].into_iter().zip(poses).enumerate() {
+                let skin = rig.evaluate(|r| evaluate_player_cc0_bone_char_rot(r, &pose, 0.));
+                let posed = deform(&mesh, &skin);
+                let curl = pose.finger_curl[i];
+                let pad = |digit: &str| {
+                    rig.pad(
+                        &mesh,
+                        &skin,
+                        &posed,
+                        &format!("{side}_Hand"),
+                        &format!("{side}_{digit}3"),
+                    )
+                };
+                let wrist = rig.point(&skin, &format!("{side}_Hand"));
+                let palm = rig.point(&skin, &format!("{side}_Middle1"));
+                assert!((0.090..0.120).contains(&wrist.distance(palm)));
+                let thumb = pad("Thumb");
+                let index = pad("Index");
+                let gap = thumb.distance(index);
+                let bounds = if pose.finger_splay[i] > 1. {
+                    let middle = pad("Middle");
+                    let ring = pad("Ring");
+                    let little = pad("Pinky");
+                    // In a loose hand the ring finger rolls inside the
+                    // longer fingers, with the middle pad turned inwards.
+                    assert!(
+                        middle.x.abs() > 0.059
+                            && middle.y < 0.168
+                            && index.y > ring.y
+                            && ring.y > little.y,
+                        "rigid fingers at {curl} on {side}: {index:?} {middle:?} {ring:?} {little:?}"
+                    );
+                    // In palm coordinates the little finger ends well
+                    // short of the ring. Measure transverse spread there.
+                    assert!(
+                        (0.017..0.026).contains(&index.distance(middle))
+                            && (0.018..0.029).contains(&middle.distance(ring))
+                            && (0.011..0.022).contains(&(ring.z - little.z).abs()),
+                        "{side} {curl}: {index:?} {middle:?} {ring:?} {little:?}"
+                    );
+                    0.026..0.054
+                } else if curl < 0.40 {
+                    0.032..0.056
+                } else {
+                    0.010..0.036
+                };
+                assert!(
+                    thumb.y > 0.085 && bounds.contains(&gap),
+                    "{side} {curl} thumb {thumb:?}, index {index:?}, gap {gap}"
+                );
+                if let Some(other) = last {
+                    assert!(
+                        (gap - other).abs() < 0.005,
+                        "different reach on the two hands {curl}: {gap} vs {other}"
+                    );
+                }
+                last = Some(gap);
             }
         }
     }

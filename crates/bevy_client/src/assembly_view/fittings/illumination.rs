@@ -20,13 +20,17 @@ mod tests;
 struct Lamp {
     site: Point,
     at: StoreyPosition,
-    model: &'static Template,
-    source: &'static Source,
+    model: std::sync::Arc<Template>,
+    slot: usize,
 }
 
 impl Lamp {
+    fn source(&self) -> &Source {
+        &self.model.lights[self.slot]
+    }
+
     fn on(&self, world: &Sandbox) -> bool {
-        let used = match self.source.mode {
+        let used = match self.source().mode {
             // The flight remains attached to its lower landing during
             // traversal. The simulation already owns the destination.
             Mode::Landing => world.player_level().abs_diff(self.at.level) <= 1,
@@ -47,7 +51,7 @@ impl Lamp {
     /// a fraction of a millimetre so it clears the opaque surface.
     fn skin(&self) -> Mesh {
         let mut batch = Batch::default();
-        let source = self.source;
+        let source = self.source();
         let mut uv = Vec::with_capacity(source.triangles.len());
         for face in source.triangles.chunks_exact(3) {
             // Project one complete triangle on its dominant plane so even
@@ -123,7 +127,7 @@ impl Mode {
 }
 
 impl Mounted {
-    pub(in crate::assembly_view) fn lights(self) -> &'static [Source] {
+    pub(in crate::assembly_view) fn lights(&self) -> &[Source] {
         if self.cutoff.is_none() {
             &self.fit.model.lights
         } else {
@@ -132,20 +136,20 @@ impl Mounted {
     }
 
     pub(in crate::assembly_view) fn install_lights(
-        self,
+        &self,
         commands: &mut Commands,
         parent: Entity,
         site: Point,
         at: StoreyPosition,
     ) {
-        let fit = self.fit;
+        let fit = &self.fit;
         for source in self.lights() {
             commands.spawn((
                 Lamp {
                     site,
                     at,
-                    model: fit.model,
-                    source,
+                    model: fit.model.clone(),
+                    slot: source.slot,
                 },
                 source.mode.light(fit.scale * source.size),
                 Transform::from_translation(fit.frame.point(fit.scale * source.centre))
@@ -190,6 +194,7 @@ fn diffuser() -> Image {
 // duplicate fitting only changes the transform and the electrical circuit.
 #[derive(Default)]
 struct GlassAssets {
+    revision: u64,
     panes: BTreeMap<(Model, usize), Handle<Mesh>>,
     materials: BTreeMap<Mode, Handle<StandardMaterial>>,
     diffuser: Option<Handle<Image>>,
@@ -204,9 +209,16 @@ fn illuminate(
     mut images: ResMut<Assets<Image>>,
     mut glass: Local<GlassAssets>,
 ) {
+    let revision = super::models::revision();
+    if glass.revision != revision {
+        // The glass skin is built from the edited vertices. The shared
+        // diffuser and electrical modes do not depend on the export.
+        glass.panes.clear();
+        glass.revision = revision;
+    }
     for (entity, lamp, mut visibility) in &mut lamps {
         if lamp.is_added() {
-            let source = lamp.source;
+            let source = lamp.source();
             let glass = &mut *glass;
             let pane = glass
                 .panes

@@ -929,100 +929,6 @@ pub(super) fn carry_loaf(
     ));
 }
 
-#[derive(Clone, Copy)]
-struct Cc0EyeSocket {
-    id: Entity,
-    center: Vec3,
-    parent: Quat,
-}
-
-impl Cc0EyeSocket {
-    fn sample(id: Entity, parent: GlobalTransform, eye: &super::ActorHeadGazeBound) -> Self {
-        let center =
-            parent.transform_point(eye.base_translation + eye.base_rot * eye.center_in_joint);
-        Self {
-            id,
-            center,
-            parent: parent.rotation(),
-        }
-    }
-
-    fn midpoint(&self, other: &Self, reference: Vec3) -> Option<Vec3> {
-        ((0.035_f32.powi(2)..0.13_f32.powi(2))
-            .contains(&self.center.distance_squared(other.center))
-            && self.center.distance_squared(reference) < 0.64)
-            .then(|| self.center.midpoint(other.center))
-    }
-
-    fn attend(
-        &self,
-        target: Vec3,
-        weight: f32,
-        eyes: &mut Query<(Entity, &ChildOf, &mut super::ActorHeadGazeBound)>,
-        transforms: &mut Query<&mut Transform>,
-    ) {
-        if weight <= 0.0 {
-            return;
-        }
-        let Ok((_, _, mut joint)) = eyes.get_mut(self.id) else {
-            return;
-        };
-        let Ok(mut tf) = transforms.get_mut(self.id) else {
-            return;
-        };
-        let relative = self.parent.inverse() * (target - self.center);
-        let len_sq = relative.length_squared();
-        if !(0.18_f32.powi(2)..=3.0_f32.powi(2)).contains(&len_sq) || relative.z <= 0.0 {
-            return;
-        }
-        // Canonical CC0 v3 `L_Eye`/`R_Eye` optical axis points along `base_rot * Vec3::Y` (+Z).
-        let forward = joint.base_rot * Vec3::Y;
-        let desired = relative / len_sq.sqrt();
-        let swing = Quat::from_rotation_arc(forward, desired);
-        let angle = swing.to_axis_angle().1;
-        let allowed = if desired.y < forward.y {
-            0.40_f32
-        } else {
-            0.32_f32
-        };
-        let part = (allowed / angle.max(1e-6)).min(1.0);
-        let want = (Quat::IDENTITY.slerp(swing, part) * joint.base_rot).normalize();
-        let next = tf.rotation.slerp(want, weight).normalize();
-        tf.translation = crate::character_gaze::pivot_translation(
-            joint.base_translation,
-            joint.base_rot,
-            next,
-            tf.scale,
-            joint.center_in_joint,
-        );
-        tf.rotation = next;
-        joint.last_written_translation = tf.translation;
-        joint.last_written_rot = next;
-    }
-}
-
-fn cc0_purchase_eyes(
-    p: pickup::Pickup,
-    helper: &bevy::transform::helper::TransformHelper,
-    eyes: &Query<(Entity, &ChildOf, &mut super::ActorHeadGazeBound)>,
-) -> Option<([Cc0EyeSocket; 2], Vec3, f32)> {
-    let mut sockets = eyes.iter().filter_map(|(id, parent, j)| {
-        if !j.is_eye || j.actor_ent != p.player {
-            return None;
-        }
-        let head = helper.compute_global_transform(parent.parent()).ok()?;
-        Some((Cc0EyeSocket::sample(id, head, j), head.translation()))
-    });
-    let (a, head) = sockets.next()?;
-    let (b, _) = sockets.next()?;
-    let mid = a.midpoint(&b, head)?;
-    let delta = p.attention() - mid;
-    let ray = delta.try_normalize()?;
-    let visible = smooth((a.parent * Vec3::Z).dot(ray), 0.14, 0.5);
-    let target = mid + ray * delta.length().max(0.29);
-    Some(([a, b], target, p.watching(true) * visible))
-}
-
 #[allow(clippy::type_complexity)]
 pub(super) fn plan_frame(
     exp: Option<Res<Expedition>>,
@@ -1041,11 +947,6 @@ pub(super) fn plan_frame(
         framing.clear();
         framing.shot = exp.as_deref().and_then(|e| p.frame(e));
         if let Some((sockets, at, weight)) = fixation::purchase(p, &rig.p0(), &eyes) {
-            let mut transforms = rig.p1();
-            for socket in sockets {
-                socket.attend(at, weight, &mut eyes, &mut transforms);
-            }
-        } else if let Some((sockets, at, weight)) = cc0_purchase_eyes(p, &rig.p0(), &eyes) {
             let mut transforms = rig.p1();
             for socket in sockets {
                 socket.attend(at, weight, &mut eyes, &mut transforms);
@@ -1089,50 +990,32 @@ pub(super) fn plan_frame(
                 actors.get(entity).ok()?,
                 &transforms.compute_global_transform(entity).ok()?,
             );
-            let mut legacy_sockets = eyes
+            let mut sockets = eyes
                 .iter()
                 .filter(|(_, _, j)| j.is_eye && j.actor_ent == entity)
                 .filter_map(|(id, parent, joint)| {
-                    fixation::Socket::sample(
-                        id,
-                        transforms.compute_global_transform(parent.parent()).ok()?,
-                        joint,
-                    )
-                });
-            if let (Some(a), Some(z)) = (legacy_sockets.next(), legacy_sockets.next())
-                && let Some(mid) = a.midpoint(&z, reference)
-            {
-                return Some((mid, Some([a, z]), None));
-            }
-            // Canonical CC0 v3 `L_Eye`/`R_Eye` pivot at eyeball center (`center_in_joint == ZERO`).
-            let mut cc0_sockets = eyes
-                .iter()
-                .filter(|(_, _, j)| j.is_eye && j.actor_ent == entity)
-                .filter_map(|(id, parent, joint)| {
-                    Some(Cc0EyeSocket::sample(
+                    Some(fixation::Socket::sample(
                         id,
                         transforms.compute_global_transform(parent.parent()).ok()?,
                         joint,
                     ))
                 });
-            if let (Some(a), Some(z)) = (cc0_sockets.next(), cc0_sockets.next())
+            if let (Some(a), Some(z)) = (sockets.next(), sockets.next())
                 && let Some(mid) = a.midpoint(&z, reference)
             {
-                return Some((mid, None, Some([a, z])));
+                return Some((mid, Some([a, z])));
             }
-            Some((reference, None, None))
+            Some((reference, None))
         };
         (sampled(p.player), sampled(p.partner))
     };
-    let (Some((a, player, player_cc0)), Some((c, other, other_cc0))) = (player, other) else {
+    let (Some((a, player)), Some((c, other))) = (player, other) else {
         framing.clear();
         return;
     };
     framing.track(exp, b, a, c);
     let mut transforms = rig.p1();
-    for (legacy_pair, cc0_pair, face, receiving) in
-        [(player, player_cc0, c, false), (other, other_cc0, a, true)]
-    {
+    for (pair, face, receiving) in [(player, c, false), (other, a, true)] {
         if !receiving && !b.active {
             continue;
         }
@@ -1148,11 +1031,7 @@ pub(super) fn plan_frame(
             },
             |meal| fixation::fixation(meal, b.body(), receiving, face, loaf, p.axis.cross(Vec3::Y)),
         );
-        if let Some(pair) = legacy_pair {
-            for eye in pair {
-                eye.attend(at, weight, &mut eyes, &mut transforms);
-            }
-        } else if let Some(pair) = cc0_pair {
+        if let Some(pair) = pair {
             for eye in pair {
                 eye.attend(at, weight, &mut eyes, &mut transforms);
             }

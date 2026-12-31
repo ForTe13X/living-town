@@ -3,7 +3,7 @@
 //! rooms have neither mesh updates nor a separate entity per droplet.
 
 use super::*;
-use sandbox_world::routines::{FixtureUse, atomic::AtomicKind};
+use sandbox_world::routines::{FixtureUse, WashOutlet, atomic::AtomicKind};
 
 mod garment;
 pub(super) use garment::Garment;
@@ -17,7 +17,7 @@ struct Jet {
 
 pub(crate) struct Outlet {
     spans: Vec<Jet>,
-    overhead: bool,
+    outlet: WashOutlet,
     front: Vec3,
 }
 
@@ -30,7 +30,7 @@ impl Water {
 }
 
 impl Outlet {
-    pub(in crate::assembly_view) fn new(fit: Fitted) -> Option<Self> {
+    pub(in crate::assembly_view) fn new(fit: &Fitted) -> Option<Self> {
         let spans: Vec<_> = fit
             .jets()
             .map(|(origin, drop, radius)| Jet {
@@ -41,10 +41,14 @@ impl Outlet {
             .collect();
         (!spans.is_empty()).then_some(Self {
             spans,
-            overhead: matches!(
+            outlet: if matches!(
                 fit.model.contact,
                 Some(models::Contact(models::Purpose::Stand, ..))
-            ),
+            ) {
+                WashOutlet::Shower
+            } else {
+                WashOutlet::Basin
+            },
             front: fit.frame.rot * Vec3::Z,
         })
     }
@@ -101,16 +105,11 @@ impl Jet {
 
 impl live::Effect for Outlet {
     fn accepts(&self, activity: AtomicKind) -> bool {
-        if self.overhead {
-            return activity == AtomicKind::TakeShower;
-        }
-        matches!(
-            activity,
-            AtomicKind::WashHands
-                | AtomicKind::WashGarment
-                | AtomicKind::DrinkWater
-                | AtomicKind::BrushTeeth
-        )
+        WashOutlet::for_activity(activity) == Some(self.outlet)
+    }
+
+    fn active(&self, user: FixtureUse) -> bool {
+        user.running_water() == Some(self.outlet)
     }
 
     fn frame(&self, time: f32) -> u32 {

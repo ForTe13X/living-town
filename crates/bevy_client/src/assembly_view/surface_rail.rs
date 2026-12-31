@@ -8,7 +8,6 @@ use super::{
 use crate::{
     Expedition,
     character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor},
-    footfall_audio::Cue,
     sound,
 };
 use bevy::{gltf::GltfAssetLabel, prelude::*};
@@ -154,7 +153,10 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<SurfaceRailAction>
     ) {
         expedition.path.clear();
         expedition.camera_focus = None;
-        sound(expedition, Cue::Paved(action == SurfaceRailAction::Boarded));
+        sound(
+            expedition,
+            crate::footfall_audio::Surface::Paved.step(action == SurfaceRailAction::Boarded),
+        );
     }
     Some(action)
 }

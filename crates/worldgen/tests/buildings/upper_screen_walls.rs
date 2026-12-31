@@ -6,7 +6,7 @@ use worldgen::{
         seating::seating_groups,
         upper_home::{UpperProgram, upper_rooms},
     },
-    regional::{RegionalWorld, UPPER_FRONTAGE_REGION_GENERATOR_VERSION as VERSION},
+    regional::UPPER_FRONTAGE_REGION_GENERATOR_VERSION as VERSION,
     storeys::{FloorCellKind, FloorEdgeKind, StoreyPosition},
 };
 
@@ -24,7 +24,7 @@ fn private_sitting_rooms_keep_window_handles_clear_and_group_art_on_the_screen_w
         (191, Point::new(56756, -205378)),
         (99173, Point::new(63473, -209052)),
     ] {
-        let world = RegionalWorld::with_version(seed, VERSION).unwrap();
+        let world = crate::surveys::version(seed, VERSION);
         let building = world
             .buildings_in_chunk(id.chunk())
             .into_iter()

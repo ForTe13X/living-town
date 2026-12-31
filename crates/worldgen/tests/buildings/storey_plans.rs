@@ -17,7 +17,7 @@ fn generated_districts_have_reachable_landing_and_room_plans() {
     let mut kinds = [false; 3];
     let mut cellar_count = 0;
     for seed in [42, 731, 20261117, 573114] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::surveys::current(seed);
         let center = world.spawn().chunk();
         let mut buildings = BTreeMap::new();
         for dy in -5..=5 {
@@ -101,7 +101,7 @@ fn regional_studio_street_entrance_serves_the_recessed_wings_and_roof_headhouse(
 
 #[test]
 fn plans_from_both_sides_of_a_chunk_edge_have_identical_stairs() {
-    let world = RegionalWorld::new(42).unwrap();
+    let world = crate::surveys::current(42);
     let center = world.spawn().chunk();
     let (building, other) = (-3..=3)
         .flat_map(|dy| (-3..=3).map(move |dx| ChunkCoord::new(center.x + dx, center.y + dy)))
@@ -131,7 +131,7 @@ fn plans_from_both_sides_of_a_chunk_edge_have_identical_stairs() {
 
 #[test]
 fn stacked_storefront_projects_both_entries_without_displacing_dwellings() {
-    let world = RegionalWorld::with_version(731, RETAIL_REGION_GENERATOR_VERSION).unwrap();
+    let world = crate::surveys::version(731, RETAIL_REGION_GENERATOR_VERSION);
     let previous = RegionalWorld::with_version(731, CELLAR_REGION_GENERATOR_VERSION).unwrap();
     let center = world.spawn().chunk();
     let building = (-8..=8)
@@ -186,8 +186,8 @@ fn stacked_storefront_projects_both_entries_without_displacing_dwellings() {
 
 #[test]
 fn apartment_setbacks_keep_the_same_ground_use_and_stairs_across_chunks() {
-    let world = RegionalWorld::with_version(731, SETBACK_REGION_GENERATOR_VERSION).unwrap();
-    let previous = RegionalWorld::with_version(731, RETAIL_REGION_GENERATOR_VERSION).unwrap();
+    let world = crate::surveys::version(731, SETBACK_REGION_GENERATOR_VERSION);
+    let previous = crate::surveys::version(731, RETAIL_REGION_GENERATOR_VERSION);
     let center = world.spawn().chunk();
     let mut seen = BTreeSet::new();
     let mut setback_uses = [false; 2];
@@ -245,8 +245,8 @@ fn apartment_setbacks_keep_the_same_ground_use_and_stairs_across_chunks() {
 
 #[test]
 fn downtown_landmark_joins_two_frontages_and_keeps_nested_walkable_floors() {
-    let world = RegionalWorld::new(731).unwrap();
-    let earlier = RegionalWorld::with_version(731, SETBACK_REGION_GENERATOR_VERSION).unwrap();
+    let world = crate::surveys::current(731);
+    let earlier = crate::surveys::version(731, SETBACK_REGION_GENERATOR_VERSION);
     let center = world.spawn().chunk();
     let landmark = (-12..=12)
         .flat_map(|dy| (-12..=12).map(move |dx| ChunkCoord::new(center.x + dx, center.y + dy)))

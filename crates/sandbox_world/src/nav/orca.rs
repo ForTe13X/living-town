@@ -127,7 +127,8 @@ pub struct OrcaAgentInput {
     pub max_speed_mps: f32,
     /// Collision radius (`m`, default [`ORCA_PED_RADIUS_M`] = `0.32 m`).
     pub radius_m: f32,
-    /// `true` for manual WASD protagonist (`0.0 / 1.0` responsibility); `false` for reciprocal `0.5 / 0.5`.
+    /// A controlled actor signals motion to neighbours. Its controller
+    /// alone advances it and owns its durable pose.
     pub is_protagonist_manual: bool,
     /// Optional target building ID exempted from static OBB pushout while entering/exiting.
     pub allow_building_id: Option<u64>,
@@ -709,7 +710,9 @@ pub fn step_orca_avoidance(
             continue;
         }
         let pos = kinematic_world_pos_2d(k);
-        let vel = if mobile {
+        let vel = if mobile && inp.is_protagonist_manual {
+            v2_clamp_len(inp.pref_vel, inp.max_speed_mps.max(0.05))
+        } else if mobile {
             kinematic_vel_mps_2d(k)
         } else {
             [0.0, 0.0]
@@ -746,11 +749,10 @@ pub fn step_orca_avoidance(
         };
         let max_speed = inp.max_speed_mps.max(0.05);
 
-        // Manual WASD protagonist keeps full velocity intent (`0.0/1.0` responsibility vs NPCs),
-        // still respecting static OBB/curb-car pushout below.
         if inp.is_protagonist_manual {
-            scratch.out_vel[local_i] = v2_clamp_len(inp.pref_vel, max_speed);
-            stats.agents_stepped += 1;
+            // Already moved by its controller. Only the predicted velocity
+            // participates in the neighbours' avoidance constraints.
+            scratch.out_vel[local_i] = scratch.snap_vel[local_i];
             continue;
         }
 
@@ -920,7 +922,7 @@ pub fn step_orca_avoidance(
     // 3. Integrate continuous position + analytic post-ORCA pushout from static OBBs/circles
     //    + write directly into `AgentKinematic::{pos_x, pos_y, sub_x, sub_y, vel_x, vel_y}`.
     for (local_i, inp) in inputs.iter().enumerate() {
-        if !scratch.snap_active[local_i] {
+        if !scratch.snap_active[local_i] || inp.is_protagonist_manual {
             continue;
         }
         let Some(k) = kinematics.get_mut(inp.slot_idx) else {
@@ -1083,6 +1085,50 @@ mod tests {
             (end1[0] - 0.0).hypot(end1[1] - 5.0) < 0.5,
             "agent 1 failed to reach goal: {end1:?}"
         );
+    }
+
+    #[test]
+    fn a_crossing_controller_changes_avoidance_without_being_moved_twice() {
+        let trial = |speed: f32| {
+            let controlled = AgentKinematic {
+                pos_x: -1,
+                pos_y: -2,
+                goal_x: -1,
+                goal_y: -2,
+                flags: FLAG_ALIVE,
+                ..Default::default()
+            };
+            let mut actors = [
+                controlled,
+                AgentKinematic {
+                    pos_x: -1,
+                    pos_y: 0,
+                    vel_y: -90,
+                    flags: FLAG_ALIVE,
+                    ..Default::default()
+                },
+            ];
+            let inputs = [
+                OrcaAgentInput {
+                    slot_idx: 0,
+                    pref_vel: [0., speed],
+                    max_speed_mps: 4.,
+                    is_protagonist_manual: true,
+                    ..Default::default()
+                },
+                OrcaAgentInput {
+                    slot_idx: 1,
+                    pref_vel: [0., -0.9],
+                    max_speed_mps: 1.,
+                    ..Default::default()
+                },
+            ];
+            let mut scratch = OrcaAvoidanceStep::new();
+            step_orca_avoidance(&mut actors, &inputs, &[], 0.1, None, &mut scratch);
+            assert_eq!(actors[0], controlled);
+            actors[1]
+        };
+        assert_ne!(trial(1.43), trial(-1.43));
     }
 
     #[test]

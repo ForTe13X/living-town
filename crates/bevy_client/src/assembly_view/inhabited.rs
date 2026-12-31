@@ -142,6 +142,7 @@ pub(super) fn linen_mesh(batch: Batch) -> Mesh {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Section {
+    fittings_revision: u64,
     seed: u64,
     version: u32,
     building: Point,
@@ -216,6 +217,7 @@ impl Section {
                     |section| section.lower_hall,
                 );
         Some(Self {
+            fittings_revision: super::fittings::models::revision(),
             seed: world.seed(),
             version: world.generation_version(),
             building: building.id,

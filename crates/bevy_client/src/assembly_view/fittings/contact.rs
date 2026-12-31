@@ -52,7 +52,11 @@ impl BodyContact {
 }
 
 impl Fitted {
-    pub(in crate::assembly_view) fn contact(self, address: Site, level: i8) -> Option<BodyContact> {
+    pub(in crate::assembly_view) fn contact(
+        &self,
+        address: Site,
+        level: i8,
+    ) -> Option<BodyContact> {
         let models::Contact(purpose, x, y, z, turns) = self.model.contact?;
         if purpose == models::Purpose::Stand {
             return None;

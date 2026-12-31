@@ -29,7 +29,7 @@ fn glass_follows_the_fitting_through_turns_rebasing_and_a_reduced_footprint() {
                 let rot = Quat::from_rotation_y(angle);
                 for scale in [Vec3::ONE, Vec3::new(0.64, 1., 0.81)] {
                     let fit = Fitted {
-                        model,
+                        model: model.clone(),
                         scale,
                         frame: Frame {
                             rot,
@@ -71,7 +71,7 @@ fn glass_follows_the_fitting_through_turns_rebasing_and_a_reduced_footprint() {
                     let (mounted, pose, light) = ecs
                         .query::<(&Lamp, &Transform, &PointLight)>()
                         .iter(&ecs)
-                        .find(|(l, _, _)| std::ptr::eq(l.source, lamp))
+                        .find(|(l, _, _)| std::ptr::eq(l.source(), lamp))
                         .expect("assembled light");
                     assert_eq!(mounted.at, at);
                     assert_eq!(mounted.site, site);
@@ -164,7 +164,7 @@ fn a_real_control_operates_its_own_glass_and_district_supply() {
         if !visit.contains("basin") {
             crate::assembly_view::interior_light::check_sleeping_room(&exp.world, at);
         }
-        let mut app = if let Some(fit) = fit {
+        let mut app = if let Some(fit) = &fit {
             let mut app = App::new();
             app.init_resource::<Assets<Mesh>>()
                 .init_resource::<Assets<StandardMaterial>>()
@@ -201,7 +201,7 @@ fn a_real_control_operates_its_own_glass_and_district_supply() {
                 let world = app.world_mut();
                 let mut bulbs = 0;
                 for (lamp, visibility) in world.query::<(&Lamp, &Visibility)>().iter(world) {
-                    if lamp.source.mode == Mode::Landing {
+                    if lamp.source().mode == Mode::Landing {
                         assert_eq!(lamp.site, site);
                         assert_eq!(*visibility, v);
                         bulbs += 1;

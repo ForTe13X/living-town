@@ -1037,10 +1037,13 @@ pub struct OgcClothMeshData {
     pub has_free_cloth: bool,
 }
 
-fn pack_vertices_bytes(verts: &[OgcClothVertex]) -> Vec<u8> {
+fn pack_vertices_bytes(verts: &[OgcClothVertex], seed: u32) -> Vec<u8> {
     let n = verts.len().max(1);
     let mut bytes = vec![0u8; n * size_of::<OgcClothVertex>()];
-    for (i, v) in verts.iter().enumerate() {
+    for (i, mut v) in verts.iter().copied().enumerate() {
+        // The topology can be shared by many people. Their independent
+        // wind response belongs to the actor buffer, never the cache.
+        v.cloth_meta[2] = (seed & 0xffff) as f32;
         let s = i * size_of::<OgcClothVertex>();
         v.write_bytes(&mut bytes[s..s + size_of::<OgcClothVertex>()]);
     }
@@ -2161,7 +2164,7 @@ pub fn create_ogc_garment_resources(
     ogc_materials: &mut Assets<OgcGarmentMaterial>,
 ) -> (OgcClothSimJob, Handle<OgcGarmentMaterial>) {
     let mut v_buf = ShaderBuffer::new(
-        pack_vertices_bytes(&data.vertices),
+        pack_vertices_bytes(&data.vertices, seed),
         RenderAssetUsages::RENDER_WORLD,
     );
     v_buf.label = "ogc_cloth_vertices".into();
@@ -2591,6 +2594,12 @@ mod tests {
 
         let data = build_ogc_cloth_data_from_mesh(&mesh, 3).expect("cloth mesh data");
         assert!(data.has_free_cloth);
+        let packed = |seed| pack_vertices_bytes(&data.vertices, seed);
+        let a = packed(7);
+        let b = packed(21);
+        assert_ne!(a, b);
+        assert_eq!(a, packed(7));
+        assert!(data.vertices.iter().all(|v| v.cloth_meta[2] == 3.));
         assert_eq!(data.vertices.len(), 4);
         assert!(data.vertices[0].pos[3] <= 1e-6);
         assert!(data.vertices[1].pos[3] <= 1e-6);

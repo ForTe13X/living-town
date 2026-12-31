@@ -18,14 +18,7 @@ pub(super) use recline::{compact, recline};
 use sandbox_world::site_cast_sim::ActorPosture;
 pub(super) use shelf::reach_unit;
 
-// CC0Human72 bind positions in character space, from Hips to Chest.
-const SPINE: [Vec3; 5] = [
-    Vec3::new(0., 0.906682, 0.),
-    Vec3::new(0., 0.989091, -0.039836),
-    Vec3::new(0., 1.057518, -0.023787),
-    Vec3::new(0., 1.135248, -0.021868),
-    Vec3::new(0., 1.283957, -0.032841),
-];
+use crate::character_cast::skeleton::SPINE;
 const UPPER: f32 = 0.249699;
 const FORE: f32 = 0.242468;
 
@@ -154,37 +147,70 @@ pub(super) fn operate_scaled(pose: &mut PlayerCc0Pose, mut station: StationPose,
     pose.root_offset *= scale;
 }
 
-/// Approach via the reachable cell and the surveyed working side.
-fn advance(pose: &mut PlayerCc0Pose, s: StationPose, step: f32) {
-    if step >= 1. {
-        pose.root_offset = s.feet;
-        return;
-    }
-    if s.task == StationTask::Machine && s.cell.length_squared() < 1e-5 {
-        pose.root_offset = pose.root_offset.lerp(s.feet, step);
-        return;
-    }
+/// Follow the route through the surveyed cell and working side. One boot
+/// holds its station while the other passes it. Running the same path
+/// backwards also reverses foot order as the operator steps away.
+fn advance(pose: &mut PlayerCc0Pose, s: StationPose, progress: f32) -> [Vec3; 2] {
+    let step = ease(progress);
     let a = s.cell.length();
     let b = s.cell.distance(s.approach);
     let c = s.approach.distance(s.feet);
-    let distance = (a + b + c) * step;
-    let mut along = if distance < a {
-        s.cell * (distance / a)
-    } else if distance < a + b {
-        s.cell.lerp(s.approach, (distance - a) / b)
-    } else {
-        let t = (distance - a - b) / c.max(1e-5);
-        s.approach.lerp(s.feet, t).with_y(s.feet.y * ease(t / 0.35))
+    let length = a + b + c;
+    let at = |progress: f32| {
+        if progress >= 1. {
+            return s.feet;
+        }
+        if s.task == StationTask::Machine && s.cell.length_squared() < 1e-5 {
+            return s.feet * progress;
+        }
+        let distance = length * progress;
+        if distance < a {
+            s.cell * (distance / a)
+        } else if distance < a + b {
+            s.cell.lerp(s.approach, (distance - a) / b)
+        } else {
+            let t = (distance - a - b) / c.max(1e-5);
+            s.approach.lerp(s.feet, t).with_y(s.feet.y * ease(t / 0.35))
+        }
     };
-    let swing = (step * std::f32::consts::TAU).sin() * ((a + b + c) / 0.65).min(1.);
-    let returning = if s.elapsed < s.remaining { 1. } else { -1. };
-    along.y += swing.abs() * 0.02;
-    pose.root_offset = along;
-    for (leg, sign) in pose.legs.iter_mut().zip([1., -1.]) {
-        let lift = (swing * sign).max(0.);
-        leg[0] += 0.26 * sign * returning * swing + lift * 0.36;
-        leg[1] += lift * 0.66;
+    pose.root_offset = at(step);
+    if step >= 1. || length < 0.001 {
+        return [Vec3::ZERO; 2];
     }
+
+    let intervals = (length / 0.34).ceil().max(1.);
+    // The first and last swings cover a half stride. Divide time by
+    // distance, easing the root more than the transferring foot.
+    let phase = 0.5 * (step + progress.clamp(0., 1.)) * intervals;
+    let beat = phase.round();
+    let start = (beat - 0.5).max(0.);
+    let duration = (beat + 0.5).min(intervals) - start;
+    let u = ease((phase - start) / duration);
+    let to_local = Quat::from_rotation_y(-pose.root_yaw);
+    let first_right = (Quat::from_rotation_y(-s.yaw) * s.feet).x < 0.;
+    let swing_right = first_right ^ (beat as u32 % 2 == 1);
+    let stride = |i: f32| at((i / intervals).clamp(0., 1.));
+    [false, true].map(|right| {
+        let landing = if right == swing_right {
+            let from = stride(beat - 1.);
+            let to = stride(beat + 1.);
+            let rise = (from.distance(to) * 0.22).min(0.021 * duration);
+            from.lerp(to, u) + Vec3::Y * (4. * u * (1. - u) * rise)
+        } else {
+            stride(beat)
+        };
+        // On an oblique entry, take a narrower side step rather than
+        // crossing the supporting leg or spreading into a neighbouring bay.
+        let local = to_local * (landing - pose.root_offset);
+        local.with_x(local.x.clamp(-0.069, 0.069))
+    })
+}
+
+fn support(pose: &mut PlayerCc0Pose, boots: [Vec3; 2]) {
+    (pose.hips_delta_pos.y, pose.legs) =
+        super::footing::stance(pose.hips_delta_pos, pose.hips_delta_rot, boots);
+    pose.world_ankle_dorsi = [0.; 2];
+    pose.lock_feet = true;
 }
 
 pub(super) fn operate(pose: &mut PlayerCc0Pose, station: StationPose) {
@@ -194,7 +220,9 @@ pub(super) fn operate(pose: &mut PlayerCc0Pose, station: StationPose) {
 fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) {
     let t = station.elapsed;
     let settle = t.min(station.remaining);
-    let step = ease(settle / timing.entry_time());
+    let change = timing.change_time();
+    let progress = (settle - change) / (timing.entry_time() - change).max(0.001);
+    let step = ease(progress);
     let lead = timing.approach_time();
     let phase = (settle - lead) / (timing.entry_time() - lead);
     let (start, span) = timing.reach_window();
@@ -219,17 +247,30 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
     let cycle = station.phase();
     let sway = cycle.sin();
     let gaze = (cycle + 0.4).sin();
-    if let Some(sill) = station.sill {
-        let approach = if lead > 0. { ease(settle / lead) } else { 0. };
+    let boots = if let Some(sill) = station.sill {
+        let approach = if lead > change {
+            ((settle - change) / (lead - change)).clamp(0., 1.)
+        } else if settle >= change {
+            1.
+        } else {
+            0.
+        };
         entry::cross(pose, station, sill, phase, approach);
+        None
     } else {
         pose.root_yaw = lerp_angle(pose.root_yaw, station.yaw, step);
-        advance(pose, station, step);
+        let boots = advance(pose, station, progress);
         pose.hips_delta_rot = pose.hips_delta_rot.slerp(Quat::IDENTITY, step);
-        pose.hips_delta_pos = pose
-            .hips_delta_pos
-            .lerp(Vec3::new(0.012 * sway, -0.006 - squat, 0.), step);
-    }
+        // In a shower the head and both palms move together relative to
+        // the tray. Keep the same stance on flush and raised installations.
+        let shift = if station.task == StationTask::Shower {
+            Vec3::ZERO
+        } else {
+            Vec3::new(0.012 * sway, -0.006 - squat, 0.)
+        };
+        pose.hips_delta_pos = pose.hips_delta_pos.lerp(shift, step);
+        Some(boots)
+    };
     pose.torso_pitch += (pitch + (2. * cycle).cos() * 0.025 - pose.torso_pitch) * step;
     pose.torso_yaw += (0.045 * sway - pose.torso_yaw) * step;
     pose.torso_roll += (-0.018 * sway - pose.torso_roll) * step;
@@ -248,7 +289,22 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
     let downward = (-focus.y).atan2(focus.x.hypot(focus.z)).clamp(0., 0.70);
     pose.head_pitch += (downward * 0.77 - pose.torso_pitch * 0.6 - pose.head_pitch) * step;
     pose.head_yaw += (focus.x.atan2(focus.z).clamp(-0.44, 0.44) * 0.64 - pose.head_yaw) * step;
-    pose.head_roll *= 1. - step;
+    let roll = if station.task == StationTask::Shower {
+        -0.055 * sway
+    } else {
+        0.
+    };
+    pose.head_roll += (roll - pose.head_roll) * step;
+    let changing = if change > 0. {
+        settle / change
+    } else {
+        f32::INFINITY
+    };
+    // Finish fastening the wrap on the dry side. Release it as the
+    // arms take over balance, even with no approach walk before the rim.
+    let gather = ease(changing / 0.45) * (1. - ease((changing - 0.70) / 0.56));
+    pose.head_pitch += gather * 0.29;
+    pose.torso_pitch += gather * 0.12;
     let (mut origin, rotation) = chest(pose);
     if matches!(
         station.task,
@@ -257,8 +313,8 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
         // Keep both arms inside their reach while a handle slides or an
         // ingredient comes towards the body. The feet stay on the surveyed
         // working side. A small shift of weight moves both shoulders.
-        let mut back = -0.085_f32;
-        let mut front = 0.085_f32;
+        let mut back = f32::NEG_INFINITY;
+        let mut front = f32::INFINITY;
         for (sign, target) in [1., -1.].into_iter().zip(local) {
             let d = target - (origin + rotation * shoulder(sign));
             let lateral2 = d.x * d.x + d.y * d.y;
@@ -268,20 +324,26 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
                 front = front.min(d.z - depth(0.24));
             }
         }
-        if back <= front {
-            let shift = 0_f32.clamp(back, front) * reach;
-            pose.hips_delta_pos.z += shift;
-            origin.z += shift;
-        }
+        // When both contacts are still out of reach, lean towards them.
+        // Discarding the shift here caused a snap as soon as they came
+        // within range of the arms.
+        let best = if back <= front {
+            0_f32.clamp(back, front)
+        } else {
+            (back + front) * 0.5
+        };
+        let shift = best.clamp(-0.085, 0.085) * reach;
+        pose.hips_delta_pos.z += shift;
+        origin.z += shift;
     }
-    if low > 0. {
-        let plant = super::footing::plant(pose.hips_delta_pos);
-        for (i, leg) in pose.legs.iter_mut().enumerate() {
-            for (angle, goal) in leg.iter_mut().zip(plant) {
-                *angle += (goal - *angle) * step * low;
-            }
-            pose.world_ankle_dorsi[i] *= 1. - step * low;
-        }
+    if let Some(boots) = boots {
+        // Squat and reach already include the entry fraction. Blending
+        // the solved knee angles again buries both feet mid-crouch.
+        let y = pose.hips_delta_pos.y;
+        let travel = (station.feet.length() / 0.35).min(1.);
+        pose.hips_delta_pos.y -= 0.054 * 4. * step * (1. - step) * travel;
+        support(pose, boots);
+        origin.y += pose.hips_delta_pos.y - y;
     }
     for (i, contact) in local.into_iter().enumerate() {
         let sign = if i == 0 { 1. } else { -1. };
@@ -293,16 +355,43 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
                 // Stagger the other palm to keep the two hands apart.
                 Vec3::new(sign * 0.063, -0.018, -0.058 + 0.018 * cycle.cos()) * (1. - press)
             }
-            StationTask::Shower => Vec3::new(sign * 0.058, -0.26, 0.126) * (1. - press),
+            StationTask::Shower => {
+                Vec3::new(
+                    sign * (0.029 + 0.025 * sign * cycle.cos()),
+                    -0.215 - 0.040 * sign * cycle.cos(),
+                    0.045 + 0.035 * (1. - press),
+                ) * (1. - press)
+            }
             StationTask::Laundry | StationTask::Cook | StationTask::Collect => Vec3::ZERO,
         };
-        let (goal, reach) = if station.sill.is_some() {
+        let (goal, reach) = if station.sill.is_some() || station.task == StationTask::Shower {
             let neutral = entry::balance(pose.hips_delta_pos, phase, sign);
-            (neutral.lerp(contact + hover, reach), ease(settle / 0.14))
+            // Keep the reach in the moving chest's forward hemisphere
+            // through the turn. Blending to a fixed world point behind
+            // the shoulders crossed the arms before the feet landed.
+            let point = if station.task == StationTask::Shower {
+                let rinse = Quat::from_rotation_y(-station.yaw) * (station.hands[i] - station.feet);
+                // Sweep the palm out in an arc past the ribcage. The
+                // endpoints retain the surveyed contacts and full grip.
+                neutral.lerp(rinse + hover, reach) + Vec3::Z * (0.74 * reach * (1. - reach))
+            } else {
+                neutral.lerp(contact + hover, reach)
+            };
+            (point, ease(settle / 0.14))
         } else {
             (contact + hover, reach)
         };
-        let span = rotation.inverse() * (goal - origin) - shoulder(sign);
+        let target = rotation.inverse() * (goal - origin);
+        // Take the hem in both hands, then lift one hand to secure
+        // the edge of the wrap at the collar. Reverse on the way out.
+        let pull = ease((changing - 0.26 - i as f32 * 0.14) / 0.54);
+        let collar = Vec3::new(
+            sign * (0.11 - 0.062 * pull),
+            -0.23 + pull * (0.26 - 0.068 * i as f32),
+            0.245 + 0.028 * (1. - pull),
+        );
+        let span = target.lerp(collar, gather) - shoulder(sign);
+        let reach = reach.max(gather);
         pose.clavicle_lift[i] *= 1. - step.max(reach);
         let (flex, roll, curl) = match station.task {
             StationTask::Machine => (
@@ -315,7 +404,18 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
                 0.62 + 0.3 * sign * gaze,
                 0.34 - 0.12 * press,
             ),
-            StationTask::Shower => (-0.12, 0.46, 0.40 - 0.17 * press),
+            StationTask::Shower => {
+                let pass = sign * cycle.cos() * (1. - gather);
+                let gather_fingers = 1.75 - 0.50 * gather;
+                pose.finger_splay[i] += (gather_fingers - pose.finger_splay[i]) * reach;
+                let tilt = -0.035 + 0.095 * pass;
+                pose.wrist_deviation[i] += (tilt - pose.wrist_deviation[i]) * reach;
+                (
+                    -0.11 - 0.09 * gather + 0.075 * pass,
+                    0.42 + 0.42 * gather - 0.60 * press * (1. - gather) - 0.10 * pass,
+                    0.41 - 0.16 * press + 0.22 * gather,
+                )
+            }
             StationTask::Cook => (-0.15, 0.52, 0.54),
             StationTask::Laundry => (-0.25 + 0.14 * press, 0.54 + 0.17 * sign * gaze, 0.57),
             StationTask::Collect => (-0.16, 0.45, if i == 0 { 0.55 } else { 0.42 }),
@@ -355,7 +455,10 @@ mod tests {
 
     #[test]
     fn a_stock_transfer_reaches_either_side_at_every_shelf_height() {
+        use crate::character_cast::rig_test::Rig;
         use crate::explorer_figure::shelf_reach::ShelfContact;
+        let near = Rig::load("cc0_human_v3_sculpt_lod0");
+        let mid = Rig::load("cc0_human_v3_sculpt_lod1");
         let mut peak = 0_f32;
         let mut worst = None;
         for turn in 0..4 {
@@ -381,6 +484,18 @@ mod tests {
                         let mut pose = PlayerCc0Pose::default();
                         reach_unit(&mut pose, hand);
                         assert!(pose.root_offset.length() <= 0.281);
+                        if turn == 0 && phase == 0.44 {
+                            let evaluate =
+                                |r| skin::evaluate_player_cc0_bone_char_rot(r, &pose, 0.);
+                            let a = near.evaluate(evaluate);
+                            let b = mid.evaluate(evaluate);
+                            for name in ["L_Hand", "R_Hand", "L_Index2", "R_Index2", "Head"] {
+                                let p = near.point(&a, name);
+                                let q = mid.point(&b, name);
+                                assert!(p.distance(q) < 0.001, "{name} shelf {y} jumps {p} -> {q}");
+                            }
+                            assert!(near.point(&a, "Head").distance(head_frame(&pose).0) < 0.001);
+                        }
                         let actual = pad(&pose, hand.arm == 1);
                         let err = actual.distance(grip);
                         assert!(err.is_finite());
@@ -461,6 +576,33 @@ mod tests {
         ([hip, knee, ankle], lower * delta(foot, pose))
     }
 
+    /// Measure the boot after hip turn, knee bend and ankle counter-rotation.
+    /// A hold pins both soles. Across the approach one must carry the load.
+    fn grounded_at_counter(pose: &PlayerCc0Pose, station: StationPose, scale: f32) {
+        let mut resting = false;
+        for right in [false, true] {
+            let ([_, _, ankle], axes) = leg_chain(pose, right);
+            let sole = super::super::footing::sole(ankle * scale, axes, right, scale);
+            let bottom = sole
+                .into_iter()
+                .map(|p| p.y + pose.root_offset.y)
+                .reduce(f32::min)
+                .unwrap();
+            assert!(bottom > -0.001, "buried {bottom} at {station:?}");
+            resting |= bottom < 0.001;
+            if station.settled() {
+                let target =
+                    Vec3::new(if right { -0.131848 } else { 0.131848 }, 0.071267, 0.009662);
+                assert!(
+                    ankle.distance(target) < 0.001,
+                    "slipped {ankle:?} at {station:?}"
+                );
+                assert!((axes * Vec3::Y).distance(Vec3::Y) < 0.001);
+            }
+        }
+        assert!(resting, "unsupported at {station:?}");
+    }
+
     /// Recover both knees, ankles and soles by evaluating the rotations
     /// delivered to the character. Measure the whole crossing in the
     /// surveyed plane, including transfer onto and off the supporting leg.
@@ -500,10 +642,15 @@ mod tests {
                         .map(|x| feet + lateral * x + Vec3::Y * 1.664 + out * 0.108),
                     yaw,
                     spray_center: None,
+                    hob: None,
                     sill: Some(sill),
                     elapsed: 0.,
-                    remaining: 0.,
+                    remaining: 8.,
                 };
+                let on_floor = (feet - approach).with_y(0.).normalize();
+                assert!(
+                    (Quat::from_rotation_y(s.approach_yaw()) * Vec3::Z).dot(on_floor) > 0.99999
+                );
                 for scale in [0.955, 1., 1.045] {
                     for entering in [true, false] {
                         for sample in 0..=500 {
@@ -515,13 +662,14 @@ mod tests {
                                 (8. - time, time)
                             };
                             let mut pose = PlayerCc0Pose {
-                                root_yaw: yaw + std::f32::consts::PI,
+                                root_yaw: s.approach_yaw(),
                                 ..default()
                             };
                             operate_scaled(&mut pose, s, scale);
                             let root = Quat::from_rotation_y(pose.root_yaw);
                             if sample == 0 {
                                 assert!(pose.root_offset.distance(approach) < 0.001);
+                                assert!((root * Vec3::Z).dot(on_floor) > 0.99999);
                             }
                             if sample == 500 {
                                 assert!(pose.root_offset.distance(feet) < 0.001);
@@ -536,6 +684,15 @@ mod tests {
                                         "{f} {hand:?}"
                                     );
                                 }
+                                if f < 0.64 {
+                                    let upper = pose.upper_arm_dir[usize::from(right)];
+                                    assert!(
+                                        upper.y < -0.59,
+                                        "elbow behind the shoulder during entry, {f} {upper:?}"
+                                    );
+                                }
+                                let hand = root.inverse() * (pad(&pose, right) - pose.root_offset);
+                                assert!(hand.z > 0.048, "palm behind the turn at {f}, {hand:?}");
                                 let (joints, rot) = leg_chain(&pose, right);
                                 let [hip, knee, ankle] =
                                     joints.map(|p| pose.root_offset + root * p * scale);
@@ -665,20 +822,15 @@ mod tests {
                 w.advance_time(WORLD_TICK / 10);
                 let station = station_pose(&w).expect("live collection");
                 assert_eq!(station.task, StationTask::Collect);
-                for (i, goal) in station.hands.into_iter().enumerate() {
-                    if !station.pressing(i) {
-                        continue;
-                    }
-                    sampled[i] += 1;
-                    for scale in [0.955, 1., 1.045] {
-                        let mut pose = PlayerCc0Pose::default();
-                        operate_scaled(&mut pose, station, scale);
-                        if goal.y < 0.89 && visit.starts_with("grid-") {
-                            let ([_, _, ankle], rot) = leg_chain(&pose, i == 1);
-                            let heel = Vec2::new(ankle.z - 0.009662, ankle.y - 0.071267);
-                            assert!(heel.length() < 0.001, "slipped {heel:?}");
-                            assert!((rot * Vec3::Y).distance(Vec3::Y) < 0.001);
+                for (index, scale) in [0.955, 1., 1.045].into_iter().enumerate() {
+                    let mut pose = PlayerCc0Pose::default();
+                    operate_scaled(&mut pose, station, scale);
+                    grounded_at_counter(&pose, station, scale);
+                    for (i, goal) in station.hands.into_iter().enumerate() {
+                        if !station.pressing(i) {
+                            continue;
                         }
+                        sampled[i] += usize::from(index == 0);
                         let local = pad(&pose, i == 1) - pose.root_offset;
                         let mm = (pose.root_offset + local * scale).distance(goal) * 1000.;
                         error[i] = error[i].max(mm);
@@ -704,9 +856,6 @@ mod tests {
                 w.advance_time(WORLD_TICK / 10);
                 let station = station_pose(&w).unwrap();
                 assert_eq!(station.task, StationTask::Cook);
-                if station.elapsed.min(station.remaining) < 0.66 {
-                    continue;
-                }
                 assert!(
                     super::super::active_routine_props(&w)
                         .iter()
@@ -715,6 +864,10 @@ mod tests {
                 for scale in [0.955, 1., 1.045] {
                     let mut pose = PlayerCc0Pose::default();
                     operate_scaled(&mut pose, station, scale);
+                    grounded_at_counter(&pose, station, scale);
+                    if station.elapsed.min(station.remaining) < 0.66 {
+                        continue;
+                    }
                     assert!(pose.root_offset.distance(station.feet) < 0.001);
                     for (i, goal) in station.hands.into_iter().enumerate() {
                         let local = pad(&pose, i == 1) - pose.root_offset;
@@ -770,9 +923,17 @@ mod tests {
             let duration = station.elapsed + station.remaining;
             let mut peak = 0.0_f32;
             let mut hits = [0usize; 2];
+            let sample = std::time::Duration::from_secs_f32(duration / 120.);
+            let mut sweep = [(f32::INFINITY, f32::NEG_INFINITY); 2];
             for frame in 0..=120 {
-                station.elapsed = duration * frame as f32 / 120.;
-                station.remaining = duration - station.elapsed;
+                if frame == 120 {
+                    // Observe release before exercising the live utility cut.
+                    station.elapsed = duration;
+                    station.remaining = 0.;
+                } else if frame != 0 {
+                    w.advance_time(sample);
+                    station = station_pose(&w).expect("active fitting");
+                }
                 for scale in [0.955, 1., 1.045] {
                     let mut pose = PlayerCc0Pose::default();
                     operate_scaled(&mut pose, station, scale);
@@ -801,6 +962,18 @@ mod tests {
                             let goal = if task == StationTask::Basin {
                                 target
                             } else {
+                                let (head, axes) = head_frame(&pose);
+                                let hand = Quat::from_rotation_y(-pose.root_yaw) * local;
+                                let p = axes.inverse() * (hand - head);
+                                assert!(
+                                    (0.012..0.09).contains(&p.x.abs())
+                                        && (0.045..0.15).contains(&p.y)
+                                        && (0.055..0.13).contains(&p.z),
+                                    "{name} {scale} pad missed the brow {p:?}"
+                                );
+                                let (lo, hi) = &mut sweep[arm];
+                                *lo = lo.min(p.y);
+                                *hi = hi.max(p.y);
                                 station.feet + (target - station.feet) * scale
                             };
                             peak = peak.max((pose.root_offset + local * scale).distance(goal));
@@ -815,6 +988,12 @@ mod tests {
             );
             assert!(hits.into_iter().all(|n| n > 0));
             assert!(peak < 0.008, "{name} {station:?}");
+            if task == StationTask::Shower {
+                assert!(
+                    sweep.into_iter().all(|(lo, hi)| hi - lo > 0.024),
+                    "static hands {sweep:?}"
+                );
+            }
             w.set_district_water(None, false);
             assert!(station_pose(&w).is_none());
             w.advance_time(WORLD_TICK);

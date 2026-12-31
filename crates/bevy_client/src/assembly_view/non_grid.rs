@@ -16,7 +16,7 @@ mod shopfront;
 pub(in crate::assembly_view) mod skyline;
 mod windows;
 pub(crate) use interior::stairs::TownFlight;
-pub(crate) use interior::town_contact_for;
+pub(crate) use interior::{town_contact_for, town_floor_surface};
 use std::f32::consts::FRAC_PI_2;
 
 use super::ImportedFixture;
@@ -84,6 +84,7 @@ pub struct ActiveNonGridInterior {
     pub anchor_origin: Option<Point>,
     pub render_origin: Option<Point>,
     pub fixture_count: usize,
+    fittings_revision: u64,
     display: interior::display::Display,
 }
 
@@ -6653,7 +6654,8 @@ pub(crate) fn sync_active_non_grid_interior(
             .and_then(|fx| world.town_tenant(fx)),
     });
 
-    if active.key == desired_key {
+    let fittings_revision = super::fittings::models::revision();
+    if active.key == desired_key && active.fittings_revision == fittings_revision {
         if let (Some(key), Some(entity), Some(origin)) =
             (desired_key, active.entity, active.anchor_origin)
             && active.display.changed(world)
@@ -6686,6 +6688,7 @@ pub(crate) fn sync_active_non_grid_interior(
         commands.entity(prev).despawn();
     }
     active.key = desired_key;
+    active.fittings_revision = fittings_revision;
     active.anchor_origin = None;
     active.render_origin = Some(expedition.render_origin);
     active.fixture_count = 0;

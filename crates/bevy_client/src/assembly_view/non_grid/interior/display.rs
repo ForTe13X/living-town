@@ -78,7 +78,7 @@ fn tint(item: ItemKind) -> Tint {
     }
 }
 
-fn rack_goods(rack: &TownShelf, fit: kit::Fitted, batch: &mut SkuAtlasBatch) {
+fn rack_goods(rack: &TownShelf, fit: &kit::Fitted, batch: &mut SkuAtlasBatch) {
     let rows = fit.trays();
     let forward = fit.frame.rot * Vec3::Z;
     let yaw = forward.x.atan2(forward.z);
@@ -137,7 +137,7 @@ fn arrange(
             continue;
         };
         let fit = kit::Fitted::installed(frame, f, floor, role, rack.public, stock.tenant);
-        rack_goods(rack, fit, &mut batch);
+        rack_goods(rack, &fit, &mut batch);
     }
     batch
 }
@@ -294,7 +294,7 @@ mod tests {
                             first_slot: Some(slot as u8),
                         });
                         let mut batch = SkuAtlasBatch::default();
-                        rack_goods(&rack, fit, &mut batch);
+                        rack_goods(&rack, &fit, &mut batch);
                         assert_eq!(batch.sku_count(), 1);
                         let mesh = batch.build_mesh().unwrap();
                         let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) =

@@ -6,7 +6,7 @@ use sandbox_world::{
     Sandbox,
     routines::{FixtureUse, atomic::AtomicKind},
 };
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use worldgen::{Point, storeys::StoreyPosition};
 
 fn smooth(v: f32) -> f32 {
@@ -15,7 +15,7 @@ fn smooth(v: f32) -> f32 {
 }
 
 pub(super) fn extension(phase: f32) -> Vec3 {
-    let (slide, lift) = TRAVEL.carriage(phase);
+    let (slide, lift) = travel().carriage(phase);
     Vec3::new(0., lift, slide)
 }
 
@@ -27,7 +27,7 @@ pub(super) fn head(at: Point, approach: Point) -> Fitted {
             rot: Quat::from_rotation_y(dir.x.atan2(dir.z)),
         },
         scale: Vec3::ONE,
-        model: &library().pieces[&Model::Daybed],
+        model: library().pieces[&Model::Daybed].clone(),
     }
 }
 
@@ -35,21 +35,19 @@ pub(super) fn head(at: Point, approach: Point) -> Fitted {
 /// to hold the decor at the height specified in the room plan.
 pub(super) fn bridge(facing: u8) -> Fitted {
     use worldgen::furnishing::domestic::BedroomStorage;
-    static SUPPORT: LazyLock<f32> = LazyLock::new(|| {
-        let crown = library().pieces[&Model::LinenBridge]
-            .vertices
-            .iter()
-            .map(|v| v.xyz.y)
-            .fold(0., f32::max);
-        f32::from(BedroomStorage::CROWN_MM) * 0.001 - crown
+    let kit = library();
+    let model = kit.pieces[&Model::LinenBridge].clone();
+    let support = *kit.overhead.get_or_init(|| {
+        let crown = model.vertices.iter().map(|v| v.xyz.y).fold(0., f32::max);
+        f32::from(BedroomStorage::CROWN_MM) * MM - crown
     });
     Fitted {
         frame: Frame {
-            origin: Vec3::Y * *SUPPORT,
+            origin: Vec3::Y * support,
             rot: Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2 * f32::from(facing)),
         },
         scale: Vec3::ONE,
-        model: &library().pieces[&Model::LinenBridge],
+        model,
     }
 }
 
@@ -64,7 +62,8 @@ pub(in crate::assembly_view) fn bridge_decks() -> [models::Tray; 2] {
     })
 }
 
-struct Travel {
+#[derive(Clone, Copy)]
+pub(super) struct Travel {
     parked: f32,
     extended: f32,
     folded: f32,
@@ -73,8 +72,8 @@ struct Travel {
 }
 
 impl Travel {
-    fn measured() -> Self {
-        let pieces = &library().pieces;
+    fn measured(kit: &models::Library) -> Self {
+        let pieces = &kit.pieces;
         let head = &pieces[&Model::Daybed];
         let base = &pieces[&Model::BedSled];
         let leaf = &pieces[&Model::BedLeaf];
@@ -107,7 +106,10 @@ impl Travel {
         )
     }
 }
-static TRAVEL: LazyLock<Travel> = LazyLock::new(Travel::measured);
+fn travel() -> Travel {
+    let kit = library();
+    *kit.travel.get_or_init(|| Travel::measured(&kit))
+}
 
 pub(in crate::assembly_view) struct Trundle {
     frame: Frame,
@@ -120,7 +122,8 @@ impl Trundle {
     }
 
     fn display(&self, batch: &mut Batch, t: f32) {
-        let (z, y) = TRAVEL.carriage(t);
+        let travel = travel();
+        let (z, y) = travel.carriage(t);
         let rot = self.frame.rot;
         for (part, dy) in [(Model::BedSled, 0.), (Model::BedLeaf, y)] {
             Fitted {
@@ -129,14 +132,14 @@ impl Trundle {
                     rot,
                 },
                 scale: Vec3::ONE,
-                model: &library().pieces[&part],
+                model: library().pieces[&part].clone(),
             }
             .emit(batch, &self.finishes);
         }
         // Each scissor is a pair of rigid half-metre links on separate
         // tracks. Their ends slide equally about the central pivot.
-        let mid = 0.5 * (TRAVEL.pivot + y);
-        let pitch = ((y - TRAVEL.pivot - 0.014) / 0.50).asin();
+        let mid = 0.5 * (travel.pivot + y);
+        let pitch = ((y - travel.pivot - 0.014) / 0.50).asin();
         let iron = color([0.18, 0.20, 0.21], 1.);
         for side in [-1., 1.] {
             for (offset, angle) in [(0.305, pitch), (0.355, -pitch)] {
@@ -182,7 +185,7 @@ mod tests {
 
     #[test]
     fn a_carriage_holds_the_quilt_level_and_clears_the_frame_before_lifting() {
-        let t = &*TRAVEL;
+        let t = travel();
         let pieces = &library().pieces;
         let mut prev = t.carriage(0.);
         let h = &pieces[&Model::Daybed];

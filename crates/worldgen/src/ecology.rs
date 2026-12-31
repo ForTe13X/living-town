@@ -2,6 +2,7 @@
 //! Tracks are bounded, cardinal loops. Only an animal's current tile owns
 //! its projection, including while it steps across a signed chunk boundary.
 mod habitat_cover;
+mod woodland;
 
 pub use habitat_cover::{CoverKind, CoverPatch, HabitatCover, HabitatGround, WoodlandShelter};
 
@@ -23,6 +24,11 @@ const WALK: u64 = 0x7ec1_4592_b277_e083;
 const CANOPY: u64 = 0x8382_971c_5d05_e670;
 const STAND: u64 = 0x3d3e_a816_22ba_0548;
 const TREE_SPACING: i32 = 5;
+const LAST_WOODLAND_DRAW: u8 = 221;
+/// Expected roots per square metre before terrain, verge and land-use exclusions.
+/// The placement rule retains each eligible draw, including after a spacing conflict.
+pub const WOODLAND_STEMS_PER_M2: f64 =
+    (LAST_WOODLAND_DRAW as f64 + 1.) / 256. / (TREE_SPACING * TREE_SPACING) as f64;
 const RANGE: i32 = 15;
 const DIRECTIONS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
@@ -165,14 +171,38 @@ impl EcologyChunk {
         tile: impl FnMut(Point) -> Option<Tile>,
         accepts_fringe: impl Fn(Point) -> bool,
     ) -> Self {
+        Self::generate_for_version(
+            seed,
+            crate::regional::REGION_GENERATOR_VERSION,
+            coord,
+            tile,
+            accepts_fringe,
+        )
+    }
+
+    /// Use the same canopy layout for visible chunks and neighbouring shelter.
+    pub fn generate_for_version(
+        seed: u64,
+        version: u32,
+        coord: ChunkCoord,
+        tile: impl FnMut(Point) -> Option<Tile>,
+        accepts_fringe: impl Fn(Point) -> bool,
+    ) -> Self {
         let specs = WorldgenSpecs::embedded().ok();
-        Self::generate_with_climate_and_specs(seed, coord, tile, accepts_fringe, specs, |at| {
-            climate_sample_fast(seed, at)
-        })
+        Self::generate_with_climate_and_specs(
+            seed,
+            version,
+            coord,
+            tile,
+            accepts_fringe,
+            specs,
+            |at| climate_sample_fast(seed, at),
+        )
     }
 
     pub(crate) fn generate_with_climate_and_specs(
         seed: u64,
+        version: u32,
         coord: ChunkCoord,
         mut tile: impl FnMut(Point) -> Option<Tile>,
         accepts_fringe: impl Fn(Point) -> bool,
@@ -216,8 +246,9 @@ impl EcologyChunk {
             }
         }
         let last = Point::new(origin.x + CHUNK_SIZE - 1, origin.y + CHUNK_SIZE - 1);
-        chunk.canopy = canopy_with_fringe_in_chunk_rect(
+        chunk.canopy = canopy_for_version_in_rect(
             seed,
+            version,
             coord,
             origin,
             last,
@@ -397,9 +428,31 @@ pub fn canopy_in_chunk_rect(
     canopy_with_fringe_in_chunk_rect(seed, coord, min, max, tile, |_| false)
 }
 
-/// The adjacent young woodland uses the same signed tree lattice and margins.
+/// Keep the same layout as unversioned ecology generation.
 pub fn canopy_with_fringe_in_chunk_rect(
     seed: u64,
+    coord: ChunkCoord,
+    min: Point,
+    max: Point,
+    tile: impl FnMut(Point) -> Option<Tile>,
+    accepts_fringe: impl Fn(Point) -> bool,
+) -> Vec<CanopyStem> {
+    canopy_for_version_in_rect(
+        seed,
+        crate::regional::REGION_GENERATOR_VERSION,
+        coord,
+        min,
+        max,
+        tile,
+        accepts_fringe,
+    )
+}
+
+/// Include only roots in the requested rectangle, while resolving spacing
+/// and checking all verges across its boundaries.
+pub fn canopy_for_version_in_rect(
+    seed: u64,
+    version: u32,
     coord: ChunkCoord,
     min: Point,
     max: Point,
@@ -422,6 +475,7 @@ pub fn canopy_with_fringe_in_chunk_rect(
         for x in columns.start().div_euclid(TREE_SPACING)..=columns.end().div_euclid(TREE_SPACING) {
             if let Some(stem) = canopy_stem(
                 seed,
+                version,
                 Point::new(x, y),
                 &columns,
                 &rows,
@@ -437,22 +491,14 @@ pub fn canopy_with_fringe_in_chunk_rect(
 
 fn canopy_stem(
     seed: u64,
+    version: u32,
     cell: Point,
     columns: &RangeInclusive<i32>,
     rows: &RangeInclusive<i32>,
     tile: &mut impl FnMut(Point) -> Option<Tile>,
     accepts_fringe: &impl Fn(Point) -> bool,
 ) -> Option<CanopyStem> {
-    let draw = sample(seed, CANOPY, cell.x, cell.y);
-    if draw as u8 > 221 {
-        return None;
-    }
-    // An unoccupied margin in each range gives neighboring trunks at least
-    // three metres of separation, independent of chunk order or signed origin.
-    let at = Point::new(
-        cell.x * TREE_SPACING + 1 + ((draw >> 8) % 3) as i32,
-        cell.y * TREE_SPACING + 1 + ((draw >> 18) % 3) as i32,
-    );
+    let (at, draw) = woodland::root(seed, version, cell)?;
     if !columns.contains(&at.x) || !rows.contains(&at.y) {
         return None;
     }
@@ -556,11 +602,11 @@ fn young_woodland_extends_into_clear_grass_without_replacing_forest_stems() {
 #[test]
 fn bounded_canopy_preserves_shelter_and_reduces_terrain_probes() {
     let halo = WoodlandShelter::STEM_HALO;
-    for (seed, coord) in [
-        (42, ChunkCoord::new(-1, -1)),
-        (731, ChunkCoord::new(4, -13)),
-        (20261117, ChunkCoord::new(3957, 5541)),
-        (42, Point::new(-WORLD_LIMIT, WORLD_LIMIT).chunk()),
+    for (seed, version, coord) in [
+        (42, 215, ChunkCoord::new(-1, -1)),
+        (731, 300, ChunkCoord::new(4, -13)),
+        (20261117, 400, ChunkCoord::new(3957, 5541)),
+        (42, 400, Point::new(-WORLD_LIMIT, WORLD_LIMIT).chunk()),
     ] {
         let origin = coord.origin();
         let x = origin.x - halo..origin.x + CHUNK_SIZE + halo;
@@ -586,19 +632,35 @@ fn bounded_canopy_preserves_shelter_and_reduces_terrain_probes() {
         for dy in -1..=1 {
             for dx in -1..=1 {
                 let owner = ChunkCoord::new(coord.x + dx, coord.y + dy);
-                let original = canopy_in_chunk(seed, owner, |at| {
-                    before_probes += 1;
-                    ground(at)
-                });
+                let original = canopy_for_version_in_rect(
+                    seed,
+                    version,
+                    owner,
+                    Point::new(-WORLD_LIMIT, -WORLD_LIMIT),
+                    Point::new(WORLD_LIMIT, WORLD_LIMIT),
+                    |at| {
+                        before_probes += 1;
+                        ground(at)
+                    },
+                    |_| false,
+                );
                 before.extend(
                     original
                         .into_iter()
                         .filter(|stem| x.contains(&stem.at.x) && y.contains(&stem.at.y)),
                 );
-                after.extend(canopy_in_chunk_rect(seed, owner, min, max, |at| {
-                    after_probes += 1;
-                    ground(at)
-                }));
+                after.extend(canopy_for_version_in_rect(
+                    seed,
+                    version,
+                    owner,
+                    min,
+                    max,
+                    |at| {
+                        after_probes += 1;
+                        ground(at)
+                    },
+                    |_| false,
+                ));
             }
         }
         assert!(!after.is_empty());

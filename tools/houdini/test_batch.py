@@ -105,6 +105,22 @@ class BatchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Contact count"):
             session.validate(kit, drawings)
 
+    def test_incomplete_scene_identifies_the_required_output_before_publication(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(workshop, "IN_HOUDINI", True),
+            patch.object(workshop, "hou", create=True) as hou,
+        ):
+            out = Path(tmp) / "draft.bin"
+            out.write_bytes(self.kit)
+            root = hou.node.return_value
+            root.path.return_value = "/obj/fit_basin"
+            root.node.return_value = None
+            hou.selectedNodes.return_value = [root]
+            with self.assertRaisesRegex(ValueError, "/obj/fit_basin/OUT_FITTING.*--only basin"):
+                workshop.export_selected(out)
+            self.assertEqual(out.read_bytes(), self.kit)
+
     def test_selection_is_scoped_to_known_objects_and_children(self):
         class Node:
             def __init__(self, path):

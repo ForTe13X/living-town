@@ -5,7 +5,7 @@ use sandbox_world::{
     Sandbox, agents::AgentId, ai::affordances::AffordanceKind, routines::atomic::AtomicKind,
 };
 mod surface;
-use surface::Surface;
+pub(super) use surface::Surface;
 
 #[derive(Clone, Copy)]
 enum Support {
@@ -76,7 +76,7 @@ impl Support {
 
     /// Cache one longitudinal survey per authored support. Placements
     /// apply their own translation, including the moving foot panel.
-    fn quilt(self) -> (&'static Surface, Vec3) {
+    fn quilt(self) -> (std::sync::Arc<Surface>, Vec3) {
         let (base, extra) = self.panels(1.);
         let (piece, origin) = extra.unwrap_or(base);
         (Surface::get(piece), origin)
@@ -243,12 +243,14 @@ impl BedMotion {
                     let fit = Fitted {
                         frame,
                         scale: Vec3::ONE,
-                        model,
+                        model: model.clone(),
                     };
                     let contact = fit.contact(contact::Site::Town(0), 1).unwrap();
                     Self::installed(contact, fit, Vec3::ZERO, 1.).unwrap()
                 })
             })
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     #[cfg(test)]

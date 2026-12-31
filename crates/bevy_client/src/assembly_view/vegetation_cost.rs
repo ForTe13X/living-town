@@ -214,6 +214,7 @@ impl Census {
             "proxy_limits": {
                 "inner_slots": distant_lod::MAX_RING2_TILES,
                 "outer_slots": distant_lod::MAX_RING3_TILES,
+                "woodland_stems_per_m2": worldgen::ecology::WOODLAND_STEMS_PER_M2,
                 "outer_tile_area_m2": distant_lod::RING3_CELL_M.pow(2),
                 "outer_cells_per_tile": FOREST_TILE_GRID_L1.pow(2),
                 "outer_triangles_per_tile": forest_aggregate::max_terrain_forest_triangles(FOREST_TILE_GRID_L1),
