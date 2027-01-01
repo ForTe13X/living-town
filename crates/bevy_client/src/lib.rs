@@ -1052,6 +1052,7 @@ pub struct Expedition {
     pub(crate) sounds: Vec<footfall_audio::Sound>,
     pub(crate) plant_motion: Option<houseplants::TransferMotion>,
     pub(crate) shelf_reach: Option<explorer_figure::ShelfReach>,
+    pub(crate) getting_up: Option<assembly_view::GettingUp>,
     pub(crate) bread: shop_encounter::Conversation,
     pub(crate) visit: shop_menu::Visit,
     pub(crate) wall_transfer: Option<gameplay::WallTransfer>,
@@ -1556,6 +1557,7 @@ impl Expedition {
             sounds: Vec::new(),
             plant_motion: None,
             shelf_reach: None,
+            getting_up: None,
             bread: default(),
             visit: default(),
             wall_transfer: None,
@@ -5601,6 +5603,7 @@ pub(crate) fn build_ordinary_expedition(options: &Options) -> Result<Expedition,
         sounds: Vec::new(),
         plant_motion: None,
         shelf_reach: None,
+        getting_up: None,
         bread: default(),
         visit: default(),
         wall_transfer: None,
@@ -6575,6 +6578,7 @@ fn setup_demo_world(app: &mut App, options: &Options) -> Option<AppExit> {
         sounds: Vec::new(),
         plant_motion: None,
         shelf_reach: None,
+        getting_up: None,
         bread: default(),
         visit: default(),
         wall_transfer: None,
@@ -8108,6 +8112,16 @@ enum Interaction {
     Other,
 }
 
+/// Keep the fitted surface until the player has both feet on the floor.
+fn leave_rest(exp: &mut Expedition) -> bool {
+    let exit = assembly_view::GettingUp::capture(exp);
+    if !exp.world.leave_bed() {
+        return false;
+    }
+    exp.getting_up = exit;
+    true
+}
+
 /// The household offers either the surveyed spread here or a fixed
 /// bed nearby. Inspection and use both run at the current storey.
 fn toggle_rest(expedition: &mut Expedition) -> bool {
@@ -8116,18 +8130,20 @@ fn toggle_rest(expedition: &mut Expedition) -> bool {
     let (accepted, text) = if w.player_bed_rest().is_some()
         || w.player_active_fixture_action() == Some(sandbox_world::PlayerFixtureActionKind::Bed)
     {
-        if w.leave_bed() {
+        if leave_rest(expedition) {
             (true, "Stood up.")
         } else {
             (false, "The aisle is occupied.")
         }
     } else if let Some(span) = w.player_bedroll_offer() {
         if w.rest_on_bedroll(span) {
+            expedition.getting_up = None;
             (true, "Resting on the bedroll.")
         } else {
             (false, "The floor is occupied.")
         }
     } else if w.rest_on_adjacent_bed() {
+        expedition.getting_up = None;
         (true, "Resting on the bed.")
     } else {
         (false, "Stand by a free bed or at a bedroll space at home.")
@@ -9758,6 +9774,7 @@ pub(crate) fn possess_npc_in_client(
     expedition.stair_motion = None;
     expedition.door_transfer = None;
     expedition.shelf_reach = None;
+    expedition.getting_up = None;
     expedition.plant_motion = None;
     expedition.wall_transfer = None;
     expedition.desk_draft = None;
@@ -10094,6 +10111,9 @@ fn perform_explorer_step(
 ) -> bool {
     let IVec2 { x: dx, y: dy } = movement;
     let from = expedition.world.player();
+    let exit = locomotion
+        .as_ref()
+        .and_then(|_| assembly_view::GettingUp::capture(expedition));
     if expedition.world.step(dx, dy) {
         let point = expedition.world.player();
         if let Some(loco) = locomotion {
@@ -10106,6 +10126,16 @@ fn perform_explorer_step(
                 expedition.step_cooldown,
                 now,
             );
+            if let Some(exit) = exit
+                && exit.motion.contact.current_floor(&expedition.world)
+                && let Some(step) = loco.passage.as_mut()
+            {
+                let delay = exit.follow_step(expedition);
+                step.wait_for_rise(delay);
+                expedition.step_cooldown = seconds + delay;
+                loco.distance_accum = 0.;
+                loco.velocity = Vec2::ZERO;
+            }
             let velocity = loco.passage.and_then(|p| p.velocity(point, now));
             expedition.world.set_protagonist_manual_vel(velocity);
         }
@@ -10141,6 +10171,9 @@ pub(crate) fn move_explorer(
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
     let now_secs = time.elapsed_secs_f64();
+    if expedition.getting_up.is_some() {
+        assembly_view::GettingUp::advance(&mut expedition, time.delta_secs());
+    }
     if let Some(nav) = horizon_nav.as_deref_mut() {
         nav.sync_restore_epoch(expedition.view_restore_epoch);
     }
@@ -10177,6 +10210,15 @@ pub(crate) fn move_explorer(
     }
 
     expedition.step_cooldown -= dt;
+    // The destination is already reserved. Do not accumulate a
+    // second step while the first is still getting off the mattress.
+    if locomotion
+        .as_ref()
+        .and_then(|l| l.passage)
+        .is_some_and(|p| p.rising(cell, now_secs))
+    {
+        return;
+    }
     if control_state == ClientControlState::DrivingVehicle {
         let intent = wasd_intent(
             keys.pressed(KeyCode::KeyW),

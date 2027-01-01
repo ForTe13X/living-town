@@ -18,6 +18,7 @@ pub(crate) struct Sampler<'w, 's> {
     actor: Query<'w, 's, (Entity, &'static GlobalTransform), With<ExplorerCc0Player>>,
     explorer: Query<'w, 's, (&'static GlobalTransform, &'static PlayerCc0Pose), With<ExplorerView>>,
     bones: Query<'w, 's, (&'static PlayerCc0BoneRest, &'static GlobalTransform)>,
+    camera: Query<'w, 's, &'static GlobalTransform, With<Camera3d>>,
 }
 
 type Point = [f32; 3];
@@ -58,6 +59,7 @@ pub(super) struct Sample {
     cell: [i32; 2],
     offset: Point,
     posture: String,
+    eye: Option<Point>,
     root: Point,
     forward: Point,
     hips: Option<Point>,
@@ -83,6 +85,11 @@ impl Sampler<'_, '_> {
         let mut sample = Sample {
             cell: [at.x, at.y],
             offset: offset.to_array(),
+            eye: self
+                .camera
+                .single()
+                .ok()
+                .map(|cam| (cam.translation() - origin).to_array()),
             posture: format!("{:?}", pose.sim_posture),
             root: (root.translation() - origin).to_array(),
             forward: (root.rotation() * Vec3::Z).to_array(),
@@ -98,13 +105,28 @@ impl Sampler<'_, '_> {
                     weight: h.weight,
                     center: h.point.to_array(),
                 }),
-            targets: station_pose(&expedition.world).map(|s| Targets {
-                task: format!("{:?}", s.task),
-                elapsed: s.elapsed,
-                remaining: s.remaining,
-                pressing: [s.pressing(0), s.pressing(1)],
-                hands: s.hands.map(|h| h.to_array()),
-            }),
+            targets: station_pose(&expedition.world)
+                .map(|s| Targets {
+                    task: format!("{:?}", s.task),
+                    elapsed: s.elapsed,
+                    remaining: s.remaining,
+                    pressing: [s.pressing(0), s.pressing(1)],
+                    hands: s.hands.map(|h| h.to_array()),
+                })
+                .or_else(|| {
+                    let hand = expedition
+                        .shelf_reach
+                        .as_ref()?
+                        .contact(&expedition.world)?;
+                    let span = crate::explorer_figure::ShelfReach::DURATION;
+                    Some(Targets {
+                        task: "Display".into(),
+                        elapsed: span * hand.phase,
+                        remaining: span * (1. - hand.phase),
+                        pressing: [0, 1].map(|i| i == hand.arm && hand.pressing()),
+                        hands: [hand.grip.to_array(); 2],
+                    })
+                }),
             left: Side::default(),
             right: Side::default(),
         };

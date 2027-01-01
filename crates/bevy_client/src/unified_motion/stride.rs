@@ -1,7 +1,7 @@
 //! Distance-driven contact geometry in the bind pose of the shipped 72
 //! and 38 joint rigs. X points left, Y up and Z forward. Callers convert
 //! world metres into rig metres once, before solving both legs together.
-use super::{CC0_REST_ANKLE_Y as CC0_ANKLE_Y, CC0_REST_HIP_Y as CC0_HIP_Y};
+use super::CC0_REST_HIP_Y as CC0_HIP_Y;
 use bevy::prelude::*;
 mod tracks;
 pub(crate) use tracks::{STOP_SECONDS, Stride, Tracks};
@@ -178,14 +178,6 @@ pub(crate) fn knee(root: Vec3, pelvis: Quat, pitch: f32, splay: f32, side: f32) 
 
 pub(crate) fn half_width(blend: f32, run: f32) -> f32 {
     0.103 - blend * (0.021 + 0.014 * run)
-}
-
-/// Maximum pelvis height with both boots still in reach.
-pub(crate) fn support_height(targets: [Vec2; 2], limit: f32, max_leg_span: f32) -> f32 {
-    targets.into_iter().fold(limit, |upper, target| {
-        let horiz_sq = (target.x * target.x).min(max_leg_span * max_leg_span - 0.015);
-        upper.min(CC0_ANKLE_Y + target.y + (max_leg_span * max_leg_span - horiz_sq).sqrt())
-    })
 }
 
 /// Signed thigh and shin headings for a foot target in the sagittal
@@ -419,14 +411,6 @@ pub(crate) fn foot(pitch: f32, knee: f32, incline: f32, dorsi: f32) -> Quat {
         * Quat::from_rotation_z(-incline)
         * Quat::from_rotation_x(-dorsi))
     .normalize()
-}
-
-pub(crate) fn pelvis(boots: [Vec2; 2], limit: f32) -> f32 {
-    support_height(
-        boots.map(|p| p + Vec2::X * FORWARD),
-        limit,
-        UPPER + LOWER - 0.002,
-    )
 }
 
 /// A planted foot when crouching, or a sole target during a step.

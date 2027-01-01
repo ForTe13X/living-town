@@ -113,18 +113,13 @@ fn jar_count(container: &StockContainer) -> usize {
         .map_or(0, |stack| usize::from(stack.quantity))
 }
 
-pub(super) fn grip(world: &Sandbox, before: &StockContainer, item: ItemKind) -> Option<Vec3> {
+pub(super) fn grip(world: &Sandbox, source: &StockContainer, item: ItemKind) -> Option<Vec3> {
     let market = site(world, world.active_building_plan()?.id)?;
-    if item != ItemKind::Preserves || !sale_stock(market, before.at) {
+    if item != ItemKind::Preserves || !sale_stock(market, source.at) {
         return None;
     }
-    let after = world
-        .stock_within_reach()
-        .into_iter()
-        .find(|bin| bin.at == before.at)?;
-    let pocket = jar_count(before).max(jar_count(&after)).checked_sub(1)?;
-    let contact = *JAR_POCKETS.get(pocket)? + Vec3::Y * 0.105;
-    Some(ground(before.at.point) - ground(world.player()) + direction(before.facing) * contact)
+    let pocket = jar_count(source).checked_sub(1)?;
+    Some(*JAR_POCKETS.get(pocket)? + Vec3::Y * 0.105)
 }
 
 fn model(

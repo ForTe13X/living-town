@@ -20,7 +20,7 @@ use worldgen::regional::{
 mod activity;
 #[path = "dressing/shop_lamp.rs"]
 mod shop_lamp;
-pub(crate) use activity::home_worktop_grip;
+pub(super) use activity::home_worktop;
 #[path = "dressing/activity_playback.rs"]
 mod activity_playback;
 #[path = "dressing/bank.rs"]

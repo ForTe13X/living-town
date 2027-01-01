@@ -43,7 +43,7 @@ pub(in crate::assembly_view) struct Spread {
 }
 
 impl Spread {
-    fn for_actor(w: &Sandbox, id: AgentId) -> Option<Self> {
+    pub(super) fn for_actor(w: &Sandbox, id: AgentId) -> Option<Self> {
         Some(Self {
             revision: models::revision(),
             span: w.agent_bedroll(id)?,
@@ -87,7 +87,9 @@ fn visible(exp: &Expedition, cast: Option<&LivingResidentCastBridge>) -> Vec<(Sp
         return items;
     }
     let w = &exp.world;
-    if let Some(roll) = Spread::for_actor(w, w.active_protagonist_id()) {
+    if let Some(roll) = Spread::for_actor(w, w.active_protagonist_id())
+        .or_else(|| super::bedding::GettingUp::current(exp)?.roll)
+    {
         items.push((
             roll,
             roll.transform(exp.render_origin, crate::explorer_position(w).y),
@@ -245,6 +247,16 @@ mod tests {
             }
             exp.render_origin = origin;
             assert!(crate::toggle_rest(&mut exp));
+            // Capacity returns on the command. The cloth stays under
+            // the player for the rest of the stand, then disappears.
+            assert!(exp.world.agent_bedroll(id).is_none());
+            assert!(exp.world.player_active_fixture_action().is_none());
+            let released = visible(&exp, None);
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].0.span, span);
+            crate::assembly_view::GettingUp::advance(&mut exp, 0.35);
+            assert_eq!(visible(&exp, None).len(), 1);
+            crate::assembly_view::GettingUp::advance(&mut exp, 2.);
             assert!(visible(&exp, None).is_empty());
             assert!(crate::toggle_rest(&mut exp));
             exp.world.advance_time(WORLD_TICK * u32::from(total));

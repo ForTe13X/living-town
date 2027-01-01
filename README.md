@@ -22,44 +22,44 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/showcase-hero.gif" alt="Living Town live gameplay reel: browsing shelves inside a bookshop and stepping onto a brick street, strolling through a rain-slicked plaza with umbrella crowds, riding a walkable cutaway surface railcar, and commuting on the Prairie Loop cutaway bus" width="880" />
+  <img src="docs/media/showcase-hero.gif" alt="Living Town live gameplay reel: sunlit wildflower meadow with forked birches and hares, rain-slicked plaza with umbrella crowds, Houdini-fitted kitchen interior, and walkable cutaway surface railcar" width="880" />
 </p>
 
-> **Public Mirror:** Active development syncs here from the primary repository (early prototype preserved on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Full `1440×900` RTX 4090 woodland-edge, birch/conifer forest, meadow, fluid ground-mist, and rainy-plaza reels and plates are published on [**Release `showcase-2026-12-31`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-31).
+> **Public Mirror:** Active development syncs here from the primary repository (early prototype preserved on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Full `1440×900` RTX 4090 woodland-edge, birch-forest, fitted-kitchen, multi-floor stairwell, dawn-mist, and rainy-plaza reels and plates are published on [**Release `showcase-2027-01-01`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2027-01-01).
 
 ---
 
 ## Gallery
 
-Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D | ArchViz` camera modes, `10M`-tree distant voxel forests, 4-pass GPU fluid ground mist, tensor-network 4D sky/canyon GI, Deferred SSR rain puddles, reflecting-basin courtyards, walkable cutaway transit, and **`613`** procedural `100%` CC0 PBR models.
+Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D | ArchViz` camera modes, `10M`-tree distant voxel forests, 4-pass GPU fluid ground mist, Houdini-fitted interiors with anatomical reach &amp; foley, Deferred SSR rain puddles, reflecting-basin courtyards, walkable cutaway transit, and **`613`** procedural `100%` CC0 PBR models.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/media/demo-shop-street.gif" alt="Character browsing stocked bookshop shelves with bag UI and stepping outside onto a brick storefront street with strolling neighbors" width="100%" />
+      <img src="docs/media/demo-woodland-meadow.gif" alt="Walking across a sunlit wildflower meadow with hares and forked birches into a dappled birch forest understory with ferns and moss" width="100%" />
       <br />
-      <strong>Walk-In Bookshop &amp; Street-Level Exploration</strong><br />
-      Stocked single-draw retail shelves, sculpted hair and layered clothing, and seamless indoor-to-street transitions.
+      <strong>Wildflower Meadows &amp; Birch Understory</strong><br />
+      Forked birch canopies, open-whorl distant conifers, wildflower drifts, moss and leaf-litter floors, and roaming wildlife.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/demo-rainy-plaza.gif" alt="Rain-slicked Civic Commons Plaza walkthrough with glossy wet flagstones, stone steps, trees, and citizens walking under upright rain umbrellas" width="100%" />
+      <img src="docs/media/demo-rainy-plaza.gif" alt="Dawn reflecting-basin courtyard with drifting fluid ground mist followed by a rain-slicked plaza with hydrangeas, warm bollards, and upright rain umbrellas" width="100%" />
       <br />
-      <strong>Rain-Slicked Plaza &amp; Umbrella Crowds</strong><br />
-      Glossy wet flagstones, upright rain umbrellas, autonomous pedestrian steering, and a live horizon compass.
+      <strong>Courtyard Fluid Mist &amp; Rain-Slicked Plaza</strong><br />
+      4-pass GPU Eulerian ground mist over reflecting stone basins, Deferred SSR wet flagstones, and autonomous umbrella crowds.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/media/demo-surface-rail.gif" alt="Walkable cutaway surface railcar with seated passengers, cafe tables, and conductor departing a busy station platform" width="100%" />
+      <img src="docs/media/demo-fitted-interiors.gif" alt="Houdini-fitted kitchen with espresso machine and range, multi-floor hallway with oval mirror and stairwell, and the fog-free shadowed Oak and Brass Tavern" width="100%" />
       <br />
-      <strong>Surface Railcar · Walkable Train Cutaway</strong><br />
-      Real-time cutaway passenger rail with interior seating, café tables, live boarding, and smooth track following.
+      <strong>Houdini Fitted Interiors &amp; Shadowed ArchViz</strong><br />
+      Procedural fitted kitchens, stairwells, and fog-free dining halls with anatomical hand reaches, shower trays, and surface foley.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/demo-bus-transit.gif" alt="Sunlit Prairie Loop cutaway shuttle bus turning around tree-lined streets past pedestrians, crosswalks, and a bus shelter with live stop countdown" width="100%" />
+      <img src="docs/media/demo-cutaway-transit.gif" alt="Walkable cutaway surface railcar departing a busy platform followed by the Prairie Loop cutaway shuttle bus turning past tree-lined streets" width="100%" />
       <br />
-      <strong>Prairie Loop Shuttle · Live Cutaway Bus</strong><br />
-      Zero-loading-screen bus commutes with visible seated riders, sidewalk traffic, moving Doppler audio, and stop timers.
+      <strong>Walkable Cutaway Rail &amp; Shuttle Transit</strong><br />
+      Zero-loading-screen passenger railcars and local shuttle buses with seated riders, live boarding, moving audio, and stop timers.
     </td>
   </tr>
 </table>
@@ -67,9 +67,9 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
 <table>
   <tr>
     <td width="33.3%" align="center" valign="top">
-      <img src="docs/media/still-tavern-shadows.jpg" alt="Enclosed Oak and Brass Tavern interior with oak wainscoting, warm brass pendant lighting casting crisp table-leg shadows across a Persian rug, and four seated diners" width="100%" />
+      <img src="docs/media/still-woodland-meadow.jpg" alt="Sunlit woodland edge with blooming wildflowers, forked birches, hares on a grassy slope, and distant open-whorl conifer ridges" width="100%" />
       <br />
-      <sub><em>Oak &amp; Brass Tavern · Shadowed ArchViz Interior</em></sub>
+      <sub><em>Woodland Edge · Wildflower Meadow, Birches &amp; Conifers</em></sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <img src="docs/media/still-courtyard-basin.jpg" alt="Dawn reflecting-basin courtyard with blooming cherry-blossom and green island trees, blue hydrangeas, climbing ivy on stone columns, warm glowing bollard lanterns, and strolling citizens" width="100%" />
@@ -77,9 +77,9 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
       <sub><em>Dawn Courtyard · Reflecting Basin, Climbing Ivy &amp; Lanterns</em></sub>
     </td>
     <td width="33.3%" align="center" valign="top">
-      <img src="docs/media/still-apartment-cutaway.jpg" alt="Fourth-floor residential apartment isometric cutaway with matte charcoal wall poche, warm kitchen and bedroom interiors, and live shelf bag interface" width="100%" />
+      <img src="docs/media/still-tavern-shadows.jpg" alt="Enclosed Oak and Brass Tavern interior with oak wainscoting, warm brass pendant lighting casting crisp table-leg shadows across a Persian rug, and four seated diners" width="100%" />
       <br />
-      <sub><em>4th-Floor Apartment · Isometric Cutaway &amp; UI</em></sub>
+      <sub><em>Oak &amp; Brass Tavern · Shadowed ArchViz Interior</em></sub>
     </td>
   </tr>
 </table>
@@ -96,7 +96,7 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
   </picture>
 </p>
 
-- **Anatomical Citizens, Handrail Stair IK &amp; Surface Foley Audio:** Dual-resolution CC0 characters feature knuckle/tendon/nail-bed hands, pigmented eye islands with live glTF blink &amp; gaze expressions, all `48` hairlines fitted to moving scalps, tailored closures/cuffs/field packs/footwear, toe-off stride roll, palm-guided handrail tracking across straight, turning, and spiral stairs, and stance-frame hand reaches — paired with `6`-room 3D HRTF audio, `7`-floor heel/sole/cloth foley, reaching-hand shelf/page/bag/kitchen audio, free-falling shower spray &amp; wet-crossing landings verified against lossless PCM.
+- **Anatomical Citizens, Handrail Stair IK &amp; Surface Foley Audio:** Dual-resolution CC0 characters feature knuckle/tendon/nail-bed hands, pigmented eye islands with live glTF blink &amp; gaze expressions, all `48` hairlines fitted to moving scalps, tailored closures/cuffs/field packs/footwear, toe-off stride roll, palm-guided handrail tracking across straight, turning, and spiral stairs, planted shelf-lip reaches, and shower-tray turn steps — paired with `6`-room 3D HRTF audio, `7`-floor landing-foot foley, reaching-hand shelf/page/bag/kitchen audio, and lossless PCM verification.
 - **Fitted Venues, Live Houdini Preview &amp; Botanical Horizon:** Supervised Houdini batch kits cook verified fittings previewable directly in the client without rebuilding alongside live powered cinemas with sightline-priced seating, bookable hotels, public washrooms, staffed counters &amp; freight fulfillment; outdoors pairs forked birch &amp; curved crown-rim broadleaf sprays, open-whorl distant conifers, moss/litter/fern understory, live snowpack switching soil/crowns/cutaways together, 4-pass GPU fluid ground mist, and Ring-1 `512²` GPU VRCS caustics.
 - **Tensor-Network GI, Exact Ecology &amp; In-Crate SIMD:** `SLGI01` compresses 4D sky-diffuse and urban-canyon bounce GI `18.9×` (`53.8 dB` PSNR, `0` extra GPU taps); exact `ChristallerTtn`/`HybridRingTtn` resolves `420` settlements in **`34–40 µs`** (`+2.97×` AVX2+FMA); Euclidean wire-cost partitioning cuts cross-shard commutes `70.5% → 12.2%` across `102.4k` Merkle-sharded residents; plus zero-external-compiler Rust `AVX-512VBMI`/`AVX-512F` SIMD, `SLISP01` declarative rules, orthographic **`Plan`** / matte-poché **`3D`** / fog-free shadowed **`ArchViz`** views, Deferred SSR puddles, and `262k` GPU light clusters.
 - **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,746`** Rust tests across Vulkan &amp; DirectX 12.
@@ -153,10 +153,11 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 
 <br />
 
-![Living Town 9-panel proof sheet showing 4th-floor apartment cutaway, top-down architectural Plan view, dawn reflecting-basin courtyard with climbing ivy, rain-slicked SSR plaza with upright umbrellas and caustics, shadowed Oak and Brass Tavern interior, sunlit woodland-edge wildflower meadow with forked birches, hares and distant conifers, Prairie Loop bus cutaway, Surface Railcar cutaway, and downtown articulated high-rises](docs/media/showcase-sheet.jpg)
+![Living Town 9-panel proof sheet showing 4th-floor apartment cutaway, top-down architectural Plan view, dawn reflecting-basin courtyard with climbing ivy, rain-slicked SSR plaza with upright umbrellas, shadowed Oak and Brass Tavern interior, sunlit woodland-edge wildflower meadow with forked birches and conifers, Houdini-fitted kitchen with live stock and foley audio, fitted multi-floor stairwell hall with oval mirror, and nocturnal lantern courtyard](docs/media/showcase-sheet.jpg)
 
-- **Latest ([`showcase-2026-12-31`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-31)):** Synced to `2,703`-test build with forked birch &amp; curved broadleaf canopies, open-whorl distant conifers, moss/litter/fern understory, live Houdini workshop export preview, woodland-edge &amp; birch-forest `1440×900` walk reels, stills, refreshed 9-panel proof sheet &amp; checksums
+- **Latest ([`showcase-2027-01-01`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2027-01-01)):** Synced to `2,746`-test build retiring legacy gallery clips in favor of Houdini-fitted kitchen &amp; stairwell walks, woodland-edge meadow &amp; birch forest reels, dawn fluid-mist &amp; rainy-plaza captures, planted shelf-lip reaches, landing-foot foley, stills, refreshed 9-panel proof sheet &amp; checksums
 - **Previous Releases:**
+  [`2026-12-31`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-31) ·
   [`2026-12-29`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-29) ·
   [`2026-12-27`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-27) ·
   [`2026-12-26`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-26) ·

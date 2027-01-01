@@ -28,13 +28,18 @@ impl Interaction {
     }
 
     pub(super) fn player(expedition: &super::Expedition) -> Option<Self> {
-        Self::routine(&expedition.world).or_else(|| {
-            expedition
-                .shelf_reach
-                .as_ref()?
-                .contact(&expedition.world)
-                .map(Self::Stock)
-        })
+        Self::routine(&expedition.world)
+            .or_else(|| {
+                crate::assembly_view::GettingUp::current(expedition)
+                    .map(|exit| Self::Bed(exit.motion))
+            })
+            .or_else(|| {
+                expedition
+                    .shelf_reach
+                    .as_ref()?
+                    .contact(&expedition.world)
+                    .map(Self::Stock)
+            })
     }
 
     pub(super) fn station(self) -> Option<crate::assembly_view::StationPose> {

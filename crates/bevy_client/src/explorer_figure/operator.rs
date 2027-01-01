@@ -210,16 +210,23 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
     let cycle = station.phase();
     let sway = cycle.sin();
     let gaze = (cycle + 0.4).sin();
-    let boots = if let Some(sill) = station.sill {
+    let (boots, right_first) = if let Some(sill) = station.sill {
         let approach = if lead > change {
             ((settle - change) / (lead - change)).clamp(0., 1.)
-        } else if settle >= change {
-            1.
+        } else if change > 0. {
+            (settle / change).clamp(0., 1.)
         } else {
-            0.
+            1.
         };
-        entry::cross(pose, station, sill, phase, approach);
-        None
+        let right_first = entry::cross(
+            pose,
+            station,
+            sill,
+            phase,
+            approach,
+            timing.entry_time() - lead,
+        );
+        (None, right_first)
     } else {
         let boots = entry::approach(pose, station, progress);
         pose.hips_delta_rot = pose.hips_delta_rot.slerp(Quat::IDENTITY, step);
@@ -231,7 +238,7 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
             Vec3::new(0.012 * sway, -0.006 - squat, 0.)
         };
         pose.hips_delta_pos = pose.hips_delta_pos.lerp(shift, step);
-        Some(boots)
+        (Some(boots), false)
     };
     pose.torso_pitch += (pitch + (2. * cycle).cos() * 0.025 - pose.torso_pitch) * step;
     pose.torso_yaw += (0.045 * sway - pose.torso_yaw) * step;
@@ -327,7 +334,7 @@ fn pose_at(pose: &mut PlayerCc0Pose, station: StationPose, timing: StationPose) 
             StationTask::Laundry | StationTask::Cook | StationTask::Collect => Vec3::ZERO,
         };
         let (goal, reach) = if station.sill.is_some() || station.task == StationTask::Shower {
-            let neutral = entry::balance(pose.hips_delta_pos, phase, sign);
+            let neutral = entry::balance(pose.hips_delta_pos, phase, sign, right_first);
             let point = if station.task == StationTask::Shower {
                 // Sweep the palm out in an arc past the ribcage. The
                 // endpoints retain the surveyed contacts and full grip.
@@ -418,6 +425,8 @@ mod tests {
         let near = Rig::load("cc0_human_v3_sculpt_lod0");
         let mid = Rig::load("cc0_human_v3_sculpt_lod1");
         let mut peak = 0_f32;
+        let mut speed = 0_f32;
+        let mut slip = 0_f32;
         let mut worst = None;
         for turn in 0..4 {
             let axes = Quat::from_rotation_y(turn as f32 * std::f32::consts::FRAC_PI_2);
@@ -435,14 +444,39 @@ mod tests {
                     (1.92, 0.84),
                     (1.94, 0.9),
                 ] {
-                    for phase in [0.38, 0.44, 0.54] {
-                        let grip = axes * Vec3::new(x, y, z);
+                    let grip = axes * Vec3::new(x, y, z);
+                    let mut previous = None::<(Vec3, [Vec3; 2])>;
+                    // Sample both travel directions and each support change,
+                    // including a half turn and the end of the withdrawal.
+                    const SAMPLES: u32 = 100;
+                    for frame in 0..=SAMPLES {
+                        let phase = frame as f32 / SAMPLES as f32;
                         let hand = ShelfContact::at(grip, axes * Vec3::Z, phase);
-                        assert!(hand.pressing());
                         let mut pose = PlayerCc0Pose::default();
                         reach_unit(&mut pose, hand);
                         assert!(pose.root_offset.length() <= 0.281);
-                        if turn == 0 && phase == 0.44 {
+                        let actual = pad(&pose, hand.arm == 1);
+                        let facing = Quat::from_rotation_y(pose.root_yaw);
+                        let ankles = [false, true].map(|right| {
+                            let ([_, _, ankle], _) = leg_chain(&pose, right);
+                            pose.root_offset + facing * ankle
+                        });
+                        if frame == 0 || frame == SAMPLES {
+                            let stance = 2. * super::super::footing::half_width(0., 0.);
+                            assert!((ankles[0].distance(ankles[1]) - stance).abs() < 0.001);
+                        }
+                        if let Some((point, feet)) = previous {
+                            let rate =
+                                SAMPLES as f32 / crate::explorer_figure::ShelfReach::DURATION;
+                            speed = speed.max(point.distance(actual) * rate);
+                            slip = slip
+                                .max(feet[0].distance(ankles[0]).min(feet[1].distance(ankles[1])));
+                        }
+                        previous = Some((actual, ankles));
+                        if !hand.pressing() {
+                            continue;
+                        }
+                        if turn == 0 && frame == 44 {
                             let evaluate =
                                 |r| skin::evaluate_player_cc0_bone_char_rot(r, &pose, 0.);
                             let a = near.evaluate(evaluate);
@@ -454,7 +488,6 @@ mod tests {
                             }
                             assert!(near.point(&a, "Head").distance(head_frame(&pose).0) < 0.001);
                         }
-                        let actual = pad(&pose, hand.arm == 1);
                         let err = actual.distance(grip);
                         assert!(err.is_finite());
                         if err > peak {
@@ -465,8 +498,14 @@ mod tests {
                 }
             }
         }
-        eprintln!("shelf reach peak {} mm {worst:?}", peak * 1000.);
+        eprintln!(
+            "shelf peak {:.3} mm {worst:?}, hand {speed:.2} m/s, slower ankle {:.3} mm",
+            peak * 1000.,
+            slip * 1000.
+        );
         assert!(peak < 0.005);
+        assert!(speed < 8.5, "hand snapped at {speed} m/s");
+        assert!(slip < 0.001, "both feet moved by {slip} m");
     }
 
     #[test]
@@ -561,6 +600,38 @@ mod tests {
         assert!(resting, "unsupported at {station:?}");
     }
 
+    /// The sound source follows the ankle in the horizontal plane and
+    /// the lowest point of the sole in the vertical plane.
+    fn check_rim_contacts(mut station: StationPose) {
+        let total = station.elapsed + station.remaining;
+        let mut last = 0.;
+        for (time, target) in tray_contacts(station).unwrap() {
+            assert!(time > last && time < total);
+            last = time;
+            station.elapsed = time;
+            station.remaining = total - time;
+            let mut pose = PlayerCc0Pose {
+                root_yaw: station.approach_yaw(),
+                ..default()
+            };
+            operate(&mut pose, station);
+            let root = Quat::from_rotation_y(pose.root_yaw);
+            let landed = [false, true].map(|right| {
+                let ([_, _, ankle], rot) = leg_chain(&pose, right);
+                let ankle = pose.root_offset + root * ankle;
+                let y = super::super::footing::sole(ankle, root * rot, right, 1.)
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::INFINITY, f32::min);
+                ankle.with_y(y)
+            });
+            assert!(
+                landed.iter().any(|p| p.distance(target) < 0.001),
+                "step {time} at {target:?} missed {landed:?}"
+            );
+        }
+    }
+
     /// Recover both knees, ankles and soles by evaluating the rotations
     /// delivered to the character. Measure the whole crossing in the
     /// surveyed plane, including transfer onto and off the supporting leg.
@@ -569,11 +640,13 @@ mod tests {
         use super::super::footing;
         let tray = Vec3::new(0.396, 0.414, 0.094);
         let tub = Vec3::new(0.297, 0.426, 0.463);
-        for (sill, depth, side) in [
-            (tub, 0.970, 0.),
-            (tray, 0.945, 0.),
-            (tray, 0.662, -0.150),
-            (tray, 0.662, 0.150),
+        for (sill, depth, side, total) in [
+            (tub, 0.970, 0., 8.),
+            (tray, 0.945, 0., 5.2),
+            (tray, 0.662, -0.150, 5.2),
+            (tray, 0.662, 0.150, 5.2),
+            (tray, 0.640, 0.280, 6.5),
+            (tub, 0.975, -0.140, 5.2),
         ] {
             let mut closest = f32::INFINITY;
             let mut lowest = f32::INFINITY;
@@ -603,21 +676,25 @@ mod tests {
                     hob: None,
                     sill: Some(sill),
                     elapsed: 0.,
-                    remaining: 8.,
+                    remaining: total,
                 };
                 let on_floor = (feet - approach).with_y(0.).normalize();
                 assert!(
                     (Quat::from_rotation_y(s.approach_yaw()) * Vec3::Z).dot(on_floor) > 0.99999
                 );
+                check_rim_contacts(s);
+                let dt = (s.entry_time() - s.approach_time()) / 500.;
                 for scale in [0.955, 1., 1.045] {
                     for entering in [true, false] {
-                        for sample in 0..=500 {
+                        // Include the last pivot while the hands rise.
+                        let mut previous = None::<(f32, [Vec3; 2])>;
+                        for sample in 0..=650 {
                             let f = sample as f32 / 500.;
                             let time = s.approach_time() + (s.entry_time() - s.approach_time()) * f;
                             (s.elapsed, s.remaining) = if entering {
-                                (time, 8. - time)
+                                (time, total - time)
                             } else {
-                                (8. - time, time)
+                                (total - time, time)
                             };
                             let mut pose = PlayerCc0Pose {
                                 root_yaw: s.approach_yaw(),
@@ -633,6 +710,7 @@ mod tests {
                                 assert!(pose.root_offset.distance(feet) < 0.001);
                             }
                             let mut grounded = false;
+                            let mut ankles = [Vec3::ZERO; 2];
                             for right in [false, true] {
                                 if (0.20..0.72).contains(&f) {
                                     let hand =
@@ -654,6 +732,7 @@ mod tests {
                                 let (joints, rot) = leg_chain(&pose, right);
                                 let [hip, knee, ankle] =
                                     joints.map(|p| pose.root_offset + root * p * scale);
+                                ankles[usize::from(right)] = ankle;
                                 let depth = |p: Vec3| (p - s.feet).dot(out);
                                 for (a, b) in [(hip, knee), (knee, ankle)] {
                                     for i in 0..=24 {
@@ -675,6 +754,15 @@ mod tests {
                                     lowest = lowest.min(gap);
                                 }
                             }
+                            if let Some((yaw, feet)) = previous {
+                                let omega = (lerp_angle(yaw, pose.root_yaw, 1.) - yaw).abs() / dt;
+                                let speed =
+                                    feet[0].distance(ankles[0]).min(feet[1].distance(ankles[1]))
+                                        / dt;
+                                assert!(omega < 9.2, "turned at {omega} rad/s at {f}");
+                                assert!(speed < 0.08, "both ankles moving at {speed} m/s at {f}");
+                            }
+                            previous = Some((pose.root_yaw, ankles));
                             assert!(
                                 grounded,
                                 "flight during weight transfer at {f}, scale {scale}"

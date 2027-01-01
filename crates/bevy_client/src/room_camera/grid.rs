@@ -30,6 +30,8 @@ struct Sight {
     walls: Vec<FloorRect>,
     furnishings: Vec<(FloorRect, bool)>,
     service: Option<FloorRect>,
+    grip: Option<Vec3>,
+    eye_height: f32,
     room: Option<Cell>,
     origin: Point,
 }
@@ -131,6 +133,8 @@ impl Sight {
             walls,
             furnishings,
             service: surface,
+            grip: None,
+            eye_height: height,
             room: floor.cell(origin),
             origin,
         }
@@ -145,6 +149,25 @@ impl Sight {
                 !rect.expanded(175).contains(eye)
                     && (!tall || Some(rect) == ignore || !rect.expanded(85).crosses(eye, target))
             })
+    }
+
+    fn sees_grip(&self, eye: Local) -> bool {
+        let (Some(display), Some(grip)) = (self.service, self.grip) else {
+            return false;
+        };
+        let xy = |[x, z]: Local| Vec2::new(x as f32, z as f32);
+        let aisle = -xy(display.center()).normalize_or_zero();
+        let at = grip.xz() * 1000.;
+        let target = [at.x.round() as i32, at.y.round() as i32];
+        let line = xy(eye) - at;
+        let ray = line.normalize_or_zero();
+        // Keep the line into the opening clear of the shoulders. In a
+        // narrow aisle the camera can also see over the resident's head.
+        let t = (-at.dot(line) / line.length_squared().max(1.)).clamp(0., 1.);
+        let y = grip.y + (self.eye_height.clamp(0.65, 2.12) - grip.y) * t;
+        ray.dot(aisle) >= 0.62
+            && (ray.perp_dot(at).abs() >= 300. || y >= 1.76)
+            && self.clear(eye, target, Some(display))
     }
 
     fn compose(&self, floor: &FloorPlan, subject: Local, prior: Option<Local>) -> (Local, Local) {
@@ -169,13 +192,19 @@ impl Sight {
                 );
                 floor.cell(tile) == self.room
             },
+            |eye| self.sees_grip(eye),
         )
     }
 
     fn blend(&self, old: Local, eye: Local, subject: Local, amount: f32) -> Local {
-        super::blend(old, eye, subject, amount, |from, to| {
+        let mid = super::blend(old, eye, subject, amount, |from, to| {
             self.clear(from, to, None)
-        })
+        });
+        if self.sees_grip(eye) && !self.sees_grip(mid) {
+            eye
+        } else {
+            mid
+        }
     }
 }
 
@@ -216,17 +245,12 @@ fn automatic(exp: &Expedition) -> bool {
         && exp.archviz_pitch_deg.abs() <= 0.01
 }
 
-/// Town interiors select their own eye in the axes of the building.
-/// A resident can use the same final framing as in a grid home. A
+/// Use the rendered subject for residents and visitors alike. A
 /// deliberately targeted picture, display or manual orbit keeps its aim.
 pub(crate) fn follows_town_user(exp: &Expedition) -> bool {
     automatic(exp)
         && exp.camera_focus.is_none()
         && exp.world.active_non_grid_fixtures().is_some()
-        && exp
-            .world
-            .household_of(exp.world.active_protagonist_id())
-            .is_some()
         && crate::assembly_view::body_contact(&exp.world)
             .is_none_or(|contact| contact.picture.is_none())
 }
@@ -242,7 +266,7 @@ pub(crate) fn occupied(
     }
     if follows_town_user(exp) {
         let shift = body.map_or(Vec3::ZERO, |p| p.root_offset);
-        return crate::assembly_view::non_grid::camera::follow(exp, anchor + shift, previous);
+        return crate::assembly_view::non_grid::camera::follow(exp, anchor, shift, previous);
     }
     let world = &exp.world;
     let Some(storeys) = world.active_interior() else {
@@ -252,19 +276,44 @@ pub(crate) fn occupied(
     let eye_height = exp.archviz_eye_height_m.clamp(0.6, 3.2);
     let actor = world.active_protagonist_id();
     let active = world.agent_fixture_use(actor);
+    let exit = crate::assembly_view::GettingUp::current(exp);
     let handling = exp
         .shelf_reach
         .as_ref()
-        .and_then(|visit| visit.contact(world).map(|arm| (visit.fixture().point, arm)));
-    if active.is_none() && handling.is_none() && world.household_of(actor).is_none() {
+        .filter(|_| active.is_none())
+        .and_then(|visit| {
+            visit
+                .framed_grip(world)
+                .map(|grip| (visit.fixture().point, grip))
+        });
+    if active.is_none()
+        && exit.is_none()
+        && handling.is_none()
+        && world.household_of(actor).is_none()
+    {
         return None;
     }
     let service = active
         .map(|u| u.at.point)
+        .or_else(|| exit.and_then(|rest| rest.bed_point()))
         .or_else(|| handling.map(|(point, _)| point))
         .or_else(|| world.usable_fixture_for(actor).map(|p| p.at.point));
-    let mut sight = Sight::new(world, storeys, floor, service, eye_height);
-    let relative = local(exp.render_origin, world.player());
+    // The walk has already advanced the logical cell. Keep the same
+    // approach and obstacles until the visible body is off the bed.
+    let mut sight = if exit.is_some() {
+        Sight::from_origin(
+            world,
+            storeys,
+            floor,
+            crate::render_cell(exp.render_origin, anchor),
+            service,
+            eye_height,
+        )
+    } else {
+        Sight::new(world, storeys, floor, service, eye_height)
+    };
+    sight.grip = handling.map(|(_, grip)| grip);
+    let relative = local(exp.render_origin, sight.origin);
     let offset = |p: Vec3| {
         [
             (p.x * 1000.).round() as i32 - relative[0],
@@ -283,7 +332,9 @@ pub(crate) fn occupied(
     let past = previous
         .map(|(p, t)| (offset(p), t))
         .filter(|(p, _)| p.iter().all(|v| v.abs() < 5500));
-    let seat = active.and_then(|_| crate::assembly_view::body_contact(world));
+    let seat = active
+        .and_then(|_| crate::assembly_view::body_contact(world))
+        .or_else(|| exit.map(|rest| rest.motion.contact));
     // When the live rig is present it owns the full transition. Static
     // views instead use the installed contact. Aim and occlusion must
     // agree even when that point is around a corner from the approach.
@@ -502,6 +553,8 @@ mod tests {
                 walls: vec![square([0, 2400 * mirror], 315)],
                 furnishings: vec![],
                 service: None,
+                grip: None,
+                eye_height: 1.6,
                 room: None,
                 origin: Point::new(0, 0),
             };

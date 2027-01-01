@@ -269,7 +269,7 @@ fn guest(walk: &mut Walk, exp: &mut Expedition, here: StoreyPosition) {
             }
         }
         Stay::Rest => {
-            let stood = exp.world.leave_bed();
+            let stood = crate::leave_rest(exp);
             walk.log("rise", json!({"at":here,"accepted":stood}));
             walk.town.stay = Stay::Checkout;
             walk.next_action = walk.elapsed + 1.0;

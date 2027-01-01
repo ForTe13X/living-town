@@ -1,5 +1,5 @@
 //! Lower body support while approaching, turning and crossing a rim.
-use super::super::{footing, walk::CC0_HIP_Y};
+use super::super::footing;
 use super::{PlayerCc0Pose, StationPose, StationTask, ease, lerp_angle};
 use bevy::prelude::*;
 
@@ -25,9 +25,7 @@ pub(super) fn approach(pose: &mut PlayerCc0Pose, station: StationPose, progress:
         pose.root_yaw = lerp_angle(pose.root_yaw, station.yaw, ease(progress));
         0.
     } else {
-        let turn = lerp_angle(pose.root_yaw, station.yaw, 1.) - pose.root_yaw;
-        pose.root_yaw += turn * pivot(progress);
-        turn
+        face(pose, station.yaw, progress)
     };
     advance(pose, station, progress, turn)
 }
@@ -36,7 +34,6 @@ pub(super) fn approach(pose: &mut PlayerCc0Pose, station: StationPose, progress:
 /// holds its station while the other passes it. Running the same path
 /// backwards also reverses foot order as the operator steps away.
 fn advance(pose: &mut PlayerCc0Pose, s: StationPose, progress: f32, turn: f32) -> [Vec3; 2] {
-    let step = ease(progress);
     let a = s.cell.length();
     let b = s.cell.distance(s.approach);
     let c = s.approach.distance(s.feet);
@@ -58,25 +55,60 @@ fn advance(pose: &mut PlayerCc0Pose, s: StationPose, progress: f32, turn: f32) -
             s.approach.lerp(s.feet, t).with_y(s.feet.y * ease(t / 0.35))
         }
     };
+    place(pose, progress, s.yaw, turn, length, at, Base::Aisle)
+}
+
+fn face(pose: &mut PlayerCc0Pose, yaw: f32, progress: f32) -> f32 {
+    let turn = lerp_angle(pose.root_yaw, yaw, 1.) - pose.root_yaw;
+    pose.root_yaw += turn * pivot(progress);
+    turn
+}
+
+/// Approach a single point inside the standing cell.
+pub(super) fn step_to(pose: &mut PlayerCc0Pose, yaw: f32, end: Vec3, progress: f32) -> [Vec3; 2] {
+    let turn = face(pose, yaw, progress);
+    place(
+        pose,
+        progress,
+        yaw,
+        turn,
+        end.length(),
+        |u| end * u,
+        Base::Aisle,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Base {
+    Aisle,
+    Tray,
+}
+
+fn place(
+    pose: &mut PlayerCc0Pose,
+    progress: f32,
+    yaw: f32,
+    turn: f32,
+    length: f32,
+    at: impl Fn(f32) -> Vec3,
+    base: Base,
+) -> [Vec3; 2] {
+    let step = ease(progress);
     pose.root_offset = at(step);
     pose.foot_yaw = [0.; 2];
-    if step >= 1. || (length < 0.001 && turn.abs() < 0.001) {
+    if step >= 1. {
         return [Vec3::ZERO; 2];
     }
 
     // Centre-line travel alone gives no steps on an in-place turn.
     // Include the outer boot's arc and bound both yaw and side travel.
-    let lateral = (Quat::from_rotation_y(-s.yaw) * s.feet).x.abs();
-    let intervals = ((length + 0.165 * turn.abs()) / 0.31)
-        .max(turn.abs() / 1.18)
-        .max(lateral / 0.16)
-        .ceil()
-        .max(1.);
+    let lateral = (Quat::from_rotation_y(-yaw) * at(1.)).x.abs();
+    let intervals = intervals(length, turn, lateral);
     let spread = ((0.074 * turn.abs() + 0.51 * lateral) / intervals).min(0.099);
     let turned = pivot(progress);
     // The first and last swings cover a half stride. Divide time by
     // distance, easing the root more than the transferring foot.
-    let phase = 0.5 * (step + progress.clamp(0., 1.)) * intervals;
+    let phase = beats(progress, intervals);
     let beat = phase.round();
     let start = (beat - 0.5).max(0.);
     let duration = (beat + 0.5).min(intervals) - start;
@@ -86,7 +118,7 @@ fn advance(pose: &mut PlayerCc0Pose, s: StationPose, progress: f32, turn: f32) -
     let u = ease(((phase - start) / duration - HOLD) / (1. - 2. * HOLD));
     let to_local = Quat::from_rotation_y(-pose.root_yaw);
     // Lead with the outside foot when stepping sideways.
-    let side = (Quat::from_rotation_y(turn - s.yaw) * at(1. / intervals)).x;
+    let side = (Quat::from_rotation_y(turn - yaw) * at(1. / intervals)).x;
     let first_right = if side.abs() > 0.068 {
         side < 0.
     } else {
@@ -103,7 +135,7 @@ fn advance(pose: &mut PlayerCc0Pose, s: StationPose, progress: f32, turn: f32) -
             let travel = from
                 .distance(to)
                 .max(0.132 * turn.abs() * (b - a) / intervals);
-            let rise = (travel * 0.22).min(0.033 * duration);
+            let rise = (travel.max(0.03) * 0.22).min(0.033 * duration);
             (
                 from.lerp(to, u) + Vec3::Y * (4. * u * (1. - u) * rise),
                 a + (b - a) * u,
@@ -120,7 +152,15 @@ fn advance(pose: &mut PlayerCc0Pose, s: StationPose, progress: f32, turn: f32) -
         let sign = if right { -1. } else { 1. };
         pose.foot_yaw[usize::from(right)] = sign * (sign * twist).max(0.);
         let ankle = footing::bind_ankle(right);
-        let width = spread * (5. * phase * (1. - phase)).min(1.);
+        // Arrive from the walking stance and widen only the shoe being
+        // transferred. A confined turn starts and ends on the tray.
+        let width = match base {
+            Base::Tray => 0.,
+            Base::Aisle => {
+                (footing::half_width(0., 0.) - ankle.x.abs()) * (1. - phase)
+                    + spread * (5. * phase * (1. - phase)).min(1.)
+            }
+        };
         let foot = ankle + Vec3::X * sign * width;
         local + Quat::from_rotation_y(twist) * foot - ankle
     })
@@ -132,8 +172,27 @@ const UP: f32 = 0.18;
 const DOWN: f32 = 0.49;
 const DELAY: f32 = DOWN - UP;
 
+/// Finish the turn as the hands rise to the hairline. Body motion,
+/// clearance and the second footfall use the same turn and step count.
+const PIVOT_START: f32 = 0.74;
+fn turn_time(crossing: f32) -> f32 {
+    crossing * (1. - PIVOT_START) + 0.15
+}
+
+fn intervals(length: f32, turn: f32, lateral: f32) -> f32 {
+    ((length + 0.165 * turn.abs()) / 0.31)
+        .max(turn.abs() / 1.18)
+        .max(lateral / 0.16)
+        .ceil()
+        .max(1.)
+}
+
+fn beats(progress: f32, n: f32) -> f32 {
+    0.5 * (ease(progress) + progress.clamp(0., 1.)) * n
+}
+
 struct Crossing {
-    normal: Vec3,
+    inward: f32,
     out: Vec3,
     start: f32,
     outer: f32,
@@ -148,11 +207,20 @@ impl Crossing {
         let start = run.length();
         let out = run.normalize_or(normal);
         let outer = sill.y / normal.dot(out).max(0.01);
-        let outside = (outer + 0.38).min(start);
+        let outside = (outer + 0.335).min(start);
         // Keep the toes on the dry side even at a tight diagonal entrance.
-        let shoe = outside.max(outer + 0.30);
+        let shoe = outside.max(outer + 0.32);
+        // Face the dry approach. Lead with the foot on the open
+        // side so the trailing leg can start the shorter turn.
+        let skew = normal.cross(out).y.atan2(normal.dot(out));
+        let inward = skew
+            + if skew > 1e-4 {
+                -std::f32::consts::PI
+            } else {
+                std::f32::consts::PI
+            };
         Self {
-            normal,
+            inward,
             out,
             start,
             outer,
@@ -164,98 +232,145 @@ impl Crossing {
 
 /// Heel contacts relative to the actor's cell. A flush rail has no crossing.
 pub(crate) fn tray_contacts(s: StationPose) -> Option<[(f32, Vec3); 4]> {
-    let Crossing { out, shoe, .. } = Crossing::new(s, s.sill?);
+    let Crossing {
+        out, shoe, inward, ..
+    } = Crossing::new(s, s.sill?);
     let lead = s.approach_time();
-    let time = |phase: f32| lead + (s.entry_time() - lead) * phase;
+    let span = s.entry_time() - lead;
+    let time = |phase: f32| lead + span * phase;
     let total = s.elapsed + s.remaining;
-    let side = out.cross(Vec3::Y) * 0.087;
+    let right = inward < 0.;
+    let at = |right, yaw| (Quat::from_rotation_y(yaw) * footing::bind_ankle(right)).with_y(0.);
     let dry = (s.feet + out * shoe).with_y(0.);
+    // The second boot takes the first half stride of the turn while
+    // still in the air. Invert the stride clock at its weight transfer.
+    let n = intervals(0., -inward, 0.);
+    let (mut a, mut b) = (0., 1.);
+    for _ in 0..10 {
+        let mid = 0.5 * (a + b);
+        if beats(mid, n) < 0.5 {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    let second = time(PIVOT_START) + turn_time(span) * b;
+    let entry = s.yaw + inward;
     Some([
-        (time(DOWN), s.feet + side),
-        (time(DOWN + DELAY), s.feet - side),
-        (total - time(UP + DELAY), dry - side),
-        (total - time(UP), dry + side),
+        (time(DOWN), s.feet + at(right, entry)),
+        (
+            second.max(time(DOWN + DELAY)),
+            s.feet + at(!right, entry - inward / n),
+        ),
+        (total - time(UP + DELAY), dry + at(!right, entry)),
+        (total - time(UP), dry + at(right, entry)),
     ])
 }
 
 /// Follow the dry leg around intervening fittings before placing either
-/// boot on the step. The last segment can be oblique to the entrance.
+/// boot on the step. Return the leading foot for arm counterbalance.
 pub(super) fn cross(
     pose: &mut PlayerCc0Pose,
     s: StationPose,
     sill: Vec3,
     phase: f32,
     approach: f32,
-) {
+    span: f32,
+) -> bool {
     let u = |a: f32, b: f32| ease((phase - a) / (b - a));
     let Crossing {
-        normal,
+        inward,
         out,
         start,
         outer,
         outside,
         shoe,
     } = Crossing::new(s, sill);
-    let skew = normal.cross(out).y.atan2(normal.dot(out));
-    let inward = (std::f32::consts::PI + skew) * (1. - u(0.80, 1.0));
+    let right_first = inward < 0.;
     pose.root_yaw = lerp_angle(
         pose.root_yaw,
         s.yaw + inward,
         ease(approach).max(u(0., 0.12)),
     );
     if phase < 0. {
-        let boots = advance(
+        // At a narrow entrance the toes need a little more room
+        // than the standing point. Put the feet there on the dry leg.
+        let back = out * (shoe - start).max(0.);
+        let dry = s.approach + back;
+        let mut boots = advance(
             pose,
             StationPose {
-                feet: s.approach,
+                feet: dry,
+                approach: dry,
                 ..s
             },
             approach,
             0.,
         );
+        let shift = back * ease(approach);
+        pose.root_offset -= shift;
+        let ankle = Quat::from_rotation_y(-pose.root_yaw) * shift;
+        for boot in &mut boots {
+            *boot += ankle;
+        }
         super::support(pose, boots);
-        return;
+        return right_first;
     }
-    let depth = start + (outside - start) * u(0., UP) + (outer - outside) * u(0.24, 0.45)
-        - outer * u(0.45, 0.74);
     let raised = ease((sill.z - s.feet.y) / 0.35);
-    let boots = [false, true].map(|trailing| {
+    // A high bath edge needs more vertical clearance and a later
+    // sweep. Move the hips over the first foot before the other lifts.
+    let transfer = 0.485 - 0.055 * raised;
+    let depth = start
+        + (outside - start) * u(0., UP)
+        + (outer - outside) * u(0.20 + 0.045 * raised, transfer)
+        - outer * u(transfer, PIVOT_START);
+    let boots = [false, true].map(|right| {
+        let trailing = right != right_first;
         let delay = if trailing { DELAY } else { 0. };
         let lift = sill.z
             + if trailing {
                 0.080 + 0.064 * raised
             } else {
-                0.064
+                0.075
             };
         let stride = if trailing { u(0.09, UP) } else { u(0., 0.09) };
-        let rise = u(UP + delay, 0.27 + delay);
-        let over = u(0.27 + delay, 0.40 + delay);
-        let land = u(0.40 + delay, DOWN + delay);
+        let rise = u(UP + delay, 0.26 + 0.04 * raised + delay);
+        let over = u(0.23 + 0.02 * raised + delay, 0.43 + delay);
+        let land = u(0.38 - 0.03 * raised + delay, DOWN + delay);
         let mut foot = shoe * (1. - over) + (start - shoe).max(0.) * (1. - stride);
         if trailing {
             // Dorsiflexion is limited. Fold the trailing leg behind
             // the body to lift the toe clear of a high rim.
-            foot += raised * 0.18 * (u(DOWN, 0.55) - u(0.55, 0.64));
+            foot += raised * 0.11 * (u(DOWN, 0.55) - u(0.55, 0.66));
         }
         let y =
             lift * (rise - land) + s.feet.y * land + 0.052 * (std::f32::consts::PI * stride).sin();
         Vec2::new(depth - foot, y)
     });
-    let height = footing::pelvis(boots, CC0_HIP_Y + s.feet.y);
-    let base = s.feet.y * u(DOWN, 0.74);
+    let base = s.feet.y * u(DOWN, PIVOT_START);
     pose.root_offset = (s.feet + out * depth).with_y(base);
     pose.hips_delta_rot = Quat::IDENTITY;
-    pose.hips_delta_pos = Vec3::Y * (height - CC0_HIP_Y - base);
-    pose.legs =
-        boots.map(|boot| footing::plant(Vec3::new(0., height - CC0_HIP_Y - boot.y, -boot.x)));
-    pose.world_ankle_dorsi = [0.; 2];
+    pose.hips_delta_pos = Vec3::Y * (s.feet.y - base);
+    let mut soles = boots.map(|boot| Vec3::new(0., boot.y - base, boot.x));
+    if phase >= PIVOT_START {
+        let t = ((phase - PIVOT_START) * span / turn_time(span)).clamp(0., 1.);
+        pose.root_yaw = s.yaw + inward * (1. - pivot(t));
+        let pivot = place(pose, t, s.yaw, -inward, 0., |_| Vec3::ZERO, Base::Tray);
+        pose.root_offset = s.feet;
+        for i in 0..2 {
+            soles[i] += pivot[i];
+        }
+    }
+    super::support(pose, soles);
+    right_first
 }
 
 /// Keep the hands low and apart until the turn. Lead with the arm
 /// opposite the stepping leg, then draw both elbows in to clear the wall.
-pub(super) fn balance(hips: Vec3, phase: f32, sign: f32) -> Vec3 {
+pub(super) fn balance(hips: Vec3, phase: f32, sign: f32, right_first: bool) -> Vec3 {
     let loading = ease((phase - 0.06) / 0.22) * (1. - ease((phase - 0.67) / 0.15));
-    let counter = -sign * (phase * std::f32::consts::TAU).sin() * loading;
+    let direction = if right_first { sign } else { -sign };
+    let counter = direction * (phase * std::f32::consts::TAU).sin() * loading;
     hips + Vec3::new(
         sign * (0.211 + 0.034 * loading),
         0.770 + 0.116 * loading + 0.034 * counter,

@@ -1,6 +1,6 @@
 //! Signed bedroom furniture, decor supports and finishes.
 use super::*;
-use sandbox_world::stock::{ItemKind, StockContainer};
+use sandbox_world::stock::StockContainer;
 use std::collections::BTreeMap;
 use surfaces::SurfaceBatches;
 use worldgen::furnishing::domestic::{
@@ -51,11 +51,10 @@ pub(in crate::assembly_view) fn plans(
         .filter_map(|room| room.bedroom.as_ref())
 }
 
-pub(in crate::assembly_view) fn grip(
+pub(in crate::assembly_view) fn storage_top(
     world: &Sandbox,
     before: &StockContainer,
-    item: ItemKind,
-) -> Option<Vec3> {
+) -> Option<inhabited::stock::FittedTop> {
     let plan = world.active_building_plan()?;
     if before.role != PropRole::Shelf || before.room != RoomKind::Rest {
         return None;
@@ -77,23 +76,7 @@ pub(in crate::assembly_view) fn grip(
             hanging: index != 0,
         }
     };
-    let after = world
-        .stock_within_reach()
-        .into_iter()
-        .find(|bin| bin.at == before.at)?;
-    let units = |bin: &StockContainer| {
-        bin.stacks
-            .iter()
-            .find(|stack| stack.item == item)
-            .map_or(0, |stack| stack.quantity)
-    };
-    let source = if units(&after) < units(before) {
-        before
-    } else {
-        &after
-    };
-    let contact = inhabited::stock::bedroom_storage_grip(top, &source.stacks, item)?;
-    Some(ground(before.at.point) - ground(world.player()) + room_turn(before.facing) * contact)
+    Some(top)
 }
 
 pub(super) fn covers_mark(plan: &BuildingPlan, level: i8, mark: &RoomDressing) -> bool {

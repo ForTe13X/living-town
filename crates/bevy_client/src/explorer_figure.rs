@@ -2708,21 +2708,31 @@ impl Gait {
 
     /// Keep the bearing from the last free step until both shoes are
     /// planted. Re-sampling a moving heading would turn the body twice.
-    fn approach_from(&mut self, station: Option<crate::assembly_view::StationPose>) -> Option<f32> {
-        if let Some(s) = station
-            && s.sill.is_none()
-            && s.task != crate::assembly_view::StationTask::Shower
-            && s.elapsed < s.entry_time()
-        {
-            let initial = if self.visual_heading_init {
-                self.visual_heading
-            } else {
+    fn approach_from(
+        &mut self,
+        station: Option<crate::assembly_view::StationPose>,
+        turning: bool,
+    ) -> Option<f32> {
+        let facing = match station {
+            Some(s)
+                if s.sill.is_none()
+                    && s.task != crate::assembly_view::StationTask::Shower
+                    && s.elapsed < s.entry_time() =>
+            {
                 s.yaw
-            };
-            return Some(*self.entry_heading.get_or_insert(initial));
-        }
-        self.entry_heading = None;
-        None
+            }
+            _ if turning => self.heading,
+            _ => {
+                self.entry_heading = None;
+                return None;
+            }
+        };
+        let initial = if self.visual_heading_init {
+            self.visual_heading
+        } else {
+            facing
+        };
+        Some(*self.entry_heading.get_or_insert(initial))
     }
 
     fn face_action(
@@ -2894,7 +2904,15 @@ pub(super) fn animate(
     let active_contact = crate::assembly_view::body_contact(&expedition.world);
     let interaction = fittings::Interaction::player(&expedition);
     let station = interaction.and_then(fittings::Interaction::station);
-    let entry_heading = gait.approach_from(station);
+    let display = matches!(interaction, Some(fittings::Interaction::Stock(_)))
+        && root.single().is_ok_and(|(_, pose)| pose.is_some());
+    let bedding = if let Some(fittings::Interaction::Bed(bed)) = interaction {
+        Some(bed)
+    } else {
+        None
+    };
+    let turning = display || bedding.is_some();
+    let entry_heading = gait.approach_from(station, turning);
     // Keep the old support only during stand-up, never across a floor change.
     gait.body_contact = active_contact.or_else(|| {
         gait.body_contact.filter(|p| {
@@ -2909,6 +2927,9 @@ pub(super) fn animate(
     let fitted_bed = gait.body_contact.filter(|p| p.sleep);
     let fitted_seat = gait.body_contact.filter(|p| !p.sleep);
     let seat_heading = active_contact
+        // A fitted rest owns the sit, pivot and rise. A second,
+        // generic seat blend would still be active after standing up.
+        .filter(|_| bedding.is_none())
         .map(|p| p.yaw)
         .or_else(|| {
             expedition.world.player_bed_rest().map(|rest| {
@@ -2942,6 +2963,9 @@ pub(super) fn animate(
     let reach = expedition
         .shelf_reach
         .as_ref()
+        // The fitted stock pose owns the reaching arm. Applying the
+        // generic reach as well moves the free hand and cancels gait.
+        .filter(|_| !display)
         .and_then(|r| r.pose(&expedition.world));
     let grip = super::houseplants::grip(&expedition, &assets, gait.heading);
     let plant = grip.as_ref().map(|g| {
@@ -4829,6 +4853,17 @@ pub(super) fn animate(
             action.apply(&mut cc0_pose);
             if entry_heading.is_some() {
                 gait.visual_heading = cc0_pose.root_yaw;
+                if let Some(bed) = bedding
+                    && bed.phase >= 0.18
+                {
+                    // When we next stand, face the clear side already
+                    // reached on entry rather than undoing the turn.
+                    gait.entry_heading =
+                        Some(bed.contact.yaw + bed.entry().map_or(0., |(_, turn, _)| turn));
+                }
+                if turning {
+                    gait.heading = cc0_pose.root_yaw;
+                }
             }
         } else {
             cc0_pose.lock_feet = planted;

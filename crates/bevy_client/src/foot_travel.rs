@@ -30,6 +30,7 @@ pub(super) struct Passage {
     start: Vec2,
     end: Vec2,
     duration: f32,
+    accepted: f64,
     arrival: f64,
     request: Option<Request>,
 }
@@ -71,32 +72,41 @@ impl Passage {
             start: join - delta.as_vec2(),
             end,
             duration: seconds,
+            accepted: now,
             arrival: now + f64::from(remaining.clamp(0., seconds)),
             request: None,
         })
     }
 
+    /// Keep the actor on the support for the rest of the transfer.
+    /// The simulation has accepted the move, but the walking stride
+    /// still gets its full duration after both boots find the floor.
+    pub fn wait_for_rise(&mut self, seconds: f32) {
+        self.arrival = self.accepted + f64::from(seconds) + f64::from(self.duration);
+    }
+
+    pub fn rising(&self, cell: Point, now: f64) -> bool {
+        cell == self.cell
+            && now + 1e-6 >= self.accepted
+            && now + 1e-6 < self.arrival - f64::from(self.duration)
+    }
+
     pub fn offset(self, cell: Point, now: f64) -> Option<Vec2> {
-        if cell != self.cell {
+        if cell != self.cell || now + 1e-6 < self.accepted || now > self.arrival {
             return None;
         }
         let phase = 1. + (now - self.arrival) as f32 / self.duration;
-        if !(0.0..=1.0).contains(&phase) {
-            return None;
-        }
-        Some(self.start.lerp(self.end, phase))
+        Some(self.start.lerp(self.end, phase.max(0.)))
     }
 
     fn ready_at(&self) -> f64 {
         self.arrival + f64::from(crate::unified_motion::stride::STOP_SECONDS)
     }
 
-    /// Only the accepted step and closing boots delay a new stance.
+    /// Only a support transfer, accepted step and closing boots delay a new stance.
     /// Neither camera interpolation nor rendering gates the simulation.
     pub fn approaching(&self, cell: Point, now: f64) -> bool {
-        cell == self.cell
-            && now + 1e-6 >= self.arrival - f64::from(self.duration)
-            && now < self.ready_at()
+        cell == self.cell && now + 1e-6 >= self.accepted && now < self.ready_at()
     }
 
     pub fn queue(&mut self, exp: &mut crate::Expedition, action: Action) {
@@ -121,7 +131,7 @@ impl Passage {
             || request.epoch != exp.view_restore_epoch
             || request.level != w.player_level()
             || self.cell != w.player()
-            || now + 1e-6 < self.arrival - f64::from(self.duration)
+            || now + 1e-6 < self.accepted
             || now > self.ready_at() + 0.25
         {
             self.request = None;
@@ -156,7 +166,7 @@ impl Passage {
     /// Speed for nearby pedestrians, including a tap whose key is already up.
     pub fn velocity(self, cell: Point, now: f64) -> Option<[f32; 2]> {
         self.offset(cell, now)?;
-        (now < self.arrival).then(|| {
+        (now < self.arrival && !self.rising(cell, now)).then(|| {
             ((self.end - self.start) / self.duration)
                 .clamp_length_max(5.5)
                 .to_array()

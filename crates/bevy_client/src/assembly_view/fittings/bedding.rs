@@ -21,9 +21,90 @@ pub(crate) struct BedMotion {
     support: Support,
 }
 
+/// A successful interrupt releases the claim immediately. Keep just the
+/// fitted support and the unfinished part of the return stroke for the
+/// local player. No service, clock, needs or inventory are restarted.
+#[derive(Clone, Copy)]
+pub(crate) struct GettingUp {
+    pub motion: BedMotion,
+    actor: AgentId,
+    position: worldgen::storeys::StoreyPosition,
+    pub(super) roll: Option<bedroll::Spread>,
+    carriage: Option<sandbox_world::routines::FixtureUse>,
+}
+
+const TRANSFER_SECONDS: f32 = 1.84;
+
+impl GettingUp {
+    pub(crate) fn capture(exp: &crate::Expedition) -> Option<Self> {
+        // A step immediately after an explicit stand continues that
+        // motion rather than measuring the empty bed a second time.
+        if let Some(exit) = Self::current(exp) {
+            return Some(exit);
+        }
+        let world = &exp.world;
+        let actor = world.active_protagonist_id();
+        let motion = bed_motion(world, actor)?;
+        if motion.phase <= 0. {
+            return None;
+        }
+        Some(Self {
+            motion,
+            actor,
+            position: world.agent_position(actor),
+            roll: bedroll::Spread::for_actor(world, actor),
+            carriage: matches!(motion.support, Support::Carriage)
+                .then(|| world.agent_fixture_use(actor))
+                .flatten(),
+        })
+    }
+
+    pub(crate) fn current(exp: &crate::Expedition) -> Option<Self> {
+        let exit = exp.getting_up?;
+        let w = &exp.world;
+        (w.active_protagonist_id() == exit.actor
+            && w.agent_position(exit.actor) == exit.position
+            && exit.motion.contact.current_floor(w)
+            && w.agent_fixture_use(exit.actor).is_none()
+            && w.agent_bedroll(exit.actor).is_none())
+        .then_some(exit)
+    }
+
+    /// Grid beds can be several cells away from their access point.
+    /// Keep the old fixture as a camera reference until the actor stands.
+    pub(crate) fn bed_point(self) -> Option<worldgen::Point> {
+        self.carriage.map(|bed| bed.at.point)
+    }
+
+    pub(crate) fn follow_step(mut self, exp: &mut crate::Expedition) -> f32 {
+        self.position = exp.world.agent_position(self.actor);
+        exp.getting_up = Some(self);
+        self.motion.phase * TRANSFER_SECONDS
+    }
+
+    pub(crate) fn advance(exp: &mut crate::Expedition, dt: f32) {
+        exp.getting_up = Self::current(exp).and_then(|mut exit| {
+            exit.motion.phase -= dt / TRANSFER_SECONDS;
+            (exit.motion.phase > 0.).then_some(exit)
+        });
+    }
+
+    pub(super) fn carriage(
+        exp: &crate::Expedition,
+        site: worldgen::Point,
+        at: worldgen::storeys::StoreyPosition,
+    ) -> Option<(sandbox_world::routines::FixtureUse, f32)> {
+        let user = exp.getting_up?.carriage?;
+        if user.at != at || user.site != site {
+            return None;
+        }
+        Some((user, Self::current(exp)?.motion.phase))
+    }
+}
+
 pub(super) fn phase(ticks: u16, fraction: f32) -> f32 {
     let duration = f32::from(ticks.max(1)) * sandbox_world::WORLD_TICK.as_secs_f32();
-    (fraction.min(1. - fraction) * duration / (duration * 0.34).min(1.84)).clamp(0., 1.)
+    (fraction.min(1. - fraction) * duration / (duration * 0.34).min(TRANSFER_SECONDS)).clamp(0., 1.)
 }
 
 pub(crate) fn sleep_phase(world: &Sandbox, actor: AgentId) -> Option<f32> {

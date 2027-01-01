@@ -118,7 +118,12 @@ pub(in crate::assembly_view) fn run<T: Effect>(
         let use_now = world
             .fixture_users(live.site, live.at)
             .find(|u| live.effect.active(*u))
-            .map(|u| (u, live.effect.sample(u)));
+            .map(|u| (u, live.effect.sample(u)))
+            .or_else(|| {
+                // A live user always wins over a released carriage.
+                let (user, t) = super::bedding::GettingUp::carriage(&exp, live.site, live.at)?;
+                live.effect.active(user).then_some((user, t))
+            });
         let frame = use_now.map_or_else(
             || State::Idle(live.effect.held(world, live.at)),
             |(u, t)| State::Active(u.actor.0, u.activity, live.effect.frame(t)),

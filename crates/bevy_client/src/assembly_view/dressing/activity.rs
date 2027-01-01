@@ -98,11 +98,10 @@ fn window_study(plan: &BuildingPlan, at: StoreyPosition) -> bool {
     })
 }
 
-pub(crate) fn home_worktop_grip(
+pub(in crate::assembly_view) fn home_worktop(
     world: &Sandbox,
     before: &sandbox_world::stock::StockContainer,
-    item: sandbox_world::stock::ItemKind,
-) -> Option<Vec3> {
+) -> Option<inhabited::stock::FittedTop> {
     let plan = world.active_building_plan()?;
     let counter = if let WorldSource::Region(region) = world.worldgen() {
         region
@@ -122,24 +121,7 @@ pub(crate) fn home_worktop_grip(
             .2
             .support()
     };
-    let after = world
-        .stock_within_reach()
-        .into_iter()
-        .find(|bin| bin.at == before.at)?;
-    let units = |bin: &sandbox_world::stock::StockContainer| {
-        bin.stacks
-            .iter()
-            .find(|s| s.item == item)
-            .map_or(0, |s| s.quantity)
-    };
-    let source = if units(&after) < units(before) {
-        before
-    } else {
-        &after
-    };
-    let grip = inhabited::stock::furniture_grip(support, &source.stacks, item)?;
-    let offset = ground(before.at.point) - ground(world.player());
-    Some(offset + Quat::from_rotation_y(-FRAC_PI_2 * f32::from(before.facing)) * grip)
+    Some(inhabited::stock::FittedTop::Furniture(support))
 }
 
 const DESK_TOP: f32 = 0.785;

@@ -132,8 +132,13 @@ impl GoodsSurface {
     }
 }
 
-/// Grip point relative to the standing player's feet for the unit just moved.
-pub(crate) fn shelf_grip(world: &Sandbox, before: &StockContainer, item: ItemKind) -> Option<Vec3> {
+/// Local contact on the socket that actually changed, including stacked plates.
+pub(super) fn shelf_grip(
+    world: &Sandbox,
+    before: &StockContainer,
+    after: &StockContainer,
+    item: ItemKind,
+) -> Option<Vec3> {
     let building = world.active_building_plan()?;
     let shop = shop(world, building)?;
     let mut trays = Vec::new();
@@ -143,18 +148,7 @@ pub(crate) fn shelf_grip(world: &Sandbox, before: &StockContainer, item: ItemKin
     else {
         return None;
     };
-    let after = world
-        .stock_within_reach()
-        .into_iter()
-        .find(|s| s.at == before.at)?;
-    let grip = plan.changed_grip(before.at.point, &before.stacks, &after.stacks, item)?;
-    let player = world.player();
-    let offset = Vec3::new(
-        (before.at.point.x - player.x) as f32,
-        0.,
-        (before.at.point.y - player.y) as f32,
-    );
-    Some(offset + Quat::from_rotation_y(-FRAC_PI_2 * f32::from(before.facing)) * grip)
+    plan.changed_grip(before.at.point, &before.stacks, &after.stacks, item)
 }
 
 pub(super) fn stock_trays(

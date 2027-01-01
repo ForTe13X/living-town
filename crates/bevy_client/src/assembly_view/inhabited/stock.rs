@@ -471,11 +471,7 @@ impl DisplayCase {
     }
 }
 
-pub(in crate::assembly_view) fn bedroom_storage_grip(
-    top: FittedTop,
-    contents: &[ItemStack],
-    item: ItemKind,
-) -> Option<Vec3> {
+fn bedroom_storage_grip(top: FittedTop, contents: &[ItemStack], item: ItemKind) -> Option<Vec3> {
     let trays = match top {
         FittedTop::LinenBridge => {
             let mut count = 0;
@@ -543,7 +539,7 @@ impl ProduceRows {
     }
 }
 
-pub(in crate::assembly_view) fn shop_display_grip(
+fn shop_display_grip(
     kind: worldgen::regional::ShopDisplayKind,
     contents: &[ItemStack],
     item: ItemKind,
@@ -587,11 +583,20 @@ fn sales_shelf_trays() -> [Tray; 2] {
     SUPPORT_HEIGHTS.map(|y| Tray::deck(y, 0., SUPPORT_WIDTH, SUPPORT_DEPTH))
 }
 
-pub(in crate::assembly_view) fn sales_shelf_grip(
+pub(in crate::assembly_view) fn fitted_grip(
+    top: FittedTop,
     contents: &[ItemStack],
     item: ItemKind,
 ) -> Option<Vec3> {
-    item_grip(&sales_shelf_trays(), contents, item)
+    match top {
+        FittedTop::BedroomStorage { .. } | FittedTop::LinenBridge => {
+            bedroom_storage_grip(top, contents, item)
+        }
+        FittedTop::Furniture(deck) => furniture_grip(deck, contents, item),
+        FittedTop::RetailSalesShelf => item_grip(&sales_shelf_trays(), contents, item),
+        FittedTop::ShopDisplay(kind) => shop_display_grip(kind, contents, item),
+        _ => None,
+    }
 }
 
 fn item_grip(trays: &[Tray], contents: &[ItemStack], item: ItemKind) -> Option<Vec3> {

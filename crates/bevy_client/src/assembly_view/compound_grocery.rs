@@ -4,7 +4,7 @@ use crate::character_cast::{Cc0PoseHint, CharacterAssetRegistry, SimCastActor};
 use sandbox_world::{
     site_cast_sim::{ActorHeldProp, ActorPosture},
     stock::{
-        CompoundGroceryHandlerPose, CompoundGroceryTransferKind, GroceryHandlingPhase, ItemKind,
+        CompoundGroceryHandlerPose, CompoundGroceryTransferKind, GroceryHandlingPhase,
         StockContainer,
     },
 };
@@ -161,33 +161,6 @@ pub(super) fn stock_top(fit: &CompoundGrocery, bin: &StockContainer) -> Option<F
     } else {
         None
     }
-}
-
-pub(super) fn grip(world: &Sandbox, before: &StockContainer, item: ItemKind) -> Option<Vec3> {
-    let plan = world.active_building_plan()?;
-    let fit = fit(world, plan)?;
-    let top = stock_top(&fit, before)?;
-    let after = world
-        .stock_within_reach()
-        .into_iter()
-        .find(|bin| bin.at == before.at)?;
-    let units = |bin: &StockContainer| {
-        bin.stacks
-            .iter()
-            .find(|s| s.item == item)
-            .map_or(0, |s| s.quantity)
-    };
-    let contents = if units(&after) < units(before) {
-        &before.stacks
-    } else {
-        &after.stacks
-    };
-    let contact = match top {
-        FittedTop::Furniture(deck) => inhabited::stock::furniture_grip(deck, contents, item),
-        FittedTop::RetailSalesShelf => inhabited::stock::sales_shelf_grip(contents, item),
-        _ => None,
-    }?;
-    Some(ground(before.at.point) - ground(world.player()) + facing(before.facing) * contact)
 }
 
 fn facing(side: u8) -> Quat {
@@ -720,6 +693,7 @@ pub(super) fn floor(
 #[cfg(test)]
 mod shelf_ticket_tests {
     use super::*;
+    use sandbox_world::stock::ItemKind;
     #[test]
     fn only_the_exact_display_sale_yields_to_the_players_reach() {
         use crate::{assembly_view::town_survey, explorer_figure::ShelfReach, footfall_audio::Cue};
@@ -756,7 +730,7 @@ mod shelf_ticket_tests {
             .expect("stocked bread stand");
         world.economy_mut().ensure_player_account(12_000);
         let (bin, _) = world.buy_displayed_bread(Some(at)).expect("sale");
-        let grip = grip(&world, &bin, ItemKind::Bread).expect("lift from the tray");
+        let grip = shelf_grip(&world, &bin, ItemKind::Bread).expect("lift from the tray");
         let sale = world
             .drain_interaction_fx()
             .find(|e| e.verb == InteractionVerb::Purchase)

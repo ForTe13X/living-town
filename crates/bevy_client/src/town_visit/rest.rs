@@ -150,6 +150,7 @@ mod tests {
     #[test]
     fn a_wardrobe_can_lend_and_recover_a_real_item_before_the_bed_opens() {
         use crate::gameplay::StockTransfer;
+        use bevy::math::Vec3Swizzles;
         let mut shared = false;
         let mut separate = false;
         let mut levels = std::collections::BTreeSet::new();
@@ -186,13 +187,16 @@ mod tests {
             if side != stop.standing {
                 assert!(!stop.select(w));
             }
+            assert!(crate::assembly_view::shelf_grip(w, &before, item).is_none());
             assert!(StockTransfer::Take.apply(&mut exp, &before, item));
             let held = exp.shelf_reach.as_mut().expect("reach the overhead shelf");
             assert_eq!(held.before_contact(&exp.world), Some(&before));
             assert_eq!(held.take_touch(&exp.world), None);
-            exp.world.advance_time(WORLD_TICK.mul_f32(0.36));
+            let cycle =
+                std::time::Duration::from_secs_f32(crate::explorer_figure::ShelfReach::DURATION);
+            exp.world.advance_time(cycle.mul_f32(0.41));
             assert_eq!(held.take_touch(&exp.world), None);
-            exp.world.advance_time(WORLD_TICK.mul_f32(0.04));
+            exp.world.advance_time(cycle.mul_f32(0.07));
             let hand = held.contact(&exp.world).expect("on the shelf");
             assert!(hand.pressing());
             assert!(held.before_contact(&exp.world).is_none());
@@ -200,7 +204,32 @@ mod tests {
             assert_eq!(source, hand.grip);
             assert_ne!(lift, crate::footfall_audio::Cue::ShelfToBag);
             assert_eq!(held.take_touch(&exp.world), None);
-            exp.world.advance_time(WORLD_TICK.mul_f32(0.60));
+            let origin = crate::explorer_position(&exp.world) - crate::ground(exp.render_origin);
+            let view =
+                crate::room_camera::occupied(&exp, origin, None, None).expect("display view");
+            let ray = (view.translation - origin - source).xz().normalize();
+            let aisle = crate::ground_rel(side.point, stop.at.point)
+                .xz()
+                .normalize();
+            let front = ray.dot(aisle);
+            let clear = ray.perp_dot(source.xz()).abs();
+            let eye = view.translation - origin;
+            let line = eye - source;
+            let t = (-source.xz().dot(line.xz()) / line.xz().length_squared()).clamp(0., 1.);
+            let high = (source + line * t).y;
+            eprintln!("{seed} front {front:.2} shoulder clearance {clear:.3} height {high:.3}");
+            assert!(
+                front > 0.55 && (clear > 0.265 || high > 1.72),
+                "cabinet end or shoulder in front of grip: {seed} {front} {clear} {high}"
+            );
+            exp.world.advance_time(cycle.mul_f32(0.60));
+            let linger =
+                crate::room_camera::occupied(&exp, origin, Some((view.translation, 0.14)), None)
+                    .expect("between items");
+            assert!(
+                linger.translation.distance(view.translation) < 0.35,
+                "cut between transfers"
+            );
             let after = bin(&exp.world).expect("shelf still present");
             assert_ne!(before.stacks, after.stacks);
             let mut stale = crate::explorer_figure::ShelfReach::display(
@@ -209,7 +238,15 @@ mod tests {
             assert!(StockTransfer::Return.apply(&mut exp, &after, item));
             let returning = exp.shelf_reach.as_mut().expect("reach to put back");
             let w = &mut exp.world;
-            w.advance_time(WORLD_TICK);
+            assert_eq!(returning.before_contact(w), Some(&after));
+            assert_eq!(
+                returning
+                    .contact(w)
+                    .expect("return to the same pocket")
+                    .grip,
+                source
+            );
+            w.advance_time(cycle + WORLD_TICK);
             assert_eq!(stale.take_touch(w), None);
             // Fast-forward over the hold without missing the return.
             assert_eq!(returning.take_touch(w).map(|(cue, _)| cue), Some(lift));
@@ -372,8 +409,82 @@ mod tests {
                 assert!(!w.start_player_fixture_action(offer).accepted);
             }
             eprintln!("{visit} {seed} {start:?} {stop:?} {outward:?} {back:?}");
+            exp.world = loaded;
+            check_interruption(&mut exp, stop, half);
         }
         eprintln!("bed journeys {steps} steps and {flights} outward flights");
         assert!(upper && steps > 0 && flights > 0);
+    }
+
+    /// Reuse the restored sleeper in each generated room. Physical
+    /// departure and release of the claim have different end points.
+    fn check_interruption(exp: &mut crate::Expedition, stop: RestStop, half: u16) {
+        use crate::{ExplorerLocomotion, assembly_view::GettingUp, perform_explorer_step};
+        use bevy::prelude::IVec2;
+        let id = exp.world.active_protagonist_id();
+        assert!(exp.world.rest_on_adjacent_bed());
+        exp.world.advance_time(WORLD_TICK * u32::from(half));
+        let pose = bed_motion(&exp.world, id).expect("restored on the same bed");
+        let here = stop.standing.point;
+        let anchor = crate::explorer_position(&exp.world) - crate::ground(exp.render_origin);
+        let body = crate::explorer_figure::PlayerCc0Pose {
+            root_offset: pose.contact.horizontal(),
+            ..Default::default()
+        };
+        let view =
+            crate::room_camera::occupied(exp, anchor, None, Some(&body)).expect("sleeping view");
+        let stride = crate::STEP_SECONDS;
+        let mut loco = ExplorerLocomotion::default();
+        let step = |exp: &mut crate::Expedition, loco: &mut ExplorerLocomotion, dir| {
+            perform_explorer_step(exp, dir, false, Some(loco), IVec2::ZERO, stride, 4.)
+        };
+        assert!(!step(exp, &mut loco, IVec2::ZERO));
+        assert!(exp.getting_up.is_none() && exp.world.bed_occupied(stop.at));
+        let dir = [IVec2::X, IVec2::Y, IVec2::NEG_X, IVec2::NEG_Y]
+            .into_iter()
+            .find(|d| {
+                exp.world
+                    .can_step_between(here, crate::offset(here, d.x, d.y))
+            })
+            .expect("a clear way out");
+        assert!(step(exp, &mut loco, dir));
+        let cell = exp.world.player();
+        assert_eq!(cell, crate::offset(here, dir.x, dir.y));
+        assert!(!exp.world.bed_occupied(stop.at));
+        assert!(exp.world.agent_fixture_use(id).is_none());
+        let exit = GettingUp::current(exp).expect("complete the return");
+        assert_eq!(exit.motion.phase, pose.phase);
+        assert_eq!(exit.motion.contact.offset, pose.contact.offset);
+        let next =
+            crate::room_camera::occupied(exp, anchor, None, Some(&body)).expect("waking view");
+        assert!(
+            next.translation.distance(view.translation) < 0.002,
+            "left the room before the actor at {stop:?}: {view:?} -> {next:?}"
+        );
+        assert!(
+            next.forward().dot(*view.forward()) > 0.999,
+            "lost the bed while standing"
+        );
+        let passage = loco.passage.unwrap();
+        let wait = exp.step_cooldown - stride;
+        assert!(wait > 0.);
+        let mid = 4. + 0.5 * f64::from(wait);
+        assert_eq!(passage.offset(cell, mid), Some(-dir.as_vec2()));
+        assert_eq!(passage.velocity(cell, mid), None);
+        assert!(passage.approaching(cell, mid));
+        GettingUp::advance(exp, wait * 0.5);
+        let phase = GettingUp::current(exp).unwrap().motion.phase;
+        assert!((phase - pose.phase * 0.5).abs() < 0.001);
+        GettingUp::advance(exp, wait * 0.5 + 0.001);
+        assert!(exp.getting_up.is_none());
+        let moving = 4. + f64::from(wait) + 0.5 * f64::from(stride);
+        assert!(
+            passage
+                .offset(cell, moving)
+                .unwrap()
+                .distance(-0.5 * dir.as_vec2())
+                < 0.001
+        );
+        assert!(passage.velocity(cell, moving).is_some());
     }
 }

@@ -302,7 +302,8 @@ pub(super) fn serve(walk: &mut Walk, exp: &mut Expedition, at: StoreyPosition) {
                     json!({"resident":id.0, "at":stop.at, "standing":side, "item":item,
                         "accepted":used, "before":before,"after":after, "reach":exp.shelf_reach.is_some()}));
                 walk.town.returned = !used;
-                walk.next_action = walk.elapsed + 1.12;
+                walk.next_action =
+                    walk.elapsed + crate::explorer_figure::ShelfReach::DURATION + 0.20;
                 return;
             }
             None

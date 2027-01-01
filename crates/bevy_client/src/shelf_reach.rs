@@ -68,7 +68,9 @@ enum Motion {
 }
 
 impl ShelfReach {
-    const DISPLAY_TICKS: f32 = 0.87;
+    // At 1x allow 0.64 s for the turn and lift, 0.29 s in contact
+    // and 0.76 s to step back. Inventory transfers remain immediate.
+    const DISPLAY_TICKS: f32 = 2.6;
     pub(crate) const DURATION: f32 = sandbox_world::WORLD_TICK.as_secs_f32() * Self::DISPLAY_TICKS;
 
     fn new(world: &Sandbox, grip: Vec3, before: &StockContainer, motion: Motion) -> Self {
@@ -237,18 +239,34 @@ impl ShelfReach {
         self.before.at
     }
 
-    pub(crate) fn contact(&self, world: &Sandbox) -> Option<ShelfContact> {
+    fn display_phase(&self, world: &Sandbox) -> Option<f32> {
         // Wall work and close-view purchases have their own timings and grips.
         if !matches!(self.motion, Motion::Display { .. }) || self.revision != world.stock_revision()
         {
             return None;
         }
+        self.progress(world)
+    }
+
+    /// Hold the view for one more world tick while a shopper looks at
+    /// the changed display. Moving away or changing owner releases it.
+    pub(crate) fn framed_grip(&self, world: &Sandbox) -> Option<Vec3> {
+        let phase = self.display_phase(world)?;
+        (0.0..1. + 1. / Self::DISPLAY_TICKS)
+            .contains(&phase)
+            .then_some(self.grip)
+    }
+
+    pub(crate) fn contact(&self, world: &Sandbox) -> Option<ShelfContact> {
+        let phase = self
+            .display_phase(world)
+            .filter(|t| (0.0..1.0).contains(t))?;
         let q = self.before.at.point;
         let p = self.stand.point;
         Some(ShelfContact::at(
             self.grip,
             Vec3::new((q.x - p.x) as f32, 0., (q.y - p.y) as f32),
-            self.fraction(world)?,
+            phase,
         ))
     }
 

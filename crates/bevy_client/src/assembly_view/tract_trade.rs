@@ -199,45 +199,17 @@ pub(super) fn stock_top(
     produce_rack(kind, bin.room, bin.role).then_some(FittedTop::ProduceCrates)
 }
 
-pub(super) fn shelf_grip(
+pub(super) fn reachable_top(
     world: &Sandbox,
     before: &sandbox_world::stock::StockContainer,
-    item: sandbox_world::stock::ItemKind,
-) -> Option<Vec3> {
+) -> Option<inhabited::stock::FittedTop> {
     use inhabited::stock::FittedTop;
     let id = world.active_building_plan()?.id;
     let support = stock_top(world, id, before)?;
     let hardware = world.tract_shop_kind(id) == Some(TractShopKind::Hardware);
-    if !(matches!(support, FittedTop::ShopDisplay(_))
+    (matches!(support, FittedTop::ShopDisplay(_))
         || hardware && matches!(support, FittedTop::Furniture(_)))
-    {
-        return None;
-    }
-    let after = world
-        .stock_within_reach()
-        .into_iter()
-        .find(|bin| bin.at == before.at)?;
-    let units = |bin: &sandbox_world::stock::StockContainer| {
-        bin.stacks
-            .iter()
-            .find(|stack| stack.item == item)
-            .map_or(0, |s| s.quantity)
-    };
-    let source = if units(&after) < units(before) {
-        before
-    } else {
-        &after
-    };
-    let grip = match support {
-        FittedTop::ShopDisplay(kind) => {
-            inhabited::stock::shop_display_grip(kind, &source.stacks, item)
-        }
-        FittedTop::Furniture(top) => inhabited::stock::furniture_grip(top, &source.stacks, item),
-        _ => None,
-    }?;
-    let player = world.player();
-    let offset = ground(before.at.point) - ground(player);
-    Some(offset + Quat::from_rotation_y(-FRAC_PI_2 * f32::from(before.facing)) * grip)
+    .then_some(support)
 }
 
 pub(super) fn shop_floor(

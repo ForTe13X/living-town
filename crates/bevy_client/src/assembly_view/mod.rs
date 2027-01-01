@@ -78,7 +78,7 @@ pub(crate) mod feed_mill;
 mod fenestration;
 pub(crate) mod ferry;
 mod fittings;
-pub(crate) use fittings::bedding::{BedMotion, bed_motion, sleep_phase};
+pub(crate) use fittings::bedding::{BedMotion, GettingUp, bed_motion, sleep_phase};
 pub(crate) use fittings::contact::{BodyContact, body_contact, body_contact_for};
 pub(crate) use fittings::cook::MealContact;
 pub(crate) use fittings::eating::{Eating, eating_for};
@@ -93,6 +93,7 @@ mod gallery_house;
 pub(crate) mod grain_elevator;
 pub(crate) mod grocery_section;
 pub mod ground_mist;
+mod handoff;
 mod highstreet_entry;
 mod highstreet_facade;
 pub(crate) mod hospital_lift;
@@ -252,19 +253,7 @@ pub enum Lod {
     Far,
 }
 
-pub(crate) fn shelf_grip(
-    world: &Sandbox,
-    before: &sandbox_world::stock::StockContainer,
-    item: sandbox_world::stock::ItemKind,
-) -> Option<Vec3> {
-    preserves_market::grip(world, before, item)
-        .or_else(|| dressing::home_worktop_grip(world, before, item))
-        .or_else(|| dressing::bedroom::grip(world, before, item))
-        .or_else(|| compound_grocery::grip(world, before, item))
-        .or_else(|| tract_trade::shelf_grip(world, before, item))
-        .or_else(|| pottery::shelf_grip(world, before, item))
-        .or_else(|| outdoor_worktop::grip(world, before, item))
-}
+pub(crate) use handoff::shelf_grip;
 
 pub fn ground(point: Point) -> Vec3 {
     Vec3::new(point.x as f32, 0.0, point.y as f32)

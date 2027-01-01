@@ -96,6 +96,7 @@ pub fn restore_with_streaming(
             expedition.step_cooldown = 0.0;
             expedition.plant_motion = None;
             expedition.shelf_reach = None;
+            expedition.getting_up = None;
             expedition.bread = Default::default();
             expedition.visit = Default::default();
             expedition.wall_transfer = None;
@@ -188,6 +189,7 @@ mod tests {
             door_transfer: None,
             plant_motion: None,
             shelf_reach: None,
+            getting_up: None,
             bread: Default::default(),
             visit: Default::default(),
             wall_transfer: None,

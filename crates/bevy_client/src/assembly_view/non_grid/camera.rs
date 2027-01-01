@@ -360,18 +360,37 @@ impl<'a> Sight<'a> {
             |p| self.pull_in(p, h),
             |eye, target, ignore| self.sightline(eye, target, h, ignore),
             |eye| self.floor.room_at(eye) == room,
+            |_| false,
         )
     }
 }
 
 pub(crate) fn follow(
     exp: &crate::Expedition,
-    at: Vec3,
+    anchor: Vec3,
+    shift: Vec3,
     previous: Option<(Vec3, f32)>,
 ) -> Option<Transform> {
     let b = exp.world.active_non_grid_building()?;
     let h = exp.archviz_eye_height_m.clamp(0.6, 3.2);
-    Sight::new(exp, &b).follow(at, h, previous)
+    // Use the accessible side under the feet, not the destination
+    // selected for a queued step. This also keeps the lens in the
+    // occupied room during a transfer off a bed.
+    let mut sight = Sight::new(exp, &b);
+    let stand = crate::render_cell(exp.render_origin, anchor);
+    let service = sight.floor.fitting_at(stand);
+    if stand != exp.world.player() {
+        sight.subject = b.interior_point_mm(stand);
+        sight.service = service.map(|f| f.bounds);
+    }
+    // A shower's solid back and side panels bound the view. Frame
+    // the opening from the dry side while the body crosses the tray.
+    let at = if service.is_some_and(|f| f.kind == F::Shower) {
+        anchor
+    } else {
+        anchor + shift
+    };
+    sight.follow(at, h, previous)
 }
 
 pub(crate) fn pose(
