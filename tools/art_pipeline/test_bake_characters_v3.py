@@ -40,7 +40,7 @@ from check_fixture_catalog import (
 from character_stage import character_stage
 from check_normal_polarity import check_mipmaps, check_normal_polarity
 from garment_skin import arm_membership, shoulder_error, stitch_panels
-from hair_base import SCALP_CENTER, _outer_radius, hair_base
+from hair_base import FRINGE_ROOT, SCALP_CENTER, _outer_radius, hair_base
 from sleeves import forearms
 from ktx2_io import batch_encode_raw_mips, decode_ktx2_mip0_map
 
@@ -248,6 +248,36 @@ class CharactersV3BakerAndGatesTest(unittest.TestCase):
             clearance = height - crown[:, 1]
             self.assertGreater(clearance.min(), 0)
             self.assertLess(clearance.max(), 0.022)
+
+            # A fringe follows the exposed temple and brow. Once per
+            # authored cut, never an extra layer on a buzz or a coiled cap.
+            for mesh in ward["meshes"]:
+                name = mesh["name"]
+                if not name.startswith("hair_"):
+                    continue
+                part = mesh["primitives"][0]
+                a = part["attributes"]
+                v = read_accessor(ward, payload, a["TEXCOORD_0"])[:, 1]
+                idx = read_accessor(ward, payload, part["indices"]).reshape(-1, 3)
+                fringe = idx[(v[idx] == FRINGE_ROOT).any(axis=1)]
+                if any(s in name for s in ("buzz_crop", "afro", "coils")):
+                    self.assertEqual(len(fringe), 0, name)
+                    continue
+                self.assertTrue(16 <= len(fringe) <= (72, 36)[lod], name)
+                p = read_accessor(ward, payload, a["POSITION"])[fringe]
+                n = read_accessor(ward, payload, a["NORMAL"])[fringe].mean(1)
+                cross = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+                align = (n * cross).sum(1) / np.maximum(1e-10, np.linalg.norm(cross, axis=1))
+                self.assertGreater(align.min(), 0.7, name)
+                # Check the left, middle and right tips against this LOD's
+                # own forehead. The temple should taper onto the skin.
+                vertices = np.unique(fringe)
+                tips = read_accessor(ward, payload, a["POSITION"])[vertices[v[vertices] != FRINGE_ROOT]]
+                chosen = [tips[:, 0].argmin(), abs(tips[:, 0]).argmin(), tips[:, 0].argmax()]
+                rays = tips[chosen] - SCALP_CENTER
+                lengths = np.linalg.norm(rays, axis=1)
+                surface = _outer_radius(skin[tris], np.tile(SCALP_CENTER, (3, 1)), rays / lengths[:, None])
+                self.assertTrue(np.all((lengths > surface) & (lengths < surface + 0.005)), name)
 
     def test_coils_hug_the_exported_volume_and_face_out_on_both_rigs(self) -> None:
         directory = REPO_ROOT / "assets" / "kits" / "characters"

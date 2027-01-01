@@ -33,7 +33,7 @@ pub(super) struct ChunkGeometry {
     pub(super) legacy_road_exclusions: std::sync::Arc<[worldgen::OrientedBox]>,
     pub(super) frontage_clear_pts: Vec<[f64; 2]>,
     pub(super) q013_sku_batch: sku_atlas::SkuAtlasBatch,
-    pub(super) xpbd_cloth_patches: Vec<(cloth_sim::DynamicClothPatch, Transform, usize)>,
+    pub(super) xpbd_cloth_patches: Vec<(cloth_sim::DynamicClothPatch, Transform, [f32; 3])>,
 }
 
 pub(in crate::assembly_view) fn pavement_fascia(
@@ -1792,18 +1792,18 @@ pub(crate) fn commit_built_chunk(
             ChildOf(root),
         ));
     }
-    for (patch, pose, mat_idx) in built.geom.xpbd_cloth_patches {
-        let mesh = patch.build_mesh();
-        let mat =
-            assets.xpbd_awning_materials[mat_idx % assets.xpbd_awning_materials.len()].clone();
-        commands.spawn((
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(mat),
+    // The moving hem and its fixed hood are dyed from one swatch.
+    // Use the same woven material cache as pennants and worn aprons.
+    for (patch, pose, [r, g, b]) in built.geom.xpbd_cloth_patches {
+        cloth_sim::spawn_cloth_patch(
+            commands,
+            meshes,
+            root,
             pose,
-            Visibility::Inherited,
             patch,
-            ChildOf(root),
-        ));
+            Color::srgb(r, g, b),
+            0.86,
+        );
     }
     attach_lamps(
         commands,
@@ -4198,9 +4198,7 @@ mod tests {
 
     #[test]
     fn non_grid_shell_pieces_emit_only_on_near_lod_and_zero_on_mid_far() {
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
+        let region = crate::assembly_view::town_survey::region();
         let candidate_chunks: Vec<(ChunkCoord, Point)> = {
             let mut seen = std::collections::HashSet::new();
             region
@@ -4218,7 +4216,7 @@ mod tests {
         let &(_, first_stand) = candidate_chunks
             .first()
             .expect("v400 town must have non-grid buildings");
-        let world = Sandbox::from_region_at(region, first_stand).expect("sandbox at town approach");
+        let world = crate::assembly_view::town_survey::at(first_stand);
         let cfg = ChunkBuildConfig {
             kit: Kit::default(),
             live: false,
@@ -4272,27 +4270,7 @@ mod tests {
         app.add_systems(
             Startup,
             move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
-                let assets = ViewAssets {
-                    prints: default(),
-                    dressing_index: default(),
-                    street_vehicles: Default::default(),
-                    emergency: Default::default(),
-                    tract_trade: Default::default(),
-                    highstreet: Default::default(),
-                    works_loading: Default::default(),
-                    market_receiving: market_receiving::Models::test_assets(),
-                    preserves: Default::default(),
-                    gallery_exteriors: Default::default(),
-                    panes: Default::default(),
-                    hotel_diffuser: Handle::default(),
-                    lamp_bulb: Handle::default(),
-                    sku_atlas_material: Handle::default(),
-                    xpbd_awning_materials: Default::default(),
-                    kit: Kit::default(),
-                    material: Handle::default(),
-                    live: None,
-                    models: Vec::new(),
-                };
+                let assets = ViewAssets::for_tests();
                 if let Ok(mut guard) = built_slot.lock()
                     && let Some(built) = guard.take()
                 {
@@ -4427,11 +4405,10 @@ mod tests {
 
     #[test]
     fn oak_and_brass_tavern_builds_both_iso_cutaway_and_archviz_enclosure_pieces() {
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400");
-        let (_, pt) = crate::assembly_view::interior_light::tavern_with_patio(&region);
-        let world = Sandbox::from_region_at(region, pt).expect("sandbox at tavern");
+        let (_, pt) = crate::assembly_view::interior_light::tavern_with_patio(
+            crate::assembly_view::town_survey::region(),
+        );
+        let world = crate::assembly_view::town_survey::at(pt);
         let cfg = ChunkBuildConfig {
             kit: Kit::default(),
             live: true,
@@ -4560,12 +4537,8 @@ mod tests {
 
         // 3. Unpinned world where ONLY `active = Some(plan.id)` identifies the active apartment:
         //    proves `chunk.rs` never suppresses `active_building_plan()` even without `ng_pinned`.
-        let outdoor_region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
-        let spawn = outdoor_region.spawn();
-        let unpinned_world =
-            Sandbox::from_region_at(outdoor_region, spawn).expect("unpinned outdoor sandbox");
+        let unpinned_world = Sandbox::from_source_at(world.shared_worldgen(), region.spawn())
+            .expect("unpinned outdoor sandbox");
         assert_eq!(unpinned_world.pinned_legacy_building(), None);
         let built_unpinned =
             build_chunk_cpu(&unpinned_world, coord, Lod::Near, &cfg, Some(plan.id));

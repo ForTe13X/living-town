@@ -32,9 +32,9 @@ pub struct ViewAssets {
     pub(super) hotel_diffuser: Handle<StandardMaterial>,
     pub(crate) lamp_bulb: Handle<StandardMaterial>,
     pub(super) sku_atlas_material: Handle<StandardMaterial>,
-    pub(super) xpbd_awning_materials: [Handle<StandardMaterial>; 4],
     pub kit: Kit,
     pub(super) material: Handle<StandardMaterial>,
+    pub(super) spray: Handle<StandardMaterial>,
     pub(super) live: Option<inhabited::LiveAssets>,
     pub(super) models: Vec<(Role, Handle<WorldAsset>)>,
 }
@@ -63,6 +63,31 @@ impl ChunkBuildConfig {
 }
 
 impl ViewAssets {
+    #[cfg(test)]
+    pub(in crate::assembly_view) fn for_tests() -> Self {
+        Self {
+            market_receiving: market_receiving::Models::test_assets(),
+            dressing_index: default(),
+            prints: default(),
+            street_vehicles: default(),
+            emergency: default(),
+            tract_trade: default(),
+            highstreet: default(),
+            works_loading: default(),
+            preserves: default(),
+            gallery_exteriors: default(),
+            panes: default(),
+            hotel_diffuser: default(),
+            lamp_bulb: default(),
+            sku_atlas_material: default(),
+            kit: default(),
+            material: default(),
+            spray: default(),
+            live: None,
+            models: Vec::new(),
+        }
+    }
+
     pub(crate) fn chunk_config(&self) -> ChunkBuildConfig {
         ChunkBuildConfig {
             kit: self.kit.clone(),
@@ -139,23 +164,13 @@ impl ViewAssets {
                 ..default()
             }),
             sku_atlas_material: sku_atlas::build_sku_atlas_material(asset_server, materials),
-            xpbd_awning_materials: [
-                Color::srgb(0.73, 0.28, 0.21),
-                Color::srgb(0.24, 0.44, 0.36),
-                Color::srgb(0.22, 0.29, 0.41),
-                Color::srgb(0.56, 0.22, 0.26),
-            ]
-            .map(|c| {
-                materials.add(StandardMaterial {
-                    base_color: c,
-                    perceptual_roughness: 0.86,
-                    reflectance: 0.14,
-                    cull_mode: None,
-                    double_sided: true,
-                    ..default()
-                })
-            }),
             live: None,
+            spray: materials.add(StandardMaterial {
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 0.24,
+                reflectance: 0.37,
+                ..default()
+            }),
             material: materials.add(StandardMaterial {
                 base_color: Color::WHITE,
                 perceptual_roughness: 0.92,

@@ -6,6 +6,7 @@ use super::*;
 use sandbox_world::routines::{FixtureUse, WashOutlet, atomic::AtomicKind};
 
 mod garment;
+mod shower;
 pub(super) use garment::Garment;
 
 #[derive(Clone, Copy)]
@@ -54,20 +55,31 @@ impl Outlet {
     }
 }
 
+const G: f32 = 9.81;
+const SPEED: f32 = 1.1;
+
+fn fall(t: f32) -> f32 {
+    (SPEED + G * t * 0.5) * t
+}
+
+fn flight(drop: f32) -> f32 {
+    2. * drop / (SPEED + (SPEED * SPEED + 2. * G * drop).sqrt())
+}
+
 impl Jet {
+    fn width(self, age: f32) -> f32 {
+        self.radius * (SPEED / (SPEED + G * age)).sqrt()
+    }
+
     fn batch(self, batch: &mut Batch, t: f32, phase: f32) {
         // Free fall after leaving the aerator. Conserve flow as the
         // column accelerates. The first drops take time to hit the pan.
-        const G: f32 = 9.81;
-        const V: f32 = 1.1;
-        let flight = ((V * V + 2. * G * self.drop).sqrt() - V) / G;
+        let flight = flight(self.drop);
         let stop = t.min(flight);
         if stop <= 0. {
             return;
         }
         let r = self.radius;
-        let fall = |s: f32| ((V + 0.5 * G * s) * s).min(self.drop);
-        let width = |s: f32| r * (V / (V + G * s)).sqrt();
         let top = self.origin;
         // The bright edge and passing highlights keep the stream readable
         // at the normal play camera without changing the measured endpoints.
@@ -76,11 +88,11 @@ impl Jet {
             let end = stop * i as f32 / 8.;
             let height = fall(end) - fall(s);
             let light = ((s - t) * 39. + phase).cos().max(0.).powi(4);
-            let lo = width(end);
+            let lo = self.width(end);
             batch.tapered(
                 top - Vec3::Y * fall(end),
                 Vec3::new(2. * lo, height, 2. * lo),
-                width(s) / lo,
+                self.width(s) / lo,
                 color([0.42 + 0.34 * light, 0.78 + 0.2 * light, 0.94], 1.),
             );
             s = end;
@@ -116,7 +128,46 @@ impl live::Effect for Outlet {
         (time * 30.) as u32
     }
 
+    fn material<'a>(
+        &self,
+        assets: &'a crate::assembly_view::ViewAssets,
+    ) -> &'a Handle<StandardMaterial> {
+        match self.outlet {
+            WashOutlet::Shower => &assets.spray,
+            WashOutlet::Basin => &assets.material,
+        }
+    }
+
+    fn sample(&self, user: FixtureUse) -> f32 {
+        let open = if self.outlet == WashOutlet::Shower {
+            f32::from(user.total_ticks)
+                * sandbox_world::WORLD_TICK.as_secs_f32()
+                * sandbox_world::routines::atomic::ShowerPhase::WATER
+        } else {
+            0.
+        };
+        (live::elapsed(user) - open).max(0.)
+    }
+
+    fn draw_for(
+        &self,
+        batch: &mut Batch,
+        user: FixtureUse,
+        time: f32,
+        world: &sandbox_world::Sandbox,
+    ) {
+        if self.outlet == WashOutlet::Shower {
+            self.rain(batch, time, self.head(world, user.actor));
+        } else {
+            self.draw(batch, user, time);
+        }
+    }
+
     fn draw(&self, batch: &mut Batch, user: FixtureUse, time: f32) {
+        if self.outlet == WashOutlet::Shower {
+            self.rain(batch, time, None);
+            return;
+        }
         let t = (self.frame(time) as f32 + 0.5) / 30.;
         for (i, mut jet) in self.spans.iter().copied().enumerate() {
             if i == 0 && user.activity == AtomicKind::WashGarment {

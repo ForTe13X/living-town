@@ -2040,34 +2040,10 @@ mod tests {
                 < 1e-6
         );
 
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
-        let (bldg, fixtures) = region
-            .non_grid_towns()
-            .iter()
-            .flat_map(|t| t.buildings.iter())
-            .copied()
-            .find_map(|b| {
-                if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
-                    return None;
-                }
-                if region
-                    .non_grid_building_at_door_or_interior(b.approach_world)
-                    .is_some()
-                {
-                    return None;
-                }
-                let fx = region.non_grid_interior_fixtures(b.id)?;
-                let entry_matches = region
-                    .non_grid_building_at_door_or_interior(fx.entry)
-                    .is_some_and(|hit| hit.id == b.id);
-                entry_matches.then_some((b, fx))
-            })
-            .expect("v400 non-grid building for lighting test");
-
-        let world =
-            Sandbox::from_region_at(region, bldg.approach_world).expect("sandbox at approach");
+        let (bldg, fixtures) = crate::assembly_view::town_survey::entrances()
+            .next()
+            .expect("outdoor approach with an entrance");
+        let world = crate::assembly_view::town_survey::at(bldg.approach_world);
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<Assets<Image>>()
@@ -2196,10 +2172,7 @@ mod tests {
 
     #[test]
     fn is_viewer_indoors_detects_oak_and_brass_tavern_and_respects_force_exterior() {
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
-        let (tavern, _) = tavern_with_patio(&region);
+        let (tavern, _) = tavern_with_patio(crate::assembly_view::town_survey::region());
         let center_xz = tavern.frame.obb.center;
 
         // Exact Plate E (`SeatedDining`) setup: player spawns on an outdoor apron tile outside
@@ -2208,8 +2181,12 @@ mod tests {
             .frame
             .local_to_world([0.0, -(tavern.frame.obb.half_extents[1] + 2.0)]);
         let apron_pt = Point::new(apron[0].round() as i32, apron[1].round() as i32);
-        let apron_world = Sandbox::from_region_near_outdoor(region, apron_pt, 10)
-            .expect("outdoor apron near tavern");
+        let mut apron_world =
+            Sandbox::from_source(crate::assembly_view::town_survey::source().clone());
+        assert!(
+            apron_world.move_near_outdoor(apron_pt, 10),
+            "outdoor apron near tavern"
+        );
         assert!(
             !is_viewer_indoors(&apron_world, false),
             "player standing on outdoor apron ({:?}) should not self-report indoors",

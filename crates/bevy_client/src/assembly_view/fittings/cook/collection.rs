@@ -17,8 +17,11 @@ fn ease(t: f32, a: f32, b: f32) -> f32 {
 }
 
 impl Retrieval {
-    pub(in crate::assembly_view) const START: f32 = 0.18;
-    const OPEN: f32 = 0.35;
+    // Reserve enough of the same action clock to plant, crouch and
+    // withdraw. The grip, panel motion, packet and contact sounds
+    // share the start of the pull and its reflected closing stroke.
+    pub(in crate::assembly_view) const START: f32 = 0.225;
+    const OPEN: f32 = 0.365;
     const LIFT: f32 = 0.49;
     pub(in crate::assembly_view) const GRIP: f32 = 0.47;
 
@@ -48,7 +51,7 @@ impl Retrieval {
             slot.y * fit.scale.y + 1.25 * radius,
             (slot.front - slot.depth * 0.5) * fit.scale.z,
         );
-        let pocket = ease(t, 0.66, 0.84);
+        let pocket = ease(t, 1. - Self::OPEN, 1. - Self::START);
         // Wait outside the swept volume. The food stays on its support
         // up to pickup, then clears the aperture before the return stroke.
         let (center, waiting) = if panel.extension > 0 {
@@ -58,7 +61,7 @@ impl Retrieval {
             // Keep the package in front of the bent elbow until the
             // grasp releases. The carrier is still crouching here.
             let center = (shelf + travel * ease(t, Self::START, Self::OPEN))
-                .lerp(lifted, ease(t, Self::LIFT, 0.63))
+                .lerp(lifted, ease(t, Self::LIFT, 1. - Self::OPEN))
                 .lerp(lifted + Vec3::new(0.095, 0.015, 0.105), pocket);
             (center, waiting)
         } else {
@@ -70,7 +73,7 @@ impl Retrieval {
             );
             (center, Vec3::new(shelf.x, shelf.y + 0.025, out + radius))
         };
-        let right = waiting.lerp(center + Vec3::Z * radius, ease(t, 0.36, Self::GRIP));
+        let right = waiting.lerp(center + Vec3::Z * radius, ease(t, Self::OPEN, Self::GRIP));
         Some(Self {
             hands: [fit.frame.point(handle), fit.frame.point(right)],
             center: fit.frame.point(center),
@@ -97,7 +100,7 @@ impl Retrieval {
             split.triangle * 3..panel.model.indices.len(),
         );
         if let Some(item) = item
-            && self.fraction < 0.84
+            && self.fraction < 1. - Self::START
         {
             let package = Frame {
                 origin: self.center,
@@ -198,21 +201,21 @@ mod tests {
                     let center = to_local(pickup.center);
                     let base = center.y - 1.25 * pickup.radius;
                     assert!(hand.distance(grip + pickup.offset) < 2e-6);
-                    if t <= 0.18 || t >= 0.82 {
+                    if t <= Retrieval::START || t >= 1. - Retrieval::START {
                         assert!(hand.distance(grip) < 2e-6);
-                    } else if (0.35..=0.65).contains(&t) {
+                    } else if (Retrieval::OPEN..=1. - Retrieval::OPEN).contains(&t) {
                         assert!(hand.distance(grip + travel) < 2e-6);
                     }
-                    if t <= 0.49 {
+                    if t <= Retrieval::LIFT {
                         assert!((base - slot.y).abs() < 2e-6);
                         let expected = slot.front - 0.5 * slot.depth + pickup.offset.z;
                         assert!((center.z - expected).abs() < 2e-6);
                     }
-                    if (0.47..=0.82).contains(&t) {
+                    if (Retrieval::GRIP..=1. - Retrieval::START).contains(&t) {
                         let contact = to_local(pickup.hands[1]);
                         assert!(contact.distance(center + Vec3::Z * pickup.radius) < 2e-6);
                     }
-                    if t >= 0.65 {
+                    if t >= 1. - Retrieval::OPEN {
                         let free = if slide.extension > 0 {
                             base > grip.y + 0.08
                         } else {

@@ -207,7 +207,7 @@ pub struct ActorLocomotionState {
     heading_init: bool,
     was_moving: bool,
     grade: stride::Grade,
-    last_height_scale: f32,
+    tracks: stride::Tracks,
 }
 
 impl Default for ActorLocomotionState {
@@ -317,7 +317,7 @@ impl ActorLocomotionState {
             heading_init: false,
             was_moving: false,
             grade: default(),
-            last_height_scale: hs,
+            tracks: default(),
         }
     }
 
@@ -510,6 +510,7 @@ impl ActorLocomotionState {
 
     /// Reset transient motion state cleanly on teleports / world restores.
     pub fn reset_phase(&mut self, heading_rad: f32) {
+        self.tracks.reset();
         self.prev_stride_phase = self.stride_phase;
         self.gait_blend = 0.0;
         self.speed_mps = 0.0;
@@ -559,7 +560,6 @@ impl ActorLocomotionState {
             1.0
         };
         self.last_dt_s = dt;
-        self.last_height_scale = hs;
         self.prev_stride_phase = self.stride_phase;
         let prev_sprint = self.sprint_01;
 
@@ -854,19 +854,37 @@ impl ActorLocomotionState {
         ]
     }
 
-    /// World metres, as used by the terrain sampler. Defer knee, ankle,
-    /// torso and arm evaluation until both floor samples are available.
-    pub(crate) fn foot_stations(&self, moving: bool) -> [Vec2; 2] {
-        let gain = self.movement_weight(moving);
-        self.phase_pair().map(|phase| {
-            (stride::foot_path_for(
-                phase,
-                stride::resident_cycle(self.stride_len_m),
-                self.sprint_01.clamp(0., 1.),
-                self.climbing_stairs,
-            ) + Vec2::X * self.grade.offset(self.last_height_scale))
-                * gain
-        })
+    fn stride(&self, moving: bool, scale: f32) -> stride::Stride {
+        stride::Stride {
+            phase: self.stride_phase.rem_euclid(1.),
+            length: stride::resident_cycle(self.stride_len_m) / scale,
+            run: self.sprint_01.clamp(0., 1.),
+            blend: self.movement_weight(moving),
+            grade: self.grade,
+            stairs: self.climbing_stairs,
+        }
+    }
+
+    pub(crate) fn place_feet(
+        &mut self,
+        origin: worldgen::Point,
+        at: Vec3,
+        yaw: f32,
+        height: f32,
+        moving: bool,
+    ) {
+        let scale = height.clamp(0.72, 1.18);
+        self.tracks.observe(origin, at);
+        self.tracks
+            .place(self.stride(moving, scale), yaw, scale, self.last_dt_s);
+    }
+
+    /// Sample with the actor's current scale even before its first tick.
+    pub(crate) fn foot_stations(&self, moving: bool, height: f32) -> [Vec3; 2] {
+        let scale = height.clamp(0.72, 1.18);
+        self.tracks
+            .soles(self.stride(moving, scale))
+            .map(|p| p * scale)
     }
 }
 
@@ -903,9 +921,9 @@ pub(crate) fn grounded_locomotion(
     let w_idle = 1. - blend;
     let sp = state.sprint_01.clamp(0., 1.);
     let phases = state.phase_pair();
-    let steps = state.foot_stations(is_moving);
-    let foot_fwd = steps.map(|p| p.x);
-    let mut foot_lift = steps.map(|p| p.y * hs);
+    let steps = state.foot_stations(is_moving, hs);
+    let foot_fwd = steps.map(|p| p.z);
+    let mut foot_lift = steps.map(|p| p.y);
     let stance_weight = phases.map(|phase| {
         if phase < stride::support_fraction(sp) {
             0.94
@@ -980,7 +998,7 @@ pub(crate) fn grounded_locomotion(
 
     // World travel already reflects the resident's height. Undo actor
     // scale exactly once, before converting to the shared bind pose.
-    let targets = std::array::from_fn(|i| Vec2::new(foot_fwd[i], ground[i] + foot_lift[i]) / hs);
+    let targets = [0, 1].map(|i| steps[i].with_y(ground[i] + foot_lift[i]) / hs);
     let (support_dy, legs) = pelvis.plant(targets, rocker);
     let [hip_pitch, knee_flex, mtp_toe_dorsi, hip_splay] =
         [0, 1, 3, 4].map(|component| legs.map(|l| l[component]));
@@ -1368,7 +1386,9 @@ pub(crate) const fn posture_inertial_slot(role: Cc0BoneRole) -> Option<usize> {
         Cc0BoneRole::RHand => Some(21),
         Cc0BoneRole::Jaw => Some(22),
         Cc0BoneRole::Eye => Some(23),
-        Cc0BoneRole::LFinger { .. } | Cc0BoneRole::RFinger { .. } => None,
+        Cc0BoneRole::LFinger { .. }
+        | Cc0BoneRole::RFinger { .. }
+        | Cc0BoneRole::ArmTwist { .. } => None,
     }
 }
 
@@ -2493,10 +2513,10 @@ mod tests {
             step.sprint_01 = ((speed - 1.85) / 1.55).clamp(0., 1.);
             step.stride_len_m =
                 ActorLocomotionState::stride_length_for_speed(speed, scale, shoes, stairs);
-            let before = step.foot_stations(true)[0].x;
+            let before = step.foot_stations(true, scale)[0].z;
             let dt = 1. / 60.;
             step.advance(speed, 0., dt, scale, shoes, stairs);
-            let travel = before - step.foot_stations(true)[0].x;
+            let travel = before - step.foot_stations(true, scale)[0].z;
             assert!(
                 (travel - speed * dt).abs() < 1e-5,
                 "{travel}m at {speed} m/s"
@@ -2625,11 +2645,11 @@ mod tests {
         let mut toes = [0; 2];
         for (speed, dt) in [(1.35, 1. / 30.), (3.4, 1. / 60.), (1.6, 1. / 45.)] {
             for _ in 0..120 {
-                let before = gait.foot_stations(true);
+                let before = gait.foot_stations(true, 1.);
                 let previous = gait.phase_pair();
                 let release = stride::support_fraction(gait.sprint_01);
                 gait.advance(speed, 0., dt, 1., 1., false);
-                let after = gait.foot_stations(true);
+                let after = gait.foot_stations(true, 1.);
                 let current = gait.phase_pair();
                 for (i, trigger) in gait.footfall_contact_triggers().iter().enumerate() {
                     let takeoff = before[i].y == 0. && after[i].y > 0.;

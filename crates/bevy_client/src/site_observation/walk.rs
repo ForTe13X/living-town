@@ -108,6 +108,7 @@ pub(super) fn drive(
     routine: Option<Res<super::daily_showcase::RoutineShowcase>>,
     watch: Option<ResMut<crate::town_visit::ShiftWatch>>,
     home: Option<Res<crate::town_visit::HomeVisit>>,
+    locomotion: Option<Res<crate::ExplorerLocomotion>>,
 ) {
     if walk.finished() {
         return;
@@ -148,7 +149,11 @@ pub(super) fn drive(
         walk.town.start_home(&exp.world, *home);
     }
     let locked_zoom = walk.locked_overview_zoom;
-    drive_inner(&mut walk, &mut exp, routine.as_deref());
+    let approaching = locomotion
+        .as_deref()
+        .and_then(|l| l.passage)
+        .is_some_and(|s| s.approaching(exp.world.player(), time.elapsed_secs_f64()));
+    drive_inner(&mut walk, &mut exp, routine.as_deref(), approaching);
     if let Some(z) = locked_zoom {
         exp.zoom = z;
         exp.camera_focus = None;
@@ -160,6 +165,7 @@ fn drive_inner(
     walk: &mut Walk,
     exp: &mut Expedition,
     routine: Option<&super::daily_showcase::RoutineShowcase>,
+    approaching: bool,
 ) {
     let p = exp.world.player();
     let at = StoreyPosition {
@@ -232,7 +238,12 @@ fn drive_inner(
         exp.studio_camera_offset = None;
         walk.shot_until = 0.0;
     }
-    if walk.elapsed < walk.next_action || !exp.path.is_empty() {
+    // Queue the next walking step freely. Issue a new request only
+    // once the player has arrived and transferred their weight.
+    if walk.elapsed < walk.next_action
+        || !exp.path.is_empty()
+        || (approaching && walk.route.is_empty())
+    {
         return;
     }
     if !walk.town.visiting_home()
@@ -675,7 +686,7 @@ mod tests {
         for _ in 0..1_800 {
             walk.elapsed += dt;
             let from = exp.world.player();
-            drive_inner(&mut walk, exp, None);
+            drive_inner(&mut walk, exp, None, false);
             if let Some(next) = exp.path.pop_front() {
                 assert!(exp.world.step(next.x - from.x, next.y - from.y));
             }

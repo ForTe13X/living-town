@@ -12,6 +12,61 @@ pub(super) struct Profile {
 
 impl Profile {
     pub const LANDING: f32 = 0.84;
+    pub const STRINGER: f32 = 0.112;
+
+    pub fn stringer(self, side: f32, edge: f32) -> [Vec3; 2] {
+        // Members end a half-section plus a fitting tolerance inside
+        // the landing. Follow the same inset on the handrail above.
+        let shift = Vec3::X * (edge * (self.width * 0.25 - 0.078));
+        let inset = Vec3::Z * side * (Self::STRINGER * 0.5 + 0.004);
+        [
+            self.run(side, 0.) + shift + inset,
+            self.run(side, 1.) + shift - inset,
+        ]
+    }
+
+    pub fn turn_rail(self) -> std::ops::Range<usize> {
+        let count = self.count();
+        let opening = (0.065 * count as f32).ceil() as usize;
+        opening..count - opening
+    }
+
+    pub fn knob(self, i: usize) -> Vec3 {
+        let t = i as f32 / self.count() as f32;
+        Self::arc(t, self.radius() - 0.038, self.rise * t + 0.89)
+    }
+
+    fn rails(self, frame: Frame) -> Vec<stairwell::Rail> {
+        if self.spiral {
+            let span = self.turn_rail();
+            return vec![stairwell::Rail {
+                right: true,
+                start: span.start,
+                count: span.len(),
+                points: (span.start..=span.end)
+                    .map(|i| frame.point(self.knob(i)))
+                    .collect(),
+            }];
+        }
+        let count = self.count() / 2;
+        let mut rails = Vec::with_capacity(4);
+        for side in [-1., 1.] {
+            for edge in [-1., 1.] {
+                let points = self
+                    .stringer(side, edge)
+                    .map(|p| frame.point(p + Vec3::Y * stairwell::TOP));
+                rails.push(stairwell::Rail {
+                    right: side * edge < 0.,
+                    // The two stations across the half landing have
+                    // no sloping rail. Release before changing runs.
+                    start: if side < 0. { 0 } else { count + 2 },
+                    count,
+                    points: points.into(),
+                });
+            }
+        }
+        rails
+    }
 
     pub fn new(core: StairCore, rise: f32) -> Self {
         let mut size = core.bounds.size();
@@ -88,80 +143,35 @@ impl Profile {
     }
 }
 
-/// Presentation only. The action still commits once at the shared landing.
-/// Keep offsets small until sampling to preserve centimetres after rebasing.
-pub(crate) struct TownFlight {
-    pub lower: i8,
-    samples: Vec<(f32, Vec3)>,
-    length: f32,
+use crate::assembly_view::stairwell;
+
+pub(crate) fn town_flight(world: &Sandbox, from: i8, to: i8) -> Option<stairwell::Flight> {
+    let b = world.active_non_grid_building()?;
+    let fx = world.active_non_grid_fixtures()?;
+    let core = fx.floor(from)?.core?;
+    if fx.stair_tile != world.player() || fx.floor(to)?.core != Some(core) {
+        return None;
+    }
+    let rise = non_grid_storey_height(&b);
+    Some(plan(&b, fx.stair_tile, core, rise, from.min(to)))
 }
-
-impl TownFlight {
-    pub(crate) fn between(world: &Sandbox, from: i8, to: i8) -> Option<Self> {
-        let b = world.active_non_grid_building()?;
-        let fx = world.active_non_grid_fixtures()?;
-        let core = fx.floor(from)?.core?;
-        if fx.stair_tile != world.player() || fx.floor(to)?.core != Some(core) {
-            return None;
-        }
-        let rise = non_grid_storey_height(&b);
-        Some(Self::plan(&b, fx.stair_tile, core, rise, from.min(to)))
+pub(in crate::assembly_view::non_grid) fn plan(
+    b: &NonGridBuilding,
+    landing: Point,
+    core: StairCore,
+    rise: f32,
+    lower: i8,
+) -> stairwell::Flight {
+    let [x, z] = b.interior_point_mm(landing);
+    let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
+    let frame = Frame {
+        origin: rot * -planar([x, z]),
+        rot,
     }
-
-    pub(in crate::assembly_view::non_grid) fn plan(
-        b: &NonGridBuilding,
-        landing: Point,
-        core: StairCore,
-        rise: f32,
-        lower: i8,
-    ) -> Self {
-        let [x, z] = b.interior_point_mm(landing);
-        let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
-        let frame = Frame {
-            origin: rot * -planar([x, z]),
-            rot,
-        }
-        .aligned(core.bounds, core.quarter_turns);
-        let mut samples = vec![(0., Vec3::ZERO)];
-        let mut length = 0.;
-        let mut prev = Vec3::ZERO;
-        for p in Profile::new(core, rise)
-            .path()
-            .into_iter()
-            .map(|p| frame.point(p))
-            .chain([Vec3::Y * rise])
-        {
-            length += p.distance(prev);
-            samples.push((length, p));
-            prev = p;
-        }
-        Self {
-            lower,
-            samples,
-            length,
-        }
-    }
-
-    pub(crate) fn seconds(&self) -> f32 {
-        (self.length / 1.44).clamp(3.4, 7.2)
-    }
-
-    pub(crate) fn foot_lifts(&self, along: f32, sign: f32, forward: [f32; 2]) -> [f32; 2] {
-        let level = self.sample(along).y;
-        forward.map(|d| (self.sample(along + sign * d / self.length).y - level).clamp(-0.22, 0.26))
-    }
-
-    pub(crate) fn sample(&self, t: f32) -> Vec3 {
-        let station = t.clamp(0., 1.) * self.length;
-        let i = self
-            .samples
-            .partition_point(|(s, _)| *s < station)
-            .clamp(1, self.samples.len() - 1);
-        let (a, p) = self.samples[i - 1];
-        let (b, q) = self.samples[i];
-        let t = (station - a) / (b - a).max(0.0001);
-        let mut position = p.lerp(q, t);
-        position.y = p.y + (q.y - p.y) * (t * t * (3. - 2. * t));
-        position
-    }
+    .aligned(core.bounds, core.quarter_turns);
+    let profile = Profile::new(core, rise);
+    let boards = profile.path().into_iter().map(|p| frame.point(p));
+    let mut flight = stairwell::Flight::new(stairwell::Layout::Core(lower), boards, Vec3::Y * rise);
+    flight.rails = profile.rails(frame);
+    flight
 }

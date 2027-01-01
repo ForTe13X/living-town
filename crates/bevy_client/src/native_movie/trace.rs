@@ -19,6 +19,9 @@ pub(crate) struct CaptureTracePlugin;
 
 impl Plugin for CaptureTracePlugin {
     fn build(&self, app: &mut App) {
+        if std::env::var_os("SL_TRACE_RIG").is_some_and(|v| v == "1") {
+            app.insert_resource(super::rig::Record);
+        }
         app.add_plugins(ExtractComponentPlugin::<CopyStamp>::default());
         app.sub_app_mut(RenderApp).add_systems(
             Render,
@@ -61,6 +64,7 @@ fn stamp_submissions(
 }
 
 pub(super) struct RequestTrace {
+    pub rig: Option<Box<super::rig::Sample>>,
     pub copy: CopyStamp,
     gameplay_frame: u32,
     request_frame: u32,
@@ -69,6 +73,7 @@ pub(super) struct RequestTrace {
 impl RequestTrace {
     pub(super) fn new(gameplay_frame: u32, request_frame: u32) -> Self {
         Self {
+            rig: None,
             copy: CopyStamp::default(),
             gameplay_frame,
             request_frame,
@@ -87,12 +92,13 @@ impl RequestTrace {
             settle_updates: self.request_frame.wrapping_sub(self.gameplay_frame),
             updates_to_readback: submitted
                 .map(|copy| delivery_frame.wrapping_sub(copy.shader_frame)),
+            rig: self.rig,
             uncaptured_passes_since_last_copy: None,
         }
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct FrameTiming {
     slot: u64,
@@ -103,6 +109,8 @@ pub(super) struct FrameTiming {
     delivery_frame: u32,
     settle_updates: u32,
     updates_to_readback: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rig: Option<Box<super::rig::Sample>>,
     uncaptured_passes_since_last_copy: Option<u64>,
 }
 

@@ -1384,6 +1384,11 @@ pub(crate) enum Cc0BoneRole {
     RUpperArm,
     LForearm,
     RForearm,
+    /// Optional skinning joints on the full arm. Derive their roll from the blended pose.
+    ArmTwist {
+        right: bool,
+        upper: bool,
+    },
     LHand,
     RHand,
     /// Relaxed articulated finger bone (`digit`: 0=Thumb, 1=Index, 2=Middle, 3=Ring, 4=Pinky; `phalanx`: 1..=3).
@@ -1423,6 +1428,12 @@ impl Cc0BoneRole {
             "R_UpperArm" => Some(Self::RUpperArm),
             "L_Forearm" => Some(Self::LForearm),
             "R_Forearm" => Some(Self::RForearm),
+            "L_UpperArmTwist" | "R_UpperArmTwist" | "L_ForearmTwist" | "R_ForearmTwist" => {
+                Some(Self::ArmTwist {
+                    right: n.starts_with('R'),
+                    upper: n.ends_with("UpperArmTwist"),
+                })
+            }
             "L_Hand" => Some(Self::LHand),
             "R_Hand" => Some(Self::RHand),
             "L_Thumb1" => Some(Self::LFinger {
@@ -3225,6 +3236,14 @@ fn step_unified_actor_locomotion_and_gestures(
                 actor.height_scale,
                 fw.stride_multiplier(),
                 climbing,
+            );
+            let origin = exp_ref.map_or(worldgen::Point::new(0, 0), |exp| exp.render_origin);
+            loco.place_feet(
+                origin,
+                tf.translation,
+                actor.smoothed_yaw_rad,
+                actor.height_scale,
+                eff_speed > 0.06,
             );
         }
         if let Some(mut gesture) = gesture_opt {
@@ -7430,6 +7449,16 @@ fn sync_social_micro_acting_and_facs(
         });
         let reading = actor.desired_posture == ActorPosture::SitReading;
         let mut focus = crate::character_gaze::attention(angles, reading, actor.vor_head_yaw_rad);
+        if is_player
+            && actor.desired_posture == ActorPosture::ClimbStairs
+            && let Some(motion) = expedition
+                .as_deref()
+                .and_then(|exp| exp.stair_motion.as_ref())
+            && let Some(flight) = motion.flight.as_ref()
+        {
+            let delta = flight.ahead(motion.progress, motion.end.y > motion.start.y);
+            focus = crate::character_gaze::stair_attention(to_local * delta);
+        }
         if let Some(bite) = meal {
             focus = focus.follow_contact(Vec2::new(-0.04, -0.15 + 0.06 * bite.lift), bite.reach);
         }
@@ -9046,8 +9075,7 @@ fn sample_dual_foot_ground_deltas(
     actor_pos: Vec3,
     yaw_rad: f32,
     posture: ActorPosture,
-    stations: [f32; 2],
-    half_width: f32,
+    stations: [Vec2; 2],
 ) -> (f32, f32, [f32; 2], f32) {
     if matches!(
         posture,
@@ -9064,7 +9092,7 @@ fn sample_dual_foot_ground_deltas(
     if exp.world.is_indoors() || exp.world.player_level() != 0 {
         return (0.0, 0.0, [0.0, 0.0], 0.0);
     }
-    contact::boots(exp, grounding, actor_pos, yaw_rad, stations, half_width)
+    contact::boots(exp, grounding, actor_pos, yaw_rad, stations)
 }
 
 /// Evaluate pure character-space `(delta_pos, rot, use_char_conjugate)` for any bone in an
@@ -9245,6 +9273,7 @@ fn eval_biomech_bone_target(
                 )
             }
         }
+        Cc0BoneRole::ArmTwist { .. } => (Vec3::ZERO, Quat::IDENTITY, false),
         Cc0BoneRole::LForearm => {
             if let Some((_, df)) = eval.arm_ik_deltas_l {
                 (Vec3::ZERO, df, false)
@@ -9454,20 +9483,17 @@ fn drive_cc0_skeletal_biomech(
                 .map_or(0.0, |(w, _, _)| w);
             let (dy_l, dy_r, foot_pitch, cross_slope) = if sample_ground {
                 let moving = actor.desired_posture.is_locomotion() && actor.move_speed_mps > 0.06;
-                let [fl, fr] = loco_opt
-                    .as_deref()
-                    .map_or([0.; 2], |l| l.foot_stations(moving).map(|v| v.x));
-                let width = loco_opt.as_deref().map_or(0.103, |l| {
-                    stride::half_width(l.movement_weight(moving), l.sprint_01)
-                }) * actor.height_scale;
+                let stations = loco_opt.as_deref().map_or_else(
+                    || [0.103, -0.103].map(|x| Vec2::X * (x * actor.height_scale)),
+                    |l| l.foot_stations(moving, actor.height_scale).map(|p| p.xz()),
+                );
                 sample_dual_foot_ground_deltas(
                     exp_ref,
                     grounding_scratch,
                     actor_tf.translation,
                     actor.smoothed_yaw_rad,
                     actor.desired_posture,
-                    [fl, fr],
-                    width,
+                    stations,
                 )
             } else {
                 loco_opt.as_deref().map_or((0., 0., [0.; 2], 0.), |l| {
@@ -13861,8 +13887,7 @@ mod tests {
                 actor_local,
                 0.0,
                 ActorPosture::IdleRelaxed,
-                [0.; 2],
-                0.103,
+                [Vec2::X * 0.103, Vec2::NEG_X * 0.103],
             );
             assert!(
                 dy_l > -0.04 && dy_r > -0.04,
@@ -14339,8 +14364,7 @@ mod tests {
                 actor_local,
                 0.0,
                 ActorPosture::IdleRelaxed,
-                [0.; 2],
-                0.103,
+                [Vec2::X * 0.103, Vec2::NEG_X * 0.103],
             );
             if !clear {
                 assert_eq!(

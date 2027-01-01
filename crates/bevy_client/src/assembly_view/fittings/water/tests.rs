@@ -1,5 +1,7 @@
+use super::live::Effect;
 use super::*;
 use crate::assembly_view::non_grid::{ActiveNonGridInterior, sync_active_non_grid_interior};
+use bevy::mesh::VertexAttributeValues;
 use bevy::{asset::AssetPlugin, time::TimeUpdateStrategy};
 use sandbox_world::WORLD_TICK;
 use sandbox_world::routines::atomic::{ClothingState, ShowerPhase};
@@ -24,6 +26,31 @@ fn check(app: &mut App, at: StoreyPosition, count: usize, running: bool) -> Enti
                     .attribute(Mesh::ATTRIBUTE_POSITION)
                     .and_then(|data| data.as_float3())
                     .expect("stream positions");
+                let head = (outlet.effect.outlet == WashOutlet::Shower).then(|| {
+                    let w = &world.resource::<crate::Expedition>().world;
+                    outlet
+                        .effect
+                        .head(w, w.active_protagonist_id())
+                        .expect("posed rinse")
+                });
+                if let Some(cap) = head {
+                    assert!(
+                        outlet
+                            .effect
+                            .spans
+                            .iter()
+                            .any(|&j| cap.contact(j).is_some())
+                    );
+                    let VertexAttributeValues::Float32x4(colors) =
+                        shape.attribute(Mesh::ATTRIBUTE_COLOR).expect("water tint")
+                    else {
+                        panic!("RGBA stream")
+                    };
+                    assert_eq!(colors.len(), coords.len());
+                    assert!(colors.iter().all(|c| c[3] > 0. && c[3] < 1.));
+                    // Each current outlet used to rebuild twelve closed boxes.
+                    assert!(coords.len() < count * 12 * 24);
+                }
                 for jet in &outlet.effect.spans {
                     let near = |p: Vec3| {
                         coords.iter().any(|&x| {
@@ -32,7 +59,16 @@ fn check(app: &mut App, at: StoreyPosition, count: usize, running: bool) -> Enti
                         })
                     };
                     assert!(near(jet.origin));
-                    assert!(near(jet.origin - Vec3::Y * jet.drop));
+                    if head.is_none() {
+                        assert!(near(jet.origin - Vec3::Y * jet.drop));
+                    } else {
+                        let bottom = jet.origin.y - jet.drop;
+                        assert!(
+                            coords
+                                .iter()
+                                .all(|p| p[1] >= bottom - 1e-4 && p[1] <= jet.origin.y + 1e-4)
+                        );
+                    }
                 }
             }
         }
@@ -134,11 +170,36 @@ fn streams_start_and_end_on_the_signed_fitting_and_stop_when_water_is_lost() {
                     exp.world.agent_shower_phase(actor),
                     Some(ShowerPhase::Rinsing)
                 );
+            }
+            {
+                let exp = app.world().resource::<crate::Expedition>();
+                let spray = &app.world().get::<Water>(outlet).expect("shower").effect;
                 let mut saved = exp
                     .world
                     .restore_matching_binary(&exp.world.to_binary().unwrap())
                     .unwrap();
                 assert_eq!(saved.agent_shower_phase(actor), Some(ShowerPhase::Rinsing));
+                let before = exp.world.agent_fixture_use(actor).expect("live rinse");
+                let after = saved.agent_fixture_use(actor).expect("restored rinse");
+                let render = |w: &sandbox_world::Sandbox, user| {
+                    let mut b = Batch::default();
+                    spray.draw_for(&mut b, user, spray.sample(user), w);
+                    (b.positions, b.colors)
+                };
+                let original = render(&exp.world, before);
+                assert!(!original.0.is_empty());
+                assert!(original == render(&saved, after), "water jumped on restore");
+                // The valve opens after changing and reaching the tray. At the
+                // first wet frame the front should still be close to the head.
+                let mut opening = before;
+                let start =
+                    (opening.timing.elapsed + opening.timing.remaining).mul_f32(ShowerPhase::WATER);
+                opening.timing.remaining += opening.timing.elapsed - start;
+                opening.timing.elapsed = start;
+                let high = spray.spans[0].origin.y;
+                assert!(spray.sample(opening) < 0.001);
+                let first = render(&exp.world, opening);
+                assert!(!first.0.is_empty() && first.0.iter().all(|p| p[1] > high - 0.04));
                 let left = saved.agent_fixture_use(actor).unwrap().timing.remaining;
                 saved.advance_time(left - WORLD_TICK);
                 assert_eq!(saved.agent_shower_phase(actor), Some(ShowerPhase::Leaving));
@@ -198,7 +259,6 @@ fn streams_start_and_end_on_the_signed_fitting_and_stop_when_water_is_lost() {
 
 #[test]
 fn one_shared_service_wall_has_two_independent_outlets() {
-    use super::live::Effect;
     use crate::assembly_view::fittings::washroom::fitting;
     use worldgen::{Point, furnishing::service::WashFitting as W};
     for base in [W::Combined, W::Basin] {

@@ -2421,7 +2421,7 @@ pub(crate) fn archviz_avatar_hide_radius(expedition: &Expedition, fixed_photo: b
 }
 
 pub struct StairMotion {
-    pub(crate) town_flight: Option<assembly_view::non_grid::TownFlight>,
+    pub(crate) flight: Option<assembly_view::stairwell::Flight>,
     pub start: Vec3,
     pub end: Vec3,
     pub progress: f32,
@@ -2435,9 +2435,12 @@ impl Expedition {
     /// simulation has already moved to the destination storey.
     pub(crate) fn town_floor_view(&self) -> (i8, bool) {
         if let Some(motion) = &self.stair_motion
-            && let Some(flight) = &motion.town_flight
+            && let Some(lower) = motion
+                .flight
+                .as_ref()
+                .and_then(|flight| flight.town_lower())
         {
-            (flight.lower, true)
+            (lower, true)
         } else {
             (self.world.player_level(), false)
         }
@@ -2446,14 +2449,22 @@ impl Expedition {
 
 impl StairMotion {
     pub fn position(&self) -> Vec3 {
-        if let Some(flight) = &self.town_flight {
-            return if self.end.y >= self.start.y {
-                self.start + flight.sample(self.progress)
+        self.relative_to(Vec3::ZERO)
+    }
+
+    /// Subtract the render origin before interpolating centimetre-scale
+    /// foot motion in a distant building.
+    fn relative_to(&self, origin: Vec3) -> Vec3 {
+        let start = self.start - origin;
+        let end = self.end - origin;
+        if let Some(flight) = &self.flight {
+            return if end.y >= start.y {
+                start + flight.sample(self.progress)
             } else {
-                self.end + flight.sample(1. - self.progress)
+                end + flight.sample(1. - self.progress)
             };
         }
-        let mut point = self.start.lerp(self.end, self.progress);
+        let mut point = start.lerp(end, self.progress);
         if self.profiled_flight {
             let up = self.end.y > self.start.y;
             let along = if up {
@@ -2468,13 +2479,13 @@ impl StairMotion {
             } else {
                 sandbox_world::compat_math::flight_rise((along * 4. - 0.5) / 3., true)
             };
-            point.y = self.start.y.min(self.end.y) + (self.end.y - self.start.y).abs() * rise;
+            point.y = start.y.min(end.y) + (end.y - start.y).abs() * rise;
         }
         point
     }
 
     pub fn seconds(&self) -> f32 {
-        if let Some(flight) = &self.town_flight {
+        if let Some(flight) = &self.flight {
             flight.seconds()
         } else if self.subway_flight {
             1.8
@@ -7384,6 +7395,16 @@ impl ExplorerLocomotion {
         delta_tiles
     }
 
+    /// A diagonal alternates two cardinal moves over √2 metres. A
+    /// blocked corner slides along one axis and pays the full metre.
+    pub const fn step_cost(diagonal_substep: bool) -> f32 {
+        if diagonal_substep {
+            std::f32::consts::FRAC_1_SQRT_2
+        } else {
+            1.
+        }
+    }
+
     /// Consume one tile step of `step_cost`, preserving the exact fractional remainder.
     pub fn consume_step(&mut self, step_cost: f32) -> bool {
         if step_cost.is_finite() && step_cost > 0.0 && self.distance_accum >= step_cost {
@@ -7660,6 +7681,7 @@ pub struct CameraFeelParams<'w> {
 
 #[derive(SystemParam)]
 pub struct InputContext<'w, 's> {
+    locomotion: Option<ResMut<'w, ExplorerLocomotion>>,
     hud: Option<Res<'w, HudVisibility>>,
     pads: Query<'w, 's, (Entity, &'static Gamepad)>,
     shelves: Query<
@@ -7955,12 +7977,11 @@ pub(crate) fn alight_personal_vehicle(
     }
 }
 
-fn try_player_fixture_interact(
+fn start_fixture(
     expedition: &mut Expedition,
+    fixture: sandbox_world::PlayerUsableFixture,
     camera_trauma: Option<&mut CameraTrauma>,
-) -> Option<sandbox_world::PlayerFixtureActionOutcome> {
-    let player_pt = expedition.world.player();
-    let fixture = expedition.world.player_usable_fixture_at(player_pt)?;
+) -> sandbox_world::PlayerFixtureActionOutcome {
     let outcome = expedition.world.start_player_fixture_action(fixture);
     expedition.status.clone_from(&outcome.summary);
     if outcome.accepted {
@@ -7972,7 +7993,7 @@ fn try_player_fixture_interact(
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.012, 0.0), 0.12);
         }
     }
-    Some(outcome)
+    outcome
 }
 
 fn trajectory_venue_gizmo_color(tag: u8) -> Color {
@@ -8118,7 +8139,16 @@ fn toggle_rest(expedition: &mut Expedition) -> bool {
 fn try_world_interact(
     expedition: &mut Expedition,
     nav: Option<&mut HorizonNavState>,
-    mut camera_trauma: Option<&mut CameraTrauma>,
+    camera_trauma: Option<&mut CameraTrauma>,
+) -> Option<Interaction> {
+    interact_on_foot(expedition, nav, camera_trauma, None)
+}
+
+fn interact_on_foot(
+    expedition: &mut Expedition,
+    nav: Option<&mut HorizonNavState>,
+    camera_trauma: Option<&mut CameraTrauma>,
+    approach: Option<&mut foot_travel::Passage>,
 ) -> Option<Interaction> {
     if airport_link::interact(expedition).is_some()
         || airport::interact(expedition).is_some()
@@ -8189,10 +8219,19 @@ fn try_world_interact(
 
     let target_pt = if let Some(point) = priority_target_pt {
         Some(point)
-    } else if let Some(outcome) =
-        try_player_fixture_interact(expedition, camera_trauma.as_deref_mut())
-    {
-        return Some(Interaction::Fixture(outcome));
+    } else if let Some(offer) = expedition.world.player_usable_fixture_at(player) {
+        if let Some(step) = approach {
+            if let Some(nav) = nav {
+                nav.long_route = None;
+            }
+            step.queue(expedition, foot_travel::Action::Fixture(offer));
+            return Some(Interaction::Other);
+        }
+        return Some(Interaction::Fixture(start_fixture(
+            expedition,
+            offer,
+            camera_trauma,
+        )));
     } else {
         open_door_pt
     };
@@ -8238,6 +8277,7 @@ fn try_flush_buffered_world_actions(
     nav: Option<&mut HorizonNavState>,
     input_buffer: Option<&mut InputBuffer>,
     mut camera_trauma: Option<&mut CameraTrauma>,
+    approach: Option<&mut foot_travel::Passage>,
     now_secs: f64,
 ) {
     let Some(buffer) = input_buffer else {
@@ -8262,7 +8302,7 @@ fn try_flush_buffered_world_actions(
         }
     }
     if buffer.has_pending(BufferedAction::Interact, now_secs)
-        && try_world_interact(expedition, nav, camera_trauma).is_some()
+        && interact_on_foot(expedition, nav, camera_trauma, approach).is_some()
     {
         buffer.consume(BufferedAction::Interact, now_secs);
     }
@@ -8526,11 +8566,23 @@ pub(crate) fn input(
         ClientControlState::FreeRoam | ClientControlState::StretcherDrive => {}
     }
 
+    let mut step = context
+        .locomotion
+        .as_deref_mut()
+        .and_then(|l| l.passage.as_mut());
+    if let Some(p) = step.as_deref_mut()
+        && p.finish(&mut expedition, now_secs, camera_trauma.as_deref_mut())
+            .is_some()
+    {
+        return;
+    }
+    let mut approach = step.filter(|p| p.approaching(expedition.world.player(), now_secs));
     try_flush_buffered_world_actions(
         &mut expedition,
         horizon_nav.as_deref_mut(),
         input_buffer.as_deref_mut(),
         camera_trauma.as_deref_mut(),
+        approach.as_deref_mut(),
         now_secs,
     );
 
@@ -8597,7 +8649,7 @@ pub(crate) fn input(
         .into();
     }
     if keys.just_pressed(KeyCode::KeyF) {
-        home_activity::keyboard(&mut expedition);
+        home_activity::keyboard(&mut expedition, approach.as_deref_mut());
     }
     if keys.just_pressed(KeyCode::KeyB) {
         operate_curtain(&mut expedition, None);
@@ -8629,7 +8681,11 @@ pub(crate) fn input(
         return;
     }
     if keys.just_pressed(KeyCode::KeyJ) {
-        toggle_rest(&mut expedition);
+        if let Some(p) = approach.as_deref_mut() {
+            p.queue(&mut expedition, foot_travel::Action::Rest);
+        } else {
+            toggle_rest(&mut expedition);
+        }
     }
     if keys.just_pressed(KeyCode::KeyG)
         && !context.inventory.as_deref().is_some_and(|panel| panel.open)
@@ -8639,10 +8695,11 @@ pub(crate) fn input(
         stretcher::toggle_grip(&mut expedition);
     }
     if keys.just_pressed(KeyCode::KeyE)
-        && try_world_interact(
+        && interact_on_foot(
             &mut expedition,
             horizon_nav.as_deref_mut(),
             camera_trauma.as_deref_mut(),
+            approach.as_deref_mut(),
         )
         .is_none()
     {
@@ -8669,7 +8726,11 @@ pub(crate) fn input(
                 point,
                 level: expedition.world.player_level(),
             };
-            home_activity::use_at(&mut expedition, at, None);
+            if let Some(p) = approach {
+                p.queue(&mut expedition, foot_travel::Action::Furniture(at));
+            } else {
+                home_activity::use_at(&mut expedition, at, None);
+            }
             return;
         }
         if expedition.world.player_level() > 0
@@ -9083,6 +9144,10 @@ pub fn explorer_position(world: &Sandbox) -> Vec3 {
 
 pub fn begin_stair(expedition: &mut Expedition, ascending: bool) -> bool {
     let start_level = expedition.world.player_level();
+    let from = worldgen::storeys::StoreyPosition {
+        point: expedition.world.player(),
+        level: start_level,
+    };
     let start = explorer_position(&expedition.world);
     let was_subway = expedition.world.active_subway_station().is_some();
     if !expedition.world.use_stairs(ascending) {
@@ -9096,11 +9161,11 @@ pub fn begin_stair(expedition: &mut Expedition, ascending: bool) -> bool {
         && (start.x != end.x || start.z != end.z);
     let subway_flight = was_subway || expedition.world.active_subway_station().is_some();
     expedition.stair_motion = Some(StairMotion {
-        town_flight: assembly_view::non_grid::TownFlight::between(
-            &expedition.world,
-            start_level,
-            next_level,
-        ),
+        flight: if subway_flight {
+            None
+        } else {
+            assembly_view::stairwell::installed(&expedition.world, from, (end.y - start.y).abs())
+        },
         start,
         end,
         progress: 0.0,
@@ -10245,11 +10310,7 @@ pub(crate) fn move_explorer(
                 .map_or(1.0, |l| l.velocity.length().clamp(0.25, 1.0));
             t.travel_speed_mps = speed_frac / drive_step_secs;
         }
-        let step_cost = if is_diag {
-            std::f32::consts::FRAC_1_SQRT_2
-        } else {
-            1.0
-        };
+        let step_cost = ExplorerLocomotion::step_cost(is_diag);
         let should_step = if let Some(loco) = locomotion.as_deref_mut() {
             if !was_moving && prev_speed < 0.05 && expedition.step_cooldown <= 0.0 {
                 loco.distance_accum += step_cost;
@@ -10384,11 +10445,7 @@ pub(crate) fn move_explorer(
         if !tour_active && let Some(t) = telemetry.as_deref_mut() {
             t.travel_speed_mps = 1.0 / step_secs;
         }
-        let step_cost = if is_diag {
-            std::f32::consts::FRAC_1_SQRT_2
-        } else {
-            1.0
-        };
+        let step_cost = ExplorerLocomotion::step_cost(is_diag);
         let should_step = if let Some(loco) = locomotion.as_deref_mut() {
             // A tap takes one legal step immediately. Subsequent steps
             // consume integrated travel, even when holding a diagonal.
@@ -10441,6 +10498,7 @@ pub(crate) fn move_explorer(
                 horizon_nav.as_deref_mut(),
                 input_buffer.as_deref_mut(),
                 camera_trauma.as_deref_mut(),
+                locomotion.as_mut().and_then(|l| l.passage.as_mut()),
                 now_secs,
             );
         }
@@ -10509,6 +10567,7 @@ pub(crate) fn move_explorer(
                     horizon_nav.as_deref_mut(),
                     input_buffer.as_deref_mut(),
                     camera_trauma.as_deref_mut(),
+                    locomotion.as_mut().and_then(|l| l.passage.as_mut()),
                     now_secs,
                 );
             }
@@ -10636,8 +10695,13 @@ pub fn follow_explorer(
         (transfer.position() - offset, done)
     });
     let on_foot = door.is_none() && ride.is_none();
-    let stairs = if on_foot {
-        assembly_view::stairwell::advance(&mut expedition, time.delta_secs())
+    let stairs = if on_foot && expedition.stair_motion.is_some() {
+        let approach = player.single().ok().and_then(|(tf, ..)| {
+            let pace = motion_override.as_deref().and_then(|m| m.smooth_walk_mps);
+            (!expedition.camera_snap || (origin_rebased && pace.is_some()))
+                .then_some((tf.translation + origin_shift, pace.unwrap_or(1.68)))
+        });
+        assembly_view::stairwell::advance(&mut expedition, time.delta_secs(), approach)
     } else {
         None
     };
@@ -10647,7 +10711,7 @@ pub fn follow_explorer(
     let desired = door
         .map(|(position, _)| position)
         .or(ride)
-        .or_else(|| stairs.map(|p| p - offset))
+        .or(stairs)
         .unwrap_or_else(|| explorer_position(&expedition.world) - offset);
     let fixed_photo =
         expedition.studio_camera_offset.is_some() && expedition.camera_focus.is_some();
@@ -10725,45 +10789,44 @@ pub fn follow_explorer(
             }
         }
         let target_v3 = Vec3::new(next_xz_target.x, smooth_target.y, next_xz_target.y);
-        let mut moved =
-            if fixed_photo || ride.is_some() || door.is_some() || crossing.is_some() || landed {
-                desired
-            } else if expedition.camera_snap && !smooth_walk_rebase {
+        let mut moved = if fixed_photo || !walking {
+            desired
+        } else if expedition.camera_snap && !smooth_walk_rebase {
+            smooth_target
+        } else if walking
+            && let Some(mps) = motion_override.as_deref().and_then(|m| m.smooth_walk_mps)
+        {
+            let diff = target_v3 - previous;
+            let horiz = diff.xz().length();
+            if horiz > 3.5 || diff.y.abs() > 1.8 {
                 smooth_target
-            } else if walking
-                && let Some(mps) = motion_override.as_deref().and_then(|m| m.smooth_walk_mps)
-            {
-                let diff = target_v3 - previous;
-                let horiz = diff.xz().length();
-                if horiz > 3.5 || diff.y.abs() > 1.8 {
-                    smooth_target
-                } else {
-                    let step = (mps.max(0.35) * time.delta_secs()).min(horiz);
-                    let xz = if horiz > 1e-4 {
-                        previous.xz() + diff.xz() * (step / horiz)
-                    } else {
-                        target_v3.xz()
-                    };
-                    let ny = previous.y + (smooth_target.y - previous.y) * amount;
-                    Vec3::new(xz.x, ny, xz.y)
-                }
-            } else if free_walk
-                && next_xz_target == desired.xz()
-                && let Some(travel) = feel
-                    .locomotion
-                    .as_deref()
-                    .and_then(|l| l.passage)
-                    .and_then(|p| p.offset(expedition.world.player(), time.elapsed_secs_f64()))
-            {
-                let at = next_xz_target + travel;
-                Vec3::new(
-                    at.x,
-                    previous.y + (smooth_target.y - previous.y) * amount,
-                    at.y,
-                )
             } else {
-                previous.lerp(target_v3, amount)
-            };
+                let step = (mps.max(0.35) * time.delta_secs()).min(horiz);
+                let xz = if horiz > 1e-4 {
+                    previous.xz() + diff.xz() * (step / horiz)
+                } else {
+                    target_v3.xz()
+                };
+                let ny = previous.y + (smooth_target.y - previous.y) * amount;
+                Vec3::new(xz.x, ny, xz.y)
+            }
+        } else if free_walk
+            && next_xz_target == desired.xz()
+            && let Some(travel) = feel
+                .locomotion
+                .as_deref()
+                .and_then(|l| l.passage)
+                .and_then(|p| p.offset(expedition.world.player(), time.elapsed_secs_f64()))
+        {
+            let at = next_xz_target + travel;
+            Vec3::new(
+                at.x,
+                previous.y + (smooth_target.y - previous.y) * amount,
+                at.y,
+            )
+        } else {
+            previous.lerp(target_v3, amount)
+        };
         if free_walk && !(expedition.camera_snap && !smooth_walk_rebase) {
             let clamped = clamp_walk_xz(
                 &expedition.world,
@@ -11818,7 +11881,7 @@ mod tests {
         assert!(!map.allows_inventory_toggle());
 
         exp.stair_motion = Some(StairMotion {
-            town_flight: None,
+            flight: None,
             start: Vec3::ZERO,
             end: Vec3::Y * 3.0,
             progress: 0.25,
@@ -12424,8 +12487,7 @@ mod tests {
                 &mut cache,
                 actor,
                 0.,
-                [0.24, -0.28],
-                0.08,
+                [Vec2::new(0.08, 0.24), Vec2::new(-0.08, -0.28)],
             );
             for (dy, x, z) in [(a, 0.08, 0.24), (b, -0.08, -0.28)] {
                 let expected = rendered_walkable_surface_y(&exp.world, bare, x, z);

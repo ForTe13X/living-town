@@ -27,14 +27,13 @@ pub(crate) fn boots(
     cache: &mut CrowdGroundingScratch,
     actor: Vec3,
     yaw: f32,
-    [left, right]: [f32; 2],
-    half_width: f32,
+    [left, right]: [Vec2; 2],
 ) -> (f32, f32, [f32; 2], f32) {
     let (s, c) = yaw.sin_cos();
     let forward = Vec2::new(s, c);
-    let across = Vec2::new(c, -s) * half_width;
-    let mut sample = |shift: Vec2, station: f32| {
-        let center = actor.xz() + shift + forward * station;
+    let across = Vec2::new(c, -s);
+    let mut sample = |station: Vec2| {
+        let center = actor.xz() + across * station.x + forward * station.y;
         let (y, clear) = surface(exp, cache, center);
         if !clear {
             return (0., 0.);
@@ -48,12 +47,12 @@ pub(crate) fn boots(
         };
         ((y - actor.y).clamp(-0.24, 0.28), slope)
     };
-    let (dy_l, pitch_l) = sample(across, left);
-    let (dy_r, pitch_r) = sample(-across, right);
+    let (dy_l, pitch_l) = sample(left);
+    let (dy_r, pitch_r) = sample(right);
     // A climb puts the leading boot higher without tipping the hips
     // sideways. Remove the longitudinal component before measuring bank.
-    let rise = (left - right) * (pitch_l.tan() + pitch_r.tan()) * 0.5;
-    let bank = ((dy_l - dy_r - rise) / (2. * half_width).max(0.01))
+    let rise = (left.y - right.y) * (pitch_l.tan() + pitch_r.tan()) * 0.5;
+    let bank = ((dy_l - dy_r - rise) / (left.x - right.x).max(0.08))
         .atan()
         .clamp(-0.35, 0.35);
     (dy_l, dy_r, [pitch_l, pitch_r], bank)

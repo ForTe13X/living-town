@@ -334,7 +334,71 @@ def coiled_style(style):
     return "voluminous_afro" in style or "tapered_fade_coils" in style
 
 
-def fit_hair(fields, indices, template, style, lod):
+# Unused interval between the scalp and the first authored card, even
+# after decimation. Each triangle in the fringe touches one tagged root.
+FRINGE_ROOT = 0.109375
+
+
+def _fringe(template, style, lod, head):
+    """Grow small swept locks from the fitted hairline, following the brow."""
+    base, fan = template
+    u, v = base["TEXCOORD_0"].T
+    rim = np.flatnonzero(v > 0.040)
+    rim = rim[np.argsort(u[rim])]
+    # Both resolutions keep the temple and sideburn landmarks at
+    # the same UVs. Sample the same parting and direction on each.
+    cut = int(style.split("_")[1])
+    variant = int(style.endswith("_v1"))
+    rng = np.random.default_rng(cut * 2 + variant)
+    n = (36, 18)[lod]
+    t = (np.arange(n) + rng.uniform(0.17, 0.83, n)) / n
+    x = 0.322 + 0.356 * t
+    line = np.column_stack([np.interp(x, u[rim], p) for p in base["POSITION"][rim].T])
+    outward = _unit(line - SCALP_CENTER)
+    along = _unit(np.cross(outward, [0., 1., 0.]))
+    up = _unit(np.cross(along, outward))
+    front = _smooth((line[:, 2] - 0.062) / 0.052)
+
+    # Cropped, loose and tied styles have different amounts of free
+    # length. Keep the sideburns clear of the cheeks on every cut.
+    loose = cut in (3, 5, 6, 7, 8, 9, 10, 15, 21, 22, 23)
+    depth = (0.003 + (0.011 if loose else 0.006) * front) * rng.uniform(0.42, 1.12, n)
+    reach = (0.010 + 0.010 * front) * rng.uniform(0.67, 1.16, n)
+    part = 0.5 if cut >= 13 else (0.68 if variant else 0.32)
+    sweep = np.tanh((t - part) * 11.) * (0.004 + front * 0.009)
+    sweep += rng.uniform(-0.003, 0.003, n)
+    width = rng.uniform(0.004, 0.009, n) * (1 + lod * 0.66)
+
+    # Project the wide end into the shell and the tips onto the actual
+    # forehead. A flat extrusion can cut through the curved temples.
+    def pair(rise, offset, scale):
+        mid = line + up * rise[:, None] + along * offset[:, None]
+        span = along * (width * scale)[:, None]
+        return np.stack([mid - span, mid + span], axis=1).reshape(-1, 3)
+
+    def project(points, tris, lift):
+        d = _unit(points - SCALP_CENTER)
+        r = _outer_radius(tris, np.tile(SCALP_CENTER, (len(d), 1)), d, closed=False)
+        return SCALP_CENTER + d * (r + lift)[:, None], r
+
+    a, crown = project(pair(reach, -0.65 * sweep, 1.), base["POSITION"][fan], -0.0002)
+    b, brow = project(pair(-depth, 0.35 * sweep, 0.23), head, 0.0036)
+    valid = ((crown > 0) & (brow > 0)).reshape(-1, 2).all(1)
+    p = np.stack([a.reshape(n, 2, 3), b.reshape(n, 2, 3)], axis=1)[valid].reshape(-1, 3)
+    normal = _unit((p - SCALP_CENTER) / np.array([0.081, 0.101, 0.109])**2)
+    across = np.repeat(along[valid], 4, axis=0)
+    tangent = _unit(across - (normal * across).sum(1)[:, None] * normal)
+    uv = np.array([[0.08, FRINGE_ROOT], [0.92, FRINGE_ROOT], [0.19, 0.79], [0.81, 0.79]])
+    faces = np.arange(0, len(p), 4)[:, None, None] + [[0, 1, 2], [2, 1, 3]]
+    return {
+        "POSITION": p,
+        "NORMAL": normal,
+        "TANGENT": np.column_stack([tangent, np.ones(len(p))]),
+        "TEXCOORD_0": np.tile(uv, (len(p) // 4, 1)),
+    }, faces.ravel()
+
+
+def fit_hair(fields, indices, template, style, lod, head):
     """Keep authored locks on long cuts and fit short curls to the new shell."""
     base, fan = template
     tris = indices.reshape(-1, 3)
@@ -342,6 +406,10 @@ def fit_hair(fields, indices, template, style, lod):
     keep = ~root[tris].any(axis=1)
     if not root.any() or not root[tris[~keep]].all():
         raise ValueError("Expected a separate head-bound base in the v3 hair atlas")
+    # Refit only the authored strands. Rebuild the procedural edge so
+    # changes in the head or style never leave duplicate cards behind.
+    fringe_root = fields["TEXCOORD_0"][:, 1] == FRINGE_ROOT
+    keep &= ~fringe_root[tris].any(axis=1)
     if coiled_style(style):
         base, fan = _coils(template, lod, "tapered" in style, style.endswith("_v1"))
         keep[:] = False
@@ -360,6 +428,14 @@ def fit_hair(fields, indices, template, style, lod):
         fitted[name] = np.concatenate([patch, data[strands]])
     _settle_cards(fitted, count, fan)
     faces = np.concatenate([fan.ravel(), remap.ravel() + count])
+    if not coiled_style(style) and "buzz_crop" not in style:
+        edge, edge_faces = _fringe(template, style, lod, head)
+        faces = np.concatenate([faces, edge_faces + len(fitted["POSITION"])])
+        for name, data in fitted.items():
+            extra = edge.get(name)
+            if extra is None:
+                extra = np.broadcast_to(data[0], (len(edge["POSITION"]), data.shape[1]))
+            fitted[name] = np.concatenate([data, extra.astype(data.dtype, copy=False)])
     if faces.max() > np.iinfo(indices.dtype).max:
         raise ValueError("Hair exceeds the source index format")
     return fitted, faces.astype(indices.dtype)

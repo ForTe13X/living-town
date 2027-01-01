@@ -426,10 +426,10 @@
       "skeleton": "cc0_human_72",
       "joint_count": 72,
       "mesh_count": 100,
-      "vertex_count": 82688,
-      "triangle_count": 80652,
+      "vertex_count": 87472,
+      "triangle_count": 83044,
       "max_triangles": 95000,
-      "sha256": "9e2d52bd58e9781b97dda6cfffa4f0e4d2c737c20cbb97a57f874469eb1c940a"
+      "sha256": "248d08986e4353ee91ac247890ccd424388e73a0db70e1c98c7809e64bf28f5e"
     },
     "lod1": {
       "asset_path": "kits/characters/modular_wardrobe_v3_lod1.glb",
@@ -437,10 +437,10 @@
       "skeleton": "cc0_human_38",
       "joint_count": 38,
       "mesh_count": 100,
-      "vertex_count": 36669,
-      "triangle_count": 28506,
+      "vertex_count": 38757,
+      "triangle_count": 29550,
       "max_triangles": 36000,
-      "sha256": "d7113f4c111e849d733bac61de092ff0bc497a12bf632ee5f85cb431154fa654"
+      "sha256": "7f009d779e9f6a9e35626676ae7ba535511059125c7a0db2e724c3cf7ad50b2a"
     },
     "slots": [
       {

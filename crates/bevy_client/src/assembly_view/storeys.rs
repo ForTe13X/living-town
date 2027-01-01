@@ -29,7 +29,7 @@ mod mill_sight;
 pub(crate) use mill_sight::install as install_mill_sight;
 
 const SLAB: f32 = 0.14;
-const TREADS_PER_TILE: usize = 4;
+use super::stairwell::PER_TILE as TREADS_PER_TILE;
 
 /// The signed vertical distance between the ground and a storey's floor.
 pub(crate) fn storey_elevation(kind: BuildingKind, level: i8) -> f32 {
@@ -1550,7 +1550,6 @@ fn assemble_flight(
     let upper = storey_elevation(kind, flight.upper.level) + FLOOR;
     let tread_count = flight.treads.len() * TREADS_PER_TILE;
     let tread_depth = 1.0 / TREADS_PER_TILE as f32;
-    let rise = (upper - lower) / tread_count as f32;
     let first = ground(flight.treads[0]) - origin - direction * 0.5;
     let finish = if let Some(skin) = common {
         skin.stair_riser()
@@ -1566,16 +1565,8 @@ fn assemble_flight(
     let mut last_top = lower;
     for index in 0..tread_count {
         let at = first + direction * (tread_depth * (index as f32 + 0.5));
-        let top = if kind == BuildingKind::Hotel {
-            lower
-                + (upper - lower)
-                    * sandbox_world::compat_math::flight_rise(
-                        (index as f32 + 0.5) / tread_count as f32,
-                        true,
-                    )
-        } else {
-            lower + (index + 1) as f32 * rise
-        };
+        let top =
+            lower + (upper - lower) * super::stairwell::tread_height(kind, index, tread_count);
         let riser_height = top - last_top + 0.055;
         last_top = top;
         mesh.surface_oriented_box(
@@ -1603,22 +1594,20 @@ fn assemble_flight(
             Surface::Oak,
         );
     }
-    for side in [-0.42, 0.42] {
+    use super::stairwell::{Stringer, TOP, WIDTH};
+    for side in [-WIDTH, WIDTH] {
         let low = first + across * side + Vec3::Y * lower;
         let high = low + direction * (tread_count as f32 * tread_depth) + Vec3::Y * (upper - lower);
-        rail_segment(mesh, low, high, 0.09, trim);
-        rail_segment(
-            mesh,
-            low + Vec3::Y * 0.72,
-            high + Vec3::Y * 0.72,
-            0.054,
-            trim,
-        );
-        for t in [0.0, 0.5, 1.0] {
-            let at = low.lerp(high, t);
+        let line = Stringer { low, high, kind };
+        for (a, b) in line.segments() {
+            rail_segment(mesh, a, b, 0.09, trim);
+            rail_segment(mesh, a + Vec3::Y * TOP, b + Vec3::Y * TOP, 0.054, trim);
+        }
+        for t in [0.0, 0.5, 1.] {
+            let at = line.at(t);
             mesh.surface_box(
-                at + Vec3::Y * 0.36,
-                Vec3::new(0.065, 0.72, 0.065),
+                at + Vec3::Y * (TOP * 0.5),
+                Vec3::new(0.065, TOP, 0.065),
                 trim,
                 Surface::Oak,
             );

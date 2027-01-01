@@ -136,6 +136,21 @@ pub(crate) fn route_attention(speed: f32, rate: f32, stairs: bool) -> Option<Vec
     Some(Vec2::new(lead, pitch) * (speed / 0.75).min(1.))
 }
 
+/// Attend to the path of the next footfalls. On the descent the
+/// next landing is lower in the field of view. Release the target as
+/// the last board comes underfoot, before its bearing becomes noisy.
+pub(crate) fn stair_attention(local: Vec3) -> Attention {
+    let run = local.x.hypot(local.z);
+    let slope = local.y.atan2(run.max(0.20));
+    let yaw = local.x.atan2(local.z.max(0.16)).clamp(-0.66, 0.66);
+    let pitch = (-0.37 + 0.30 * slope).clamp(-0.62, -0.17);
+    let angle = Vec2::new(yaw, pitch) * (run / 0.22).min(1.);
+    Attention {
+        head: angle * 0.62,
+        eyes: angle * 0.38,
+    }
+}
+
 pub(crate) fn settle(current: Vec2, goal: Vec2, dt: f32, eye: bool) -> Vec2 {
     let rate = if eye { 25.0 } else { 7.0 };
     current.lerp(goal, 1.0 - (-rate * dt.clamp(0.0, 0.1)).exp())
@@ -214,6 +229,14 @@ mod tests {
         let run = route_attention(4., 0., false).unwrap();
         assert!(flat.x > 0. && steps.x == -flat.x && run.x == 0.);
         assert!(steps.y < flat.y && flat.y < run.y && run.y < 0.);
+
+        let up = stair_attention(Vec3::new(-0.38, 0.35, 0.55));
+        let down = stair_attention(Vec3::new(0.38, -0.35, 0.55));
+        assert!(down.head.y < up.head.y && up.head.y < 0.);
+        assert!(down.eyes.y < up.eyes.y && up.eyes.y < 0.);
+        assert!(down.head.x > 0. && up.head.x == -down.head.x);
+        assert!(down.eyes.x > 0. && up.eyes.x == -down.eyes.x);
+        assert_eq!(stair_attention(Vec3::ZERO), Attention::default());
     }
 
     #[test]

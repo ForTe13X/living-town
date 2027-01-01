@@ -6,6 +6,55 @@ use crate::assembly_view::{body_contact_for, station_pose_for};
 use bevy::prelude::*;
 use sandbox_world::{Sandbox, agents::AgentId, site_cast_sim::ActorPosture};
 
+/// A fitted interaction owns both hands from approach through release.
+/// Sample once for the explorer and pass that decision on to the skin.
+/// Generic gestures (for example shopping during a food collection)
+/// would otherwise take over again halfway through the return stroke.
+#[derive(Clone, Copy)]
+pub(super) enum Interaction {
+    Bed(crate::assembly_view::BedMotion),
+    Station(crate::assembly_view::StationPose),
+    Meal(crate::assembly_view::Eating),
+    Stock(super::shelf_reach::ShelfContact),
+}
+
+impl Interaction {
+    pub(super) fn routine(world: &Sandbox) -> Option<Self> {
+        let id = world.active_protagonist_id();
+        crate::assembly_view::bed_motion(world, id)
+            .map(Self::Bed)
+            .or_else(|| station_pose_for(world, id).map(Self::Station))
+            .or_else(|| crate::assembly_view::eating_for(world, id).map(Self::Meal))
+    }
+
+    pub(super) fn player(expedition: &super::Expedition) -> Option<Self> {
+        Self::routine(&expedition.world).or_else(|| {
+            expedition
+                .shelf_reach
+                .as_ref()?
+                .contact(&expedition.world)
+                .map(Self::Stock)
+        })
+    }
+
+    pub(super) fn station(self) -> Option<crate::assembly_view::StationPose> {
+        match self {
+            Self::Station(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply(self, pose: &mut PlayerCc0Pose) {
+        match self {
+            Self::Bed(bed) => operator::recline(pose, bed, 1.),
+            Self::Station(s) => operator::operate(pose, s),
+            Self::Meal(meal) => operator::dine(pose, meal, 1.),
+            Self::Stock(hand) => operator::reach_unit(pose, hand),
+        }
+        pose.contact_driven = true;
+    }
+}
+
 pub(crate) fn resident_pose(
     world: &Sandbox,
     id: AgentId,

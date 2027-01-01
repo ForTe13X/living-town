@@ -2135,6 +2135,8 @@ def refit_wardrobe(path: Path, lod: int, *, hair_only=False) -> dict[str, int | 
     skin = read_accessor(body, blob, head["attributes"]["POSITION"])
     faces = read_accessor(body, blob, head["indices"])
     templates = {rounded: hair_base(lod, skin, faces, rounded=rounded) for rounded in (True, False)}
+    head_tris = skin[faces.reshape(-1, 3)]
+    head_tris = head_tris[head_tris[:, :, 1].max(axis=1) > 1.575].astype(float)
     new_shapes = []
     if lod == 0:
         names = body["meshes"][0]["extras"]["targetNames"]
@@ -2166,7 +2168,7 @@ def refit_wardrobe(path: Path, lod: int, *, hair_only=False) -> dict[str, int | 
             style = mesh["name"]
             rounded = coiled_style(style)
             template = templates[rounded]
-            fitted, faces = fit_hair(fields, read_accessor(doc, data, idx), template, style, lod)
+            fitted, faces = fit_hair(fields, read_accessor(doc, data, idx), template, style, lod, head_tris)
             if lod == 0:
                 shapes = hair_shapes(fitted["POSITION"], template, shells[rounded])
                 # A refit reuses the existing target accessors. A full

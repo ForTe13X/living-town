@@ -1,5 +1,11 @@
 use super::{Joint, Quat, Transform, Vec3};
-use sandbox_world::{Sandbox, agents::AgentId, stock::StockContainer};
+use crate::footfall_audio::Cue;
+use sandbox_world::{
+    Sandbox,
+    agents::AgentId,
+    interaction_fx::{InteractionVerb, SkuInteractionEvent},
+    stock::{ItemKind, StockContainer},
+};
 use worldgen::storeys::StoreyPosition;
 
 /// A hand goal on an ordinary display, in metres relative to the actor's
@@ -41,20 +47,31 @@ pub(crate) struct ShelfReach {
     tick: u64,
     phase: f32,
     grip: Vec3,
-    roll: Option<Transform>,
     before: StockContainer,
     revision: u64,
-    contact_ticks: Option<f32>,
-    // Paid, close-view pickup runs in real play time even at 4x / 16x.
-    // The stock and payment have already committed in the simulation.
-    pickup_seconds: Option<f32>,
+    motion: Motion,
+}
+
+enum Motion {
+    Display {
+        pending: Option<Cue>,
+        purchase: Option<ItemKind>,
+    },
+    // A paid close-up runs in real time even at 4x / 16x.
+    Loaf {
+        roll: Transform,
+        seconds: f32,
+    },
+    Mounted {
+        contact_ticks: f32,
+    },
 }
 
 impl ShelfReach {
     const DISPLAY_TICKS: f32 = 0.87;
     pub(crate) const DURATION: f32 = sandbox_world::WORLD_TICK.as_secs_f32() * Self::DISPLAY_TICKS;
 
-    pub(crate) fn new(world: &Sandbox, grip: Vec3, before: &StockContainer) -> Self {
+    fn new(world: &Sandbox, grip: Vec3, before: &StockContainer, motion: Motion) -> Self {
         Self {
             actor: world.active_protagonist_id(),
             stand: StoreyPosition {
@@ -64,32 +81,64 @@ impl ShelfReach {
             tick: world.inhabitant_tick(),
             phase: world.tick_fraction(),
             grip,
-            roll: None,
+            motion,
             before: before.clone(),
             revision: world.stock_revision(),
-            contact_ticks: None,
-            pickup_seconds: None,
         }
     }
 
-    pub(crate) fn purchase(
+    pub(crate) fn display(
         world: &Sandbox,
-        placement: Transform,
+        grip: Vec3,
         before: &StockContainer,
-        perspective: bool,
+        cue: Cue,
+        purchase: Option<ItemKind>,
     ) -> Self {
-        Self {
-            pickup_seconds: perspective.then_some(0.),
-            roll: perspective.then_some(placement),
-            ..Self::new(world, placement.translation, before)
-        }
+        Self::new(
+            world,
+            grip,
+            before,
+            Motion::Display {
+                pending: Some(cue),
+                purchase,
+            },
+        )
+    }
+
+    pub(crate) fn close_pickup(world: &Sandbox, roll: Transform, before: &StockContainer) -> Self {
+        Self::new(
+            world,
+            roll.translation,
+            before,
+            Motion::Loaf { roll, seconds: 0. },
+        )
+    }
+
+    /// A physical reach takes the place of the generic checkout gesture
+    /// and sound for this exact receipt. Leave all other shoppers alone.
+    pub(crate) fn presents(&self, event: SkuInteractionEvent) -> bool {
+        let item = match self.motion {
+            Motion::Display {
+                purchase: Some(item),
+                ..
+            } => item,
+            Motion::Loaf { .. } => ItemKind::Bread,
+            _ => return false,
+        };
+        event.verb == InteractionVerb::Purchase
+            && event.actor == self.actor
+            && event.target_actor.is_none()
+            && !event.settled_service
+            && event.tick == self.tick
+            && event.pos == self.before.at
+            && event.item == Some(item)
     }
 
     pub(crate) fn finish_pickup(&mut self, world: &Sandbox, dt: f32) -> bool {
-        let Some(t) = &mut self.pickup_seconds else {
+        let Motion::Loaf { seconds, .. } = &mut self.motion else {
             return false;
         };
-        *t += dt.clamp(0., 0.25);
+        *seconds += dt.clamp(0., 0.25);
         self.presentation(world).is_none()
     }
 
@@ -108,13 +157,11 @@ impl ShelfReach {
     /// another action at the original deadline. Moving or changing level
     /// releases both hands immediately, including during that last motion.
     pub(crate) fn presentation(&self, world: &Sandbox) -> Option<(Transform, f32)> {
-        let roll = self.roll?;
-        let t = self.pickup_seconds? / Self::PICKUP_DURATION;
-        if t >= 1.38
-            || self.actor != world.active_protagonist_id()
-            || self.stand.point != world.player()
-            || self.stand.level != world.player_level()
-        {
+        let Motion::Loaf { roll, seconds } = self.motion else {
+            return None;
+        };
+        let t = seconds / Self::PICKUP_DURATION;
+        if t >= 1.38 || !self.at_stand(world) {
             return None;
         }
         // A change of display can invalidate a pending reach. Once lifted,
@@ -128,37 +175,59 @@ impl ShelfReach {
         before: &StockContainer,
         contact_ticks: f32,
     ) -> Self {
-        Self {
-            contact_ticks: Some(contact_ticks),
-            ..Self::new(world, grip, before)
+        Self::new(world, grip, before, Motion::Mounted { contact_ticks })
+    }
+
+    fn at_stand(&self, world: &Sandbox) -> bool {
+        self.actor == world.active_protagonist_id()
+            && self.stand.point == world.player()
+            && self.stand.level == world.player_level()
+    }
+
+    fn progress(&self, world: &Sandbox) -> Option<f32> {
+        if !self.at_stand(world) {
+            return None;
         }
+        let duration = match self.motion {
+            Motion::Loaf { seconds, .. } => return Some(seconds / Self::PICKUP_DURATION),
+            Motion::Display { .. } => Self::DISPLAY_TICKS,
+            Motion::Mounted { contact_ticks } => contact_ticks + 0.36,
+        };
+        let ticks = world.inhabitant_tick().checked_sub(self.tick)?;
+        Some((ticks as f32 + world.tick_fraction() - self.phase) / duration)
     }
 
     fn fraction(&self, world: &Sandbox) -> Option<f32> {
-        if self.actor != world.active_protagonist_id()
-            || self.stand.point != world.player()
-            || self.stand.level != world.player_level()
-        {
+        self.progress(world).filter(|t| (0.0..1.0).contains(t))
+    }
+
+    /// Sound once when the displayed stock changes hands. A fast clock
+    /// can step over the entire hold. Losing the target cancels the cue.
+    pub(crate) fn take_touch(&mut self, world: &Sandbox) -> Option<(Cue, Vec3)> {
+        let Motion::Display {
+            pending: Some(cue),
+            purchase,
+        } = self.motion
+        else {
+            return None;
+        };
+        let progress = self
+            .progress(world)
+            .filter(|_| self.revision == world.stock_revision());
+        if progress.is_some_and(|t| t < Self::CONTACT) {
             return None;
         }
-        if let Some(age) = self.pickup_seconds {
-            return (age < Self::PICKUP_DURATION).then_some(age / Self::PICKUP_DURATION);
-        }
-        let ticks = world.inhabitant_tick().checked_sub(self.tick)?;
-        let duration = self
-            .contact_ticks
-            .map_or(Self::DISPLAY_TICKS, |until| until + 0.36);
-        if ticks > duration.ceil() as u64 {
-            return None;
-        }
-        let t = (ticks as f32 + world.tick_fraction() - self.phase) / duration;
-        (0.0..1.0).contains(&t).then_some(t)
+        self.motion = Motion::Display {
+            pending: None,
+            purchase,
+        };
+        progress.map(|_| (cue, self.grip))
     }
 
     /// Show the previous display until the hand reaches its grip. A second
     /// stock mutation or movement immediately releases the short presentation hold.
     pub(crate) fn before_contact(&self, world: &Sandbox) -> Option<&StockContainer> {
-        (self.contact_ticks.is_none()
+        (!matches!(self.motion, Motion::Mounted { .. })
             && self.revision == world.stock_revision()
             && self.fraction(world)? < Self::CONTACT)
             .then_some(&self.before)
@@ -170,9 +239,7 @@ impl ShelfReach {
 
     pub(crate) fn contact(&self, world: &Sandbox) -> Option<ShelfContact> {
         // Wall work and close-view purchases have their own timings and grips.
-        if self.contact_ticks.is_some()
-            || self.pickup_seconds.is_some()
-            || self.revision != world.stock_revision()
+        if !matches!(self.motion, Motion::Display { .. }) || self.revision != world.stock_revision()
         {
             return None;
         }
@@ -187,7 +254,10 @@ impl ShelfReach {
 
     pub(super) fn pose(&self, world: &Sandbox) -> Option<Pose> {
         let t = self.fraction(world)?;
-        if let Some(until) = self.contact_ticks {
+        if let Motion::Mounted {
+            contact_ticks: until,
+        } = self.motion
+        {
             let contact = until / (until + 0.36);
             let amount = if t < contact {
                 t / contact

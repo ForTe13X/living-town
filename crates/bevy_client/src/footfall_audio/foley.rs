@@ -156,6 +156,24 @@ pub(super) fn kitchen(part: super::Kitchen) -> Vec<i16> {
     take(BANK, FRAMES, part as usize)
 }
 
+/// Same order as handled_goods in the offline edit. The first five
+/// sounds are independent. The sixth adds a landing to the same lift.
+pub(super) fn handling(cue: Cue) -> Option<Vec<i16>> {
+    const TAKES: [Cue; 6] = [
+        Cue::BagRustle,
+        Cue::ClothRustle,
+        Cue::PageTurn,
+        Cue::PaperUnwrapCrunch,
+        Cue::ShelfHandling,
+        Cue::ShelfToBag,
+    ];
+    const FRAMES: usize = 13_440;
+    const BANK: &[u8; WAV + 2 * FRAMES * TAKES.len()] =
+        include_bytes!("../../../../assets/foley/handling.wav");
+    let slot = TAKES.iter().position(|&take| take == cue)?;
+    Some(take(BANK, FRAMES, slot))
+}
+
 /// Equal-power handles on the 560 ms pan and water takes overlap for 160 ms.
 pub(super) struct SectionClock(f64);
 

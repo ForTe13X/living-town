@@ -2929,25 +2929,8 @@ mod tests {
         let pos = ground(shelf.point) - ground(chunk.origin()) + Vec3::Y * FLOOR;
         for id in ["coastal", "survey"] {
             let mut assets = ViewAssets {
-                prints: default(),
-                dressing_index: default(),
-                street_vehicles: Default::default(),
-                emergency: Default::default(),
-                tract_trade: Default::default(),
-                highstreet: Default::default(),
-                works_loading: Default::default(),
-                market_receiving: market_receiving::Models::test_assets(),
-                preserves: Default::default(),
-                gallery_exteriors: Default::default(),
-                kit: Kit::builtin(id).unwrap(),
-                panes: Default::default(),
-                hotel_diffuser: Handle::default(),
-                lamp_bulb: Handle::default(),
-                sku_atlas_material: Handle::default(),
-                xpbd_awning_materials: Default::default(),
-                live: None,
-                material: Handle::default(),
-                models: Vec::new(),
+                kit: Kit::builtin(id).expect("built-in test kit"),
+                ..ViewAssets::for_tests()
             };
             let legacy = BuildingGeometry::assemble(
                 &plan,

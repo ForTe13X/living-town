@@ -1505,6 +1505,61 @@ impl Plugin for AssemblyViewPlugin {
 }
 
 #[cfg(test)]
+mod town_survey {
+    use sandbox_world::{Sandbox, WorldSource};
+    use std::sync::{Arc, OnceLock};
+    use worldgen::Point;
+    use worldgen::regional::{
+        NonGridBuilding, NonGridInteriorFixtures, PCG_V3_REGION_GENERATOR_VERSION, ParcelUse,
+        RegionalWorld,
+    };
+
+    // Only the immutable generator lives for the duration of the test
+    // binary. Each camera, shop or lighting visit gets a fresh simulation.
+    pub(super) fn source() -> &'static Arc<WorldSource> {
+        static TOWN: OnceLock<Arc<WorldSource>> = OnceLock::new();
+        TOWN.get_or_init(|| {
+            let region = RegionalWorld::with_version(42, PCG_V3_REGION_GENERATOR_VERSION)
+                .expect("v400 regional world");
+            Arc::new(WorldSource::Region(Box::new(region)))
+        })
+    }
+
+    pub(super) fn region() -> &'static RegionalWorld {
+        let WorldSource::Region(region) = source().as_ref() else {
+            unreachable!()
+        };
+        region
+    }
+
+    pub(super) fn at(point: Point) -> Sandbox {
+        Sandbox::from_source_at(source().clone(), point)
+            .unwrap_or_else(|| panic!("unwalkable start at {point:?}"))
+    }
+
+    pub(super) fn entrances() -> impl Iterator<Item = (NonGridBuilding, NonGridInteriorFixtures)> {
+        let region = region();
+        region
+            .non_grid_towns()
+            .iter()
+            .flat_map(|town| &town.buildings)
+            .copied()
+            .filter_map(|b| {
+                if b.use_kind == ParcelUse::PocketPark
+                    || region
+                        .non_grid_building_at_door_or_interior(b.approach_world)
+                        .is_some()
+                {
+                    return None;
+                }
+                let fixtures = region.non_grid_interior_fixtures(b.id)?;
+                let hit = region.non_grid_building_at_door_or_interior(fixtures.entry)?;
+                (hit.id == b.id).then_some((b, fixtures))
+            })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1706,27 +1761,7 @@ mod tests {
         app.add_systems(
             Startup,
             |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
-                let assets = ViewAssets {
-                    prints: default(),
-                    dressing_index: default(),
-                    street_vehicles: Default::default(),
-                    emergency: Default::default(),
-                    tract_trade: Default::default(),
-                    highstreet: Default::default(),
-                    works_loading: Default::default(),
-                    market_receiving: market_receiving::Models::test_assets(),
-                    preserves: Default::default(),
-                    gallery_exteriors: Default::default(),
-                    panes: Default::default(),
-                    hotel_diffuser: Handle::default(),
-                    lamp_bulb: Handle::default(),
-                    sku_atlas_material: Handle::default(),
-                    xpbd_awning_materials: Default::default(),
-                    kit: Kit::default(),
-                    material: Handle::default(),
-                    live: None,
-                    models: Vec::new(),
-                };
+                let assets = ViewAssets::for_tests();
                 let id = Point::new(-1, -2);
                 for point in [Point::new(-1, -2), Point::new(0, -2)] {
                     let origin = ground(point.chunk().origin());
@@ -1965,34 +2000,10 @@ mod tests {
 
     #[test]
     fn update_cutaway_hides_active_non_grid_shell_and_restores_on_exit() {
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
-        let (bldg, fixtures) = region
-            .non_grid_towns()
-            .iter()
-            .flat_map(|t| t.buildings.iter())
-            .copied()
-            .find_map(|b| {
-                if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
-                    return None;
-                }
-                if region
-                    .non_grid_building_at_door_or_interior(b.approach_world)
-                    .is_some()
-                {
-                    return None;
-                }
-                let fx = region.non_grid_interior_fixtures(b.id)?;
-                let entry_matches = region
-                    .non_grid_building_at_door_or_interior(fx.entry)
-                    .is_some_and(|hit| hit.id == b.id);
-                entry_matches.then_some((b, fx))
-            })
-            .expect("v400 non-grid building");
-
-        let world = Sandbox::from_region_at(region, bldg.approach_world)
-            .expect("sandbox at outdoor approach");
+        let (bldg, fixtures) = crate::assembly_view::town_survey::entrances()
+            .next()
+            .expect("outdoor approach with an entrance");
+        let world = crate::assembly_view::town_survey::at(bldg.approach_world);
         let mut app = App::new();
         app.insert_resource(crate::Expedition::test_instance(world))
             .init_resource::<ForegroundCutaway>()

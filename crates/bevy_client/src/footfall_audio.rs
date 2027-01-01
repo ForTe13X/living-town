@@ -757,38 +757,6 @@ fn upsample_2x(src: &[i16]) -> Vec<i16> {
     out
 }
 
-// A moving fold has a sustained body. A train of short impact attacks
-// sounds like taps, especially with the first room reflection. Sweep two
-// low passes with pressure, then subtract the slower movement. Drive the
-// grain envelope from the same fibres as the sound so they move together.
-fn friction(out: &mut [i32], strokes: &[(u32, usize, usize, f32, f32)]) {
-    const MS: usize = RATE as usize / 1000;
-    for &(mut seed, start, length, brightness, level) in strokes {
-        let (mut fast, mut body, mut bass, mut texture) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-        let len = length * MS;
-        let from = start * MS;
-        let end = from.saturating_add(len).min(out.len());
-        if from >= end {
-            continue;
-        }
-        let denom = (end - from).saturating_sub(1).max(1) as f32;
-        for (i, sample) in out[from..end].iter_mut().enumerate() {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let white = (seed >> 16) as f32 - 32768.0;
-            let t = i as f32 / denom;
-            let h = (t / 0.35).min((1.0 - t) / 0.65);
-            let pressure = h * h * (3.0 - 2.0 * h);
-            let k = brightness * (0.66 + 0.34 * pressure);
-            fast += k * (white - fast);
-            body += k * (fast - body);
-            bass += 0.26 * k * (body - bass);
-            texture += 0.004 * (white - texture);
-            let grain = 0.58 + (texture.abs() * 0.00055).min(1.25);
-            *sample += ((body - bass) * level * pressure * grain) as i32;
-        }
-    }
-}
-
 fn synthesize(cue: Cue) -> Vec<i16> {
     match cue {
         Cue::Step {
@@ -810,6 +778,9 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             return shoe;
         }
         _ => {}
+    }
+    if let Some(pcm) = foley::handling(cue) {
+        return pcm;
     }
     if let Cue::Broadcast(station, gain) = cue {
         return super::television::station_audio(station, gain);
@@ -845,9 +816,7 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 15000
             } else if matches!(
                 cue,
-                Cue::ShelfToBag
-                    | Cue::ShelfHandling
-                    | Cue::Curtain { .. }
+                Cue::Curtain { .. }
                     | Cue::AlarmChime
                     | Cue::TradeChime
                     | Cue::BottleFizzPour
@@ -860,9 +829,7 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 Cue::Stretcher { .. }
                     | Cue::Stairs
                     | Cue::MetalStairs
-                    | Cue::ClothRustle
                     | Cue::DialogueMurmur
-                    | Cue::PaperUnwrapCrunch
                     | Cue::UmbrellaOpenSnap
                     | Cue::MetalToolClink
                     | Cue::SwitchClickHum
@@ -1021,6 +988,12 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         | Cue::Close
         | Cue::Wash(_)
         | Cue::Kitchen(_)
+        | Cue::ClothRustle
+        | Cue::PageTurn
+        | Cue::PaperUnwrapCrunch
+        | Cue::BagRustle
+        | Cue::ShelfHandling
+        | Cue::ShelfToBag
         | Cue::PanSizzle
         | Cue::CutleryClink
         | Cue::Ambience(..) => {
@@ -1076,42 +1049,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             impact(&mut out, 0, 1320, 192, 16, 68);
             impact(&mut out, 170, 1100, 511, 9, 57);
             impact(&mut out, 990, 1690, 279, 11, 89);
-        }
-        // Seed, onset and length in milliseconds, filter coefficient, gain.
-        // Brief irregular creases over the longer fold of the paper.
-        Cue::BagRustle => friction(
-            &mut out,
-            &[
-                (110, 0, 156, 0.158, 0.15),
-                (120, 18, 75, 0.42, 0.055),
-                (4, 38, 12, 0.74, 0.055),
-                (192, 53, 37, 0.57, 0.044),
-                (787, 69, 9, 0.5, 0.083),
-                (212, 81, 123, 0.28, 0.08),
-                (283, 86, 23, 0.43, 0.076),
-                (94, 127, 23, 0.6, 0.048),
-                (225, 149, 49, 0.41, 0.04),
-            ],
-        ),
-        Cue::ShelfToBag | Cue::ShelfHandling => {
-            // The hand takes the load, then slides away. Only a unit
-            // stowed in the bag makes the final impact.
-            friction(
-                &mut out,
-                &[
-                    (143, 0, 117, 0.053, 0.298),
-                    (178, 6, 194, 0.18, 0.137),
-                    (237, 20, 87, 0.041, 0.32),
-                    (239, 76, 210, 0.12, 0.114),
-                    (961, 77, 34, 0.4, 0.043),
-                    (24, 146, 50, 0.4, 0.039),
-                    (316, 185, 142, 0.23, 0.045),
-                ],
-            );
-            if cue == Cue::ShelfToBag {
-                impact(&mut out, STOW_ONSET, 2080, 112, 15, 66);
-                impact(&mut out, STOW_ONSET + 200, 1240, 455, 9, 90);
-            }
         }
         Cue::LiftPlanter | Cue::SetPlanter => {
             let (first, second) = if cue == Cue::LiftPlanter {
@@ -1230,18 +1167,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 *s += (lp as f32 * 0.11 * env) as i32;
             }
         }
-        // Broad, darker sleeve sweep with a weaker trailing stroke.
-        Cue::ClothRustle => friction(
-            &mut out,
-            &[
-                (218, 0, 286, 0.12, 0.121),
-                (319, 49, 186, 0.19, 0.047),
-                (687, 176, 183, 0.066, 0.09),
-            ],
-        ),
-        Cue::PageTurn => {
-            impact(&mut out, 0, 3_600, 480, 14, 94);
-        }
         Cue::HandheldBlip => {
             impact(&mut out, 0, 1_200, 880, 13, 6);
             impact(&mut out, 1_450, 1_400, 1_175, 13, 6);
@@ -1290,24 +1215,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 let glug_mod = (t * 11.5 * std::f32::consts::TAU).sin().max(0.0);
                 let glug = glug_ph.sin() * glug_mod * win * 1_900.0;
                 *s = (pop + fizz + glug) as i32;
-            }
-        }
-        Cue::PaperUnwrapCrunch => {
-            // Crisp kraft paper crinkle bursts + subtle bite transient.
-            let len = out.len();
-            let mut rng = 0x7A42_C903_u32;
-            let mut prev = 0.0_f32;
-            for (i, s) in out.iter_mut().enumerate() {
-                let u = i as f32 / len.max(1) as f32;
-                let t = i as f32 / RATE as f32;
-                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
-                let crisp = white - 0.72 * prev;
-                prev = white;
-                let win = (u * std::f32::consts::PI).sin();
-                let burst = ((t * 19.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5).powi(2);
-                let crunch = crisp * (0.35 + 0.65 * burst) * win * 4_600.0;
-                *s = crunch as i32;
             }
         }
         Cue::SoapLatherBubbles => {
@@ -2868,10 +2775,19 @@ impl LivingSoundscape {
         let foley_due = self
             .last_foley_tick
             .is_none_or(|prev| tick.saturating_sub(prev) >= 2);
-        if (atomic_changed || foley_due)
-            && let Some(cue) = action.cue(atomic_changed)
-        {
-            // Ordinary interaction already queues its first cue on the input frame.
+        let task = (atomic_changed || foley_due)
+            .then(|| action.cue(atomic_changed))
+            .flatten();
+        let channel = media
+            .filter(|_| media != self.last_media || foley_due)
+            .and_then(|ch| match ch {
+                MediaChannel::Reading(_) => Some(Cue::PageTurn),
+                MediaChannel::HandheldGame(_) => Some(Cue::HandheldBlip),
+                _ => None,
+            });
+        // An input, its task and its media channel may describe one
+        // page turn. Keep other sounds that share the same tick.
+        for cue in [task, channel].into_iter().flatten() {
             if !expedition.sounds.iter().any(|s| s.cue == cue) {
                 super::sound(expedition, cue);
             }
@@ -2879,21 +2795,6 @@ impl LivingSoundscape {
         }
         self.last_atomic = atomic;
         self.last_atomic_code = effective_code;
-
-        let media_changed = media != self.last_media;
-        if (media_changed || foley_due)
-            && let Some(ch) = media
-        {
-            let cue = match ch {
-                MediaChannel::Reading(_) => Some(Cue::PageTurn),
-                MediaChannel::HandheldGame(_) => Some(Cue::HandheldBlip),
-                _ => None,
-            };
-            if let Some(cue) = cue {
-                super::sound(expedition, cue);
-                self.last_foley_tick = Some(tick);
-            }
-        }
         self.last_media = media;
 
         if let Some(cue) = self.air.listen(&expedition.world, now_s) {
@@ -3725,6 +3626,19 @@ pub(crate) fn dispatch(
         .agent_fixture_use(expedition.world.active_protagonist_id());
     explicit_spatial.extend(soundscape.water.listen(&expedition, user, now_s));
     explicit_spatial.extend(soundscape.kitchen.listen(&expedition, user, now_s));
+    let exp = &mut *expedition;
+    if let Some((cue, grip)) = exp
+        .shelf_reach
+        .as_mut()
+        .and_then(|reach| reach.take_touch(&exp.world))
+    {
+        explicit_spatial.push(SpatialInteractionCue {
+            cue,
+            world_pos: crate::ground_rel(exp.world.player(), exp.render_origin) + grip,
+            enclosure: exp.world.is_indoors().then_some(0.74),
+            transmission: 1.,
+        });
+    }
     if let Some(events) = interaction_cues.as_deref() {
         for ev in interaction_cursor.read(events) {
             explicit_spatial.push(*ev);
@@ -4336,12 +4250,19 @@ mod tests {
         let paper = brightness(Cue::BagRustle);
         let cloth = brightness(Cue::ClothRustle);
         let hands = brightness(Cue::ShelfHandling);
+        assert!(brightness(Cue::PageTurn) > cloth && brightness(Cue::PaperUnwrapCrunch) > cloth);
         assert!(paper > 3.0 * cloth && paper > 3.0 * hands);
         let stow = Cue::ShelfToBag.samples();
         let lift = Cue::ShelfHandling.samples();
-        let late = 8680 * RATE_SCALE;
+        let late = STOW_ONSET * RATE_SCALE;
         assert_eq!(&stow[..late], &lift[..late]);
-        assert_ne!(&stow[late..], &lift[late..]);
+        assert!(lift[late..].iter().all(|&n| n == 0));
+        let hit = stow[late..late + RATE as usize / 20]
+            .iter()
+            .map(|n| n.unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(hit > 1000);
     }
 
     #[test]

@@ -16,17 +16,87 @@ pub(crate) const SPINE: [Vec3; 5] = [
 
 type Delta = (Vec3, Quat, bool);
 
-pub(super) fn joint(role: Bone, short_back: bool, evaluate: impl Fn(Bone) -> Delta) -> Delta {
-    let (offset, rotation, world) = evaluate(role);
-    if !short_back || role != Bone::ChestOrSpine2 {
-        return (offset, rotation, world);
+// Mirrored CC0 bind axes. Both arms carry a slight lateral angle at
+// the elbow. Use the same frames for skinning and contact geometry.
+pub(crate) fn forearm_bind(right: bool) -> Quat {
+    let sign = if right { 1. } else { -1. };
+    Quat::from_xyzw(0.0372066, sign * 0.00004385, sign * 0.00118015, 0.9993069).normalize()
+}
+
+pub(crate) fn hand_bind(right: bool) -> Quat {
+    let sign = if right { 1. } else { -1. };
+    Quat::from_xyzw(0.049248, sign * 0.002458, sign * 0.019768, 0.998588).normalize()
+}
+
+// Split rotation about the shaft (+Y) after inertial blending. At a
+// half turn the sign is ambiguous. Ease out before the shortest arc
+// changes side, including the singular case of a reversed limb.
+fn share(q: Quat, fraction: f32) -> Quat {
+    let c = q.w.abs();
+    let fade = (3. * c).min(1.);
+    if fade == 0. {
+        return Quat::IDENTITY;
     }
-    let lower = evaluate(Bone::Spine1).1;
-    // Spine2 and Chest have one shared angular contribution each.
-    let middle = (lower * rotation).normalize();
-    let rest = SPINE[4] - SPINE[2];
-    let bent = lower * (SPINE[3] - SPINE[2]) + middle * (SPINE[4] - SPINE[3]);
-    (offset + bent - rest, (middle * rotation).normalize(), true)
+    let y = if q.w < 0. { -q.y } else { q.y };
+    let part = fraction * fade * fade * (3. - 2. * fade);
+    // Interpolate just the axial component. No change to the swing.
+    let m = (c * c + y * y).sqrt();
+    Quat::from_xyzw(0., part * y, 0., (1. - part) * m + part * c).normalize()
+}
+
+fn arm(role: Bone, right: bool, evaluate: impl Fn(Bone) -> Delta) -> Quat {
+    let upper = if right {
+        Bone::RUpperArm
+    } else {
+        Bone::LUpperArm
+    };
+    let hand = if right { Bone::RHand } else { Bone::LHand };
+    let shoulder = || share(evaluate(upper).1, 0.4);
+    let roll = |wrist: Quat, part| {
+        let bind = hand_bind(right);
+        share(bind * wrist * bind.inverse(), part)
+    };
+    // Twist helpers are children beside the next joint. They affect
+    // only the weighted mesh. Counter each transfer at the next socket
+    // so a shorter skeleton and the detailed one carry the same prop.
+    match role {
+        Bone::ArmTwist { upper: true, .. } => shoulder(),
+        Bone::ArmTwist { upper: false, .. } => roll(evaluate(hand).1, 0.5),
+        Bone::LUpperArm | Bone::RUpperArm => {
+            let q = evaluate(upper).1;
+            q * share(q, 0.4).inverse()
+        }
+        Bone::LForearm | Bone::RForearm => {
+            let bind = forearm_bind(right);
+            bind.inverse() * shoulder() * bind * evaluate(role).1 * roll(evaluate(hand).1, 1. / 3.)
+        }
+        Bone::LHand | Bone::RHand => {
+            let q = evaluate(hand).1;
+            let bind = hand_bind(right);
+            bind.inverse() * roll(q, 1. / 3.).inverse() * bind * q
+        }
+        _ => unreachable!(),
+    }
+    .normalize()
+}
+
+pub(crate) fn joint(role: Bone, short_back: bool, evaluate: impl Fn(Bone) -> Delta) -> Delta {
+    let side = match role {
+        Bone::LUpperArm | Bone::LForearm | Bone::LHand => false,
+        Bone::RUpperArm | Bone::RForearm | Bone::RHand => true,
+        Bone::ArmTwist { right, .. } => right,
+        Bone::ChestOrSpine2 if short_back => {
+            let (offset, rotation, _) = evaluate(role);
+            let lower = evaluate(Bone::Spine1).1;
+            // Spine2 and Chest have one shared angular contribution each.
+            let middle = (lower * rotation).normalize();
+            let rest = SPINE[4] - SPINE[2];
+            let bent = lower * (SPINE[3] - SPINE[2]) + middle * (SPINE[4] - SPINE[3]);
+            return (offset + bent - rest, (middle * rotation).normalize(), true);
+        }
+        _ => return evaluate(role),
+    };
+    (Vec3::ZERO, arm(role, side, evaluate), false)
 }
 
 impl Cc0BoneRest {

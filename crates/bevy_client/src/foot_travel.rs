@@ -3,7 +3,26 @@
 //! All offsets live in metres relative to that tile, even across a rebase.
 
 use bevy::prelude::*;
+use sandbox_world::{PlayerUsableFixture, agents::AgentId};
 use worldgen::Point;
+use worldgen::storeys::StoreyPosition;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Action {
+    Fixture(PlayerUsableFixture),
+    Furniture(StoreyPosition),
+    Rest,
+}
+
+/// One physical step owns at most one request. Walking away replaces
+/// the passage, so a service can never follow the player to another tile.
+#[derive(Clone, Copy, Debug)]
+struct Request {
+    actor: AgentId,
+    epoch: u64,
+    level: i8,
+    action: Action,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Passage {
@@ -12,6 +31,7 @@ pub(super) struct Passage {
     end: Vec2,
     duration: f32,
     arrival: f64,
+    request: Option<Request>,
 }
 
 impl Passage {
@@ -52,6 +72,7 @@ impl Passage {
             end,
             duration: seconds,
             arrival: now + f64::from(remaining.clamp(0., seconds)),
+            request: None,
         })
     }
 
@@ -64,6 +85,72 @@ impl Passage {
             return None;
         }
         Some(self.start.lerp(self.end, phase))
+    }
+
+    fn ready_at(&self) -> f64 {
+        self.arrival + f64::from(crate::unified_motion::stride::STOP_SECONDS)
+    }
+
+    /// Only the accepted step and closing boots delay a new stance.
+    /// Neither camera interpolation nor rendering gates the simulation.
+    pub fn approaching(&self, cell: Point, now: f64) -> bool {
+        cell == self.cell
+            && now + 1e-6 >= self.arrival - f64::from(self.duration)
+            && now < self.ready_at()
+    }
+
+    pub fn queue(&mut self, exp: &mut crate::Expedition, action: Action) {
+        exp.path.clear();
+        self.request = Some(Request {
+            actor: exp.world.active_protagonist_id(),
+            epoch: exp.view_restore_epoch,
+            level: exp.world.player_level(),
+            action,
+        });
+    }
+
+    pub fn finish(
+        &mut self,
+        exp: &mut crate::Expedition,
+        now: f64,
+        recoil: Option<&mut crate::CameraTrauma>,
+    ) -> Option<crate::Interaction> {
+        let request = self.request?;
+        let w = &exp.world;
+        if request.actor != w.active_protagonist_id()
+            || request.epoch != exp.view_restore_epoch
+            || request.level != w.player_level()
+            || self.cell != w.player()
+            || now + 1e-6 < self.arrival - f64::from(self.duration)
+            || now > self.ready_at() + 0.25
+        {
+            self.request = None;
+            return None;
+        }
+        if self.approaching(w.player(), now) {
+            return None;
+        }
+        self.request = None;
+        match request.action {
+            Action::Fixture(offer) => {
+                // A different resident may have taken this station, or
+                // the player may have changed the selected service.
+                if w.player_usable_fixture_at(self.cell) != Some(offer) {
+                    exp.status = "The offer changed. Check the fixture again.".into();
+                    return Some(crate::Interaction::Other);
+                }
+                return Some(crate::Interaction::Fixture(crate::start_fixture(
+                    exp, offer, recoil,
+                )));
+            }
+            Action::Furniture(at) => {
+                crate::home_activity::use_at(exp, at, None);
+            }
+            Action::Rest => {
+                crate::toggle_rest(exp);
+            }
+        }
+        Some(crate::Interaction::Other)
     }
 
     /// Speed for nearby pedestrians, including a tap whose key is already up.

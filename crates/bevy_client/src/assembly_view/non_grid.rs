@@ -15,7 +15,7 @@ pub(in crate::assembly_view) mod roofscape;
 mod shopfront;
 pub(in crate::assembly_view) mod skyline;
 mod windows;
-pub(crate) use interior::stairs::TownFlight;
+pub(crate) use interior::stairs::town_flight;
 pub(crate) use interior::{town_contact_for, town_floor_surface};
 use std::f32::consts::FRAC_PI_2;
 
@@ -5711,18 +5711,18 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     .copied()
                     .unwrap_or((ground_y + 0.32, lod == Lod::Near && viewer_d <= 32.0));
 
-                let (mat_idx, canopy_rgb, stripe_rgb, is_exterior) = match span.kind {
+                let (canopy_rgb, stripe_rgb, is_exterior) = match span.kind {
                     worldgen::XpbdClothKind::StorefrontCanvasAwning => {
-                        (0_usize, [0.74, 0.28, 0.21], [0.91, 0.88, 0.80], true)
+                        ([0.74, 0.28, 0.21], [0.91, 0.88, 0.80], true)
                     }
                     worldgen::XpbdClothKind::MarketPorchValance => {
-                        (1, [0.24, 0.45, 0.36], [0.89, 0.87, 0.79], true)
+                        ([0.24, 0.45, 0.36], [0.89, 0.87, 0.79], true)
                     }
                     worldgen::XpbdClothKind::CounterWorkApronSpan => {
-                        (2, [0.23, 0.30, 0.42], [0.76, 0.71, 0.62], false)
+                        ([0.23, 0.30, 0.42], [0.76, 0.71, 0.62], false)
                     }
                     worldgen::XpbdClothKind::CivicBannerValance => {
-                        (3, [0.56, 0.22, 0.27], [0.85, 0.73, 0.39], true)
+                        ([0.56, 0.22, 0.27], [0.85, 0.73, 0.39], true)
                     }
                 };
 
@@ -5843,7 +5843,7 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                         geom.xpbd_cloth_patches.push((
                             patch,
                             Transform::from_translation(valance_origin).with_rotation(s_rot),
-                            mat_idx,
+                            canopy_rgb,
                         ));
                     }
                 } else if lod == Lod::Near && geom.xpbd_cloth_patches.len() < 6 {
@@ -5862,7 +5862,7 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     geom.xpbd_cloth_patches.push((
                         patch,
                         Transform::from_translation(mid_pin).with_rotation(s_rot),
-                        mat_idx,
+                        canopy_rgb,
                     ));
                 }
             }
@@ -6927,27 +6927,7 @@ pub(super) mod tests {
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<ActiveNonGridInterior>()
             .insert_resource(crate::Expedition::test_instance(world))
-            .insert_resource(ViewAssets {
-                prints: default(),
-                dressing_index: default(),
-                street_vehicles: Default::default(),
-                emergency: Default::default(),
-                tract_trade: Default::default(),
-                highstreet: Default::default(),
-                works_loading: Default::default(),
-                market_receiving: super::super::market_receiving::Models::test_assets(),
-                preserves: Default::default(),
-                gallery_exteriors: Default::default(),
-                panes: Default::default(),
-                hotel_diffuser: Handle::default(),
-                lamp_bulb: Handle::default(),
-                sku_atlas_material: Handle::default(),
-                xpbd_awning_materials: Default::default(),
-                kit: super::super::Kit::default(),
-                material: Handle::default(),
-                live: None,
-                models: Vec::new(),
-            })
+            .insert_resource(ViewAssets::for_tests())
             .add_systems(Update, sync_active_non_grid_interior);
 
         app
@@ -7035,35 +7015,10 @@ pub(super) mod tests {
     fn sync_active_non_grid_interior_spawns_fixtures_and_despawns_without_asset_leaks() {
         use worldgen::storeys::StoreyPosition;
 
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
-        let (bldg, fixtures) = region
-            .non_grid_towns()
-            .iter()
-            .flat_map(|t| t.buildings.iter())
-            .copied()
-            .find_map(|b| {
-                if b.use_kind == ParcelUse::PocketPark {
-                    return None;
-                }
-                if region
-                    .non_grid_building_at_door_or_interior(b.approach_world)
-                    .is_some()
-                {
-                    return None;
-                }
-                let fx = region.non_grid_interior_fixtures(b.id)?;
-                let has_lvl0_anchor = fx.anchors.iter().any(|a| a.level == 0);
-                let entry_matches = region
-                    .non_grid_building_at_door_or_interior(fx.entry)
-                    .is_some_and(|hit| hit.id == b.id);
-                (has_lvl0_anchor && entry_matches).then_some((b, fx))
-            })
-            .expect("v400 non-grid building with ground fixtures and outdoor approach");
-
-        let world = Sandbox::from_region_at(region, bldg.approach_world)
-            .expect("sandbox at outdoor approach");
+        let (bldg, fixtures) = crate::assembly_view::town_survey::entrances()
+            .find(|(_, fx)| fx.anchors.iter().any(|a| a.level == 0))
+            .expect("v400 building with ground fixtures and outdoor approach");
+        let world = crate::assembly_view::town_survey::at(bldg.approach_world);
         let mut app = interior_app(world);
         let initial_materials = app.world().resource::<Assets<StandardMaterial>>().len();
 
@@ -7330,27 +7285,7 @@ pub(super) mod tests {
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<ActiveNonGridInterior>()
             .insert_resource(crate::Expedition::test_instance(Sandbox::new(42)))
-            .insert_resource(ViewAssets {
-                prints: default(),
-                dressing_index: default(),
-                street_vehicles: Default::default(),
-                emergency: Default::default(),
-                tract_trade: Default::default(),
-                highstreet: Default::default(),
-                works_loading: Default::default(),
-                market_receiving: super::super::market_receiving::Models::test_assets(),
-                preserves: Default::default(),
-                gallery_exteriors: Default::default(),
-                panes: Default::default(),
-                hotel_diffuser: Handle::default(),
-                lamp_bulb: Handle::default(),
-                sku_atlas_material: Handle::default(),
-                xpbd_awning_materials: Default::default(),
-                kit: super::super::Kit::default(),
-                material: Handle::default(),
-                live: None,
-                models: Vec::new(),
-            })
+            .insert_resource(ViewAssets::for_tests())
             .add_systems(Update, sync_active_non_grid_interior);
 
         let cut_ent = app

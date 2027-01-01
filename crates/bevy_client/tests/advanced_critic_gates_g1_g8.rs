@@ -1,7 +1,7 @@
 //! Executable `G1`–`G8` Advanced Critic Gates Integration Test Suite.
 //!
-//! Verifies all 8 objective production invariants directly against live runtime modules,
-//! shaders, assets, and headless Bevy ECS apps (zero synthetic pass constants):
+//! Verifies production invariants against runtime modules, shaders, assets and
+//! headless Bevy apps. The frame histogram tests use synthetic input timings.
 //! - **`G1` Frame-Rate Invariance:** camera smoothing (`archviz_smooth_factor`, `IsoCameraFeelState`),
 //!   OGC cloth XPBD damping/tether (`step_ogc_vertex_predict_cpu`, `DynamicClothPatch`), and
 //!   locomotion cadence (`ExplorerLocomotion`) at `dt = 1/30`, `1/60`, `1/144` over `2.0 s`
@@ -38,6 +38,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use bevy::app::ScheduleRunnerPlugin;
@@ -107,6 +108,14 @@ fn rel_divergence_pct(a: f32, b: f32, scale: f32) -> f32 {
     let denom = scale.abs().max(1e-5);
     ((a - b).abs() / denom) * 100.0
 }
+
+// Evaluate each scenario once, even when both its individual test and
+// the combined ledger run. Share only final numbers, never an App or world.
+static DIVERGENCE: LazyLock<f32> = LazyLock::new(measure_g1_max_divergence_pct);
+static THRASH: LazyLock<(usize, usize)> = LazyLock::new(measure_g2_hysteresis_thrash);
+static GROWTH: LazyLock<(usize, usize, bool, usize)> =
+    LazyLock::new(measure_g5_alloc_and_polyphony);
+static VISUAL: LazyLock<bool> = LazyLock::new(verify_g7_python_visual_gate);
 
 fn measure_g1_max_divergence_pct() -> f32 {
     let duration_s = 2.0_f32;
@@ -230,23 +239,31 @@ fn measure_g1_max_divergence_pct() -> f32 {
     let intent = wasd_intent(true, false, false, true);
     assert_eq!(intent, IVec2::new(1, -1));
     let mut loco_dists = [0.0_f32; 3];
-    let mut loco_steps = [0_u32; 3];
+    let cost = ExplorerLocomotion::step_cost(true);
+    assert_eq!(ExplorerLocomotion::step_cost(false), 1.);
+    assert!((2. * cost - std::f32::consts::SQRT_2).abs() < 1e-6);
     for (idx, &hz) in rates.iter().enumerate() {
         let dt = 1.0 / hz as f32;
         let steps = (duration_s * hz as f32).round() as u32;
         let mut loco = ExplorerLocomotion::default();
+        let mut consumed = 0;
         for _ in 0..steps {
             loco.advance(intent, dt, STEP_SECONDS);
-            while loco.consume_step(1.0) {
-                loco_steps[idx] += 1;
+            if loco.consume_step(cost) {
+                consumed += 1;
             }
+            assert!((0.0..cost).contains(&loco.distance_accum));
         }
+        // Integral of the accelerating unit velocity, from rest. Only
+        // accumulated travel counts here. A single key tap is separate.
+        let a = loco.accel_sharpness;
+        let exact = (duration_s + (-a * duration_s).exp_m1() / a) / STEP_SECONDS;
+        assert_eq!(consumed, (exact / cost).floor() as u32, "{hz} Hz");
+        let accounted = consumed as f32 * cost + loco.distance_accum;
+        assert!((accounted - loco.total_distance).abs() < 1e-5, "{hz} Hz");
+        max_div_pct = max_div_pct.max(rel_divergence_pct(accounted, exact, exact));
         loco_dists[idx] = loco.total_distance;
     }
-    assert!(
-        loco_steps.iter().all(|&s| s >= 10),
-        "expected active steps over 2.0s: {loco_steps:?}"
-    );
     for i in 0..3 {
         for j in (i + 1)..3 {
             let div = rel_divergence_pct(loco_dists[i], loco_dists[j], loco_dists[2]);
@@ -629,7 +646,7 @@ fn verify_g7_python_visual_gate() -> bool {
 
 #[test]
 fn g1_frame_rate_invariance_camera_cloth_and_movement() {
-    let max_div = measure_g1_max_divergence_pct();
+    let max_div = *DIVERGENCE;
     assert!(
         max_div < 1.5,
         "G1 frame-rate invariance failed: max divergence across 30/60/144 Hz over 2.0s was {max_div:.3}% (>= 1.5%)"
@@ -661,7 +678,7 @@ fn g1_frame_rate_invariance_camera_cloth_and_movement() {
 
 #[test]
 fn g2_streaming_chunk_and_crowd_lod_hysteresis() {
-    let (chunk_thrash, crowd_flickers) = measure_g2_hysteresis_thrash();
+    let (chunk_thrash, crowd_flickers) = *THRASH;
     assert_eq!(
         chunk_thrash, 0,
         "G2 chunk/distant-LOD hysteresis failed: {chunk_thrash} evictions/reloads across 10x seam oscillation"
@@ -763,7 +780,7 @@ fn g4_shader_hygiene_and_fragment_tap_budget() {
 
 #[test]
 fn g5_zero_per_frame_allocation_and_audio_polyphony() {
-    let (mesh_growth, mat_growth, rain_swapped, peak_voices) = measure_g5_alloc_and_polyphony();
+    let (mesh_growth, mat_growth, rain_swapped, peak_voices) = *GROWTH;
     assert_eq!(
         mesh_growth, 0,
         "G5 failed: Assets<Mesh> grew by {mesh_growth} during steady-state rain/VFX/cloth ticks"
@@ -799,18 +816,11 @@ fn g6_untextured_material_allowlist_and_overdraw() {
 #[test]
 fn g7_cie_lab_color_cast_and_frame_budget_visual_gate() {
     assert!(
-        verify_g7_python_visual_gate(),
+        *VISUAL,
         "G7 tools/ci_dual_gpu_visual_diff.py CIE Lab b* & frame-budget gate failed"
     );
 
-    // Live 120-frame FrameBudgetHistory tracking against TARGET_FRAME_MS = 16.7 ms.
-    assert!((TARGET_FRAME_MS - 16.7).abs() < 0.05);
-    assert_eq!(FRAME_BUDGET_HISTORY_LEN, 120);
-    let mut hist = FrameBudgetHistory::default();
-    for i in 0..120 {
-        let total = 9.0 + (i % 10) as f32 * 0.55;
-        hist.push_frame_ms(total, 2.2, 0.8);
-    }
+    let mut hist = budget_fixture();
     let stats = hist.stats();
     assert_eq!(stats.sample_count, 120);
     assert!(stats.p95_ms <= TARGET_FRAME_MS);
@@ -822,6 +832,17 @@ fn g7_cie_lab_color_cast_and_frame_budget_visual_gate() {
     let spike_stats = hist.stats();
     assert!(spike_stats.spike_count >= 1);
     assert!(!spike_stats.last_offender.is_empty());
+}
+
+// A reproducible input to the history and ledger APIs, not a GPU benchmark.
+fn budget_fixture() -> FrameBudgetHistory {
+    assert!((TARGET_FRAME_MS - 16.7).abs() < 0.05);
+    assert_eq!(FRAME_BUDGET_HISTORY_LEN, 120);
+    let mut hist = FrameBudgetHistory::default();
+    for i in 0..FRAME_BUDGET_HISTORY_LEN {
+        hist.push_frame_ms(9.0 + (i % 10) as f32 * 0.55, 2.2, 0.8);
+    }
+    hist
 }
 
 #[test]
@@ -885,10 +906,11 @@ fn g8_accessibility_honest_hud_and_runtime_completion_ledger() {
     assert_eq!(panel_transition_alpha(1.0, false, 0.016, true), 0.0);
 
     // 4. Unified G1-G8 verdict & live RuntimeValidationEvidence completion ledger promotion.
-    let g1_div = measure_g1_max_divergence_pct();
-    let (g2_chunks, g2_crowd) = measure_g2_hysteresis_thrash();
-    let (g5_mesh, g5_mat, g5_rain_swap, g5_voices) = measure_g5_alloc_and_polyphony();
-    let g7_ok = verify_g7_python_visual_gate();
+    let g1_div = *DIVERGENCE;
+    let (g2_chunks, g2_crowd) = *THRASH;
+    let (g5_mesh, g5_mat, g5_rain_swap, g5_voices) = *GROWTH;
+    let g7_ok = *VISUAL;
+    let p95 = Some(budget_fixture().stats().p95_ms);
 
     let inputs = AdvancedCriticGateInputs {
         g1_max_divergence_pct: g1_div,
@@ -899,7 +921,7 @@ fn g8_accessibility_honest_hud_and_runtime_completion_ledger() {
         g5_rain_mesh_handle_swapped: g5_rain_swap,
         g5_peak_active_audio_players: g5_voices,
         g7_lab_and_budget_gate_ok: g7_ok,
-        g7_p95_frame_ms: Some(12.4),
+        g7_p95_frame_ms: p95,
         g8_reduce_motion_runtime_ok: off_rm == Vec3::ZERO && roll_rm == 0.0,
     };
     let verdict = evaluate_advanced_critic_gates_g1_g8(&root, &inputs);
@@ -927,7 +949,7 @@ fn g8_accessibility_honest_hud_and_runtime_completion_ledger() {
         g6_material_and_overdraw_ok: mat_audit.passed,
         g7_lab_and_frame_budget_ok: g7_ok,
         g8_accessibility_and_honest_hud_ok: audit.passed,
-        measured_p95_frame_ms: Some(12.4),
+        measured_p95_frame_ms: p95,
         peak_active_audio_players: g5_voices,
         untextured_hero_materials: mat_audit.hero_untextured_count,
     };

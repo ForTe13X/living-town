@@ -113,8 +113,12 @@ impl Rig {
     }
 
     pub(crate) fn point(&self, palette: &[Mat4], name: &str) -> Vec3 {
+        self.frame(palette, name).w_axis.truncate()
+    }
+
+    pub(crate) fn frame(&self, palette: &[Mat4], name: &str) -> Mat4 {
         let i = self.id(name);
-        (palette[i] * self.bind[i]).w_axis.truncate()
+        palette[i] * self.bind[i]
     }
 
     /// Distal pad on the authored mesh, expressed in a moving wrist frame.
@@ -204,4 +208,64 @@ pub(crate) fn deform(mesh: &Mesh, palette: &[Mat4]) -> Vec<Vec3> {
                 .sum()
         })
         .collect()
+}
+
+/// Roll a wrist under a bent arm. The palm and a socket on its rim
+/// must follow the solved rotation, while the skin keeps its thickness.
+#[test]
+fn rolling_the_hand_preserves_the_wrist_on_every_skin() {
+    use super::Cc0BoneRole as Bone;
+    for lod in 0..3 {
+        let rig = Rig::load(&format!("cc0_human_v3_sculpt_lod{lod}"));
+        let mesh = rig.mesh(0);
+        let Some(Attribute::Float32x3(rest)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            unreachable!()
+        };
+        for (side, right) in [("L", false), ("R", true)] {
+            let name = |part: &str| format!("{side}_{part}");
+            let upper = rig.bind[rig.id(&name("UpperArm"))];
+            let elbow = rig.bind[rig.id(&name("Forearm"))];
+            let wrist = rig.bind[rig.id(&name("Hand"))];
+            let a = Quat::from_rotation_y(if right { -0.95 } else { 0.95 });
+            let b = Quat::from_rotation_x(0.83);
+            let wrist_bind = (elbow.inverse() * wrist).to_scale_rotation_translation().1;
+            let roll = Quat::from_rotation_y(if right { -1.37 } else { 1.37 });
+            let hand = wrist_bind.inverse() * roll * wrist_bind;
+            let skin = rig.evaluate(|role| {
+                let q = match role {
+                    Bone::LUpperArm | Bone::RUpperArm => a,
+                    Bone::LForearm | Bone::RForearm => b,
+                    Bone::LHand | Bone::RHand => hand,
+                    _ => Quat::IDENTITY,
+                };
+                (Vec3::ZERO, q, false)
+            });
+            let forearm = upper * Mat4::from_quat(a) * upper.inverse() * elbow * Mat4::from_quat(b);
+            let expected = forearm * elbow.inverse() * wrist * Mat4::from_quat(hand);
+            let got = rig.frame(&skin, &name("Hand"));
+            for marker in [Vec3::ZERO, Vec3::X * 0.06, Vec3::Y * 0.12] {
+                assert!(
+                    got.transform_point3(marker)
+                        .distance(expected.transform_point3(marker))
+                        < 0.00001
+                );
+            }
+            let radius = |p: Vec3| p.x.hypot(p.z);
+            let mut count = 0;
+            let to_rest = elbow.inverse();
+            let to_posed = forearm.inverse();
+            for (&p, q) in rest.iter().zip(deform(&mesh, &skin)) {
+                let v = to_rest.transform_point3(p.into());
+                if (0.204..0.267).contains(&v.y) && (0.008..0.056).contains(&radius(v)) {
+                    let ratio = radius(to_posed.transform_point3(q)) / radius(v);
+                    assert!(
+                        ratio > if lod == 0 { 0.91 } else { 0.88 },
+                        "LOD {lod} {side} cuff collapsed to {ratio} at {v}"
+                    );
+                    count += 1;
+                }
+            }
+            assert!(count >= 20);
+        }
+    }
 }

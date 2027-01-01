@@ -721,6 +721,76 @@ pub(super) fn floor(
 mod shelf_ticket_tests {
     use super::*;
     #[test]
+    fn only_the_exact_display_sale_yields_to_the_players_reach() {
+        use crate::{assembly_view::town_survey, explorer_figure::ShelfReach, footfall_audio::Cue};
+        use sandbox_world::interaction_fx::InteractionVerb;
+        let region = town_survey::region();
+        let (mut world, at) = region
+            .highstreet_compounds()
+            .chain(region.tract_compounds())
+            .find_map(|site| {
+                let door = site.produce.entrance;
+                let shop = region
+                    .buildings_in_chunk(door.chunk())
+                    .into_iter()
+                    .find(|b| b.id == door)?;
+                let grocery =
+                    region.compound_grocery(&shop, shop.resolved_storeys.as_ref()?.floor(0)?)?;
+                for display in [Some(grocery.sales), grocery.secondary_sales]
+                    .into_iter()
+                    .flatten()
+                {
+                    let w = town_survey::at(display.stand);
+                    if let Some((bin, ..)) =
+                        w.displayed_retail_items(None)
+                            .into_iter()
+                            .find(|(bin, item, ..)| {
+                                bin.at.point == display.point && *item == ItemKind::Bread
+                            })
+                    {
+                        return Some((w, bin.at));
+                    }
+                }
+                None
+            })
+            .expect("stocked bread stand");
+        world.economy_mut().ensure_player_account(12_000);
+        let (bin, _) = world.buy_displayed_bread(Some(at)).expect("sale");
+        let grip = grip(&world, &bin, ItemKind::Bread).expect("lift from the tray");
+        let sale = world
+            .drain_interaction_fx()
+            .find(|e| e.verb == InteractionVerb::Purchase)
+            .expect("receipt");
+        for mut reach in [
+            ShelfReach::display(
+                &world,
+                grip,
+                &bin,
+                Cue::ShelfHandling,
+                Some(ItemKind::Bread),
+            ),
+            ShelfReach::close_pickup(&world, Transform::from_translation(grip), &bin),
+        ] {
+            assert!(reach.presents(sale));
+            let mut other = sale;
+            other.actor.0 += 1;
+            assert!(!reach.presents(other));
+            let mut other = sale;
+            other.pos.level += 1;
+            assert!(!reach.presents(other));
+            let mut other = sale;
+            other.item = Some(ItemKind::Milk);
+            assert!(!reach.presents(other));
+            let mut other = sale;
+            other.tick += 1;
+            assert!(!reach.presents(other));
+            assert_eq!(reach.take_touch(&world), None);
+        }
+        let unpaid = ShelfReach::display(&world, grip, &bin, Cue::ShelfHandling, None);
+        assert!(!unpaid.presents(sale));
+    }
+
+    #[test]
     fn bread_belongs_to_the_displayed_deck_until_contact() {
         let decks = super::super::retail_sales::SUPPORT_HEIGHTS;
         for (i, &deck) in decks.iter().enumerate() {

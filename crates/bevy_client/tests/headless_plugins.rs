@@ -770,7 +770,9 @@ fn circadian_lighting_24h_cycle_updates_sun_arc_weather_and_streetlights() {
 #[test]
 fn interact_hud_panel_executes_dialogue_and_formats_routines_and_utilities() {
     let mut app = build_headless_client_app(73);
-    app.init_resource::<ButtonInput<KeyCode>>();
+    app.init_resource::<ButtonInput<KeyCode>>().insert_resource(
+        bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1. / 60.)),
+    );
     app.finish();
     app.cleanup();
 
@@ -779,9 +781,13 @@ fn interact_hud_panel_executes_dialogue_and_formats_routines_and_utilities() {
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::KeyX);
     app.update();
-    app.world_mut()
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .release(KeyCode::KeyX);
+    // MinimalPlugins leaves manual key edges intact until we mark a
+    // new frame. Releasing alone leaves just_pressed true next update.
+    {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.release(KeyCode::KeyX);
+    }
     assert_eq!(
         app.world().resource::<Expedition>().world.time_scale(),
         TimeScale::X4
@@ -805,8 +811,16 @@ fn interact_hud_panel_executes_dialogue_and_formats_routines_and_utilities() {
         "InteractHudField::Body should be spawned and synced in headless app"
     );
     let body = &hud_texts[0];
-    assert!(body.contains("14:25"), "{body}");
-    assert!(body.contains("4x"), "{body}");
+    let clock = body.lines().next().expect("clock row");
+    assert!(
+        clock.starts_with("14:25 / ") && clock.ends_with(" / 4x"),
+        "{body}"
+    );
+    assert_eq!(
+        app.world().resource::<Expedition>().world.time_scale(),
+        TimeScale::X4,
+        "one toggle even after release"
+    );
     assert!(body.contains("Power: ON"), "{body}");
     assert!(body.contains("Water: OFF"), "{body}");
     assert!(body.contains("Routine:"), "{body}");

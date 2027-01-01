@@ -198,7 +198,9 @@ fn generated_storeys_have_unobstructed_portals_and_continuous_stairs_in_both_cam
                     ),
                     rot: Quat::from_rotation_y(-(b.obb.angle_rad as f32)),
                 };
-                let path = TownFlight::plan(b, fx.stair_tile, core, rise, level);
+                let path = stairs::plan(b, fx.stair_tile, core, rise, level);
+                path.check_support(true);
+                path.check_support(false);
                 let up = level + 1 < fx.storey_count as i8;
                 let lights: Vec<_> = stairs::lights(frame, core, rise, up, true).collect();
                 assert_eq!(lights.len(), if up { 3 } else { 1 });

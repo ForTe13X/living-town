@@ -147,11 +147,7 @@ pub(crate) fn eating_for(world: &Sandbox, id: AgentId) -> Option<Eating> {
     let user = world.agent_fixture_use(id)?;
     serving(user.activity)?;
     let seat = contact::body_contact_for(world, id)?;
-    let scale = if world.active_protagonist_id() == id {
-        1.
-    } else {
-        crate::character_cast::living_height_scale(world.agent_store().dna_or_derive(id)?.seed)
-    };
+    let scale = live::operator_scale(world, id)?;
     Eating::at(seat, scale, Bite::during(user), live::elapsed(user))
 }
 

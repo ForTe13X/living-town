@@ -7,6 +7,8 @@ use sandbox_world::biomech_v12::{
 };
 #[path = "native_movie/fixed.rs"]
 pub(crate) mod fixed;
+#[path = "native_movie/rig.rs"]
+mod rig;
 #[path = "native_movie/simd.rs"]
 pub(crate) mod simd;
 #[path = "native_movie/trace.rs"]
@@ -848,6 +850,7 @@ pub(crate) fn capture_frame(
     mut commands: Commands,
     time: Res<Time<Real>>,
     expedition: Option<Res<crate::Expedition>>,
+    rig: rig::Sampler,
     mut movie: ResMut<MovieCapture>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -927,7 +930,11 @@ pub(crate) fn capture_frame(
     {
         return;
     }
-    let trace = movie.fixed.as_ref().map(fixed::CaptureClock::request_trace);
+    let trace = movie.fixed.as_ref().map(|clock| {
+        let mut trace = clock.request_trace();
+        trace.rig = rig.sample(expedition.as_deref());
+        trace
+    });
     let mut readback = commands.spawn(ReadbackOnce::texture(target));
     readback.observe(receive_frame);
     if let Some(trace) = &trace {

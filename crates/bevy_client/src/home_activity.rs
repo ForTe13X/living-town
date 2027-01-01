@@ -276,11 +276,15 @@ pub(super) fn leave(exp: &mut Expedition) -> bool {
     left
 }
 
-pub(super) fn keyboard(exp: &mut Expedition) {
+pub(super) fn keyboard(exp: &mut Expedition, approach: Option<&mut crate::foot_travel::Passage>) {
     if exp.world.player_home_activity().is_some() {
         leave(exp);
     } else if let Some(fixture) = exp.world.home_activity_in_reach() {
-        use_at(exp, fixture, None);
+        if let Some(step) = approach {
+            step.queue(exp, crate::foot_travel::Action::Furniture(fixture));
+        } else {
+            use_at(exp, fixture, None);
+        }
     }
 }
 

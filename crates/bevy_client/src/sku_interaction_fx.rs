@@ -437,6 +437,62 @@ const fn archetype_base_profile(archetype: SkuFxArchetype) -> SkuFxProfile {
     }
 }
 
+const fn moving_stock(verb: InteractionVerb) -> bool {
+    use InteractionVerb as V;
+    matches!(verb, V::Pickup | V::Purchase | V::Sell | V::OfferHandoff)
+}
+
+impl SkuFxProfile {
+    /// Lifting or passing stock uses the hands. Keep the item's
+    /// material and temperature, but leave its use for another action.
+    const fn for_verb(mut self, verb: InteractionVerb) -> Self {
+        use InteractionVerb as V;
+        if !moving_stock(verb) {
+            return self;
+        }
+        self.gesture = SkuGestureKind::CheckoutHandoff;
+        self.trigger_handoff = !matches!(verb, V::Pickup);
+        self.emits_light = false;
+        self.duration_s = if self.trigger_handoff { 1.0 } else { 0.78 };
+        // Don't unfold an umbrella or open a book at the counter.
+        if matches!(self.cue, Cue::BankPaper) {
+            self.prop = None;
+        } else if matches!(
+            self.prop,
+            Some(UnifiedPropKind::UmbrellaCanopy | UnifiedPropKind::OpenBook)
+        ) {
+            self.prop = Some(UnifiedPropKind::WovenMarketTote);
+        }
+        self.cue = match self.cue {
+            Cue::WoodShelf
+            | Cue::MetalToolClink
+            | Cue::ClayBoard
+            | Cue::Stoneware
+            | Cue::ClothRustle
+            | Cue::ClinicalBottle
+            | Cue::ClinicalPacket
+            | Cue::BankCoins
+            | Cue::BankPaper
+            | Cue::LiftPlanter
+            | Cue::FoliagePetalRustle => self.cue,
+            _ if matches!(verb, V::Pickup) => Cue::ShelfToBag,
+            _ if matches!(verb, V::Purchase) => Cue::BagRustle,
+            _ => Cue::ShelfHandling,
+        };
+        if self.cold_chain {
+            self.burst = VfxBurstKind::ColdChainMist;
+        }
+        self
+    }
+
+    fn visible_burst(&self, verb: InteractionVerb) -> Option<VfxBurstKind> {
+        // Loose sheets flutter as they change hands. A sealed item can
+        // carry condensation. Scrub bubbles, steam and sparks require use.
+        (!moving_stock(verb) || self.cold_chain || matches!(self.cue, Cue::BankPaper))
+            .then_some(self.burst)
+    }
+}
+
 /// Exhaustive compile-time mapping of ALL `87/87` [`ItemKind`]s + [`InteractionVerb`] + cold-chain
 /// + rain state onto a [`SkuFxProfile`] (zero wildcard arm on `ItemKind`).
 pub const fn sku_fx_for_item(
@@ -496,6 +552,7 @@ pub const fn sku_fx_for_item(
         // 2. ColdDrinkFizzPour (6 items)
         I::Tea | I::WaterMeasure | I::EarthenwareJug | I::OrangeJuice | I::Milk | I::CraftSoda => {
             let mut b = archetype_base_profile(SkuFxArchetype::ColdDrinkFizzPour);
+            b.cold_chain = cold_chain || matches!(item, I::Milk | I::OrangeJuice | I::CraftSoda);
             b.cue = if matches!(verb, V::ConsumeDrink) && !matches!(item, I::CraftSoda) {
                 Cue::MugSip
             } else {
@@ -514,13 +571,8 @@ pub const fn sku_fx_for_item(
                 b
             } else {
                 let mut b = archetype_base_profile(SkuFxArchetype::FreshBakerySnack);
-                let chilled =
+                b.cold_chain =
                     cold_chain || matches!(item, I::Meat | I::FishFillet | I::Ham | I::Bacon);
-                b.cold_chain = chilled;
-                if chilled && matches!(verb, V::Pickup | V::Purchase) {
-                    b.burst = VfxBurstKind::ColdChainMist;
-                    b.cue = Cue::ShelfToBag;
-                }
                 b
             }
         }
@@ -541,34 +593,18 @@ pub const fn sku_fx_for_item(
         | I::PastryBox => {
             let mut b = archetype_base_profile(SkuFxArchetype::FreshBakerySnack);
             b.cold_chain = cold_chain;
-            if cold_chain && matches!(verb, V::Pickup | V::Purchase) {
-                b.burst = VfxBurstKind::ColdChainMist;
-            }
-            b.cue = match verb {
-                V::Pickup => Cue::ShelfToBag,
-                V::ConsumeEat | V::ConsumeDrink => Cue::PaperUnwrapCrunch,
-                _ => Cue::PaperUnwrapCrunch,
-            };
             b
         }
 
-        // 4. SoapLatherHygiene (5 items)
+        // 4. SoapLatherHygiene (4 items)
         I::Toothbrush => {
             let mut b = archetype_base_profile(SkuFxArchetype::SoapLatherHygiene);
             b.prop = Some(UnifiedPropKind::Toothbrush);
             b.cue = Cue::BrushTeeth;
             b
         }
-        I::Soap | I::Shampoo | I::Detergent | I::BlankPaper => {
-            let mut b = archetype_base_profile(SkuFxArchetype::SoapLatherHygiene);
-            b.cue = if matches!(verb, V::Wash) {
-                Cue::SoapLatherBubbles
-            } else if matches!(item, I::BlankPaper) {
-                Cue::PageTurn
-            } else {
-                Cue::SoapLatherBubbles
-            };
-            b
+        I::Soap | I::Shampoo | I::Detergent => {
+            archetype_base_profile(SkuFxArchetype::SoapLatherHygiene)
         }
 
         // 5. ClinicMedicineRelief (3 items)
@@ -604,7 +640,7 @@ pub const fn sku_fx_for_item(
             b
         }
 
-        // 7. BookPaperMediaFlip (12 items)
+        // 7. BookPaperMediaFlip (13 items)
         I::AdmissionTicket if matches!(verb, V::EquipUse) => {
             // Validate a ticket at entry. A spectator keeps both hands free.
             let mut b = archetype_base_profile(SkuFxArchetype::BookPaperMediaFlip);
@@ -613,7 +649,8 @@ pub const fn sku_fx_for_item(
             b.gesture = SkuGestureKind::None;
             b
         }
-        I::Notebook
+        I::BlankPaper
+        | I::Notebook
         | I::Pencil
         | I::DepositSlip
         | I::AdmissionTicket
@@ -627,7 +664,7 @@ pub const fn sku_fx_for_item(
         | I::ReadingGuide => {
             let mut b = archetype_base_profile(SkuFxArchetype::BookPaperMediaFlip);
             b.cue = match item {
-                I::DepositSlip | I::AdmissionTicket => Cue::BankPaper,
+                I::DepositSlip | I::AdmissionTicket | I::BlankPaper => Cue::BankPaper,
                 I::Pencil => Cue::Typing,
                 _ => Cue::PageTurn,
             };
@@ -710,10 +747,6 @@ pub const fn sku_fx_for_item(
         }
     };
 
-    // Compose CheckoutBagHandoff overlay when buying, selling, or handing off between actors.
-    if matches!(verb, V::Purchase | V::Sell | V::OfferHandoff) {
-        p.trigger_handoff = true;
-    }
     if matches!(verb, V::ToggleLight) {
         p.emits_light = true;
         p.cue = Cue::SwitchClickHum;
@@ -722,7 +755,7 @@ pub const fn sku_fx_for_item(
         p.light_lumens = 6_500.0;
         p.light_duration_s = 1.20;
     }
-    p
+    p.for_verb(verb)
 }
 
 /// Exhaustive compile-time mapping of ALL `58/58` HS commodity families (`0..=57`, covering all
@@ -1084,28 +1117,12 @@ fn build_crossed_vapor_quad_mesh() -> Mesh {
 
 fn resolve_event_profile(ev: SkuInteractionEvent, rain: bool) -> SkuFxProfile {
     if let Some(item) = ev.item {
-        let cold_chain = matches!(
-            item,
-            ItemKind::Milk
-                | ItemKind::OrangeJuice
-                | ItemKind::Meat
-                | ItemKind::FishFillet
-                | ItemKind::Ham
-                | ItemKind::Bacon
-                | ItemKind::CraftSoda
-        );
-        sku_fx_for_item(item, ev.verb, cold_chain, rain)
-    } else if let Some(hs) = ev.hs_family {
-        let mut p = sku_fx_for_hs_family(hs);
-        if matches!(
-            ev.verb,
-            InteractionVerb::Purchase | InteractionVerb::Sell | InteractionVerb::OfferHandoff
-        ) {
-            p.trigger_handoff = true;
-        }
-        p
+        sku_fx_for_item(item, ev.verb, false, rain)
     } else {
-        archetype_base_profile(SkuFxArchetype::CheckoutBagHandoff)
+        ev.hs_family
+            .map(sku_fx_for_hs_family)
+            .unwrap_or_else(|| archetype_base_profile(SkuFxArchetype::CheckoutBagHandoff))
+            .for_verb(ev.verb)
     }
 }
 
@@ -1257,7 +1274,14 @@ fn drain_and_dispatch_sku_fx(
             && (profile.gesture != SkuGestureKind::None
                 || profile.prop.is_some()
                 || profile.trigger_handoff);
-        if handling && let Some(queue) = gesture_queue.as_deref_mut() {
+        let reached = expedition
+            .shelf_reach
+            .as_ref()
+            .is_some_and(|reach| reach.presents(ev));
+        if handling
+            && !reached
+            && let Some(queue) = gesture_queue.as_deref_mut()
+        {
             queue.push_sku_interaction(
                 ev.actor,
                 ev.target_actor,
@@ -1298,6 +1322,7 @@ fn drain_and_dispatch_sku_fx(
         if !ev.settled_service
             && (handling || profile.emits_light)
             && dist_sq <= INTERACTION_VFX_CULL_DISTANCE_M * INTERACTION_VFX_CULL_DISTANCE_M
+            && let Some(burst) = profile.visible_burst(ev.verb)
         {
             let seed = ev
                 .tick
@@ -1310,7 +1335,7 @@ fn drain_and_dispatch_sku_fx(
                 &mut materials,
                 server.as_deref(),
                 &mut particles,
-                profile.burst,
+                burst,
                 actor_pos,
                 seed,
             );
@@ -1329,6 +1354,12 @@ fn drain_and_dispatch_sku_fx(
                     profile.light_duration_s,
                 );
             }
+        }
+
+        // The display track sounds at the grip. Keep material effects
+        // (e.g. condensation) above, but don't double the lift here.
+        if reached {
+            continue;
         }
 
         // Audio follows the protagonist, even with a detached camera.
@@ -1516,6 +1547,42 @@ mod tests {
             let p_buy = sku_fx_for_item(item, InteractionVerb::Purchase, true, true);
             assert!(p_pick.duration_s > 0.0);
             assert!(p_buy.trigger_handoff);
+            for (verb, p) in [
+                (InteractionVerb::Pickup, p_pick),
+                (InteractionVerb::Purchase, p_buy),
+            ] {
+                assert_eq!(
+                    p.gesture,
+                    SkuGestureKind::CheckoutHandoff,
+                    "{verb:?} {item:?}"
+                );
+                assert!(!p.emits_light);
+                assert_eq!(
+                    p.visible_burst(verb),
+                    if matches!(
+                        item,
+                        ItemKind::BlankPaper | ItemKind::DepositSlip | ItemKind::AdmissionTicket
+                    ) {
+                        assert_eq!(p.prop, None);
+                        assert_eq!(p.cue, Cue::BankPaper);
+                        Some(VfxBurstKind::PaperAirFlutter)
+                    } else {
+                        p.cold_chain.then_some(VfxBurstKind::ColdChainMist)
+                    }
+                );
+                assert!(!matches!(
+                    p.cue,
+                    Cue::BottleFizzPour
+                        | Cue::PanSizzle
+                        | Cue::MugSip
+                        | Cue::SwitchClickHum
+                        | Cue::BrushTeeth
+                        | Cue::SoapLatherBubbles
+                        | Cue::UmbrellaOpenSnap
+                        | Cue::PageTurn
+                        | Cue::PaperUnwrapCrunch
+                ));
+            }
             assert!(!item_category_badge(item).is_empty());
             seen_archetypes.insert(format!("{:?}", p_pick.archetype));
         }
@@ -1539,6 +1606,15 @@ mod tests {
 
         for hs in 0u8..58u8 {
             let prof = sku_fx_for_hs_family(hs);
+            for verb in [InteractionVerb::OfferHandoff, InteractionVerb::Sell] {
+                let pass = prof.for_verb(verb);
+                assert_eq!(pass.gesture, SkuGestureKind::CheckoutHandoff);
+                assert!(pass.trigger_handoff && !pass.emits_light);
+                assert_eq!(
+                    pass.visible_burst(verb),
+                    pass.cold_chain.then_some(VfxBurstKind::ColdChainMist)
+                );
+            }
             assert_ne!(
                 prof.archetype,
                 SkuFxArchetype::CheckoutBagHandoff,

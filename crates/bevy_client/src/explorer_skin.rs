@@ -29,7 +29,7 @@ use crate::{
         CivicGroupCircleLaunch, PlayerCastActorRoot, ResidentMeshAssembler,
         SeatedDiningShowcaseLaunch, SimCastActor, WardrobeAttachedGarment,
         enforce_garment_albedo_floor, ensure_character_tangents, rebind_canonical_cc0_wardrobe,
-        spawn_canonical_cc0_actor,
+        skeleton, spawn_canonical_cc0_actor,
     },
     unified_motion::{
         ActorLocomotionState, ActorPostureInertializer, ActorSimLink, Cc0UnifiedActorRig,
@@ -41,7 +41,7 @@ use crate::{
 
 use super::{
     Cc0PropResocketed, Cc0PropSocketJoint, Cc0RoutinePropSocket, Joint, PropAnchor, RoutineProp,
-    RoutinePropEase, RoutinePropKind, active_routine_props_with_variant, walk::CC0_PLAYER_HEIGHT_M,
+    RoutinePropEase, RoutinePropKind, props_for_pose, walk::CC0_PLAYER_HEIGHT_M,
 };
 
 /// Deterministic `0.22 s` cubic smoothstep scale-in duration (`Q-018` `0` pop-in).
@@ -462,6 +462,10 @@ pub struct PlayerCc0Pose {
     pub world_ankle_dorsi: [f32; 2],
     /// The stride solver has already accounted for the moving pelvis.
     pub lock_feet: bool,
+    /// Angular offsets of independently planted feet from the body heading.
+    pub foot_yaw: [f32; 2],
+    /// A live fitting is already driving the grip and release.
+    pub contact_driven: bool,
     /// `[left, right]` target upper-arm directions in CC0 torso space (`+X = left`, `+Y = up`, `+Z = fwd`).
     pub upper_arm_dir: [Vec3; 2],
     /// `[left, right]` target forearm directions in CC0 torso space (`+X = left`, `+Y = up`, `+Z = fwd`).
@@ -514,6 +518,8 @@ impl Default for PlayerCc0Pose {
             legs: [[0.0; 5]; 2],
             world_ankle_dorsi: [0.0; 2],
             lock_feet: false,
+            foot_yaw: [0.; 2],
+            contact_driven: false,
             upper_arm_dir: [
                 Vec3::new(0.10, -0.992, 0.045).normalize(),
                 Vec3::new(-0.10, -0.992, 0.045).normalize(),
@@ -540,9 +546,6 @@ impl Default for PlayerCc0Pose {
         }
     }
 }
-
-/// Canonical `L_Forearm` / `R_Forearm` local rest carry-angle quaternion in `cc0_human_v3_sculpt_lod0.glb`.
-const CC0_FOREARM_REST_LOCAL: Quat = Quat::from_xyzw(0.0372, 0.0, 0.0, 0.9993);
 
 /// Analytical singularity-free twist-minimized solver converting target CC0 torso-space upper-arm
 /// direction `u_cc0` and forearm direction `f_cc0` (`+X = left`, `+Y = up`, `+Z = forward`) into
@@ -595,7 +598,7 @@ pub(super) fn aim_arm(
     };
 
     let delta_upper = (u_rest_w.inverse() * q_upper_w).normalize();
-    let f_cur_w = (q_upper_w * CC0_FOREARM_REST_LOCAL).normalize();
+    let f_cur_w = (q_upper_w * skeleton::forearm_bind(is_right)).normalize();
     let f_cur_y = (f_cur_w * Vec3::Y).normalize_or(u);
     let q_fore_w = (Quat::from_rotation_arc(f_cur_y, f) * f_cur_w).normalize();
     let delta_fore = (f_cur_w.inverse() * q_fore_w).normalize();
@@ -677,7 +680,11 @@ pub(crate) fn evaluate_player_cc0_bone_char_rot(
             let tilt = if i == 0 { splay } else { -splay };
             (
                 Vec3::ZERO,
-                super::footing::thigh(pose.hips_delta_rot, pitch, tilt),
+                super::footing::thigh(
+                    Quat::from_rotation_y(-pose.foot_yaw[i]) * pose.hips_delta_rot,
+                    pitch,
+                    tilt,
+                ),
                 true,
             )
         }
@@ -745,6 +752,7 @@ pub(crate) fn evaluate_player_cc0_bone_char_rot(
             );
             (Vec3::ZERO, du, false)
         }
+        Cc0BoneRole::ArmTwist { .. } => (Vec3::ZERO, Quat::IDENTITY, false),
         Cc0BoneRole::LForearm => {
             let (_, df) = solve_cc0_arm_deltas(
                 false,
@@ -999,7 +1007,6 @@ pub(crate) fn sync(
     }
     let outdoors = player_is_outdoors(&expedition.world);
     let precip = expedition.world.weather().precipitation_state;
-    let active_props = active_routine_props_with_variant(&expedition.world, *last_breakfast);
     let moving = !expedition.path.is_empty()
         || expedition.stair_motion.is_some()
         || expedition.door_transfer.is_some();
@@ -1022,6 +1029,11 @@ pub(crate) fn sync(
         .iter()
         .next()
         .map(|(tf, pose_opt)| (tf.translation, pose_opt.copied().unwrap_or_default()));
+    let active_props = props_for_pose(
+        &expedition.world,
+        *last_breakfast,
+        explorer_sample.is_some_and(|(_, p)| p.contact_driven),
+    );
 
     // Determine unified player visibility across BOTH ISO & ArchViz (same entity, zero swap!).
     let showcase_hides_player = env.civic_circle.as_deref().is_some_and(|c| c.0)
@@ -1155,17 +1167,7 @@ pub(crate) fn sync(
                 // Overlay active per-SKU gesture (`SipTilt`, `HoldUmbrella`, `ApplyMedicine`,
                 // `InstallBulb`, `HoldBouquet`, `PageFlip`, etc.) onto protagonist arms/head/jaw!
                 let mut jaw_rad = (actor.micro_acting.facs_24[12] * 0.26).clamp(0.0, 0.32);
-                // A live fixture owns the hands until the claim is released.
-                let world = &expedition.world;
-                let fitted = crate::assembly_view::station_pose(world).is_some()
-                    || expedition
-                        .shelf_reach
-                        .as_ref()
-                        .is_some_and(|r| r.contact(world).is_some())
-                    || crate::assembly_view::bed_motion(world, world.active_protagonist_id())
-                        .is_some()
-                    || crate::assembly_view::eating_for(world, world.active_protagonist_id())
-                        .is_some();
+                let fitted = pose.contact_driven;
                 let gesture_opt = gesture_opt.filter(|_| !fitted);
                 let gesture_kind = gesture_opt
                     .filter(|g| g.active)
@@ -1387,16 +1389,19 @@ pub(crate) fn sync(
             if rest.actor_ent != player_ent {
                 continue;
             }
-            let (mut delta_pos, mut rot, use_conjugate) =
-                evaluate_player_cc0_bone_char_rot(rest.role, &pose, jaw_rad);
-            if let Some((blended_hips, blended_bones)) = inertial_blended {
-                if rest.role == Cc0BoneRole::Hips {
-                    delta_pos = blended_hips;
+            let (delta_pos, rot, use_conjugate) = skeleton::joint(rest.role, false, |role| {
+                let (mut shift, mut q, world) =
+                    evaluate_player_cc0_bone_char_rot(role, &pose, jaw_rad);
+                if let Some((hips, bones)) = &inertial_blended {
+                    if role == Cc0BoneRole::Hips {
+                        shift = *hips;
+                    }
+                    if let Some(slot) = posture_inertial_slot(role) {
+                        q = bones[slot];
+                    }
                 }
-                if let Some(slot) = posture_inertial_slot(rest.role) {
-                    rot = blended_bones[slot];
-                }
-            }
+                (shift, q, world)
+            });
             bone_tf.translation = rest.pos + delta_pos;
             bone_tf.rotation = if use_conjugate {
                 apply_char_space_bone_delta(rest.rot, rest.rest_world_rot, rot)
@@ -1726,7 +1731,7 @@ mod tests {
                         std::f32::consts::PI - sgn * std::f32::consts::FRAC_PI_4,
                     );
                 let u_out = (u_rest_w * du) * Vec3::Y;
-                let f_out = (u_rest_w * du * CC0_FOREARM_REST_LOCAL * df) * Vec3::Y;
+                let f_out = (u_rest_w * du * skeleton::forearm_bind(is_right) * df) * Vec3::Y;
                 assert!(
                     u_out.distance(u) < 1e-3,
                     "upper arm mismatch: {u_out:?} vs {u:?}"

@@ -187,15 +187,33 @@ mod tests {
                 assert!(!stop.select(w));
             }
             assert!(StockTransfer::Take.apply(&mut exp, &before, item));
-            let held = exp.shelf_reach.as_ref().expect("reach the overhead shelf");
+            let held = exp.shelf_reach.as_mut().expect("reach the overhead shelf");
             assert_eq!(held.before_contact(&exp.world), Some(&before));
-            exp.world.advance_time(WORLD_TICK);
+            assert_eq!(held.take_touch(&exp.world), None);
+            exp.world.advance_time(WORLD_TICK.mul_f32(0.36));
+            assert_eq!(held.take_touch(&exp.world), None);
+            exp.world.advance_time(WORLD_TICK.mul_f32(0.04));
+            let hand = held.contact(&exp.world).expect("on the shelf");
+            assert!(hand.pressing());
+            assert!(held.before_contact(&exp.world).is_none());
+            let (lift, source) = held.take_touch(&exp.world).expect("one lift");
+            assert_eq!(source, hand.grip);
+            assert_ne!(lift, crate::footfall_audio::Cue::ShelfToBag);
+            assert_eq!(held.take_touch(&exp.world), None);
+            exp.world.advance_time(WORLD_TICK.mul_f32(0.60));
             let after = bin(&exp.world).expect("shelf still present");
             assert_ne!(before.stacks, after.stacks);
+            let mut stale = crate::explorer_figure::ShelfReach::display(
+                &exp.world, source, &before, lift, None,
+            );
             assert!(StockTransfer::Return.apply(&mut exp, &after, item));
-            assert!(exp.shelf_reach.is_some());
+            let returning = exp.shelf_reach.as_mut().expect("reach to put back");
             let w = &mut exp.world;
             w.advance_time(WORLD_TICK);
+            assert_eq!(stale.take_touch(w), None);
+            // Fast-forward over the hold without missing the return.
+            assert_eq!(returning.take_touch(w).map(|(cue, _)| cue), Some(lift));
+            assert_eq!(returning.take_touch(w), None);
             assert_eq!(bin(w).as_ref(), Some(&before));
             follow_to(w, stop.standing);
             if side != stop.standing {

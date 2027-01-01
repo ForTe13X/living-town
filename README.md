@@ -17,7 +17,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,739 Rust tests" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,746 Rust tests" width="100%" />
   </picture>
 </p>
 
@@ -96,10 +96,10 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
   </picture>
 </p>
 
-- **Anatomical Citizens, Expressive Gait &amp; Surface Foley Audio:** Dual-resolution CC0 characters feature knuckle/tendon/nail-bed hands, pigmented eye islands with live glTF blink &amp; gaze expressions, all `48` hairlines fitted to moving scalps, tailored closures/cuffs/field packs/footwear, toe-off stride roll, grade-adapted boot pivots, and stance-frame hand reaches — paired with `6`-room 3D HRTF audio, `7`-floor heel/sole/cloth foley, timed kitchen &amp; shower sound banks, and crossfaded weather/wind/grass beds verified against lossless PCM.
+- **Anatomical Citizens, Handrail Stair IK &amp; Surface Foley Audio:** Dual-resolution CC0 characters feature knuckle/tendon/nail-bed hands, pigmented eye islands with live glTF blink &amp; gaze expressions, all `48` hairlines fitted to moving scalps, tailored closures/cuffs/field packs/footwear, toe-off stride roll, palm-guided handrail tracking across straight, turning, and spiral stairs, and stance-frame hand reaches — paired with `6`-room 3D HRTF audio, `7`-floor heel/sole/cloth foley, reaching-hand shelf/page/bag/kitchen audio, free-falling shower spray &amp; wet-crossing landings verified against lossless PCM.
 - **Fitted Venues, Live Houdini Preview &amp; Botanical Horizon:** Supervised Houdini batch kits cook verified fittings previewable directly in the client without rebuilding alongside live powered cinemas with sightline-priced seating, bookable hotels, public washrooms, staffed counters &amp; freight fulfillment; outdoors pairs forked birch &amp; curved crown-rim broadleaf sprays, open-whorl distant conifers, moss/litter/fern understory, live snowpack switching soil/crowns/cutaways together, 4-pass GPU fluid ground mist, and Ring-1 `512²` GPU VRCS caustics.
 - **Tensor-Network GI, Exact Ecology &amp; In-Crate SIMD:** `SLGI01` compresses 4D sky-diffuse and urban-canyon bounce GI `18.9×` (`53.8 dB` PSNR, `0` extra GPU taps); exact `ChristallerTtn`/`HybridRingTtn` resolves `420` settlements in **`34–40 µs`** (`+2.97×` AVX2+FMA); Euclidean wire-cost partitioning cuts cross-shard commutes `70.5% → 12.2%` across `102.4k` Merkle-sharded residents; plus zero-external-compiler Rust `AVX-512VBMI`/`AVX-512F` SIMD, `SLISP01` declarative rules, orthographic **`Plan`** / matte-poché **`3D`** / fog-free shadowed **`ArchViz`** views, Deferred SSR puddles, and `262k` GPU light clusters.
-- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,739`** Rust tests across Vulkan &amp; DirectX 12.
+- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,746`** Rust tests across Vulkan &amp; DirectX 12.
 
 ---
 
@@ -122,7 +122,7 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
 | **World Scale** | **`144,000 km²`** (`8.57 s` · `10M`-tree voxel forests · `34 µs` TTN) | Small neighborhoods | Exterior shells | Single map tile |
 | **Interiors &amp; Transit** | **`Plan` / `3D` / `ArchViz` rooms + drivable cars &amp; walkable rail/bus/ferry** | Lot loading screens | Non-playable shells | Top-down tiles |
 | **Visuals &amp; Audio** | **SLGI01 GI · 4-pass fluid mist · `512²` VRCS caustics · `6`-room 3D HRTF** | Preset loops | Ambient beds | Minimal |
-| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,739` tests) · Houdini batch kits · `613` CC0 models** | Closed | Closed | Closed |
+| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,746` tests) · Houdini batch kits · `613` CC0 models** | Closed | Closed | Closed |
 
 ---
 
@@ -138,7 +138,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit train-cutaway
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit sku-shop
 
-# Run formatting, Clippy, and all 2,739 workspace tests
+# Run formatting, Clippy, and all 2,746 workspace tests
 ./tools/dev.ps1 -Action Verify
 ```
 

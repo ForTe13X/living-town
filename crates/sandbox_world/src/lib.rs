@@ -891,13 +891,22 @@ impl Sandbox {
 
     /// Start on a walkable tile discovered while inspecting this exact region.
     pub fn from_region_at(region: RegionalWorld, point: Point) -> Option<Self> {
-        let pinned = region
-            .features()
-            .non_grid_towns
-            .then(|| region.building_id_at(point))
-            .flatten();
-        let mut world = Self::from_source(WorldSource::Region(Box::new(region)));
-        world.pinned_legacy_building = pinned;
+        Self::from_source_at(WorldSource::Region(Box::new(region)), point)
+    }
+
+    /// Start a new simulation on a walkable tile of an owned or shared
+    /// generator. A legacy building at the starting point stays pinned
+    /// for this session only.
+    pub fn from_source_at(
+        generator: impl Into<std::sync::Arc<WorldSource>>,
+        point: Point,
+    ) -> Option<Self> {
+        let mut world = Self::from_source(generator);
+        if let WorldSource::Region(region) = world.worldgen()
+            && region.features().non_grid_towns
+        {
+            world.pinned_legacy_building = region.building_id_at(point);
+        }
         if !world.restore_position(StoreyPosition { point, level: 0 }) {
             return None;
         }

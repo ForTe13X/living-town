@@ -308,34 +308,17 @@ fn flight(
     f: Finish,
 ) {
     let dir = (ground(flight.upper.point) - ground(flight.lower.point)).normalize();
-    let across = Vec3::new(-dir.z, 0., dir.x);
-    // Inset treads/stringers 0.08 m clear whenever a flight lane hugs the motel exterior wall
-    // (whose outer face sits 0.05 m past the tile seam in assembly_view/motel.rs:242,336).
-    let wall_shift = [-1.0_f32, 1.0].into_iter().fold(Vec3::ZERO, |acc, k| {
-        let out = across * k;
-        let side = Point::new(
-            flight.treads[1].x + out.x.round() as i32,
-            flight.treads[1].y + out.z.round() as i32,
-        );
-        if is_indoor(side) {
-            acc - out * 0.08
-        } else {
-            acc
-        }
-    });
-    let tread_scale = if wall_shift.length_squared() > 0.0 {
-        0.91
-    } else {
-        1.0
-    };
+    let across = Vec3::Y.cross(dir);
+    let lane = crate::assembly_view::stairwell::Lane::gallery(flight, adjacent, is_indoor);
+    let tread_scale = lane.half_span / 0.475;
     let rot = Quat::from_rotation_y(dir.x.atan2(dir.z));
-    let start = ground(flight.treads[0]) - origin - dir * 0.5 + wall_shift;
-    let n = flight.treads.len() * 4;
+    let start = ground(flight.treads[0]) - origin - dir * 0.5 + lane.shift;
+    use crate::assembly_view::stairwell::{PER_TILE, tread_height};
+    let n = flight.treads.len() * PER_TILE;
     let height = storey_elevation(BuildingKind::Motel, 1);
     for i in 0..n {
-        let rise =
-            height * sandbox_world::compat_math::flight_rise((i as f32 + 0.5) / n as f32, true);
-        let at = start + dir * (0.25 * (i as f32 + 0.5)) + Vec3::Y * (FLOOR + rise);
+        let rise = height * tread_height(BuildingKind::Motel, i, n);
+        let at = start + dir * ((i as f32 + 0.5) / PER_TILE as f32) + Vec3::Y * (FLOOR + rise);
         mesh.surface_oriented_box(
             at - Vec3::Y * 0.033,
             Vec3::new(0.977 * tread_scale, 0.066, 0.257),
@@ -358,45 +341,48 @@ fn flight(
             Surface::Sheet,
         );
     }
-    let half_span = 0.475 * tread_scale;
-    for k in [-1., 1.] {
-        let outside = across * k;
-        let side_cell = Point::new(
-            flight.lower.point.x + outside.x.round() as i32,
-            flight.lower.point.y + outside.z.round() as i32,
-        );
+    let half_span = lane.half_span;
+    for (i, outside) in [across, -across].into_iter().enumerate() {
         let a = start + outside * half_span + Vec3::Y * FLOOR;
         let b = a + dir * flight.treads.len() as f32 + Vec3::Y * (top() - FLOOR);
-        beam(
-            mesh,
-            a - Vec3::Y * 0.052,
-            b - Vec3::Y * 0.052,
-            0.073,
-            0.183,
-            f.steel,
-        );
-        // Paired stair lanes share a continuous flight. The handrails border its outer edges.
-        if adjacent.iter().any(|s| s.lower.point == side_cell) {
+        let line = crate::assembly_view::stairwell::Stringer {
+            low: a,
+            high: b,
+            kind: BuildingKind::Motel,
+        };
+        for (low, high) in line.segments() {
+            beam(
+                mesh,
+                low - Vec3::Y * 0.052,
+                high - Vec3::Y * 0.052,
+                0.073,
+                0.183,
+                f.steel,
+            );
+            if lane.sides[i] {
+                beam(
+                    mesh,
+                    low + Vec3::Y * lane.top,
+                    high + Vec3::Y * lane.top,
+                    0.064,
+                    0.057,
+                    f.trim,
+                );
+                beam(
+                    mesh,
+                    low + Vec3::Y * 0.464,
+                    high + Vec3::Y * 0.464,
+                    0.033,
+                    0.037,
+                    f.paint,
+                );
+            }
+        }
+        if !lane.sides[i] {
             continue;
         }
-        beam(
-            mesh,
-            a + Vec3::Y * 0.963,
-            b + Vec3::Y * 0.963,
-            0.064,
-            0.057,
-            f.trim,
-        );
-        beam(
-            mesh,
-            a + Vec3::Y * 0.464,
-            b + Vec3::Y * 0.464,
-            0.033,
-            0.037,
-            f.paint,
-        );
         for i in 0..=10 {
-            let post = a.lerp(b, i as f32 * 0.1);
+            let post = line.at(i as f32 * 0.1);
             let w = if i % 5 == 0 { 0.049 } else { 0.029 };
             mesh.surface_box(
                 post + Vec3::Y * 0.457,

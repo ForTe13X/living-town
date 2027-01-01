@@ -60,11 +60,8 @@ mod tests {
 
     #[test]
     fn v400_bookshop_retail_sales_fit_matches_live_shop_goods_and_dry_books_shelf() {
-        let region =
-            RegionalWorld::with_version(42, worldgen::regional::PCG_V3_REGION_GENERATOR_VERSION)
-                .expect("v400 regional world");
-        let spawn = region.spawn();
-        let world = Sandbox::from_region_at(region, spawn).expect("sandbox at spawn");
+        let spawn = crate::assembly_view::town_survey::region().spawn();
+        let world = crate::assembly_view::town_survey::at(spawn);
         let WorldSource::Region(region) = world.worldgen() else {
             panic!("expected regional world");
         };

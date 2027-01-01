@@ -9,6 +9,9 @@ use worldgen::storeys::StoreyPosition;
 
 pub(in crate::assembly_view) trait Effect: Send + Sync + 'static {
     fn accepts(&self, activity: AtomicKind) -> bool;
+    fn material<'a>(&self, assets: &'a ViewAssets) -> &'a Handle<StandardMaterial> {
+        &assets.material
+    }
     fn draw(&self, batch: &mut Batch, user: FixtureUse, time: f32);
     fn active(&self, user: FixtureUse) -> bool {
         self.accepts(user.activity)
@@ -81,6 +84,18 @@ pub(in crate::assembly_view) fn install_one<T: Effect>(
     ));
 }
 
+/// Use the same height as the resident or player mesh.
+pub(super) fn operator_scale(
+    world: &sandbox_world::Sandbox,
+    id: sandbox_world::agents::AgentId,
+) -> Option<f32> {
+    Some(if world.active_protagonist_id() == id {
+        crate::explorer_figure::CC0_PLAYER_HEIGHT_SCALE
+    } else {
+        crate::character_cast::living_height_scale(world.agent_store().dna_or_derive(id)?.seed)
+    })
+}
+
 pub(in crate::assembly_view) fn fraction(user: FixtureUse, elapsed: f32) -> f32 {
     (elapsed / (f32::from(user.total_ticks.max(1)) * sandbox_world::WORLD_TICK.as_secs_f32()))
         .clamp(0., 1.)
@@ -129,7 +144,7 @@ pub(in crate::assembly_view) fn run<T: Effect>(
         } else {
             commands.entity(entity).insert((
                 Mesh3d(meshes.add(shape)),
-                MeshMaterial3d(assets.material.clone()),
+                MeshMaterial3d(live.effect.material(&assets).clone()),
             ));
         }
         *visibility = Visibility::Inherited;

@@ -20,10 +20,14 @@ pub enum Wash {
     StreamA,
     StreamB,
     TapOff,
+    BareA,
+    BareB,
+    DampA,
+    DampB,
 }
 
 impl Wash {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Undress,
         Self::Dress,
         Self::ShowerOn,
@@ -34,6 +38,10 @@ impl Wash {
         Self::StreamA,
         Self::StreamB,
         Self::TapOff,
+        Self::BareA,
+        Self::BareB,
+        Self::DampA,
+        Self::DampB,
     ];
 }
 
@@ -44,12 +52,37 @@ struct Stream {
     second: bool,
 }
 
+/// A signed crossing can be resumed halfway through either leg. Remember
+/// only the most recent timing sample and the operator-local landings.
+struct Crossing {
+    at: StoreyPosition,
+    sampled: f32,
+    strikes: Option<[(f32, Vec3); 4]>,
+}
+
+impl Crossing {
+    fn strike(&mut self, elapsed: f32) -> Option<(Wash, Vec3)> {
+        let last = std::mem::replace(&mut self.sampled, elapsed);
+        if !(0.0..=0.24).contains(&(elapsed - last)) {
+            return None;
+        }
+        let variants = [Wash::BareA, Wash::BareB, Wash::DampA, Wash::DampB];
+        self.strikes?
+            .into_iter()
+            .zip(variants)
+            .find_map(|((time, point), cue)| {
+                (last < time && elapsed >= time).then_some((cue, point))
+            })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Listener {
     owner: Option<(AgentId, u64)>,
     phase: Option<ShowerPhase>,
     stream: Option<Stream>,
     source: Option<(Point, Vec3)>,
+    crossing: Option<Crossing>,
 }
 
 impl Listener {
@@ -61,7 +94,36 @@ impl Listener {
     ) -> Option<SpatialInteractionCue> {
         let world = &expedition.world;
         let id = world.active_protagonist_id();
-        let cue = self.advance((id, expedition.view_restore_epoch), action, now)?;
+        let valve = self.advance((id, expedition.view_restore_epoch), action, now);
+        if let Some(user) = action.filter(|u| u.shower_phase().is_some()) {
+            let elapsed = user.timing.fraction()
+                * f32::from(user.total_ticks)
+                * sandbox_world::WORLD_TICK.as_secs_f32();
+            if let Some(crossing) = self.crossing.as_mut().filter(|c| c.at == user.at) {
+                if let Some((cue, foot)) = crossing.strike(elapsed)
+                    && valve.is_none()
+                {
+                    // Do not move the sound of an open valve to a wet foot.
+                    return Some(SpatialInteractionCue {
+                        cue: Cue::Wash(cue),
+                        world_pos: crate::ground_rel(world.player(), expedition.render_origin)
+                            + foot,
+                        enclosure: Some(0.74),
+                        transmission: 1.,
+                    });
+                }
+            } else {
+                self.crossing = Some(Crossing {
+                    at: user.at,
+                    sampled: elapsed,
+                    strikes: crate::assembly_view::station_pose(world)
+                        .and_then(crate::explorer_figure::tray_contacts),
+                });
+            }
+        } else {
+            self.crossing = None;
+        }
+        let cue = valve?;
 
         // Station targets are local to the actor's signed cell. Retain the
         // emitter after supply loss, but always refresh the render origin.
@@ -104,6 +166,7 @@ impl Listener {
             self.phase = None;
             self.stream = None;
             self.source = None;
+            self.crossing = None;
         }
 
         let phase = action.and_then(FixtureUse::shower_phase);
@@ -222,6 +285,58 @@ mod tests {
                 "at {hz} Hz"
             );
         }
+    }
+
+    #[test]
+    fn only_a_crossed_rim_sounds_and_a_reload_skips_old_contacts() {
+        use crate::assembly_view::{StationPose, StationTask};
+        use crate::explorer_figure::tray_contacts;
+        let pose = StationPose {
+            task: StationTask::Shower,
+            feet: Vec3::new(0.12, 0.094, -0.965),
+            cell: Vec3::ZERO,
+            approach: Vec3::ZERO,
+            hands: [Vec3::ZERO; 2],
+            spray_center: None,
+            hob: None,
+            sill: Some(Vec3::new(0.295, 0.428, 0.46)),
+            yaw: 0.,
+            elapsed: 0.,
+            remaining: 5.2,
+        };
+        let flat = StationPose { sill: None, ..pose };
+        assert!(tray_contacts(flat).is_none());
+        let strikes = tray_contacts(pose);
+        let emit = |start, hz| {
+            let mut c = Crossing {
+                at: claim(0).at,
+                sampled: start,
+                strikes,
+            };
+            (0..=hz * 6)
+                .filter_map(|i| c.strike(start + i as f32 / hz as f32))
+                .map(|(cue, foot)| (cue, foot.y > 0.))
+                .collect::<Vec<_>>()
+        };
+        for hz in [15, 30, 60, 144, 240] {
+            let all = emit(0., hz);
+            assert_eq!(
+                all,
+                [
+                    (Wash::BareA, true),
+                    (Wash::BareB, true),
+                    (Wash::DampA, false),
+                    (Wash::DampB, false),
+                ]
+            );
+            assert_eq!(emit(2.6, hz), all[2..]);
+        }
+        let mut c = Crossing {
+            at: claim(0).at,
+            sampled: 0.,
+            strikes,
+        };
+        assert_eq!(c.strike(2.6), None, "stalled frame");
     }
 
     #[test]

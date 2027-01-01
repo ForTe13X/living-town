@@ -290,9 +290,20 @@ impl Palette {
         }
         if self.geology && wild {
             use WhittakerBiome::*;
+            // Use the same fitted grass as the resident patch. A dry regional
+            // biome can still contain pasture. Its default soil has no sward.
+            let high = h_m >= 1_440.0;
+            let exposed = site.terrain == Terrain::Rock || up < 0.72;
+            if !high
+                && !exposed
+                && site.terrain == Terrain::Grass
+                && site.land_use == LandUse::Pasture
+            {
+                return distance_tint(seed, p, season);
+            }
             let g = sample_geology(seed, p);
             let strata = 0.88 + 0.16 * g.strata_band;
-            if h_m >= 1_440.0 {
+            if high {
                 let snow_w = ((h_m - 1_420.0) / 280.0).clamp(0.0, 1.0)
                     * ((up - 0.54) / 0.24).clamp(0.0, 1.0);
                 let rock = [0.36 * strata, 0.38 * strata, 0.42 * strata];
@@ -303,7 +314,7 @@ impl Palette {
                 );
             }
             let band = (h_m * 0.19 + g.strata_band * 3.1).sin() * 0.5 + 0.5;
-            if site.terrain == Terrain::Rock || up < 0.72 {
+            if exposed {
                 return match g.biome {
                     RedrockBadlands | SandDesert => {
                         color([0.66, 0.49, 0.35].map(|v| v * (0.84 + 0.24 * band)), 1.)
@@ -311,14 +322,7 @@ impl Palette {
                     _ => color([0.30, 0.29, 0.27].map(|v| v * strata), 1.),
                 };
             }
-            if site.terrain == Terrain::Grass
-                && (g.biome == PrairieSavanna
-                    || (site.land_use == LandUse::Pasture
-                        && matches!(
-                            g.biome,
-                            TemperateBroadleaf | MontanePine | CoastalHeath | RiparianBottomland
-                        )))
-            {
+            if site.terrain == Terrain::Grass && g.biome == PrairieSavanna {
                 return distance_tint(seed, p, season);
             }
             let rgb = match g.biome {
@@ -360,19 +364,22 @@ mod tests {
 
     #[test]
     fn a_rocky_pasture_never_becomes_turf_and_a_field_keeps_its_parcel() {
-        for (seed, version, geology) in [(42, 215, false), (99173, 300, true), (573114, 400, false)]
-        {
+        for (seed, version, geology) in [
+            (42, 215, false),
+            (42, 300, true),
+            (99173, 300, true),
+            (573114, 400, false),
+        ] {
             let palette = Palette {
                 seed,
                 version,
                 geology,
                 season: Season::Summer,
             };
-            for p in [
-                Point::new(-193, -241),
-                Point::new(-1, 0),
-                Point::new(192, 241),
-            ] {
+            // Cross the regional rain shadow and both sides of the divide.
+            let transects =
+                (-5..=5).flat_map(|x| (-15..=15).map(move |y| Point::new(x * 20_000, y * 20_000)));
+            for p in transects {
                 let mut s = RegionSample {
                     land_use: LandUse::Pasture,
                     terrain: Terrain::Rock,
@@ -385,6 +392,14 @@ mod tests {
                 let rock = sample(s);
                 assert_eq!(rock.weights, [0., 2.]);
                 assert_eq!(rock.tint[3], 1.);
+                s.terrain = Terrain::Grass;
+                assert_eq!(sample(s).tint, distance_tint(seed, p, palette.season));
+                if geology {
+                    for (h, up) in [(1_540., 1.), (50., 0.68)] {
+                        assert_eq!(palette.sample(p, Some(s), h, up).tint[3], 1.);
+                    }
+                }
+                s.terrain = Terrain::Rock;
                 s.land_use = LandUse::Cropland;
                 assert_eq!(sample(s).tint, rock.tint);
                 s.terrain = Terrain::Grass;

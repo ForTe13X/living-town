@@ -216,16 +216,61 @@ mod tests {
                 let w = &mut exp.world;
                 assert_eq!(stop.standing != stop.at, grid);
                 let washes = w.agent_routine(id).unwrap().laundry_washes_completed;
+                let mut approach = None;
                 for next in w.local_actor_path(id, stop.standing.point).unwrap() {
+                    let from = w.player();
                     assert!(follow(w, next), "{seed} {visit} {next:?}");
+                    approach = crate::foot_travel::Passage::begin(
+                        None,
+                        from,
+                        w.player(),
+                        bevy::prelude::IVec2::ZERO,
+                        0.70,
+                        0.70,
+                        1.,
+                    );
                     w.advance_time(WORLD_TICK);
                     walked += 1;
                 }
                 assert_eq!(w.agent_position(id), stop.standing);
                 assert!(stop.select(w), "{seed} {stop:?}");
-                let Some(crate::Interaction::Fixture(result)) =
+                let action = if let Some(mut step) = approach {
+                    let before = exp.sounds.len();
+                    assert!(step.approaching(exp.world.player(), 1.));
+                    assert!(matches!(
+                        crate::interact_on_foot(&mut exp, None, None, Some(&mut step)),
+                        Some(crate::Interaction::Other)
+                    ));
+                    // The tile is reserved immediately. Keep the action,
+                    // contact and foley off through the last stride.
+                    for t in [1., 1.35, 1.7, 1.94] {
+                        assert!(step.finish(&mut exp, t, None).is_none());
+                        assert!(exp.world.agent_fixture_use(id).is_none());
+                        assert!(station_pose(&exp.world).is_none());
+                        assert_eq!(exp.sounds.len(), before);
+                    }
+                    let offer = exp.world.player_usable_fixture_at(stop.standing.point);
+                    if exp
+                        .world
+                        .cycle_player_fixture()
+                        .is_some_and(|next| Some(next) != offer)
+                    {
+                        let mut stale = step;
+                        assert!(matches!(
+                            stale.finish(&mut exp, 2.05, None),
+                            Some(crate::Interaction::Other)
+                        ));
+                        assert!(exp.world.agent_fixture_use(id).is_none());
+                        assert_eq!(exp.sounds.len(), before);
+                        assert!(stop.select(&mut exp.world));
+                    }
+                    let result = step.finish(&mut exp, 2.05, None);
+                    assert!(step.finish(&mut exp, 2.06, None).is_none());
+                    result
+                } else {
                     crate::try_world_interact(&mut exp, None, None)
-                else {
+                };
+                let Some(crate::Interaction::Fixture(result)) = action else {
                     panic!("{seed} {stop:?} {}", exp.status);
                 };
                 assert!(result.accepted && result.kind == stop.action && result.at == stop.at);

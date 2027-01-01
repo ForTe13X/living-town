@@ -8,7 +8,9 @@ pub(crate) use fittings::resident_pose;
 pub(crate) use skin::{PlayerCc0BoneRest, evaluate_player_cc0_bone_char_rot};
 
 mod operator;
-pub(crate) use operator::{CROWN, OCCIPUT, bite_offset, crown_offset};
+pub(crate) use operator::{
+    CROWN, OCCIPUT, bite_offset, crown_offset, grip_center, rinse_center, tray_contacts,
+};
 #[path = "explorer_skin.rs"]
 mod skin;
 pub(crate) use crate::unified_motion::stride as footing;
@@ -957,13 +959,23 @@ pub(super) fn active_routine_props_with_variant(
     world: &sandbox_world::Sandbox,
     last_breakfast: Option<sandbox_world::routines::atomic::BreakfastVariant>,
 ) -> [Option<RoutinePropKind>; 4] {
+    props_for_pose(
+        world,
+        last_breakfast,
+        fittings::Interaction::routine(world).is_some(),
+    )
+}
+
+fn props_for_pose(
+    world: &sandbox_world::Sandbox,
+    last_breakfast: Option<sandbox_world::routines::atomic::BreakfastVariant>,
+    contact_driven: bool,
+) -> [Option<RoutinePropKind>; 4] {
     use sandbox_world::{
         ai::utility::LeisureActivity,
         routines::atomic::{AtomicKind, BreakfastVariant, MediaChannel},
     };
-    if crate::assembly_view::station_pose(world).is_some()
-        || crate::assembly_view::eating_for(world, world.active_protagonist_id()).is_some()
-    {
+    if contact_driven {
         return [None; 4];
     }
     let protagonist_id = world.active_protagonist_id();
@@ -2539,6 +2551,7 @@ pub(super) struct Gait {
     heading: f32,
     visual_heading: f32,
     visual_heading_init: bool,
+    entry_heading: Option<f32>,
     speed_mps: f32,
     accel_forward_mps2: f32,
     turn_rate_rad_s: f32,
@@ -2600,9 +2613,15 @@ fn safest_sleep_heading(world: &sandbox_world::Sandbox, fallback: f32) -> f32 {
 impl Gait {
     // Keep the inertial response, bag and fallback on the same travel
     // clock as the feet, including rebases and shortened stair steps.
-    fn follow(&mut self, origin: worldgen::Point, at: Vec3, dt: f32, on_stairs: bool) {
+    fn follow(
+        &mut self,
+        origin: worldgen::Point,
+        at: Vec3,
+        dt: f32,
+        traversal: Option<&crate::StairMotion>,
+    ) {
         self.walk
-            .set_gait_and_terrain(self.sprint_01, [0.; 2], on_stairs);
+            .set_gait_and_terrain(self.sprint_01, [0.; 2], traversal.is_some());
         let Some(distance) = self.walk.advance(origin, at, dt) else {
             self.strength = 0.;
             self.speed_mps = 0.;
@@ -2612,6 +2631,12 @@ impl Gait {
             self.roll_bank = 0.;
             return;
         };
+        if let Some(motion) = traversal
+            && let Some(flight) = motion.flight.as_ref()
+        {
+            self.walk
+                .face_flight(flight, motion.progress, motion.end.y > motion.start.y);
+        }
         let safe_dt = dt.max(1.0 / 240.0);
         let raw_speed = (distance / safe_dt).min(14.0);
         let prev_speed = self.speed_mps;
@@ -2652,6 +2677,54 @@ impl Gait {
         self.roll_bank += (target_bank - self.roll_bank) * lean_alpha;
     }
 
+    /// Cancel the short input bridge as soon as the fitted action takes
+    /// ownership. It must not restart a legacy gesture on completion.
+    fn gesture(
+        &mut self,
+        world: &sandbox_world::Sandbox,
+        fitted: bool,
+        elapsed: f32,
+    ) -> (
+        Option<sandbox_world::routines::atomic::AtomicKind>,
+        bool,
+        Option<Wave6PlayerFixturePose>,
+    ) {
+        self.fixture_event_remaining_s = (self.fixture_event_remaining_s - elapsed).max(0.);
+        if fitted || self.fixture_event_remaining_s == 0. || self.strength >= 0.08 {
+            self.fixture_event_atomic = None;
+            self.fixture_event_facing = None;
+            self.fixture_event_remaining_s = 0.;
+        }
+        if fitted {
+            return (None, false, None);
+        }
+        let (kind, wash) = resolve_player_live_atomic_and_wash(world);
+        (
+            kind.or(self.fixture_event_atomic),
+            wash,
+            resolve_player_wave6_fixture_pose(world),
+        )
+    }
+
+    /// Keep the bearing from the last free step until both shoes are
+    /// planted. Re-sampling a moving heading would turn the body twice.
+    fn approach_from(&mut self, station: Option<crate::assembly_view::StationPose>) -> Option<f32> {
+        if let Some(s) = station
+            && s.sill.is_none()
+            && s.task != crate::assembly_view::StationTask::Shower
+            && s.elapsed < s.entry_time()
+        {
+            let initial = if self.visual_heading_init {
+                self.visual_heading
+            } else {
+                s.yaw
+            };
+            return Some(*self.entry_heading.get_or_insert(initial));
+        }
+        self.entry_heading = None;
+        None
+    }
+
     fn face_action(
         &mut self,
         station: Option<f32>,
@@ -2676,6 +2749,9 @@ impl Gait {
             self.heading
         };
         self.turn_toward(yaw, dt);
+        if walking {
+            self.walk.place(self.visual_heading, dt, station.is_some());
+        }
     }
 
     fn turn_toward(&mut self, yaw: f32, dt: f32) {
@@ -2684,7 +2760,7 @@ impl Gait {
             let delta = lerp_angle(current, yaw, 1.) - current;
             // Limit a reversal to 31 degrees per 15 Hz frame. Leave
             // enough time to line up again within a walking step.
-            current + footing::turn_step(delta, dt, 8., 18.5)
+            current + footing::turn_step(delta, dt, self.walk.turn_limit(delta), 18.5)
         } else {
             yaw
         };
@@ -2779,9 +2855,9 @@ pub(super) fn animate(
         .max(((gait.speed_mps - 1.96) / 2.04).clamp(0.0, 1.0));
     let sprint_alpha = 1.0 - (-elapsed * 10.0).exp();
     gait.sprint_01 += (target_sprint - gait.sprint_01) * sprint_alpha;
-    let on_stairs = expedition.stair_motion.is_some();
-    let previous_phase = gait.walk.phase();
-    gait.follow(origin, local, elapsed, on_stairs);
+    let traversal = expedition.stair_motion.as_ref().filter(|m| m.progress > 0.);
+    let on_stairs = traversal.is_some();
+    gait.follow(origin, local, elapsed, traversal);
     let settled_vehicle = (expedition.world.riding_train().is_some()
         || crate::vehicle_rider_position(&expedition.world, worldgen::Point::new(0, 0)).is_some())
         && expedition.door_transfer.is_none();
@@ -2816,11 +2892,9 @@ pub(super) fn animate(
         gait.driver_steer_rad *= (-elapsed * 10.0).exp();
     }
     let active_contact = crate::assembly_view::body_contact(&expedition.world);
-    let reclining = crate::assembly_view::bed_motion(
-        &expedition.world,
-        expedition.world.active_protagonist_id(),
-    );
-    let station = crate::assembly_view::station_pose(&expedition.world);
+    let interaction = fittings::Interaction::player(&expedition);
+    let station = interaction.and_then(fittings::Interaction::station);
+    let entry_heading = gait.approach_from(station);
     // Keep the old support only during stand-up, never across a floor change.
     gait.body_contact = active_contact.or_else(|| {
         gait.body_contact.filter(|p| {
@@ -2908,22 +2982,16 @@ pub(super) fn animate(
     );
     let (locomotion, cc0_locomotion) = if walking {
         let mut sole_pitch = [0.; 2];
-        let foot_ground_dy = if let Some(stair) = &expedition.stair_motion {
-            let climb_sign = (stair.end.y - stair.start.y).signum();
-            let fwd_offs = gait.walk.foot_forward_offsets();
-            if let Some(flight) = &stair.town_flight {
-                let along = if climb_sign > 0. {
-                    stair.progress
-                } else {
-                    1. - stair.progress
-                };
-                flight.foot_lifts(along, climb_sign, fwd_offs)
+        let installed =
+            traversal.and_then(|motion| motion.flight.as_ref().map(|flight| (motion, flight)));
+        let foot_ground_dy = if let Some(stair) = traversal {
+            if installed.is_some() {
+                [0.; 2]
             } else {
-                let riser_scale = 0.24 * climb_sign;
-                [
-                    (fwd_offs[0] * riser_scale).clamp(-0.22, 0.26),
-                    (fwd_offs[1] * riser_scale).clamp(-0.22, 0.26),
-                ]
+                let rise = 0.24 * (stair.end.y - stair.start.y).signum();
+                gait.walk
+                    .footprints()
+                    .map(|p| (p.y * rise).clamp(-0.22, 0.26))
             }
         } else if expedition.world.player_level() == 0
             && !expedition.world.is_indoors()
@@ -2937,8 +3005,7 @@ pub(super) fn animate(
                 &mut contact_cache,
                 local,
                 gait.visual_heading,
-                gait.walk.foot_forward_offsets(),
-                gait.walk.half_width(),
+                gait.walk.footprints(),
             );
             sole_pitch = pitch;
             [left, right]
@@ -2949,15 +3016,24 @@ pub(super) fn animate(
         let sprint = gait.sprint_01;
         gait.walk
             .set_gait_and_terrain(sprint, foot_ground_dy, on_stairs);
+        if let Some((motion, flight)) = installed {
+            let yaw = gait.visual_heading;
+            gait.walk
+                .climb(flight, motion.progress, motion.end.y > motion.start.y, yaw);
+            gait.strength = gait.walk.blend();
+        }
         if station.is_none()
-            && let Some(right) = gait.walk.landing_since(previous_phase)
+            && let Some(right) = gait.walk.landing
             && let Some(mut cues) = footsteps
         {
             // The ear and emitters measure height from this storey.
             // Keep the smooth render position between grid crossings.
             let sole = gait.walk.heel_strike(right);
             cues.write(crate::SpatialInteractionCue {
-                cue: crate::footfall_audio::Cue::explorer_step(&expedition.world, right),
+                cue: installed.map_or_else(
+                    || crate::footfall_audio::Cue::explorer_step(&expedition.world, right),
+                    |(_, flight)| flight.surface().step(right),
+                ),
                 world_pos: local.with_y(0.) + Quat::from_rotation_y(gait.visual_heading) * sole,
                 enclosure: crate::sound_enclosure(&expedition),
                 transmission: 1.,
@@ -2982,18 +3058,9 @@ pub(super) fn animate(
             gait.fixture_event_facing = ev.facing_yaw;
         }
     }
-    if gait.fixture_event_remaining_s > 0.0 {
-        gait.fixture_event_remaining_s = (gait.fixture_event_remaining_s - elapsed).max(0.0);
-        if gait.fixture_event_remaining_s == 0.0 || gait.strength >= 0.08 {
-            gait.fixture_event_atomic = None;
-            gait.fixture_event_facing = None;
-        }
-    }
-
-    let (sim_atomic_kind, is_wash_hands) = resolve_player_live_atomic_and_wash(&expedition.world);
-    let live_wave6_pose = resolve_player_wave6_fixture_pose(&expedition.world);
-    let active_atomic_kind = sim_atomic_kind.or(gait.fixture_event_atomic);
-    let is_sleeping = reclining.is_none()
+    let (active_atomic_kind, is_wash_hands, live_wave6_pose) =
+        gait.gesture(&expedition.world, interaction.is_some(), elapsed);
+    let is_sleeping = !matches!(interaction, Some(fittings::Interaction::Bed(_)))
         && gait.strength < 0.08
         && working.is_none()
         && (expedition.world.player_bed_rest().is_some()
@@ -3063,7 +3130,7 @@ pub(super) fn animate(
                     | sandbox_world::routines::atomic::AtomicKind::SitQuietly
             )
         );
-    let live_props = active_routine_props_with_variant(&expedition.world, None);
+    let live_props = props_for_pose(&expedition.world, None, interaction.is_some());
     // M6/M10 fix: only brace left arm when a visible bag/tote prop is actually held in hand
     // (never freezing left arm whenever pockets hold coins/tickets!).
     let carries_bag = live_props[0] == Some(RoutinePropKind::GroceryBag);
@@ -3131,17 +3198,18 @@ pub(super) fn animate(
         }
     }
 
-    let active_media = if gait.strength < 0.08 && working.is_none() && !carries_carton {
-        use sandbox_world::routines::atomic::MediaChannel;
-        routine_opt.as_ref().and_then(|r| match r.media.channel {
-            MediaChannel::Reading(_)
-            | MediaChannel::HandheldGame(_)
-            | MediaChannel::Headphones(_) => Some(r.media.channel),
-            _ => None,
-        })
-    } else {
-        None
-    };
+    let active_media =
+        if interaction.is_none() && gait.strength < 0.08 && working.is_none() && !carries_carton {
+            use sandbox_world::routines::atomic::MediaChannel;
+            routine_opt.as_ref().and_then(|r| match r.media.channel {
+                MediaChannel::Reading(_)
+                | MediaChannel::HandheldGame(_)
+                | MediaChannel::Headphones(_) => Some(r.media.channel),
+                _ => None,
+            })
+        } else {
+            None
+        };
     if let Some(ch) = active_media {
         gait.last_media = Some(ch);
         gait.media_blend = (gait.media_blend + elapsed / 0.26).min(1.0);
@@ -4667,7 +4735,7 @@ pub(super) fn animate(
             } else {
                 ActorPosture::SitTable
             }
-        } else if expedition.stair_motion.is_some() {
+        } else if on_stairs {
             ActorPosture::ClimbStairs
         } else if gait.strength > 0.08 {
             if gait.sprint_01 > 0.45 {
@@ -4734,6 +4802,8 @@ pub(super) fn animate(
             legs,
             world_ankle_dorsi,
             lock_feet: false,
+            contact_driven: false,
+            foot_yaw: [0.; 2],
             upper_arm_dir,
             forearm_dir,
             clavicle_lift,
@@ -4752,22 +4822,27 @@ pub(super) fn animate(
             is_working,
             sim_posture,
         };
-        if let Some(bed) = reclining {
-            operator::recline(&mut cc0_pose, bed, 1.);
-        } else if let Some(panel) = station {
-            operator::operate(&mut cc0_pose, panel);
-        } else if let Some(meal) =
-            crate::assembly_view::eating_for(&expedition.world, protagonist_id)
-        {
-            operator::dine(&mut cc0_pose, meal, 1.);
-        } else if let Some(hand) = expedition
-            .shelf_reach
-            .as_ref()
-            .and_then(|r| r.contact(&expedition.world))
-        {
-            operator::reach_unit(&mut cc0_pose, hand);
+        if let Some(action) = interaction {
+            if let Some(yaw) = entry_heading {
+                cc0_pose.root_yaw = yaw;
+            }
+            action.apply(&mut cc0_pose);
+            if entry_heading.is_some() {
+                gait.visual_heading = cc0_pose.root_yaw;
+            }
         } else {
             cc0_pose.lock_feet = planted;
+            if planted {
+                cc0_pose.foot_yaw = gait.walk.shoe_yaw();
+                if free_gait
+                    && door_reach_pose.is_none()
+                    && let Some(m) = expedition.stair_motion.as_ref()
+                    && let Some(rail) =
+                        m.handrail(cc0_pose.root_yaw, relaxed.map(|arm| arm.is_some()))
+                {
+                    operator::brace(&mut cc0_pose, rail);
+                }
+            }
         }
     }
 
@@ -5038,14 +5113,14 @@ mod tests {
     fn gait_turns_with_motion_and_resets_at_a_discontinuous_position() {
         let mut g = Gait::default();
         let origin = worldgen::Point::new(0, 0);
-        g.follow(origin, Vec3::ZERO, 0.1, false);
-        g.follow(origin, Vec3::X, 0.1, false);
+        g.follow(origin, Vec3::ZERO, 0.1, None);
+        g.follow(origin, Vec3::X, 0.1, None);
         assert_eq!(g.heading, std::f32::consts::FRAC_PI_2);
         let moving = g.walk.phase();
         assert!(moving > 0.);
-        g.follow(origin, Vec3::X, 1., false);
+        g.follow(origin, Vec3::X, 1., None);
         assert_eq!((g.walk.phase(), g.strength), (moving, 0.));
-        g.follow(origin, Vec3::splat(128.), 0.1, false);
+        g.follow(origin, Vec3::splat(128.), 0.1, None);
         assert_eq!((g.walk.phase(), g.strength, g.speed_mps), (0., 0., 0.));
     }
 
@@ -5056,10 +5131,10 @@ mod tests {
             let dt = 1. / hz as f32;
             for facing in [-2.70, -0.04, 1.6, std::f32::consts::PI] {
                 let mut gait = Gait::default();
-                gait.follow(origin, Vec3::ZERO, dt, false);
+                gait.follow(origin, Vec3::ZERO, dt, None);
                 gait.turn_toward(0., dt);
                 for frame in 0..hz * 2 {
-                    gait.follow(origin, Vec3::ZERO, dt, false);
+                    gait.follow(origin, Vec3::ZERO, dt, None);
                     // Pause between running the first and second control.
                     let task = (frame < hz || frame >= hz * 3 / 2).then_some(facing);
                     let before = gait.visual_heading;
@@ -5071,7 +5146,7 @@ mod tests {
                 }
                 assert_eq!(gait.walk.phase(), 0.);
                 for i in 1..=hz / 2 {
-                    gait.follow(origin, Vec3::NEG_X * (i as f32 * dt), dt, false);
+                    gait.follow(origin, Vec3::NEG_X * (i as f32 * dt), dt, None);
                     gait.face_action(None, None, Some(facing), true, dt);
                 }
                 assert!(
@@ -5094,18 +5169,17 @@ mod tests {
                     ..Default::default()
                 };
                 let dt = 1. / hz as f32;
-                g.follow(origin, Vec3::ZERO, dt, false);
+                g.follow(origin, Vec3::ZERO, dt, None);
                 g.turn_toward(0., dt);
                 let mut contacts = Vec::new();
                 for frame in 1..=hz {
                     // Start due north, then turn east along an even surface.
                     let t = frame as f32 * dt;
                     let at = Vec3::new((t - 0.5).max(0.), 0., t.min(0.5)) * speed;
-                    let before = g.walk.phase();
                     let shift = if frame > hz / 2 { 8 } else { 0 };
                     let rebased = worldgen::Point::new(origin.x + shift, origin.y);
-                    g.follow(rebased, at - Vec3::X * shift as f32, dt, false);
-                    if let Some(right) = g.walk.landing_since(before) {
+                    g.follow(rebased, at - Vec3::X * shift as f32, dt, None);
+                    if let Some(right) = g.walk.landing {
                         contacts.push(right);
                     }
                     g.face_action(None, None, None, true, dt);
@@ -5119,7 +5193,8 @@ mod tests {
                     &[true, false, true]
                 };
                 assert_eq!(contacts, heels, "{speed} m/s at {hz} Hz");
-                let expected = (speed / g.walk.effective_stride()).fract();
+                let expected =
+                    (footing::landing(1., run) + speed / g.walk.effective_stride()).fract();
                 let error = (g.walk.phase() - expected).abs();
                 assert!(error.min(1. - error) < 0.00005, "{speed} m/s at {hz} Hz");
                 if let Some(yaw) = reference {
@@ -5148,8 +5223,8 @@ mod tests {
     fn gait_filters_micro_jitter_and_prop_leveling_cancels_torso_pitch() {
         let mut g = Gait::default();
         let origin = worldgen::Point::new(0, 0);
-        g.follow(origin, Vec3::ZERO, 0.05, false);
-        g.follow(origin, Vec3::new(0.002, 0., 0.001), 0.05, false);
+        g.follow(origin, Vec3::ZERO, 0.05, None);
+        g.follow(origin, Vec3::new(0.002, 0., 0.001), 0.05, None);
         assert_eq!(g.heading, 0.0);
         assert_eq!(g.strength, 0.0);
 

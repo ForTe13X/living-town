@@ -7,11 +7,12 @@ pub(crate) mod passage;
 use super::*;
 use worldgen::regional::{
     NonGridFixtureKind as F,
-    town_interior::{FloorRect, TownFloor},
+    town_interior::{FloorRect, StairCore, TownFloor},
 };
 
 struct Sight<'a> {
     floor: &'a TownFloor,
+    climb: Option<Climb>,
     subject: [i32; 2],
     service: Option<FloorRect>,
     lens_limits: FloorRect,
@@ -21,23 +22,28 @@ struct Sight<'a> {
     rise: f32,
 }
 
-/// The eye changes landings as the climber's shoulders cross the slab.
-/// Neither landing has a view through the three closed sides of the core.
-fn climb(exp: &crate::Expedition) -> Option<(i8, Vec3)> {
+#[derive(Clone, Copy)]
+struct Climb {
+    level: i8,
+    upper: bool,
+    offset: Vec3,
+}
+
+fn climb(exp: &crate::Expedition) -> Option<Climb> {
     let motion = exp.stair_motion.as_ref()?;
-    let flight = motion.town_flight.as_ref()?;
+    let flight = motion.flight.as_ref()?;
+    let lower = flight.town_lower()?;
     let along = if motion.start.y < motion.end.y {
         motion.progress
     } else {
         1. - motion.progress
     };
-    let mut offset = flight.sample(along);
-    let rise = flight.sample(1.).y;
-    let upper = offset.y + 1.16 >= rise;
-    if upper {
-        offset.y -= rise;
-    }
-    Some((flight.lower + i8::from(upper), offset))
+    let (upper, offset) = flight.relative_to_landing(along);
+    Some(Climb {
+        level: lower + i8::from(upper),
+        upper,
+        offset,
+    })
 }
 
 impl<'a> Sight<'a> {
@@ -46,7 +52,8 @@ impl<'a> Sight<'a> {
         let fx = world
             .active_non_grid_fixtures()
             .expect("active building has its fitted floor");
-        let level = climb(exp).map_or_else(|| exp.town_floor_view().0, |(l, _)| l);
+        let climb = climb(exp);
+        let level = climb.map_or_else(|| exp.town_floor_view().0, |c| c.level);
         let floor = fx.floor(level).expect("player on a fitted floor");
         let focus = exp.camera_focus.and_then(|p| {
             let point = Point::new(
@@ -55,13 +62,15 @@ impl<'a> Sight<'a> {
             );
             floor.fitting_at(point).is_some().then_some(point)
         });
-        let subject = focus.unwrap_or_else(|| {
-            if world.player() == fx.door {
-                fx.entry
-            } else {
-                world.player()
-            }
-        });
+        let subject = if climb.is_some() {
+            fx.stair_tile
+        } else if let Some(focus) = focus {
+            focus
+        } else if world.player() == fx.door {
+            fx.entry
+        } else {
+            world.player()
+        };
         let angle = b.obb.angle_rad as f32;
         let centre = Vec3::new(
             (b.obb.center[0] - f64::from(exp.render_origin.x)) as f32,
@@ -69,6 +78,7 @@ impl<'a> Sight<'a> {
             (b.obb.center[1] - f64::from(exp.render_origin.y)) as f32,
         );
         Self {
+            climb,
             floor,
             subject: b.interior_point_mm(subject),
             service: floor.fitting_at(subject).map(|f| f.bounds),
@@ -226,25 +236,80 @@ impl<'a> Sight<'a> {
         None
     }
 
-    fn stair_view(&self, exp: &crate::Expedition) -> Option<Transform> {
-        let (_, offset) = climb(exp)?;
+    fn stair_eye(&self, core: StairCore, upper: bool) -> ([i32; 2], f32) {
+        // The local +Z side is the only opening. A spiral climbs
+        // from +X around the post to -X. A dogleg starts on -X.
+        let centre = core.bounds.center();
+        let axis = usize::from(core.quarter_turns & 1 == 0);
+        let sign = if core.quarter_turns < 2 { 1 } else { -1 };
+        let depth = core.bounds.size()[axis] / 2;
+        let width = core.bounds.size()[1 - axis] / 2;
+        let right = if axis == 1 { sign } else { -sign };
+        let side = if core.spiral != upper { right } else { -right };
+        let h = if upper { 1.94 } else { 1.68 };
+        let place = |reach: i32, across: i32| {
+            let mut eye = centre;
+            eye[axis] += sign * (depth + reach);
+            eye[1 - axis] += side * across;
+            eye
+        };
+
+        let range = |eye: [i32; 2]| {
+            ((eye[0] - self.subject[0]) as f32).hypot((eye[1] - self.subject[1]) as f32)
+        };
+        // One eye per landing. Penalise losing the angle around the
+        // centre post, then crowding the subject at the threshold.
+        let mut eye = None;
+        if core.spiral {
+            let mut best = i32::MAX;
+            'search: for across in [width + 130, width - 70, width - 240, width - 410] {
+                for reach in [1540, 1340, 1140, 940, 740, 540] {
+                    let candidate = place(reach, across);
+                    if !self.lens_limits.contains(candidate) {
+                        continue;
+                    }
+                    let penalty = 2 * (width + 130 - across)
+                        + (1540 - reach)
+                        + 3 * (1360 - range(candidate) as i32).max(0);
+                    if penalty < best && self.visible(candidate, h) {
+                        best = penalty;
+                        eye = Some(candidate);
+                        if best == 0 {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let eye = eye.unwrap_or_else(|| self.pull_in(place(2210, width / 2), h));
+        // In a confined landing look down over the near shoulder.
+        // Keep headroom beneath the slab on the lower level.
+        let raised = self.rise - if upper { 0.46 } else { 0.71 };
+        let h = if range(eye) < 1200. && self.visible(eye, raised) {
+            raised
+        } else {
+            h
+        };
+        (eye, h)
+    }
+
+    fn stair_view(&self, fov_deg: f32) -> Option<Transform> {
+        let climb = self.climb?;
         let core = self.floor.core?;
-        let [x, z] = core.bounds.center();
-        let (axis, sign) = (
-            usize::from(core.quarter_turns & 1 == 0),
-            if core.quarter_turns < 2 { 1 } else { -1 },
-        );
-        let h = if offset.y < 0. { 1.52 } else { 2.14 };
-        let mut portal = [x, z];
-        portal[axis] += sign * (core.bounds.size()[axis] / 2 + 180);
-        let mut desired = portal;
-        desired[axis] += sign * 2030;
-        let eye = self.pull_in(desired, h);
+        let (eye, h) = self.stair_eye(core, climb.upper);
         let at = self.view(eye, h);
-        let actor = self.view(self.subject, 1.06) + offset;
-        let toward = self.view([x, z], 1.06) + Vec3::Y * offset.y;
-        let target = toward.lerp(actor, 0.67);
-        Some(Transform::from_translation(at).looking_at(target, Vec3::Y))
+        let feet = self.view(self.subject, 1.) - Vec3::Y + climb.offset;
+        let d = feet - at;
+        let range = d.xz().length().max(0.2);
+        // Centre the body in angle, favouring the head and hand
+        // when a narrow field of view cannot hold the whole stride.
+        let top = (d.y + 1.81).atan2(range);
+        let base = (d.y + 0.04).atan2(range);
+        let half = 0.5 * fov_deg.clamp(20., 90.).to_radians();
+        let pitch = ((top + base) * 0.5).max(top - 0.94 * half);
+        let horizontal = d.with_y(0.).normalize_or(self.rotation * Vec3::NEG_Z);
+        let direction = horizontal * pitch.cos() + Vec3::Y * pitch.sin();
+        Some(Transform::from_translation(at).looking_to(direction, Vec3::Y))
     }
 
     fn local(&self, at: Vec3) -> [i32; 2] {
@@ -319,7 +384,9 @@ pub(crate) fn pose(
     if exp.archviz_yaw_deg.is_none()
         && exp.archviz_pitch_deg.abs() < 1e-4
         && orbit.abs() < 1e-4
-        && let Some(pose) = sight.stair_view(exp).or_else(|| sight.showing(exp))
+        && let Some(pose) = sight
+            .stair_view(exp.archviz_fov_deg)
+            .or_else(|| sight.showing(exp))
     {
         return pose;
     }
@@ -371,6 +438,7 @@ mod tests {
     fn service_views_clear_partitions_at_several_bearings_and_heights() {
         let mut seen = 0;
         let mut medium = 0;
+        let mut flights = 0;
         for seed in [42, 573114, 99173] {
             let region =
                 RegionalWorld::load_or_build_cached(seed, PCG_V3_REGION_GENERATOR_VERSION).unwrap();
@@ -381,18 +449,57 @@ mod tests {
                 }
                 let fx = region.shared_town_interior(b.id).unwrap();
                 for floor in &fx.floors {
+                    let view = |subject, service| Sight {
+                        floor,
+                        subject,
+                        service,
+                        climb: None,
+                        lens_limits: floor.plate.bounds().expanded(-400),
+                        centre: Vec3::new(-12., 123., 72.),
+                        rotation: Quat::from_rotation_y(-b.obb.angle_rad as f32),
+                        angle: b.obb.angle_rad as f32,
+                        rise: non_grid_storey_height(b),
+                    };
+                    if let Some(core) = floor.core {
+                        let subject = b.interior_point_mm(fx.stair_tile);
+                        let mut sight = view(subject, None);
+                        let path = super::super::interior::stairs::plan(
+                            b,
+                            fx.stair_tile,
+                            core,
+                            sight.rise,
+                            0,
+                        );
+                        let mut on_top = false;
+                        for i in 0..=32 {
+                            let t = i as f32 / 32.;
+                            let (upper, offset) = path.relative_to_landing(t);
+                            assert!(!on_top || upper);
+                            on_top = upper;
+                            let height = if upper { sight.rise } else { 0. };
+                            assert!((offset + Vec3::Y * height).distance(path.sample(t)) < 0.001);
+                            sight.climb = Some(Climb {
+                                level: i8::from(upper),
+                                upper,
+                                offset,
+                            });
+                            let camera = sight.stair_view(46.).unwrap();
+                            let at = sight.local(camera.translation);
+                            assert!(sight.lens_limits.contains(at));
+                            assert!(sight.visible(at, camera.translation.y - sight.centre.y));
+                            let head = sight.view(subject, 1.73) + offset;
+                            let ray = camera.rotation.inverse() * (head - camera.translation);
+                            assert!(
+                                ray.y.abs() < -ray.z * 23f32.to_radians().tan(),
+                                "{seed} {core:?} {i} {ray}"
+                            );
+                        }
+                        assert!(on_top);
+                        flights += 1;
+                    }
                     for f in &floor.fixtures {
                         let subject = b.interior_point_mm(f.point);
-                        let sight = Sight {
-                            floor,
-                            subject,
-                            service: Some(f.bounds),
-                            lens_limits: floor.plate.bounds().expanded(-400),
-                            centre: Vec3::new(-12., 123., 72.),
-                            rotation: Quat::from_rotation_y(-b.obb.angle_rad as f32),
-                            angle: b.obb.angle_rad as f32,
-                            rise: non_grid_storey_height(b),
-                        };
+                        let sight = view(subject, Some(f.bounds));
                         for h in [1.15, 1.68, 2.10] {
                             let (eye, target) = sight.automatic(h);
                             assert!(sight.visible(eye, h), "{seed} {} {f:?} {eye:?}", b.id);
@@ -414,7 +521,9 @@ mod tests {
             }
             assert!(types.len() >= 10);
         }
-        eprintln!("{seen} fitted sightlines, {medium} at least 1.5m deep");
-        assert!(seen > 600 && medium > 0);
+        eprintln!(
+            "{seen} fitted sightlines, {medium} at least 1.5m deep and {flights} stair layouts"
+        );
+        assert!(seen > 600 && medium > 0 && flights > 0);
     }
 }

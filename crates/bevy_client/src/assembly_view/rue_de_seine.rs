@@ -1878,7 +1878,6 @@ pub(super) fn spawn_rue_de_seine_extras(
     spawn_cloth_patch(
         commands,
         meshes,
-        materials,
         root,
         Transform::from_xyz(-4.95, 2.98, 1.15),
         awning_cloth,
@@ -1906,7 +1905,6 @@ pub(super) fn spawn_rue_de_seine_extras(
     let apron_ent = spawn_cloth_patch(
         commands,
         meshes,
-        materials,
         root,
         Transform::from_xyz(-0.72, 0.96, -2.39),
         apron_cloth,

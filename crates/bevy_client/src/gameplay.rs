@@ -642,6 +642,23 @@ pub(super) enum StockTransfer {
 }
 
 impl StockTransfer {
+    fn cue(self, expedition: &Expedition, item: ItemKind) -> footfall_audio::Cue {
+        use footfall_audio::Cue;
+        use sandbox_world::interaction_fx::InteractionVerb;
+        let handling =
+            crate::sku_interaction_fx::sku_fx_for_item(item, InteractionVerb::Pickup, false, false)
+                .cue;
+        match handling {
+            Cue::ShelfToBag
+                if matches!(self, Self::Return)
+                    || !crate::character_cast::carries_shopping_bag(expedition) =>
+            {
+                Cue::ShelfHandling
+            }
+            cue => cue,
+        }
+    }
+
     pub(super) fn apply(
         self,
         expedition: &mut Expedition,
@@ -656,15 +673,20 @@ impl StockTransfer {
             Self::Return => expedition.world.put_item(fixture.at, item),
         };
         if transferred && fixture.display_capacity.is_some() {
+            let cue = self.cue(expedition, item);
             expedition.shelf_reach = assembly_view::shelf_grip(&expedition.world, fixture, item)
-                .map(|grip| explorer_figure::ShelfReach::new(&expedition.world, grip, fixture));
-            sound(
-                expedition,
-                match self {
-                    Self::Take => footfall_audio::Cue::ShelfToBag,
-                    Self::Return => footfall_audio::Cue::ShelfHandling,
-                },
-            );
+                .map(|grip| {
+                    explorer_figure::ShelfReach::display(
+                        &expedition.world,
+                        grip,
+                        fixture,
+                        cue,
+                        None,
+                    )
+                });
+            if expedition.shelf_reach.is_none() {
+                sound(expedition, cue);
+            }
         }
         transferred
     }
@@ -698,19 +720,22 @@ fn buy_loaf(
                 ))
             })
         });
+    // If no grip is visible, the world's receipt still gives immediate
+    // feedback. A staged purchase owns the gesture and the sound.
     expedition.shelf_reach = target.map(|grip| {
-        explorer_figure::ShelfReach::purchase(
-            &expedition.world,
-            grip,
-            &bin,
-            expedition.is_archviz(),
-        )
+        use explorer_figure::ShelfReach;
+        if expedition.is_archviz() {
+            ShelfReach::close_pickup(&expedition.world, grip, &bin)
+        } else {
+            ShelfReach::display(
+                &expedition.world,
+                grip.translation,
+                &bin,
+                StockTransfer::Take.cue(expedition, ItemKind::Bread),
+                Some(ItemKind::Bread),
+            )
+        }
     });
-    // The close pickup will sound at the object. A transaction with no
-    // staged reach keeps its immediate confirmation.
-    if !expedition.is_archviz() || target.is_none() {
-        sound(expedition, footfall_audio::Cue::ShelfToBag);
-    }
     Ok(format!("Bought bread for ${:.2}", cost as f64 / 100.0))
 }
 
@@ -755,8 +780,16 @@ fn buy_retail_shelf_item(
         .buy_displayed_item(Some(fixture), item)
         .map_err(str::to_owned)?;
     if bin.display_capacity.is_some() {
-        expedition.shelf_reach = assembly_view::shelf_grip(&expedition.world, &bin, item)
-            .map(|grip| explorer_figure::ShelfReach::new(&expedition.world, grip, &bin));
+        expedition.shelf_reach =
+            assembly_view::shelf_grip(&expedition.world, &bin, item).map(|grip| {
+                explorer_figure::ShelfReach::display(
+                    &expedition.world,
+                    grip,
+                    &bin,
+                    StockTransfer::Take.cue(expedition, item),
+                    Some(item),
+                )
+            });
     }
     Ok(format!(
         "Bought {} for ${:.2}",

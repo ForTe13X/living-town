@@ -3,6 +3,8 @@
 //! world metres into rig metres once, before solving both legs together.
 use super::{CC0_REST_ANKLE_Y as CC0_ANKLE_Y, CC0_REST_HIP_Y as CC0_HIP_Y};
 use bevy::prelude::*;
+mod tracks;
+pub(crate) use tracks::{STOP_SECONDS, Stride, Tracks};
 
 pub(crate) use path::Grade;
 #[cfg(test)]
@@ -235,18 +237,6 @@ fn pitch(phase: f32, run: f32) -> f32 {
     }
 }
 
-pub(crate) fn foot_path_for(
-    phase: f32,
-    stride: f32,
-    sprint_01: f32,
-    climbing_stairs: bool,
-) -> Vec2 {
-    Vec2::new(
-        path::forward(phase, stride, sprint_01),
-        path::lift(phase, sprint_01, climbing_stairs),
-    )
-}
-
 // YZ projections of thigh -> shin and shin -> foot in CC0Human72.
 // Preserve the lateral separation. The toe follows the ankle rotation.
 const UPPER: f32 = 0.410_897;
@@ -272,6 +262,7 @@ pub(crate) fn surface_pitch(heel: f32, toe: f32) -> f32 {
 pub(crate) struct Rocker {
     slope: [f32; 2],
     pub roll: [f32; 2],
+    yaw: [f32; 2],
 }
 
 impl Rocker {
@@ -279,8 +270,17 @@ impl Rocker {
         Self {
             slope: slope.map(|p| p.clamp(-0.34, 0.34)),
             roll: phases.map(|p| pitch(p, run) * blend),
+            yaw: [0.; 2],
         }
     }
+    pub fn on_steps(yaw: [f32; 2], roll: [f32; 2]) -> Self {
+        Self {
+            slope: [0.; 2],
+            yaw,
+            roll,
+        }
+    }
+
     pub fn angles(self) -> [f32; 2] {
         [0, 1].map(|i| self.slope[i] + self.roll[i])
     }
@@ -292,24 +292,27 @@ impl Rocker {
     }
 
     /// The signed heel pivot in the walking frame, used at first contact.
-    pub fn heel(step: Vec2, x: f32, slope: f32) -> Vec3 {
-        Vec3::new(x, step.y, step.x)
-            + Quat::from_rotation_x(-slope.clamp(-0.34, 0.34)) * Vec3::Z * Self::HEEL
+    pub fn heel(step: Vec3, slope: f32) -> Vec3 {
+        step + Quat::from_rotation_x(-slope.clamp(-0.34, 0.34)) * Vec3::Z * Self::HEEL
     }
 
     const HEEL: f32 = -0.054;
+    const BALL: f32 = 0.143;
 
-    fn ankle_target(self, i: usize, step: Vec2, x: f32) -> Vec3 {
-        let pivot = Vec3::Z
-            * if self.roll[i] >= 0. {
-                Self::HEEL
-            } else {
-                0.143
-            };
-        let ankle = Vec3::new(x, ANKLE_Y, 0.009_663);
-        Vec3::new(0., step.y, step.x)
-            + Quat::from_rotation_x(-self.slope[i]) * pivot
-            + Quat::from_rotation_x(-self.angles()[i]) * (ankle - pivot)
+    fn pivot(phase: f32, run: f32) -> f32 {
+        Self::pivot_point(pitch(phase, run)).z
+    }
+
+    pub(crate) fn pivot_point(roll: f32) -> Vec3 {
+        Vec3::Z * if roll < 0. { Self::BALL } else { Self::HEEL }
+    }
+
+    fn ankle_target(self, i: usize, step: Vec3) -> Vec3 {
+        let pivot = Self::pivot_point(self.roll[i]);
+        let ankle = Vec3::new(0., ANKLE_Y, 0.009_663);
+        step + Quat::from_rotation_y(self.yaw[i])
+            * (Quat::from_rotation_x(-self.slope[i]) * pivot
+                + Quat::from_rotation_x(-self.angles()[i]) * (ankle - pivot))
     }
 }
 
@@ -317,15 +320,11 @@ impl Pelvis {
     /// Reach both sole targets with one pelvis. Remove the bind's lateral
     /// offset before the two-link solve, then tilt the leg plane to recover
     /// the requested stance width. A planted boot does not inherit hip sway.
-    pub fn plant(&self, targets: [Vec2; 2], rocker: Rocker) -> (f32, [[f32; 5]; 2]) {
-        let half_width = half_width(self.blend, self.run);
+    pub fn plant(&self, targets: [Vec3; 2], rocker: Rocker) -> (f32, [[f32; 5]; 2]) {
         let pelvis = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_z(self.roll);
         let ceiling = self.vault - (0.034 + 0.034 * self.run + rocker.downhill_drop()) * self.blend;
         let bend = 0.002 + (0.001 + 0.002 * self.run) * self.blend;
-        let steps = [1., -1.].map(|sign| {
-            let i = usize::from(sign < 0.);
-            rocker.ankle_target(i, targets[i], sign * half_width)
-        });
+        let steps = [0, 1].map(|i| rocker.ankle_target(i, targets[i]));
         support(
             Vec3::new(self.sway, ceiling, 0.),
             pelvis,
@@ -333,16 +332,30 @@ impl Pelvis {
             UPPER + LOWER - bend,
             0.016 * self.blend,
             rocker.roll.map(|angle| (-angle).max(0.) * 1.04),
+            rocker.yaw,
         )
     }
 }
 
 /// Support an actor shifting weight over a fitting. Boots are translations
-/// from the flat bind pose, in actor space. A forward lean or a lateral
-/// reach must move the knee rather than drag the shoe across the floor.
-pub(crate) fn stance(shift: Vec3, pelvis: Quat, boots: [Vec3; 2]) -> (f32, [[f32; 5]; 2]) {
+/// from bind in actor space. A planted foot can pivot independently of
+/// the pelvis. Solve each knee in the plane of its own shoe.
+pub(crate) fn stance(
+    shift: Vec3,
+    pelvis: Quat,
+    boots: [Vec3; 2],
+    yaw: [f32; 2],
+) -> (f32, [[f32; 5]; 2]) {
     let ankles = std::array::from_fn(|i| bind_ankle(i == 1) + boots[i]);
-    support(shift, pelvis, ankles, UPPER + LOWER - 0.002, 0.010, [0.; 2])
+    support(
+        shift,
+        pelvis,
+        ankles,
+        UPPER + LOWER - 0.002,
+        0.010,
+        [0.; 2],
+        yaw,
+    )
 }
 
 fn support(
@@ -352,12 +365,13 @@ fn support(
     max_plane: f32,
     cushion: f32,
     toes: [f32; 2],
+    yaw: [f32; 2],
 ) -> (f32, [[f32; 5]; 2]) {
     let root = shift.with_y(CC0_HIPS_REST_Y);
     let reaches = [1., -1.].map(|sign| {
         let i = usize::from(sign < 0.);
         let hip = root + pelvis * Vec3::new(sign * SOCKET_X, CC0_HIP_Y - root.y, SOCKET_Z);
-        ankles[i] - hip
+        Quat::from_rotation_y(-yaw[i]) * (ankles[i] - hip)
     });
     let [left, right] = reaches.map(|d| {
         let h2 = max_plane * max_plane + LATERAL * LATERAL - d.x * d.x - d.z * d.z;
@@ -436,7 +450,7 @@ pub(crate) fn planted_sole(yaw: Quat, right: bool, forward: f32, scale: f32) -> 
     sole(yaw * ankle * scale, yaw, right, scale)
 }
 
-fn bind_ankle(right: bool) -> Vec3 {
+pub(crate) fn bind_ankle(right: bool) -> Vec3 {
     Vec3::new(
         if right { -0.131_848 } else { 0.131_848 },
         ANKLE_Y,

@@ -3,7 +3,6 @@ use crate::{
     CameraMode, Options, begin_stair, build_ordinary_expedition, ground, ground_rel, room_camera,
     town_visit,
 };
-use bevy::prelude::Vec3;
 use std::collections::BTreeSet;
 
 /// Check the interval the view ray actually spends in the floor slab.
@@ -58,9 +57,36 @@ fn traverse(exp: &mut Expedition, ascending: bool) -> (StairFlight, Vec<Vec3>) {
             assert_eq!(lamp.radius, 0.30);
         }
     }
-    let m = exp.stair_motion.as_ref().expect("flight started");
-    let slab = m.start.y.max(m.end.y) - crate::assembly_view::FINISHED_FLOOR;
     let origin = exp.render_origin;
+    let start = exp.stair_motion.as_ref().unwrap().start - ground(origin);
+    // The visible actor may still have most of a tile to walk. Pay
+    // only the time left after that step into the stair clock.
+    for hz in [15, 60, 144] {
+        let dt = 1. / hz as f32;
+        let speed = 1.45;
+        let mut previous = start - Vec3::Z * 0.89;
+        let mut elapsed = 0.;
+        while elapsed < 0.89 / speed {
+            let at = advance(exp, dt, Some((previous, speed))).unwrap();
+            elapsed += dt;
+            let motion = exp.stair_motion.as_ref().unwrap();
+            if elapsed < 0.89 / speed {
+                assert_eq!(motion.progress, 0.);
+                assert!((at.distance(previous) - speed * dt).abs() < 0.0001);
+            } else {
+                assert!(
+                    (motion.progress * motion.seconds() - (elapsed - 0.89 / speed)).abs() < 0.0001
+                );
+            }
+            previous = at;
+        }
+        exp.stair_motion.as_mut().unwrap().progress = 0.;
+    }
+    let m = exp.stair_motion.as_ref().expect("flight started");
+    let path = m.flight.as_ref().expect("installed boards");
+    path.check_support(ascending);
+    assert!(matches!(path.layout, Layout::Straight(stair, _) if stair == flight));
+    let slab = m.start.y.max(m.end.y) - crate::assembly_view::FINISHED_FLOOR;
     let in_opening = |p: Vec3| {
         flight.treads.iter().any(|&tile| {
             let delta = p - ground_rel(tile, origin);
@@ -71,7 +97,7 @@ fn traverse(exp: &mut Expedition, ascending: bool) -> (StairFlight, Vec<Vec3>) {
     for frame in 0..=48 {
         let motion = exp.stair_motion.as_mut().expect("flight in progress");
         motion.progress = frame as f32 / 48.;
-        let feet = motion.position() - ground(origin);
+        let feet = motion.relative_to(ground(origin));
         let pose =
             room_camera::crossing(exp, flight, feet).expect("occupied building and live camera");
         let eye = pose.translation;
@@ -100,14 +126,14 @@ fn traverse(exp: &mut Expedition, ascending: bool) -> (StairFlight, Vec<Vec3>) {
     let motion = exp.stair_motion.as_mut().expect("arrival");
     motion.progress = 0.97;
     let duration = motion.seconds();
-    let end = motion.end;
-    let penultimate = advance(exp, duration * 0.015).expect("last tread");
+    let end = motion.end - ground(origin);
+    let penultimate = advance(exp, duration * 0.015, None).expect("last tread");
     assert_eq!(crossing(exp), Some(flight));
     assert!(penultimate.distance(end) > 0.);
-    let landing = advance(exp, duration * 0.1).expect("landing");
+    let landing = advance(exp, duration * 0.1, None).expect("landing");
     assert!(landing.distance(end) < 0.001);
     assert!(exp.stair_motion.is_none() && crossing(exp).is_none());
-    assert_eq!(advance(exp, duration), None);
+    assert_eq!(advance(exp, duration, None), None);
     assert_eq!(level(exp), exp.world.player_level());
     (flight, eyes)
 }

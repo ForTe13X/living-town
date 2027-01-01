@@ -136,7 +136,7 @@ impl StationPose {
             StationTask::Basin | StationTask::Laundry => (0.08, 0.32),
             StationTask::Shower => (self.entry_time() - 0.36, 0.53),
             StationTask::Cook => (0.12, 0.47),
-            StationTask::Collect => (0.04, 0.28),
+            StationTask::Collect => (0., self.entry_time()),
         }
     }
 
@@ -147,6 +147,9 @@ impl StationPose {
 
     /// Keep observation inside the flat part of the contact curve.
     pub fn pressing(self, arm: usize) -> bool {
+        if !self.settled() {
+            return false;
+        }
         let side = if arm == 0 { 1. } else { -1. };
         if self.task == StationTask::Collect {
             let f = self.elapsed / (self.remaining + self.elapsed);

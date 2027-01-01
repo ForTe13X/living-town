@@ -103,20 +103,37 @@ def handling(takes):
 def bathroom(takes):
     # Change of clothing, then open valve, two steady sections and close.
     for start in (1.651, 6.842):
-        yield level(trim(takes, "fold", start, 0.56, 0.041, 0.099), 430, 3550)
-    yield level(trim(takes, "shower", 0.443, 0.56, 0.014, 0.16), 571, 4750)
-    for start in (1.703, 4.206):
-        spray = level(trim(takes, "shower", start, 0.56, 0.16, 0.16), 516)
-        splash = level(trim(takes, "basin", start, 0.56, 0.16, 0.16), 142)
-        yield spray + splash
+        yield level(trim(takes, "fold", start, 0.56, 0.041, 0.099), 335, 2970)
+    valve = level(trim(takes, "shower", 0.443, 0.56, 0.014, 0.16), 509, 4750)
+    valve[-8400:] += level(trim(takes, "basin", 3.416, 0.35, 0.066, 0.16), 139)
+    yield valve
+    for start, runoff, fall in ((1.703, 1.703, 3.248), (4.206, 4.206, 1.979)):
+        spray = level(trim(takes, "shower", start, 0.56, 0.16, 0.16), 472)
+        spray += level(trim(takes, "basin", runoff, 0.56, 0.16, 0.16), 85)
+        spray += level(trim(takes, "basin", fall, 0.56, 0.16, 0.16), 67)
+        yield spray
     off = np.zeros(round(0.56 * RATE))
-    off[:8640] = level(trim(takes, "shower", 6.56, 0.36, 0.068, 0.104), 521)
-    off[-6720:] += level(trim(takes, "shower", 8.286, 0.28, 0.04, 0.052), 98)
+    off[:8640] = level(trim(takes, "shower", 6.56, 0.36, 0.068, 0.104), 383)
+    # The last drops reach the ceramic after the mechanical click.
+    off[-10080:] += level(trim(takes, "basin", 6.371, 0.42, 0.026, 0.104), 120)
+    off[-5520:] += level(trim(takes, "basin", 6.786, 0.23, 0.08, 0.084), 48)
     yield off
     yield level(trim(takes, "basin", 0.554, 0.56, 0.016, 0.160), 570, 4600)
     for start in (2.123, 4.795):
         yield level(trim(takes, "basin", start, 0.56, 0.16, 0.16), 585, 5310)
     yield level(trim(takes, "basin", 5.991, 0.56, 0.114, 0.056), 596, 5300)
+
+    # Keep the rounded heel and the light slap separate. Damp steps
+    # on the way out carry a little spray off the foot.
+    for heel, pad, water in (
+        (0.234, 2.146, None), (3.288, 8.825, None),
+        (6.796, 5.308, 3.517), (3.291, 2.154, 6.328),
+    ):
+        foot = level(trim(takes, "bare", heel, 0.56, 0.014, 0.205), 210)
+        foot[864:7104] += level(trim(takes, "bare", pad, 0.26, 0.012, 0.118), 106)
+        if water is not None:
+            foot[:5760] += level(trim(takes, "basin", water, 0.24, 0.025, 0.143), 97)
+        yield 3060 * np.tanh(foot / 3060)
 
 
 def atmosphere(takes):
@@ -230,6 +247,35 @@ def kitchen(takes):
         yield 3380 * np.tanh(level(spoon, 239) / 3380)
 
 
+def handled_goods(takes):
+    def touch(name, start, target):
+        # Leave headroom for early reflections and a quiet tail at the cut.
+        part = trim(takes, name, start, 0.55, 0.022, 0.078)
+        return np.pad(3130 * np.tanh(level(part, target) / 3130), (0, RATE // 100))
+
+    yield touch("bag", 0.621, 395)
+    # The heavier fabric damps the crinkle of the outer layer.
+    cloth = touch("fold", 1.634, 318)
+    cloth += np.convolve(cloth, np.hanning(8), "same")
+    yield level(cloth, 318, 3210)
+    yield touch("page", 2.312, 355)
+    yield touch("bag", 1.668, 393)
+
+    lift = trim(takes, "parcel", 0.489, 0.34, 0.016, 0.099)
+    sleeve = trim(takes, "fold", 5.948, 0.34, 0.016, 0.088)
+    lift = level(lift, 330, 3100) + level(np.convolve(sleeve, np.hanning(9), "same"), 202)
+    grip = np.pad(lift, (0, round(0.56 * RATE) - len(lift)))
+    yield grip
+    # The same lift, followed by the weight landing inside the bag.
+    # STOW_ONSET in the client times the handoff at the shop counter.
+    start = 8680
+    tail = (len(grip) - start) / RATE
+    stow = grip.copy()
+    stow[start:] += level(trim(takes, "parcel", 2.941, tail, 0.005, 0.071), 630, 5450)
+    stow[start:] += level(trim(takes, "bag", 7.533, tail, 0.01, 0.051), 326)
+    yield stow
+
+
 def write(path, clips):
     data = np.concatenate(list(clips))
     if not np.isfinite(data).all() or np.abs(data).max() >= 32_767:
@@ -250,3 +296,4 @@ if __name__ == "__main__":
     write(opts.dest / "bathroom.wav", bathroom(opts.takes))
     write(opts.dest / "atmosphere.wav", atmosphere(opts.takes))
     write(opts.dest / "kitchen.wav", kitchen(opts.takes))
+    write(opts.dest / "handling.wav", handled_goods(opts.takes))

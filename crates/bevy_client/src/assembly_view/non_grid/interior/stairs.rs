@@ -4,7 +4,9 @@ use super::*;
 use worldgen::regional::town_interior::StairCore;
 mod profile;
 use profile::Profile;
-pub(crate) use profile::TownFlight;
+#[cfg(test)]
+pub(in crate::assembly_view::non_grid) use profile::plan;
+pub(crate) use profile::town_flight;
 
 const LINING: f32 = 0.008;
 
@@ -78,12 +80,9 @@ impl Flight<'_> {
         let front = self.profile.depth * 0.5;
         let back = front - run;
         let width = self.profile.width * 0.5 - 0.04;
-        let lift = Vec3::Y * 0.86;
-        // Members are centred on their axes. Inset their ends by the
-        // half-section plus a fitting tolerance at the landing edges.
-        let stringer = 0.112;
+        let lift = Vec3::Y * crate::assembly_view::stairwell::TOP;
+        let stringer = Profile::STRINGER;
         let cross_beam = 0.12;
-        let end_inset = stringer * 0.5 + 0.004;
         let trim = self.finish.trim;
         let accent = self.finish.accent;
         self.board(
@@ -101,9 +100,7 @@ impl Flight<'_> {
                 self.board(q.x, q.y, q.z - side * step * 0.5, width, step);
             }
             for edge in [-1., 1.] {
-                let shift = Vec3::X * (edge * (width * 0.5 - 0.058));
-                let a = run_at(0.) + shift + Vec3::Z * side * end_inset;
-                let b = run_at(1.) + shift - Vec3::Z * side * end_inset;
+                let [a, b] = profile.stringer(side, edge);
                 self.member(a - Vec3::Y * 0.038, b - Vec3::Y * 0.038, stringer, trim);
                 self.member(a + lift, b + lift, 0.049, accent);
                 for i in 0..=steps {
@@ -151,10 +148,10 @@ impl Flight<'_> {
                 pos(b, 0.073, y),
             ]);
             let outer = radius - 0.038;
-            let hand_a = pos(a, outer, rise * a + 0.89);
-            let hand_b = pos(b, outer, y + 0.89);
             // The rail returns before each landing, leaving access from +Z.
-            if a >= 0.065 && b <= 0.935 {
+            if self.profile.turn_rail().contains(&i) {
+                let hand_a = self.profile.knob(i);
+                let hand_b = self.profile.knob(i + 1);
                 self.member(pos(a, outer, y), hand_a, 0.026, self.finish.trim);
                 self.member(hand_a, hand_b, 0.050, self.finish.accent);
                 self.member(pos(b, outer, y), hand_b, 0.026, self.finish.trim);

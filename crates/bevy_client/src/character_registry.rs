@@ -1257,31 +1257,34 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
     for y in 0..n {
         let v = y as f32 * inv_n;
         for x in 0..n {
-            // The opaque scalp spans the whole circumference, while a
-            // lock covers only a few centimetres. Tile the strand field
-            // inside this band and match the horizontal repeat at the seam.
+            // One continuous grain around the head. On this narrow strip
+            // of the atlas a texel spans much more skin than on a loose lock.
+            // Give it its own frequencies and a shallower relief, otherwise
+            // the crown picks up a regular comb of bright and dark flutes.
+            let scalp = v < 0.10;
             let u = x as f32 * inv_n;
-            let across = if v < 0.10 { (u * 3.).fract() } else { u };
-            let sway = 0.022 * (v * TAU * 1.5 + (across * TAU * 3.0).cos() * 0.6).sin();
-            let uw = (across + sway).rem_euclid(1.0);
-
-            // Multi-scale cylindrical hair locks: macro clumps + meso strands + fine hairs.
-            let macro_lock = 0.5 + 0.5 * (uw * 9.0 * TAU).sin();
-            let meso_strand = periodic_value_noise(uw, v, 36, 3, 0xA11C_0001);
-            let fine_strand = periodic_value_noise(uw, v, 96, 5, 0xA11C_0002);
+            let sweep = periodic_value_noise(u, v, 5, 2, 0xA11C_0004) - 0.5;
+            let sway = if scalp {
+                (v - 0.041) * (0.18 + 0.32 * sweep)
+            } else {
+                0.024 * (v * TAU * 1.25 + sweep * 2.).sin()
+            };
+            let uw = (u + sway).rem_euclid(1.);
+            let (clumps, fibres, hairs) = if scalp { (31, 93, 157) } else { (9, 35, 92) };
+            let macro_lock = periodic_value_noise(uw, v, clumps, 3, 0xA11C_0000);
+            let meso_strand = periodic_value_noise(uw, v, fibres, 4, 0xA11C_0001);
+            let fine_strand = periodic_value_noise(uw, v, hairs, 7, 0xA11C_0002);
             let lock_tone = periodic_value_noise(uw, v, 14, 2, 0xA11C_0003);
+            let h_val = 0.24 * macro_lock + 0.43 * meso_strand + 0.33 * fine_strand;
+            let relief = if scalp { 0.43 } else { 1. };
+            height[y * n + x] = 0.5 + (h_val - 0.5) * relief;
 
-            // Height represents overlapping cylindrical hair locks (steep cross-strand X gradients!).
-            let h_val =
-                (0.44 * macro_lock + 0.34 * meso_strand + 0.22 * fine_strand).clamp(0.0, 1.0);
-            height[y * n + x] = h_val;
-
-            // Root-to-tip tonal depth gradient: deeper root AO -> rich mid-shaft -> sun-kissed tips.
-            let root_depth = 0.76 + 0.24 * (v / 0.32).clamp(0., 1.);
-            let tip_lift = 1.0 + 0.045 * ((v - 0.68) / 0.32).clamp(0., 1.);
-            let strand_shade = (0.64 + 0.36 * h_val) * (0.86 + 0.28 * lock_tone);
+            // Close the colour gap where locks emerge from the cropped base.
+            let root_depth = 0.83 + 0.17 * (v / 0.40).clamp(0., 1.);
+            let tip_lift = 1.0 + 0.03 * ((v - 0.68) / 0.32).clamp(0., 1.);
+            let strand_shade = (0.63 + 0.37 * h_val) * (0.89 + 0.22 * lock_tone);
             let lum = (strand_shade * root_depth * tip_lift).clamp(0.36, 0.99);
-            let warm_shift = (lock_tone - 0.5) * 0.055;
+            let warm_shift = (lock_tone - 0.5) * 0.045;
 
             // Taper fine fibres separately within each lock. Keep the
             // root opaque and make the last texel transparent.
@@ -1307,7 +1310,7 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
 
             let ao = ((0.64 + 0.35 * h_val) * (0.83 + 0.17 * (v / 0.22).clamp(0., 1.)))
                 .clamp(0.50, 0.99);
-            let rough = 0.61 - 0.09 * (0.6 * fine_strand + 0.4 * macro_lock) + 0.04 * root_solid;
+            let rough = 0.63 - 0.10 * (0.6 * fine_strand + 0.4 * macro_lock) + 0.07 * root_solid;
             arm0.push((ao * 255.0).round() as u8);
             arm0.push((rough * 255.0).round() as u8);
             arm0.push(0); // dielectric keratin
@@ -1315,8 +1318,7 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
 
             // KHR_materials_anisotropy texture: R/G = tangent dir in [-1, 1] perpendicular to
             // strands (+X with subtle lock-wave deflection), B = strength modulated on lock crests.
-            let angle = 0.22 * (v * TAU * 1.5 + (across * TAU * 3.0).cos() * 0.6).cos()
-                + (lock_tone - 0.5) * 0.16;
+            let angle = 0.20 * (v * TAU * 1.25 + sweep * 2.).cos() + (lock_tone - 0.5) * 0.16;
             let ax = angle.cos();
             let ay = angle.sin();
             let astr = (0.58 + 0.42 * h_val).clamp(0.45, 1.0);
@@ -1327,7 +1329,7 @@ pub fn generate_anisotropic_hair_pbr_images(size: u32) -> (Image, Image, Image, 
         }
     }
 
-    let nrm0 = height_to_opengl_normal_rgba8(&height, n, 3.2, false);
+    let nrm0 = height_to_opengl_normal_rgba8(&height, n, 2.85, false);
 
     (
         build_mipmapped_rgba8_image(
@@ -2061,6 +2063,19 @@ mod tests {
         assert!(
             hx > 0.14 && hx > hy * 1.5,
             "anisotropic hair normals must exhibit strong vertical strand curvature (std_x={hx:.4}, std_y={hy:.4})"
+        );
+        // A root spans the whole head. It must have some grain, but a
+        // stronger slope than the loose locks produces a ridged helmet.
+        let strip = &h_nrm.data.as_deref().expect("hair normal")[2 * 128 * 4..8 * 128 * 4];
+        let slope = strip
+            .chunks_exact(4)
+            .map(|p| (f32::from(p[0]) / 127.5 - 1.).powi(2))
+            .sum::<f32>()
+            / (strip.len() / 4) as f32;
+        assert!(
+            (0.04..hx).contains(&slope.sqrt()),
+            "scalp relief {}",
+            slope.sqrt()
         );
         let h_data = h_diff.data.as_deref().expect("hair diffuse data");
         let mip0 = &h_data[..128 * 128 * 4];

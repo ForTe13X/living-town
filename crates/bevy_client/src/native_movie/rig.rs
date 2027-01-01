@@ -1,0 +1,161 @@
+//! Optional measurements from the propagated skeleton at readback request
+//! time. These belong to the fixed movie ledger, never to the simulation.
+use crate::{
+    Expedition, ExplorerView,
+    assembly_view::station_pose,
+    character_cast::Cc0BoneRole,
+    explorer_figure::{ExplorerCc0Player, PlayerCc0BoneRest, PlayerCc0Pose},
+};
+use bevy::{ecs::system::SystemParam, prelude::*};
+use serde::Serialize;
+
+#[derive(Resource)]
+pub(super) struct Record;
+
+#[derive(SystemParam)]
+pub(crate) struct Sampler<'w, 's> {
+    enabled: Option<Res<'w, Record>>,
+    actor: Query<'w, 's, (Entity, &'static GlobalTransform), With<ExplorerCc0Player>>,
+    explorer: Query<'w, 's, (&'static GlobalTransform, &'static PlayerCc0Pose), With<ExplorerView>>,
+    bones: Query<'w, 's, (&'static PlayerCc0BoneRest, &'static GlobalTransform)>,
+}
+
+type Point = [f32; 3];
+
+// A missing bone (loading or a simpler rig) cannot count as contact.
+#[derive(Default, Serialize)]
+struct Side {
+    shoulder: Option<Point>,
+    elbow: Option<Point>,
+    wrist: Option<Point>,
+    palm: Option<Point>,
+    index: Option<Point>,
+    knee: Option<Point>,
+    ankle: Option<Point>,
+    toe: Option<Point>,
+}
+
+#[derive(Serialize)]
+struct Targets {
+    task: String,
+    elapsed: f32,
+    remaining: f32,
+    pressing: [bool; 2],
+    hands: [Point; 2],
+}
+
+/// Where a free hand could meet the installed rail. Compare to
+/// the propagated palm rather than assuming a grip was achieved.
+#[derive(Serialize)]
+struct Rail {
+    hand: usize,
+    weight: f32,
+    center: Point,
+}
+
+#[derive(Serialize)]
+pub(super) struct Sample {
+    cell: [i32; 2],
+    offset: Point,
+    posture: String,
+    root: Point,
+    forward: Point,
+    hips: Option<Point>,
+    head: Option<Point>,
+    head_forward: Option<Point>,
+    targets: Option<Targets>,
+    rail: Option<Rail>,
+    left: Side,
+    right: Side,
+}
+
+impl Sampler<'_, '_> {
+    pub(super) fn sample(&self, expedition: Option<&Expedition>) -> Option<Box<Sample>> {
+        self.enabled.as_ref()?;
+        let expedition = expedition?;
+        let (actor, root) = self.actor.single().ok()?;
+        let (base, pose) = self.explorer.single().ok()?;
+        let at = expedition.world.player();
+        // Keep metre offsets in world axes, local to the interpolating
+        // explorer. Store the signed cell separately for long walks.
+        let origin = base.translation();
+        let offset = origin - crate::ground_rel(at, expedition.render_origin);
+        let mut sample = Sample {
+            cell: [at.x, at.y],
+            offset: offset.to_array(),
+            posture: format!("{:?}", pose.sim_posture),
+            root: (root.translation() - origin).to_array(),
+            forward: (root.rotation() * Vec3::Z).to_array(),
+            hips: None,
+            head: None,
+            head_forward: None,
+            rail: expedition
+                .stair_motion
+                .as_ref()
+                .and_then(|m| m.handrail(pose.root_yaw, [true; 2]))
+                .map(|h| Rail {
+                    hand: h.hand,
+                    weight: h.weight,
+                    center: h.point.to_array(),
+                }),
+            targets: station_pose(&expedition.world).map(|s| Targets {
+                task: format!("{:?}", s.task),
+                elapsed: s.elapsed,
+                remaining: s.remaining,
+                pressing: [s.pressing(0), s.pressing(1)],
+                hands: s.hands.map(|h| h.to_array()),
+            }),
+            left: Side::default(),
+            right: Side::default(),
+        };
+        for (bone, tf) in &self.bones {
+            if bone.actor_ent != actor {
+                continue;
+            }
+            use Cc0BoneRole::*;
+            let joint = || Some((tf.translation() - origin).to_array());
+            let pad = || Some((tf.transform_point(Vec3::Y * 0.018) - origin).to_array());
+            match bone.role {
+                Hips => sample.hips = joint(),
+                Head => {
+                    sample.head = joint();
+                    // Remove the exporter's head tilt. Record the facing
+                    // direction after both the neck and gaze layers.
+                    let forward = tf.rotation() * (bone.rest_world_rot.inverse() * Vec3::Z);
+                    sample.head_forward = Some(forward.to_array());
+                }
+                LUpperArm => sample.left.shoulder = joint(),
+                RUpperArm => sample.right.shoulder = joint(),
+                LForearm => sample.left.elbow = joint(),
+                RForearm => sample.right.elbow = joint(),
+                LHand | RHand => {
+                    let right = matches!(bone.role, RHand);
+                    let side = if right {
+                        &mut sample.right
+                    } else {
+                        &mut sample.left
+                    };
+                    side.wrist = joint();
+                    let mark = crate::explorer_figure::grip_center(right);
+                    side.palm = Some((tf.transform_point(mark) - origin).to_array());
+                }
+                LFinger {
+                    digit: 1,
+                    phalanx: 3,
+                } => sample.left.index = pad(),
+                RFinger {
+                    digit: 1,
+                    phalanx: 3,
+                } => sample.right.index = pad(),
+                LShin => sample.left.knee = joint(),
+                RShin => sample.right.knee = joint(),
+                LFoot => sample.left.ankle = joint(),
+                RFoot => sample.right.ankle = joint(),
+                LToe => sample.left.toe = joint(),
+                RToe => sample.right.toe = joint(),
+                _ => {}
+            }
+        }
+        Some(Box::new(sample))
+    }
+}

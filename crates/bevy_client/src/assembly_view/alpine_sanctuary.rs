@@ -2253,7 +2253,6 @@ pub(super) fn spawn_alpine_pilgrim_extras(
         spawn_cloth_patch(
             commands,
             meshes,
-            materials,
             root,
             Transform::from_xyz(fx, 5.58, -3.35),
             patch,
@@ -2810,7 +2809,6 @@ pub(super) fn spawn_glacial_lake_extras(
     spawn_cloth_patch(
         commands,
         meshes,
-        materials,
         root,
         Transform::from_xyz(-0.82, 3.68, 4.65),
         pennant,

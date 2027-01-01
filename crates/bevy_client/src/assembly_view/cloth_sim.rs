@@ -2436,11 +2436,9 @@ fn attach_cloth_weave_material_in_world(
 
 /// Spawn a live simulated cloth entity parented under `parent` at `local_transform`
 /// backed by cached external KTX2 linen fabric weave PBR maps (`kits/shared_pbr/linen-fabric-*.ktx2`).
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_cloth_patch(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
-    _materials: &mut Assets<StandardMaterial>,
     parent: Entity,
     local_transform: Transform,
     patch: DynamicClothPatch,
@@ -2899,37 +2897,59 @@ mod tests {
             GlobalTransform::from_xyz(0.0, 2.0, 0.0),
         ));
 
-        // 1. Distant cloth (> 48 m) must incur 0 mesh writes.
-        let distant_patch =
-            DynamicClothPatch::new_hanging(5, 5, 0.5, 0.5, Vec3::Z, 5.0, 0.0, 0.0, None);
-        let distant_mesh = app
+        // Reuse one woven surface across independently simulated spans.
+        use bevy::ecs::system::RunSystemOnce;
+        let [distant_ent, second] = app
             .world_mut()
-            .resource_mut::<Assets<Mesh>>()
-            .add(distant_patch.build_mesh());
-        let distant_ent = app
-            .world_mut()
-            .spawn((
-                Mesh3d(distant_mesh),
-                GlobalTransform::from_xyz(90.0, 2.0, 0.0),
-                InheritedVisibility::VISIBLE,
-                distant_patch,
-                ChildOf(root),
-            ))
-            .id();
-        attach_cloth_weave_material_in_world(
-            app.world_mut(),
-            distant_ent,
-            Color::srgb(0.58, 0.14, 0.16),
-            0.86,
+            .run_system_once(
+                move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
+                    [90., 96.].map(|x| {
+                        let patch = DynamicClothPatch::new_hanging(
+                            5,
+                            5,
+                            0.5,
+                            0.5,
+                            Vec3::Z,
+                            5.,
+                            0.,
+                            0.,
+                            None,
+                        );
+                        let at = Transform::from_xyz(x, 2., 0.);
+                        let entity = spawn_cloth_patch(
+                            &mut commands,
+                            &mut meshes,
+                            root,
+                            at,
+                            patch,
+                            Color::srgb(0.58, 0.14, 0.16),
+                            0.86,
+                        );
+                        commands
+                            .entity(entity)
+                            .insert((GlobalTransform::from(at), InheritedVisibility::VISIBLE));
+                        entity
+                    })
+                },
+            )
+            .expect("spawn cloth spans");
+        let handle = |id| {
+            &app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(id)
+                .expect("weave material attached")
+                .0
+        };
+        assert_eq!(handle(distant_ent), handle(second));
+        assert_eq!(
+            app.world()
+                .resource::<ClothWeaveMaterialCache>()
+                .cached_material_count(),
+            1
         );
-        let mat_comp = app
-            .world()
-            .get::<MeshMaterial3d<StandardMaterial>>(distant_ent)
-            .expect("weave material attached");
         let mat = app
             .world()
             .resource::<Assets<StandardMaterial>>()
-            .get(&mat_comp.0)
+            .get(handle(distant_ent))
             .expect("material present");
         assert!(mat.base_color_texture.is_some());
         assert!(mat.normal_map_texture.is_some());
